@@ -342,7 +342,8 @@ impl FamilyKvTierSpec {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ComponentBundleAccounting {
     pub name: &'static str,
-    pub layout: KvVaultLayout,
+    /// Physical `#1519` vault layout (`None` when `gross_slots == 0` in a zero-bundle plan).
+    pub layout: Option<KvVaultLayout>,
     pub gross_slots: u64,
     pub reserved_slots: u64,
     pub net_slots: u64,
@@ -384,7 +385,7 @@ pub struct NetBundleAdmission {
     pub grant_per_rank: u64,
     pub prefix_per_rank: u64,
     pub total_vault_per_rank: u64,
-    /// Exact cap handed to `HostCache::SlabPool`: `floor_to_chunk(ranks * (grant - vault))`.
+    /// Exact cap handed to `HostCache::SlabPool`: `ranks * floor_thp(grant_per_rank - total_vault_per_rank)`.
     pub slab_pool_cluster_bytes: u64,
     pub components: Vec<ComponentBundleAccounting>,
     /// Name of the scarcest component limiting complete vault bundles.
@@ -483,21 +484,26 @@ pub fn evaluate_explicit_vault_bundles(
     let mut scarcest_name = req.spec.components[0].name;
 
     for (spec, &gross_slots) in req.spec.components.iter().zip(explicit_gross_slots) {
-        if gross_slots == 0 {
-            return Ok(RactAdmissionOutcome::DeclinedAndReleased {
-                reason: format!(
-                    "component '{}' has 0 gross vault slots under observed RACT grant {} B/rank",
-                    spec.name, req.grant_per_rank
-                ),
-                net_logical_tokens: net_hot_tokens_only(req)?,
-                kv_min_tokens: req.kv_min_tokens,
-            });
-        }
-        let layout = KvVaultLayout::new(gross_slots, spec.group_banks, spec.page, req.ranks)
-            .map_err(|e| {
-                KvPagingError::InvalidConfig(format!("component '{}' layout failed: {e}", spec.name))
-            })?;
-        let per_rank = layout.per_rank_reservation_bytes();
+        let (layout, per_rank) = if gross_slots == 0 {
+            if spec.reserved_slots > 0 {
+                return Ok(RactAdmissionOutcome::DeclinedAndReleased {
+                    reason: format!(
+                        "component '{}' has 0 gross vault slots (< {} reserved slots) under observed RACT grant {} B/rank",
+                        spec.name, spec.reserved_slots, req.grant_per_rank
+                    ),
+                    net_logical_tokens: net_hot_tokens_only(req)?,
+                    kv_min_tokens: req.kv_min_tokens,
+                });
+            }
+            (None, 0u64)
+        } else {
+            let layout = KvVaultLayout::new(gross_slots, spec.group_banks, spec.page, req.ranks)
+                .map_err(|e| {
+                    KvPagingError::InvalidConfig(format!("component '{}' layout failed: {e}", spec.name))
+                })?;
+            let per_rank = layout.per_rank_reservation_bytes();
+            (Some(layout), per_rank)
+        };
         total_vault_per_rank = total_vault_per_rank
             .checked_add(per_rank)
             .ok_or(KvPagingError::Overflow("total_vault_per_rank"))?;
@@ -563,11 +569,11 @@ pub fn evaluate_explicit_vault_bundles(
         });
     }
 
-    // Remaining per-rank space available for bottom-up SlabPool, floored to whole THP stripes.
+    // Remaining per-rank space available for bottom-up SlabPool (`grant - vault`), floored to
+    // whole THP stripes so prefix chunks never enter a vault reservation.
     let available_prefix_per_rank = req.grant_per_rank.saturating_sub(total_vault_per_rank);
-    let capped_prefix_per_rank = req.prefix_per_rank.min(available_prefix_per_rank);
     let thp = REMOTE_ARENA_THP_BYTES as u64;
-    let floored_prefix_per_rank = (capped_prefix_per_rank / thp) * thp;
+    let floored_prefix_per_rank = (available_prefix_per_rank / thp) * thp;
     let slab_pool_cluster_bytes = floored_prefix_per_rank
         .checked_mul(req.ranks as u64)
         .ok_or(KvPagingError::Overflow("slab_pool_cluster_bytes"))?;
@@ -655,7 +661,10 @@ pub fn plan_ract_bundles(req: &RactPartitionRequest) -> Result<RactAdmissionOutc
                 .and_then(|s| s.checked_add(comp.reserved_slots))
                 .ok_or(KvPagingError::Overflow("vault_gross_slots"))?;
             if needed == 0 {
-                return Ok(None);
+                // Zero-bundle fallback for a component with zero reserved slots: reserves 0 vault
+                // bytes without constructing an invalid empty `KvVaultLayout`.
+                slots.push(0);
+                continue;
             }
             let Ok(layout) =
                 KvVaultLayout::new(needed, comp.group_banks, comp.page, req.ranks)
@@ -731,7 +740,12 @@ pub struct ExpertHandoffRequest {
     pub min_stepping_hot_units: u64,
     /// Maximum VRAM `#1520` experts can absorb from freed card KV.
     pub max_expert_handoff_bytes: u64,
-    /// Residual card VRAM still unallocated AFTER `#1520` finishes (Step 4 expands hot KV upward).
+    /// Total unallocated card VRAM remaining AFTER Step 2 reserves `step2_hot_card_bytes` and
+    /// Step 3 hands `handed_to_experts_bytes` to `#1520`.
+    ///
+    /// Because this is the measured post-`#1520` card residual, it already includes any freed KV
+    /// bytes that `#1520` did not absorb (when `max_expert_handoff_bytes` binds) plus any other
+    /// unallocated card slack. Step 4 expands `sparse-kv/hot-pool` strictly from this value.
     pub residual_vram_after_experts_bytes: u64,
 }
 
@@ -861,13 +875,11 @@ pub fn reconcile_ract_then_handoff_to_experts(
     // Step 3: Hand freed card VRAM (relative to static v10 KV) directly to `#1520`.
     let freed_bytes = req.static_v10_kv_bytes.saturating_sub(step2_hot_card_bytes);
     let handed_to_experts_bytes = freed_bytes.min(req.max_expert_handoff_bytes);
-    let unabsorbed_freed_bytes = freed_bytes.saturating_sub(handed_to_experts_bytes);
 
-    // Step 4: Expand `sparse-kv/hot-pool` upward with any unabsorbed + residual card VRAM.
-    let expandable_bytes = unabsorbed_freed_bytes
-        .checked_add(req.residual_vram_after_experts_bytes)
-        .ok_or(KvPagingError::Overflow("step4_expandable_bytes"))?;
-    let extra_hot_units = expandable_bytes / req.card_bytes_per_native_unit;
+    // Step 4: Expand `sparse-kv/hot-pool` upward using the measured post-`#1520` residual VRAM
+    // directly (`residual_vram_after_experts_bytes` already includes any freed KV bytes `#1520`
+    // did not absorb, so never double-count `freed_bytes - handed_to_experts_bytes`).
+    let extra_hot_units = req.residual_vram_after_experts_bytes / req.card_bytes_per_native_unit;
     let final_hot_card_units = step2_hot_units
         .checked_add(extra_hot_units)
         .ok_or(KvPagingError::Overflow("final_hot_card_units"))?;

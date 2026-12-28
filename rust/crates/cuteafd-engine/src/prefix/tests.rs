@@ -3307,6 +3307,27 @@ fn freeing_victim_snapshot_includes_exclusive_mark_pages_and_excludes_shared_mar
             After::from_logits(&logits, false)
         )
         .unwrap());
+
+    // Review #5336 I3 (Codex #51207): BEFORE releasing live placement `p`, every KV page is still
+    // pinned by `p` (refs == 2), while the snapshot's pool-backed `Mark::Pages` pages are
+    // exclusively snapshot-only (refs == 1). `freeing_victim_snapshot` MUST select the snapshot
+    // AND enumerate those deduplicated mark pages in `snapshot_only_pages` (never empty!).
+    let live_pinned_victim = pc
+        .freeing_victim_snapshot(None)
+        .expect("snapshot with exclusively owned Mark::Pages must be evictable while KV pages are live-pinned");
+    assert_eq!(live_pinned_victim.pages, p.pages);
+    assert_eq!(live_pinned_victim.snapshot_only_pages.len(), MARK_PAGES);
+    assert_eq!(
+        live_pinned_victim.snapshot_only_pages,
+        live_pinned_victim.sole_owner_pages
+    );
+    for kv in &p.pages {
+        assert!(!live_pinned_victim.snapshot_only_pages.contains(kv));
+    }
+    let live_unique: std::collections::BTreeSet<u32> =
+        live_pinned_victim.snapshot_only_pages.iter().copied().collect();
+    assert_eq!(live_unique.len(), MARK_PAGES, "snapshot_only_pages must be deduplicated");
+
     pc.release(&fake, &p.pages).unwrap();
 
     // All KV pages AND all MARK_PAGES exclusively owned mark pages must appear in `sole_owner_pages`
@@ -3351,6 +3372,25 @@ fn freeing_victim_snapshot_includes_exclusive_mark_pages_and_excludes_shared_mar
     pc.release_dma_pages(&fake, &[shared_mark]).unwrap();
     let victim_restored = pc.freeing_victim_snapshot(None).unwrap();
     assert_eq!(victim_restored.sole_owner_pages, victim.sole_owner_pages);
+    assert_eq!(victim_restored.snapshot_only_pages, victim.sole_owner_pages);
+
+    // Review #5336 I3: pin ALL KV pages (simulating running requests holding every KV page while
+    // pool-backed `Mark::Pages` pages remain snapshot-only). `freeing_victim_snapshot` MUST still
+    // report the snapshot AND populate `snapshot_only_pages` with the deduplicated snapshot-only
+    // mark pages (never empty!) so the descriptor agrees with `freeing_victim`'s selection rule.
+    let kv_pages = victim.pages.clone();
+    pc.retain_pages_for_dma(&kv_pages).unwrap();
+    let victim_marks_only = pc
+        .freeing_victim_snapshot(None)
+        .expect("mark-only freeable snapshot must still be selected");
+    assert_eq!(victim_marks_only.id, victim.id);
+    assert_eq!(
+        victim_marks_only.snapshot_only_pages, mark_pages,
+        "snapshot_only_pages must enumerate pool-backed mark pages when all KV pages are pinned"
+    );
+    assert_eq!(victim_marks_only.sole_owner_pages, mark_pages);
+    pc.release_dma_pages(&fake, &kv_pages).unwrap();
+
     pc.clear(&fake).unwrap();
     assert_eq!(pc.pool().free(), pc.pool().capacity());
 }

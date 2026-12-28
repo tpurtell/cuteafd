@@ -394,4 +394,270 @@ fn plan_ract_bundles_glm54_fp8_single_rank_6mib_vault_fits_one_bundle() {
     assert_eq!(reserve_plan.net_vault_units, 0);
     assert_eq!(reserve_plan.net_hot_units, 2);
     assert_eq!(reserve_plan.net_logical_tokens, 128);
+    assert!(reserve_plan.components[0].layout.is_some());
+    assert!(reserve_plan.components[1].layout.is_some());
+}
+
+#[test]
+fn zero_bundle_fallback_with_zero_reserves_admits_hot_only_without_empty_layout() {
+    // Review #5336 I1: 4 MiB single-rank grant + 0 GLM-5.4 FP8 reserves cannot fit 1 vault bundle
+    // (6 MiB needed), but 2 hot units (128 usable hot tokens) satisfy `kv_min_tokens == 128`.
+    // Must admit cleanly with 0-slot components (`layout == None`, 0 vault bytes) instead of
+    // rejecting because `KvVaultLayout::new(0, ...)` is invalid.
+    let req_zero_reserves = RactPartitionRequest {
+        spec: FamilyKvTierSpec::glm54_fp8(0),
+        tier: BackingTier::SparkRdma,
+        topology: "1x1".into(),
+        ranks: 1,
+        grant_per_rank: 4 << 20,
+        prefix_per_rank: 0,
+        hot_card_units: 2,
+        reserved_hot_units: 0,
+        kv_min_tokens: 128,
+        kv_target_tokens: 128,
+        hardware_verified: true,
+    };
+    let plan = plan_ract_bundles(&req_zero_reserves)
+        .unwrap()
+        .admitted()
+        .expect("hot-only zero-bundle fallback with zero reserves must admit when hot meets min")
+        .clone();
+    assert_eq!(plan.net_vault_units, 0);
+    assert_eq!(plan.net_vault_tokens, 0);
+    assert_eq!(plan.net_hot_units, 2);
+    assert_eq!(plan.net_logical_tokens, 128);
+    assert_eq!(plan.total_vault_per_rank, 0);
+    assert_eq!(plan.slab_pool_cluster_bytes, 4 << 20);
+    assert_eq!(plan.components.len(), 2);
+    for comp in &plan.components {
+        assert!(comp.layout.is_none(), "0-slot component must construct no empty layout");
+        assert_eq!(comp.gross_slots, 0);
+        assert_eq!(comp.per_rank_reservation_bytes, 0);
+        assert_eq!(comp.net_complete_units, 0);
+    }
+
+    // Same 4 MiB grant + 0 reserves with insufficient hot capacity (64 < 128) still declines!
+    let mut req_short_hot = req_zero_reserves.clone();
+    req_short_hot.hot_card_units = 1;
+    assert!(matches!(
+        plan_ract_bundles(&req_short_hot).unwrap(),
+        RactAdmissionOutcome::DeclinedAndReleased {
+            net_logical_tokens: 64,
+            kv_min_tokens: 128,
+            ..
+        }
+    ));
+
+    // Mixed reserves: latent requires 1 reserved slot (4 MiB), index has 0 reserved slots (0 B).
+    // 4 MiB grant fits latent's reserved slot + 0-slot index component without empty layout!
+    let mut mixed_spec = FamilyKvTierSpec::glm54_fp8(0);
+    mixed_spec.components[0].reserved_slots = 1;
+    let req_mixed = RactPartitionRequest {
+        spec: mixed_spec,
+        ..req_zero_reserves
+    };
+    let mixed_plan = plan_ract_bundles(&req_mixed)
+        .unwrap()
+        .admitted()
+        .expect("mixed reserve-only + zero-reserve component zero-bundle plan must admit")
+        .clone();
+    assert_eq!(mixed_plan.net_vault_units, 0);
+    assert_eq!(mixed_plan.total_vault_per_rank, 4 << 20);
+    assert_eq!(mixed_plan.slab_pool_cluster_bytes, 0);
+    assert!(mixed_plan.components[0].layout.is_some());
+    assert!(mixed_plan.components[1].layout.is_none());
+}
+
+#[test]
+fn slab_pool_cluster_bytes_uses_actual_post_vault_remainder_not_prefix_floor() {
+    // Review #5336 I2: explicit layout reserving 6 MiB/rank (`4 MiB` latent + `2 MiB` index)
+    // on a single rank inside an 8 MiB/rank grant with `prefix_per_rank == 0` leaves 2 MiB/rank
+    // for SlabPool (must NOT clamp to `req.prefix_per_rank == 0`).
+    let spec = FamilyKvTierSpec::glm54_fp8(0);
+    let req_1x1 = RactPartitionRequest {
+        spec: spec.clone(),
+        tier: BackingTier::SparkRdma,
+        topology: "1x1".into(),
+        ranks: 1,
+        grant_per_rank: 8 << 20,
+        prefix_per_rank: 0,
+        hot_card_units: 0,
+        reserved_hot_units: 0,
+        kv_min_tokens: 64,
+        kv_target_tokens: 64,
+        hardware_verified: true,
+    };
+    let plan_1x1 = evaluate_explicit_vault_bundles(&req_1x1, &[1, 1])
+        .unwrap()
+        .admitted()
+        .expect("explicit 1-slot bundles must fit inside 8 MiB on 1 rank")
+        .clone();
+    assert_eq!(plan_1x1.total_vault_per_rank, 6 << 20);
+    assert_eq!(
+        plan_1x1.slab_pool_cluster_bytes,
+        2 << 20,
+        "slab_pool_cluster_bytes must report actual post-vault THP remainder (ranks * (grant - vault))"
+    );
+
+    // Multi-rank (`1x2`, slot 0 co-locates all group banks on rank 0 -> 4 MiB latent + 2 MiB index
+    // = 6 MiB/rank vault):
+    // - 9 MiB/rank grant with `prefix_per_rank == 0` leaves 3 MiB/rank -> floors to 2 MiB/rank -> 4 MiB cluster.
+    // - 10 MiB/rank grant with `prefix_per_rank == 2 MiB` leaves 4 MiB/rank -> 8 MiB cluster (not clamped to 2 MiB/rank).
+    let req_1x2 = RactPartitionRequest {
+        spec,
+        topology: "1x2".into(),
+        ranks: 2,
+        grant_per_rank: 9 << 20,
+        prefix_per_rank: 0,
+        ..req_1x1
+    };
+    let plan_unaligned = evaluate_explicit_vault_bundles(&req_1x2, &[1, 1])
+        .unwrap()
+        .admitted()
+        .unwrap()
+        .clone();
+    assert_eq!(plan_unaligned.total_vault_per_rank, 6 << 20);
+    assert_eq!(plan_unaligned.slab_pool_cluster_bytes, 2 * (2 << 20));
+
+    let req_with_floor = RactPartitionRequest {
+        grant_per_rank: 10 << 20,
+        prefix_per_rank: 2 << 20,
+        ..req_1x2
+    };
+    let plan_with_floor = evaluate_explicit_vault_bundles(&req_with_floor, &[1, 1])
+        .unwrap()
+        .admitted()
+        .unwrap()
+        .clone();
+    assert_eq!(plan_with_floor.total_vault_per_rank, 6 << 20);
+    assert_eq!(plan_with_floor.slab_pool_cluster_bytes, 2 * (4 << 20));
+}
+
+#[test]
+fn expert_handoff_step4_does_not_double_count_unabsorbed_freed_bytes_when_cap_binds() {
+    // Review #5336 I4: when `max_expert_handoff_bytes` binds, the measured post-`#1520` residual
+    // `residual_vram_after_experts_bytes` ALREADY includes freed KV bytes the experts did not
+    // absorb. Step 4 must NOT add `freed_bytes - handed_to_experts_bytes` a second time!
+    let spec = FamilyKvTierSpec::glm54_fp8(2);
+    let unit_bytes = spec.native_unit_bytes().unwrap();
+    let static_v10_units = 16_000u64;
+    let static_v10_kv_bytes = static_v10_units * unit_bytes;
+    let min_stepping_hot_units = 4_000u64;
+    let expert_cap_units = 3_000u64; // binds well below freed 12,000 units!
+    let extra_card_slack_units = 500u64;
+    let total_available_vram_bytes = (static_v10_units + extra_card_slack_units) * unit_bytes;
+
+    // Step 2 reserves 4,000 hot units -> frees 12,000 units; Step 3 hands capped 3,000 units to
+    // `#1520`; measured post-`#1520` residual is (12,000 - 3,000 + 500) = 9,500 units.
+    let measured_residual_bytes =
+        ((static_v10_units - min_stepping_hot_units - expert_cap_units) + extra_card_slack_units)
+            * unit_bytes;
+
+    let req = ExpertHandoffRequest {
+        ract: RactPartitionRequest {
+            spec: spec.clone(),
+            tier: BackingTier::SparkRdma,
+            topology: "1x4".into(),
+            ranks: 4,
+            grant_per_rank: 28 << 30,
+            prefix_per_rank: 256 << 20,
+            hot_card_units: 0,
+            reserved_hot_units: 4,
+            kv_min_tokens: 1_500_000,
+            kv_target_tokens: 2_000_000,
+            hardware_verified: true,
+        },
+        static_v10_kv_bytes,
+        card_bytes_per_native_unit: unit_bytes,
+        min_stepping_hot_units,
+        max_expert_handoff_bytes: expert_cap_units * unit_bytes,
+        residual_vram_after_experts_bytes: measured_residual_bytes,
+    };
+
+    match reconcile_ract_then_handoff_to_experts(&req).unwrap() {
+        ExpertHandoffResult::Reconciled {
+            step2_hot_card_bytes,
+            handed_to_experts_bytes,
+            final_hot_card_units,
+            ..
+        } => {
+            assert_eq!(step2_hot_card_bytes, min_stepping_hot_units * unit_bytes);
+            assert_eq!(handed_to_experts_bytes, expert_cap_units * unit_bytes);
+            assert_eq!(
+                final_hot_card_units,
+                static_v10_units + extra_card_slack_units - expert_cap_units,
+                "Step 4 must expand strictly by measured residual without double-counting unabsorbed bytes"
+            );
+            let total_allocated = final_hot_card_units * unit_bytes + handed_to_experts_bytes;
+            assert!(
+                total_allocated <= total_available_vram_bytes,
+                "hot ({}) + experts ({}) = {total_allocated} must never exceed available VRAM ({total_available_vram_bytes})",
+                final_hot_card_units * unit_bytes,
+                handed_to_experts_bytes
+            );
+        }
+        other => panic!("expected Reconciled, got {other:?}"),
+    }
+
+    // Exact Codex #51207 minimal arithmetic case: static 10 units, step2 hot 4 units (frees 6),
+    // expert cap 2 units (hands 2, leaving 4 unabsorbed), measured residual 4 units ->
+    // final hot MUST be 4 + 4 = 8 units (hot 8 + experts 2 = 10 == static 10, NEVER hot 12 + experts 2!).
+    let req_small = ExpertHandoffRequest {
+        ract: RactPartitionRequest {
+            spec: FamilyKvTierSpec::glm54_fp8(0),
+            tier: BackingTier::SparkRdma,
+            topology: "1x1".into(),
+            ranks: 1,
+            grant_per_rank: 64 << 20, // enough vault bundles for target/min so step2 = min_stepping_hot_units = 4
+            prefix_per_rank: 0,
+            hot_card_units: 0,
+            reserved_hot_units: 0,
+            kv_min_tokens: 640,
+            kv_target_tokens: 640,
+            hardware_verified: true,
+        },
+        static_v10_kv_bytes: 10 * unit_bytes,
+        card_bytes_per_native_unit: unit_bytes,
+        min_stepping_hot_units: 4,
+        max_expert_handoff_bytes: 2 * unit_bytes,
+        residual_vram_after_experts_bytes: 4 * unit_bytes,
+    };
+    match reconcile_ract_then_handoff_to_experts(&req_small).unwrap() {
+        ExpertHandoffResult::Reconciled {
+            step2_hot_card_bytes,
+            handed_to_experts_bytes,
+            final_hot_card_units,
+            ..
+        } => {
+            assert_eq!(step2_hot_card_bytes, 4 * unit_bytes);
+            assert_eq!(handed_to_experts_bytes, 2 * unit_bytes);
+            assert_eq!(
+                final_hot_card_units, 8,
+                "static=10, step2=4, expert_cap=2, residual=4 must yield final_hot=8 (never 12)"
+            );
+            assert_eq!(
+                final_hot_card_units * unit_bytes + handed_to_experts_bytes,
+                10 * unit_bytes
+            );
+        }
+        other => panic!("expected Reconciled for exact Codex #51207 case, got {other:?}"),
+    }
+
+    // Even when `max_expert_handoff_bytes` binds and measured residual is 0 (another owner used
+    // the remaining VRAM), Step 4 must keep `final_hot_card_units == min_stepping_hot_units`.
+    let req_zero_residual = ExpertHandoffRequest {
+        residual_vram_after_experts_bytes: 0,
+        ..req
+    };
+    match reconcile_ract_then_handoff_to_experts(&req_zero_residual).unwrap() {
+        ExpertHandoffResult::Reconciled {
+            handed_to_experts_bytes,
+            final_hot_card_units,
+            ..
+        } => {
+            assert_eq!(handed_to_experts_bytes, expert_cap_units * unit_bytes);
+            assert_eq!(final_hot_card_units, min_stepping_hot_units);
+        }
+        other => panic!("expected Reconciled with 0 residual, got {other:?}"),
+    }
 }
