@@ -1546,11 +1546,15 @@ impl NativeQwen3AsrDecoder {
         {
             return Err(Qwen3AsrError::InvalidInput("invalid decode batch shape"));
         }
+        let stride = page_tables.len() / rows;
+        if positions.iter().any(|&pos| pos < 0 || pos as usize / QWEN3_ASR_DEC_PAGE_SIZE >= stride) {
+            return Err(Qwen3AsrError::InvalidInput("decode position outside row page table"));
+        }
         if logits_out.as_ref().is_some_and(|s| s.len() != rows * QWEN3_ASR_DEC_VOCAB) {
             return Err(Qwen3AsrError::InvalidInput("logits_out length mismatch"));
         }
-        // SAFETY: checked all array extents above. Native validates each position
-        // and used physical page before launch and drains before returning.
+        // SAFETY: all extents and logical positions checked above. The native ABI
+        // must validate every used physical page before launch and drain before return.
         unsafe {
             check((self.decode_batch_fn)(
                 self.owner,
@@ -1558,7 +1562,7 @@ impl NativeQwen3AsrDecoder {
                 positions.as_ptr(),
                 page_tables.as_ptr(),
                 rows as u32,
-                (page_tables.len() / rows) as u32,
+                stride as u32,
                 out_tokens.as_mut_ptr(),
                 logits_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr()),
             ))
@@ -1874,6 +1878,9 @@ mod tests {
         let mut static_dec = make_dec(false, true);
         // Each malformed extent must fail in Rust before reaching the ABI stub.
         assert!(static_dec.decode_batch(&[], &[], &[], &mut [], None).is_err());
+        assert!(static_dec.decode_batch(&[1; 2], &[0, -1], &[0; 2], &mut [0; 2], None).is_err());
+        assert!(static_dec.decode_batch(&[1; 2], &[0, 64], &[0; 2], &mut [0; 2], None).is_err());
+        assert!(static_dec.decode_one(1, 8192, &[0; 128], None).is_err());
         assert!(static_dec.decode_batch(&[1; 5], &[0; 5], &[0; 5], &mut [0; 5], None).is_err());
         assert!(static_dec.decode_batch(&[1; 2], &[0], &[0; 2], &mut [0; 2], None).is_err());
         assert!(static_dec.decode_batch(&[1; 2], &[0; 2], &[0; 3], &mut [0; 2], None).is_err());

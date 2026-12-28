@@ -154,8 +154,12 @@ pub(super) fn run<A: AsrAudioOps, D: AsrDecoderOps<A> + BatchDecoder>(
     let mut tables = Vec::with_capacity(MAX_ROWS * pages.len());
     let mut widths = [0usize; MAX_ROWS];
     loop {
-        if rows.len() < work.jobs.len() {
+        // One channel receive after a step gives us at most one candidate.
+        // While deferred is occupied the channel stays untouched.
+        if rows.len() != work.jobs.len() {
             let index = rows.len();
+            assert_eq!(work.jobs.len(), index + 1);
+            assert!(work.deferred.is_none());
             match prepare(
                 &mut work.jobs[index],
                 audio,
@@ -168,7 +172,7 @@ pub(super) fn run<A: AsrAudioOps, D: AsrDecoderOps<A> + BatchDecoder>(
                 Ok(Admission::Active(row)) => rows.push(row),
                 Ok(Admission::Silent(out, n)) => publish(work, index, n, out)?,
                 Ok(Admission::Serial) if index == 0 => return Ok(false),
-                Ok(Admission::Serial) => work.deferred = work.jobs.pop(),
+                Ok(Admission::Serial) => work.deferred = Some(work.jobs.remove(index)),
                 Err(err) => work.complete(index, Err(err))?,
             }
         }
@@ -210,8 +214,11 @@ pub(super) fn run<A: AsrAudioOps, D: AsrDecoderOps<A> + BatchDecoder>(
             }
         }
         let n = rows.len();
+        assert_eq!(work.jobs.len(), n);
         if n == 0 {
-            tracing::info!(?widths, "Qwen3-ASR decode calls by batch width 1 through 4");
+            if widths.iter().any(|&calls| calls != 0) {
+                tracing::info!(?widths, "Qwen3-ASR decode calls by batch width 1 through 4");
+            }
             return Ok(true);
         }
         let stride = rows.iter().map(|r| r.pages.len()).max().unwrap();
@@ -225,6 +232,10 @@ pub(super) fn run<A: AsrAudioOps, D: AsrDecoderOps<A> + BatchDecoder>(
             tables.extend_from_slice(&row.pages);
             tables.resize((i + 1) * stride, -1);
         }
+        // Native returns one status for the whole launch and stream drain, with
+        // no per-row indication of valid KV or tokens. Fail every submitted row
+        // on error. Recoverable uses the serial retryable 503 and leaves deferred
+        // and queued jobs intact. Only sticky CUDA faults quarantine the owner.
         let start = Instant::now();
         decoder
             .step(&ids[..n], &positions[..n], &tables, &mut next[..n])

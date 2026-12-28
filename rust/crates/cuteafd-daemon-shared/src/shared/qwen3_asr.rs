@@ -1468,11 +1468,7 @@ impl AsrWork<'_> {
                 reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
                 let _ = job.reply.send(Err(reply_err));
             }
-            Err(AsrRunError::Recoverable(reason)) => {
-                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason);
-                reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                let _ = job.reply.send(Err(reply_err));
-            }
+            Err(AsrRunError::Recoverable(reason)) => Self::reject(job, &reason),
             Err(AsrRunError::StickyCudaFault { .. }) => unreachable!(),
         }
         Ok(())
@@ -6475,6 +6471,7 @@ mod tests {
         reservations: Vec<(Vec<i32>, usize)>,
         widths: Vec<usize>,
         fault_at_four: bool,
+        recoverable_at_call: Option<usize>,
         cancel_at_four: Option<tokio::sync::oneshot::Receiver<Result<TranscriptionOutput, GatewayError>>>,
     }
 
@@ -6499,6 +6496,7 @@ mod tests {
                 reservations: Vec::new(),
                 widths: Vec::new(),
                 fault_at_four: false,
+                recoverable_at_call: None,
                 cancel_at_four: None,
             }
         }
@@ -6576,6 +6574,9 @@ mod tests {
             next: &mut [u32],
         ) -> Result<(), Qwen3AsrError> {
             self.widths.push(ids.len());
+            if self.recoverable_at_call == Some(self.widths.len()) {
+                return Err(Qwen3AsrError::Native(2));
+            }
             if ids.len() == 4 {
                 drop(self.cancel_at_four.take());
             }
@@ -6605,6 +6606,132 @@ mod tests {
         }
     }
 
+    type TestAsrReply = tokio::sync::oneshot::Receiver<Result<TranscriptionOutput, GatewayError>>;
+
+    fn queue_batch_request(tx: &tokio::sync::mpsc::Sender<AsrJob>, index: usize, sampled: bool) -> TestAsrReply {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let level = if sampled { -90.0 } else { -24.0 };
+        let req = TranscriptionRequest {
+            audio_bytes: make_mono_pcm16_wav(16_000, &make_sine_pcm16_dbfs(16_000, 500, level)),
+            format: AudioFormat::Wav,
+            filename: None,
+            model: DEFAULT_MODEL_ID.into(),
+            language: None,
+            prompt: Some("a".repeat(index * 69)),
+            temperature: if sampled { 0.5 } else { 0.0 },
+            stream: Default::default(),
+            response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+        };
+        tx.try_send(AsrJob {
+            decoded: None,
+            req,
+            reply,
+        })
+        .unwrap();
+        receiver
+    }
+
+    // Place a sampled clip between greedy requests. The near-silence path
+    // completes it deterministically once the serial runner takes ownership.
+    fn run_four_queued(sampled: usize, fail_at: Option<usize>) -> Vec<Result<TranscriptionOutput, GatewayError>> {
+        let tokenizer = test_qwen2_tokenizer();
+        let cfg = test_ckpt_cfg();
+        let pages: Vec<_> = (0..128).collect();
+        let health = EngineHealth::new();
+        let counters = AsrStatsCounters::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let replies: Vec<_> = (0..4)
+            .map(|i| queue_batch_request(&tx, i, i == sampled))
+            .collect();
+        drop(tx);
+
+        let mut audio = MockAsrAudio::new();
+        let mut decoder = MockAsrDecoder::new();
+        decoder.recoverable_at_call = fail_at;
+        let mut heads = Vec::new();
+        let retired = run_asr_worker_loop(
+            rx,
+            std::mem::ManuallyDrop::new(()),
+            None,
+            &health,
+            &counters,
+            None,
+            |_, work| {
+                let index = work.jobs[0].req.prompt.as_ref().unwrap().len() / 69;
+                heads.push((index, work.rx.len()));
+                if batch::run(work, &mut audio, &mut decoder, &tokenizer, &cfg, &pages, 7)? {
+                    return Ok(());
+                }
+                let (pcm, _) = work.jobs[0].take_upload(8192)?;
+                work.single(|req, cancelled| {
+                    let (out, _) = run_single_transcription_pcm(
+                        &mut audio,
+                        &mut decoder,
+                        &tokenizer,
+                        &cfg,
+                        &pages,
+                        &mut [],
+                        &mut 1,
+                        8192,
+                        7,
+                        None,
+                        &pcm,
+                        None,
+                        req.prompt.as_deref(),
+                        req.temperature,
+                        &AtomicBool::new(false),
+                        cancelled,
+                        false,
+                    )?;
+                    Ok(out)
+                })
+            },
+        );
+        assert!(retired && health.is_healthy());
+        assert_eq!(
+            heads,
+            [(0, 3), (sampled, 3 - sampled), (sampled + 1, 2 - sampled)]
+        );
+        if fail_at.is_some() {
+            assert_eq!(&decoder.widths[..3], &[1, 2, 2]);
+        }
+        let results: Vec<_> = replies
+            .into_iter()
+            .map(|rx| rx.blocking_recv().expect("worker dropped queued reply"))
+            .collect();
+        assert_eq!(
+            counters.completed.requests.load(Ordering::Relaxed),
+            results.iter().filter(|r| r.is_ok()).count() as u64
+        );
+        results
+    }
+
+    #[test]
+    fn batch_defers_only_the_second_job_ahead_of_two_queued_requests() {
+        let results = run_four_queued(1, None);
+        let texts: Vec<_> = results
+            .iter()
+            .map(|r| r.as_ref().unwrap().text.as_str())
+            .collect();
+        assert_eq!(texts, ["ABBBBBB", "", "ACCC", "AD"]);
+    }
+
+    #[test]
+    fn recoverable_batch_error_rejects_only_submitted_rows_then_resumes_fifo() {
+        // At the third call rows 0 and 1 share a launch, job 2 is deferred,
+        // and job 3 remains in the channel.
+        let results = run_four_queued(2, Some(3));
+        for result in &results[..2] {
+            let err = result.as_ref().unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Overloaded);
+            assert_eq!(err.retry_after.as_ref().unwrap(), "1");
+            assert!(err.code.is_none());
+            assert!(err.message.contains("decoder batch failed (non-sticky)"));
+        }
+        assert_eq!(results[2].as_ref().unwrap().text, "");
+        assert_eq!(results[3].as_ref().unwrap().text, "AD");
+    }
+
     #[test]
     fn batch_compacts_disjoint_rows_and_quarantines_all_live_jobs_on_fault() {
         let tokenizer = test_qwen2_tokenizer();
@@ -6622,25 +6749,7 @@ mod tests {
             let (tx, rx) = tokio::sync::mpsc::channel(5);
             let mut replies = Vec::new();
             for index in 0..(if fault { 5 } else { 4 }) {
-                let (reply, receiver) = tokio::sync::oneshot::channel();
-                let req = TranscriptionRequest {
-                    audio_bytes: make_mono_pcm16_wav(16_000, &make_sine_pcm16_dbfs(16_000, 500, -24.0)),
-                    format: AudioFormat::Wav,
-                    filename: None,
-                    model: DEFAULT_MODEL_ID.into(),
-                    language: None,
-                    prompt: Some("a".repeat(index * 69)),
-                    temperature: 0.0,
-                    stream: Default::default(),
-                    response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
-                };
-                tx.try_send(AsrJob {
-                    decoded: None,
-                    req,
-                    reply,
-                })
-                .unwrap();
-                replies.push(receiver);
+                replies.push(queue_batch_request(&tx, index, false));
             }
             drop(tx);
             let mut audio = MockAsrAudio::new();
