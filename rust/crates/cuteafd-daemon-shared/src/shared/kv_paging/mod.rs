@@ -56,8 +56,9 @@ pub use driver::{
 };
 pub use manager::{
     ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting,
-    KvTierConfig, KvTierCoordinator, RestoreAdmission, RestoreState, RestoringConversation,
-    TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding, VaultedSnapshot, VaultedUnit,
+    KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError, RestoreAdmission, RestoreState,
+    RestoringConversation, TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding,
+    VaultedSnapshot, VaultedUnit,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,

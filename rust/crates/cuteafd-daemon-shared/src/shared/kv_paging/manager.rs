@@ -265,6 +265,23 @@ impl ExclusiveAccounting {
     }
 }
 
+/// Typed error returned by [`KvTierCoordinator::record_vaulted_snapshot`] preserving ownership
+/// of the rejected [`VaultedSnapshot`] (and all of its allocated vault slot bindings) so the
+/// caller can release or re-register those slots without leaking vault capacity.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{error}")]
+pub struct RecordVaultedSnapshotError {
+    #[source]
+    pub error: KvPagingError,
+    pub snapshot: VaultedSnapshot,
+}
+
+impl RecordVaultedSnapshotError {
+    pub fn into_parts(self) -> (KvPagingError, VaultedSnapshot) {
+        (self.error, self.snapshot)
+    }
+}
+
 /// One unreleased vault slot binding retained after a failed [`BackingVault::release_slot`] so
 /// neither the failing leg nor any sibling leg is ever silently orphaned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1718,14 +1735,22 @@ impl KvTierCoordinator {
     /// deterministic tests).
     ///
     /// Rejects duplicate `snapshot_id`s (whether currently in `vaulted`, pinned by an active
-    /// restore, or still awaiting cleanup/unreleased-slot retirement) with a typed
-    /// [`KvPagingError::Rejected`] without mutating or replacing any existing binding.
+    /// restore, or still awaiting cleanup/unreleased-slot retirement) and `snapshot_id` overflows
+    /// without mutating or replacing any existing binding, returning the untouched
+    /// [`VaultedSnapshot`] inside [`RecordVaultedSnapshotError`] so the caller retains ownership
+    /// of its allocated vault slots and can release or re-register them cleanly.
     pub fn record_vaulted_snapshot(
         &mut self,
         mut snapshot: VaultedSnapshot,
-    ) -> Result<u64, KvPagingError> {
+    ) -> Result<u64, RecordVaultedSnapshotError> {
         if snapshot.snapshot_id == 0 {
-            snapshot.snapshot_id = self.alloc_snapshot_id()?;
+            let id = match self.alloc_snapshot_id() {
+                Ok(id) => id,
+                Err(error) => {
+                    return Err(RecordVaultedSnapshotError { error, snapshot });
+                }
+            };
+            snapshot.snapshot_id = id;
         } else {
             if self.vaulted.contains_key(&snapshot.snapshot_id)
                 || self
@@ -1741,16 +1766,22 @@ impl KvTierCoordinator {
                     .iter()
                     .any(|u| u.snapshot_id == Some(snapshot.snapshot_id))
             {
-                return Err(KvPagingError::Rejected(format!(
-                    "duplicate vaulted snapshot_id {} is already registered or awaiting cleanup",
-                    snapshot.snapshot_id
-                )));
+                let id = snapshot.snapshot_id;
+                return Err(RecordVaultedSnapshotError {
+                    error: KvPagingError::Rejected(format!(
+                        "duplicate vaulted snapshot_id {id} is already registered or awaiting cleanup"
+                    )),
+                    snapshot,
+                });
             }
             if snapshot.snapshot_id >= self.next_snapshot_id {
-                self.next_snapshot_id = snapshot
-                    .snapshot_id
-                    .checked_add(1)
-                    .ok_or(KvPagingError::Overflow("vaulted_snapshot_id"))?;
+                let Some(next) = snapshot.snapshot_id.checked_add(1) else {
+                    return Err(RecordVaultedSnapshotError {
+                        error: KvPagingError::Overflow("vaulted_snapshot_id"),
+                        snapshot,
+                    });
+                };
+                self.next_snapshot_id = next;
             }
         }
         let id = snapshot.snapshot_id;
