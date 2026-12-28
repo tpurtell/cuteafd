@@ -2,6 +2,8 @@
 // Ling shares the ViT through the per-patch merger LayerNorm. Its external
 // linear_proj uses exact GELU like Qwen's merger, with a narrower hidden layer.
 constexpr uint32_t LING_STILL = 8;
+constexpr uint32_t LING33_POSITION = 1;  // geometry_reserved on Ling only
+enum class PositionMode { Qwen, Ling32, Ling33 };
 bool qwen_style(const cuteafd_vision_spec& s) {
   return s.abi_version==2 && (s.reserved==2 || s.reserved==LING_STILL);
 }
@@ -14,7 +16,8 @@ bool valid_qwen(const cuteafd_vision_spec& s) {
   if(!qwen_style(s) || !output_ok || s.max_tokens==0 || s.max_tokens>4096 ||
      s.hidden!=1152 || s.depth!=27 || s.heads!=16 || s.kv_heads!=16 || s.head_dim!=72 ||
      s.intermediate!=4304 || s.patch_size!=16 || s.merger_width!=4608 ||
-     s.norm_eps!=1e-6f || s.geometry_reserved || !s.weight_bytes || s.weight_bytes>(2ULL<<30)) return false;
+     s.norm_eps!=1e-6f || (s.geometry_reserved && !(s.reserved==LING_STILL && s.geometry_reserved==LING33_POSITION)) ||
+     !s.weight_bytes || s.weight_bytes>(2ULL<<30)) return false;
   const uint64_t offsets[]={s.patch,s.patch_bias,s.pos_embed,s.merger_norm,s.merger_norm_bias,
     s.merger_fc1,s.merger_fc1_bias,s.merger_fc2,s.merger_fc2_bias,s.inv_freq};
   const size_t mid=projector_hidden(s);
@@ -57,33 +60,65 @@ __device__ float from_bf16(uint16_t x) {
   return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&x));
 }
 __device__ float round_bf16(float x) { return from_bf16(bf16_bits(x)); }
-__global__ void qwen_grid(int32_t* hw,int32_t* indices,float* weights,int gh,int gw) {
+// Ling-3.3 dc830a57 fast_pos_embed_interpolate uses torch.linspace and
+// constructs the other three weights by subtraction from the last corner.
+__host__ __device__ inline float ling33_coordinate(int i,int n) {
+#ifdef __CUDA_ARCH__
+  float step=__fdiv_rn(47.f,float(n-1));
+#else
+  float step=47.f/float(n-1);
+#endif
+  return i<n/2 ? i*step : fmaf(float(i+1-n),step,47.f);
+}
+__host__ __device__ inline void ling33_weights(float dy,float dx,float* weights) {
+#ifdef __CUDA_ARCH__
+  float w11=__fmul_rn(dy,dx);  // materialized before subtraction
+#else
+  float w11=dy*dx;
+#endif
+  weights[3]=w11;
+  weights[2]=dy-w11;
+  weights[1]=dx-w11;
+  weights[0]=(1.f-dy)-weights[1];
+}
+__global__ void qwen_grid(int32_t* hw,int32_t* indices,float* weights,int gh,int gw,bool ling33) {
   int p=blockIdx.x*blockDim.x+threadIdx.x;
   if(p>=gh*gw)return;
   int unit=p/4,r=p%4,y=(unit/(gw/2))*2+r/2,x=(unit%(gw/2))*2+r%2;
   hw[p*2]=y;hw[p*2+1]=x;
-  // Match HF's separate FP32 multiply then divide (not a precomputed ratio).
-  float sy=__fdiv_rn(float(y)*47.f,float(gh-1)),sx=__fdiv_rn(float(x)*47.f,float(gw-1));
+  float sy=ling33 ? ling33_coordinate(y,gh) : __fdiv_rn(float(y)*47.f,float(gh-1));
+  float sx=ling33 ? ling33_coordinate(x,gw) : __fdiv_rn(float(x)*47.f,float(gw-1));
   int fy=int(floorf(sy)),fx=int(floorf(sx));
+  if(ling33)ling33_weights(sy-fy,sx-fx,weights+p*4);
   for(int j=0;j<4;++j) {
     int dy=j/2,dx=j%2;
     indices[p*4+j]=min(47,fy+dy)*48+min(47,fx+dx);
-    weights[p*4+j]=fmaxf(0.f,1.f-fabsf(sy-float(fy)-float(dy)))*
+    if(!ling33)weights[p*4+j]=fmaxf(0.f,1.f-fabsf(sy-float(fy)-float(dy)))*
       fmaxf(0.f,1.f-fabsf(sx-float(fx)-float(dx)));
   }
 }
-// Bailing fast_pos_embed_interpolate casts coefficients to the table dtype,
+// Ling-3.2 fast_pos_embed_interpolate casts coefficients to the table dtype,
 // rounds each product, then adds the four corners left to right without FMA.
 __host__ __device__ inline __nv_bfloat16 ling_position_tap(
     __nv_bfloat16 sum, __nv_bfloat16 value, float weight) {
   return __hadd_rn(sum, __hmul_rn(value, __float2bfloat16_rn(weight)));
 }
+// Ling-3.3 uses embeds *= weights followed by embeds.sum(dim=0).
+// BF16 products accumulate in FP32 and round just once at the end.
+__host__ __device__ inline float ling33_position_tap(float sum,__nv_bfloat16 value,float weight) {
+  return sum+__bfloat162float(__hmul_rn(value,__float2bfloat16_rn(weight)));
+}
 __global__ void qwen_patch_position(float* x,const float* bias,const uint16_t* table,
-  const int32_t* indices,const float* weights,size_t count,bool ling=false) {
+  const int32_t* indices,const float* weights,size_t count,PositionMode mode=PositionMode::Qwen) {
   for(size_t i=size_t(blockIdx.x)*blockDim.x+threadIdx.x;i<count;i+=size_t(gridDim.x)*blockDim.x) {
     int p=i/1152,c=i%1152;
     float pos=0.f;
-    if(ling) {
+    if(mode==PositionMode::Ling33) {
+      for(int j=0;j<4;++j) {
+        const auto value=__ushort_as_bfloat16(table[size_t(indices[p*4+j])*1152+c]);
+        pos=ling33_position_tap(pos,value,weights[p*4+j]);
+      }
+    } else if(mode==PositionMode::Ling32) {
       auto sum=__float2bfloat16_rn(0.f);
       for(int j=0;j<4;++j) {
         const auto value=__ushort_as_bfloat16(table[size_t(indices[p*4+j])*1152+c]);
@@ -151,7 +186,9 @@ int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   auto* input=paired?reinterpret_cast<uint8_t*>(o->xt):o->rgb;
   Q_RUN(cudaMemcpyAsync(input,rgb,rgb_bytes,cudaMemcpyHostToDevice,stream));
   Q_RUN(cudaMemcpyAsync(o->lut,lut,768*4,cudaMemcpyHostToDevice,stream));
-  Q_LAUNCH((qwen_grid<<<(n+255)/256,256,0,stream>>>(o->hw_row,o->pos_indices,o->pos_weights,gh,gw)));
+  const PositionMode mode=s.reserved!=LING_STILL ? PositionMode::Qwen :
+      s.geometry_reserved==LING33_POSITION ? PositionMode::Ling33 : PositionMode::Ling32;
+  Q_LAUNCH((qwen_grid<<<(n+255)/256,256,0,stream>>>(o->hw_row,o->pos_indices,o->pos_weights,gh,gw,mode==PositionMode::Ling33)));
   const int blocks=(n*PATCH+255)/256;
   if(paired) {
     Q_LAUNCH((rgb_patches<true><<<blocks,256,0,stream>>>(input,o->lut,o->patches,gh,gw)));
@@ -161,7 +198,7 @@ int encode_qwen(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   for(int r=0;r<n;r+=CHUNK)Q_RUN(gemm(o,o->patches+size_t(r)*1536,s.patch,std::min(CHUNK,n-r),1152,1536,o->x+size_t(r)*1152));
   auto w=[&](uint64_t off){return reinterpret_cast<const float*>(o->weights+off);};
   Q_LAUNCH((qwen_patch_position<<<grid_for(long(n)*1152),256,0,stream>>>(o->x,w(s.patch_bias),
-    reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,size_t(n)*1152,s.reserved==LING_STILL)));
+    reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,size_t(n)*1152,mode)));
   Q_RUN(observe(o,cb,ctx,0,o->x,n,1152,false));
   for(int i=0;i<27;++i) {
     const auto& b=s.blocks[i];

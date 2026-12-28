@@ -398,6 +398,22 @@ mod tests {
         super::super::constants::assert_original_table(&spec);
         super::super::push::tests::assert_vision_plan(root, &spec);
         assert!(TowerSpec::from_snapshot(root, 4096).is_err());
+
+        // Identical headers, different position interpolation and cache identity.
+        use cuteafd_loader_placement::plan::checkpoint::header_policy::{LingModel, ling_model};
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/tests/fixtures/launch-families.json"
+        ))?;
+        let flash33 = cases
+            .iter()
+            .map(|case| &case["config"])
+            .find(|cfg| ling_model(cfg) == Some(LingModel::Flash33))
+            .expect("missing Ling-3.3 config");
+        std::fs::write(root.join("config.json"), serde_json::to_vec(flash33)?)?;
+        let spec33 = TowerSpec::ling_still(root, 4096)?;
+        assert_eq!(spec.native.geometry_reserved, 0);
+        assert_eq!(spec33.native.geometry_reserved, 1);
+        assert_ne!(spec.encoder_id("same", 120), spec33.encoder_id("same", 120));
         Ok(())
     }
 

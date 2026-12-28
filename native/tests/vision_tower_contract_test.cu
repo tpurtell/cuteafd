@@ -12,6 +12,12 @@ int main() {
     auto sum=__float2bfloat16_rn(0.f);
     for(int j=0;j<4;++j)sum=ling_position_tap(sum,__float2bfloat16_rn(values[j]),weights[j]);
     if(__bfloat162float(sum)!=0.0791015625f)return 23;
+    // Same checkpoint values under the dc830a57 interpolation contract.
+    float corners[4];
+    ling33_weights(ling33_coordinate(1,6)-9.f,ling33_coordinate(1,8)-6.f,corners);
+    float reduced=0.f;
+    for(int j=0;j<4;++j)reduced=ling33_position_tap(reduced,__float2bfloat16_rn(values[j]),corners[j]);
+    if(__bfloat162float(__float2bfloat16_rn(reduced))!=0.07958984375f)return 24;
   }
   // Walk BailingMM2ImageProcessor._preprocess's transpose order directly,
   // checking both temporal slices, RGB channels and rectangular merge blocks.
