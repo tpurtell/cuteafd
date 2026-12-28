@@ -3474,7 +3474,7 @@ mod tests {
         use cuteafd_core::spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS};
         use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
-        let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0,
+        let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
             codebook, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
             partial_residency: false, resident_bitset: None,
             ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
@@ -3535,7 +3535,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         for compact in [false, true] {
             let rows = if compact { 7 } else { 3 };
-            let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0,
+            let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0, ep_groups: 1, ep_rank: 0,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
                 partial_residency: false, resident_bitset: None,
                 ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
@@ -3723,6 +3723,8 @@ mod tests {
         let mul1_residency = V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3),
             world: 6,
             rank: 0,
+            ep_groups: 1,
+            ep_rank: 0,
             codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
             partial_residency: false, resident_bitset: None,
             ling_slice: None, intermediate_start: 0,
@@ -4402,7 +4404,7 @@ mod tests {
         let plain = cuteafd_core::ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..once0 };
         let layout = |layer: usize| {
             let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
-            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0,
+            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
                 partial_residency: false, resident_bitset: None,
                 ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,

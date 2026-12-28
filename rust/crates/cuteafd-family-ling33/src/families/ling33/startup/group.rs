@@ -37,16 +37,28 @@ pub struct Experts<const N: usize> {
 }
 
 impl<const N: usize> Experts<N> {
-    /// The first `held` routed layers of the launch's order are on the cards.
-    pub fn of(launch: &Launch, inputs: &Ling33Inputs, held: usize) -> Result<Self> {
+    /// The first `held` routed layers of the launch's order are on the cards (or, when `#1570`
+    /// partial expert caching is active on 1 GPU, the unified whole-pinned + partial-cached layers
+    /// on card 0 while Sparks still hold all `held..` remote layers).
+    pub fn of(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted) -> Result<Self> {
+        let held = prior.placement.onboard_layers;
         let (cards, remote) = inputs.routed.split_at_checked(held).context("Ling-3.3 holds more layers than it has")?;
         let rising = |layers: &[usize]| { let mut layers = layers.to_vec(); layers.sort_unstable(); layers };
         let layers = |staged: Vec<(usize, RoutedLayerStaging)>| staged.into_iter().map(|(_, layer)| layer).collect::<Vec<_>>();
-        let (mut on_cards, mut admitted) = (Vec::new(), [0; N]);
-        for (gpu, admitted) in admitted.iter_mut().enumerate() {
-            on_cards.push(layers(launch.bank.card_layers(&launch.view, gpu, &rising(cards))?));
-            if held > 0 { *admitted = inputs.card_experts.arenas[gpu][held - 1].bytes(); }
-        }
+        let (on_cards, admitted) = if let Some(cache) = &prior.partial_expert_cache {
+            ensure!(N == 1, "Ling-3.3 partial expert cache push requires 1 coordinator GPU");
+            let mut admitted = [0; N];
+            admitted[0] = cache.arena_layout.bytes();
+            let card0: Vec<RoutedLayerStaging> = cache.rtx_layers.iter().map(|(_, plan)| plan.clone()).collect();
+            (vec![card0], admitted)
+        } else {
+            let (mut on_cards, mut admitted) = (Vec::new(), [0; N]);
+            for (gpu, admitted) in admitted.iter_mut().enumerate() {
+                on_cards.push(layers(launch.bank.card_layers(&launch.view, gpu, &rising(cards))?));
+                if held > 0 { *admitted = inputs.card_experts.arenas[gpu][held - 1].bytes(); }
+            }
+            (on_cards, admitted)
+        };
         let sparks = (0..inputs.sparks).map(|rank| Ok(layers(launch.bank.spark_layers(&launch.view, rank, &rising(remote))?))).collect::<Result<_>>()?;
         Ok(Self { cards: on_cards.try_into().expect("one per card"), admitted, sparks })
     }
@@ -130,7 +142,7 @@ pub fn admit_transfer(policy: PushPolicy, launch: &Launch, inputs: &Ling33Inputs
 
 fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitted, tower: impl FnOnce() -> Result<HostStaging>,
     transfer: fn(Receivers<N>) -> Transfer) -> Result<Pushed> {
-    let receivers = Receivers::plan(&Group::<N>::of(launch)?, &Experts::of(launch, inputs, prior.placement.onboard_layers)?)?;
+    let receivers = Receivers::plan(&Group::<N>::of(launch)?, &Experts::of(launch, inputs, prior)?)?;
     let mut inputs = Ling33Inputs { weight_load: receivers.charges.clone(), ..inputs.clone() };
     if let Some(vision) = &mut inputs.vision {
         if matches!(vision.admitted(&prior.solved), Some(EncoderPlacement { kind: EncoderKind::Rtx { .. }, .. })) {
@@ -144,12 +156,14 @@ fn price<const N: usize>(launch: &Launch, inputs: &Ling33Inputs, prior: &Admitte
             vision.decoded_host_bytes = 0;
         }
     }
-    let admitted = inputs.admit(prior.solved.request.clone()).context(
+    let mut admitted = inputs.admit(prior.solved.request.clone()).context(
         "Ling-3.3's push staging does not fit. Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES")?;
     ensure!(admitted.solved.decisions == prior.solved.decisions && admitted.solved.pool_tokens == prior.solved.pool_tokens,
         "Ling-3.3's push staging changed the placement (expert layers on the cards {} -> {}, pool tokens {} -> {}). Check Spark capacity, \
          free host memory or reduce HOST_CACHE_BYTES, then plan again before loading", prior.placement.onboard_layers,
         admitted.placement.onboard_layers, prior.solved.pool_tokens, admitted.solved.pool_tokens);
+    admitted.partial_expert_cache = prior.partial_expert_cache.clone();
+    admitted.partial_cache_fallback = prior.partial_cache_fallback.clone();
     Ok(Pushed { inputs, admitted, transfer: transfer(receivers) })
 }
 

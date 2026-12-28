@@ -4,7 +4,7 @@
 //! the programs of its own package.
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::ExpertPackage;
-use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, RoutedBank, GEOMETRY}, Ling33Config};
+use cuteafd_loader_ling33::families::ling33::{routed::{classes_for_layers, RoutedBank, GEOMETRY, GEOMETRY_CLAMP10}, Ling33Config};
 use cuteafd_loader_placement::{
     formats::fitq2::RoutedLayerStaging, placement::SparkWorkingSet, plan::checkpoint::CheckpointView, V41Exl3Layer,
 };
@@ -89,6 +89,94 @@ pub fn adopt_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
             "the pushed expert arena of card {rank} belongs to another device");
         Ok(Some(Exl3Tp2Weights::adopt_fitq2(device, GEOMETRY, view, &check, &layers, arena)?.execution()?))
     }).collect()
+}
+
+/// Check preplanned `#1570` unified whole-pinned + partial-cached layers on single GPU 0 against
+/// the admitted `workspace_rows`, bound activation-class packages, and `budget`.
+pub fn check_card_partial(
+    view: &CheckpointView,
+    cfg: &Ling33Config,
+    bank: &RoutedBank,
+    cache: &cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission,
+    device: i32,
+    budget: usize,
+) -> Result<CardExperts> {
+    ensure!(
+        bank.cards == 1 && !cache.rtx_layers.is_empty(),
+        "Ling-3.3 partial expert cache requires 1 coordinator GPU and nonempty RTX layers"
+    );
+    let planned = [
+        usize::try_from(cache.card_workspace[0])?,
+        usize::try_from(cache.card_workspace[1])?,
+    ];
+    let packages = bank.card_packages(cfg);
+    let layers = cache.rtx_layers.clone();
+    let check = RtxRoutedPreflight::check_packages(
+        view,
+        &packages,
+        [0, 1],
+        device,
+        cache.workspace_rows,
+        bank.programs,
+        bank.tile_order,
+        &layers,
+        budget,
+    )?;
+    let card = CardExperts { layers, check };
+    card.check_workspace(0, planned)?;
+    Ok(card)
+}
+
+/// Mount the checked `#1570` unified whole-pinned + partial-cached layers on single GPU 0.
+pub fn mount_card_partial<'a>(
+    device: Device<'a>,
+    view: &CheckpointView,
+    bank: &RoutedBank,
+    card: CardExperts,
+    workspace_rows: usize,
+) -> Result<Exl3Tp2<'a>> {
+    ensure!(bank.cards == 1, "Ling-3.3 partial expert cache requires 1 coordinator GPU");
+    card.verify_mount(0, workspace_rows, bank.programs)?;
+    let CardExperts { layers, check } = card;
+    let plans = layers
+        .into_iter()
+        .map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan))
+        .collect();
+    let weights = Exl3Tp2Weights::load_fitq2_packages(
+        device,
+        view,
+        &check.packages,
+        RtxShard::Whole,
+        plans,
+        check.workspace,
+        check.required_budget_bytes,
+    )?;
+    weights.execution()
+}
+
+/// Adopt a pushed `#1570` unified whole-pinned + partial-cached arena on single GPU 0.
+pub fn adopt_card_partial<'a>(
+    device: Device<'a>,
+    view: &CheckpointView,
+    bank: &RoutedBank,
+    card: CardExperts,
+    arena: ReadyArena<'a>,
+    workspace_rows: usize,
+) -> Result<Exl3Tp2<'a>> {
+    ensure!(bank.cards == 1, "Ling-3.3 partial expert cache requires 1 coordinator GPU");
+    card.verify_mount(0, workspace_rows, bank.programs)?;
+    let CardExperts { layers, check } = card;
+    ensure!(
+        arena.device().id == device.id && std::ptr::eq(arena.device().library, device.library),
+        "the pushed partial expert arena of card 0 belongs to another device"
+    );
+    let geometry = check
+        .packages
+        .first()
+        .map(|package| package.geometry)
+        .filter(|&geometry| geometry == GEOMETRY || geometry == GEOMETRY_CLAMP10)
+        .context("Ling-3.3 partial expert cache preflight has no Ling-3.3 geometry package")?;
+    Exl3Tp2Weights::adopt_fitq2(device, geometry, view, &check, &layers, arena)?.execution()
 }
 
 /// The admission of the Sparks that hold `working.spark_layers`, each inside its budget. Every Spark derives the same

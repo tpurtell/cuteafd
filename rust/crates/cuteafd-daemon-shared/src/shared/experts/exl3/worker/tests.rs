@@ -35,7 +35,7 @@ fn exl3_worker_rank_bounds_include_tp1() -> Result<()> {
 
 fn sparse_layout(layer: cuteafd_loader_placement::V41Exl3Layer) -> cuteafd_loader_placement::V41Exl3Residency {
     cuteafd_loader_placement::V41Exl3Residency {
-        layer, world: 4, rank: 3, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
+        layer, world: 4, rank: 3, ep_groups: 1, ep_rank: 0, codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
         partial_residency: false, resident_bitset: None,
         ling_slice: None, intermediate_start: 1536, experts: 256, intermediate: 512, tiers: vec![4],
         projection_counts: vec![[256; 3]], unit_map: None, buffers: vec![], loads: vec![],
@@ -1545,7 +1545,7 @@ fn ling_layout(layer: usize, world: usize, rank: usize) -> cuteafd_loader_placem
     let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(
         &crate::shared::experts::ling_banks::tests::official(), layer, world, rank).unwrap();
     cuteafd_loader_placement::V41Exl3Residency {
-        layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank,
+        layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank, ep_groups: 1, ep_rank: 0,
         codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
         partial_residency: false, resident_bitset: None,
         ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,

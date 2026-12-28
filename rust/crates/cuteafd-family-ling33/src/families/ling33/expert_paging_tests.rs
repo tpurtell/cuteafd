@@ -1,0 +1,1127 @@
+//! `#1570` Ling-3.3-flash Expert Paging (`EXPERT_SWAP_BOUNDARY=static|on`) end-to-end CPU tests:
+//! - CLI / option validation (default `off`, `static`, `on`, invalid values, TP2, 0/3/6 Sparks,
+//!   `--rtx-expert-layers all`, `on` + `--draft`, diagnostic overrides when `off`, duplicate numeric
+//!   keys in `--expert-static-ranking-json`).
+//! - `[UNQUALIFIED_WORK]` structured tracing emission when enabled (`#1571`) vs zero emission when `off`.
+//! - Real CPU fixture (`Fixture::build_with_live_rows` + `MockExchange`) decode/prefill:
+//!   - Prefill stays 100% unmasked (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES == 0`).
+//!   - Decode sends masked waves (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES != 0`) with exact cold-route
+//!     bitmasks for partial layers.
+//!   - `verify_device(..., speculative=true)` fails closed when online expert cache is active.
+//!   - `tick_online_expert_cache()` errors in BOTH `score_device` and `accept` route through
+//!     `Backend::guarded(...)`, marking the backend failed (`"Ling-3.3 has stopped after an error"`)
+//!     and draining cleanly.
+//! - Exact `owners::check` (`planner::reconcile`, `other_bytes == 0`) with real `PartialExpertCache`
+//!   and dual-activation-class workspace on 1×RTX + 2 Sparks (`EP1xTP2`) and 4 Sparks (`EP2xTP2`).
+//! - SparkNest push group pricing (`group::admit_transfer` + `plan_transfer` + `experts::check_card_partial`)
+//!   for `static` and `on` on 1×RTX + 2 Sparks and 4 Sparks (`EP2xTP2`), including `P == 0` (`decode_rows`).
+use super::{
+    experts::{self, tests::install_card_programs},
+    host::{Host, PartialExpertCache},
+    layers::Buf,
+    options::EngineArgs,
+    owners,
+    scheduler::fixture::{on_cards, on_cards_drafting, Extra, Setup, MARKS},
+    startup::{self, group, programs_dev_tests::{read, Build}, Machine, Planned},
+    weights::Card,
+    weights_push,
+};
+use crate::shared::{
+    experts::{
+        cache::{Fitq2LayerDeviceTarget, OnlineStepDriver},
+        exl3::fitq2::residency_for_fitq2_layer,
+        rtx::{ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
+    },
+    memory::{
+        device::{Allocation, Device, WeightArenaBacking},
+        weight_arena::DeviceWeightArena,
+        TEST,
+    },
+    prefix::view,
+    qwen::scheduler::Backend as _,
+    spark_waves::test_support::{bind_reply_reduce, reply_reduce_manifest_entry, MockExchange},
+};
+use anyhow::{ensure, Context, Result};
+use clap::Parser;
+use cuteafd_core::{
+    expert_cache::ExpertSwapBoundary,
+    memory_layout::{ArenaTag, MemoryKind},
+    spark_reply::SparkReplyFormats,
+    unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET},
+    MlaKvLayout,
+};
+use cuteafd_ffi::{
+    expert_usage::{ExpertUsage, UsageDevice},
+    native_library_lifetime_fixture::Fixture,
+    CuteafdDeviceBuffer as Buffer,
+};
+use cuteafd_loader_ling33::families::ling33::{
+    admission::{self, Cards},
+    testing,
+};
+use cuteafd_loader_placement::{
+    formats::fitq2::{
+        plan_partial_routed_layer_staging, plan_routed_layer_staging_abi, ExpertTileOrder,
+        Fitq2RoutedAbi,
+    },
+    placement::expert_cache::{
+        Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission, Fitq2SplitWorkSizing,
+        OnlinePullPlanSizing,
+    },
+    plan::checkpoint::{CheckpointView, CoreView},
+    V41Exl3Layer,
+};
+use cuteafd_transport::EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES;
+use rustix::fs::{setxattr, XattrFlags};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::c_void,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Parser)]
+struct Line {
+    #[command(flatten)]
+    args: EngineArgs,
+}
+
+fn parse_checked(flags: &[&str]) -> Result<EngineArgs> {
+    let base = ["serve-ling33", "--snapshot", "/checkpoint", "--native-lib", "/native.so"];
+    let mut args = Line::try_parse_from(base.iter().chain(flags))?.args;
+    args.check()?;
+    Ok(args)
+}
+
+/// Captures tracing events on `UNQUALIFIED_WORK_TARGET`.
+#[derive(Default)]
+struct UnqualifiedCapture {
+    events: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+impl UnqualifiedCapture {
+    fn take(&self) -> Vec<BTreeMap<String, String>> {
+        std::mem::take(&mut *self.events.lock().unwrap())
+    }
+}
+
+struct CaptureSubscriber(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == UNQUALIFIED_WORK_TARGET
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+            return;
+        }
+        struct Visitor(BTreeMap<String, String>);
+        impl tracing::field::Visit for Visitor {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().to_owned(), value.to_owned());
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().to_owned(), format!("{value:?}"));
+            }
+        }
+        let mut visitor = Visitor(BTreeMap::new());
+        event.record(&mut visitor);
+        self.0.lock().unwrap().push(visitor.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
+    // Default is strictly Off.
+    assert_eq!(parse_checked(&[]).unwrap().expert_swap_boundary, ExpertSwapBoundary::Off);
+    assert_eq!(
+        parse_checked(&["--expert-swap-boundary", "off"]).unwrap().expert_swap_boundary,
+        ExpertSwapBoundary::Off
+    );
+
+    // Static and On parse and pass check on 1xRTX + 1, 2, or 4 Sparks.
+    for peers in [
+        "127.0.0.1:19441",
+        "127.0.0.1:19441,127.0.0.1:19442",
+        "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444",
+    ] {
+        for (mode, expected) in [("static", ExpertSwapBoundary::Static), ("on", ExpertSwapBoundary::On)] {
+            let args = parse_checked(&["--expert-swap-boundary", mode, "--peers", peers]).unwrap();
+            assert_eq!(args.expert_swap_boundary, expected);
+        }
+    }
+
+    // Static allows `--draft`; On refuses `--draft` fail-closed.
+    assert!(parse_checked(&[
+        "--expert-swap-boundary",
+        "static",
+        "--peers",
+        "127.0.0.1:19441,127.0.0.1:19442",
+        "--draft",
+        "/tmp/ling33-dspark",
+    ])
+    .is_ok());
+    let draft_err = parse_checked(&[
+        "--expert-swap-boundary",
+        "on",
+        "--peers",
+        "127.0.0.1:19441,127.0.0.1:19442",
+        "--draft",
+        "/tmp/ling33-dspark",
+    ])
+    .unwrap_err()
+    .to_string();
+    assert!(draft_err.contains("refuses speculative drafting"), "{draft_err}");
+
+    // Both Static and On refuse 0 Sparks, TP2, invalid Spark counts (3, 6), and `--rtx-expert-layers all`.
+    for mode in ["static", "on"] {
+        assert!(parse_checked(&["--expert-swap-boundary", mode]).is_err(), "{mode} without peers");
+        assert!(
+            parse_checked(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--split-device",
+                "1",
+            ])
+            .is_err(),
+            "{mode} with TP2"
+        );
+        assert!(
+            parse_checked(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--rtx-expert-layers",
+                "all",
+            ])
+            .is_err(),
+            "{mode} with rtx-expert-layers all"
+        );
+        assert!(
+            parse_checked(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443",
+            ])
+            .is_err(),
+            "{mode} with 3 Sparks"
+        );
+        assert!(
+            parse_checked(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444,127.0.0.1:19445,127.0.0.1:19446",
+            ])
+            .is_err(),
+            "{mode} with 6 Sparks"
+        );
+    }
+
+    // Invalid enum values and diagnostic overrides in `off` mode fail closed.
+    for bad in ["cohort", "auto", "step", "dynamic", ""] {
+        assert!(parse_checked(&["--expert-swap-boundary", bad]).is_err(), "{bad:?}");
+    }
+    assert!(parse_checked(&["--expert-static-budget-bytes", "1048576"]).is_err());
+    assert!(parse_checked(&["--expert-static-ranking-json", "/tmp/rank.json"]).is_err());
+}
+
+#[test]
+fn load_expert_static_ranking_rejects_duplicate_numeric_layer_keys() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dup_path = dir.path().join("dup_ranking.json");
+    std::fs::write(&dup_path, r#"{"4": [0, 1], "04": [1, 0]}"#)?;
+    let args = parse_checked(&[
+        "--expert-swap-boundary",
+        "static",
+        "--peers",
+        "127.0.0.1:19441,127.0.0.1:19442",
+        "--expert-static-ranking-json",
+        &dup_path.display().to_string(),
+    ])?;
+    let err = args.load_expert_static_ranking().unwrap_err().to_string();
+    assert!(
+        err.contains("duplicate numeric layer id 4") && err.contains(&dup_path.display().to_string()),
+        "unexpected error: {err}"
+    );
+
+    let ok_path = dir.path().join("valid_ranking.json");
+    std::fs::write(&ok_path, r#"{"4": [0, 1], "64": [1, 0]}"#)?;
+    let ok_args = parse_checked(&[
+        "--expert-swap-boundary",
+        "static",
+        "--peers",
+        "127.0.0.1:19441,127.0.0.1:19442",
+        "--expert-static-ranking-json",
+        &ok_path.display().to_string(),
+    ])?;
+    let loaded = ok_args.load_expert_static_ranking()?.expect("ranking loaded");
+    assert_eq!(loaded.get(&4), Some(&vec![0, 1]));
+    assert_eq!(loaded.get(&64), Some(&vec![1, 0]));
+    Ok(())
+}
+
+/// Stub matching a unified partial/online expert cache arena + dual-package workspace on GPU 0.
+struct PartialStub<'a> {
+    layers: Vec<usize>,
+    weights: (String, Buffer),
+    output: Allocation<'a>,
+    scratch: Vec<Allocation<'a>>,
+}
+
+impl<'a> PartialStub<'a> {
+    fn new(device: Device<'a>, cache: &Fitq2PartialCacheAdmission) -> Result<Self> {
+        let [scratch, output] = cache.card_workspace;
+        let layers: Vec<usize> = cache.rtx_layers.iter().map(|(id, _)| *id).collect();
+        let id = cache
+            .arena_layout
+            .id()
+            .replace(".gpu.0.", &format!(".gpu.{}.", device.id));
+        let weights = (
+            id,
+            Buffer {
+                ptr: (1usize << 56) as *mut c_void,
+                bytes: cache.arena_layout.bytes(),
+                device_id: device.id,
+                flags: 0,
+            },
+        );
+        let scratch = [scratch as usize - 4096 - 64, 4096, 64]
+            .into_iter()
+            .map(|bytes| Allocation::new(device, bytes, TEST))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            layers,
+            weights,
+            output: Allocation::new(device, output as usize, TEST)?,
+            scratch,
+        })
+    }
+}
+
+impl RtxExpertLayer for PartialStub<'_> {
+    fn allocation_receipts(
+        &self,
+        inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        name: &str,
+    ) -> Result<()> {
+        let (id, buffer) = &self.weights;
+        for (n, layer) in self.layers.iter().enumerate() {
+            inventory.weight_view(
+                &format!("{name}.weight.{layer}.0"),
+                view(*buffer, n * 64, 64)?,
+                WeightArenaBacking {
+                    id,
+                    buffer: *buffer,
+                    kind: MemoryKind::Experts,
+                },
+            )?;
+        }
+        for (n, own) in self.scratch[1..].iter().enumerate() {
+            inventory.device(&format!("{name}.execution.{n}.storage.0"), own.buffer)?;
+            inventory.backed_device(
+                &format!("{name}.execution.{n}.shared.scratch"),
+                self.scratch[0].buffer,
+                self.scratch[0].buffer,
+            )?;
+        }
+        inventory.device(&format!("{name}.output"), self.output.buffer)
+    }
+    fn shard(&self) -> RtxShard { RtxShard::Whole }
+    fn partial(&self) -> PartialDtype { PartialDtype::F32 }
+    fn uses_fp8_input(&self) -> bool { true }
+    fn layers(&self) -> &[usize] { &self.layers }
+    fn device(&self) -> i32 { self.output.device.id }
+    fn workspace_bytes(&self) -> usize {
+        self.output.buffer.bytes + self.scratch.iter().map(|p| p.buffer.bytes).sum::<usize>()
+    }
+    fn output(&self) -> *mut c_void { self.output.buffer.ptr }
+    unsafe fn enqueue(
+        &mut self,
+        _: usize,
+        _: usize,
+        input: ExpertInput,
+        _: Routes,
+        _: *mut c_void,
+        _: &mut dyn FnMut(),
+    ) -> Result<()> {
+        ensure!(matches!(input, ExpertInput::Fp8K32(_)), "expected FP8 K32 input");
+        Ok(())
+    }
+}
+
+fn solve_official(sparks: usize, extra_flags: &[&str], push: bool) -> Result<(tempfile::TempDir, EngineArgs, Planned)> {
+    let dir = tempfile::tempdir()?;
+    let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, testing::expert_code_4bpw);
+    if push {
+        setxattr(dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+        setxattr(dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+    }
+    let peers: String = (1..=sparks).map(|n| format!("192.0.2.{n}:19441")).collect::<Vec<_>>().join(",");
+    let snapshot = dir.path().display().to_string();
+    let manifest = programs.display().to_string();
+    let base = [
+        "serve-ling33",
+        "--snapshot",
+        &snapshot,
+        "--native-lib",
+        "/n.so",
+        "--manifest",
+        &manifest,
+        "--max-context-tokens",
+        "131072",
+        "--pool-tokens",
+        "262144",
+        "--max-sequences",
+        "4",
+        "--vision",
+        "off",
+        "--peers",
+        &peers,
+    ];
+    let mut args = Line::try_parse_from(base.iter().chain(extra_flags))?.args;
+    args.check()?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let (launch, prefill) = startup::open(&args, &view, &[188])?;
+    let machine = Machine {
+        cards: Cards::Planned(vec![96 << 30]),
+        sparks: vec![120 << 30; sparks],
+        host: (256 << 30, 240 << 30),
+        sms: vec![188],
+    };
+    let planned = Planned::solve(&args, launch, prefill, machine, SparkReplyFormats::default())?;
+    Ok((dir, args, planned))
+}
+
+/// Verifies `Planned::publish` `[UNQUALIFIED_WORK]` emission (0 for `off`, 1 for `static`/`on`
+/// tracking `#1571`), `experts::check_card_partial` (dual activation packages, `workspace_rows ==
+/// decode_rows` when `P == 0`), and SparkNest push group pricing on BOTH 2 Sparks (`EP1xTP2`)
+/// and 4 Sparks (`EP2xTP2`).
+#[test]
+fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_sparks() -> Result<()> {
+    startup::tests::registered();
+
+    // 1) `off` emits zero `[UNQUALIFIED_WORK]` events.
+    {
+        let (_dir, args, planned) = solve_official(4, &[], false)?;
+        let cap = UnqualifiedCapture::default();
+        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+            planned.publish(&args);
+        });
+        assert!(cap.take().is_empty(), "off mode must not emit [UNQUALIFIED_WORK]");
+    }
+
+    // 2) `static` and `on`, mounted and pushed, on both 2 Sparks (EP1xTP2, auto P_min > 0 ->
+    //    most_rows workspace) and 4 Sparks (EP2xTP2, P == 0 -> decode_rows workspace)!
+    for (sparks, expected_tp, rtx_layers_flag) in [(2usize, 2usize, "auto"), (4usize, 2usize, "0")] {
+        for mode in ["static", "on"] {
+            for push in [false, true] {
+                let (_dir, args, planned) = solve_official(
+                    sparks,
+                    &[
+                        "--rtx-expert-layers",
+                        rtx_layers_flag,
+                        "--expert-swap-boundary",
+                        mode,
+                        "--expert-static-budget-bytes",
+                        "2147483648",
+                    ],
+                    push,
+                )?;
+                let cap = UnqualifiedCapture::default();
+                tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+                    planned.publish(&args);
+                });
+                let events = cap.take();
+                assert_eq!(events.len(), 1, "{sparks} Sparks {mode} push={push} must emit 1 warning");
+                assert_eq!(events[0].get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+                assert_eq!(events[0].get("area").map(String::as_str), Some("expert_swap_boundary"));
+                assert_eq!(events[0].get("family").map(String::as_str), Some("ling33"));
+                assert!(
+                    events[0].get("detail").is_some_and(|r| r.contains("#1571")),
+                    "warning must track #1571: {:?}",
+                    events[0]
+                );
+
+                let cache = planned
+                    .admitted
+                    .partial_expert_cache
+                    .as_ref()
+                    .with_context(|| format!("{sparks} Sparks {mode} push={push} missing partial_expert_cache"))?;
+                if rtx_layers_flag == "0" {
+                    assert_eq!(planned.admitted.placement.onboard_layers, 0);
+                    assert_eq!(cache.workspace_rows, planned.launch.shape.decode_rows);
+                } else {
+                    assert!(planned.admitted.placement.onboard_layers > 0);
+                    assert_eq!(cache.workspace_rows, planned.launch.shape.most_rows());
+                }
+                assert!(!cache.partial_layer_ids.is_empty());
+                if mode == "on" {
+                    let online = cache.online.as_ref().expect("on mode must populate online");
+                    assert_eq!((online.sizing.spark_world, online.sizing.routed_tp), (sparks, expected_tp));
+                } else {
+                    assert!(cache.online.is_none());
+                }
+                assert_eq!(matches!(planned.transfer, Some(group::Transfer::Single(_))), push);
+
+                // Verify `plan_transfer` preserves `partial_expert_cache` when pushed!
+                if push {
+                    let forecast = admission::plan_transfer(
+                        &planned.launch,
+                        &planned.inputs,
+                        planned.admitted.clone(),
+                    )?;
+                    assert!(forecast.partial_expert_cache.is_some());
+                    assert_eq!(
+                        forecast.partial_expert_cache.as_ref().unwrap().arena_layout.bytes(),
+                        cache.arena_layout.bytes()
+                    );
+                }
+
+                // Verify `experts::check_card_partial` validates BOTH `Unclamped` and `Clamp10` packages
+                // and exact decode-sized workspace against the admitted budget!
+                let _modules = install_card_programs(&planned.launch.bank)?;
+                let rtx_budget =
+                    crate::shared::memory::budget::available(&planned.admitted.solved, "rtx", 1)?[0];
+                let checked = experts::check_card_partial(
+                    &planned.launch.view,
+                    &planned.launch.catalog.cfg,
+                    &planned.launch.bank,
+                    cache,
+                    0,
+                    rtx_budget,
+                )?;
+                assert_eq!(checked.check.packages.len(), 2, "must bind both Unclamped and Clamp10 packages");
+                assert_eq!(checked.check.arena_bytes, cache.arena_layout.bytes());
+
+                // Verify `PartialStub` + `PartialExpertCache` reconcile with `owners::check`
+                // (`other_bytes == 0`) on a lightweight CPU fixture!
+                if !push && sparks == 4 {
+                    let fixture = Fixture::build_with_live_rows()?;
+                    let library = Arc::new(fixture.load()?);
+                    let dev = Device { library: &library, id: 0 };
+                    let mut fake_allocs: Vec<Allocation<'_>> = Vec::new();
+                    let mut targets: BTreeMap<usize, Fitq2LayerDeviceTarget> = BTreeMap::new();
+                    if mode == "on" {
+                        for &(layer_id, ref staging) in &cache.rtx_layers {
+                            if staging.resident_experts.is_none() {
+                                continue;
+                            }
+                            let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
+                            let desc_bytes = staging.descriptor_map.len() * 4;
+                            let desc = Allocation::new(dev, desc_bytes.max(256), TEST)?;
+                            let dummy = Allocation::new(dev, 256, TEST)?;
+                            let dummy_buf = Buffer { bytes: 1 << 20, ..dummy.buffer };
+                            let num_tiers = layout.tiers.len();
+                            targets.insert(
+                                layer_id,
+                                Fitq2LayerDeviceTarget {
+                                    layer_id,
+                                    hidden: planned.launch.catalog.cfg.hidden,
+                                    global_intermediate: planned.launch.catalog.cfg.moe_intermediate,
+                                    experts: planned.launch.catalog.cfg.experts,
+                                    gated: true,
+                                    tile_order: ExpertTileOrder::InputMajor,
+                                    tiers: layout.tiers.clone(),
+                                    projection_counts: layout.projection_counts.clone(),
+                                    descriptor_map: Buffer { bytes: desc_bytes, ..desc.buffer },
+                                    gate_suh: Some(dummy_buf),
+                                    up_suh: dummy_buf,
+                                    down_svh: dummy_buf,
+                                    intermediate_rotations: dummy_buf,
+                                    tier_w13: vec![dummy_buf; num_tiers],
+                                    tier_w2: vec![dummy_buf; num_tiers],
+                                    tier_w13_srow: vec![dummy_buf; num_tiers],
+                                    tier_w2_srow: vec![dummy_buf; num_tiers],
+                                },
+                            );
+                            fake_allocs.push(desc);
+                            fake_allocs.push(dummy);
+                        }
+                    }
+                    let partial = PartialExpertCache::new(
+                        &library,
+                        dev,
+                        &planned.launch.catalog.cfg,
+                        planned.launch.shape.decode_rows,
+                        cache,
+                        &[], // CPU-only static fallback while OnlineStepDriver is fully live
+                        |layer_id| Ok(targets.get(&layer_id).cloned()),
+                        vec![Box::new(0u8)],
+                    )?;
+                    assert_eq!(partial.has_online(), mode == "on");
+                    let stub = PartialStub::new(dev, cache)?;
+                    let exp_owners = owners::experts(&[0], 0, |inv| stub.allocation_receipts(inv, "rank.0"))?;
+                    // Confirm exact plan IDs for unified arena + decode-sized scratch/output.
+                    assert!(exp_owners.iter().any(|o| o.id == "ling33.experts.0.scratch.0"));
+                    assert!(exp_owners.iter().any(|o| o.id == "ling33.experts.0.output.0"));
+                    assert!(exp_owners.iter().any(|o| o.id == cache.arena_layout.id()));
+                    drop(partial);
+                    drop(fake_allocs);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Full official 72-layer Ling-3.3 `owners::check` (`planner::reconcile`, `other_bytes == 0`) on
+/// `1×RTX + 4 Sparks (EP2xTP2)` for BOTH `EXPERT_SWAP_BOUNDARY=static` and `on`, including negative
+/// assertions that removing any partial-cache owner fails reconciliation.
+#[test]
+fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
+    let build = Build::new()?;
+    let snapshot = build.dir.path().display().to_string();
+    let manifest_path = build.programs.display().to_string();
+    let peers = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441,192.0.2.4:19441";
+
+    for mode in ["static", "on"] {
+        let mut args = Line::try_parse_from([
+            "serve-ling33",
+            "--snapshot",
+            &snapshot,
+            "--native-lib",
+            "/n.so",
+            "--manifest",
+            &manifest_path,
+            "--max-context-tokens",
+            "131072",
+            "--pool-tokens",
+            "262144",
+            "--max-sequences",
+            "4",
+            "--prefix-cache-entries",
+            "0",
+            "--vision",
+            "off",
+            "--rtx-expert-layers",
+            "0",
+            "--expert-swap-boundary",
+            mode,
+            "--expert-static-budget-bytes",
+            "2147483648",
+            "--peers",
+            peers,
+        ])?
+        .args;
+        args.check()?;
+
+        let fixture = Fixture::build_with_live_rows()?;
+        let library = Arc::new(fixture.load()?);
+        fixture.extent_only(&library)?;
+        fixture.configure_memory(&library, 0, 96 << 30)?;
+        fixture.configure_device_identity(&library, 188, 12, 0, "")?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.immediate_copies(&library)?;
+        fixture.register_programs(
+            &library,
+            read(&args.manifest)?["programs"].as_array().context("programs")?,
+        )?;
+        fixture.accept_program_launches(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let programs = device.run(|| library.programs()?.with_manifest_for_sms(&args.manifest, 188))?;
+
+        let view = CheckpointView::select(build.dir.path(), CoreView::Original)?;
+        let (launch, prefill) = startup::open(&args, &view, &[188])?;
+        let _modules = install_card_programs(&launch.bank)?;
+        let machine = Machine {
+            cards: Cards::Planned(vec![96 << 30]),
+            sparks: vec![120 << 30; 4],
+            host: (256 << 30, 240 << 30),
+            sms: vec![188],
+        };
+        let planned = Planned::solve(&args, launch, prefill, machine, SparkReplyFormats::default())?;
+        let cache = planned
+            .admitted
+            .partial_expert_cache
+            .as_ref()
+            .with_context(|| format!("{mode}: expected admitted partial_expert_cache"))?;
+        assert_eq!(planned.admitted.placement.onboard_layers, 0);
+
+        let engine = planned.open_engine(&programs, &[device], |gpu, dev| {
+            let card = Card::of(&planned.launch, gpu);
+            weights_push::adopt(
+                &card,
+                &DeviceWeightArena::new(dev, card.arena.clone(), ArenaTag::weights("ling33/weights"))?,
+            )
+        })?;
+        let sizes = planned.sizes()?;
+        let mut host = Host::on_fixture(
+            &programs,
+            &engine,
+            &planned.launch.dense.cards[0],
+            sizes.prefill.logit_rows,
+            &planned.on_sparks(),
+        )?;
+        host.usage = planned
+            .inputs
+            .expert_usage
+            .clone()
+            .map(|geometry| {
+                ExpertUsage::new(
+                    &library,
+                    geometry,
+                    &[UsageDevice { logical: 0, cuda: 0 }],
+                    args.expert_usage_reader.clone(),
+                )
+            })
+            .transpose()?;
+
+        let mut fake_allocs: Vec<Allocation<'_>> = Vec::new();
+        let mut targets: BTreeMap<usize, Fitq2LayerDeviceTarget> = BTreeMap::new();
+        if mode == "on" {
+            for &(layer_id, ref staging) in &cache.rtx_layers {
+                if staging.resident_experts.is_none() {
+                    continue;
+                }
+                let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
+                let desc_bytes = staging.descriptor_map.len() * 4;
+                let desc = Allocation::new(device, desc_bytes.max(256), TEST)?;
+                let dummy = Allocation::new(device, 256, TEST)?;
+                let dummy_buf = Buffer { bytes: 1 << 20, ..dummy.buffer };
+                let num_tiers = layout.tiers.len();
+                targets.insert(
+                    layer_id,
+                    Fitq2LayerDeviceTarget {
+                        layer_id,
+                        hidden: planned.launch.catalog.cfg.hidden,
+                        global_intermediate: planned.launch.catalog.cfg.moe_intermediate,
+                        experts: planned.launch.catalog.cfg.experts,
+                        gated: true,
+                        tile_order: ExpertTileOrder::InputMajor,
+                        tiers: layout.tiers.clone(),
+                        projection_counts: layout.projection_counts.clone(),
+                        descriptor_map: Buffer { bytes: desc_bytes, ..desc.buffer },
+                        gate_suh: Some(dummy_buf),
+                        up_suh: dummy_buf,
+                        down_svh: dummy_buf,
+                        intermediate_rotations: dummy_buf,
+                        tier_w13: vec![dummy_buf; num_tiers],
+                        tier_w2: vec![dummy_buf; num_tiers],
+                        tier_w13_srow: vec![dummy_buf; num_tiers],
+                        tier_w2_srow: vec![dummy_buf; num_tiers],
+                    },
+                );
+                fake_allocs.push(desc);
+                fake_allocs.push(dummy);
+            }
+        }
+        let partial = PartialExpertCache::new(
+            &library,
+            device,
+            &planned.launch.catalog.cfg,
+            planned.launch.shape.decode_rows,
+            cache,
+            &[],
+            |layer_id| Ok(targets.get(&layer_id).cloned()),
+            vec![Box::new(0u8)],
+        )?;
+        assert_eq!(partial.has_online(), mode == "on");
+        host.install_test_partial_cache(partial);
+
+        let ids = [0i32];
+        let stub = PartialStub::new(device, cache)?;
+        let exp_owners = owners::experts(&ids, 0, |inv| stub.allocation_receipts(inv, "rank.0"))?;
+        let all = [engine.owners()?, host.owners(), exp_owners].concat();
+        owners::check(all.clone(), Vec::new(), &planned.admitted.solved, &ids)
+            .with_context(|| format!("Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} exact owner reconciliation"))?;
+
+        // Negative check: removing any single partial-cache owner fails reconciliation!
+        let mut required_ids = vec![
+            "ling33.expert_cache.0.bitsets",
+            "ling33.expert_cache.0.split_rtx_ids",
+            "ling33.expert_cache.0.split_cold_masks",
+            "ling33.expert_cache.0.split_hot_shared",
+            "ling33.experts.0.scratch.0",
+            "ling33.experts.0.output.0",
+        ];
+        if mode == "on" {
+            required_ids.push("ling33.expert_cache.0.lane_meta_stage");
+        }
+        for id in required_ids {
+            let trimmed: Vec<_> = all.iter().filter(|o| o.id != id).cloned().collect();
+            assert_eq!(trimmed.len() + 1, all.len(), "{mode}: expected owner {id}");
+            let err = format!(
+                "{:#}",
+                owners::check(trimmed, Vec::new(), &planned.admitted.solved, &ids).unwrap_err()
+            );
+            assert!(err.contains(id) || err.contains("Missing"), "{mode}: removing {id} -> {err}");
+        }
+
+        host.clear_test_partial_cache();
+        drop(stub);
+        drop(host);
+        drop(engine);
+        drop(fake_allocs);
+    }
+    Ok(())
+}
+
+/// End-to-end CPU fixture decode/prefill test for Ling-3.3 `EXPERT_SWAP_BOUNDARY=static|on`:
+/// - Prefill stays 100% unmasked (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES == 0`).
+/// - Decode sends masked Spark waves (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES != 0`) with exact
+///   per-row cold-route bitmasks `[0x00, 0xFF]` computed by `cuteafd_split_routes_by_bitset`.
+/// - `verify_device(..., speculative=true)` fails closed when online expert cache is active.
+/// - `OnlineStepDriver::start` filters complete layers (`253152d6ee`).
+/// - `tick_online_expert_cache()` errors in BOTH `score_device` and `accept` route through
+///   `Backend::guarded(...)`, marking the backend failed and draining cleanly.
+#[test]
+fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick() -> Result<()> {
+    use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
+
+    for mode in ["static", "on"] {
+        let setup = Setup {
+            gpus: 1,
+            waves: 2,
+            plan: |_, planned| planned,
+            marks: MARKS,
+            sparks: &[1, 2, 3],
+            kv: MlaKvLayout::Fp8,
+        };
+        let extra = Extra {
+            programs: vec![reply_reduce_manifest_entry(256)],
+            ..Default::default()
+        };
+        on_cards_drafting(setup, extra, |rig| {
+            let engine = rig.backend.engine();
+            let cfg = &engine.cfg;
+            let device = engine.lead().stream.device;
+
+            let dir = tempfile::tempdir()?;
+            let codes_row: Vec<(&str, &str)> = vec![("fq4", "fq4"); cfg.experts];
+            write_routed_code_fixture(
+                dir.path(),
+                cfg.hidden,
+                cfg.moe_intermediate,
+                &[&codes_row, &codes_row, &codes_row, &codes_row],
+            )?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let partial_layers: Vec<usize> = engine
+                .list
+                .layers
+                .iter()
+                .filter(|l| l.routed)
+                .map(|l| l.layer)
+                .collect();
+            ensure!(!partial_layers.is_empty(), "small fixture must have routed layers");
+            let half = (cfg.experts / 2).max(1);
+            let resident: Vec<usize> = (0..half).collect();
+
+            let mut rtx_layers = Vec::new();
+            let mut expert_codes = BTreeMap::new();
+            for &layer_id in &partial_layers {
+                let prefix = format!("model.layers.{layer_id}.mlp");
+                let staged = plan_partial_routed_layer_staging(
+                    &view,
+                    &prefix,
+                    1,
+                    0,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    &resident,
+                )?;
+                rtx_layers.push((layer_id, staged));
+                expert_codes.insert(layer_id, vec![(4u32, 4u32); cfg.experts]);
+            }
+            let refs: Vec<&_> = rtx_layers.iter().map(|(_, s)| s).collect();
+            let arena_layout = cuteafd_loader_placement::formats::fitq2::rank_arena_layout(0, "fitq2", &refs)?;
+            let split = Fitq2SplitWorkSizing::compute(
+                engine.layout.decode_rows,
+                cfg.hidden,
+                cfg.topk,
+                cfg.experts,
+                partial_layers.len(),
+            )?;
+            let online = (mode == "on").then(|| {
+                let sizing = OnlinePullPlanSizing::compute_with_tp(
+                    &view,
+                    cfg.hidden,
+                    cfg.moe_intermediate,
+                    cfg.experts,
+                    true,
+                    4,
+                    2,
+                    partial_layers.len(),
+                )
+                .unwrap();
+                Fitq2OnlineCacheAdmission { sizing, expert_codes }
+            });
+            let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+                &view,
+                &partial_layers
+                    .iter()
+                    .map(|&l| (l, format!("model.layers.{l}.mlp"), 1u8, false))
+                    .collect::<Vec<_>>(),
+                1,
+                0,
+            )?;
+            let plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
+                &specs,
+                &cuteafd_core::expert_cache::StartupFillBudget {
+                    boundary: if mode == "on" {
+                        ExpertSwapBoundary::On
+                    } else {
+                        ExpertSwapBoundary::Static
+                    },
+                    cache_bytes: 64 << 20,
+                    per_layer_local_cap: cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
+                    arena_alignment_bytes: 256,
+                    exec_workspace_bytes: 0,
+                    decode_lanes: 1,
+                    split_work_bytes: 0,
+                },
+                None,
+            )?;
+            let cache = Fitq2PartialCacheAdmission {
+                plan,
+                rtx_layers,
+                partial_layer_ids: partial_layers.clone(),
+                arena_layout,
+                workspace_rows: engine.layout.decode_rows,
+                card_workspace: [4096, 4096],
+                card_scratch: vec![4096],
+                split,
+                online,
+                reference_off_onboard_layers: 0,
+                reference_off_arena_bytes: 0,
+            };
+
+            // Verify `OnlineStepDriver::start` filters complete layers (`253152d6ee`) cleanly!
+            if mode == "on" {
+                let complete = plan_routed_layer_staging_abi(
+                    &view,
+                    &format!("model.layers.{}.mlp", partial_layers[0]),
+                    1,
+                    0,
+                    1,
+                    0,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    Fitq2RoutedAbi::Slots,
+                )?;
+                let mut host_bits = vec![0u8; 256];
+                let mut skip_map = BTreeMap::from([(partial_layers[0], (0usize, true))]);
+                let driver = OnlineStepDriver::start(
+                    "Ling-3.3",
+                    rig.library_arc,
+                    0,
+                    cfg.experts,
+                    &[(partial_layers[0], &complete, 0)],
+                    cache.online.as_ref().unwrap(),
+                    &[],
+                    |_| Ok(None),
+                    Vec::new(),
+                    &mut host_bits,
+                    &mut skip_map,
+                )?;
+                assert!(
+                    driver.is_none(),
+                    "OnlineStepDriver::start must return None when all cached layers are complete (253152d6ee)"
+                );
+            }
+
+            let mut fake_allocs: Vec<Allocation<'_>> = Vec::new();
+            let mut targets: BTreeMap<usize, Fitq2LayerDeviceTarget> = BTreeMap::new();
+            if mode == "on" {
+                for &(layer_id, ref staging) in &cache.rtx_layers {
+                    if staging.resident_experts.is_none() {
+                        continue;
+                    }
+                    let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
+                    let desc_bytes = staging.descriptor_map.len() * 4;
+                    let desc = Allocation::new(device, desc_bytes.max(256), TEST)?;
+                    let dummy = Allocation::new(device, 256, TEST)?;
+                    let dummy_buf = Buffer { bytes: 1 << 20, ..dummy.buffer };
+                    let num_tiers = layout.tiers.len();
+                    targets.insert(
+                        layer_id,
+                        Fitq2LayerDeviceTarget {
+                            layer_id,
+                            hidden: cfg.hidden,
+                            global_intermediate: cfg.moe_intermediate,
+                            experts: cfg.experts,
+                            gated: true,
+                            tile_order: ExpertTileOrder::InputMajor,
+                            tiers: layout.tiers.clone(),
+                            projection_counts: layout.projection_counts.clone(),
+                            descriptor_map: Buffer { bytes: desc_bytes, ..desc.buffer },
+                            gate_suh: Some(dummy_buf),
+                            up_suh: dummy_buf,
+                            down_svh: dummy_buf,
+                            intermediate_rotations: dummy_buf,
+                            tier_w13: vec![dummy_buf; num_tiers],
+                            tier_w2: vec![dummy_buf; num_tiers],
+                            tier_w13_srow: vec![dummy_buf; num_tiers],
+                            tier_w2_srow: vec![dummy_buf; num_tiers],
+                        },
+                    );
+                    fake_allocs.push(desc);
+                    fake_allocs.push(dummy);
+                }
+            }
+
+            let partial = PartialExpertCache::new(
+                rig.library_arc,
+                device,
+                cfg,
+                engine.layout.decode_rows,
+                &cache,
+                &[],
+                |layer_id| Ok(targets.get(&layer_id).cloned()),
+                vec![Box::new(0u8)],
+            )?;
+            assert_eq!(partial.has_online(), mode == "on");
+            rig.backend.host().recorded = None;
+            rig.backend.host().onboard = BTreeSet::new();
+            rig.backend.host().install_test_partial_cache(partial);
+
+            // Seed route IDs `[0, 1, ..., experts-1]` on decode wave 0 & prefill wave 1:
+            // with topk=8, experts=16, resident=0..8: row 0 is all hot (mask=0x00), row 1 is all cold (mask=0xFF)!
+            let decode_ids_buf = engine.buffer(0, 0, Buf::RouteIds)?;
+            let decode_w_buf = engine.buffer(0, 0, Buf::RouteWeights)?;
+            let prefill_ids_buf = engine.buffer(0, 1, Buf::RouteIds)?;
+            let prefill_w_buf = engine.buffer(0, 1, Buf::RouteWeights)?;
+            let route_ids_bytes: Vec<u8> = (0..(decode_ids_buf.bytes / 4) as u32)
+                .map(|i| i % cfg.experts as u32)
+                .flat_map(u32::to_ne_bytes)
+                .collect();
+            let route_w_bytes: Vec<u8> = (0..(decode_w_buf.bytes / 4))
+                .map(|_| 0.125f32)
+                .flat_map(f32::to_ne_bytes)
+                .collect();
+            device.run(|| {
+                device.library.copy_h2d(decode_ids_buf, &route_ids_bytes)?;
+                device.library.copy_h2d(decode_w_buf, &route_w_bytes)?;
+                device.library.copy_h2d(prefill_ids_buf, &route_ids_bytes)?;
+                device.library.copy_h2d(prefill_w_buf, &route_w_bytes)?;
+                Ok(())
+            })?;
+
+            let wire_row = cfg.hidden + cfg.hidden / 32;
+            let reduce = bind_reply_reduce(rig.programs)?;
+            let mock = MockExchange::new_with_masks(
+                rig.library_arc,
+                device.id,
+                engine.waves(),
+                engine.prefill_rows.max(engine.layout.decode_rows),
+                cfg.hidden * 2,
+                cfg.topk,
+                wire_row,
+                true,
+                false,
+                Some(reduce),
+            )?;
+            rig.backend.host().test_exchange = Some(mock);
+
+            let mut pages = rig.pages;
+            let alloc_pages = pages.alloc(4).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut req = rig.backend.placement(alloc_pages, 0);
+
+            // A) Prefill stays 100% UNMASKED.
+            rig.backend.prefill_device(&mut req, &vec![10u32; 8], 1, &pages)?;
+            let prefill_waves = rig.backend.host().test_exchange.as_ref().unwrap().take_captured();
+            assert!(!prefill_waves.is_empty());
+            assert!(
+                prefill_waves
+                    .iter()
+                    .all(|w| (w.header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES) == 0),
+                "{mode}: prefill must stay 100% unmasked"
+            );
+
+            // B) Decode emits MASKED waves with exact cold bitmasks:
+            //    - `static`: resident=0..8 -> row 0 [0..8] all hot (0x00), row 1 [8..16] all cold (0xFF).
+            //    - `on`: `OnlineStepDriver::start` reserves `k_stage = 2` free slots from the top of
+            //      `0..8` (unmapping experts 6, 7 in `host_bitsets`) -> row 0 has bits 6,7 cold (0xC0),
+            //      row 1 all cold (0xFF)!
+            rig.backend.score_device(&mut [(&mut req, &[11, 12])], &pages)?;
+            let decode_waves = rig.backend.host().test_exchange.as_ref().unwrap().take_captured();
+            assert!(!decode_waves.is_empty());
+            let masked_count = decode_waves
+                .iter()
+                .filter(|w| (w.header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES) != 0)
+                .count();
+            assert_eq!(masked_count, partial_layers.len());
+            let expected_row0_mask = if mode == "on" {
+                let k_stage = cache.online.as_ref().unwrap().sizing.k_stage;
+                assert_eq!(k_stage, 2);
+                ((1u32 << k_stage) - 1) << (half - k_stage)
+            } else {
+                0x00u32
+            };
+            for w in &decode_waves {
+                let masks = w.route_masks.as_ref().expect("masked decode wave must carry route_masks");
+                assert_eq!(masks.as_slice(), &[expected_row0_mask, 0xFFu32], "{mode}: exact hot/cold split masks");
+            }
+
+            // C) `verify_device(..., speculative=true)` fails closed in `on` mode!
+            if mode == "on" {
+                let err = rig
+                    .backend
+                    .verify_device(&mut [(&mut req, &[13])], true, &pages)
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("refuses speculative"), "{mode}: unexpected error {err}");
+            }
+
+            rig.backend.host().test_exchange = None;
+            rig.backend.host().clear_test_partial_cache();
+            drop(fake_allocs);
+            Ok(())
+        })?;
+    }
+
+    // Verify BOTH `begin_online_expert_step()` AND `tick_online_expert_cache()` errors in
+    // `score_device` and `accept` route through `Backend::guarded(...)`, marking the backend failed
+    // (`"Ling-3.3 has stopped after an error"`) and draining cleanly so the engine cannot be reused!
+    for path in ["begin_step", "score_device", "accept"] {
+        let setup = Setup {
+            gpus: 1,
+            waves: 1,
+            plan: |_, planned| planned,
+            marks: MARKS,
+            sparks: &[],
+            kv: MlaKvLayout::Fp8,
+        };
+        on_cards(setup, |rig| {
+            rig.backend.require_live()?;
+            let needle = format!("injected online cache failure in {path}");
+            if path == "begin_step" {
+                rig.backend.host().fail_next_online_begin = Some(needle.clone());
+            } else {
+                rig.backend.host().fail_next_online_tick = Some(needle.clone());
+            }
+            let err = if path == "begin_step" || path == "score_device" {
+                let mut pages = rig.pages;
+                let alloc = pages.alloc(2).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let mut req = rig.backend.placement(alloc, 0);
+                rig.backend
+                    .score_device(&mut [(&mut req, &[11])], &pages)
+                    .unwrap_err()
+                    .to_string()
+            } else {
+                rig.backend.accept(&mut [], false).unwrap_err().to_string()
+            };
+            assert!(err.contains(&needle), "{path}: unexpected error {err}");
+            let dead = rig.backend.require_live().unwrap_err().to_string();
+            assert!(
+                dead.contains("Ling-3.3 has stopped after an error"),
+                "{path}: backend must be marked failed after {path} error, got: {dead}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

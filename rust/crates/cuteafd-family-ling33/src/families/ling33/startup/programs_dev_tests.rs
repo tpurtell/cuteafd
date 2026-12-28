@@ -52,7 +52,7 @@ fn key(staged: &DenseProjectionStaging) -> Key {
 
 fn is_head(staged: &DenseProjectionStaging) -> bool { Some(staged.stem.as_str()) == catalog::HEAD.strip_suffix(".weight") }
 
-pub(super) fn read(path: &Path) -> Result<Value> {
+pub(in crate::families::ling33) fn read(path: &Path) -> Result<Value> {
     serde_json::from_slice(&std::fs::read(path).with_context(|| format!("reading {}", path.display()))?).with_context(|| format!("parsing {}", path.display()))
 }
 
@@ -255,13 +255,13 @@ impl Case {
 }
 
 /// A package without data, and a list made from the planner's required names with what the engine reads of each program.
-pub(super) struct Build {
-    pub(super) dir: tempfile::TempDir,
-    pub(super) programs: PathBuf,
+pub(in crate::families::ling33) struct Build {
+    pub(in crate::families::ling33) dir: tempfile::TempDir,
+    pub(in crate::families::ling33) programs: PathBuf,
 }
 
 impl Build {
-    pub(super) fn new() -> Result<Self> {
+    pub(in crate::families::ling33) fn new() -> Result<Self> {
         let dir = tempfile::tempdir()?;
         let programs = testing::write_planner_inputs(dir.path(), testing::full_dense_ladder_code, testing::expert_code_2bpw);
         let cfg = Ling33Config::from_hf(&testing::official_config())?;

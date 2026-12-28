@@ -50,6 +50,12 @@ pub struct Fitq2SparkLayerExportSpec {
     pub layer_id: u32,
     pub world: usize,
     pub rank: usize,
+    /// Number of expert-parallel groups (`1` for pure TP; `2` for `EP2 x TP2` on 4 Sparks).
+    pub ep_groups: usize,
+    /// Expert-parallel group index (`0..ep_groups`).
+    pub ep_rank: usize,
+    /// Total global experts across all EP groups (`ep_groups * local_experts`).
+    pub total_experts: usize,
     pub hidden: usize,
     pub local_intermediate: usize,
     pub gated: bool,
@@ -187,6 +193,18 @@ pub fn build_fitq2_spark_export_spec(
         bail!("FITQ 2.0 Spark export supports backbone layers only, got {:?}", layout.layer);
     };
     let e = layout.experts;
+    let ep_groups = layout.ep_groups.max(1);
+    let ep_rank = layout.ep_rank;
+    ensure!(
+        ep_rank < ep_groups,
+        "FITQ 2.0 Spark layer {layer_id} invalid ep_rank {ep_rank} for ep_groups {ep_groups}"
+    );
+    let total_experts = e
+        .checked_mul(ep_groups)
+        .context("FITQ 2.0 Spark total_experts overflow")?;
+    let expert_start = ep_rank
+        .checked_mul(e)
+        .context("FITQ 2.0 Spark expert_start overflow")?;
     let local_i = layout.intermediate;
     let hidden = fitq2_residency_hidden(layout)?;
     let gated = layout.buffers.iter().any(|b| b.name == "gate_suh");
@@ -331,7 +349,7 @@ pub fn build_fitq2_spark_export_spec(
             "FITQ 2.0 Spark layer {layer_id} expert {eid} extent sum {total_bytes} != expected {expected_bytes}"
         );
         experts.push(Fitq2ExpertExportSpec {
-            expert_id: eid,
+            expert_id: expert_start + eid,
             fc1_marker,
             fc2_marker,
             total_bytes,
@@ -343,6 +361,9 @@ pub fn build_fitq2_spark_export_spec(
         layer_id: u32::try_from(layer_id)?,
         world: layout.world,
         rank: layout.rank,
+        ep_groups,
+        ep_rank,
+        total_experts,
         hidden,
         local_intermediate: local_i,
         gated,
@@ -366,7 +387,7 @@ pub(crate) fn spark_export_layer_for_exl3(
         return Ok(None);
     }
     let spec = build_fitq2_spark_export_spec(&weight.layout, tile_order)?;
-    let mut experts = Vec::with_capacity(spec.experts.len());
+    let mut experts = vec![Vec::new(); spec.total_experts];
     for exp in &spec.experts {
         let mut slices = Vec::with_capacity(exp.extents.len());
         for ext in &exp.extents {
@@ -383,7 +404,13 @@ pub(crate) fn spark_export_layer_for_exl3(
             );
             slices.push((buffer, ext.offset, ext.bytes));
         }
-        experts.push(slices);
+        let slot = experts.get_mut(exp.expert_id).with_context(|| {
+            format!(
+                "Spark FITQ 2.0 export global expert {} outside total_experts {}",
+                exp.expert_id, spec.total_experts
+            )
+        })?;
+        *slot = slices;
     }
     Ok(Some(
         crate::shared::experts::service::pull_export::Layer::per_expert(spec.layer_id, experts),

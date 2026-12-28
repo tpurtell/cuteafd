@@ -1073,6 +1073,14 @@ pub struct RoutedLayerStaging {
     pub abi: Fitq2RoutedAbi,
     pub world: usize,
     pub rank: usize,
+    /// Number of expert-parallel groups (`1` for pure TP; e.g. `2` for `EP2 x TP2` on 4 Sparks).
+    /// Runtime metadata only (`#[serde(skip)]` preserves byte-identical legacy paired plan hashes).
+    #[serde(skip)]
+    pub ep_groups: usize,
+    /// Expert-parallel group index (`0..ep_groups`; global experts `[ep_rank * experts .. (ep_rank + 1) * experts)`).
+    /// Runtime metadata only (`#[serde(skip)]` preserves byte-identical legacy paired plan hashes).
+    #[serde(skip)]
+    pub ep_rank: usize,
     pub experts: usize,
     pub hidden: usize,
     pub global_intermediate: usize,
@@ -2129,6 +2137,8 @@ fn plan_routed_layer_staging_inner(
         abi,
         world,
         rank,
+        ep_groups,
+        ep_rank,
         experts,
         hidden,
         global_intermediate,

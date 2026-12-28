@@ -2657,4 +2657,441 @@ mod tests {
             too_tight.hints
         );
     }
+
+    #[test]
+    fn expert_paging_admission_and_plan_contract() {
+        use crate::families::ling33::{
+            admission::{admit_with_boundary, ExpertSwapOptions},
+            launch::{Launch, LaunchRequest},
+            placement::PartialCacheFallback,
+            programs::Purpose,
+        };
+        use cuteafd_core::expert_cache::{
+            ExpertSwapBoundary, OWNER_LANE_META, OWNER_LANE_META_STAGE, OWNER_PULL_AREA,
+            OWNER_PULL_WORDS, OWNER_SPLIT_WORK,
+        };
+        use cuteafd_core::remote_arena::{
+            OWNER_REMOTE_ARENA_EXPERT_EXPORT, OWNER_REMOTE_ARENA_REGISTRATION,
+        };
+        use cuteafd_loader_placement::placement::{Onboard, OnboardSetting};
+        use cuteafd_loader_plan::plan::{
+            layout::LayoutOptions, testing::SimulatedHost, ExpertPlacement, Family, MediaMode,
+            PlanInput, PlanOptions,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw);
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = std::sync::Arc::new(Catalog::open(&view).unwrap());
+        let cp = cuteafd_loader_placement::plan::Checkpoint::open_view(&view).unwrap();
+        let host = SimulatedHost::raptor();
+        let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+
+        // Test both 2 Sparks (EP1xTP2) and 4 Sparks (EP2xTP2) on 1x RTX PRO 6000 (96 GiB).
+        for (sparks, expected_tp) in [(2usize, 2usize), (4usize, 2usize)] {
+            let launch = Launch::open(
+                &view,
+                catalog.clone(),
+                &LaunchRequest {
+                    purpose: Purpose::Plan,
+                    programs: &programs,
+                    sms: &[188],
+                    sparks,
+                    drafts: false,
+                    kv_cache: MlaKvLayout::Fp8,
+                    kda_state: KdaState::F32,
+                    decode_rows: 64,
+                    prefill_rows: 2752,
+                    waves: 1,
+                    context: 131_072,
+                    sequences: 4,
+                    prefill: cuteafd_loader_placement::plan::fitq_prefill::Request::Auto,
+                    decode: cuteafd_loader_placement::plan::fitq_decode::Request::AUTO,
+                },
+            )
+            .unwrap();
+            let base_inputs = crate::families::ling33::admission::gather(
+                &crate::families::ling33::admission::FactsRequest {
+                    checkpoint: &cp,
+                    launch: &launch,
+                    cards: crate::families::ling33::admission::Cards::Planned(vec![96 << 30]),
+                    sparks: vec![120 << 30; sparks],
+                    explicit_context: true,
+                    pool_tokens: Some(262_144),
+                    target_pool_tokens: None,
+                    vision: MediaMode::Off,
+                    vision_replicas: 1,
+                    media_cache_bytes: Some(0),
+                    host: host.host_ram,
+                    host_cache_bytes: Some(0),
+                    prefix_entries: 16,
+                    prefix_mark_budget: 0,
+                    prefix_slots: None,
+                    replies,
+                    decode_graphs: false,
+                    expert_usage: false,
+                    resident_weight_limit: None,
+                    draft: None,
+                },
+            )
+            .unwrap();
+
+            // 1) Default `Off` matches plain `admit` bit-for-bit.
+            let plain = crate::families::ling33::admission::admit(
+                &launch,
+                &base_inputs,
+                Onboard::Auto,
+                replies,
+            )
+            .unwrap();
+            let (_, off) = admit_with_boundary(
+                &launch,
+                base_inputs.clone(),
+                Onboard::Auto,
+                replies,
+                &ExpertSwapOptions::default(),
+            )
+            .unwrap();
+            assert!(off.partial_expert_cache.is_none());
+            assert_eq!(off.placement.pool_tokens, plain.placement.pool_tokens);
+            assert_eq!(off.placement.onboard_layers, plain.placement.onboard_layers);
+
+            // 2) `Static`: admits balanced partial fill with `other_bytes == 0`, exact dual-class
+            //    workspace, locked KV pool, and ZERO online pull/export owners.
+            let (_, st) = admit_with_boundary(
+                &launch,
+                base_inputs.clone(),
+                Onboard::Auto,
+                replies,
+                &ExpertSwapOptions {
+                    boundary: ExpertSwapBoundary::Static,
+                    budget_bytes: Some(2 << 30),
+                    ranking: None,
+                },
+            )
+            .unwrap();
+            let st_cache = st
+                .partial_expert_cache
+                .as_ref()
+                .expect("static mode must admit partial_expert_cache");
+            assert_eq!(st.placement.pool_tokens, plain.placement.pool_tokens);
+            assert_eq!(st_cache.plan.ledger.other_bytes, 0);
+            assert!(st_cache.online.is_none());
+            if st.placement.onboard_layers == 0 {
+                assert_eq!(st_cache.workspace_rows, launch.shape.decode_rows);
+            }
+            let st_allocs = &st.solved.facts.allocations;
+            assert!(st_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.bitsets" && a.group == OWNER_LANE_META));
+            assert!(st_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.split_rtx_ids" && a.group == OWNER_SPLIT_WORK));
+            assert!(st_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.split_cold_masks" && a.group == OWNER_SPLIT_WORK));
+            assert!(st_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.split_hot_shared" && a.group == OWNER_SPLIT_WORK));
+            assert!(!st_allocs.iter().any(|a| a.group == OWNER_PULL_AREA || a.group == OWNER_LANE_META_STAGE || a.group == OWNER_PULL_WORDS));
+
+            // 3) `On`: admits partial layers with exact EP×TP `OnlinePullPlanSizing` (`routed_tp == 2`)
+            //    and exact named card + pinned + Spark export owners.
+            let (on_inputs, on) = admit_with_boundary(
+                &launch,
+                base_inputs.clone(),
+                Onboard::Auto,
+                replies,
+                &ExpertSwapOptions {
+                    boundary: ExpertSwapBoundary::On,
+                    budget_bytes: Some(2 << 30),
+                    ranking: None,
+                },
+            )
+            .unwrap();
+            let on_cache = on
+                .partial_expert_cache
+                .as_ref()
+                .expect("online mode must admit partial_expert_cache");
+            let on_meta = on_cache
+                .online
+                .as_ref()
+                .expect("online mode must emit online metadata on partial layers");
+            assert_eq!(on_meta.sizing.spark_world, sparks);
+            assert_eq!(on_meta.sizing.routed_tp, expected_tp);
+            assert_eq!(on.placement.pool_tokens, plain.placement.pool_tokens);
+            assert_eq!(on_cache.plan.ledger.other_bytes, 0);
+            assert!(!on_meta.expert_codes.is_empty());
+            for &layer_id in on_meta.expert_codes.keys() {
+                let (_, staging) = on_cache.rtx_layers.iter().find(|(id, _)| *id == layer_id).unwrap();
+                assert!(staging.resident_experts.is_some());
+            }
+            let on_allocs = &on.solved.facts.allocations;
+            assert!(on_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.pull_area" && a.group == OWNER_PULL_AREA && a.bytes == on_meta.sizing.pull_area_raw_bytes));
+            assert!(on_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.lane_meta_stage" && a.group == OWNER_LANE_META_STAGE && a.bytes == on_meta.sizing.lane_meta_stage_bytes));
+            assert!(on_allocs.iter().any(|a| a.id == "ling33.expert_cache.0.pull_words" && a.group == OWNER_PULL_WORDS && a.bytes == on_meta.sizing.pull_words_bytes));
+            let held_on = on.placement.onboard_layers;
+            for rank in 0..sparks {
+                assert!(on_allocs.iter().any(|a| a.id == format!("ling33.spark.{rank}.expert_export.{held_on}") && a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT));
+                assert!(on_allocs.iter().any(|a| a.id == format!("ling33.spark.{rank}.expert_export_reg.{held_on}") && a.group == OWNER_REMOTE_ARENA_REGISTRATION));
+            }
+            let mut bad_ws = on_inputs;
+            bad_ws.partial_expert_cache.as_mut().unwrap().workspace_rows = 0;
+            assert!(bad_ws.admit(bad_ws.request(Onboard::Layers(held_on), replies)).is_err());
+
+            // 4) Fail-closed `admit_with_boundary` checks: all 68 pinned and off + diagnostic override.
+            let all_err = admit_with_boundary(
+                &launch,
+                base_inputs.clone(),
+                Onboard::Layers(68),
+                replies,
+                &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, ..Default::default() },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(all_err.contains("requires at least one Spark-backed remote layer"), "{all_err}");
+
+            let diag_err = admit_with_boundary(
+                &launch,
+                base_inputs.clone(),
+                Onboard::Auto,
+                replies,
+                &ExpertSwapOptions {
+                    boundary: ExpertSwapBoundary::Off,
+                    budget_bytes: Some(1 << 20),
+                    ranking: None,
+                },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(diag_err.contains("require EXPERT_SWAP_BOUNDARY=static or on"), "{diag_err}");
+
+            // 5) Spark-tight `on` falls back cleanly to `Off` preserving `SparkCapacityShortfall`,
+            //    and card-tight Pass-2 capacity retries fall back cleanly to `Off` preserving
+            //    `CardVramShortfall` (never blocking startup with a convergence error)!
+            if sparks == 4 {
+                let off0 = base_inputs.admit(base_inputs.request(Onboard::Layers(0), replies)).unwrap();
+                let mut tight_spark_inputs = base_inputs.clone();
+                for rank in 0..sparks {
+                    let id = format!("spark{rank}");
+                    let peak = off0
+                        .solved
+                        .phases
+                        .iter()
+                        .filter(|p| p.budget == id)
+                        .map(|p| p.owned.saturating_add(p.opaque))
+                        .max()
+                        .unwrap();
+                    let budget = tight_spark_inputs.budgets.iter_mut().find(|b| b.id == id).unwrap();
+                    let tight = peak.saturating_add(budget.headroom).saturating_add(2 << 20);
+                    budget.physical_bytes = tight;
+                    budget.logical_bytes = tight;
+                }
+                let (_, fb) = admit_with_boundary(
+                    &launch,
+                    tight_spark_inputs,
+                    Onboard::Layers(0),
+                    replies,
+                    &ExpertSwapOptions {
+                        boundary: ExpertSwapBoundary::On,
+                        budget_bytes: Some(1 << 30),
+                        ranking: None,
+                    },
+                )
+                .unwrap();
+                assert!(fb.partial_expert_cache.is_none());
+                assert!(
+                    matches!(fb.partial_cache_fallback, Some(PartialCacheFallback::SparkCapacityShortfall { .. })),
+                    "expected SparkCapacityShortfall, got {:?}",
+                    fb.partial_cache_fallback
+                );
+
+                // Card-tight Pass-2 retry boundary:
+                // (a) tight `rtx0` VRAM margins above `off0` peak (using exact phase slack so
+                //     `pass1` always fits) AND
+                // (b) tight `resident_weight_limit` margins above `off0`'s resident weights (so
+                //     Pass-1b dry run succeeds with small slack, Pass-2 stages experts, hits
+                //     capacity retry, shrinks budget to 0 staged experts, and MUST fall back
+                //     cleanly to `pass1` with `CardVramShortfall` instead of blocking startup!).
+                let rtx_slack = off0
+                    .solved
+                    .phases
+                    .iter()
+                    .filter(|p| p.budget == "rtx0")
+                    .map(|p| p.available.saturating_sub(p.owned.saturating_add(p.opaque)))
+                    .min()
+                    .unwrap();
+                let mut saw_vram_fallback = false;
+                for extra_mib in [16u64, 64, 128, 256] {
+                    let mut tight_card = base_inputs.clone();
+                    let trim = rtx_slack.saturating_sub(extra_mib << 20);
+                    let budget = tight_card.budgets.iter_mut().find(|b| b.id == "rtx0").unwrap();
+                    budget.physical_bytes = budget.physical_bytes.saturating_sub(trim);
+                    budget.logical_bytes = budget.logical_bytes.saturating_sub(trim);
+                    let (_, res) = admit_with_boundary(
+                        &launch,
+                        tight_card,
+                        Onboard::Layers(0),
+                        replies,
+                        &ExpertSwapOptions {
+                            boundary: ExpertSwapBoundary::Static,
+                            budget_bytes: None,
+                            ranking: None,
+                        },
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("card-tight extra_mib={extra_mib} must fall back cleanly instead of blocking startup: {e:#}")
+                    });
+                    if res.partial_expert_cache.is_none() {
+                        saw_vram_fallback = true;
+                        assert!(
+                            matches!(res.partial_cache_fallback, Some(PartialCacheFallback::CardVramShortfall { .. })),
+                            "extra_mib={extra_mib}: expected CardVramShortfall, got {:?}",
+                            res.partial_cache_fallback
+                        );
+                    }
+                }
+                assert!(saw_vram_fallback, "card-tight VRAM sweep must exercise clean CardVramShortfall fallback");
+
+                let base_rw: u64 = off0
+                    .solved
+                    .facts
+                    .resident_weights
+                    .iter()
+                    .filter(|rw| rw.location == cuteafd_loader_placement::placement::planner::Location::coordinator(0))
+                    .map(|rw| rw.weights.0)
+                    .sum();
+                let mut saw_rw_fallback = false;
+                for extra_mib in [1u64, 4, 8, 9, 10, 12, 16, 24] {
+                    let mut tight_rw = base_inputs.clone();
+                    tight_rw.resident_weight_limit = Some(
+                        cuteafd_loader_placement::placement::ResidentWeights(
+                            base_rw.saturating_add(extra_mib << 20),
+                        ),
+                    );
+                    let (_, res) = admit_with_boundary(
+                        &launch,
+                        tight_rw,
+                        Onboard::Layers(0),
+                        replies,
+                        &ExpertSwapOptions {
+                            boundary: ExpertSwapBoundary::Static,
+                            budget_bytes: None,
+                            ranking: None,
+                        },
+                    )
+                    .unwrap_or_else(|e| {
+                        panic!("rw-tight extra_mib={extra_mib} must fall back cleanly instead of blocking startup: {e:#}")
+                    });
+                    if res.partial_expert_cache.is_none() {
+                        saw_rw_fallback = true;
+                        assert!(
+                            matches!(res.partial_cache_fallback, Some(PartialCacheFallback::CardVramShortfall { .. })),
+                            "rw extra_mib={extra_mib}: expected CardVramShortfall, got {:?}",
+                            res.partial_cache_fallback
+                        );
+                    }
+                }
+                assert!(saw_rw_fallback, "resident_weight_limit sweep must exercise clean Pass-2 retry fallback");
+            }
+        }
+
+        // 6) `cuteafd plan --layout` contract (`PlanInput::plan`): `[UNQUALIFIED_WORK]` warnings,
+        //    supported cells, Spark shortfall note, and fail-closed refusals!
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let input = PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let run_plan = |gpus: usize, sparks: usize, tweak: &dyn Fn(&mut LayoutOptions)| {
+            let mut lo = LayoutOptions {
+                host_memory: Some(host.host_ram),
+                rtx_bytes: vec![96 << 30; gpus],
+                workspace_manifest: Some(programs.clone()),
+                context_tokens: 131_072,
+                pool_tokens: Some(262_144),
+                concurrency: 4,
+                ..Default::default()
+            };
+            tweak(&mut lo);
+            input
+                .plan(&PlanOptions {
+                    placement: ExpertPlacement::from_spark_ranks(sparks),
+                    vision: MediaMode::Off,
+                    layout: Some(lo),
+                    ..Default::default()
+                })
+                .unwrap()
+        };
+
+        // `off` emits zero `[UNQUALIFIED_WORK]` warnings.
+        let off_report = run_plan(1, 4, &|_| {});
+        assert!(off_report.fits, "{:?}", off_report.hints);
+        assert!(off_report.unqualified_work_warnings.is_empty());
+
+        // `static` and `on` emit `[UNQUALIFIED_WORK]` (`area="expert_swap_boundary"`, `family="ling33"`, `#1571`)!
+        for (mode, tag) in [
+            (ExpertSwapBoundary::Static, "EXPERT_SWAP_BOUNDARY=static:"),
+            (ExpertSwapBoundary::On, "EXPERT_SWAP_BOUNDARY=on:"),
+        ] {
+            let rep = run_plan(1, 4, &|lo| {
+                lo.expert_swap_boundary = mode;
+            });
+            assert!(rep.fits, "{mode}: {:?}", rep.hints);
+            assert_eq!(rep.unqualified_work_warnings.len(), 1);
+            let w = &rep.unqualified_work_warnings[0];
+            assert_eq!((w.area, w.family), ("expert_swap_boundary", "ling33"));
+            assert!(w.detail.contains("#1571"), "{}", w.detail);
+            let notes = &rep.memory_layout.as_ref().unwrap().notes;
+            assert!(notes.iter().any(|n| n.contains(tag)), "{notes:?}");
+        }
+
+        // Spark-tight `on` plan note attributes Spark capacity, NEVER falsely blaming card VRAM or POOL_TOKENS!
+        let off_l0 = run_plan(1, 4, &|lo| {
+            lo.onboard = Some(OnboardSetting::Layers(0));
+        });
+        assert!(off_l0.fits);
+        let ledger = off_l0.phase_ledger.as_ref().unwrap();
+        let max_spark_need = (0..4)
+            .map(|rank| {
+                let id = format!("spark{rank}");
+                let headroom = ledger.budgets.iter().find(|b| b.id == id).unwrap().headroom;
+                let peak = ledger
+                    .phases
+                    .iter()
+                    .filter(|p| p.budget == id)
+                    .map(|p| p.owned.saturating_add(p.opaque))
+                    .max()
+                    .unwrap();
+                peak.saturating_add(headroom)
+            })
+            .max()
+            .unwrap();
+        let spark_tight = run_plan(1, 4, &|lo| {
+            lo.expert_swap_boundary = ExpertSwapBoundary::On;
+            lo.onboard = Some(OnboardSetting::Layers(0));
+            lo.spark_bytes = max_spark_need + (2 << 20);
+        });
+        assert!(spark_tight.fits, "{:?}", spark_tight.hints);
+        let notes = &spark_tight.memory_layout.as_ref().unwrap().notes;
+        assert!(
+            notes.iter().any(|n| n.contains("Spark capacity could not fit online expert export allocations")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().all(|n| !n.contains("POOL_TOKENS") && !n.contains("insufficient card VRAM")),
+            "{notes:?}"
+        );
+
+        // Fail-closed plan refusals: TP2, 0 Sparks, `RTX_EXPERT_LAYERS=all`, `on` + drafter.
+        let refusal = |r: &cuteafd_loader_plan::plan::PlanReport| {
+            r.hints.iter().map(|h| h.what.as_str()).collect::<Vec<_>>().join(" | ")
+        };
+        let tp2 = run_plan(2, 4, &|lo| lo.expert_swap_boundary = ExpertSwapBoundary::Static);
+        assert!(!tp2.fits && refusal(&tp2).contains("1 coordinator GPU"), "{}", refusal(&tp2));
+
+        let no_sparks = run_plan(1, 0, &|lo| lo.expert_swap_boundary = ExpertSwapBoundary::Static);
+        assert!(!no_sparks.fits && refusal(&no_sparks).contains("active Sparks"), "{}", refusal(&no_sparks));
+
+        let all_pinned = run_plan(1, 4, &|lo| {
+            lo.expert_swap_boundary = ExpertSwapBoundary::Static;
+            lo.onboard = Some(OnboardSetting::All);
+        });
+        assert!(!all_pinned.fits && refusal(&all_pinned).contains("RTX_EXPERT_LAYERS="), "{}", refusal(&all_pinned));
+
+        let on_draft = run_plan(1, 4, &|lo| {
+            lo.expert_swap_boundary = ExpertSwapBoundary::On;
+            lo.ling33_drafter_snapshot = Some(std::path::PathBuf::from("/tmp/ling33-dspark"));
+        });
+        assert!(!on_draft.fits && refusal(&on_draft).contains("refuses speculative drafting"), "{}", refusal(&on_draft));
+    }
 }

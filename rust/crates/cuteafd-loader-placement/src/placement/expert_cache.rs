@@ -580,7 +580,11 @@ impl Fitq2SplitWorkSizing {
 /// Exact card, pinned-host, and Spark byte sizes for `#1520` Step 3 online expert swapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OnlinePullPlanSizing {
+    /// Total Spark ranks in the cluster (`peers.len()`, e.g. `1`, `2`, or `4`).
     pub spark_world: usize,
+    /// Tensor-parallel Spark slices per expert (`spark_world / ep_groups`, e.g. `2` for both
+    /// `EP1 x TP2` on 2 Sparks and `EP2 x TP2` on 4 Sparks).
+    pub routed_tp: usize,
     pub k_stage: usize,
     pub staging_slots: usize,
     pub max_expert_pull_bytes: u64,
@@ -594,6 +598,7 @@ pub struct OnlinePullPlanSizing {
 }
 
 impl OnlinePullPlanSizing {
+    /// Pure-TP convenience constructor (`routed_tp == spark_world`, `ep_groups == 1`).
     pub fn compute(
         view: &CheckpointView,
         hidden: usize,
@@ -603,11 +608,45 @@ impl OnlinePullPlanSizing {
         spark_world: usize,
         remote_count: usize,
     ) -> Result<Self> {
+        Self::compute_with_tp(
+            view,
+            hidden,
+            global_intermediate,
+            experts,
+            gated,
+            spark_world,
+            spark_world,
+            remote_count,
+        )
+    }
+
+    /// General `EP × TP` sizing (`ep_groups = spark_world / routed_tp`), where each expert is
+    /// sharded across `routed_tp` Spark ranks while status words cover all `spark_world` ranks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_tp(
+        view: &CheckpointView,
+        hidden: usize,
+        global_intermediate: usize,
+        experts: usize,
+        gated: bool,
+        spark_world: usize,
+        routed_tp: usize,
+        remote_count: usize,
+    ) -> Result<Self> {
         use cuteafd_core::expert_cache::{
             lane_meta_table_bytes, online_pull_area_logical_bytes, online_pull_area_raw_bytes,
             online_pull_words_bytes, DEFAULT_ONLINE_K_STAGE, DEFAULT_PULL_STAGING_SLOTS,
             ONLINE_STEP_EVENT_RING,
         };
+        ensure!(
+            spark_world > 0 && routed_tp > 0 && spark_world % routed_tp == 0,
+            "invalid online pull Spark topology (spark_world={spark_world}, routed_tp={routed_tp})"
+        );
+        let ep_groups = spark_world / routed_tp;
+        ensure!(
+            experts > 0 && experts % ep_groups == 0,
+            "invalid online pull EP split (experts={experts}, ep_groups={ep_groups})"
+        );
         let codes_by_layer = crate::formats::fitq2::fitq2_layer_codes(view)?;
         let mut max_expert_pull_bytes = 0u64;
         for codes in codes_by_layer.values() {
@@ -616,13 +655,13 @@ impl OnlinePullPlanSizing {
                     let share = fitq2_spark_share_bytes_for_codes(
                         hidden,
                         global_intermediate,
-                        spark_world,
+                        routed_tp,
                         gated,
                         fc1 as u32,
                         fc2 as u32,
                     )?;
                     let total = share
-                        .checked_mul(spark_world as u64)
+                        .checked_mul(routed_tp as u64)
                         .context("online expert pull bytes overflow")?;
                     max_expert_pull_bytes = max_expert_pull_bytes.max(total);
                 }
@@ -652,6 +691,7 @@ impl OnlinePullPlanSizing {
         let (spark_export_arena_bytes, spark_export_reg_bytes) = spark_expert_export_bytes()?;
         Ok(Self {
             spark_world,
+            routed_tp,
             k_stage: DEFAULT_ONLINE_K_STAGE,
             staging_slots,
             max_expert_pull_bytes,
@@ -663,6 +703,134 @@ impl OnlinePullPlanSizing {
             spark_export_arena_bytes,
             spark_export_reg_bytes,
         })
+    }
+}
+
+/// Opt-in `EXPERT_SWAP_BOUNDARY=static|on` configuration passed into family `admit_with_boundary`.
+#[derive(Debug, Clone, Default)]
+pub struct ExpertSwapOptions {
+    pub boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Optional diagnostic byte cap on the partial expert cache arena.
+    pub budget_bytes: Option<u64>,
+    /// Optional diagnostic per-layer expert preference permutation.
+    pub ranking: Option<BTreeMap<usize, Vec<usize>>>,
+}
+
+/// Load a diagnostic `--expert-static-ranking-json` map (`{"<layer_id>": [<expert_id>, ...]}`),
+/// rejecting duplicate parsed numeric layer IDs (such as `"1"` and `"01"`).
+pub fn load_expert_static_ranking(path: &std::path::Path) -> Result<BTreeMap<usize, Vec<usize>>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
+    let parsed: BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in parsed {
+        let layer_id: usize = k
+            .parse()
+            .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
+        if out.insert(layer_id, v).is_some() {
+            bail!(
+                "duplicate numeric layer id {layer_id} (key {k:?}) in --expert-static-ranking-json {}",
+                path.display()
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartialCacheFallback {
+    /// All routed layers already live on cards (`ref_off_onboard_layers >= routed.len()`).
+    AllLayersOnCards,
+    /// GPU 0 had insufficient VRAM above the locked KV pool for split/pull buffers or partial experts.
+    CardVramShortfall { detail: String },
+    /// One or more Sparks lacked capacity for the remote expert layers plus online export buffers.
+    SparkCapacityShortfall { detail: String },
+    /// Another non-GPU / non-Spark budget (e.g. pinned host memory) lacked headroom.
+    HostOrOtherShortfall { detail: String },
+}
+
+/// Returns `true` iff any cause in `err` is a memory-capacity planner [`Refusal`].
+pub fn is_capacity_shortfall(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<Refusal>()
+            .is_some_and(super::fitq2_admission::lacks_memory)
+    })
+}
+
+/// Returns `true` iff `refusal` (recursing into `Refusal::FullContextShortfall { limiting, .. }`)
+/// attributes the memory limit to a Spark budget.
+pub fn refusal_is_spark_capacity(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::Capacity { budget, .. } => budget.starts_with("spark"),
+        Refusal::FullContextShortfall { limiting, .. } => refusal_is_spark_capacity(limiting),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff any cause in `err` attributes a capacity shortfall to a Spark budget.
+pub fn is_spark_capacity_shortfall(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<Refusal>().is_some_and(refusal_is_spark_capacity))
+}
+
+/// Classify a planner [`Refusal`] into a structured [`PartialCacheFallback`], recursing into
+/// `Refusal::FullContextShortfall { limiting, .. }` so Spark shortfalls never falsely blame card VRAM.
+pub fn classify_partial_cache_refusal(refusal: &Refusal, detail: String) -> PartialCacheFallback {
+    match refusal {
+        Refusal::Capacity { budget, .. } if budget.starts_with("spark") => {
+            PartialCacheFallback::SparkCapacityShortfall { detail }
+        }
+        Refusal::Capacity { budget, .. } if budget.starts_with("rtx") => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        Refusal::FullContextShortfall { limiting, .. } => {
+            classify_partial_cache_refusal(limiting, detail)
+        }
+        Refusal::PoolExceedsMemoryBound { .. } | Refusal::ResidentWeightLimit { .. } => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        _ => PartialCacheFallback::HostOrOtherShortfall { detail },
+    }
+}
+
+/// Classify an `anyhow::Error` from a partial-cache dry run into a structured [`PartialCacheFallback`].
+pub fn classify_partial_cache_shortfall(err: &anyhow::Error) -> PartialCacheFallback {
+    let detail = format!("{err:#}");
+    for cause in err.chain() {
+        if let Some(refusal) = cause.downcast_ref::<Refusal>() {
+            return classify_partial_cache_refusal(refusal, detail);
+        }
+    }
+    PartialCacheFallback::CardVramShortfall { detail }
+}
+
+/// Render a human-readable `cuteafd plan --layout` note explaining why `EXPERT_SWAP_BOUNDARY`
+/// fell back to whole-layer placement.
+pub fn format_partial_cache_fallback_note(
+    mode: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    fallback: Option<&PartialCacheFallback>,
+    pool_tokens: u64,
+    held: usize,
+) -> String {
+    match fallback {
+        Some(PartialCacheFallback::SparkCapacityShortfall { detail }) => format!(
+            "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit online expert export allocations ({detail}); kept whole-layer placement (use EXPERT_SWAP_BOUNDARY=static or add Spark headroom)"
+        ),
+        Some(PartialCacheFallback::CardVramShortfall { detail }) => format!(
+            "EXPERT_SWAP_BOUNDARY={mode}: insufficient card VRAM above the {pool_tokens} token KV pool ({detail}; off onboard_layers={held}); kept whole-layer placement (set POOL_TOKENS below {pool_tokens} to budget card VRAM for partial experts)"
+        ),
+        Some(PartialCacheFallback::HostOrOtherShortfall { detail }) => format!(
+            "EXPERT_SWAP_BOUNDARY={mode}: host/staging capacity could not fit partial cache staging ({detail}); kept whole-layer placement"
+        ),
+        Some(PartialCacheFallback::AllLayersOnCards) => format!(
+            "EXPERT_SWAP_BOUNDARY={mode}: all {held} routed layers already live on cards; kept whole-layer placement"
+        ),
+        None => format!(
+            "EXPERT_SWAP_BOUNDARY={mode}: fell back to whole-layer placement (off onboard_layers={held})"
+        ),
     }
 }
 
@@ -963,6 +1131,66 @@ mod tests {
         assert!(
             partial_bytes <= partial_charged,
             "partial staged ({partial_bytes}) > charged ({partial_charged})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn classify_partial_cache_shortfall_recurses_into_full_context_shortfall() {
+        use super::super::planner::{ContextRequirement, Phase};
+
+        let full_ctx = |budget: &str| {
+            let limiting = Refusal::Capacity {
+                budget: budget.into(),
+                phase: Phase::Ready,
+                required: 120 << 30,
+                available: 115 << 30,
+                owners: Vec::new(),
+            };
+            anyhow::Error::new(Refusal::FullContextShortfall {
+                context: 131_072,
+                requirement: ContextRequirement::Pinned,
+                tokens: 0,
+                limiting: Box::new(limiting),
+            })
+        };
+
+        let spark_err = full_ctx("spark0");
+        assert!(is_spark_capacity_shortfall(&spark_err));
+        assert!(matches!(
+            classify_partial_cache_shortfall(&spark_err),
+            PartialCacheFallback::SparkCapacityShortfall { ref detail } if detail.contains("spark0")
+        ));
+
+        let rtx_err = full_ctx("rtx0");
+        assert!(!is_spark_capacity_shortfall(&rtx_err));
+        assert!(matches!(
+            classify_partial_cache_shortfall(&rtx_err),
+            PartialCacheFallback::CardVramShortfall { ref detail } if detail.contains("rtx0")
+        ));
+
+        let host_err = full_ctx("host");
+        assert!(!is_spark_capacity_shortfall(&host_err));
+        assert!(matches!(
+            classify_partial_cache_shortfall(&host_err),
+            PartialCacheFallback::HostOrOtherShortfall { ref detail } if detail.contains("host")
+        ));
+    }
+
+    #[test]
+    fn load_expert_static_ranking_rejects_duplicate_parsed_numeric_keys() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let valid = dir.path().join("valid.json");
+        std::fs::write(&valid, r#"{"4": [3, 2, 1, 0]}"#)?;
+        let parsed = load_expert_static_ranking(&valid)?;
+        assert_eq!(parsed.get(&4), Some(&vec![3, 2, 1, 0]));
+
+        let dup = dir.path().join("dup.json");
+        std::fs::write(&dup, r#"{"1": [0, 1], "01": [1, 0]}"#)?;
+        let err = load_expert_static_ranking(&dup).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("duplicate numeric layer id 1"),
+            "unexpected error: {err:#}"
         );
         Ok(())
     }

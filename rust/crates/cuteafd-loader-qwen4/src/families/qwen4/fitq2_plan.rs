@@ -1464,6 +1464,8 @@ fn build_routed_layer_staging_from_indexed(
         abi: Fitq2RoutedAbi::Paired,
         world: part.tp_world,
         rank: part.tp_rank,
+        ep_groups: part.ep_world,
+        ep_rank: part.ep_rank,
         experts,
         hidden,
         global_intermediate,

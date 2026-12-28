@@ -371,6 +371,25 @@ impl Draft {
     }
 }
 
+/// Unified `#1570` partial/online expert cache contract override for `EXPERT_SWAP_BOUNDARY=static|on`
+/// on 1×RTX + Sparks (`None` in default `off` mode).
+#[derive(Debug, Clone)]
+pub struct PartialCacheContract {
+    pub pinned_layers: usize,
+    /// Unified single-card weight arena covering whole-pinned `0..pinned_layers` plus partial-cached
+    /// remote layers (`None` during `P == 0` zero-partial dry-run).
+    pub arena_layout: Option<WeightArenaLayout>,
+    /// Exact row capacity bound on GPU 0 RTX expert workspace (`decode_rows` when `P == 0`, `most_rows` when `P > 0`).
+    pub workspace_rows: usize,
+    pub card_workspace: [u64; 2],
+    pub card_scratch: Vec<u64>,
+    pub split: cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing,
+    pub online: Option<cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing>,
+}
+
+/// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
+pub use cuteafd_loader_placement::placement::expert_cache::PartialCacheFallback;
+
 /// Everything the shared placement solver needs for one Ling-3.3-flash launch.
 #[derive(Debug, Clone)]
 pub struct Ling33Inputs {
@@ -405,12 +424,21 @@ pub struct Ling33Inputs {
     pub host_prefix: serving::HostPrefixOwners,
     pub budgets: Vec<Budget>,
     pub resident_weight_limit: Option<ResidentWeights>,
+    /// Opt-in `#1570` unified partial/online expert cache contract (`None` by default when `EXPERT_SWAP_BOUNDARY=off`).
+    pub partial_expert_cache: Option<PartialCacheContract>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Admitted {
     pub placement: Placement,
     pub solved: ResolvedPlan,
+    /// Admitted `#1570` unified partial/online expert cache (`None` in `EXPERT_SWAP_BOUNDARY=off`
+    /// or when fallback to whole-layer `off` occurs).
+    pub partial_expert_cache: Option<cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission>,
+    /// Exact cause when an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off`
+    /// (`partial_expert_cache.is_none()`), so `plan` notes attribute Spark export vs card VRAM
+    /// shortfalls accurately.
+    pub partial_cache_fallback: Option<PartialCacheFallback>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,6 +485,17 @@ pub fn spark_links(
     shape: &StepShape,
     replies: SparkReplyFormats,
 ) -> Result<Vec<PreparedSparkLink>, Refusal> {
+    spark_links_with_masks(sparks, shape, replies, false)
+}
+
+/// Like [`spark_links`], opting into `#1520` §5.4 per-row `u32` cold-route mask staging when
+/// `masked_routes` is `true`. Default `false` stays bit-identical to v10.
+pub fn spark_links_with_masks(
+    sparks: usize,
+    shape: &StepShape,
+    replies: SparkReplyFormats,
+    masked_routes: bool,
+) -> Result<Vec<PreparedSparkLink>, Refusal> {
     if sparks == 0 {
         return Ok(Vec::new());
     }
@@ -467,17 +506,33 @@ pub fn spark_links(
         ingress: cuteafd_core::SparkIngress::Fp8K32,
         partial_reply_bytes: None,
     };
-    Ok(vec![PreparedSparkLink::endpoint(
-        "ling33.spark",
-        0,
-        SparkEndpointOwners { ranks: sparks, geometry: GEOMETRY, endpoint, rings },
-        shape.waves,
-        true,
-        true,
-        SparkIntakeCandidates::Probed,
-        replies.prefill(false),
-        Lifetime::TARGET,
-    )?])
+    let owners = SparkEndpointOwners { ranks: sparks, geometry: GEOMETRY, endpoint, rings };
+    let link = if masked_routes {
+        PreparedSparkLink::endpoint_with_masks(
+            "ling33.spark",
+            0,
+            owners,
+            shape.waves,
+            true,
+            true,
+            SparkIntakeCandidates::Probed,
+            replies.prefill(false),
+            Lifetime::TARGET,
+        )?
+    } else {
+        PreparedSparkLink::endpoint(
+            "ling33.spark",
+            0,
+            owners,
+            shape.waves,
+            true,
+            true,
+            SparkIntakeCandidates::Probed,
+            replies.prefill(false),
+            Lifetime::TARGET,
+        )?
+    };
+    Ok(vec![link])
 }
 
 /// Per-layer execution modes: 1 GPU owns every layer whole; 2 GPUs split KDA heads, and each
@@ -561,7 +616,12 @@ impl Ling33Inputs {
             &self.pool,
             "Ling-3.3-flash",
         )?;
-        Ok(Admitted { placement: self.execution(&solved)?, solved })
+        Ok(Admitted {
+            placement: self.execution(&solved)?,
+            solved,
+            partial_expert_cache: None,
+            partial_cache_fallback: None,
+        })
     }
 
     pub fn shortfall(&self, request: Request) -> Result<Option<Shortfall>, Refusal> {
@@ -646,11 +706,17 @@ impl Ling33Inputs {
             return Err(invalid("the layers on the cards are not a prefix of the onboarding order"));
         }
         let pair = self.gpus() == 2;
-        let peak = |gpu: usize| match count {
-            0 => 0,
-            _ => {
-                self.card_experts.arenas[gpu][count - 1].bytes() as u64
-                    + self.card_experts.workspace[count - 1].iter().sum::<u64>()
+        let peak = |gpu: usize| {
+            if let Some(pc) = self.partial_expert_cache.as_ref().filter(|_| gpu == 0) {
+                return pc.arena_layout.as_ref().map_or(0, |a| a.bytes() as u64)
+                    + pc.card_workspace.iter().sum::<u64>();
+            }
+            match count {
+                0 => 0,
+                _ => {
+                    self.card_experts.arenas[gpu][count - 1].bytes() as u64
+                        + self.card_experts.workspace[count - 1].iter().sum::<u64>()
+                }
             }
         };
         let first = local.first().copied().unwrap_or(0);
@@ -982,6 +1048,36 @@ impl Ling33Inputs {
         Ok(out)
     }
 
+    fn card_expert_workspace_for(
+        &self,
+        held: usize,
+        workspace: [u64; 2],
+        scratch: &[u64],
+        maximum: u64,
+    ) -> Result<Vec<Component>, Refusal> {
+        let location = Location::coordinator(0);
+        let mut out = Vec::new();
+        for (name, bytes) in ["scratch", "output"].into_iter().zip(workspace) {
+            out.extend(buffer(
+                format!("ling33.experts.0.{name}.{held}"),
+                location,
+                bytes,
+                Lifetime::RESIDENT,
+                Category::Workspace,
+                "expert programs on the card",
+                maximum,
+            ));
+        }
+        out.extend(request_list_tail(
+            &format!("ling33.experts.0.scratch.{held}"),
+            location,
+            Lifetime::RESIDENT,
+            scratch.to_vec(),
+            maximum,
+        )?);
+        Ok(out)
+    }
+
     fn held_on_cards(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let mut out = Vec::new();
         for (gpu, arenas) in self.card_experts.arenas.iter().enumerate() {
@@ -1116,6 +1212,37 @@ impl Ling33Inputs {
         {
             return Err(invalid("the MLA layers are not on the cards that this launch gives them"));
         }
+        if let Some(pc) = &self.partial_expert_cache {
+            if gpus != 1 {
+                return Err(invalid(format!(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires 1 coordinator GPU, not {gpus}"
+                )));
+            }
+            if self.sparks == 0 {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires active Sparks",
+                ));
+            }
+            if pc.pinned_layers >= self.routed.len() {
+                return Err(invalid(format!(
+                    "partial expert cache pinned_layers {} must be < routed layers {}",
+                    pc.pinned_layers,
+                    self.routed.len()
+                )));
+            }
+            if pc.online.is_some() && self.draft.is_some() {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
+                ));
+            }
+            if pc.workspace_rows == 0 || pc.workspace_rows > self.shape.most_rows() {
+                return Err(invalid(format!(
+                    "partial expert cache workspace_rows {} outside 1..={}",
+                    pc.workspace_rows,
+                    self.shape.most_rows()
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -1173,9 +1300,12 @@ impl Recipe for Ling33Inputs {
                 rank_sets: vec![(0..self.sparks as u8).collect()],
             });
         }
+        let active_partial_cache = self.partial_expert_cache.as_ref();
         let mut requires = Vec::new();
         for held in 0..=self.routed.len() {
-            if (held == self.routed.len()) != (self.sparks == 0) {
+            if (held == self.routed.len()) != (self.sparks == 0)
+                || active_partial_cache.is_some_and(|pc| pc.pinned_layers != held)
+            {
                 requires.push(Requires {
                     when: Choice { variable: onboard, option: held },
                     any_of: vec![],
@@ -1183,6 +1313,76 @@ impl Recipe for Ling33Inputs {
                 continue;
             }
             let activation = Activation::choice(onboard, held);
+            if let Some(pc) = active_partial_cache.filter(|pc| pc.pinned_layers == held) {
+                if let Some(arena) = &pc.arena_layout {
+                    components.extend(when(
+                        weight_arena_components(
+                            arena,
+                            Location::coordinator(0),
+                            Lifetime::RESIDENT,
+                            maximum,
+                            MemoryKind::Experts,
+                        )?,
+                        &activation,
+                    ));
+                }
+                components.extend(when(
+                    self.card_expert_workspace_for(
+                        held,
+                        pc.card_workspace,
+                        &pc.card_scratch,
+                        maximum,
+                    )?,
+                    &activation,
+                ));
+                components.extend(when(
+                    cuteafd_loader_placement::placement::expert_cache::fitq2_partial_cache_components(
+                        "ling33",
+                        0,
+                        &pc.split,
+                        pc.online.as_ref(),
+                        maximum,
+                    )?,
+                    &activation,
+                ));
+                if self.sparks > 0 {
+                    components.extend(when(self.held_on_sparks(held, maximum)?, &activation));
+                    if let Some(online) = &pc.online {
+                        let mut export_comps = Vec::new();
+                        for rank in 0..self.sparks {
+                            let location = spark_location(rank);
+                            for (name, group, bytes, category) in [
+                                (
+                                    "expert_export",
+                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                                    online.spark_export_arena_bytes,
+                                    Category::Experts,
+                                ),
+                                (
+                                    "expert_export_reg",
+                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
+                                    online.spark_export_reg_bytes,
+                                    Category::Transport,
+                                ),
+                            ] {
+                                if bytes > 0 {
+                                    export_comps.extend(buffer(
+                                        format!("ling33.spark.{rank}.{name}.{held}"),
+                                        location,
+                                        bytes,
+                                        Lifetime::TARGET,
+                                        category,
+                                        group,
+                                        maximum,
+                                    ));
+                                }
+                            }
+                        }
+                        components.extend(when(export_comps, &activation));
+                    }
+                }
+                continue;
+            }
             if held > 0 {
                 components.extend(when(self.held_on_cards(held, maximum)?, &activation));
             }

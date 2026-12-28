@@ -1205,9 +1205,9 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
-    if options.expert_swap_boundary.is_enabled() && !matches!(family, "glm5_flash" | "glm54") {
+    if options.expert_swap_boundary.is_enabled() && !matches!(family, "glm5_flash" | "glm54" | "ling33") {
         let reason = format!(
-            "{family}: EXPERT_SWAP_BOUNDARY={} is currently supported only for GLM-5.3-Flash and GLM-5.4 FITQ 2.0 single-GPU + Spark launches",
+            "{family}: EXPERT_SWAP_BOUNDARY={} is currently supported only for GLM-5.3-Flash, GLM-5.4, and Ling-3.3-flash FITQ 2.0 single-GPU + Spark launches",
             options.expert_swap_boundary
         );
         report.refuse_placement(reason.clone(), "Set EXPERT_SWAP_BOUNDARY=off for this model family.");

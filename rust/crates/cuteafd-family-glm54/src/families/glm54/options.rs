@@ -6,7 +6,7 @@ use crate::shared::{
     token_io::{EmbedPlacement, TokenIoArgs},
     vision::still,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
 use cuteafd_loader_glm54::{families::glm54::{launch, routed}, plan::{GLM54, ID}};
 use cuteafd_loader_placement::{
@@ -210,25 +210,9 @@ impl EngineArgs {
 
     /// Optional diagnostic per-layer expert preference permutation loaded from JSON when configured.
     pub fn load_expert_static_ranking(&self) -> Result<Option<std::collections::BTreeMap<usize, Vec<usize>>>> {
-        let Some(path) = &self.expert_static_ranking_json else {
-            return Ok(None);
-        };
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
-        let parsed: std::collections::BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
-            .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
-        let mut out = std::collections::BTreeMap::new();
-        for (k, v) in parsed {
-            let layer_id: usize = k
-                .parse()
-                .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
-            if out.insert(layer_id, v).is_some() {
-                bail!(
-                    "duplicate numeric layer id {layer_id} (key {k:?}) in --expert-static-ranking-json {}",
-                    path.display()
-                );
-            }
-        }
-        Ok(Some(out))
+        self.expert_static_ranking_json
+            .as_deref()
+            .map(cuteafd_loader_placement::placement::expert_cache::load_expert_static_ranking)
+            .transpose()
     }
 }

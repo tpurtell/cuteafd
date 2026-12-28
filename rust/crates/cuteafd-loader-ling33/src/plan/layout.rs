@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit, gather, plan_transfer, DraftFacts, FactsRequest, TooSmall},
+    admission::{admit_with_boundary, gather, plan_transfer, DraftFacts, ExpertSwapOptions, FactsRequest, TooSmall},
     cache::KdaState,
     catalog::Catalog,
     launch::{self, Launch, LaunchRequest},
@@ -77,6 +77,30 @@ fn with_sparks(
         "Ling-3.3-flash keeps its embedding on card 0; use --embedding-placement gpu"
     );
     routed::check_sparks(sparks)?;
+    if options.expert_swap_boundary.is_enabled() {
+        let mode = options.expert_swap_boundary;
+        ensure!(
+            gpus == 1,
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires 1 coordinator GPU (got {gpus})"
+        );
+        let routed_count = catalog.cfg.routed_layers().len();
+        if let Onboard::Layers(p) = onboard {
+            ensure!(
+                p < routed_count,
+                "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (RTX_EXPERT_LAYERS={p} pins all {routed_count})"
+            );
+        }
+        ensure!(
+            sparks > 0,
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (1, 2, or 4 Sparks)"
+        );
+        ensure!(
+            !mode.is_online() || options.ling33_drafter_snapshot.is_none(),
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance; \
+             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
+        );
+    }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
     let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;
     let prefill = match resolve_prefill(input, report, options, sparks, limits) {
@@ -149,18 +173,31 @@ fn with_sparks(
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
         draft: options.ling33_drafter_snapshot.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: options.ling33_draft_kv, sms: &sms, programs: &programs }),
     })?;
-    fill(&launch, &inputs, report, options, onboard)
+    fill(&launch, inputs, report, options, onboard)
 }
 
 fn fill(
     launch: &Launch,
-    inputs: &Ling33Inputs,
+    inputs: Ling33Inputs,
     report: &mut PlanReport,
     options: &LayoutOptions,
     onboard: Onboard,
 ) -> Result<MemoryLayout> {
-    let admitted = admit(launch, inputs, onboard, options.spark_reply_formats)?;
-    let admitted = plan_transfer(launch, inputs, admitted)?;
+    let swap = ExpertSwapOptions {
+        boundary: options.expert_swap_boundary,
+        ..Default::default()
+    };
+    let (inputs, admitted) =
+        admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
+    let admitted = plan_transfer(launch, &inputs, admitted)?;
+    if options.expert_swap_boundary.is_enabled() {
+        report
+            .unqualified_work_warnings
+            .push(routed::expert_swap_unqualified_warning(
+                options.expert_swap_boundary,
+                inputs.sparks,
+            ));
+    }
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|v| v.admitted(&admitted.solved));
@@ -174,13 +211,23 @@ fn fill(
     )?);
     if let Some(inventory) = &mut report.fitq2 {
         inventory.expert_tile_order = Some(launch.bank.tile_order);
-        inventory.resident_accounting = Some(launch.accounting(held)?);
+        inventory.resident_accounting = Some(if let Some(cache) = &admitted.partial_expert_cache {
+            launch.accounting_for(&cache.rtx_layers)?
+        } else {
+            launch.accounting(held)?
+        });
     }
 
     let dense: u64 = inputs.dense.cards.iter().map(|c| c.arena.bytes() as u64).sum();
     let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts)?;
+    let routed_total = if let Some(cache) = &admitted.partial_expert_cache {
+        let spark_total: u64 = inputs.spark_experts[held].iter().map(|r| r.experts).sum();
+        cache.arena_layout.bytes() as u64 + spark_total
+    } else {
+        experts.total
+    };
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
-    report.bytes_by_owner.insert("routed expert weights".into(), experts.total);
+    report.bytes_by_owner.insert("routed expert weights".into(), routed_total);
     report.spark_rank_share = experts.spark_rank_share();
 
     let mut on_cards = inputs.routed[..held].to_vec();
@@ -201,6 +248,31 @@ fn fill(
         ),
         format!("Ling-3.3-flash: activations in prefill {prefill}, in decode {decode}"),
     ];
+    if let Some(cache) = &admitted.partial_expert_cache {
+        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+            format!(
+                ", pull_area_bytes={}, k_stage={}",
+                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
+            )
+        });
+        notes.push(format!(
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            cache.plan.boundary,
+            held,
+            cache.partial_layer_ids.len(),
+            cache.plan.cached_expert_count,
+            cache.arena_layout.bytes(),
+        ));
+    } else if options.expert_swap_boundary.is_enabled() {
+        notes.push(
+            cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(
+                options.expert_swap_boundary,
+                admitted.partial_cache_fallback.as_ref(),
+                placed.pool_tokens,
+                held,
+            ),
+        );
+    }
     if options.decode_graphs {
         notes.push("Ling-3.3-flash: the memory of decode graphs and what the driver takes with them are not measured yet; the reserve is \
             Ling-3.2's, the driver's 20 MiB a card GLM-5.4's".into());
