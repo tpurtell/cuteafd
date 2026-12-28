@@ -1,10 +1,10 @@
 //! What a pushed arena still needs once its bytes have landed: parts of it are read back, changed on the host and
 //! written up again, in one window of pinned memory and with several threads. Nothing is in flight when a call returns.
-//! That holds because a failed drain aborts the process. With a drain that returns instead, [`rewrite`] and [`scatter`]
-//! must not be used: their window would be filled again or freed under a copy that still reads it.
+//! That holds because a failed drain aborts the process. With a drain that returns instead, [`rewrite`] must not be used:
+//! its window would be filled again or freed under a copy that still uses it.
 use super::{HostAllocation, device::Stream, weight_arena::DeliveredArena};
 use anyhow::{Context, Result, ensure};
-use cuteafd_ffi::{CuteafdDeviceBuffer, CuteafdHostBuffer};
+use cuteafd_ffi::CuteafdHostBuffer;
 
 /// Threads of one rank that change bytes at once.
 pub(super) const THREADS: usize = 8;
@@ -12,7 +12,7 @@ pub(super) const THREADS: usize = 8;
 /// sets the admitted peak, so a window costs no memory in the plan.
 pub(super) const WINDOW: usize = 96 << 20;
 
-/// `read` bytes at `at` become `write` bytes at the same place.
+/// `read` bytes at `at` become `write` bytes at the same place. Nothing is read back for a piece with `read` 0.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Piece {
     pub at: usize,
@@ -20,8 +20,8 @@ pub(super) struct Piece {
     pub write: usize,
 }
 
-/// The pinned bytes for `pieces`: all of them at once, or as many as fit in [`WINDOW`], at least the largest one.
-pub(super) fn window(pieces: impl IntoIterator<Item = Result<Piece>>) -> Result<usize> {
+/// The pinned bytes for `pieces`: all of them at once, or `most` bytes, at least the largest one.
+pub(super) fn window(most: usize, pieces: impl IntoIterator<Item = Result<Piece>>) -> Result<usize> {
     let (mut all, mut largest) = (0usize, 0usize);
     for piece in pieces {
         let piece = piece?;
@@ -29,7 +29,7 @@ pub(super) fn window(pieces: impl IntoIterator<Item = Result<Piece>>) -> Result<
         all = all.saturating_add(bytes);
         largest = largest.max(bytes);
     }
-    Ok(all.min(WINDOW).max(largest))
+    Ok(all.min(most).max(largest))
 }
 
 /// The part of the pinned `window` that starts at `offset`.
@@ -53,19 +53,25 @@ fn runs(ranges: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, usize)> {
 
 /// Runs `work(what, input, output)` for every piece: `input` is what landed there, `output` takes its place. Only the
 /// pieces of one window are kept at a time. A rank has thousands per GiB, and the plan counts no memory for them.
+/// A round takes at most `most` bytes of `scratch`, or one larger piece. Neighbours go up as one copy, so pieces in the order
+/// of the arena take the fewest. Returns the number of copies up.
 pub(super) fn rewrite<T: Sync>(
     arena: &DeliveredArena<'_>,
     stream: &Stream<'_>,
     scratch: &mut HostAllocation<'_>,
+    most: usize,
     pieces: impl IntoIterator<Item = Result<(Piece, T)>>,
     work: impl Fn(&T, &[u8], &mut [u8]) -> Result<()> + Sync,
-) -> Result<()> {
+) -> Result<usize> {
     let (device, window) = (arena.device(), scratch.buffer);
+    let (most, mut copies) = (most.min(window.bytes), 0);
     let mut pieces = pieces.into_iter();
     let mut next = pieces.next().transpose()?;
     while next.is_some() {
         let (mut round, mut read, mut write) = (Vec::new(), 0, 0);
-        while let Some((piece, what)) = next.take_if(|(piece, _)| read + write + piece.read + piece.write <= window.bytes) {
+        while let Some((piece, what)) = next.take_if(|(piece, _)| {
+            read + write + piece.read + piece.write <= if round.is_empty() { window.bytes } else { most }
+        }) {
             (read, write) = (read + piece.read, write + piece.write);
             round.push((piece, what));
             next = pieces.next().transpose()?;
@@ -73,7 +79,7 @@ pub(super) fn rewrite<T: Sync>(
         ensure!(!round.is_empty(), "a piece is larger than the admitted push window");
         let (mut input, mut output) = scratch.bytes_mut()[..read + write].split_at_mut(read);
         let mut from = 0;
-        for (at, bytes) in runs(round.iter().map(|(piece, _)| (piece.at, piece.read))) {
+        for (at, bytes) in runs(round.iter().filter(|(piece, _)| piece.read > 0).map(|(piece, _)| (piece.at, piece.read))) {
             if let Err(error) = stream.copy_d2h(&mut input[from..from + bytes], arena.buffer(at..at + bytes)?) {
                 stream.drain_or_abort("pushed weight readback");
                 return Err(error);
@@ -104,30 +110,10 @@ pub(super) fn rewrite<T: Sync>(
             let (dst, src) = (arena.buffer(at..at + bytes)?, part(window, from, bytes)?);
             device.run(|| device.library.copy_host_buffer_h2d(dst, src, bytes))?;
             from += bytes;
+            copies += 1;
         }
     }
-    Ok(())
-}
-
-/// Copies many small parts of the pinned `window` to the device and waits for all of them.
-pub(super) fn scatter(
-    stream: &Stream<'_>,
-    window: CuteafdHostBuffer,
-    writes: impl Iterator<Item = Result<(CuteafdDeviceBuffer, usize)>>,
-) -> Result<()> {
-    let (mut dsts, mut srcs, mut lens) = (Vec::new(), Vec::new(), Vec::new());
-    for write in writes {
-        let (dst, offset) = write?;
-        srcs.push(part(window, offset, dst.bytes)?);
-        lens.push(dst.bytes);
-        dsts.push(dst);
-    }
-    let device = stream.device;
-    // SAFETY: checked parts of the live arena and window; both outlive the drain below, on every path.
-    let queued = device.run(|| unsafe { device.library.copy_host_buffers_h2d_batch_async(&dsts, &srcs, &lens, stream.raw) });
-    // A failed call may have queued a part of the batch. Without a drain the window can neither be filled again nor freed.
-    stream.drain_or_abort("pushed weight upload");
-    queued
+    Ok(copies)
 }
 
 #[cfg(test)]
@@ -167,13 +153,13 @@ mod tests {
         for (piece, add) in &pieces {
             for i in 0..piece.write { want[piece.at + i] = before[piece.at + i % piece.read].wrapping_add(*add); }
         }
-        let all = window(pieces.iter().map(|(piece, _)| Ok(*piece)))?;
+        let all = window(WINDOW, pieces.iter().map(|(piece, _)| Ok(*piece)))?;
         assert_eq!(all, pieces.iter().map(|(p, _)| p.read + p.write).sum::<usize>());
         for bytes in [256, 300, 1000, all] {
             let arena = delivered(&library, &before)?;
             let stream = Stream::new(arena.device())?;
             let mut scratch = HostAllocation::new(&library, bytes, Tag::staging("test/push-finish"))?;
-            rewrite(&arena, &stream, &mut scratch, pieces.iter().copied().map(Ok), |add, raw, out| {
+            rewrite(&arena, &stream, &mut scratch, WINDOW, pieces.iter().copied().map(Ok), |add, raw, out| {
                 for (i, out) in out.iter_mut().enumerate() { *out = raw[i % raw.len()].wrapping_add(*add); }
                 Ok(())
             })?;
@@ -182,7 +168,7 @@ mod tests {
         let arena = delivered(&library, &before)?;
         let stream = Stream::new(arena.device())?;
         let mut short = HostAllocation::new(&library, 255, Tag::staging("test/push-finish"))?;
-        assert!(rewrite(&arena, &stream, &mut short, pieces[3..].iter().copied().map(Ok), |_, _, _| Ok(())).is_err());
+        assert!(rewrite(&arena, &stream, &mut short, WINDOW, pieces[3..].iter().copied().map(Ok), |_, _, _| Ok(())).is_err());
         Ok(())
     }
 
@@ -196,7 +182,7 @@ mod tests {
         let stream = Stream::new(arena.device())?;
         let pieces = (0..16).map(|i| Ok((Piece { at: 256 * i, read: 256, write: 256 }, i)));
         let mut scratch = HostAllocation::new(&library, 2 * BYTES, Tag::staging("test/push-finish"))?;
-        let error = rewrite(&arena, &stream, &mut scratch, pieces, |&i, _, out| {
+        let error = rewrite(&arena, &stream, &mut scratch, WINDOW, pieces, |&i, _, out| {
             out.fill(9);
             ensure!(i != 11, "piece {i} is bad");
             Ok(())
@@ -217,7 +203,7 @@ mod tests {
         // 16 pieces are two for each thread, so 3 and 12 are on different ones.
         let pieces = (0..16).map(|i| Ok((Piece { at: 256 * i, read: 256, write: 256 }, i)));
         let mut scratch = HostAllocation::new(&library, 2 * BYTES, Tag::staging("test/push-finish"))?;
-        let error = rewrite(&arena, &stream, &mut scratch, pieces, |&i, _, _| {
+        let error = rewrite(&arena, &stream, &mut scratch, WINDOW, pieces, |&i, _, _| {
             assert!(i != 3 && i != 12, "piece {i} panics");
             Ok(())
         }).unwrap_err();
@@ -226,48 +212,31 @@ mod tests {
         Ok(())
     }
 
-    /// The fixture copies nothing before a drain: when the call returns, every part has arrived, and the window is free.
+    /// Two streams of 8 parts with nothing to read, as signs are, and then one larger part: the parts of a stream go up
+    /// together, only the end of a window splits them, and the larger part goes alone.
     #[test]
-    fn scattered_parts_have_arrived_when_the_call_returns() -> Result<()> {
+    fn neighbours_go_up_as_one_copy_up_to_the_end_of_a_window() -> Result<()> {
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
-        let arena = delivered(&library, &vec![0; BYTES])?;
-        let stream = Stream::new(arena.device())?;
-        let mut scratch = HostAllocation::new(&library, 64, Tag::staging("test/push-finish"))?;
-        for round in 0..2u8 {
-            for (i, byte) in scratch.bytes_mut().iter_mut().enumerate() { *byte = 1 + round + (i / 32) as u8; }
-            // One part goes to two places, as the experts' shared input signs do.
-            let at = 1024 * usize::from(round);
-            let writes = [(at, 0), (at + 512, 0), (at + 256, 32)];
-            scatter(&stream, scratch.buffer, writes.iter().map(|&(at, from)| Ok((arena.buffer(at..at + 32)?, from))))?;
-            scratch.bytes_mut().fill(0xff);
-            let bytes = landed(&arena)?;
-            for (at, from) in writes { assert!(bytes[at..at + 32].iter().all(|&b| b == 1 + round + (from / 32) as u8)); }
+        let pieces = [0, 1024].into_iter().flat_map(|start| (0..8).map(move |i| (Piece { at: start + 32 * i, read: 0, write: 32 }, i as u8 + 1)))
+            .chain([(Piece { at: 2048, read: 0, write: 512 }, 9)]).collect::<Vec<_>>();
+        let mut want = vec![7; BYTES];
+        for (piece, value) in &pieces { want[piece.at..piece.at + piece.write].fill(*value); }
+        // 100 bytes are three parts: 3, 3, 2 + 1 of the next stream, 3, 3, 1.
+        for (most, copies) in [(100, 8), (256, 3), (WINDOW, 3)] {
+            let arena = delivered(&library, &vec![7; BYTES])?;
+            let stream = Stream::new(arena.device())?;
+            let bytes = window(most, pieces.iter().map(|(piece, _)| Ok(*piece)))?;
+            assert_eq!(bytes, most.clamp(512, 1024));
+            let mut scratch = HostAllocation::new(&library, 2 * bytes, Tag::staging("test/push-finish"))?;
+            let found = rewrite(&arena, &stream, &mut scratch, most, pieces.iter().copied().map(Ok), |&value, raw, out| {
+                assert!(raw.is_empty());
+                out.fill(value);
+                Ok(())
+            })?;
+            assert_eq!(found, copies, "at most {most} bytes");
+            assert!(landed(&arena)? == want);
         }
-        assert!(scatter(&stream, scratch.buffer, [Ok((arena.buffer(0..32)?, 33))].into_iter()).is_err());
-        Ok(())
-    }
-
-    /// A batch that fails after some of its copies were queued: they are done when the call returns with the error, so the
-    /// window can be filled again. The fixture copies at the drain, and would take the new bytes otherwise.
-    #[test]
-    fn a_half_queued_batch_is_drained_before_the_window_is_used_again() -> Result<()> {
-        let fixture = Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        let arena = delivered(&library, &vec![0; BYTES])?;
-        let stream = Stream::new(arena.device())?;
-        let mut scratch = HostAllocation::new(&library, 128, Tag::staging("test/push-finish"))?;
-        scratch.bytes_mut().fill(5);
-        let window = scratch.buffer;
-        let send = || scatter(&stream, window, (0..4).map(|i| Ok((arena.buffer(512 * i..512 * i + 32)?, 32 * i))));
-        fixture.fail_h2d_async_after(&library, 2)?;
-        assert!(send().is_err());
-        scratch.bytes_mut().fill(9);
-        stream.drain()?;
-        let bytes = landed(&arena)?;
-        assert_eq!([0, 512, 1024, 1536].map(|at| bytes[at]), [5, 5, 0, 0]);
-        send()?;
-        assert_eq!([0, 512, 1024, 1536].map(|at| landed(&arena).unwrap()[at + 31]), [9; 4]);
         Ok(())
     }
 }

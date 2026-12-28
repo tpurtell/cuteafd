@@ -320,7 +320,7 @@ impl Recipe {
             }
         }
         pinned = pinned
-            .max(push_finish::window(matrices.iter().flat_map(Matrix::pieces).map(|(piece, _)| Ok(piece)))?);
+            .max(push_finish::window(push_finish::WINDOW, matrices.iter().flat_map(Matrix::pieces).map(|(piece, _)| Ok(piece)))?);
         let mut recipe = Self {
             local: Vec::new(),
             fixes: Vec::new(),
@@ -333,7 +333,7 @@ impl Recipe {
             tail,
             pinned,
         };
-        recipe.pinned = pinned.max(push_finish::window(recipe.reordered().map(|piece| Ok(piece?.0)))?);
+        recipe.pinned = pinned.max(push_finish::window(push_finish::WINDOW, recipe.reordered().map(|piece| Ok(piece?.0)))?);
         if let Some(selected) = selected {
             recipe.select(view, layout, &encoded, selected)?;
         } else {
@@ -735,7 +735,7 @@ impl PushDestination for Receiver<'_, '_> {
             let tail = arena.validation();
             step(id, "core: decode matrices to BF16", recipe.matrices.iter().map(|e| 2 * e.rows * e.cols).sum(), || {
                 let matrices = recipe.matrices.iter().flat_map(Matrix::pieces).map(Ok);
-                push_finish::rewrite(arena, &stream, &mut scratch, matrices, |(e, rows), packed, out| {
+                push_finish::rewrite(arena, &stream, &mut scratch, push_finish::WINDOW, matrices, |(e, rows), packed, out| {
                     let scales = &tail[e.tail..];
                     match &e.rotated {
                         Some((decoder, signs)) => decoder.decode(
@@ -778,7 +778,7 @@ impl PushDestination for Receiver<'_, '_> {
             })?;
             let tiles = recipe.projections.iter().filter(|(p, _)| p.tile_transform != Transform::Planar);
             step(id, "core: order of the tiles", tiles.map(|(p, _)| p.tiles_bytes).sum(), || {
-                push_finish::rewrite(arena, &stream, &mut scratch, recipe.reordered(), |p, raw, out| {
+                push_finish::rewrite(arena, &stream, &mut scratch, push_finish::WINDOW, recipe.reordered(), |p, raw, out| {
                     if p.tile_transform != Transform::Plain8LaneOrder {
                         return raw.chunks_exact(p.tile_bytes).zip(out.chunks_exact_mut(p.tile_bytes))
                             .try_for_each(|(raw, tile)| Ok(stage_tile_words_into(p.marker, raw, tile)?));

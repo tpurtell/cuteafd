@@ -899,13 +899,6 @@ impl Fixture {
         Ok(())
     }
 
-    /// Fail one asynchronous upload after the given number of queued ones, also in the middle of a batch.
-    pub fn fail_h2d_async_after(&self, library: &NativeLibrary, successful: i32) -> Result<()> {
-        // SAFETY: this export belongs to the CPU-only fixture loaded above.
-        unsafe { library.lib.get::<unsafe extern "C" fn(i32)>(b"fixture_fail_h2d_async_after")?(successful); }
-        Ok(())
-    }
-
     pub fn configure_carveout(&self, library: &NativeLibrary, alloc_status: i32,
         free_fail_once: i32, bad_tail: bool) -> Result<()> {
         // SAFETY: this private CPU fixture export updates its carveout fault toggles.
