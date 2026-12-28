@@ -1353,10 +1353,10 @@ int cuteafd_embed_inject(const uint16_t *features, const uint32_t *indices, uint
 
 int cuteafd_sm_copy_regions(void *const *destinations, const void *const *sources,
     const uint64_t *bytes, uint32_t count, void *stream) {
-    if (!immediate_copies || extent_only || !destinations || !sources || !bytes ||
-        !stream || count < 1 || count > 64) return 1;
+    if (!immediate_copies || !destinations || !sources || !bytes || !stream || count < 1 || count > 64) return 1;
     for (uint32_t i = 0; i < count; ++i) {
         if (!destinations[i] || !sources[i]) return 1;
+        if (extent_only) continue;
         if (queued_experts) {
             if (enqueue((struct queued_op){ .stream = stream, .dst = destinations[i],
                 .src = sources[i], .bytes = (size_t)bytes[i], .rows = 1 })) return 1;
