@@ -22,6 +22,7 @@ pub mod draft;
 pub mod elastic_vmm;
 pub mod experts;
 pub mod fault;
+pub mod fitq2;
 pub mod fitq2_staging;
 pub mod fp8_linear;
 pub mod fp8_load_quant;
