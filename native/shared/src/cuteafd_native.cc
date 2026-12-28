@@ -2731,17 +2731,21 @@ extern "C" cuteafd_status_t cuteafd_copy_h2d_batch_async(
   }
 #if CUTEAFD_NATIVE_ENABLE_CUDA
 #if CUDART_VERSION >= 12080
-  cudaMemcpyAttributes attributes{};
-  attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
-  size_t attributes_index = 0;
-  cudaError_t err = cudaMemcpyBatchAsync(
-      destination_ptrs, srcs, bytes, count, &attributes, &attributes_index, 1,
-      reinterpret_cast<cudaStream_t>(cuda_stream));
-  if (err != cudaSuccess) {
-    return fail_cuda(CUTEAFD_STATUS_COPY_FAILED, "cudaMemcpyBatchAsync host-to-device failed",
-                     err);
+  // Longer lists never reach the batch call (CUTEAFD_H2D_BATCH_MAX_COPIES): ordered single copies.
+  if (count <= CUTEAFD_H2D_BATCH_MAX_COPIES) {
+    cudaMemcpyAttributes attributes{};
+    attributes.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+    size_t attributes_index = 0;
+    cudaError_t err = cudaMemcpyBatchAsync(
+        destination_ptrs, srcs, bytes, count, &attributes, &attributes_index, 1,
+        reinterpret_cast<cudaStream_t>(cuda_stream));
+    if (err != cudaSuccess) {
+      return fail_cuda(CUTEAFD_STATUS_COPY_FAILED, "cudaMemcpyBatchAsync host-to-device failed",
+                       err);
+    }
+    return ok();
   }
-#else
+#endif
   for (size_t index = 0; index < count; ++index) {
     cudaError_t err = cudaMemcpyAsync(
         destination_ptrs[index], srcs[index], bytes[index], cudaMemcpyHostToDevice,
@@ -2751,7 +2755,6 @@ extern "C" cuteafd_status_t cuteafd_copy_h2d_batch_async(
                        "cudaMemcpyAsync batched host-to-device fallback failed", err);
     }
   }
-#endif
 #else
   return fail(CUTEAFD_STATUS_CUDA_UNAVAILABLE,
               "CUDA batched host-to-device copy is unavailable in this build");

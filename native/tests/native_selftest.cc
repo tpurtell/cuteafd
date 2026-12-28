@@ -92,14 +92,16 @@ void test_small_and_large_h2d_batches() {
   if (status == CUTEAFD_STATUS_CUDA_UNAVAILABLE) return;
   assert(status == CUTEAFD_STATUS_OK);
 
-  constexpr size_t kMax = 13;
+  // 13 is past the stack arrays; 17 and 40 are past CUTEAFD_H2D_BATCH_MAX_COPIES (single copies).
+  constexpr size_t kMax = 40;
   cuteafd_host_buffer_t src{};
   cuteafd_device_buffer_t dst{};
   assert(cuteafd_alloc_host_buffer(kMax, &src, CUTEAFD_MEMORY_KIND_WORKSPACE, "selftest") == CUTEAFD_STATUS_OK);
   assert(cuteafd_alloc_device_buffer(kMax, &dst, CUTEAFD_MEMORY_KIND_WORKSPACE, "selftest") == CUTEAFD_STATUS_OK);
   auto* input = static_cast<unsigned char*>(src.ptr);
   for (size_t i = 0; i < kMax; ++i) input[i] = static_cast<unsigned char>(i + 1);
-  for (size_t count : {size_t{1}, size_t{12}, kMax}) {
+  for (size_t count : {size_t{1}, size_t{12}, size_t{13}, size_t{CUTEAFD_H2D_BATCH_MAX_COPIES},
+                       size_t{CUTEAFD_H2D_BATCH_MAX_COPIES + 1}, kMax}) {
     cuteafd_device_buffer_t destinations[kMax];
     const void* sources[kMax];
     size_t sizes[kMax];

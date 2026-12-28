@@ -341,7 +341,8 @@ impl<'a> CudaCopyEngine<'a> {
             if let Some(runtime) = &self.runtime {
                 // SAFETY: the entire batch was validated, grouped by device,
                 // and its staging arrays stay live through this submission.
-                unsafe { runtime.memcpy_batch_async(&self.batch_dsts, &self.batch_srcs, &self.batch_sizes, state.raw)?; }
+                let kind = if d2h { cuteafd_ffi::CopyKind::DeviceToHost } else { cuteafd_ffi::CopyKind::HostToDevice };
+                unsafe { runtime.memcpy_batch_async(kind, &self.batch_dsts, &self.batch_srcs, &self.batch_sizes, state.raw)?; }
                 self.submissions += 1;
             }
         }
