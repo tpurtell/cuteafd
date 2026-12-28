@@ -170,7 +170,7 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         ("glm54", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, false),
         ("hy4", 64, 0, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
         ("hy4", 64, 0, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, true),
-        ("hy4", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedInMark, false),
+        ("hy4", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, false),
         ("hy4_flash", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, false),
         ("inkling2", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("inkling2_mini", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
@@ -180,7 +180,7 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         ("ling33", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
         ("mimo_v2", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
         ("minimax_m3", 64, 0, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
-        ("minimax_m3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedInMark, false),
+        ("minimax_m3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, false),
         ("muse_glimmer", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
         ("muse_spark", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
         ("nemochonk", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
@@ -292,7 +292,7 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
     assert!(validate_family_kv_tier_spec(&ok_spec, base_layout).is_ok());
 
     let mut bms_layout = base_layout;
-    bms_layout.open_page = OpenPageRows::SealedOnly;
+    bms_layout.open_page = OpenPageRows::NotCarried;
     assert!(validate_family_kv_tier_spec(&ok_spec, bms_layout).is_err());
 
     let mut custom_sched_spec = ok_spec;

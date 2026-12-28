@@ -5155,16 +5155,21 @@ fn kv_tier_shared_cuda_host_vault_uniform_parity_unqualified_work_and_fail_close
         assert_eq!(rt.coordinator().vaulted_snapshots().len(), 1);
         family.zero_all()?;
 
+        // Query a continuation prompt (> 128 captured tokens) so exact-whole-prompt `After`
+        // gating does not mask the PrefixIdentity check below.
+        let mut query = tokens.clone();
+        query.extend_from_slice(&[99, 100]);
+
         // Prefix-identity mismatch MUST NOT match!
         let wrong_id = PrefixIdentity::new("other_format_v1", KvRecords::Native);
-        assert!(rt.match_vaulted_prefix(&tokens, &[], true, &wrong_id, None).is_none());
+        assert!(rt.match_vaulted_prefix(&query, &[], true, &wrong_id, None).is_none());
 
         // Matching identity restores byte-exact KV on BOTH Uniform and Parity pools!
         let hit = rt
-            .match_vaulted_prefix(&tokens, &[], true, &family.record_format(), None)
+            .match_vaulted_prefix(&query, &[], true, &family.record_format(), None)
             .expect("vaulted snapshot must match exact PrefixIdentity");
         let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), PAGE_ROWS);
-        let lease = reserve.lease(tokens.len(), 16, 1, 256).unwrap();
+        let lease = reserve.lease(query.len(), 16, 1, 256).unwrap();
         let (conv_id, card_pages) = match rt.begin_vaulted_restore(
             &mut cache,
             &family,
@@ -5188,7 +5193,13 @@ fn kv_tier_shared_cuda_host_vault_uniform_parity_unqualified_work_and_fail_close
             }
         }
         assert!(restored_ok, "CudaPrefixHostVault restore must complete cleanly (parity={parity})");
-        for (unit_idx, &page) in card_pages.iter().enumerate() {
+        let restored_units = tokens.len() / PAGE_ROWS;
+        assert!(
+            card_pages.len() >= restored_units,
+            "restored lease must hold at least {restored_units} prefix pages (got {})",
+            card_pages.len()
+        );
+        for (unit_idx, &page) in card_pages[..restored_units].iter().enumerate() {
             let (got_lat, got_idx) = family.read_page(page)?;
             let slice = &tokens[unit_idx * PAGE_ROWS..(unit_idx + 1) * PAGE_ROWS];
             for (pos, &tok) in slice.iter().enumerate() {

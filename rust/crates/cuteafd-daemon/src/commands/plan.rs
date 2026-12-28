@@ -10083,7 +10083,7 @@ mod tests {
 
         // `hy4` BMS + `--kv-tier host-ddr5`: fails closed.
         let mut hy4_bms = parse(&["--kv-tier", "host-ddr5"]);
-        hy4_bms.kv.mla = cuteafd_core::MlaKvLayout::BmsI4;
+        hy4_bms.kv.mla = cuteafd_core::MlaKvLayout::I4m;
         assert!(validate_plan_kv_tier(&hy4_bms, "hy4").is_err());
 
         // `minimax_m3` non-BMS with SPECULATOR=off: succeeds; with dSpark drafter: fails closed.
