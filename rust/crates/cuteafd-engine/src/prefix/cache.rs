@@ -1741,9 +1741,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.build_evictable_snapshot(id, &freeable)
     }
 
-    /// Select the oldest retained snapshot strictly within the `kind` bank (`Prompt` or `Turn`)
-    /// matching `prepare_capture`'s per-bank eviction order, so pre-capture KV tiering vaults the
-    /// exact bank victim that `capture_media` would otherwise drop.
+    /// Select the oldest freeable retained snapshot strictly within the `kind` bank (`Prompt` or
+    /// `Turn`) matching `prepare_capture`'s per-bank eviction order while skipping snapshots whose
+    /// pages are all pinned by active requests, so pre-capture KV tiering vaults a freeable victim
+    /// in the target bank rather than a pinned one (Review #5389 #1).
     pub fn freeing_victim_snapshot_in_bank(
         &self,
         kind: SnapshotKind,
@@ -1753,7 +1754,11 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let id = victim(
             self.entries
                 .iter()
-                .filter(|(&id, e)| Some(id) != keep && e.kind == kind)
+                .filter(|(&id, e)| {
+                    Some(id) != keep
+                        && e.kind == kind
+                        && e.pages.iter().chain(e.mark_pages()).any(|p| freeable.contains(p))
+                })
                 .map(|(&id, e)| (id, e.kind, e.last_use)),
         )?;
         self.build_evictable_snapshot(id, &freeable)
@@ -1860,12 +1865,26 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                     quarantined = true;
                 }
                 if let Some(mark) = entry.mark {
-                    let mark_bad = match &mark {
-                        Mark::Pages(mp) => mp.iter().any(|p| bad.contains(p)),
-                        Mark::Slot(_) => false,
-                    };
-                    if mark_bad || self.give_back(family, Some(mark)).is_err() {
-                        quarantined = true;
+                    match mark {
+                        Mark::Slot(slot) => {
+                            if self.give_back(family, Some(Mark::Slot(slot))).is_err() {
+                                quarantined = true;
+                            }
+                        }
+                        // Review #5389 #5: never short-circuit releasing healthy mark pages when
+                        // a `Mark::Pages` set contains a mix of quarantined and healthy pages —
+                        // release every non-quarantined mark page back to the pool and retain
+                        // ONLY the quarantined mark pages permanently referenced.
+                        Mark::Pages(mp) => {
+                            let safe_mark: Vec<u32> =
+                                mp.iter().copied().filter(|p| !bad.contains(p)).collect();
+                            if safe_mark.len() < mp.len() {
+                                quarantined = true;
+                            }
+                            if !safe_mark.is_empty() && self.release(family, &safe_mark).is_err() {
+                                quarantined = true;
+                            }
+                        }
                     }
                 }
                 if quarantined {

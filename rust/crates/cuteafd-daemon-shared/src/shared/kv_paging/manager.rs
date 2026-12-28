@@ -457,8 +457,8 @@ impl KvTierCoordinator {
     }
 
     /// Pre-pins a vaulted snapshot against `drop_lru_vault_snapshot` while making card room for
-    /// its restore (Review #5381 I11/I13). Returns `Ok(true)` if newly pinned by this call,
-    /// `Ok(false)` if the snapshot does not exist or is already pinned by another restore.
+    /// its restore (Review #5381 I11/I13). Returns `true` if newly pinned by this call, `false`
+    /// if the snapshot does not exist or is already pinned by another restore.
     pub fn try_pin_vaulted_snapshot(&mut self, snapshot_id: u64) -> bool {
         let Some(snap) = self.vaulted.get_mut(&snapshot_id) else {
             return false;

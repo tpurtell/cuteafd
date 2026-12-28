@@ -488,6 +488,10 @@ pub struct KvTierServingStats {
     pub restoring_conversations: usize,
     pub pending_cleanup: usize,
     pub unreleased_vault_slots: usize,
+    /// Monotonic count of detached unreleased vault slots abandoned after exhausting bounded
+    /// retries (Review #5389 #2); whenever incremented, the offending tier is also marked Down
+    /// so leaked vault capacity is both observable and bounded.
+    pub abandoned_vault_slots: u64,
     pub quarantined_frames: usize,
     pub quarantined_buffers: usize,
     pub accounting: ExclusiveAccounting,
@@ -519,6 +523,8 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     quarantined_state_slots: BTreeSet<i32>,
     /// Bounded retry counter per detached unreleased vault slot `(tier, vault_id, slot, gen)`.
     unreleased_slot_retries: BTreeMap<(BackingTier, u32, u32, u64), u32>,
+    /// Monotonic count of detached unreleased vault slots abandoned after `MAX_UNRELEASED_SLOT_RETRIES`.
+    abandoned_vault_slots: u64,
     max_poll_rounds_per_step: usize,
     next_conversation_id: u64,
     next_step_id: u64,
@@ -576,6 +582,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             pending_slot_releases: BTreeMap::new(),
             quarantined_state_slots: BTreeSet::new(),
             unreleased_slot_retries: BTreeMap::new(),
+            abandoned_vault_slots: 0,
             max_poll_rounds_per_step: 8,
             next_conversation_id: 1,
             next_step_id: 1,
@@ -665,6 +672,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.pending_slot_releases.len() + self.quarantined_state_slots.len()
     }
 
+    /// Monotonic count of detached unreleased vault slots abandoned after exhausting bounded
+    /// release retries (Review #5389 #2).
+    pub fn abandoned_vault_slots(&self) -> u64 {
+        self.abandoned_vault_slots
+    }
+
     pub fn stats_snapshot(&self) -> KvTierServingStats {
         let primary_tier = self.primary.backing_tier();
         let fallback_tier = self.fallback.as_ref().map(|f| f.backing_tier());
@@ -679,6 +692,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             restoring_conversations: self.coordinator.active_restore_ids().len(),
             pending_cleanup: self.coordinator.pending_cleanup_count(),
             unreleased_vault_slots: self.coordinator.unreleased_vault_slot_count(),
+            abandoned_vault_slots: self.abandoned_vault_slots,
             quarantined_frames: self.coordinator.fences().quarantined_frame_count(),
             quarantined_buffers: self.coordinator.fences().quarantined_buffer_count(),
             accounting: self.coordinator.accounting(),
@@ -703,6 +717,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             "restoring_conversations": snap.restoring_conversations,
             "pending_cleanup": snap.pending_cleanup,
             "unreleased_vault_slots": snap.unreleased_vault_slots,
+            "abandoned_vault_slots": snap.abandoned_vault_slots,
             "quarantined_frames": snap.quarantined_frames,
             "quarantined_buffers": snap.quarantined_buffers,
             "accounting": {
@@ -1248,7 +1263,6 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         sampled: bool,
         identity: &PrefixIdentity,
         compatible: Option<&dyn Fn(&M, usize) -> bool>,
-        mark_bytes: usize,
     ) -> Option<VaultedPrefixMatch> {
         if tokens.is_empty() {
             return None;
@@ -1272,9 +1286,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             if &meta.identity != identity {
                 continue;
             }
-            // Review #5381 I7: reject any mark-bearing family snapshot (including entries whose
-            // mark was dropped/reaped) because pages alone cannot synthesize exact positional marks.
-            if mark_bytes > 0 || meta.requires_positional_mark {
+            // Review #5381 I7 / Review #5389 #3: `requires_positional_mark` is populated from
+            // `layout.mark_bytes > 0` at snapshot capture time (even if the device mark slot was
+            // later dropped/reaped), so mark-bearing snapshots fail closed until vaulted mark
+            // payloads are implemented, without unnecessarily rejecting mark-less snapshots.
+            if meta.requires_positional_mark {
                 continue;
             }
             if exact_whole_prompt && !meta.after.serves(sampled) {
@@ -1666,6 +1682,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     .filter(|u| u.tier == tier && u.conversation_id.is_none())
                     .map(|u| (u.vault_id, u.slot, u.generation))
                     .collect();
+                let mut abandoned_reason: Option<String> = None;
                 for (vid, slot, gen) in detached_before {
                     let key = (tier, vid, slot, gen);
                     if !still_detached.contains(&(vid, slot, gen)) {
@@ -1674,19 +1691,36 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         let count = self.unreleased_slot_retries.entry(key).or_insert(0);
                         *count += 1;
                         if *count >= MAX_UNRELEASED_SLOT_RETRIES {
-                            tracing::error!(
-                                tier = tier.label(),
-                                vault_id = vid,
-                                slot,
-                                generation = gen,
-                                retries = *count,
-                                "abandoning permanently wedged detached unreleased vault slot after bounded retries"
-                            );
-                            self.coordinator
-                                .abandon_detached_unreleased_slot(tier, vid, slot, gen);
+                            if self
+                                .coordinator
+                                .abandon_detached_unreleased_slot(tier, vid, slot, gen)
+                            {
+                                self.abandoned_vault_slots =
+                                    self.abandoned_vault_slots.saturating_add(1);
+                                tracing::error!(
+                                    tier = tier.label(),
+                                    vault_id = vid,
+                                    slot,
+                                    generation = gen,
+                                    retries = *count,
+                                    abandoned_vault_slots = self.abandoned_vault_slots,
+                                    "abandoning permanently wedged detached unreleased vault slot after bounded retries; marking tier Down to bound leaked vault capacity"
+                                );
+                                if abandoned_reason.is_none() {
+                                    abandoned_reason = Some(format!(
+                                        "permanently wedged vault slot ({vid}:{slot}:{gen}) abandoned after {MAX_UNRELEASED_SLOT_RETRIES} failed release retries"
+                                    ));
+                                }
+                            }
                             self.unreleased_slot_retries.remove(&key);
                         }
                     }
+                }
+                // Review #5389 #2: bound further leaked vault capacity by marking the offending
+                // tier quiescently Down once any detached vault slot is permanently abandoned.
+                if let Some(reason) = abandoned_reason {
+                    let _ =
+                        self.handle_tier_failure(cache, family, tier, true, &reason, &[], &[]);
                 }
             }
         }

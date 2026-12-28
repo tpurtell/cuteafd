@@ -3685,7 +3685,7 @@ fn kv_tier_cleanup_drained_outside_poll_and_step_and_eviction_error_preserve_slo
     let query_t1 = vec![11u32; 72];
     assert!(
         runtime
-            .match_vaulted_prefix(&query_t1, &[], true, &identity, None, 0)
+            .match_vaulted_prefix(&query_t1, &[], true, &identity, None)
             .is_some(),
         "I12: snap1 must remain matchable with intact metadata after DrainedClean cancel"
     );
@@ -3705,7 +3705,7 @@ fn kv_tier_cleanup_drained_outside_poll_and_step_and_eviction_error_preserve_slo
     let query_nometa = vec![99u32; 72];
     assert!(
         runtime
-            .match_vaulted_prefix(&query_nometa, &[], true, &identity, None, 0)
+            .match_vaulted_prefix(&query_nometa, &[], true, &identity, None)
             .is_none(),
         "I12: match_vaulted_prefix must fail closed when metadata is absent"
     );
@@ -3924,6 +3924,8 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
         true,
         Some(Arc::clone(&dev_mem)),
     )?)));
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let telemetry_for_builder = Arc::clone(&telemetry);
 
     let backend = KvTierServingBackend {
         library: &library,
@@ -3936,7 +3938,7 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
         profile: RefCell::new([0.0; 2]),
         runtime_builder: Box::new(move |_, _, _| {
             let v = vault_cell.borrow_mut().take().expect("vault");
-            Ok(Some(KvTierRuntime::new(
+            let runtime = KvTierRuntime::new(
                 KvTierConfig {
                     mode: KvTierMode::HostDdr5,
                     native_unit_rows: PAGE_ROWS as u16,
@@ -3950,7 +3952,9 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
                 WakeSignal::new(),
                 Arc::new(tokio::sync::Notify::new()),
                 Arc::new(AtomicBool::new(false)),
-            )?))
+            )?
+            .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+            Ok(Some(runtime))
         }),
         build_calls: Arc::new(AtomicUsize::new(0)),
         verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
@@ -3965,13 +3969,16 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
     let prompt_a = make_prompt(91, 64);
     let prompt_b = make_prompt(92, 128); // vaults A to 1-slot vault
     let prompt_c = make_prompt(93, 128); // forces vault LRU drop of A -> wedged `unreleased_vault_slots`!
-    let prompt_d = make_prompt(94, 64);
+    // Follow-up short prompts (1 `poll_and_step` per prompt) guarantee >= MAX_UNRELEASED_SLOT_RETRIES
+    // (16) retry ticks so the wedged slot is bounded-abandoned, recorded in `abandoned_vault_slots`,
+    // and marks the tier Down!
+    let followups: Vec<String> = (0u8..20).map(|i| make_prompt(94 + i, 64)).collect();
 
     let started = std::time::Instant::now();
     std::thread::scope(|scope| {
         let mut rx = rx;
         let client = scope.spawn(move || {
-            for p in [&prompt_a, &prompt_b, &prompt_c, &prompt_d] {
+            for p in [&prompt_a, &prompt_b, &prompt_c].into_iter().chain(followups.iter()) {
                 let (req, ev) = native_request(p, 1);
                 tx.blocking_send(req).unwrap();
                 let o = collect_request(ev);
@@ -4009,6 +4016,30 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
         started.elapsed() < Duration::from_secs(5),
         "I16: wedged unreleased_vault_slots must NOT hang shutdown (elapsed {:?})",
         started.elapsed()
+    );
+    let fin = telemetry.lock().unwrap().clone();
+    assert!(
+        fin.abandoned_vault_slots >= 1,
+        "Review #5389 #2: abandoned_vault_slots counter must increment when wedged slot is abandoned (got {})",
+        fin.abandoned_vault_slots
+    );
+    assert!(
+        !fin.primary_active,
+        "Review #5389 #2: offending vault tier must be marked Down to bound leaked vault capacity"
+    );
+    assert_eq!(
+        fin.unreleased_vault_slots, 0,
+        "wedged detached slot must be removed after bounded retries"
+    );
+    let stats_abandoned = stats
+        .lock()
+        .unwrap()
+        .pointer("/kv_tier/abandoned_vault_slots")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert!(
+        stats_abandoned >= 1,
+        "Review #5389 #2: /v1/stats kv_tier.abandoned_vault_slots must surface leaked-slot count"
     );
     Ok(())
 }
@@ -4063,6 +4094,7 @@ fn kv_tier_non_quiescent_scheduler_shutdown_returns_error_and_quarantines_owners
     struct DropTrackedBackend<'a> {
         inner: KvTierServingBackend<'a>,
         family_drops: Arc<AtomicUsize>,
+        elastic_shutdown_calls: Arc<AtomicUsize>,
     }
     impl<'a> Backend<'a> for DropTrackedBackend<'a> {
         type Placement = ServingPlacement;
@@ -4143,6 +4175,14 @@ fn kv_tier_non_quiescent_scheduler_shutdown_returns_error_and_quarantines_owners
         fn accept(&self, v: &mut [Verified<'_, ServingPlacement, NoopDraft, ()>], s: bool) -> anyhow::Result<()> {
             self.inner.accept(v, s)
         }
+        fn shutdown_elastic_vmm(
+            &self,
+            _cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+            _family: &Self::Prefix,
+        ) -> anyhow::Result<()> {
+            self.elastic_shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
     }
 
     let fixture = Fixture::build_for_tests()?;
@@ -4161,6 +4201,7 @@ fn kv_tier_non_quiescent_scheduler_shutdown_returns_error_and_quarantines_owners
     ];
     let vault_drops = Arc::new(AtomicUsize::new(0));
     let family_drops = Arc::new(AtomicUsize::new(0));
+    let elastic_shutdown_calls = Arc::new(AtomicUsize::new(0));
     let vault_cell = RefCell::new(Some(DropTrackedVault {
         inner: HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?,
         drops: Arc::clone(&vault_drops),
@@ -4209,6 +4250,7 @@ fn kv_tier_non_quiescent_scheduler_shutdown_returns_error_and_quarantines_owners
             on_decode_step: None,
         },
         family_drops: Arc::clone(&family_drops),
+        elastic_shutdown_calls: Arc::clone(&elastic_shutdown_calls),
     };
 
     let (tx, mut rx) = mpsc::channel(4);
@@ -4239,6 +4281,11 @@ fn kv_tier_non_quiescent_scheduler_shutdown_returns_error_and_quarantines_owners
     )
     .expect_err("I15: non-quiescent KV tier shutdown MUST return Err");
     assert!(err.to_string().contains("non-quiescent"), "{err:#}");
+    assert_eq!(
+        elastic_shutdown_calls.load(Ordering::SeqCst),
+        0,
+        "Review #5389 #6: shutdown_elastic_vmm MUST be skipped when KV tier shutdown is non-quiescent"
+    );
     assert_eq!(
         family_drops.load(Ordering::SeqCst),
         0,
@@ -4332,5 +4379,149 @@ fn kv_tier_parity_pool_per_half_shortage_triggers_eviction() -> anyhow::Result<(
         1,
         "I1: exactly 1 even-page snapshot vaulted to satisfy [2, 1]"
     );
+    Ok(())
+}
+
+/// Review #5389 #4: `FrameQuarantined` decode isolation via `retire_quarantined_request` MUST
+/// return every healthy page of the isolated request to `PrefixCache`'s free list while keeping
+/// every quarantined page permanently pinned (`refs >= 1`, never recycled) and recording the
+/// state slot as permanently quarantined! Also verifies failed `cancel()` fails closed.
+#[test]
+fn kv_tier_frame_quarantined_decode_isolation_releases_healthy_pages_and_pins_bad_frame()
+-> anyhow::Result<()> {
+    let pool_pages = 5;
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+    let family = SimulatedKvFamily::new(pool_pages, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+    let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            mark_slots: 0,
+            keep_logits: true,
+            min_tokens: 64,
+        },
+        None,
+    )?;
+    let layouts = [
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?;
+    let mut runtime = KvTierRuntime::new(
+        KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: PAGE_ROWS as u16,
+            max_restore_units_per_step: 2,
+            max_evict_units_per_step: 2,
+        },
+        Box::new(vault),
+        None,
+        Box::new(DualBankMapper::new(0, 0)),
+        None,
+        WakeSignal::new(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    )?;
+
+    // Admit a 3-page request (`[p0, p1, p2]`) at state slot 2 (2 free pages remain).
+    let admitted = cache.admit_cold(&family, 192, 192, |pages| ServingPlacement {
+        len: 192,
+        slot: 2,
+        pages,
+        verified_tokens: vec![7u32; 192],
+    })?;
+    let placement = admitted.placement;
+    assert_eq!(placement.pages.len(), 3);
+    assert_eq!(cache.pool().free(), pool_pages - 3);
+
+    // Quarantine ONLY `p0` (leaving `p1` and `p2` healthy!).
+    let p0 = placement.pages[0];
+    let p1 = placement.pages[1];
+    let p2 = placement.pages[2];
+    let g0 = u64::from(cache.pool().generation(p0));
+    runtime
+        .coordinator_mut()
+        .fences_mut()
+        .quarantine_permanently(&[(p0, g0)], &[]);
+
+    // `pin_gpu_step` MUST reject with `FrameQuarantined { frame: p0 }`.
+    let frames: Vec<(u32, u64)> = placement
+        .pages
+        .iter()
+        .map(|&p| (p, u64::from(cache.pool().generation(p))))
+        .collect();
+    assert!(matches!(
+        runtime.pin_gpu_step(0, frames),
+        Err(KvPagingError::FrameQuarantined { frame, .. }) if frame == p0
+    ));
+
+    // Isolate the request via `retire_quarantined_request`: healthy pages `p1, p2` MUST return
+    // cleanly to `cache.pool().free()`, while `p0` MUST stay permanently pinned (`refs == 1`)!
+    let cancelled = std::cell::Cell::new(false);
+    crate::shared::qwen::scheduler::retire_quarantined_request(
+        &family,
+        &mut cache,
+        &mut runtime,
+        &placement,
+        "test-qwen",
+        || {
+            cancelled.set(true);
+            Ok(())
+        },
+    );
+    assert!(cancelled.get(), "cancel callback must run before releasing healthy pages");
+    assert_eq!(
+        cache.pool().refs(p0),
+        1,
+        "Review #5389 #4: quarantined page p0 must stay permanently pinned even as sole holder"
+    );
+    assert_eq!(
+        cache.pool().refs(p1),
+        0,
+        "Review #5389 #4: healthy page p1 must return to free list"
+    );
+    assert_eq!(
+        cache.pool().refs(p2),
+        0,
+        "Review #5389 #4: healthy page p2 must return to free list"
+    );
+    assert_eq!(
+        cache.pool().free(),
+        pool_pages - 1,
+        "Review #5389 #4: every healthy page returned, only quarantined p0 retained"
+    );
+    assert_eq!(runtime.quarantined_state_slot_count(), 1);
+    assert_eq!(runtime.unavailable_state_slot_count(), 1);
+
+    // Verify failed `cancel()` fails closed: retains ALL pages (healthy + quarantined) and
+    // records the state slot quarantined!
+    let admitted2 = cache.admit_cold(&family, 128, 128, |pages| ServingPlacement {
+        len: 128,
+        slot: 3,
+        pages,
+        verified_tokens: vec![9u32; 128],
+    })?;
+    let p_keep0 = admitted2.placement.pages[0];
+    let p_keep1 = admitted2.placement.pages[1];
+    let g_keep0 = u64::from(cache.pool().generation(p_keep0));
+    runtime
+        .coordinator_mut()
+        .fences_mut()
+        .quarantine_permanently(&[(p_keep0, g_keep0)], &[]);
+    crate::shared::qwen::scheduler::retire_quarantined_request(
+        &family,
+        &mut cache,
+        &mut runtime,
+        &admitted2.placement,
+        "test-qwen",
+        || anyhow::bail!("injected cancel failure"),
+    );
+    assert_eq!(cache.pool().refs(p_keep0), 1);
+    assert_eq!(
+        cache.pool().refs(p_keep1),
+        1,
+        "failed cancel must fail closed and retain even healthy pages"
+    );
+    assert_eq!(runtime.quarantined_state_slot_count(), 2);
     Ok(())
 }

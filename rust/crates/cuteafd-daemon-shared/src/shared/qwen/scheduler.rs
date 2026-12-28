@@ -744,6 +744,65 @@ fn release_failed<P: Placement, M: Clone + Default, F: PrefixFamily<M, Placement
     Ok(())
 }
 
+/// Retires an active decode request isolated by `KvPagingError::FrameQuarantined` (Review #5389 #4):
+/// cancels backend replay state, drains the family before touching pool pages, releases ONLY the
+/// request's non-quarantined (healthy) pages back to `PrefixCache` (retaining every quarantined
+/// page permanently pinned in `pool` even if this request was its sole remaining reference), and
+/// records the state slot as permanently quarantined on `tier`.
+pub(crate) fn retire_quarantined_request<
+    P: Placement,
+    M: Clone + Default,
+    F: PrefixFamily<M, Placement = P>,
+>(
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'_>, M>,
+    tier: &mut crate::shared::kv_paging::KvTierRuntime<'_, HostCopyEngine<'_>, M>,
+    placement: &P,
+    family_name: &str,
+    cancel: impl FnOnce() -> Result<()>,
+) {
+    tier.record_quarantined_state_slot(placement.slot());
+    if let Err(error) = cancel() {
+        tracing::error!(
+            %error,
+            family = family_name,
+            slot = placement.slot(),
+            "cancel failed during FrameQuarantined isolation; retaining all sequence units and state slot"
+        );
+        return;
+    }
+    if let Err(error) = family.drain() {
+        tracing::error!(
+            %error,
+            family = family_name,
+            slot = placement.slot(),
+            "drain failed during FrameQuarantined isolation; retaining all sequence units and state slot"
+        );
+        return;
+    }
+    let healthy_pages: Vec<u32> = placement
+        .units()
+        .iter()
+        .copied()
+        .filter(|&p| {
+            !tier
+                .coordinator()
+                .fences()
+                .is_quarantined(p, u64::from(cache.pool().generation(p)))
+        })
+        .collect();
+    if !healthy_pages.is_empty() {
+        if let Err(error) = cache.release(family, &healthy_pages) {
+            tracing::error!(
+                %error,
+                family = family_name,
+                slot = placement.slot(),
+                "releasing healthy units of quarantined sequence failed"
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default, serde::Serialize)]
 struct VerifyBucket {
     steps: u64,
@@ -2646,7 +2705,6 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         true,
                         &identity,
                         filter_fn,
-                        cache.layout().mark_bytes,
                     )
                 };
                 if let Some(vhit) = vault_hit.filter(|h| h.resume > device_resume) {
@@ -3334,14 +3392,21 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 .any(|&p| tier.coordinator().fences().is_quarantined(p, u64::from(cache.pool().generation(p))));
                             if references_bad {
                                 let mut bad = active.remove(idx);
+                                cache.note_unmarked_turn(UnmarkedTurn::DecodeError, bad.generated);
                                 if let Some(shared) = shared.as_mut() { shared.release(bad.ticket.id()); }
                                 let _ = bad.job.events.send(Err(NativeFailure::Worker(format!(
                                     "KV tier frame ({frame}, gen={frame_gen}) permanently quarantined"
                                 ))));
                                 accepted_events.retire(&bad.job.events);
                                 crate::shared::serve::retire(&mut bad.ticket, bad.generated, &mut requests, &mut generated_total);
-                                let _ = engine.cancel(&bad.placement);
-                                tier.record_quarantined_state_slot(bad.placement.slot());
+                                retire_quarantined_request(
+                                    family,
+                                    cache,
+                                    tier,
+                                    &bad.placement,
+                                    geometry.family,
+                                    || engine.cancel(&bad.placement),
+                                );
                                 removed_any = true;
                             }
                         }
@@ -3486,8 +3551,16 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             tracing::error!(error = %format!("{error:#}"), "kv_tier shutdown failed");
         }
         let non_quiescent_kv_tier = kv_tier_shutdown.is_err();
-        let shutdown_result = engine.shutdown_elastic_vmm(cache, family);
-        (run_result.and(shutdown_result).and(kv_tier_shutdown), non_quiescent_kv_tier)
+        let combined = if non_quiescent_kv_tier {
+            // Review #5389 #6: skip `shutdown_elastic_vmm` when KV tier DMA failed to quiesce so
+            // elastic VMM does not tear down or unmap device memory while unproven DMA may still
+            // target it.
+            run_result.and(kv_tier_shutdown)
+        } else {
+            let shutdown_result = engine.shutdown_elastic_vmm(cache, family);
+            run_result.and(shutdown_result)
+        };
+        (combined, non_quiescent_kv_tier)
     };
     if non_quiescent_kv_tier {
         // Review #5381 I15: unproven DMA may still target KV pages or vault buffers; prevent

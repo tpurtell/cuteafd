@@ -3516,3 +3516,134 @@ fn peek_compatible_identity_requires_mark_after_drop_bank_victim_and_unlink_quar
         "unlinked quarantined snapshots must never match future lookups"
     );
 }
+
+/// Review #5389 #1 + #5:
+/// - #1: `freeing_victim_snapshot_in_bank` skips a bank entry whose pages are ALL pinned by live
+///   requests in favor of a freeable (newer) entry in the same bank, and returns `None` if every
+///   entry in the target bank is fully pinned.
+/// - #5: `unlink_snapshots_referencing_pages` with a mixed (healthy + quarantined) `Mark::Pages`
+///   set releases all healthy KV pages AND all healthy mark pages back to the pool free list while
+///   keeping ONLY the quarantined mark page permanently allocated (`refs >= 1`).
+#[test]
+fn bank_victim_skips_pinned_entry_and_unlink_releases_healthy_mark_pages() {
+    // Part 1 (Review #5389 #1): pinned older Turn is skipped in favor of freeable newer Turn.
+    {
+        let fake = Fake::new(32, 4, 8);
+        let mut pc = cache(&fake, 8, 0);
+
+        let turn_a = seq(800, 2 * ROWS);
+        let mut pa = pc
+            .admit(&fake, &turn_a, turn_a.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let la = fake.forward(&mut pa, &turn_a).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Turn, &turn_a, &pa, After::from_logits(&la, false))
+            .unwrap());
+        // Keep `pa` pinned (do NOT release `pa.pages` yet!) so older Turn A has ZERO freeable pages.
+
+        pc.tick();
+        let turn_b = seq(900, 2 * ROWS);
+        let mut pb = pc
+            .admit(&fake, &turn_b, turn_b.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let lb = fake.forward(&mut pb, &turn_b).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Turn, &turn_b, &pb, After::from_logits(&lb, false))
+            .unwrap());
+        // Release `pb` so newer Turn B's pages are freeable snapshot-only pages!
+        pc.release(&fake, &pb.pages).unwrap();
+
+        let chosen = pc
+            .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+            .expect("must select freeable newer Turn B when older Turn A is pinned");
+        assert_eq!(
+            chosen.tokens, turn_b,
+            "Review #5389 #1: bank victim must skip pinned older Turn A and pick freeable Turn B"
+        );
+        assert!(
+            !chosen.snapshot_only_pages.is_empty(),
+            "chosen bank victim must actually free pages"
+        );
+
+        // If Turn B is ALSO pinned, no entry in Turn bank is freeable -> must return None!
+        pc.retain_pages_for_dma(&chosen.pages).unwrap();
+        assert!(
+            pc.freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+                .is_none(),
+            "Review #5389 #1: must return None when every entry in target bank is pinned"
+        );
+        pc.release_dma_pages(&fake, &chosen.pages).unwrap();
+        pc.release(&fake, &pa.pages).unwrap();
+        pc.clear(&fake).unwrap();
+    }
+
+    // Part 2 (Review #5389 #5): mixed healthy + quarantined `Mark::Pages` set releases EVERY
+    // healthy KV page and EVERY healthy mark page back to `pool().free()`, retaining ONLY the
+    // quarantined mark page!
+    {
+        let fake = Fake::pooled(32, 4);
+        let mut pc = cache(&fake, 8, 0);
+        assert!(MARK_PAGES >= 2, "test requires >= 2 mark pages to exercise mixed quarantine");
+
+        let tokens = seq(950, 2 * ROWS);
+        let mut p = pc
+            .admit(&fake, &tokens, tokens.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let logits = fake.forward(&mut p, &tokens).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Prompt, &tokens, &p, After::from_logits(&logits, false))
+            .unwrap());
+        pc.release(&fake, &p.pages).unwrap();
+
+        let victim = pc.freeing_victim_snapshot(None).unwrap();
+        let kv_pages = victim.pages.clone();
+        let mark_pages = victim.sole_owner_pages[kv_pages.len()..].to_vec();
+        assert_eq!(mark_pages.len(), MARK_PAGES);
+
+        let bad_mark = mark_pages[0];
+        let healthy_marks = &mark_pages[1..];
+        assert!(!healthy_marks.is_empty());
+
+        let unlinked = pc.unlink_snapshots_referencing_pages(&fake, &[bad_mark]);
+        assert_eq!(unlinked, 1);
+        assert_eq!(pc.retained_entry_count(), 0);
+        assert_eq!(
+            pc.pool().refs(bad_mark),
+            1,
+            "quarantined mark page must stay permanently referenced"
+        );
+        for &kp in &kv_pages {
+            assert_eq!(pc.pool().refs(kp), 0, "healthy KV page {kp} must return to free list");
+        }
+        for &hm in healthy_marks {
+            assert_eq!(
+                pc.pool().refs(hm),
+                0,
+                "Review #5389 #5: healthy mark page {hm} must return to free list instead of leaking"
+            );
+        }
+        assert_eq!(
+            pc.pool().free(),
+            pc.pool().capacity() - 1,
+            "Review #5389 #5: ONLY the single quarantined mark page may stay allocated"
+        );
+    }
+}
