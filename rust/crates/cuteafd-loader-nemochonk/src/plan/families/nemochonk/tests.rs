@@ -9214,6 +9214,11 @@ mod fitq2_native_tests {
                 let mut device = doc.clone();
                 device["physical_sms"] = if spark { 20 } else { 170 }.into();
                 assert_eq!(verify(&device).is_ok(), !spark, "{at}");
+                // A recorded value is a number: a string or a null is not a missing field.
+                for physical in [serde_json::json!(doc["sms"].to_string()), Value::Null] {
+                    device["physical_sms"] = physical;
+                    assert_eq!(verify(&device).is_ok(), !spark, "{at}");
+                }
 
                 // Compiled with another count: buffers the plan did not size.
                 let mut compiled = doc.clone();

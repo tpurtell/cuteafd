@@ -29,13 +29,14 @@ pub const fn export_sms(spark: bool) -> u64 {
 }
 
 /// Refuse an export compiled with another SM count than [`export_sms`]: its buffers are not the ones the plan
-/// sized. `physical_sms` names the exporting device. A Spark's is its 48. A card's is free: one SM120 build serves
+/// sized. `physical_sms` names the exporting device. A Spark's is its 48 when the export records it, and a recorded
+/// value that is not that number, null and a string included, is refused. A card's is free: one SM120 build serves
 /// the cards with 188 SMs and those with 170.
 pub fn check_export_sms(manifest: &Value, spark: bool) -> Result<()> {
     let sms = export_sms(spark);
     ensure!(
         manifest["sms"].as_u64() == Some(sms)
-            && (!spark || manifest["physical_sms"].as_u64().is_none_or(|physical| physical == sms)),
+            && (!spark || manifest.get("physical_sms").is_none_or(|physical| physical.as_u64() == Some(sms))),
         "SM count mismatch (expected {sms}): the export has sms={} and physical_sms={}",
         manifest["sms"],
         manifest["physical_sms"]
@@ -527,4 +528,30 @@ pub fn offline_capacity_manifest(
         "capacity": capacity, "hidden": geometry.hidden, "buffers": buffers, "trellis_lut": {"bytes": 4096},
         "fitq2_slots": true,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Spark export may leave `physical_sms` out. One that records it records the number 48: a string or a null
+    /// is not a missing field. A card's value is not read.
+    #[test]
+    fn a_spark_export_records_no_physical_sm_count_or_the_number() {
+        let spark = serde_json::json!({"sms": 48});
+        check_export_sms(&spark, true).unwrap();
+        for (physical, accepted) in [(serde_json::json!(48), true), (serde_json::json!(20), false),
+            (serde_json::json!("48"), false), (Value::Null, false)] {
+            let mut export = spark.clone();
+            export["physical_sms"] = physical.clone();
+            let checked = check_export_sms(&export, true);
+            assert_eq!(checked.is_ok(), accepted, "{physical}");
+            if let Err(error) = checked {
+                assert!(error.to_string().contains(&format!("physical_sms={physical}")), "{error}");
+            }
+            let mut card = serde_json::json!({"sms": 188});
+            card["physical_sms"] = physical;
+            check_export_sms(&card, false).unwrap();
+        }
+    }
 }
