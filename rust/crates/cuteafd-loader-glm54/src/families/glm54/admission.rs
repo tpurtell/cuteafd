@@ -207,33 +207,40 @@ fn is_capacity_shortfall(err: &anyhow::Error) -> bool {
     })
 }
 
+fn refusal_is_spark_capacity(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::Capacity { budget, .. } => budget.starts_with("spark"),
+        Refusal::FullContextShortfall { limiting, .. } => refusal_is_spark_capacity(limiting),
+        _ => false,
+    }
+}
+
 fn is_spark_capacity_shortfall(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        matches!(
-            cause.downcast_ref::<Refusal>(),
-            Some(Refusal::Capacity { budget, .. }) if budget.starts_with("spark")
-        )
-    })
+    err.chain()
+        .any(|cause| cause.downcast_ref::<Refusal>().is_some_and(refusal_is_spark_capacity))
+}
+
+fn classify_refusal(refusal: &Refusal, detail: String) -> PartialCacheFallback {
+    match refusal {
+        Refusal::Capacity { budget, .. } if budget.starts_with("spark") => {
+            PartialCacheFallback::SparkCapacityShortfall { detail }
+        }
+        Refusal::Capacity { budget, .. } if budget.starts_with("rtx") => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        Refusal::FullContextShortfall { limiting, .. } => classify_refusal(limiting, detail),
+        Refusal::PoolExceedsMemoryBound { .. } | Refusal::ResidentWeightLimit { .. } => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        _ => PartialCacheFallback::HostOrOtherShortfall { detail },
+    }
 }
 
 fn classify_shortfall(err: &anyhow::Error) -> PartialCacheFallback {
     let detail = format!("{err:#}");
     for cause in err.chain() {
         if let Some(refusal) = cause.downcast_ref::<Refusal>() {
-            return match refusal {
-                Refusal::Capacity { budget, .. } if budget.starts_with("spark") => {
-                    PartialCacheFallback::SparkCapacityShortfall { detail }
-                }
-                Refusal::Capacity { budget, .. } if budget.starts_with("rtx") => {
-                    PartialCacheFallback::CardVramShortfall { detail }
-                }
-                Refusal::PoolExceedsMemoryBound { .. }
-                | Refusal::FullContextShortfall { .. }
-                | Refusal::ResidentWeightLimit { .. } => {
-                    PartialCacheFallback::CardVramShortfall { detail }
-                }
-                _ => PartialCacheFallback::HostOrOtherShortfall { detail },
-            };
+            return classify_refusal(refusal, detail);
         }
     }
     PartialCacheFallback::CardVramShortfall { detail }
@@ -729,4 +736,56 @@ pub fn plan_transfer(launch: &Launch, inputs: &Glm54Inputs, prior: Admitted) -> 
         "GLM-5.4 SparkNest push requires one or two RTX devices and routed layers on Sparks");
     let planner = PUSH_PLANNER.get().context("GLM-5.4 SparkNest push requires the daemon FITQ planner")?;
     planner(launch, inputs, &prior)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_placement::placement::planner::{ContextRequirement, Phase};
+
+    fn full_context_shortfall(budget: &str) -> anyhow::Error {
+        let limiting = Refusal::Capacity {
+            budget: budget.into(),
+            phase: Phase::Ready,
+            required: 120 << 30,
+            available: 115 << 30,
+            owners: Vec::new(),
+        };
+        anyhow::Error::new(Refusal::FullContextShortfall {
+            context: 131_072,
+            requirement: ContextRequirement::Pinned,
+            tokens: 0,
+            limiting: Box::new(limiting),
+        })
+    }
+
+    #[test]
+    fn classify_shortfall_recurses_into_full_context_shortfall_limiting_cause() {
+        let spark_err = full_context_shortfall("spark0");
+        assert!(is_spark_capacity_shortfall(&spark_err));
+        match classify_shortfall(&spark_err) {
+            PartialCacheFallback::SparkCapacityShortfall { detail } => {
+                assert!(detail.contains("spark0"), "outer detail lost: {detail}");
+            }
+            other => panic!("expected SparkCapacityShortfall, got {other:?}"),
+        }
+
+        let rtx_err = full_context_shortfall("rtx0");
+        assert!(!is_spark_capacity_shortfall(&rtx_err));
+        match classify_shortfall(&rtx_err) {
+            PartialCacheFallback::CardVramShortfall { detail } => {
+                assert!(detail.contains("rtx0"), "outer detail lost: {detail}");
+            }
+            other => panic!("expected CardVramShortfall, got {other:?}"),
+        }
+
+        let host_err = full_context_shortfall("host");
+        assert!(!is_spark_capacity_shortfall(&host_err));
+        match classify_shortfall(&host_err) {
+            PartialCacheFallback::HostOrOtherShortfall { detail } => {
+                assert!(detail.contains("host"), "outer detail lost: {detail}");
+            }
+            other => panic!("expected HostOrOtherShortfall, got {other:?}"),
+        }
+    }
 }
