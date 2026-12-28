@@ -6,7 +6,7 @@ use super::pull::{Link, Op, CARDS};
 use super::pull_ring::{self as ring, HEAD_WORDS, PIECE};
 use anyhow::Result;
 use cuteafd_ffi::remote_arena::RemoteArenaOpcode;
-use cuteafd_transport::remote_arena::port_budget::{Class, PortBudget, Waiting};
+use cuteafd_transport::remote_arena::port_budget::{Class, Credit, PortBudget, Waiting};
 use cuteafd_transport::remote_arena::{RemoteArenaBackend, RemoteArenaEngine, RegisteredHostBuffer, TransferHold, TransferId, TransferOp};
 use std::sync::Arc;
 
@@ -66,12 +66,11 @@ impl<B: RemoteArenaBackend, W: Words> EngineLink<B, W> {
         let attached = port_counters(budget.port());
         Ok(Self { lanes, words, cards, budget, waiting: [None, None], stopped: false, attached })
     }
-}
+    pub(super) fn read_chunk(&self, rank: usize, card: u8, bytes: usize) -> Option<Credit> {
+        self.budget.try_read_chunk(Class::Pull, rank as u8, self.cards[card as usize].device, bytes as u32)
+    }
 
-impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
-    fn ranks(&self) -> usize { self.lanes.len() }
-
-    fn start(&mut self, rank: usize, op: Op, card: u8) -> Result<bool> {
+    fn submit(&mut self, rank: usize, op: Op, card: u8, from: Option<usize>) -> Result<Option<usize>> {
         anyhow::ensure!(!self.stopped, "the expert pull's connections were taken down");
         let rkey = self.lanes[rank].rkey;
         let device = |card: u8| self.cards[card as usize].device;
@@ -84,17 +83,37 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
             }
             Op::Head => (RemoteArenaOpcode::Read, TransferOp { local_region: self.words.region(), local_offset: (rank * RANK_WORDS * 8) as u64,
                 remote_offset: ring::STATUS as u64, rkey, bytes: (HEAD_WORDS * 8) as u32 }, read(device(card), HEAD_WORDS * 8).map(|credit| (credit, None))),
-            Op::Data { slot, bytes, card, offset } => (RemoteArenaOpcode::Read, TransferOp { local_region: self.cards[card as usize].region, local_offset: offset,
-                remote_offset: (slot * PIECE) as u64, rkey, bytes: bytes as u32 }, read(device(card), bytes).map(|credit| (credit, None))),
+            Op::Data { slot, bytes, card, offset } => {
+                let credit = match from {
+                    Some(at) => self.read_chunk(rank, card, bytes - at),
+                    None => read(device(card), bytes),
+                };
+                let Some(credit) = credit else { return Ok(None) };
+                let at = from.unwrap_or(0);
+                (RemoteArenaOpcode::Read, TransferOp { local_region: self.cards[card as usize].region, local_offset: offset + at as u64,
+                    remote_offset: (slot * PIECE + at) as u64, rkey, bytes: credit.bytes() }, Some((credit, None)))
+            }
         };
-        let Some((credit, source)) = credit else { return Ok(false) };
+        let Some((credit, source)) = credit else { return Ok(None) };
         if let Some((words, count)) = source {
             for (i, &word) in words[..count].iter().enumerate() { self.words.set(rank * RANK_WORDS + HEAD_WORDS + i, word); }
         }
         let hold: TransferHold = Box::new(credit);
         let lane = &mut self.lanes[rank];
         lane.open = Some(lane.engine.submit(opcode, vec![transfer], Some(hold))?);
-        Ok(true)
+        Ok(Some(if matches!(op, Op::Data { .. }) { transfer.bytes as usize } else { 0 }))
+    }
+}
+
+impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
+    fn ranks(&self) -> usize { self.lanes.len() }
+
+    fn start(&mut self, rank: usize, op: Op, card: u8) -> Result<bool> {
+        Ok(self.submit(rank, op, card, None)?.is_some())
+    }
+
+    fn start_chunk(&mut self, rank: usize, op: Op, card: u8, from: usize) -> Result<Option<usize>> {
+        self.submit(rank, op, card, Some(from))
     }
 
     fn done(&mut self, rank: usize) -> Result<bool> {
@@ -143,12 +162,12 @@ impl<B: RemoteArenaBackend, W: Words> Link for EngineLink<B, W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::experts::pull::{Board, ExpertKey, Puller, Share, State, View};
+    use crate::shared::experts::pull::{Board, ExpertKey, Failure, Puller, Share, State, View, READ_DEADLINE_NS};
     use crate::shared::experts::pull_ring::testing::{catalog, weight, Copies};
     use crate::shared::experts::pull_ring::{Producer, ARENA, BATCH};
     use cuteafd_transport::remote_arena::mock::{MockFault, MockLocalMemory, MockRemoteArenaBackend};
     use cuteafd_transport::remote_arena::port_budget::Limits;
-    use cuteafd_transport::remote_arena::EngineConfig;
+    use cuteafd_transport::remote_arena::{EngineConfig, SharedPortPressure, SharedPortState};
 
     const WORDS: u32 = 1;
     const CARD: u32 = 10;
@@ -184,9 +203,17 @@ mod tests {
 
     #[test]
     fn an_expert_comes_through_the_engines_on_the_ports_credits() {
+        for state in [SharedPortState::Dedicated, SharedPortState::SharedActive] {
+            check_credits(state);
+        }
+    }
+
+    fn check_credits(state: SharedPortState) {
         let key = ExpertKey { layer: 3, expert: 1 };
         let bytes = catalog().bytes(key.layer, key.expert).unwrap();
         let (link, mut sparks, memory, budget) = link(2 * bytes as usize, false, None);
+        budget.watch(Arc::new(SharedPortPressure::new(state)));
+        let limits = budget.limits();
         let board = Arc::new(Board::default());
         let mut puller = Puller::new(link, Arc::clone(&board), View::default());
         let ticket = board.open(1).unwrap();
@@ -195,11 +222,20 @@ mod tests {
         puller.request(ticket, key, 0, 0, &[Share { rank: 0, bytes }, Share { rank: 1, bytes }], now);
         for _ in 0..20_000 {
             puller.step(&mut || (now, View::default()));
+            let mut reads = puller.link.lanes.iter().map(|lane| lane.engine.in_flight_read_bytes()).filter(|&n| n != 0);
+            assert!(reads.clone().count() <= limits.ranks);
+            assert!(reads.clone().sum::<usize>() <= limits.read_bytes);
+            assert!(reads.all(|n| n <= limits.chunk_bytes));
             for spark in &mut sparks { spark.step(BATCH).unwrap(); }
             now += 10_000;
             if board.state(ticket).ended() { break; }
         }
         assert_eq!(board.state(ticket), State::Complete);
+        assert_eq!(puller.counts.pieces, 6, "three ring slots per Spark regardless of chunking");
+        for lane in &puller.link.lanes {
+            let reads = lane.engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD).count();
+            assert_eq!(reads, (bytes as usize).div_ceil(limits.chunk_bytes));
+        }
         let landed = memory.read(CARD, 0, 2 * bytes as usize);
         let expected: Vec<u8> = (0..bytes as usize).map(|at| weight(key.layer, key.expert, at)).collect();
         assert!(landed[..bytes as usize] == expected[..] && landed[bytes as usize..] == expected[..], "both shares, back to back");
@@ -208,6 +244,77 @@ mod tests {
         assert!(budget.drain(0) && !budget.closed());
         budget.resume(0);
         assert!(budget.try_read(Class::Pull, 0, 1, 4096).is_some(), "nobody waits for card 0 any more");
+    }
+
+    #[test]
+    fn a_partial_piece_waits_for_the_wave_and_resumes_at_its_offset() {
+        let (key, bytes) = (ExpertKey { layer: 3, expert: 2 }, catalog().bytes(3, 2).unwrap());
+        let (link, mut sparks, memory, budget) = link(bytes as usize, false, None);
+        let pressure = Arc::new(SharedPortPressure::new(SharedPortState::SharedActive));
+        budget.watch(Arc::clone(&pressure));
+        let board = Arc::new(Board::default());
+        let mut puller = Puller::new(link, Arc::clone(&board), View::default());
+        let (ticket, mut now, mut view) = (board.open(1).unwrap(), 10_000_000, View::default());
+        puller.request(ticket, key, 0, 0, &[Share { rank: 0, bytes }], now);
+        let mut reads = Vec::new();
+        for _ in 0..100 {
+            puller.step(&mut || (now, view));
+            sparks[0].step(BATCH).unwrap();
+            now += 10_000;
+            let out = puller.link.lanes[0].engine.in_flight_read_bytes();
+            if out > HEAD_WORDS * 8 {
+                reads.push(out);
+                if reads.len() == 1 {
+                    view = View { queued: 1, posts: 1, post_ns: now, ..View::default() };
+                    puller.step(&mut || (now, view));
+                    assert_eq!(puller.link.lanes[0].engine.in_flight_wrs(), 0, "no refill during a wave");
+                    assert_eq!(puller.counts.pieces, 0);
+                    pressure.set(SharedPortState::Dedicated);
+                    view.lands = 1;
+                    view.land_ns = now;
+                    now += 3_000_000;
+                }
+            }
+            if board.state(ticket).ended() { break; }
+        }
+        assert_eq!(board.state(ticket), State::Complete);
+        assert_eq!(reads, [128 << 10, 384 << 10, PIECE, PIECE / 2]);
+        assert_eq!(puller.counts.pieces, 3);
+        assert!(memory.read(CARD, 0, bytes as usize).into_iter().enumerate().all(|(at, byte)| byte == weight(3, 2, at)));
+    }
+
+    #[test]
+    fn an_overdue_second_chunk_holds_the_range_and_does_not_start_a_third() {
+        let bytes = catalog().bytes(3, 1).unwrap();
+        let (link, mut sparks, _, budget) = link(bytes as usize, false, None);
+        budget.watch(Arc::new(SharedPortPressure::new(SharedPortState::Congested)));
+        let board = Arc::new(Board::default());
+        let mut puller = Puller::new(link, Arc::clone(&board), View::default());
+        let (ticket, mut now) = (board.open(1).unwrap(), 10_000_000);
+        puller.request(ticket, ExpertKey { layer: 3, expert: 1 }, 0, 0, &[Share { rank: 0, bytes }], now);
+        for _ in 0..100 {
+            puller.step(&mut || (now, View::default()));
+            sparks[0].step(BATCH).unwrap();
+            now += 10_000;
+            let engine = &mut puller.link.lanes[0].engine;
+            if engine.in_flight_read_bytes() == 128 << 10 {
+                engine.backend_mut().auto_execute_on_post = false;
+                break;
+            }
+        }
+        puller.step(&mut || (now, View::default())); // post the second chunk
+        puller.step(&mut || (now, View::default())); // first seen open
+        now += READ_DEADLINE_NS;
+        puller.step(&mut || (now, View::default()));
+        assert_eq!((board.state(ticket), puller.counts.overdue), (State::Cancelling, 1));
+        assert!(!budget.drain(0));
+        budget.resume(0);
+        puller.link.lanes[0].engine.backend_mut().complete_qp(0, false);
+        puller.step(&mut || (now, View::default()));
+        assert_eq!((board.state(ticket), puller.counts.pieces), (State::Failed(Failure::Link), 0));
+        let engine = &puller.link.lanes[0].engine;
+        assert_eq!(engine.backend().posted_local_regions.iter().filter(|entry| entry.1 == CARD).count(), 2);
+        assert!(budget.drain(0));
     }
 
     #[test]

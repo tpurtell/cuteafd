@@ -7,7 +7,7 @@
 //! inflate 25 MiB restores from ~0.9 ms to 50–102 ms.
 //!
 //! Reading two mlx5 sysfs counters takes ~370 µs, so this monitor runs off-path on one niced
-//! background thread per attached copy engine (`poll_interval = 25 ms`) and publishes a single
+//! background thread per attached port (`poll_interval = 25 ms`) and publishes a single
 //! `AtomicU8` [`SharedPortState`]. Hot-path `RemoteArenaCopyEngine` submissions and CQE refills
 //! read that state with one relaxed atomic load (~1 ns, zero syscalls, zero locks).
 //!
@@ -509,6 +509,9 @@ impl Drop for SharedPortMonitor {
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+        // The process-wide port budget may outlive the last attached engine. A later
+        // attach without readable counters must not inherit a frozen congestion signal.
+        self.pressure.set(SharedPortState::Dedicated);
     }
 }
 
