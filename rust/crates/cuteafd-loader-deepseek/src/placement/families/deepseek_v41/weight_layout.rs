@@ -374,20 +374,92 @@ mod fitq2_tests {
     }
 
     #[test]
-    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest"]
+    fn require_fitq2_vision_programs_validates_all_six_geometries_and_rejects_missing() -> Result<()> {
+        use cuteafd_ffi::fitq2_vision::{program_name, Fitq2Fq6VisionSpec};
+        let make_entry = |k: usize, n: usize, aligner: bool, has_bias: bool, cap: usize| {
+            let min_rows = if aligner { 1024 } else { 9216 };
+            let name = program_name(Fitq2Fq6VisionSpec {
+                k,
+                n,
+                rot_in: 128,
+                min_rows,
+                precision: "a8",
+                has_bias,
+            });
+            serde_json::json!({
+                "name": name,
+                "capacity_rows": cap,
+                "geometry": {
+                    "abi_version": 1,
+                    "kind": "fq6",
+                    "rot_in": 128,
+                    "rot_out": 1,
+                    "input_features": k,
+                    "output_features": n,
+                    "precision": "a8",
+                    "output_dtype": "bf16",
+                    "has_bias": has_bias,
+                }
+            })
+        };
+        let all_six: Vec<serde_json::Value> = resident::V41_VISION_FQ6_GEOMETRIES
+            .iter()
+            .map(|&(k, n, aligner, has_bias)| {
+                make_entry(k, n, aligner, has_bias, if aligner { 1024 } else { 9216 })
+            })
+            .collect();
+        owners::require_fitq2_vision_programs(&serde_json::json!({ "programs": all_six }), 9216)?;
+
+        // Missing one geometry fails closed naming that exact program.
+        let mut five = all_six.clone();
+        five.pop();
+        let err = format!(
+            "{:#}",
+            owners::require_fitq2_vision_programs(&serde_json::json!({ "programs": five }), 9216)
+                .unwrap_err()
+        );
+        assert!(err.contains("fitq2_fq6_vision_k5120_n5120_r128_a8_bias"), "{err}");
+
+        // Capacity shortfall on a ViT block fails closed.
+        let mut short = all_six;
+        short[0]["capacity_rows"] = serde_json::json!(4096);
+        let err = format!(
+            "{:#}",
+            owners::require_fitq2_vision_programs(&serde_json::json!({ "programs": short }), 9216)
+                .unwrap_err()
+        );
+        assert!(err.contains("fitq2_fq6_vision_k1024_n3072_r128_a8_bias"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest or via env vars"]
     fn real_v41_fitq2_snapshots_admission_and_layouts_exact_both_checkpoints() -> Result<()> {
         let cases = [
             (
                 "2.60bpw",
+                "CUTEAFD_V41_FITQ2_260_SNAPSHOT",
                 "/mnt/sparknest/hf-home/hub/models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw/snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1",
             ),
             (
                 "3.25bpw",
+                "CUTEAFD_V41_FITQ2_325_SNAPSHOT",
                 "/mnt/sparknest/hf-home/hub/models--AdrienBrault--DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw/snapshots/4deced772d8aba18858917de3540c6965f528b1a",
             ),
         ];
-        for (label, path) in cases {
-            let catalog = cuteafd_loader_placement::read_official_v41_catalog(Path::new(path))?;
+        for (label, env_key, default_path) in cases {
+            let (root, explicit) = match std::env::var_os(env_key) {
+                Some(v) => (std::path::PathBuf::from(v), true),
+                None => (std::path::PathBuf::from(default_path), false),
+            };
+            if !root.is_dir() {
+                if explicit {
+                    anyhow::bail!("{label}: {env_key} points to missing directory {}", root.display());
+                }
+                eprintln!("SKIP [{label}]: snapshot {} not mounted on this host", root.display());
+                continue;
+            }
+            let catalog = cuteafd_loader_placement::read_official_v41_catalog(&root)?;
             for (ranks, placement) in [
                 (1usize, None),
                 (2, Some(std::array::from_fn(|layer| usize::from(layer >= 20)))),
@@ -420,7 +492,7 @@ mod fitq2_tests {
                 "{label}"
             );
             let config_json: serde_json::Value = serde_json::from_slice(&std::fs::read(
-                Path::new(path).join("config.json"),
+                root.join("config.json"),
             )?)?;
             for ranks in [1usize, 2] {
                 let inv = resident::catalog_weights(&catalog, &config_json, ranks, false)?;

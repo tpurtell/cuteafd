@@ -29,6 +29,8 @@ enum EngramWkvBackend<'a> {
         programs: &'a Programs<'a>,
         wkv: CoreWeights<'a>,
     },
+    #[cfg(test)]
+    TrellisBudgetOnly(CoreWeightLayout),
 }
 
 pub struct EngramLayerWeights<'a> {
@@ -52,20 +54,52 @@ impl<'a> EngramLayerWeights<'a> {
         Ok(self.tensors.get(&self.names[2])?.device_id)
     }
     fn trellis_layout(&self) -> Option<CoreWeightLayout> {
-        let EngramWkvBackend::Trellis { wkv, .. } = &self.backend else {
-            return None;
-        };
-        let layer = cuteafd_core::ENGRAM_LAYERS[self.layer_index];
-        Some(CoreWeightLayout {
+        match &self.backend {
+            EngramWkvBackend::Trellis { wkv, .. } => {
+                let layer = cuteafd_core::ENGRAM_LAYERS[self.layer_index];
+                Some(CoreWeightLayout {
+                    stem: format!("layers.{layer}.engram.wkv"),
+                    side: wkv.side,
+                    rank: 0,
+                    ranks: 1,
+                    shape: wkv.shape,
+                    bytes: v41_trellis_core::weights_bytes(wkv),
+                    bits: wkv.bits,
+                    codebook: wkv.codebook,
+                })
+            }
+            #[cfg(test)]
+            EngramWkvBackend::TrellisBudgetOnly(layout) => Some(layout.clone()),
+            EngramWkvBackend::Fp8 { .. } => None,
+        }
+    }
+    #[cfg(test)]
+    pub(super) fn mock_fitq2_for_budget_test(
+        library: &'a NativeLibrary,
+        layer_index: usize,
+        bits: usize,
+    ) -> Self {
+        use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook};
+        let layer = cuteafd_core::ENGRAM_LAYERS[layer_index];
+        let names = ["wkv.weight", "wkv.scale", "q_weight", "k_weight"]
+            .map(|suffix| format!("layers.{layer}.engram.{suffix}"));
+        let layout = CoreWeightLayout {
             stem: format!("layers.{layer}.engram.wkv"),
-            side: wkv.side,
+            side: TrellisSide::Output,
             rank: 0,
             ranks: 1,
-            shape: wkv.shape,
-            bytes: v41_trellis_core::weights_bytes(wkv),
-            bits: wkv.bits,
-            codebook: wkv.codebook,
-        })
+            shape: [25600, 6144],
+            bytes: 0,
+            bits,
+            codebook: Exl3Codebook::FitqF32,
+        };
+        Self {
+            tensors: NativeRtxTensors::empty_for_tests(),
+            backend: EngramWkvBackend::TrellisBudgetOnly(layout),
+            library,
+            layer_index,
+            names,
+        }
     }
     pub fn inventory(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
         self.tensors.inventory(inventory)?;
@@ -82,6 +116,8 @@ impl<'a> EngramLayerWeights<'a> {
                     inventory,
                 )
             }
+            #[cfg(test)]
+            EngramWkvBackend::TrellisBudgetOnly(_) => Ok(()),
         }
     }
     pub fn device_bytes(library: &NativeLibrary, catalog: &OfficialV41Catalog, layer_index: usize) -> Result<usize> {
@@ -206,6 +242,8 @@ impl<'a> EngramLayerWeights<'a> {
             + match &self.backend {
                 EngramWkvBackend::Fp8 { packed_scales } => packed_scales.buffer.bytes,
                 EngramWkvBackend::Trellis { wkv, .. } => v41_trellis_core::weights_bytes(wkv),
+                #[cfg(test)]
+                EngramWkvBackend::TrellisBudgetOnly(layout) => layout.bytes,
             }
     }
 }
@@ -775,6 +813,7 @@ impl EngramLayerWeights<'_> {
                 f(format!("{prefix}wkv.suh"), wkv.suh.buffer);
                 f(format!("{prefix}wkv.svh"), wkv.svh.buffer);
             }
+            EngramWkvBackend::TrellisBudgetOnly(_) => {}
         }
     }
 }

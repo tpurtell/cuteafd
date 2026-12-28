@@ -877,22 +877,34 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest"]
+    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest or via env vars"]
     fn real_v41_fitq2_snapshots_vision_handshake_and_sizing_parity() -> Result<()> {
         let cases = [
             (
                 "2.60bpw",
+                "CUTEAFD_V41_FITQ2_260_SNAPSHOT",
                 "/mnt/sparknest/hf-home/hub/models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw/snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1",
             ),
             (
                 "3.25bpw",
+                "CUTEAFD_V41_FITQ2_325_SNAPSHOT",
                 "/mnt/sparknest/hf-home/hub/models--AdrienBrault--DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw/snapshots/4deced772d8aba18858917de3540c6965f528b1a",
             ),
         ];
-        for (label, path) in cases {
-            let root = Path::new(path);
-            let full = cuteafd_loader_placement::read_official_v41_catalog(root)?;
-            let role = vision_catalog(root)?;
+        for (label, env_key, default_path) in cases {
+            let (root, explicit) = match std::env::var_os(env_key) {
+                Some(v) => (PathBuf::from(v), true),
+                None => (PathBuf::from(default_path), false),
+            };
+            if !root.is_dir() {
+                if explicit {
+                    anyhow::bail!("{label}: {env_key} points to missing directory {}", root.display());
+                }
+                eprintln!("SKIP [{label}]: snapshot {} not mounted on this host", root.display());
+                continue;
+            }
+            let full = cuteafd_loader_placement::read_official_v41_catalog(&root)?;
+            let role = vision_catalog(&root)?;
 
             // Vision handshake must derive byte-identical EncoderId on full vs partial-shard role catalog.
             let h_full = handshake(&full, "rev-fitq2", 121, [7u8; 32])?;
