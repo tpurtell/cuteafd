@@ -566,7 +566,7 @@ mod allocatable_memory_tests {
     }
 }
 
-pub use cuda_runtime::{merged_runs, select_copy_mechanism, submit_copy_list, CopyKind, CopyMechanism, CopyRun, CudaRuntime,
+pub use cuda_runtime::{select_copy_mechanism, submit_copy_list, CopyKind, CopyMechanism, CudaRuntime,
     HOST_TO_DEVICE_BATCH_MAX_COPIES};
 pub mod nvml;
 #[cfg(feature = "test-support")]
@@ -909,6 +909,15 @@ pub struct CuteafdRouteShardReductionBuffers {
     pub local: CuteafdDeviceBuffer,
     pub peers: [CuteafdDeviceBuffer; 3],
     pub output_f32: CuteafdDeviceBuffer,
+}
+
+/// A long host-to-device list as single copies: one `copy(destination, source, bytes)` per
+/// entry, in list order, each with its own view and length. Entries are never joined, even
+/// where one ends at the address at which the next begins with equal flags: views carry no
+/// allocation identity, and one push slot can feed several device allocations.
+fn host_to_device_singles(dsts: &[CuteafdDeviceBuffer], srcs: &[CuteafdHostBuffer], bytes: &[usize],
+    mut copy: impl FnMut(CuteafdDeviceBuffer, *const c_void, usize) -> Result<()>) -> Result<()> {
+    dsts.iter().zip(srcs).zip(bytes).try_for_each(|((dst, src), &bytes)| copy(*dst, src.ptr.cast_const(), bytes))
 }
 
 #[repr(C)]
@@ -4008,26 +4017,16 @@ impl NativeLibrary {
             }
         }
         if dsts.len() > cuda_runtime::HOST_TO_DEVICE_BATCH_MAX_COPIES {
-            // No batch call for a long host-to-device list (see the constant): neighbours that
-            // continue each other in the source and in the destination become one copy, then one
-            // ordered single copy per run on the same stream. Views carry no allocation identity:
-            // a caller of a long list passes views of one source mapping and one destination
-            // allocation wherever two of them touch (the push consumer: one ring slot, one arena).
+            // No batch call for a long host-to-device list (see the constant): one ordered single
+            // copy per entry on the same stream. Entries are never joined, because views carry no
+            // allocation identity: two that touch may belong to different allocations.
             let single: CopyH2DAsyncFn = self.cuteafd_copy_h2d_async()?;
-            let runs = cuda_runtime::merged_runs(bytes, |i| {
-                let (dst, next, src, next_src) = (&dsts[i], &dsts[i + 1], &srcs[i], &srcs[i + 1]);
-                dst.device_id == next.device_id && dst.flags == next.flags && src.flags == next_src.flags
-                    && (dst.ptr as usize).checked_add(bytes[i]) == Some(next.ptr as usize)
-                    && (src.ptr as usize).checked_add(bytes[i]) == Some(next_src.ptr as usize)
-            });
-            for run in runs {
-                let dst = CuteafdDeviceBuffer { bytes: run.bytes, ..dsts[run.first] };
-                // SAFETY: the caller's contract for these entries; a failure leaves earlier runs
+            return host_to_device_singles(dsts, srcs, bytes, |dst, src, len| {
+                // SAFETY: the caller's contract for this entry; a failure leaves earlier copies
                 // queued on the caller's stream, which it drains as after any failed submission.
-                let status = unsafe { single(dst, srcs[run.first].ptr.cast_const(), run.bytes, cuda_stream) };
-                self.status_to_result("cuteafd_copy_h2d_async (run of cuteafd_copy_h2d_batch_async)", status)?;
-            }
-            return Ok(());
+                let status = unsafe { single(dst, src, len, cuda_stream) };
+                self.status_to_result("cuteafd_copy_h2d_async (entry of cuteafd_copy_h2d_batch_async)", status)
+            });
         }
         const STACK_COPIES: usize = 12;
         let mut small = [std::ptr::null(); STACK_COPIES];
@@ -6839,6 +6838,36 @@ mod tests {
     use std::env;
     use std::path::PathBuf;
     use std::slice;
+
+    /// #1527: 20 views that touch on both sides with equal device and flags, though 0..10 and
+    /// 10..20 belong to different device allocations and different host buffers. Each stays its
+    /// own copy; a failing copy ends the list.
+    #[test]
+    fn touching_views_of_different_owners_stay_separate_copies() {
+        let (len, base, host) = (4096usize, 0x10_0000usize, 0x90_0000usize);
+        let dsts: Vec<_> = (0..20).map(|i| CuteafdDeviceBuffer {
+            ptr: (base + i * len) as *mut c_void, bytes: if i < 10 { (10 - i) * len } else { (20 - i) * len },
+            device_id: 0, flags: 3,
+        }).collect();
+        let srcs: Vec<_> = (0..20).map(|i| CuteafdHostBuffer { ptr: (host + i * len) as *mut c_void, bytes: len, flags: 1 }).collect();
+        let bytes = vec![len; 20];
+        assert!(dsts.len() > HOST_TO_DEVICE_BATCH_MAX_COPIES);
+        let mut calls = Vec::new();
+        host_to_device_singles(&dsts, &srcs, &bytes, |dst, src, bytes| {
+            calls.push((dst.ptr as usize, dst.bytes, src as usize, bytes));
+            Ok(())
+        }).unwrap();
+        let expected: Vec<_> = (0..20).map(|i| (base + i * len, dsts[i].bytes, host + i * len, len)).collect();
+        assert_eq!(calls, expected);
+        let mut issued = 0;
+        let failed = host_to_device_singles(&dsts, &srcs, &bytes, |_, _, _| {
+            if issued == 12 { anyhow::bail!("copy 12 failed"); }
+            issued += 1;
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(issued, 12, "nothing after the failing copy is issued");
+    }
 
     #[test]
     fn native_last_error_retries_and_retains_truncated_diagnostics() -> Result<()> {
