@@ -1225,6 +1225,34 @@ pub fn check_fitq2_alone<const N: usize>(view: &cuteafd_loader_placement::plan::
     Ok(())
 }
 
+/// Every card of a group with Sparks receives its dense weights and FP8 experts over the protocol. The dense views are compared
+/// with mounted ones, and `bind` gets everything.
+#[cfg(feature = "test-support")]
+pub fn check_fp8_landing<const N: usize>(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    catalog: &cuteafd_loader_placement::OfficialV41Catalog, layouts: [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N],
+    contract: crate::shared::memory::push_fitq2_dense::DenseContract<'_>, budgets: [usize; N], experts: Option<CoordinatorExperts>,
+    mut mounted: impl FnMut(usize) -> Result<crate::shared::fitq2_staging::HostArenaSink>,
+    bind: impl FnOnce(&[Device<'_>], Vec<crate::shared::memory::push_fitq2_exact::CoordinatorFp8<'_>>) -> Result<()>) -> Result<()> {
+    use crate::shared::memory::{push_fitq2_dense, push_fitq2_exact::CoordinatorFp8};
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    let devices = std::array::from_fn(|rank| Device { library: &library, id: rank as i32 });
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(view.snapshot())?;
+    let mut core = std::array::from_fn(|_| None);
+    let (plans, receivers) = push_fitq2_dense::prepare(view, layouts, devices, Some(contract), budgets, &mut core)?;
+    if let Some(experts) = &experts { experts.validate_ranks(N)?; }
+    let sparks = 4;
+    let received = plans.into_iter().zip(receivers).enumerate().map(|(rank, (plan, receiver))| {
+        let sets = experts.as_ref().map_or(Ok(Vec::new()), |experts| experts.plans(Some(catalog), rank))?;
+        receive_planned(devices[rank], Some(catalog), &root, plan, receiver, sets, sparks + N, sparks + rank)
+    }).collect::<Result<Vec<_>>>()?;
+    let delivered = CoordinatorFp8::committed(core, received)?;
+    for (rank, owners) in delivered.iter().enumerate() {
+        push_fitq2_dense::compare_dense(&owners.core, &mounted(rank)?).with_context(|| format!("rank {rank}/{N}"))?;
+    }
+    bind(&devices, delivered)
+}
+
 /// Without Spark peers the coordinator GPUs form the push group alone: the
 /// owner's driver offers both ranks, creates the group on the SparkNest
 /// endpoint and uploads their dense entries; each rank joins, receives its

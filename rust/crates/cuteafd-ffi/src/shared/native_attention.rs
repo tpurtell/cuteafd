@@ -37,6 +37,7 @@ pub struct Fp8Projections<'a> {
 const POINTERS: [&str; 5] = ["x", "weight", "scales", "out", "scratch"];
 const LIVE_POINTERS: [&str; 6] = ["x", "weight", "scales", "out", "scratch", crate::LIVE_ROWS_POINTER];
 
+#[cfg(test)]
 fn name(k: usize, n: usize, capacity: usize, output: ProjectionOutput) -> String {
     name_scheduled(k, n, capacity, output, ProjectionSchedule::RowTiled)
 }
@@ -341,8 +342,8 @@ pub fn absent(name: &str, stage: usize) -> String {
 }
 
 fn validate_package_geometry_at(manifest: &serde_json::Value, k: usize, n: usize, stage: usize,
-    output: ProjectionOutput, check: impl FnOnce(&ProgramSpec) -> Result<()>) -> Result<(String, usize)> {
-    let name = name(k, n, stage, output);
+    output: ProjectionOutput, schedule: ProjectionSchedule, check: impl FnOnce(&ProgramSpec) -> Result<()>) -> Result<(String, usize)> {
+    let name = name_scheduled(k, n, stage, output, schedule);
     let entries = manifest["programs"].as_array().context("native FP8 program inventory")?;
     let mut matches = entries.iter().filter(|entry| entry["name"].as_str() == Some(&name));
     let entry = matches.next().with_context(|| absent(&name, stage))?;
@@ -366,14 +367,25 @@ fn validate_package_geometry_at(manifest: &serde_json::Value, k: usize, n: usize
 pub fn validate_package_geometry(manifest: &serde_json::Value, k: usize, n: usize, rows: usize,
     output: ProjectionOutput) -> Result<(String, usize)> {
     let stage = capacity(rows)?;
-    validate_package_geometry_at(manifest, k, n, stage, output, |spec| validate_spec(spec, k, n, rows, output))
+    validate_package_geometry_at(manifest, k, n, stage, output, ProjectionSchedule::RowTiled,
+        |spec| validate_spec(spec, k, n, rows, output))
+}
+
+/// CPU-only admission of the static schedule's prefill program, `m4096_static`. It runs every smaller unit too.
+pub fn validate_static_prefill_package_geometry(manifest: &serde_json::Value, k: usize, n: usize, rows: usize,
+    output: ProjectionOutput) -> Result<(String, usize)> {
+    let schedule = ProjectionSchedule::Static;
+    require((1..=4096).contains(&rows), format!("{} runs 1 to 4096 rows, not {rows}", name_scheduled(k, n, 4096, output, schedule)))?;
+    validate_package_geometry_at(manifest, k, n, 4096, output, schedule,
+        |spec| validate_at_capacity(spec, k, n, 4096, output, schedule))
 }
 
 /// CPU-only admission for the canonical decode GEMV stage (`m64` for `<= 64`, `m128` for `65..=128`).
 pub fn validate_decode_package_geometry(manifest: &serde_json::Value, k: usize, n: usize, rows: usize,
     output: ProjectionOutput) -> Result<(String, usize)> {
     let stage = decode_capacity(rows)?;
-    validate_package_geometry_at(manifest, k, n, stage, output, |spec| validate_decode_spec(spec, k, n, rows, output))
+    validate_package_geometry_at(manifest, k, n, stage, output, ProjectionSchedule::RowTiled,
+        |spec| validate_decode_spec(spec, k, n, rows, output))
 }
 
 /// The projections of a coordinator that binds decode and prefill steps together. Up to 64 decode
@@ -436,6 +448,30 @@ mod tests {
                 schedule: ProjectionSchedule::RowTiled };
             assert!(!registry.has_live() && registry.missing_live().is_empty());
             assert_eq!(registry.program_names().collect::<Vec<&str>>(), Vec::<&str>::new());
+        }
+    }
+
+    #[test]
+    fn static_prefill_wants_m4096_at_every_smaller_unit_and_names_it_in_refusals() {
+        for output in [ProjectionOutput::Bf16, ProjectionOutput::F32] {
+            let name = name_scheduled(4096, 576, 4096, output, ProjectionSchedule::Static);
+            let mut manifest = manifest(output);
+            let program = &mut manifest["programs"][0];
+            (program["name"], program["capacity_rows"]) = (name.clone().into(), 4096.into());
+            for (key, value) in [("output_features", 576.into()), ("max_rows", 4096.into()), ("exact_row_cap", 4096.into()),
+                ("decode_route_thresholds", serde_json::json!([])), ("reduction", "canonical_fp8_static_w8a16".into())] {
+                program["geometry"][key] = value;
+            }
+            for rows in [1, 1024, 2048, 2752, 4096] {
+                assert_eq!(validate_static_prefill_package_geometry(&manifest, 4096, 576, rows, output).unwrap(), (name.clone(), 256));
+            }
+            for rows in [0, 4097] {
+                let error = validate_static_prefill_package_geometry(&manifest, 4096, 576, rows, output).unwrap_err().to_string();
+                assert!(error.contains(&name) && error.contains(&rows.to_string()), "{error}");
+            }
+            manifest["programs"][0]["name"] = "native_attention_n576_k4096_m2048_static".into();
+            let error = validate_static_prefill_package_geometry(&manifest, 4096, 576, 2048, output).unwrap_err().to_string();
+            assert!(error.contains(&name), "{error}");
         }
     }
 

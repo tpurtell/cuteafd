@@ -64,7 +64,7 @@ impl Job {
 impl ExpertCall {
     /// Both visits of a looped layer use the same physical experts.
     fn routed(self) -> Fp8Call {
-        Fp8Call { gpu: self.gpu, wave: self.wave, layer: self.physical, rows: self.rows, input: self.input,
+        Fp8Call { gpu: self.gpu, wave: self.wave, layer: self.physical, rows: self.rows, input: self.input, bf16: None,
             route_ids: self.route_ids, route_weights: self.route_weights, scratch: self.scratch, shared: self.shared, out: self.out }
     }
 }
@@ -131,6 +131,7 @@ impl<'a> Host<'a> {
         let prefill_planes = unsafe { PrefillRequestPlanes::from_arenas(lead.prefill_waves(), "wire")? };
         let head = match lead.weights.head()? {
             Loaded::Bf16(_) => None,
+            Loaded::Fp8(_) => bail!("GLM-5.4 has no FP8 LM head"),
             Loaded::Encoded(weights) => Some((CoreHead::new(programs, weights, logit_rows, stream.device, stream.raw,
                 card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?, logit_rows)),
         };

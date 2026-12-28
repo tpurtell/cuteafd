@@ -205,7 +205,7 @@ pub fn write_stock_package(
                 let code = expert_code(if operand == Operand::Down { expert + 1 } else { expert });
                 linear_extents(code, [n, k], [128, 128], &sign)
             }
-            (Forms::Expert, _) => unreachable!("{name}"),
+            (Forms::Expert | Forms::Fp8, _) => unreachable!("{name}"),
         };
         records.push((name, layer, record));
     }
@@ -221,30 +221,17 @@ pub fn write_stock_package(
     });
 }
 
-/// Every tensor of the official FP8 checkpoint, as its headers have them: FP8 with block scales in KDA q, k, v, f, g
-/// and o, MLA q_a, q_b, kv_a and dense, and every FFN and expert; everything else as in the FITQ package's exact form.
+/// Every tensor of the official FP8 checkpoint, scales included, as its headers have them.
 pub fn official_tensors(cfg: &Ling33Config) -> Vec<cuteafd_loader_placement::plan::testing::Tensor> {
-    use cuteafd_loader_placement::plan::testing::fp8;
     let mut out = Vec::new();
-    for (name, tensor) in catalog::expected(cfg) {
-        let shape = tensor.shape;
-        let stem = name.strip_suffix(".weight").unwrap_or(&name);
-        match (tensor.role, tensor.forms) {
-            (Role::Expert { operand: Operand::GateUp, .. }, _) => {
-                let prefix = name.strip_suffix("gate_up").unwrap();
-                for projection in ["gate_proj", "up_proj"] {
-                    out.extend(fp8(&format!("{prefix}{projection}"), shape[0] / 2, shape[1], None));
-                }
+    for (name, tensor) in catalog::official(cfg) {
+        match tensor.forms {
+            Forms::Fp8 => {
+                out.push((catalog::scale_name(&name), "F32", catalog::scale_shape(&tensor.shape)));
+                out.push((name, "F8_E4M3", tensor.shape));
             }
-            (Role::Expert { .. }, _) => {
-                out.extend(fp8(&format!("{}down_proj", name.strip_suffix("down").unwrap()), shape[0], shape[1], None));
-            }
-            (Role::Layer { .. }, Forms::Core)
-            | (Role::Layer { operand: Operand::F | Operand::G | Operand::KvA, .. }, _) => {
-                out.extend(fp8(stem, shape[0], shape[1], None));
-            }
-            (_, Forms::F32) => out.push((name, "F32", shape)),
-            _ => out.push((name, "BF16", shape)),
+            Forms::F32 => out.push((name, "F32", tensor.shape)),
+            _ => out.push((name, "BF16", tensor.shape)),
         }
     }
     out
@@ -717,7 +704,14 @@ pub fn install(
     scratch: impl Fn(&str) -> usize,
 ) -> PathBuf {
     let path = write_routed_packages(dir, routed_programs, &[1, 2], sparks, include_a8_decode);
+    write_programs(&path, cfg, include_a8_decode, Vec::new(), scratch);
+    path
+}
+
+/// `PROGRAMS.json` with the dense FITQ and BF16 programs, those of a step, and `more`.
+fn write_programs(path: &Path, cfg: &Ling33Config, include_a8_decode: bool, more: Vec<Value>, scratch: impl Fn(&str) -> usize) {
     let mut all = dense_programs_of(cfg, include_a8_decode);
+    all["programs"].as_array_mut().unwrap().extend(more);
     let list = all["programs"].as_array_mut().unwrap();
     let mut names = BTreeSet::new();
     for kv in [
@@ -747,7 +741,91 @@ pub fn install(
             }
         }
     }
-    std::fs::write(&path, serde_json::to_vec(&all).unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_vec(&all).unwrap()).unwrap();
+}
+
+/// `N`, `K` and output type of the dense FP8 programs, as `fp8_shapes` of `live_programs/ling33.py` lists them.
+pub const FP8_SHAPES: [(usize, usize, bool); 15] = [
+    (1536, 4096, false), (576, 4096, false), (12288, 1536, false), (4096, 8192, false), (8192, 4096, false),
+    (10240, 4096, false), (4096, 10240, false), (1280, 4096, false), (4096, 1280, false), (4096, 4096, false),
+    (4096, 4096, true), (5120, 4096, false), (4096, 5120, true), (640, 4096, false), (4096, 640, true),
+];
+
+/// The 75 dense FP8 programs of an export for the official checkpoint.
+pub fn fp8_programs() -> Vec<Value> { fp8_programs_of(&FP8_SHAPES) }
+
+/// As [`fp8_programs`], for matrices of `shapes`.
+pub fn fp8_programs_of(shapes: &[(usize, usize, bool)]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for &(n, k, f32_output) in shapes {
+        let (tag, dtype) = if f32_output { ("_f32", "torch.float32") } else { ("", "torch.bfloat16") };
+        for (rows, suffix) in [(64, ""), (64, "_live"), (128, ""), (128, "_live"), (4096, "_static")] {
+            let mut geometry = json!({"input_features": k, "output_features": n, "output_dtype": dtype, "max_rows": rows,
+                "scale_block": 128, "storage": "row_major_e4m3"});
+            if suffix == "_static" {
+                geometry["reduction"] = json!("canonical_fp8_static_w8a16");
+                geometry["exact_row_cap"] = json!(4096);
+                geometry["decode_route_thresholds"] = json!([]);
+            } else {
+                geometry["reduction"] = json!(format!("canonical_fp8_gemv{rows}_w8a16"));
+                geometry["decode_rows"] = json!(rows);
+            }
+            let mut pointers = vec!["x", "weight", "scales", "out", "scratch"];
+            if suffix == "_live" {
+                pointers.push(cuteafd_ffi::LIVE_ROWS_POINTER);
+                geometry["live_rows"] = json!(true);
+            }
+            out.push(json!({"name": format!("native_attention_n{n}_k{k}_m{rows}{tag}{suffix}"), "family": "native_attention",
+                "capacity_rows": rows, "geometry": geometry, "scalars": [{"name": "rows", "type": "int32"}],
+                "pointers": pointers.into_iter().map(|name| json!({"name": name})).collect::<Vec<_>>(),
+                "scratch_bytes_at_capacity": {"scratch": 256}}));
+        }
+    }
+    out
+}
+
+/// Scratch of the SM120 programs of `fp8-ling33` and `fp8-ling33_post10` (the same in both), as codex's export of #1393
+/// recorded it: `(rows, whole experts, halves)`.
+const FP8_CARD_SCRATCH: [(u64, u64, u64); 4] = [
+    (64, 8_137_728, 6_171_648),
+    (128, 16_268_288, 12_336_128),
+    (2752, 869_849_088, 659_478_528),
+    (4096, 1_040_591_872, 788_933_632),
+];
+
+/// The two FP8 expert packages beside `programs`, with what the planner reads of them.
+pub fn write_fp8_packages(programs: &Path) {
+    for class in ActivationClass::ALL {
+        let dir = programs.join("fp8").join(format!("fp8-{}", class.fp8_family()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (activation, limit) = match class {
+            ActivationClass::Unclamped => ("silu_fp32_once", 0.0),
+            ActivationClass::Clamp10 => ("silu_post_clamp_fp32_product", 10.0),
+        };
+        let layout = |scratch: fn(&(u64, u64, u64)) -> u64| {
+            json!({"abi_version": cuteafd_ffi::fp8_moe::FP8_MOE_ABI, "weights": "fp8", "projection": "bf16",
+                "activation": activation, "swiglu_limit": limit, "swiglu_alpha": 1.0, "swiglu_beta": 0.0,
+                "capacities": FP8_CARD_SCRATCH.iter().map(|row| json!({"capacity": row.0, "scratch_bytes": scratch(row)})).collect::<Vec<_>>()})
+        };
+        let manifest = json!({"layouts": {"tp1": layout(|row| row.1), "tp2": layout(|row| row.2)}});
+        std::fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+    }
+}
+
+/// The official checkpoint as headers over a hole in `dir`, and a build that runs it. Gives its `PROGRAMS.json`.
+pub fn write_official_planner_inputs(dir: &Path) -> PathBuf {
+    write_official_snapshot(dir);
+    write_official_programs(dir)
+}
+
+/// A build that runs the official checkpoint, in `dir/programs`. Gives its `PROGRAMS.json`.
+pub fn write_official_programs(dir: &Path) -> PathBuf {
+    let programs = dir.join("programs");
+    std::fs::create_dir_all(&programs).unwrap();
+    let cfg = Ling33Config::from_hf(&official_config()).unwrap();
+    let path = programs.join("PROGRAMS.json");
+    write_programs(&path, &cfg, true, fp8_programs(), exported_scratch);
+    write_fp8_packages(&programs);
     path
 }
 
@@ -797,14 +875,16 @@ mod tests {
             pool_index_pages, CacheLayout, KdaState, MarkLayout, MlaOwners, StateLayout, CSA_REPLAY_ROW_BYTES,
             CSA_TAIL_BYTES, INDEX_PAGE_BYTES, INDEX_TOKENS_PER_PAGE,
         },
-        catalog::{Catalog, Stored},
+        catalog::{Catalog, Role, Stored},
         dense::{DenseCard, DenseCore, DensePrecision},
         launch::{Launch, LaunchRequest},
         programs::{Purpose, StepPrograms, Twins},
+        routed_fp8,
         routed::{ep_tp, spark_rank_partition, ActivationClass, RoutedBank, RoutedRequest},
         step::StepShape,
+        Ling33Attention,
     };
-    use cuteafd_core::{DType, MlaKvLayout};
+    use cuteafd_core::{DType, FfnActivation, MlaKvLayout};
     use cuteafd_loader_io::formats::fitq2::Bf16Rows;
     use cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block;
     use cuteafd_loader_placement::plan::fitq_decode;
@@ -1731,13 +1811,13 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(launch.decode_decision.decode, fitq_decode::Decode::INT8);
-            assert!(launch.decode_decision.why_exact.is_none());
+            assert_eq!(launch.decode_decision.as_ref().unwrap().decode, fitq_decode::Decode::INT8);
+            assert!(launch.decode_decision.as_ref().unwrap().why_exact.is_none());
             // Verify EP2xTP2 staging across ALL 4 ranks 0..=3 (`ep_rank = rank / 2`, `tp_rank = rank % 2`, #45838).
             for rank in 0..4usize {
                 let expected_ep = rank / 2;
                 let expected_tp = rank % 2;
-                let staged = launch.bank.spark_layers(&view, rank, &[4, 64]).unwrap();
+                let staged = launch.bank.fitq().unwrap().spark_layers(&view, rank, &[4, 64]).unwrap();
                 for (_, plan) in staged {
                     assert_eq!(
                         (plan.experts, plan.local_intermediate, plan.intermediate_start),
@@ -1780,8 +1860,8 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(fallback.decode_decision.decode, fitq_decode::Decode::EXACT);
-        assert!(fallback.decode_decision.why_exact.is_some());
+        assert_eq!(fallback.decode_decision.as_ref().unwrap().decode, fitq_decode::Decode::EXACT);
+        assert!(fallback.decode_decision.as_ref().unwrap().why_exact.is_some());
         assert!(Launch::open(
             &view,
             catalog_arc,
@@ -1865,6 +1945,122 @@ mod tests {
         open().unwrap();
     }
 
+    /// What the worker's packages recorded on four Sparks (384 of 1280 rows) against what the planner charges for them.
+    #[test]
+    fn fp8_spark_scratch_bound_covers_the_exported_programs() {
+        for (rows, exported) in [(1, 93_184u64), (64, 5_385_216), (128, 10_763_264), (2752, 247_780_352), (4096, 344_205_312), (8192, 638_069_760)] {
+            let bound = routed_fp8::spark_scratch_bound(rows, 384);
+            assert!(bound >= exported && bound - exported < 160 << 20, "{rows} rows: {bound} for {exported}");
+        }
+    }
+
+    /// Only the settings that ran on the hardware are planned without a warning; one other setting brings it back.
+    #[test]
+    fn only_what_ran_of_the_official_checkpoint_is_not_called_untested() {
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let host = SimulatedHost::raptor();
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_official_planner_inputs(dir.path());
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let warned = |pool: Option<u64>, concurrency: u64, vision: MediaMode, decode_graphs: bool, sparks: usize| {
+            let layout = LayoutOptions { host_memory: Some(host.host_ram), rtx_bytes: vec![101_973_278_720; 2],
+                spark_bytes: 115 << 30, workspace_manifest: Some(programs.clone()), pool_tokens: pool, concurrency, mimo_prefix_entries: 0, decode_graphs,
+                ..Default::default() };
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision, coordinator_budget_bytes: 101_973_278_720, layout: Some(layout),
+                ..Default::default() }).unwrap();
+            assert!(report.fits, "{:?}", report.hints);
+            report.memory_layout.unwrap().notes.iter().any(|note| note.contains(&format!("untested on 2 RTX and {sparks} Spark(s) with these settings")))
+        };
+        // The runs: four sequences with a small pool, and the default of 16 with the plan's own pool, with the image tower on a Spark.
+        assert!(!warned(Some(1 << 20), 4, MediaMode::Off, false, 4));
+        assert!(!warned(None, 16, MediaMode::Off, false, 4));
+        assert!(!warned(None, 16, MediaMode::Spark(None), false, 4));
+        // More sequences, a tower on a card, decode graphs, another number of Sparks.
+        assert!(warned(None, 32, MediaMode::Off, false, 4));
+        assert!(warned(None, 16, MediaMode::Rtx(None), false, 4));
+        assert!(warned(None, 16, MediaMode::Off, true, 4));
+        assert!(warned(None, 16, MediaMode::Off, false, 5));
+    }
+
+    /// An MLA layer's FP8 matrices are on the card that has the layer: seven of nine on the first beside a drafter without Sparks, five otherwise.
+    #[test]
+    fn fp8_matrices_of_an_mla_layer_are_on_its_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_official_planner_inputs(dir.path());
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Arc::new(Catalog::open(&view).unwrap());
+        for (sparks, drafts, wanted) in [(0, true, [7, 2]), (0, false, [5, 4]), (4, true, [5, 4])] {
+            let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &[188, 188], sparks, drafts,
+                kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32, decode_rows: 64, prefill_rows: 4096, waves: 1, context: 32768, sequences: 8,
+                prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO }).unwrap();
+            let layers = [0, 1].map(|gpu| launch.dense.cards[gpu].fp8.iter().filter(|matrix| matrix.name.contains(".attention.")).filter_map(|matrix| match catalog.get(&matrix.name).unwrap().role {
+                Role::Layer { layer, .. } if catalog.cfg.attention[layer] == Ling33Attention::SparseMla => Some(layer),
+                _ => None,
+            }).collect::<BTreeSet<_>>());
+            assert_eq!(layers.each_ref().map(BTreeSet::len), wanted, "{sparks} Sparks, drafter {drafts}: {layers:?}");
+            assert!(layers[0].is_disjoint(&layers[1]), "{layers:?}");
+        }
+    }
+
+    /// The vendor's checkpoint through the planner a user calls, on cards with 94.97 GiB and Sparks with 115 GiB.
+    #[test]
+    fn official_fp8_checkpoint_plans_on_two_cards_and_four_sparks() {
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        const GIB: u64 = 1 << 30;
+        let host = SimulatedHost::raptor();
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_official_planner_inputs(dir.path());
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let plan = |cards: usize, sparks: usize, pool: u64| {
+            let options = PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(sparks),
+                vision: MediaMode::Auto,
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host.host_ram),
+                    rtx_bytes: vec![101_973_278_720; cards],
+                    spark_bytes: 115 * GIB,
+                    workspace_manifest: Some(programs.clone()),
+                    pool_tokens: Some(pool),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            input.plan(&options).unwrap()
+        };
+        for (cards, sparks, pool, held) in [(2, 4, 1u64 << 20, 19), (2, 4, 2 << 20, 19), (1, 5, 1 << 20, 8), (1, 6, 1 << 20, 8)] {
+            let case = format!("{cards} RTX, {sparks} Sparks, {pool} tokens");
+            let report = plan(cards, sparks, pool);
+            assert!(report.fits && report.placement_supported, "{case}: {:?}", report.hints);
+            assert_eq!(report.experts.as_ref().unwrap().package, "ling33:fp8 + ling33_post10:fp8");
+            let placed = report.solver_placement.as_ref().unwrap();
+            // The limit of weights is the memory of the card, so what the cards hold beside the pool decides.
+            assert_eq!((placed.onboard_layers, placed.pool_tokens), (held, pool), "{case}");
+            let layout = report.memory_layout.as_ref().unwrap();
+            assert!(layout.notes.iter().any(|note| note.contains(&format!("untested on {cards} RTX and {sparks} Spark(s)"))), "{:?}", layout.notes);
+            // Every weight byte is on a card or a Spark once: 512 experts of three 4096 x 1280 matrices with 320 scales each.
+            let experts: u64 = layout.devices.iter().flat_map(|device| &device.items).filter(|item| item.group == "routed experts" || item.group == "weight arena" && item.category == cuteafd_core::memory_layout::Category::Experts)
+                .map(|item| item.bytes).sum();
+            let exact = 68 * 512 * 3 * (4096 * 1280 + 320 * 4) as u64;
+            assert!(experts >= exact && experts - exact < 64 << 20, "{case}: {experts} for {exact}");
+            let ledger = report.phase_ledger.as_ref().unwrap();
+            for phase in ledger.phases.iter().filter(|phase| phase.budget.starts_with("spark")) {
+                assert!(phase.owned + phase.opaque <= 100 * GIB, "{case}: {phase:?}");
+            }
+        }
+        for (cards, sparks, short) in [(1, 4, "spark0 lacks"), (2, 3, "spark0 lacks"), (2, 2, "spark1 lacks")] {
+            let report = plan(cards, sparks, 1 << 20);
+            assert!(!report.fits, "{cards} RTX and {sparks} Sparks");
+            assert!(report.hints.iter().any(|hint| hint.what.contains(short)), "{cards} RTX and {sparks} Sparks: {:?}", report.hints);
+        }
+        // The Spark worker reads the same experts, each layer with its own activation.
+        let catalog = crate::plan::Ling33.read_expert_catalog(dir.path(), &official_config(), None).unwrap().unwrap();
+        let experts = catalog.fp8().unwrap();
+        for (layer, activation) in [(4, FfnActivation::SiluFp32Once), (63, FfnActivation::SiluFp32Once),
+            (64, FfnActivation::SiluPostClampFp32Product { limit: 10.0 }), (71, FfnActivation::SiluPostClampFp32Product { limit: 10.0 })] {
+            assert_eq!(experts.activation(layer), Some(activation), "layer {layer}");
+        }
+    }
+
     #[test]
     fn planner_2bpw_zero_spark_2rtx_and_ep1_tp1() {
         static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
@@ -1895,7 +2091,7 @@ mod tests {
             assert!(dev.items.iter().all(|i| i.group != "other"), "found forbidden 'other' scope on {:?}", dev.name());
         }
 
-        // Verify 0-Spark gather + admit + plan_transfer run cleanly (no Sparks required, per T7 §1.5!).
+        // Verify 0-Spark gather + admit_by_route run cleanly (no Sparks required, per T7 §1.5!).
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let catalog = Arc::new(Catalog::open(&view).unwrap());
         let launch = Launch::open(
@@ -1943,7 +2139,6 @@ mod tests {
         })
         .unwrap();
         assert!(!inputs.weight_load.is_empty());
-        let prior = admission::admit(&launch, &inputs, Default::default(), Default::default()).unwrap();
         // Verify planned logical allocation bytes match CacheLayout::bytes / index_bytes / pool_logical_bytes
         // to the exact byte at multiple explicit pool sizes (#45725).
         for pool_tokens in [32_768u64, 65_536, 131_072] {
@@ -1983,7 +2178,7 @@ mod tests {
                 );
             }
         }
-        let transferred = admission::plan_transfer(&launch, &inputs, prior).unwrap();
+        let transferred = admission::admit_by_route(&launch, &inputs, Default::default(), Default::default()).unwrap();
         assert_eq!(transferred.placement.onboard_layers, 68);
 
         // The two cards of job #38962 as its server sampled them: the tables plan a larger pool than that sample gives,
@@ -2282,8 +2477,8 @@ mod tests {
             },
         )
         .unwrap();
-        let card_pkgs = launch_ws.bank.card_packages(&catalog_ws.cfg);
-        let spark_pkgs = launch_ws.bank.spark_packages(&catalog_ws.cfg, 0);
+        let card_pkgs = launch_ws.bank.fitq().unwrap().card_packages(&catalog_ws.cfg);
+        let spark_pkgs = launch_ws.bank.fitq().unwrap().spark_packages(&catalog_ws.cfg, 0);
         cuteafd_core::ExpertPackage::check_cover(&card_pkgs, &launch_ws.order()).unwrap();
         cuteafd_core::ExpertPackage::check_cover(&spark_pkgs, &launch_ws.order()).unwrap();
         let card_experts = launch_ws.card_experts().unwrap();
@@ -2355,13 +2550,6 @@ mod tests {
             bad6_launch.contains("1280 % 6 != 0") && bad6_launch.contains("512 % 6 != 0"),
             "6-Spark FITQ 2.0 launch refusal mismatch: {bad6_launch}"
         );
-
-        // 4. Phase-2 official FP8 refusal hook fails closed cleanly without blocking FITQ 2.0.
-        let fp8_err = crate::plan::Ling33
-            .read_expert_catalog(dir.path(), &official_config(), None)
-            .unwrap()
-            .unwrap_err();
-        assert!(fp8_err.to_string().contains("Phase-2") || fp8_err.to_string().contains("FITQ 2.0"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::*;
 use clap::Parser;
 use cuteafd_loader_ling33::families::ling33::testing;
-use cuteafd_loader_placement::{placement::planner::Phase, plan::{checkpoint::CoreView, fitq_decode::Decode}};
+use cuteafd_loader_placement::{placement::planner::{Location, Phase}, plan::{checkpoint::CoreView, fitq_decode::Decode}};
 use rustix::fs::{setxattr, XattrFlags};
 
 #[derive(Parser)]
@@ -16,7 +16,7 @@ pub(super) struct Fixture {
     pub(super) args: EngineArgs,
 }
 
-const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
+pub(super) const SPARKS: &str = "192.0.2.1:19441,192.0.2.2:19441";
 
 /// Cards of 96 GiB, and a Spark of 115 GiB for every peer that can hold layers.
 pub(super) fn machine(args: &EngineArgs) -> Machine {
@@ -29,8 +29,15 @@ impl Fixture {
 
     /// On one card or two.
     pub(super) fn on(cards: usize, expert_code: fn(usize) -> &'static str, flags: &[&str]) -> Result<Self> {
+        Self::of(cards, flags, |dir| testing::write_planner_inputs(dir, testing::dense_code_4bpw, expert_code))
+    }
+
+    /// The vendor's checkpoint, in FP8.
+    pub(super) fn official(cards: usize, flags: &[&str]) -> Result<Self> { Self::of(cards, flags, testing::write_official_planner_inputs) }
+
+    fn of(cards: usize, flags: &[&str], write: impl FnOnce(&std::path::Path) -> std::path::PathBuf) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let programs = testing::write_planner_inputs(dir.path(), testing::dense_code_4bpw, expert_code);
+        let programs = write(dir.path());
         let (snapshot, programs) = (dir.path().display().to_string(), programs.display().to_string());
         let line = ["serve-ling33", "--snapshot", &snapshot, "--native-lib", "/n.so", "--manifest", &programs,
             "--max-context-tokens", "131072", "--max-sequences", "4", "--media-cache-bytes", "0"];
@@ -50,16 +57,24 @@ impl Fixture {
 
     pub(super) fn planned(&self) -> Result<Planned> { self.planned_on(machine(&self.args)) }
 
+    /// Adds the drafter's programs to the list of the build.
+    pub(super) fn list_drafter(&self) -> Result<()> {
+        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&self.args.manifest)?)?;
+        list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(self.args.draft_kv_cache, 4096)?);
+        Ok(std::fs::write(&self.args.manifest, serde_json::to_vec(&list)?)?)
+    }
+
     /// As SparkNest shows a snapshot that it pushes; `complete` if it has the shard too.
     pub(super) fn in_sparknest(&self, complete: bool) -> Result<()> {
         setxattr(self.dir.path(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
-        if complete { setxattr(self.dir.path().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?; }
+        let shard = ["model.safetensors", "model-00001-of-00001.safetensors"].map(|name| self.dir.path().join(name)).into_iter().find(|shard| shard.exists());
+        if complete { setxattr(shard.context("no shard")?, "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?; }
         Ok(())
     }
 }
 
 /// What the daemon installs at its start for a plan of a push. Once for all tests.
-fn registered() {
+pub(super) fn registered() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(register_push_planner);
 }
@@ -70,15 +85,13 @@ fn registered() {
 #[test]
 fn a_pushed_drafter_is_charged_in_main_memory_while_it_loads() -> Result<()> {
     use crate::shared::experts::rtx::push::ring_bytes;
-    use cuteafd_loader_placement::placement::planner::{Lifetime, Location};
+    use cuteafd_loader_placement::placement::planner::Lifetime;
     registered();
     for cards in [1, 2] {
         let dir = tempfile::tempdir()?;
         crate::families::ling33::draft::tests::snapshot(dir.path())?;
         let fixture = Fixture::on(cards, testing::expert_code_4bpw, &["--peers", SPARKS, "--vision", "off", "--draft", &dir.path().display().to_string()])?;
-        let mut list: serde_json::Value = serde_json::from_slice(&std::fs::read(&fixture.args.manifest)?)?;
-        list["programs"].as_array_mut().context("programs")?.extend(cuteafd_ffi::ling33_draft::manifest_entries(fixture.args.draft_kv_cache, 4096)?);
-        std::fs::write(&fixture.args.manifest, serde_json::to_vec(&list)?)?;
+        fixture.list_drafter()?;
         let loads = |planned: &Planned| planned.admitted.solved.facts.allocations.iter().filter(|owner| owner.id.starts_with("ling33.draft.load."))
             .map(|owner| (owner.id.clone(), owner.location, owner.bytes, owner.lifetime)).collect::<Vec<_>>();
         let only = Lifetime { first: Phase::DraftLoad, last: Phase::DraftLoad };
@@ -144,7 +157,7 @@ fn a_pushed_launch_is_planned_as_the_plan_command_plans_it() -> Result<()> {
         assert!(host(&pushed).is_some() && host(&pushed) != host(&mounted), "{:?}", host(&pushed));
 
         registered();
-        let offline = admission::plan_transfer(&mounted.launch, &mounted.inputs, mounted.admitted.clone())?;
+        let offline = admission::admit_by_route(&mounted.launch, &mounted.inputs, fixture.args.onboard(68).0, SparkReplyFormats::default())?;
         assert!(offline.solved == pushed.admitted.solved, "`cuteafd plan` and the server plan a push differently");
     }
     Ok(())
@@ -194,9 +207,9 @@ fn the_launch_runs_what_the_options_say() -> Result<()> {
     let planned = fixture.planned()?;
     assert_eq!((planned.launch.kda_state.label(), planned.launch.kv_cache.to_string().as_str()), ("bf16", "i8"));
     assert_eq!(planned.inputs.kda_state.label(), "bf16");
-    for (phase, Decode { core, routed }) in planned.launch.activations() { assert!(core.is_int8() && routed.is_int8(), "{phase}"); }
+    for (phase, Decode { core, routed }) in planned.launch.activations().unwrap() { assert!(core.is_int8() && routed.is_int8(), "{phase}"); }
     let exact = Fixture::new(testing::expert_code_4bpw, &["--peers", SPARKS, "--exl3-decode", "core:exact,rtx:int8"])?.planned()?;
-    let [_, (_, decode)] = exact.launch.activations();
+    let [_, (_, decode)] = exact.launch.activations().unwrap();
     assert!(!decode.core.is_int8() && decode.routed.is_int8());
     Ok(())
 }
@@ -206,7 +219,7 @@ fn the_launch_runs_what_the_options_say() -> Result<()> {
 #[test]
 fn the_launch_without_sparks_has_every_layer_and_a_budget_on_the_cards() -> Result<()> {
     let planned = Fixture::new(testing::expert_code_2bpw, &["--rtx-expert-layers", "all"])?.planned()?;
-    assert_eq!((planned.launch.bank.sparks, planned.on_cards(), planned.on_sparks()), (0, (4..72).collect(), Vec::new()));
+    assert_eq!((planned.launch.bank.sparks(), planned.on_cards(), planned.on_sparks()), (0, (4..72).collect(), Vec::new()));
     assert!(planned.admit_sparks(&[])?.is_none());
     let budgets = budget::available(&planned.admitted.solved, "rtx", 2)?;
     assert!(budgets.len() == 2 && budgets.iter().all(|&bytes| bytes > 0 && bytes <= 96 << 30), "{budgets:?}");

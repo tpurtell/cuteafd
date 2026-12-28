@@ -171,6 +171,7 @@ impl<'v> DenseAdmission<'v> {
             widths: FITQ2_DENSE_WIDTHS,
             selection: None,
             split: &|_| Some(CoreSplit::Whole),
+            headers: None,
         }
     }
 

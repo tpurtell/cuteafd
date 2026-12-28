@@ -5,7 +5,7 @@
 use super::{
     draft::Drafter,
     engine::Engine,
-    experts::{self, CardExperts},
+    experts::{self, Checked, OnCards},
     host::Host,
     options::EngineArgs,
     owners,
@@ -13,15 +13,16 @@ use super::{
     prefix::Keep,
     scheduler::{Backend, Media, Memory, Sizes, Snapshots, RequestProcessor},
     weights::{Card, Weights},
-    weights_push::Peers,
+    weights_push::{Peers, Routed},
 };
 use crate::shared::{
     draft::report,
-    experts::rtx::{exl3::Exl3Tp2, push},
+    experts::rtx::push,
     qwen::{scheduler::Prompt, Encoder},
     vision::still::Ready,
+    experts::rtx::push::PushPolicy,
     fitq2, inventory::RuntimeInventory,
-    memory::{budget, device::Device, weight_arena::{DeviceWeightArena, ReadyArena}},
+    memory::{budget, device::Device, weight_arena::DeviceWeightArena},
     memory_report,
     placement::{load_while_admitting, SparkAdmission},
     prefix::{budget::HostBudget, PrefixArgs},
@@ -36,7 +37,7 @@ use cuteafd_bench::context::ResolvedSettings;
 use cuteafd_core::{memory_layout::ArenaTag, spark_reply::{self, SparkReplyFormats}};
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, programs::Programs, NativeLibrary};
 use cuteafd_loader_ling33::{families::ling33::{
-    admission::{self, Cards, DraftFacts, FactsRequest, TooSmall}, cache::PAGE_ROWS, draft::DraftHome, catalog::Catalog, launch::{self, Launch, LaunchRequest},
+    admission::{self, Cards, DraftFacts, FactsRequest, TooSmall}, cache::PAGE_ROWS, catalog::{Catalog, Format}, draft::DraftHome, launch::{self, Bank, Launch, LaunchRequest},
     placement::{Admitted, Ling33Inputs}, programs::Purpose, routed, Ling33Config}, plan::ID};
 use cuteafd_loader_placement::{
     placement::{reserve, SparkWorkingSet},
@@ -102,11 +103,13 @@ impl Planned {
             draft: args.draft.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: args.draft_kv_cache, sms: &machine.sms,
                 programs: &args.manifest })  })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
+        let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
+        // A push replaces the reader of the mount, so a pushed launch need not fit with that.
+        let inputs = if policy == PushPolicy::Required { inputs.without_reader() } else { inputs };
         let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
             Ok(small) => anyhow::anyhow!("Ling-3.3 does not fit: {small}. {}", small.remedy),
             Err(error) => error,
         })?;
-        let policy = group::route(launch.view.snapshot(), launch.shape.gpus)?;
         let (inputs, admitted, transfer) = match group::admit_transfer(policy, &launch, &inputs, &admitted)? {
             Some(Pushed { inputs, admitted, transfer }) => (inputs, admitted, Some(transfer)),
             None => (inputs, admitted, None),
@@ -157,9 +160,9 @@ impl Planned {
     }
 
     /// The engine as planned on `devices`, with everything pushed in one group: the dense weights, and the experts of the
-    /// cards and of `peers`. Returns each card's experts as they arrived, one arena per set.
+    /// cards and of `peers`. Returns each card's experts as they arrived.
     pub fn pushed<'a, const N: usize>(&self, receivers: group::Receivers<N>, peers: Peers, programs: &'a Programs<'a>,
-        devices: [Device<'a>; N]) -> Result<(Engine<'a>, Vec<Vec<ReadyArena<'a>>>)> {
+        devices: [Device<'a>; N]) -> Result<(Engine<'a>, Vec<Routed<'a>>)> {
         let mut delivered = receivers.deliver(&self.launch, peers, devices)?.into_iter();
         let mut experts = Vec::new();
         let engine = self.open_engine(programs, &devices, |gpu, _| {
@@ -174,7 +177,7 @@ impl Planned {
     fn spark_model(&self) -> Result<ModelAdmission> {
         let shape = &self.launch.shape;
         spark_start::model(routed::GEOMETRY, shape.most_rows(),
-            routed::spark_executions(shape.prefill_rows, shape.decode_rows, shape.waves, self.launch.bank.programs)?)
+            self.launch.spark_executions()?)
     }
 
     /// The admission of `peers` for the layers the plan left to them, from the package's headers. None if it left none.
@@ -183,8 +186,11 @@ impl Planned {
         if working.spark_layers.is_empty() { return Ok(None); }
         ensure!(!peers.is_empty(), "Ling-3.3's plan leaves layers {:?} to Sparks that this launch does not have", working.spark_layers);
         let launch = &self.launch;
-        experts::admit_sparks(&launch.view, &launch.catalog.cfg, &launch.bank, &working, self.spark_model()?,
-            &budget::available(&self.admitted.solved, "spark", peers.len())?).map(Some)
+        let budgets = budget::available(&self.admitted.solved, "spark", peers.len())?;
+        match &launch.bank {
+            Bank::Fitq(bank) => experts::admit_sparks(&launch.view, &launch.catalog.cfg, bank, &working, self.spark_model()?, &budgets),
+            Bank::Fp8(bank) => experts::fp8::admit_sparks(&launch.view, bank, &working, self.spark_model()?, &budgets),
+        }.map(Some)
     }
 
     /// The link to `peers`, whose experts are loaded, on the first card.
@@ -196,7 +202,7 @@ impl Planned {
 
     /// The loaded launch, ready for its first step. `experts`: by card what is on it, `link`: to the Sparks with the rest.
     fn backend<'a>(&self, args: &EngineArgs, library: &'a NativeLibrary, programs: &'a Programs<'a>, engine: Engine<'a>,
-        experts: Vec<Option<Exl3Tp2<'a>>>, link: Option<SparkLink<'a>>, still: Option<super::media::StillProcessor>) -> Result<Backend<'a, RequestProcessor, Keep>> {
+        experts: OnCards<'a>, link: Option<SparkLink<'a>>, still: Option<super::media::StillProcessor>) -> Result<Backend<'a, RequestProcessor, Keep>> {
         let (sizes, cfg) = (self.sizes()?, &self.launch.catalog.cfg);
         let mut host = Host::new(programs, &engine, &self.launch.dense.cards[0], sizes.prefill.logit_rows, experts, link)?;
         // Card 0 routes for both.
@@ -223,7 +229,10 @@ impl Planned {
     /// Says what this launch runs, and records it for the server's reports.
     pub fn publish(&self, args: &EngineArgs) {
         let (shape, placement) = (&self.launch.shape, &self.admitted.placement);
-        fitq2::publish_activations("Ling-3.3", self.launch.activations());
+        match self.launch.activations() {
+            Some(phases) => fitq2::publish_activations("Ling-3.3", phases),
+            None => tracing::info!("Ling-3.3 runs the FP8 weights of the vendor's checkpoint as they are stored"),
+        }
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.kv_cache, kda_state = self.launch.kda_state.label(), decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows,
             prefill_waves = shape.waves, decode_graphs = args.decode_graphs, pushed = self.transfer.is_some(), "Ling-3.3 launch");
@@ -244,7 +253,7 @@ impl Planned {
     /// What a memory report needs to know of this launch.
     pub fn record(&self, args: &EngineArgs, inventory: &RuntimeInventory) -> Result<()> {
         fitq2::record(inventory, ID, &args.native_lib, &args.manifest, &self.admitted.solved,
-            (self.launch.shape.gpus, self.launch.shape.sequences, self.launch.bank.sparks), |data| {
+            (self.launch.shape.gpus, self.launch.shape.sequences, self.launch.bank.sparks()), |data| {
                 data["onboard_layers"] = serde_json::json!(self.admitted.placement.onboard_layers);
                 data["weights"] = serde_json::json!(if self.transfer.is_some() { "push" } else { "mount" });
                 data["kv_cache"] = serde_json::json!(self.launch.kv_cache.to_string());
@@ -314,13 +323,11 @@ fn mounted_with_sparks<T>(admission: Option<SparkAdmission>, peers: &[SocketAddr
         A Spark that was still loading stops and its worker ends; one that was ready keeps its layers until it is stopped (./stop.sh)")
 }
 
-/// The engine with pushed weights, and each card's experts out of the arena that arrived for them.
+/// The engine with pushed weights, and each card's experts out of what arrived for them.
 fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>, peers: Peers, programs: &'a Programs<'a>, devices: &[Device<'a>],
-    checked: Vec<CardExperts>) -> Result<(Engine<'a>, Vec<Option<Exl3Tp2<'a>>>)> {
-    let (engine, arenas) = planned.pushed(receivers, peers, programs, devices.try_into()?)?;
-    // One set of experts a card, or none on any.
-    let arenas = arenas.into_iter().flatten().collect();
-    Ok((engine, experts::adopt_cards(devices, &planned.launch.view, &planned.launch.bank, checked, arenas)?))
+    checked: Checked) -> Result<(Engine<'a>, OnCards<'a>)> {
+    let (engine, routed) = planned.pushed(receivers, peers, programs, devices.try_into()?)?;
+    Ok((engine, experts::adopt(devices, &planned.launch.view, &planned.launch.bank, checked, routed)?))
 }
 
 /// Every refusal that needs no card, before the library is loaded and a card is touched. Returns the Sparks that count,
@@ -328,8 +335,10 @@ fn pushed<'a, const N: usize>(planned: &Planned, receivers: group::Receivers<N>,
 fn check_on_host<'p>(args: &'p EngineArgs, view: &CheckpointView, replies: SparkReplyFormats) -> Result<(&'p [SocketAddr], Vec<u64>)> {
     let cfg = Ling33Config::from_hf(&view.config()?)?;
     let (_, sparks) = args.onboard(cfg.routed_layers().len());
-    routed::check_sparks(sparks)?;
-    routed::check_replies(sparks, args.exl3_prefill, replies)?;
+    // The vendor's FP8 checkpoint has replies in every format.
+    let format = Format::of(view);
+    Bank::check_sparks(format, sparks)?;
+    if format == Format::Fitq2 { routed::check_replies(sparks, args.exl3_prefill, replies)?; }
     group::route(view.snapshot(), args.devices().len())?;
     if sparks == 0 {
         if !args.peers.is_empty() {
@@ -364,7 +373,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     // The library's own entries of the drafter, before a weight is read: `load_matching` passes over a missing one.
     if let Some(rings) = rings { cuteafd_ffi::ling33_draft::Ling33Draft::validate(&programs, rings).context("the drafter's programs")?; }
     let wanted = (0..ids.len()).map(|gpu| launch.program_set_on(gpu, rings)).collect::<Result<Vec<_>>>()?;
-    let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, |rank| &wanted[rank])?;
+    let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, launch.bank.label(), |rank| &wanted[rank])?;
     let mut planned = Planned::solve(args, launch, prefill, Machine { cards, sparks, host, sms }, replies)?;
     let solved = planned.admitted.solved.clone();
     planned.publish(args);
@@ -373,15 +382,14 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
 
     let held = planned.on_cards();
     // Both from headers only: nothing is loaded anywhere before every card and every Spark has been checked.
-    let checked = experts::check_cards(&view, &planned.launch.catalog.cfg, &planned.launch.bank, &held, &ids, &budget::available(&solved, "rtx", ids.len())?)?;
+    let checked = experts::check(&view, &planned.launch.catalog.cfg, &planned.launch.bank, &held, &ids, &budget::available(&solved, "rtx", ids.len())?)?;
     let admission = planned.admit_sparks(peers)?;
     let remote = admission.is_some();
     if !remote && !peers.is_empty() {
         tracing::info!(?peers, "Ling-3.3 starts without its Sparks: the plan has room for every expert layer on the cards");
     }
     let transfer = planned.transfer.take();
-    let to_sparks = |admission: Option<SparkAdmission>| admission.map_or(Peers::None, |admission|
-        Peers::Sparks { admission, peers, tile_order: planned.launch.bank.tile_order });
+    let to_sparks = |admission: Option<SparkAdmission>| admission.map_or(Peers::None, |admission| Peers::Sparks { admission, peers });
     // Check the vision peers and start the admitted tower before asking any Spark to load
     // experts. Its push staging is sequential with the engine's, as charged by group::price.
     let tower = planned.inputs.vision.as_ref();
@@ -404,7 +412,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         Some(group::Transfer::Pair(receivers)) => pushed(&planned, receivers, to_sparks(admission), &programs, &devices, checked)?,
         None => mounted_with_sparks(admission, peers, || {
             let engine = planned.mounted(&programs, &devices)?;
-            Ok((engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?))
+            Ok((engine, experts::mount(&devices, &view, &planned.launch.bank, checked)?))
         })?,
     };
     let preparer = still.as_ref().map(|processor| processor.preparer());
@@ -426,6 +434,10 @@ mod memory_tests;
 #[cfg(test)]
 #[path = "startup/sparks_tests.rs"]
 mod sparks_tests;
+
+#[cfg(test)]
+#[path = "startup/fp8_tests.rs"]
+mod fp8_tests;
 
 #[cfg(test)]
 #[path = "startup/programs_dev_tests.rs"]

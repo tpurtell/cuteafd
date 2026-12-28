@@ -14,18 +14,18 @@ use crate::families::ling33::{
     pools::UNIT_PAGES,
     prefix::{tests::on_the_cards, Keep, Kept},
     programs::{commit_name, name, names, scalars, Rank, Route, COMMIT_POINTERS, LIVE},
-    weights::{mount_host_bytes, tests::{config, mounted, package_of, package_with_head, plan_over as dense_plan, Planned, BPW2, BPW4}, Weights},
+    weights::{mount_host_bytes, tests::{config, mounted, official_of, package_of, package_with_head, plan_over as dense_plan, Package, Planned, BPW2, BPW4}, Weights},
 };
 use crate::shared::{fitq2_staging::HostArenaSink, memory::{device::Device, weight_arena::DeviceWeightArena, TEST_ARENA}, prefix::view};
 use cuteafd_core::MlaKvLayout;
-use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
+use cuteafd_ffi::{draft_projection::ProjectionOutput, native_library_lifetime_fixture::Fixture, programs::{Programs, Scalar}, projected_kda::StateDtype, CuteafdDeviceBuffer as Buffer,
     LIVE_ROWS_POINTER};
 use cuteafd_loader_ling33::families::ling33::{
     cache::{CacheLayout, KdaState, MlaOwners, StateLayout, PAGE_ROWS},
     dense::{DenseCard, DensePrecision},
     programs::{StepPrograms, Twins},
     step::{StepLayout, StepShape},
-    testing::{dense_programs_of, official_config},
+    testing::{dense_programs_of, fp8_programs_of, official_config},
     Ling33Config,
 };
 use cuteafd_loader_placement::{placement::planner, plan::fitq_prefill::Policy};
@@ -39,6 +39,8 @@ const CONTEXT: usize = 4096;
 /// Record pages.
 const PAGES: usize = 128;
 const SCRATCH: usize = 1 << 20;
+/// What the dense FP8 programs of [`fp8_programs_of`] take.
+const FP8_SCRATCH: usize = 256;
 /// Prefix marks that the states are laid out for.
 pub(in crate::families::ling33) const MARKS: usize = 3;
 const RANK: Rank = rank(1, 0);
@@ -65,7 +67,8 @@ pub(in crate::families::ling33) struct Setup {
 /// Use the same per-card program and scratch resolution as the full catalog.
 fn dense_card(manifest: &Value, planned: &Planned, shape: &StepShape, precision: DensePrecision) -> Result<DenseCard> {
     let plan = DenseCard::resolve_staging(&planned.staging, manifest, shape, precision, Twins::Listed)?;
-    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), scratch: plan.scratch, head_scratch: plan.head_scratch,
+    Ok(DenseCard { arena: planned.arena.clone(), staging: planned.staging.clone(), fp8: planned.fp8.clone(),
+        fp8_scratch: if planned.fp8.is_empty() { 0 } else { FP8_SCRATCH }, scratch: plan.scratch, head_scratch: plan.head_scratch,
         stacks: plan.stacks, unstacked_pairs: plan.unstacked_pairs, joined_bytes: plan.joined_bytes,
         decoded_host_bytes: 0, exact_mount_host_bytes: 0 })
 }
@@ -197,12 +200,14 @@ pub(in crate::families::ling33) struct Extra {
     pub programs: Vec<Value>,
     /// Bytes of each card.
     pub memory: usize,
+    /// The core of the vendor's checkpoint, in FP8 with block scales, and its BF16 head.
+    pub official: bool,
     /// Who has which MLA layer. Where that differs from turns the small model has four of them, and not two.
     pub owners: MlaOwners,
 }
 
 impl Default for Extra {
-    fn default() -> Self { Self { context: CONTEXT, programs: Vec::new(), memory: 8 << 30, owners: MlaOwners::ByTurns } }
+    fn default() -> Self { Self { context: CONTEXT, programs: Vec::new(), memory: 8 << 30, official: false, owners: MlaOwners::ByTurns } }
 }
 
 /// As [`on_cards`], with what `extra` adds for a drafter. The caller loads and attaches it.
@@ -213,29 +218,48 @@ pub(in crate::families::ling33) fn on_cards_drafting(setup: Setup, extra: Extra,
 
 fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extra, media: impl FnOnce(&Ling33Config) -> M,
     run: impl for<'a> FnOnce(Rig<'a, M>) -> Result<()>) -> Result<()> {
-    let Setup { gpus, waves, plan: alter, marks, sparks, kv } = setup;
-    // A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded
-    // matrix with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
     // The drafter is the official one in every size and takes a BF16 head only in its own shape, [157184, 4096], which
     // the small model's is not. Beside a drafter the small model's head therefore stays encoded, and the drafter's
     // rows go through the target's launch, as with any package whose head is encoded.
     let head = if extra.programs.is_empty() { [128, 1] } else { [128; 2] };
+    let small = small(setup.gpus, head, extra.owners);
+    let package = if extra.official { official_of(small) }
+        else if setup.gpus == 1 && !precision.decode.dense() { package_with_head(small, BPW4, |name| !name.contains(".experts.") && (name != cuteafd_loader_ling33::families::ling33::catalog::HEAD || head == [128, 1]), head) }
+        else { package_with_head(small, BPW2, |_| false, head) };
+    on_package(setup, package, precision, extra, media, run)
+}
+
+/// As [`on_cards`], with the core of the vendor's checkpoint: in FP8 with block scales.
+pub(in crate::families::ling33) fn on_official_cards(setup: Setup, run: impl for<'a> FnOnce(Rig<'a>) -> Result<()>) -> Result<()> {
+    on_cards_drafting(setup, Extra { official: true, ..Extra::default() }, run)
+}
+
+/// The small model for `gpus` GPUs, a head with these rotations and these owners of the MLA layers.
+/// A matrix with fewer than 8 outputs on a GPU has no program. The loader's list of test programs takes every encoded matrix
+/// with as many outputs as the vocabulary for the LM head, so no other matrix may have that many.
+fn small(gpus: usize, head: [usize; 2], owners: MlaOwners) -> Ling33Config {
     let small = Ling33Config { heads: 8 * gpus, vocab: if gpus == 2 || head == [128; 2] { 384 } else { 256 }, ..config() };
-    let small = match extra.owners {
+    match owners {
         MlaOwners::ByTurns => small,
         MlaOwners::MostOnFirst => {
             let attention = [&small.attention[..], &small.attention[2..]].concat();
             Ling33Config { layers: attention.len(), routed_limits: vec![0.0; attention.len()], shared_limits: vec![0.0; attention.len()], attention, ..small }
         }
-    };
-    let package = if gpus == 1 && !precision.decode.dense() { package_with_head(small, BPW4, |name| !name.contains(".experts.") && (name != cuteafd_loader_ling33::families::ling33::catalog::HEAD || head == [128, 1]), head) }
-        else { package_with_head(small, BPW2, |_| false, head) };
+    }
+}
+
+fn on_package<M: Media>(setup: Setup, package: Package, precision: DensePrecision, extra: Extra, media: impl FnOnce(&Ling33Config) -> M,
+    run: impl for<'a> FnOnce(Rig<'a, M>) -> Result<()>) -> Result<()> {
+    let Setup { gpus, waves, plan: alter, marks, sparks, kv } = setup;
+    let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus, extra.owners)).collect::<Vec<_>>();
     let cfg = package.cfg.clone();
     let shapes = (0..gpus).map(|gpu| StepShape { gpus, gpu, owners: extra.owners, decode_rows: DECODE, prefill_rows: UNIT, waves, context: extra.context, sequences: SLOTS })
         .collect::<Vec<_>>();
     let states = (0..gpus).map(|gpu| StateLayout::new(&cfg, gpus, extra.owners, gpu, kv, KdaState::F32, SLOTS, marks, DECODE)).collect::<Result<Vec<_>>>()?;
     let mut manifest = dense_programs_of(&cfg, true);
     let entries = manifest["programs"].as_array_mut().context("programs")?;
+    let fp8 = planned.iter().flat_map(|planned| &planned.fp8).map(|matrix| (matrix.rows.len(), matrix.columns.len(), matrix.output() == ProjectionOutput::F32));
+    entries.extend(fp8_programs_of(&Vec::from_iter(fp8.collect::<BTreeSet<_>>())));
     for entry in entries.iter_mut() {
         for key in ["pointers", "scalars"] { if entry.get(key).is_none() { entry[key] = json!([]); } }
     }
@@ -258,7 +282,6 @@ fn with_precision<M: Media>(setup: Setup, precision: DensePrecision, extra: Extr
     fixture.accept_program_launches(&library)?;
     let devices = (0..gpus).map(|gpu| Device { library: &library, id: gpu as i32 }).collect::<Vec<_>>();
     let programs = devices[0].run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
-    let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus, extra.owners)).collect::<Vec<_>>();
     let arenas = planned.iter().zip(&devices).map(|(planned, &device)| DeviceWeightArena::new(device, planned.arena.clone(), TEST_ARENA))
         .collect::<Result<Vec<_>>>()?;
     let dense = planned.iter().zip(&shapes).map(|(planned, shape)| dense_card(&manifest, planned, shape, precision)).collect::<Result<Vec<_>>>()?;

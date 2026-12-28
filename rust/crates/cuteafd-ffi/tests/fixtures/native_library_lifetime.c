@@ -204,7 +204,7 @@ int cuteafd_rtx_tp2_partial_async(const float *routed, const uint16_t *shared,
 }
 int cuteafd_rtx_tp2_sum_async(const void *left, const void *right, uint16_t *out,
     uint64_t count, uint32_t dtype, void *stream) {
-    (void)left; (void)right; (void)out; (void)count; (void)dtype; (void)stream; return extent_only ? 0 : 1;
+    (void)left; (void)right; (void)out; (void)count; (void)dtype; (void)stream; return extent_only || peer_model ? 0 : 1;
 }
 /* Allocation-only expert construction resolves these ABIs but never launches. */
 int64_t cuteafd_l2_cache_bytes(void) { return 96 * 1024 * 1024; }
@@ -378,7 +378,7 @@ int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; 
 int cuteafd_v41_expert_input_quantize_async(void *context, const uint16_t *in, uint8_t *out, uint32_t rows, void *stream) {
     (void)context; (void)in; (void)out; (void)rows; (void)stream; return 1;
 }
-int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return 1; }
+int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return extent_only || peer_model ? 0 : 1; }
 
 /* Compact-reply reductions: bound so link construction resolves them. Extent-only
    mode accepts launches without computing anything (like its copies); otherwise

@@ -8,11 +8,12 @@
 //! - `<attention>.w_kc_t`: BF16 `[64, 512, 128]` (load-transposed `w_kc`)
 //! - `<attention>.w_vc_t`: BF16 `[64, 128, 512]` (load-transposed `w_vc`)
 //! - `inv_freq`: FP32 `[32]` once per card (M-RoPE theta `20_000_000`)
+//! - `<matrix>` and `<matrix>_scale_inv`: an FP8 matrix of the vendor's checkpoint and its block scales, as stored
 //! - Decoded BF16 matrices (`word_embeddings`, `lm_head` without `rot_out`, `kv_a_proj_with_mqa`):
 //!   `2 * rows * cols` on device, plus peak [`Bf16Rows::host_bytes`] tracked in `decoded_host_bytes`.
 use super::{
     cache::{mla_owner, MlaOwners},
-    catalog::{self, core_split, Catalog, Operand, Role, Tensor},
+    catalog::{self, core_split, scale_name, Catalog, Format, Operand, Role, Stored, Tensor, FP8_BLOCK},
     programs::{lists, Twins},
     step::StepShape,
     Ling33Attention,
@@ -24,7 +25,11 @@ use cuteafd_ffi::dense_trellis::{
     validate_package_a8_decode_live_striped, validate_package_a8_decode_striped,
     validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS,
 };
-use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
+use cuteafd_ffi::draft_projection::{validate_package_geometry as validate_bf16_geometry, ProjectionOutput};
+use cuteafd_ffi::native_attention::{
+    validate_decode_package_geometry as validate_fp8_decode,
+    validate_static_prefill_package_geometry as validate_fp8_prefill,
+};
 use cuteafd_ffi::live_program_name;
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
@@ -32,7 +37,7 @@ use cuteafd_loader_io::formats::{
 };
 use cuteafd_loader_placement::formats::fitq2::{
     dense_codes_hint, exact_batch_peak_transient_bytes, DenseProjectionStaging, ExactTensorStaging,
-    PhysicalPart, EXACT_STREAM_CHUNK_BYTES,
+    EXACT_STREAM_CHUNK_BYTES,
 };
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -82,6 +87,10 @@ pub struct StagedDensePrograms {
 pub struct DenseCard {
     /// Everything the card holds except routed experts and the vision tower.
     pub arena: WeightArenaLayout,
+    /// FP8 matrices of the vendor's checkpoint, cut to this card.
+    pub fp8: Vec<Fp8Matrix>,
+    /// Bytes of the scratch that the FP8 programs share, 0 without FP8 matrices.
+    pub fp8_scratch: usize,
     /// Encoded dense matrices staged on this card (`plan_dense_staging`).
     pub staging: Vec<DenseProjectionStaging>,
     /// Shared scratch for all encoded dense matrices of the layers.
@@ -100,6 +109,84 @@ pub struct DenseCard {
     /// Exact mounted host bytes for this card's `Stored::Exact` tensors (`exact_batch_peak_transient_bytes`
     /// plus T7's BF16->FP32 widen / transpose conversion buffer, up to 4 MiB).
     pub exact_mount_host_bytes: u64,
+}
+
+/// An FP8 matrix as one card holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fp8Matrix {
+    /// Its tensor, which is also its arena region. The scales are in [`scale_name`].
+    pub name: String,
+    /// Rows and columns as stored.
+    pub global: [usize; 2],
+    /// Rows and columns that the card holds, whole scale blocks unless they end the matrix.
+    pub rows: std::ops::Range<usize>,
+    pub columns: std::ops::Range<usize>,
+}
+
+impl Fp8Matrix {
+    fn new(name: &str, shape: &[usize], split: CoreSplit, gpu: usize, gpus: usize) -> Result<Self> {
+        let &[n, k] = shape else { bail!("{name}: an FP8 matrix has two sides, not {shape:?}") };
+        let part = |side: usize| {
+            let part = side / gpus;
+            ensure!(
+                side % gpus == 0 && (gpus == 1 || part % FP8_BLOCK == 0),
+                "{name}: {gpus} cards cannot share {side} rows or columns in whole blocks of {FP8_BLOCK}"
+            );
+            Ok(gpu * part..(gpu + 1) * part)
+        };
+        let (rows, columns) = match split {
+            _ if gpus == 1 => (0..n, 0..k),
+            CoreSplit::Whole => (0..n, 0..k),
+            CoreSplit::Output => (part(n)?, 0..k),
+            CoreSplit::Input => (0..n, part(k)?),
+        };
+        Ok(Self { name: name.into(), global: [n, k], rows, columns })
+    }
+
+    /// `[N, K]` of the program that runs it.
+    pub fn shape(&self) -> [usize; 2] {
+        [self.rows.len(), self.columns.len()]
+    }
+
+    /// `[rows, columns]` of scales.
+    pub fn scales(&self) -> [usize; 2] {
+        self.shape().map(|side| side.div_ceil(FP8_BLOCK))
+    }
+
+    /// Each card's part of a product stays in FP32 until the cards have added them up.
+    pub fn output(&self) -> ProjectionOutput {
+        if self.columns.len() == self.global[1] {
+            ProjectionOutput::Bf16
+        } else {
+            ProjectionOutput::F32
+        }
+    }
+
+    /// The matrix and its scales as reads of whole stored rows: the tensor, its type and shape, the rows, and whether the
+    /// card holds all columns of them.
+    pub fn reads(&self) -> [(String, DType, [usize; 2], std::ops::Range<usize>, bool); 2] {
+        let whole = self.columns.len() == self.global[1];
+        let scales = self.global.map(|side| side.div_ceil(FP8_BLOCK));
+        let blocks = self.rows.start / FP8_BLOCK..self.rows.end.div_ceil(FP8_BLOCK);
+        [
+            (self.name.clone(), DType::F8E4M3, self.global, self.rows.clone(), whole),
+            (scale_name(&self.name), DType::F32, scales, blocks, whole),
+        ]
+    }
+
+    fn regions(&self) -> [(String, usize); 2] {
+        let ([n, k], [rows, columns]) = (self.shape(), self.scales());
+        [(self.name.clone(), n * k), (scale_name(&self.name), rows * columns * 4)]
+    }
+
+    /// Every program that runs it, and their scratch. One prefill program covers every unit, and decode runs its own so
+    /// that a row gets the same result in every step.
+    fn programs(&self, programs: &Value, shape: &StepShape, twins: Twins) -> Result<(Vec<String>, usize)> {
+        let ([n, k], output) = (self.shape(), self.output());
+        let (prefill, wide) = validate_fp8_prefill(programs, k, n, shape.most_rows(), output)?;
+        let (decode, narrow) = validate_fp8_decode(programs, k, n, shape.decode_rows, output)?;
+        Ok((vec![prefill, live_twin(programs, &decode, twins)?, decode], wide.max(narrow)))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -159,7 +246,24 @@ fn exact_share(catalog: &Catalog, name: &str, tensor: &Tensor, gpu: usize, gpus:
     if gpus == 1 {
         return Ok(Some(shape));
     }
-    let split = match tensor.role {
+    match share(catalog, name, tensor)? {
+        CoreSplit::Whole => Ok(Some(shape)),
+        CoreSplit::Output => {
+            ensure!(!shape.is_empty() && shape[0] % gpus == 0, "{name}: {gpus} cards cannot output-split {shape:?}");
+            shape[0] /= gpus;
+            Ok(Some(shape))
+        }
+        CoreSplit::Input => {
+            ensure!(shape.len() == 2 && shape[1] % gpus == 0, "{name}: {gpus} cards cannot input-split {shape:?}");
+            shape[1] /= gpus;
+            Ok(Some(shape))
+        }
+    }
+}
+
+/// How two cards share a dense tensor, whatever it is stored in.
+fn share(catalog: &Catalog, name: &str, tensor: &Tensor) -> Result<CoreSplit> {
+    Ok(match tensor.role {
         Role::Embedding | Role::FinalNorm | Role::Head => CoreSplit::Whole,
         Role::Layer { layer, operand } => match (catalog.cfg.attention[layer], operand) {
             // KDA head-split along the leading output axis on TP2 (32 heads / 4096 channels per card).
@@ -185,20 +289,7 @@ fn exact_share(catalog: &Catalog, name: &str, tensor: &Tensor, gpu: usize, gpus:
             _ => CoreSplit::Whole,
         },
         Role::Expert { .. } | Role::Vision => bail!("{name} is not a dense weight"),
-    };
-    match split {
-        CoreSplit::Whole => Ok(Some(shape)),
-        CoreSplit::Output => {
-            ensure!(!shape.is_empty() && shape[0] % gpus == 0, "{name}: {gpus} cards cannot output-split {shape:?}");
-            shape[0] /= gpus;
-            Ok(Some(shape))
-        }
-        CoreSplit::Input => {
-            ensure!(shape.len() == 2 && shape[1] % gpus == 0, "{name}: {gpus} cards cannot input-split {shape:?}");
-            shape[1] /= gpus;
-            Ok(Some(shape))
-        }
-    }
+    })
 }
 
 /// Every non-expert, non-vision tensor of the catalog.
@@ -585,14 +676,19 @@ impl DenseCore {
         twins: Twins,
     ) -> Result<Self> {
         let gpus = shape.gpus;
-        validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
+        if catalog.format == Format::Fitq2 {
+            validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
+        }
         let mut out = Self { cards: Vec::new(), programs: BTreeSet::new() };
         let mut found = BTreeMap::<Key, std::result::Result<ProjectionScratchLayout, LayerResolveErr>>::new();
         let mut refused_fatal = BTreeMap::<String, String>::new();
         let mut refused_no_int8 = BTreeMap::<String, String>::new();
 
         for gpu in 0..gpus {
-            let mut staging = catalog.dense_staging(view, gpu, gpus, AttentionPlacement::Layers)?;
+            let mut staging = match catalog.format {
+                Format::Fitq2 => catalog.dense_staging(view, gpu, gpus, AttentionPlacement::Layers)?,
+                Format::Fp8 => Vec::new(),
+            };
             // Keep only matrices owned by `gpu` (card 0 owns `lm_head`; MLA layers live only on their owner card).
             staging.retain(|matrix| {
                 let role = catalog.get(&matrix.record_name).map(|t| t.role).ok();
@@ -618,9 +714,6 @@ impl DenseCore {
                 &mut refused_no_int8,
             )?;
 
-            let manifest = view
-                .fitq2()
-                .context("Ling-3.3-flash dense core requires a FITQ 2.0 manifest")?;
             let mut regions: Vec<(String, usize)> = staging
                 .iter()
                 .flat_map(DenseProjectionStaging::arena_regions)
@@ -628,7 +721,8 @@ impl DenseCore {
             let mut decoded_names = Vec::new();
             let mut exact_staging = Vec::new();
             let mut convert_scratch = 0usize;
-            let mut check_bf16 = |name: &str, [n, k]: [usize; 2]| match validate_bf16_geometry(
+            let (mut fp8, mut fp8_scratch) = (Vec::new(), 0usize);
+            let check_bf16 = |bound: &mut BTreeSet<String>, refused: &mut BTreeMap<String, String>, name: &str, [n, k]: [usize; 2]| match validate_bf16_geometry(
                 programs,
                 k,
                 n,
@@ -637,13 +731,46 @@ impl DenseCore {
             .map_err(anyhow::Error::from)
             .and_then(|program| Ok([live_twin(programs, &program, twins)?, program]))
             {
-                Ok(found) => out.programs.extend(found),
+                Ok(programs) => bound.extend(programs),
                 Err(error) => {
-                    refused_fatal.insert(name.to_owned(), format!("(BF16 K{k} N{n}): {error:#}"));
+                    refused.insert(name.to_owned(), format!("(BF16 K{k} N{n}): {error:#}"));
                 }
             };
 
             for (name, tensor) in dense_tensors(catalog) {
+                if tensor.stored == Stored::Fp8 && card_owns_role(catalog, tensor.role, gpu, gpus, shape.owners) {
+                    let matrix = Fp8Matrix::new(name, &tensor.shape, share(catalog, name, tensor)?, gpu, gpus)?;
+                    match matrix.programs(programs, shape, twins) {
+                        Ok((names, scratch)) => {
+                            out.programs.extend(names);
+                            fp8_scratch = fp8_scratch.max(scratch);
+                        }
+                        Err(error) => {
+                            let [n, k] = matrix.shape();
+                            refused_fatal.insert(name.clone(), format!("(FP8 K{k} N{n}): {error:#}"));
+                        }
+                    }
+                    // The rows are read as stored. A card that holds some of the columns picks them out of every read.
+                    for (tensor, dtype, global, rows, whole) in matrix.reads() {
+                        let row = global[1] * if dtype == DType::F32 { 4 } else { 1 };
+                        let mut part = catalog.part(view, &tensor)?;
+                        part.byte_offset += (rows.start * row) as u64;
+                        part.byte_length = (rows.len() * row) as u64;
+                        if !whole {
+                            convert_scratch = convert_scratch.max((rows.len() * row).min(EXACT_STREAM_CHUNK_BYTES));
+                        }
+                        exact_staging.push(ExactTensorStaging {
+                            record_name: tensor,
+                            layer: -1,
+                            role: String::new(),
+                            dtype,
+                            shape: vec![rows.len(), global[1]],
+                            part,
+                        });
+                    }
+                    regions.extend(matrix.regions());
+                    fp8.push(matrix);
+                }
                 let Some(dtype) = tensor.stored.device_dtype() else {
                     continue;
                 };
@@ -657,11 +784,7 @@ impl DenseCore {
                 } else {
                     // Charge mounted exact-tensor staging lanes + BF16->FP32 widen / transpose buffer
                     // matching T7 `weights::mount_host_bytes` byte-for-byte.
-                    let rec = manifest
-                        .records
-                        .get(name)
-                        .with_context(|| format!("{name}: exact tensor missing from FITQ 2.0 manifest"))?;
-                    let mut part = PhysicalPart::from_record(rec, "data")?;
+                    let mut part = catalog.part(view, name)?;
                     let row_stride = tensor.shape[1..].iter().product::<usize>() * element;
                     let start_row = if share[0] == tensor.shape[0] { 0 } else { gpu * share[0] };
                     part.byte_offset += (start_row * row_stride) as u64;
@@ -728,7 +851,7 @@ impl DenseCore {
                             "layer {layer}: CSA indexer wk / weights_proj / wk_gate input dims disagree"
                         );
                         let joined = [share[0] + weights.shape[0] + gate.shape[0], share[1]];
-                        check_bf16(name, joined);
+                        check_bf16(&mut out.programs, &mut refused_fatal, name, joined);
                         let prefix = name
                             .strip_suffix("wk.weight")
                             .with_context(|| format!("{name} is not indexer wk.weight"))?;
@@ -745,7 +868,7 @@ impl DenseCore {
                             | Operand::IndexQ,
                         ..
                     } => {
-                        check_bf16(name, [share[0], share[1]]);
+                        check_bf16(&mut out.programs, &mut refused_fatal, name, [share[0], share[1]]);
                         regions.push((name.clone(), bytes));
                     }
                     // Dense core projections left in BF16.
@@ -756,7 +879,7 @@ impl DenseCore {
                         )
                         .is_some() =>
                     {
-                        check_bf16(name, [share[0], share[1]]);
+                        check_bf16(&mut out.programs, &mut refused_fatal, name, [share[0], share[1]]);
                         regions.push((name.clone(), bytes));
                     }
                     // Norms, router (`mlp.gate.weight` + `expert_bias`), `A_log`, `dt_bias`, `o_norm`, `wk_gate_ape`.
@@ -776,6 +899,8 @@ impl DenseCore {
                 .context("Ling-3.3-flash exact mount staging overflow")?;
             out.cards.push(DenseCard {
                 arena: WeightArenaLayout::new(format!("ling33.weights.{gpu}"), regions)?,
+                fp8,
+                fp8_scratch,
                 staging,
                 scratch,
                 head_scratch,

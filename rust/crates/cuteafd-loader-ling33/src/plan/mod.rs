@@ -1,14 +1,15 @@
 //! The Ling-3.3-flash family descriptor.
 use crate::families::ling33::{
     cache::{self, KdaState, PAGE_ROWS},
-    catalog::{self, Catalog, Operand, Role, Tensor},
+    catalog::{self, Catalog, Format, Operand, Role, Tensor},
     config::MODEL_TYPE,
     routed::{self, ActivationClass},
+    routed_fp8,
     Ling33Attention, Ling33Config,
 };
 mod layout;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_placement::serving_capacity::{
@@ -20,8 +21,6 @@ use serde_json::Value;
 pub struct Ling33;
 pub static LING33: Ling33 = Ling33;
 pub const ID: &str = "ling33";
-const FP8_PHASE2: &str =
-    "Ling-3.3-flash Phase 1 serves FITQ 2.0 checkpoints; official FP8 serving lands in Phase 2 (#1394)";
 
 struct Model {
     view: Option<CheckpointView>,
@@ -180,15 +179,7 @@ impl Family for Ling33 {
         )
     }
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
-        let catalog = Ling33Config::from_hf(&checkpoint.config)
-            .and_then(|_| {
-                let view = checkpoint
-                    .view
-                    .as_ref()
-                    .context("Ling-3.3-flash needs a checkpoint view")?;
-                Catalog::open(view)
-            })
-            .map_err(ConfigError::from_anyhow)?;
+        let catalog = Catalog::of(checkpoint).map_err(ConfigError::from_anyhow)?;
         Ok(Box::new(Model {
             spec: spec(&catalog.cfg),
             view: checkpoint.view.clone(),
@@ -206,19 +197,30 @@ impl Family for Ling33 {
     }
     fn read_expert_catalog(
         &self,
-        _: &std::path::Path,
-        _: &Value,
+        snapshot: &std::path::Path,
+        config: &Value,
         checkpoint: Option<&Checkpoint>,
     ) -> Option<Result<cuteafd_loader_placement::ExpertCatalog>> {
         if checkpoint.is_some_and(|cp| cp.view.as_ref().is_some_and(|v| v.fitq2().is_some())) {
             return None;
         }
-        Some(Err(anyhow!(FP8_PHASE2)))
+        Some(Ling33Config::from_hf(config).and_then(|cfg| {
+            let shape = routed_fp8::shape(&cfg);
+            cuteafd_loader_placement::fp8_catalog_with_checkpoint(snapshot, shape, checkpoint)
+        }))
     }
 }
 
 impl Model {
     fn experts(&self) -> Option<ExpertContract> {
+        if self.catalog.format == Format::Fp8 {
+            return Some(ExpertContract {
+                package: routed_fp8::package(),
+                block: 128,
+                spark_worlds: (1..=routed_fp8::MAX_SPARKS).collect(),
+                local: Ok("the FP8 experts of the official Ling-3.3-flash checkpoint on 1 card, or halved on 2".into()),
+            });
+        }
         let view = self.view.as_ref()?;
         let routed = self.catalog.routed_programs(view).ok()?;
         let unclamped = routed::package_name(ActivationClass::Unclamped, routed)
@@ -307,5 +309,9 @@ impl FamilyModel for Model {
     fn accepts(&self, _role: &TensorRole, stem: &str, _: &mut QuantOperand) -> Result<(), String> {
         self.tensor(stem)?;
         Ok(())
+    }
+    /// The Sparks are admitted by it from the vendor's checkpoint. A FITQ package has an admission of its own.
+    fn experts(&self, _: &QuantOperand) -> Option<ExpertContract> {
+        (self.catalog.format == Format::Fp8).then(|| Model::experts(self)).flatten()
     }
 }

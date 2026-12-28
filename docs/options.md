@@ -1111,13 +1111,15 @@ The [qualification examples](../examples/configs/README.md#families-under-qualif
 The example layouts still need admission and quality checks with these revisions.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
-alone or with 1, 2 or 4 Sparks. The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered text only
-with a 2-bit package on two RTX without Sparks. The server also accepts still images and video with the vision tower loaded.
-A launch drafts only with `SPECULATOR=dspark`; the [drafter](#the-drafter-of-ling-33-flash) has run with that test package only.
+alone or with 1, 2 or 4 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
+The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered a 2-bit test package on two RTX, and on one or two RTX with Sparks, and the
+original FP8 checkpoint on two RTX with 4 Sparks, pushed and mounted. Its other layouts are only planned. The server also accepts still images and
+video with the vision tower loaded. A launch drafts only with `SPECULATOR=dspark`; the [drafter](#the-drafter-of-ling-33-flash) has run with that
+test package only.
 
 | Option | Default | Accepted |
 | --- | --- | --- |
-| `--peers HOST:PORT,...` | none | 1, 2 or 4 Sparks, which hold the expert layers the cards have no room for; other counts are refused |
+| `--peers HOST:PORT,...` | none | 1, 2 or 4 Sparks, which hold the expert layers the cards have no room for; other counts are refused. The original FP8 checkpoint takes 1 to 8 |
 | `--rtx-expert-layers` (`RTX_EXPERT_LAYERS`) | `auto`: as many as fit, from layer 4 upwards | `auto`, a number, `all`; with `all` the Sparks are not started |
 | `--split-device` | one RTX | the second RTX |
 | `--attention-placement` (`CUTEAFD_ATTENTION_PLACEMENT`) | `auto`: `layers` on two RTX | `layers` is the only placement on two RTX |
@@ -1224,6 +1226,21 @@ goes on from snapshots on the cards and in main memory,
 at rows 100, 256, 257 and 1,000, behind a prompt and behind decoded rows, one request and four at once, and compares
 each with the same rows computed afresh. A tier or a length that the launch cannot run is listed as not run, with the
 reason, and is no pass. `--report` and `--baseline` compare a pushed launch with a mounted one.
+
+#### The original FP8 checkpoint of Ling-3.3-flash
+
+`serve-ling33 --snapshot` also takes the snapshot of `inclusionAI/Ling-3.3-flash`, without converting a tensor. It has run on
+two RTX with 4 Sparks, the smallest layout with two cards that holds it. Every other layout is only planned: one RTX needs 5 Sparks, or 4 with
+almost no memory to spare. A layout without room is refused with the device that lacks memory. The [model page](models/ling33.md#the-original-fp8-checkpoint)
+has the planned layouts. These options differ from a FITQ package:
+
+| Option | With this checkpoint |
+| --- | --- |
+| `--peers HOST:PORT,...` | 1 to 8 Sparks |
+| `--rtx-expert-layers` (`RTX_EXPERT_LAYERS`) | `auto` puts 19 layers on two cards with the weight limit of `cuteafd plan` and the launcher, and 18 with the 80 GiB that `serve-ling33` has without `--coordinator-weight-budget-gib`. Layers of both activations (4 to 63 and 64 to 71) on the cards are refused |
+| `--exl3-prefill`, `--exl3-decode` | refused: the arithmetic is that of the FP8 programs |
+
+A snapshot in SparkNest is pushed in one group to the cards and the Sparks, any other is read through the mount, as for a FITQ package.
 
 ### ERNIE 5.5 Flash
 

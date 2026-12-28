@@ -14,7 +14,7 @@ use crate::shared::experts::rtx::{
     push::{Combined, DensePlan},
 };
 use anyhow::{Context, Result, ensure};
-use cuteafd_core::memory_layout::ArenaTag;
+use cuteafd_core::{DType, memory_layout::ArenaTag};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide,
@@ -52,6 +52,9 @@ pub struct DenseContract<'a> {
     pub widths: &'static [usize],
     pub selection: Option<&'a dyn Fn(&CheckpointView, usize, &[Projection]) -> Result<BTreeMap<String, Selection>>>,
     pub split: &'a dyn Fn(&str) -> Option<CoreSplit>,
+    /// Of a checkpoint without a FITQ manifest: where its headers have a tensor, and its type. Nothing in it is decoded
+    /// or retiled, so [`Self::selection`] has to name the sources of every view.
+    pub headers: Option<&'a dyn Fn(&str) -> Option<(PhysicalPart, DType)>>,
 }
 
 struct Signs {
@@ -164,8 +167,9 @@ impl Recipe {
         projections: Vec<Projection>,
         expected: Option<&BTreeMap<String, Vec<usize>>>,
         selected: Option<BTreeMap<String, Selection>>,
+        headers: Option<&dyn Fn(&str) -> Option<(PhysicalPart, DType)>>,
     ) -> Result<Self> {
-        Self::build(view, layout, projections, expected, selected, None)
+        Self::build(view, layout, projections, expected, selected, None, headers)
     }
 
     fn build(
@@ -175,6 +179,7 @@ impl Recipe {
         expected: Option<&BTreeMap<String, Vec<usize>>>,
         selected: Option<BTreeMap<String, Selection>>,
         row_ranges: Option<&BTreeMap<String, Range<usize>>>,
+        headers: Option<&dyn Fn(&str) -> Option<(PhysicalPart, DType)>>,
     ) -> Result<Self> {
         ensure!(
             layout.bytes() == layout.view_bytes(),
@@ -252,7 +257,7 @@ impl Recipe {
         }
         let mut matrices = Vec::new();
         let mut decoder_bytes = 0;
-        if expected.is_some() || row_ranges.is_some_and(|ranges| !ranges.is_empty()) {
+        if headers.is_none() && (expected.is_some() || row_ranges.is_some_and(|ranges| !ranges.is_empty())) {
             let records = &view.fitq2().context("missing FITQ manifest")?.records;
             for (name, record) in records {
                 if row_ranges.is_some_and(|ranges| !ranges.contains_key(name)) { continue; }
@@ -357,7 +362,7 @@ impl Recipe {
         if let Some(ranges) = row_ranges {
             ensure!(recipe.matrices.len() == ranges.len(), "missing FITQ row matrix");
         } else if let Some(selected) = selected {
-            recipe.select(view, layout, &encoded, selected)?;
+            recipe.select(view, layout, &encoded, selected, headers)?;
         } else {
             recipe.exact = exact_views(view, layout, |name| encoded.contains(name))?;
         }
@@ -827,7 +832,13 @@ fn rank_recipe(
     contract: Option<&DenseContract<'_>>,
 ) -> Result<Recipe> {
     let mut projections = Vec::new();
-    if let Some(c) = contract {
+    let headers = contract.and_then(|c| c.headers);
+    ensure!(
+        headers.is_none()
+            || view.fitq2().is_none() && contract.is_some_and(|c| c.selection.is_some()),
+        "a dense push from headers needs the family's sources and no FITQ manifest"
+    );
+    if let Some(c) = contract.filter(|_| headers.is_none()) {
         for p in plan_dense_staging(view, c.expected, c.widths, rank, ranks, c.split)? {
             if p.ranks == 1
                 && p.arena_regions()
@@ -840,7 +851,7 @@ fn rank_recipe(
         }
     }
     let selected = contract.and_then(|c| c.selection).map(|f| f(view, rank, &projections)).transpose()?;
-    Recipe::new(view, layout, projections, contract.map(|c| c.expected), selected)
+    Recipe::new(view, layout, projections, contract.map(|c| c.expected), selected, headers)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -983,7 +994,7 @@ pub struct EncodedRank<'a> {
 
 impl EncodedRank<'_> {
     fn recipe(&self, view: &CheckpointView) -> Result<Recipe> {
-        Recipe::build(view, self.layout, self.projections.to_vec(), None, None, Some(&self.rows))
+        Recipe::build(view, self.layout, self.projections.to_vec(), None, None, Some(&self.rows), None)
     }
 
     pub fn demand(&self, view: &CheckpointView) -> Result<DenseHostDemand> {
@@ -1230,7 +1241,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
     ] {
         let mut bad = sample.clone();
         mutate(&mut bad);
-        let err = Recipe::new(&view, &layout, vec![bad], None, None)
+        let err = Recipe::new(&view, &layout, vec![bad], None, None, None)
             .err()
             .context("accepted invalid dense geometry")?;
         ensure!(
@@ -1287,6 +1298,7 @@ fn real_spark_fitq2_dense() -> Result<()> {
                 widths: &[6, 8],
                 selection: None,
                 split: &policy,
+                headers: None,
             })
         };
         let mut outputs = [None, None];
@@ -1568,7 +1580,7 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
         }
     }
 
-    let contract = || DenseContract { expected: &expected, widths: &[6, 8], selection: None, split: &split };
+    let contract = || DenseContract { expected: &expected, widths: &[6, 8], selection: None, split: &split, headers: None };
     let [demand] = host_demand(&view, std::slice::from_ref(&layout).try_into()?, Some(&contract()))?;
     let budget = demand.staging.bytes()?;
     let refused = prepare(&view, [layout.clone()], [device], Some(contract()), [budget - 1], &mut [None]).err()
@@ -1632,7 +1644,7 @@ fn only_whole_bf16_values_are_widened() -> Result<()> {
             sources: vec![Slice { part: part.clone(), stride, rows: rows.clone(), columns: columns.clone() }],
             initialize: Some(if host { Initializer::from_host_f32(|_, _| unreachable!()) } else { Initializer::WidenBf16 }),
         })]));
-        let contract = DenseContract { expected: &expected, widths: &[6], selection: Some(&selection), split: &split };
+        let contract = DenseContract { expected: &expected, widths: &[6], selection: Some(&selection), split: &split, headers: None };
         host_demand::<1>(&view, &[layout], Some(&contract))
     };
     check("f32", 16, 4..12, true)?;
@@ -1688,10 +1700,10 @@ fn real_matrix(head: bool) -> Result<()> {
     let bytes = 2 * rows * cols;
     let expected = BTreeMap::from([(name.clone(), record.shape.clone())]);
     let layout = WeightArenaLayout::new("embedding", [(name.clone(), bytes)])?;
-    let recipe = || Recipe::new(&view, &layout, vec![], Some(&expected), None);
-    ensure!(Recipe::new(&view, &layout, vec![], None, None).is_err());
+    let recipe = || Recipe::new(&view, &layout, vec![], Some(&expected), None, None);
+    ensure!(Recipe::new(&view, &layout, vec![], None, None, None).is_err());
     let short = WeightArenaLayout::new("short", [(name.clone(), bytes - 1)])?;
-    ensure!(Recipe::new(&view, &short, vec![], Some(&expected), None).is_err());
+    ensure!(Recipe::new(&view, &short, vec![], Some(&expected), None, None).is_err());
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build()?;
     let library = fixture.load()?;
     let device = Device {

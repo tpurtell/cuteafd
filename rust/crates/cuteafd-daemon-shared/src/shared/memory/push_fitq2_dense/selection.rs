@@ -67,13 +67,26 @@ impl Recipe {
         layout: &WeightArenaLayout,
         encoded: &HashSet<String>,
         mut selected: BTreeMap<String, Selection>,
+        headers: Option<&dyn Fn(&str) -> Option<(PhysicalPart, DType)>>,
     ) -> Result<()> {
         let mut resolve = Builder::new(&namespace(view.snapshot())?.0, vec![layout.bytes() as u64])
             .fitq2_sources(view.snapshot())?;
-        let parts = cuteafd_loader_placement::formats::fitq2::plan_exact_staging(view)?
+        let records = match headers {
+            Some(_) => Vec::new(),
+            None => cuteafd_loader_placement::formats::fitq2::plan_exact_staging(view)?,
+        };
+        let parts = records
             .into_iter()
             .map(|r| ((r.part.shard.clone(), r.part.byte_offset), (r.part, r.dtype)))
             .collect::<HashMap<_, _>>();
+        let stored = |part: &PhysicalPart| {
+            match headers {
+                Some(headers) => headers(&part.tensor_name),
+                None => parts.get(&(part.shard.clone(), part.byte_offset)).cloned(),
+            }
+            .filter(|(known, _)| known == part)
+            .map(|(_, dtype)| dtype)
+        };
         for (name, target) in layout.views().iter().filter(|(n, _)| !encoded.contains(*n)) {
             let Selection {
                 sources,
@@ -101,10 +114,7 @@ impl Recipe {
                 columns,
             } in sources
             {
-                let dtype = parts
-                    .get(&(part.shard.clone(), part.byte_offset))
-                    .filter(|(known, _)| *known == part)
-                    .map(|(_, dtype)| dtype);
+                let dtype = stored(&part);
                 ensure!(
                     dtype.is_some()
                         && !rows.is_empty()
@@ -116,10 +126,10 @@ impl Recipe {
                             .is_some_and(|end| end as u64 <= part.byte_length),
                     "invalid FITQ source for {name}"
                 );
-                let expand = pieces && dtype == Some(&cuteafd_core::DType::Bf16);
+                let expand = pieces && dtype == Some(DType::Bf16);
                 if from_host || (pieces && !expand) {
                     ensure!(
-                        dtype == Some(&cuteafd_core::DType::F32)
+                        dtype == Some(DType::F32)
                             && [stride, columns.start, columns.end]
                                 .iter()
                                 .all(|at| at % 4 == 0),
@@ -128,7 +138,7 @@ impl Recipe {
                 }
                 if widen || expand {
                     ensure!(
-                        dtype == Some(&cuteafd_core::DType::Bf16),
+                        dtype == Some(DType::Bf16),
                         "{name}: only BF16 is widened, {} is {dtype:?}",
                         part.tensor_name
                     );

@@ -135,7 +135,7 @@ fn check_args(args: &GoldenArgs) -> Result<()> {
 /// programs up to 64 rows and another export for each size above, and the dense core rounds by the rows of its launch
 /// (measured on GLM-5.4, #1416). So a prompt in two calls and a pack are gated on the 16-bit routes alone.
 fn sizes_give_the_same_bits(launch: &Launch) -> bool {
-    launch.activations().iter().any(|(phase, runs)| *phase == "prefill" && !runs.core.is_int8() && !runs.routed.is_int8())
+    launch.activations().iter().flatten().any(|(phase, runs)| *phase == "prefill" && !runs.core.is_int8() && !runs.routed.is_int8())
 }
 
 /// Whether a prompt in two calls must give the bits of one call. With BMS records it cannot, wherever the cut is: the attention
