@@ -7820,14 +7820,27 @@ fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_sl
         pinned_by_restore: false,
     };
 
-    // 1. Duplicate registration while unpinned MUST fail closed without replacing snapshot 77!
-    assert!(matches!(
-        coord.record_vaulted_snapshot(rogue(77)),
-        Err(KvPagingError::Rejected(_))
-    ));
+    // 1. Duplicate registration while unpinned MUST fail closed AND return the untouched rejected
+    //    snapshot (with its slot bindings intact) without replacing snapshot 77!
+    let expected_rogue = rogue(77);
+    let (err_unpinned, returned_unpinned) = coord
+        .record_vaulted_snapshot(expected_rogue.clone())
+        .expect_err("duplicate unpinned snapshot_id must be rejected")
+        .into_parts();
+    assert!(matches!(err_unpinned, KvPagingError::Rejected(_)));
+    assert_eq!(returned_unpinned, expected_rogue);
     assert_eq!(coord.vaulted_snapshots()[&77].tokens, orig_tokens);
     assert_eq!(coord.vaulted_snapshots()[&77].units[0].legs[0].slot, sealed_slots[0].0);
     assert_eq!(coord.vaulted_snapshots()[&77].units[1].legs[0].slot, sealed_slots[1].0);
+
+    // Overflowing explicit `snapshot_id == u64::MAX` MUST ALSO return the untouched snapshot!
+    let expected_overflow = rogue(u64::MAX);
+    let (err_overflow, returned_overflow) = coord
+        .record_vaulted_snapshot(expected_overflow.clone())
+        .expect_err("u64::MAX snapshot_id overflow must return rejected snapshot")
+        .into_parts();
+    assert_eq!(err_overflow, KvPagingError::Overflow("vaulted_snapshot_id"));
+    assert_eq!(returned_overflow, expected_overflow);
 
     // 2. Admit a 2-unit restore (1 unit/step) -> snapshot 77 is now pinned mid-restore!
     let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
@@ -7869,11 +7882,14 @@ fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_sl
     );
     assert!(coord.vaulted_snapshots()[&77].pinned_by_restore);
 
-    // Duplicate registration WHILE PINNED mid-restore MUST fail closed and preserve original slots!
-    assert!(matches!(
-        coord.record_vaulted_snapshot(rogue(77)),
-        Err(KvPagingError::Rejected(_))
-    ));
+    // Duplicate registration WHILE PINNED mid-restore MUST fail closed, preserve original slots,
+    // AND return the rejected snapshot so the caller can release its rogue slot with zero leak!
+    let (err_pinned, returned_pinned) = coord
+        .record_vaulted_snapshot(expected_rogue.clone())
+        .expect_err("duplicate pinned snapshot_id must be rejected")
+        .into_parts();
+    assert!(matches!(err_pinned, KvPagingError::Rejected(_)));
+    assert_eq!(returned_pinned, expected_rogue);
     assert!(coord.vaulted_snapshots()[&77].pinned_by_restore);
     assert_eq!(coord.vaulted_snapshots()[&77].tokens, orig_tokens);
 
@@ -7890,6 +7906,13 @@ fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_sl
         assert!(mem[16384..20480].iter().all(|&b| b == 0xAA), "unit 0 must be original 0xAA");
         assert!(mem[20480..24576].iter().all(|&b| b == 0xBB), "unit 1 must be original 0xBB, never mixed rogue 0xEE");
     }
+
+    // Caller uses the returned rejected snapshot's intact binding to release the rogue slot cleanly
+    // back to the vault -> 0 leaked vault capacity (8/8 free slots restored)!
+    let rogue_leg = returned_pinned.units[0].legs[0];
+    assert_eq!((rogue_leg.slot, rogue_leg.generation), sealed_slots[2]);
+    vault.release_slot(rogue_leg.vault_id, rogue_leg.slot, rogue_leg.generation)?;
+    assert_eq!(vault.vault_free_slots(0)?, 8, "all 8 vault slots reclaimed with zero leak");
     Ok(())
 }
 
@@ -8139,9 +8162,10 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
     assert_eq!(coord.accounting().restores_completed, 0);
     assert_eq!(coord.accounting().vault_copies_deleted_after_restore, 0);
 
-    // Duplicate registration of detached snapshot_id 88 while its leg is unreleased MUST fail!
-    assert!(matches!(
-        coord.record_vaulted_snapshot(VaultedSnapshot {
+    // Duplicate registration of detached snapshot_id 88 while its leg is unreleased MUST fail
+    // and return the rejected snapshot intact!
+    let detached_dup = coord
+        .record_vaulted_snapshot(VaultedSnapshot {
             snapshot_id: snap_id,
             kind: SnapshotKind::Turn,
             last_use: 2,
@@ -8149,9 +8173,10 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
             tier: BackingTier::HostDdr5,
             units: Vec::new(),
             pinned_by_restore: false,
-        }),
-        Err(KvPagingError::Rejected(_))
-    ));
+        })
+        .expect_err("duplicate detached snapshot_id with unreleased slots must be rejected");
+    assert!(matches!(detached_dup.error, KvPagingError::Rejected(_)));
+    assert_eq!(detached_dup.snapshot.snapshot_id, snap_id);
 
     // 2. Second step while 2nd failure is still armed: MUST NOT falsely report Ready!
     assert!(matches!(
