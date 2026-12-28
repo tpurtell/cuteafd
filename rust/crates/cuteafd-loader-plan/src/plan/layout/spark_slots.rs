@@ -1274,10 +1274,19 @@ fn fitq_slots_use_singleton_scratch_even_with_buffered_units() -> anyhow::Result
     let waves = OwnerExtent { owner: ExecutionOwner::Prefill, capacity: 1024, compiled: 1024,
         staging_rows: 1024, buffered_units: 3 };
     let single = OwnerExtent { buffered_units: 1, ..waves };
-    let manifests = [1, 16, 80, 128, 256, 1024].map(|capacity|
+    let mut manifests = [1, 16, 80, 128, 256, 1024].map(|capacity|
         offline_capacity_manifest(geometry, true, 1024, geometry.experts as usize, capacity, false));
     assert_eq!(exl3_segment_width(geometry, 2), Some(1024));
-    let price = |extent| exl3_package_owner_bytes_from_manifests(&manifests, geometry, 1024, 2, false, extent);
-    assert_eq!(price(waves)?, price(single)?);
+    let price = |rows: &[serde_json::Value], extent|
+        exl3_package_owner_bytes_from_manifests(rows, geometry, 1024, 2, false, extent);
+    let expected = price(&manifests, single)?;
+    assert_eq!(price(&manifests, waves)?, expected);
+    // A nonempty fq4/fq6 menu passes the ordinary EXL3 tier check too.
+    assert!(exl3_tiers_have_segments(&[4, 6]));
+    for manifest in &mut manifests {
+        manifest["bits"] = serde_json::json!([4, 6]);
+        manifest["codebook"] = "fitq".into();
+    }
+    assert_eq!(price(&manifests, waves)?, expected);
     Ok(())
 }
