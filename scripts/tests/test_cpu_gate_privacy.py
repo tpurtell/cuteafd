@@ -579,11 +579,14 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
     assert start('--version') == (0, True)
     for state in (private / 'state', private / 'new/state'):
         for command in (status, ('resource', 'hold', '--locks', 'x'), ('resource', 'pick', '--pool', 'p'),
+                        ('resource', 'pool-mode', 'enable'),
                         ('resource', 'exec', '--locks', 'x', '--', 'tool', '--container', 'y')):
             assert start(*command, state=state) == (0, True), 'an allowed command was refused'
     for state in (None, '', 'state', '~/state', live / 'peerswarm.state', outside, private, private / 'link',
                   private / 'link/new', private / 'file', f'{private}/../outside', f'{private}-other'):
         assert start(*status, state=state) == refused, 'peerswarm started without private state'
+        assert start('resource', 'pool-mode', 'enable', state=state) == refused, \
+            'pool-mode started without private state'
     for command in ((), ('job', 'run'), ('--root', str(live), 'mail', 'send'), ('resource', 'reap'), ('resource',),
                     ('--json', 'gc'), ('--version', 'job'), ('--root',)):
         assert start(*command, state=private / 'state') == refused, 'another command was started'
@@ -591,6 +594,28 @@ def test_the_peerswarm_guard_starts_nothing_without_private_test_state(tmp_path)
         assert start('resource', 'hold', '--locks', 'x', *option, state=private / 'state') == refused, \
             '--container was started'
     assert _snapshot(live) == before, 'the fake live root changed'
+
+
+def test_select_accepts_concrete_pool_locks_and_strips_pool_env_vars(tmp_path):
+    (tmp_path / 'home').mkdir()
+    env = {
+        'PATH': os.environ['PATH'],
+        'HOME': str(tmp_path / 'home'),
+        'PEERSWARM_LOCKS_HELD': 'gpu0,moa,rhea',
+        'CUTEAFD_HW_LOCKS_HELD': 'gpu0,moa,rhea',
+        'PEERSWARM_SPARK_HOSTS': 'moa,rhea',
+        'PEERSWARM_GPU_DEVICES': '0',
+        'PEERSWARM_GPU_LOCKS': 'gpu0',
+    }
+    lock_env = privacy.select(env, privacy.LOCK)
+    assert lock_env['PEERSWARM_LOCKS_HELD'] == 'gpu0,moa,rhea'
+    assert lock_env['CUTEAFD_HW_LOCKS_HELD'] == 'gpu0,moa,rhea'
+    for key in ('PEERSWARM_SPARK_HOSTS', 'PEERSWARM_GPU_DEVICES', 'PEERSWARM_GPU_LOCKS'):
+        assert key not in lock_env
+    build_env = privacy.select(env, privacy.BUILD)
+    for key in ('PEERSWARM_LOCKS_HELD', 'CUTEAFD_HW_LOCKS_HELD',
+                'PEERSWARM_SPARK_HOSTS', 'PEERSWARM_GPU_DEVICES', 'PEERSWARM_GPU_LOCKS'):
+        assert key not in build_env
 
 
 
