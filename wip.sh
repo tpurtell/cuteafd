@@ -786,10 +786,12 @@ wip_cleanup_transport_images() {
     # --stop-grace (avoiding SQLite fencing), so any transport alias left on
     # that LAN seed is intentionally left for GC rather than running unleased SSH.
     if release_is_lan_seed "$host"; then
-      ((after_expiry == 0)) &&
-        [[ "${wip_granted_seed:-}" == "$host" && -n "${wip_build_resource_pid:-}" ]] &&
-        [[ ! -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] &&
-        kill -0 "$wip_build_resource_pid" 2>/dev/null || continue
+      if ((after_expiry != 0)) ||
+         [[ "${wip_granted_seed:-}" != "$host" || -z "${wip_build_resource_pid:-}" ]] ||
+         [[ -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] ||
+         ! kill -0 "$wip_build_resource_pid" 2>/dev/null; then
+        continue
+      fi
     fi
     timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker image rm "$wip_transport_image" >/dev/null 2>&1 || true
   done
@@ -840,7 +842,9 @@ wip_build_resource_release() {
   [[ -z "${wip_build_resource_dir:-}" ]] || rm -rf "$wip_build_resource_dir"
   unset wip_build_resource_dir wip_granted_seed
   if ((holder_expired)); then
-    if [[ "$mode" != explicit ]] && (( exit_code != 0 && ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
+    # Expiry is always a build failure (exit 124); roll back any unsealed
+    # --from-slot clone even if the interrupted foreground step exited 0.
+    if [[ "$mode" != explicit ]] && (( ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
       wip_rollback_failed_clone
     fi
     wip_cleanup_transport_images 1
