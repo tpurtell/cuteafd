@@ -499,6 +499,13 @@ memory budgets. A launch awaiting generated-row verification reports
 `[UNQUALIFIED_WORK]`. A package that lies in SparkNest is pushed to the cards
 and the Sparks instead of read from the mount; the drafter follows in a push of its own.
 
+Developer builds with `dev-asr-batch` can decode up to four greedy,
+single-chunk Qwen3-ASR requests together on a static in-process RTX sidecar
+without a shared GPU turn. Each request reserves its full prompt and output
+budget in the existing KV pool. The default 8192-token pool and 4096-token
+output cap allow only one row. For a four-row experiment, use a 32768-token
+pool or a smaller output cap. Throughput and latency are unqualified.
+
 Developer builds with `dev-glmf-fitq2` can set `CUTEAFD_GLMF_NEXTN=1` on the
 GLM Flash FITQ2 server to test bundled NextN (off by default). Use local TP2
 on devices 0 and 1, one sequence, FP8 KV and decode graph buckets off.

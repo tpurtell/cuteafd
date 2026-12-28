@@ -1519,31 +1519,50 @@ impl NativeQwen3AsrDecoder {
         token_id: u32,
         position: i32,
         page_table: &[i32],
-        mut logits_out: Option<&mut [f32]>,
+        logits_out: Option<&mut [f32]>,
     ) -> Result<u32, Qwen3AsrError> {
-        if let Some(logits) = logits_out.as_ref() {
-            if logits.len() != QWEN3_ASR_DEC_VOCAB {
-                return Err(Qwen3AsrError::InvalidInput("logits_out length mismatch"));
-            }
+        let mut out = [0];
+        self.decode_batch(&[token_id], &[position], page_table, &mut out, logits_out)?;
+        Ok(out[0])
+    }
+
+    /// Decode one token per sequence. Tables are row-major, padded to a common
+    /// stride. Callers must reserve disjoint writable KV pages for live rows.
+    pub fn decode_batch(
+        &mut self,
+        token_ids: &[u32],
+        positions: &[i32],
+        page_tables: &[i32],
+        out_tokens: &mut [u32],
+        logits_out: Option<&mut [f32]>,
+    ) -> Result<(), Qwen3AsrError> {
+        let rows = token_ids.len();
+        if !(1..=QWEN3_ASR_DEC_MAX_DECODE_ROWS).contains(&rows)
+            || positions.len() != rows
+            || out_tokens.len() != rows
+            || page_tables.is_empty()
+            || page_tables.len() % rows != 0
+            || page_tables.len() / rows > self.pool_tokens / QWEN3_ASR_DEC_PAGE_SIZE
+        {
+            return Err(Qwen3AsrError::InvalidInput("invalid decode batch shape"));
         }
-        let mut out_token = 0u32;
-        let logits_ptr = logits_out
-            .as_deref_mut()
-            .map_or(std::ptr::null_mut(), |s| s.as_mut_ptr());
-        // SAFETY: live owner, verified slice lengths.
+        if logits_out.as_ref().is_some_and(|s| s.len() != rows * QWEN3_ASR_DEC_VOCAB) {
+            return Err(Qwen3AsrError::InvalidInput("logits_out length mismatch"));
+        }
+        // SAFETY: checked all array extents above. Native validates each position
+        // and used physical page before launch and drains before returning.
         unsafe {
             check((self.decode_batch_fn)(
                 self.owner,
-                &token_id,
-                &position,
-                page_table.as_ptr(),
-                1,
-                page_table.len() as u32,
-                &mut out_token,
-                logits_ptr,
-            ))?;
+                token_ids.as_ptr(),
+                positions.as_ptr(),
+                page_tables.as_ptr(),
+                rows as u32,
+                (page_tables.len() / rows) as u32,
+                out_tokens.as_mut_ptr(),
+                logits_out.map_or(std::ptr::null_mut(), |s| s.as_mut_ptr()),
+            ))
         }
-        Ok(out_token)
     }
 }
 
@@ -1853,6 +1872,13 @@ mod tests {
             Err(Qwen3AsrError::InvalidInput(_))
         ));
         let mut static_dec = make_dec(false, true);
+        // Each malformed extent must fail in Rust before reaching the ABI stub.
+        assert!(static_dec.decode_batch(&[], &[], &[], &mut [], None).is_err());
+        assert!(static_dec.decode_batch(&[1; 5], &[0; 5], &[0; 5], &mut [0; 5], None).is_err());
+        assert!(static_dec.decode_batch(&[1; 2], &[0], &[0; 2], &mut [0; 2], None).is_err());
+        assert!(static_dec.decode_batch(&[1; 2], &[0; 2], &[0; 3], &mut [0; 2], None).is_err());
+        assert!(static_dec.decode_batch(&[1; 2], &[0; 2], &[0; 2], &mut [0], None).is_err());
+        assert!(static_dec.decode_batch(&[1; 2], &[0; 2], &[0; 2], &mut [0; 2], Some(&mut [0.0])).is_err());
         assert!(matches!(
             static_dec.reinit_external(),
             Err(Qwen3AsrError::InvalidInput(_))
