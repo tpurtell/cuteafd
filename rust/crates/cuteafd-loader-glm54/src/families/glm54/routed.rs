@@ -121,16 +121,63 @@ impl RoutedBank {
 
     /// What the programs of one card allocate: scratch, and the replies.
     pub fn card_workspace(&self) -> Result<[usize; 2]> {
-        let scratch = self.card_scratch()?.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes)).context("expert scratch overflow")?;
-        Ok([scratch.try_into()?, exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?])
+        self.card_workspace_for_rows(self.rows)
+    }
+
+    /// What the programs of one card allocate for batches of up to `rows` rows: scratch and replies.
+    pub fn card_workspace_for_rows(&self, rows: usize) -> Result<[usize; 2]> {
+        let scratch = self.card_scratch_for_rows(rows)?.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes)).context("expert scratch overflow")?;
+        Ok([scratch.try_into()?, exl3_rtx_output_bytes(rows as u64, GEOMETRY.hidden.into())?.try_into()?])
     }
 
     /// Every single allocation of the scratch on one card.
     pub fn card_scratch(&self) -> Result<Vec<u64>> {
-        let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), self.rows)?;
+        self.card_scratch_for_rows(self.rows)
+    }
+
+    /// Every single allocation of the scratch on one card for batches of up to `rows` rows.
+    pub fn card_scratch_for_rows(&self, rows: usize) -> Result<Vec<u64>> {
+        ensure!((1..=self.rows).contains(&rows), "card expert rows {rows} outside 1..={}", self.rows);
+        let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let manifests = load_installed_manifests(&self.card_dir(), &capacities, PROGRAMS)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
         Ok(Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?.requests())
+    }
+
+    /// Balanced `#1520` / `#1567` startup fill across GLM-5.4's non-pinned routed layers, prioritizing
+    /// looped layers (`calls > 1`, e.g. `L26..=53`, `PRIORITY_TIER_HIGH`) ahead of standard routed
+    /// layers (`PRIORITY_TIER_STANDARD`) on every round, then staging their exact FITQ 2.0 partial
+    /// descriptors on `(world, rank)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_balanced_partial_fill(
+        &self,
+        view: &CheckpointView,
+        catalog: &Catalog,
+        plan: &LayerPlan,
+        pinned_whole: &std::collections::BTreeSet<usize>,
+        budget: &cuteafd_core::expert_cache::StartupFillBudget,
+        expert_order: Option<&std::collections::BTreeMap<usize, Vec<usize>>>,
+    ) -> Result<(
+        cuteafd_core::expert_cache::StartupFillPlan,
+        Vec<(usize, RoutedLayerStaging)>,
+        Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
+    )> {
+        let specs = startup_fill_specs(view, catalog, plan, pinned_whole, self.cards, 0)?;
+        let fill_plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(&specs, budget, expert_order)?;
+        let prefixes: std::collections::BTreeMap<usize, String> = (0..catalog.cfg.layers)
+            .filter(|&layer| catalog.cfg.is_moe(layer))
+            .map(|layer| (layer, catalog::routed_prefix(layer)))
+            .collect();
+        let staged = cuteafd_loader_placement::formats::fitq2::plan_fitq2_static_startup_fill(
+            view,
+            &fill_plan,
+            &prefixes,
+            self.cards,
+            0,
+            true,
+            self.tile_order,
+        )?;
+        Ok((fill_plan, staged, specs))
     }
 
     /// The experts of physical `layers` on one card.
@@ -223,6 +270,20 @@ pub fn startup_fill_specs(
         .collect();
     cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
         view, &layers, world, rank,
+    )
+}
+
+/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
+/// GLM-5.4 until `#1568` live GPU qualification clears it.
+pub fn expert_swap_unqualified_warning(
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    sparks: usize,
+) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "expert_swap_boundary",
+        crate::plan::ID,
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY is implemented under #1567 and pending live GPU qualification (#1568)",
     )
 }
 

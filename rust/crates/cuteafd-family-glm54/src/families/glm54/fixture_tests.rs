@@ -1424,6 +1424,9 @@ fn graphs_can_be_made_in_advance() -> Result<()> {
 #[path = "spark_tests.rs"]
 mod spark_tests;
 
+#[path = "expert_paging_tests.rs"]
+mod expert_paging_tests;
+
 /// End-to-end engine load, decode + prefill + CUDA graph capture/replay, and exact `owners::check`
 /// (`memory_report::reconcile`) for stock `#37900` `fitq v2.0.1` (`--head fq6 --vision fq6 --protect auto`
 /// BF16 `shared_experts.{gate,up,down}_proj`, dense `mlp.down_proj`, and `o_proj`) on BOTH TP1 & TP2,

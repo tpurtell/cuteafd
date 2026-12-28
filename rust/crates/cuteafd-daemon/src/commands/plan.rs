@@ -10104,7 +10104,7 @@ mod tests {
             assert_eq!(opts.layout.as_ref().unwrap().expert_swap_boundary, expected);
         }
 
-        // Non-GLM-Flash family (DeepSeek V4.1) refuses BOTH `static` and `on` fail-closed
+        // Unsupported family (DeepSeek V4.1) refuses BOTH `static` and `on` fail-closed
         // rather than silently planning `off`.
         let home = tempfile::tempdir().unwrap();
         let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);

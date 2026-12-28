@@ -210,8 +210,14 @@ impl Launch {
         let order = self.order();
         let staged = if held == 0 { self.bank.spark_layers(&self.view, 0, &order)? }
             else { self.bank.card_layers(&self.view, 0, &order[..held])? };
+        self.accounting_for(&staged)
+    }
+
+    /// Like [`Self::accounting`], using an explicit set of staged card layers (e.g. unified
+    /// whole-pinned + partial-cached `#1567` layers on GPU 0).
+    pub fn accounting_for(&self, staged: &[(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)]) -> Result<ResidentAccounting> {
         let card = &self.dense.cards[0];
-        fitq2_admission::card_accounting(&card.arena, &card.staging, &staged,
+        fitq2_admission::card_accounting(&card.arena, &card.staging, staged,
             "the dense arena is smaller than its encoded matrices")
     }
 }

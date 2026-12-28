@@ -20,7 +20,7 @@ pub(super) enum Transfer {
     Pair(Receivers<2>),
 }
 
-pub(super) struct Receivers<const N: usize> {
+pub(in crate::families::glm54) struct Receivers<const N: usize> {
     dense: [usize; N],
     sets: Vec<[RtxSet; N]>,
     cards: Vec<experts::CardExperts>,
@@ -60,14 +60,21 @@ fn routed_target<'a, const N: usize>(
 }
 
 pub fn register_push_planner() {
-    admission::register_push_planner(|launch, inputs, prior| {
-        let mut layers = inputs.routed[..prior.placement.onboard_layers].to_vec();
-        layers.sort_unstable();
-        match launch.shape.gpus {
-            1 => Ok(price::<1>(launch, inputs, prior, &layers, None)?.admitted),
-            2 => Ok(price::<2>(launch, inputs, prior, &layers, None)?.admitted),
-            _ => anyhow::bail!("GLM-5.4 push requires one or two coordinator ranks"),
-        }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        admission::register_push_planner(|launch, inputs, prior| {
+            let mut layers = if let Some(cache) = &prior.partial_expert_cache {
+                cache.rtx_layers.iter().map(|(id, _)| *id).collect()
+            } else {
+                inputs.routed[..prior.placement.onboard_layers].to_vec()
+            };
+            layers.sort_unstable();
+            match launch.shape.gpus {
+                1 => Ok(price::<1>(launch, inputs, prior, &layers, None)?.admitted),
+                2 => Ok(price::<2>(launch, inputs, prior, &layers, None)?.admitted),
+                _ => anyhow::bail!("GLM-5.4 push requires one or two coordinator ranks"),
+            }
+        });
     });
 }
 
@@ -109,6 +116,10 @@ fn price<const N: usize>(
 
     let mut ranks = Vec::new();
     let mut bytes = [0; N];
+    let workspace_rows = prior
+        .partial_expert_cache
+        .as_ref()
+        .map_or(launch.bank.rows, |cache| cache.workspace_rows);
     for (rank, demand) in dense.iter().enumerate() {
         let mut routed_pinned = 0;
         if !layers.is_empty() {
@@ -118,8 +129,10 @@ fn price<const N: usize>(
                 .transpose()?;
             let entries = if let Some(card) = card {
                 card.check
-                    .verify_mount(rank, launch.bank.rows, routed::PROGRAMS, layers)?;
+                    .verify_mount(rank, workspace_rows, routed::PROGRAMS, layers)?;
                 &card.layers
+            } else if let Some(cache) = prior.partial_expert_cache.as_ref().filter(|_| rank == 0) {
+                &cache.rtx_layers
             } else {
                 staged = launch.bank.card_layers(&launch.view, rank, layers)?;
                 &staged
@@ -201,10 +214,12 @@ fn price<const N: usize>(
             vision.inventory.decoded_host_bytes = 0;
         }
     }
-    let admitted = inputs.admit(prior.solved.request.clone()).context(
+    let mut admitted = inputs.admit(prior.solved.request.clone()).context(
         "GLM-5.4 push staging does not fit. Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES",
     )?;
     check_placement(prior, &admitted)?;
+    admitted.partial_expert_cache = prior.partial_expert_cache.clone();
+    admitted.partial_cache_fallback = prior.partial_cache_fallback.clone();
 
     Ok(Priced {
         inputs,
@@ -231,16 +246,30 @@ fn check_placement(prior: &Admitted, admitted: &Admitted) -> Result<()> {
 impl Planned {
     // Replay the solver with the selected receivers in place of the mount reader.
     // A different placement would invalidate the physical layers just preflighted.
-    pub(super) fn admit_transfer<const N: usize>(&mut self, ids: [i32; N]) -> Result<Receivers<N>> {
+    pub(in crate::families::glm54) fn admit_transfer<const N: usize>(&mut self, ids: [i32; N]) -> Result<Receivers<N>> {
         let launch = &self.launch;
-        let layers = self.on_cards();
-        let cards = experts::check_cards(
-            &launch.view,
-            &launch.bank,
-            &layers,
-            &ids,
-            &self.budgets("rtx", N)?,
-        )?;
+        let (layers, cards) = if let Some(cache) = &self.admitted.partial_expert_cache {
+            ensure!(N == 1, "GLM-5.4 partial expert cache push requires 1 coordinator GPU");
+            let layers: Vec<usize> = cache.rtx_layers.iter().map(|(id, _)| *id).collect();
+            let card = experts::check_card_partial(
+                &launch.view,
+                &launch.bank,
+                cache,
+                ids[0],
+                self.budgets("rtx", 1)?[0],
+            )?;
+            (layers, vec![card])
+        } else {
+            let layers = self.on_cards();
+            let cards = experts::check_cards(
+                &launch.view,
+                &launch.bank,
+                &layers,
+                &ids,
+                &self.budgets("rtx", N)?,
+            )?;
+            (layers, cards)
+        };
 
         let Priced {
             inputs,
@@ -261,7 +290,11 @@ impl Planned {
         devices: [Device<'d>; N],
         peers: &[std::net::SocketAddr],
     ) -> Result<(Engine<'d>, Vec<Option<Exl3Tp2<'d>>>)> {
-        let layers = self.on_cards();
+        let layers = if let Some(cache) = &self.admitted.partial_expert_cache {
+            cache.rtx_layers.iter().map(|(id, _)| *id).collect()
+        } else {
+            self.on_cards()
+        };
         let Receivers { dense, sets, cards } = transfer;
         let launch = &self.launch;
         let peers = Peers::Sparks { admission, peers, tile_order: launch.bank.tile_order };

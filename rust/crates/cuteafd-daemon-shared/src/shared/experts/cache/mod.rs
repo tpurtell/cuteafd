@@ -12,11 +12,13 @@
 //!   quarantine on unproven drain), and complete-layer table synchronization.
 //! - [`fitq2_repack::Fitq2RepackPlan`]: zero-custom-kernel async DMA `TP-Spark -> TP-RTX` repack.
 
+pub mod driver;
 pub mod epoch;
 pub mod fitq2_repack;
 pub mod policy;
 pub mod route_observer;
 
+pub use driver::OnlineStepDriver;
 pub use epoch::{
     LayerResidentState, MasterLayerInit, MasterResidentTable, PromotionId, ReaderEpochTracker,
     RetiringBundle, SlotBundle, StagingAllocator, StagingSlotState, SwapEpoch,

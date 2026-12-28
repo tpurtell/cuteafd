@@ -198,7 +198,7 @@ fn every_layout_is_planned_or_refused_for_the_right_reason() {
                 assert!(error.contains(&format!("memory budget '{full}'")), "{code} {gpus}+{sparks}: {error}");
                 continue;
             }
-            let Admitted { placement, solved } = admit(&inputs).unwrap();
+            let Admitted { placement, solved, .. } = admit(&inputs).unwrap();
             let held = placement.onboard_layers;
             // Two Sparks have room for 215 GiB of experts beside what they need to run; the cards hold the rest.
             assert_eq!(held > 0, gpus == 2 || sparks == 2, "{code} {gpus}+{sparks}: {held}");
@@ -228,7 +228,7 @@ fn every_layout_is_planned_or_refused_for_the_right_reason() {
 /// The expert programs' scratch is many allocations, and the driver rounds every one of them (#1202: 11 above 1 MiB at 3 bits, 11.8 MiB).
 #[test]
 fn the_card_pays_the_rounding_of_every_scratch_allocation() {
-    let (inputs, Admitted { placement, solved }) = admitted(Case { code: "fq3", sparks: 2, ..CASE });
+    let (inputs, Admitted { placement, solved, .. }) = admitted(Case { code: "fq3", sparks: 2, ..CASE });
     let requests = &inputs.card_experts.scratch;
     assert_eq!(requests.iter().sum::<u64>(), inputs.card_experts.workspace[0]);
     let id = format!("glm54.experts.0.scratch.{}", placement.onboard_layers);
@@ -350,7 +350,7 @@ fn the_cache_by_hand_in_every_format() {
                 assert!(error.contains("does not run i4m KV on two RTX cards"), "{error}");
                 continue;
             }
-            let (inputs, Admitted { placement, solved }) = admitted(Case { kv, gpus, sparks, ..CASE });
+            let (inputs, Admitted { placement, solved, .. }) = admitted(Case { kv, gpus, sparks, ..CASE });
             let page = inputs.cfg.page_bytes();
             if let Some(record) = record { assert_eq!(page, 64 * record, "{kv:?}"); }
             // Two cards share the pool, so each has one page of a pair.
@@ -380,7 +380,7 @@ fn the_cache_by_hand_in_every_format() {
 /// The largest buffers that only two cards have, and the joined selections that both cycles read.
 #[test]
 fn the_exchange_and_the_joined_selections_by_hand() {
-    let (inputs, Admitted { placement, solved }) = admitted(Case { gpus: 2, ..CASE });
+    let (inputs, Admitted { placement, solved, .. }) = admitted(Case { gpus: 2, ..CASE });
     let owners = owners(&solved);
     let rows = 2752;
     for gpu in 0..2 {
@@ -448,7 +448,7 @@ fn receipts(solved: &ResolvedPlan, mut reported: BTreeMap<String, u64>) -> Vec<R
 fn the_plan_reconciles_with_what_the_engine_reports() {
     for (gpus, sparks) in [(1, 4), (2, 2)] {
         let case = Case { gpus, sparks, plain_draft: true, ..CASE };
-        let (inputs, Admitted { placement, solved }) = admitted(case);
+        let (inputs, Admitted { placement, solved, .. }) = admitted(case);
         // The staging lanes are host memory of the load, once for all cards.
         let lanes = solved.facts.allocations.iter().filter(|owner| owner.id == "glm54.mount.fitq2-lanes")
             .map(|owner| (owner.location, owner.bytes)).collect::<Vec<_>>();
@@ -495,7 +495,7 @@ fn the_tower_is_charged_once_where_it_runs() {
     const SCRATCH: u64 = 955_753_216;
     let towers = |vision| {
         let inputs = Case { code: "fq3", sparks: 2, vision, ..CASE }.inputs();
-        let Admitted { placement, solved } = admit(&inputs).unwrap();
+        let Admitted { placement, solved, .. } = admit(&inputs).unwrap();
         let mut charged: Vec<_> = solved.facts.allocations.iter().filter(|owner| owner.view.is_none() && owner.id.starts_with("glm54/vision.")
             && owner.location != Location::HOST).map(|owner| (owner.location, owner.bytes)).collect();
         charged.sort_by_key(|&(_, bytes)| bytes);
@@ -956,5 +956,369 @@ fn spark_partial_suffix_refusal_names_shard_even_when_shortest_suffix_loads() ->
     let launch = CASE.launch()?;
     let refusal = crate::families::glm54::admission::admit(&launch, &inputs, Onboard::Auto, SparkReplyFormats::default()).unwrap_err();
     assert!(refusal.to_string().contains("unreadable shard on Spark 0"), "{refusal}");
+    Ok(())
+}
+
+/// `#1567`: Full `admit_with_boundary` test on GLM-5.4 (`static` & `on`):
+/// - `off` stays 100% identical to `admit` (`partial_expert_cache == None`).
+/// - Tight budget prioritizes looped layers (`26..=53`) strictly before standard layers (`3..26`, `54..78`).
+/// - All-partial `on` charges exact GPU 0 (`bitsets`, `split_*`, `pull_area`), pinned host
+///   (`lane_meta_stage`, `pull_words`), and Spark (`expert_export`, `expert_export_reg`) owners with
+///   `other_bytes == 0` and decode-sized workspace at `P == 0`.
+/// - All-complete `on` (when card budget holds 100% of remaining remote experts in `S`) strips
+///   online pull/export owners cleanly (`cache.online == None`, zero phantom owners, `253152d6ee`).
+/// - `PartialCacheContract` fails closed on TP2, 0 Sparks, `pinned >= routed.len()`, `on` + draft,
+///   and invalid `workspace_rows`.
+#[test]
+fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_and_refusals() -> anyhow::Result<()> {
+    use crate::families::glm54::admission::{admit_with_boundary, ExpertSwapOptions};
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, OWNER_LANE_META, OWNER_LANE_META_STAGE, OWNER_PULL_AREA,
+        OWNER_PULL_WORDS, OWNER_SPLIT_WORK,
+    };
+    use cuteafd_core::remote_arena::{
+        OWNER_REMOTE_ARENA_EXPERT_EXPORT, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+
+    let launch = CASE.launch()?;
+    let replies = SparkReplyFormats::default();
+
+    // 0) At unbounded `POOL_TOKENS=auto` on 1xRTX PRO 6000 (95 GiB), GLM-5.4's 2M KV target fills 100%
+    //    of RTX 0 with ~1.41M KV tokens (`onboard_layers == 0`, < 1 page of slack). Verify `admit_with_boundary`
+    //    never shrinks `off`'s KV pool and falls back cleanly with `partial_expert_cache == None`.
+    let full_kv_inputs = CASE.gather();
+    let full_kv_off = admit(&full_kv_inputs)?;
+    assert_eq!(full_kv_off.placement.onboard_layers, 0);
+    let (_, full_kv_static) = admit_with_boundary(
+        &launch,
+        full_kv_inputs,
+        Onboard::Auto,
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::Static,
+            budget_bytes: None,
+            ranking: None,
+        },
+    )?;
+    assert_eq!(full_kv_static.placement.pool_tokens, full_kv_off.placement.pool_tokens);
+    assert!(full_kv_static.partial_expert_cache.is_none());
+
+    // With `POOL_TOKENS=524288` (~26 GiB KV), RTX 0 has ~44 GiB of free VRAM for partial expert caching!
+    let base_inputs = CASE.gather_on(Cards::Planned(vec![CARD]), Some(524_288));
+
+    // 1) Default `Off` matches plain `admit` bit-for-bit.
+    let plain = admit(&base_inputs)?;
+    let (_, off) = admit_with_boundary(
+        &launch,
+        base_inputs.clone(),
+        Onboard::Auto,
+        replies,
+        &ExpertSwapOptions::default(),
+    )?;
+    assert!(off.partial_expert_cache.is_none());
+    assert_eq!(off.placement.pool_tokens, plain.placement.pool_tokens);
+    assert_eq!(off.placement.onboard_layers, plain.placement.onboard_layers);
+    assert_eq!(owners(&off.solved), owners(&plain.solved));
+
+    // 2) Tight budget (`128 MiB`): looped layers (26..=53) MUST fill strictly ahead of standard layers!
+    let (_, tight_static) = admit_with_boundary(
+        &launch,
+        base_inputs.clone(),
+        Onboard::Auto,
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::Static,
+            budget_bytes: Some(128 << 20),
+            ranking: None,
+        },
+    )?;
+    let tight_cache = tight_static
+        .partial_expert_cache
+        .as_ref()
+        .expect("tight static must admit partial cache");
+    assert_eq!(tight_static.placement.onboard_layers, 0, "4 Sparks hold all 75 layers -> P_min = 0");
+    assert_eq!(tight_cache.workspace_rows, launch.shape.decode_rows, "P == 0 uses decode-sized RTX workspace");
+    assert_eq!(
+        &tight_cache.plan.fill_order[..28],
+        &(26..=53).collect::<Vec<_>>()[..],
+        "looped layers L26..=53 must lead fill_order"
+    );
+    let looped_cached: usize = (26..=53)
+        .map(|l| tight_cache.plan.layer(l).unwrap().resident_count)
+        .sum();
+    let standard_cached: usize = (3..26)
+        .chain(54..78)
+        .map(|l| tight_cache.plan.layer(l).unwrap().resident_count)
+        .sum();
+    assert!(
+        looped_cached > 0 && looped_cached >= standard_cached,
+        "looped layers ({looped_cached}) must have priority over standard layers ({standard_cached})"
+    );
+    // Verify static mode has ZERO online pull/export owners.
+    let tight_owners = owners(&tight_static.solved);
+    assert!(tight_owners.contains_key("glm54.expert_cache.0.bitsets"));
+    assert!(tight_owners.contains_key("glm54.expert_cache.0.split_rtx_ids"));
+    assert!(tight_owners.contains_key("glm54.expert_cache.0.split_cold_masks"));
+    assert!(tight_owners.contains_key("glm54.expert_cache.0.split_hot_shared"));
+    assert!(!tight_owners.contains_key("glm54.expert_cache.0.pull_area"));
+    assert!(!tight_owners.contains_key("glm54.expert_cache.0.lane_meta_stage"));
+    assert!(!tight_owners.contains_key("glm54.expert_cache.0.pull_words"));
+    assert!(!tight_owners.contains_key("glm54.spark.0.expert_export.0"));
+    assert_eq!(tight_cache.plan.ledger.other_bytes, 0);
+
+    // 3) Online mode (`EXPERT_SWAP_BOUNDARY=on`):
+    //    a) Refuses active drafter fail-closed (`draft.is_some()`).
+    let draft_err = admit_with_boundary(
+        &launch,
+        base_inputs.clone(),
+        Onboard::Auto,
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: Some(2 * GIB),
+            ranking: None,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(draft_err.contains("refuses speculative drafting"), "{draft_err}");
+
+    //    b) Without drafter, admits partial layers with exact named owners + `other_bytes == 0`.
+    let mut no_draft_inputs = base_inputs.clone();
+    no_draft_inputs.draft = None;
+    let plain_no_draft = admit(&no_draft_inputs)?;
+    let (on_inputs, on_admitted) = admit_with_boundary(
+        &launch,
+        no_draft_inputs,
+        Onboard::Auto,
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: Some(2 * GIB),
+            ranking: None,
+        },
+    )?;
+    let on_cache = on_admitted
+        .partial_expert_cache
+        .as_ref()
+        .expect("online mode must admit partial cache");
+    let on_meta = on_cache
+        .online
+        .as_ref()
+        .expect("partial online start must populate online metadata");
+    assert_eq!(on_admitted.placement.pool_tokens, plain_no_draft.placement.pool_tokens);
+    assert_eq!(on_admitted.placement.onboard_layers, 0);
+    assert!(on_inputs.partial_expert_cache.as_ref().unwrap().online.is_some());
+    assert!(!on_meta.expert_codes.is_empty());
+    // Every layer in `online.expert_codes` MUST be genuinely partial (`resident_experts.is_some()`).
+    for &layer_id in on_meta.expert_codes.keys() {
+        let (_, st) = on_cache
+            .rtx_layers
+            .iter()
+            .find(|(id, _)| *id == layer_id)
+            .expect("swappable layer present in rtx_layers");
+        assert!(st.resident_experts.is_some(), "complete layer {layer_id} leaked into online.expert_codes");
+    }
+    let on_allocs = &on_admitted.solved.facts.allocations;
+    assert!(on_allocs.iter().any(|a| a.id == "glm54.expert_cache.0.bitsets" && a.group == OWNER_LANE_META));
+    assert!(on_allocs.iter().any(|a| a.id == "glm54.expert_cache.0.split_rtx_ids" && a.group == OWNER_SPLIT_WORK));
+    assert!(on_allocs.iter().any(|a| a.id == "glm54.expert_cache.0.pull_area" && a.group == OWNER_PULL_AREA && a.bytes == on_meta.sizing.pull_area_raw_bytes));
+    assert!(on_allocs.iter().any(|a| a.id == "glm54.expert_cache.0.lane_meta_stage" && a.group == OWNER_LANE_META_STAGE && a.bytes == on_meta.sizing.lane_meta_stage_bytes));
+    assert!(on_allocs.iter().any(|a| a.id == "glm54.expert_cache.0.pull_words" && a.group == OWNER_PULL_WORDS && a.bytes == on_meta.sizing.pull_words_bytes));
+    for rank in 0..base_inputs.sparks {
+        assert!(on_allocs.iter().any(|a| a.id == format!("glm54.spark.{rank}.expert_export.0") && a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT));
+        assert!(on_allocs.iter().any(|a| a.id == format!("glm54.spark.{rank}.expert_export_reg.0") && a.group == OWNER_REMOTE_ARENA_REGISTRATION));
+    }
+
+    // 4) All-complete start under `EXPERT_SWAP_BOUNDARY=on` (`253152d6ee` invariant):
+    //    pin 74 of 75 layers on a huge synthetic card so the 1 remaining remote layer fills 100% completely.
+    //    Complete layer MUST NOT enter online swapping and MUST strip all pull/export owners!
+    let mut big_card = Case { ..CASE }.gather_on(Cards::Planned(vec![512 * GIB]), Some(262_144));
+    big_card.draft = None;
+    big_card.resident_weight_limit = None;
+    let (_, all_complete) = admit_with_boundary(
+        &launch,
+        big_card,
+        Onboard::Layers(74),
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: None,
+            ranking: None,
+        },
+    )?;
+    let complete_cache = all_complete
+        .partial_expert_cache
+        .as_ref()
+        .expect("all-complete start must still admit unified cache");
+    assert_eq!(complete_cache.partial_layer_ids.len(), 1);
+    let remote_id = complete_cache.partial_layer_ids[0];
+    let (_, remote_staging) = complete_cache
+        .rtx_layers
+        .iter()
+        .find(|(id, _)| *id == remote_id)
+        .unwrap();
+    assert!(
+        remote_staging.resident_experts.is_none(),
+        "remote layer {remote_id} must fill 100% complete on 512 GiB card"
+    );
+    assert!(
+        complete_cache.online.is_none(),
+        "all-complete start under EXPERT_SWAP_BOUNDARY=on must strip online pull/export owners"
+    );
+    assert!(
+        !all_complete.solved.facts.allocations.iter().any(|a| {
+            a.group == OWNER_PULL_AREA
+                || a.group == OWNER_LANE_META_STAGE
+                || a.group == OWNER_PULL_WORDS
+                || a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT
+                || a.group == OWNER_REMOTE_ARENA_REGISTRATION
+        }),
+        "all-complete start must emit zero phantom online pull/export owners"
+    );
+
+    // 5) Fail-closed checks in `admit_with_boundary` & `Glm54Inputs::check`:
+    //    - `RTX_EXPERT_LAYERS=75` (pins all 75 routed layers -> 0 Spark-backed remote layers)
+    let err = admit_with_boundary(
+        &launch,
+        base_inputs.clone(),
+        Onboard::Layers(75),
+        replies,
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, ..Default::default() },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("requires at least one Spark-backed remote layer"), "{err}");
+
+    //    - `EXPERT_SWAP_BOUNDARY=off` rejects diagnostic overrides
+    let err = admit_with_boundary(
+        &launch,
+        base_inputs.clone(),
+        Onboard::Auto,
+        replies,
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Off, budget_bytes: Some(1 << 20), ranking: None },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("require EXPERT_SWAP_BOUNDARY=static or on"), "{err}");
+
+    //    - `PartialCacheContract` validation in `Glm54Inputs::check`: invalid workspace_rows & mutual exclusion
+    let mut bad_ws = on_inputs.clone();
+    bad_ws.partial_expert_cache.as_mut().unwrap().workspace_rows = 0;
+    assert!(bad_ws.admit(bad_ws.request(Onboard::Layers(0), replies)).is_err());
+
+    let mut both = on_inputs;
+    both.static_expert_cache = Some(cuteafd_loader_placement::placement::expert_cache::StaticExpertCacheCharge {
+        plan: on_cache.plan.clone(),
+    });
+    assert!(both.admit(both.request(Onboard::Layers(0), replies)).is_err());
+
+    Ok(())
+}
+
+/// Review #5391 `[IMPORTANT]` #3: When `EXPERT_SWAP_BOUNDARY=on` fails its online dry-run due to
+/// Spark export capacity (`+8 MiB`), `admit_with_boundary` retries an owner-free dry-run and
+/// accepts it ONLY when every cached remote layer fills 100% completely (`online == None`, zero
+/// phantom online owners). If card budget leaves partial layers (so online owners would be needed),
+/// the owner-free candidate is rejected and admission falls back cleanly to `Off` preserving
+/// `PartialCacheFallback::SparkCapacityShortfall`.
+#[test]
+fn glm54_online_spark_tight_complete_fill_succeeds_without_online_owners() -> anyhow::Result<()> {
+    use crate::families::glm54::admission::{admit_with_boundary, ExpertSwapOptions};
+    use crate::families::glm54::placement::PartialCacheFallback;
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, OWNER_LANE_META_STAGE, OWNER_PULL_AREA, OWNER_PULL_WORDS,
+    };
+    use cuteafd_core::remote_arena::{
+        OWNER_REMOTE_ARENA_EXPERT_EXPORT, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+
+    let launch = CASE.launch()?;
+    let replies = SparkReplyFormats::default();
+
+    // 512 GiB card with 74 of 75 layers pinned leaves 1 remote layer on 4 Sparks.
+    let mut big_card = Case { ..CASE }.gather_on(Cards::Planned(vec![512 * GIB]), Some(262_144));
+    big_card.draft = None;
+    big_card.resident_weight_limit = None;
+    let off_base = big_card.admit(big_card.request(Onboard::Layers(74), replies))?;
+
+    // Shrink every Spark budget to exact `Off` peak + headroom + 2 MiB: fits `Off`, strictly short
+    // of `On`'s 8 MiB Spark export arena (`spark_expert_export_bytes()`).
+    for rank in 0..big_card.sparks {
+        let id = format!("spark{rank}");
+        let peak = off_base
+            .solved
+            .phases
+            .iter()
+            .filter(|p| p.budget == id)
+            .map(|p| p.owned.saturating_add(p.opaque))
+            .max()
+            .unwrap();
+        let budget = big_card.budgets.iter_mut().find(|b| b.id == id).unwrap();
+        let tight = peak.saturating_add(budget.headroom).saturating_add(2 << 20);
+        budget.physical_bytes = tight;
+        budget.logical_bytes = tight;
+    }
+
+    // A) Full card budget: the 1 remaining remote layer fills 100% completely -> owner-free
+    //    candidate succeeds with `online == None` and zero phantom online owners!
+    let (_, complete) = admit_with_boundary(
+        &launch,
+        big_card.clone(),
+        Onboard::Layers(74),
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: None,
+            ranking: None,
+        },
+    )?;
+    let cache = complete
+        .partial_expert_cache
+        .as_ref()
+        .expect("Spark-tight all-complete fill must succeed via owner-free candidate");
+    assert!(complete.partial_cache_fallback.is_none());
+    assert!(cache.online.is_none(), "all-complete start must omit online metadata");
+    assert_eq!(cache.partial_layer_ids.len(), 1);
+    let remote_id = cache.partial_layer_ids[0];
+    let (_, remote_staging) = cache.rtx_layers.iter().find(|(id, _)| *id == remote_id).unwrap();
+    assert!(remote_staging.resident_experts.is_none());
+    assert!(
+        !complete.solved.facts.allocations.iter().any(|a| {
+            a.group == OWNER_PULL_AREA
+                || a.group == OWNER_LANE_META_STAGE
+                || a.group == OWNER_PULL_WORDS
+                || a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT
+                || a.group == OWNER_REMOTE_ARENA_REGISTRATION
+        }),
+        "all-complete owner-free fill must emit zero phantom online pull/export owners"
+    );
+
+    // B) Capped card budget (`128 MiB`): the 1 remaining remote layer stays partial (needs online
+    //    pull/export owners, which do NOT fit on the tight Sparks!) -> MUST reject owner-free
+    //    candidate and fall back cleanly to `Off` with `SparkCapacityShortfall`!
+    let (_, partial_fallback) = admit_with_boundary(
+        &launch,
+        big_card,
+        Onboard::Layers(74),
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: Some(128 << 20),
+            ranking: None,
+        },
+    )?;
+    assert!(
+        partial_fallback.partial_expert_cache.is_none(),
+        "owner-free candidate must NOT be accepted when partial layers remain"
+    );
+    assert!(
+        matches!(
+            partial_fallback.partial_cache_fallback,
+            Some(PartialCacheFallback::SparkCapacityShortfall { .. })
+        ),
+        "expected SparkCapacityShortfall fallback, got: {:?}",
+        partial_fallback.partial_cache_fallback
+    );
     Ok(())
 }

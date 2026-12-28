@@ -54,6 +54,69 @@ pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
     }).collect()
 }
 
+/// Check preplanned `#1567` unified whole-pinned + partial-cached layers on single GPU 0 against
+/// the admitted `workspace_rows` and `budget`.
+pub fn check_card_partial(
+    view: &CheckpointView,
+    bank: &RoutedBank,
+    cache: &cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission,
+    device: i32,
+    budget: usize,
+) -> Result<CardExperts> {
+    ensure!(
+        bank.cards == 1 && !cache.rtx_layers.is_empty(),
+        "GLM-5.4 partial expert cache requires 1 coordinator GPU and nonempty RTX layers"
+    );
+    let planned = [
+        usize::try_from(cache.card_workspace[0])?,
+        usize::try_from(cache.card_workspace[1])?,
+    ];
+    let layers = cache.rtx_layers.clone();
+    let check = RtxRoutedPreflight::check(
+        view,
+        GEOMETRY,
+        [0, 1],
+        device,
+        bank.card_dir(),
+        cache.workspace_rows,
+        PROGRAMS,
+        bank.tile_order,
+        &layers,
+        budget,
+    )?;
+    let card = CardExperts { layers, check };
+    card.check_workspace(0, planned)?;
+    Ok(card)
+}
+
+/// Mount the checked `#1567` unified whole-pinned + partial-cached layers on single GPU 0.
+pub fn mount_card_partial<'a>(
+    device: Device<'a>,
+    view: &CheckpointView,
+    bank: &RoutedBank,
+    card: CardExperts,
+    workspace_rows: usize,
+) -> Result<Exl3Tp2<'a>> {
+    ensure!(bank.cards == 1, "GLM-5.4 partial expert cache requires 1 coordinator GPU");
+    card.verify_mount(0, workspace_rows, PROGRAMS)?;
+    let CardExperts { layers, check } = card;
+    let plans = layers
+        .into_iter()
+        .map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan))
+        .collect();
+    let weights = Exl3Tp2Weights::load_fitq2(
+        device,
+        GEOMETRY,
+        view,
+        check.package()?,
+        RtxShard::Whole,
+        plans,
+        check.workspace,
+        check.required_budget_bytes,
+    )?;
+    weights.execution()
+}
+
 /// The admission of the Sparks that hold physical `working.spark_layers`, each inside its budget. Every Spark derives
 /// the same package, sizes and layers from its own copy of the checkpoint.
 pub fn admit_sparks(view: &CheckpointView, bank: &RoutedBank, working: &SparkWorkingSet, model: ModelAdmission,
