@@ -581,10 +581,10 @@ fn mla_drafter_launches_are_pinned() -> Result<()> {
 }
 
 /// DFlash2 MLA behind [`DraftSteps`]: packed variable depths compact target-head and selector
-/// launches across both BF16 and FP8 FC representations and both ring formats, and 1D rotary
+/// row counts across both BF16 and FP8 FC representations and both ring formats, and 1D rotary
 /// shifts land in staged `context_positions`/`native_positions` without moving ring rows.
 #[test]
-fn mla_dflash2_packed_depths_and_rotary_preserve_launches_across_fc_precisions() -> Result<()> {
+fn mla_dflash2_packed_depths_and_rotary_across_fc_precisions() -> Result<()> {
     with_mla_fixture(false, false, true, |fixture, library, drafter, _, _| {
         assert_eq!(drafter.score_source(), cuteafd_core::HeadScore::CandidateProbability);
         assert!(!drafter.token_only() && !drafter.is_peer());
