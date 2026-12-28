@@ -33,9 +33,12 @@ bf16_families="${CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES:-}"
 bf16_family_pattern='^(mimo|mimop|mimof|glm|glmf|qwen4|step5)(;(mimo|mimop|mimof|glm|glmf|qwen4|step5))*$'
 [[ -z "$bf16_families" || "$bf16_families" =~ $bf16_family_pattern ]] ||
   release_die "CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES must be a semicolon list of mimo, mimop, mimof, glm, glmf, qwen4 or step5"
-wip_build_max_run_s="${CUTEAFD_WIP_BUILD_MAX_RUN_S:-5400}"
+wip_build_max_run_s="${CUTEAFD_WIP_BUILD_MAX_RUN_S:-7500}"
 [[ "$wip_build_max_run_s" =~ ^[1-9][0-9]*$ ]] ||
   release_die "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds, got: $wip_build_max_run_s"
+wip_seed_max_run_s="${CUTEAFD_WIP_SEED_MAX_RUN_S:-${CUTEAFD_WIP_BUILD_MAX_RUN_S:-9000}}"
+[[ "$wip_seed_max_run_s" =~ ^[1-9][0-9]*$ ]] ||
+  release_die "CUTEAFD_WIP_SEED_MAX_RUN_S must be positive integer seconds, got: $wip_seed_max_run_s"
 
 usage() {
   cat <<'EOF'
@@ -87,9 +90,14 @@ when CUTEAFD_WIP_BUILD_SLOT=on and peerswarm.toml defines export-mem.
 CUTEAFD_WIP_EXPORT_WAIT_S sets how long WIP build/export-mem/seed lease waits
 queue before giving up (default 14400 s = 4 h; raise when queueing behind a
 longer cold placement export).
-CUTEAFD_WIP_BUILD_MAX_RUN_S sets the --max-run lease bound in seconds for WIP
-build and seed leases (default 5400 s = 90 m; enables bounded backfill into
-idle Spark and build gaps behind multi-resource jobs).
+CUTEAFD_WIP_BUILD_MAX_RUN_S sets the --max-run lease bound in seconds for
+single-step WIP coordinator build leases (default 7500 s, covering the
+7200 s inner build timeout plus headroom; also overrides the Spark seed
+hold when CUTEAFD_WIP_SEED_MAX_RUN_S is unset).
+CUTEAFD_WIP_SEED_MAX_RUN_S sets the --max-run lease bound in seconds for
+the whole-lifecycle Spark seed hold (default 9000 s = 2.5 h, covering
+image/container setup, expert build, and SparkNest staging while enabling
+bounded backfill into idle Spark gaps behind multi-resource jobs).
 CUTEAFD_WIP_EXPORT_LINEINFO=ON keeps Triton/CuTe DSL source line info for
 source-level profiling (SASS-level profiling needs neither).
 CUTEAFD_WIP_LIVE_ROW_FAMILIES=glmf,dsv4 (comma-separated) selects the coordinator
@@ -773,30 +781,37 @@ ROLLBACK
 wip_build_resource_release() {
   local exit_code=$? mode="${1:-exit}"
   [[ "$mode" == explicit ]] || trap '' TERM
-  if [[ "$mode" != explicit ]] && (( exit_code != 0 && ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
-    wip_rollback_failed_clone
-  fi
-  if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
-    rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
-    wip_qwen4_spark_receipt_tmp=""
-  fi
-  if [[ -n "${wip_transport_image:-}" ]]; then
-    local host
-    for host in "${wip_transport_hosts[@]}"; do
-      # On failure, never contact an ungranted/expired LAN candidate to clean
-      # a tag. An abandoned transport alias is safer than unleased operations.
-      if release_is_lan_seed "$host"; then
-        [[ "${wip_granted_seed:-}" == "$host" && -n "${wip_build_resource_pid:-}" ]] &&
-          [[ ! -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] &&
-          kill -0 "$wip_build_resource_pid" 2>/dev/null || continue
-      fi
-      timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker image rm "$wip_transport_image" >/dev/null 2>&1 || true
-    done
-    unset wip_transport_image
-  fi
   local holder_expired=0 holder_rc=0 already_reported=0
   if [[ -n "${wip_build_resource_dir:-}" ]]; then
     [[ ! -f "$wip_build_resource_dir/expired" ]] || { holder_expired=1; already_reported=1; }
+  fi
+  # When the lease already overran --max-run, release the holder immediately so
+  # peerswarm receives TERM well inside --stop-grace (avoiding SQLite fencing)
+  # before any slow remote cleanup runs.
+  if ((holder_expired == 0)); then
+    if [[ "$mode" != explicit ]] && (( exit_code != 0 && ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
+      wip_rollback_failed_clone
+    fi
+    if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
+      rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
+      wip_qwen4_spark_receipt_tmp=""
+    fi
+    if [[ -n "${wip_transport_image:-}" ]]; then
+      local host
+      for host in "${wip_transport_hosts[@]}"; do
+        # On failure, never contact an ungranted/expired LAN candidate to clean
+        # a tag. An abandoned transport alias is safer than unleased operations.
+        if release_is_lan_seed "$host"; then
+          [[ "${wip_granted_seed:-}" == "$host" && -n "${wip_build_resource_pid:-}" ]] &&
+            [[ ! -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] &&
+            kill -0 "$wip_build_resource_pid" 2>/dev/null || continue
+        fi
+        timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker image rm "$wip_transport_image" >/dev/null 2>&1 || true
+      done
+      unset wip_transport_image
+    fi
+  fi
+  if [[ -n "${wip_build_resource_dir:-}" ]]; then
     rm -f "$wip_build_resource_dir/active"
   fi
   if [[ -n "${wip_build_resource_pid:-}" ]]; then
@@ -815,11 +830,26 @@ wip_build_resource_release() {
     unset wip_build_resource_pid
   fi
   if ((holder_expired && already_reported == 0)); then
-    echo "WIP Spark build lease on ${wip_granted_seed:-${seed_host:-unknown}} overran its ${wip_build_max_run_s:-${CUTEAFD_WIP_BUILD_MAX_RUN_S:-5400}}s --max-run bound (set CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it); stopping build" >&2
+    echo "WIP Spark build lease on ${wip_granted_seed:-${seed_host:-unknown}} overran its ${wip_seed_max_run_s:-${CUTEAFD_WIP_SEED_MAX_RUN_S:-${CUTEAFD_WIP_BUILD_MAX_RUN_S:-9000}}}s --max-run bound (set CUTEAFD_WIP_SEED_MAX_RUN_S or CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it); stopping build" >&2
   fi
   [[ -z "${wip_build_resource_dir:-}" ]] || rm -rf "$wip_build_resource_dir"
   unset wip_build_resource_dir wip_granted_seed
   if ((holder_expired)); then
+    if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
+      rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
+      wip_qwen4_spark_receipt_tmp=""
+    fi
+    if [[ "$mode" != explicit ]] && (( ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
+      wip_rollback_failed_clone
+    fi
+    if [[ -n "${wip_transport_image:-}" ]]; then
+      local host
+      for host in "${wip_transport_hosts[@]}"; do
+        release_is_lan_seed "$host" && continue
+        timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker image rm "$wip_transport_image" >/dev/null 2>&1 || true
+      done
+      unset wip_transport_image
+    fi
     exit 124
   fi
 }
@@ -840,10 +870,14 @@ wip_lease_exec() {
 }
 
 wip_validate_build_max_run() {
-  local val="${CUTEAFD_WIP_BUILD_MAX_RUN_S:-5400}"
-  [[ "$val" =~ ^[1-9][0-9]*$ ]] ||
-    release_die "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds, got: $val"
-  wip_build_max_run_s="$val"
+  local build_val="${CUTEAFD_WIP_BUILD_MAX_RUN_S:-7500}"
+  [[ "$build_val" =~ ^[1-9][0-9]*$ ]] ||
+    release_die "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds, got: $build_val"
+  local seed_val="${CUTEAFD_WIP_SEED_MAX_RUN_S:-${CUTEAFD_WIP_BUILD_MAX_RUN_S:-9000}}"
+  [[ "$seed_val" =~ ^[1-9][0-9]*$ ]] ||
+    release_die "CUTEAFD_WIP_SEED_MAX_RUN_S must be positive integer seconds, got: $seed_val"
+  wip_build_max_run_s="$build_val"
+  wip_seed_max_run_s="$seed_val"
 }
 
 wip_build_resource_acquire() {
@@ -860,7 +894,7 @@ wip_build_resource_acquire() {
   local -a resource_args=(--root "$(peerswarm_repo_root)" resource hold
     --owner "wip-$wip_parent_pid" --container "$spark_container"
     --ready-file "$wip_build_resource_dir/granted" --wait "$wait_seconds"
-    --max-run "$wip_build_max_run_s" --stop-grace 30)
+    --max-run "$wip_seed_max_run_s" --stop-grace 80)
   if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
     resource_args+=(--exclusive)
   fi
@@ -871,7 +905,7 @@ wip_build_resource_acquire() {
     resource_args+=(--locks "$lock")
   fi
   wip_clock_pause
-  python3 - "$wip_parent_pid" "$wip_build_resource_dir" "$wip_build_max_run_s" "$requested" "$ps_bin" "${resource_args[@]}" <<'PYHOLD' &
+  python3 - "$wip_parent_pid" "$wip_build_resource_dir" "$wip_seed_max_run_s" "$requested" "$ps_bin" "${resource_args[@]}" <<'PYHOLD' &
 import ctypes, os, pathlib, signal, subprocess, sys, threading, time
 
 parent_pid = int(sys.argv[1])
@@ -943,26 +977,43 @@ active_path = state_dir / "active"
 notified = False
 active_since = None
 
+def _is_build_supervisor(pid):
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    args = [part.decode("utf-8", errors="replace") for part in raw.split(b"\0") if part]
+    if not args:
+        return False
+    head = os.path.basename(args[0])
+    if head == "build-process.py":
+        return True
+    if head.startswith("python"):
+        for arg in args[1:]:
+            if arg == "--":
+                break
+            if arg.startswith("-"):
+                continue
+            return os.path.basename(arg) == "build-process.py"
+    return False
+
 def _signal_parent_and_descendants():
     # Signal wip.sh first so its pending TERM trap prevents starting any follow-on
-    # command, then signal active build descendants (excluding this wrapper) so a
-    # foreground command like `wip_pipe`/`ssh` drains and exits immediately.
+    # command while waiting for active foreground work to finish draining.
     try:
         os.kill(parent_pid, signal.SIGTERM)
     except OSError:
         pass
     my_pid = os.getpid()
     my_pgrp = os.getpgrp()
-    seen = set()
-    order = []
-    stack = [parent_pid]
-    while stack:
-        cur = stack.pop()
-        task_dir = pathlib.Path(f"/proc/{cur}/task")
+
+    def _children_of(pid):
+        out = []
+        task_dir = pathlib.Path(f"/proc/{pid}/task")
         try:
             tasks = list(task_dir.iterdir())
         except OSError:
-            continue
+            return out
         for tid in tasks:
             try:
                 raw = (tid / "children").read_text(encoding="utf-8")
@@ -970,15 +1021,54 @@ def _signal_parent_and_descendants():
                 continue
             for tok in raw.split():
                 try:
-                    child = int(tok)
+                    c = int(tok)
                 except ValueError:
                     continue
-                if child == my_pid or child in seen:
-                    continue
-                seen.add(child)
-                order.append(child)
-                stack.append(child)
-    for pid in reversed(order):
+                if c != my_pid:
+                    out.append(c)
+        return out
+
+    seen = {parent_pid, my_pid}
+    parent_of = {}
+    supervisors = []
+    other_order = []
+
+    def _walk(cur):
+        for child in _children_of(cur):
+            if child in seen:
+                continue
+            seen.add(child)
+            parent_of[child] = cur
+            if _is_build_supervisor(child):
+                # Stop at build-process.py: signal the supervisor itself so its
+                # --pipe/--channel drain protocol runs cleanly; never kill its
+                # ssh/docker children directly.
+                supervisors.append(child)
+                continue
+            other_order.append(child)
+            _walk(child)
+
+    _walk(parent_pid)
+
+    # Protect every intermediate ancestor (e.g. `build_expert() (...)` bash subshell)
+    # sitting between wip.sh and a build-process.py supervisor so wip.sh keeps waiting
+    # until the supervisor finishes draining before releasing the seed lease.
+    protected = set()
+    for sup in supervisors:
+        anc = parent_of.get(sup)
+        while anc is not None and anc != parent_pid:
+            protected.add(anc)
+            anc = parent_of.get(anc)
+
+    for sup in supervisors:
+        try:
+            os.kill(sup, signal.SIGTERM)
+        except OSError:
+            pass
+
+    for pid in reversed(other_order):
+        if pid in protected:
+            continue
         try:
             pg = os.getpgid(pid)
             if pg == pid and pg != my_pgrp:
@@ -1005,7 +1095,7 @@ def _notify_parent(reason_code):
     if reason_code == 124:
         print(
             f"WIP Spark build lease on {host} overran its {max_run_s}s --max-run bound "
-            f"(set CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it); stopping build",
+            f"(set CUTEAFD_WIP_SEED_MAX_RUN_S or CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it); stopping build",
             file=sys.stderr,
             flush=True,
         )
@@ -2791,7 +2881,7 @@ build_coordinator() {
       coordinator_build=("${coordinator_build[@]:0:2}" -e CUTEAFD_WIP_PHASE_APPEND=1 "${coordinator_build[@]:2}")
     done
     if ((rust_status == 124)) && [[ "${CUTEAFD_WIP_BUILD_SLOT:-off}" == on ]]; then
-      release_die "coordinator WIP Rust phase overran its ${wip_build_max_run_s}s --max-run bound (set CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it)"
+      release_die "coordinator WIP Rust phase timed out (exit 124: either the ${wip_build_max_run_s}s --max-run lease bound was exceeded — raise CUTEAFD_WIP_BUILD_MAX_RUN_S — or the inner 7200s build-process.py timeout expired)"
     fi
     ((rust_status == 0)) || release_die "coordinator WIP Rust phase failed (exit $rust_status)"
   fi
@@ -2832,7 +2922,7 @@ build_coordinator() {
       case "$native_status" in
         0) ;;
         77) release_die "peerswarm refused nested locks ($native_locks) for coordinator WIP CPU export; run without outer --locks or include $native_locks in the outer --locks" ;;
-        124) release_die "coordinator WIP CPU export overran its ${wip_build_max_run_s}s --max-run bound on $native_locks (set CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it)" ;;
+        124) release_die "coordinator WIP CPU export timed out on $native_locks (exit 124: either the ${wip_build_max_run_s}s --max-run lease bound was exceeded — raise CUTEAFD_WIP_BUILD_MAX_RUN_S — or the inner 7200s build-process.py timeout expired)" ;;
         *) release_die "coordinator WIP CPU export failed (exit $native_status)" ;;
       esac
     else

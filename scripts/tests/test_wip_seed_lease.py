@@ -51,9 +51,33 @@ if "hold" in args:
     temp.replace(ready)
     def stop(*_):
         active.unlink(missing_ok=True)
+        ev = os.environ.get("EVENTS_FILE", "")
+        if ev:
+            with pathlib.Path(ev).open("a") as f: f.write("RELEASED\n")
         record("release "+lock)
-        sys.exit(0)
+        sys.exit(124 if overran_flag[0] else 0)
+    overran_flag = [False]
     signal.signal(signal.SIGTERM,stop)
+    expire_grace_after = os.environ.get("EXPIRE_GRACE_AFTER", "")
+    if expire_grace_after:
+        ev = os.environ.get("EVENTS_FILE", "")
+        if ev:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                p = pathlib.Path(ev)
+                if p.exists() and "STARTED" in p.read_text():
+                    break
+                time.sleep(0.02)
+        time.sleep(float(expire_grace_after))
+        overran_flag[0] = True
+        max_run_arg = args[args.index("--max-run")+1] if "--max-run" in args else "1"
+        grace_arg = args[args.index("--stop-grace")+1] if "--stop-grace" in args else "80"
+        sys.stderr.write(
+            f"peerswarm resource: --max-run {max_run_arg}s exceeded for ticket #42; "
+            f"holding lease up to {grace_arg}s stop grace while caller tears down\n"
+        )
+        sys.stderr.flush()
+        while True: time.sleep(.05)
     expire_after = os.environ.get("EXPIRE_AFTER", "")
     if expire_after:
         time.sleep(float(expire_after))
@@ -83,6 +107,9 @@ while [[ "$1" == -* ]]; do
 done
 host="$1"; shift
 printf 'ssh %s %s\n' "$host" "$*" >>"$CALLS"
+if [[ -n "${EVENTS_FILE:-}" && "$*" == "docker image rm "* ]]; then
+  printf 'CLEANUP_SSH %s %s\n' "$host" "$*" >>"$EVENTS_FILE"
+fi
 if [[ "$host" == kakapo || "$host" == cassowary ]]; then
   [[ -e "$ACTIVE" ]] && [[ ",$(cat "$ACTIVE")," == *",$host,"* ]] || {
     echo "UNLEASED $host" >>"$CALLS"; exit 92;
@@ -386,22 +413,23 @@ wip_build_selected_roles
 
 
 def test_seed_hold_passes_max_run_default_override_and_refuses_invalid(fixture):
-    """#1555: wip_build_resource_acquire passes --max-run (default 5400s, configurable via
-    CUTEAFD_WIP_BUILD_MAX_RUN_S) and --stop-grace 25, and fails closed on invalid values."""
+    """#1555: wip_build_resource_acquire passes --max-run (default 9000s, configurable via
+    CUTEAFD_WIP_SEED_MAX_RUN_S or CUTEAFD_WIP_BUILD_MAX_RUN_S) and --stop-grace 80, and fails
+    closed on invalid values."""
     argv_log = fixture[2] / "hold-argv.jsonl"
 
-    # 1. Pool mode default -> --max-run 5400 --stop-grace 30
+    # 1. Pool mode default -> --max-run 9000 --stop-grace 80
     result, _ = run(fixture, "wip_prepare_seed_access\nwip_build_resource_release",
                     WINNER="cassowary", ARGV_LOG=str(argv_log))
     assert result.returncode == 0, result.stderr
     entries = [json.loads(line) for line in argv_log.read_text().splitlines()]
     assert len(entries) == 1
     args = entries[0]
-    assert args[args.index("--max-run") + 1] == "5400"
-    assert args[args.index("--stop-grace") + 1] == "30"
+    assert args[args.index("--max-run") + 1] == "9000"
+    assert args[args.index("--stop-grace") + 1] == "80"
     assert "--pool" in args
 
-    # 2. Explicit fabric seed (sparks lock) with custom override -> --max-run 3600
+    # 2. Explicit fabric seed (sparks lock) with CUTEAFD_WIP_BUILD_MAX_RUN_S override -> --max-run 3600
     argv_log.unlink()
     result, _ = run(fixture, "wip_build_resource_acquire\nwip_build_resource_release",
                     REQUESTED="ostrich", EXPLICIT="1",
@@ -410,18 +438,73 @@ def test_seed_hold_passes_max_run_default_override_and_refuses_invalid(fixture):
     args = json.loads(argv_log.read_text().splitlines()[0])
     assert args[args.index("--locks") + 1] == "sparks"
     assert args[args.index("--max-run") + 1] == "3600"
-    assert args[args.index("--stop-grace") + 1] == "30"
+    assert args[args.index("--stop-grace") + 1] == "80"
 
-    # 3. Invalid CUTEAFD_WIP_BUILD_MAX_RUN_S fails closed even through coordinator-only speculative probe!
-    for bad in ("0", "-10", "90m", "abc", "05400"):
-        argv_log.unlink(missing_ok=True)
-        fixture[1].unlink(missing_ok=True)
-        result, trace = run(fixture, "wip_prepare_seed_access",
-                            ROLE="coordinator", SPARK_LEG="0",
-                            CUTEAFD_WIP_BUILD_MAX_RUN_S=bad, ARGV_LOG=str(argv_log))
-        assert result.returncode == 2, (bad, result.returncode, result.stderr)
-        assert "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds" in result.stderr
-        assert not trace and not argv_log.exists()
+    # 2b. Seed-specific CUTEAFD_WIP_SEED_MAX_RUN_S overrides CUTEAFD_WIP_BUILD_MAX_RUN_S for seed hold
+    argv_log.unlink()
+    result, _ = run(fixture, "wip_build_resource_acquire\nwip_build_resource_release",
+                    REQUESTED="ostrich", EXPLICIT="1",
+                    CUTEAFD_WIP_BUILD_MAX_RUN_S="3600", CUTEAFD_WIP_SEED_MAX_RUN_S="10800",
+                    ARGV_LOG=str(argv_log))
+    assert result.returncode == 0, result.stderr
+    args = json.loads(argv_log.read_text().splitlines()[0])
+    assert args[args.index("--max-run") + 1] == "10800"
+
+    # 3. Invalid CUTEAFD_WIP_BUILD_MAX_RUN_S or CUTEAFD_WIP_SEED_MAX_RUN_S fails closed even through speculative probe!
+    for var in ("CUTEAFD_WIP_BUILD_MAX_RUN_S", "CUTEAFD_WIP_SEED_MAX_RUN_S"):
+        for bad in ("0", "-10", "90m", "abc", "05400"):
+            argv_log.unlink(missing_ok=True)
+            fixture[1].unlink(missing_ok=True)
+            result, trace = run(fixture, "wip_prepare_seed_access",
+                                ROLE="coordinator", SPARK_LEG="0",
+                                **{var: bad, "ARGV_LOG": str(argv_log)})
+            assert result.returncode == 2, (var, bad, result.returncode, result.stderr)
+            assert f"{var} must be positive integer seconds" in result.stderr
+            assert not trace and not argv_log.exists()
+
+
+def test_seed_hold_max_run_expiry_drains_pipe_channel_inside_subshell_before_release(fixture):
+    """Review #5324 I2+I3: on --max-run expiry inside a live-style stop-grace window,
+    (1) PYHOLD signals build-process.py --pipe without killing its --channel child directly
+        or prematurely killing intermediate bash subshells like build_expert() (...), so
+        the remote --channel finishes draining strictly BEFORE wip_build_resource_release
+        signals the lease holder; and
+    (2) slow remote docker image rm cleanup is deferred until AFTER the holder is released
+        (and skips expired LAN seeds), preventing --stop-grace SQLite fencing."""
+    events_file = fixture[2] / "events.log"
+    marker = fixture[2] / "after-subshell"
+    bp = ROOT / "scripts/build/build-process.py"
+    result, trace = run(fixture, f'''
+trap wip_build_resource_release EXIT
+trap 'exit 143' TERM
+wip_build_resource_acquire
+wip_transport_image=fake-transport-tag
+wip_transport_hosts=(cassowary ostrich)
+build_expert_sim() (
+  python3 "{bp}" --pipe --grace 15 -- \\
+    python3 "{bp}" --channel -- \\
+    bash -c '
+      trap "trap \"\" TERM; echo GOT_TERM >>\"{events_file}\"; /bin/sleep 0.4; echo DRAINED >>\"{events_file}\"; exit 0" TERM
+      echo STARTED >>"{events_file}"
+      /bin/sleep 30 &
+      wait "$!"
+    '
+)
+build_expert_sim
+touch "{marker}"
+''', WINNER="cassowary", CUTEAFD_WIP_SEED_MAX_RUN_S="42",
+        EXPIRE_GRACE_AFTER="0.05", EVENTS_FILE=str(events_file))
+    assert result.returncode == 124, (result.returncode, result.stdout, result.stderr, trace)
+    assert not marker.exists(), "follow-on command executed after --max-run expiry"
+    events = events_file.read_text(encoding="utf-8").splitlines()
+    assert events == [
+        "STARTED",
+        "GOT_TERM",
+        "DRAINED",
+        "RELEASED",
+        "CLEANUP_SSH ostrich docker image rm fake-transport-tag",
+    ], (events, result.stderr, trace)
+    assert not list(fixture[2].glob("wip-build-resource.*")), "lease temp dir was not cleaned up"
 
 
 @pytest.mark.parametrize("overrides,expected_host", [
