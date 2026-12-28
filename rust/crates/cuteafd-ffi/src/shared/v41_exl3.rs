@@ -22,19 +22,19 @@ pub struct V41Exl3Info {
     pub core_scalars: usize,
     pub sum_pointers: usize,
     pub sum_scalars: usize,
-    /// A FITQ 2.0 slot-class binary (`native_info_version` 4, #1053): no concrete tiers
+    /// A trellis slot-class binary (`native_info_version` 4, #1053): no concrete tiers
     /// (`tier_count` 0), its class menu and tile order instead.
     pub slots: Option<V41Exl3SlotInfo>,
 }
 
-/// Bridge info words 6 and 11..15 of a FITQ 2.0 slot-class binary.
+/// Bridge info words 6 and 11..15 of a trellis slot-class binary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct V41Exl3SlotInfo {
     /// ABI slots bound per layer (word 6, always 4).
     pub slot_count: usize,
-    /// Width class: 1 = L, 2 = M, 3 = H, 4 = X (word 11).
+    /// Word 11 identifies FITQ M (2), FITQ X (4), MUL1 (5) or MCG (6).
     pub class_id: u32,
-    /// One bit per FITQ 2.0 code in ladder order (word 12).
+    /// Word 12 is the FITQ ladder mask, zero for a fixed native menu.
     pub menu_mask: u32,
     /// 0 = input-major, 1 = N64-major (word 13).
     pub tile_order: u32,
@@ -42,7 +42,13 @@ pub struct V41Exl3SlotInfo {
     pub abi_version: u32,
 }
 
-/// `native_info_version` of a FITQ 2.0 slot-class binary.
+impl V41Exl3SlotInfo {
+    /// Native menus are fixed by the bridge class. Both use input-major tiles.
+    pub const MUL1: Self = Self { slot_count: 4, class_id: 5, menu_mask: 0, tile_order: 0, abi_version: 1 };
+    pub const MCG: Self = Self { class_id: 6, ..Self::MUL1 };
+}
+
+/// `native_info_version` of a trellis slot-class binary.
 pub const SLOT_NATIVE_INFO_VERSION: u32 = 4;
 /// Codes a slot menu has bits for (word 12).
 pub const SLOT_MENU_CODES: usize = 15;
@@ -140,10 +146,19 @@ impl V41Exl3Info {
                 && (1..=16).contains(&words[5]),
             "invalid EXL3 slot native geometry: {words:?}"
         );
+        let slots = V41Exl3SlotInfo {
+            slot_count: words[6] as usize,
+            class_id: words[11],
+            menu_mask: words[12],
+            tile_order: words[13],
+            abi_version: words[14],
+        };
+        // The bridge ABI is shared across families. Serving checks the package
+        // codebook, path and geometry before binding weights to this binary.
         ensure!(
             words[6] == 4
                 && (slot_class_fits_menu(words[11], words[12])
-                    || geometry.family() == Some("v41") && words[11..14] == [5, 0, 0])
+                    || matches!(slots, V41Exl3SlotInfo::MUL1 | V41Exl3SlotInfo::MCG))
                 && words[13] <= 1
                 && words[14] == 1,
             "invalid EXL3 slot native header (slots {}, class {}, menu {:#x}, tile order {}, ABI {}): {words:?}",
@@ -168,13 +183,7 @@ impl V41Exl3Info {
             core_scalars: words[8] as usize,
             sum_pointers: words[9] as usize,
             sum_scalars: words[10] as usize,
-            slots: Some(V41Exl3SlotInfo {
-                slot_count: words[6] as usize,
-                class_id: words[11],
-                menu_mask: words[12],
-                tile_order: words[13],
-                abi_version: words[14],
-            }),
+            slots: Some(slots),
         })
     }
 }
@@ -591,6 +600,18 @@ mod info_tests {
         assert_eq!((info.tier_count, info.bits), (0, [0; 4]));
         assert_eq!(info.slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 2, menu_mask: 0x3ff, tile_order: 1,
             abi_version: 1 }));
+        // Same geometry, both full-menu bridge headers from write_bridge.
+        for (id, expected) in [(5, V41Exl3SlotInfo::MUL1), (6, V41Exl3SlotInfo::MCG)] {
+            let mut words = base;
+            words[11..15].copy_from_slice(&[id, 0, 0, 1]);
+            let parse = |w| V41Exl3Info::from_words_for_geometry(w, cuteafd_core::ExpertGeometry::QWEN4_MOE);
+            assert_eq!(parse(words).unwrap().slots, Some(expected));
+            for (index, value) in [(11, 7), (12, 1), (13, 1), (14, 2)] {
+                let mut bad = words;
+                bad[index] = value;
+                assert!(parse(bad).is_err());
+            }
+        }
         for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 1), (11, 3), (11, 4), (11, 5), (12, 0), (12, 1 << 15), (12, 0x23ff), (13, 2), (14, 0), (14, 2),
             (9, 0), (10, 0), (15, 8)] {
             let mut words = base;

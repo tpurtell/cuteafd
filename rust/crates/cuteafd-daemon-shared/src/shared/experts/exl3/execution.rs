@@ -2057,9 +2057,7 @@ impl<'a> Exl3Modules<'a> {
                             tile_order: tile_order_word(contract.tile_order),
                             abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
                         },
-                        (Some(native), None) if meta.exl3_slots.is_some() => native == cuteafd_ffi::V41Exl3SlotInfo {
-                            slot_count: 4, class_id: 5, menu_mask: 0, tile_order: 0, abi_version: 1,
-                        },
+                        (Some(native), None) if meta.exl3_slots.is_some() => native == cuteafd_ffi::V41Exl3SlotInfo::MUL1,
                         (None, None) if meta.exl3_slots.is_none() => info.bits[..info.tier_count]
                             .iter()
                             .map(|b| *b as usize)
