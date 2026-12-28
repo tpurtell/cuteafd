@@ -1913,7 +1913,7 @@ mod prefill_plan_tests {
 
     /// The plan and engine resolve EXL3_PREFILL from the same RTX package (#898). MUL1 packages ship all,
     /// none or only some int8 programs. MCG stays exact. Both sides agree on workspace or refuse.
-    /// both refuse. `auto` runs a package without int8 programs at 16 bits, and the server reports what ran.
+    /// GLM Flash MUL1 stays at 16 bits under auto even with a complete INT8 package.
     #[test]
     fn plan_and_engine_read_exl3_prefill_from_the_same_package() -> Result<()> {
         use anyhow::Context as _;
@@ -1953,8 +1953,8 @@ mod prefill_plan_tests {
                 let args = Parse::try_parse_from(["test", "--snapshot", dir.path().to_str().context("path")?, "--native-lib",
                     native_lib.to_str().context("path")?, "--manifest", manifest.to_str().context("path")?, "--exl3-prefill", mode])?.engine;
                 let runs = match (codebook, a8, mode) {
-                    ("mul1", "all", "auto" | "int8") => Some(Policy::Int8),
-                    (_, _, "int8") | ("mul1", "some", "auto") => None,
+                    ("mul1", "all", "int8") => Some(Policy::Int8),
+                    (_, _, "int8") => None,
                     _ => Some(Policy::Exact),
                 };
                 let label = format!("{codebook} with {a8} int8 programs, {mode}");
@@ -1981,10 +1981,9 @@ mod prefill_plan_tests {
                             let output = if tp == 1 { 4096 * 4096 * 2 } else { 0 };
                             assert_eq!((policy, planned.with_context(|| label.clone())?), (runs, bound + output), "{label}, {tp} RTX");
                             // With nothing set the reported setting is its own default, so it is no changed option.
-                            let auto = if a8 == "all" { "int8" } else { "exact" };
                             let reported = super::reported_prefill(&args, &Default::default(), Some(&catalog), Some(tp), false)?;
                             assert_eq!(reported.0, runs.to_string(), "{label}, {tp} RTX");
-                            if a8 != "some" { assert_eq!(reported.1, auto, "{label}, {tp} RTX"); }
+                            assert_eq!(reported.1, "exact", "{label}, {tp} RTX");
                         }
                     }
                 }

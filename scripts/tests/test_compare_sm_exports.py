@@ -2868,6 +2868,14 @@ def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
         )
 
 
+def test_glmf_mul1_placement_exports_match_the_package_build(monkeypatch, tmp_path):
+    extra, package = _placement_extra("exl3/exl3-glmf-k34-mul1"), _fitq_package()
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
+    assert sorted(call for _, call in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
+    assert {name for name, _ in recorded if name.endswith("-a8")} == {
+        f"rtx-tp{tp}/m{rows}-a8" for tp in (1, 2) for rows in (256, 1024, 2048, 2752, 4096)}
+
+
 def test_private_mul1_a8_exports_match_the_packager(monkeypatch, tmp_path):
     package = _fitq_package()
     for geometry, tier_pairs in package.MUL1_A8_NATIVE_PAIRS.items():
