@@ -40,11 +40,8 @@ and **`EXL3_DECODE=auto` (`int8` default on FITQ2-K6 when INT8 decode programs
 are installed via `#1111`/`#1147`/`#1148`/`#1221` prequant input-step + core
 with `*_live` bucketed graphs; cleanly falls back to 16-bit with a log line
 when none are installed; refuses partial builds naming the missing program(s);
-`EXL3_DECODE=exact` forces 16-bit)**. **Gate C
-end-to-end 50-layer vision-tower FP32 yardstick parity did not pass** and
-remains open under `#1078` (moving-video group 1 `1.2032` and landscape still
-`1.4357` vs the `1.10` limit; see
-[Gate C vision parity](#gate-c-vision-tower-parity-1078--open)). **2× RTX
+`EXL3_DECODE=exact` forces 16-bit)**. [Gate C vision parity](#gate-c-vision-tower-parity)
+passed for stills and moving video on the 50-layer tower. **2× RTX
 TP2** (`#1086`), remaining untested 4-bit KV combinations (`i4`, `i8:i4`,
 `i4m`, `i8:i4mr`, `fp8`), `#1113` high-concurrency drafting policy, and
 promoted release cards remain pending. Serving currently requires a
@@ -535,31 +532,30 @@ C16 (**`0.45×`**) under shared `DRAFT_POLICY=history` (`#1113`).
     BF16 assistant live serving, and 2× RTX (`TP2_DFLASH=off|on`, currently
     defaulting `TP2_DFLASH=off`) remain tracked in `#1086`.
 
-### Gate C vision-tower parity (`#1078` — OPEN)
+### Gate C vision-tower parity
 
-Gate C end-to-end 50-layer vision-tower FP32 yardstick parity (threshold
-`error_ratio <= 1.10`) **did not pass** and remains open under `#1078`:
+Glimmer uses compensated temporal projection and FP32 residual accumulation
+for both stills and moving video. A single frame and a pair of identical
+frames produce the same patches and now use the same arithmetic through all
+50 blocks.
 
-- **Moving video (`gate_c_1078_video.json`, `gate_pass = false`)**: group 0
-  passed (`error_ratio = 1.0579`, mean cosine `0.99853`), while **group 1
-  missed** (`error_ratio = 1.2032 > 1.10`, mean cosine `0.99913`, native RMS
-  `0.09234` vs official BF16 RMS `0.07675`).
-- **Direct non-square still-image parity (`gate_c2_vision_tower_parity.json`,
-  `pass = false`)**: portrait `336×560` passed (`error_ratio = 0.8369`), while
-  **landscape `560×336` missed** (`error_ratio = 1.4357 > 1.10`).
-- **Stage isolation**: structural checks (`patches_exact`,
-  `unresized_patches_exact`, `byte_repeatable`, `device_allocations = 2`) and
-  all **61 isolated stages per group (`<= 1.0285`)** passed, and live
-  `/v1/chat/completions` multi-frame MP4 moving-video (2/2 clips) and
-  still-image requests answered correctly. Cumulative drift first exceeds
-  `1.10` and amplifies at **block 34** (peaking at `1.9801` at stage 50/52 on
-  group 1); `#1078` remains open investigating BF16 sensitivity vs cumulative
-  drift.
+Gate C compares the native RMS error against FP32 with the official BF16
+error against the same reference. The limit is `error_ratio <= 1.10` for
+each fixture or temporal group.
+
+- Moving video passed all eight temporal groups with a worst ratio of
+  `0.734222` (job #33960). Both live moving-video requests passed with the
+  pinned FFmpeg image (job #39405).
+- Direct stills passed at `0.631777` for portrait (336×560) and `0.907110`
+  for landscape (560×336) on RTX PRO 6000 (job #39917). Both were byte
+  repeatable and matched the repeated-frame input byte for byte.
+
+The separate direct BF16 comparisons failed for both stills and video.
+These diagnostics measure agreement with BF16 and are outside the FP32
+yardstick used by Gate C.
 
 ### Open follow-up items
 
-- **Gate C vision parity (`#1078`)**: root-cause block-34 cumulative drift vs
-  BF16 sensitivity on the 50-layer vision tower before closing Gate C.
 - **High-concurrency speculation regression (`#1113`)**: shared
   `DRAFT_POLICY=history` continues drafting at C8/C16 under `DECODE_ROWS=64`
   where aggregate throughput currently regresses vs `SPECULATOR=off` (Stage A

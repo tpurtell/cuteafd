@@ -60,7 +60,7 @@ __global__ void muse_rgb_patches(const uint8_t* rgb,const float* lut,uint16_t* o
   }
 }
 
-// Moving frames can cancel within the temporal projection. BF16 products
+// Temporal patch products can cancel even for duplicate frames. BF16 products
 // fit in FP32 here. Recover the rounding error of each add with TwoSum,
 // including the warp reduction, before adding position and rounding once.
 __device__ inline void muse_accumulate(float& sum,float& residual,float term) {
@@ -96,7 +96,7 @@ __global__ void muse_temporal_projection(const uint16_t* patches,const uint16_t*
   }
 }
 
-// Paired frames accumulate in FP32 across all 100 residual adds. Normalize
+// Glimmer accumulates in FP32 across all 100 residual adds. Normalize
 // before rounding so small updates survive both the residual and MLP paths.
 __global__ void muse_temporal_residual(float* state,const uint16_t* delta,
                                        uint16_t* view,const uint16_t* weight,
@@ -175,9 +175,9 @@ int muse_gather(Owner* o,uint16_t* x,int32_t* indices,uint16_t* out,int rows) {
   return muse_program(o,"vision_row_gather_h1536",{x,indices,out},{uint64_t(rows),1,0});
 }
 
-int muse_patch_projection(Owner* o,int n,bool pair) {
+int muse_patch_projection(Owner* o,int n,bool compensated) {
   const auto& s=o->spec;
-  if(pair) {
+  if(compensated) {
     muse_temporal_projection<<<size_t(n)*(1536/8),256,0,o->stream>>>(
       o->patches,reinterpret_cast<const uint16_t*>(o->weights+s.patch),
       reinterpret_cast<const uint16_t*>(o->weights+s.pos_embed),o->pos_indices,o->pos_weights,o->muse_xt);
@@ -225,7 +225,10 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
 #else
   const auto& s=o->spec;int64_t count=int64_t(gh)*gw;
   const uint64_t frame_bytes=uint64_t(count)*14*14*3;
-  const bool pair=(s.geometry_reserved & MUSE_RASTER_POSITION) && rgb_bytes==2*frame_bytes;
+  // A still and a pair of identical frames produce the same patches. Only
+  // staging depends on the frame count, never Glimmer's projection or residuals.
+  const bool glimmer=s.geometry_reserved & MUSE_RASTER_POSITION;
+  const bool pair=glimmer && rgb_bytes==2*frame_bytes;
   if((timing && !pair) || !o->uploaded || !rgb || !lut || !output || gh<2 || gw<2 || gh%2 || gw%2 ||
      count>int64_t(s.max_tokens)*4 || (!pair && rgb_bytes!=frame_bytes) ||
      output_bytes!=uint64_t(count/4)*s.output_width*2)return cudaErrorInvalidValue;
@@ -260,10 +263,10 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   MUSE_RUN(observe(o,cb,ctx,-3,o->muse_sin,n,96,false));
   // Timing reuses x/xt scratch. Always rerun the production path afterwards.
   if(timing)MUSE_RUN(time_muse_projection(o,n,timing));
-  MUSE_RUN(muse_patch_projection(o,n,pair));
+  MUSE_RUN(muse_patch_projection(o,n,glimmer));
   MUSE_RUN(observe(o,cb,ctx,0,o->muse_xt,n,1536,false));
   MUSE_RUN(muse_norm(o,o->muse_xt,s.merger_extra[0],s.merger_extra[1],o->norm,n));
-  auto* initial=pair ? o->output : o->muse_x;
+  auto* initial=glimmer ? o->output : o->muse_x;
   MUSE_RUN(muse_gather(o,o->norm,o->col,initial,n));
   MUSE_RUN(observe(o,cb,ctx,51,initial,n,1536,false));
   auto* x=initial;auto* xt=o->muse_xt;
@@ -271,12 +274,12 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
   // the idle adapter output (6656 >= 4*1536) for the BF16 observer view.
   auto* state=reinterpret_cast<float*>(o->muse_x);
   auto weight=[&](uint64_t off){return reinterpret_cast<const uint16_t*>(o->weights+off);};
-  if(pair) {
+  if(glimmer) {
     MUSE_LAUNCH((cast_float<<<n*6,256,0,stream>>>(x,state,n*1536)));
   }
   for(int i=0;i<50;++i) {
     const auto& b=s.blocks[i];
-    if(!pair || i==0)MUSE_RUN(muse_norm(o,x,b.norm1,s.norm1_bias[i],o->norm,n));
+    if(!glimmer || i==0)MUSE_RUN(muse_norm(o,x,b.norm1,s.norm1_bias[i],o->norm,n));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h1536_o4608",
       {o->norm,o->weights+b.qkv,o->weights+b.qkv_bias,o->muse_qkv},{uint64_t(n)}));
     for(int part=0;part<3;++part) {
@@ -291,20 +294,20 @@ int encode_muse(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float* lut,
       o->norm,o->muse_proj,o->v,o->attn,o->lse,o->cu_seqlens,1.f/sqrtf(96.f),stream));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h1536_o1536",
       {o->attn,o->weights+b.proj,o->weights+b.proj_bias,o->muse_proj},{uint64_t(n)}));
-    if(pair) {
+    if(glimmer) {
       MUSE_LAUNCH((muse_temporal_residual<<<n,256,0,stream>>>(
         state,o->muse_proj,x,weight(b.norm2),weight(s.norm2_bias[i]),o->norm)));
     } else {
       MUSE_RUN(muse_program(o,"vision_residual_h1536",{x,o->muse_proj,xt},{uint64_t(n)}));
       std::swap(x,xt);
+      MUSE_RUN(muse_norm(o,x,b.norm2,s.norm2_bias[i],o->norm,n));
     }
-    if(!pair)MUSE_RUN(muse_norm(o,x,b.norm2,s.norm2_bias[i],o->norm,n));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h1536_o8960",
       {o->norm,o->weights+b.gate_up,o->weights+b.gate_up_bias,o->mlp},{uint64_t(n)}));
     MUSE_RUN(muse_program(o,"vision_gelu_h8960",{o->mlp,o->mlp},{uint64_t(n)}));
     MUSE_RUN(muse_program(o,"vision_biased_projection_h8960_o1536",
       {o->mlp,o->weights+b.down,o->weights+b.down_bias,o->muse_proj},{uint64_t(n)}));
-    if(pair) {
+    if(glimmer) {
       bool last=i==49;
       MUSE_LAUNCH((muse_temporal_residual<<<n,256,0,stream>>>(
         state,o->muse_proj,x,last ? nullptr : weight(s.blocks[i+1].norm1),
