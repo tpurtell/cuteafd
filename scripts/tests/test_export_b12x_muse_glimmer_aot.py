@@ -218,11 +218,11 @@ def test_live_twins_cover_all_decode_ops_and_stay_opt_in(glimmer_env):
 
 def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, glimmer_env):
     """When `dense_trellis_k6` + `glimmer` dense family are selected on SM120:
-    1. `live_programs/glimmer.py` appends the 23 exact A16 Glimmer FITQ2-K6 `_live` twins
-       (10 A16 + 5 fitq2 inputs + 8 outputs) without touching other families.
-    2. Opt-in `add_fitq_a8_decode(..., a8_families=("glimmer",))` appends the 5 input steps +
-       10 prequant cores (Wave 117 #1111 ABI) with `a8_decode_input` + `a8_decode_program` in
-       `row_policies` (default `a8_families=None` stays qwen4moe-only).
+    1. `live_programs/glimmer.py` appends the 33 exact A16 Glimmer FITQ2 `_live` twins
+       (20 A16 + 5 fitq2 inputs + 8 outputs) without touching other families.
+    2. Opt-in `add_fitq_a8_decode(..., a8_families=("glimmer",))` appends the 10 input steps +
+       20 prequant cores (Wave 117 #1111 ABI) with `a8_decode_input` + `a8_decode_program` in
+       `row_policies`.
     3. `bind_fitq_abi` tags every FITQ `trellis_linear*` entry (exact, A8 prefill, live, A8 decode)
        with `fitq_abi=1`."""
     exporter, _, live_glimmer, _ = glimmer_env
@@ -260,10 +260,10 @@ def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, g
     monkeypatch.setitem(dense_mod.row_policies.__globals__, "_sparkinfer_capabilities_module", lambda: caps)
     monkeypatch.setitem(dense_mod.add_fitq_a8_decode.__globals__, "_sparkinfer_capabilities_module", lambda: caps)
     work = [("dense_trellis_k6", *item) for item in dense_mod.programs(families=("glimmer",), input_dtype="bf16")]
-    assert len(work) == 33  # 10 A16 + 10 A8 prefill + 5 inputs + 8 outputs
+    assert len(work) == 53  # 20 A16 + 20 A8 prefill + 5 inputs + 8 outputs
 
     # Explicit narrowing to qwen4moe alone leaves glimmer-only untouched, while default
-    # add_fitq_a8_decode (a8_families=None) exports glimmer's 15 exact dense INT8 programs (#1221).
+    # add_fitq_a8_decode (a8_families=None) exports glimmer's 30 exact dense INT8 programs (#1221).
     narrow_manifest = {"row_policies": dense_mod.row_policies(("glimmer",))}
     before_narrow = list(work)
     dense_mod.add_fitq_a8_decode(work, narrow_manifest, ("glimmer",), a8_families=("qwen4moe",))
@@ -273,7 +273,7 @@ def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, g
     default_work = list(work)
     default_manifest = {"row_policies": dense_mod.row_policies(("glimmer",))}
     dense_mod.add_fitq_a8_decode(default_work, default_manifest, ("glimmer",))
-    assert len(default_work) == 33 + 15
+    assert len(default_work) == 53 + 30
     assert all("a8_decode_program" in p for p in default_manifest["row_policies"])
 
     # Live twins run before opt-in add_fitq_a8_decode, matching export_b12x_dsv4_aot.py,
@@ -292,8 +292,11 @@ def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, g
         props=types.SimpleNamespace(major=12, minor=0),
     )
     live_glimmer.append_live_work(work, ctx)
-    added_live = work[33:]
-    assert len(added_live) == 23  # 10 A16_live + 5 input_live + 8 output_live
+    added_live = work[53:]
+    assert len(added_live) == 33  # 20 A16_live + 5 input_live + 8 output_live
+    assert {suf for _, suf, *_ in added_live if "plain8" in suf} == {
+        f"trellis_{name}_fitq_plain8_k8_live" for name, *_ in dense_mod.GLIMMER_SHAPES
+    }
     added_names = [f"{fam}_{suf}" for fam, suf, *_ in added_live]
     assert len(added_names) == len(set(added_names))
     assert all(name.endswith("_live") for name in added_names)
@@ -301,55 +304,57 @@ def test_glimmer_live_work_and_prequant_a8_decode_export_on_sm120(monkeypatch, g
 
     # Idempotent live append.
     live_glimmer.append_live_work(work, ctx)
-    assert len(work) == 56
+    assert len(work) == 86
 
     # Opt-in --fitq-a8-decode-families glimmer on a pre-#1147 pin (supports_fitq_a8_decode_live=False)
-    # appends 5 exact input steps + 10 exact prequant cores and zero *_a8_decode_live twins.
+    # appends 10 exact input steps + 20 exact prequant cores and zero *_a8_decode_live twins.
     old_work = list(work)
     old_manifest = {"row_policies": dense_mod.row_policies(("glimmer",))}
     dense_mod.add_fitq_a8_decode(
         old_work, old_manifest, ("glimmer",), a8_families=("glimmer",), live_families=("glimmer",),
     )
-    assert len(old_work) == 56 + 15
+    assert len(old_work) == 86 + 30
     assert not any(suf.endswith("_a8_decode_live") for _, suf, *_ in old_work)
 
     # Opt-in --fitq-a8-decode-families glimmer on a #1147 pin (supports_fitq_a8_decode_live=True)
-    # appends 5 exact input steps + 10 exact prequant cores + 5 live input steps + 10 live cores.
+    # appends 10 exact input steps + 20 exact prequant cores + 10 live input steps + 20 live cores.
     caps.supports_fitq_a8_decode_live = lambda source=None: True
     fam_manifest = {"row_policies": dense_mod.row_policies(("glimmer",))}
     dense_mod.add_fitq_a8_decode(
         work, fam_manifest, ("glimmer",), a8_families=("glimmer",), live_families=("glimmer",),
     )
-    added_a8d = work[56:]
-    assert len(added_a8d) == 30  # 15 exact + 15 _live
+    added_a8d = work[86:]
+    assert len(added_a8d) == 60  # 30 exact + 30 _live
     a8d_inputs = [entry for entry in added_a8d if entry[2] == "trellis_input_fitq_a8_decode" and not entry[1].endswith("_live")]
     a8d_cores = [entry for entry in added_a8d if entry[2] == "trellis_linear_fitq_a8_decode_prequant" and not entry[1].endswith("_live")]
     a8d_inputs_live = [entry for entry in added_a8d if entry[2] == "trellis_input_fitq_a8_decode" and entry[1].endswith("_live")]
     a8d_cores_live = [entry for entry in added_a8d if entry[2] == "trellis_linear_fitq_a8_decode_prequant" and entry[1].endswith("_live")]
-    assert len(a8d_inputs) == 5 and len(a8d_inputs_live) == 5  # K in {2048, 4096, 6656, 9984, 19968}
-    assert len(a8d_cores) == 10 and len(a8d_cores_live) == 10
+    assert len(a8d_inputs) == 10 and len(a8d_inputs_live) == 10  # K in {2048, 4096, 6656, 9984, 19968}
+    assert len(a8d_cores) == 20 and len(a8d_cores_live) == 20
     assert fam_manifest["a8_decode_stacks"] == []
     assert all(
         p.get("a8_decode_program", "").endswith("_a8_decode")
         and p.get("a8_decode_input", "").startswith("trellis_input_k")
         for p in fam_manifest["row_policies"]
     )
-    # K=6656 owner is N=19968 (glimmer_mlp_gu); only that core (exact and live) is counter_owner=True.
+    # K=6656 owner is N=19968 (glimmer_mlp_gu); only that core per code (exact and live) is counter_owner=True.
     k6656_cores = {suf: params["counter_owner"] for _, suf, _, params, _ in a8d_cores if params["input_features"] == 6656}
     assert k6656_cores["trellis_glimmer_mlp_gu_fitq_q4k6_a8_decode"] is True
-    assert sum(k6656_cores.values()) == 1
+    assert k6656_cores["trellis_glimmer_mlp_gu_fitq_plain8_k8_a8_decode"] is True
+    assert sum(k6656_cores.values()) == 2
     k6656_live = {suf: params["counter_owner"] for _, suf, _, params, _ in a8d_cores_live if params["input_features"] == 6656}
     assert k6656_live["trellis_glimmer_mlp_gu_fitq_q4k6_a8_decode_live"] is True
-    assert sum(k6656_live.values()) == 1
+    assert k6656_live["trellis_glimmer_mlp_gu_fitq_plain8_k8_a8_decode_live"] is True
+    assert sum(k6656_live.values()) == 2
     for fam, suf, _op, params, thunk in a8d_inputs_live + a8d_cores_live:
         assert params["live_rows"] is True
         assert len(f"{fam}_{suf}".encode("utf-8")) < 128
         assert thunk()[1]["live_rows"] is True
 
-    # bind_fitq_abi tags all 50 FITQ linears (10 A16 + 10 A8 prefill + 10 A16_live + 10 A8 decode + 10 A8 decode_live) with fitq_abi=1.
+    # bind_fitq_abi tags all 100 FITQ linears (20 A16 + 20 A8 prefill + 20 A16_live + 20 A8 decode + 20 A8 decode_live) with fitq_abi=1.
     dense_mod.bind_fitq_abi(work, fam_manifest)
     fitq_linears = [entry for entry in work if entry[2].startswith("trellis_linear")]
-    assert len(fitq_linears) == 50
+    assert len(fitq_linears) == 100
     assert all(entry[3]["fitq_abi"] == 1 for entry in fitq_linears)
     assert fam_manifest["fitq_abi"] == 1
 

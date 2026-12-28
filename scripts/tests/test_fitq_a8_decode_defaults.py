@@ -436,7 +436,7 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     assert {name: {**need, "codes": needs[name]["codes"]} for name, need in listed.items()} == needs, \
         "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (76, 8), "glimmer": (10, 0), "glm54": (24, 8), "ling33": (28, 12)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (76, 8), "glimmer": (20, 0), "glm54": (24, 8), "ling33": (28, 12)}
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
                  context_split=False, audio=False, fitq_dense_int8_decode=needs)
     (tmp_path / "share").mkdir()
@@ -530,7 +530,7 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
                              families, live_families=("glimmer",))
     live = ["dense_trellis_k6_" + item[1] for item in work if item[1].endswith("_live")]
     # Ten matrices and five distinct input widths per code, including the default fq6.
-    assert len(live) == 15 * (1 + len(needs["glimmer"]["codes"]))
+    assert len(live) == 15 * (2 + len(needs["glimmer"]["codes"]))
     assert set(live) == {"dense_trellis_k6_" + row[key] + "_live" for row in header["row_policies"]
                          if row["shape"].startswith("glimmer_") for key in ("a8_decode_input", "a8_decode_program")}
     programs += [{"family": "dense_trellis_k6", "name": name} for name in live]

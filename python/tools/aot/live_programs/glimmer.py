@@ -86,7 +86,7 @@ def glimmer_dense_selector():
     """Selector for ``_shared.append_live_twins`` covering Muse-Glimmer FITQ2 dense decode."""
     from export_b12x_dense_trellis_k6_aot import FITQ_EXTRA_CODES, GLIMMER_SHAPES, output_dtype
 
-    books = {"fitq_q4k6", *(book for book, _ in FITQ_EXTRA_CODES.values())}
+    books = {"fitq_q4k6", "fitq_plain8", *(book for book, _ in FITQ_EXTRA_CODES.values())}
 
     geometries = frozenset((k, n, side) for _, k, n, side in GLIMMER_SHAPES)
     inputs = frozenset(k for _, k, _, _ in GLIMMER_SHAPES)
