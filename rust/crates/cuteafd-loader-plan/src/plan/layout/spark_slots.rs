@@ -815,8 +815,8 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
         && compact_world.is_none_or(|world| Exl3SegmentGeometry::qualified_compact(geometry, world, width as usize))
 }
 
-/// Mirror segment_export_options in package_exl3_aot.py. Half-rate EXL3 and
-/// FITQ tiers with row headers have no row-addressed kernel.
+/// Check the tier encodings supported by row-addressed kernels. Callers
+/// must separately exclude FITQ slot packages, even for plain 4/6-bit tiers.
 pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
     use cuteafd_loader_io::formats::exl3_storage::{EXL3_K2P5, fitq_srow_header_bytes};
     tiers.iter().all(|&b| b != EXL3_K2P5 && fitq_srow_header_bytes(b) == 0)
@@ -1284,9 +1284,21 @@ fn fitq_slots_use_singleton_scratch_even_with_buffered_units() -> anyhow::Result
     // A nonempty fq4/fq6 menu passes the ordinary EXL3 tier check too.
     assert!(exl3_tiers_have_segments(&[4, 6]));
     for manifest in &mut manifests {
+        manifest.as_object_mut().unwrap().remove("fitq2_slots");
         manifest["bits"] = serde_json::json!([4, 6]);
         manifest["codebook"] = "fitq".into();
     }
-    assert_eq!(price(&manifests, waves)?, expected);
+    assert_eq!(price(&manifests, waves)?, price(&manifests, single)?);
+    for manifest in &mut manifests {
+        manifest["codebook"] = "mul1".into();
+    }
+    let merged = price(&manifests, waves)?;
+    let singleton = price(&manifests, single)?;
+    assert!(merged.scratch + merged.io > singleton.scratch + singleton.io);
+    // Older non-FITQ census rows omit bits but retain segment kernels.
+    for manifest in &mut manifests {
+        manifest.as_object_mut().unwrap().remove("bits");
+    }
+    assert_eq!(price(&manifests, waves)?, merged);
     Ok(())
 }
