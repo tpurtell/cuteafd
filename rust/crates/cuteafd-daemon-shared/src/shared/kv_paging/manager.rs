@@ -400,6 +400,46 @@ impl KvTierCoordinator {
         &self.restoring
     }
 
+    /// Conversation IDs currently in [`RestoreState::Restoring`].
+    pub fn active_restore_ids(&self) -> Vec<u64> {
+        self.restoring
+            .iter()
+            .filter(|(_, c)| c.state == RestoreState::Restoring)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// True iff `tier` has at least one unpinned vaulted snapshot eligible for LRU vault drop.
+    pub fn has_droppable_vault_snapshot(&self, tier: BackingTier) -> bool {
+        self.vaulted
+            .values()
+            .any(|s| !s.pinned_by_restore && s.tier == tier)
+    }
+
+    /// Releases every allocated vault slot belonging to a rejected [`VaultedSnapshot`] (for
+    /// example one returned inside [`RecordVaultedSnapshotError`]) back to `vault`.
+    ///
+    /// Attempts EVERY leg across all units (never skipping sibling legs on an early error) and
+    /// retains any failed slot release inside `unreleased_vault_slots` so zero vault capacity is
+    /// ever silently leaked.
+    pub fn release_rejected_snapshot_slots<V: BackingVault + ?Sized>(
+        &mut self,
+        snapshot: &VaultedSnapshot,
+        vault: &mut V,
+    ) -> Result<(), KvPagingError> {
+        if snapshot.tier != vault.tier() {
+            return Err(KvPagingError::InvalidConfig(format!(
+                "release_rejected_snapshot_slots vault tier {:?} does not match snapshot tier {:?}",
+                vault.tier(),
+                snapshot.tier
+            )));
+        }
+        match self.release_snapshot_slots_or_retain(snapshot, None, &BTreeSet::new(), vault) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     pub fn active_eviction(&self) -> Option<&ActiveEviction> {
         self.active_eviction.as_ref()
     }

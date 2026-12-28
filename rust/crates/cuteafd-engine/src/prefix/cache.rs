@@ -217,6 +217,22 @@ pub struct Source {
     pub approximate_from: Option<usize>,
 }
 
+/// Read-only metadata snapshot of a retained device entry (used by `#1521` KV tiering to preserve
+/// exact retained logits, media spans, record format identity, and family metadata across vault
+/// eviction and restore).
+#[derive(Clone)]
+pub struct SnapshotEntryMeta<M = ()> {
+    pub kind: SnapshotKind,
+    pub tokens_len: usize,
+    pub after: After,
+    pub media: Vec<MediaSpan>,
+    pub identity: PrefixIdentity,
+    pub session: Option<String>,
+    pub family_meta: M,
+    pub approximate_from: Option<usize>,
+    pub has_positional_mark: bool,
+}
+
 /// An admitted request: its placement, the rows already in it, and the first token's source
 /// when the whole prompt was retained.
 pub struct Admitted<P> {
@@ -1596,6 +1612,67 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// Number of currently retained device snapshots.
     pub fn retained_entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Configured per-bank retained snapshot capacity (`PrefixConfig::entries`).
+    pub fn max_entries(&self) -> usize {
+        self.config.entries
+    }
+
+    /// Number of currently retained snapshots in the `kind` bank (`Prompt` or `Turn`).
+    pub fn retained_bank_entries(&self, kind: SnapshotKind) -> usize {
+        self.retained.bank(kind).entries()
+    }
+
+    /// Non-mutating lookup returning the [`EntryId`] of the best retained device snapshot matching
+    /// `(tokens, media, sampled)` so pressure eviction can keep (`keep = Some(id)`) the snapshot
+    /// an arriving request is about to hit.
+    pub fn peek_device_hit_entry(
+        &self,
+        tokens: &[u32],
+        media: &[MediaSpan],
+        sampled: bool,
+    ) -> Option<EntryId> {
+        if !self.enabled() || tokens.is_empty() {
+            return None;
+        }
+        if !media.is_empty() {
+            return self.device_media_hit(tokens, media, sampled, None).0.map(|h| h.id);
+        }
+        let mut query = tokens;
+        loop {
+            let (common, frontier, &id) = self.retained.peek_reusable(query)?;
+            let entry = self.entries.get(&id)?;
+            let resume = self.layout.reuse().skipped(common, frontier);
+            if resume == tokens.len() && !(common == frontier && entry.after.serves(sampled)) {
+                if query.len() < tokens.len() || tokens.len() < 2 {
+                    return None;
+                }
+                query = &tokens[..tokens.len() - 1];
+                continue;
+            }
+            if !verify_media(resume, &entry.media, media) {
+                return None;
+            }
+            return Some(id);
+        }
+    }
+
+    /// Read-only metadata copy for retained device entry `id`.
+    pub fn snapshot_entry_meta(&self, id: EntryId) -> Option<SnapshotEntryMeta<M>> {
+        let entry = self.entries.get(&id)?;
+        Some(SnapshotEntryMeta {
+            kind: entry.kind,
+            tokens_len: entry.tokens.len(),
+            after: entry.after.clone(),
+            media: entry.media.clone(),
+            identity: entry.identity.clone(),
+            session: entry.session.clone(),
+            family_meta: entry.meta.clone(),
+            approximate_from: entry.approximate_from,
+            has_positional_mark: self.layout.mark_bytes > 0
+                && (entry.mark.is_some() || entry.host_mark.is_some()),
+        })
     }
 
     /// Select the LRU inactive snapshot victim via v10's `freeing_victim` rule (prompt-first

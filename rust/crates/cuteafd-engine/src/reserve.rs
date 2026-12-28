@@ -389,9 +389,42 @@ impl KvReserve {
     /// `draft` is its drafter's credit before admission (origin at its restored frontier).
     pub fn admit(&mut self, room: Room, demands: &[Demand<'_>], lease: &Lease, draft: Option<DraftDemand>,
         stalled: bool) -> Option<usize> {
-        let fits = if stalled { None } else { self.admissible(room, demands, lease, draft) };
+        let fits = self.check_admissible(room, demands, lease, draft, stalled);
         if fits.is_none() { self.stats.admission_waits += 1; }
         fits
+    }
+
+    /// Non-mutating check matching [`Self::admit`] without updating `admission_waits` statistics.
+    /// Used by KV tiering before evicting or allocating destination frames for a returning restore.
+    pub fn check_admissible(&self, room: Room, demands: &[Demand<'_>], lease: &Lease,
+        draft: Option<DraftDemand>, stalled: bool) -> Option<usize> {
+        if stalled { None } else { self.admissible(room, demands, lease, draft) }
+    }
+
+    /// Read-only sum of additional target pages that decoding candidates (`demands[..decoding]`)
+    /// would be granted on this round under `room`, used by KV tiering to trigger pressure
+    /// eviction before [`Self::round`] falls back to dropping inactive snapshots.
+    pub fn pending_top_up_pages(&self, room: Room, demands: &[Demand<'_>], decoding: usize) -> usize {
+        let mut candidates: Vec<usize> = (0..decoding.min(demands.len()))
+            .filter(|&i| self.needs_top_up(&demands[i]))
+            .collect();
+        candidates.sort_by_key(|&i| (self.need(&demands[i]), self.potential(&demands[i]), i));
+        let mut work = room;
+        let mut state = demands.to_vec();
+        let mut total_growth = 0usize;
+        for i in candidates {
+            if let Some(pages) = self.grant(&work, &state, i) {
+                let delta = pages.saturating_sub(state[i].held);
+                let (need, draft) = self.charge(&work, &state[i], pages);
+                work.take(need, draft);
+                state[i].held = pages;
+                if let Some(dd) = &mut state[i].draft {
+                    dd.held = self.draft_held(dd, pages);
+                }
+                total_growth = total_growth.saturating_add(delta);
+            }
+        }
+        total_growth
     }
 
     /// [`KvReserve::admit`] without the stall rule and the statistics.

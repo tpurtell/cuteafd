@@ -142,7 +142,49 @@ impl Reserve {
     }
 
     pub fn policy(&self) -> &KvReserve { &self.policy }
+    pub fn policy_mut(&mut self) -> &mut KvReserve { &mut self.policy }
     pub fn stats(&self) -> ReserveStats { self.policy.stats() }
+
+    /// Read-only estimate of target pages that `active` and `stalled` decoding requests would
+    /// request in [`Self::round`], used by `#1521` KV tiering to vault inactive snapshots before
+    /// `PrefixCache::extend` drops them.
+    pub fn pending_growth_pages<E: CopyEngine, M: Clone + Default, F: PrefixFamily<M>, A: Reserving<Placement = F::Placement>>(
+        &self,
+        cache: &PrefixCache<E, M>,
+        family: &F,
+        active: &[A],
+        stalled: &[A],
+        holding: &[Holding<'_>],
+    ) -> usize {
+        if active.is_empty() && stalled.is_empty() {
+            return 0;
+        }
+        let decoding_count = active.len() + stalled.len();
+        let decoding = active.iter().chain(stalled).map(|a| {
+            let pages = family.pages(a.placement());
+            Demand {
+                lease: *a.lease(),
+                held: pages.len(),
+                pages,
+                committed: a.committed(),
+                produced: a.produced(),
+                decoding: true,
+                draft: family.draft_demand(a.placement()),
+            }
+        });
+        let holders = holding.iter().map(|h| Demand {
+            lease: h.lease,
+            held: h.pages.len(),
+            pages: h.pages,
+            committed: h.lease.prompt(),
+            produced: 0,
+            decoding: false,
+            draft: h.draft,
+        });
+        let demands: Vec<Demand<'_>> = decoding.chain(holders).collect();
+        self.policy
+            .pending_top_up_pages(cache.room(family), &demands, decoding_count)
+    }
 
     /// The `/v1/stats` entry: lifetime counters and the stalled gauge.
     pub fn snapshot(&self, stalled: usize) -> serde_json::Value {
