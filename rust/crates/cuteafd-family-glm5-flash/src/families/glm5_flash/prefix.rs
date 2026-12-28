@@ -1022,6 +1022,8 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
         "--resume-poison-unit0 needs --prefix-marks pool (unit 0 reserved, so nothing else reads or writes it)");
     let chunk = chunk.clamp(1, engine.prefill_rows);
     let embed = &tokens[..n];
+    // As serving does at its start: the halves of a split drafter need theirs before the first exchange.
+    if let Some(drafter) = &engine.drafter { drafter.prepare_workspace()?; }
     let family = GlmfPrefix::new(engine, marks, true, |_| 2)?;
     let reserved = family.layout().mark_store.reserved();
     let mut allocator = if reserved == 0 { Allocator::for_engine(engine) }
