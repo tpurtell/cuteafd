@@ -1438,6 +1438,21 @@ fn named_draft_kv<'a>(args: &PlanArgs, cfg: &'a std::collections::BTreeMap<Strin
         .or_else(|| cfg.get(DRAFT_KV_CACHE).filter(|value| !value.is_empty()).map(String::as_str))
 }
 
+/// Whether what this command plans or lists includes the drafter's checkpoint: a layout, or a file list of a role
+/// that loads the drafter (the coordinator, a card, the drafter itself). A Spark's file list does not.
+fn needs_drafter(args: &PlanArgs) -> Result<bool> {
+    Ok(if let Some(layout) = &args.file_layout {
+        let hosts: std::collections::BTreeMap<String, Vec<String>> =
+            cuteafd_loader_io::read_json_file(layout)?;
+        let roles = if let Some(host) = &args.host {
+            hosts.get(host).with_context(|| format!("host {host} is absent from {}", layout.display()))?.clone()
+        } else { hosts.into_values().flatten().collect() };
+        roles.iter().any(|r| matches!(r.as_str(), "coordinator" | "rtx0" | "rtx1" | "drafter"))
+    } else {
+        args.role.as_deref().is_none_or(|r| matches!(r, "coordinator" | "rtx0" | "rtx1" | "drafter"))
+    })
+}
+
 fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
     if let Some(value) = named_draft_kv(args, cfg) {
         args.draft_kv_cache = match family {
@@ -1859,9 +1874,10 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             check_kimi_record(&args, &snapshot, &family_config, false)?;
         }
     }
-    if family == "lfm3" && args.speculator == "dflash2" {
+    if family == "lfm3" && args.speculator == "dflash2" && needs_drafter(&args)? {
         // A drafter that is on is always sized: without `--drafter-snapshot` the plan takes the pinned one from the
-        // HF home, and fails if it is not there. It never plans the target alone under SPECULATOR=dflash2.
+        // HF home, and fails if it is not there. It never plans the target alone under SPECULATOR=dflash2. The file
+        // list of a role that does not load the drafter (`needs_drafter`) names the target's files only.
         if args.drafter_snapshot.is_none() {
             args.drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
         }
@@ -2621,17 +2637,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
     if family == "qwen4" && args.speculator == "auto" {
         args.speculator = if args.native_mtp_layers > 0 { "mtp" } else { "off" }.into();
     }
-    let needs_drafter = if let Some(layout) = &args.file_layout {
-        let hosts: std::collections::BTreeMap<String, Vec<String>> =
-            cuteafd_loader_io::read_json_file(layout)?;
-        let roles = if let Some(host) = &args.host {
-            hosts.get(host).with_context(|| format!("host {host} is absent from {}", layout.display()))?.clone()
-        } else { hosts.into_values().flatten().collect() };
-        roles.iter().any(|r| matches!(r.as_str(), "coordinator" | "rtx0" | "rtx1" | "drafter"))
-    } else {
-        args.role.as_deref().is_none_or(|r| matches!(r, "coordinator" | "rtx0" | "rtx1" | "drafter"))
-    };
-    if needs_drafter && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
+    if needs_drafter(&args)? && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
         let model = cfg.get("SPECULATOR_MODEL_ID").filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
                 ("kimi_k3", "dspark") => Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK),
@@ -5263,6 +5269,26 @@ mod tests {
         assert!(absent.contains("LFM3-1.7B-DFlash2") && absent.contains(draft::REVISION), "{absent}");
         // Other speculators still do not apply.
         assert!(plan("dspark", 1, None, &same).unwrap_err().contains("does not apply to lfm3"));
+        // A file list of a role that does not load the drafter needs no drafter checkpoint and names the target's
+        // files only; the coordinator's is refused without one, as its layout is.
+        fn files(role: &'static str) -> impl Fn(&mut PlanArgs) {
+            move |request| {
+                request.layout = false;
+                request.files = true;
+                request.role = Some(role.into());
+                request.spark_ranks = Some(1);
+            }
+        }
+        plan("dflash2", 1, None, &files("spark0")).unwrap();
+        let mut spark = args(&target, 1, false);
+        spark.speculator = "dflash2".into();
+        spark.role = Some("spark0".into());
+        spark.hf_home = Some(empty_home.clone());
+        assert!(!needs_drafter(&spark).unwrap());
+        assert_eq!(file_args(spark, &target).unwrap().drafter_snapshot, None);
+        let coordinator = plan("dflash2", 1, None, &files("coordinator")).unwrap_err();
+        assert!(coordinator.contains("LFM3-1.7B-DFlash2"), "{coordinator}");
+        plan("dflash2", 1, Some(&drafter), &files("coordinator")).unwrap();
     }
 
     /// run-family.sh's early record check: the settings-only plan, --speculator off, the
