@@ -33,25 +33,35 @@ Both raw modes run in the slot's sealed source tree, mounted read-only at
 /workspace/cuteafd (the working directory, PYTHONPATH with the reference packages,
 PYTHONDONTWRITEBYTECODE=1), with CUTEAFD_NATIVE_LIB and CUTEAFD_PROGRAM_MANIFEST set.
 
-SM121 (--sm121-host HOST, with --native-test or --command): the same raw modes on one
+SM121 (--sm121-host HOST|sparks:1, with --native-test or --command): the same raw modes on one
 Spark's GB10 GPU instead of raptor, from each arm's sealed Spark leg (the spark-expert
 slot `./wip.sh --role both|expert` seals) in HOST's own WIP root, where wip.sh seals a
 seed's leg and copies it to the serving Sparks. HOST is a build seed, kakapo or cassowary
-(approved for single-Spark kernel work; off the fabric), or a pool Spark when its lock is
-free. Locks: a seed's build umbrella (SEED: no build lease or seed encode shares the host),
-a pool Spark's serving lock (sparks for ostrich/dodo/emu/kiwi, rhea, moa). The container runs the slot's sealed dev image and
-aarch64 artifacts with the same source tree, mounts, environment and working directory
-as raptor, plus `--device nvidia.com/gpu=all`, the serving identity and a memory cap
-(--memory-bytes, else CUTEAFD_DEV_MEMORY, else 16g, swap equally), bounded by an
-in-container timeout. --native-test names an aarch64 test executable on HOST under its
+(approved for single-Spark kernel work; off the fabric), a pinned pool Spark when its lock
+is free, or `sparks:1` to acquire any free serving Spark from PeerSwarm's counted pool.
+Locks: a LAN build seed takes its build slot and one-slot GPU lock (`kakapo,kakapo-gpu` or
+`cassowary,cassowary-gpu`; `--exclusive` with `--spark-timing`); a pinned serving Spark
+takes its individual host lock (`ostrich`, `dodo`, `emu`, `kiwi`, `rhea`, `moa`) when
+defined in `peerswarm.toml` (falling back to the legacy `sparks` lock for
+`ostrich`/`dodo`/`emu`/`kiwi` on older configs); counted pool requests take `sparks:N`
+(e.g. `--sm121-host sparks:1`, `--sparks N`, `--sparks sparks:N`) or `gpu:N` (`--gpus gpu:N`)
+with concrete granted hosts/GPUs bound dynamically at grant. The container runs the slot's
+sealed dev image and aarch64 artifacts with the same source tree, mounts, environment and
+working directory as raptor, plus `--device nvidia.com/gpu=all`, the serving identity and
+a memory cap (--memory-bytes, else CUTEAFD_DEV_MEMORY, else 16g, swap equally), bounded by
+an in-container timeout. --native-test names an aarch64 test executable on HOST under its
 ~/Developer/cuteafd/peerswarm.state/caches/builds; a relative path resolves in the
 instance's Spark build tree (WIP_ROOT/build/expert/, e.g. native/cuteafd_native_selftest
-from the native CMake tree).
+from the native CMake tree) and requires a pinned `--sm121-host HOST` (`--sm121-host sparks:1`
+refuses relative paths before enqueueing because wip.sh does not distribute
+WIP_ROOT/build/expert across arbitrary pool Sparks).
 --mount and argument paths are HOST paths. Before enqueue and at grant, HOST must be a
 single GB10 (compute 12.1), the slot sealed and unchanged (REMOTE_CHECK, as for real
 experts), its dev image's toolchain label equal to the slot's dev-toolchain.py (a stale
 image is refused) and the executable an aarch64 ELF; a slot sealed on another host is
-refused with the host named. {out} is a fresh scratch under HOST's own
+refused with the host named. With `--sm121-host sparks:1`, the pre-enqueue probe on the
+build seed checks only the slot seal and `--native-test` ELF/sha256, deferring checkpoint,
+`--mount`, GPU, image, and container checks to the granted target Spark at grant. {out} is a fresh scratch under HOST's own
 ~/Developer/cuteafd/peerswarm.state/caches/builds/TASK/golden-sm121, copied back into ARM/rN/ and removed with the container (ours only,
 by label) on every exit, timeouts and signals included, before the locks go. Receipts and
 summary.md take the raptor layout; argv.json adds host, host_gpu, compute_cap, memory and
@@ -573,8 +583,8 @@ def parse_layers(value):
     return sorted(layers)
 
 
-def spark_lane_map(config_path):
-    """Map every configured Spark host in `config_path` to its validated lane-A fabric IP, in rank order."""
+def _raw_spark_lane_map(config_path):
+    """Map every configured Spark host in `config_path` to its raw lane-A value, in rank order."""
     values = cards.config(config_path)
     indexed = []
     for key, host in values.items():
@@ -582,21 +592,38 @@ def spark_lane_map(config_path):
         if match and values.get(f'SPARK_{match.group(1)}_LANE_A'):
             indexed.append((int(match.group(1)), host, values[f'SPARK_{match.group(1)}_LANE_A']))
     indexed.sort(key=lambda item: item[0])
+    return {host: addr for _, host, addr in indexed}
+
+
+def _validate_lane_addr(config_path, host, addr):
+    if not re.fullmatch(r'[0-9A-Fa-f.:]+', addr):
+        raise ValueError(f'{config_path}: lane address of {host} is not an IP: {addr}')
+    return addr
+
+
+def spark_lane_map(config_path, hosts=None):
+    """Map configured Spark hosts in `config_path` to validated lane-A fabric IPs, in rank order.
+
+    When `hosts` is given, validate only those requested hosts so unrelated broken rows do not
+    break pinned runs; when `hosts` is None, validate every configured row.
+    """
+    raw = _raw_spark_lane_map(config_path)
+    selected = None if hosts is None else set(hosts)
     lanes = {}
-    for _, host, addr in indexed:
-        if not re.fullmatch(r'[0-9A-Fa-f.:]+', addr):
-            raise ValueError(f'{config_path}: lane address of {host} is not an IP: {addr}')
-        lanes[host] = addr
+    for host, addr in raw.items():
+        if selected is not None and host not in selected:
+            continue
+        lanes[host] = _validate_lane_addr(config_path, host, addr)
     return lanes
 
 
 def spark_lanes(config_path, hosts):
-    """Each host's lane-A fabric address from the configuration's SPARK_i_HOST/SPARK_i_LANE_A."""
-    lanes = spark_lane_map(config_path)
-    missing = [h for h in hosts if h not in lanes]
+    """Each requested host's validated lane-A fabric address from SPARK_i_HOST/SPARK_i_LANE_A."""
+    raw = _raw_spark_lane_map(config_path)
+    missing = [h for h in hosts if h not in raw]
     if missing:
         raise ValueError(f'{config_path} has no SPARK_i_HOST/SPARK_i_LANE_A for {", ".join(missing)}')
-    return [lanes[h] for h in hosts]
+    return [_validate_lane_addr(config_path, h, raw[h]) for h in hosts]
 
 
 def grantable_spark_pool_hosts():
@@ -614,16 +641,19 @@ def validate_spark_pool_config(config_path, count):
     (`--sparks h1,h2`) rather than failing after queueing. Returns preview lanes strictly for
     pre-enqueue CPU-only Clap/`--check-headers` validation (never used for SSH or launches).
     """
-    lanes = spark_lane_map(config_path)
+    raw = _raw_spark_lane_map(config_path)
     required_hosts = grantable_spark_pool_hosts()
     if len(required_hosts) < count:
         raise ValueError(
             f'sparks:{count} exceeds configured sparks pool size ({len(required_hosts)}: '
             f'{", ".join(required_hosts) or "none"})'
         )
-    missing = [host for host in required_hosts if host not in lanes]
+    missing = [host for host in required_hosts if host not in raw]
     if missing:
-        configured = [host for host in lanes if host in HOST_LOCKS]
+        configured = [
+            host for host, addr in raw.items()
+            if host in HOST_LOCKS and re.fullmatch(r'[0-9A-Fa-f.:]+', addr)
+        ]
         hint_hosts = ','.join(configured[:count]) if len(configured) >= count else ','.join(configured)
         hint = (
             f'; pin explicit hosts with --sparks {hint_hosts} or add the missing SPARK_i_HOST/SPARK_i_LANE_A rows'
@@ -634,12 +664,15 @@ def validate_spark_pool_config(config_path, count):
             f'{config_path} is missing SPARK_i_HOST/SPARK_i_LANE_A lane(s) for grantable sparks pool member(s): '
             f'{", ".join(missing)} (sparks:{count} may grant any pool member{hint})'
         )
+    lanes = {host: _validate_lane_addr(config_path, host, raw[host]) for host in required_hosts}
     return [lanes[host] for host in required_hosts[:count]]
 
 
 def build_seed(config_path):
-    """The WIP build seed (wip.sh's seed_host): the configured WIP_BUILD_SEED,
-    defaulting to kakapo as release-common.sh does."""
+    """Fallback WIP build seed for legacy slot lookup when `seed-host` is absent (e.g.
+    `spark_seed_layers` for older slots): returns the configured WIP_BUILD_SEED, defaulting
+    to kakapo as release-common.sh does. Automatic `wip.sh` builds now select a seed from
+    the fabric `sparks:1` pool and write the chosen host to the slot's `seed-host` record."""
     return cards.config(config_path).get('WIP_BUILD_SEED') or 'kakapo'
 
 
@@ -807,13 +840,16 @@ print(json.dumps({'root':str(p),'seal_sha256':hashlib.sha256(meta).hexdigest(),'
 def spark_seed_layers(state, coordinator):
     """The spark-expert image's sealed layer list, looked up once per slot on the
     build seed: older slots carry no base_image_layers, and their store-local ID
-    does not resolve on a Spark with another image store. '-' when the seed
-    cannot resolve it either; the host check then refuses an old slot."""
+    does not resolve on a Spark with another image store. Uses the slot's recorded
+    `seed-host` when present, falling back to `state['sparks']['seed']` (from
+    `build_seed()`) for legacy slots without `seed-host`. '-' when the seed cannot
+    resolve it either; the host check then refuses an old slot."""
     cache = state['sparks'].setdefault('seed_layers', {})
     root = spark_wip_root(coordinator)
     key = f"{coordinator['instance']}:{coordinator['slot']}:{root}"
     if key not in cache:
-        seed = state['sparks']['seed']
+        recorded = seed_record(coordinator)
+        seed = recorded if recorded in SM121_HOSTS else state['sparks']['seed']
         query = shlex.join(['python3', '-c', SEED_LAYERS, root, coordinator['slot'], coordinator['instance']])
         try:
             out = ssh(seed, query, timeout=120).stdout.strip()
@@ -1025,6 +1061,78 @@ print(json.dumps(rec))
 ''')
 
 
+# Runs on a build seed host before enqueue for `--sm121-host sparks:1` (python3 -c, argv:
+# root slot instance native_test): verifies ONLY the sealed spark-expert slot seal/artifacts
+# and (when given) the absolute `--native-test` aarch64 ELF/sha256. Does NOT require the
+# checkpoint, --mount paths, GPU, Docker image, or container checks on the seed host; full
+# SM121_CHECK verifies all of those on the granted target Spark at grant.
+SM121_SEED_CHECK = remote_script(r'''import hashlib,json,os,pathlib,subprocess,sys
+root,slot,instance,test=sys.argv[1:5]
+home=pathlib.Path.home()
+def fail(m):
+    print(json.dumps({'error':m})); sys.exit(0)
+if root=='-':
+    try:
+        found=subprocess.run(['docker','inspect','-f','{{range .Mounts}}{{if eq .Destination "/wip"}}{{.Source}}{{end}}{{end}}','cuteafd-spark-expert-wip-'+instance],capture_output=True,text=True)
+        root=found.stdout.strip() if found.returncode==0 and found.stdout.strip() else str(home/REMOTE_BUILDS/('wip-'+instance))
+    except OSError:
+        root=str(home/REMOTE_BUILDS/('wip-'+instance))
+p=pathlib.Path(root).expanduser()/'slots'/slot/'spark-expert'
+try:
+    meta=(p/'META.json').read_bytes()
+except OSError as e:
+    fail(f'no sealed spark-expert slot {instance}:{slot} under {root} ({e.strerror})')
+try:
+    fingerprint=(p/'FINGERPRINT').read_text().strip()
+except OSError:
+    fail('spark-expert FINGERPRINT missing')
+if hashlib.sha256(meta).hexdigest()!=fingerprint: fail('spark-expert META seal mismatch')
+try:
+    m=json.loads(meta)
+except ValueError:
+    fail('spark-expert META.json is not valid JSON')
+if not isinstance(m,dict) or (m.get('slot'),m.get('role'),m.get('wip_instance'))!=(slot,'spark-expert',instance): fail('spark-expert slot identity mismatch')
+art=p/'workspace/.cuteafd-wip'
+for rel,key in (('SOURCE_SHA256SUMS','source_manifest_sha256'),('workspace/.cuteafd-wip/ARTIFACT_SHA256SUMS','artifact_manifest_sha256')):
+    try:
+        raw=(p/rel).read_bytes()
+    except OSError:
+        fail('slot lacks '+rel)
+    if hashlib.sha256(raw).hexdigest()!=m.get(key): fail(rel+' seal mismatch')
+listed={}
+for line in (art/'ARTIFACT_SHA256SUMS').read_text().splitlines():
+    if line.strip():
+        parts=line.split(None,1)
+        if len(parts)!=2: fail('malformed ARTIFACT_SHA256SUMS line')
+        d,n=parts; listed[n.strip().removeprefix('./')]=d
+for n in ('cuteafd','libcuteafd_native.so'):
+    if n not in listed: fail('ARTIFACT_SHA256SUMS does not list '+n)
+for n,d in listed.items():
+    h=hashlib.sha256()
+    try:
+        with open(art/n,'rb') as f:
+            while c:=f.read(1<<24): h.update(c)
+    except OSError:
+        fail(n+' missing from sealed slot')
+    if h.hexdigest()!=d: fail(n+' does not match ARTIFACT_SHA256SUMS')
+native=None
+if test!='-':
+    if not test.startswith('/'): fail('--native-test '+test+' must be an absolute path for --sm121-host sparks:1')
+    tree=(home/REMOTE_BUILDS).resolve()
+    exe=pathlib.Path(test).resolve()
+    if not exe.is_relative_to(tree): fail('--native-test '+test+' is outside '+str(tree)+' (a Spark build tree)')
+    if not exe.is_file() or not os.access(exe,os.X_OK): fail('--native-test '+str(exe)+' is not an executable file on this host')
+    with open(exe,'rb') as f: head=f.read(20)
+    if head[:4]!=b'\x7fELF' or int.from_bytes(head[18:20],'little')!=183: fail('--native-test '+str(exe)+' is not an aarch64 ELF (build it in the Spark dev image)')
+    h=hashlib.sha256()
+    with open(exe,'rb') as f:
+        while c:=f.read(1<<24): h.update(c)
+    native={'path':str(exe),'sha256':h.hexdigest()}
+print(json.dumps({'root':str(p),'seal_sha256':hashlib.sha256(meta).hexdigest(),'source_manifest_sha256':m['source_manifest_sha256'],
+  'artifact_manifest_sha256':m['artifact_manifest_sha256'],'artifacts':listed,'native_test':native}))
+''')
+
+
 def sm121_candidates(state):
     """Absolute host paths in ARGS and --mount values, stat'ed on the Spark."""
     values = list(state['sm121']['mounts'])
@@ -1044,16 +1152,24 @@ def seed_record(arm):
         return None
 
 
-def check_sm121(state, name, arm):
+def check_sm121(state, name, arm, *, seed_only=False):
     """The arm's sealed Spark leg on --sm121-host, its image and the run inputs (raises
-    ValueError naming the host)."""
+    ValueError naming the host).
+
+    When `seed_only=True` (pre-enqueue build-seed probe for `--sm121-host sparks:1`),
+    verifies only the slot seal and `--native-test` ELF/sha256 on the seed host without
+    requiring checkpoints, `--mount` paths, GPU, image, or container checks there.
+    """
     sm = state['sm121']
     host = sm['host']
-    check_args = ['-', arm['slot'], arm['instance'], '-', '-', json.dumps([container_name(state['task'], name)]),
-                  '-', state['snapshot_container'], '-']
-    script = f'REMOTE_CHECK = {REMOTE_CHECK!r}\n' + SM121_CHECK
-    argv = ['python3', '-c', script, arm['slot'], arm['instance'], state['task'], sm['native_test'] or '-',
-            json.dumps(sm121_candidates(state)), json.dumps(check_args)]
+    if seed_only:
+        argv = ['python3', '-c', SM121_SEED_CHECK, '-', arm['slot'], arm['instance'], sm['native_test'] or '-']
+    else:
+        check_args = ['-', arm['slot'], arm['instance'], '-', '-', json.dumps([container_name(state['task'], name)]),
+                      '-', state['snapshot_container'], '-']
+        script = f'REMOTE_CHECK = {REMOTE_CHECK!r}\n' + SM121_CHECK
+        argv = ['python3', '-c', script, arm['slot'], arm['instance'], state['task'], sm['native_test'] or '-',
+                json.dumps(sm121_candidates(state)), json.dumps(check_args)]
     try:
         out = ssh(host, shlex.join(argv), timeout=600).stdout
         record = json.loads(out.strip().splitlines()[-1])
@@ -1066,9 +1182,10 @@ def check_sm121(state, name, arm):
         if record['error'].startswith('no sealed spark-expert slot') and sealed_on and sealed_on != host:
             message += f' (wip.sh sealed this Spark leg on {sealed_on}: use --sm121-host {sealed_on})'
         raise ValueError(message)
-    for value in sm['mounts']:
-        if not record['stats'][value]['exists']:
-            raise ValueError(f'--mount {value!r} does not exist on {host}')
+    if not seed_only:
+        for value in sm['mounts']:
+            if not record['stats'][value]['exists']:
+                raise ValueError(f'--mount {value!r} does not exist on {host}')
     return record
 
 
@@ -1186,15 +1303,27 @@ def _local_sm121_slot_metadata(arm):
     )
 
 
+def _validate_sm121_pool_native_test(native_test):
+    if native_test is not None and not native_test.startswith('/'):
+        raise ValueError(
+            f'--sm121-host sparks:1 cannot use relative --native-test {native_test!r}: '
+            'wip.sh does not distribute WIP_ROOT/build/expert across arbitrary pool Sparks '
+            '(pass an absolute path present on every pool Spark, or pin the build seed host with --sm121-host HOST)'
+        )
+
+
 def preflight_sm121_deferred(state, arms):
     """Pre-enqueue validation for `--sm121-host sparks:1` before the target Spark is granted.
 
-    Validates each arm's local slot record on raptor. When `seed-host` names a valid GB10 host,
-    probes that sealing host with `check_sm121` to validate the sealed Spark leg and `--native-test`
-    ELF/sha256 up front and pin its seal for enqueue-vs-grant comparison. Otherwise records local
-    seal metadata (`spark-nest.json` / `coordinator/META.json`) and marks remote host checks as
-    explicitly deferred until grant.
+    Refuses relative `--native-test` paths up front (since `wip.sh` does not distribute
+    `WIP_ROOT/build/expert` across arbitrary pool Sparks) and validates each arm's local slot
+    record on raptor. When `seed-host` names a valid GB10 host, probes that sealing host with
+    `check_sm121(..., seed_only=True)` to verify ONLY the sealed Spark leg and `--native-test`
+    ELF/sha256 without requiring checkpoints or `--mount` paths to exist on the build seed.
+    Otherwise records local seal metadata (`spark-nest.json` / `coordinator/META.json`) and
+    marks remote host checks as explicitly deferred until grant.
     """
+    _validate_sm121_pool_native_test(state['sm121'].get('native_test'))
     records = {}
     local_seals = {}
     probed_hosts = {}
@@ -1214,7 +1343,7 @@ def preflight_sm121_deferred(state, arms):
                     f"arm {name}: invalid seed-host {sealed_on!r} recorded for {arm['instance']}:{arm['slot']}"
                 )
             probe_state = {**state, 'sm121': {**state['sm121'], 'host': sealed_on}}
-            records[name] = check_sm121(probe_state, name, arm)
+            records[name] = check_sm121(probe_state, name, arm, seed_only=True)
             probed_hosts[name] = sealed_on
         else:
             if not meta['nest_fingerprint'] and not meta['coord_source_manifest_sha256']:
@@ -3466,12 +3595,14 @@ def build_sm121_state(args, arms, task_root, snapshot, container_path, hub, mode
     native_test = args.native_test
     if native_test is not None and (not native_test or '\n' in native_test):
         raise ValueError('--native-test needs a path (absolute on the Spark, or relative to its WIP build/expert tree)')
+    pool_spec = 'sparks:1' if raw_host == 'sparks:1' else None
+    bound_host = None if pool_spec else raw_host
+    if pool_spec == 'sparks:1':
+        _validate_sm121_pool_native_test(native_test)
     for value in args.mount:
         if not value.startswith('/') or '{' in value:
             raise ValueError(f'--mount {value!r} is not an absolute host path')
     golden = list(args.golden)
-    pool_spec = 'sparks:1' if raw_host == 'sparks:1' else None
-    bound_host = None if pool_spec else raw_host
     state = dict(task=args.task, family=args.family, root=str(task_root / 'golden'), gpus=[], gpu_count=0, memory=None,
                  snapshot=str(snapshot), snapshot_container=container_path, hub=str(hub), timeout=args.timeout,
                  golden=golden, extra_mounts=[], mode=mode, native_test=native_test, native_test_sha256=None,
@@ -3519,8 +3650,9 @@ def main(argv=None):
                         'kakapo/cassowary (LAN build seed), or a pinned serving Spark')
     raw = parser.add_mutually_exclusive_group()
     raw.add_argument('--native-test', metavar='EXE', help='run this test executable (built in the coordinator dev '
-                     'image from the slot commit; with --sm121-host an aarch64 one on that host, relative to its '
-                     'Spark build tree) with ARGS instead of a golden subcommand')
+                     'image from the slot commit; with pinned --sm121-host HOST an aarch64 one on that host, '
+                     'absolute or relative to its Spark build tree; with --sm121-host sparks:1 an absolute path '
+                     'present on every pool Spark) with ARGS instead of a golden subcommand')
     raw.add_argument('--command', action='store_true', help='run ARGS verbatim in the slot source tree')
     parser.add_argument('--fixtures', metavar='DIR', help='fixture directory, mounted at its own path; {fixtures}')
     parser.add_argument('--fixtures-writable', action='store_true',

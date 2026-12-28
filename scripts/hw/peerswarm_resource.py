@@ -114,17 +114,39 @@ def _base_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def defined_resources(root: Path | None = None) -> frozenset[str]:
-    """Return resource names declared in `[resources.definitions]` of `peerswarm.toml`."""
+    """Return resource names declared in `[resources.definitions]` (or `[resources].order`) of `peerswarm.toml`.
+
+    Returns `frozenset()` only when `peerswarm.toml` does not exist or lacks both
+    `[resources.definitions]` and `[resources].order`. Raises `ValueError` fail-closed
+    on unreadable or malformed `peerswarm.toml`.
+    """
     cfg_path = (root or repo_root()) / 'peerswarm.toml'
+    if not cfg_path.exists() and not cfg_path.is_symlink():
+        return frozenset()
     try:
         data = tomllib.loads(cfg_path.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
+        raise ValueError(f'invalid peerswarm.toml at {cfg_path}: {error}') from error
+    if not isinstance(data, Mapping):
+        raise ValueError(f'invalid peerswarm.toml at {cfg_path}: root must be a table')
+    resources = data.get('resources')
+    if resources is None:
         return frozenset()
-    resources = data.get('resources') if isinstance(data, Mapping) else None
-    defs = resources.get('definitions') if isinstance(resources, Mapping) else None
-    if not isinstance(defs, Mapping):
-        return frozenset()
-    return frozenset(str(k).strip() for k in defs if str(k).strip())
+    if not isinstance(resources, Mapping):
+        raise ValueError(f'invalid [resources] table in {cfg_path}')
+    defs = resources.get('definitions')
+    if defs is not None and not isinstance(defs, Mapping):
+        raise ValueError(f'invalid [resources.definitions] table in {cfg_path}')
+    order = resources.get('order')
+    if order is not None and (
+        not isinstance(order, list) or not all(isinstance(name, str) and name.strip() for name in order)
+    ):
+        raise ValueError(f'invalid [resources].order in {cfg_path}: {order!r}')
+    if isinstance(defs, Mapping):
+        return frozenset(str(k).strip() for k in defs if str(k).strip())
+    if isinstance(order, list):
+        return frozenset(name.strip() for name in order)
+    return frozenset()
 
 
 def pool_members(pool_name: str, root: Path | None = None) -> tuple[str, ...]:
