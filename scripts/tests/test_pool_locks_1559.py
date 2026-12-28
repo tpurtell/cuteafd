@@ -283,6 +283,7 @@ def test_live_peerswarm_counted_pool_hold_and_exec(tmp_path, monkeypatch):
     monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
     monkeypatch.setenv('PEERSWARM_STATE_DIR', str(state_dir))
     monkeypatch.delenv('PEERSWARM_HOST_ROLE', raising=False)
+    monkeypatch.delenv('CUDA_VISIBLE_DEVICES', raising=False)
     for k in ps.PROPAGATED_ENV_KEYS:
         monkeypatch.delenv(k, raising=False)
 
@@ -291,6 +292,7 @@ def test_live_peerswarm_counted_pool_hold_and_exec(tmp_path, monkeypatch):
         'PEERSWARM_ROOT': str(ws_root),
         'PEERSWARM_STATE_DIR': str(state_dir),
     }
+    base_env.pop('CUDA_VISIBLE_DEVICES', None)
     enable = subprocess.run(
         [ps_bin, '--root', str(ws_root), 'resource', 'pool-mode', 'enable'],
         env=base_env,
