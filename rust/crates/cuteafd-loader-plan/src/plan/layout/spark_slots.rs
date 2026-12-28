@@ -313,23 +313,13 @@ fn log_spark_prefill(codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
 pub fn exl3_census() -> &'static [serde_json::Value] {
     static RECORDED: std::sync::OnceLock<Vec<serde_json::Value>> = std::sync::OnceLock::new();
     RECORDED.get_or_init(|| {
-        let mut rows: Vec<serde_json::Value> = serde_json::from_str(include_str!(
-            "../../../../cuteafd-loader/src/plan/layout/spark_slot_census.json"))
-            .expect("bundled Spark owner census is valid JSON");
-        // SM121 ABI1 exports (#1009). Only pairs with identical measured buffer
-        // maps at every retained capacity and activation share a row.
-        let mixed: Vec<serde_json::Value> = serde_json::from_str(include_str!("fitq_spark_census.json"))
-            .expect("bundled mixed FITQ census is valid JSON");
-        rows.extend(mixed);
-        rows
+        serde_json::from_str(include_str!("../../../../cuteafd-loader/src/plan/layout/spark_slot_census.json"))
+            .expect("bundled Spark owner census is valid JSON")
     })
 }
 
 fn census_has_tiers(row: &serde_json::Value, target: &serde_json::Value) -> bool {
-    match row["pairs"].as_array() {
-        Some(pairs) => pairs.contains(target),
-        None => row["manifests"][0]["bits"] == *target,
-    }
+    row["manifests"][0]["bits"] == *target
 }
 
 /// The census manifests a capacity set runs, and the prefill policy they run at: a row records the
@@ -360,7 +350,7 @@ pub fn select_recorded_exl3_manifests(
     } else {
         rows.iter().filter(matches_shape).collect()
     };
-    let row = if matching.len() > 1 || (keyed_by_codebook && codebook.is_some_and(|cb| cb.is_fitq())) {
+    let row = if matching.len() > 1 {
         let t = tiers.with_context(|| format!(
             "EXL3 owner census for {family} {} width{width} compact={compact} requires explicit tiers",
             codebook.map_or("default", cuteafd_loader_io::Exl3Codebook::marker)
@@ -390,7 +380,7 @@ pub fn select_recorded_exl3_manifests(
         log_spark_prefill(cb, capacity, requested, fitq_prefill,
             &format_args!("{} (census)", row["package"].as_str().unwrap_or("unnamed")));
     }
-    let mut manifests: Vec<serde_json::Value> = capacities.iter().map(|&capacity| {
+    let manifests: Vec<serde_json::Value> = capacities.iter().map(|&capacity| {
         let a8 = fitq_prefill.routed_a8(capacity);
         let pool = a8_pool.filter(|_| a8).unwrap_or(a16_pool);
         pool.iter()
@@ -401,10 +391,6 @@ pub fn select_recorded_exl3_manifests(
                 if a8 { "-a8" } else { "" }
             ))
     }).collect::<anyhow::Result<_>>()?;
-    if row["pairs"].is_array() {
-        let bits = tiers.context("mixed FITQ scratch requires the measured tier pair")?;
-        for m in &mut manifests { m["bits"] = serde_json::json!(bits); }
-    }
     Ok((manifests, fitq_prefill))
 }
 
@@ -849,14 +835,6 @@ pub fn exl3_has_segments(geometry: cuteafd_core::ExpertGeometry, width: u32, com
 pub fn exl3_tiers_have_segments(tiers: &[usize]) -> bool {
     use cuteafd_loader_io::formats::exl3_storage::{EXL3_K2P5, fitq_srow_header_bytes};
     tiers.iter().all(|&b| b != EXL3_K2P5 && fitq_srow_header_bytes(b) == 0)
-}
-
-#[test]
-fn segment_eligibility_matches_fitq_exporter() {
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_SPLIT_TIERS, FITQ_Q3K2P5, FITQ_Q2K3P5};
-    assert!(exl3_tiers_have_segments(&FITQ_SPLIT_TIERS));
-    assert!(!exl3_tiers_have_segments(&[FITQ_FQ2, FITQ_FQ3]));
-    assert!(!exl3_tiers_have_segments(&[FITQ_Q3K2P5, FITQ_Q2K3P5]));
 }
 
 /// [`exl3_segment_width`] of the package `catalog` runs.

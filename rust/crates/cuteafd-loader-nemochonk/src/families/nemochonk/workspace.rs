@@ -1,6 +1,6 @@
 //! NemoChonk coordinator, MTP, RTX MXFP4, Spark MXFP4, and Pixtral 30L vision
 //! step workspaces. Every allocation has one named owner charged once (`other_bytes == 0`).
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, ProjectionScratchLayout};
 use cuteafd_loader_placement::plan::fitq_decode;
 use std::collections::BTreeMap;
@@ -925,8 +925,8 @@ pub fn trellis_scratch_bytes_for_decode(
 
 /// Maximum SM count compiled into SM120/SM121 EXL3 AOT workspaces
 /// (`b12x/moe/_shared/kernels/w4a16/mixed_trellis.py`: `EXL3_AOT_MAX_SMS`).
-const SM120_EXL3_AOT_MAX_SMS: u64 = 188;
-const SM121_EXL3_AOT_MAX_SMS: u64 = 48;
+const SM120_EXL3_AOT_MAX_SMS: u64 = cuteafd_loader_plan::plan::fitq_bank::export_sms(false);
+const SM121_EXL3_AOT_MAX_SMS: u64 = cuteafd_loader_plan::plan::fitq_bank::export_sms(true);
 /// Minimum direct-owner allocation floor enforced by `Exl3WorkspaceLayout::from_manifests`.
 const EXL3_MIN_OWNER_BYTES: u64 = 16;
 
@@ -984,11 +984,14 @@ fn exl3_packed_gemm_scratch_bytes(
 /// EXL3/FITQ capacity specialization, matching `b12x`'s `_make_mixed_trellis_buffers` +
 /// `export_b12x_exl3_aot.py` (`rotation_up` and `fc2` alias `rotation_gate`; `fc1` is
 /// single-width `1 * width`; `workspace` is zero-on-create private per retained capacity).
+/// The INT8 prefill program of a slot package has its own, smaller buffers ([`Self::compute_a8_prefill`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UngatedExl3CapacityBuffers {
+struct UngatedExl3CapacityBuffers {
     pub rotation_gate: u64,
     pub fc1: u64,
     pub activated: u64,
+    /// The INT8 prefill program's own `fc2`; 0 where `fc2` lies in `rotation_gate`.
+    pub fc2: u64,
     pub output: u64,
     pub packed_route_indices: u64,
     pub block_expert_ids: u64,
@@ -1001,29 +1004,6 @@ pub struct UngatedExl3CapacityBuffers {
 }
 
 impl UngatedExl3CapacityBuffers {
-    /// Raw manifest `unique_execution_buffer_bytes` (sum of all 12 direct buffer owners
-    /// before `Exl3WorkspaceLayout`'s `.max(16)` allocation floor).
-    pub fn unique_execution_buffer_bytes(&self) -> Result<u64> {
-        let parts = [
-            self.rotation_gate,
-            self.fc1,
-            self.activated,
-            self.output,
-            self.packed_route_indices,
-            self.block_expert_ids,
-            self.packed_route_count,
-            self.expert_offsets,
-            self.expert_counts,
-            self.fc1_scratch,
-            self.fc2_scratch,
-            self.workspace,
-        ];
-        parts.iter().try_fold(0u64, |acc, &b| {
-            acc.checked_add(b)
-                .context("NemoChonk ungated EXL3 unique_execution_buffer_bytes overflows")
-        })
-    }
-
     fn compute(
         hidden: u64,
         width: u64,
@@ -1045,6 +1025,7 @@ impl UngatedExl3CapacityBuffers {
             rotation_gate: product("EXL3 rotation_gate", &[routes, hidden, 2])?,
             fc1: product("EXL3 fc1", &[routes, width, 2])?,
             activated: product("EXL3 activated", &[routes, width, 2])?,
+            fc2: 0,
             output: product("EXL3 output", &[cap, hidden, output_elem_bytes])?,
             packed_route_indices: product("EXL3 packed_route_indices", &[bucket_slots, 4])?,
             block_expert_ids: product("EXL3 block_expert_ids", &[bucket_blocks, 4])?,
@@ -1059,6 +1040,85 @@ impl UngatedExl3CapacityBuffers {
             workspace: product("EXL3 workspace", &[ws_words, 4])?,
         })
     }
+
+    /// The buffers of a slot package's INT8 prefill program (`m<capacity>-a8`, above 128 rows) for ungated experts,
+    /// as SparkInfer's `make_slot_buffers` sizes them (`fitq2_slots_ws_a8_host.py`): one rotated INT8 row per token
+    /// (`hidden` bytes, and `hidden / 16` of scales in `fc1`), INT8 activations with one F16 scale for every 16
+    /// values in 16-byte rows, and no FC1 or FC2 rows. The private zeroed `workspace` holds 1536 B of counters, the
+    /// FC2 accumulators (one i32 per output on the cards; the last two 256-wide output tiles on a Spark, whose core
+    /// finalizes the sum itself) and one word per token, rounded up to 256 B. Routes pack in blocks of 64.
+    fn compute_a8_prefill(hidden: u64, width: u64, experts: u64, topk: u64, cap: u64, spark: bool) -> Result<Self> {
+        let routes = product("FITQ A8 routed rows", &[cap, topk])?;
+        let (bucket_slots, bucket_blocks) = exl3_route_pack_capacity(cap, topk, 64, experts)?;
+        let stride = width
+            .checked_add(width / 16)
+            .context("FITQ A8 activated stride overflows")?
+            .next_multiple_of(16);
+        let accumulators = product("FITQ A8 accumulators", &[cap, 4, if spark { hidden.min(512) } else { hidden }])?;
+        let tokens = product("FITQ A8 token words", &[cap, 4])?.next_multiple_of(256);
+        Ok(Self {
+            rotation_gate: product("FITQ A8 rotation_gate", &[cap, hidden])?,
+            fc1: product("FITQ A8 fc1", &[cap, hidden])? / 16,
+            activated: product("FITQ A8 activated", &[routes, stride])?,
+            fc2: 16,
+            output: product("FITQ A8 output", &[cap, hidden, if spark { 2 } else { 4 }])?,
+            packed_route_indices: product("FITQ A8 packed_route_indices", &[bucket_slots, 4])?,
+            block_expert_ids: product("FITQ A8 block_expert_ids", &[bucket_blocks, 4])?,
+            packed_route_count: 4,
+            expert_offsets: product(
+                "FITQ A8 expert_offsets",
+                &[experts.checked_add(1).context("num_experts + 1 overflows")?, 4],
+            )?,
+            expert_counts: product("FITQ A8 expert_counts", &[experts, 4])?,
+            fc1_scratch: 16,
+            fc2_scratch: 16,
+            workspace: 1536u64
+                .checked_add(accumulators)
+                .and_then(|bytes| bytes.checked_add(tokens))
+                .context("FITQ A8 workspace overflows")?,
+        })
+    }
+}
+
+/// The `buffers` and `fitq_ws_a8` records of an INT8 prefill export (`m<capacity>-a8`), for the program banks that
+/// tests write: the sizes of [`UngatedExl3CapacityBuffers::compute_a8_prefill`], which a test holds against the
+/// compiled programs, and the exporter's contract of ungated experts (one SUH row for every expert; FP32 sums
+/// finalized after the kernel on a card, BF16 sums finalized in it on a Spark).
+#[cfg(any(test, feature = "test-support"))]
+pub fn a8_prefill_export_records(cfg: &NemoChonkConfig, width: u64, capacity: u32, spark: bool) -> Result<[serde_json::Value; 2]> {
+    let b = UngatedExl3CapacityBuffers::compute_a8_prefill(
+        cfg.moe.expert_latent_dim as u64, width, cfg.moe.num_experts as u64, cfg.moe.num_experts_per_tok as u64,
+        u64::from(capacity), spark,
+    )?;
+    let output = if spark { "torch.bfloat16" } else { "torch.float32" };
+    let buffers: serde_json::Map<String, serde_json::Value> = [
+        ("rotation_gate", "torch.float16", "rotation_gate", b.rotation_gate),
+        ("rotation_up", "torch.float16", "rotation_gate", b.rotation_gate),
+        ("fc1", "torch.float16", "fc1", b.fc1),
+        ("activated", "torch.float16", "activated", b.activated),
+        ("fc2", "torch.float16", "fc2", b.fc2),
+        ("output", output, "output", b.output),
+        ("packed_route_indices", "torch.int32", "packed_route_indices", b.packed_route_indices),
+        ("block_expert_ids", "torch.int32", "block_expert_ids", b.block_expert_ids),
+        ("packed_route_count", "torch.int32", "packed_route_count", b.packed_route_count),
+        ("expert_offsets", "torch.int32", "expert_offsets", b.expert_offsets),
+        ("expert_counts", "torch.int32", "expert_counts", b.expert_counts),
+        ("fc1_scratch", "torch.float32", "fc1_scratch", b.fc1_scratch),
+        ("fc2_scratch", "torch.float32", "fc2_scratch", b.fc2_scratch),
+        ("workspace", "torch.int32", "workspace", b.workspace),
+    ].into_iter().map(|(name, dtype, owner, bytes)| (name.to_owned(), serde_json::json!({
+        "bytes": bytes, "dtype": dtype, "allocation": owner, "zero_on_create": name == "workspace",
+    }))).collect();
+    let sum_input = if spark { ("fc2", 0) } else { ("workspace", 1536) };
+    let contract = serde_json::json!({
+        "abi_version": 315, "schedule": "fused", "accum_bits": 32, "workspace_words": b.workspace / 4,
+        "tok_exp_off": b.workspace - (u64::from(capacity) * 4).next_multiple_of(256),
+        "in_kernel_finalize": spark, "activated_stride_bytes": (width + width / 16).next_multiple_of(16),
+        "sum_input": {"buffer": sum_input.0, "offset_bytes": sum_input.1},
+        "zero_initialized": true, "exclusive_owner": true, "prefill_only": true, "prerotate": true,
+        "broadcast_suh": true, "shared_fc1_rotation": false,
+    });
+    Ok([buffers.into(), contract])
 }
 
 /// SM121 Spark packed-route M block for ungated NemoChonk (`package_exl3_aot.py`:
@@ -1069,87 +1129,39 @@ const fn spark_exl3_route_block(capacity: u32) -> u64 {
 }
 
 /// SM120 RTX packed-route M block for ungated NemoChonk (`package_exl3_aot.py`):
-/// - FITQ Q cooperative-only coordinator packages (`cooperative_route_block`): `8` for `<= 256`,
-///   `64` for `>= 1024`.
-/// - Warp-specialized coordinator packages (MUL1/MCG/FITQ K4): `8` for `<= 128`, `32` at `256`
-///   (`_WS_S14_M256`), `64` for `>= 1024` (`_WS_S14`).
+/// - Two-tier MUL1/MCG packages: `8` for `<= 128`, `32` at `256` (`_WS_S14_M256`), `64` for
+///   `>= 1024` (`_WS_S14`).
 /// - FITQ 2.0 slot packages (#1053): `8` for `<= 128`, `64` above, as on the Sparks.
 const fn rtx_exl3_route_block(capacity: u32, recipe: Exl3Recipe) -> u64 {
     match recipe {
-        Exl3Recipe::Slots => spark_exl3_route_block(capacity),
-        _ if capacity >= 1024 => 64,
-        Exl3Recipe::WarpSpecialized if capacity == 256 => 32,
-        _ => 8,
+        Exl3Recipe::TwoTier if capacity == 256 => 32,
+        _ => spark_exl3_route_block(capacity),
     }
 }
 
-/// How the packager builds a routed package's prefill programs, which sets their route block.
+/// The kind of a routed EXL3/FITQ package, which sets its prefill programs' route block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exl3Recipe {
-    CooperativeOnly,
-    WarpSpecialized,
+enum Exl3Recipe {
+    /// A MUL1 or MCG package of two tiers.
+    TwoTier,
     /// A FITQ 2.0 slot package, whose programs each own the absent-slot guard too.
     Slots,
 }
 
 impl Exl3Recipe {
-    /// Whether a package of these tiers holds a slot class's programs.
-    fn slot_menu(tiers: &[usize]) -> bool {
+    /// The recipe of a package of these tiers: a slot package's are its class menu.
+    fn of_tiers(tiers: &[usize]) -> Self {
         use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-        SlotClass::ALL.iter().any(|class| class.menu() == tiers)
+        if SlotClass::ALL.iter().any(|class| class.menu() == tiers) { Self::Slots } else { Self::TwoTier }
     }
 
-    fn of(backend: &super::weights::RoutedBackend) -> Self {
-        use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
+    fn of(backend: &super::weights::RoutedBackend) -> Result<Self> {
         match backend {
-            super::weights::RoutedBackend::Exl3 { codebook, tiers } if codebook.is_fitq() => {
-                if Self::slot_menu(tiers) { Self::Slots }
-                else if tiers.as_slice() == FITQ_SPLIT_TIERS { Self::WarpSpecialized }
-                else { Self::CooperativeOnly }
-            }
-            super::weights::RoutedBackend::Exl3 { .. } => Self::WarpSpecialized,
-            super::weights::RoutedBackend::Mxfp4 => Self::CooperativeOnly,
+            super::weights::RoutedBackend::Exl3 { codebook, .. } if codebook.is_fitq() => Ok(Self::Slots),
+            super::weights::RoutedBackend::Exl3 { .. } => Ok(Self::TwoTier),
+            super::weights::RoutedBackend::Mxfp4 => bail!("NemoChonk MXFP4 experts have no EXL3 workspace"),
         }
     }
-}
-
-/// Exact direct-owner buffer breakdown for one SM121 Spark NemoChonk capacity specialization.
-pub fn spark_exl3_capacity_buffers(
-    cfg: &NemoChonkConfig,
-    spark_width: u32,
-    capacity: u32,
-) -> Result<UngatedExl3CapacityBuffers> {
-    let geometry = crate::placement::families::nemochonk::geometry(cfg);
-    UngatedExl3CapacityBuffers::compute(
-        u64::from(geometry.hidden),
-        u64::from(spark_width),
-        u64::from(geometry.experts),
-        u64::from(geometry.topk),
-        u64::from(capacity),
-        spark_exl3_route_block(capacity),
-        SM121_EXL3_AOT_MAX_SMS,
-        2,
-    )
-}
-
-/// Exact direct-owner buffer breakdown for one SM120 RTX NemoChonk capacity specialization.
-pub fn rtx_exl3_capacity_buffers(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    capacity: u32,
-    recipe: Exl3Recipe,
-) -> Result<UngatedExl3CapacityBuffers> {
-    let geometry = crate::placement::families::nemochonk::geometry(cfg);
-    UngatedExl3CapacityBuffers::compute(
-        u64::from(geometry.hidden),
-        expert_width,
-        u64::from(geometry.experts),
-        u64::from(geometry.topk),
-        u64::from(capacity),
-        rtx_exl3_route_block(capacity, recipe),
-        SM120_EXL3_AOT_MAX_SMS,
-        4,
-    )
 }
 
 /// Exact `Exl3WorkspaceLayout::from_manifests_with_align(..., Standard).bytes()` across
@@ -1157,7 +1169,9 @@ pub fn rtx_exl3_capacity_buffers(
 /// takes the exact per-buffer maximum (with the 16-byte floor) across all retained
 /// capacities for the 11 shared buffers (capturing non-monotonic `block_expert_ids` when
 /// `route_block` jumps from `8` to `64`), plus per-capacity private `workspace` and
-/// `trellis_lut` (`4096 B`), and a slot program's 64 B guard.
+/// `trellis_lut` (`4096 B`), and a slot program's 64 B guard. Under INT8 `prefill` the capacities
+/// above 128 rows are the slot package's `m<capacity>-a8` programs, which add their own 16 B `fc2`.
+#[allow(clippy::too_many_arguments)]
 fn ungated_exl3_scratch_bytes(
     cfg: &NemoChonkConfig,
     width: u64,
@@ -1165,8 +1179,13 @@ fn ungated_exl3_scratch_bytes(
     sms: u64,
     output_elem_bytes: u64,
     recipe: Exl3Recipe,
+    prefill: fitq_decode::Policy,
     route_block_for_cap: impl Fn(u32) -> u64,
 ) -> Result<u64> {
+    ensure!(
+        prefill == fitq_decode::Policy::Exact || recipe == Exl3Recipe::Slots,
+        "NemoChonk routed INT8 prefill requires a FITQ 2.0 slot package"
+    );
     ensure!(
         !capacities.is_empty(),
         "NemoChonk EXL3 workspace requires at least one retained capacity"
@@ -1179,26 +1198,38 @@ fn ungated_exl3_scratch_bytes(
         cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES.max(EXL3_MIN_OWNER_BYTES);
     let guard_bytes = match recipe {
         Exl3Recipe::Slots => cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES as u64,
-        _ => 0,
+        Exl3Recipe::TwoTier => 0,
     };
 
-    let mut shared = [0u64; 11];
+    let mut shared = [0u64; 12];
     let mut private_total = 0u64;
     for &cap in capacities {
-        let bufs = UngatedExl3CapacityBuffers::compute(
-            hidden,
-            width,
-            experts,
-            topk,
-            u64::from(cap),
-            route_block_for_cap(cap),
-            sms,
-            output_elem_bytes,
-        )?;
+        let bufs = if prefill.routed_a8(cap) {
+            UngatedExl3CapacityBuffers::compute_a8_prefill(
+                hidden,
+                width,
+                experts,
+                topk,
+                u64::from(cap),
+                sms == SM121_EXL3_AOT_MAX_SMS,
+            )?
+        } else {
+            UngatedExl3CapacityBuffers::compute(
+                hidden,
+                width,
+                experts,
+                topk,
+                u64::from(cap),
+                route_block_for_cap(cap),
+                sms,
+                output_elem_bytes,
+            )?
+        };
         let cap_shared = [
             bufs.rotation_gate,
             bufs.fc1,
             bufs.activated,
+            bufs.fc2,
             bufs.output,
             bufs.packed_route_indices,
             bufs.block_expert_ids,
@@ -1208,7 +1239,8 @@ fn ungated_exl3_scratch_bytes(
             bufs.fc1_scratch,
             bufs.fc2_scratch,
         ];
-        for (slot, raw) in shared.iter_mut().zip(cap_shared) {
+        // Only `fc2` can be absent as an owner (0): in 16-bit programs it lies in `rotation_gate`.
+        for (slot, raw) in shared.iter_mut().zip(cap_shared).filter(|(_, raw)| *raw > 0) {
             *slot = (*slot).max(raw.max(EXL3_MIN_OWNER_BYTES));
         }
         let ws_bytes = bufs.workspace.max(EXL3_MIN_OWNER_BYTES);
@@ -1227,33 +1259,18 @@ fn ungated_exl3_scratch_bytes(
 
 /// Offline SM120 RTX EXL3/FITQ routed-expert workspace `(scratch, output)` parts matching
 /// `Exl3Tp2::allocation_sizes_for_selection_aligned` (`Exl3WorkspaceLayout::from_manifests`
-/// across retained `Exl3RowPolicy::for_geometry(geometry).capacities(max_rows)` +
-/// `exl3_rtx_output_bytes(max_rows, hidden)`).
+/// across the retained capacities of `max_rows` + `exl3_rtx_output_bytes(max_rows, hidden)`).
+/// Under routed INT8 decode the retained decode programs are the slot package's `m{1,16,64}-a8-decode`,
+/// whose buffers have the sizes of a 16-bit decode program of the same capacity. Under routed INT8 prefill the
+/// capacities above 128 rows are its `m<capacity>-a8` programs.
 pub fn rtx_exl3_workspace_parts_for_backend(
     cfg: &NemoChonkConfig,
     expert_width: u64,
     max_rows: u64,
     backend: &super::weights::RoutedBackend,
+    programs: fitq_decode::RoutedPrograms,
 ) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_for_backend_with_decode(
-        cfg,
-        expert_width,
-        max_rows,
-        backend,
-        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-    )
-}
-
-/// [`rtx_exl3_workspace_parts_for_backend`] with an explicit routed decode policy
-/// (`Exact` 16-bit decode ladder vs `Int8` `m{1,16,64}-a8-decode` ladder).
-pub fn rtx_exl3_workspace_parts_for_backend_with_decode(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    max_rows: u64,
-    backend: &super::weights::RoutedBackend,
-    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
-) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::of(backend), decode)
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::of(backend)?, programs)
 }
 
 fn rtx_exl3_workspace_parts_with_recipe(
@@ -1261,13 +1278,15 @@ fn rtx_exl3_workspace_parts_with_recipe(
     expert_width: u64,
     max_rows: u64,
     recipe: Exl3Recipe,
-    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    programs: fitq_decode::RoutedPrograms,
 ) -> Result<RtxExpertWorkspace> {
-    use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
+    ensure!(
+        programs.decode == fitq_decode::Policy::Exact || recipe == Exl3Recipe::Slots,
+        "NemoChonk routed INT8 decode requires a FITQ 2.0 slot package"
+    );
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let rows = usize::try_from(max_rows.max(1)).context("RTX EXL3 max_rows overflows usize")?;
-    let programs = RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false };
     let capacities = programs.capacities(policy, rows)?;
     let scratch = ungated_exl3_scratch_bytes(
         cfg,
@@ -1276,6 +1295,7 @@ fn rtx_exl3_workspace_parts_with_recipe(
         SM120_EXL3_AOT_MAX_SMS,
         4,
         recipe,
+        programs.prefill,
         |cap| rtx_exl3_route_block(cap, recipe),
     )?;
     let output = cuteafd_loader_placement::serving_capacity::exl3_rtx_output_bytes(
@@ -1286,71 +1306,27 @@ fn rtx_exl3_workspace_parts_with_recipe(
     Ok(RtxExpertWorkspace { scratch, output })
 }
 
-/// Offline SM120 RTX EXL3/FITQ routed-expert workspace `(scratch, output)` parts (FITQ Q
-/// cooperative coordinator policy; byte-identical to warp-specialized coordinator packages
-/// at all decode capacities `<= 128` and prefill capacities `>= 2048`).
-pub fn rtx_exl3_workspace_parts(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    max_rows: u64,
-) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_with_recipe(
-        cfg,
-        expert_width,
-        max_rows,
-        Exl3Recipe::CooperativeOnly,
-        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-    )
-}
-
-/// Offline RTX EXL3/FITQ routed-expert workspace total (`scratch + output`) when
-/// `s.rtx_expert_workspace` is not overridden by an installed package manifest
-/// (matches `Exl3Tp2::whole_workspace_bytes` / `Exl3Tp2::allocation_sizes_for_selection_aligned`).
-pub fn rtx_exl3_workspace(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    max_rows: u64,
-) -> Result<u64> {
-    rtx_exl3_workspace_parts(cfg, expert_width, max_rows)?.total()
-}
-
 /// Offline MTP EXL3/FITQ expert workspace `(scratch, output)` parts on the head GPU
 /// (whole `rtx-tp1` expert width, sized for `decode_rows` — matching
-/// `MtpExpertsBackend::plan_fitq2_workspace` byte-for-byte) for a package of `tiers`.
+/// `MtpExpertsBackend::plan_fitq2_workspace` byte-for-byte) for a package of `tiers`, under the routed `decode`.
 pub fn mtp_exl3_workspace_parts(
     cfg: &NemoChonkConfig,
     tiers: &[usize],
     decode_rows: u64,
-) -> Result<RtxExpertWorkspace> {
-    mtp_exl3_workspace_parts_for_decode(
-        cfg,
-        tiers,
-        decode_rows,
-        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-    )
-}
-
-/// [`mtp_exl3_workspace_parts`] with an explicit routed decode policy (`Exact` vs `Int8`).
-pub fn mtp_exl3_workspace_parts_for_decode(
-    cfg: &NemoChonkConfig,
-    tiers: &[usize],
-    decode_rows: u64,
-    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    decode: fitq_decode::Policy,
 ) -> Result<RtxExpertWorkspace> {
     let expert_width =
         u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
-    let recipe = if Exl3Recipe::slot_menu(tiers) {
-        Exl3Recipe::Slots
-    } else {
-        Exl3Recipe::CooperativeOnly
-    };
-    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, decode_rows, recipe, decode)
+    // The drafter binds decode capacities only: no prefill program reaches it.
+    let programs = fitq_decode::RoutedPrograms { decode, ..fitq_decode::Policy::Exact.into() };
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, decode_rows, Exl3Recipe::of_tiers(tiers), programs)
 }
 
 /// Derive exact package-backed SM120 RTX (or MTP `rtx_gpus = 1`) FITQ 2.0 workspace
 /// `(scratch, output)` from installed `exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/rtx-tp{1,2}/m<cap>/v41_exl3.json`
 /// manifests (matching `Exl3Tp2::allocation_sizes_for_selection_aligned` byte-for-byte,
-/// including `slot_sentinel` for slot-class packages). Returns `Ok(None)` when no installed
+/// including `slot_sentinel` for slot-class packages). Routed INT8 `decode` sizes the installed
+/// `m{1,16,64}-a8-decode` programs in place of the 16-bit decode ones. Returns `Ok(None)` when no installed
 /// SM120 layout directory exists yet (offline pre-export planning); fails closed on partial
 /// or malformed packages.
 #[allow(clippy::too_many_arguments)]
@@ -1361,34 +1337,7 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
     rtx_gpus: usize,
     max_rows: u64,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
-    manifest: Option<&std::path::Path>,
-) -> Result<Option<RtxExpertWorkspace>> {
-    rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
-        cfg,
-        codebook,
-        tiers,
-        rtx_gpus,
-        max_rows,
-        requested,
-        cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
-        a8_block,
-        manifest,
-    )
-}
-
-/// [`rtx_exl3_workspace_from_fitq2_if_installed`] under an explicit `EXL3_DECODE` selection:
-/// routed INT8 decode sizes the installed `m{1,16,64}-a8-decode` siblings plus any prefill
-/// capacities above 128 rows.
-#[allow(clippy::too_many_arguments)]
-pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
-    cfg: &NemoChonkConfig,
-    codebook: cuteafd_loader_io::Exl3Codebook,
-    tiers: &[usize],
-    rtx_gpus: usize,
-    max_rows: u64,
-    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
+    decode: fitq_decode::Decode,
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     manifest: Option<&std::path::Path>,
 ) -> Result<Option<RtxExpertWorkspace>> {
@@ -1405,17 +1354,11 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
     let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
         requested, &routed, a8_block,
     )?;
-    if fitq_decode.routed == cuteafd_loader_placement::plan::fitq_decode::Policy::Int8 {
+    if decode.routed == fitq_decode::Policy::Int8 {
         crate::placement::families::nemochonk::check_fitq2_decode(
-            fitq_decode.into(),
-            std::path::Path::new("nemochonk"),
-            &routed,
+            decode.into(), std::path::Path::new("nemochonk"), &routed,
             codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
-            tiers.len() > 2,
-            None,
-            a8_block,
-            cuteafd_loader_placement::plan::fitq_decode::MAX_ROWS as usize,
-            0,
+            a8_block, fitq_decode::MAX_ROWS as usize, 0,
         )?;
     }
     let Some(family) = crate::plan::families::nemochonk::exl3_package_family(cfg) else {
@@ -1430,13 +1373,10 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
     if !layout_dir.is_dir() {
         return Ok(None);
     }
-    if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
-        super::fitq2::reject_fitq2_segments_directory(&layout_dir)?;
-    }
     let geom = crate::placement::families::nemochonk::geometry(cfg);
     let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
     let rows = usize::try_from(max_rows.max(1)).context("RTX FITQ 2.0 max_rows overflows usize")?;
-    let programs = RoutedPrograms { prefill: policy, decode: fitq_decode.routed, c6_decode: false };
+    let programs = RoutedPrograms { prefill: policy, decode: decode.routed, c6_decode: false };
     let caps = programs.capacities(row_policy, rows)?;
     let width = cfg.moe.expert_hidden_dim / rtx_gpus;
     let mut tile_order = None;
@@ -1455,7 +1395,7 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
                 Some([12, 0]),
                 a8_block,
                 requested,
-                fitq_decode,
+                decode,
                 Some(cap),
             )
             .with_context(|| format!("verifying {}", path.display()))?;
@@ -1661,7 +1601,6 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     executions: &cuteafd_core::SparkExecutions,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
     decode: fitq_decode::Decode,
-    active_mtp_tiers: Option<&[usize]>,
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     manifest: Option<&std::path::Path>,
 ) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
@@ -1677,8 +1616,8 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     if decode.routed == fitq_decode::Policy::Int8 {
         crate::placement::families::nemochonk::check_fitq2_decode(
             decode.into(), std::path::Path::new("nemochonk"), &routed,
-            codebook == cuteafd_loader_io::Exl3Codebook::FitqF32, false,
-            active_mtp_tiers, a8_block, executions.decode.iter().map(|lane| lane.capacity).max().unwrap_or(1) as usize,
+            codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
+            a8_block, executions.decode.iter().map(|lane| lane.capacity).max().unwrap_or(1) as usize,
             sparks,
         )?;
     }
@@ -1723,9 +1662,6 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
             "NemoChonk partial SM121 FITQ 2.0 package: missing {}",
             layout_dir.display()
         );
-        if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
-            super::fitq2::reject_fitq2_segments_directory(&layout_dir)?;
-        }
         let width = u32::try_from(
             *recipe
                 .stored_widths
@@ -1798,17 +1734,18 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
 /// floor], `expert_offsets`, `expert_counts`, FP32 `fc1_scratch` & `fc2_scratch`), plus
 /// per-retained-capacity private zeroed `workspace` (`776 B`) and `trellis_lut` (`4096 B`),
 /// plus one BF16 input plane and routes (`capacity * (hidden * 2 + topk * 8)`). A FITQ 2.0 slot
-/// package (`backend`) adds its programs' 64 B absent-slot guards.
+/// package (`backend`) adds its programs' 64 B absent-slot guards. Under routed INT8 prefill the capacities
+/// above 128 rows are the package's `m<capacity>-a8` programs (BF16 sums finalized in the core, 8.4 MB of
+/// zeroed `workspace` at 4096 rows of Flash).
 pub fn spark_exl3_workspace(
     cfg: &NemoChonkConfig,
     spark_width: u32,
     executions: &cuteafd_core::SparkExecutions,
     backend: &super::weights::RoutedBackend,
-    decode: fitq_decode::Policy,
+    programs: fitq_decode::RoutedPrograms,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
-    let programs = fitq_decode::RoutedPrograms { decode, ..fitq_decode::Policy::Exact.into() };
     programs.check_spark_executions(executions)?;
-    let recipe = Exl3Recipe::of(backend);
+    let recipe = Exl3Recipe::of(backend)?;
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let width = u64::from(spark_width);
@@ -1822,6 +1759,7 @@ pub fn spark_exl3_workspace(
                 SM121_EXL3_AOT_MAX_SMS,
                 2,
                 recipe,
+                programs.prefill,
                 spark_exl3_route_block,
             )?;
             cuteafd_loader_plan::plan::layout::spark_slots::exl3_singleton_owner_bytes(
@@ -1910,4 +1848,281 @@ pub fn spark_wire_request_bytes(
 /// Layer-1 Pixtral contract (`vision_contracts::pixtral::scratch_bytes`).
 pub fn pixtral_vision_scratch_bytes(merged: u64, lm_dim: usize) -> Result<u64> {
     cuteafd_loader_io::media::vision_contracts::pixtral::scratch_bytes(merged, lm_dim)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::families::nemochonk::tests::flash_params_json;
+
+    /// The buffers of the slot INT8 decode programs (`m{1,16,64}-a8-decode`) of NemoChonk Flash, as SparkInfer
+    /// compiled them: job #40556, SparkInfer snapshot 6d2932d4, whose kernels equal SparkInfer 28fb22bc. Each row is
+    /// (SMs, rank width, capacity, bytes of rotation_gate, fc1, activated, output, packed_route_indices,
+    /// block_expert_ids, packed_route_count, expert_offsets, expert_counts, fc1_scratch, fc2_scratch, workspace).
+    /// Classes M and X compiled to the same sizes. 188 SMs are the cards' `rtx-tp1` and `rtx-tp2`, 48 SMs the Spark
+    /// worlds 1, 2, 4, 7 and 8.
+    const COMPILED_A8_DECODE: [(u64, u64, u32, [u64; 12]); 21] = [
+        (188, 7168, 1, [30720, 143360, 143360, 6144, 320, 40, 4, 2052, 2048, 4587520, 983040, 3016]),
+        (188, 7168, 16, [491520, 2293760, 2293760, 98304, 5120, 640, 4, 2052, 2048, 12320768, 12320768, 3016]),
+        (188, 7168, 64, [1966080, 9175040, 9175040, 393216, 16896, 2112, 4, 2052, 2048, 12320768, 12320768, 3016]),
+        (188, 3584, 1, [30720, 71680, 71680, 6144, 320, 40, 4, 2052, 2048, 2293760, 983040, 3016]),
+        (188, 3584, 16, [491520, 1146880, 1146880, 98304, 5120, 640, 4, 2052, 2048, 12320768, 12320768, 3016]),
+        (188, 3584, 64, [1966080, 4587520, 4587520, 393216, 16896, 2112, 4, 2052, 2048, 12320768, 12320768, 3016]),
+        (48, 7168, 1, [30720, 143360, 143360, 3072, 320, 40, 4, 2052, 2048, 3145728, 983040, 776]),
+        (48, 7168, 16, [491520, 2293760, 2293760, 49152, 5120, 640, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 7168, 64, [1966080, 9175040, 9175040, 196608, 16896, 2112, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 3584, 1, [30720, 71680, 71680, 3072, 320, 40, 4, 2052, 2048, 2293760, 983040, 776]),
+        (48, 3584, 16, [491520, 1146880, 1146880, 49152, 5120, 640, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 3584, 64, [1966080, 4587520, 4587520, 196608, 16896, 2112, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 1792, 1, [30720, 35840, 35840, 3072, 320, 40, 4, 2052, 2048, 1146880, 983040, 776]),
+        (48, 1792, 16, [491520, 573440, 573440, 49152, 5120, 640, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 1792, 64, [1966080, 2293760, 2293760, 196608, 16896, 2112, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 1024, 1, [30720, 20480, 20480, 3072, 320, 40, 4, 2052, 2048, 655360, 983040, 776]),
+        (48, 1024, 16, [491520, 327680, 327680, 49152, 5120, 640, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 1024, 64, [1966080, 1310720, 1310720, 196608, 16896, 2112, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 896, 1, [30720, 17920, 17920, 3072, 320, 40, 4, 2052, 2048, 573440, 983040, 776]),
+        (48, 896, 16, [491520, 286720, 286720, 49152, 5120, 640, 4, 2052, 2048, 3145728, 3145728, 776]),
+        (48, 896, 64, [1966080, 1146880, 1146880, 196608, 16896, 2112, 4, 2052, 2048, 3145728, 3145728, 776]),
+    ];
+
+    /// Routed INT8 decode over a 16-bit prefill.
+    const INT8_DECODE: fitq_decode::RoutedPrograms = fitq_decode::RoutedPrograms {
+        prefill: fitq_decode::Policy::Exact,
+        decode: fitq_decode::Policy::Int8,
+        c6_decode: false,
+    };
+
+    fn compiled(sms: u64, width: u64, capacity: u32) -> [u64; 12] {
+        COMPILED_A8_DECODE.iter().find(|row| (row.0, row.1, row.2) == (sms, width, capacity)).expect("a compiled row").3
+    }
+
+    #[test]
+    fn offline_formula_equals_the_compiled_slot_int8_decode_buffers_of_flash() {
+        let cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let geometry = crate::placement::families::nemochonk::geometry(&cfg);
+        for (sms, width, capacity, bytes) in COMPILED_A8_DECODE {
+            let rtx = sms == SM120_EXL3_AOT_MAX_SMS;
+            let block = if rtx { rtx_exl3_route_block(capacity, Exl3Recipe::Slots) } else { spark_exl3_route_block(capacity) };
+            let b = UngatedExl3CapacityBuffers::compute(u64::from(geometry.hidden), width, u64::from(geometry.experts),
+                u64::from(geometry.topk), u64::from(capacity), block, sms, if rtx { 4 } else { 2 }).unwrap();
+            assert_eq!(
+                [b.rotation_gate, b.fc1, b.activated, b.output, b.packed_route_indices, b.block_expert_ids,
+                    b.packed_route_count, b.expert_offsets, b.expert_counts, b.fc1_scratch, b.fc2_scratch, b.workspace],
+                bytes, "{sms} SMs, width {width}, m{capacity}-a8-decode");
+        }
+    }
+
+    /// A decode lane of the cards binds `m1-a8-decode` alone at one row and all three programs up to 64 rows. Its
+    /// workspace is derived here from the compiled buffers by the rule of `Exl3WorkspaceLayout`: the 11 shared
+    /// buffers at their largest (16 B at least), and each program's own `workspace`, 4096 B decode table and 64 B
+    /// absent-slot guard. The trunk on 1 and 2 cards and the drafter (whole width, on the head card) agree with it.
+    #[test]
+    fn rtx_int8_decode_workspace_is_the_layout_of_the_compiled_programs() {
+        let cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let class_x = cuteafd_loader_io::formats::fitq2::slots::SlotClass::X.menu();
+        let backend = super::super::weights::RoutedBackend::Exl3 {
+            codebook: cuteafd_loader_io::Exl3Codebook::FitqF32,
+            tiers: class_x.to_vec(),
+        };
+        let whole = cfg.moe.expert_hidden_dim as u64;
+        for (width, rows, capacities) in [(whole, 1u64, &[1u32][..]), (whole, 16, &[1, 16]), (whole, 64, &[1, 16, 64]),
+            (whole / 2, 1, &[1]), (whole / 2, 64, &[1, 16, 64])] {
+            let programs: Vec<[u64; 12]> =
+                capacities.iter().map(|&capacity| compiled(SM120_EXL3_AOT_MAX_SMS, width, capacity)).collect();
+            let shared: u64 = (0..11).map(|buffer| programs.iter().map(|p| p[buffer].max(16)).max().unwrap()).sum();
+            let private: u64 = programs.iter().map(|p| p[11] + 4096 + 64).sum();
+            let int8 = rtx_exl3_workspace_parts_for_backend(&cfg, width, rows, &backend, INT8_DECODE).unwrap();
+            assert_eq!((int8.scratch, int8.output), (shared + private, rows * 1536 * 4), "width {width}, {rows} rows");
+            if width == whole {
+                assert_eq!(mtp_exl3_workspace_parts(&cfg, class_x, rows, fitq_decode::Policy::Int8).unwrap(), int8);
+            }
+        }
+        // A two-tier package has no INT8 decode program.
+        let mul1 = super::super::weights::RoutedBackend::Exl3 { codebook: cuteafd_loader_io::Exl3Codebook::Mul1, tiers: vec![4, 5] };
+        assert!(rtx_exl3_workspace_parts_for_backend(&cfg, whole, 64, &mul1, INT8_DECODE).is_err());
+        // Nor an INT8 prefill program.
+        let int8_prefill = fitq_decode::RoutedPrograms::from(fitq_decode::Policy::Int8);
+        assert!(rtx_exl3_workspace_parts_for_backend(&cfg, whole, 4096, &mul1, int8_prefill).is_err());
+    }
+
+    /// The buffers of the slot INT8 prefill programs (`m<capacity>-a8`) of NemoChonk Flash and Nano, as SparkInfer
+    /// compiled them off the card: `nemo-a8p-compile/result.json` of #1477, SparkInfer snapshot 6d2932d4, whose
+    /// kernels equal SparkInfer 28fb22bc. 130 programs compiled; classes M and X have the same buffers, which leaves
+    /// these 65 rows. Each is (SMs, hidden, rank width, capacity, bytes of rotation_gate, fc1, activated, fc2, output,
+    /// packed_route_indices, block_expert_ids, packed_route_count, expert_offsets, expert_counts, fc1_scratch,
+    /// fc2_scratch, workspace). Every buffer is its own allocation except `rotation_up`, which lies in
+    /// `rotation_gate`; only `workspace` is zeroed. 188 SMs are the cards' `rtx-tp1` and `rtx-tp2` (separate sum, FP32),
+    /// 48 SMs the Spark worlds 1, 2, 4, 7 and 8 of Flash and 1, 2, 4 and 8 of Nano (sum finalized in the core, BF16,
+    /// no shared FC1 row).
+    const COMPILED_A8_PREFILL: [(u64, u64, u64, u32, [u64; 13]); 65] = [
+        (188, 1536, 7168, 256, [393216, 24576, 19496960, 16, 1572864, 139264, 2176, 4, 2052, 2048, 16, 16, 1575424]),
+        (188, 1536, 7168, 1024, [1572864, 98304, 77987840, 16, 6291456, 169984, 2656, 4, 2052, 2048, 16, 16, 6297088]),
+        (188, 1536, 7168, 2048, [3145728, 196608, 155975680, 16, 12582912, 210944, 3296, 4, 2052, 2048, 16, 16, 12592640]),
+        (188, 1536, 7168, 2752, [4227072, 264192, 209592320, 16, 16908288, 292864, 4576, 4, 2052, 2048, 16, 16, 16920832]),
+        (188, 1536, 7168, 4096, [6291456, 393216, 311951360, 16, 25165824, 292864, 4576, 4, 2052, 2048, 16, 16, 25183744]),
+        (188, 1536, 3584, 256, [393216, 24576, 9748480, 16, 1572864, 139264, 2176, 4, 2052, 2048, 16, 16, 1575424]),
+        (188, 1536, 3584, 1024, [1572864, 98304, 38993920, 16, 6291456, 169984, 2656, 4, 2052, 2048, 16, 16, 6297088]),
+        (188, 1536, 3584, 2048, [3145728, 196608, 77987840, 16, 12582912, 210944, 3296, 4, 2052, 2048, 16, 16, 12592640]),
+        (188, 1536, 3584, 2752, [4227072, 264192, 104796160, 16, 16908288, 292864, 4576, 4, 2052, 2048, 16, 16, 16920832]),
+        (188, 1536, 3584, 4096, [6291456, 393216, 155975680, 16, 25165824, 292864, 4576, 4, 2052, 2048, 16, 16, 25183744]),
+        (48, 1536, 7168, 256, [393216, 24576, 19496960, 16, 786432, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 1536, 7168, 1024, [1572864, 98304, 77987840, 16, 3145728, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 1536, 7168, 2048, [3145728, 196608, 155975680, 16, 6291456, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 1536, 7168, 2752, [4227072, 264192, 209592320, 16, 8454144, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 1536, 7168, 4096, [6291456, 393216, 311951360, 16, 12582912, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (48, 1536, 3584, 256, [393216, 24576, 9748480, 16, 786432, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 1536, 3584, 1024, [1572864, 98304, 38993920, 16, 3145728, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 1536, 3584, 2048, [3145728, 196608, 77987840, 16, 6291456, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 1536, 3584, 2752, [4227072, 264192, 104796160, 16, 8454144, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 1536, 3584, 4096, [6291456, 393216, 155975680, 16, 12582912, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (48, 1536, 1792, 256, [393216, 24576, 4874240, 16, 786432, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 1536, 1792, 1024, [1572864, 98304, 19496960, 16, 3145728, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 1536, 1792, 2048, [3145728, 196608, 38993920, 16, 6291456, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 1536, 1792, 2752, [4227072, 264192, 52398080, 16, 8454144, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 1536, 1792, 4096, [6291456, 393216, 77987840, 16, 12582912, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (48, 1536, 1024, 256, [393216, 24576, 2785280, 16, 786432, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 1536, 1024, 1024, [1572864, 98304, 11141120, 16, 3145728, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 1536, 1024, 2048, [3145728, 196608, 22282240, 16, 6291456, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 1536, 1024, 2752, [4227072, 264192, 29941760, 16, 8454144, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 1536, 1024, 4096, [6291456, 393216, 44564480, 16, 12582912, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (48, 1536, 896, 256, [393216, 24576, 2457600, 16, 786432, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 1536, 896, 1024, [1572864, 98304, 9830400, 16, 3145728, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 1536, 896, 2048, [3145728, 196608, 19660800, 16, 6291456, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 1536, 896, 2752, [4227072, 264192, 26419200, 16, 8454144, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 1536, 896, 4096, [6291456, 393216, 39321600, 16, 12582912, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (188, 768, 4096, 256, [196608, 12288, 11141120, 16, 786432, 139264, 2176, 4, 2052, 2048, 16, 16, 788992]),
+        (188, 768, 4096, 1024, [786432, 49152, 44564480, 16, 3145728, 169984, 2656, 4, 2052, 2048, 16, 16, 3151360]),
+        (188, 768, 4096, 2048, [1572864, 98304, 89128960, 16, 6291456, 210944, 3296, 4, 2052, 2048, 16, 16, 6301184]),
+        (188, 768, 4096, 2752, [2113536, 132096, 119767040, 16, 8454144, 292864, 4576, 4, 2052, 2048, 16, 16, 8466688]),
+        (188, 768, 4096, 4096, [3145728, 196608, 178257920, 16, 12582912, 292864, 4576, 4, 2052, 2048, 16, 16, 12600832]),
+        (188, 768, 2048, 256, [196608, 12288, 5570560, 16, 786432, 139264, 2176, 4, 2052, 2048, 16, 16, 788992]),
+        (188, 768, 2048, 1024, [786432, 49152, 22282240, 16, 3145728, 169984, 2656, 4, 2052, 2048, 16, 16, 3151360]),
+        (188, 768, 2048, 2048, [1572864, 98304, 44564480, 16, 6291456, 210944, 3296, 4, 2052, 2048, 16, 16, 6301184]),
+        (188, 768, 2048, 2752, [2113536, 132096, 59883520, 16, 8454144, 292864, 4576, 4, 2052, 2048, 16, 16, 8466688]),
+        (188, 768, 2048, 4096, [3145728, 196608, 89128960, 16, 12582912, 292864, 4576, 4, 2052, 2048, 16, 16, 12600832]),
+        (48, 768, 4096, 256, [196608, 12288, 11141120, 16, 393216, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 768, 4096, 1024, [786432, 49152, 44564480, 16, 1572864, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 768, 4096, 2048, [1572864, 98304, 89128960, 16, 3145728, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 768, 4096, 2752, [2113536, 132096, 119767040, 16, 4227072, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 768, 4096, 4096, [3145728, 196608, 178257920, 16, 6291456, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (48, 768, 2048, 256, [196608, 12288, 5570560, 16, 393216, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 768, 2048, 1024, [786432, 49152, 22282240, 16, 1572864, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 768, 2048, 2048, [1572864, 98304, 44564480, 16, 3145728, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 768, 2048, 2752, [2113536, 132096, 59883520, 16, 4227072, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 768, 2048, 4096, [3145728, 196608, 89128960, 16, 6291456, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (48, 768, 1024, 256, [196608, 12288, 2785280, 16, 393216, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 768, 1024, 1024, [786432, 49152, 11141120, 16, 1572864, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 768, 1024, 2048, [1572864, 98304, 22282240, 16, 3145728, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 768, 1024, 2752, [2113536, 132096, 29941760, 16, 4227072, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 768, 1024, 4096, [3145728, 196608, 44564480, 16, 6291456, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+        (48, 768, 512, 256, [196608, 12288, 1392640, 16, 393216, 139264, 2176, 4, 2052, 2048, 16, 16, 526848]),
+        (48, 768, 512, 1024, [786432, 49152, 5570560, 16, 1572864, 169984, 2656, 4, 2052, 2048, 16, 16, 2102784]),
+        (48, 768, 512, 2048, [1572864, 98304, 11141120, 16, 3145728, 210944, 3296, 4, 2052, 2048, 16, 16, 4204032]),
+        (48, 768, 512, 2752, [2113536, 132096, 14970880, 16, 4227072, 292864, 4576, 4, 2052, 2048, 16, 16, 5648640]),
+        (48, 768, 512, 4096, [3145728, 196608, 22282240, 16, 6291456, 292864, 4576, 4, 2052, 2048, 16, 16, 8406528]),
+    ];
+
+    const A8_PREFILL_BUFFERS: [(&str, &str); 13] = [
+        ("rotation_gate", "torch.float16"), ("fc1", "torch.float16"), ("activated", "torch.float16"),
+        ("fc2", "torch.float16"), ("output", ""), ("packed_route_indices", "torch.int32"),
+        ("block_expert_ids", "torch.int32"), ("packed_route_count", "torch.int32"), ("expert_offsets", "torch.int32"),
+        ("expert_counts", "torch.int32"), ("fc1_scratch", "torch.float32"), ("fc2_scratch", "torch.float32"),
+        ("workspace", "torch.int32"),
+    ];
+
+    #[test]
+    fn offline_formula_equals_the_compiled_slot_int8_prefill_buffers() {
+        for (sms, hidden, width, capacity, bytes) in COMPILED_A8_PREFILL {
+            let b = UngatedExl3CapacityBuffers::compute_a8_prefill(hidden, width, 512, 10, u64::from(capacity),
+                sms == SM121_EXL3_AOT_MAX_SMS).unwrap();
+            assert_eq!(
+                [b.rotation_gate, b.fc1, b.activated, b.fc2, b.output, b.packed_route_indices, b.block_expert_ids,
+                    b.packed_route_count, b.expert_offsets, b.expert_counts, b.fc1_scratch, b.fc2_scratch, b.workspace],
+                bytes, "{sms} SMs, hidden {hidden}, width {width}, m{capacity}-a8");
+        }
+        // The private workspace of the widest program: 25 MB on a card, 8.4 MB on a Spark (Flash, 4096 rows).
+        let workspace = |sms, width| COMPILED_A8_PREFILL.iter()
+            .find(|row| (row.0, row.1, row.2, row.3) == (sms, 1536, width, 4096)).expect("a compiled row").4[12];
+        assert_eq!((workspace(188, 7168), workspace(188, 3584), workspace(48, 3584)), (25_183_744, 25_183_744, 8_406_528));
+    }
+
+    /// What `Exl3WorkspaceLayout` allocates for the programs a prefill lane binds under INT8 prefill: the 16-bit (or
+    /// INT8) decode programs up to 128 rows, with the buffers of the offline 16-bit formula, and the compiled INT8
+    /// prefill programs above. The offline workspace of the cards and of a Spark's owner equals it, for Flash and
+    /// Nano, and is smaller than the 16-bit one.
+    #[test]
+    fn int8_prefill_workspace_is_the_layout_of_the_compiled_programs() {
+        use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout};
+        let class_x = cuteafd_loader_io::formats::fitq2::slots::SlotClass::X.menu();
+        let backend = super::super::weights::RoutedBackend::Exl3 {
+            codebook: cuteafd_loader_io::Exl3Codebook::FitqF32,
+            tiers: class_x.to_vec(),
+        };
+        let manifest = |capacity: u32, buffers: Vec<(&str, &str, &str, u64)>| {
+            let buffers: serde_json::Map<String, serde_json::Value> = buffers.into_iter().map(|(name, dtype, owner, bytes)| {
+                (name.to_owned(), serde_json::json!({"bytes": bytes, "dtype": dtype, "allocation": owner,
+                    "zero_on_create": name == "workspace"}))
+            }).collect();
+            serde_json::json!({"capacity": capacity, "buffers": buffers, "trellis_lut": {"bytes": 4096}, "fitq2_slots": true})
+        };
+        for (params, hidden) in [(flash_params_json(), 1536u64), (crate::plan::families::nemochonk::tests::nano_params_json(), 768)] {
+            let cfg = NemoChonkConfig::from_params(&params).unwrap();
+            let geometry = crate::placement::families::nemochonk::geometry(&cfg);
+            let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+            let whole = cfg.moe.expert_hidden_dim as u64;
+            for (sms, width) in [(188u64, whole), (188, whole / 2), (48, whole), (48, whole / 2), (48, whole / 4), (48, whole / 8)] {
+                let spark = sms == SM121_EXL3_AOT_MAX_SMS;
+                let (output, element) = if spark { ("torch.bfloat16", 2) } else { ("torch.float32", 4) };
+                for decode in [fitq_decode::Policy::Exact, fitq_decode::Policy::Int8] {
+                    for rows in [256usize, 2752, 4096] {
+                        let label = format!("hidden {hidden}, {sms} SMs, width {width}, {rows} rows, {decode:?} decode");
+                        let programs = fitq_decode::RoutedPrograms { prefill: fitq_decode::Policy::Int8, decode, c6_decode: false };
+                        let capacities = programs.capacities(ladder, rows).unwrap();
+                        assert!(capacities.iter().any(|&capacity| capacity > 128), "{label}");
+                        let manifests: Vec<_> = capacities.iter().map(|&capacity| {
+                            if capacity > 128 {
+                                let bytes = COMPILED_A8_PREFILL.iter()
+                                    .find(|row| (row.0, row.1, row.2, row.3) == (sms, hidden, width, capacity))
+                                    .unwrap_or_else(|| panic!("{label}: no compiled m{capacity}-a8")).4;
+                                let mut buffers: Vec<_> = A8_PREFILL_BUFFERS.iter().zip(bytes)
+                                    .map(|(&(name, dtype), bytes)| (name, if name == "output" { output } else { dtype }, name, bytes))
+                                    .collect();
+                                buffers.push(("rotation_up", "torch.float16", "rotation_gate", bytes[0]));
+                                manifest(capacity, buffers)
+                            } else {
+                                let block = if spark { spark_exl3_route_block(capacity) } else { rtx_exl3_route_block(capacity, Exl3Recipe::Slots) };
+                                let b = UngatedExl3CapacityBuffers::compute(hidden, width, 512, 10, u64::from(capacity), block, sms, element).unwrap();
+                                manifest(capacity, vec![
+                                    ("rotation_gate", "torch.float16", "rotation_gate", b.rotation_gate),
+                                    ("rotation_up", "torch.float16", "rotation_gate", b.rotation_gate),
+                                    ("fc2", "torch.float16", "rotation_gate", b.rotation_gate),
+                                    ("fc1", "torch.float16", "fc1", b.fc1), ("activated", "torch.float16", "activated", b.activated),
+                                    ("output", output, "output", b.output),
+                                    ("packed_route_indices", "torch.int32", "packed_route_indices", b.packed_route_indices),
+                                    ("block_expert_ids", "torch.int32", "block_expert_ids", b.block_expert_ids),
+                                    ("packed_route_count", "torch.int32", "packed_route_count", b.packed_route_count),
+                                    ("expert_offsets", "torch.int32", "expert_offsets", b.expert_offsets),
+                                    ("expert_counts", "torch.int32", "expert_counts", b.expert_counts),
+                                    ("fc1_scratch", "torch.float32", "fc1_scratch", b.fc1_scratch),
+                                    ("fc2_scratch", "torch.float32", "fc2_scratch", b.fc2_scratch),
+                                    ("workspace", "torch.int32", "workspace", b.workspace),
+                                ])
+                            }
+                        }).collect();
+                        let layout = Exl3WorkspaceLayout::from_manifests(&manifests, false, Exl3Epilogue::Sum).unwrap().bytes().unwrap();
+                        let scratch = |programs: fitq_decode::RoutedPrograms| ungated_exl3_scratch_bytes(&cfg, width, &capacities,
+                            sms, element, Exl3Recipe::Slots, programs.prefill,
+                            |capacity| if spark { spark_exl3_route_block(capacity) } else { rtx_exl3_route_block(capacity, Exl3Recipe::Slots) }).unwrap();
+                        assert_eq!(scratch(programs), layout, "{label}");
+                        let exact = scratch(fitq_decode::RoutedPrograms { prefill: fitq_decode::Policy::Exact, ..programs });
+                        assert!(layout < exact, "{label}: {layout} >= {exact}");
+                        if !spark {
+                            let parts = rtx_exl3_workspace_parts_for_backend(&cfg, width, rows as u64, &backend, programs).unwrap();
+                            assert_eq!((parts.scratch, parts.output), (layout, rows as u64 * hidden * 4), "{label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

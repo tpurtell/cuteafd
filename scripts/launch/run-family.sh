@@ -3177,6 +3177,9 @@ release_reject_kv_kinds "$family" "$checkpoint_family"
 [[ "$family" != qwen4_moe ]] || release_kv_cache qwen4_draft_kv DRAFT_KV_CACHE
 # The rings of Ling-3.3's drafter: checked with or without one, sent to the plan and the server only with one.
 [[ "$family" != ling33 ]] || release_kv_cache ling_draft_kv DRAFT_KV_CACHE
+# The rings of LFM3's drafter: checked with or without one; a value that is set goes to the plan and the server
+# with one. Unset, neither is told anything and both keep FP8.
+[[ "$family" != lfm3 ]] || release_kv_cache lfm3_draft_kv DRAFT_KV_CACHE
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
   for key in CHAT_TEMPLATE_FROM EXPERT_INPUT RTX_EXPERT_PEER PREFILL_BATCH_TOKENS; do
@@ -3644,6 +3647,7 @@ if [[ "$family" == glm54 && ( -z "$speculator" || "$speculator" == auto ) ]]; th
   speculator=dflash2
   echo "note: GLM-5.4 drafts with DFlash2 (Inferact/GLM-5.4-DFlash2); SPECULATOR=off disables it" >&2
 fi
+# LFM3 drafts only when asked (SPECULATOR=dflash2, one RTX); auto stays off until its card run is judged (#1531).
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
 # Ling-3.2-flash resolves SPECULATOR=auto after coordinator GPUs are known:
 # 1 RTX defaults to native MTP when layer-N eh_proj weights exist (#516);
@@ -3670,6 +3674,7 @@ default_drafter=""
 [[ "$family" != muse_spark ]] || default_drafter=nvidia/Muse-Spark-Open-816B-A42B-DFlash2
 [[ "$family" != muse_glimmer ]] || default_drafter=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
 [[ "$family" != inkling2_mini ]] || default_drafter=incoai/Inkling-2-Mini-DFlash2
+[[ "$family" != lfm3 ]] || default_drafter=LiquidAI/LFM3-1.7B-DFlash2
 [[ "$family" != glm54 ]] || default_drafter=Inferact/GLM-5.4-DFlash2
 [[ "$family" != qwen4_moe ]] || default_drafter=RadixArk/Qwen4-35B-A3B-Dflash2
 [[ "$family:$speculator" != ergo:dspark ]] || default_drafter=Amazon-FMR/Ergo-dspark
@@ -3719,7 +3724,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|ling33:dspark|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm54:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|muse_glimmer:dflash2|deepseek_v4:dspark) ;;
+  *:off|ling33:dspark|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm54:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|muse_glimmer:dflash2|deepseek_v4:dspark|lfm3:dflash2) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -3806,6 +3811,9 @@ fi
 generic_gpu_indices=("${RELEASE_COORDINATOR_GPU_INDICES[@]:0:${#coordinator_uuids[@]}}")
 generic_gpu_csv="$(IFS=,; echo "${generic_gpu_indices[*]}")"
 plan_rtx=${#coordinator_uuids[@]}
+if [[ "$family:$speculator" == lfm3:dflash2 ]] && ((plan_rtx != 1)); then
+  release_die "SPECULATOR=dflash2 serves LFM3 from one RTX: on two, the tied embedding and output head are split by vocabulary rows between the cards, and the drafter reads both whole on its own card. Use one RTX, or SPECULATOR=off on two"
+fi
 
 # With the coordinator cards resolved: Qwen4 MoE's qualified 0-Spark layouts (one or two RTX coordinators,
 # no Spark experts) default to their fastest drafter by delivered tokens, the external DFlash2 (#551, #788;
@@ -4028,6 +4036,9 @@ case "$speculator" in
       fi
       if [[ -z "$draft_revision" && $family == inkling2_mini && $drafter == incoai/Inkling-2-Mini-DFlash2 ]]; then
         draft_revision=4f9088ea66c21f2b99ed657d1941c306b03e84d2
+      fi
+      if [[ -z "$draft_revision" && $family == lfm3 && $drafter == LiquidAI/LFM3-1.7B-DFlash2 ]]; then
+        draft_revision=2e5428869729d8afd7824b06d88c531d06593a92
       fi
       if [[ -z "$draft_revision" && $family == glm54 && $drafter == Inferact/GLM-5.4-DFlash2 ]]; then
         draft_revision=428b793910c9be5b32fe2113d88fd7c65943a44d
@@ -4547,6 +4558,14 @@ if [[ $serve != serve-dsv4 ]]; then
       esac
       [[ -z "$(get DRAFT_CONTEXT_SLOTS)" ]] || family_args+=(--draft-context-slots "$(get DRAFT_CONTEXT_SLOTS)")
       [[ -z "$(get DRAFT_SEQUENCES)" ]] || family_args+=(--draft-sequences "$(get DRAFT_SEQUENCES)")
+    elif [[ $family == lfm3 ]]; then
+      case "$(get SPECULATOR_FP8 auto)" in
+        auto) ;; # The engine default: FP8 at load.
+        on) family_args+=(--draft-fp8 true) ;;
+        off) family_args+=(--draft-fp8 false) ;;
+        *) release_die "LFM3 SPECULATOR_FP8 must be auto, on or off" ;;
+      esac
+      [[ -z "$(get DRAFT_KV_CACHE)" ]] || family_args+=(--draft-kv-cache "$lfm3_draft_kv")
     elif [[ "$(get SPECULATOR_FP8 on)" == off ]]; then
       family_args+=(--draft-fp8 false)
     fi
@@ -4597,6 +4616,9 @@ if [[ "$family" == muse_glimmer ]]; then
 fi
 if [[ "$family" == lfm3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "LFM3 supports one decode lane"
+  if [[ "$speculator" != dflash2 && -n "$(get DRAFT_KV_CACHE)" ]]; then
+    echo "note: DRAFT_KV_CACHE=$lfm3_draft_kv is ignored with SPECULATOR=off" >&2
+  fi
 fi
 if [[ "$family" == ling3 || "$family" == ling33 ]]; then
   [[ "$attention_placement" != layers || "$head_split" == 1 ]] ||
@@ -4914,8 +4936,9 @@ audio_encoder_hash=""
   if [[ "$family" == kimi_k3 && ( "$speculator" == dflash2 || "$speculator" == dspark ) ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
   fi
-  if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == muse_glimmer:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 ]]; then
+  if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == muse_glimmer:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 || "$family:$speculator" == lfm3:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
+    [[ "$family" != lfm3 || -z "$(get DRAFT_KV_CACHE)" ]] || plan_draft_args+=(--draft-kv-cache "$lfm3_draft_kv")
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")

@@ -5,8 +5,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_io::formats::exl3_storage::{
-    tier_tag, Exl3Codebook, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS,
-    FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6, FITQ_DENSE_WIDTHS,
+    tier_tag, Exl3Codebook, FITQ_DENSE_WIDTHS,
 };
 use cuteafd_loader_placement::{
     families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view_sparse,
@@ -48,20 +47,8 @@ pub use placement::{header_inventory, header_inventory_for};
 pub struct NemoChonk;
 pub static NEMOCHONK: NemoChonk = NemoChonk;
 
-/// Ordered decoder pairs for NemoChonk FITQ and EXL3 packages.
+/// Ordered decoder pairs of NemoChonk's MCG and MUL1 packages.
 pub const NEMOCHONK_EXL3_PREFERRED_TIERS: &[usize] = &[
-    FITQ_Q3K2P5, FITQ_Q2K3P5,
-    4, FITQ_Q4K6,
-    FITQ_FQ2, FITQ_FQ3,
-    FITQ_FQ2, FITQ_Q3K2P5,
-    FITQ_Q3K2P5, FITQ_FQ3,
-    FITQ_FQ3, FITQ_Q2K3P5,
-    FITQ_FQ3, 4,
-    FITQ_Q2K3P5, 4,
-    FITQ_Q2K3P5, FITQ_Q3K4P5,
-    4, FITQ_Q3K4P5,
-    4, FITQ_Q3K5,
-    FITQ_Q3K4P5, FITQ_Q3K5,
     2, 3,
     4, 5,
     5, 6,
@@ -924,7 +911,7 @@ impl FamilyModel for Model {
             let tiers = if !self.exl3_tiers.is_empty() {
                 self.exl3_tiers.as_slice()
             } else {
-                &FITQ_Q3K2P5_Q2K3P5_TIERS[..]
+                cuteafd_loader_io::formats::fitq2::slots::SlotClass::M.menu()
             };
             let package = spark_exl3_package_key(&self.cfg, codebook, tiers)?;
             let intermediate = self.cfg.moe.expert_hidden_dim;
@@ -1210,7 +1197,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 prefill refused: {err}"),
-                        how: "NemoChonk ungated clamped_relu2 FITQ 2.0 routed experts and dense core run A16 only; set EXL3_PREFILL=auto or exact.".into(),
+                        how: "Set EXL3_PREFILL=auto, EXL3_PREFILL=rtx:int8 (routed experts on RTX and Sparks; the package needs a8_block_size 128) or EXL3_PREFILL=exact. The dense core prefills at 16 bits.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));
@@ -1255,7 +1242,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 decode refused: {err}"),
-                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (paired routed experts on RTX and Sparks, DECODE_ROWS<=128), EXL3_DECODE=int8 (both, paired, DECODE_ROWS<=128), or EXL3_DECODE=exact.".into(),
+                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (routed experts on RTX and Sparks, DECODE_ROWS<=128), EXL3_DECODE=int8 (both, DECODE_ROWS<=128), or EXL3_DECODE=exact.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));
@@ -1341,7 +1328,7 @@ impl Family for NemoChonk {
                     decode_rows: outcome.decode_rows,
                     prefill_rows: outcome.prefill_rows,
                     prefill_waves: outcome.prefill_waves,
-                    fitq_prefill: effective_prefill,
+                    fitq_prefill: outcome.fitq_prefill,
                     fitq_decode: effective_decode,
                 },
             ),

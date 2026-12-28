@@ -20,8 +20,6 @@ pub struct V41Exl3Info {
     pub bits: [u32; 4],
     pub core_pointers: usize,
     pub core_scalars: usize,
-    /// Both zero for a core that finalizes the top-k sum itself (SM121 FITQ WS
-    /// A16, `fitq_ws_a16_fused_sum`): its module has no `cuteafd_exl3_sum`.
     pub sum_pointers: usize,
     pub sum_scalars: usize,
     /// A FITQ 2.0 slot-class binary (`native_info_version` 4, #1053): no concrete tiers
@@ -49,25 +47,18 @@ pub const SLOT_NATIVE_INFO_VERSION: u32 = 4;
 /// Codes a slot menu has bits for (word 12).
 pub const SLOT_MENU_CODES: usize = 15;
 
-/// Whether a binary's class (word 11) can have this code menu (word 12): only class X, the last one, decodes fq5p5.
+/// Whether a binary's class (word 11: M is 2, X is 4) can have this code menu (word 12): only class X decodes fq5p5.
 /// The loader's class tables are tested against this rule, and the engine compares the exact menu with the manifest.
 pub const fn slot_class_fits_menu(class_id: u32, menu_mask: u32) -> bool {
+    const M: u32 = 2;
     const X: u32 = 4;
     const FQ5P5: u32 = 1 << 13;
-    class_id >= 1 && class_id <= X && menu_mask != 0 && menu_mask >> SLOT_MENU_CODES == 0
+    (class_id == M || class_id == X) && menu_mask != 0 && menu_mask >> SLOT_MENU_CODES == 0
         && (class_id == X) == (menu_mask & FQ5P5 != 0)
 }
 
-/// Ordered FITQ 2.0 decoder pairs recorded by the native exporter.
-pub const FITQ_ROUTED_PAIRS: &[[usize; 2]] = &[
-    [2020, 2030], [2020, 10325], [10325, 2030], [2030, 10235], [2030, 4],
-    [10325, 10235], [10235, 4], [10235, 10345], [4, 10345], [4, 1035], [10345, 1035], [4, 1046],
-];
-
-/// MUL1 K2.5/K3 and FITQ are the only pairs with keys outside K2..K6.
-fn code_key_tiers() -> impl Iterator<Item = [u32; 2]> {
-    std::iter::once([25, 3]).chain(FITQ_ROUTED_PAIRS.iter().map(|pair| pair.map(|key| key as u32)))
-}
+/// MUL1 K2.5/K3 is the only two-tier pair with a key outside K2..K6. FITQ 2.0 runs on slot binaries.
+const CODE_KEY_TIERS: [u32; 2] = [25, 3];
 
 /// Rank shard widths an EXL3 export may carry for `geometry`: whole H128
 /// rotation blocks of the intermediate split over the published rank counts,
@@ -86,11 +77,6 @@ pub fn exl3_shard_widths(geometry: cuteafd_core::ExpertGeometry) -> Vec<u32> {
 }
 
 impl V41Exl3Info {
-    /// A core that finalizes the exact top-k sum itself ships no sum object.
-    pub fn fused_sum(&self) -> bool {
-        self.sum_pointers == 0 && self.sum_scalars == 0
-    }
-
     #[cfg(test)]
     fn from_words(words: [u32; 16]) -> Result<Self> {
         Self::from_words_for_geometry(words, cuteafd_core::expert_geometry())
@@ -115,7 +101,7 @@ impl V41Exl3Info {
         let tier_count = words[6] as usize;
         let bits: [u32; 4] = words[11..15].try_into().unwrap();
         ensure!(
-            (bits[..tier_count].iter().all(|bit| (2..=6).contains(bit)) || code_key_tiers().any(|pair| bits[..tier_count] == pair))
+            (bits[..tier_count].iter().all(|bit| (2..=6).contains(bit)) || bits[..tier_count] == CODE_KEY_TIERS)
                 && bits[tier_count..].iter().all(|bit| *bit == 0)
                 && bits[..tier_count]
                     .iter()
@@ -123,12 +109,7 @@ impl V41Exl3Info {
                     .all(|(i, bit)| !bits[..i].contains(bit)),
             "invalid EXL3 native tier bits"
         );
-        // A fused-sum core has no sum entry: both sum counts are zero together.
-        ensure!(
-            words[7..9].iter().all(|count| *count > 0 && *count <= 64)
-                && (words[9..11] == [0, 0] || words[9..11].iter().all(|count| *count > 0 && *count <= 64)),
-            "invalid EXL3 pointer/scalar ABI"
-        );
+        ensure!(words[7..11].iter().all(|count| *count > 0 && *count <= 64), "invalid EXL3 pointer/scalar ABI");
         Ok(Self {
             version: words[0],
             output_element_bytes: words[15] as usize,
@@ -208,8 +189,7 @@ pub struct V41Exl3Kernel {
     context: NonNull<c_void>,
     info: V41Exl3Info,
     core: Launch,
-    /// Absent exactly when the core finalizes the top-k sum (`sum_pointers == 0`).
-    sum: Option<Launch>,
+    sum: Launch,
     header_sum: Option<HeaderSum>,
     header_core: Option<HeaderCore>,
     destroy: Destroy,
@@ -248,13 +228,7 @@ impl V41Exl3Kernel {
         let mut words = [0; 16];
         ensure!(query(words.as_mut_ptr(), 16) == 0, "EXL3 native info query failed");
         let info = V41Exl3Info::from_words_for_geometry(words, geometry)?;
-        let sum = if info.fused_sum() {
-            ensure!(library.get::<Launch>(b"cuteafd_exl3_sum").is_err(),
-                "EXL3 fused-sum module exports a top-k sum entry");
-            None
-        } else {
-            Some(*library.get::<Launch>(b"cuteafd_exl3_sum")?)
-        };
+        let sum = *library.get::<Launch>(b"cuteafd_exl3_sum")?;
         let header_sum = library.get::<HeaderSum>(b"cuteafd_exl3_sum_header_cap").ok().map(|s| *s);
         if header_sum.is_some() {
             ensure!(info.hidden == 1536 && matches!(info.intermediate, 768 | 1536)
@@ -290,11 +264,6 @@ impl V41Exl3Kernel {
 
     pub fn info(&self) -> V41Exl3Info {
         self.info
-    }
-
-    /// The core writes the token output itself; `launch_sum` is refused.
-    pub fn fused_sum(&self) -> bool {
-        self.sum.is_none()
     }
 
     /// # Safety
@@ -431,12 +400,11 @@ impl V41Exl3Kernel {
         scalars: &[i32],
         stream: *mut c_void,
     ) -> Result<()> {
-        let sum = self.sum.context("EXL3 fused-sum module has no top-k sum launch")?;
         ensure!(
             pointers.len() == self.info.sum_pointers && scalars.len() == self.info.sum_scalars,
             "EXL3 sum argument count mismatch"
         );
-        let status = sum(
+        let status = (self.sum)(
             self.context.as_ptr(),
             pointers.as_ptr(),
             scalars.as_ptr(),
@@ -609,12 +577,12 @@ mod info_tests {
     /// version in place of concrete tiers, and always ships its separate top-k sum.
     #[test]
     fn slot_native_info_carries_class_menu_and_tile_order() {
-        let base = [4u32, 2048, 512, 256, 8, 8, 4, 44, 20, 6, 3, 1, 0xff, 1, 1, 4];
+        let base = [4u32, 2048, 512, 256, 8, 8, 4, 44, 20, 6, 3, 2, 0x3ff, 1, 1, 4];
         let info = V41Exl3Info::from_words_for_geometry(base, cuteafd_core::ExpertGeometry::QWEN4_MOE).unwrap();
         assert_eq!((info.tier_count, info.bits), (0, [0; 4]));
-        assert_eq!(info.slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 1, menu_mask: 0xff, tile_order: 1,
+        assert_eq!(info.slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 2, menu_mask: 0x3ff, tile_order: 1,
             abi_version: 1 }));
-        for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 4), (11, 5), (12, 0), (12, 1 << 15), (12, 0x20ff), (13, 2), (14, 0), (14, 2),
+        for (word, bad) in [(6, 2), (6, 3), (11, 0), (11, 1), (11, 3), (11, 4), (11, 5), (12, 0), (12, 1 << 15), (12, 0x23ff), (13, 2), (14, 0), (14, 2),
             (9, 0), (10, 0), (15, 8)] {
             let mut words = base;
             words[word] = bad;
@@ -626,13 +594,13 @@ mod info_tests {
         let read = |words| V41Exl3Info::from_words_for_geometry(words, cuteafd_core::ExpertGeometry::HY4_FLASH);
         assert_eq!(read(x).unwrap().slots, Some(V41Exl3SlotInfo { slot_count: 4, class_id: 4, menu_mask: 0x7fff,
             tile_order: 0, abi_version: 1 }));
-        for (word, bad) in [(11, 3), (11, 5), (12, 0x5fff)] {
+        for (word, bad) in [(11, 2), (11, 3), (11, 5), (12, 0x5fff)] {
             let mut words = x;
             words[word] = bad;
             assert!(read(words).is_err(), "word {word} = {bad}");
         }
         // Version 2 and 3 objects never take slot fields.
-        let legacy = V41Exl3Info::from_words_for_geometry([2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, 2020, 2030, 0, 0, 2],
+        let legacy = V41Exl3Info::from_words_for_geometry([2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, 4, 5, 0, 0, 2],
             cuteafd_core::ExpertGeometry::QWEN4_MOE).unwrap();
         assert!(legacy.slots.is_none());
     }
@@ -670,35 +638,28 @@ mod info_tests {
         }
     }
 
-    /// MUL1 K2.5 and FITQ packages name their tiers by code key (#796): exactly the exporter's ordered pairs
-    /// load, and a key in any other pair or order is refused.
+    /// The MUL1 K2.5 package names its tiers by code key (#796): exactly the exporter's ordered pair loads, and a
+    /// key in any other pair or order is refused, as is a FITQ 2.0 code: those come with slot records only.
     #[test]
-    fn native_info_accepts_exactly_the_fitq_code_key_tiers() {
+    fn native_info_accepts_exactly_the_code_key_tiers() {
         let read = |pair: [u32; 2]| V41Exl3Info::from_words_for_geometry(
             [2, 2048, 512, 256, 16, 8, 2, 44, 18, 7, 3, pair[0], pair[1], 0, 0, 2], cuteafd_core::ExpertGeometry::QWEN4_MOE);
-        for pair in code_key_tiers().chain([[2, 3], [4, 6]]) {
+        for pair in [CODE_KEY_TIERS, [2, 3], [4, 6]] {
             assert_eq!(read(pair).unwrap().bits, [pair[0], pair[1], 0, 0]);
         }
-        for pair in [[2030, 2020], [2020, 4], [2020, 2020], [10235, 10325], [1046, 4], [3, 25], [25, 2], [25, 25], [1032, 1033], [1022, 1023], [1033, 1032], [1032, 1032], [1032, 1023], [1022, 1033], [1032, 3], [2, 1033],
+        for pair in [[2020, 2030], [4, 1046], [2030, 2020], [2020, 4], [2020, 2020], [10235, 10325], [1046, 4], [3, 25], [25, 2], [25, 25], [1032, 1033], [1022, 1023], [1033, 1032], [1032, 1032], [1032, 1023], [1022, 1033], [1032, 3], [2, 1033],
             [1012, 1013], [1034, 1035], [1, 2], [6, 7], [0, 0]] {
             assert!(read(pair).unwrap_err().to_string().contains("tier bits"), "{pair:?}");
         }
     }
 
     /// Every tier pair outside K2..K6 that the exporter or the packager names (`*_BITS`) is one this loader
-    /// takes, and the reverse: a new pair there fails here until `code_key_tiers()` has it (#802). The
-    /// exporter exempts only the FITQ and mul1_k2p5 pairs from its own K2..K6 rule; another exemption fails too.
+    /// takes, and the reverse: a new pair there fails here until `CODE_KEY_TIERS` has it (#802). The
+    /// exporter exempts only the mul1_k2p5 pair from its own K2..K6 rule; another exemption fails too.
     #[test]
     fn code_key_tiers_are_the_exporters() {
         let aot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot");
-        let expected: std::collections::BTreeSet<_> = code_key_tiers().collect();
-        assert_eq!(expected.len(), FITQ_ROUTED_PAIRS.len() + 1);
-        let tiers = std::process::Command::new("python3")
-            .current_dir(aot.join("../lib"))
-            .args(["-B", "-c", "import json, _fitq_aot as t; print(json.dumps(list(t.FITQ_NATIVE_TAGS) + list(t.FITQ_Q_BITS)))"])
-            .output().unwrap();
-        assert!(tiers.status.success(), "{}", String::from_utf8_lossy(&tiers.stderr));
-        let common: Vec<[u32; 2]> = serde_json::from_slice(&tiers.stdout).unwrap();
+        let expected = std::collections::BTreeSet::from([CODE_KEY_TIERS]);
         for file in ["export_b12x_exl3_aot.py", "package_exl3_aot.py"] {
             let source = std::fs::read_to_string(aot.join(file)).unwrap();
             let constants: Vec<(&str, &str)> = source.lines().filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
@@ -706,8 +667,7 @@ mod info_tests {
             let number = |text: &str| text.parse::<u32>().ok().or_else(|| constants.iter()
                 .find(|(name, _)| *name == text).and_then(|(_, value)| value.parse().ok()))
                 .unwrap_or_else(|| panic!("{file}: cannot read the tier {text:?}"));
-            assert!(source.contains("from _fitq_aot import"));
-            let mut keyed = common.iter().copied().collect::<std::collections::BTreeSet<_>>();
+            let mut keyed = std::collections::BTreeSet::new();
             for (name, value) in constants.iter().filter(|(name, _)| name.ends_with("_BITS")) {
                 let pairs: Vec<Vec<u32>> = value.split('[').skip(1)
                     .map(|rest| rest.split(']').next().unwrap().split(',').map(|text| number(text.trim())).collect()).collect();
@@ -717,12 +677,12 @@ mod info_tests {
                     if !pair.iter().all(|bits| (2..=6).contains(bits)) { keyed.insert(pair); }
                 }
             }
-            assert_eq!(keyed, expected, "{file}: code-key tiers differ from this loader's code_key_tiers()");
+            assert_eq!(keyed, expected, "{file}: code-key tiers differ from this loader's CODE_KEY_TIERS");
         }
         let exporter = std::fs::read_to_string(aot.join("export_b12x_exl3_aot.py")).unwrap();
         let compact: String = exporter.split_whitespace().collect();
-        assert_eq!(compact.matches("(not(fitq_qorfitq_k4ormul1_k2p5)andany(bnotinrange(2,7)forbinbits))").count(), 1,
-            "the exporter's exemptions from K2..K6 changed: check code_key_tiers(), then update this test");
+        assert_eq!(compact.matches("(notmul1_k2p5andany(bnotinrange(2,7)forbinbits))").count(), 1,
+            "the exporter's exemptions from K2..K6 changed: check CODE_KEY_TIERS, then update this test");
     }
 
     /// Loads real coordinator exports, not written-out words (#802: every Q package was refused here, and no
@@ -838,18 +798,13 @@ mod info_tests {
     }
 
     #[test]
-    fn fused_sum_cores_report_zero_sum_slots_together() {
-        let separate = [2, 4096, 1024, 288, 256, 8, 2, 46, 13, 6, 3, 4, 6, 0, 0, 2];
+    fn native_info_refuses_a_zero_argument_count() {
+        let valid = [2, 4096, 1024, 288, 256, 8, 2, 46, 13, 6, 3, 4, 6, 0, 0, 2];
         let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-        assert!(!V41Exl3Info::from_words_for_geometry(separate, geometry).unwrap().fused_sum());
-        let mut fused = separate;
-        fused[9] = 0;
-        fused[10] = 0;
-        let info = V41Exl3Info::from_words_for_geometry(fused, geometry).unwrap();
-        assert!(info.fused_sum() && info.core_pointers == 46 && info.core_scalars == 13);
-        // One zero sum count alone, or a zero core count, is a broken ABI.
+        let info = V41Exl3Info::from_words_for_geometry(valid, geometry).unwrap();
+        assert!(info.core_pointers == 46 && info.core_scalars == 13 && info.sum_pointers == 6 && info.sum_scalars == 3);
         for (index, value) in [(9, 0), (10, 0), (7, 0), (8, 0)] {
-            let mut words = separate;
+            let mut words = valid;
             words[index] = value;
             assert!(V41Exl3Info::from_words_for_geometry(words, geometry).is_err(), "{index}");
         }

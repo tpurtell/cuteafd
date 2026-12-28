@@ -32,12 +32,14 @@ SM120 programs. Live qualification and release cards are pending.
 The recipes use the original BF16 core, FP8 trunk DSA cache, BF16 draft
 cache. Auto speculation selects three MTP steps when the
 checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
-frontiers. Regular SM120 coordinator builds export NemoChonk's dense-core and
-paired routed INT8 decode programs by default (`nemochonk`, `nemochonk_nano`,
-and `nemochonk_flash` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). At runtime, native
-FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core and paired
-experts on RTX and Sparks. The planner checks both parts separately and explains any
-fallback to 16 bits. Use `EXL3_DECODE=exact` to run both parts at 16 bits.
+frontiers. Regular SM120 coordinator builds export NemoChonk's dense-core
+INT8 decode programs by default (`nemochonk` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`), and the routed INT8
+decode programs of Nano and Flash with them (`nemochonk_nano`, `nemochonk_flash`), as SM121 Spark builds do. At runtime, native
+FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core and for the routed
+experts, on the RTX cards and on Sparks, trunk and MTP drafter. The planner
+checks both parts separately and explains any fallback to 16 bits. Use `EXL3_DECODE=exact` to run both parts at 16 bits.
+The routed INT8 decode programs have not run NemoChonk's experts on hardware yet, so a launch that uses them warns
+until one run on the cards and one on Sparks have passed.
 
 The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
 more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the 2.75-bit
@@ -48,13 +50,24 @@ Sparks and prompts with images take the same path but have not been measured. `P
 
 - `core:int8` selects only the dense core, including the four stacked GDP projections
   and DSA input reuse, on one or two RTX cards with or without Sparks.
-- `rtx:int8` selects only the routed experts on RTX and Sparks. The trunk and active
-  FITQ 2.0 MTP drafter must both use paired packages without `fq5` or `fq5p5` codes.
+- `rtx:int8` selects only the routed experts, on one or two RTX cards with or without Sparks,
+  with a FITQ 2.0 MTP drafter as well.
 - `int8` requires both parts. All three INT8 selections support up to 128 decode rows
   in stripes of at most 64.
 
-The experts prefill at 16 bits by default. With routed INT8 decode and `PREFILL_ROWS=64`,
-the Sparks prefill in INT8, as do RTX cards when `DECODE_ROWS` is at most 64.
+The routed experts of a FITQ 2.0 checkpoint prefill in INT8 under `EXL3_PREFILL=auto`, on the RTX cards and on
+Sparks, when the build has the INT8 prefill programs (`m<capacity>-a8`, for prefill steps above 128 rows) and the
+package has 128-wide activation blocks. Otherwise `auto` prefills at 16 bits; a build with only some of the programs
+is refused. `EXL3_PREFILL=exact` prefills at 16 bits and `EXL3_PREFILL=rtx:int8` asks for INT8 or refuses the launch.
+An INT8 launch does not load the 16-bit prefill programs. The dense core and the MTP drafter prefill at 16 bits, and
+`core:int8` is refused. The planner counts the smaller INT8 workspace (see
+[FITQ INT8 prefill](../options.md#fitq-int8-prefill)). The INT8 prefill programs have not run NemoChonk's experts on
+hardware yet, so a launch that uses them warns until one run on the cards and one on Sparks have passed. With routed
+INT8 decode and `PREFILL_ROWS=64`, every prefill step runs the INT8 decode programs.
+
+At load, an INT8 prefill launch checks each expert layer: every expert must have the same input signs (one `sign_in`
+record for the layer), and the layer's scales must fit the 32-bit sums. A layer that fails stops the start with a
+message that names it; `EXL3_PREFILL=exact` runs such a package.
 
 See [launch options](../options.md#nemochonk-nano) and
 [FITQ INT8 decode](../options.md#fitq-int8-decode).

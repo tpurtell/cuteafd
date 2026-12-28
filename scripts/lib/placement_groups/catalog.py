@@ -25,7 +25,7 @@ FAMILIES = {
     "lfm3": ("lfm3",),
     "ling3": ("ling3", "ling32"),
     "ling33": ("ling33", "ling332", "ling33_post10", "ling33_unclamped", "ling33_clamp10"),
-    "nemochonk": ("nemochonk", "nemochonk_nano"),
+    "nemochonk": ("nemochonk", "nemochonk_nano", "nemochonk_flash"),
 }
 OWNERS = {family: owner for owner, families in FAMILIES.items() for family in families}
 V41 = {"v41-fp8": "V41_FP8_AOT.json", "v41-experts": "V41_EXPERT_AOT.json",

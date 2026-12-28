@@ -47,7 +47,7 @@ def _cmake_fitq_a8_decode_tokens() -> tuple[list[str], list[str]]:
 
 
 def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypatch):
-    """Fail if any FITQ 2.0 family with dense or paired routed INT8 decode programs is omitted from defaults."""
+    """Fail if any FITQ 2.0 family with dense or routed INT8 decode programs is omitted from defaults."""
     dense = _load_dense_exporter(monkeypatch)
     fitq_aot = _load_module("fitq_a8_defaults_registry", ROOT / "python/tools/lib/_fitq_aot.py")
 
@@ -59,7 +59,7 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
     assert dense.FITQ_A8_DECODE_LIVE_CONSUMERS == ("glimmer", "glm54", "ling33")
 
     # 2. native/CMakeLists.txt: default CUTEAFD_FITQ_A8_DECODE must include every dense family and
-    #    every paired routed FITQ INT8 decode geometry, with no supported family left opt-in.
+    #    every routed FITQ INT8 decode geometry that the option gates, with no supported family left opt-in.
     cmake_default, cmake_allowed = _cmake_fitq_a8_decode_tokens()
     assert set(cmake_default) == set(cmake_allowed), (
         f"families with FITQ INT8 decode support missing from CUTEAFD_FITQ_A8_DECODE default: "
@@ -69,15 +69,15 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
         f"dense FITQ INT8 decode families missing from CUTEAFD_FITQ_A8_DECODE default: "
         f"{sorted(set(dense.FITQ_A8_DECODE_DEFAULT_FAMILIES) - set(cmake_default))}"
     )
-    assert set(fitq_aot.FITQ_A8_DECODE_GEOMETRIES) <= set(cmake_default), (
-        f"routed paired FITQ INT8 decode geometries missing from CUTEAFD_FITQ_A8_DECODE default: "
-        f"{sorted(set(fitq_aot.FITQ_A8_DECODE_GEOMETRIES) - set(cmake_default))}"
+    # GLM-5.4 and Ling-3.3 slot packages always hold INT8 decode (native/cmake/shared/exl3.cmake).
+    gated = set(fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["spark"]) - {"glm", *fitq_aot.LING33_EXPERTS}
+    assert gated <= set(cmake_default), (
+        f"routed FITQ INT8 decode geometries missing from CUTEAFD_FITQ_A8_DECODE default: "
+        f"{sorted(gated - set(cmake_default))}"
     )
 
     # 3. The release check runs without a checkout, so it repeats the exporter's lists.
     release = _load_module("fitq_a8_defaults_release_lists", RELEASE_SCOPE)
-    assert release.FITQ_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_A8_DECODE_GEOMETRIES
-    assert release.FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES == fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]
     assert release.FITQ_ROUTED_A8_DECODE_CAPACITIES == fitq_aot.FITQ_A8_DECODE_CAPACITIES
 
 
@@ -181,9 +181,9 @@ printf 'expert=[%s]\\n' "$(eval_line expert "")"
 
 
 @pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("ninja")), reason="requires CMake and Ninja")
-def test_cmake_default_enables_dense_and_paired_routed_a8_decode_and_respects_narrowing(tmp_path: Path):
+def test_cmake_default_enables_dense_and_routed_a8_decode_and_respects_narrowing(tmp_path: Path):
     """Real CMake configure with native/CMakeLists.txt default block enables every dense family
-    and paired routed FITQ packages, while explicit narrowing never leaks other families."""
+    and routed FITQ slot packages, while explicit narrowing never leaks other families."""
     lists_text = CMAKE_LISTS.read_text(encoding="utf-8")
     block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists_text, flags=re.S | re.M)
 
@@ -227,7 +227,9 @@ include("{DSV4_CMAKE}")
     assert argv_narrow[argv_narrow.index("--fitq-a8-decode-families") + 1] == "qwen4moe"
 
     # 2. Routed EXL3 coordinator build with default CUTEAFD_FITQ_A8_DECODE activates --fitq-a8-decode
-    #    on paired glmf, qwen4moe, nemochonk_nano, and nemochonk_flash packages (excluding fq5 pairs).
+    #    on the glmf, qwen4moe and NemoChonk slot packages.
+    fitq_aot = _load_module("fitq_a8_defaults_cmake_tags", ROOT / "python/tools/lib/_fitq_aot.py")
+    tag = fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES["X"]]
     exl3_src = tmp_path / "exl3_default"
     exl3_src.mkdir()
     (exl3_src / "CMakeLists.txt").write_text(f"""
@@ -237,7 +239,7 @@ project(fitq_a8_exl3_default NONE)
 set(CUTEAFD_ENABLE_CUDA ON)
 set(CUTEAFD_CUDA_ARCHITECTURES 120)
 set(CUTEAFD_ENABLE_NEMOCHONK_AOT ON)
-set(CUTEAFD_EXPERT_FAMILIES "qwen4moe:exl3-k4q4k6-fitq;glmf:exl3-k4q4k6-fitq;glmf:exl3-k4q3k5-fitq;nemochonk_nano:exl3-kq3k2p5q2k3p5-fitq;nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq")
+set(CUTEAFD_EXPERT_FAMILIES "qwen4moe:exl3-k{tag}-fitq;glmf:exl3-k{tag}-fitq;nemochonk_nano:exl3-k{tag}-fitq;nemochonk_flash:exl3-k{tag}-fitq")
 set(CUDAToolkit_INCLUDE_DIRS "{ROOT / 'native'}")
 set(Python3_EXECUTABLE python3)
 add_library(CUDA::cudart SHARED IMPORTED)
@@ -251,19 +253,15 @@ include("{EXL3_CMAKE}")
     exl3_build = exl3_src / "build"
     subprocess.run(["cmake", "-S", str(exl3_src), "-B", str(exl3_build), "-G", "Ninja"], check=True, timeout=60)
     stamps = {p.name: p.read_text() for p in exl3_build.glob("exl3_*_config.stamp")}
-    assert {name for name, text in stamps.items() if "|fitq-a8-decode" in text} == {
-        "exl3_qwen4moe_k4q4k6_fitq_config.stamp",
-        "exl3_glmf_k4q4k6_fitq_config.stamp",
-        "exl3_nemochonk_nano_kq3k2p5q2k3p5_fitq_config.stamp",
-        "exl3_nemochonk_flash_kq3k2p5q2k3p5_fitq_config.stamp",
-    }
+    assert len(stamps) == 4
+    assert {name for name, text in stamps.items() if "|fitq-a8-decode" in text} == set(stamps)
 
 
 @pytest.mark.parametrize("arch,counts", [(120, ""), (121, ""), (121, "4"), (121, "6")])
 def test_ling33_expert_cmake_and_release_union(tmp_path, arch, counts):
     registry = _load_module("ling33_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     release = _load_module("ling33_release", RELEASE_SCOPE)
-    tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["H"]]
+    tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["X"]]
     entries = [f"{g}:exl3-k{tag}-fitq" for g in registry.LING33_EXPERTS]
     contracts = release.fitq_slot_packages(ROOT, entries)
     assert set(contracts) == set(entries)
@@ -310,42 +308,24 @@ include("{EXL3_CMAKE}")
             assert "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3" in command
 
 
-def test_release_scope_verifies_published_routed_fitq_a8_decode_variants():
-    """Published coordinator inventory check must fail closed when default FITQ 2.0 INT8 decode variants are missing."""
+def test_release_scope_wants_the_routed_int8_decode_of_every_slot_class():
+    """The coordinator package and the Spark package of every geometry with slot packages, NemoChonk's ungated experts
+    and fq5 and fq5p5 included."""
     release = _load_module("fitq_a8_defaults_release_scope", RELEASE_SCOPE)
-
-    # Paired glmf, nemochonk_nano and nemochonk_flash, and every slot class of qwen4moe, glmf and hy4f, fq5 and fq5p5 included.
     fitq_aot = _load_module("fitq_a8_defaults_slot_menus", ROOT / "python/tools/lib/_fitq_aot.py")
-    slots = [(geometry, name, list(menu)) for geometry in fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["coordinator"]
-             for name, menu in fitq_aot.fitq_slot_classes(geometry).items()]
-    assert "".join(name for geometry, name, _ in slots if geometry in ("glmf", "hy4f")) == "LMHX" * 2
-    for geometry, bits in (("glmf", [4, 1046]), ("nemochonk_nano", [10325, 10235]), ("nemochonk_flash", [10325, 10235]),
-                           *((geometry, bits) for geometry, _, bits in slots)):
-        missing_meta = {
-            "geometry": geometry, "codebook": "fitq", "fitq_abi": 1,
-            "files": {},
-            "variants": [{"directory": "rtx-tp1/m1", "bits": bits, "activations": "a16", "fitq_abi": 1}],
-        }
-        with pytest.raises(ValueError, match="missing INT8 decode variants"):
-            release.check_default_fitq_routed_a8_decode(f"exl3-{geometry}-fitq", missing_meta, ["rtx-tp1"])
-
-        complete_meta = {
-            "geometry": geometry, "codebook": "fitq", "fitq_abi": 1,
-            "files": {},
-            "variants": [
-                {"directory": f"rtx-tp1/m{c}-a8-decode", "bits": bits, "schedule": "a8-decode",
-                 "activations": "a8", "fitq_abi": 1}
-                for c in (1, 16, 64)
-            ],
-        }
-        release.check_default_fitq_routed_a8_decode(f"exl3-{geometry}-fitq", complete_meta, ["rtx-tp1"])
-
-    # fq5 pairs, Hy4-flash's pairs and NemoChonk's slot packages have no routed INT8 decode.
-    for geometry, bits in (("glmf", [4, 1035]), ("hy4f", [4, 1046]), ("nemochonk_nano", list(fitq_aot.FITQ_SLOT_CLASSES["L"]))):
-        release.check_default_fitq_routed_a8_decode(f"exl3-{geometry}-fitq", {
-            "geometry": geometry, "codebook": "fitq", "fitq_abi": 1, "files": {},
-            "variants": [{"directory": "rtx-tp1/m1", "bits": bits, "activations": "a16", "fitq_abi": 1}],
-        }, ["rtx-tp1"])
+    geometries = fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES
+    assert set(geometries["coordinator"]) == set(geometries["spark"]) == set(fitq_aot.FITQ_SLOT_GEOMETRIES)
+    slots = {f"{geometry}:exl3-k{fitq_aot.FITQ_SLOT_TAGS[menu]}-fitq": name for geometry in geometries["spark"]
+             for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()}
+    assert len(slots) == 2 * len(fitq_aot.FITQ_SLOT_GEOMETRIES)
+    decode = {f"m{rows}-a8-decode" for rows in release.FITQ_ROUTED_A8_DECODE_CAPACITIES}
+    contracts = release.fitq_slot_packages(ROOT, slots)
+    assert set(contracts) == set(slots)
+    for contract in contracts.values():
+        for role, target in (("coordinator", "coordinator"), ("expert", "spark")):
+            assert decode & set(contract["programs"][role]) == (decode if contract["geometry"] in geometries[target] else set())
+    with pytest.raises(ValueError, match="glmf:exl3-k45-fitq is not a FITQ 2.0 slot package of glmf"):
+        release.fitq_slot_packages(ROOT, ["glmf:exl3-k45-fitq"])
 
 
 def _dense_live(dense, families, header, monkeypatch, live):
@@ -767,8 +747,8 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
     layouts = {
         "examples/configs/glm54-fitq2-k3-min.config": ("M", False, 2),
-        "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("H", False, 4),
-        "examples/configs/glm54-fitq2-k4-max.config": ("H", True, 4),
+        "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("X", False, 4),
+        "examples/configs/glm54-fitq2-k4-max.config": ("X", True, 4),
     }
     exports = {entry["name"]: entry["config"] for entry in json.loads(matrix.read_text())["export_only_entries"]
                if entry["family"] == "glm54"}
@@ -778,7 +758,7 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
     assert len(entries) == len(layouts)
     for entry in entries:
         slot, dual, sparks = layouts[exports[entry["name"]]]
-        menu = registry.fitq_slot_classes("glm")[slot]
+        menu = registry.FITQ_SLOT_CLASSES[slot]
         package = f"glm:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
         packages.add(package)
         assert entry["experts"] == entry["spark_experts"] == [package]

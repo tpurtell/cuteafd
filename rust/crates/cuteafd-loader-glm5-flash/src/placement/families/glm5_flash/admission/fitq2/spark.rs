@@ -333,13 +333,6 @@ fn solve<'a>(
     );
     let caps = process.spark_rank_caps[..world].to_vec();
     let programs = routed_programs(view)?.context("missing FITQ Spark routed layers")?;
-    if cache_mode {
-        ensure!(
-            programs.abi() == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots,
-            "EXPERT_SWAP_BOUNDARY={} requires a FITQ 2.0 slot-ABI checkpoint",
-            input.expert_swap_boundary
-        );
-    }
     let (spark_export_arena, spark_export_reg) = if online_mode {
         let arena = cuteafd_core::expert_cache::EXPERT_EXPORT_RING_ARENA_BYTES;
         let reg = cuteafd_core::remote_arena::registration_overhead_bytes_for_backing(
@@ -360,14 +353,13 @@ fn solve<'a>(
     }
     let mut ranks = Vec::new();
     for (rank, &workspace) in owners.iter().enumerate() {
-        let mut routed = plan_routed_staging_abi(
+        let mut routed = plan_routed_staging(
             view,
             world,
             rank,
             true,
             rtx.policy.staging_policy().routed(),
             ExpertTileOrder::InputMajor,
-            programs.abi(),
         )?;
         let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
             .context("missing FITQ Spark inventory")?;
@@ -529,7 +521,7 @@ fn solve_static_partial<'a>(
     owners: Vec<SparkWorkspaceBytes>,
     caps: Vec<u64>,
     first: usize,
-    programs: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms,
+    programs: cuteafd_loader_placement::formats::fitq2::SlotPrograms,
     spark_export_arena: u64,
     spark_export_reg: u64,
 ) -> Result<Solved<'a>> {
@@ -680,7 +672,7 @@ fn solve_static_partial<'a>(
 
     // Precompute exact online `#1518` pull staging + host metadata staging sizes when `boundary == On`.
     let online_plan_meta = if online_mode {
-        let codes_by_layer = fitq2_layer_codes(view)?;
+        let codes_by_layer = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?;
         let mut max_expert_pull_bytes = 0u64;
         for codes in codes_by_layer.values() {
             for &fc1 in codes {
@@ -753,14 +745,13 @@ fn solve_static_partial<'a>(
     // Plan whole-pinned prefix `0..pinned_p` once if `pinned_p > 0`.
     let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
         let (_, rtx_inventory) = routed_slices(view, 1, false, active_rtx.policy.staging_policy().routed())?;
-        let mut rtx_routed = plan_routed_staging_abi(
+        let mut rtx_routed = plan_routed_staging(
             view,
             1,
             0,
             false,
             active_rtx.policy.staging_policy().routed(),
             ExpertTileOrder::InputMajor,
-            programs.abi(),
         )?;
         let whole_refs = routed_layers(input.cfg, &rtx_routed, &rtx_inventory, programs)?
             .context("missing GLM Flash FITQ whole RTX layers")?;

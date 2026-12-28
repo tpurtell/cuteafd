@@ -1,10 +1,9 @@
 //! Native GLM Flash FITQ 2.0 coordinator rank. The caller supplies the admitted
 //! rank and explicit routed policy. Public launch selection is unchanged.
 //!
-//! Builds GLM Flash paired `fq2+fq3` or 3–4 code slot plans once and delegates
+//! Builds GLM Flash slot plans once and delegates
 //! manifest validation, aligned workspace sizing, residency building, and
 //! rank-wide arena mounting straight into [`super::fitq2`].
-pub mod draft;
 use super::{Exl3Tp2Weights, RtxShard, validate_layers};
 use crate::shared::{experts::exl3::glmf_fitq2 as staging, memory::device::Device};
 use anyhow::{Context, Result, ensure};
@@ -14,7 +13,7 @@ use super::fitq2::RtxRoutedPreflight;
 use cuteafd_loader_placement::{
     V41Exl3Layer,
     formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, RtxWorkspace},
-    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms},
 };
 use std::path::Path;
 
@@ -38,7 +37,7 @@ fn rank_layers(
     let (programs, plans) = staging::plans(
         view, layers, world, rank as usize, workspace.policy.prefill, false,
     )?;
-    let expected_policy = programs.rtx(workspace.policy.prefill, workspace.policy.decode);
+    let expected_policy = RoutedPrograms { c6_decode: programs.c6_decode, ..workspace.policy };
     ensure!(
         workspace.policy == expected_policy,
         "GLM Flash FITQ 2.0 routed program selection {:?} disagrees with checkpoint policy {:?}",
@@ -151,7 +150,7 @@ impl<'a> Exl3Tp2Weights<'a> {
     }
 }
 
-/// Validate the GLM Flash paired Q2/Q3 or slot-class contract as well as the shared Option-C ABI.
+/// Validate the GLM Flash slot-class contract as well as the shared Option-C ABI.
 pub fn workspace_requests(
     package: &Path,
     tp: usize,
@@ -187,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a real native GLM Flash C6 Q2/Q3 coordinator package"]
+    #[ignore = "requires a real native GLM Flash slot-class coordinator package"]
     fn glmf_fitq2_sm120_package() -> Result<()> {
         let root = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE")?);
         for tp in [1, 2] {

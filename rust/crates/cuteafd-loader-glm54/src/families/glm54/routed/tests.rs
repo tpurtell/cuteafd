@@ -1,6 +1,5 @@
 use super::*;
 use crate::families::glm54::{testing, GlmLoopConfig};
-use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -35,7 +34,7 @@ fn every_step_runs_int8_programs() -> Result<()> {
     let mut workspaces = Vec::new();
     for cards in [1, 2] {
         let bank = open(&RoutedRequest { cards, ..launch(&programs) })?;
-        assert!(bank.package.ends_with("exl3/exl3-glm-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"),
+        assert!(bank.package.ends_with("exl3/exl3-glm-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq"),
             "{}", bank.package.display());
         let [scratch, replies] = bank.card_workspace()?;
         assert_eq!(replies, 4096 * 6144 * 4);
@@ -106,14 +105,19 @@ fn what_has_no_int8_program_is_refused_by_name() -> Result<()> {
     Ok(())
 }
 
+/// GLM-5.4's experts run in INT8 only, so every expert code needs an INT8 decode and an INT8 prefill body in the class
+/// that a package with it gets.
 #[test]
-fn codes_without_an_int8_decode_are_refused_by_name() {
-    let codes = |view: &CheckpointView| fitq2_layer_codes(view).unwrap().into_values().flatten().collect::<Vec<_>>();
-    check_codes(codes(&package().view)).unwrap();
-    for (code, name) in [(FITQ_Q3K5, "fq5"), (FITQ_Q3K5P5, "fq5p5")] {
-        let error = check_codes([4, code, 4, code]).unwrap_err().to_string();
-        assert!(error.contains(&format!("no program for {name};")), "{error}");
+fn every_expert_code_has_int8_programs_in_its_class() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, FITQ2_CODE_LADDER};
+    assert_eq!(FITQ2_CODE_LADDER.len(), 15);
+    for (name, code) in FITQ2_CODE_LADDER {
+        let class = SlotClass::for_codes([code])?;
+        for kernel in [SlotKernel::A8Decode, SlotKernel::A8Prefill] {
+            assert!(kernel.menu(class).contains(&code), "{name} in {kernel:?} of class {class:?}");
+        }
     }
+    Ok(())
 }
 
 #[test]
@@ -213,11 +217,11 @@ fn a_package_with_one_expert_code_opens() -> Result<()> {
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let catalog = Catalog::open(&view)?;
     let routed = catalog.routed_programs(&view)?;
-    assert!(matches!(routed, Fitq2RoutedPrograms::Slots(slots) if slots.class.name() == "M"));
+    assert_eq!(routed.class.name(), "M");
     let programs = testing::write_programs(dir.path(), routed, &[1], &[2]);
     let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { sparks: 2, ..launch(&programs) })?;
     assert!(bank.sparks_installed);
-    // The package of the 4-bit experts has class H, so its programs are others.
+    // The package of the 4-bit experts has class X, so its programs are others.
     let wider = package().catalog.routed_programs(&package().view)?;
     assert_ne!(package_name(routed), package_name(wider));
     for (world, spark) in [(1, false), (2, true)] {

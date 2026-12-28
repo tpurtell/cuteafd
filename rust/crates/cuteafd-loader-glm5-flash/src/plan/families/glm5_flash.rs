@@ -395,8 +395,6 @@ impl GlmFlash {
         let vision = glm_flash_vision_resident_weights(checkpoint);
         let core_shapes = crate::families::glm5_flash::core::expected(&cfg);
         Ok(GlmFlashModel {
-            fitq_pair: cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(checkpoint)
-                .map_err(|e| e.to_string()),
             cache_cfg: cfg,
             core_shapes,
             vision,
@@ -449,7 +447,6 @@ pub fn glm_flash_vision_resident_weights(checkpoint: &Checkpoint) -> Result<u64,
 }
 
 struct GlmFlashModel {
-    fitq_pair: Result<Option<[usize; 2]>, String>,
     spec: ModelSpec,
     cache_cfg: GlmNextConfig,
     core_shapes: std::collections::BTreeMap<String, Vec<usize>>,
@@ -511,10 +508,9 @@ impl GlmFlashModel {
         let shape = routed_shape(stem, self.spec.hidden, moe.intermediate)
             .ok_or("not a routed projection (gate/up/down_proj)")?;
         require(operand.logical == shape, || format!("experts are {shape:?}, found {}", describe(operand)))?;
-        if let Some((bits, _)) = operand.exl3_codebook().filter(|(_, codebook)| codebook.is_fitq()) {
-            let pair = self.fitq_pair.as_ref().map_err(|e| format!("{stem}: K{bits}: {e}"))?;
-            return require(pair.is_some_and(|pair| pair.contains(&bits)), || format!(
-                "{stem}: EXL3 FITQ routed experts require the target decoder pair {pair:?}, found marker {bits}"));
+        // A FITQ 2.0 package has no header operands: its experts are planned from its manifest.
+        if operand.exl3_codebook().is_some_and(|(_, codebook)| codebook.is_fitq()) {
+            return Err(format!("{stem}: FITQ routed experts load from a FITQ 2.0 package only"));
         }
         require(operand.is_fp8_block(128, &[ScaleEncoding::F32, ScaleEncoding::Bf16])
             || operand.exl3_routed().is_some_and(|(bits, _)| (3..=4).contains(&bits))
@@ -608,15 +604,8 @@ impl FamilyModel for GlmFlashModel {
                 local,
             });
         }
-        if let Some((bits, _)) = operand.exl3_codebook().filter(|(_, codebook)| codebook.is_fitq()) {
-            let pair = self.fitq_pair.as_ref().ok().copied().flatten()?;
-            let package = cuteafd_loader_placement::plan::experts_core::fitq_package("glmf", pair, bits)?;
-            return Some(ExpertContract {
-                spark_worlds: spark_worlds(&package, moe.intermediate),
-                package,
-                block: 128,
-                local,
-            });
+        if operand.exl3_codebook().is_some_and(|(_, codebook)| codebook.is_fitq()) {
+            return None;
         }
         if let Some((_, codebook)) = operand.exl3_routed() {
             let package = format!("glmf:exl3-k34{}", codebook.package_suffix());

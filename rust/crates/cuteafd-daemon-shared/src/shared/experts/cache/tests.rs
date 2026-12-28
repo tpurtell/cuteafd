@@ -12,7 +12,7 @@ use cuteafd_core::expert_cache::{
 use cuteafd_loader_placement::{
     formats::{
         fitq2::{
-            plan_partial_routed_layer_staging, plan_routed_layer_staging_abi, ExpertTileOrder,
+            plan_partial_routed_layer_staging, plan_routed_layer_staging_ep, ExpertTileOrder,
             Fitq2RoutedAbi,
         },
         fitq2_writer_fixture::materialize_fitq2_writer_3code,
@@ -781,7 +781,7 @@ fn fitq2_spark_export_and_repack_matches_rtx_tp1_staged_arena_byte_for_byte() ->
     for spark_world in [1usize, 2usize] {
         for (layer_id, prefix) in [(0usize, "model.layers.0.mlp"), (2usize, "model.layers.2.mlp")] {
             // 1. Stage ground-truth full RTX TP1 layer directly from checkpoint (Slots ABI).
-            let rtx_full_plan = plan_routed_layer_staging_abi(
+            let rtx_full_plan = plan_routed_layer_staging_ep(
                 &view,
                 prefix,
                 1,
@@ -791,7 +791,6 @@ fn fitq2_spark_export_and_repack_matches_rtx_tp1_staged_arena_byte_for_byte() ->
                 false,
                 false,
                 ExpertTileOrder::InputMajor,
-                Fitq2RoutedAbi::Slots,
             )?;
             let mut rtx_full_sink = HostArenaSink::new(
                 cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
@@ -810,7 +809,7 @@ fn fitq2_spark_export_and_repack_matches_rtx_tp1_staged_arena_byte_for_byte() ->
             let mut spark_sinks = Vec::with_capacity(spark_world);
             let mut spark_specs = Vec::with_capacity(spark_world);
             for rank in 0..spark_world {
-                let sp_plan = plan_routed_layer_staging_abi(
+                let sp_plan = plan_routed_layer_staging_ep(
                     &view,
                     prefix,
                     spark_world,
@@ -820,7 +819,6 @@ fn fitq2_spark_export_and_repack_matches_rtx_tp1_staged_arena_byte_for_byte() ->
                     true,
                     false,
                     ExpertTileOrder::InputMajor,
-                    Fitq2RoutedAbi::Slots,
                 )?;
                 let mut sink = HostArenaSink::new(
                     cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
@@ -1151,8 +1149,8 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
     let spark_world = 2usize;
 
     // 1. Ground-truth full RTX TP1 layer + partial RTX layer (2 local slots: experts 0, 1).
-    let rtx_full_plan = plan_routed_layer_staging_abi(
-        &view, prefix, 1, 0, 1, 0, false, false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots,
+    let rtx_full_plan = plan_routed_layer_staging_ep(
+        &view, prefix, 1, 0, 1, 0, false, false, ExpertTileOrder::InputMajor,
     )?;
     let mut rtx_full_sink = HostArenaSink::new(
         cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
@@ -1186,9 +1184,9 @@ fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() ->
     let mut expert_codes = Vec::new();
     let mut max_pull_bytes = 0usize;
     for rank in 0..spark_world {
-        let sp_plan = plan_routed_layer_staging_abi(
+        let sp_plan = plan_routed_layer_staging_ep(
             &view, prefix, spark_world, rank, 1, 0, true, false,
-            ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots,
+            ExpertTileOrder::InputMajor,
         )?;
         let mut sink = HostArenaSink::new(
             cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(

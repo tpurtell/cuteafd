@@ -459,6 +459,7 @@ impl<'a> Engine<'a> {
                 weights,
                 programs: kernels,
                 index,
+                spec: None,
             };
             rank.validate_full_attention_scratch()?;
             rank.initialize_rope(&cfg)?;
@@ -570,6 +571,7 @@ impl<'a> Engine<'a> {
             weights,
             programs: kernels,
             index: 0,
+            spec: None,
         };
         rank.validate_full_attention_scratch()?;
         let logits = Allocation::view(&va_root, slices.logits.start, slices.logits.len())?;
@@ -642,7 +644,7 @@ impl<'a> Engine<'a> {
             let work = Workspace::new_bms_candidate(
                 &stream, index, world, shape, formats, scratch, &admission.ranks[index],
             )?;
-            let rank = Rank { stream, cache, work, weights, programs: kernels, index };
+            let rank = Rank { stream, cache, work, weights, programs: kernels, index, spec: None };
             rank.validate_full_attention_scratch()?;
             {
                 // A partial RoPE initialization must drain before any
@@ -857,6 +859,41 @@ impl<'a> Engine<'a> {
         }
     }
 
+    /// Loads the admitted drafter beside the target of one card, on the target's stream. From then on every decode
+    /// step records its convolutions and taps its rows; `live`: its steps are bucketed.
+    pub fn attach_drafter(
+        &mut self,
+        programs: &'a Programs<'a>,
+        admitted: &cuteafd_loader_lfm3::families::lfm3::draft::Drafter,
+        live: bool,
+    ) -> Result<()> {
+        ensure!(
+            self.ranks.len() == 1 && self.ranks[0].spec.is_none(),
+            "{}",
+            cuteafd_loader_lfm3::families::lfm3::draft::ONE_CARD
+        );
+        ensure!(!self.bms() && self.graphs.is_none(), "the LFM3 drafter loads before decode graphs, and not over BMS pages");
+        let rank = &self.ranks[0];
+        let conv: Vec<bool> = rank
+            .weights
+            .blocks
+            .iter()
+            .map(|block| matches!(block.operator, super::weights::Operator::Conv { .. }))
+            .collect();
+        let spec = super::draft::Speculation::load(
+            programs,
+            &rank.stream,
+            admitted,
+            rank.weights.embed.buffer,
+            &conv,
+            rank.work.head_rows,
+            rank.cache.layout.slots,
+            live,
+        )?;
+        self.resources.ranks[0].spec = Some(spec);
+        Ok(())
+    }
+
     /// Record every retained weight, workspace, KV, peer-exchange, and logit owner.
     pub fn inventory(&self, device_ids: &[i32]) -> Result<Census> {
         let devices = CoordinatorDevices::new(device_ids)?;
@@ -880,6 +917,10 @@ impl<'a> Engine<'a> {
             rank.cache.inventory(&mut retained, rank.index)?;
         }
         self.logits.inventory(&mut retained, "lfm3.r0.f32-logits")?;
+        let spec = self.ranks[0].spec.as_ref();
+        if let Some(spec) = spec {
+            spec.inventory(&mut retained)?;
+        }
         if let Some(gathered) = &self.gathered {
             gathered.inventory(&mut retained, "lfm3.r0.gathered-logits")?;
         }
@@ -891,6 +932,9 @@ impl<'a> Engine<'a> {
         let mut census = Census::default();
         census.owners(weights.receipts);
         census.owners(retained.receipts);
+        if let Some(spec) = spec {
+            census.owners(spec.receipts(devices)?);
+        }
         census.normalize(PhaseOrder::TARGET_THEN_DRAFT)?;
         Ok(census)
     }
@@ -951,7 +995,7 @@ impl<'a> Engine<'a> {
         retire(&self.terminal, &owners, || self.drain_ranks())
     }
 
-    fn execute<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    pub(super) fn execute<T>(&self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         crate::shared::experts::rtx::pair::submit(
             || self.require_live(),
             || {
@@ -1051,9 +1095,11 @@ impl<'a> Engine<'a> {
         // Pass 0 runs once eagerly so modules and cuBLAS workspaces settle before capture.
         self.warm_eager_step()?;
 
+        // With a drafter one request alone runs steps of up to a block of rows: they are captured here, not on
+        // their first use.
         let plan = prewarm_geometries(
             decode_rows,
-            VERIFY_ROWS_PER_SEQUENCE,
+            lead.spec.as_ref().map_or(VERIFY_ROWS_PER_SEQUENCE, |spec| spec.block()),
             lead.cache.layout.pages,
             lead.work.context,
             self.live,
@@ -1143,9 +1189,11 @@ impl<'a> Engine<'a> {
         phase: &'static str,
         requests: usize,
         live_tokens: usize,
+        speculative: bool,
     ) -> Result<B> {
+        ensure!(!speculative || self.ranks[0].spec.is_some(), "LFM3 has no drafter to verify");
         let _step = self.graph_coverage.step(phase, requests, live_tokens);
-        self.verify_and_head_with(
+        let out = self.verify_and_head_with(
             tables,
             tokens,
             segments,
@@ -1156,7 +1204,32 @@ impl<'a> Engine<'a> {
             phase,
             requests,
             live_tokens,
-        )
+        )?;
+        if !speculative {
+            // A plain step keeps all of its rows.
+            self.commit_conv(None)?;
+        }
+        Ok(out)
+    }
+
+    /// Shifts the rows `kept` names of the last decode step (`None`: all of them) into the conv histories. Without a
+    /// drafter the step wrote its histories itself and this does nothing.
+    pub fn commit_conv(&self, kept: Option<&[super::draft::Recorded]>) -> Result<()> {
+        let lead = &self.ranks[0];
+        let Some(spec) = &lead.spec else { return Ok(()) };
+        self.execute(|| spec.commit(&lead.stream, kept, |layer| lead.cache.layer(layer)))
+    }
+
+    /// Runs prefill `unit` with the drafter's taps `taps` of its rows. Without a drafter it runs `unit`.
+    pub fn tapped<T>(
+        &self,
+        taps: impl FnOnce() -> Vec<super::draft::TapSpan>,
+        unit: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        match &self.ranks[0].spec {
+            Some(spec) => spec.during(false, taps(), unit),
+            None => unit(),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1176,6 +1249,34 @@ impl<'a> Engine<'a> {
         let mode = self.mode_label();
         let layers = self.ranks[0].weights.blocks.len();
         ensure!(layers > 0, "LFM3 model has no blocks");
+        let Some(spec) = &self.ranks[0].spec else {
+            return self.decode_step_inner(tables, tokens, segments, cycle, prewarm, head_rows, head_live, live_tokens, mode, layers);
+        };
+        // With a drafter every decode step taps all its rows at their own index and records its convolutions; the
+        // graph of a step holds both.
+        let rows = tokens.len();
+        let taps = vec![super::draft::TapSpan { first: 0, rows, to: 0 }];
+        let out = spec.during(true, taps, || {
+            self.decode_step_inner(tables, tokens, segments, cycle, prewarm, head_rows, head_live, live_tokens, mode, layers)
+        })?;
+        spec.record(super::draft::step_members(&tables.state_slots, &tables.first)?, rows)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_step_inner(
+        &self,
+        tables: &Tables,
+        tokens: &[u32],
+        segments: &[UnitSegment],
+        cycle: Option<Cycle>,
+        prewarm: bool,
+        head_rows: Range<usize>,
+        head_live: usize,
+        live_tokens: usize,
+        mode: &'static str,
+        layers: usize,
+    ) -> Result<B> {
         self.execute(|| {
             let lead = &self.ranks[0];
             let full = full_step_rows(
@@ -2265,6 +2366,14 @@ mod tests {
 
         #[test]
         fn no_draft_prewarm_keys_stride_zero_only_at_one_row() {
+            // With a drafter one request alone verifies up to 16 rows: its stride-zero steps of 4, 8 and 16 rows are
+            // captured at start beside the one-row step, and nothing else changes.
+            let alone = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144, false);
+            let drafting = prewarm_geometries(64, 16, 1 << 20, 262_144, false);
+            let added: Vec<_> = drafting.iter().filter(|key| !alone.contains(key)).copied().collect();
+            assert!(alone.iter().all(|key| drafting.contains(key)));
+            assert!(!added.is_empty() && added.iter().all(|&(rows, stride)| stride == 0 && (2..=16).contains(&rows)), "{added:?}");
+            assert!(added.contains(&(16, 0)), "{added:?}");
             assert_eq!(VERIFY_ROWS_PER_SEQUENCE, 1);
             let plan = prewarm_geometries(64, VERIFY_ROWS_PER_SEQUENCE, 1 << 20, 262_144, false);
             let zero: Vec<_> = plan.iter().filter(|g| g.1 == 0).collect();

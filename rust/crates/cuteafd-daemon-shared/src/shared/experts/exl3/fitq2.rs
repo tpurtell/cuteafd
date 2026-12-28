@@ -7,11 +7,11 @@
 //! Supports:
 //! - Both gated (`plan.gated == true`: Qwen4 MoE, GLM Flash, etc.) and ungated
 //!   (`plan.gated == false`: NemoChonk Nano/Flash `clamped_relu2`) routed layers.
-//! - Every validated FITQ 2.0 packed tier marker (`fq0p5..fq6`, flat or paired).
+//! - Every validated FITQ 2.0 packed code (`fq0p5..fq6`), 1 to 4 of them per layer.
 //! - Both [`V41Exl3Layer::Backbone`] trunk layers and [`V41Exl3Layer::Dspark`]
 //!   MTP/draft stages.
-//! - Both [`ExpertTileOrder::InputMajor`] (`"option_c_input_major"`) and
-//!   [`ExpertTileOrder::N64Major`] (`"option_c_n64_major"`) Option-C layouts.
+//! - Both `ExpertTileOrder::InputMajor` (`"option_c_input_major"`) and
+//!   `ExpertTileOrder::N64Major` (`"option_c_n64_major"`) Option-C layouts.
 use super::{ArenaOwner, Exl3Weights, ExpertLoadBudget, V41Exl3Layer, V41Exl3Residency, WeightBuffer};
 use crate::shared::{
     experts::weight_layout,
@@ -32,32 +32,12 @@ use cuteafd_loader_io::{
 };
 use cuteafd_loader_placement::{
     V41Exl3ResidentBuffer,
-    formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, RoutedLayerStaging, fitq2_slot_tiers},
+    formats::fitq2::{Fitq2RoutedAbi, RoutedLayerStaging, fitq2_slot_tiers},
     plan::checkpoint::CheckpointView,
 };
 use std::collections::BTreeSet;
 
 pub use cuteafd_loader_placement::formats::fitq2::routed_layout_name;
-
-/// Refuse INT8 decode of codes that no pair program has, on both sides of the Spark selection: the whole backbone, and
-/// the empty sibling tier that a paired plan can hold beside the checkpoint's records.
-///
-/// A slot package's programs name the codes they decode, fq5 and fq5p5 with class X's (#1246). So the installed exports
-/// answer for them: `RoutedPrograms::check_codes` asks them wherever a rank's programs are read.
-pub(crate) fn check_spark_decode_tiers(
-    abi: Fitq2RoutedAbi,
-    view: &CheckpointView,
-    programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
-    package_tiers: impl IntoIterator<Item = usize>,
-) -> Result<()> {
-    if !programs.decode.routed() || !abi.is_paired() {
-        return Ok(());
-    }
-    let mut tiers: BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
-        .into_values().flatten().collect();
-    tiers.extend(package_tiers);
-    programs.check_decode_tiers(&tiers.into_iter().collect::<Vec<_>>())
-}
 
 fn strip_routed_module_suffix(prefix: &str) -> &str {
     for suffix in [".mlp", ".ffn", ".block_sparse_moe"] {
@@ -299,8 +279,8 @@ pub fn residency_for_fitq2_layer(
 
     let expected_resident = if let Some(selected) = &plan.resident_experts {
         ensure!(
-            plan.abi == Fitq2RoutedAbi::Slots && !plan.spark,
-            "{}: partial-residency FITQ 2.0 layer requires coordinator slot ABI",
+            !plan.spark,
+            "{}: a partial-residency FITQ 2.0 layer is a coordinator's",
             plan.layer_prefix
         );
         ensure!(
@@ -347,34 +327,26 @@ pub fn residency_for_fitq2_layer(
         plan.layer_prefix
     );
 
-    // The legacy path strides descriptors and rotations by E x T; the slot ABI by E, with every
-    // slot a distinct resident code (DESIGN-1053 1.4(i)).
-    let copies = match plan.abi {
-        Fitq2RoutedAbi::Paired => plan.tiers.len(),
-        Fitq2RoutedAbi::Slots => {
-            let markers = plan.tiers.iter().map(|t| t.marker as usize).collect::<BTreeSet<_>>();
-            ensure!(
-                fitq2_slot_tiers(&markers)?.iter().copied().eq(plan.tiers.iter().map(|t| t.marker as usize))
-                    && plan.tiers.iter().all(|t| t.gate_count + t.up_count + t.down_count > 0),
-                "{}: FITQ 2.0 slot layer tiers must be distinct resident codes in ascending tile bytes",
-                plan.layer_prefix
-            );
-            1
-        }
-    };
+    // The slot ABI strides descriptors and rotations by E, with every slot a distinct resident code
+    // (DESIGN-1053 1.4(i)).
+    let markers = plan.tiers.iter().map(|t| t.marker as usize).collect::<BTreeSet<_>>();
+    ensure!(
+        fitq2_slot_tiers(&markers)?.iter().copied().eq(plan.tiers.iter().map(|t| t.marker as usize))
+            && plan.tiers.iter().all(|t| t.gate_count + t.up_count + t.down_count > 0),
+        "{}: FITQ 2.0 slot layer tiers must be distinct resident codes in ascending tile bytes",
+        plan.layer_prefix
+    );
     let expected_descriptor_words = 3usize
         .checked_mul(plan.experts)
-        .and_then(|n| n.checked_mul(copies))
         .context("FITQ 2.0 descriptor extent overflow")?;
     ensure!(
         plan.descriptor_map.len() == expected_descriptor_words
             && plan.global_to_combined.len() == plan.experts
             && plan.dummy_scales.len() == 1
             && plan.unit_scales.len() == plan.experts,
-        "{}: FITQ 2.0 descriptor/scale table lengths disagree with {} experts x {} tiers",
+        "{}: FITQ 2.0 descriptor/scale table lengths disagree with {} experts",
         plan.layer_prefix,
-        plan.experts,
-        plan.tiers.len()
+        plan.experts
     );
 
     let mut buffers = plan
@@ -407,7 +379,7 @@ pub fn residency_for_fitq2_layer(
         ergo_unit_major: false,
         ling_slice: None,
         ergo_spark_grouped: false,
-        fitq2_abi: plan.abi,
+        fitq2_abi: Fitq2RoutedAbi::Slots,
         partial_residency: plan.is_partial_residency(),
         resident_bitset: plan.is_partial_residency().then(|| plan.resident_bitset()),
         intermediate_start: plan.intermediate_start,
@@ -737,7 +709,7 @@ mod tests {
         },
     };
     use cuteafd_loader_placement::{
-        formats::fitq2::plan_routed_layer_staging,
+        formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging},
         plan::checkpoint::{CheckpointView, CoreView},
     };
 
@@ -811,7 +783,7 @@ mod tests {
             lin("layers.3.experts.0.down_proj.weight", 3, "down", [256, 256], "fq2p5", "L3.e0.d", 0),
             lin("layers.3.experts.1.up_proj.weight", 3, "up", [256, 256], "fq3p5", "L3.in", 0),
             lin("layers.3.experts.1.down_proj.weight", 3, "down", [256, 256], "fq3p5", "L3.e1.d", 0),
-            // L4: Flat gated all-fq6 (tier 0 empty, tier 1 populated)
+            // L4: Flat gated all-fq6
             lin("model.layers.4.mlp.experts.0.gate_proj.weight", 4, "gate", [256, 256], "fq6", "L4.in", 0),
             lin("model.layers.4.mlp.experts.0.up_proj.weight", 4, "up", [256, 256], "fq6", "L4.in", 0),
             lin("model.layers.4.mlp.experts.0.down_proj.weight", 4, "down", [256, 256], "fq6", "L4.e0.d", 0),
@@ -889,11 +861,11 @@ mod tests {
             assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(4), &nemo).is_err());
             assert!(residency_for_fitq2_layer(V41Exl3Layer::Dspark(1), &mtp).is_err());
 
-            // Flat gated fq6 (empty tier 0 guard)
+            // Flat gated fq6: its one code is its one tier.
             let flat6 = plan_routed_layer_staging(&view, "model.layers.4.mlp", 1, 0, false, false, tile_order)?;
             let r_flat6 = residency_for_fitq2_layer(V41Exl3Layer::Backbone(4), &flat6)?;
-            assert_eq!(r_flat6.tiers, [4, FITQ_Q4K6]);
-            assert_eq!(r_flat6.projection_counts, vec![[0, 0, 0], [1, 1, 1]]);
+            assert_eq!(r_flat6.tiers, [FITQ_Q4K6]);
+            assert_eq!(r_flat6.projection_counts, vec![[1, 1, 1]]);
 
             // Low-bit fq1 + fq6: codes below 2 bits are Q codes with the 16-byte unit header
             // (SparkInfer `fitq_q_default_unit`, #1052), so tier 0 carries fp32(unit) / 2.
@@ -1142,6 +1114,134 @@ mod tests {
             drop(mounted);
         }
         assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+
+    /// The INT8 prefill bind checks a layer's rows on the device: one SUH row for every expert, and the FC2 scales
+    /// behind the accumulator shift. Both read what the loader put there, after a mount and after a push. This fixture
+    /// puts a queued upload on the device when its stream is drained and at no other time, so rows that a loader had
+    /// only queued would read as they were before.
+    #[test]
+    fn int8_prefill_checks_read_the_rows_that_a_mount_and_a_push_loaded() -> Result<()> {
+        use super::super::fitq_ws_a8;
+        use crate::shared::{
+            experts::rtx::exl3::fitq2::target_tag,
+            memory::{
+                DeviceAllocation, TEST,
+                device::Stream,
+                push_fitq2::{RoutedPush, RtxSet},
+                weight_arena::{ExpectedCoverage, LoadingArena},
+            },
+        };
+        use cuteafd_loader_placement::push_load::{builder::{Builder, test_helpers::land}, namespace};
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        let device = Device { library: &library, id: 0 };
+        let (hidden, top_k) = (256usize, 2usize);
+
+        // The fixture itself: a device synchronize lands nothing, a drain of the stream does.
+        let queued = vec![0x5au8; 4096];
+        let table = DeviceAllocation::new(&library, queued.len(), TEST)?;
+        library.copy_h2d(table.buffer, &vec![0; queued.len()])?;
+        let stream = Stream::new(device)?;
+        // SAFETY: `queued` and `table` outlive the drain below.
+        device.run(|| unsafe { library.copy_h2d_async(table.buffer, &queued, stream.raw) })?;
+        let mut seen = vec![0xffu8; queued.len()];
+        library.cuda_device_synchronize()?;
+        library.copy_d2h_quiescent(&mut seen, table.buffer)?;
+        assert!(seen.iter().all(|&byte| byte == 0), "the fixture landed an upload before its stream was drained");
+        stream.drain()?;
+        library.copy_d2h_quiescent(&mut seen, table.buffer)?;
+        assert_eq!(seen, queued);
+        drop((stream, table));
+
+        // One ungated layer of two experts. `ragged`: the second expert names its own input signs.
+        for ragged in [false, true] {
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let d = dir.path();
+            let second = if ragged { "L1.e1.in" } else { "L1.in" };
+            let mut signs = vec![("L1.in", 256usize, 1i64, 0usize), ("L1.e0.d", 256, 1, 0), ("L1.e1.d", 256, 1, 0)];
+            if ragged { signs.push((second, 256, 1, 0)); }
+            let linears = vec![
+                lin("layers.1.experts.0.up_proj.weight", 1, "up", [256, 256], "fq2p5", "L1.in", 0),
+                lin("layers.1.experts.0.down_proj.weight", 1, "down", [256, 256], "fq2p5", "L1.e0.d", 0),
+                lin("layers.1.experts.1.up_proj.weight", 1, "up", [256, 256], "fq3p5", second, 0),
+                lin("layers.1.experts.1.down_proj.weight", 1, "down", [256, 256], "fq3p5", "L1.e1.d", 0),
+            ];
+            generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+            let view = CheckpointView::select(d, CoreView::Original)?;
+            let plan = plan_routed_layer_staging(&view, "layers.1", 2, 0, false, true, ExpertTileOrder::InputMajor)?;
+            let residency = || residency_for_fitq2_layer(V41Exl3Layer::Backbone(1), &plan);
+
+            // What a load has to put on the device: the rows of the two experts differ only in the ragged checkpoint.
+            let mut oracle = HostArenaSink::new(plan.arena_layout("host")?);
+            stage_routed_layer(d, &plan, &mut oracle)?;
+            oracle.verify_complete()?;
+            let rows: Vec<u16> = oracle.view_bytes("up_suh")?.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            assert!(rows.iter().all(|&half| half == 0x3c00 || half == 0xbc00));
+            assert_eq!(fitq_ws_a8::uniform_single_suh("up", &rows, hidden).is_err(), ragged);
+
+            // The two checks of the bind, and the shift that the bound gives.
+            let check = |weights: &Exl3Weights<'_>, how: &str| -> Result<(f64, i32)> {
+                match weights.fitq_ws_a8_one_suh(&library, hidden, false, false) {
+                    Ok(()) => ensure!(!ragged, "{how}: experts with different sign_in records bound INT8 prefill"),
+                    Err(error) => {
+                        let error = format!("{error:#}");
+                        ensure!(ragged && error.contains("up SUH row 1 differs from up row 0")
+                            && error.contains("sign_in") && error.contains("EXL3_PREFILL=exact"), "{how}: {error}");
+                    }
+                }
+                let bound = weights.fitq_ws_a8_bound(&library, hidden).with_context(|| how.to_owned())?;
+                ensure!(bound > 0.0, "{how}: the FC2 scales read as not loaded");
+                Ok((bound, fitq_ws_a8::accum_shift(plan.local_intermediate, top_k, bound)?))
+            };
+
+            // Mount: the weights exist once every upload of the layer is on the device.
+            let bytes = rank_arena_layout(device.id, "fitq2", &[&plan])?.bytes();
+            let mounted = mount_fitq2_layers(device, &view, vec![(plan.clone(), residency()?)], 4096, bytes + 4096)?;
+            let by_mount = check(&mounted[0], "mount")?;
+            drop(mounted);
+
+            // Push: the ring's copies land in a loading arena, which is no arena to bind before they are complete.
+            let layers = [&plan];
+            let push = RoutedPush::new(&layers, 0)?;
+            let (device_bytes, tail) = (push.device_bytes(), push.tail_bytes());
+            let set = RtxSet::new(d, vec![plan.clone()].into(), device_bytes, tail, push.pinned_bytes())?;
+            crate::shared::placement::fitq2_fixture::mark_namespace(d)?;
+            let (root, _) = namespace(d)?;
+            let mut builder = Builder::new(&root, vec![(device_bytes + tail) as u64]);
+            push.append(&mut builder, d)?;
+            let checked = builder.finish()?;
+            let image = land(&checked, &root).pop().context("no rank")?;
+            let loading = || LoadingArena::new(device, set.named_layout(device.id)?,
+                ExpectedCoverage::from_plan(&checked, 0)?, target_tag());
+            let early = loading()?.done().err().context("a rank without its rows was done")?;
+            assert!(early.to_string().contains("rank Done before all planned bytes completed"), "{early:#}");
+            let mut arena = loading()?;
+            let stream = Stream::new(device)?;
+            // SAFETY: `image` and the arena outlive the drain below.
+            device.run(|| unsafe { library.copy_h2d_async(arena.destination(0, device_bytes)?, &image[..device_bytes], stream.raw) })?;
+            // As the ring consumer: a fragment counts once its copy has completed.
+            stream.drain()?;
+            for entry in &checked.plan.entries {
+                let pattern = &checked.plan.patterns[entry.pattern as usize];
+                for (_, dst) in pattern.runs() {
+                    let at = entry.dst_base + dst;
+                    if at < device_bytes as u64 {
+                        arena.copied(at, pattern.run as u64)?;
+                    } else {
+                        arena.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
+                    }
+                }
+            }
+            let ready = set.initialize(arena.done()?)?;
+            let budget = ready.allocation_buffer().bytes;
+            let pushed = load_fitq2_layers(device, &view, "fitq2", target_tag(), vec![(plan.clone(), residency()?)],
+                0, budget, Some(ready))?;
+            assert_eq!(check(&pushed[0], "push")?, by_mount, "ragged={ragged}");
+        }
         Ok(())
     }
 

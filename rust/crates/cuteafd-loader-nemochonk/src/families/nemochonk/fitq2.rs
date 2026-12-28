@@ -7,14 +7,14 @@
 //!   (`CORE_VIEW` other than default `original` is refused).
 //! - Native FITQ codes per compact keep-list projection, without BF16 fallback.
 //! - Ungated `clamped_relu2` routed experts (`layers.{sub}.experts.{e}.{w1,w2}.weight`)
-//!   covering `fq2p5+fq3p5`, flat codes, and every supported `FITQ_ROUTED_PAIRS` decoder
-//!   pair with FP32 `s_row` (`Exl3Codebook::FitqF32`), zero BF16/MXFP4 fallback.
+//!   of 1 to 4 codes a layer, all of one slot class, with FP32 `s_row`
+//!   (`Exl3Codebook::FitqF32`), zero BF16/MXFP4 fallback.
 //! - Strict `rot_in = rot_out = 128` (`FITQ2_ROTATION_WIDTH = 128`; no wide 256/512
 //!   rotation per C11 `#1033`) and `U32` sign bitsets validated on every linear record.
 //! - Optional `cuteafd.json` `reply_ref` keyed strictly by trunk decoder `block_idx`
 //!   (`0..cfg.blocks.len()`, excluding MTP, rejecting consolidated sublayer indices; `#31478`).
-//! - Three-state `a8_block_size` (`Default`, `WholeToken`, `Block(n)`) exposed for `#31367`
-//!   Spark A16 auto / forced-A8 refusal.
+//! - Three-state `a8_block_size` (`Default`, `WholeToken`, `Block(n)`): INT8 prefill and decode need 128-wide
+//!   activation blocks (`#31367`, `#1477`).
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -31,22 +31,22 @@ use cuteafd_loader_io::{
         exl3_storage::{
             core_width, fitq_dense_code, tile_bytes, trellis_bytes, Exl3Codebook, Exl3StorageSource,
         },
-        fitq2::{self as io_fitq2, A8Block, Kind, Manifest, Record},
+        fitq2::{self as io_fitq2, slots::SlotPrograms, A8Block, Kind, Manifest, Record},
     },
     read_json_file, RoutedExpertShape, SafetensorsTensorMetadata,
 };
 use cuteafd_loader_placement::{
     families::deepseek_v41::{
         v41_exl3::{
-            decoder_family, V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection,
+            V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection,
             V41Exl3ProjectionKind,
         },
         v41_exl3_residency::V41Exl3Layer,
     },
     formats::{
         fitq2::{
-            dense_codes_hint, fitq2_shared_routed_programs, plan_dense_projection, plan_routed_layer_staging_abi,
-            plan_routed_staging_abi, Fitq2RoutedAbi, Fitq2RoutedPrograms, Fitq2SlotsRecord,
+            dense_codes_hint, fitq2_routed_programs, fitq2_routed_programs_of, plan_dense_projection,
+            plan_routed_layer_staging, plan_routed_staging, Fitq2RoutedAbi, Fitq2SlotsRecord,
             DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, PhysicalPart,
             RoutedLayerStaging,
         },
@@ -664,9 +664,8 @@ pub struct Fitq2Catalog {
     /// for stacked GDP INT8 decode and DSA input reuse).
     pub core_sign_in: BTreeMap<String, String>,
     pub routed_manifest: V41Exl3Manifest,
-    /// The routed programs the trunk binds (#1053): the decoder pair when the shared planner's
-    /// paired layout serves every sublayer, otherwise the slot class of their codes.
-    pub routed: Fitq2RoutedPrograms,
+    /// The slot programs the trunk binds (#1053): the class of its sublayers' codes.
+    pub routed: SlotPrograms,
     pub has_mtp: bool,
     pub mtp_routed_is_fitq2: bool,
     pub has_vision: bool,
@@ -790,10 +789,9 @@ impl Fitq2Catalog {
                 }
             }
         }
-        let routed = fitq2_shared_routed_programs(view, false, || decoder_family(&backbone_projections))
-            .and_then(|programs| programs.for_family("nemochonk"))
+        let routed = fitq2_routed_programs(view, false)
             .context("NemoChonk FITQ 2.0 trunk routed experts")?;
-        let backbone_tiers = routed.bits().to_vec();
+        let backbone_tiers = routed.class.menu().to_vec();
 
         // 3. Validate exact native tensors (embeddings, norms, GDP conv/decay, DSA indexer,
         //    routers, latent projections, MTP non-core, optional Pixtral vision).
@@ -818,7 +816,6 @@ impl Fitq2Catalog {
         let mut all_projections = backbone_projections;
         let mut mtp_routed_is_fitq2 = false;
         let mut draft_decoder_tiers = None;
-        let mut draft_fitq2_abi = Fitq2RoutedAbi::default();
         if has_mtp && cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
             let probe_name = "mtp_layers.0.experts.0.w1.weight";
             let probe = manifest.records.get(probe_name).with_context(|| {
@@ -827,7 +824,7 @@ impl Fitq2Catalog {
             match probe.kind {
                 Kind::Linear { .. } => {
                     mtp_routed_is_fitq2 = true;
-                    let mut mtp_projections = BTreeMap::new();
+                    let mut codes = BTreeSet::new();
                     for e in 0..cfg.moe.num_experts {
                         for (proj_leaf, kind, out_f, in_f) in [
                             ("w1", V41Exl3ProjectionKind::Up, inter, latent),
@@ -856,28 +853,24 @@ impl Fitq2Catalog {
                             );
                             check_record_rotation_128(&name, rec, manifest)?;
                             accounted.insert(name);
-                            let entry = V41Exl3Projection {
-                                name: stem.clone(),
-                                kind,
-                                codebook: Exl3Codebook::FitqF32,
-                                bits,
-                                input_features: in_f,
-                                output_features: out_f,
-                            };
-                            mtp_projections.insert(stem.clone(), entry.clone());
-                            all_projections.insert(stem, entry);
+                            codes.insert(bits);
+                            all_projections.insert(
+                                stem.clone(),
+                                V41Exl3Projection {
+                                    name: stem,
+                                    kind,
+                                    codebook: Exl3Codebook::FitqF32,
+                                    bits,
+                                    input_features: in_f,
+                                    output_features: out_f,
+                                },
+                            );
                         }
                     }
-                    let codes = mtp_projections.values().map(|p| p.bits).collect::<BTreeSet<_>>();
-                    let pair = decoder_family(&mtp_projections).and_then(|tiers| {
-                        <[usize; 2]>::try_from(tiers).map_err(|tiers| anyhow::anyhow!("{tiers:?} is not one pair"))
-                    });
-                    let programs = Fitq2RoutedPrograms::resolve(pair, [("mtp_layers.0".to_owned(), &codes)], false)
-                        .and_then(|programs| programs.for_family("nemochonk"))
+                    let programs = fitq2_routed_programs_of(&BTreeMap::from([("mtp_layers.0".to_owned(), codes)]), false)
                         .context("NemoChonk FITQ 2.0 MTP draft experts")?;
-                    draft_fitq2_abi = programs.abi();
-                    if programs.bits() != backbone_tiers.as_slice() {
-                        draft_decoder_tiers = Some(programs.bits().to_vec());
+                    if programs.class != routed.class {
+                        draft_decoder_tiers = Some(programs.class.menu().to_vec());
                     }
                 }
                 Kind::Exact => {
@@ -965,8 +958,8 @@ impl Fitq2Catalog {
             projections: all_projections,
             decoder_tiers: backbone_tiers,
             draft_decoder_tiers,
-            fitq2_abi: routed.abi(),
-            draft_fitq2_abi,
+            fitq2_abi: Fitq2RoutedAbi::Slots,
+            draft_fitq2_abi: Fitq2RoutedAbi::Slots,
             storage: Exl3StorageSource::Headers,
             ling3: None,
             resident_bytes: Default::default(),
@@ -1370,7 +1363,7 @@ pub fn plan_trunk_routed_staging(
     spark: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<BTreeMap<usize, RoutedLayerStaging>> {
-    let raw = plan_routed_staging_abi(view, world, rank, spark, false, tile_order, catalog.routed.abi())?;
+    let raw = plan_routed_staging(view, world, rank, spark, false, tile_order)?;
     let expected_sublayers: BTreeSet<usize> = cfg
         .moe_blocks()
         .into_iter()
@@ -1434,8 +1427,7 @@ pub fn plan_mtp_routed_staging(
     if !catalog.has_mtp || !catalog.mtp_routed_is_fitq2 {
         return Ok(None);
     }
-    let layer = plan_routed_layer_staging_abi(view, "mtp_layers.0", 1, 0, 1, 0, false, false, tile_order,
-        catalog.routed_manifest.draft_fitq2_abi)?;
+    let layer = plan_routed_layer_staging(view, "mtp_layers.0", 1, 0, false, false, tile_order)?;
     ensure!(
         !layer.gated,
         "NemoChonk MTP routed layer must be ungated clamped_relu2"
@@ -1551,23 +1543,6 @@ fn verify_fitq2_routed_compute_and_output_dtype(
     Ok(())
 }
 
-/// Fail-closed check that `layout_dir` contains no row-addressed segments program
-/// (`m{SEGMENT_MAX_ROWS}-segments{,-a8}/v41_exl3.json`), matching `#1042` / `#1076` R2.
-pub(crate) fn reject_fitq2_segments_directory(layout_dir: &Path) -> Result<()> {
-    let rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
-    for suffix in [format!("m{rows}-segments"), format!("m{rows}-segments-a8")] {
-        let candidate = layout_dir.join(&suffix).join("v41_exl3.json");
-        ensure!(
-            !candidate.is_file(),
-            "NemoChonk FITQ 2.0 layout {} contains an unsupported row-addressed segments \
-             program ({}); native Option-C FITQ 2.0 supports non-segment programs only",
-            layout_dir.display(),
-            candidate.display()
-        );
-    }
-    Ok(())
-}
-
 /// Fail-closed pure-CPU validation of an exported `v41_exl3.json` manifest for NemoChonk
 /// native FITQ 2.0 ungated `clamped_relu2` routed experts:
 /// - `codebook == "fitq"`, `fitq_abi == 1` (FP32 `s_row`, refusing pre-C5/C6 FP16),
@@ -1577,7 +1552,8 @@ pub(crate) fn reject_fitq2_segments_directory(layout_dir: &Path) -> Result<()> {
 /// - `hidden == expert_latent_dim`, `experts == num_experts`, `top_k == num_experts_per_tok`
 /// - optional exact `intermediate` and exact `compute` (`[12, 0]` RTX FP32 output / `[12, 1]` Spark BF16 output)
 /// - `bits == tiers` in kernel order
-/// - `#31367` + `a8_block_size` enforcement (Spark A16 auto, forced A8 refused, A8 manifests refused).
+/// - `#31367` + `a8_block_size` enforcement: a 16-bit program unless `requested` names INT8 for the routed
+///   experts and the manifest's capacity is a prefill one.
 pub fn verify_fitq2_routed_manifest(
     manifest: &Value,
     cfg: &NemoChonkConfig,
@@ -1602,7 +1578,7 @@ pub fn verify_fitq2_routed_manifest(
 
 /// [`verify_fitq2_routed_manifest`] under an explicit `EXL3_DECODE` selection:
 /// when `fitq_decode.routed == Policy::Int8` on SM120 or SM121, capacities `<= 64`
-/// must carry the verified paired `a8_decode` contract (`m{1,16,64}-a8-decode`), while
+/// must carry the verified slot `a8_decode` contract (`m{1,16,64}-a8-decode`), while
 /// prefill capacities above 128 stay A16 (`a8_decode` absent, `activations != "a8"`).
 #[allow(clippy::too_many_arguments)]
 pub fn verify_fitq2_routed_manifest_for(
@@ -1628,8 +1604,6 @@ pub fn verify_fitq2_routed_manifest_for(
             Path::new("nemochonk"),
             &routed,
             true,
-            tiers.len() > 2,
-            None,
             a8_block,
             fitq_decode::MAX_ROWS as usize,
             usize::from(expected_compute == Some([12, 1])),
@@ -1690,23 +1664,36 @@ pub fn verify_fitq2_routed_manifest_for(
             matches!(expected_compute, Some([12, 0 | 1])),
             "NemoChonk FITQ 2.0 routed int8 decode requires an explicit SM120 or SM121 target"
         );
-        if expected_compute == Some([12, 1]) {
-            ensure!(
-                manifest["sms"] == 48 && manifest.get("physical_sms").is_none_or(|sms| sms == 48),
-                "NemoChonk SM121 int8 decode requires a 48 SM Spark export"
-            );
-        }
-        ensure!(
-            Fitq2SlotsRecord::export_of(manifest)?.is_none(),
-            "NemoChonk FITQ 2.0 routed int8 decode refuses slot-package programs (paired packages only)"
-        );
     } else {
         fitq_prefill::check_a8_form(manifest)?;
         let is_a8 = fitq_prefill::manifest_a8(manifest)?;
+        // Without a capacity to place the export, only a 16-bit program passes.
+        let expect_a8 = expected_capacity.or(manifest_cap).is_some_and(|cap| policy.routed_a8(cap));
         ensure!(
-            !is_a8,
-            "NemoChonk native FITQ 2.0 ungated clamped_relu2 routed experts run A16 only; refusing A8 manifest"
+            is_a8 == expect_a8,
+            "NemoChonk FITQ 2.0 routed manifest {} an int8 prefill program ({}={requested})",
+            if is_a8 { "is" } else { "is not" },
+            fitq_prefill::KEY
         );
+        if is_a8 {
+            // Ungated experts have one projection: the kernel has no shared FC1 row for them, on the cards or on
+            // a Spark. The engine's manifest check holds the rest of the `fitq_ws_a8` record.
+            let contract = manifest
+                .get("fitq_ws_a8")
+                .filter(|record| record.is_object())
+                .context("NemoChonk FITQ 2.0 int8 prefill manifest lacks its fitq_ws_a8 record")?;
+            ensure!(
+                contract.get("shared_fc1_rotation").is_none_or(|shared| shared == false)
+                    && contract["broadcast_suh"] == true,
+                "NemoChonk FITQ 2.0 int8 prefill reads one SUH row for every expert and has no shared FC1 row"
+            );
+            if let Some(compute) = expected_compute {
+                ensure!(
+                    contract["in_kernel_finalize"] == (compute == [12, 1]),
+                    "NemoChonk FITQ 2.0 int8 prefill finalizes its sums in the core on a Spark and after it on a card"
+                );
+            }
+        }
     }
     let act = manifest
         .get("activation")
@@ -1760,6 +1747,12 @@ pub fn verify_fitq2_routed_manifest_for(
         );
     }
     verify_fitq2_routed_compute_and_output_dtype(manifest, expected_compute)?;
+    // Every program of the export's target, 16-bit and INT8, decode and prefill. A caller that names no target may
+    // hold a record without one.
+    if let Some(minor) = manifest.pointer("/compute/1").and_then(Value::as_u64) {
+        cuteafd_loader_plan::plan::fitq_bank::check_export_sms(manifest, minor == 1)
+            .context("NemoChonk FITQ 2.0 routed manifest")?;
+    }
     let bits: Vec<usize> = manifest
         .get("bits")
         .and_then(Value::as_array)
@@ -1775,23 +1768,18 @@ pub fn verify_fitq2_routed_manifest_for(
         bits.as_slice() == tiers,
         "NemoChonk FITQ 2.0 routed manifest tiers {bits:?} differ from checkpoint {tiers:?}"
     );
-    // A slot package's exports are its class's programs (#1053), at 16 bits here: `manifest_a8` above
-    // already applied the record's own rules, so its presence and the capacity's kernel are left.
-    let slots = Fitq2SlotsRecord::export_of(manifest)?;
+    // The exports are the slot class's programs (#1053): the record's own rules are applied where it is
+    // parsed, so its presence and the capacity's kernel are left.
+    let slots = Fitq2SlotsRecord::export_of(manifest)?.with_context(|| {
+        format!("NemoChonk FITQ 2.0 slot package routed manifest (bits {bits:?}) lacks its fitq2_slots record")
+    })?;
+    let capacity = manifest_cap.context("NemoChonk FITQ 2.0 slot export lacks its capacity")?;
+    let kernel = programs.slot_kernel(capacity);
     ensure!(
-        tiers.len() <= 2 || slots.is_some(),
-        "NemoChonk FITQ 2.0 slot package routed manifest (bits {bits:?}) lacks its fitq2_slots record"
+        slots.kernel == kernel,
+        "NemoChonk FITQ 2.0 m{capacity} slot export runs the {:?} kernel; expected {kernel:?}",
+        slots.kernel
     );
-    if let Some(slots) = slots {
-        let capacity = manifest.get("capacity").and_then(Value::as_u64).and_then(|rows| u32::try_from(rows).ok())
-            .context("NemoChonk FITQ 2.0 slot export lacks its capacity")?;
-        let kernel = programs.slot_kernel(capacity);
-        ensure!(
-            slots.kernel == kernel,
-            "NemoChonk FITQ 2.0 m{capacity} slot export runs the {:?} kernel; expected {kernel:?}",
-            slots.kernel
-        );
-    }
     Ok(policy)
 }
 
@@ -2689,12 +2677,10 @@ impl Fitq2Catalog {
         use fitq_decode::{Decode, NoInt8, Policy, Request};
         let active_draft = mtp && self.has_mtp && self.mtp_routed_is_fitq2;
         let draft = active_draft.then(|| self.routed_manifest.draft_decoder_tiers());
-        let slot = !self.routed.abi().is_paired()
-            || (active_draft && !self.routed_manifest.draft_fitq2_abi.is_paired());
         let check = |decode: Decode| {
             crate::placement::families::nemochonk::check_fitq2_decode(
                 decode.into(), &input.checkpoint().snapshot, &self.routed_backend(),
-                true, slot, draft, Some(self.a8_block), rows, sparks,
+                true, Some(self.a8_block), rows, sparks,
             )
         };
         // Explicit choices have no fallback, even in an inventory-only check.
@@ -2726,6 +2712,55 @@ impl Fitq2Catalog {
             (a, b) => a.or(b),
         };
         Ok(fitq_decode::Decision { decode: Decode { core, routed }, why_exact })
+    }
+
+    /// Resolve `EXL3_PREFILL` before sizing, for the planner and a directly started server, after
+    /// [`Self::resolve_decode`]. The request this returns is the one every later check takes: its routed part names
+    /// INT8 or 16 bits, on the cards and on Sparks alike, and its dense core 16 bits (NemoChonk has no INT8 one).
+    /// `auto` runs INT8 where the installed bank holds the `m<capacity>-a8` programs of this launch (`rows`: the
+    /// most rows one expert batch has): in the cards' layout, and in the Sparks' when this build holds them. A
+    /// separate SM121 build checks the sealed mode on each worker. A layout with only some of the programs is
+    /// refused. Without an installed bank `auto` stays at 16 bits and an explicit `int8` is taken as asked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_prefill(
+        &self,
+        cfg: &NemoChonkConfig,
+        request: fitq_prefill::Request,
+        manifest_path: Option<&Path>,
+        gpus: usize,
+        sparks: usize,
+        rows: usize,
+        decode: fitq_decode::Decode,
+    ) -> Result<fitq_prefill::Request> {
+        use cuteafd_loader_plan::plan::fitq_bank::{bank_ships_a8, package_root_beside};
+        use fitq_prefill::{Mode, Policy, Request};
+        let asked = |request| {
+            crate::placement::families::nemochonk::check_fitq2_prefill(request, &self.routed_backend(), Some(self.a8_block))
+        };
+        // Explicit choices are checked as asked: the activation blocks, and the dense core.
+        asked(request)?;
+        let request = request.for_a8_block(self.a8_block)?;
+        let programs = RoutedPrograms { prefill: Policy::Int8, decode: decode.routed, c6_decode: false };
+        let geometry = crate::placement::families::nemochonk::geometry(cfg);
+        let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), rows.max(1))?;
+        let policy = match manifest_path {
+            // A launch that binds no prefill capacity needs no program.
+            Some(path) if request.routed() != Request::Exact && capacities.iter().any(|&c| Policy::Int8.routed_a8(c)) => {
+                let family = crate::plan::families::nemochonk::exl3_package_family(cfg)
+                    .context("unknown NemoChonk routed geometry")?;
+                let trunk = package_root_beside(
+                    path,
+                    &Exl3Codebook::FitqF32.package_name(family, self.routed_manifest.decoder_tiers()),
+                )?;
+                // The Sparks' layouts count where this build holds them.
+                let local = sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)?;
+                let layouts = std::iter::once(format!("rtx-tp{gpus}"))
+                    .chain((0..if local { sparks } else { 0 }).map(|rank| format!("tp{sparks}-rank{rank}")));
+                request.routed_for_spark_slots(bank_ships_a8(request, layouts.map(|layout| trunk.join(layout)), &capacities)?)?
+            }
+            _ => asked(request)?,
+        };
+        Ok(Request::of(Mode::Exact, if policy == Policy::Int8 { Mode::Int8 } else { Mode::Exact }))
     }
 
     fn check_dense_decode_bank(
@@ -2808,18 +2843,11 @@ pub fn verify_fitq2_program_bank(
         &catalog.routed_backend(),
         Some(catalog.a8_block),
     )?;
-    let mtp_fitq2_active = req.mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2;
-    let mtp_tiers = mtp_fitq2_active
-        .then(|| catalog.routed_manifest.draft_decoder_tiers());
-    let is_slot_package = !catalog.routed.abi().is_paired()
-        || (mtp_fitq2_active && !catalog.routed_manifest.draft_fitq2_abi.is_paired());
     let decode = crate::placement::families::nemochonk::check_fitq2_decode(
         req.fitq_decode.into(),
         Path::new("nemochonk"),
         &catalog.routed_backend(),
         true,
-        is_slot_package,
-        mtp_tiers,
         Some(catalog.a8_block),
         req.decode_rows,
         req.sparks,
@@ -3032,7 +3060,6 @@ pub fn verify_fitq2_program_bank(
             .context("NemoChonk prefill_rows overflow")?
             .max(req.decode_rows);
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
-        reject_fitq2_segments_directory(&layout_dir)?;
         for cap in programs.capacities(row_policy, max_rows)? {
             let export_dir = layout_dir.join(programs.export(cap));
             let path = export_dir.join("v41_exl3.json");
@@ -3070,7 +3097,6 @@ pub fn verify_fitq2_program_bank(
         let draft_tiers = catalog.routed_manifest.draft_decoder_tiers();
         let draft_pkg = Exl3Codebook::FitqF32.package_name(family, draft_tiers);
         let layout_dir = resolve_exl3_package_dir(root, &draft_pkg).join("rtx-tp1");
-        reject_fitq2_segments_directory(&layout_dir)?;
         for cap in programs.capacities(row_policy, req.decode_rows)? {
             let export_dir = layout_dir.join(programs.export(cap));
             let path = export_dir.join("v41_exl3.json");
@@ -3130,7 +3156,6 @@ pub fn verify_fitq2_program_bank(
         if pkg_root_has_spark_layouts(&trunk_pkg_dir, req.sparks)? {
             for rank in 0..req.sparks {
                 let layout_dir = trunk_pkg_dir.join(format!("tp{}-rank{rank}", req.sparks));
-                reject_fitq2_segments_directory(&layout_dir)?;
                 for &cap in &caps {
                     let export_dir = layout_dir.join(programs.export(cap));
                     let path = export_dir.join("v41_exl3.json");
@@ -3181,7 +3206,6 @@ pub fn verify_fitq2_program_bank(
                 .context("NemoChonk prefill_rows overflow")?
                 .max(req.decode_rows);
             let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
-            reject_fitq2_segments_directory(&layout_dir)?;
             for cap in programs.capacities(row_policy, max_rows)? {
                 let export_dir = layout_dir.join(programs.export(cap));
                 let path = export_dir.join("v41_exl3.json");

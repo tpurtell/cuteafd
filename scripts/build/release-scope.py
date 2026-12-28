@@ -130,14 +130,12 @@ def entries_for(repo, matrix, scope):
                 entries.append(dict(name=f'qwen4-moe-fitq-export-tp{world}', family='qwen4_moe',
                                     fitq_packages=packages, set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
         if payload.get('export_glmf_fitq2') is True:
-            # The 4bpw cal-v5 and auto targets both use H (X for INT8 decode), on the cards and the Sparks.
-            # Their uniform fq4 and fq6 NextN banks share the K4 pair and stay on the cards.
+            # The 4bpw cal-v5 and auto targets both use class X, on the cards and the Sparks.
             registry = scopes_module(repo)._load_fitq_aot_registry()
-            target = f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.fitq_slot_classes('glmf')['H']]}-fitq"
-            draft = f'glmf:exl3-k{registry.FITQ_NATIVE_TAGS[registry.FITQ_K4_PAIR]}-fitq'
+            target = f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES['X']]}-fitq"
             for world in FITQ_ENGINE_WORLDS['glmf']:
                 entries.append(dict(name=f'glmf-fitq2-export-tp{world}', family='glm5_flash',
-                                    coordinator_only=[target, draft], spark_experts=target,
+                                    coordinator_only=[target], spark_experts=target,
                                     set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
         # Card retirement does not drop previously released programs. Preserve
         # the v6 export recipes for retired checkpoints in complete releases.
@@ -187,7 +185,7 @@ QWEN4_MOE_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Qwen4-35B-A3B-MUL1-K4-MC', '037120cc1c8e7da51d4e30f6d0073008990ee775'):
         'qwen4moe:exl3-k45-mul1',
     ('wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5', '20df8664d80b3b835c69abedce838dc501358ecf'):
-        'qwen4moe:exl3-kfq2fq3-fitq',
+        'qwen4moe:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq',    # fq2 and fq3: slot class M
 }
 # Offline release inventories may lack the retired Mistral Large 4 EXL3-K4 snapshot (#1370).
 ML4_OFFLINE_PACKAGES = {
@@ -204,13 +202,13 @@ FITQ2_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K3', '97ce732c66a3cae471ae1bafd055af9a95547ac1'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', '56c2f29778262b091d4d3301fa5a3486037de7a3'):
-        ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
+        ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
 }
 # The two Ling-3.3 activation geometries share the routed slot class of each
 # published width map (scripts/tests/fixtures/fitq2-core-codes.json).
 LING33_OFFLINE_SLOTS = {
     ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'b905f8354be8aada1c3989eeaea73f4137f017ef'): 'M',
-    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'H',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'X',
 }
 LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
@@ -231,7 +229,7 @@ def entry_scopes(repo, entry, environ=None):
     if 'fitq_packages' in entry:
         scopes = wip.family_scopes([], wip.read_config)
         scopes['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
-        experts = ';'.join(sorted(entry['fitq_packages']))
+        experts = ';'.join(entry['fitq_packages'])
         scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = experts
         scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = experts
         return entry['family'], entry['set'], scopes
@@ -323,18 +321,9 @@ def tokens(value):
 
 
 def qwen4_fitq_packages(repo):
-    # Carry the build revision's marker tuples and INT8 capabilities to the
-    # inventory checker, which also runs over stdin without a checkout.
+    """The FITQ 2.0 slot package of every class, for Qwen4 MoE."""
     registry = scopes_module(repo)._load_fitq_aot_registry()
-    slots = {menu: name for name, menu in registry.fitq_slot_classes('qwen4moe').items()}
-    tiers = {**registry.FITQ_NATIVE_TAGS, **{menu: registry.FITQ_SLOT_TAGS[menu] for menu in slots}}
-    packages = {}
-    for bits, tag in tiers.items():
-        decode = (bits in registry.FITQ_A8_DECODE_PAIRS and 'qwen4moe' in registry.FITQ_A8_DECODE_GEOMETRIES
-                  or bits in slots and registry.fitq_slot_a8_decode('qwen4moe', slots[bits]) is not None)
-        packages[f'qwen4moe:exl3-k{tag}-fitq'] = dict(
-            bits=list(bits), a8=list(registry.FITQ_A8_DECODE_CAPACITIES) if decode else [])
-    return packages
+    return sorted(f'qwen4moe:exl3-k{tag}-fitq' for tag in registry.FITQ_SLOT_TAGS.values())
 
 
 def fitq_worlds(packages, family):
@@ -361,16 +350,15 @@ def fitq_slot_packages(repo, experts):
         if not kind.endswith('-fitq'):
             continue
         tag = kind.removeprefix('exl3-k').removesuffix('-fitq')
-        name, menu = next(((name, menu) for name, menu in registry.fitq_slot_classes(geometry).items()
+        name, menu = next(((name, menu) for name, menu in registry.FITQ_SLOT_CLASSES.items()
                            if registry.FITQ_SLOT_TAGS[menu] == tag), (None, None))
-        if name is None:
-            continue
+        require(name is not None and geometry in registry.FITQ_SLOT_GEOMETRIES,
+                f'{item} is not a FITQ 2.0 slot package of {geometry}')
         packager = packager or expert_packager(repo)
         # Every rank width of a role has the same programs; only their options differ.
         result[item] = dict(geometry=geometry, bits=list(menu), programs={role: [
             f'm{capacity}' + (f'-{schedule}' if schedule else '') for capacity, schedule, _ in packager['slot_exports'](
-                geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES,
-                a8_decode=registry.fitq_slot_a8_decode(geometry, name, role='spark' if role == 'expert' else role))]
+                geometry, 'spark' if role == 'expert' else role, 128, name, EXL3_CAPACITIES, a8_decode=True)]
             for role in ('coordinator', 'expert')})
     return result
 
@@ -655,9 +643,7 @@ def requirements(repo, matrix, scope):
             entry_record['ling_spark_contract'] = ling_spark_contract(repo)
         if family == 'qwen4_moe':
             entry_record['qwen4_moe_kit'] = scopes_module(repo).qwen4_moe_kit_contract()
-        if 'fitq_packages' in entry:
-            entry_record['fitq_packages'] = entry['fitq_packages']
-        elif slots := fitq_slot_packages(repo, experts | set(spark_experts)):
+        if slots := fitq_slot_packages(repo, experts | set(spark_experts)):
             # The Spark inventory checker runs over stdin without a checkout.
             entry_record['fitq_slot_packages'] = slots
         if decode is not None and 'dense_trellis_k6' in programs and family in FITQ_DENSE_A8_DECODE_INVENTORY:
@@ -951,10 +937,7 @@ def check_ling_bank_symbols(root, kit, role):
 # Release family -> its name in the dense exporter.
 FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf', 'nemochonk': 'nemochonk',
                                   'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f', 'glm54': 'glm54', 'ling33': 'ling33'}
-FITQ_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash')
-# The geometries whose slot packages have it too (python/tools/lib/_fitq_aot.py; this file also runs without a checkout).
-# Their INT8 decode takes fq5 and fq5p5 (slot class X), which the paired programs do not. glm has no class X.
-FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES = ('qwen4moe', 'glmf', 'hy4f', 'glm', *LING33_EXPERTS)
+# python/tools/lib/_fitq_aot.py; this file also runs without a checkout.
 FITQ_ROUTED_A8_DECODE_CAPACITIES = (1, 16, 64)
 
 
@@ -1074,18 +1057,6 @@ def check_fitq_program_files(package, geometry, metadata, layouts):
     require(not missing, f'{package}: missing FITQ 2.0 program files {missing}')
 
 
-def check_fitq_package(package, metadata, contract, layouts, role):
-    variants = metadata['variants']
-    require(metadata.get('geometry') == 'qwen4moe' and metadata.get('codebook') == 'fitq'
-            and all(v.get('bits') == contract['bits'] for v in variants),
-            f'{package}: wrong Qwen4 FITQ tiers')
-    if role == 'coordinator':
-        shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
-                   and v.get('activations') == 'a8' and v.get('fitq_abi') == 1}
-        wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts for capacity in contract['a8']}
-        require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
-
-
 def check_fitq_slot_package(package, metadata, contract, layouts, role):
     """Every rank of the entry has every program of the slot package, for this model: another geometry of the same class
     has the same codes and program names."""
@@ -1098,23 +1069,6 @@ def check_fitq_slot_package(package, metadata, contract, layouts, role):
     wrong = [name for name in wanted if (variants[name].get('fitq_abi'), variants[name].get('codebook'),
                                          variants[name].get('bits')) != (1, 'fitq', contract['bits'])]
     require(not wrong, f'{package}: wrong FITQ 2.0 slot ABI or codes {wrong}')
-
-
-def check_default_fitq_routed_a8_decode(package, metadata, layouts):
-    """Verify published coordinator FITQ EXL3 packages carry m1/m16/m64-a8-decode for default families."""
-    geometry = metadata.get('geometry')
-    if metadata.get('codebook') != 'fitq':
-        return
-    variants = metadata.get('variants') or []
-    bits = tuple(variants[0].get('bits', ())) if variants else ()
-    if not bits or (geometry not in FITQ_SLOT_ROUTED_A8_DECODE_GEOMETRIES if len(bits) != 2 else
-                    geometry not in FITQ_ROUTED_A8_DECODE_GEOMETRIES or 1035 in bits or 10355 in bits):
-        return
-    shipped = {v['directory'] for v in variants if v.get('schedule') == 'a8-decode'
-               and v.get('activations') == 'a8' and v.get('fitq_abi') == 1}
-    wanted = {f'{layout}/m{capacity}-a8-decode' for layout in layouts
-              for capacity in FITQ_ROUTED_A8_DECODE_CAPACITIES}
-    require(wanted <= shipped, f'{package}: missing INT8 decode variants {sorted(wanted - shipped)}')
 
 
 def check_inventory(root, role, wanted, symbols=None):
@@ -1241,12 +1195,7 @@ def check_inventory(root, role, wanted, symbols=None):
                         require(metadata.get('fitq_abi') == 1,
                                 f'{package}: FITQ ABI mismatch')
                         check_fitq_program_files(package, family, metadata, layouts)
-                        if 'fitq_packages' in entry:
-                            check_fitq_package(package, metadata, entry['fitq_packages'][item], layouts, role)
-                        elif item in entry.get('fitq_slot_packages', {}):
-                            check_fitq_slot_package(package, metadata, entry['fitq_slot_packages'][item], layouts, role)
-                        elif role == 'coordinator':
-                            check_default_fitq_routed_a8_decode(package, metadata, layouts)
+                        check_fitq_slot_package(package, metadata, entry['fitq_slot_packages'][item], layouts, role)
                 elif kind in ('fp8', 'nvfp4', 'nvfp4a4', 'mxfp8') or item in (
                         'step5:bf16', 'nemochonk_nano:mxfp4', 'nemochonk_flash:mxfp4'):
                     suffix = '-bf16-weights' if item == 'step5:bf16' else '' if kind in ('fp8', 'mxfp4') else '-' + kind

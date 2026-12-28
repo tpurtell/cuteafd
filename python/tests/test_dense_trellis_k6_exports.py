@@ -850,26 +850,15 @@ def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
     assert len(names) == len(set(names)) == 2 * 18
 
 
-def test_int8_decode_exports_require_supported_tiers_replies_and_rows(monkeypatch):
+def test_dense_export_takes_the_int8_decode_flag(monkeypatch):
     tools = Path(__file__).resolve().parents[1] / "tools"
     for folder in ("aot", "lib"):
         monkeypatch.syspath_prepend(str(tools / folder))
-
-    def load(name):
-        spec = importlib.util.spec_from_file_location(f"int8_decode_{name}", tools / f"aot/{name}.py")
-        module = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, spec.name, module)
-        spec.loader.exec_module(module)
-        return module
-
-    dense, routed = load("export_b12x_dsv4_aot"), load("export_b12x_exl3_aot")
-    common = ["--output-dir", "/unused", "--fitq-a8-decode"]
-    assert dense.parse_args(common).fitq_a8_decode
-    options = dict(codebook="fitq", activations="a8", a8_decode=True, output_dtype="fp32")
-    for change in (dict(capacity=80), dict(bits=(4, 1035))):
-        asked = {**dict(capacity=16, bits=(10325, 10235)), **options, **change}
-        with pytest.raises(ValueError, match="EXL3 INT8 decode requires"):
-            routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
+    spec = importlib.util.spec_from_file_location("int8_decode_export_b12x_dsv4_aot", tools / "aot/export_b12x_dsv4_aot.py")
+    dense = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, dense)
+    spec.loader.exec_module(dense)
+    assert dense.parse_args(["--output-dir", "/unused", "--fitq-a8-decode"]).fitq_a8_decode
 
 
 def test_int8_decode_needs_every_stacked_program(monkeypatch, tmp_path):

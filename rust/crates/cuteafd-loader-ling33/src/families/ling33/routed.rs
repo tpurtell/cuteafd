@@ -23,10 +23,10 @@ use cuteafd_core::{
 };
 use cuteafd_loader_io::formats::{
     exl3_storage::Exl3Codebook,
-    fitq2::slots::{code_kind, SlotClass, SlotKernel},
+    fitq2::slots::SlotKernel,
 };
 use cuteafd_loader_placement::formats::fitq2::{
-    fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedPrograms,
+    plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms,
     RoutedLayerStaging,
 };
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -38,7 +38,7 @@ use cuteafd_loader_placement::serving_capacity::{
 use cuteafd_loader_plan::plan::{
     fitq_bank::{
         load_installed_manifests, offline_capacity_manifest, package_root_beside,
-        pkg_root_has_spark_layouts, spark_packages_workspace_bound, OfflineRecipe, RoutedLayout,
+        pkg_root_has_spark_layouts, spark_packages_workspace_bound, RoutedLayout,
         TileOrder,
     },
     spark_executions::admit_family,
@@ -169,7 +169,7 @@ pub struct RoutedRequest<'a> {
 pub struct RoutedBank {
     /// `[Unclamped, Clamp10]` routed package roots under `exl3/`.
     pub packages: [PathBuf; 2],
-    pub routed: Fitq2RoutedPrograms,
+    pub routed: SlotPrograms,
     /// Resolved routed execution policy (prefill & decode).
     pub programs: RoutedPrograms,
     pub cards: usize,
@@ -234,17 +234,7 @@ impl RoutedBank {
                 .require_a8()
                 .context("Ling-3.3-flash INT8 routed experts require a8_block_size=128")?;
         }
-        let codes = fitq2_layer_codes(view)?;
         let routed = catalog.routed_programs(view)?;
-        let Fitq2RoutedPrograms::Slots(slots) = routed else {
-            bail!("Ling-3.3-flash routed experts require FITQ 2.0 slot programs");
-        };
-        let mut all_codes: Vec<usize> = codes.values().flatten().copied().collect();
-        all_codes.sort_unstable();
-        all_codes.dedup();
-        if programs.decode == Policy::Int8 {
-            check_int8_codes(slots.class, all_codes.iter().copied())?;
-        }
 
         let capacities = programs.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let mut packages = Vec::with_capacity(2);
@@ -265,7 +255,6 @@ impl RoutedBank {
                 &card_dir,
                 &capacities,
                 programs,
-                &all_codes,
                 &mut order,
             )?;
             let has_sparks = pkg_root_has_spark_layouts(&pkg_root, sparks)?;
@@ -277,7 +266,6 @@ impl RoutedBank {
                         &pkg_root.join(spark_layout(sparks, rank)),
                         &capacities,
                         programs,
-                        &all_codes,
                         &mut order,
                     )?;
                 }
@@ -368,7 +356,7 @@ impl RoutedBank {
                         .map(|&capacity| {
                             offline_capacity_manifest(
                                 geom,
-                                OfflineRecipe::Slots { spark: true },
+                                true,
                                 rank_layout.width,
                                 rank_layout.experts,
                                 capacity,
@@ -431,7 +419,7 @@ impl RoutedBank {
             .map(|&layer| {
                 Ok((
                     layer,
-                    plan_routed_layer_staging_abi(
+                    plan_routed_layer_staging_ep(
                         view,
                         &catalog::routed_prefix(layer),
                         self.cards,
@@ -441,7 +429,6 @@ impl RoutedBank {
                         false,
                         a8,
                         self.tile_order,
-                        self.routed.abi(),
                     )?,
                 ))
             })
@@ -462,7 +449,7 @@ impl RoutedBank {
             .map(|&layer| {
                 Ok((
                     layer,
-                    plan_routed_layer_staging_abi(
+                    plan_routed_layer_staging_ep(
                         view,
                         &catalog::routed_prefix(layer),
                         routed_tp,
@@ -472,7 +459,6 @@ impl RoutedBank {
                         true,
                         a8,
                         self.tile_order,
-                        self.routed.abi(),
                     )?,
                 ))
             })
@@ -485,7 +471,6 @@ fn check_layout_with_int8_fallback(
     dir: &Path,
     capacities: &[u32],
     programs: RoutedPrograms,
-    codes: &[usize],
     order: &mut TileOrder,
 ) -> Result<()> {
     for &capacity in capacities {
@@ -500,43 +485,7 @@ fn check_layout_with_int8_fallback(
             .into());
         }
         layout.check_installed(dir, &export, capacity, kernel, order)?;
-        if kernel == SlotKernel::A8Decode {
-            let meta: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(&manifest_path)
-                    .with_context(|| format!("read {}", manifest_path.display()))?,
-            )
-            .with_context(|| format!("parse {}", manifest_path.display()))?;
-            if let Err(err) = programs.check_codes(capacity, &meta, codes.iter().copied()) {
-                return Err(NoInt8(format!("{err:#}")).into());
-            }
-        }
     }
-    // Also verify no forbidden row-addressed segments program exists.
-    layout.check_programs(dir, &[], programs, order)
-}
-
-fn check_int8_codes(class: SlotClass, codes: impl IntoIterator<Item = usize>) -> Result<()> {
-    // Class H packages carry class X's INT8 decode (covering fq5) on families with class X (`SlotClass::holds`).
-    let effective = if class == SlotClass::H { SlotClass::X } else { class };
-    let menu = SlotKernel::A8Decode.menu(effective);
-    let mut refused = codes
-        .into_iter()
-        .filter(|code| !menu.contains(code))
-        .collect::<Vec<_>>();
-    refused.sort_unstable();
-    refused.dedup();
-    ensure!(
-        refused.is_empty(),
-        NoInt8(format!(
-            "slot class {} INT8 decode has no program for {}",
-            class.name(),
-            refused
-                .iter()
-                .map(|&c| code_kind(c).map_or_else(|| format!("code {c}"), str::to_owned))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-    );
     Ok(())
 }
 
@@ -579,8 +528,8 @@ pub fn onboard_order(catalog: &Catalog) -> Vec<usize> {
 }
 
 /// Installed `exl3/` package directory name for one activation class and slot class.
-pub fn package_name(class: ActivationClass, routed: Fitq2RoutedPrograms) -> String {
-    Exl3Codebook::FitqF32.package_name(class.package_family(), routed.bits())
+pub fn package_name(class: ActivationClass, routed: SlotPrograms) -> String {
+    Exl3Codebook::FitqF32.package_name(class.package_family(), routed.class.menu())
 }
 
 fn card_layout(cards: usize) -> String {
@@ -593,7 +542,7 @@ fn spark_layout(sparks: usize, rank: usize) -> String {
 
 fn layout(
     class: ActivationClass,
-    routed: Fitq2RoutedPrograms,
+    routed: SlotPrograms,
     ep_groups: usize,
     routed_tp: usize,
     spark: bool,

@@ -361,6 +361,7 @@ pub(super) fn check(
                 "decode",
                 1,
                 input.len(),
+                false,
             )?;
             restored.len = end;
             if bms {

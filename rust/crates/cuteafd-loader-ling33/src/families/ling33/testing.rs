@@ -13,9 +13,9 @@ use cuteafd_loader_io::formats::fitq2::{
     slots::FITQ2_CODE_LADDER,
     MANIFEST,
 };
-use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_placement::formats::fitq2::SlotPrograms;
 use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
-use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
+use cuteafd_loader_plan::plan::fitq_bank::offline_capacity_manifest;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -560,14 +560,11 @@ pub fn dense_programs_of(cfg: &Ling33Config, include_a8_decode: bool) -> Value {
 /// Write both `ling33_unclamped` and `ling33_clamp10` routed FITQ 2.0 slot packages beside `PROGRAMS.json`.
 pub fn write_routed_packages(
     dir: &Path,
-    routed_programs: Fitq2RoutedPrograms,
+    routed_programs: SlotPrograms,
     cards: &[usize],
     sparks: &[usize],
     include_a8_decode: bool,
 ) -> PathBuf {
-    let Fitq2RoutedPrograms::Slots(slots) = routed_programs else {
-        panic!("Ling-3.3-flash uses FITQ 2.0 slot programs only");
-    };
     let programs_path = dir.join("PROGRAMS.json");
     if !programs_path.is_file() {
         std::fs::write(&programs_path, b"{\"programs\":[]}").unwrap();
@@ -620,19 +617,13 @@ pub fn write_routed_packages(
                     let a8 = kernel.a8();
                     let mut manifest = offline_capacity_manifest(
                         geom,
-                        OfflineRecipe::Slots { spark },
+                        spark,
                         local_width,
                         local_experts,
                         capacity,
                         prefill && a8,
                     );
-                    let program_class = if slots.class == cuteafd_loader_io::formats::fitq2::slots::SlotClass::H
-                        && kernel == cuteafd_loader_io::formats::fitq2::slots::SlotKernel::A8Decode
-                    {
-                        cuteafd_loader_io::formats::fitq2::slots::SlotClass::X
-                    } else {
-                        slots.class
-                    };
+                    let program_class = routed_programs.class;
                     for (k, v) in json!({
                         "intermediate": local_width,
                         "experts": local_experts,
@@ -645,7 +636,7 @@ pub fn write_routed_packages(
                         "codebook": "fitq",
                         "fitq_abi": 1,
                         "fitq2_routed_layout": "option_c_input_major",
-                        "bits": routed_programs.bits(),
+                        "bits": routed_programs.class.menu(),
                         "decode_capacity": !prefill,
                         "direct": false,
                         "activations": if a8 { "a8" } else { "a16" },
@@ -698,7 +689,7 @@ pub fn write_routed_packages(
 pub fn install(
     dir: &Path,
     cfg: &Ling33Config,
-    routed_programs: Fitq2RoutedPrograms,
+    routed_programs: SlotPrograms,
     sparks: &[usize],
     include_a8_decode: bool,
     scratch: impl Fn(&str) -> usize,
@@ -978,14 +969,14 @@ mod tests {
 
         // The codes of each layer's experts, from 0.75 to 3 bits: one class of programs decodes them all.
         let ladder = BTreeMap::from(FITQ2_CODE_LADDER);
-        let layers: Vec<(String, BTreeSet<usize>)> = real["expert_codes"].as_array().unwrap().iter().zip(4..)
+        let layers: BTreeMap<String, BTreeSet<usize>> = real["expert_codes"].as_array().unwrap().iter().zip(4..)
             .map(|(codes, layer)| (layer.to_string(), codes.as_str().unwrap().split(' ').map(|name| ladder[name]).collect()))
             .collect();
         assert_eq!(layers.len(), 68);
-        let programs = Fitq2RoutedPrograms::slots(layers.iter().map(|(layer, codes)| (layer.clone(), codes)), true).unwrap();
+        let programs = cuteafd_loader_placement::formats::fitq2::fitq2_routed_programs_of(&layers, true).unwrap();
         assert_eq!(routed::package_name(ActivationClass::Clamp10, programs), "exl3-ling33_clamp10-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq");
         for (layer, codes) in &layers {
-            programs.layer_tiers(codes).unwrap_or_else(|error| panic!("layer {layer}: {error:#}"));
+            cuteafd_loader_placement::formats::fitq2::slot_layer_tiers(programs, codes).unwrap_or_else(|error| panic!("layer {layer}: {error:#}"));
         }
     }
 

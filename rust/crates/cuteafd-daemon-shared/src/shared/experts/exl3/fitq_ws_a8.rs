@@ -1,9 +1,10 @@
 //! FITQ WS A8 routed-expert prefill (#490/#491): the fused direct-reduce FC2
 //! accumulates each token's routes in a zeroed fixed-point workspace whose
 //! runtime `accum_shift` is certified once per resident layer at bind time.
-//! Ports SparkInfer `b12x/moe/_shared/kernels/w4a16/fitq_ws_a8.py`
-//! (`compute_fitq_w2_scale_bound`, `compute_fitq_ws_a8_accum_shift`) at the
-//! pinned revision; `pinned_constants_match_sparkinfer` guards drift.
+//! Ports SparkInfer `b12x/moe/_shared/kernels/w4a16/fitq2_slots_ws_a8_host.py`
+//! (`compute_fitq_w2_scale_bound_slots`) and `fitq_ws_a8.py`
+//! (`compute_fitq_ws_a8_accum_shift`) at the pinned revision;
+//! `pinned_constants_match_sparkinfer` guards drift.
 use anyhow::{bail, ensure, Result};
 use serde::Deserialize;
 use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25,
@@ -19,7 +20,7 @@ const FP32_SAFETY: f64 = 1.001;
 const MIN_ACCUM_SHIFT: i32 = -125;
 const MAX_ACCUM_SHIFT: i32 = 126;
 /// Byte offset of the top-k finalize input inside the workspace when the core
-/// does not finalize in-kernel (`run_bound_mixed_trellis`: workspace + 1536).
+/// does not finalize in-kernel (`FitqWsA8Kernel.WS_ACCUM_BASE_OFF`).
 pub(super) const SUM_INPUT_OFFSET: usize = 1536;
 
 /// The exporter's record of the scratch contract (`fitq_ws_a8_record`).
@@ -36,7 +37,6 @@ pub(super) struct Contract {
     pub zero_initialized: bool,
     pub exclusive_owner: bool,
     pub prefill_only: bool,
-    #[serde(default)]
     pub prerotate: bool,
     /// One INT8 row per token for both FC1 projections, rotated with row 0 of
     /// `gate_suh` (#622): binds only over uniform resident SUH tables.
@@ -46,13 +46,6 @@ pub(super) struct Contract {
     /// projection's SUH table (#750): the same uniform-table contract.
     #[serde(default)]
     pub broadcast_suh: bool,
-    /// Row-address (merged-wave) programs only (#659): above this many rows the
-    /// FC2 runs two token-range passes over per-half route tables, which the
-    /// worker never builds, so its merged waves stay at or below it. `0` means
-    /// the program never splits (the pinned `_fitq_ws_a8_fc2_passes` takes its one
-    /// merged pass `if not 0 < split_rows < m`), so it bounds no wave.
-    #[serde(default)]
-    pub fc2_split_rows: Option<u32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -62,24 +55,6 @@ pub(super) struct SumInput {
 }
 
 impl Contract {
-    /// The SUH check a program needs before it binds: `Some(true)` when one table serves
-    /// both projections (shared FC1 rotation: every gate and up row equals gate row 0),
-    /// `Some(false)` when each projection reads its own row 0 (broadcast SUH: every row of
-    /// a table equals that table's row 0), `None` for per-expert SUH.
-    pub(super) fn suh_check(&self) -> Option<bool> {
-        if self.shared_fc1_rotation { Some(true) } else if self.broadcast_suh { Some(false) } else { None }
-    }
-
-    /// Rows one merged wave of this program may hold: `None` when no row count
-    /// reaches the FC2 token-range split (a singleton contract, or `fc2_split_rows`
-    /// 0, which never splits), else the split point.
-    pub(super) fn merged_rows_cap(&self) -> Option<usize> {
-        match self.fc2_split_rows {
-            None | Some(0) => None,
-            Some(rows) => Some(rows as usize),
-        }
-    }
-
     /// The preconditions the native bind upholds: a zero-on-create workspace of
     /// exactly `workspace_words` int32 that only this execution owns, the
     /// fused (never retrofit) schedule, and a finalize input inside it.
@@ -87,7 +62,9 @@ impl Contract {
         ensure!(self.abi_version == ABI_VERSION && self.schedule == "fused",
             "FITQ WS A8 export ABI {} / schedule {} differs from the bound {ABI_VERSION} fused schedule",
             self.abi_version, self.schedule);
-        ensure!(matches!(self.accum_bits, 32 | 64), "FITQ WS A8 accum_bits {} unsupported", self.accum_bits);
+        ensure!(self.accum_bits == 32 && self.prerotate,
+            "FITQ WS A8 export needs a 32-bit accumulator and rotated INT8 rows (accum_bits {}, prerotate {})",
+            self.accum_bits, self.prerotate);
         ensure!(self.zero_initialized && self.exclusive_owner && self.prefill_only,
             "FITQ WS A8 export lacks its zeroed, exclusive, prefill-only scratch contract");
         ensure!(intermediate > 0 && intermediate <= MAX_INTERMEDIATE,
@@ -129,8 +106,9 @@ pub(super) fn uniform_single_suh(name: &str, table: &[u16], hidden: usize) -> Re
     if let Some(row) = table.chunks_exact(hidden).position(|row| row != first) {
         anyhow::bail!(
             "FITQ WS A8 one-SUH programs need one SUH for every expert, but {name} SUH row {row} differs \
-             from {name} row 0: the checkpoint stores per-expert gate / up input scales (a research PerExpertGU \
-             package); prefill it A16 with EXL3_PREFILL=exact"
+             from {name} row 0: the checkpoint stores per-expert gate / up input scales (the experts of this layer \
+             name different sign_in records, or it is a research PerExpertGU package); prefill it A16 with \
+             EXL3_PREFILL=exact"
         );
     }
     Ok(())
@@ -172,13 +150,6 @@ fn code_max_magnitude(bits: usize, factor: Option<f32>) -> Result<f64> {
         FITQ_Q4K6 => 120.0 * f64::from(f32::from_bits(0x3d11_6618)),
         _ => bail!("FITQ WS A8 has no certified code bound for tier bits {bits}"),
     })
-}
-
-/// Even a uniform checkpoint ships a pair with the unused tier empty.
-pub(super) fn check_tiers(bits: &[usize]) -> Result<()> {
-    ensure!(cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().any(|pair| bits == pair),
-        "FITQ WS A8 export decodes tiers {bits:?}, which the pinned kernel cannot certify");
-    Ok(())
 }
 
 /// Read the same rows as the native FC2 pointer. An empty tier retains up to a
@@ -240,15 +211,14 @@ fn block_maxima(table: &[impl Scale], hidden: usize, what: &str, empty: bool) ->
     Ok((table.len() / hidden, blocks))
 }
 
-/// Host copies of one resident layer's FC2 scale tables, as bound to the kernel: the two tiers of a paired
-/// program (`N = 2`), or the [`SLOTS`] slots of the FITQ 2.0 slot ABI (#1053), absent slots with code
-/// [`ABSENT_CODE`], no unit factor and an empty table.
-pub(super) struct ScaleTables<'s, const N: usize = 2> {
+/// Host copies of one resident layer's FC2 scale tables, as bound to the kernel: the [`SLOTS`] slots of the
+/// FITQ 2.0 slot ABI (#1053), absent slots with code [`ABSENT_CODE`], no unit factor and an empty table.
+pub(super) struct ScaleTables<'s> {
     pub hidden: usize,
-    pub bits: [usize; N],
-    pub q_factors: [Option<f32>; N],
-    /// Each tier's (slot's) native `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
-    pub w2_srow: [&'s [f32]; N],
+    pub bits: [usize; SLOTS],
+    pub q_factors: [Option<f32>; SLOTS],
+    /// Each slot's native `fitq_srow` FC2 table, `[fc2_experts, hidden]`.
+    pub w2_srow: [&'s [f32]; SLOTS],
     /// F16 `down_svh`, `[svh_rows, hidden]`.
     pub down_svh: &'s [u16],
     /// The resident descriptor map's words.
@@ -263,20 +233,11 @@ pub(super) const SLOTS: usize = 4;
 /// Code of an absent slot (`WS8S_ABSENT_CODE`).
 pub(super) const ABSENT_CODE: usize = 0;
 
-/// `B_eff = max_t(C_t * u_t * B_w2_t)`, the block-coupled FC2 weight-scale envelope
-/// (`compute_fitq_w2_scale_bound` with `broadcast_svh=False` and a descriptor map).
-pub(super) fn effective_w2_bound(tables: &ScaleTables<'_>) -> Result<f64> {
-    check_tiers(&tables.bits)?;
-    let magnitudes = [Some(code_max_magnitude(tables.bits[0], tables.q_factors[0])?),
-        Some(code_max_magnitude(tables.bits[1], tables.q_factors[1])?)];
-    bound_of(tables, magnitudes)
-}
-
-/// [`effective_w2_bound`] on the slot ABI (SparkInfer `compute_fitq_w2_scale_bound_slots`, #1053 (c)): `k` resident
-/// slots of distinct codes first, each with its own code magnitude and FC2 table, then absent slots. A maximum over
-/// the experts the descriptor maps to each slot: independent of slot order, and equal to the paired bound of the same
-/// experts for `k <= 2`.
-pub(super) fn effective_w2_bound_slots(tables: &ScaleTables<'_, SLOTS>) -> Result<f64> {
+/// `B_eff = max_t(C_t * u_t * B_w2_t)`, the block-coupled FC2 weight-scale envelope on the slot ABI (SparkInfer
+/// `compute_fitq_w2_scale_bound_slots`, #1053 (c)): `k` resident slots of distinct codes first, each with its own code
+/// magnitude and FC2 table, then absent slots. A maximum over the experts the descriptor maps to each slot:
+/// independent of slot order.
+pub(super) fn effective_w2_bound_slots(tables: &ScaleTables<'_>) -> Result<f64> {
     let k = tables.bits.iter().take_while(|&&bits| bits != ABSENT_CODE).count();
     ensure!(k >= 1, "FITQ WS A8 slot ABI binds at least one resident slot");
     let mut magnitudes = [None; SLOTS];
@@ -294,12 +255,12 @@ pub(super) fn effective_w2_bound_slots(tables: &ScaleTables<'_, SLOTS>) -> Resul
 }
 
 /// The envelope over the tiers (slots) with a magnitude; a `None` tier must have no routed FC2 expert.
-fn bound_of<const N: usize>(tables: &ScaleTables<'_, N>, magnitudes: [Option<f64>; N]) -> Result<f64> {
+fn bound_of(tables: &ScaleTables<'_>, magnitudes: [Option<f64>; SLOTS]) -> Result<f64> {
     let hidden = tables.hidden;
     ensure!(hidden > 0 && hidden % 128 == 0, "FITQ WS A8 hidden {hidden} is not a multiple of 128");
     let units = hidden / 128;
     let (svh_rows, svh) = block_maxima(tables.down_svh, hidden, "down_svh", false)?;
-    let mut srows = Vec::with_capacity(N);
+    let mut srows = Vec::with_capacity(SLOTS);
     for (tier, table) in tables.w2_srow.iter().enumerate() {
         srows.push(block_maxima(table, hidden, &format!("tier{tier} w2 row scale"), true)?);
     }
@@ -316,7 +277,7 @@ fn bound_of<const N: usize>(tables: &ScaleTables<'_, N>, magnitudes: [Option<f64
             "FITQ WS A8 descriptor names tier {tier} FC2 expert {local}, but that tier's w2 row-scale table has {} rows",
             rows.unwrap_or(0));
     }
-    let mut bounds = [0f32; N];
+    let mut bounds = [0f32; SLOTS];
     for (tier, (fc2_experts, srow)) in srows.iter().enumerate() {
         if *fc2_experts == 0 { continue; }
         let selected = row2.iter().enumerate().filter_map(|(combined, &word)| {
@@ -351,25 +312,22 @@ fn bound_of<const N: usize>(tables: &ScaleTables<'_, N>, magnitudes: [Option<f64
 /// The certified fixed-point shift: the largest `s` with
 /// `ldexp(top_k * 2 * sqrt(128) * I * 127 * B_eff * rho(I), s) + top_k` inside the
 /// signed accumulator (`compute_fitq_ws_a8_accum_shift`).
-pub(super) fn accum_shift(intermediate: usize, top_k: usize, accum_bits: u32, effective: f64) -> Result<i32> {
+pub(super) fn accum_shift(intermediate: usize, top_k: usize, effective: f64) -> Result<i32> {
     ensure!(intermediate > 0 && top_k > 0, "FITQ WS A8 accum_shift needs positive intermediate and top_k");
     ensure!(intermediate <= MAX_INTERMEDIATE, "FITQ WS A8 intermediate {intermediate} exceeds the certified K envelope");
     ensure!(effective.is_finite() && effective >= 0.0, "FITQ WS A8 effective weight bound {effective} is invalid");
-    let limit = match accum_bits {
-        32 => f64::from(i32::MAX),
-        64 => f64::from_bits((2f64.powi(63)).to_bits() - 1),
-        _ => bail!("FITQ WS A8 accum_bits {accum_bits} unsupported"),
-    };
+    let limit = f64::from(i32::MAX);
     if effective == 0.0 { return Ok(0); }
     let (routes, inter) = (top_k as f64, intermediate as f64);
     let rho = FP32_SAFETY.max(1.0 + 4.0 * (inter + 64.0) * 2f64.powi(-24));
     let worst = routes * 2.0 * 128f64.sqrt() * inter * 127.0 * effective * rho;
     ensure!(worst.is_finite() && worst > 0.0, "FITQ WS A8 worst-case envelope overflowed");
     let budget = limit - routes;
-    ensure!(budget > 0.0, "FITQ WS A8 top_k {top_k} exceeds the {accum_bits}-bit budget");
+    ensure!(budget > 0.0, "FITQ WS A8 top_k {top_k} exceeds the 32-bit budget");
     let mut shift = (budget / worst).log2().floor() as i32;
     while worst * 2f64.powi(shift) + routes > limit { shift -= 1; }
-    ensure!(shift >= MIN_ACCUM_SHIFT, "FITQ WS A8 accum_shift {shift} below the lossless range for B_eff {effective}");
+    ensure!(shift >= MIN_ACCUM_SHIFT, "FITQ WS A8 accum_shift {shift} below the lossless range for B_eff {effective}; \
+        prefill it A16 with EXL3_PREFILL=exact");
     Ok(shift.min(MAX_ACCUM_SHIFT))
 }
 
@@ -379,7 +337,7 @@ mod tests {
 
     const PINNED: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/fitq_ws_a8.py");
     const FITQ: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/gemm/trellis_linear/_fitq.py");
-    const MIXED: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/mixed_trellis.py");
+    const HOST: &str = include_str!("../../../../../../../third_party/sparkinfer/b12x/moe/_shared/kernels/w4a16/fitq2_slots_ws_a8_host.py");
 
     #[test]
     fn mixed_q_fc2_rows_use_each_tiers_own_unit_and_keep_the_last_columns() -> Result<()> {
@@ -410,9 +368,9 @@ mod tests {
             let (k2, unit2) = decode(0, blocks[0])?;
             let (k3, unit3) = decode(1, blocks[1])?;
             let svh = halves(&[&blocks[0][256..], &blocks[1][256..]].concat());
-            let bound = effective_w2_bound(&ScaleTables {
-                hidden: 128, bits, q_factors: [unit2, unit3],
-                w2_srow: [&k2, &k3], down_svh: &svh,
+            let bound = effective_w2_bound_slots(&ScaleTables {
+                hidden: 128, bits: [bits[0], bits[1], 0, 0], q_factors: [unit2, unit3, None, None],
+                w2_srow: [&k2, &k3, &[], &[]], down_svh: &svh,
                 descriptor: &[0, 0, 0, 0, 0, 1 << 9], total_experts: 2, descriptor_bits: 9,
             })?;
             assert_eq!(bound, expected * 0.03033447265625);
@@ -425,7 +383,6 @@ mod tests {
         use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
         use cuteafd_loader_placement::V41Exl3ResidentBuffer;
         for (bits, centres) in [([FITQ_FQ2, FITQ_FQ3], [45., 38.]), ([FITQ_Q3K2P5, FITQ_Q2K3P5], [45., 42.]), ([FITQ_Q3K4P5, FITQ_Q3K5], [57., 229.])] {
-            check_tiers(&bits)?;
             for (tier, key) in bits.into_iter().enumerate() {
                 let factor = f32::from_bits(fitq_fixed_factor(key).unwrap());
                 let spec = V41Exl3ResidentBuffer { name: format!("tier{tier}_w2_srow"), bytes: 32,
@@ -446,10 +403,8 @@ mod tests {
                 assert!(w2_rows(key, &spec, &raw, 0, 128).is_err());
             }
         }
-        // fq5p5 has a slot program only, whose bound takes the same table.
         let factor = f32::from_bits(fitq_fixed_factor(FITQ_Q3K5P5).unwrap());
         assert_eq!(code_max_magnitude(FITQ_Q3K5P5, Some(factor))?, 195.0 * f64::from(factor));
-        assert!(check_tiers(&[4, FITQ_Q3K5P5]).is_err());
         Ok(())
     }
 
@@ -463,16 +418,20 @@ mod tests {
             &format!("FITQ_WS_A8_MAX_ACCUM_SHIFT = {MAX_ACCUM_SHIFT}"),
             "limit_f = float((1 << 31) - 1) if bits == 32 else math.nextafter(float(1 << 63), 0.0)",
             "fp32_safety = max(FITQ_WS_A8_FP32_SAFETY, 1.0 + 4.0 * float(inter + 64) * (2.0 ** -24))",
-            "d_row2 = (\n            descriptor_map.detach()\n            .reshape(-1)[2 * tot_e : 3 * tot_e]",
+            &format!("WS_ACCUM_BASE_OFF = {SUM_INPUT_OFFSET} "),
         ] {
             assert!(PINNED.contains(needle), "pinned fitq_ws_a8.py lacks {needle:?}");
         }
         for needle in ["FITQ_T4: 57", "FITQ_T4: 0x3D762ACF", "FITQ_Q4K6_CENTRE = 120", "0x3D116618"] {
             assert!(FITQ.contains(needle), "pinned _fitq.py lacks {needle:?}");
         }
-        assert!(MIXED.contains(&format!("buffers.workspace.data_ptr() + {SUM_INPUT_OFFSET}\n                if fitq_fused\n                and not getattr(launch, \"fitq_ws_a8_in_kernel_finalize\", False)")),
-            "pinned run_bound_mixed_trellis moved the finalize input");
-        assert!(MIXED.contains("topk_sum_extra_args = (Int32(fitq_accum_shift),) if fitq_fused else ()"));
+        for needle in [
+            "d_row2 = descriptor_map.detach().reshape(-1)[2 * tot_e:3 * tot_e]",
+            "fc2_src = (buffers.fc2.data_ptr() if launch.fitq_ws_a8_in_kernel_finalize\n               else buffers.workspace.data_ptr() + launch.kernel.WS_ACCUM_BASE_OFF)",
+            "        Int32(launch.topk_sum.route_num_experts),\n        m,\n        stream,\n        Int32(accum_shift),\n",
+        ] {
+            assert!(HOST.contains(needle), "pinned fitq2_slots_ws_a8_host.py lacks {needle:?}");
+        }
     }
 
     fn contract() -> Contract {
@@ -480,16 +439,7 @@ mod tests {
             tok_exp_off: 16_778_752, in_kernel_finalize: false, activated_stride_bytes: 1088,
             sum_input: SumInput { buffer: "workspace".into(), offset_bytes: SUM_INPUT_OFFSET },
             zero_initialized: true, exclusive_owner: true, prefill_only: true, prerotate: true, shared_fc1_rotation: false,
-            broadcast_suh: false, fc2_split_rows: None }
-    }
-
-    #[test]
-    fn only_a_nonzero_fc2_split_point_bounds_a_merged_wave() {
-        assert_eq!(contract().merged_rows_cap(), None, "a singleton program has no split");
-        // 0: the program's single FC2 pass covers every row count it compiles.
-        assert_eq!(Contract { fc2_split_rows: Some(0), ..contract() }.merged_rows_cap(), None);
-        assert_eq!(Contract { fc2_split_rows: Some(6144), ..contract() }.merged_rows_cap(), Some(6144));
-        assert_eq!(Contract { fc2_split_rows: Some(1), ..contract() }.merged_rows_cap(), Some(1));
+            broadcast_suh: false }
     }
 
     #[test]
@@ -498,11 +448,12 @@ mod tests {
             "workspace_words": 2_101_632, "tok_exp_off": 8_390_144, "in_kernel_finalize": true,
             "activated_stride_bytes": 1088, "sum_input": {"buffer": "fc2", "offset_bytes": 0},
             "zero_initialized": true, "exclusive_owner": true, "prefill_only": true, "prerotate": true});
-        assert_eq!(serde_json::from_value::<Contract>(record.clone()).unwrap().suh_check(), None);
-        for (key, shared) in [("shared_fc1_rotation", true), ("broadcast_suh", false)] {
+        for (key, recorded) in [(None, (false, false)), (Some("shared_fc1_rotation"), (true, false)),
+            (Some("broadcast_suh"), (false, true))] {
             let mut contract = record.clone();
-            contract[key] = true.into();
-            assert_eq!(serde_json::from_value::<Contract>(contract).unwrap().suh_check(), Some(shared), "{key}");
+            if let Some(key) = key { contract[key] = true.into(); }
+            let contract = serde_json::from_value::<Contract>(contract).unwrap();
+            assert_eq!((contract.shared_fc1_rotation, contract.broadcast_suh), recorded, "{key:?}");
         }
 
         let hidden = 4;
@@ -553,7 +504,8 @@ mod tests {
         assert!(contract().validate(2048, workspace).is_err());
         for broken in [Contract { exclusive_owner: false, ..contract() }, Contract { zero_initialized: false, ..contract() },
             Contract { prefill_only: false, ..contract() }, Contract { abi_version: ABI_VERSION + 1, ..contract() },
-            Contract { schedule: "retrofit".into(), ..contract() }, Contract { accum_bits: 16, ..contract() },
+            Contract { schedule: "retrofit".into(), ..contract() }, Contract { accum_bits: 64, ..contract() },
+            Contract { prerotate: false, ..contract() },
             Contract { in_kernel_finalize: true, ..contract() }, Contract { tok_exp_off: 4_195_712 * 4, ..contract() },
             Contract { sum_input: SumInput { buffer: "workspace".into(), offset_bytes: 0 }, ..contract() }] {
             assert!(broken.validate(1024, workspace).is_err(), "{broken:?}");
@@ -590,8 +542,9 @@ mod tests {
         // Row 2 = FC2 descriptors: tier << 9 | local; -1 is an absent route.
         let mut descriptor = vec![0i32; 3 * 4];
         descriptor[8..12].copy_from_slice(&[0, 1, 1 << 9, (1 << 9) | 1]);
-        let bound = |srow0: &[f32], descriptor: &[i32]| effective_w2_bound(&ScaleTables { hidden, q_factors: [None; 2], bits: [4, FITQ_Q4K6],
-            w2_srow: [srow0, &srow1], down_svh: &svh, descriptor, total_experts: 4, descriptor_bits: 9 });
+        let bound = |srow0: &[f32], descriptor: &[i32]| effective_w2_bound_slots(&ScaleTables { hidden, q_factors: [None; SLOTS],
+            bits: [4, FITQ_Q4K6, 0, 0], w2_srow: [srow0, &srow1, &[], &[]], down_svh: &svh, descriptor, total_experts: 4,
+            descriptor_bits: 9 });
         let c4 = 57.0 * f64::from(f32::from_bits(0x3D76_2ACF));
         let c6 = 120.0 * f64::from(f32::from_bits(0x3d11_6618));
         // tier1's -8.0 outlier meets svh 0.125 (1.0); tier0's 1.0 meets svh 1.0.
@@ -619,7 +572,7 @@ mod tests {
 
     /// #1053 (c): the slot ABI envelope with per-slot code magnitudes (low codes included).
     #[test]
-    fn slot_bound_matches_paired_is_order_free_and_refuses_bad_slots() -> Result<()> {
+    fn slot_bound_is_order_free_and_refuses_bad_slots() -> Result<()> {
         use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
 
         let factor = |bits: usize| fitq_fixed_factor(bits).map(f32::from_bits);
@@ -647,16 +600,6 @@ mod tests {
         };
         let mut svh = vec![f16(1.0); experts * hidden];
         svh[4 * hidden + 3] = f16(-2.0);
-        // k = 2 equals the paired envelope of the same experts.
-        let (t0, t1) = (table(2, 0), table(2, 1));
-        let pair = [FITQ_FQ2, FITQ_FQ3];
-        let paired = effective_w2_bound(&ScaleTables { hidden, bits: pair, q_factors: pair.map(factor),
-            w2_srow: [&t0, &t1], down_svh: &svh, descriptor: &descriptor(2, &[0, 1]), total_experts: experts,
-            descriptor_bits: 9 })?;
-        let slotted = effective_w2_bound_slots(&ScaleTables { hidden, bits: [pair[0], pair[1], 0, 0],
-            q_factors: [factor(pair[0]), factor(pair[1]), None, None], w2_srow: [&t0, &t1, &[], &[]], down_svh: &svh,
-            descriptor: &descriptor(2, &[0, 1]), total_experts: experts, descriptor_bits: 9 })?;
-        assert_eq!(slotted, paired);
         // k = 3 (low codes): the same experts in reversed slot order give the same envelope.
         let codes = [FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2];
         let t = [table(3, 0), table(3, 1), table(3, 2)];
@@ -687,148 +630,19 @@ mod tests {
     }
 
     #[test]
-    fn only_canonical_ordered_tiers_certify() {
-        for tiers in cuteafd_ffi::FITQ_ROUTED_PAIRS {
-            check_tiers(tiers).unwrap();
-            assert!(check_tiers(&[tiers[1], tiers[0]]).is_err());
-        }
-        for tiers in [&[2, 3][..], &[4, 6], &[4, 4], &[4], &[4, 1046, 4], &[], &[25, 3], &[1032, 1033], &[1022, 1023]] {
-            assert!(check_tiers(tiers).is_err());
-        }
-    }
-
-    #[test]
     fn shift_is_the_largest_certified_power_of_two() {
-        for (intermediate, top_k, bits, effective) in [(1024, 8, 32, 3.0), (2048, 8, 32, 0.0173), (1024, 8, 64, 41.5),
-            (65536, 16, 32, 1e-6), (512, 1, 32, 1e-30)] {
-            let shift = accum_shift(intermediate, top_k, bits, effective).unwrap();
-            let limit = if bits == 32 { f64::from(i32::MAX) } else { f64::from_bits(2f64.powi(63).to_bits() - 1) };
+        for (intermediate, top_k, effective) in [(1024, 8, 3.0), (2048, 8, 0.0173), (1024, 8, 41.5),
+            (65536, 16, 1e-6), (512, 1, 1e-30)] {
+            let shift = accum_shift(intermediate, top_k, effective).unwrap();
+            let limit = f64::from(i32::MAX);
             let worst = top_k as f64 * 2.0 * 128f64.sqrt() * intermediate as f64 * 127.0 * effective
                 * 1.001f64.max(1.0 + 4.0 * (intermediate as f64 + 64.0) * 2f64.powi(-24));
             assert!(worst * 2f64.powi(shift) + top_k as f64 <= limit);
             assert!(shift == MAX_ACCUM_SHIFT || worst * 2f64.powi(shift + 1) + top_k as f64 > limit);
         }
-        assert_eq!(accum_shift(1024, 8, 32, 0.0).unwrap(), 0);
-        assert!(accum_shift(65537, 8, 32, 1.0).is_err());
-        assert!(accum_shift(1024, 8, 32, 1e40).is_err());
-        assert!(accum_shift(1024, 8, 16, 1.0).is_err());
-    }
-
-    /// #929: FITQ Format 3 (`f32` row scales, `stride == 4`) with an empty second tier covers
-    /// all 4 flat half steps' canonical pairs (empty Q tier on `[10325, 2030]` and empty `t4`
-    /// tier on `[10235, 4]`, `[4, 10345]`, `[4, 1035]`) plus `broadcast_suh` binding.
-    #[test]
-    fn f32_row_scales_empty_tier_and_broadcast_suh_cover_flat_half_steps() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
-        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
-
-        let hidden = 2048usize;
-        let experts = 4usize;
-        let svh = vec![f16(0.5); experts * hidden];
-        let mut active_srow = vec![0.25f32; experts * hidden];
-        active_srow[2 * hidden + 77] = -3.0f32;
-
-        // (canonical_pair, active_tier_index)
-        let cases: &[([usize; 2], usize)] = &[
-            ([FITQ_Q3K2P5, FITQ_FQ3], 0), // flat 2.5: empty Q tier 1
-            ([FITQ_Q2K3P5, 4], 0),        // flat 3.5: empty t4 tier 1
-            ([4, FITQ_Q3K4P5], 1),        // flat 4.5: empty t4 tier 0
-            ([4, FITQ_Q3K5], 1),          // flat 5.0: empty t4 tier 0
-        ];
-
-        let decode_tier = |tier: usize, key: usize, rows: usize| -> Result<(Vec<f32>, Option<f32>)> {
-            let hdr = fitq_srow_header_bytes(key);
-            let initial_words = if hdr != 0 {
-                vec![0, 0, 0, fitq_fixed_factor(key).unwrap() as i32]
-            } else {
-                vec![]
-            };
-            let payload_bytes = if rows == 0 { if hdr != 0 { 16 } else { 0 } } else { rows * hidden * 4 };
-            let spec = V41Exl3ResidentBuffer {
-                name: format!("tier{tier}_w2_srow"),
-                bytes: hdr + payload_bytes,
-                initial_words,
-            };
-            let mut raw: Vec<u8> = spec.initial_words.iter().flat_map(|w| w.to_le_bytes()).collect();
-            if rows == 0 {
-                // Fill unused Q pad with NaN bit pattern to verify it is never read as f32.
-                raw.resize(spec.bytes, 0xff);
-            } else {
-                for &val in &active_srow {
-                    raw.extend_from_slice(&val.to_le_bytes());
-                }
-            }
-            let (slice, factor) = w2_rows(key, &spec, &raw, rows, hidden)?;
-            let values: Vec<f32> = slice
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                .collect();
-            Ok((values, factor))
-        };
-
-        for &(bits, active_tier) in cases {
-            check_tiers(&bits)?;
-            let empty_tier = 1 - active_tier;
-            let (t0, f0) = decode_tier(0, bits[0], if active_tier == 0 { experts } else { 0 })?;
-            let (t1, f1) = decode_tier(1, bits[1], if active_tier == 1 { experts } else { 0 })?;
-            assert!(if empty_tier == 0 { t0.is_empty() } else { t1.is_empty() });
-
-            let mut descriptor = vec![0i32; 3 * experts];
-            for e in 0..experts {
-                descriptor[2 * experts + e] = ((active_tier << 9) | e) as i32;
-            }
-            let bound = effective_w2_bound(&ScaleTables {
-                hidden,
-                bits,
-                q_factors: [f0, f1],
-                w2_srow: [&t0, &t1],
-                down_svh: &svh,
-                descriptor: &descriptor,
-                total_experts: experts,
-                descriptor_bits: 9,
-            })?;
-            let expected = code_max_magnitude(bits[active_tier], if active_tier == 0 { f0 } else { f1 })? * 3.0 * 0.5;
-            assert!((bound - expected).abs() <= 1e-12, "{bits:?}: {bound} != {expected}");
-
-            // Certified accum_shift for Qwen4 TP1 (512) and TP2 (256), top_k=8, accum_bits=32.
-            for inter in [512usize, 256] {
-                let shift = accum_shift(inter, 8, 32, bound)?;
-                assert!((MIN_ACCUM_SHIFT..=MAX_ACCUM_SHIFT).contains(&shift), "{bits:?} inter={inter}");
-            }
-
-            // A descriptor mistakenly routing into the empty tier must fail closed.
-            let mut bad_desc = descriptor.clone();
-            bad_desc[2 * experts] = (empty_tier << 9) as i32;
-            let err = effective_w2_bound(&ScaleTables {
-                hidden,
-                bits,
-                q_factors: [f0, f1],
-                w2_srow: [&t0, &t1],
-                down_svh: &svh,
-                descriptor: &bad_desc,
-                total_experts: experts,
-                descriptor_bits: 9,
-            })
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains(&format!("tier {empty_tier} FC2 expert 0")) && err.contains("has 0 rows"), "{err}");
-        }
-
-        // Qwen4 SM120 FITQ Q WS A8 contract uses `broadcast_suh: true, shared_fc1_rotation: false`.
-        let qwen_a8 = Contract {
-            broadcast_suh: true,
-            shared_fc1_rotation: false,
-            activated_stride_bytes: 544,
-            ..contract()
-        };
-        assert_eq!(qwen_a8.suh_check(), Some(false));
-        let gate_row = [0x3c00u16; 128];
-        let up_row = [0xbc00u16; 128];
-        assert!(!uniform_suh(&gate_row.repeat(4), &up_row.repeat(4), 128)?);
-        let mut per_expert = up_row.repeat(4);
-        per_expert[2 * 128 + 3] = 0x3c00;
-        assert!(uniform_suh(&gate_row.repeat(4), &per_expert, 128).is_err());
-        Ok(())
+        assert_eq!(accum_shift(1024, 8, 0.0).unwrap(), 0);
+        assert!(accum_shift(65537, 8, 1.0).is_err());
+        assert!(accum_shift(1024, 8, 1e40).is_err());
     }
 
     #[test]
@@ -958,75 +772,6 @@ mod tests {
         // `block_maxima` accepts empty `&[]` only when `empty == true`.
         assert_eq!(block_maxima(&[] as &[f32], 2048, "tier1 w2 row scale", true)?, (0, vec![]));
         assert!(block_maxima(&[] as &[f32], 2048, "down_svh", false).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn uniform_k3p5_fitq2_empty_tier1_pad_certifies_bound_and_accum_shift() -> Result<()> {
-        use cuteafd_loader_io::formats::exl3_storage::fitq_fixed_factor;
-        use cuteafd_loader_placement::V41Exl3ResidentBuffer;
-
-        // Exact Qwen4-35B-A3B FITQ 2.0 uniform K3.5 layout: canonical pair [10235, 4],
-        // hidden=2048, f32 row scales (stride=4), tier 0 holds all experts, tier 1 (`bits=4`)
-        // has 0 experts and a 16-byte addressable empty-tier pad (4 f32 words).
-        let hidden = 2048usize;
-        let experts = 4usize;
-        let bits = [FITQ_Q2K3P5, 4];
-        check_tiers(&bits)?;
-
-        let factor_bits = fitq_fixed_factor(FITQ_Q2K3P5).unwrap();
-        let t0_header = vec![0, 0, 0, factor_bits as i32];
-        let mut t0_scales = vec![0.25f32; experts * hidden];
-        t0_scales[hidden + 333] = -2.5f32;
-        let t0_spec = V41Exl3ResidentBuffer {
-            name: "tier0_w2_srow".into(),
-            bytes: FITQ_Q_SROW_HEADER_BYTES + experts * hidden * 4,
-            initial_words: t0_header.clone(),
-        };
-        let mut t0_raw: Vec<u8> = t0_header.iter().flat_map(|w| w.to_le_bytes()).collect();
-        for &val in &t0_scales {
-            t0_raw.extend_from_slice(&val.to_le_bytes());
-        }
-        let (t0_bytes, t0_factor) = w2_rows(bits[0], &t0_spec, &t0_raw, experts, hidden)?;
-        let t0_vals: Vec<f32> = t0_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-
-        // Tier 1 (bits=4, non-Q): 0 rows, 16-byte addressable pad filled with NaN bits.
-        let t1_spec = V41Exl3ResidentBuffer {
-            name: "tier1_w2_srow".into(),
-            bytes: 16,
-            initial_words: vec![],
-        };
-        let t1_raw = vec![0xffu8; 16];
-        let (t1_bytes, t1_factor) = w2_rows(bits[1], &t1_spec, &t1_raw, 0, hidden)?;
-        assert!(t1_bytes.is_empty());
-        assert!(t1_factor.is_none());
-        let t1_vals: Vec<f32> = t1_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-
-        let svh = vec![f16(0.5); experts * hidden];
-        let mut descriptor = vec![0i32; 3 * experts];
-        for e in 0..experts {
-            descriptor[2 * experts + e] = e as i32; // all routed to tier 0
-        }
-        let bound = effective_w2_bound(&ScaleTables {
-            hidden,
-            bits,
-            q_factors: [t0_factor, t1_factor],
-            w2_srow: [&t0_vals, &t1_vals],
-            down_svh: &svh,
-            descriptor: &descriptor,
-            total_experts: experts,
-            descriptor_bits: 9,
-        })?;
-        let expected = code_max_magnitude(FITQ_Q2K3P5, t0_factor)? * 2.5 * 0.5;
-        assert!((bound - expected).abs() <= 1e-12, "{bound} != {expected}");
-        let shift = accum_shift(512, 8, 32, bound)?;
-        assert!((MIN_ACCUM_SHIFT..=MAX_ACCUM_SHIFT).contains(&shift));
         Ok(())
     }
 }

@@ -67,15 +67,10 @@ def exl3_variants(package, geometry, args):
     codebook = args.get("--codebook", "mcg")
     package.check_codebook(geometry, codebook, bits=bits, role=role)
     capacities = package.package_capacities(geometry, args["--capacities"])
-    q_a8 = "--fitq-q-a8" in args
     decode = "--fitq-a8-decode" in args
-    if q_a8 and not package.fitq_q(codebook, bits):
-        raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
     slot_class = package.fitq_slot_class(codebook, bits)
-    if decode and not (package.fitq_slot_a8_decode(geometry, slot_class) if slot_class else
-                       codebook == "fitq" and geometry in package.FITQ_A8_DECODE_GEOMETRIES
-                       and bits in package.FITQ_A8_DECODE_PAIRS):
-        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair or slot class")
+    if decode and not package.supports_a8_decode(geometry, role, bits):
+        raise ValueError("--fitq-a8-decode requires a coordinator FITQ 2.0 slot class with INT8 decode")
     compute = (12, 0)
     for profile, width, experts, topk, dtype, _ in package.profiles_for_role(role, geometry):
         if slot_class:
@@ -89,11 +84,10 @@ def exl3_variants(package, geometry, args):
                 options["codebook"] = codebook
             if package.activation(geometry) != "silu":
                 options["activation"] = package.activation(geometry)
-            tile = package.decode_tile(geometry, width, rows, codebook=codebook, bits=bits)
+            tile = package.decode_tile(geometry, width, rows)
             if tile is not None:
                 options["tile"] = tile
-            cooperative = package.cooperative_only_export(
-                codebook, bits, role, geometry=geometry, width=width, capacity=rows, compact=False)
+            cooperative = package.cooperative_only_export(codebook, bits, width=width, capacity=rows, compact=False)
             block = (package.cooperative_route_block if cooperative else package.route_block)(geometry, rows, role)
             eligible = geometry != "kimik3" or bits == (2, 3)
             ws = (len(bits) == 2 and tile is None and not cooperative and eligible
@@ -101,7 +95,7 @@ def exl3_variants(package, geometry, args):
             if ws:
                 block = package.ws_route_block(geometry, role, width, rows)
                 options["warp_specialized"] = True
-                if codebook != "fitq" and package.wire_input(geometry, role, width, rows):
+                if package.wire_input(geometry, role, width, rows):
                     options["wire_input"] = True
                 stages = package.ws_input_stages(geometry, role, width, rows)
                 if stages is not None:
@@ -122,37 +116,18 @@ def exl3_variants(package, geometry, args):
             if schedule is not None:
                 default["decode_schedule"] = schedule
             variants = [("", default)]
-            if codebook != "fitq":
-                variants.extend(("-" + name, options | extra) for name, extra in
-                                package.decode_schedule_variants(geometry, role, profile, rows))
-            if q_a8 and rows > 128:
-                a8 = dict(
-                    compile_only=True, hidden=options["hidden"], codebook=codebook, swiglu_limit=limit,
-                    warp_specialized=True, route_block=64, ws_dynamic_tiles=True, activations="a8",
-                    broadcast_suh=True, fitq_q_geometry=geometry)
-                if "activation" in options:
-                    a8["activation"] = options["activation"]
-                if options.get("activation") in package.UNGATED_ACTIVATIONS:
-                    a8["routing"] = "packed"
-                variants.append(("-a8", a8))
-            elif ((not package.fitq_q(codebook, bits) or q_a8)
-                    and package.fitq_ws_a8_export(role, profile, codebook, False, default)):
-                variants.append(("-a8", package.fitq_ws_a8_options(
-                    role, default, geometry=geometry, width=width, capacity=rows, bits=bits)))
-            elif package.mul1_a8_export(geometry, codebook, bits, False, width, rows, role=role):
+            variants.extend(("-" + name, options | extra) for name, extra in
+                            package.decode_schedule_variants(geometry, role, profile, rows))
+            if package.mul1_a8_export(geometry, codebook, bits, False, width, rows, role=role):
                 variants.append(("-a8", package.mul1_a8_options(
                     default, geometry=geometry, role=role, width=width, capacity=rows)))
             for suffix, kwargs in variants:
                 yield profile, rows, suffix, width, experts, topk, dtype, bits, kwargs
-        if decode:
-            for rows in package.FITQ_A8_DECODE_CAPACITIES:
-                options = dict(compile_only=True, **package.a8_decode_options(geometry, width, bits))
-                yield profile, rows, "-a8-decode", width, experts, topk, dtype, bits, options
 
 
 def package_options(context):
     fp8 = context["exporter"] == "package_fp8_moe_aot.py"
-    flags = () if fp8 else ("--fitq-q-a8", "--fitq-a8-decode")
+    flags = () if fp8 else ("--fitq-a8-decode",)
     values = {"--role", "--geometry", "--capacities", *(("--layouts",) if fp8 else ("--bits", "--codebook"))}
     args = iter(context["args"])
     options = {}

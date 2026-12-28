@@ -49,7 +49,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(NOT entry MATCHES ":exl3-k")
     continue()
   endif()
-  if(NOT entry MATCHES "^(dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo|ling33_unclamped|ling33_clamp10|nemochonk_nano|nemochonk_flash):exl3-k([2-6][2-6]|2p53|q[0-9kpfq]+|4q[0-9kpfq]+|fq[0-9kpfq]+)(-mul1|-fitq)?$")
+  if(NOT entry MATCHES "^(dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo|ling33_unclamped|ling33_clamp10|nemochonk_nano|nemochonk_flash):exl3-k([2-6][2-6]|2p53|fq[0-9kpfq]+)(-mul1|-fitq)?$")
     message(FATAL_ERROR "EXL3 expert family ${entry} must be (dsv4p|v41|v41_dspark|glm|glmf|qwen4|qwen4moe|kimik3|step5|muse|ml4|inkling2|hy4f|hy4|ernie55f|ergo|ling33_unclamped|ling33_clamp10|nemochonk_nano|nemochonk_flash):exl3-k<tiers>[-mul1|-fitq], for example dsv4p:exl3-k23")
   endif()
   set(CUTEAFD_EXL3_GEOMETRY "${CMAKE_MATCH_1}")
@@ -86,15 +86,15 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     message(FATAL_ERROR "EXL3 expert family ${entry}: the k2p53 tiers (25/3) ship as v41:exl3-k2p53-mul1 only")
   endif()
   set(native_tiers)
-  if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^(q|4q|fq)")
+  if(CUTEAFD_EXL3_FAMILY_TAG MATCHES "^fq")
     if(NOT ling33_slots AND NOT entry MATCHES "^(glmf|qwen4moe|nemochonk_nano|nemochonk_flash|hy4f|glm):.*-fitq$")
-      message(FATAL_ERROR "Native FITQ pairs require glmf, qwen4moe, nemochonk_nano, nemochonk_flash, hy4f or glm FITQ")
+      message(FATAL_ERROR "FITQ 2.0 slot packages require glmf, qwen4moe, nemochonk_nano, nemochonk_flash, hy4f, glm or Ling-3.3 FITQ")
     endif()
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${fitq_registry}" "${CUTEAFD_EXL3_GEOMETRY}" "${CUTEAFD_EXL3_FAMILY_TAG}"
       OUTPUT_VARIABLE native_tiers OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
   endif()
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq" AND NOT native_tiers)
-    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship native marker pairs only")
+    message(FATAL_ERROR "EXL3 expert family ${entry}: FITQ routed experts ship as FITQ 2.0 slot packages only")
   endif()
   # DeepSeek V4.1 dSpark MTP drafter always runs on coordinator RTX (TP1 or TP2),
   # never on Sparks (#887). Validate syntax/codebook/tiers above before skipping.
@@ -272,41 +272,16 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq")
     string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq_abi=1")
   endif()
-  # A FITQ 2.0 slot package (#1053) names the codes of its class, more than two, and always holds the
-  # INT8 prefill programs its engine runs.
-  list(LENGTH CUTEAFD_EXL3_FAMILY_TIERS tier_count)
-  # Pre-C6 pins register the same tier markers but decode a different weight layout.
-  # Only add the clamped A8 siblings of GLM Flash and Hy4-flash with the native routed decoder and
-  # FP32 row scales (on both SM120 coordinator and SM121 Spark). The package retains A16 for exact
-  # prefill and decode.
-  if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq"
-     AND NOT CUTEAFD_EXL3_FAMILY_TAG STREQUAL "4q4k6"
-     AND tier_count EQUAL 2
-     AND (CUTEAFD_EXL3_GEOMETRY STREQUAL "qwen4moe"
-          OR (CUTEAFD_EXL3_GEOMETRY MATCHES "^(glmf|hy4f)$"
-              AND "${CUTEAFD_SPARKINFER_SOURCE_DIR}/b12x/moe/_shared/kernels/w4a16/fitq2_routed.py"
-                  IN_LIST CUTEAFD_SPARKINFER_EXPORT_INPUTS)))
-    list(APPEND CUTEAFD_EXL3_CODEBOOK_ARGS --fitq-q-a8)
-    string(APPEND CUTEAFD_EXL3_CONFIG_KEY "|fitq-q-a8")
-  endif()
+  # A FITQ 2.0 slot package (#1053) names the codes of its class and always holds the INT8 prefill programs.
   # GLM-5.4 has only INT8 experts. Ling-3.3 also keeps exact fallback programs.
   set(export_fitq_decode OFF)
   if(CUTEAFD_EXL3_CODEBOOK_SUFFIX STREQUAL "-fitq")
     if(ling33_slots OR CUTEAFD_EXL3_GEOMETRY STREQUAL "glm")
       set(export_fitq_decode ON)
     elseif(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE)
-      if(tier_count EQUAL 2)
-        # Paired decode has no fq5 or fq5p5 form.
-        if(CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|nemochonk_nano|nemochonk_flash)$"
-           AND NOT CUTEAFD_EXL3_FAMILY_TIERS MATCHES "(^|;)10355?($|;)")
-          set(export_fitq_decode ON)
-        endif()
-      elseif(tier_count GREATER 2)
-        # Slot packages decode fq5 and fq5p5 in class X, on both roles (#1193, #1246). NemoChonk's are Spark-only.
-        if(CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f)$"
-           OR (CUTEAFD_EXL3_ROLE STREQUAL "spark" AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(nemochonk_nano|nemochonk_flash)$"))
-          set(export_fitq_decode ON)
-        endif()
+      # Every slot class has its own INT8 decode, on both roles.
+      if(CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f|nemochonk_nano|nemochonk_flash)$")
+        set(export_fitq_decode ON)
       endif()
     endif()
   endif()

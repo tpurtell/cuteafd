@@ -4,7 +4,6 @@ Excluded from standard/full ``cpu-gate`` runs; invoke explicitly via:
   scripts/dev/cpu-gate --task <name> --dev python/tests/test_package_v41_exl3_profiles_dev.py
 """
 from itertools import combinations
-import json
 from pathlib import Path
 import sys
 import tempfile
@@ -47,42 +46,9 @@ class PackageProfileDevTests(unittest.TestCase):
                         self.assertFalse(call.kwargs.get('token_major_rotation', False))
                         self.assertFalse(call.kwargs.get('fused_input_rotation', False))
 
-    def test_qwen4moe_fitq_q_spark_packages_full_capacity_sweep(self):
-        capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
-        profiles = ('tp1-width512', 'tp2-width256', 'tp4-width128')
-
-        def recipe(bits, **flag):
-            with tempfile.TemporaryDirectory() as root:
-                out, manifest, calls, _ = self.build_fixture(
-                    Path(root), 'spark', bits, geometry='qwen4moe', capacities=capacities, codebook='fitq',
-                    profiles=profiles, segments=True, **flag)
-                self.assertTrue(all(v['bits'] == list(bits) for v in manifest['variants']))
-                self.assertEqual(package.verify(out)['codebook'], 'fitq')
-                return ({v['directory'] for v in manifest['variants']},
-                        sorted((c.args[1], c.args[3], c.args[6], c.args[7], json.dumps(c.kwargs, sort_keys=True))
-                               for c in calls))
-
-        def exact(layouts, calls):
-            return ({d for d in layouts if not d.endswith('-a8')},
-                    [c for c in calls if json.loads(c[-1]).get('activations') != 'a8'])
-
-        native = recipe((10325, 10235), fitq_q_a8=True)
-        self.assertEqual(native[0] - exact(*native)[0], {f'tp{w}-rank{r}/m{c}-a8' for w in (1, 2, 4) for r in range(w)
-                                                     for c in (256, 1024, 2048, 2752, 4096)})
-        for bits in ((2020, 2030), (10325, 10235), (10235, 10345)):
-            with self.subTest(bits=bits):
-                self.assertEqual(recipe(bits), exact(*native))
-                self.assertEqual(recipe(bits, fitq_q_a8=True), native)
-
-    def test_qwen4moe_and_v41_full_nine_capacity_sweeps(self):
+    def test_v41_full_nine_capacity_sweep(self):
         capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
         prefill = {256, 1024, 2048, 2752, 4096}
-        with tempfile.TemporaryDirectory() as root:
-            out, manifest, calls, _ = self.build_fixture(
-                Path(root), 'coordinator', (4, 1046), geometry='qwen4moe', capacities=capacities, codebook='fitq')
-            a8 = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
-            self.assertEqual(a8, {f'{p}/m{c}-a8' for p in ('rtx-tp1', 'rtx-tp2') for c in prefill})
-            self.assertEqual(package.verify(out).get('codebook'), 'fitq')
         with tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(
                 Path(root), 'spark', (25, 3), geometry='v41', capacities=capacities, codebook='mul1',

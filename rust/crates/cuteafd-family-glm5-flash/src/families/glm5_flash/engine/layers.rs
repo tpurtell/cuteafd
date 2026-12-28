@@ -315,7 +315,7 @@ impl Bindings<'_, '_, '_> {
         self.completed_layer(last)?;
         if last + 1 == e.cfg.layers {
             e.normalize_head(w, self.rows)?;
-            e.logits(w, self.rows, self.logit_rows, self.tables[0].decode)?;
+            e.logits(w, self.rows, self.logit_rows)?;
         }
         Ok(())
     }

@@ -865,7 +865,7 @@ mod layout_tests {
     #[test]
     fn slot_exports_plan_their_sentinel_after_the_lut() {
         let mut slot = manifest(1, 64);
-        slot["fitq2_slots"] = json!({"slot_class": "L"});
+        slot["fitq2_slots"] = json!({"slot_class": "M"});
         let manifests = [slot, manifest(16, 1024)];
         let layout = Exl3WorkspaceLayout::from_manifests(&manifests, false, Exl3Epilogue::Sum).unwrap();
         let paired = Exl3WorkspaceLayout::from_manifests(&[manifest(1, 64), manifest(16, 1024)], false,

@@ -1,4 +1,4 @@
-use super::super::fixture::{install, package_with_source, with_own_tables, write_programs, write_with, Installed};
+use super::super::fixture::{install, package_with_source, with_own_tables, write_with, Installed};
 use super::*;
 use crate::families::hy4_flash::admission::{self, Coordinator, Experts, FactsRequest};
 use crate::families::hy4_flash::fitq2::routed::package_name;
@@ -101,55 +101,6 @@ fn every_layout_has_a_plan_that_starts() -> Result<()> {
     Ok(())
 }
 
-/// A build with class X alone runs a package that needs less, and the plan names the programs it takes.
-#[test]
-fn the_plan_names_the_wider_class_it_takes() -> Result<()> {
-    takes_the_wider_class(|expert| ["fq3", "fq4", "fq4p5"][expert % 3], false)
-}
-
-/// The same for a package with one width for all experts.
-#[test]
-fn a_package_of_one_code_plans_with_the_programs_of_a_mixed_one() -> Result<()> {
-    takes_the_wider_class(|_| "fq4", true)
-}
-
-fn takes_the_wider_class(code: impl Fn(usize) -> &'static str, c6_decode: bool) -> Result<()> {
-    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
-    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
-    let dir = tempfile::tempdir()?;
-    let low = install(dir.path(), |name| {
-        let (_, tail) = name.split_once(".mlp.experts.")?;
-        Some(code(tail.split('.').next()?.parse().ok()?))
-    });
-    let needed = Catalog::open(&low.view)?.routed_programs()?;
-    let wider = Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false });
-    assert_eq!(needed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::H, c6_decode }));
-    let exl3 = low.programs.with_file_name("exl3");
-    for (installed, noted) in [(needed, false), (wider, true)] {
-        if noted {
-            let build = tempfile::tempdir_in(dir.path())?;
-            write_programs(build.path(), wider, &[1], &[2]);
-            std::fs::remove_dir_all(exl3.join(package_name(needed)))?;
-            std::fs::rename(build.path().join("exl3").join(package_name(wider)), exl3.join(package_name(wider)))?;
-        }
-        let report = PlanInput::open_view_with_families(&low.view, crate::FAMILIES)?.plan(&options([1, 2], |_, options| {
-            options.workspace_manifest = Some(low.programs.clone());
-            options.onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0));
-        }))?;
-        assert!(report.fits && report.executable(), "{:?}", report.hints);
-        assert_eq!(serde_json::to_value(&report)?["fitq2"]["routed_abi"], "slots");
-        let name = package_name(installed);
-        assert_eq!(report.experts.as_ref().unwrap().package, name.replacen("exl3-hy4f-", "hy4f:exl3-", 1));
-        let notes = &report.memory_layout.as_ref().unwrap().notes;
-        assert_eq!(notes.iter().any(|note| note.contains("of a wider class run it")), noted, "{notes:?}");
-        // The launcher asks the Sparks for the same package.
-        let options = DeploymentOptions { rtx_gpus: 1, speculator: "dfly2".into(), ..Default::default() };
-        let deployment = DeploymentSpec::from_report(&report, &options)?;
-        assert_eq!(deployment.artifact_requirements.spark_packages.into_keys().collect::<Vec<_>>(), [format!("exl3/{name}")]);
-    }
-    Ok(())
-}
-
 /// Two-code packages also default to Spark INT8 prefill and shrink Spark workspace accordingly (#1194).
 #[test]
 fn a_two_code_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
@@ -158,8 +109,6 @@ fn a_two_code_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
         let (_, tail) = name.split_once(".mlp.experts.")?;
         Some(if tail.split('.').next()?.parse::<usize>().ok()? % 2 == 0 { "fq3" } else { "fq3p5" })
     });
-    assert!(matches!(Catalog::open(&pair.view)?.routed_programs()?,
-        cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(_)));
     for layout in [[1, 1], [1, 2], [1, 4]] {
         let mut spark_ws = Vec::new();
         for prefill in [Request::Auto, Request::Int8, Request::Exact] {
@@ -174,7 +123,6 @@ fn a_two_code_package_shrinks_spark_workspace_under_auto_int8() -> Result<()> {
             ))?;
             assert!(report.fits && report.executable(), "{layout:?} {prefill}: {:?}", report.hints);
             assert_eq!(report.spark_ranks, layout[1], "{layout:?} {prefill}");
-            assert_eq!(serde_json::to_value(&report)?["fitq2"]["routed_abi"], "slots");
             let layout_report = report.memory_layout.as_ref().unwrap();
             let ws: u64 = layout_report.devices[layout[0]].items.iter()
                 .filter(|item| item.category == cuteafd_core::memory_layout::Category::Workspace)

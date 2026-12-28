@@ -398,11 +398,6 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
             let inputs = [wave.input, wave.ids, wave.weights];
             let sources = if wave.segmented {
                 let program = segments.as_mut().context("EXL3 merged wave without its row-addressed program")?;
-                if program.decoded_plane().is_some() {
-                    for member in wave.members {
-                        program.decode_member(member.input, member.plane_row, member.identity.2 as usize, stream)?;
-                    }
-                }
                 program.launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
             } else {
                 let (index, layer) = selection.select(wave.layer, wave.rows, executions.iter().map(|e| e.capacity()))?;
@@ -423,11 +418,6 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
             let inputs = [wave.input, wave.ids, wave.weights];
             let sources = if wave.segmented {
                 let program = segments.as_mut().context("EXL3 merged wave without its row-addressed program")?;
-                if program.decoded_plane().is_some() {
-                    for member in wave.members {
-                        program.decode_member(member.input, member.plane_row, member.identity.2 as usize, stream)?;
-                    }
-                }
                 program.launch_layer_segments_core(wave.layer, inputs, wave.rows, stream)?
             } else {
                 let (index, layer) = selection.select(wave.layer, wave.rows, executions.iter().map(|e| e.capacity()))?;
@@ -442,13 +432,6 @@ fn launch_exl3_wave<'a>(executions: &mut [Exl3Execution<'a>], segments: &mut Opt
             }
         } else if wave.segmented {
             let program = segments.as_mut().context("EXL3 merged wave without its row-addressed program")?;
-            if program.decoded_plane().is_some() {
-                // FITQ (#659): each member's FP8 K32 rows decode to the BF16 rows its
-                // singleton launch reads, at the plane rows its addresses name.
-                for member in wave.members {
-                    program.decode_member(member.input, member.plane_row, member.identity.2 as usize, stream)?;
-                }
-            }
             program.launch_layer_segments(wave.layer, [wave.input, wave.ids, wave.weights], wave.output, wave.rows, stream)?;
         } else {
             let (index, layer) = selection.select(wave.layer, wave.rows, executions.iter().map(|e| e.capacity()))?;
@@ -583,11 +566,6 @@ impl<'a> Exl3Worker<'a> {
         let capacities = exports.capacities(capacity)?;
         let mut paths = Vec::with_capacity(packages.len());
         for entry in packages {
-            ensure!(
-                Self::segments_directory_for_input(&entry.package, epilogue, format, exports.prefill).is_none(),
-                "FITQ 2.0 package {} contains unsupported row-addressed segments",
-                entry.package.display()
-            );
             let directories: Vec<_> = capacities.iter().map(|&c| exports.directory(&entry.package, c)).collect();
             Exl3ReductionPlan::new(&directories)?;
             paths.push(directories);
@@ -633,7 +611,7 @@ impl<'a> Exl3Worker<'a> {
             .map(|c| exports.directory(directory, c)).collect();
         Exl3ReductionPlan::new(&directories)?;
         let combined = Exl3Workspace::plan_with_segment(&directories, format, epilogue, &seg_dir, seg_rows)?;
-        let (_, ingress, decoded_bf16) = Exl3Execution::segment_program(&seg_dir)?;
+        let ingress = Exl3Execution::segment_input_format(&seg_dir)?;
         ensure!(ingress == format, "EXL3 segments ingress format mismatch");
         let input_rows = staged.max(capacity) as usize;
         let inputs = input_rows.checked_mul(Self::wire_row_bytes(format))
@@ -641,16 +619,11 @@ impl<'a> Exl3Worker<'a> {
             .context("EXL3 worker input workspace overflow")?;
         let tables = super::super::execution::waves::WaveStaging::table_bytes(ext, Self::topk())
             .context("EXL3 wave table overflow")?;
-        let decoded = if decoded_bf16 {
-            (seg_rows as usize).checked_mul(Self::wire_row_bytes(Exl3InputFormat::Bf16))
-                .context("EXL3 decoded plane overflow")?
-        } else { 0 };
         let lut = usize::try_from(cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?;
         combined
             .checked_add(lut)
             .and_then(|v| v.checked_add(inputs))
             .and_then(|v| v.checked_add(tables))
-            .and_then(|v| v.checked_add(decoded))
             .context("EXL3 worker combined workspace budget overflow")
     }
 
@@ -808,16 +781,12 @@ impl<'a> Exl3Worker<'a> {
         let (arena, segment_slab, input_rows, post_wave_bytes) = if let Some((seg_dir, ext, seg_rows, staged)) = shared_wave {
             let (arena, slab) = Exl3Workspace::with_segment_slab(
                 library, &directories, input_format, epilogue, seg_dir, seg_rows)?;
-            let (_, ingress, decoded_bf16) = Exl3Execution::segment_program(seg_dir)?;
+            let ingress = Exl3Execution::segment_input_format(seg_dir)?;
             ensure!(ingress == input_format, "EXL3 segments ingress format mismatch");
             let tables = super::super::execution::waves::WaveStaging::table_bytes(ext, Self::topk())
                 .context("EXL3 wave table overflow")?;
-            let decoded = if decoded_bf16 {
-                (seg_rows as usize).checked_mul(Self::wire_row_bytes(Exl3InputFormat::Bf16))
-                    .context("EXL3 decoded plane overflow")?
-            } else { 0 };
             let lut = usize::try_from(cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES)?;
-            (arena, Some((slab, seg_rows)), staged.max(capacity), lut + tables + decoded)
+            (arena, Some((slab, seg_rows)), staged.max(capacity), lut + tables)
         } else {
             let arena = Exl3Workspace::new(library, &directories, input_format, epilogue)?;
             (arena, None, capacity, 0)
@@ -1274,34 +1243,25 @@ impl<'a> Exl3Worker<'a> {
     }
 
     /// The layout's row-addressed merged-wave program, when its package ships
-    /// one. An EXL3_PREFILL=int8 worker merges through the A8 twin
-    /// `m8192-segments-a8` (#659; weighted-sum epilogue only), so merged
-    /// members run the activations of their singleton exports. A partial-reply
-    /// owner runs only its core, then each member's own epilogue;
+    /// one. It is an A16 program, so an EXL3_PREFILL=int8 worker never merges:
+    /// merged members run the activations of their singleton exports. A
+    /// partial-reply owner runs only its core, then each member's own epilogue;
     /// `prepare_waves` refuses one on an unqualified layout (#663).
-    pub fn segments_directory(directory: &Path, epilogue: Exl3Epilogue, prefill: super::execution::Exl3Prefill)
-        -> Option<std::path::PathBuf> {
+    pub fn segments_directory(directory: &Path, prefill: super::execution::Exl3Prefill) -> Option<std::path::PathBuf> {
         let rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
-        let a8 = prefill.a8(rows);
-        if a8 && epilogue != Exl3Epilogue::Sum { return None; }
-        Some(directory.join(if a8 { format!("m{rows}-segments-a8") } else { format!("m{rows}-segments") }))
-            .filter(|path| path.join("v41_exl3.json").is_file())
+        if prefill.a8(rows) { return None; }
+        Some(directory.join(format!("m{rows}-segments"))).filter(|path| path.join("v41_exl3.json").is_file())
     }
 
     pub fn segments_directory_for_input(directory: &Path, epilogue: Exl3Epilogue,
         format: Exl3InputFormat, prefill: super::execution::Exl3Prefill) -> Option<std::path::PathBuf> {
-        // A row-addressed program serves its owner's ingress: FP8 K32 wire rows
-        // (read by MCG/MUL1 cores and partial-reply owners, or decoded per member
-        // for FITQ, #659), or BF16 rows for FP32-reply families (#662). BF16 units
-        // of a wire, partial-reply, or FITQ A8 package use their own ordinary
-        // scalar-row exports, never requantize. An unreadable program stays
-        // selected, so loading it fails loudly.
-        if format == Exl3InputFormat::Bf16
-            && (epilogue == Exl3Epilogue::PartialReplies
-                || prefill.a8(cuteafd_core::spark_executions::SEGMENT_MAX_ROWS)) {
-            return None;
-        }
-        Self::segments_directory(directory, epilogue, prefill).filter(|program|
+        // A row-addressed program serves its owner's ingress: FP8 K32 wire rows, or
+        // BF16 rows for FP32-reply families (#662). BF16 units of a wire or
+        // partial-reply package use their own ordinary scalar-row exports, never
+        // requantize. An unreadable program stays selected, so loading it fails
+        // loudly.
+        if format == Exl3InputFormat::Bf16 && epilogue == Exl3Epilogue::PartialReplies { return None; }
+        Self::segments_directory(directory, prefill).filter(|program|
             Exl3Execution::segment_input_format(program).map_or(true, |ingress| ingress == format))
     }
 
@@ -1351,12 +1311,7 @@ impl<'a> Exl3Worker<'a> {
         self.segments = Some(segments);
         // EXL3 has no recipe floor: any prefill unit may join a wave.
         self.waves = super::super::execution::waves::WaveStaging::new(self.library, extent, plane_buf, row, 1)?;
-        if let (Some(waves), Some(segments)) = (&mut self.waves, &self.segments) {
-            // FITQ (#659): members' addresses name their decoded BF16 rows, and an A8
-            // wave stays within its single FC2 pass.
-            let decoded = segments.decoded_plane().map(|plane| super::super::execution::waves::DecodedPlane {
-                plane, row_bytes: Self::wire_row_bytes(Exl3InputFormat::Bf16) });
-            waves.decode_into(decoded, segments.merged_rows().min(waves.rows()))?;
+        if let (Some(waves), Some(segments)) = (&self.waves, &self.segments) {
             if shared_slab {
                 let total = self.executions.iter().map(|e| e.workspace_bytes()).sum::<usize>()
                     + self.inputs.iter().map(|b| b.buffer.bytes).sum::<usize>()
@@ -1435,14 +1390,10 @@ impl<'a> Exl3Worker<'a> {
 
     /// A compressed (FP8/NVFP4) combined reply joins a wave when the singleton
     /// unit's fused producer can write it: merged members run the segments
-    /// core, then that producer over their own FC2 rows. FITQ routed int8
-    /// prefill and fused-sum cores write BF16 sums only, so they keep their
-    /// singleton refusal.
+    /// core, then that producer over their own FC2 rows.
     fn merges_compressed(&self, dtype: ExpertV2Dtype) -> bool {
         self.epilogue == Exl3Epilogue::Sum
             && self.reply_fused.as_ref().is_some_and(|reply| reply.produces(dtype))
-            && self.segments.as_ref().is_some_and(|segments| !segments.fitq_ws_a8() && !segments.fused_sum())
-            && !self.executions.iter().any(|execution| execution.fitq_ws_a8() || execution.fused_sum())
     }
 
     /// The combined reply and ingress dtypes the prepared row-addressed
@@ -1701,8 +1652,6 @@ impl<'a> Exl3Worker<'a> {
             decodes &= execution.decodes_wire_rows();
             if execution.fitq_ws_a8() {
                 fitq_ws_a8_reply(request.output_dtype(), partial.is_some())?;
-            } else if execution.fused_sum() {
-                fused_sum_reply(request.output_dtype(), partial.is_some())?;
             }
         }
         ensure!(partial.is_none() || launches.clone().count() == 1, "partial replies are written by one launch");
@@ -1982,17 +1931,6 @@ fn fitq_ws_a8_reply(output: ExpertV2Dtype, partial: bool) -> Result<()> {
     ensure!(output == ExpertV2Dtype::Bf16 && !partial,
         "FITQ routed int8 prefill replies BF16 sums only (requested {output:?}{}); set EXL3_PREFILL=exact \
          for partial, compressed or FP32 Spark replies", if partial { ", partial" } else { "" });
-    Ok(())
-}
-
-/// An SM121 FITQ WS A16 unit whose FC2 finalizes the top-k sum (#647) writes token sums in
-/// the core and keeps no FC2 rows: partial and fused compressed replies are refused before
-/// device work, like the A8 direct-reduce.
-fn fused_sum_reply(output: ExpertV2Dtype, partial: bool) -> Result<()> {
-    ensure!(!partial && !matches!(output, ExpertV2Dtype::Fp8E4m3Ue8m0K32 | ExpertV2Dtype::Nvfp4E2m1Fp8E4m3),
-        "FITQ routed A16 prefill on this unit finalizes the top-k sum in FC2 and keeps no FC2 rows, so it \
-         replies token sums only (requested {output:?}{}); leave SPARK_PREFILL_REPLY_FORMAT unset",
-        if partial { ", partial" } else { "" });
     Ok(())
 }
 

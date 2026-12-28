@@ -6,7 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-test-support = ["cuteafd-loader-plan/test-support"]
+test-support = ["cuteafd-loader-plan/test-support", "cuteafd-loader-placement/test-support"]
 
 [dependencies]
 anyhow.workspace = true

@@ -238,7 +238,7 @@ impl<'a> GlmfEngine<'a> {
                             self.run("head", &[("streams", w.streams[0].buffer.ptr),
                                 ("weight", self.weights.norm.buffer.ptr), ("out", w.x.buffer.ptr)], &[seg_scalar])?;
                             if capture_tail_in_graph {
-                                self.logits(w, t, t, true)?;
+                                self.logits(w, t, t)?;
                                 self.select_greedy(w, t)?;
                             }
                         }
@@ -266,7 +266,7 @@ impl<'a> GlmfEngine<'a> {
                 if !capture_tail_in_graph {
                     if let Some(prev) = index.checked_sub(1) { self.local_tap(prev, w, t)?; }
                     if index == layers.len() && head {
-                        self.logits(w, t, t, true)?;
+                        self.logits(w, t, t)?;
                         self.select_greedy(w, t)?;
                     }
                 }
@@ -281,7 +281,7 @@ impl<'a> GlmfEngine<'a> {
                 let timer = std::time::Instant::now();
                 self.run("head", &[("streams", w.streams[0].buffer.ptr), ("weight", self.weights.norm.buffer.ptr),
                     ("out", w.x.buffer.ptr)], &[exact_rows])?;
-                self.logits(w, t, logit_rows, tables.decode)?;
+                self.logits(w, t, logit_rows)?;
                 self.profile.borrow_mut()[2] += timer.elapsed().as_secs_f64();
             }
             return Ok(Some(self.device_logits(w, logit_rows, head)));
@@ -682,7 +682,7 @@ impl<'a> GlmfEngine<'a> {
                 self.run("head", &[("streams", w.streams[0].buffer.ptr),
                     ("weight", self.weights.norm.buffer.ptr), ("out", w.x.buffer.ptr)], &[tail_scalar])?;
                 if capture_tail_in_graph {
-                    self.logits(w, t, t, true)?;
+                    self.logits(w, t, t)?;
                     self.select_greedy(w, t)?;
                 }
             }
@@ -694,7 +694,7 @@ impl<'a> GlmfEngine<'a> {
                 self.local_tap(last, w, t)?;
             }
             if head {
-                self.logits(w, t, t, true)?;
+                self.logits(w, t, t)?;
                 self.select_greedy(w, t)?;
             }
         }
@@ -707,7 +707,7 @@ impl<'a> GlmfEngine<'a> {
             let timer = std::time::Instant::now();
             self.run("head", &[("streams", w.streams[0].buffer.ptr), ("weight", self.weights.norm.buffer.ptr),
                 ("out", w.x.buffer.ptr)], &[exact_rows])?;
-            self.logits(w, t, logit_rows, tables.decode)?;
+            self.logits(w, t, logit_rows)?;
             self.profile.borrow_mut()[2] += timer.elapsed().as_secs_f64();
         }
         Ok(Some(self.device_logits(w, logit_rows, head)))

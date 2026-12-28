@@ -489,11 +489,8 @@ pub(super) struct Fitq2SparkSource {
     pub geometry: cuteafd_core::ExpertGeometry,
     /// Valid routed backbone layer/sublayer IDs -> FITQ 2.0 `layer_prefix`.
     pub layer_prefixes: std::collections::BTreeMap<usize, String>,
-    /// The routed exports' `bits`, which name the package: the decoder pair, or the slot class
-    /// menu (#1053).
+    /// The routed exports' `bits`, which name the package: the slot class menu (#1053).
     pub tiers: Vec<usize>,
-    /// The routed layout the rank's layers bind (#1053): paired, or per-layer slots.
-    pub abi: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi,
     /// Supported Spark world counts (`1..=8`).
     pub supported_worlds: Vec<usize>,
     /// Pre-validated Qwen4 MoE catalog when `family == "qwen4_moe"`.
@@ -512,7 +509,7 @@ impl Fitq2SparkSource {
         };
         use cuteafd_loader_placement::{
             families::deepseek_v41::v41_exl3::{
-                decoder_family, V41Exl3Projection, V41Exl3ProjectionKind,
+                V41Exl3Projection, V41Exl3ProjectionKind,
             },
             plan::checkpoint::CoreView,
         };
@@ -570,8 +567,7 @@ impl Fitq2SparkSource {
                     layer_prefixes.len(),
                     cfg.layers
                 );
-                let tiers = catalog.routed.bits().to_vec();
-                let abi = catalog.routed.abi();
+                let tiers = catalog.routed.class.menu().to_vec();
                 let supported_worlds =
                     cuteafd_loader_qwen4::families::qwen4::fitq2::FITQ2_SPARK_WORLDS.to_vec();
                 Ok(Self {
@@ -580,7 +576,6 @@ impl Fitq2SparkSource {
                     geometry,
                     layer_prefixes,
                     tiers,
-                    abi,
                     supported_worlds,
                     qwen4_catalog: Some(catalog),
                 })
@@ -700,11 +695,8 @@ impl Fitq2SparkSource {
                         "NemoChonk FITQ 2.0 sublayer {sub} has {count} routed projections, expected {expected_per_sub}"
                     );
                 }
-                let programs = cuteafd_loader_placement::formats::fitq2::fitq2_shared_routed_programs(view, false, || {
-                    decoder_family(&projections)
-                })?
-                .for_family("nemochonk")?;
-                let (tiers, abi) = (programs.bits().to_vec(), programs.abi());
+                let programs = cuteafd_loader_placement::formats::fitq2::fitq2_routed_programs(view, false)?;
+                let tiers = programs.class.menu().to_vec();
                 let h128_blocks = inter / 128;
                 let supported_worlds: Vec<usize> = (1..=8)
                     .filter(|&w| h128_blocks > 0 && h128_blocks % w == 0)
@@ -719,7 +711,6 @@ impl Fitq2SparkSource {
                     geometry,
                     layer_prefixes,
                     tiers,
-                    abi,
                     supported_worlds,
                     qwen4_catalog: None,
                 })
@@ -767,8 +758,7 @@ impl Fitq2SparkSource {
                     view: view.clone(),
                     geometry: ExpertGeometry::GLM5_FLASH,
                     layer_prefixes,
-                    tiers: programs.bits().to_vec(),
-                    abi: programs.abi(),
+                    tiers: programs.class.menu().to_vec(),
                     supported_worlds: vec![1, 2, 4, 8],
                     qwen4_catalog: None,
                 })
@@ -782,8 +772,7 @@ impl Fitq2SparkSource {
                     view: view.clone(),
                     geometry: routed::GEOMETRY,
                     layer_prefixes: catalog.experts.keys().map(|&layer| (layer, format!("model.layers.{layer}.mlp"))).collect(),
-                    tiers: programs.bits().to_vec(),
-                    abi: programs.abi(),
+                    tiers: programs.class.menu().to_vec(),
                     supported_worlds: routed::SPARK_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
@@ -791,15 +780,14 @@ impl Fitq2SparkSource {
             "glm54" => {
                 use cuteafd_loader_glm54::families::glm54::{catalog::routed_prefix, routed, Catalog};
                 let catalog = Catalog::open(view)?;
-                let programs = catalog.routed_programs(view)?.for_family("glm54")?;
+                let programs = catalog.routed_programs(view)?;
                 Ok(Self {
                     family: "glm54",
                     view: view.clone(),
                     geometry: routed::GEOMETRY,
                     layer_prefixes: (0..catalog.cfg.layers).filter(|&layer| catalog.cfg.is_moe(layer))
                         .map(|layer| (layer, routed_prefix(layer))).collect(),
-                    tiers: programs.bits().to_vec(),
-                    abi: programs.abi(),
+                    tiers: programs.class.menu().to_vec(),
                     supported_worlds: routed::SPARK_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
@@ -819,8 +807,7 @@ impl Fitq2SparkSource {
                     view: view.clone(),
                     geometry: routed::GEOMETRY,
                     layer_prefixes: layers.into_iter().map(|layer| (layer, routed_prefix(layer))).collect(),
-                    tiers: programs.bits().to_vec(),
-                    abi: programs.abi(),
+                    tiers: programs.class.menu().to_vec(),
                     supported_worlds: routed::SPARK_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
@@ -868,8 +855,7 @@ impl Fitq2SparkSource {
         class: Option<cuteafd_loader_io::formats::fitq2::slots::SlotClass>) -> Result<()> {
         config.fitq_slot_class = class;
         let Some(class) = class else { return Ok(()) };
-        ensure!(self.abi == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots
-            && self.tiers.iter().all(|code| class.menu().contains(code)),
+        ensure!(self.tiers.iter().all(|code| class.menu().contains(code)),
             "FITQ 2.0 slot class {}, which the coordinator chose, does not decode this checkpoint", class.name());
         let packages = self.packages(config)?;
         // Without a selection the rank holds every layer, so every package.
@@ -1023,8 +1009,8 @@ impl Fitq2SparkSource {
     }
 
     /// Validate every required capacity manifest inside `directory` against SM121 `[12, 1]`,
-    /// Option-C `fitq2_routed_layout`, `fitq_abi == 1`, `output_dtype == "bf16"`, and
-    /// no row-addressed segments, returning the single consistent `ExpertTileOrder`.
+    /// Option-C `fitq2_routed_layout`, `fitq_abi == 1` and `output_dtype == "bf16"`,
+    /// returning the single consistent `ExpertTileOrder`.
     /// For `ling33`, validates both `ling33_unclamped` (`L4..63`) and `ling33_clamp10` (`L64..71`).
     #[cfg(test)]
     pub(super) fn validate_package_and_tile_order(
@@ -1054,25 +1040,14 @@ impl Fitq2SparkSource {
         directory: &std::path::Path,
         geometry: cuteafd_core::ExpertGeometry,
     ) -> Result<cuteafd_loader_placement::formats::fitq2::ExpertTileOrder> {
-        use crate::shared::experts::exl3::{
-            execution::{Exl3Epilogue, Exl3Execution, Exl3RowPolicy},
-            worker::Exl3Worker,
-        };
+        use crate::shared::experts::exl3::execution::{Exl3Execution, Exl3RowPolicy};
         use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_placement::{
             formats::fitq2::ExpertTileOrder, placement::rtx_onboard::routed_capacity_manifest,
         };
 
         let (ep_groups, routed_tp) = self.ep_tp(config.world)?;
-        let exports = config.exl3_exports(Exl3Codebook::FitqF32)?;
         let programs = config.fitq_programs.context("FITQ 2.0 Spark worker requires coordinator-sealed FITQ routed program policy")?;
-        ensure!(
-            Exl3Worker::segments_directory(directory, Exl3Epilogue::Sum, exports.prefill).is_none(),
-            "FITQ 2.0 Spark rank {} package {} contains unsupported row-addressed segments; \
-             native Option-C FITQ 2.0 supports non-segment programs only",
-            config.rank,
-            directory.display()
-        );
         let expected_output = if geometry.fp32_combined_reply() {
             "fp32"
         } else {
@@ -1086,15 +1061,22 @@ impl Fitq2SparkSource {
             config.capacity
         );
 
-        let codes = if programs.decode.routed() {
-            cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(&self.view)?
-        } else {
-            Default::default()
-        };
+        // Before any manifest is read: a Spark build without the INT8 prefill programs names them all, and the
+        // ways out.
+        let mut missing = Vec::new();
+        for &cap in caps.iter().filter(|&&cap| programs.prefill.routed_a8(cap)) {
+            let path = directory.join(programs.export(cap)).join("v41_exl3.json");
+            if !path.try_exists().with_context(|| path.display().to_string())? {
+                missing.push(path);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(crate::shared::experts::exl3::execution::Exl3Exports::missing_int8_prefill(&missing, ""));
+        }
+
         let mut tile_order: Option<ExpertTileOrder> = None;
         for cap in caps {
             let meta = routed_capacity_manifest(directory, Exl3Codebook::FitqF32, cap, programs)?;
-            programs.check_codes(cap, &meta, codes.values().flatten().copied())?;
             let order = match meta.get("fitq2_routed_layout").and_then(serde_json::Value::as_str) {
                 Some("option_c_input_major") => ExpertTileOrder::InputMajor,
                 Some("option_c_n64_major") => ExpertTileOrder::N64Major,
@@ -1203,7 +1185,7 @@ impl Fitq2SparkSource {
                     &self.view, catalog, layer, &part, true, a8, tile_order,
                 )?
             } else {
-                cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging_abi(
+                cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging_ep(
                     &self.view,
                     prefix,
                     routed_tp,
@@ -1213,7 +1195,6 @@ impl Fitq2SparkSource {
                     true,
                     a8,
                     tile_order,
-                    self.abi,
                 )?
             };
             owned_plans.push((layer, staged));
@@ -1352,9 +1333,6 @@ impl Experts {
                     )?;
                     ensure!(!programs.prefill.routed() || source.family != "nemochonk",
                         "NemoChonk native FITQ 2.0 routed prefill runs A16 only; refusing A8 prefill");
-                    crate::shared::experts::exl3::fitq2::check_spark_decode_tiers(
-                        source.abi, &source.view, programs, source.tiers.iter().copied(),
-                    )?;
                     if programs.staging_policy().routed() {
                         source
                             .view
@@ -2770,7 +2748,7 @@ mod tests {
             set_model(&mut config, 1024, false, 1);
             config.model_admission.as_mut().unwrap().executions = kimi_k3::spark_executions(3, 1024)?;
             let directory = package.join(format!("tp6-rank{rank}"));
-            let segments = Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum, Default::default());
+            let segments = Exl3Worker::segments_directory(&directory, Default::default());
             let workspace = spark_execution_workspace(&config, |capacity, _, rows, extent| {
                 let device = Exl3Worker::plan_for_extent(&directory, capacity, Default::default(), Exl3Epilogue::Sum,
                     crate::shared::experts::exl3::execution::Exl3InputFormat::Fp8K32, Some(extent))?;
@@ -3384,11 +3362,8 @@ pub fn assert_push_peak(resident: usize, validation: usize, scratch: usize,
 #[cfg(test)]
 mod fitq2_service_tests {
     use super::*;
-    use cuteafd_core::{ExpertActivation, ExpertGeometry, Exl3RowPolicy, SparkEndpoint, SparkIngress};
-    use cuteafd_loader_io::{
-        formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5},
-        Exl3Codebook,
-    };
+    use cuteafd_core::{ExpertGeometry, Exl3RowPolicy, SparkEndpoint, SparkIngress};
+    use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::plan::{
         checkpoint::{CheckpointView, CoreView},
         fitq_prefill::Policy,
@@ -3430,65 +3405,6 @@ mod fitq2_service_tests {
             ergo_replies: None,
             fitq_slot_class: None,
         })
-    }
-
-    fn write_sm121_fitq2_manifests(
-        dir: &std::path::Path,
-        geometry: ExpertGeometry,
-        tiers: &[usize],
-        intermediate: usize,
-        experts: usize,
-        abi_version: u64,
-        compute: [u64; 2],
-        tile_order: &str,
-    ) -> Result<()> {
-        let caps = Exl3RowPolicy::for_geometry(geometry).capacities(64)?;
-        let activation = match geometry.activation {
-            ExpertActivation::SiluUnclamped => "silu",
-            ExpertActivation::ClampedRelu2 => "clamped_relu2",
-            _ => "silu",
-        };
-        for cap in caps {
-            let cap_dir = dir.join(format!("m{cap}"));
-            std::fs::create_dir_all(&cap_dir)?;
-            let routed = cap as usize * geometry.topk as usize;
-            let hidden = geometry.hidden as usize;
-            let doc = serde_json::json!({
-                "schema": "cuteafd.v41-exl3-aot.v1",
-                "sparkinfer_revision": "test-rev",
-                "compute": compute,
-                "sms": 48,
-                "capacity": cap,
-                "decode_capacity": cap <= crate::shared::experts::exl3::execution::Exl3Prefill::DECODE_ROWS,
-                "hidden": hidden,
-                "intermediate": intermediate,
-                "experts": experts,
-                "top_k": geometry.topk,
-                "output_dtype": "bf16",
-                "activation": activation,
-                "codebook": "fitq",
-                "fitq_abi": abi_version,
-                "fitq2_routed_layout": tile_order,
-                "bits": tiers,
-                "swiglu_limit": geometry.swiglu_limit(),
-                "direct": false,
-                "route_block": 8,
-                "tile": [64, 256, 64, 256],
-                "blocks_per_sm": 1,
-                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
-                "objects": [
-                    { "label": "v41_exl3_core", "pointer_slots": ["up_suh_ptr"], "scalar_slots": ["active_m"] },
-                    { "label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"] }
-                ],
-                "buffers": {
-                    "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
-                    "output": { "bytes": cap as usize * hidden * 2, "dtype": "torch.bfloat16", "allocation": "output", "zero_on_create": false },
-                    "workspace": { "bytes": 1024, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true }
-                }
-            });
-            std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
-        }
-        Ok(())
     }
 
     fn write_nemochonk_nano_fitq2_snapshot(dir: &std::path::Path, block: Option<u64>, second_code: &str) -> Result<()> {
@@ -3563,9 +3479,9 @@ mod fitq2_service_tests {
     }
 
     /// `Weights::execution` opens the package its rank was admitted with, and that is the package the
-    /// deployment preflight looks for on the Spark: for a pair, and for slot packages, whose layers hold
-    /// codes that name no package (three codes, or one of them alone). The package root is empty, so
-    /// every execution stops at the first manifest and names it, before it touches the library.
+    /// deployment preflight looks for on the Spark, also for layers whose codes name no package (three
+    /// codes, or one of them alone). The package root is empty, so every execution stops at the first
+    /// manifest and names it, before it touches the library.
     #[test]
     fn fitq2_spark_executions_use_the_admitted_package_the_preflight_checks() -> Result<()> {
         use crate::shared::experts::{exl3::Exl3Weights, service::modules::WarmModules};
@@ -3581,83 +3497,71 @@ mod fitq2_service_tests {
         };
         use cuteafd_loader_qwen4::families::qwen4::fitq2::{
             package_name,
-            test_fixture::{
-                install_fitq2_program_bank, install_fitq2_slot_program_bank, write_qwen4_fitq2_snapshot,
-                Qwen4Fitq2FixtureSpec,
-            },
-            QWEN4_FITQ2_3BPW_PAIR,
+            test_fixture::{install_fitq2_slot_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
         };
         static FAMILIES: [&dyn Family; 1] = [&cuteafd_loader_qwen4::plan::families::qwen4_moe::QWEN4_MOE];
         let library = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?.load()?;
         let owners = cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?;
 
-        for slots in [false, true] {
-            let snapshot = tempfile::tempdir()?;
-            let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
-            if slots {
-                spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
-                spec.layer_routed_codes.insert(1, vec![FITQ_FQ2]);
-            }
-            write_qwen4_fitq2_snapshot(snapshot.path(), &spec)?;
-            let bank = tempfile::tempdir()?;
-            let (menu, manifest) = if slots {
-                (SlotClass::L.menu(), install_fitq2_slot_program_bank(bank.path(), SlotClass::L, ExpertTileOrder::InputMajor)?)
-            } else {
-                (&QWEN4_FITQ2_3BPW_PAIR[..],
-                    install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?)
+        let snapshot = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
+        spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
+        spec.layer_routed_codes.insert(1, vec![FITQ_FQ2]);
+        write_qwen4_fitq2_snapshot(snapshot.path(), &spec)?;
+        let bank = tempfile::tempdir()?;
+        let menu = SlotClass::M.menu();
+        let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
+
+        // What the launcher's preflight looks for on each Spark.
+        let mut layout = SimulatedHost::raptor().layout();
+        layout.rtx_bytes = vec![96 << 30];
+        layout.spark_bytes = 128 << 30;
+        layout.spark_rank_bytes = vec![128 << 30; 8];
+        layout.workspace_manifest = Some(manifest);
+        layout.fitq_prefill = Request::Auto;
+        layout.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
+        layout.native_mtp_layers = 0;
+        let report = PlanInput::open_with_families(snapshot.path(), &FAMILIES)?.plan_spark_count(
+            &PlanOptions {
+                spark_budget_bytes: Some(128 << 30),
+                inventory_host_memory: Some((256 << 30, 192 << 30)),
+                layout: Some(layout),
+                ..Default::default()
+            }, 6, Some(2))?;
+        let options = DeploymentOptions { rtx_gpus: 1, speculator: "off".into(), ..Default::default() };
+        let deployment = DeploymentSpec::from_report(&report, &options)?;
+        let checked = deployment.artifact_requirements.spark_packages;
+        assert_eq!(checked.keys().collect::<Vec<_>>(), [&format!("exl3/{}", package_name(menu))]);
+
+        let view = CheckpointView::select(snapshot.path(), CoreView::Original)?;
+        let root = tempfile::tempdir()?;
+        for rank in 0..2 {
+            let mut config = test_service_config(snapshot.path().into(),
+                root.path().join("libcuteafd_native.so"), None, 2, rank)?;
+            let experts = Experts::open(&config, &view, "qwen4_moe")?;
+            let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+            config.selected_layers = Some(vec![0, 1]);
+            config.fitq_programs = Some(Policy::Exact.into());
+            let admitted = source.package_directory(&config)?;
+            let (package, layouts) = checked.iter().next().context("no Spark package to check")?;
+            assert_eq!(admitted.join("m1"), root.path().join(package).join(&layouts[rank]));
+            let (_, plan) = source.plan_rank_staging(&config, ExpertTileOrder::InputMajor)?;
+            let mut modules = WarmModules::Fitq2 {
+                modules: None,
+                packages: source.packages(&config)?,
+                prepared: None,
             };
-
-            // What the launcher's preflight looks for on each Spark.
-            let mut layout = SimulatedHost::raptor().layout();
-            layout.rtx_bytes = vec![96 << 30];
-            layout.spark_bytes = 128 << 30;
-            layout.spark_rank_bytes = vec![128 << 30; 8];
-            layout.workspace_manifest = Some(manifest);
-            layout.fitq_prefill = Request::Auto;
-            layout.fitq_decode = cuteafd_loader_placement::plan::fitq_decode::Request::EXACT;
-            layout.native_mtp_layers = 0;
-            let report = PlanInput::open_with_families(snapshot.path(), &FAMILIES)?.plan_spark_count(
-                &PlanOptions {
-                    spark_budget_bytes: Some(128 << 30),
-                    inventory_host_memory: Some((256 << 30, 192 << 30)),
-                    layout: Some(layout),
-                    ..Default::default()
-                }, 6, Some(2))?;
-            let options = DeploymentOptions { rtx_gpus: 1, speculator: "off".into(), ..Default::default() };
-            let deployment = DeploymentSpec::from_report(&report, &options)?;
-            let checked = deployment.artifact_requirements.spark_packages;
-            assert_eq!(checked.keys().collect::<Vec<_>>(), [&format!("exl3/{}", package_name(menu))]);
-
-            let view = CheckpointView::select(snapshot.path(), CoreView::Original)?;
-            let root = tempfile::tempdir()?;
-            for rank in 0..2 {
-                let mut config = test_service_config(snapshot.path().into(),
-                    root.path().join("libcuteafd_native.so"), None, 2, rank)?;
-                let experts = Experts::open(&config, &view, "qwen4_moe")?;
-                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-                config.selected_layers = Some(vec![0, 1]);
-                config.fitq_programs = Some(Policy::Exact.into());
-                let admitted = source.package_directory(&config)?;
-                let (package, layouts) = checked.iter().next().context("no Spark package to check")?;
-                assert_eq!(admitted.join("m1"), root.path().join(package).join(&layouts[rank]));
-                let (_, plan) = source.plan_rank_staging(&config, ExpertTileOrder::InputMajor)?;
-                let mut modules = WarmModules::Fitq2 {
-                    modules: None,
-                    packages: source.packages(&config)?,
-                    prepared: None,
-                };
-                assert_eq!(plan.residencies.len(), 2);
-                for residency in plan.residencies {
-                    let tiers = residency.tiers.clone();
-                    let layer = Exl3Weights::fitq2_spark_without_storage(residency, ExpertTileOrder::InputMajor);
-                    let weights = backend::Weights::Exl3(std::rc::Rc::new(vec![layer]));
-                    for extent in owners.owners() {
-                        config.capacity = extent.capacity;
-                        let refused = weights.execution(&library, &config, extent.compiled, extent, usize::MAX, &mut modules,
-                            experts.epilogue(), None).err().context("an execution without a package")?;
-                        assert!(format!("{refused:#}").contains(&format!("{}/m", admitted.display())),
-                            "codes {tiers:?}, expected {}: {refused:#}", admitted.display());
-                    }
+            assert_eq!(plan.residencies.len(), 2);
+            for residency in plan.residencies {
+                let tiers = residency.tiers.clone();
+                let layer = Exl3Weights::fitq2_spark_without_storage(residency, ExpertTileOrder::InputMajor);
+                let weights = backend::Weights::Exl3(std::rc::Rc::new(vec![layer]));
+                for extent in owners.owners() {
+                    config.capacity = extent.capacity;
+                    let refused = weights.execution(&library, &config, extent.compiled, extent, usize::MAX, &mut modules,
+                        experts.epilogue(), None).err().context("an execution without a package")?;
+                    assert!(format!("{refused:#}").contains(&format!("{}/m", admitted.display())),
+                        "codes {tiers:?}, expected {}: {refused:#}", admitted.display());
                 }
             }
         }
@@ -3734,8 +3638,7 @@ mod fitq2_service_tests {
     fn spark_int8_decode_enforces_native_blocks_in_admission_and_staging() -> Result<()> {
         use cuteafd_loader_placement::{
             formats::fitq2::ExpertTileOrder,
-            placement::SparkWorkingSet,
-            plan::{fitq_decode::{NoInt8, RoutedPrograms}, testing::{qwen4_config, qwen4_exl3, write_snapshot}},
+            plan::{fitq_decode::RoutedPrograms, testing::{qwen4_config, qwen4_exl3, write_snapshot}},
         };
         let geometry = ExpertGeometry::NEMOCHONK_NANO;
         let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
@@ -3783,49 +3686,28 @@ mod fitq2_service_tests {
                 }
             }
         }
-        // Class H's own INT8 decode has no fq5 and fq5p5: the Spark refuses it before it reads a weight.
-        for code in ["fq5", "fq5p5"] {
-            let dir = tempfile::tempdir()?;
-            write_nemochonk_nano_fitq2_snapshot(dir.path(), Some(128), code)?;
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            if code == "fq5" {
-                use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q3K5, fitq2::slots::SlotClass};
-
-                let mut cfg = test_service_config(dir.path().to_owned(), dir.path().join("libcuteafd_native.so"), None, 2, 0)?;
-                let experts = Experts::open(&cfg, &view, "nemochonk")?;
-                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected native FITQ") };
-                assert_eq!(source.tiers, SlotClass::H.menu());
-                assert!(!source.tiers.contains(&FITQ_Q3K5));
-                let id = WorkerIdentity::from_view(&view, geometry, cfg.spark_world()?)?;
-                let selection = WorkerSelection::new(id, &[1])?;
-                let int8 = selection.clone().with_model(model.clone())?.with_fitq_programs(programs)?;
-                experts.admit_selection(&mut cfg, &int8)?;
-                let (package, order) = (tempfile::tempdir()?, ExpertTileOrder::InputMajor);
-                crate::shared::placement::fitq2_fixture::write_spark_fitq2_slot_package(package.path(), geometry, 2, 1,
-                    SlotClass::H, order, &[1, 80, 128, 256], "bf16", false)?;
-                crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode(package.path(), geometry, 2,
-                    [SlotClass::H; 2], order, true)?;
-                let err = source.validate_package_and_tile_order(&cfg, package.path()).unwrap_err();
-                assert!(err.is::<NoInt8>(), "{err:#}");
-
-                let exact = selection.with_model(ModelAdmission {
-                    executions: cuteafd_core::SparkExecutions::admit(&[64], 64, 64, 1, &cuteafd_core::EXL3_CAPACITIES)?,
-                    ..model.clone()
-                })?.with_fitq_prefill(Policy::Exact);
-                experts.admit_selection(&mut cfg, &exact)?;
-                let (layers, _) = source.plan_rank_staging(&cfg, ExpertTileOrder::InputMajor)?;
-                assert!(layers[0].1.tiers.iter().any(|t| t.marker as usize == FITQ_Q3K5));
-            }
-        }
         Ok(())
     }
 
     #[test]
     fn fitq2_spark_worker_opens_admits_and_plans_qwen4_and_nemochonk_and_fails_closed() -> Result<()>
     {
+        use crate::shared::{
+            experts::rtx::exl3::fitq2::fixture::write_rtx_slot_package,
+            placement::fitq2_fixture::write_spark_fitq2_slot_package,
+        };
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
         use cuteafd_loader_qwen4::families::qwen4::fitq2::{
             test_fixture::{write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
             QWEN4_FITQ2_3BPW_PAIR,
+        };
+        // Both checkpoints hold fq2p5 and fq3p5, which class M serves.
+        let class = SlotClass::M;
+        let order = ExpertTileOrder::InputMajor;
+        let write_spark = |dir: &std::path::Path, geometry: ExpertGeometry, routed_tp, ep_groups| {
+            let caps = Exl3RowPolicy::for_geometry(geometry).capacities(64)?;
+            write_spark_fitq2_slot_package(dir, geometry, routed_tp, ep_groups, class, order, &caps, "bf16", false)
         };
 
         // 1. Qwen4 MoE native FITQ 2.0 (3bpw): open, require_wire, admit_selection, tp2 & tp8 EP2xTP4.
@@ -3892,17 +3774,8 @@ mod fitq2_service_tests {
 
         // Validate SM121 tp2-rank0 package and stage layers with other_bytes == 0.
         let tp2_dir = q_src.package_directory(&q_cfg2)?;
-        assert!(tp2_dir.ends_with("exl3/exl3-qwen4moe-kq3k2p5q2k3p5-fitq/tp2-rank0"));
-        write_sm121_fitq2_manifests(
-            &tp2_dir,
-            ExpertGeometry::QWEN4_MOE,
-            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
-            256,
-            256,
-            1,
-            [12, 1],
-            "option_c_input_major",
-        )?;
+        assert!(tp2_dir.ends_with("exl3/exl3-qwen4moe-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq/tp2-rank0"));
+        write_spark(&tp2_dir, ExpertGeometry::QWEN4_MOE, 2, 1)?;
         let order2 = q_src.validate_package_and_tile_order(&q_cfg2, &tp2_dir)?;
         let (staged2, plan2) = q_src.plan_rank_staging(&q_cfg2, order2)?;
         assert_eq!(staged2.len(), 2);
@@ -3922,54 +3795,30 @@ mod fitq2_service_tests {
             .with_fitq_prefill(Policy::Exact);
         q_experts.admit_selection(&mut q_cfg8, &sel8)?;
         let tp8_dir = q_src.package_directory(&q_cfg8)?;
-        assert!(tp8_dir.ends_with("exl3/exl3-qwen4moe-kq3k2p5q2k3p5-fitq/tp8-rank5"));
-        write_sm121_fitq2_manifests(
-            &tp8_dir,
-            ExpertGeometry::QWEN4_MOE,
-            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
-            128,
-            128,
-            1,
-            [12, 1],
-            "option_c_input_major",
-        )?;
+        assert!(tp8_dir.ends_with("exl3/exl3-qwen4moe-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq/tp8-rank5"));
+        write_spark(&tp8_dir, ExpertGeometry::QWEN4_MOE, 4, 2)?;
         let order8 = q_src.validate_package_and_tile_order(&q_cfg8, &tp8_dir)?;
         let (staged8, plan8) = q_src.plan_rank_staging(&q_cfg8, order8)?;
         assert_eq!(staged8.len(), 2);
         assert_eq!((plan8.ep_groups, plan8.routed_tp), (2, 4));
         assert!(plan8.resident_bytes < plan2.resident_bytes);
 
-        // Tampered pre-C5/C6 fitq_abi=2 or SM120 compute=[12,0] or segments dir MUST fail closed.
+        // Tampered fitq_abi=2 or SM120 compute=[12,0] MUST fail closed.
         let bad_pkg = tempfile::tempdir()?;
-        write_sm121_fitq2_manifests(
-            bad_pkg.path(),
-            ExpertGeometry::QWEN4_MOE,
-            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
-            256,
-            256,
-            2,
-            [12, 1],
-            "option_c_input_major",
-        )?;
-        assert!(q_src.validate_package_and_tile_order(&q_cfg2, bad_pkg.path()).is_err());
+        write_spark(bad_pkg.path(), ExpertGeometry::QWEN4_MOE, 2, 1)?;
+        let bad_manifest = bad_pkg.path().join("m1/v41_exl3.json");
+        let mut bad_doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&bad_manifest)?)?;
+        bad_doc["fitq_abi"] = 2.into();
+        std::fs::write(&bad_manifest, serde_json::to_vec(&bad_doc)?)?;
+        let error = q_src.validate_package_and_tile_order(&q_cfg2, bad_pkg.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("fitq_abi"), "{error:#}");
 
         let sm120_pkg = tempfile::tempdir()?;
-        write_sm121_fitq2_manifests(
-            sm120_pkg.path(),
-            ExpertGeometry::QWEN4_MOE,
-            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
-            256,
-            256,
-            1,
-            [12, 0],
-            "option_c_input_major",
-        )?;
-        assert!(q_src.validate_package_and_tile_order(&q_cfg2, sm120_pkg.path()).is_err());
-
-        let seg_dir = tp2_dir.join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
-        std::fs::create_dir_all(&seg_dir)?;
-        std::fs::write(seg_dir.join("v41_exl3.json"), b"{}")?;
-        assert!(q_src.validate_package_and_tile_order(&q_cfg2, &tp2_dir).is_err());
+        let sm120_caps = Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(64)?;
+        write_rtx_slot_package(sm120_pkg.path(), ExpertGeometry::QWEN4_MOE, 2, class, order, [12, 0], "bf16",
+            &sm120_caps, false, false)?;
+        let error = q_src.validate_package_and_tile_order(&q_cfg2, sm120_pkg.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("matching device compute [12, 1]"), "{error:#}");
 
         // 2. NemoChonk Nano native FITQ 2.0: sparse sublayers [1, 3], A16-only, fail-closed on non-MoE sublayer & A8.
         let n_dir = tempfile::tempdir()?;
@@ -4019,17 +3868,8 @@ mod fitq2_service_tests {
         assert!(n_experts.admit_selection(&mut n_cfg.clone(), &n_sel_a8).is_err());
 
         let n_pkg_dir = n_src.package_directory(&n_cfg)?;
-        assert!(n_pkg_dir.ends_with("exl3/exl3-nemochonk_nano-kq3k2p5q2k3p5-fitq/tp2-rank0"));
-        write_sm121_fitq2_manifests(
-            &n_pkg_dir,
-            ExpertGeometry::NEMOCHONK_NANO,
-            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
-            (ExpertGeometry::NEMOCHONK_NANO.intermediate as usize) / 2,
-            ExpertGeometry::NEMOCHONK_NANO.experts as usize,
-            1,
-            [12, 1],
-            "option_c_input_major",
-        )?;
+        assert!(n_pkg_dir.ends_with("exl3/exl3-nemochonk_nano-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq/tp2-rank0"));
+        write_spark(&n_pkg_dir, ExpertGeometry::NEMOCHONK_NANO, 2, 1)?;
         let n_order = n_src.validate_package_and_tile_order(&n_cfg, &n_pkg_dir)?;
         let (n_staged, n_plan) = n_src.plan_rank_staging(&n_cfg, n_order)?;
         assert_eq!(n_staged.len(), 2);
@@ -4042,18 +3882,13 @@ mod fitq2_service_tests {
     }
 
     #[test]
-    fn fitq2_spark_worker_opens_admits_and_plans_glm5_flash_paired_and_slots() -> Result<()> {
-        use crate::shared::placement::fitq2_fixture::{
-            write_spark_fitq2_package, write_spark_fitq2_slot_package,
+    fn fitq2_spark_worker_opens_admits_and_plans_glm5_flash_slot_classes() -> Result<()> {
+        use crate::shared::placement::fitq2_fixture::write_spark_fitq2_slot_package;
+        use cuteafd_loader_io::formats::fitq2::{
+            fixture::{generate_sparse_checkpoint, FixtureLinearSpec},
+            slots::SlotClass,
         };
-        use cuteafd_loader_io::formats::{
-            exl3_storage::FITQ_FQ_TIERS,
-            fitq2::{
-                fixture::{generate_sparse_checkpoint, FixtureLinearSpec},
-                slots::SlotClass,
-            },
-        };
-        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
 
         let write_glmf = |dir: &std::path::Path, layer_codes: &[(i64, &[&str])]| -> Result<()> {
             let mut linears = Vec::new();
@@ -4153,27 +3988,24 @@ mod fitq2_service_tests {
             exec,
         )?;
 
-        for (label, layer_codes, expected_abi, slot_class, expected_pkg_suffix) in [
+        for (label, layer_codes, class, expected_pkg_suffix) in [
             (
-                "paired-fq2-fq3",
+                "slots-class-M-fq2-fq3",
                 &[(43i64, &["fq2", "fq3"][..]), (44, &["fq2"][..])][..],
-                Fitq2RoutedAbi::Paired,
-                None,
-                "exl3/exl3-glmf-kfq2fq3-fitq/tp2-rank0",
+                SlotClass::M,
+                "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq/tp2-rank0",
             ),
             (
-                "slots-class-L-hetero",
+                "slots-class-M-hetero",
                 &[(43i64, &["fq1p25", "fq1p75", "fq2"][..]), (44, &["fq2"][..])][..],
-                Fitq2RoutedAbi::Slots,
-                Some(SlotClass::L),
-                "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq/tp2-rank0",
+                SlotClass::M,
+                "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq/tp2-rank0",
             ),
             (
-                "slots-class-H-hetero-pairs",
+                "slots-class-X-hetero-pairs",
                 &[(43i64, &["fq2", "fq3"][..]), (44, &["fq4", "fq6"][..])][..],
-                Fitq2RoutedAbi::Slots,
-                Some(SlotClass::H),
-                "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq/tp2-rank0",
+                SlotClass::X,
+                "exl3/exl3-glmf-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq/tp2-rank0",
             ),
         ] {
             let dir = tempfile::tempdir()?;
@@ -4187,7 +4019,6 @@ mod fitq2_service_tests {
                 anyhow::bail!("{label}: expected Experts::Fitq2 for glm5_flash");
             };
             assert_eq!(experts.geometry()?, ExpertGeometry::GLM5_FLASH, "{label}");
-            assert_eq!(src.abi, expected_abi, "{label}");
             for ok_w in [1usize, 2, 4, 8] {
                 experts.require_wire(crate::shared::spark_topology::world(ok_w)?)?;
             }
@@ -4210,39 +4041,23 @@ mod fitq2_service_tests {
                 pkg_dir.display()
             );
             let caps = [1u32, 80, 128, 256];
-            if let Some(class) = slot_class {
-                write_spark_fitq2_slot_package(
-                    &pkg_dir,
-                    ExpertGeometry::GLM5_FLASH,
-                    2,
-                    1,
-                    class,
-                    ExpertTileOrder::InputMajor,
-                    &caps,
-                    "bf16",
-                    true,
-                )?;
-            } else {
-                write_spark_fitq2_package(
-                    &pkg_dir,
-                    ExpertGeometry::GLM5_FLASH,
-                    2,
-                    1,
-                    FITQ_FQ_TIERS,
-                    ExpertTileOrder::InputMajor,
-                    &caps,
-                    "bf16",
-                    None,
-                    None,
-                )?;
-            }
+            write_spark_fitq2_slot_package(
+                &pkg_dir,
+                ExpertGeometry::GLM5_FLASH,
+                2,
+                1,
+                class,
+                ExpertTileOrder::InputMajor,
+                &caps,
+                "bf16",
+                true,
+            )?;
             let order = src.validate_package_and_tile_order(&cfg, &pkg_dir)?;
             assert_eq!(order, ExpertTileOrder::InputMajor, "{label}");
             let (staged, plan) = src.plan_rank_staging(&cfg, order)?;
             assert_eq!(staged.len(), 2, "{label}");
             assert_eq!(plan.residencies.len(), 2, "{label}");
-            assert!(plan.residencies.iter().all(|r| r.fitq2_abi == expected_abi), "{label}");
-            if label == "slots-class-L-hetero" {
+            if label == "slots-class-M-hetero" {
                 assert_eq!(plan.residencies[0].tiers.len(), 3);
                 assert_eq!(plan.residencies[1].tiers.len(), 1);
                 // N64-major package must fail closed for GLM Flash.
@@ -4252,7 +4067,7 @@ mod fitq2_service_tests {
                     ExpertGeometry::GLM5_FLASH,
                     2,
                     1,
-                    SlotClass::L,
+                    SlotClass::M,
                     ExpertTileOrder::N64Major,
                     &caps,
                     "bf16",
@@ -4262,7 +4077,7 @@ mod fitq2_service_tests {
             }
         }
 
-        // INT8 decode (#1378), fq5 with class X's program: plan and Spark take the same programs, bytes and layers.
+        // INT8 decode (#1378), fq5 among the codes: plan and Spark take the same programs, bytes and layers.
         use crate::shared::{experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode, placement::SparkAdmission};
         use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::{routed_programs, spark_workspace};
         use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
@@ -4288,18 +4103,29 @@ mod fitq2_service_tests {
                 experts.admit_selection(&mut cfg, &WorkerSelection::new(identity, &[43, 44])?.with_model(model.clone())?
                     .with_fitq_programs(programs)?)?;
                 let package = source.package_directory(&cfg)?;
-                write_spark_fitq2_slot_package(&package, geometry, world, 1, SlotClass::H, order, &[1, 80, 128, 256], "bf16", true)?;
-                write_slot_a8_decode(&package, geometry, world, [SlotClass::H, SlotClass::X], order, true)?;
+                write_spark_fitq2_slot_package(&package, geometry, world, 1, SlotClass::X, order, &[1, 80, 128, 256], "bf16", true)?;
+                write_slot_a8_decode(&package, geometry, world, SlotClass::X, order, true)?;
                 assert_eq!(source.validate_package_and_tile_order(&cfg, &package)?, order, "{at}");
                 let (_, plan) = source.plan_rank_staging(&cfg, order)?;
                 let own = SparkAdmission::fitq2_workspace(&model, geometry, world, 1, rank, &package, programs, order, &plan.residencies)?;
                 assert_eq!(own, spark_workspace(routed, world, &model.executions, programs)?, "{at}");
-                // A Spark whose own build lacks a program, or fq5 in it, refuses by name.
+                // A Spark whose own build lacks the INT8 prefill program that the coordinator chose names it, says
+                // that its build is the older one, and gives both ways out. It reads the package only: this worker
+                // has no native library and has read no weight.
+                if prefill == Policy::Int8 {
+                    let (export, away) = (package.join("m256-a8"), package.join("away"));
+                    std::fs::rename(&export, &away)?;
+                    let refusal = format!("{:#}", source.validate_package_and_tile_order(&cfg, &package).unwrap_err());
+                    for part in ["m256-a8/v41_exl3.json missing", "The Spark build is older than the coordinator's",
+                        "rebuild the Spark half at the coordinator's revision", "EXL3_PREFILL=exact"] {
+                        assert!(refusal.contains(part), "{at}: {part:?} is not in {refusal}");
+                    }
+                    std::fs::rename(&away, &export)?;
+                }
+                // A Spark whose own build lacks a program refuses by name.
                 std::fs::remove_dir_all(package.join("m16-a8-decode"))?;
-                let refusal = || format!("{:#}", source.validate_package_and_tile_order(&cfg, &package).unwrap_err());
-                assert!(refusal().contains("m16-a8-decode"), "{at}: {}", refusal());
-                write_slot_a8_decode(&package, geometry, world, [SlotClass::H; 2], order, true)?;
-                assert!(refusal().contains("slot class H") && refusal().contains("fq5"), "{at}: {}", refusal());
+                let refusal = format!("{:#}", source.validate_package_and_tile_order(&cfg, &package).unwrap_err());
+                assert!(refusal.contains("m16-a8-decode"), "{at}: {refusal}");
             }
         }
         Ok(())
@@ -4342,25 +4168,25 @@ mod fitq2_service_tests {
         Ok(())
     }
 
-    /// The coordinator chooses the slot class once. Builds that hold other classes make a Spark run that one or refuse,
-    /// never choose for itself.
+    /// The coordinator runs the package's own slot class, and a build without it refuses the package. A Spark runs the
+    /// class the coordinator names or refuses, never chooses for itself.
     #[test]
     fn a_hy4_flash_spark_runs_the_coordinators_slot_class_or_refuses() -> Result<()> {
-        hy4_flash_spark_class(|expert| ["fq3", "fq4", "fq4p5"][expert % 3], false)
+        hy4_flash_spark_class(|expert| ["fq2", "fq3", "fq3p5"][expert % 3], false)
     }
 
     /// The same for a package with one width for all experts (#1280).
     #[test]
     fn a_hy4_flash_spark_runs_a_package_of_one_code_by_slot_class() -> Result<()> {
-        hy4_flash_spark_class(|_| "fq4", true)
+        hy4_flash_spark_class(|_| "fq3", true)
     }
 
-    /// `code` names the code of each expert; they need class H, with the C6 decode if `c6_decode`.
+    /// `code` names the code of each expert; they need class M, with the C6 decode if `c6_decode`.
     fn hy4_flash_spark_class(code: impl Fn(usize) -> &'static str, c6_decode: bool) -> Result<()> {
         use cuteafd_core::SparkReplyFormat;
         use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{self, RoutedBank, RoutedRequest}, Catalog};
-        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass::{self, H, L, X}, SlotPrograms};
-        use cuteafd_loader_placement::{formats::fitq2::Fitq2RoutedPrograms, plan::{fitq_decode::RoutedPrograms, fitq_prefill::Request}};
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass::{self, M, X}, SlotPrograms};
+        use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Request};
         use cuteafd_loader_plan::plan::spark_executions::admit_family;
 
         let geometry = ExpertGeometry::HY4_FLASH;
@@ -4372,7 +4198,7 @@ mod fitq2_service_tests {
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Catalog::open(&view)?;
         // Class X has no C6 decode.
-        let of = |class| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: c6_decode && class != X });
+        let of = |class| SlotPrograms { class, c6_decode: c6_decode && class != X };
         let build = |name: &str, classes: &[SlotClass], cards: &[usize], sparks: &[usize]| {
             let root = dir.path().join(name);
             std::fs::create_dir_all(&root).unwrap();
@@ -4386,27 +4212,34 @@ mod fitq2_service_tests {
                 cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1,
                 admit_family("hy4_flash", &exports, Some(64), 4096, 1)?)
         };
-        let admit_programs = |spark: &std::path::Path, class: Option<SlotClass>, programs: RoutedPrograms| -> Result<PathBuf> {
-            let mut config = test_service_config(dir.path().to_path_buf(), spark.join("lib.so"), None, 2, 1)?;
+        let admit_view = |view: &CheckpointView, spark: &std::path::Path, class: Option<SlotClass>, programs: RoutedPrograms|
+            -> Result<PathBuf> {
+            let mut config = test_service_config(view.snapshot().to_path_buf(), spark.join("lib.so"), None, 2, 1)?;
             config.capacity = 4096;
             config.bf16_ingress = false;
-            let experts = Experts::open(&config, &view, "hy4_flash")?;
+            let experts = Experts::open(&config, view, "hy4_flash")?;
             let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-            let identity = WorkerIdentity::from_view(&view, geometry, config.spark_world()?)?;
+            let identity = WorkerIdentity::from_view(view, geometry, config.spark_world()?)?;
             let mut selection = WorkerSelection::new(identity, &[1, 13])?.with_model(model(programs)?)?.with_fitq_programs(programs)?;
             if let Some(class) = class { selection = selection.with_fitq_slot_class(class); }
             experts.admit_selection(&mut config, &selection)?;
             source.package_directory(&config)
         };
+        let admit_programs = |spark: &std::path::Path, class, programs| admit_view(&view, spark, class, programs);
         let admit = |spark: &std::path::Path, class| admit_programs(spark, class, Policy::Int8.into());
-        let sparks = [(build("spark-h", &[H], &[], &[2]), vec![H]), (build("spark-x", &[X], &[], &[2]), vec![X]),
-            (build("spark-hx", &[H, X], &[], &[2]), vec![H, X])];
-        for (name, installed, chosen) in [("h", &[H][..], H), ("x", &[X], X), ("hx", &[H, X], H)] {
-            let coordinator = build(name, installed, &[1], &[]);
-            let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &coordinator.join("PROGRAMS.json"), cards: 1,
-                sparks: 2, rows: 4096, decode_rows: 64, prefill: Request::Auto, decode: Policy::Exact,
-                prefill_reply: SparkReplyFormat::Bf16 })?;
-            assert_eq!((bank.routed, bank.sparks_installed), (of(chosen), false));
+        let sparks = [(build("spark-m", &[M], &[], &[2]), vec![M]), (build("spark-x", &[X], &[], &[2]), vec![X]),
+            (build("spark-mx", &[M, X], &[], &[2]), vec![M, X])];
+        let open = |coordinator: &std::path::Path| RoutedBank::open(&view, &catalog, &RoutedRequest {
+            programs: &coordinator.join("PROGRAMS.json"), cards: 1, sparks: 2, rows: 4096, decode_rows: 64,
+            prefill: Request::Auto, decode: Policy::Exact, prefill_reply: SparkReplyFormat::Bf16 });
+        // The coordinator runs the package's own class, M, and no other class of its build.
+        for (name, installed) in [("m", &[M][..]), ("mx", &[M, X])] {
+            let bank = open(&build(name, installed, &[1], &[]))?;
+            assert_eq!((bank.routed, bank.sparks_installed), (of(M), false));
+        }
+        let error = format!("{:#}", open(&build("x", &[X], &[1], &[])).err().context("class X ran a class M package")?);
+        assert!(error.contains(&format!("no expert programs {}", routed::package_name(of(M)))), "{error}");
+        for chosen in [M, X] {
             for (spark, holds) in &sparks {
                 let admitted = admit(spark, Some(chosen));
                 if holds.contains(&chosen) {
@@ -4420,12 +4253,15 @@ mod fitq2_service_tests {
         // The class is the coordinator's choice with INT8 decode too (#1246).
         let programs = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
         let int8 = |spark: &std::path::Path, class| admit_programs(spark, Some(class), programs);
-        for (spark, class) in [(&sparks[0].0, H), (&sparks[1].0, X), (&sparks[2].0, H)] { int8(spark, class)?; }
+        for (spark, class) in [(&sparks[0].0, M), (&sparks[1].0, X), (&sparks[2].0, M)] { int8(spark, class)?; }
         // A class that doesn't decode the checkpoint is refused even where it is installed.
-        let narrow = build("spark-l", &[L], &[], &[2]);
-        assert!(format!("{:#}", admit(&narrow, Some(L)).unwrap_err()).contains("slot class L, which the coordinator chose"));
+        let wide = tempfile::tempdir()?;
+        fixture::write_with(wide.path(), |name| name.contains(".mlp.experts.").then_some("fq4"), |_| {});
+        let wide = CheckpointView::select(wide.path(), CoreView::Original)?;
+        let narrow = admit_view(&wide, &sparks[2].0, Some(M), Policy::Int8.into());
+        assert!(format!("{:#}", narrow.unwrap_err()).contains("slot class M, which the coordinator chose"));
         // Without a choice it is the class the codes need.
-        assert_eq!(admit(&sparks[2].0, None)?, sparks[2].0.join("exl3").join(routed::package_name(of(H))).join("tp2-rank1"));
+        assert_eq!(admit(&sparks[2].0, None)?, sparks[2].0.join("exl3").join(routed::package_name(of(M))).join("tp2-rank1"));
         Ok(())
     }
 
@@ -4439,7 +4275,7 @@ mod fitq2_service_tests {
         };
         use cuteafd_core::SparkReplyFormat;
         use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::{self, RoutedBank, RoutedRequest}, Catalog};
-        use cuteafd_loader_placement::{formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms},
+        use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder,
             plan::{fitq_decode::RoutedPrograms, fitq_prefill::Request}};
         use cuteafd_loader_plan::plan::spark_executions::admit_family;
 
@@ -4451,18 +4287,16 @@ mod fitq2_service_tests {
         let programs = dir.path().join("PROGRAMS.json");
         std::fs::write(&programs, b"{}")?;
         let routed = catalog.routed_programs()?;
-        let Fitq2RoutedPrograms::Slots(slots) = routed else { anyhow::bail!("the fixture has more than two codes") };
         let package = dir.path().join("exl3").join(routed::package_name(routed));
         let caps = Exl3RowPolicy::for_geometry(geometry).capacities(4096)?;
         let order = ExpertTileOrder::InputMajor;
-        let classes = [slots.class; 2];
-        write_rtx_slot_package(&package.join("rtx-tp1"), geometry, 1, slots.class, order, [12, 0], "fp32", &caps, true, true)?;
-        write_slot_a8_decode(&package.join("rtx-tp1"), geometry, 1, classes, order, false)?;
+        write_rtx_slot_package(&package.join("rtx-tp1"), geometry, 1, routed.class, order, [12, 0], "fp32", &caps, true, true)?;
+        write_slot_a8_decode(&package.join("rtx-tp1"), geometry, 1, routed.class, order, false)?;
         for world in [1, 2, 4] {
             for rank in 0..world {
                 let layout = package.join(format!("tp{world}-rank{rank}"));
-                write_spark_fitq2_slot_package(&layout, geometry, world, 1, slots.class, order, &caps, "bf16", true)?;
-                write_slot_a8_decode(&layout, geometry, world, classes, order, true)?;
+                write_spark_fitq2_slot_package(&layout, geometry, world, 1, routed.class, order, &caps, "bf16", true)?;
+                write_slot_a8_decode(&layout, geometry, world, routed.class, order, true)?;
             }
         }
 
@@ -4528,7 +4362,7 @@ mod fitq2_service_tests {
     }
 
     /// Qwen4 FITQ 2.0 (#1377): plan and Spark take the same programs, tile order, bytes and layers from the same files,
-    /// on 1, 2, 4 and 8 Sparks, for a paired and a slot package, decoding in 16 bits and in INT8.
+    /// on 1, 2, 4 and 8 Sparks, decoding in 16 bits and in INT8.
     #[test]
     fn qwen4_fitq2_sparks_and_coordinator_agree() -> Result<()> {
         use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, SparkReplyFormat};
@@ -4538,78 +4372,67 @@ mod fitq2_service_tests {
         use cuteafd_loader_plan::plan::{fitq_bank::package_root_beside, spark_executions::admit_family};
         use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::MountMode;
         use cuteafd_loader_qwen4::families::qwen4::fitq2::{
-            test_fixture::{add_int8_decode_experts, install_fitq2_program_bank, install_fitq2_slot_program_bank,
-                write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
-            verify_program_bank, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology,
-            QWEN4_FITQ2_3BPW_PAIR};
+            test_fixture::{install_fitq2_slot_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec},
+            verify_program_bank, Qwen4Fitq2Catalog, Qwen4Fitq2MemoryTable, Qwen4Fitq2StagingPlan, Qwen4Fitq2Topology};
 
         let geometry = ExpertGeometry::QWEN4_MOE;
-        for slots in [false, true] {
-            let (dir, kit) = (tempfile::tempdir()?, tempfile::tempdir()?);
-            let manifest = if slots {
-                write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
-                    routed_codes: vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], ..Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25) })?;
-                install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?
-            } else {
-                write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
-                let manifest = install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, true, 1, true)?;
-                add_int8_decode_experts(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
-                manifest
-            };
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let catalog = Qwen4Fitq2Catalog::open(&view)?;
-            let package = package_root_beside(&manifest, &catalog.package_name())?;
-            for (world, routed) in [1usize, 2, 4, 8].into_iter().flat_map(|world| [(world, Policy::Exact), (world, Policy::Int8)]) {
-                let at = format!("slots {slots}, {world} Sparks, {routed} decode");
-                let topology = Qwen4Fitq2Topology::new(1, world, 38, 40, 2752, 3, 64, MountMode::DirectMount)?
-                    .with_decode(&catalog, Decode { core: Policy::Exact, routed })?;
-                let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])
-                    .with_context(|| at.clone())?;
-                let table = Qwen4Fitq2MemoryTable::build(&catalog, &topology, None, Request::Auto, Some(&manifest),
-                    SparkReplyFormat::Bf16)?;
-                let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
-                    bank.tile_order)?;
-                let programs = topology.spark_programs(bank.resolved_prefill.spark_routed.context("Spark prefill")?);
-                assert_eq!((programs.prefill, programs.decode, programs.c6_decode), (Policy::Int8, routed, false), "{at}");
-                let executions = admit_family("qwen4_moe", &topology.spark_exports()?, Some(64), 2752, 3)?;
-                assert_eq!(executions.decode[0].compiled_capacity, if routed == Policy::Int8 { 64 } else { 80 }, "{at}");
-                let model = ModelAdmission::for_clients(geometry,
-                    SparkEndpoint { ring_depth: None, capacity: 2752, ingress: SparkIngress::Bf16, partial_reply_bytes: None },
-                    cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, executions)?;
-                for rank in 0..world {
-                    let mut config = test_service_config(dir.path().to_path_buf(), kit.path().join("libcuteafd_native.so"),
-                        None, world, rank)?;
-                    config.capacity = 2752;
-                    let experts = Experts::open(&config, &view, "qwen4_moe")?;
-                    let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-                    let identity = WorkerIdentity::from_view(&view, geometry,
-                        crate::shared::spark_topology::world(world)?)?;
-                    let selection = WorkerSelection::new(identity, &[38, 39])?.with_model(model.clone())?
-                        .with_fitq_programs(programs)?;
-                    experts.admit_selection(&mut config, &selection)?;
-                    let exports = config.exl3_exports(cuteafd_loader_io::Exl3Codebook::FitqF32)?;
-                    assert_eq!(exports.programs(), programs, "{at}, rank {rank}");
-                    let directory = source.package_directory(&config)?;
-                    assert_eq!(directory, package.join(&table.spark_ranks[rank].partition.layout_name));
-                    assert_eq!(source.validate_package_and_tile_order(&config, &directory)?, bank.tile_order);
-                    let (staged, _) = source.plan_rank_staging(&config, bank.tile_order)?;
-                    assert_eq!(staged, staging.spark_routed[rank], "{at}, rank {rank}");
-                    let part = &table.spark_ranks[rank].partition;
-                    let quoted = crate::shared::placement::SparkAdmission::fitq2_workspace(&model, geometry, part.tp_world,
-                        part.ep_world, rank, &directory, programs, bank.tile_order, &[])?;
-                    let owners = &table.spark_ranks[rank].owners;
-                    assert_eq!(quoted, SparkWorkspaceBytes {
-                        device_bytes: owners.iter().map(|owner| owner.scratch_bytes + owner.io_bytes).sum(),
-                        pinned_bytes: owners.iter().map(|owner| owner.route_staging_bytes).sum(),
-                    }, "{at}, rank {rank}");
-                    // A Spark whose own build lacks a decode program refuses by its name.
-                    if routed == Policy::Int8 && rank + 1 == world {
-                        let (export, away) = (directory.join("m16-a8-decode"), directory.join("away"));
-                        std::fs::rename(&export, &away)?;
-                        let error = format!("{:#}", source.validate_package_and_tile_order(&config, &directory).unwrap_err());
-                        assert!(error.contains("m16-a8-decode"), "{at}, rank {rank}: {error}");
-                        std::fs::rename(&away, &export)?;
-                    }
+        let (dir, kit) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+            routed_codes: vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2], ..Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25) })?;
+        let manifest = install_fitq2_slot_program_bank(kit.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let package = package_root_beside(&manifest, &catalog.package_name())?;
+        for (world, routed) in [1usize, 2, 4, 8].into_iter().flat_map(|world| [(world, Policy::Exact), (world, Policy::Int8)]) {
+            let at = format!("{world} Sparks, {routed} decode");
+            let topology = Qwen4Fitq2Topology::new(1, world, 38, 40, 2752, 3, 64, MountMode::DirectMount)?
+                .with_decode(&catalog, Decode { core: Policy::Exact, routed })?;
+            let bank = verify_program_bank(&catalog, &topology, &manifest, Request::Auto, SparkReplyFormat::Bf16, &[188])
+                .with_context(|| at.clone())?;
+            let table = Qwen4Fitq2MemoryTable::build(&catalog, &topology, None, Request::Auto, Some(&manifest),
+                SparkReplyFormat::Bf16)?;
+            let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,
+                bank.tile_order)?;
+            let programs = topology.spark_programs(bank.resolved_prefill.spark_routed.context("Spark prefill")?);
+            assert_eq!((programs.prefill, programs.decode, programs.c6_decode), (Policy::Int8, routed, false), "{at}");
+            let executions = admit_family("qwen4_moe", &topology.spark_exports()?, Some(64), 2752, 3)?;
+            assert_eq!(executions.decode[0].compiled_capacity, if routed == Policy::Int8 { 64 } else { 80 }, "{at}");
+            let model = ModelAdmission::for_clients(geometry,
+                SparkEndpoint { ring_depth: None, capacity: 2752, ingress: SparkIngress::Bf16, partial_reply_bytes: None },
+                cuteafd_loader_plan::plan::layout::configured_spark_rings()?, 1, executions)?;
+            for rank in 0..world {
+                let mut config = test_service_config(dir.path().to_path_buf(), kit.path().join("libcuteafd_native.so"),
+                    None, world, rank)?;
+                config.capacity = 2752;
+                let experts = Experts::open(&config, &view, "qwen4_moe")?;
+                let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
+                let identity = WorkerIdentity::from_view(&view, geometry,
+                    crate::shared::spark_topology::world(world)?)?;
+                let selection = WorkerSelection::new(identity, &[38, 39])?.with_model(model.clone())?
+                    .with_fitq_programs(programs)?;
+                experts.admit_selection(&mut config, &selection)?;
+                let exports = config.exl3_exports(cuteafd_loader_io::Exl3Codebook::FitqF32)?;
+                assert_eq!(exports.programs(), programs, "{at}, rank {rank}");
+                let directory = source.package_directory(&config)?;
+                assert_eq!(directory, package.join(&table.spark_ranks[rank].partition.layout_name));
+                assert_eq!(source.validate_package_and_tile_order(&config, &directory)?, bank.tile_order);
+                let (staged, _) = source.plan_rank_staging(&config, bank.tile_order)?;
+                assert_eq!(staged, staging.spark_routed[rank], "{at}, rank {rank}");
+                let part = &table.spark_ranks[rank].partition;
+                let quoted = crate::shared::placement::SparkAdmission::fitq2_workspace(&model, geometry, part.tp_world,
+                    part.ep_world, rank, &directory, programs, bank.tile_order, &[])?;
+                let owners = &table.spark_ranks[rank].owners;
+                assert_eq!(quoted, SparkWorkspaceBytes {
+                    device_bytes: owners.iter().map(|owner| owner.scratch_bytes + owner.io_bytes).sum(),
+                    pinned_bytes: owners.iter().map(|owner| owner.route_staging_bytes).sum(),
+                }, "{at}, rank {rank}");
+                // A Spark whose own build lacks a decode program refuses by its name.
+                if routed == Policy::Int8 && rank + 1 == world {
+                    let (export, away) = (directory.join("m16-a8-decode"), directory.join("away"));
+                    std::fs::rename(&export, &away)?;
+                    let error = format!("{:#}", source.validate_package_and_tile_order(&config, &directory).unwrap_err());
+                    assert!(error.contains("m16-a8-decode"), "{at}, rank {rank}: {error}");
+                    std::fs::rename(&away, &export)?;
                 }
             }
         }
@@ -4671,10 +4494,10 @@ mod fitq2_service_tests {
             experts.admit_selection(&mut config, &selection)?;
             let layout = source.package_directory(&config)?;
             let local = ExpertGeometry { experts: HALF, ..GEOMETRY };
-            write_slot_programs(&layout, local, 4, SlotClass::L, ExpertTileOrder::InputMajor, programs, true, 64)?;
+            write_slot_programs(&layout, local, 4, SlotClass::M, ExpertTileOrder::InputMajor, programs, true, 64)?;
             let directories = programs.capacities(Exl3RowPolicy::active(), 64)?.into_iter()
                 .map(|cap| layout.join(programs.export(cap))).collect::<Vec<_>>();
-            let handles = install_cpu_slot_modules(&directories, local, 4, SlotClass::L, 2)?;
+            let handles = install_cpu_slot_modules(&directories, local, 4, SlotClass::M, 2)?;
             let mut modules = modules::WarmModules::load_fitq2(&library, source, &config, None)?;
             let prepared = modules.take_fitq2_plan()?;
             let held = fitq2_plan_global_experts(&prepared.staged_layers[0].1)?;
@@ -4726,63 +4549,6 @@ mod fitq2_service_tests {
         Ok(())
     }
 
-    /// A class H package decodes fq5 on a Spark with class X's INT8 program, and is refused by name with class H's own.
-    #[test]
-    fn a_hy4_flash_spark_asks_its_int8_decode_program_for_the_codes() -> Result<()> {
-        use crate::shared::{experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode,
-            placement::fitq2_fixture::write_spark_fitq2_slot_package};
-        use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::package_name, Catalog};
-        use cuteafd_loader_io::formats::fitq2::slots::SlotClass::{H, X};
-        use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::fitq_decode::RoutedPrograms};
-
-        let geometry = ExpertGeometry::HY4_FLASH;
-        for (code, class_h_runs) in [("fq5", false), ("fq4", true)] {
-            let dir = tempfile::tempdir()?;
-            fixture::write_with(dir.path(), |name| name.contains(".mlp.experts.").then_some(code), |_| {});
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let package = dir.path().join("exl3").join(package_name(Catalog::open(&view)?.routed_programs()?)).join("tp2-rank1");
-            let mut config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, 2, 1)?;
-            config.capacity = 4096;
-            config.bf16_ingress = false;
-            config.fitq_programs = Some(RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() });
-            let experts = Experts::open(&config, &view, "hy4_flash")?;
-            let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
-            assert_eq!(source.package_directory(&config)?, package);
-            let order = ExpertTileOrder::InputMajor;
-            write_spark_fitq2_slot_package(&package, geometry, 2, 1, H, order,
-                &Exl3RowPolicy::for_geometry(geometry).capacities(4096)?, "bf16", true)?;
-            for program in [X, H] {
-                write_slot_a8_decode(&package, geometry, 2, [H, program], order, true)?;
-                let checked = source.validate_package_and_tile_order(&config, &package);
-                if program == X || class_h_runs { assert_eq!(checked?, order); } else {
-                    let error = format!("{:#}", checked.unwrap_err());
-                    assert!(error.contains("m1-a8-decode") && error.contains("slot class H") && error.contains("fq5"), "{error}");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Pair programs have no INT8 decode of fq5 and fq5p5, whatever the family. Slot programs answer for themselves.
-    #[test]
-    fn only_paired_packages_refuse_the_codes_of_int8_decode_by_name() -> Result<()> {
-        use crate::shared::experts::exl3::fitq2::check_spark_decode_tiers;
-        use cuteafd_loader_hy4::families::hy4_flash::fitq2::fixture;
-        use cuteafd_loader_placement::{formats::fitq2::Fitq2RoutedAbi::{Paired, Slots}, plan::fitq_decode::{NoInt8, RoutedPrograms}};
-
-        let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
-        for code in ["fq5", "fq5p5"] {
-            let dir = tempfile::tempdir()?;
-            fixture::write_with(dir.path(), |name| name.contains(".mlp.experts.").then_some(code), |_| {});
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            check_spark_decode_tiers(Slots, &view, int8, [])?;
-            let error = check_spark_decode_tiers(Paired, &view, int8, []).unwrap_err();
-            assert!(error.is::<NoInt8>() && error.to_string().contains("no fq5 or fq5p5 form"), "{error:#}");
-            check_spark_decode_tiers(Paired, &view, Policy::Int8.into(), [])?;
-        }
-        Ok(())
-    }
-
     /// A GLM-5.4 Spark opens its own copy of the package and derives the layers, programs and sizes the coordinator
     /// planned. The looped layers may be on the cards, so the selection can have a hole.
     #[test]
@@ -4795,7 +4561,6 @@ mod fitq2_service_tests {
     fn glm54_spark_stages(code: fn(usize) -> &'static str) -> Result<()> {
         use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
         use cuteafd_loader_glm54::families::glm54::{routed::{self, RoutedBank, RoutedRequest}, testing, Catalog};
-        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
         use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Request};
 
         let dir = tempfile::tempdir()?;
@@ -4803,7 +4568,6 @@ mod fitq2_service_tests {
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Catalog::open(&view)?;
         let routed_programs = catalog.routed_programs(&view)?;
-        let Fitq2RoutedPrograms::Slots(slots) = routed_programs else { anyhow::bail!("expected slot programs") };
         let programs = testing::write_programs(dir.path(), routed_programs, &[1], &routed::SPARK_WORLDS);
         let model = ModelAdmission::for_clients(routed::GEOMETRY,
             SparkEndpoint { ring_depth: None, capacity: 4096, ingress: SparkIngress::Fp8K32, partial_reply_bytes: None },
@@ -4813,7 +4577,7 @@ mod fitq2_service_tests {
             let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: world,
                 rows: 4096, decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
             for rank in 0..world {
-                write_slot_programs(&bank.spark_dir(rank), routed::GEOMETRY, world, slots.class, bank.tile_order,
+                write_slot_programs(&bank.spark_dir(rank), routed::GEOMETRY, world, routed_programs.class, bank.tile_order,
                     routed::PROGRAMS, true, 4096)?;
                 let mut config = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, world, rank)?;
                 config.capacity = 4096;
@@ -4848,16 +4612,15 @@ mod fitq2_service_tests {
         Ok(())
     }
 
-    /// Ling-3.3-flash's fq5 on 1, 2 and 4 Sparks: plan and Spark take class X's INT8 decode in both expert packages, and
-    /// both refuse class H's own by name, in whichever package it is.
+    /// Ling-3.3-flash's fq5 on 1, 2 and 4 Sparks: plan and Spark take the INT8 decode in both expert packages.
     #[test]
-    fn ling33_sparks_decode_fq5_in_int8_with_the_programs_of_class_x() -> Result<()> {
+    fn ling33_sparks_decode_fq5_in_int8() -> Result<()> {
         use crate::shared::{experts::rtx::exl3::fitq2::fixture::slot_export_manifest,
             placement::{Fitq2SparkPackagesRankInput, SparkAdmission}};
         use cuteafd_loader::plan::testing::{ling33_dense_code_4bpw, write_ling33_stock_package};
-        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass::{self, H, X}, SlotKernel};
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass::X;
         use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::SparkWorkingSet,
-            plan::fitq_decode::{NoInt8, RoutedPrograms}};
+            plan::fitq_decode::RoutedPrograms};
 
         let (geometry, order) = (ExpertGeometry::LING33_UNCLAMPED, ExpertTileOrder::InputMajor);
         let dir = tempfile::tempdir()?;
@@ -4871,7 +4634,7 @@ mod fitq2_service_tests {
             cuteafd_loader_plan::plan::spark_executions::admit_family("ling33", &caps, Some(64), 4096, 1)?)?;
         let layers = [4, 63, 64, 71];
         for (world, ep, tp) in [(1usize, 1usize, 1usize), (2, 1, 2), (4, 2, 2)] {
-            for decode in [[X, X], [H, X], [X, H]] {
+            {
                 let (mut packages, mut plans) = (Vec::new(), Vec::new());
                 for rank in 0..world {
                     let mut cfg = test_service_config(dir.path().to_path_buf(), dir.path().join("lib.so"), None, world, rank)?;
@@ -4880,12 +4643,9 @@ mod fitq2_service_tests {
                     let Experts::Fitq2(source) = &experts else { anyhow::bail!("expected the FITQ 2.0 worker") };
                     let identity = WorkerIdentity::from_view(&view, geometry, crate::shared::spark_topology::world(world)?)?;
                     let own = source.packages(&cfg)?;
-                    for (package, class) in own.iter().zip(decode) {
+                    for package in &own {
                         for &cap in &caps {
-                            let kernel = programs.slot_kernel(cap);
-                            let class: SlotClass = if kernel == SlotKernel::A8Decode { class } else { H };
-                            let mut doc = slot_export_manifest(package.geometry, tp, ep, class, kernel, order, [12, 1], "bf16", cap);
-                            doc["bits"] = serde_json::json!(H.menu());
+                            let mut doc = slot_export_manifest(package.geometry, tp, ep, X, programs.slot_kernel(cap), order, [12, 1], "bf16", cap);
                             if package.geometry == ExpertGeometry::LING33_CLAMP10 { doc["activation"] = "silu_post_clamp".into(); }
                             let out = package.package.join(programs.export(cap));
                             std::fs::create_dir_all(&out)?;
@@ -4893,27 +4653,16 @@ mod fitq2_service_tests {
                         }
                     }
                     experts.admit_selection(&mut cfg, &WorkerSelection::new(identity, &layers)?.with_model(model.clone())?
-                        .with_fitq_programs(programs)?.with_fitq_slot_class(H))?;
-                    let checked = source.validate_packages_and_tile_order(&cfg, &own, &layers);
-                    if decode == [X, X] {
-                        assert_eq!(checked?, order);
-                    } else {
-                        let error = checked.unwrap_err();
-                        assert!(error.is::<NoInt8>() && format!("{error:#}").contains("fq5"), "{world} Sparks, {decode:?}: {error:#}");
-                    }
+                        .with_fitq_programs(programs)?.with_fitq_slot_class(X))?;
+                    assert_eq!(source.validate_packages_and_tile_order(&cfg, &own, &layers)?, order);
                     plans.push(source.plan_rank_staging(&cfg, order)?.0.into_iter().map(|(_, plan)| plan).collect::<Vec<_>>());
                     packages.push(own);
                 }
                 let ranks: Vec<_> = plans.iter().zip(&packages).map(|(plans, packages)|
                     Fitq2SparkPackagesRankInput { plans, packages, device_budget: 128 << 30 }).collect();
                 let working = SparkWorkingSet { spark_layers: layers.to_vec(), spark_ranks: world, prefill_lanes: 1, ..Default::default() };
-                let planned = SparkAdmission::plan_fitq2_packages(&view, &packages[0], &working, world, model.clone(), programs, &ranks);
-                if decode == [X, X] {
-                    assert_eq!(planned?.admitted().0, layers);
-                } else {
-                    let error = planned.err().context("planned fq5 without a program")?;
-                    assert!(error.is::<NoInt8>() && format!("{error:#}").contains("fq5"), "{world} Sparks, {decode:?}: {error:#}");
-                }
+                let planned = SparkAdmission::plan_fitq2_packages(&view, &packages[0], &working, world, model.clone(), programs, &ranks)?;
+                assert_eq!(planned.admitted().0, layers);
             }
         }
         Ok(())
@@ -4947,7 +4696,7 @@ mod fitq2_service_tests {
             executions,
         )?;
         let order = ExpertTileOrder::InputMajor;
-        let class = SlotClass::H;
+        let class = SlotClass::X;
 
         let write_pkg = |root: &std::path::Path, geometry: ExpertGeometry, tp: usize, ep: usize| -> Result<()> {
             for &cap in &caps {
@@ -5362,7 +5111,7 @@ mod fitq2_service_tests {
         use cuteafd_core::SparkReplyFormat::Bf16;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_loader_glm54::families::glm54::{live::{self, Rows}, routed::{self, package_name}, testing, Catalog};
-        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
         const CHILD: &str = "CUTEAFD_SPARK_LAUNCHES_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let output = std::process::Command::new(std::env::current_exe()?)
@@ -5383,14 +5132,13 @@ mod fitq2_service_tests {
         testing::write_live(dir.path(), &[], live::three_bits);
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let routed_programs = Catalog::open(&view)?.routed_programs(&view)?;
-        let Fitq2RoutedPrograms::Slots(slots) = routed_programs else { anyhow::bail!("expected slot programs") };
         testing::write_programs(dir.path(), routed_programs, &[1], &[2]);
         let capacities = routed::PROGRAMS.capacities(cuteafd_core::Exl3RowPolicy::Nearest, 4096)?;
         let modules = (0..2).map(|rank| {
             let layout = dir.path().join("exl3").join(package_name(routed_programs)).join(format!("tp2-rank{rank}"));
-            write_slot_programs(&layout, geometry, 2, slots.class, ExpertTileOrder::InputMajor, routed::PROGRAMS, true, 4096)?;
+            write_slot_programs(&layout, geometry, 2, routed_programs.class, ExpertTileOrder::InputMajor, routed::PROGRAMS, true, 4096)?;
             let directories: Vec<_> = capacities.iter().map(|&capacity| layout.join(routed::PROGRAMS.export(capacity))).collect();
-            install_cpu_slot_modules(&directories, geometry, 2, slots.class, 2)
+            install_cpu_slot_modules(&directories, geometry, 2, routed_programs.class, 2)
         }).collect::<Result<Vec<_>>>()?;
         // Every rank serves the prefill requests before the decode requests.
         let calls: Vec<_> = [false, true].into_iter().flat_map(|decode| [128usize, 127, 65, 64, 63, 1].map(|rows| (26, rows, decode))).collect();
@@ -5523,10 +5271,10 @@ mod fitq2_service_tests {
     }
 
     /// The package with 3 bits everywhere runs the programs of class M. The host can't decode it, so the same matrices in
-    /// a package of class H are the reference.
+    /// a package of class X are the reference.
     #[test]
     #[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB of a build with GLM-5.4's Spark expert programs beside it, and CUTEAFD_SPARK_WORLD (2 or 4)"]
-    fn glm54_spark_three_bit_package_gives_what_class_h_gives() -> Result<()> {
+    fn glm54_spark_three_bit_package_gives_what_class_x_gives() -> Result<()> {
         use cuteafd_loader_glm54::families::glm54::{live::{self, error, Rows, LIMIT}, testing};
         let (world, native, library) = glm54_spark_setup()?;
         let (layers, base) = ([26, 53], Rows::new(16, 0));
@@ -5536,12 +5284,12 @@ mod fitq2_service_tests {
             testing::write_live(dir.path(), &layers, code);
             glm54_spark_sums(&library, &native, world, dir.path(), &layers, &base, &calls)
         };
-        let (got, want) = (run(live::three_bits)?, run(live::three_bits_in_class_h)?);
+        let (got, want) = (run(live::three_bits)?, run(live::three_bits_in_class_x)?);
         let errors: Vec<f64> = got.iter().zip(&want).map(|(got, want)| error(got, want)).collect();
         let other = error(&got[0], &want[4]);
-        println!("{world} Sparks, class M against class H at {calls:?}: {errors:.5?}, equal bits {:?}; against the other layer \
+        println!("{world} Sparks, class M against class X at {calls:?}: {errors:.5?}, equal bits {:?}; against the other layer \
             {other:.5}", got.iter().zip(&want).map(|(a, b)| a == b).collect::<Vec<_>>());
-        ensure!(errors.iter().all(|&error| error <= LIMIT) && other > LIMIT, "class M differs from class H, or two layers don't");
+        ensure!(errors.iter().all(|&error| error <= LIMIT) && other > LIMIT, "class M differs from class X, or two layers don't");
         Ok(())
     }
 

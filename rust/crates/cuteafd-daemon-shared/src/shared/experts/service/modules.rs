@@ -598,6 +598,21 @@ mod tests {
         );
     }
 
+    /// A Spark checks its package against the coordinator's programs while it warms its modules: before it plans
+    /// the rank, loads a program or starts the weight loader.
+    #[test]
+    fn fitq2_packages_are_checked_before_programs_and_weights_load() {
+        let at = |text: &str, part: &str| text.find(part).unwrap_or_else(|| panic!("no {part}"));
+        let modules = include_str!("modules.rs");
+        let warm = modules.split("pub(super) fn load_fitq2(").nth(1)
+            .and_then(|s| s.split("pub(super) fn warm_exl3(").next()).expect("WarmModules::load_fitq2 body");
+        let checked = at(warm, "validate_packages_and_tile_order(");
+        assert!(checked < at(warm, "plan_rank_staging(") && checked < at(warm, "Exl3Modules::load("));
+        let local = include_str!("local.rs");
+        let warmed = at(local, "WarmModules::load_fitq2(");
+        assert!(warmed < at(local, "\"after_expert_modules_before_weights\"") && warmed < at(local, "backend::load_fitq2("));
+    }
+
     #[test]
     fn owner_binds_primary_context_without_census_before_all_backends() {
         let worker = include_str!("local.rs");

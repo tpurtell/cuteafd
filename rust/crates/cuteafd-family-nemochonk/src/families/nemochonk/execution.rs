@@ -4783,7 +4783,7 @@ pub(super) mod tests {
         use crate::shared::memory::device::Device;
         use clap::Parser;
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
         use cuteafd_loader_nemochonk::{
             families::nemochonk::{config::CoreNumericsMode, weights::RoutedBackend},
             plan::families::nemochonk::tests::{
@@ -4848,7 +4848,7 @@ pub(super) mod tests {
         let mode = CoreNumericsMode::Fitq2Native { uniform_width: None };
         let fitq2_backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            tiers: SlotClass::M.menu().to_vec(),
         };
         let decode_rows = 128usize;
         let (manifest, entries) =

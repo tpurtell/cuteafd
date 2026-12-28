@@ -667,7 +667,7 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
     assert len({glmf_codes("coordinator", codes) for codes in ("", "fq4", "fq5p5", "fq4;fq5p5")}) == 4
     assert glmf_codes("expert", "fq5p5") == glmf_codes("expert", "")
 
-    spark = {"CUTEAFD_WIP_EXPERT_FAMILIES": "qwen4moe:exl3-kq3k2p5q2k3p5-fitq"}
+    spark = {"CUTEAFD_WIP_EXPERT_FAMILIES": "qwen4moe:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"}
     default = _eval_wip_native_key(src, "expert", spark)
     assert default == _eval_wip_native_key(src, "expert", {**spark, "CUTEAFD_WIP_FITQ_A8_DECODE": "qwen4moe"})
     assert default != _eval_wip_native_key(src, "expert", {**spark, "CUTEAFD_WIP_FITQ_A8_DECODE": ""})
