@@ -11,6 +11,7 @@ pub mod spark_memory;
 pub mod spark_intake;
 pub mod spark_waves;
 pub mod prefill_waves;
+pub mod step_layout;
 pub mod owner_tp2;
 pub use owner_tp2::OwnerTp2Rows;
 pub mod fp8moe_workspace;
