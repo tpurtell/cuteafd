@@ -261,6 +261,14 @@ impl LoadedTokenizer {
             if end > prompt.len() && !piece.iter().any(|&id| pieces.normalized(id))
                 && !text.contains(char::REPLACEMENT_CHARACTER) && self.encode_whole(&text)? != piece {
                 self.kept.keep_reply(&mut before, &tokens[..start], &text, piece);
+                // Qwen4 MoE renders the newline after <tool_call> as protocol and the
+                // function body as a separate literal. Keep that split too, but only
+                // at an actual token boundary and with the newline in the prefix key.
+                if let Some(body) = text.strip_prefix('\n').filter(|body| !body.is_empty()) {
+                    if self.tokenizer.decode(&piece[..1], false).is_ok_and(|token| token == "\n") {
+                        self.kept.keep_reply(&mut before, &tokens[..start + 1], body, &piece[1..]);
+                    }
+                }
             }
             start = end + 1;
         }
