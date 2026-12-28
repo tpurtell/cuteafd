@@ -181,6 +181,8 @@ pub(super) fn layout(model: &Model, input: &cuteafd_loader_plan::plan::PlanInput
     };
     let state = cfg.kda_layers() as u64 * (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) * slots / gpus as u64;
     let mark_bytes = cfg.kda_layers() as u64 * (cfg.kda_state_bytes() + cfg.kda_conv_bytes()) / gpus as u64;
+    // KvFormats::new above excludes BMS. Private BMS admission charges open-page
+    // marks separately through KimiBmsOwners::allocations on each resident rank.
     let mut mark_demands = (0..gpus).map(|gpu| Demand::new(gpu as u8, Category::Prefix,
         "Kimi exact KDA marks", mark_bytes, Basis::Formula)).collect::<Vec<_>>();
     let mut fixed = Vec::new();

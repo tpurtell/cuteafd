@@ -1627,7 +1627,10 @@ fn plain_k3_views_and_installed_planner_charge_match_option_b_split_contract(
         let reserved = device(memory, DeviceKind::Rtx).into_iter()
             .map(|gpu| category(gpu, cuteafd_core::memory_layout::Category::Prefix)).sum::<u64>();
         if draft.is_some() {
-            assert!(reserved > KDA && reserved <= 2 * KDA, "draft mark reservation: {reserved}");
+            // Four 4096-row rings plus one append page each. The fifth layer
+            // uses full-context pages and contributes no bytes to a mark.
+            let windows = 4 * (4096 + 64) * draft_kv.record_bytes() as u64;
+            assert_eq!(reserved, KDA + windows, "one complete draft mark");
         } else {
             assert_eq!(reserved, 2 * KDA);
         }
