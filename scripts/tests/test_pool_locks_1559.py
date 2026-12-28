@@ -690,13 +690,13 @@ def test_golden_run_sm121_counted_sparks_1_binds_granted_host(tmp_path, monkeypa
     slot_dir.mkdir(parents=True)
     (slot_dir / 'seed-host').write_text('kakapo\n', encoding='utf-8')
 
-    seen_hosts = []
+    seen_calls = []
     hold_locks = []
     seal_by_host = {'kakapo': 'b' * 64, 'emu': 'b' * 64}
 
-    def fake_check_sm121(state, name, arm):
+    def fake_check_sm121(state, name, arm, *, seed_only=False):
         host = state['sm121']['host']
-        seen_hosts.append(host)
+        seen_calls.append((host, seed_only))
         return {
             'root': '/slot', 'artifacts': {'cuteafd': '1'}, 'variants': {}, 'packages': {},
             'snapshot': str(snap), 'hub': str(tmp_path), 'serving_args': [],
@@ -728,7 +728,7 @@ def test_golden_run_sm121_counted_sparks_1_binds_granted_host(tmp_path, monkeypa
         lambda argv, stdout, **_kw: SimpleNamespace(pid=99998, wait=lambda timeout=None: 0, poll=lambda: 0),
     )
 
-    # 1. --dry-run runs seed-host preflight and explicitly notes target host check is deferred until grant.
+    # 1. --dry-run runs seed-host preflight (seed_only=True) and explicitly notes target host check is deferred until grant.
     rc_dry = gr.main([
         '--task', 'sm121-pool', '--family', 'glmf', '--model', str(snap),
         '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1', '--command', '--dry-run', '--', 'true',
@@ -737,17 +737,17 @@ def test_golden_run_sm121_counted_sparks_1_binds_granted_host(tmp_path, monkeypa
     dry_out = capsys.readouterr().out
     assert 'verified sealed slot on seed host (a@kakapo)' in dry_out
     assert 'deferred until sparks:1 grant' in dry_out
-    assert seen_hosts == ['kakapo']
+    assert seen_calls == [('kakapo', True)]
 
-    # 2. Full run probes seed host pre-enqueue, acquires sparks:1, and runs at-grant check + payload on `emu`.
-    seen_hosts.clear()
+    # 2. Full run probes seed host pre-enqueue (seed_only=True), acquires sparks:1, and runs full at-grant check (seed_only=False) + payload on `emu`.
+    seen_calls.clear()
     rc = gr.main([
         '--task', 'sm121-pool', '--family', 'glmf', '--model', str(snap),
         '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1', '--command', '--', 'true',
     ])
     assert rc == 0
     assert hold_locks == [['sparks:1']]
-    assert seen_hosts == ['kakapo', 'emu']
+    assert seen_calls == [('kakapo', True), ('emu', False)]
     assert ssh_hosts and all(h == 'emu' for h in ssh_hosts)
 
     # 3. Review #5344 F3: slot resealed while queued MUST fail closed at grant!
@@ -972,6 +972,561 @@ def test_golden_run_rejects_both_sparks_and_spark_hosts(tmp_path, monkeypatch, c
     ])
     assert rc == 2
     assert 'not both' in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# 2b. #1559 Part 3 follow-up polish (Review #5348 & #5346/#51303)
+# ---------------------------------------------------------------------------
+
+def _sha256_bytes(data: bytes) -> str:
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _make_real_sealed_spark_slot(
+    home_dir: Path,
+    instance: str,
+    slot: str,
+    *,
+    cuteafd_bytes: bytes = b'fake-cuteafd-v1',
+    native_lib_bytes: bytes = b'fake-native-lib-v1',
+    full_target: bool = False,
+) -> Path:
+    """Create a cryptographically sealed `spark-expert` slot tree under `home_dir`."""
+    sys.path.insert(0, str(REPO / 'scripts/lib'))
+    import cuteafd_paths  # noqa: E402
+
+    slot_root = home_dir / cuteafd_paths.REMOTE_CACHE_ROOT / 'builds' / f'wip-{instance}' / 'slots' / slot / 'spark-expert'
+    art = slot_root / 'workspace/.cuteafd-wip'
+    ws = slot_root / 'workspace'
+    art.mkdir(parents=True, exist_ok=True)
+    (art / 'cuteafd').write_bytes(cuteafd_bytes)
+    (art / 'libcuteafd_native.so').write_bytes(native_lib_bytes)
+
+    art_manifest = (
+        f'{_sha256_bytes(cuteafd_bytes)}  cuteafd\n'
+        f'{_sha256_bytes(native_lib_bytes)}  libcuteafd_native.so\n'
+    ).encode('utf-8')
+    (art / 'ARTIFACT_SHA256SUMS').write_bytes(art_manifest)
+
+    src_manifest = b'0' * 64 + b'  src.rs\n'
+    (slot_root / 'SOURCE_SHA256SUMS').write_bytes(src_manifest)
+
+    meta = {
+        'slot': slot,
+        'role': 'spark-expert',
+        'wip_instance': instance,
+        'source_manifest_sha256': _sha256_bytes(src_manifest),
+        'artifact_manifest_sha256': _sha256_bytes(art_manifest),
+        'base_image': 'spark-dev:test',
+        'base_image_id': 'sha256:' + 'a' * 64,
+        'base_image_layers': ['sha256:' + '1' * 64],
+    }
+    meta_bytes = json.dumps(meta, sort_keys=True).encode('utf-8')
+    (slot_root / 'META.json').write_bytes(meta_bytes)
+    (slot_root / 'FINGERPRINT').write_text(_sha256_bytes(meta_bytes) + '\n', encoding='utf-8')
+
+    if full_target:
+        (ws / 'docker').mkdir(parents=True, exist_ok=True)
+        (ws / 'third_party/sparkinfer').mkdir(parents=True, exist_ok=True)
+        (ws / 'scripts/build').mkdir(parents=True, exist_ok=True)
+        (ws / 'scripts/lib').mkdir(parents=True, exist_ok=True)
+        (ws / 'docker/release-entrypoint.sh').write_text('#!/bin/sh\nexec "$@"\n', encoding='utf-8')
+        (ws / 'docker/seccomp-code-bench.json').write_text('{}\n', encoding='utf-8')
+        (ws / 'third_party/sparkinfer.lock.json').write_text('{}\n', encoding='utf-8')
+        (ws / 'scripts/build/verify-sparkinfer-source.py').write_text('import sys; sys.exit(0)\n', encoding='utf-8')
+        (ws / 'scripts/build/dev-toolchain.py').write_text('print("tc-test-hash")\n', encoding='utf-8')
+        (ws / 'scripts/build/assert-build-filesystem.py').write_text('import sys; sys.exit(0)\n', encoding='utf-8')
+        (ws / 'scripts/lib/release-common.sh').write_text(
+            'release_serving_docker_args() { RELEASE_SERVING_ARGS=(--user 1000:1000); }\n',
+            encoding='utf-8',
+        )
+        (ws / 'BUILD_IDENTITY.json').write_text(json.dumps({'commit': 'deadbeef', 'dirty': False}), encoding='utf-8')
+    return slot_root
+
+
+def _make_stub_seed_bin(bin_dir: Path) -> Path:
+    """Stub `docker` and `nvidia-smi` on a seed host so SM121_SEED_CHECK never touches host daemons."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in ('docker', 'nvidia-smi'):
+        tool = bin_dir / name
+        tool.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        tool.chmod(0o755)
+    return bin_dir
+
+
+def _make_stub_sm121_bin(bin_dir: Path) -> Path:
+    """Create stub `nvidia-smi` and `docker` executables for local SM121_CHECK execution."""
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    nvidia_smi = bin_dir / 'nvidia-smi'
+    nvidia_smi.write_text('#!/bin/sh\necho "NVIDIA GB10, 12.1"\n', encoding='utf-8')
+    nvidia_smi.chmod(0o755)
+
+    docker = bin_dir / 'docker'
+    docker.write_text(
+        '#!/usr/bin/env python3\n'
+        'import sys\n'
+        'args = sys.argv[1:]\n'
+        'if args[:2] == ["image", "inspect"]:\n'
+        '    fmt = args[args.index("-f") + 1] if "-f" in args else ""\n'
+        '    if "RootFS.Layers" in fmt:\n'
+        '        print(\'["sha256:\' + "1" * 64 + \'"]\')\n'
+        '    elif "toolchain.hash" in fmt:\n'
+        '        print("tc-test-hash")\n'
+        '    elif "{{.Id}}" in fmt:\n'
+        '        print("sha256:" + "a" * 64)\n'
+        '    sys.exit(0)\n'
+        'if args[:2] == ["image", "ls"]:\n'
+        '    print("sha256:" + "a" * 64)\n'
+        '    sys.exit(0)\n'
+        'if args[:1] == ["ps"]:\n'
+        '    sys.exit(0)\n'
+        'if args[:1] == ["inspect"]:\n'
+        '    sys.exit(1)\n'
+        'sys.exit(0)\n',
+        encoding='utf-8',
+    )
+    docker.chmod(0o755)
+    return bin_dir
+
+
+def _make_elf(path: Path, *, machine: int = 183, payload: bytes = b'v1') -> Path:
+    """Write a minimal executable ELF header (`machine=183` aarch64, `62` x86_64)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = b'\x7fELF' + b'\x02\x01\x01' + (b'\x00' * 11) + machine.to_bytes(2, 'little')
+    path.write_bytes(header + payload)
+    path.chmod(0o755)
+    return path
+
+
+def test_sm121_sparks_1_refuses_relative_native_test_before_enqueue(tmp_path, monkeypatch, capsys):
+    """Review #5348 [IMPORTANT] (a): `--sm121-host sparks:1` + relative `--native-test` fails fast
+    before enqueueing (0 hold calls, 0 SSH calls) explaining WIP_ROOT/build/expert is not distributed."""
+    gr = _load_mod('gr_1559_p3_rel', 'scripts/bench/golden-run.py')
+    ws_root = _write_pool_workspace(tmp_path)
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
+    monkeypatch.setenv('CUTEAFD_CACHE_ROOT', str(tmp_path / 'caches'))
+    for k in gr.hwlock.PROPAGATED_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    snap = _make_fake_model(tmp_path)
+
+    slot_dir = tmp_path / 'caches/builds/wip-inst/slots/slot1'
+    slot_dir.mkdir(parents=True)
+    (slot_dir / 'seed-host').write_text('kakapo\n', encoding='utf-8')
+
+    hold_calls = []
+    ssh_calls = []
+
+    @contextlib.contextmanager
+    def fake_hold(locks, *_a, **_kw):
+        hold_calls.append(list(locks))
+        yield {'ticket_seq': 910, 'granted_locks': ['emu'], 'env': {'PEERSWARM_SPARK_HOSTS': 'emu'}}
+
+    monkeypatch.setattr(gr.hwlock, 'hold', fake_hold)
+    monkeypatch.setattr(gr, 'ssh', lambda host, cmd, **_kw: ssh_calls.append((host, cmd)))
+
+    for extra in ([], ['--dry-run'], ['--preflight-only']):
+        rc = gr.main([
+            '--task', 'sm121-rel-test', '--family', 'glmf', '--model', str(snap),
+            '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1',
+            '--native-test', 'native/cuteafd_native_selftest', *extra, '--', '--exact',
+        ])
+        assert rc == 2
+        err = capsys.readouterr().err
+        assert 'relative --native-test' in err
+        assert 'WIP_ROOT/build/expert' in err
+        assert 'wip.sh' in err
+    assert hold_calls == []
+    assert ssh_calls == []
+
+    # Defense in depth: direct preflight_sm121_deferred call also refuses relative --native-test.
+    with pytest.raises(ValueError, match='relative --native-test'):
+        gr.preflight_sm121_deferred(
+            {'sm121': {'host': None, 'pool_spec': 'sparks:1', 'native_test': 'native/selftest', 'mounts': []}},
+            {'a': {'instance': 'inst', 'slot': 'slot1'}},
+        )
+
+
+def test_sm121_sparks_1_seed_check_skips_checkpoint_and_mount_until_grant(tmp_path, monkeypatch, capsys):
+    """Review #5348 [IMPORTANT] (b): `--sm121-host sparks:1` pre-enqueue seed probe checks only
+    slot seal + ELF (succeeding when seed lacks checkpoint/--mount), while full checkpoint/--mount
+    verification still runs on the granted target Spark at grant."""
+    gr = _load_mod('gr_1559_p3_seed', 'scripts/bench/golden-run.py')
+    ws_root = _write_pool_workspace(tmp_path)
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
+    monkeypatch.setenv('CUTEAFD_CACHE_ROOT', str(tmp_path / 'caches'))
+    for k in gr.hwlock.PROPAGATED_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    snap = _make_fake_model(tmp_path)
+
+    seed_home = tmp_path / 'home-kakapo'
+    target_home = tmp_path / 'home-emu'
+    seed_bin = _make_stub_seed_bin(tmp_path / 'seed-bin')
+    stub_bin = _make_stub_sm121_bin(tmp_path / 'stub-bin')
+    _make_real_sealed_spark_slot(seed_home, 'inst', 'slot1', full_target=False)
+    _make_real_sealed_spark_slot(target_home, 'inst', 'slot1', full_target=True)
+
+    local_slot = tmp_path / 'caches/builds/wip-inst/slots/slot1'
+    local_slot.mkdir(parents=True)
+    (local_slot / 'seed-host').write_text('kakapo\n', encoding='utf-8')
+
+    real_popen = subprocess.Popen
+    ssh_log = []
+
+    def fake_ssh(host, command, timeout=120, check=True):
+        ssh_log.append((host, command))
+        home = seed_home if host == 'kakapo' else target_home
+        host_bin = seed_bin if host == 'kakapo' else stub_bin
+        env = {
+            **minimal_env(),
+            'HOME': str(home),
+            'PATH': f'{host_bin}:{os.environ["PATH"]}',
+            'CUTEAFD_CDI_CHECK': 'off',
+        }
+        return subprocess.run(['bash', '-c', command], check=check, text=True, capture_output=True, timeout=timeout, env=env)
+
+    def fake_popen(argv, *args, **kwargs):
+        if isinstance(argv, (list, tuple)) and argv and argv[0] == 'ssh':
+            return SimpleNamespace(pid=99997, wait=lambda timeout=None: 0, poll=lambda: 0)
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(gr, 'ssh', fake_ssh)
+    monkeypatch.setattr(gr, 'teardown_worker', lambda *_a, **_kw: None)
+    monkeypatch.setattr(gr, 'copy_back', lambda *_a, **_kw: None)
+    monkeypatch.setattr(gr.subprocess, 'Popen', fake_popen)
+
+    # 1. Direct seed-only check passes even when BOTH checkpoint and --mount do not exist anywhere!
+    missing_ckpt = str(tmp_path / 'absent-checkpoint')
+    missing_mount = str(tmp_path / 'absent-mount.dat')
+    seed_state = {
+        'task': 'seed-direct',
+        'snapshot_container': missing_ckpt,
+        'golden': ['true'],
+        'sm121': {'host': 'kakapo', 'native_test': None, 'mounts': [missing_mount]},
+    }
+    seed_rec = gr.check_sm121(seed_state, 'a', {'instance': 'inst', 'slot': 'slot1'}, seed_only=True)
+    assert len(seed_rec['seal_sha256']) == 64
+    assert 'cuteafd' in seed_rec['artifacts']
+
+    # Full target check with that same missing checkpoint MUST fail on `emu`!
+    target_state_bad_ckpt = {**seed_state, 'sm121': {**seed_state['sm121'], 'host': 'emu'}}
+    with pytest.raises(ValueError, match='emu: checkpoint not visible'):
+        gr.check_sm121(target_state_bad_ckpt, 'a', {'instance': 'inst', 'slot': 'slot1'}, seed_only=False)
+
+    # 2. End-to-end `main()` with --mount absent during seed preflight:
+    #    (i) if still absent on granted target Spark `emu`, at-grant full check fails closed!
+    target_only_mount = tmp_path / 'only-on-emu.dat'
+    assert not target_only_mount.exists()
+    hold_events = []
+
+    @contextlib.contextmanager
+    def fake_hold_no_mount(locks, *_a, **_kw):
+        hold_events.append(list(locks))
+        yield {'ticket_seq': 911, 'granted_locks': ['emu'], 'env': {'PEERSWARM_SPARK_HOSTS': 'emu'}}
+
+    monkeypatch.setattr(gr.hwlock, 'hold', fake_hold_no_mount)
+    rc_missing_at_grant = gr.main([
+        '--task', 'sm121-mount-missing', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--mount', str(target_only_mount),
+        '--arm', 'a=inst:slot1', '--command', '--', 'true',
+    ])
+    assert rc_missing_at_grant == 2
+    assert hold_events == [['sparks:1']]
+    assert f'--mount {str(target_only_mount)!r} does not exist on emu' in capsys.readouterr().err
+
+    #    (ii) when `target_only_mount` exists on granted target `emu` (absent on seed `kakapo`
+    #         before enqueue!), pre-enqueue seed check passes AND full at-grant check on `emu` passes!
+    @contextlib.contextmanager
+    def fake_hold_with_target_mount(locks, *_a, **_kw):
+        # Simulate mount existing only on granted target Spark (still absent during seed preflight!).
+        target_only_mount.write_text('target-data', encoding='utf-8')
+        yield {'ticket_seq': 912, 'granted_locks': ['emu'], 'env': {'PEERSWARM_SPARK_HOSTS': 'emu'}}
+
+    monkeypatch.setattr(gr.hwlock, 'hold', fake_hold_with_target_mount)
+    rc_ok = gr.main([
+        '--task', 'sm121-mount-ok', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--mount', str(target_only_mount),
+        '--arm', 'a=inst:slot1', '--command', '--', 'true',
+    ])
+    assert rc_ok == 0
+
+
+def test_sm121_sparks_1_absolute_native_test_verifies_elf_and_catches_drift(tmp_path, monkeypatch, capsys):
+    """Review #5348 [IMPORTANT] (c): `--sm121-host sparks:1` + absolute `--native-test` verifies
+    aarch64 ELF/sha256 on the seed before enqueueing and catches both binary drift and slot reseal at grant."""
+    gr = _load_mod('gr_1559_p3_elf', 'scripts/bench/golden-run.py')
+    ws_root = _write_pool_workspace(tmp_path)
+    monkeypatch.setenv('PEERSWARM_ROOT', str(ws_root))
+    monkeypatch.setenv('CUTEAFD_CACHE_ROOT', str(tmp_path / 'caches'))
+    for k in gr.hwlock.PROPAGATED_ENV_KEYS:
+        monkeypatch.delenv(k, raising=False)
+    snap = _make_fake_model(tmp_path)
+
+    sys.path.insert(0, str(REPO / 'scripts/lib'))
+    import cuteafd_paths  # noqa: E402
+
+    # Shared HOME layout matching real Sparks where absolute path under ~/.../caches/builds exists on both hosts.
+    shared_home = tmp_path / 'spark-home'
+    seed_bin = _make_stub_seed_bin(tmp_path / 'seed-bin')
+    stub_bin = _make_stub_sm121_bin(tmp_path / 'stub-bin')
+    _make_real_sealed_spark_slot(shared_home, 'inst', 'slot1', full_target=True)
+
+    local_slot = tmp_path / 'caches/builds/wip-inst/slots/slot1'
+    local_slot.mkdir(parents=True)
+    (local_slot / 'seed-host').write_text('kakapo\n', encoding='utf-8')
+
+    real_popen = subprocess.Popen
+    test_bin = shared_home / cuteafd_paths.REMOTE_CACHE_ROOT / 'builds' / 'shared-tests/sm121_selftest'
+    hold_calls = []
+
+    def fake_ssh(host, command, timeout=120, check=True):
+        host_bin = seed_bin if host == 'kakapo' else stub_bin
+        env = {
+            **minimal_env(),
+            'HOME': str(shared_home),
+            'PATH': f'{host_bin}:{os.environ["PATH"]}',
+            'CUTEAFD_CDI_CHECK': 'off',
+        }
+        return subprocess.run(['bash', '-c', command], check=check, text=True, capture_output=True, timeout=timeout, env=env)
+
+    def fake_popen(argv, *args, **kwargs):
+        if isinstance(argv, (list, tuple)) and argv and argv[0] == 'ssh':
+            kwargs['stdout'].write('test result: ok. 1 passed; 0 failed\n')
+            return SimpleNamespace(pid=99996, wait=lambda timeout=None: 0, poll=lambda: 0)
+        return real_popen(argv, *args, **kwargs)
+
+    @contextlib.contextmanager
+    def fake_hold_clean(locks, *_a, **_kw):
+        hold_calls.append(list(locks))
+        yield {'ticket_seq': 920, 'granted_locks': ['emu'], 'env': {'PEERSWARM_SPARK_HOSTS': 'emu'}}
+
+    monkeypatch.setattr(gr, 'ssh', fake_ssh)
+    monkeypatch.setattr(gr.hwlock, 'hold', fake_hold_clean)
+    monkeypatch.setattr(gr, 'teardown_worker', lambda *_a, **_kw: None)
+    monkeypatch.setattr(gr, 'copy_back', lambda *_a, **_kw: None)
+    monkeypatch.setattr(gr.subprocess, 'Popen', fake_popen)
+
+    # 1. Wrong-arch ELF (x86_64 = 62) fails on seed BEFORE enqueueing (0 hold calls!).
+    _make_elf(test_bin, machine=62, payload=b'x86')
+    rc_bad_elf = gr.main([
+        '--task', 'sm121-bad-elf', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1',
+        '--native-test', str(test_bin), '--', '--exact',
+    ])
+    assert rc_bad_elf == 2
+    assert 'not an aarch64 ELF' in capsys.readouterr().err
+    assert hold_calls == []
+
+    # 2. Valid aarch64 ELF passes seed check + grant check and records verified sha256.
+    _make_elf(test_bin, machine=183, payload=b'aarch64-v1')
+    expected_sha = _sha256_bytes(test_bin.read_bytes())
+    rc_ok = gr.main([
+        '--task', 'sm121-elf-ok', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1',
+        '--native-test', str(test_bin), '--', '--exact',
+    ])
+    assert rc_ok == 0
+    assert hold_calls == [['sparks:1']]
+    rec = json.loads((tmp_path / 'caches/builds/sm121-elf-ok/golden/a/r1/argv.json').read_text())
+    assert rec['native_test_sha256'] == expected_sha
+
+    # 3. Binary drift between seed pre-enqueue and target grant MUST fail closed!
+    @contextlib.contextmanager
+    def fake_hold_mutate_elf(locks, *_a, **_kw):
+        _make_elf(test_bin, machine=183, payload=b'aarch64-v2-mutated')
+        yield {'ticket_seq': 921, 'granted_locks': ['emu'], 'env': {'PEERSWARM_SPARK_HOSTS': 'emu'}}
+
+    monkeypatch.setattr(gr.hwlock, 'hold', fake_hold_mutate_elf)
+    rc_elf_drift = gr.main([
+        '--task', 'sm121-elf-drift', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1',
+        '--native-test', str(test_bin), '--', '--exact',
+    ])
+    assert rc_elf_drift == 2
+    assert 'changed since enqueue' in capsys.readouterr().err
+
+    # 4. Slot reseal between seed pre-enqueue and target grant MUST also fail closed!
+    @contextlib.contextmanager
+    def fake_hold_reseal_slot(locks, *_a, **_kw):
+        _make_real_sealed_spark_slot(shared_home, 'inst', 'slot1', cuteafd_bytes=b'fake-cuteafd-v2', full_target=True)
+        yield {'ticket_seq': 922, 'granted_locks': ['emu'], 'env': {'PEERSWARM_SPARK_HOSTS': 'emu'}}
+
+    monkeypatch.setattr(gr.hwlock, 'hold', fake_hold_reseal_slot)
+    rc_reseal = gr.main([
+        '--task', 'sm121-slot-reseal', '--family', 'glmf', '--model', str(snap),
+        '--sm121-host', 'sparks:1', '--arm', 'a=inst:slot1',
+        '--native-test', str(test_bin), '--', '--exact',
+    ])
+    assert rc_reseal == 2
+    assert 'changed since enqueue' in capsys.readouterr().err
+
+
+def test_golden_run_pinned_sparks_ignores_broken_unrelated_host_lane(tmp_path, monkeypatch, capsys):
+    """Review #5348 [NIT]: pinned host mode validates lanes ONLY for the requested pinned hosts,
+    while counted mode still validates every grantable pool member."""
+    grant_pinned = {
+        'ticket_seq': 760,
+        'granted_locks': ['gpu0', 'ostrich', 'emu'],
+        'pool_grants': {'gpu': ['gpu0'], 'sparks': ['ostrich', 'emu']},
+        'env': {'PEERSWARM_GPU_DEVICES': '0', 'PEERSWARM_SPARK_HOSTS': 'ostrich,emu'},
+    }
+    gr, snap, _full_cfg, events = _setup_golden_run_harness(tmp_path, monkeypatch, grant_payload=grant_pinned)
+    broken_unrelated_cfg = tmp_path / 'broken-moa.config'
+    broken_unrelated_cfg.write_text(
+        '\n'.join([
+            'WIP_BUILD_SEED=kakapo',
+            'SPARK_0_HOST=ostrich', 'SPARK_0_LANE_A=10.55.0.1',
+            'SPARK_1_HOST=dodo', 'SPARK_1_LANE_A=10.55.0.2',
+            'SPARK_2_HOST=emu', 'SPARK_2_LANE_A=10.55.0.3',
+            'SPARK_3_HOST=kiwi', 'SPARK_3_LANE_A=10.55.0.4',
+            'SPARK_4_HOST=rhea', 'SPARK_4_LANE_A=10.55.0.5',
+            'SPARK_5_HOST=moa', 'SPARK_5_LANE_A=not-a-valid-ip',
+        ]) + '\n',
+        encoding='utf-8',
+    )
+
+    # 1. Pinned `--sparks ostrich,emu` and `--spark-hosts ostrich,emu` succeed despite broken `moa`!
+    for flag, task in (('--sparks', 'pin-clean-a'), ('--spark-hosts', 'pin-clean-b')):
+        rc = gr.main([
+            '--task', task, '--family', 'glmf', '--model', str(snap),
+            '--arm', 'a=inst:slot1', '--config', str(broken_unrelated_cfg),
+            '--gpus', '0', flag, 'ostrich,emu', '--command', '--', 'echo', '{peers}',
+        ])
+        assert rc == 0
+    assert events['start_workers_calls'] == [
+        (['ostrich', 'emu'], '10.55.0.1:19451,10.55.0.3:19451', [0]),
+        (['ostrich', 'emu'], '10.55.0.1:19451,10.55.0.3:19451', [0]),
+    ]
+
+    # 2. Pinning the broken host (`ostrich,moa`) still fails before enqueue!
+    events['hold_calls'].clear()
+    rc_pin_bad = gr.main([
+        '--task', 'pin-bad', '--family', 'glmf', '--model', str(snap),
+        '--arm', 'a=inst:slot1', '--config', str(broken_unrelated_cfg),
+        '--gpus', '0', '--sparks', 'ostrich,moa', '--command', '--', 'echo', '{peers}',
+    ])
+    assert rc_pin_bad == 2
+    assert 'lane address of moa is not an IP' in capsys.readouterr().err
+    assert events['hold_calls'] == []
+
+    # 3. Counted mode (`--sparks 2`) still validates every grantable pool member and rejects broken `moa`!
+    rc_counted_bad = gr.main([
+        '--task', 'pool-bad', '--family', 'glmf', '--model', str(snap),
+        '--arm', 'a=inst:slot1', '--config', str(broken_unrelated_cfg),
+        '--gpus', '0', '--sparks', '2', '--command', '--', 'echo', '{peers}',
+    ])
+    assert rc_counted_bad == 2
+    assert 'lane address of moa is not an IP' in capsys.readouterr().err
+    assert events['hold_calls'] == []
+
+
+def test_spark_seed_layers_uses_seed_host_and_falls_back_to_build_seed(tmp_path, monkeypatch):
+    """Review #5346/#51303 [NIT]: `build_seed()` defaults to `kakapo` for legacy lookup when
+    `seed-host` is absent, while `spark_seed_layers()` uses `seed-host` when recorded."""
+    gr = _load_mod('gr_1559_p3_seed_layers', 'scripts/bench/golden-run.py')
+    monkeypatch.setenv('CUTEAFD_CACHE_ROOT', str(tmp_path / 'caches'))
+
+    cfg_default = tmp_path / 'no-seed.config'
+    cfg_default.write_text('SPARK_0_HOST=ostrich\n', encoding='utf-8')
+    assert gr.build_seed(str(cfg_default)) == 'kakapo'
+
+    cfg_explicit = tmp_path / 'explicit-seed.config'
+    cfg_explicit.write_text('WIP_BUILD_SEED=cassowary\n', encoding='utf-8')
+    assert gr.build_seed(str(cfg_explicit)) == 'cassowary'
+
+    queried_hosts = []
+
+    def fake_ssh(host, _cmd, timeout=120, check=True):
+        queried_hosts.append(host)
+        return SimpleNamespace(stdout='["sha256:layer1"]\n')
+
+    monkeypatch.setattr(gr, 'ssh', fake_ssh)
+
+    # 1. Legacy slot without `seed-host` falls back to `state['sparks']['seed']` (build_seed -> kakapo).
+    state = {'sparks': {'seed': gr.build_seed(str(cfg_default))}}
+    layers_legacy = gr.spark_seed_layers(state, {'instance': 'instA', 'slot': 'legacy1', 'wip_root': None})
+    assert layers_legacy == '["sha256:layer1"]'
+    assert queried_hosts == ['kakapo']
+
+    # 2. Modern slot with recorded `seed-host` (`emu` from sparks:1 build) queries `emu`.
+    slot_dir = tmp_path / 'caches/builds/wip-instB/slots/modern1'
+    slot_dir.mkdir(parents=True)
+    (slot_dir / 'seed-host').write_text('emu\n', encoding='utf-8')
+    layers_modern = gr.spark_seed_layers(state, {'instance': 'instB', 'slot': 'modern1', 'wip_root': None})
+    assert layers_modern == '["sha256:layer1"]'
+    assert queried_hosts == ['kakapo', 'emu']
+
+
+def test_defined_resources_fails_closed_on_malformed_peerswarm_toml(tmp_path):
+    """Review #5348 [NIT]: `defined_resources()` fails closed (`ValueError`) on malformed or
+    unreadable `peerswarm.toml`, returning `frozenset()` only when absent or unconfigured."""
+    ps = _load_mod('ps_1559_defined_resources', 'scripts/hw/peerswarm_resource.py')
+
+    # Missing file -> frozenset()
+    empty_dir = tmp_path / 'no-toml'
+    empty_dir.mkdir()
+    assert ps.defined_resources(root=empty_dir) == frozenset()
+
+    # Valid TOML without [resources] -> frozenset()
+    no_res_dir = tmp_path / 'no-resources'
+    no_res_dir.mkdir()
+    (no_res_dir / 'peerswarm.toml').write_text('[project]\nname = "x"\n', encoding='utf-8')
+    assert ps.defined_resources(root=no_res_dir) == frozenset()
+
+    # Valid [resources] lacking both definitions and order -> frozenset()
+    bare_res_dir = tmp_path / 'bare-resources'
+    bare_res_dir.mkdir()
+    (bare_res_dir / 'peerswarm.toml').write_text('[resources]\ncompat_env_prefix = "CUTEAFD_HW"\n', encoding='utf-8')
+    assert ps.defined_resources(root=bare_res_dir) == frozenset()
+
+    # Valid [resources.definitions] -> declared keys
+    defs_dir = tmp_path / 'with-defs'
+    defs_dir.mkdir()
+    (defs_dir / 'peerswarm.toml').write_text(
+        '[resources.definitions.ostrich]\ncapacity = 1\n[resources.definitions.gpu0]\ncapacity = 1\n',
+        encoding='utf-8',
+    )
+    assert ps.defined_resources(root=defs_dir) == frozenset({'ostrich', 'gpu0'})
+
+    # Valid [resources].order without definitions -> declared names
+    order_dir = tmp_path / 'with-order'
+    order_dir.mkdir()
+    (order_dir / 'peerswarm.toml').write_text('[resources]\norder = ["gpu0", "moa"]\n', encoding='utf-8')
+    assert ps.defined_resources(root=order_dir) == frozenset({'gpu0', 'moa'})
+
+    # Malformed TOML syntax -> ValueError
+    broken_dir = tmp_path / 'broken-toml'
+    broken_dir.mkdir()
+    (broken_dir / 'peerswarm.toml').write_text('[resources.definitions\ngpu0 = 1\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid peerswarm.toml'):
+        ps.defined_resources(root=broken_dir)
+
+    # Invalid UTF-8 bytes -> ValueError
+    bad_utf8_dir = tmp_path / 'bad-utf8'
+    bad_utf8_dir.mkdir()
+    (bad_utf8_dir / 'peerswarm.toml').write_bytes(b'\xff\xfe[resources]\n')
+    with pytest.raises(ValueError, match='invalid peerswarm.toml'):
+        ps.defined_resources(root=bad_utf8_dir)
+
+    # Unreadable path (directory at peerswarm.toml) -> ValueError
+    dir_as_file = tmp_path / 'dir-toml'
+    (dir_as_file / 'peerswarm.toml').mkdir(parents=True)
+    with pytest.raises(ValueError, match='invalid peerswarm.toml'):
+        ps.defined_resources(root=dir_as_file)
+
+    # Malformed [resources.definitions] (not a table) -> ValueError
+    bad_defs_dir = tmp_path / 'bad-defs'
+    bad_defs_dir.mkdir()
+    (bad_defs_dir / 'peerswarm.toml').write_text('[resources]\ndefinitions = ["gpu0"]\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid \\[resources\\.definitions\\]'):
+        ps.defined_resources(root=bad_defs_dir)
+
+    # Malformed [resources].order (non-string element) -> ValueError
+    bad_order_dir = tmp_path / 'bad-order'
+    bad_order_dir.mkdir()
+    (bad_order_dir / 'peerswarm.toml').write_text('[resources]\norder = [123]\n', encoding='utf-8')
+    with pytest.raises(ValueError, match='invalid \\[resources\\]\\.order'):
+        ps.defined_resources(root=bad_order_dir)
 
 
 # ---------------------------------------------------------------------------
