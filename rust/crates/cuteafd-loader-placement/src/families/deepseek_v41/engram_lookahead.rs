@@ -79,7 +79,7 @@ impl LookaheadTable for EngramLayer {
         }
         self.mapped_placement()
     }
-    fn validate_before_publish(&self, parts: [&[u8]; 2]) -> Result<()> {
+    fn validate_before_publish(&self, row_id: u64, parts: [&[u8]; 2]) -> Result<()> {
         let encoding = self.0.encoding();
         if matches!(
             encoding,
@@ -89,7 +89,7 @@ impl LookaheadTable for EngramLayer {
             let scale = if parts[1].is_empty() {
                 anyhow::ensure!(
                     parts[0].len() == w + s,
-                    "engram lookahead row width {} != expected {}",
+                    "engram lookahead row {row_id} width {} != expected {}",
                     parts[0].len(),
                     w + s
                 );
@@ -97,7 +97,7 @@ impl LookaheadTable for EngramLayer {
             } else {
                 anyhow::ensure!(
                     parts[0].len() == w && parts[1].len() == s,
-                    "engram lookahead row parts ({}, {}) != expected ({w}, {s})",
+                    "engram lookahead row {row_id} parts ({}, {}) != expected ({w}, {s})",
                     parts[0].len(),
                     parts[1].len()
                 );
@@ -105,7 +105,7 @@ impl LookaheadTable for EngramLayer {
             };
             cuteafd_loader_io::formats::fitq2::validate_fitq2_table_f16_scale(
                 "engram-lookahead",
-                0,
+                row_id,
                 scale,
             )?;
         }
@@ -518,6 +518,27 @@ mod tests {
             assert!(
                 !matches!(lookups[0], Lookup::Ready(_)),
                 "{encoding:?} Spark corrupt row must never be Ready in RowCache"
+            );
+
+            // 3. Direct check that validate_before_publish reports the true physical row_id
+            //    (not row 0) for both paired local slices and single-slice Spark DMA landings.
+            let layer = EngramLayer(Arc::clone(&t0));
+            let target_row = 384_006_123u64;
+            let err_local = layer
+                .validate_before_publish(target_row, [&vec![0x11u8; wb], &0x7e00u16.to_le_bytes()])
+                .unwrap_err();
+            assert!(
+                err_local.to_string().contains(&format!("at row {target_row}")),
+                "{encoding:?} local diagnostic must report real row_id {target_row}: {err_local:#}"
+            );
+            let mut packed = vec![0x11u8; wb + 2];
+            packed[wb..wb + 2].copy_from_slice(&0xbc00u16.to_le_bytes());
+            let err_spark = layer
+                .validate_before_publish(target_row, [&packed, &[]])
+                .unwrap_err();
+            assert!(
+                err_spark.to_string().contains(&format!("at row {target_row}")),
+                "{encoding:?} spark diagnostic must report real row_id {target_row}: {err_spark:#}"
             );
         }
         Ok(())

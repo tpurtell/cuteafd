@@ -379,13 +379,13 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
         }
         "int8row"
             if (package.forms.int8row_embedding && name == package.embedding)
-                || (package.forms.mapped_tables && r["role"] == "table") =>
+                || (package.forms.mapped_tables && name != package.embedding && r["role"] == "table") =>
         {
             let &[rows, cols] = shape else { bail!("invalid int8row shape") };
             ensure!(rows > 0 && cols > 0, "invalid int8row shape {shape:?}");
             (&[], Kind::Int8Row, vec![("scale", "F16", vec![rows]), ("u8", "U8", shape.to_vec())])
         }
-        "packedrow" if package.forms.mapped_tables && r["role"] == "table" => {
+        "packedrow" if package.forms.mapped_tables && name != package.embedding && r["role"] == "table" => {
             let &[rows, cols] = shape else { bail!("invalid packedrow shape") };
             ensure!(
                 rows > 0 && cols > 0 && cols % 32 == 0,

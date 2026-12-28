@@ -110,11 +110,11 @@ pub trait LookaheadTable: Send + Sync + 'static {
     /// [`Placement::Remote`] tables bypass the running call (`Placement::Spark`
     /// runs full look-ahead, RFC #425 R2 §4c).
     fn placement(&self) -> super::placement::Placement;
-    /// Validate a completed row (either `[weight, scale]` slices for local reads or
-    /// `[packed_row, &[]]` for direct-to-cache Spark DMA landings) BEFORE publishing it into
-    /// [`RowCache`]. Returning an error leaves the slot unpublished (`State::Failed` on drop)
-    /// so corrupt rows can never enter `RowCache`.
-    fn validate_before_publish(&self, _parts: [&[u8]; 2]) -> Result<()> {
+    /// Validate a completed row (given its physical `row_id` and either `[weight, scale]` slices
+    /// for local reads or `[packed_row, &[]]` for direct-to-cache Spark DMA landings) BEFORE
+    /// publishing it into [`RowCache`]. Returning an error leaves the slot unpublished
+    /// (`State::Failed` on drop) so corrupt rows can never enter `RowCache`.
+    fn validate_before_publish(&self, _row_id: u64, _parts: [&[u8]; 2]) -> Result<()> {
         Ok(())
     }
 }
@@ -201,10 +201,10 @@ impl Drop for LookaheadHandle {
     fn drop(&mut self) { let _ = self.send.send(Command::Cancel(self.id)); }
 }
 
-type Read = (Box<dyn RowLanding>, Vec<u32>);
+type Read = (Box<dyn RowLanding>, Vec<u64>, Vec<u32>);
 
 /// A decode round's pins and reads, one per table.
-struct DecodePiece { pins: Vec<Pins>, reads: Vec<Option<Read>> }
+struct DecodePiece { pins: Vec<Option<Pins>>, reads: Vec<Option<Read>> }
 
 /// A lane can replace its pending round, but must drain an active one.
 #[derive(Default)]
@@ -229,24 +229,34 @@ impl DecodeSlot {
         let mut progressed = false;
         if let Some(piece) = &mut self.active {
             for (index, table) in tables.iter().enumerate() {
-                if let Some((read, _)) = piece.reads[index].as_mut() {
+                if let Some((read, _, _)) = piece.reads[index].as_mut() {
                     match read.poll() {
                         Ok(true) => {
                             let read = piece.reads[index].take().expect("landed");
-                            match publish(&mut piece.pins[index], read, table.as_ref(), true) {
+                            let pins = piece.pins[index].as_mut().expect("pins for decode table");
+                            match publish(pins, read, table.as_ref(), true) {
                                 Ok(_) => progressed = true,
-                                Err(error) => tracing::warn!(
-                                    lane,
-                                    table = index,
-                                    %error,
-                                    "token-table decode look-ahead row failed pre-publish validation; rows stay unpublished"
-                                ),
+                                Err(error) => {
+                                    tracing::warn!(
+                                        lane,
+                                        table = index,
+                                        %error,
+                                        "token-table decode look-ahead row failed pre-publish validation; releasing pins immediately"
+                                    );
+                                    // Release this table's Pins immediately so any demand gather waiting
+                                    // in `Pins::wait` unblocks right away instead of stalling behind
+                                    // unrelated tables' in-flight I/O.
+                                    piece.pins[index] = None;
+                                    progressed = true;
+                                }
                             }
                         }
                         Ok(false) => {}
                         Err(error) => {
                             tracing::warn!(lane, %error, "token-table decode look-ahead read failed; rows load on demand");
                             piece.reads[index] = None;
+                            piece.pins[index] = None;
+                            progressed = true;
                         }
                     }
                 }
@@ -628,7 +638,7 @@ fn reserve_batch(
             drop(held);
             return Ok(None);
         };
-        step.read = Some((landing, slots));
+        step.read = Some((landing, ids, slots));
     }
     step.pins.push(held);
     Ok(Some(counts))
@@ -750,9 +760,9 @@ fn start_decode(rows: &[Vec<u64>], tables: &[Arc<dyn LookaheadTable>]) -> Result
         piece.reads.push(if ids.is_empty() {
             None
         } else {
-            Some((table.start_read(&ids, &slots, &mut held, priority)?, slots))
+            Some((table.start_read(&ids, &slots, &mut held, priority)?, ids, slots))
         });
-        piece.pins.push(held);
+        piece.pins.push(Some(held));
     }
     Ok(piece.reads.iter().any(Option::is_some).then_some(piece))
 }
@@ -763,7 +773,7 @@ fn poll(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<bool> {
     for piece in &mut plan.pieces {
         for (index, table) in tables.iter().enumerate() {
             let step = &mut piece.steps[index];
-            if let Some((read, _)) = step.read.as_mut() {
+            if let Some((read, _, _)) = step.read.as_mut() {
                 if read.poll()? {
                     let read = step.read.take().expect("landed");
                     let last = step.queue.is_empty();
@@ -776,15 +786,15 @@ fn poll(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<bool> {
     Ok(landed.iter().any(|&rows| rows > 0))
 }
 
-fn publish(pins: &mut Pins, (read, slots): Read, table: &dyn LookaheadTable, piece: bool) -> Result<u64> {
+fn publish(pins: &mut Pins, (read, ids, slots): Read, table: &dyn LookaheadTable, piece: bool) -> Result<u64> {
     let rows = if read.landed_in_cache() {
-        for &slot in &slots {
-            table.validate_before_publish([pins.row(slot), &[]])?;
+        for (&row_id, &slot) in ids.iter().zip(&slots) {
+            table.validate_before_publish(row_id, [pins.row(slot), &[]])?;
         }
         pins.publish_landed(&slots)?
     } else {
-        for i in 0..slots.len() {
-            table.validate_before_publish(read.row(i))?;
+        for (i, &row_id) in ids.iter().enumerate() {
+            table.validate_before_publish(row_id, read.row(i))?;
         }
         pins.publish_all(slots.iter().enumerate().map(|(i, &slot)| (slot, read.row(i))))?
     };
@@ -1268,6 +1278,105 @@ mod tests {
         drop(pins);
 
         drop(handle);
+        drop(ahead);
+        Ok(())
+    }
+
+    #[test]
+    fn decode_publish_error_releases_failed_table_pins_immediately_while_other_table_is_inflight() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+
+        struct GatedLanding {
+            ready: Arc<AtomicBool>,
+            rows: Vec<[u8; 4]>,
+        }
+        impl RowLanding for GatedLanding {
+            fn poll(&mut self) -> Result<bool> { Ok(self.ready.load(Ordering::Acquire)) }
+            fn row(&self, index: usize) -> [&[u8]; 2] { [&self.rows[index], &[]] }
+        }
+        struct Table {
+            cache: Arc<RowCache>,
+            stats: Arc<TableStats>,
+            ready: Arc<AtomicBool>,
+            fail_validate: bool,
+            seen_row_id: Arc<AtomicU64>,
+            started: Arc<AtomicBool>,
+        }
+        impl LookaheadTable for Table {
+            fn cache(&self) -> &Arc<RowCache> { &self.cache }
+            fn start_read(&self, rows: &[u64], _: &[u32], _: &mut Pins, _: ReadPriority) -> Result<Box<dyn RowLanding>> {
+                self.started.store(true, Ordering::Release);
+                Ok(Box::new(GatedLanding {
+                    ready: Arc::clone(&self.ready),
+                    rows: rows.iter().map(|&r| (r as u32).to_le_bytes()).collect(),
+                }))
+            }
+            fn stats(&self) -> &TableStats { &self.stats }
+            fn rows_per_token(&self) -> usize { 1 }
+            fn placement(&self) -> super::super::placement::Placement { super::super::placement::Placement::Local }
+            fn validate_before_publish(&self, row_id: u64, _parts: [&[u8]; 2]) -> Result<()> {
+                self.seen_row_id.store(row_id, Ordering::Release);
+                if self.fail_validate {
+                    anyhow::bail!("corrupt row {row_id}");
+                }
+                Ok(())
+            }
+        }
+
+        let (t0_ready, t1_ready) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (t0_started, t1_started) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let seen_row_id = Arc::new(AtomicU64::new(0));
+        let s0 = Arc::new(TableStats::default());
+        let s1 = Arc::new(TableStats::default());
+        let c0 = RowCache::new(4, [16, 16], Arc::clone(&s0))?;
+        let c1 = RowCache::new(4, [16, 16], Arc::clone(&s1))?;
+        let tbl0 = Arc::new(Table {
+            cache: Arc::clone(&c0),
+            stats: s0,
+            ready: Arc::clone(&t0_ready),
+            fail_validate: true,
+            seen_row_id: Arc::clone(&seen_row_id),
+            started: Arc::clone(&t0_started),
+        });
+        let tbl1 = Arc::new(Table {
+            cache: Arc::clone(&c1),
+            stats: s1,
+            ready: Arc::clone(&t1_ready),
+            fail_validate: false,
+            seen_row_id: Arc::new(AtomicU64::new(0)),
+            started: Arc::clone(&t1_started),
+        });
+
+        let ahead = Lookahead::new("decode-release", vec![tbl0, tbl1], 1)?;
+        let target_row = 9_876_543u64;
+        ahead.decode(0, vec![vec![target_row], vec![123]]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !t0_started.load(Ordering::Acquire) || !t1_started.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "decode lookahead did not start both tables");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // A demand gather joins table 0's Filling row while table 1 remains blocked indefinitely.
+        let (wait_pins, lookups) = c0.acquire_demand(&[target_row], RowClass::Decode);
+        let Lookup::Wait(slot) = lookups[0] else {
+            panic!("expected Lookup::Wait while table 0 is filling, got {:?}", lookups[0]);
+        };
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let ready = wait_pins.wait(slot);
+            let _ = tx.send(ready);
+        });
+
+        // Release ONLY table 0 (which fails validate_before_publish); keep table 1 blocked (`t1_ready == false`).
+        t0_ready.store(true, Ordering::Release);
+        let unblocked = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("demand gather on table 0 must unblock immediately without waiting for table 1");
+        assert!(!unblocked, "failed validation must mark slot Failed (wait returns false)");
+        assert_eq!(seen_row_id.load(Ordering::Acquire), target_row, "validate_before_publish must receive exact physical row_id");
+
+        // Now release table 1 so Lookahead drops cleanly.
+        t1_ready.store(true, Ordering::Release);
         drop(ahead);
         Ok(())
     }
