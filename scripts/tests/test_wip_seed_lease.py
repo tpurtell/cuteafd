@@ -704,3 +704,166 @@ wip_build_resource_acquire 10
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
+
+
+def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_path):
+    """Review #5329 Blocker: with the REAL `peerswarm resource hold --max-run 6` binary and a
+    REAL `build-process.py --pipe` / `--channel` pair inside a bash subshell, PYHOLD's internal
+    drain reserve triggers soft-drain at t=3s (strictly BEFORE peerswarm's hard 6s deadline),
+    the remote `--channel` finishes its 0.5s drain WHILE `peerswarm resource status` confirms
+    `moa` is STILL held in SQLite, and then `wip_build_resource_release` releases `moa` cleanly
+    with exit 124 and zero fencing."""
+    import importlib.util
+    import time
+
+    ps_spec = importlib.util.spec_from_file_location(
+        "peerswarm_resource", ROOT / "scripts/hw/peerswarm_resource.py"
+    )
+    assert ps_spec is not None and ps_spec.loader is not None
+    ps_mod = importlib.util.module_from_spec(ps_spec)
+    ps_spec.loader.exec_module(ps_mod)
+    try:
+        ps_bin = Path(ps_mod.peerswarm_bin())
+    except RuntimeError:
+        pytest.skip("peerswarm binary not available")
+    if not (ps_bin.is_file() and os.access(ps_bin, os.X_OK)):
+        pytest.skip("peerswarm binary not executable")
+
+    ws_root = tmp_path / "ws"
+    ws_root.mkdir()
+    raw_toml = (ROOT / "peerswarm.toml").read_text(encoding="utf-8")
+    safe_toml = "\n".join(
+        line for line in raw_toml.splitlines()
+        if not line.lstrip().startswith(("coordinator_host", "ssh_host"))
+    ) + "\n"
+    (ws_root / "peerswarm.toml").write_text(safe_toml, encoding="utf-8")
+    ps_state = tmp_path / "ps-state"
+    stub_bin = tmp_path / "stub-bin"
+    stub_bin.mkdir()
+    (stub_bin / "docker").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [[ "${1:-}" == inspect ]]; then echo "false"; fi\n'
+        'exit 0\n',
+        encoding="utf-8",
+    )
+    (stub_bin / "docker").chmod(0o755)
+
+    events_file = tmp_path / "events.log"
+    marker = tmp_path / "after-subshell"
+    worker = tmp_path / "remote-worker.sh"
+    worker.write_text(
+        '#!/usr/bin/env bash\n'
+        'check_moa_held() {\n'
+        '  local label="$1"\n'
+        '  "$PEERSWARM_BIN" --root "$PEERSWARM_ROOT" --json resource status | python3 -c \'\n'
+        'import json, sys\n'
+        'moa = next(r for r in json.load(sys.stdin)["resources"] if r["name"] == "moa")\n'
+        'print("HELD" if moa["held_slots"] == 1 and len(moa["holders"]) == 1 else f"UNHELD:{moa}")\n'
+        '\' | { read -r state; printf "%s:%s\\n" "$label" "$state" >>"$EVENTS_FILE"; }\n'
+        '}\n'
+        'on_term() {\n'
+        '  trap "" TERM\n'
+        '  check_moa_held DRAIN_START\n'
+        '  /bin/sleep 0.5\n'
+        '  check_moa_held DRAIN_END\n'
+        '  echo DRAINED >>"$EVENTS_FILE"\n'
+        '  exit 0\n'
+        '}\n'
+        'trap on_term TERM\n'
+        'echo STARTED >>"$EVENTS_FILE"\n'
+        '/bin/sleep 30 &\n'
+        'wait "$!"\n',
+        encoding="utf-8",
+    )
+    worker.chmod(0o700)
+
+    base_env = {
+        "PATH": f"{stub_bin}:/usr/bin:/bin",
+        "PEERSWARM_BIN": str(ps_bin),
+        "PEERSWARM_ROOT": str(ws_root),
+        "PEERSWARM_STATE_DIR": str(ps_state),
+        "TMPDIR": str(tmp_path),
+        "STATE": str(tmp_path / "wip-state"),
+        "REPO_ROOT": str(ROOT),
+        "HOME": str(tmp_path),
+        "EVENTS_FILE": str(events_file),
+        "REQUESTED": "moa",
+        "EXPLICIT": "1",
+        "CUTEAFD_WIP_SEED_MAX_RUN_S": "6",
+    }
+    real_prelude = (
+        PRELUDE
+        .replace('peerswarm_bin() { command -v peerswarm; }', f'peerswarm_bin() {{ echo "{ps_bin}"; }}')
+        .replace('peerswarm_repo_root() { echo /fixture; }', f'peerswarm_repo_root() {{ echo "{ws_root}"; }}')
+    )
+    bp = ROOT / "scripts/build/build-process.py"
+    t0 = time.monotonic()
+    res = subprocess.run(
+        ["bash", "-c", real_prelude + HELPERS + f'''
+trap wip_build_resource_release EXIT
+trap 'exit 143' TERM
+wip_build_resource_acquire 10
+build_expert_sim() (
+  python3 "{bp}" --pipe --grace 15 -- \\
+    python3 "{bp}" --channel -- "{worker}"
+)
+build_expert_sim
+touch "{marker}"
+'''],
+        env=base_env, capture_output=True, text=True, timeout=20,
+    )
+    elapsed = time.monotonic() - t0
+    assert res.returncode == 124, (res.returncode, res.stdout, res.stderr)
+    assert not marker.exists(), "follow-on step ran after soft-drain expiry"
+    assert elapsed < 5.5, f"expected soft-drain + release strictly before hard 6s max-run, took {elapsed:.2f}s"
+    events = events_file.read_text(encoding="utf-8").splitlines()
+    assert events == [
+        "STARTED",
+        "DRAIN_START:HELD",
+        "DRAIN_END:HELD",
+        "DRAINED",
+    ], (events, res.stderr)
+    st_after = subprocess.run(
+        [str(ps_bin), "--root", str(ws_root), "--json", "resource", "status"],
+        env=base_env, capture_output=True, text=True, check=True,
+    )
+    moa_after = next(r for r in json.loads(st_after.stdout)["resources"] if r["name"] == "moa")
+    assert moa_after["held_slots"] == 0 and not moa_after["holders"], moa_after
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+def test_seed_hold_expiry_skips_remote_clone_rollback_on_released_lan_seed(fixture, sealed):
+    """Review #5329 Important: on --max-run expiry, remote clone rollback MUST NOT SSH/delete
+    on a released seed (e.g. LAN seed `kiwi`), deferring remote cleanup to leased GC while
+    preserving local coordinator rollback and generation/seal guards."""
+    state_dir = Path(fixture[0]["STATE"])
+    local_slot = state_dir / "slots/target/coordinator"
+    local_slot.mkdir(parents=True)
+    (local_slot / "FINGERPRINT").write_text("abc\n", encoding="utf-8")
+    owner_dir = state_dir / "slot-owners"
+    owner_dir.mkdir(parents=True)
+    (owner_dir / "target").write_text("gen-expire\n", encoding="utf-8")
+    (owner_dir / "target.meta.json").write_text('{"slot":"target"}\n', encoding="utf-8")
+
+    result, trace = run(fixture, f'''
+release_is_lan_seed() {{ [[ "$1" == kakapo || "$1" == cassowary || "$1" == kiwi ]]; }}
+trap wip_build_resource_release EXIT
+trap 'exit 143' TERM
+wip_build_resource_acquire
+wip_generation=gen-expire
+wip_clone_created_slot=1
+wip_build_sealed={1 if sealed else 0}
+wip_clone_created_remote_hosts+=(kiwi)
+wip_clone_created_remote_roots+=(/fake/wip)
+/bin/sleep 30
+''', REQUESTED="kiwi", EXPLICIT="1", CUTEAFD_WIP_SEED_MAX_RUN_S="42", EXPIRE_AFTER="0.15")
+    assert result.returncode == 124, (result.returncode, result.stdout, result.stderr, trace)
+    assert not any(line.startswith("ssh kiwi ") for line in trace), f"unleased SSH to released seed kiwi: {trace}"
+    if sealed:
+        assert local_slot.is_dir(), "sealed local slot must not be rolled back on expiry"
+        assert (owner_dir / "target").is_file()
+    else:
+        assert not (state_dir / "slots/target").exists(), "unsealed local clone slot must be rolled back on expiry"
+        assert not (owner_dir / "target").exists()
+        assert not (owner_dir / "target.meta.json").exists()
+        assert "skipped remote rollback of kiwi:/fake/wip/slots/target (lease expired/released; deferring remote clone cleanup to leased GC)" in result.stderr
