@@ -19,9 +19,9 @@ enum Step {
     Op(Op),
     /// `Share` and `Join`, taken apart as the engine queues them.
     Share,
-    JoinPush(usize),
+    JoinPush(usize, Buf),
     Wait(Flag),
-    JoinSum(usize, Join, Buf),
+    JoinSum(usize, Join, Buf, Buf),
     /// A part ends: other units use the shared buffers now.
     End,
     /// The unit with this number is done.
@@ -86,7 +86,8 @@ impl Machine {
                     Op::Share => vec![Step::Share, Step::Wait(Flag::Direct)],
                     Op::Join { join, output } => {
                         let turn = if self.mistake == Some(Mistake::OneJoinBuffer) { 0 } else { gpu.turns.next() };
-                        vec![Step::JoinPush(turn), Step::Wait(Flag::Join(turn)), Step::JoinSum(turn, join, output)]
+                        let own = if n == 1 && uploads[n].sparks && matches!(join, Join::Experts { .. }) { Buf::Shared } else { Buf::Half };
+                        vec![Step::JoinPush(turn, own), Step::Wait(Flag::Join(turn)), Step::JoinSum(turn, join, own, output)]
                     }
                     Op::Wait { swap, slot } => vec![Step::Wait(Flag::Swap(swap, slot))],
                     ref op => vec![Step::Op(op.clone())],
@@ -169,17 +170,17 @@ impl Machine {
                 self.send(1 - n, Flag::Direct);
                 return Ok(());
             }
-            &Step::JoinPush(turn) => {
-                self.gpus[1 - n].joins[turn] = planes.get(Buf::Half)?.clone();
+            &Step::JoinPush(turn, own) => {
+                self.gpus[1 - n].joins[turn] = planes.get(own)?.clone();
                 self.send(1 - n, Flag::Join(turn));
                 return Ok(());
             }
-            &Step::JoinSum(turn, join, output) => {
-                let sum = planes.get(Buf::Half)?.iter().zip(&self.gpus[n].joins[turn]).map(|(a, b)| a.wrapping_add(*b));
+            &Step::JoinSum(turn, join, own, output) => {
+                let sum = planes.get(own)?.iter().zip(&self.gpus[n].joins[turn]).map(|(a, b)| a.wrapping_add(*b));
                 let out = match join { Join::Experts { .. } => sum.collect(), Join::Matrix { layer, matrix } => sum.map(|x| egress(layer, matrix, x)).collect() };
                 planes.rows.insert(output, out);
                 // Both halves of the next join come from a launch of its own.
-                planes.rows.remove(&Buf::Half);
+                planes.rows.remove(&own);
                 return Ok(());
             }
             Step::End => { planes.overwritten(); return Ok(()); }
@@ -199,9 +200,10 @@ impl Machine {
                 let (l, p, sent) = planes.out.take().context("no expert call is out")?;
                 ensure!((l, p) == (logical, physical), "experts of layer {l} land in layer {logical}");
                 // On the cards every GPU computes a part from its own rows and routes; Sparks answer GPU 0.
+                if n == 1 && uploads.sparks { return Ok(()); }
                 let part = |x: u64| mix(("part", x));
                 let out = sent.iter().zip(planes.get(Buf::Shared)?).map(|(&all, &shared)| shared.wrapping_add(match (n, uploads.sparks) {
-                    (0, true) => all, (_, true) => 0, (0, _) => all.wrapping_sub(part(all)), _ => part(all) })).collect();
+                    (_, true) => all, (0, false) => all.wrapping_sub(part(all)), _ => part(all) })).collect();
                 planes.rows.insert(Buf::Half, out);
                 Ok(())
             }
