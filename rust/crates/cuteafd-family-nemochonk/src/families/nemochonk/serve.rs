@@ -95,6 +95,7 @@ pub(super) fn checked(
             let resolve = |request| catalog.resolve_decode(
                 cfg, input, request, path, resolved.devices.len(), args.peers.len(),
                 resolved.decode_rows, resolved.mtp > 0,
+                !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0)),
             );
             let decision = resolve(args.engine.fitq_decode)?;
             decision.log(args.engine.fitq_decode);
@@ -529,141 +530,69 @@ mod tests {
         .unwrap_err();
         assert!(rr_err.to_string().contains("MTP"), "unexpected reply_ref error: {rr_err:#}");
 
-        // 4. Automatic decode checks the same program bank as the planner.
-        //    - `core:int8` accepted across 1x/2x RTX, Sparks (`--peers`), `DECODE_ROWS=128`, and slot MTP.
-        //    - `rtx:int8` and `int8` accepted on paired FITQ 2.0 with or without Sparks and with `DECODE_ROWS=128`,
-        //      and refuse slot MTP.
+        // 4. Automatic decode checks the same program bank as the planner. The experts decode in INT8 only where
+        //    all of them run on Sparks (`--rtx-expert-layers 0`, no drafter); the dense core does everywhere.
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
             add_synthetic_nemochonk_fitq2_a8_decode_exports, augment_dense_a8,
             write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
+        };
+        const PEERS: &str = "127.0.0.1:19000,127.0.0.1:19001";
+        let sparks_only = |extra: &[&str]| {
+            let mut args = vec!["--peers", PEERS, "--rtx-expert-layers", "0", "--mtp", "0"];
+            args.extend_from_slice(extra);
+            parse_serve(flash_dir.path(), &args)
         };
         let bank = tempfile::tempdir().unwrap();
         let catalog = cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
             &flash_cfg, &flash_view, 1,
         ).unwrap();
-        let mut auto = args_2s.clone();
+        let mut auto = sparks_only(&[]);
         auto.manifest = write_synthetic_nemochonk_fitq2_program_bank(
             bank.path(), &flash_cfg, &catalog,
             &Fitq2BankFixtureOpts { rtx_worlds: vec![1], spark_worlds: vec![2], ..Default::default() },
         );
         assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
-        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &flash_cfg, &catalog, &[1], true);
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &flash_cfg, &catalog);
         assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "core:exact,rtx:int8");
         let complete = auto.manifest.with_file_name("complete.json");
         std::fs::copy(&auto.manifest, &complete).unwrap();
         auto.manifest = complete;
         augment_dense_a8(&auto.manifest, &flash_cfg, &[1]);
         assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "int8");
+        // With the drafter and expert layers on the cards, the experts stay at 16 bits.
+        let mut cards = args_2s.clone();
+        cards.manifest = auto.manifest.clone();
+        assert_eq!(checked(&cards, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "core:int8,rtx:exact");
         auto.engine.fitq_decode = "exact".parse().unwrap();
         assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
-
-        let rtx_int8_1 = parse_serve(nano_dir.path(), &["--exl3-decode", "rtx:int8"]);
-        let (res_rtx1, _) = checked(&rtx_int8_1, &nano_input, &nano_cfg).unwrap();
-        assert_eq!(res_rtx1.fitq_decode.to_string(), "core:exact,rtx:int8");
-
-        let rtx_int8_2 = parse_serve(
-            flash_dir.path(),
-            &["--split-device", "1", "--exl3-decode", "rtx:int8"],
-        );
-        let (res_rtx2, _) = checked(&rtx_int8_2, &flash_input, &flash_cfg).unwrap();
-        assert_eq!(res_rtx2.fitq_decode.to_string(), "core:exact,rtx:int8");
 
         for (label, dir, input, cfg, args, expected) in [
             ("core:int8 1x RTX", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "core:int8"][..], "core:int8,rtx:exact"),
             ("core:int8 2x RTX", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "core:int8"][..], "core:int8,rtx:exact"),
-            ("core:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..], "core:int8,rtx:exact"),
+            ("core:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--peers", PEERS][..], "core:int8,rtx:exact"),
             ("core:int8 DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--max-sequences", "32", "--decode-rows", "128"][..], "core:int8,rtx:exact"),
-            ("int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..], "int8"),
-            ("rtx:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "rtx:int8", "--peers", "127.0.0.1:19000,127.0.0.1:19001"][..], "core:exact,rtx:int8"),
-            ("int8 1x RTX paired", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "int8"][..], "int8"),
-            ("int8 DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "int8", "--max-sequences", "32", "--decode-rows", "128"][..], "int8"),
-            ("rtx:int8 DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "rtx:int8", "--max-sequences", "32", "--decode-rows", "128"][..], "core:exact,rtx:int8"),
-            ("int8 2x RTX paired", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "int8"][..], "int8"),
         ] {
             let (res, _) = checked(&parse_serve(dir, args), input, cfg)
                 .unwrap_or_else(|e| panic!("{label}: {e:#}"));
             assert_eq!(res.fitq_decode.to_string(), expected, "{label}");
         }
-
-        // 5. Part 3 (`51d2f7970b72`) interaction: paired trunk + 3-code slot MTP drafter must
-        //    refuse `EXL3_DECODE=rtx:int8` and `EXL3_DECODE=int8` when MTP is active, while
-        //    accepting `core:int8`, `exact`, or `--mtp 0`.
-        let slot_mtp_dir = tempfile::tempdir().unwrap();
-        let nano_base = NemoChonkConfig::from_params(&nano_params_json()).unwrap();
-        let slot_mtp_cfg = write_fitq2_nemochonk_snapshot_with_sha(
-            slot_mtp_dir.path(),
-            &nano_params_json(),
-            &Fitq2FixtureOpts {
-                routed_codes: vec!["fq2p5", "fq3p5"],
-                layer_routed_codes: vec![(nano_base.n_layers, vec!["fq1p25", "fq1p75", "fq2"])],
-                include_mtp: true,
-                ..Default::default()
-            },
-            &sha,
-        );
-        let slot_mtp_view =
-            CheckpointView::select(slot_mtp_dir.path(), CoreView::Original).unwrap();
-        let slot_mtp_input = PlanInput::open_view_with_families(
-            &slot_mtp_view,
-            cuteafd_loader_nemochonk::FAMILIES,
-        )
-        .unwrap();
-        let slot_bank = tempfile::tempdir().unwrap();
-        let slot_catalog = cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
-            &slot_mtp_cfg, &slot_mtp_view, 1,
-        ).unwrap();
-        let path = write_synthetic_nemochonk_fitq2_program_bank(slot_bank.path(), &slot_mtp_cfg,
-            &slot_catalog, &Fitq2BankFixtureOpts { rtx_worlds: vec![1], include_mtp: true, ..Default::default() });
-        augment_dense_a8(&path, &slot_mtp_cfg, &[1]);
-        add_synthetic_nemochonk_fitq2_a8_decode_exports(slot_bank.path(), &slot_mtp_cfg, &slot_catalog, &[1], true);
-        for (extra, expected) in [(&[][..], "core:int8,rtx:exact"), (&["--mtp", "0"][..], "int8")] {
-            let mut args = parse_serve(slot_mtp_dir.path(), extra);
-            args.manifest = path.clone();
-            let (resolved, _) = checked(&args, &slot_mtp_input, &slot_mtp_cfg).unwrap();
-            assert_eq!(resolved.fitq_decode.to_string(), expected);
+        for (extra, expected) in [
+            (&["--exl3-decode", "int8"][..], "int8"),
+            (&["--exl3-decode", "rtx:int8"][..], "core:exact,rtx:int8"),
+            (&["--exl3-decode", "int8", "--max-sequences", "32", "--decode-rows", "128"][..], "int8"),
+        ] {
+            let (res, _) = checked(&sparks_only(extra), &flash_input, &flash_cfg)
+                .unwrap_or_else(|e| panic!("{extra:?}: {e:#}"));
+            assert_eq!(res.fitq_decode.to_string(), expected, "{extra:?}");
         }
-        for mode in ["rtx:int8", "int8"] {
-            let slot_mtp_err = checked(
-                &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", mode]),
-                &slot_mtp_input,
-                &slot_mtp_cfg,
-            )
-            .unwrap_err();
-            assert!(
-                slot_mtp_err.to_string().contains("slot-package"),
-                "paired trunk + slot MTP under {mode} must refuse: {slot_mtp_err:#}"
-            );
+        for args in [
+            &["--exl3-decode", "rtx:int8"][..],
+            &["--exl3-decode", "int8", "--peers", PEERS][..],
+            &["--exl3-decode", "int8", "--peers", PEERS, "--rtx-expert-layers", "0"][..],
+            &["--exl3-decode", "int8", "--peers", PEERS, "--mtp", "0"][..],
+        ] {
+            let refused = checked(&parse_serve(flash_dir.path(), args), &flash_input, &flash_cfg).unwrap_err();
+            assert!(format!("{refused:#}").contains("Sparks only"), "{args:?}: {refused:#}");
         }
-        let (res_core_slot_mtp, _) = checked(
-            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "core:int8"]),
-            &slot_mtp_input,
-            &slot_mtp_cfg,
-        )
-        .unwrap();
-        assert!(res_core_slot_mtp.mtp > 0);
-        assert_eq!(res_core_slot_mtp.fitq_decode.to_string(), "core:int8,rtx:exact");
-        let (res_exact_slot_mtp, _) = checked(
-            &parse_serve(slot_mtp_dir.path(), &[]),
-            &slot_mtp_input,
-            &slot_mtp_cfg,
-        )
-        .unwrap();
-        assert!(res_exact_slot_mtp.mtp > 0);
-        let (res_int8_no_mtp, _) = checked(
-            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "rtx:int8", "--mtp", "0"]),
-            &slot_mtp_input,
-            &slot_mtp_cfg,
-        )
-        .unwrap();
-        assert_eq!(res_int8_no_mtp.mtp, 0);
-        assert_eq!(res_int8_no_mtp.fitq_decode.to_string(), "core:exact,rtx:int8");
-        let (res_both_no_mtp, _) = checked(
-            &parse_serve(slot_mtp_dir.path(), &["--exl3-decode", "int8", "--mtp", "0"]),
-            &slot_mtp_input,
-            &slot_mtp_cfg,
-        )
-        .unwrap();
-        assert_eq!(res_both_no_mtp.mtp, 0);
-        assert_eq!(res_both_no_mtp.fitq_decode.to_string(), "int8");
     }
 }

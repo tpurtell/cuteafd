@@ -3161,23 +3161,6 @@ fn glm5_flash_mixed_exl3_tiers_share_one_package() {
 }
 
 #[test]
-fn fitq_native_tags_match_the_exporter() -> anyhow::Result<()> {
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
-    let output = std::process::Command::new("python3")
-        .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/lib"))
-        .args(["-B", "-c", "import json, _fitq_aot as t; print(json.dumps(list(t.FITQ_NATIVE_TAGS.items())))"])
-        .output()?;
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let exports: Vec<([usize; 2], String)> = serde_json::from_slice(&output.stdout)?;
-    assert_eq!(exports.iter().map(|(pair, _)| *pair).collect::<Vec<_>>(), cuteafd_ffi::FITQ_ROUTED_PAIRS);
-    for (pair, tag) in exports {
-        assert_eq!(layout::spark_slots::exl3_tiers_have_segments(&pair), pair == FITQ_SPLIT_TIERS);
-        assert_eq!(cuteafd_loader_io::formats::exl3_storage::tier_tag(&pair), tag);
-    }
-    Ok(())
-}
-
-#[test]
 fn plain_exl3_fitq_is_rejected_before_family_planning() {
     for mut config in [glm5_flash_config(3), qwen4_moe_mc_config("mul1", 4)] {
         config["quantization_config"] = json!({"quant_method":"exl3", "bits":4, "codebook":"fitq"});
@@ -8593,84 +8576,6 @@ fn v41_sm120_blas_occupancy_and_offline_context_persist_under_gpu_reserve_overri
                 "gpu{gpu} GPU_RESERVE={reserve}: driver stream slabs must persist");
         }
     }
-}
-
-#[test]
-fn mixed_fitq_spark_recipes_have_exact_owner_censuses() -> anyhow::Result<()> {
-    use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
-    use cuteafd_loader_placement::plan::{experts_core, fitq_prefill::Request};
-    use layout::spark_slots::{exl3_census, recorded_exl3_owner_bytes_for};
-    let extent = OwnerExtent {
-        owner: ExecutionOwner::Prefill, capacity: 4096, compiled: 4096,
-        staging_rows: 4096, buffered_units: 2,
-    };
-    for (family, prefix, geometry, worlds) in [
-        ("qwen4_moe", "qwen4moe", ExpertGeometry::QWEN4_MOE, &[1, 2, 4][..]),
-        ("glm5_flash", "glmf", ExpertGeometry::GLM5_FLASH, &[1, 2, 4, 8][..]),
-    ] {
-        for &pair in cuteafd_ffi::FITQ_ROUTED_PAIRS {
-            let key = experts_core::fitq_package(prefix, pair, pair[0]).unwrap();
-            for &world in worlds {
-                // GLM Flash TP1 has a measured row but no published package width.
-                let recipe = experts_core::spark_recipe(&key, geometry.intermediate as usize, world);
-                if prefix == "glmf" && world == 1 {
-                    assert!(matches!(recipe, Err(experts_core::SparkRecipeRefusal::MissingPackage { .. })));
-                } else {
-                    assert_eq!(recipe?.stored_widths, vec![geometry.intermediate as usize / world; world]);
-                }
-                let width = geometry.intermediate / world as u32;
-                let owner = |extent| recorded_exl3_owner_bytes_for(exl3_census(), family, geometry,
-                    width, world, false, Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
-                    Some(&pair), Request::Exact, extent);
-                let bytes = owner(extent)?;
-                assert!(bytes.scratch > 0);
-                let singleton = owner(OwnerExtent { buffered_units: 1, ..extent })?;
-                // Only GLM Flash K4 exports row-addressed waves with a decoded input plane.
-                let merged = prefix == "glmf" && pair == cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
-                assert_eq!(bytes.io > singleton.io, merged);
-                if !merged { assert_eq!(bytes.scratch, singleton.scratch); }
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn glm_flash_fitq_spark_census_prices_the_exported_prefill_modes() -> anyhow::Result<()> {
-    use cuteafd_core::{ExecutionOwner, ExpertGeometry, OwnerExtent};
-    use cuteafd_loader_io::formats::exl3_storage::{
-        FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K5, FITQ_SPLIT_TIERS,
-    };
-    use cuteafd_loader_placement::plan::fitq_prefill::{Policy, Request};
-    use layout::spark_slots::{exl3_census, recorded_exl3_owner};
-    let extent = OwnerExtent {
-        owner: ExecutionOwner::Prefill, capacity: 4096, compiled: 4096,
-        staging_rows: 4096, buffered_units: 1,
-    };
-    // #31480 / #1194 SM121/48, shared buffer maxima + private allocations and LUTs
-    // for the eight retained capacities (GLM Flash skips m16), including K32 decode.
-    for (world, split_a16, a8, fq_a16) in [
-        (1, 772_015_940, 199_391_020, 772_000_068),
-        (2, 570_754_372, 159_545_132, 570_673_476),
-        (4, 470_091_076, 139_622_188, 470_010_180),
-        (8, 419_889_988, 129_660_716, 419_678_532),
-    ] {
-        let owner = |pair: [usize; 2], request| {
-            let (bytes, policy) = recorded_exl3_owner(exl3_census(), "glm5_flash", ExpertGeometry::GLM5_FLASH,
-                2048 / world as u32, world, false, Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
-                Some(&pair), request, extent)?;
-            anyhow::Ok((bytes.scratch, policy))
-        };
-        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Exact)?, (split_a16, Policy::Exact));
-        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Auto)?, (a8, Policy::Int8));
-        assert_eq!(owner(FITQ_SPLIT_TIERS, Request::Int8)?, (a8, Policy::Int8));
-        for pair in [FITQ_FQ_TIERS, [FITQ_Q3K2P5, FITQ_Q2K3P5], [4, FITQ_Q3K5]] {
-            assert_eq!(owner(pair, Request::Exact)?, (fq_a16, Policy::Exact));
-            assert_eq!(owner(pair, Request::Auto)?, (a8, Policy::Int8));
-            assert_eq!(owner(pair, Request::Int8)?, (a8, Policy::Int8));
-        }
-    }
-    Ok(())
 }
 
 /// Item #1256: every serving family's `plan()` path must refuse an explicit non-zero

@@ -352,14 +352,12 @@ impl OfficialV41Catalog {
         request.routed_for(self.exl3().map(|exl3| exl3.codebook()), ships_a8)
             .map_err(|error| anyhow::anyhow!("{}: {error}", self.model_name()))
     }
-    /// GLM Flash's coordinator has no Spark package to inspect. Among paired FITQ
-    /// exports, every native pair carries Spark A8 for gated SiLU experts (both
-    /// clamped `SiluClamp10` and unclamped `SiluUnclamped`, #1194); ungated
-    /// experts stay A16-only.
+    /// GLM Flash's coordinator has no Spark package to inspect. FITQ exports
+    /// carry Spark A8 for gated SiLU experts (both clamped `SiluClamp10` and
+    /// unclamped `SiluUnclamped`, #1194); ungated experts stay A16-only.
     pub fn worker_prefill_by_codebook(&self, request: crate::plan::fitq_prefill::Request)
         -> anyhow::Result<crate::plan::fitq_prefill::Policy> {
         use cuteafd_core::ExpertActivation;
-        use cuteafd_loader_io::formats::exl3_storage::fitq_supports_spark_a8;
         let gated_silu = matches!(
             self.experts.activation,
             ExpertActivation::SiluClamp10 | ExpertActivation::SiluUnclamped
@@ -367,7 +365,6 @@ impl OfficialV41Catalog {
         let ships_a8 = self.exl3().is_some_and(|exl3| {
             exl3.codebook().is_fitq()
                 && gated_silu
-                && (!exl3.fitq2_abi.is_paired() || fitq_supports_spark_a8(exl3.decoder_tiers()))
         });
         self.routed_prefill(request, ships_a8)
     }

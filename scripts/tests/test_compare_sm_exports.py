@@ -1114,7 +1114,7 @@ def test_multitier_exports_do_not_use_two_tier_only_schedules(tmp_path, monkeypa
         route_block=lambda *_: 8, swiglu_limit=lambda *_: 10.0,
         wire_input=lambda *_: False, ws_input_stages=lambda *_: None,
         ws_dynamic_tiles=lambda *_: False, ws_tile=lambda *_: None,
-        decode_tile=lambda *_, codebook, bits: None, activation=lambda *_: "silu",
+        decode_tile=lambda *_: None, activation=lambda *_: "silu",
         default_decode_schedule=lambda *_: None,
         decode_schedule_variants=lambda *_: [],
     )
@@ -2583,7 +2583,7 @@ def _shipped_exl3(monkeypatch, package, extra, output):
     with pytest.raises(Captured):
         package.build(SimpleNamespace(
             geometry=value("--geometry"), role=value("--role"), codebook=value("--codebook"), bits=bits,
-            capacities=value("--capacities"), fitq_q_a8="--fitq-q-a8" in extra,
+            capacities=value("--capacities"),
             fitq_a8_decode="--fitq-a8-decode" in extra,
             qualify_mul1_a8="--qualify-mul1-a8" in extra,
             output=output / "package", build_dir=output / "build"))
@@ -2601,28 +2601,29 @@ def _placement_extra(job):
     return extra
 
 
-@pytest.mark.parametrize("pair", ["k4q4k6-fitq", "kfq2fq3-fitq"])
-def test_qwen4_moe_fitq_placement_exports_match_the_package_build(monkeypatch, tmp_path, pair):
-    # The placement worker compiles what package_exl3_aot.py ships, each variant once and at its own
-    # target: 9 A16 capacities and the INT8 prefill siblings above 128 rows, on 1 and 2 RTX (#830, #875).
-    extra, package = _placement_extra(f"exl3/exl3-qwen4moe-{pair}"), _fitq_package()
+@pytest.mark.parametrize("geometry, slot_class", [("qwen4moe", "M"), ("qwen4moe", "H"), ("glmf", "H")])
+def test_fitq_slot_placement_exports_match_the_package_build(monkeypatch, tmp_path, geometry, slot_class):
+    # The placement worker compiles what package_exl3_aot.py ships, each program once and at its own
+    # target, on 1 and 2 RTX (#830, #875).
+    package = _fitq_package()
+    tag = package.FITQ_SLOT_TAGS[package.FITQ_SLOT_CLASSES[slot_class]]
+    extra = _placement_extra(f"exl3/exl3-{geometry}-k{tag}-fitq")
     recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
     capacities = (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
-    targets = [f"{profile}/m{rows}{suffix}" for profile in ("rtx-tp1", "rtx-tp2") for rows in capacities
-               for suffix in ("", "-a8") if not suffix or rows > 128]
-    if pair == "kfq2fq3-fitq":
-        targets.extend(f"{profile}/m{rows}-a8-decode" for profile in ("rtx-tp1", "rtx-tp2") for rows in (1, 16, 64))
-    assert sorted(target for target, _ in recorded) == sorted(targets)
+    programs = {f"m{rows}{suffix}" for rows in capacities for suffix in ("", "-a8") if not suffix or rows > 128}
+    programs |= {f"m{rows}-a8-decode" for rows in package.FITQ_A8_DECODE_CAPACITIES}
+    programs |= {f"m{rows}-c6" for rows in (1, 16, 80)}
+    assert sorted(target for target, _ in recorded) == sorted(
+        f"{profile}/{name}" for profile in ("rtx-tp1", "rtx-tp2") for name in programs)
+    # GLM Flash has class X, so its class H package holds the INT8 decode of class X (#1160).
+    decode_class = package.fitq_slot_a8_decode(geometry, slot_class)
+    assert decode_class == ("X" if geometry == "glmf" else slot_class)
+    full = package.GEOMETRIES[geometry][1]
     for target, construction in recorded:
         profile, name = target.split("/")
-        width, _, rows, *_, options = json.loads(construction)
-        assert width == {"rtx-tp1": 512, "rtx-tp2": 256}[profile]
-        if options.get("a8_decode"):
-            assert name == f"m{rows}-a8-decode" and options["activations"] == "a8"
-            continue
-        assert name == f"m{rows}" + ("-a8" if options.get("activations") == "a8" else "")
-        if rows == 16:
-            assert ("tile" in options) == (pair == "kfq2fq3-fitq"), (target, options)
+        width, *_, options = json.loads(construction)
+        assert width == {"rtx-tp1": full, "rtx-tp2": full // 2}[profile]
+        assert options["slot_class"] == (decode_class if name.endswith("-a8-decode") else slot_class)
     shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
     assert sorted(construction for _, construction in recorded) == sorted(shipped)
 
@@ -2679,187 +2680,10 @@ def test_hy4_flash_slot_placement_exports_match_the_package_build(monkeypatch, t
         assert {1536, 768, 384} <= {width for _, width in profiles}
 
 
-@pytest.mark.parametrize("q_a8", [False, True])
-@pytest.mark.parametrize("bits", ["2020,2030", "2030,4", "10325,10235", "10235,10345"])
-@pytest.mark.parametrize("role, arch, count", [("spark", (12, 1), (27, 42)), ("coordinator", (12, 0), (18, 28))])
-def test_fitq_q_exports_a8_only_with_its_flag(monkeypatch, tmp_path, bits, q_a8, role, arch, count):
-    extra = ["--geometry", "qwen4moe", "--bits", bits, "--capacities", "1,16,80,128,256,1024,2048,2752,4096",
-             "--role", role, "--codebook", "fitq", "--source-package-layouts",
-             *(["--fitq-q-a8"] if q_a8 else [])]
-    package = _fitq_package()
-    # Compare scheduling independently of the selected pin. The capability tests
-    # exercise the native pair selector itself.
-    from unittest.mock import Mock
-    probes = Mock(return_value=True)
-    monkeypatch.setattr(package._sparkinfer_capabilities_module(), "supports_routed_fitq_q_spark_a8",
-                        probes)
-    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
-    shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
-    assert probes.call_count == int(q_a8)
-    assert len({target for target, _ in recorded}) == len(recorded) == len(shipped) == count[q_a8]
-    assert any(target.endswith("-a8") for target, _ in recorded) == q_a8
-    for target, construction in recorded:
-        width, _, rows, *_, options = json.loads(construction)
-        if rows == 16:
-            expected_tile = [64, 256, 64, 256] if width % 256 == 0 else [64, 128, 64, 128]
-            assert options.get("tile") == expected_tile, (target, options)
-        elif role == "coordinator" and rows > 128 and not target.endswith("-a8"):
-            assert options.get("tile") == [64, 256, 64, 256], (target, options)
-        else:
-            assert "tile" not in options, (target, options)
-        if not target.endswith("-a8"):
-            if rows <= 128:
-                assert not options.get("warp_specialized"), (target, options)
-                assert options.get("route_block", 8) == 8, (target, options)
-            else:
-                assert options.get("warp_specialized") is True, (target, options)
-                expected_block = 32 if (role == "coordinator" and rows == 256) else 64
-                assert options.get("route_block") == expected_block, (target, options)
-                if role == "coordinator":
-                    assert options.get("ws_dynamic_tiles") is True, (target, options)
-    assert sorted(construction for _, construction in recorded) == sorted(shipped)
-
-
-def test_glmf_fitq_q_clamp_requires_explicit_geometry(monkeypatch, tmp_path):
-    from unittest.mock import Mock
-    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", Mock())
-    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", Mock())
-    exporter = compare_sm.load_file("glmf_clamp_exporter", ROOT / "python/tools/aot/export_b12x_exl3_aot.py")
-    # Identical dimensions do not grant another geometry GLM Flash / Hy4-flash's clamped SiLU,
-    # on either SM120 coordinator (broadcast_suh) or SM121 Spark (shared_fc1_rotation).
-    for geometry, limit in ((None, 10.0), ("qwen4moe", 10.0), ("glmf", None), ("hy4f", None)):
-        with pytest.raises(ValueError, match="FP32 SiLU or clamped_relu2 coordinator prefill"):
-            exporter.export(tmp_path, 2048, 288, 1024, (2020, 2030), "packed", topk=8,
-                            output_dtype="fp32", hidden=4096, route_block=64, warp_specialized=True,
-                            codebook="fitq", activations="a8", broadcast_suh=True,
-                            swiglu_limit=limit, fitq_q_geometry=geometry)
-        with pytest.raises(ValueError, match="BF16 SiLU Spark prefill"):
-            exporter.export(tmp_path, 1024, 288, 1024, (2020, 2030), "packed", topk=8,
-                            output_dtype="bf16", hidden=4096, route_block=64, warp_specialized=True,
-                            codebook="fitq", activations="a8", shared_fc1_rotation=True,
-                            swiglu_limit=limit, fitq_q_geometry=geometry)
-
-
-@pytest.mark.parametrize("q_a8", [False, True])
-@pytest.mark.parametrize("geometry,role,arch,widths,experts,topk,dtype", [
-    ("glmf", "coordinator", (12, 0), (1024, 2048), 288, 8, "fp32"),
-    ("glmf", "spark", (12, 1), (256, 512, 1024), 288, 8, "bf16"),
-    ("hy4f", "spark", (12, 1), (256, 384, 512, 768, 1536), 512, 16, "bf16"),
-])
-def test_glmf_fitq_q_prefill_preserves_clamp_in_both_exporters(
-    monkeypatch, tmp_path, q_a8, geometry, role, arch, widths, experts, topk, dtype
-):
-    extra = ["--geometry", geometry, "--bits", "2020,2030", "--capacities", "128,256,1024,4096",
-             "--role", role, "--codebook", "fitq",
-             *(["--source-package-layouts"] if role == "spark" else []),
-             *(["--fitq-q-a8"] if q_a8 else [])]
-    package = _fitq_package()
-    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
-    assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
-    exact_prefill = [json.loads(spec) for target, spec in recorded
-                     if not target.endswith("-a8") and json.loads(spec)[2] > 128]
-    assert len(exact_prefill) == len(widths) * 3
-    for width, exp, rows, k, out_dtype, bits, options in exact_prefill:
-        assert width in widths and rows in (256, 1024, 4096)
-        assert (exp, k, out_dtype) == (experts, topk, dtype)
-        assert options.get("warp_specialized") is True
-        assert options.get("route_block") == 64
-        if role == "coordinator":
-            assert options.get("ws_dynamic_tiles") is True and options.get("tile") == [64, 256, 64, 256]
-    siblings = [json.loads(spec) for target, spec in recorded if target.endswith("-a8")]
-    assert len(siblings) == (len(widths) * 3 if q_a8 else 0)
-    for width, exp, rows, k, out_dtype, bits, options in siblings:
-        assert width in widths and rows in (256, 1024, 4096)
-        assert (exp, k, out_dtype) == (experts, topk, dtype)
-        assert options["fitq_q_geometry"] == geometry
-        assert options.get("swiglu_limit", 10.0) == 10.0
-        if role == "coordinator":
-            assert options["broadcast_suh"] is True
-        else:
-            assert options["shared_fc1_rotation"] is True and options["ws_dynamic_tiles"] is True
-
-
-def test_nemochonk_fitq_q_coordinator_stays_cooperative_and_legacy_3arg_baseline_works(monkeypatch, tmp_path):
-    package = _fitq_package()
-    for geom in ("nemochonk_nano", "nemochonk_flash"):
-        extra = ["--geometry", geom, "--bits", "10325,10235", "--capacities", "128,256,1024,4096",
-                 "--role", "coordinator", "--codebook", "fitq"]
-        recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
-        assert len(recorded) == 8
-        for target, construction in recorded:
-            _, _, rows, *_, options = json.loads(construction)
-            assert not options.get("warp_specialized"), (geom, target, options)
-            assert options.get("route_block", 8) == (64 if rows >= 1024 else 8), (geom, target, options)
-    # Older baseline packagers had a 3-arg fitq_cooperative_only(codebook, bits, role).
-    monkeypatch.setattr(package, "fitq_cooperative_only",
-                        lambda codebook, bits, role: package.fitq_q(codebook, bits) and role == "coordinator")
-    legacy = _recorded_exl3(
-        monkeypatch, package,
-        ["--geometry", "glmf", "--bits", "10325,10235", "--capacities", "128,1024",
-         "--role", "coordinator", "--codebook", "fitq"],
-        tmp_path, (12, 0),
-    )
-    assert all(not json.loads(spec)[-1].get("warp_specialized") for _, spec in legacy)
-
-
-def test_fitq_q_a8_needs_a_q_pair(monkeypatch, tmp_path):
-    extra = [*_placement_extra("exl3/exl3-qwen4moe-k4q4k6-fitq"), "--fitq-q-a8"]
-    with pytest.raises(ValueError, match="requires a FITQ Q pair"):
-        _recorded_exl3(monkeypatch, _fitq_package(), extra, tmp_path, (12, 0))
-
-
-def test_baseline_without_the_q_selectors_keeps_its_fitq_exports(monkeypatch, tmp_path):
-    extra, package = _placement_extra("exl3/exl3-qwen4moe-k4q4k6-fitq"), _fitq_package()
-    current = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
-    for name in ("fitq_cooperative_only", "fitq_q"):
-        monkeypatch.delattr(package, name)
-    assert _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0)) == current
-
-
-def test_export_exl3_supports_fitq_with_package_parity(monkeypatch, tmp_path):
-    """_export_exl3 accepts --codebook fitq matching package_exl3_aot (no wire_input, no decode variants)."""
+def test_export_exl3_requires_the_fitq_pin_and_a_known_codebook(tmp_path):
     supported, _ = compare_sm.sparkinfer_supports_routed_fitq(ROOT)
     assert supported is True
     compare_sm.require_routed_fitq_pin(ROOT)
-
-    recorded = []
-
-    def fake_record(fn, target, width, experts, rows, bits, mode, topk, dtype, **options):
-        recorded.append((target.name, width, rows, bits, options))
-
-    monkeypatch.setattr(compare_sm, "recorded_construction", fake_record)
-    package = compare_sm.load_file("test_fitq_package", ROOT / "python/tools/aot/package_exl3_aot.py")
-    monkeypatch.setitem(sys.modules, "package_exl3_aot", package)
-    monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=lambda *args, **kwargs: None))
-    extra = [
-        "--geometry", "glmf",
-        "--bits", "4,1046",
-        "--capacities", "1,16,256,1024",
-        "--role", "coordinator",
-        "--codebook", "fitq",
-    ]
-    compare_sm._export_exl3(extra, tmp_path, (12, 0))
-    assert recorded
-    # No decode-schedule variant suffixes (e.g. m16-*) are emitted for FITQ, matching package_exl3_aot.py.
-    # The only suffixed variants are the FITQ WS A8 prefill siblings (#491, #587): one per
-    # warp-specialized prefill capacity of rtx-tp1 (width 2048) and rtx-tp2 (width 1024), with
-    # the A16 twin's options plus activations=a8 and, where measured, the shared SUH.
-    variant_names = [name for name, *_ in recorded if not name.endswith("-segments")]
-    assert variant_names
-    assert all("-" not in name for name in variant_names if not name.endswith("-a8")), variant_names
-    a8 = [(width, rows, opts) for name, width, rows, _, opts in recorded if name.endswith("-a8")]
-    assert sorted((width, rows) for width, rows, _ in a8) == [(1024, 256), (1024, 1024), (2048, 256), (2048, 1024)]
-    for width, rows, opts in a8:
-        twin = next(o for name, w, r, _, o in recorded if (name, w, r) == (f"m{rows}", width, rows))
-        # #750: one SUH and dynamic claims at 1024 rows and up.
-        shared = dict(broadcast_suh=True, ws_dynamic_tiles=True) if rows >= 1024 else {}
-        assert opts == {**twin, "activations": "a8", **shared}
-        assert opts["warp_specialized"] is True
-    # wire_input is never set for FITQ, matching package_exl3_aot.py.
-    for _, _, _, _, opts in recorded:
-        assert opts.get("codebook") == "fitq"
-        assert "wire_input" not in opts
-
     with pytest.raises(ValueError, match="unsupported EXL3 codebook"):
         compare_sm._export_exl3(
             ["--geometry", "glmf", "--bits", "4,6", "--capacities", "16", "--codebook", "bogus"],

@@ -10,7 +10,7 @@ use crate::shared::experts::rtx::{
 use cuteafd_core::ExpertGeometry;
 use cuteafd_loader_placement::{
     formats::fitq2::{RtxWorkspace, rank_arena_layout},
-    plan::{checkpoint::CheckpointView, fitq_decode::Decode, fitq_prefill::Policy},
+    plan::{checkpoint::CheckpointView, fitq_decode::{Decode, RoutedPrograms}, fitq_prefill::Policy},
 };
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative;
 use cuteafd_loader_plan::plan::fitq_bank::package_root_beside;
@@ -18,7 +18,7 @@ use cuteafd_loader_qwen4::families::qwen4::fitq2::package_name;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-/// The draft's pair can differ from the backbone's, even when the target
+/// The draft's slot class can differ from the backbone's, even when the target
 /// routes exclusively to Sparks. Always bind the independent TP1 export.
 pub struct DraftExecution<'a> {
     view: &'a CheckpointView,
@@ -40,9 +40,9 @@ impl<'a> DraftExecution<'a> {
             "MTP checkpoint binding changed"
         );
         let package =
-            package_root_beside(manifest, &package_name(plan.programs.bits()))?.join("rtx-tp1");
+            package_root_beside(manifest, &package_name(plan.programs.class.menu()))?.join("rtx-tp1");
         decode.check_tiers(&plan.routed.tiers.iter().map(|tier| tier.marker as usize).collect::<Vec<_>>())?;
-        let policy = plan.programs.rtx(Policy::Exact, decode.routed);
+        let policy = RoutedPrograms { prefill: Policy::Exact, decode: decode.routed, c6_decode: plan.programs.c6_decode };
         let requests = fitq2_rtx_workspace_requests(
             ExpertGeometry::QWEN4_MOE,
             &package,
@@ -301,12 +301,12 @@ mod tests {
         FixtureLinearSpec, generate_sparse_checkpoint, patterned_bytes,
     };
     use cuteafd_loader_placement::{
-        formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms},
+        formats::fitq2::ExpertTileOrder,
         plan::checkpoint::{CheckpointView, CoreView},
     };
     use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotPrograms};
     use cuteafd_loader_qwen4::families::qwen4::fitq2::{
-        MtpNativeFormat, QWEN4_FITQ2_3BPW_PAIR,
+        MtpNativeFormat,
         test_fixture::{install_fitq2_slot_program_bank, qwen4_moe_fitq2_config},
     };
     use std::{fs, os::unix::fs::FileExt};
@@ -451,7 +451,7 @@ mod tests {
         let manifest =
             cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::install_fitq2_program_bank(
                 bank.path(),
-                QWEN4_FITQ2_3BPW_PAIR,
+                SlotClass::M,
                 false,
                 false,
                 1,
@@ -460,7 +460,7 @@ mod tests {
         let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order, device.id)?;
         let fp8 = MtpNative::plan(&view, MtpNativeFormat::BlockFp8, order, device.id)?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &bf16)?;
-        assert_eq!(fp8.programs.pair(), Some(QWEN4_FITQ2_3BPW_PAIR));
+        assert_eq!(fp8.programs, SlotPrograms { class: SlotClass::M, c6_decode: false });
         assert_eq!(fp8.routed, bf16.routed);
         assert_eq!(fp8.fp8().len(), 10);
         assert!(fp8.arena().bytes() < bf16.arena().bytes());
@@ -582,7 +582,7 @@ mod tests {
         let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &plan)?;
         assert_eq!(plan.dense().len(), 10);
-        assert_eq!(plan.programs.pair(), Some(QWEN4_FITQ2_3BPW_PAIR));
+        assert_eq!(plan.programs, SlotPrograms { class: SlotClass::M, c6_decode: false });
         use cuteafd_loader_placement::placement::planner::{
             ComponentKind, Lifetime, Location, Phase,
         };
@@ -688,7 +688,7 @@ mod tests {
         }
         drop(w);
 
-        // Three expert codes run the slot programs (#1053), whatever the target's experts use.
+        // Three low expert codes run the class L programs (#1053), whatever the target's experts use.
         for (index, linear) in linears.iter_mut().filter(|p| p.record_name.contains(".experts.")).enumerate() {
             linear.code = ["fq1p25", "fq1p75", "fq2"][index / 3 % 3].into();
         }
@@ -701,11 +701,10 @@ mod tests {
         fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let slots = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
-        assert_eq!(slots.programs, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));
-        assert_eq!(slots.routed.abi, Fitq2RoutedAbi::Slots);
+        assert_eq!(slots.programs, SlotPrograms { class: SlotClass::L, c6_decode: true });
         assert_eq!(slots.routed.tiers.len(), 3);
         let error = DraftExecution::plan(&view, &slots, &manifest, 2048, Decode::EXACT)
-            .err().context("a pair bank has no slot package")?;
+            .err().context("a class M bank has no class L package")?;
         assert!(format!("{error:#}").contains(&package_name(SlotClass::L.menu())), "{error:#}");
         let bank = tempfile::tempdir_in(fixture.directory())?;
         let manifest = install_fitq2_slot_program_bank(bank.path(), SlotClass::L, order)?;

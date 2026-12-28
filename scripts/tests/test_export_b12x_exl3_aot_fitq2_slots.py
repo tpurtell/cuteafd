@@ -1,19 +1,19 @@
 """#1053: the FITQ 2.0 slot-class exports of the four routed paths, on CPU.
 
 Runs ``python/tools/aot/export_b12x_exl3_aot.py::export_slots`` through the real manifest and
-bridge writers with the CPU compiler fakes of ``test_export_b12x_exl3_aot_fitq2_layout.py``:
+bridge writers with CPU compiler fakes:
 
 1. A class binary records its ``fitq2_slots`` record (class, its own menu and bitmask, tile order, ABI,
    path, A16 decode kernel) and native info version 4, and its bridge writes the slot info words. Its
    ``bits`` name the package's class, whatever the program's own menu is.
-2. Paired exports and their bridges stay byte-identical to the exporter before the slot mode.
-3. The slot mode refuses unknown classes, paths, tile orders, row counts, options of another path and
-   pins without it.
+2. The slot mode refuses unknown classes, paths, tile orders, row counts, options of another path and
+   pins without it; the two-tier export refuses the FITQ codebook.
 """
 from __future__ import annotations
 
-import hashlib
+from dataclasses import dataclass
 import importlib.util
+import json
 from pathlib import Path
 import re
 import sys
@@ -22,11 +22,124 @@ from types import ModuleType, SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-_SPEC = importlib.util.spec_from_file_location(
-    "fitq2_layout_harness", Path(__file__).with_name("test_export_b12x_exl3_aot_fitq2_layout.py"))
-harness = importlib.util.module_from_spec(_SPEC)
-sys.modules[_SPEC.name] = harness
-_SPEC.loader.exec_module(harness)
+
+
+@dataclass
+class _FakeTensor:
+    shape: tuple[int, ...]
+    dtype: str
+    elem_bytes: int
+
+    def numel(self) -> int:
+        n = 1
+        for dim in self.shape:
+            n *= dim
+        return n
+
+    def element_size(self) -> int:
+        return self.elem_bytes
+
+
+@dataclass
+class _FakeBuffers:
+    rotation_gate: _FakeTensor
+    rotation_up: _FakeTensor
+    fc1: _FakeTensor
+    activated: _FakeTensor
+    fc2: _FakeTensor
+    output: _FakeTensor
+    packed_route_indices: _FakeTensor
+    block_expert_ids: _FakeTensor
+    packed_route_count: _FakeTensor
+    expert_offsets: _FakeTensor
+    expert_counts: _FakeTensor
+    fc1_scratch: _FakeTensor
+    fc2_scratch: _FakeTensor
+    workspace: _FakeTensor
+    ws_a8_contract: object | None = None
+
+
+class _FakeLut:
+    def contiguous(self):
+        return self
+
+    def view(self, _dtype):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return SimpleNamespace(tobytes=lambda: b"\x00" * 16)
+
+
+def _make_fake_buffers(launch, *, device, sms: int) -> _FakeBuffers:
+    return _FakeBuffers(
+        rotation_gate=_FakeTensor((16,), "torch.float16", 2),
+        rotation_up=_FakeTensor((16,), "torch.float16", 2),
+        fc1=_FakeTensor((16,), "torch.float16", 2),
+        activated=_FakeTensor((16,), "torch.float16", 2),
+        fc2=_FakeTensor((16,), "torch.float16", 2),
+        output=_FakeTensor((16,), "torch.float32", 4),
+        packed_route_indices=_FakeTensor((4,), "torch.int32", 4),
+        block_expert_ids=_FakeTensor((1,), "torch.int32", 4),
+        packed_route_count=_FakeTensor((1,), "torch.int32", 4),
+        expert_offsets=_FakeTensor((4,), "torch.int32", 4),
+        expert_counts=_FakeTensor((4,), "torch.int32", 4),
+        fc1_scratch=_FakeTensor((4,), "torch.float32", 4),
+        fc2_scratch=_FakeTensor((4,), "torch.float32", 4),
+        workspace=_FakeTensor((launch._workspace_words,), "torch.int32", 4),
+        ws_a8_contract=launch._ws_a8_contract,
+    )
+
+
+def _setup_exporter(monkeypatch: pytest.MonkeyPatch, compute: tuple[int, int] = (12, 0)):
+    """Load the real ``export_b12x_exl3_aot`` with CPU-only torch, planner and route stubs."""
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/aot"))
+
+    pinned = ModuleType("_pinned_sparkinfer")
+    pinned.REVISION = "08f8e6d23895c99eee8db244b454a72abd0155d7"
+    pinned.export_target = lambda props: f"sm{props.major}{props.minor}"
+    monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
+    monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", ModuleType("_sparkinfer_capabilities"))
+
+    props = SimpleNamespace(major=compute[0], minor=compute[1], multi_processor_count=48 if compute == (12, 1) else 188,
+                            shared_memory_per_block_optin=101376)
+    stub_torch = ModuleType("torch")
+    stub_torch.int32 = "int32"
+    stub_torch.uint8 = "uint8"
+    stub_torch.device = lambda name: name
+    stub_torch.cuda = SimpleNamespace(get_device_properties=lambda _idx: props, is_initialized=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", stub_torch)
+
+    for mod_name in ("b12x", "b12x.moe", "b12x.moe._shared", "b12x.moe._shared.kernels",
+                     "b12x.moe._shared.kernels.w4a16", "b12x.moe._shared.kernels.w4a16.host",
+                     "b12x.moe._shared.kernels.w4a16.mixed_trellis", "b12x.moe.fused_moe", "b12x.moe.fused_moe._impl"):
+        monkeypatch.setitem(sys.modules, mod_name, ModuleType(mod_name))
+    sys.modules["b12x.moe._shared.kernels.w4a16.host"].route_pack_capacity = (
+        lambda routes, block_m, experts, topk=None: (routes, max(block_m, routes)))
+    sys.modules["b12x.moe._shared.kernels.w4a16.mixed_trellis"].EXL3_AOT_MAX_SMS = {(12, 0): 188, (12, 1): 48}
+    sys.modules["b12x.moe.fused_moe._impl"]._projection_mixed_tile_config = (
+        lambda tile, **k: (64, 128, 64, 128) if tile is None else tuple(int(x) for x in tile))
+
+    def fake_export_routes(out_dir: Path, capacity: int, experts: int, topk: int, block_m: int, **kwargs):
+        out_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {"buffers": {"packed_route_indices": {"bytes": 16}, "block_expert_ids": {"bytes": 4},
+                                "packed_route_count": {"bytes": 4}, "expert_offsets": {"bytes": 16},
+                                "expert_counts": {"bytes": 16}}}
+        (out_dir / "v41_exl3_routes.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return manifest
+
+    routes_mod = ModuleType("export_b12x_exl3_routes_aot")
+    routes_mod.export = fake_export_routes
+    monkeypatch.setitem(sys.modules, "export_b12x_exl3_routes_aot", routes_mod)
+
+    spec = importlib.util.spec_from_file_location("test_fitq2_slots_exporter",
+                                                  ROOT / "python/tools/aot/export_b12x_exl3_aot.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 # The slot core's 44 pointers and 20 scalars, in call order (SparkInfer compile_fitq2_slots).
 _SLOT_POINTERS = ("rotation_input_ptr", "rotation_gate", "rotation_up",
@@ -62,10 +175,8 @@ class _SlotCompiled:
         (Path(output_dir) / f"{label}.o").write_bytes(f"fake-obj:{label}".encode())
 
 
-def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12, 0), *, pin_has_slots=True,
-                   pointers=_SLOT_POINTERS):
-    tree = harness._make_fake_c6_tree(tmp_path, has_fitq2_routed=True)
-    module = harness._setup_exporter(monkeypatch, tree, compute=compute)
+def _slot_exporter(monkeypatch: pytest.MonkeyPatch, compute=(12, 0), *, pin_has_slots=True, pointers=_SLOT_POINTERS):
+    module = _setup_exporter(monkeypatch, compute)
     caps = sys.modules["_sparkinfer_capabilities"]
 
     def require():
@@ -95,7 +206,7 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12,
             topk_sum=SimpleNamespace(compiled=_SlotCompiled(
                 ("fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"),
                 ("weight_num_experts", "route_num_experts", "active_m") + (("accum_shift",) if reduce else ()))),
-            trellis_lut=harness._FakeLut(), blocks_per_sm=1, shared_memory_bytes=40960,
+            trellis_lut=_FakeLut(), blocks_per_sm=1, shared_memory_bytes=40960,
             slot_class=cls, slot_count=4, slot_abi_version=1, activations=kwargs["activations"],
             path=("a8_" if a8 else "a16_") + ("prefill" if prefill else "decode"),
             slot_kernel=kwargs.get("slot_kernel", "a8"),
@@ -111,7 +222,7 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, compute=(12,
 
     slots_mod = ModuleType("b12x.moe._shared.kernels.w4a16.fitq2_slots")
     slots_mod.compile_fitq2_slots = compile_fitq2_slots
-    slots_mod.make_slot_buffers = harness._make_fake_buffers
+    slots_mod.make_slot_buffers = _make_fake_buffers
     monkeypatch.setitem(sys.modules, "b12x.moe._shared.kernels.w4a16.fitq2_slots", slots_mod)
     return module, calls
 
@@ -132,7 +243,7 @@ def _info_words(output: Path) -> list[int]:
 ])
 def test_slot_class_export_records_its_class_and_writes_slot_info_words(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compute, cls, tile, geometry) -> None:
-    exporter, calls = _slot_exporter(monkeypatch, tmp_path, compute)
+    exporter, calls = _slot_exporter(monkeypatch, compute)
     out = tmp_path / "slots"
     g = dict(geometry)
     manifest = exporter.export_slots(out, g.pop("intermediate"), g.pop("experts"), g.pop("capacity"), cls, "a8_decode",
@@ -169,12 +280,12 @@ def test_class_x_decodes_in_int8_in_the_buffers_of_class_h(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidden, intermediate, experts, topk, capacity) -> None:
     """Class X's INT8 decode also serves class H packages of Hy4-flash and GLM Flash, in the workspace those reserve:
     both classes compile and size their buffers from the same values."""
-    exporter, calls = _slot_exporter(monkeypatch, tmp_path)
+    exporter, calls = _slot_exporter(monkeypatch)
     sized = []
 
     def make_slot_buffers(launch, *, device, sms):
         sized.append(sms)
-        return harness._make_fake_buffers(launch, device=device, sms=sms)
+        return _make_fake_buffers(launch, device=device, sms=sms)
 
     monkeypatch.setattr(sys.modules["b12x.moe._shared.kernels.w4a16.fitq2_slots"], "make_slot_buffers", make_slot_buffers)
     x, h = (exporter.export_slots(tmp_path / cls, intermediate, experts, capacity, cls, "a8_decode", hidden=hidden, topk=topk)
@@ -195,7 +306,7 @@ def test_class_x_decodes_in_int8_in_the_buffers_of_class_h(
 ])
 def test_every_path_records_its_own_menu_and_the_keys_of_its_form(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compute, path, capacity, options, compiled) -> None:
-    exporter, calls = _slot_exporter(monkeypatch, tmp_path, compute)
+    exporter, calls = _slot_exporter(monkeypatch, compute)
     out = tmp_path / "slots"
     manifest = exporter.export_slots(out, 512, 256, capacity, "L", path, topk=8, hidden=2048, **options)
     (call,) = calls
@@ -224,7 +335,7 @@ def test_every_path_records_its_own_menu_and_the_keys_of_its_form(
 
 def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    exporter, _ = _slot_exporter(monkeypatch, tmp_path)
+    exporter, _ = _slot_exporter(monkeypatch)
     base = dict(topk=8, hidden=2048)
     for args, kwargs, message in [
         ((512, 256, 16, "Y", "a8_decode"), {}, "slot class"),
@@ -253,18 +364,21 @@ def test_slot_mode_refuses_unknown_classes_orders_prefill_and_old_pins(
     manifest = exporter.export_slots(tmp_path / "xh", 512, 256, 16, "X", "a8_decode", package_class="H", **base)
     from _fitq_aot import FITQ_SLOT_CLASSES
     assert manifest["bits"] == list(FITQ_SLOT_CLASSES["H"]) and manifest["fitq2_slots"]["slot_class"] == "X"
-    spark, _ = _slot_exporter(monkeypatch, tmp_path / "spark", (12, 1))
+    spark, _ = _slot_exporter(monkeypatch, (12, 1))
     with pytest.raises(ValueError, match="SM121 BF16"):
         spark.export_slots(tmp_path / "w", 512, 256, 16, "L", "a8_decode", **base)
     with pytest.raises(ValueError, match="SM120 coordinator programs"):
         spark.export_slots(tmp_path / "w", 512, 256, 16, "L", "a16_decode", slot_kernel="c6", **base)
     # A pin whose programs take their arguments in another order never reaches a package.
-    other, _ = _slot_exporter(monkeypatch, tmp_path / "other", pointers=(*_SLOT_POINTERS[1::-1], *_SLOT_POINTERS[2:]))
+    other, _ = _slot_exporter(monkeypatch, pointers=(*_SLOT_POINTERS[1::-1], *_SLOT_POINTERS[2:]))
     with pytest.raises(ValueError, match="takes other runtime arguments"):
         other.export_slots(tmp_path / "v", 512, 256, 16, "H", "a8_decode", **base)
-    old, _ = _slot_exporter(monkeypatch, tmp_path / "old", pin_has_slots=False)
+    old, _ = _slot_exporter(monkeypatch, pin_has_slots=False)
     with pytest.raises(ValueError, match="newer SparkInfer pin"):
         old.export_slots(tmp_path / "y", 512, 256, 16, "H", "a8_decode", **base)
+    # Routed FITQ 2.0 experts have no two-tier export.
+    with pytest.raises(ValueError, match="export as slot programs only"):
+        exporter.export(tmp_path / "pair", 512, 256, 16, (4, 1046), "packed", codebook="fitq", **base)
 
 
 def _capabilities(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
@@ -319,41 +433,10 @@ def test_menus_are_read_from_the_pinned_tables(tmp_path: Path, monkeypatch: pyte
         assert "X" not in classes or tuple(classes["X"][0]) == FITQ_SLOT_CLASSES["X"]
 
 
-def _paired_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
-    digest = hashlib.sha256()
-    cases = [
-        ((12, 0), dict(intermediate=512, experts=256, capacity=16, bits=(4, 1046), routing="packed", topk=8,
-                       output_dtype="fp32", hidden=2048, swiglu_limit=None, codebook="fitq")),
-        ((12, 0), dict(intermediate=512, experts=256, capacity=1024, bits=(4, 1046), routing="packed", topk=8,
-                       output_dtype="fp32", hidden=2048, swiglu_limit=None, codebook="fitq", activations="a8",
-                       warp_specialized=True, route_block=64, broadcast_suh=True)),
-        ((12, 1), dict(intermediate=256, experts=256, capacity=256, bits=(4, 1046), routing="packed", topk=8,
-                       output_dtype="bf16", hidden=2048, swiglu_limit=None, codebook="fitq",
-                       warp_specialized=True, route_block=64)),
-        ((12, 0), dict(intermediate=7168, experts=512, capacity=16, bits=(10325, 10235), routing="packed",
-                       topk=10, output_dtype="fp32", hidden=1536, swiglu_limit=16.0, activation="clamped_relu2",
-                       codebook="fitq")),
-        ((12, 0), dict(intermediate=2048, experts=288, capacity=16, bits=(2020, 2030), routing="direct", topk=8,
-                       output_dtype="fp32", hidden=4096, swiglu_limit=10.0, codebook="fitq")),
-    ]
-    tree = harness._make_fake_c6_tree(tmp_path, has_fitq2_routed=True)
-    for index, (compute, kwargs) in enumerate(cases):
-        out = tmp_path / f"paired{index}"
-        harness._setup_exporter(monkeypatch, tree, compute=compute).export(out, **kwargs)
-        for name in ("v41_exl3.json", "v41_exl3_bridge.cc"):
-            digest.update((out / name).read_bytes())
-    return digest.hexdigest()
-
-
-def test_paired_exports_stay_byte_identical(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # Paired output from 1b4d88fe3b with only the fixed FITQ ABI tag substituted.
-    assert _paired_digest(tmp_path, monkeypatch) == "7d7cb5b85691a7b924ae16913c6967364e7bb210f85284c65c17ff864d2ae820"
-
-
 @pytest.mark.parametrize("cls,class_id", [("mul1", 5), ("mcg", 6)])
 @pytest.mark.parametrize("path,rows,kernel", [("a16_decode", 16, "generic"), ("a16_prefill", 512, None)])
 def test_native_slots(tmp_path, monkeypatch, cls, class_id, path, rows, kernel):
-    exporter, calls = _slot_exporter(monkeypatch, tmp_path)
+    exporter, calls = _slot_exporter(monkeypatch)
     out = tmp_path / "slots"
     manifest = exporter.export_slots(out, 512, 256, rows, cls, path, slot_kernel=kernel)
     assert calls[0]["trellis_codebook"] == manifest["codebook"] == cls
@@ -370,14 +453,14 @@ def test_native_slots(tmp_path, monkeypatch, cls, class_id, path, rows, kernel):
     ("a16_prefill", dict(tile_order="n64_major")), ("a16_prefill", dict(package_class="mcg")),
 ])
 def test_native_slots_reject_incompatible_forms(tmp_path, monkeypatch, path, options):
-    exporter, calls = _slot_exporter(monkeypatch, tmp_path)
+    exporter, calls = _slot_exporter(monkeypatch)
     with pytest.raises(ValueError, match="EXL3 slots require"):
         exporter.export_slots(tmp_path, 512, 256, 16, "mul1", path, **options)
     assert not calls
 
 
 def test_native_slots_reject_partial_compiler_menu(tmp_path, monkeypatch):
-    exporter, _ = _slot_exporter(monkeypatch, tmp_path)
+    exporter, _ = _slot_exporter(monkeypatch)
     monkeypatch.setitem(_EXL3, "mul1", (2, 3, 4, 5, 6))
     out = tmp_path / "slots"
     with pytest.raises(ValueError, match="full native mul1 menu"):

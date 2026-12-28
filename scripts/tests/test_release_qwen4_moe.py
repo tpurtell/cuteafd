@@ -108,9 +108,8 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
                 {e["name"]: e for e in release.requirements(ROOT, MATRIX, "all")})
     changed, added = _added(release, grown[1], complete)
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
-    experts = {f"qwen4moe:exl3-k{tag}-fitq" for tag in
-               (*registry.FITQ_NATIVE_TAGS.values(),
-                *(registry.FITQ_SLOT_TAGS[menu] for menu in registry.fitq_slot_classes("qwen4moe").values()))}
+    experts = {f"qwen4moe:exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq"
+               for menu in registry.fitq_slot_classes("qwen4moe").values()}
     assert changed == {
         "EXPERT_FAMILIES": (experts, set()),
         "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in (1, 2, 4)}, set()),
@@ -120,55 +119,40 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
         assert entry["dual"] and entry["experts"] == entry["spark_experts"] == sorted(experts)
         assert entry["qwen4_moe_kit"] == release.scopes_module(ROOT).qwen4_moe_kit_contract()
         assert entry["programs"] == ["dense_trellis_k6", "qwen4moe"]
-        for item, contract in entry["fitq_packages"].items():
-            assert contract["a8"] == ([] if 1035 in contract["bits"] else [1, 16, 64])
+        assert set(entry["fitq_slot_packages"]) == experts
+        for item, contract in entry["fitq_slot_packages"].items():
+            for programs in contract["programs"].values():
+                assert {"m1-a8-decode", "m16-a8-decode", "m64-a8-decode"} <= set(programs)
             assert len(entry["spark_layouts"][item]) == entry["spark_tp"]
     for scope in ("explicit", "qwen4_moe"):
         assert not any("fitq_packages" in e for e in release.entries_for(ROOT, MATRIX, scope))
 
 
 def test_qwen4_fitq_packages_hold_only_the_classes_qwen4_has(release):
-    # Slot class X (fq5p5, #1160) belongs to other families: the release list stays what it was before it.
+    # Slot class X (fq5p5, #1160) belongs to other families.
     low = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5"
-    packages = release.qwen4_fitq_packages(ROOT)
-    assert {name.removeprefix("qwen4moe:exl3-k").removesuffix("-fitq"): len(entry["bits"])
-            for name, entry in packages.items()} == {
-        "fq2fq3": 2, "fq2q3k2p5": 2, "q3k2p5fq3": 2, "fq3q2k3p5": 2, "fq34": 2, "q3k2p5q2k3p5": 2, "q2k3p54": 2,
-        "q2k3p5q3k4p5": 2, "4q3k4p5": 2, "4q3k5": 2, "q3k4p5q3k5": 2, "4q4k6": 2,
-        low: 8, f"{low}fq3q2k3p5": 10, f"{low}fq3q2k3p54q3k4p5q4k6": 13}
-    assert not any(10355 in entry["bits"] for entry in packages.values())
-    assert {name for name, entry in packages.items() if not entry["a8"]} == {
-        "qwen4moe:exl3-k4q3k5-fitq", "qwen4moe:exl3-kq3k4p5q3k5-fitq"}
+    assert release.qwen4_fitq_packages(ROOT) == [f"qwen4moe:exl3-k{tag}-fitq" for tag in (
+        low, f"{low}fq3q2k3p5", f"{low}fq3q2k3p54q3k4p5q4k6")]
 
 
-def test_fitq_inventory_checks_tiers_and_int8_siblings(release):
-    contracts = release.qwen4_fitq_packages(ROOT)
-    package = "qwen4moe:exl3-kfq2fq3-fitq"
-    contract = contracts[package]
-    metadata = dict(geometry="qwen4moe", codebook="fitq", files={}, variants=[{"bits": contract["bits"]}])
-    with pytest.raises(ValueError, match="missing INT8 decode"):
-        release.check_fitq_package(package, metadata, contract, ["rtx-tp1"], "coordinator")
-    release.check_fitq_package(package, metadata, contract, ["tp1-rank0"], "expert")
-    with pytest.raises(ValueError, match="wrong Qwen4 FITQ tiers"):
-        release.check_fitq_package(package, metadata, contracts["qwen4moe:exl3-kfq34-fitq"], ["tp1-rank0"], "expert")
+QWEN4_M = "qwen4moe:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
+GLMF_H = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"
 
 
 @pytest.mark.parametrize("role", ("coordinator", "expert"))
-@pytest.mark.parametrize("item, complete", (("qwen4moe:exl3-kfq2fq3-fitq", True), ("qwen4moe:exl3-kfq2fq3-fitq", False),
-                                            ("glmf:exl3-k4q4k6-fitq", False)))
-def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program(release, tmp_path, item, complete, role):
-    """A complete release and a build for named configs check a package in different ways; the engine reads the same
-    files (#1257)."""
-    contract = release.qwen4_fitq_packages(ROOT)["qwen4moe:exl3-kfq2fq3-fitq"]
+@pytest.mark.parametrize("item", (QWEN4_M, GLMF_H))
+def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program(release, tmp_path, item, role):
+    """The engine reads all of these files (#1257)."""
+    contract = release.fitq_slot_packages(ROOT, [item])[item]
     layout = "rtx-tp1" if role == "coordinator" else "tp1-rank0"
     entry = dict(name="files", family="files", programs=[], experts=[item], spark_experts=[item], spark_count=1, dual=False,
-                 spark_layouts={item: ["tp1-rank0"]}, context_split=False, audio=False)
-    if complete:
-        entry["fitq_packages"] = {item: contract}
+                 spark_layouts={item: ["tp1-rank0"]}, fitq_slot_packages={item: contract}, context_split=False, audio=False)
+    programs = contract["programs"][role]
     path = tmp_path / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
     variants, files = [], {}
-    for program, extra in (*((f"m{rows}", {}) for rows in release.EXL3_CAPACITIES), ("m1024-a8", dict(schedule="a8")),
-                           *((f"m{rows}-a8-decode", dict(schedule="a8-decode", activations="a8")) for rows in (1, 16, 64))):
+    for program in programs:
+        schedule = program.partition("-")[2]
+        extra = dict(schedule=schedule, **({"activations": "a8"} if schedule.startswith("a8") else {})) if schedule else {}
         variants.append(dict(directory=f"{layout}/{program}", bits=contract["bits"], codebook="fitq", fitq_abi=1, **extra))
         for name in ("v41_exl3.json", "trellis_lut.bin", "libcuteafd_exl3.so", "routes/v41_exl3_routes.json",
                      "routes/libv41_exl3_routes.so"):
@@ -184,7 +168,7 @@ def test_a_fitq_package_needs_every_16_bit_program_and_all_files_of_each_program
         release.check_inventory(tmp_path, role, [entry], symbols=set())
 
     check(files)
-    assert len(files) == 5 * 13
+    assert len(files) == 5 * len(programs)
     for gone in files:
         with pytest.raises(ValueError, match="entry files .*missing FITQ 2.0 program files .*" + re.escape(gone)):
             check({name: record for name, record in files.items() if name != gone})
@@ -207,7 +191,8 @@ def test_an_int8_only_package_needs_every_int8_program_and_no_16_bit_one(release
     programs = [f"m{capacity}-{schedule}" for capacity, schedule, _ in exports]
     assert len(programs) == 8 and all("-a8" in program for program in programs)
     entry = dict(name="files", family="files", programs=[], experts=[item], spark_experts=[item], spark_count=1, dual=False,
-                 spark_layouts={item: ["tp1-rank0"]}, context_split=False, audio=False)
+                 spark_layouts={item: ["tp1-rank0"]}, fitq_slot_packages=release.fitq_slot_packages(ROOT, [item]),
+                 context_split=False, audio=False)
     path = tmp_path / "lib/exl3" / ("exl3-" + item.replace(":exl3-", "-"))
 
     def check(programs, files=release.FITQ_PROGRAM_FILES, geometry="glm"):
@@ -544,7 +529,7 @@ def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, mo
     family, _, scopes = release.entry_scopes(ROOT, {"config": config, "set": {}})
     assert family == "qwen4_moe"
     package = scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]
-    assert package == "qwen4moe:exl3-kfq2fq3-fitq"
+    assert package == QWEN4_M
     assert package in release.qwen4_fitq_packages(ROOT)
     with pytest.raises(ValueError, match="config.json is missing"):
         release.entry_scopes(ROOT, {"config": config, "set": {"MODEL_REVISION": "a" * 40}})

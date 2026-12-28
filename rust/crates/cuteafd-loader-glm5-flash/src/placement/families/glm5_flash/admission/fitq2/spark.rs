@@ -314,12 +314,6 @@ fn solve<'a>(
     );
     let caps = process.spark_rank_caps[..world].to_vec();
     let programs = routed_programs(view)?.context("missing FITQ Spark routed layers")?;
-    if static_mode {
-        ensure!(
-            programs.abi() == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots,
-            "EXPERT_SWAP_BOUNDARY=static requires a FITQ 2.0 slot-ABI checkpoint"
-        );
-    }
     let (_, inventory) = routed_slices(view, world, true, rtx.policy.staging_policy().routed())?;
     let n = working.spark_layers.len();
     let mut candidates = BTreeMap::new();
@@ -328,14 +322,13 @@ fn solve<'a>(
     }
     let mut ranks = Vec::new();
     for (rank, &workspace) in owners.iter().enumerate() {
-        let mut routed = plan_routed_staging_abi(
+        let mut routed = plan_routed_staging(
             view,
             world,
             rank,
             true,
             rtx.policy.staging_policy().routed(),
             ExpertTileOrder::InputMajor,
-            programs.abi(),
         )?;
         let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
             .context("missing FITQ Spark inventory")?;
@@ -452,7 +445,7 @@ fn solve_static_partial<'a>(
     owners: Vec<SparkWorkspaceBytes>,
     caps: Vec<u64>,
     first: usize,
-    programs: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms,
+    programs: cuteafd_loader_placement::formats::fitq2::SlotPrograms,
 ) -> Result<Solved<'a>> {
     use cuteafd_core::expert_cache::{
         ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER, resident_bitset_words,
@@ -596,14 +589,13 @@ fn solve_static_partial<'a>(
     // Plan whole-pinned prefix `0..pinned_p` once if `pinned_p > 0`.
     let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
         let (_, rtx_inventory) = routed_slices(view, 1, false, active_rtx.policy.staging_policy().routed())?;
-        let mut rtx_routed = plan_routed_staging_abi(
+        let mut rtx_routed = plan_routed_staging(
             view,
             1,
             0,
             false,
             active_rtx.policy.staging_policy().routed(),
             ExpertTileOrder::InputMajor,
-            programs.abi(),
         )?;
         let whole_refs = routed_layers(input.cfg, &rtx_routed, &rtx_inventory, programs)?
             .context("missing GLM Flash FITQ whole RTX layers")?;

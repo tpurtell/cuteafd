@@ -154,10 +154,9 @@ pub fn check_spark_reply_backend(
 }
 
 /// Resolve and validate `EXL3_PREFILL` for NemoChonk (#31367):
-/// - `auto` selects Spark A16 (`Policy::Exact`) for general FITQ pairs including `2.5+3.5`
-///   and for ungated NemoChonk experts.
+/// - `auto` selects Spark A16 (`Policy::Exact`) for ungated NemoChonk experts.
 /// - `int8` / `rtx:int8` / `sparks:int8` is refused wherever routed A8 is unsupported
-///   (including all ungated NemoChonk experts and general FITQ pairs like `2.5+3.5`).
+///   (including all ungated NemoChonk experts).
 /// - `core:int8` is refused because NemoChonk has no dense INT8 core path.
 /// - `exact` is always `Policy::Exact`.
 pub fn check_exl3_prefill(
@@ -173,7 +172,8 @@ pub fn check_exl3_prefill(
 ///    part (`core` or `routed`) asks for `Int8`, `Default` (omitted) and `Block(128)` pass
 ///    the block-size check while `WholeToken` (`null`) and `Block(n != 128)` fail closed
 ///    immediately with `"A8 requires a8_block_size=128"`.
-/// 2. Routed A16-only / ungated check (`routed_for_spark_tiers(..., is_gated = false, ...)`):
+/// 2. Routed A16-only / ungated check (`routed_for_spark_slots(gated = false, ...)` for FITQ 2.0,
+///    `routed_for_spark_tiers(..., is_gated = false, ...)` for MCG / MUL1):
 ///    `auto` / `exact` resolve to `Policy::Exact` (A16), whereas routed `int8` fails closed
 ///    because NemoChonk's ungated clamped-ReLU^2 routed experts run A16 only.
 /// 3. Dense-core check: explicit `core:int8` fails closed on every NemoChonk checkpoint
@@ -192,6 +192,7 @@ pub fn check_fitq2_prefill(
     }
     let policy = match routed {
         RoutedBackend::Mxfp4 => request.routed_for(None, false)?,
+        RoutedBackend::Exl3 { codebook, .. } if codebook.is_fitq() => request.routed_for_spark_slots(false, false)?,
         RoutedBackend::Exl3 { codebook, tiers, .. } => {
             request.routed_for_spark_tiers(Some(*codebook), tiers, false, false)?
         }
@@ -215,32 +216,24 @@ pub fn check_fitq2_prefill(
 /// Validate explicit decode choices. Automatic parts stay unset (16 bits) until
 /// `Fitq2Catalog::resolve_decode` checks active MTP tiers and installed programs.
 /// - `core:int8` (`core:int8,rtx:exact`) is accepted for native FITQ 2.0 checkpoints on 1 or 2
-///   RTX GPUs with or without Sparks, paired or slot routed packages, any routed tiers,
+///   RTX GPUs with or without Sparks, any routed codes,
 ///   `decode_rows` in `1..=128` (striped in 64-row chunks above 64), and `a8_block_size` compatible
 ///   with 128 (`Default` or `Block(128)`).
-/// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 paired routed packages
-///   on 1 or 2 RTX GPUs with or without Sparks (`decode_rows <= 128`, `a8_block_size` compatible with 128,
-///   non-`fq5` paired trunk and active MTP tiers).
-/// - `int8` (`core:int8,rtx:int8`) runs both stacked dense-core INT8 and paired routed INT8
-///   under all routed INT8 preconditions with or without Sparks (`decode_rows <= 128`, paired trunk +
-///   active MTP, non-`fq5` tiers, `a8_block_size` compatible with 128).
+/// - `rtx:int8` (`core:exact,rtx:int8`) is accepted for native FITQ 2.0 routed packages
+///   (`decode_rows <= 128`, `a8_block_size` compatible with 128). `Fitq2Catalog::check_routed_int8_decode`
+///   refuses it where an expert runs on the cards, and the codes the INT8 decode programs lack (`fq5`).
+/// - `int8` (`core:int8,rtx:int8`) runs both stacked dense-core INT8 and routed INT8
+///   under all routed INT8 preconditions.
 /// - Non-FITQ 2.0 checkpoints fail closed for any explicit INT8 selection.
-#[allow(clippy::too_many_arguments)]
 pub fn check_fitq2_decode(
     request: fitq_decode::Request,
     snapshot: &std::path::Path,
     routed: &RoutedBackend,
     is_native_fitq2: bool,
-    is_slot_package: bool,
-    mtp_tiers: Option<&[usize]>,
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     decode_rows: usize,
     sparks: usize,
 ) -> anyhow::Result<fitq_decode::Decode> {
-    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-    let is_slot_tiers = |tiers: &[usize]| {
-        tiers.len() > 2 || SlotClass::ALL.iter().any(|class| class.menu() == tiers)
-    };
     if !request.int8() {
         return Ok(fitq_decode::Decode::EXACT);
     }
@@ -270,20 +263,6 @@ pub fn check_fitq2_decode(
             sparks == 0 || a8_block.is_some(),
             fitq_decode::NoInt8("Spark decode needs the native FITQ 2.0 activation block contract".into())
         );
-        let routed_slot = matches!(routed, RoutedBackend::Exl3 { tiers, .. } if is_slot_tiers(tiers));
-        let mtp_slot = mtp_tiers.is_some_and(is_slot_tiers);
-        anyhow::ensure!(
-            !is_slot_package && !routed_slot && !mtp_slot,
-            fitq_decode::NoInt8(
-                "NemoChonk has no slot-package INT8 decode for the trunk or active MTP drafter".into()
-            )
-        );
-        if let RoutedBackend::Exl3 { tiers, .. } = routed {
-            decode.check_tiers(tiers)?;
-        }
-        if let Some(draft_tiers) = mtp_tiers {
-            decode.check_tiers(draft_tiers)?;
-        }
     }
     Ok(decode)
 }
@@ -305,9 +284,6 @@ pub fn spark_executions_for(
     if routed_decode == fitq_decode::Policy::Int8 {
         anyhow::ensure!(routed.codebook() == Some(cuteafd_loader_io::Exl3Codebook::FitqF32),
             "Spark INT8 decode requires native FITQ 2.0");
-        if let RoutedBackend::Exl3 { tiers, .. } = routed {
-            programs.check_decode_tiers(tiers)?;
-        }
     }
     let exports = if routed.is_exl3() {
         programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry(cfg)), 4096)?
@@ -1068,13 +1044,7 @@ pub fn contract(
         let mtp_ws = match (s.mtp_expert_workspace, &inv.mtp_expert_backend) {
             (Some(ws), _) => ws,
             (None, MtpExpertBackend::Exl3 { tiers, .. }) => {
-                workspace::mtp_exl3_workspace_parts_for_decode(
-                    cfg,
-                    tiers,
-                    s.decode_rows,
-                    s.fitq_decode.routed,
-                )
-                .map_err(refusal)?
+                workspace::mtp_exl3_workspace_parts(cfg, tiers, s.decode_rows).map_err(refusal)?
             }
             (None, MtpExpertBackend::Mxfp4) => {
                 workspace::mtp_mxfp4_workspace_parts(cfg, s.decode_rows).map_err(refusal)?
@@ -1228,12 +1198,11 @@ pub fn contract(
             let rtx_ws = match s.rtx_expert_workspace {
                 Some(ws) => ws,
                 None if inv.routed_backend.is_exl3() => {
-                    workspace::rtx_exl3_workspace_parts_for_backend_with_decode(
+                    workspace::rtx_exl3_workspace_parts_for_backend(
                         cfg,
                         expert_width,
                         rows.max(s.decode_rows),
                         &inv.routed_backend,
-                        s.fitq_decode.routed,
                     )
                     .map_err(refusal)?
                 }
@@ -2108,8 +2077,8 @@ pub fn spark_budget(rank: u8, bytes: u64) -> p::Budget {
 mod tests {
     use super::*;
     use cuteafd_loader_io::formats::{
-        exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5},
-        fitq2::A8Block,
+        exl3_storage::Exl3Codebook,
+        fitq2::{slots::SlotClass, A8Block},
     };
 
     /// Direct unit test of all three FITQ 2.0 `a8_block_size` states (`Default`/`Block(128)`,
@@ -2137,7 +2106,7 @@ mod tests {
 
         let fitq2_routed = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            tiers: SlotClass::M.menu().to_vec(),
         };
         let req_routed_int8 = fitq_prefill::Request::Parts {
             core: fitq_prefill::Mode::Exact,
@@ -2161,7 +2130,7 @@ mod tests {
         ] {
             for req in [fitq_decode::Request::AUTO, fitq_decode::Request::EXACT] {
                 let decode = check_fitq2_decode(
-                    req, std::path::Path::new("nemochonk"), &fitq2_routed, true, false, None, Some(a8), 64, 0,
+                    req, std::path::Path::new("nemochonk"), &fitq2_routed, true, Some(a8), 64, 0,
                 ).unwrap();
                 assert_eq!(decode, fitq_decode::Decode::EXACT, "{a8:?} {req}");
             }

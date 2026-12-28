@@ -1,6 +1,6 @@
 //! NemoChonk coordinator, MTP, RTX MXFP4, Spark MXFP4, and Pixtral 30L vision
 //! step workspaces. Every allocation has one named owner charged once (`other_bytes == 0`).
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, ProjectionScratchLayout};
 use cuteafd_loader_placement::plan::fitq_decode;
 use std::collections::BTreeMap;
@@ -985,7 +985,7 @@ fn exl3_packed_gemm_scratch_bytes(
 /// `export_b12x_exl3_aot.py` (`rotation_up` and `fc2` alias `rotation_gate`; `fc1` is
 /// single-width `1 * width`; `workspace` is zero-on-create private per retained capacity).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UngatedExl3CapacityBuffers {
+struct UngatedExl3CapacityBuffers {
     pub rotation_gate: u64,
     pub fc1: u64,
     pub activated: u64,
@@ -1001,29 +1001,6 @@ pub struct UngatedExl3CapacityBuffers {
 }
 
 impl UngatedExl3CapacityBuffers {
-    /// Raw manifest `unique_execution_buffer_bytes` (sum of all 12 direct buffer owners
-    /// before `Exl3WorkspaceLayout`'s `.max(16)` allocation floor).
-    pub fn unique_execution_buffer_bytes(&self) -> Result<u64> {
-        let parts = [
-            self.rotation_gate,
-            self.fc1,
-            self.activated,
-            self.output,
-            self.packed_route_indices,
-            self.block_expert_ids,
-            self.packed_route_count,
-            self.expert_offsets,
-            self.expert_counts,
-            self.fc1_scratch,
-            self.fc2_scratch,
-            self.workspace,
-        ];
-        parts.iter().try_fold(0u64, |acc, &b| {
-            acc.checked_add(b)
-                .context("NemoChonk ungated EXL3 unique_execution_buffer_bytes overflows")
-        })
-    }
-
     fn compute(
         hidden: u64,
         width: u64,
@@ -1069,87 +1046,39 @@ const fn spark_exl3_route_block(capacity: u32) -> u64 {
 }
 
 /// SM120 RTX packed-route M block for ungated NemoChonk (`package_exl3_aot.py`):
-/// - FITQ Q cooperative-only coordinator packages (`cooperative_route_block`): `8` for `<= 256`,
-///   `64` for `>= 1024`.
-/// - Warp-specialized coordinator packages (MUL1/MCG/FITQ K4): `8` for `<= 128`, `32` at `256`
-///   (`_WS_S14_M256`), `64` for `>= 1024` (`_WS_S14`).
+/// - Two-tier MUL1/MCG packages: `8` for `<= 128`, `32` at `256` (`_WS_S14_M256`), `64` for
+///   `>= 1024` (`_WS_S14`).
 /// - FITQ 2.0 slot packages (#1053): `8` for `<= 128`, `64` above, as on the Sparks.
 const fn rtx_exl3_route_block(capacity: u32, recipe: Exl3Recipe) -> u64 {
     match recipe {
-        Exl3Recipe::Slots => spark_exl3_route_block(capacity),
-        _ if capacity >= 1024 => 64,
-        Exl3Recipe::WarpSpecialized if capacity == 256 => 32,
-        _ => 8,
+        Exl3Recipe::TwoTier if capacity == 256 => 32,
+        _ => spark_exl3_route_block(capacity),
     }
 }
 
-/// How the packager builds a routed package's prefill programs, which sets their route block.
+/// The kind of a routed EXL3/FITQ package, which sets its prefill programs' route block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Exl3Recipe {
-    CooperativeOnly,
-    WarpSpecialized,
+enum Exl3Recipe {
+    /// A MUL1 or MCG package of two tiers.
+    TwoTier,
     /// A FITQ 2.0 slot package, whose programs each own the absent-slot guard too.
     Slots,
 }
 
 impl Exl3Recipe {
-    /// Whether a package of these tiers holds a slot class's programs.
-    fn slot_menu(tiers: &[usize]) -> bool {
+    /// The recipe of a package of these tiers: a slot package's are its class menu.
+    fn of_tiers(tiers: &[usize]) -> Self {
         use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-        SlotClass::ALL.iter().any(|class| class.menu() == tiers)
+        if SlotClass::ALL.iter().any(|class| class.menu() == tiers) { Self::Slots } else { Self::TwoTier }
     }
 
-    fn of(backend: &super::weights::RoutedBackend) -> Self {
-        use cuteafd_loader_io::formats::exl3_storage::FITQ_SPLIT_TIERS;
+    fn of(backend: &super::weights::RoutedBackend) -> Result<Self> {
         match backend {
-            super::weights::RoutedBackend::Exl3 { codebook, tiers } if codebook.is_fitq() => {
-                if Self::slot_menu(tiers) { Self::Slots }
-                else if tiers.as_slice() == FITQ_SPLIT_TIERS { Self::WarpSpecialized }
-                else { Self::CooperativeOnly }
-            }
-            super::weights::RoutedBackend::Exl3 { .. } => Self::WarpSpecialized,
-            super::weights::RoutedBackend::Mxfp4 => Self::CooperativeOnly,
+            super::weights::RoutedBackend::Exl3 { codebook, .. } if codebook.is_fitq() => Ok(Self::Slots),
+            super::weights::RoutedBackend::Exl3 { .. } => Ok(Self::TwoTier),
+            super::weights::RoutedBackend::Mxfp4 => bail!("NemoChonk MXFP4 experts have no EXL3 workspace"),
         }
     }
-}
-
-/// Exact direct-owner buffer breakdown for one SM121 Spark NemoChonk capacity specialization.
-pub fn spark_exl3_capacity_buffers(
-    cfg: &NemoChonkConfig,
-    spark_width: u32,
-    capacity: u32,
-) -> Result<UngatedExl3CapacityBuffers> {
-    let geometry = crate::placement::families::nemochonk::geometry(cfg);
-    UngatedExl3CapacityBuffers::compute(
-        u64::from(geometry.hidden),
-        u64::from(spark_width),
-        u64::from(geometry.experts),
-        u64::from(geometry.topk),
-        u64::from(capacity),
-        spark_exl3_route_block(capacity),
-        SM121_EXL3_AOT_MAX_SMS,
-        2,
-    )
-}
-
-/// Exact direct-owner buffer breakdown for one SM120 RTX NemoChonk capacity specialization.
-pub fn rtx_exl3_capacity_buffers(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    capacity: u32,
-    recipe: Exl3Recipe,
-) -> Result<UngatedExl3CapacityBuffers> {
-    let geometry = crate::placement::families::nemochonk::geometry(cfg);
-    UngatedExl3CapacityBuffers::compute(
-        u64::from(geometry.hidden),
-        expert_width,
-        u64::from(geometry.experts),
-        u64::from(geometry.topk),
-        u64::from(capacity),
-        rtx_exl3_route_block(capacity, recipe),
-        SM120_EXL3_AOT_MAX_SMS,
-        4,
-    )
 }
 
 /// Exact `Exl3WorkspaceLayout::from_manifests_with_align(..., Standard).bytes()` across
@@ -1179,7 +1108,7 @@ fn ungated_exl3_scratch_bytes(
         cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES.max(EXL3_MIN_OWNER_BYTES);
     let guard_bytes = match recipe {
         Exl3Recipe::Slots => cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES as u64,
-        _ => 0,
+        Exl3Recipe::TwoTier => 0,
     };
 
     let mut shared = [0u64; 11];
@@ -1235,25 +1164,7 @@ pub fn rtx_exl3_workspace_parts_for_backend(
     max_rows: u64,
     backend: &super::weights::RoutedBackend,
 ) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_for_backend_with_decode(
-        cfg,
-        expert_width,
-        max_rows,
-        backend,
-        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-    )
-}
-
-/// [`rtx_exl3_workspace_parts_for_backend`] with an explicit routed decode policy
-/// (`Exact` 16-bit decode ladder vs `Int8` `m{1,16,64}-a8-decode` ladder).
-pub fn rtx_exl3_workspace_parts_for_backend_with_decode(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    max_rows: u64,
-    backend: &super::weights::RoutedBackend,
-    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
-) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::of(backend), decode)
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, max_rows, Exl3Recipe::of(backend)?)
 }
 
 fn rtx_exl3_workspace_parts_with_recipe(
@@ -1261,14 +1172,11 @@ fn rtx_exl3_workspace_parts_with_recipe(
     expert_width: u64,
     max_rows: u64,
     recipe: Exl3Recipe,
-    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
 ) -> Result<RtxExpertWorkspace> {
-    use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let rows = usize::try_from(max_rows.max(1)).context("RTX EXL3 max_rows overflows usize")?;
-    let programs = RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false };
-    let capacities = programs.capacities(policy, rows)?;
+    let capacities = fitq_decode::RoutedPrograms::from(fitq_decode::Policy::Exact).capacities(policy, rows)?;
     let scratch = ungated_exl3_scratch_bytes(
         cfg,
         expert_width,
@@ -1286,34 +1194,6 @@ fn rtx_exl3_workspace_parts_with_recipe(
     Ok(RtxExpertWorkspace { scratch, output })
 }
 
-/// Offline SM120 RTX EXL3/FITQ routed-expert workspace `(scratch, output)` parts (FITQ Q
-/// cooperative coordinator policy; byte-identical to warp-specialized coordinator packages
-/// at all decode capacities `<= 128` and prefill capacities `>= 2048`).
-pub fn rtx_exl3_workspace_parts(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    max_rows: u64,
-) -> Result<RtxExpertWorkspace> {
-    rtx_exl3_workspace_parts_with_recipe(
-        cfg,
-        expert_width,
-        max_rows,
-        Exl3Recipe::CooperativeOnly,
-        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-    )
-}
-
-/// Offline RTX EXL3/FITQ routed-expert workspace total (`scratch + output`) when
-/// `s.rtx_expert_workspace` is not overridden by an installed package manifest
-/// (matches `Exl3Tp2::whole_workspace_bytes` / `Exl3Tp2::allocation_sizes_for_selection_aligned`).
-pub fn rtx_exl3_workspace(
-    cfg: &NemoChonkConfig,
-    expert_width: u64,
-    max_rows: u64,
-) -> Result<u64> {
-    rtx_exl3_workspace_parts(cfg, expert_width, max_rows)?.total()
-}
-
 /// Offline MTP EXL3/FITQ expert workspace `(scratch, output)` parts on the head GPU
 /// (whole `rtx-tp1` expert width, sized for `decode_rows` — matching
 /// `MtpExpertsBackend::plan_fitq2_workspace` byte-for-byte) for a package of `tiers`.
@@ -1322,29 +1202,9 @@ pub fn mtp_exl3_workspace_parts(
     tiers: &[usize],
     decode_rows: u64,
 ) -> Result<RtxExpertWorkspace> {
-    mtp_exl3_workspace_parts_for_decode(
-        cfg,
-        tiers,
-        decode_rows,
-        cuteafd_loader_placement::plan::fitq_prefill::Policy::Exact,
-    )
-}
-
-/// [`mtp_exl3_workspace_parts`] with an explicit routed decode policy (`Exact` vs `Int8`).
-pub fn mtp_exl3_workspace_parts_for_decode(
-    cfg: &NemoChonkConfig,
-    tiers: &[usize],
-    decode_rows: u64,
-    decode: cuteafd_loader_placement::plan::fitq_prefill::Policy,
-) -> Result<RtxExpertWorkspace> {
     let expert_width =
         u64::try_from(cfg.moe.expert_hidden_dim).context("expert_hidden_dim overflows u64")?;
-    let recipe = if Exl3Recipe::slot_menu(tiers) {
-        Exl3Recipe::Slots
-    } else {
-        Exl3Recipe::CooperativeOnly
-    };
-    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, decode_rows, recipe, decode)
+    rtx_exl3_workspace_parts_with_recipe(cfg, expert_width, decode_rows, Exl3Recipe::of_tiers(tiers))
 }
 
 /// Derive exact package-backed SM120 RTX (or MTP `rtx_gpus = 1`) FITQ 2.0 workspace
@@ -1364,34 +1224,6 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed(
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     manifest: Option<&std::path::Path>,
 ) -> Result<Option<RtxExpertWorkspace>> {
-    rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
-        cfg,
-        codebook,
-        tiers,
-        rtx_gpus,
-        max_rows,
-        requested,
-        cuteafd_loader_placement::plan::fitq_decode::Decode::EXACT,
-        a8_block,
-        manifest,
-    )
-}
-
-/// [`rtx_exl3_workspace_from_fitq2_if_installed`] under an explicit `EXL3_DECODE` selection:
-/// routed INT8 decode sizes the installed `m{1,16,64}-a8-decode` siblings plus any prefill
-/// capacities above 128 rows.
-#[allow(clippy::too_many_arguments)]
-pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
-    cfg: &NemoChonkConfig,
-    codebook: cuteafd_loader_io::Exl3Codebook,
-    tiers: &[usize],
-    rtx_gpus: usize,
-    max_rows: u64,
-    requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
-    fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
-    a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
-    manifest: Option<&std::path::Path>,
-) -> Result<Option<RtxExpertWorkspace>> {
     use cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms;
     ensure!(
         matches!(rtx_gpus, 1 | 2) && cfg.moe.expert_hidden_dim % rtx_gpus == 0,
@@ -1405,19 +1237,6 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
     let policy = crate::placement::families::nemochonk::check_fitq2_prefill(
         requested, &routed, a8_block,
     )?;
-    if fitq_decode.routed == cuteafd_loader_placement::plan::fitq_decode::Policy::Int8 {
-        crate::placement::families::nemochonk::check_fitq2_decode(
-            fitq_decode.into(),
-            std::path::Path::new("nemochonk"),
-            &routed,
-            codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
-            tiers.len() > 2,
-            None,
-            a8_block,
-            cuteafd_loader_placement::plan::fitq_decode::MAX_ROWS as usize,
-            0,
-        )?;
-    }
     let Some(family) = crate::plan::families::nemochonk::exl3_package_family(cfg) else {
         return Ok(None);
     };
@@ -1430,13 +1249,10 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
     if !layout_dir.is_dir() {
         return Ok(None);
     }
-    if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
-        super::fitq2::reject_fitq2_segments_directory(&layout_dir)?;
-    }
     let geom = crate::placement::families::nemochonk::geometry(cfg);
     let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(geom);
     let rows = usize::try_from(max_rows.max(1)).context("RTX FITQ 2.0 max_rows overflows usize")?;
-    let programs = RoutedPrograms { prefill: policy, decode: fitq_decode.routed, c6_decode: false };
+    let programs = RoutedPrograms { prefill: policy, decode: fitq_decode::Policy::Exact, c6_decode: false };
     let caps = programs.capacities(row_policy, rows)?;
     let width = cfg.moe.expert_hidden_dim / rtx_gpus;
     let mut tile_order = None;
@@ -1455,7 +1271,7 @@ pub fn rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
                 Some([12, 0]),
                 a8_block,
                 requested,
-                fitq_decode,
+                fitq_decode::Decode::EXACT,
                 Some(cap),
             )
             .with_context(|| format!("verifying {}", path.display()))?;
@@ -1661,7 +1477,6 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     executions: &cuteafd_core::SparkExecutions,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request,
     decode: fitq_decode::Decode,
-    active_mtp_tiers: Option<&[usize]>,
     a8_block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
     manifest: Option<&std::path::Path>,
 ) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
@@ -1677,8 +1492,8 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     if decode.routed == fitq_decode::Policy::Int8 {
         crate::placement::families::nemochonk::check_fitq2_decode(
             decode.into(), std::path::Path::new("nemochonk"), &routed,
-            codebook == cuteafd_loader_io::Exl3Codebook::FitqF32, false,
-            active_mtp_tiers, a8_block, executions.decode.iter().map(|lane| lane.capacity).max().unwrap_or(1) as usize,
+            codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
+            a8_block, executions.decode.iter().map(|lane| lane.capacity).max().unwrap_or(1) as usize,
             sparks,
         )?;
     }
@@ -1723,9 +1538,6 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
             "NemoChonk partial SM121 FITQ 2.0 package: missing {}",
             layout_dir.display()
         );
-        if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
-            super::fitq2::reject_fitq2_segments_directory(&layout_dir)?;
-        }
         let width = u32::try_from(
             *recipe
                 .stored_widths
@@ -1808,7 +1620,7 @@ pub fn spark_exl3_workspace(
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     let programs = fitq_decode::RoutedPrograms { decode, ..fitq_decode::Policy::Exact.into() };
     programs.check_spark_executions(executions)?;
-    let recipe = Exl3Recipe::of(backend);
+    let recipe = Exl3Recipe::of(backend)?;
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let width = u64::from(spark_width);

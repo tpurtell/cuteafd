@@ -92,7 +92,7 @@ def test_dense_union_and_package_owners():
     assert {"mul1", "mcg", "fitq_q4k6"} <= nemo_shared
     assert not dense.shared_codebooks([f for f in families if f != "nemochonk"]).get(("hy4f_gate_dsa_tp2", 6))
     assigned = {j[0]: catalog.package_owner(j) for j in JOBS["all"][1:]}
-    packages = {"exl3/exl3-qwen4moe-" + suffix for suffix in ("k45-mul1", "k4q4k6-fitq", "kfq2fq3-fitq")}
+    packages = {"exl3/exl3-qwen4moe-k45-mul1"}
     hy4f = [name for name in assigned if name.startswith("exl3/exl3-hy4f-") and name.endswith("-fitq")]
     assert [assigned[name] for name in hy4f] == ["hy4"]  # slot class X (#1187)
     # GLM-5.4's experts: slot classes M (3 bits) and H (4 bits).
@@ -101,11 +101,16 @@ def test_dense_union_and_package_owners():
     # Ling-3.3's: slot classes M (2 bits) and H (4 bits), a package for each activation class.
     ling = [name for name in assigned if name.startswith("exl3/exl3-ling33_")]
     assert [assigned[name] for name in ling] == ["ling33"] * 4
-    slots = hy4f + glm + ling
+    # Qwen4 MoE's: slot classes M (its fq2+fq3 checkpoint) and H (fq4+fq6); GLM Flash's: class H.
+    qwen = [name for name in assigned if name.startswith("exl3/exl3-qwen4moe-kfq0p5")]
+    glmf = [name for name in assigned if name.startswith("exl3/exl3-glmf-kfq0p5")]
+    assert [assigned[name] for name in qwen] == ["qwen", "qwen"]
+    assert len(glmf) == 1
+    slots = hy4f + glm + ling + qwen + glmf
     ling_fp8 = {"fp8/fp8-ling33", "fp8/fp8-ling33_post10"}
     assert {name: assigned[name] for name in ling_fp8} == dict.fromkeys(ling_fp8, "ling33")
-    assert len(assigned) == 30 + len(packages) + len(slots) + len(ling_fp8)
-    assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys(packages, "qwen")
+    assert len(assigned) == 29 + len(packages) + len(slots) + len(ling_fp8)
+    assert {k: v for k, v in assigned.items() if "exl3-qwen4moe-" in k} == dict.fromkeys([*packages, *qwen], "qwen")
     assert assigned["fp8/fp8-nemochonk_nano"] == "nemochonk"
     assert assigned["exl3/exl3-v41-k2p53-mul1"] == "v41"
     assert assigned["exl3/exl3-v41_dspark-k34-mul1"] == "v41"
@@ -1918,8 +1923,8 @@ def test_grouped_package_options_reject_invalid_arguments(args):
 SLOT_L_BITS = "20050,20075,20100,20125,20150,20175,2020,10325"
 
 
-@pytest.mark.parametrize("geometry,bits", [("qwen4moe", "10345,1035"), ("hy4f", "2020,2030"), ("nemochonk_nano", SLOT_L_BITS)])
-def test_fitq_int8_decode_rejects_unsupported_pairs_before_export(tmp_path, monkeypatch, geometry, bits):
+@pytest.mark.parametrize("geometry,bits", [("nemochonk_nano", SLOT_L_BITS), ("nemochonk_flash", SLOT_L_BITS)])
+def test_fitq_int8_decode_rejects_unsupported_packages_before_export(tmp_path, monkeypatch, geometry, bits):
     from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3
 
@@ -1980,48 +1985,6 @@ def test_grouped_exl3_matches_all_placement_constructions(tmp_path, monkeypatch)
             actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
                 [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
         assert actual == baseline, name
-    # #1114: FITQ 2.0 native Q pairs agree between native_packages and compare-sm-exports
-    # (WS prefill on Qwen4/GLM Flash, cooperative-only on ungated NemoChonk).
-    for geom, ws_prefill in (("qwen4moe", True), ("glmf", True), ("nemochonk_nano", False), ("nemochonk_flash", False)):
-        extra = ["--role", "coordinator", "--geometry", geom, "--capacities", "128,256,1024,4096",
-                 "--bits", "10325,10235", "--codebook", "fitq"]
-        baseline = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
-        args = dict(zip(extra[::2], extra[1::2], strict=True))
-        actual = []
-        for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(
-                package, geom, args):
-            assert options.pop("compile_only") is True
-            if rows > 128:
-                assert bool(options.get("warp_specialized")) is ws_prefill, (geom, rows, options)
-            actual.append((f"{profile}/m{rows}{suffix}", json.dumps(
-                [width, experts, rows, topk, dtype, list(bits), options], sort_keys=True)))
-        assert actual == baseline, geom
-
-
-@pytest.mark.parametrize("geometry", ["nemochonk_nano", "nemochonk_flash", "qwen4moe"])
-def test_grouped_fitq_q_a8_matches_shipped_activation_and_routing(tmp_path, monkeypatch, geometry):
-    from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
-    from scripts.tests.test_compare_sm_exports import _recorded_exl3, _shipped_exl3
-
-    package = _module("grouped_fitq_q_a8", "python/tools/aot/package_exl3_aot.py")
-    extra = ["--role", "coordinator", "--geometry", geometry, "--capacities", "128,256",
-             "--bits", "2020,2030", "--codebook", "fitq", "--fitq-q-a8"]
-    args = package_options({"exporter": "package_exl3_aot.py", "args": extra})
-    grouped = []
-    for profile, rows, suffix, width, experts, topk, dtype, bits, options in exl3_variants(package, geometry, args):
-        if suffix != "-a8":
-            continue
-        assert rows == 256 and options.pop("compile_only") is True
-        if geometry == "qwen4moe":
-            assert "activation" not in options and "routing" not in options
-        else:
-            assert options["activation"] == "clamped_relu2" and options["routing"] == "packed"
-        grouped.append(json.dumps([width, experts, rows, topk, dtype, list(bits), options], sort_keys=True))
-    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
-    shipped = _shipped_exl3(monkeypatch, package, extra, tmp_path)
-    assert grouped
-    assert sorted(grouped) == sorted(spec for name, spec in recorded if name.endswith("-a8"))
-    assert sorted(grouped) == sorted(spec for spec in shipped if json.loads(spec)[-1].get("activations") == "a8")
 
 
 def test_pinned_miss_cannot_install_a_different_group(tmp_path, pair):

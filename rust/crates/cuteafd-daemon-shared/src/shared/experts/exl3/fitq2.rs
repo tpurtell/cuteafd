@@ -7,11 +7,11 @@
 //! Supports:
 //! - Both gated (`plan.gated == true`: Qwen4 MoE, GLM Flash, etc.) and ungated
 //!   (`plan.gated == false`: NemoChonk Nano/Flash `clamped_relu2`) routed layers.
-//! - Every validated FITQ 2.0 packed tier marker (`fq0p5..fq6`, flat or paired).
+//! - Every validated FITQ 2.0 packed code (`fq0p5..fq6`), 1 to 4 of them per layer.
 //! - Both [`V41Exl3Layer::Backbone`] trunk layers and [`V41Exl3Layer::Dspark`]
 //!   MTP/draft stages.
-//! - Both [`ExpertTileOrder::InputMajor`] (`"option_c_input_major"`) and
-//!   [`ExpertTileOrder::N64Major`] (`"option_c_n64_major"`) Option-C layouts.
+//! - Both `ExpertTileOrder::InputMajor` (`"option_c_input_major"`) and
+//!   `ExpertTileOrder::N64Major` (`"option_c_n64_major"`) Option-C layouts.
 use super::{ArenaOwner, Exl3Weights, ExpertLoadBudget, V41Exl3Layer, V41Exl3Residency, WeightBuffer};
 use crate::shared::{
     experts::weight_layout,
@@ -32,32 +32,12 @@ use cuteafd_loader_io::{
 };
 use cuteafd_loader_placement::{
     V41Exl3ResidentBuffer,
-    formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, RoutedLayerStaging, fitq2_slot_tiers},
+    formats::fitq2::{Fitq2RoutedAbi, RoutedLayerStaging, fitq2_slot_tiers},
     plan::checkpoint::CheckpointView,
 };
 use std::collections::BTreeSet;
 
 pub use cuteafd_loader_placement::formats::fitq2::routed_layout_name;
-
-/// Refuse INT8 decode of codes that no pair program has, on both sides of the Spark selection: the whole backbone, and
-/// the empty sibling tier that a paired plan can hold beside the checkpoint's records.
-///
-/// A slot package's programs name the codes they decode, fq5 and fq5p5 with class X's (#1246). So the installed exports
-/// answer for them: `RoutedPrograms::check_codes` asks them wherever a rank's programs are read.
-pub(crate) fn check_spark_decode_tiers(
-    abi: Fitq2RoutedAbi,
-    view: &CheckpointView,
-    programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
-    package_tiers: impl IntoIterator<Item = usize>,
-) -> Result<()> {
-    if !programs.decode.routed() || !abi.is_paired() {
-        return Ok(());
-    }
-    let mut tiers: BTreeSet<_> = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?
-        .into_values().flatten().collect();
-    tiers.extend(package_tiers);
-    programs.check_decode_tiers(&tiers.into_iter().collect::<Vec<_>>())
-}
 
 fn strip_routed_module_suffix(prefix: &str) -> &str {
     for suffix in [".mlp", ".ffn", ".block_sparse_moe"] {
@@ -299,8 +279,8 @@ pub fn residency_for_fitq2_layer(
 
     let expected_resident = if let Some(selected) = &plan.resident_experts {
         ensure!(
-            plan.abi == Fitq2RoutedAbi::Slots && !plan.spark,
-            "{}: partial-residency FITQ 2.0 layer requires coordinator slot ABI",
+            !plan.spark,
+            "{}: a partial-residency FITQ 2.0 layer is a coordinator's",
             plan.layer_prefix
         );
         ensure!(
@@ -347,34 +327,26 @@ pub fn residency_for_fitq2_layer(
         plan.layer_prefix
     );
 
-    // The legacy path strides descriptors and rotations by E x T; the slot ABI by E, with every
-    // slot a distinct resident code (DESIGN-1053 1.4(i)).
-    let copies = match plan.abi {
-        Fitq2RoutedAbi::Paired => plan.tiers.len(),
-        Fitq2RoutedAbi::Slots => {
-            let markers = plan.tiers.iter().map(|t| t.marker as usize).collect::<BTreeSet<_>>();
-            ensure!(
-                fitq2_slot_tiers(&markers)?.iter().copied().eq(plan.tiers.iter().map(|t| t.marker as usize))
-                    && plan.tiers.iter().all(|t| t.gate_count + t.up_count + t.down_count > 0),
-                "{}: FITQ 2.0 slot layer tiers must be distinct resident codes in ascending tile bytes",
-                plan.layer_prefix
-            );
-            1
-        }
-    };
+    // The slot ABI strides descriptors and rotations by E, with every slot a distinct resident code
+    // (DESIGN-1053 1.4(i)).
+    let markers = plan.tiers.iter().map(|t| t.marker as usize).collect::<BTreeSet<_>>();
+    ensure!(
+        fitq2_slot_tiers(&markers)?.iter().copied().eq(plan.tiers.iter().map(|t| t.marker as usize))
+            && plan.tiers.iter().all(|t| t.gate_count + t.up_count + t.down_count > 0),
+        "{}: FITQ 2.0 slot layer tiers must be distinct resident codes in ascending tile bytes",
+        plan.layer_prefix
+    );
     let expected_descriptor_words = 3usize
         .checked_mul(plan.experts)
-        .and_then(|n| n.checked_mul(copies))
         .context("FITQ 2.0 descriptor extent overflow")?;
     ensure!(
         plan.descriptor_map.len() == expected_descriptor_words
             && plan.global_to_combined.len() == plan.experts
             && plan.dummy_scales.len() == 1
             && plan.unit_scales.len() == plan.experts,
-        "{}: FITQ 2.0 descriptor/scale table lengths disagree with {} experts x {} tiers",
+        "{}: FITQ 2.0 descriptor/scale table lengths disagree with {} experts",
         plan.layer_prefix,
-        plan.experts,
-        plan.tiers.len()
+        plan.experts
     );
 
     let mut buffers = plan
@@ -407,7 +379,7 @@ pub fn residency_for_fitq2_layer(
         ergo_unit_major: false,
         ling_slice: None,
         ergo_spark_grouped: false,
-        fitq2_abi: plan.abi,
+        fitq2_abi: Fitq2RoutedAbi::Slots,
         partial_residency: plan.is_partial_residency(),
         resident_bitset: plan.is_partial_residency().then(|| plan.resident_bitset()),
         intermediate_start: plan.intermediate_start,
@@ -737,7 +709,7 @@ mod tests {
         },
     };
     use cuteafd_loader_placement::{
-        formats::fitq2::plan_routed_layer_staging,
+        formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging},
         plan::checkpoint::{CheckpointView, CoreView},
     };
 
@@ -811,7 +783,7 @@ mod tests {
             lin("layers.3.experts.0.down_proj.weight", 3, "down", [256, 256], "fq2p5", "L3.e0.d", 0),
             lin("layers.3.experts.1.up_proj.weight", 3, "up", [256, 256], "fq3p5", "L3.in", 0),
             lin("layers.3.experts.1.down_proj.weight", 3, "down", [256, 256], "fq3p5", "L3.e1.d", 0),
-            // L4: Flat gated all-fq6 (tier 0 empty, tier 1 populated)
+            // L4: Flat gated all-fq6
             lin("model.layers.4.mlp.experts.0.gate_proj.weight", 4, "gate", [256, 256], "fq6", "L4.in", 0),
             lin("model.layers.4.mlp.experts.0.up_proj.weight", 4, "up", [256, 256], "fq6", "L4.in", 0),
             lin("model.layers.4.mlp.experts.0.down_proj.weight", 4, "down", [256, 256], "fq6", "L4.e0.d", 0),
@@ -889,11 +861,11 @@ mod tests {
             assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(4), &nemo).is_err());
             assert!(residency_for_fitq2_layer(V41Exl3Layer::Dspark(1), &mtp).is_err());
 
-            // Flat gated fq6 (empty tier 0 guard)
+            // Flat gated fq6: its one code is its one tier.
             let flat6 = plan_routed_layer_staging(&view, "model.layers.4.mlp", 1, 0, false, false, tile_order)?;
             let r_flat6 = residency_for_fitq2_layer(V41Exl3Layer::Backbone(4), &flat6)?;
-            assert_eq!(r_flat6.tiers, [4, FITQ_Q4K6]);
-            assert_eq!(r_flat6.projection_counts, vec![[0, 0, 0], [1, 1, 1]]);
+            assert_eq!(r_flat6.tiers, [FITQ_Q4K6]);
+            assert_eq!(r_flat6.projection_counts, vec![[1, 1, 1]]);
 
             // Low-bit fq1 + fq6: codes below 2 bits are Q codes with the 16-byte unit header
             // (SparkInfer `fitq_q_default_unit`, #1052), so tier 0 carries fp32(unit) / 2.

@@ -4,14 +4,13 @@ use crate::shared::prefill_pipeline::{prefill_schedule, Step, Unit};
 use cuteafd_loader_glm54::families::glm54::{routed::{onboard_order, package_name, RoutedRequest}, testing, Catalog};
 use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
 use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms};
+use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, SlotPrograms};
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-fn class(routed: Fitq2RoutedPrograms) -> SlotClass {
-    let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("GLM-5.4 has slot programs only") };
-    slots.class
+fn class(routed: SlotPrograms) -> SlotClass {
+    routed.class
 }
 
 struct Package { dir: tempfile::TempDir, view: CheckpointView, catalog: Catalog, plan: LayerPlan }

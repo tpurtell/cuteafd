@@ -173,28 +173,12 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     let table_bytes = cuteafd_loader_glm5_flash::families::glm5_flash::resident::embedding_bytes(&headers, cfg)?;
     let inventory = CoreInventory::for_decode(cfg, &headers, decode.core)?;
     inventory.check_decode_body(decode.core)?;
-    #[cfg(any(test, feature = "dev-glmf-fitq2"))]
-    let whole_draft = whole_draft || args.nextn.is_some();
     let draft_home = whole_draft.then_some(0);
 
     let push_mode = process.push_required.then_some(input.attention.mode);
     let price = push_mode.map(|_| push::group::Price::new(view, &process.encoders)).transpose()?;
-    #[cfg(any(test, feature = "dev-glmf-fitq2"))]
-    ensure!(push_mode.is_none() || args.nextn.is_none(), "GLM Flash FITQ push loading does not take the bundled NextN drafter");
     let (admitted, plans, workers) = if world == 0 {
         let local = |process: ProcessOwners| -> Result<_> {
-            #[cfg(any(test, feature = "dev-glmf-fitq2"))]
-            if let Some(nextn) = args.nextn {
-                use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
-                let mut process = process;
-                mtp::qualification::charge(args.native_lib.parent().context("missing kit")?, &mut process, cfg, nextn)?;
-                let rtx = local_rtx(view, &input, &devices, &package, policy)?;
-                let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
-                ensure!(nextn.decode.for_a8_block(draft.a8_block())? == nextn.decode);
-                tracing::info!(draft_bytes = draft.layout().bytes(), execution = ?nextn.bytes,
-                    embedding = %embedding_home(&admitted.placement), "NextN admitted");
-                return Ok((admitted, plans));
-            }
             if let Some(price) = &price {
                 use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_push;
                 let rtx = local_rtx(view, &input, &devices, &package, policy)?;
@@ -391,10 +375,6 @@ impl Pending<'_> {
             None => mount_selected(view, admitted, devices, Some(&package), &plans)?,
         };
         let placement = &admitted.placement;
-        ensure!(
-            target.iter().all(|rank| rank.mtp_routed.is_none()),
-            "unexpected FITQ MTP rank"
-        );
         let has_rtx = !admitted.working.rtx_layers.is_empty()
             || admitted
                 .static_expert_cache
@@ -586,21 +566,23 @@ fn layers<'a>(
 #[test]
 fn glmf_fitq2_target_activation_blocks() -> Result<()> {
     use super::super::draft_cli_tests::parse;
-    use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_decode, write_rtx_package};
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode};
     use cuteafd_loader_glm5_flash::placement::families::glm5_flash::fixture::inputs;
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     use cuteafd_loader_placement::{
-        formats::fitq2::ExpertTileOrder, placement::inventory, plan::checkpoint::CoreView,
+        formats::fitq2::ExpertTileOrder, placement::inventory, plan::{checkpoint::CoreView, fitq_prefill::Policy},
     };
 
     let dir = tempfile::tempdir()?;
     super::admission_tests::checkpoint(dir.path())?;
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let kit = tempfile::tempdir()?;
-    let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name(geometry.family().unwrap(), &FITQ_FQ_TIERS);
+    // The checkpoint's fq2 and fq3 experts take the class M package.
+    let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name(geometry.family().unwrap(), SlotClass::M.menu());
     let package = kit.path().join("exl3").join(name).join("rtx-tp2");
-    write_rtx_package(&package, geometry, 2, FITQ_FQ_TIERS, ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
-    write_rtx_decode(&package)?;
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(256)?;
+    write_rtx_slot_package(&package, geometry, 2, SlotClass::M, ExpertTileOrder::InputMajor, [12, 0], "fp32", &capacities, true, true)?;
+    write_slot_a8_decode(&package, geometry, 2, [SlotClass::M; 2], ExpertTileOrder::InputMajor, false)?;
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::set_activation_block;
     for (block, allowed) in [
         (None, true), (Some(128.into()), true),
@@ -677,12 +659,12 @@ fn glmf_fitq2_target_activation_blocks() -> Result<()> {
 #[test]
 fn glmf_fitq2_slot_prefill_obeys_both_homes_and_decode_rows() -> Result<()> {
     use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q4K6, fitq2::{A8Block, slots::SlotPrograms}};
-    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+    use cuteafd_loader_placement::plan::fitq_prefill::Policy;
     use super::super::draft_cli_tests::parse;
     for ships in [true, false] {
         let routing = Routing {
             block: A8Block::Block(128),
-            programs: Fitq2RoutedPrograms::Slots(SlotPrograms::for_codes([FITQ_Q4K6], true)?),
+            programs: SlotPrograms::for_codes([FITQ_Q4K6], true)?,
             rtx_a8: Some(true),
             spark_a8: Some(ships),
         };

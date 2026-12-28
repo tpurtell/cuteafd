@@ -38,7 +38,7 @@ pub use families::deepseek_v41::v41_config::{
     V41TextConfig, V41VisionConfig,
 };
 pub use families::deepseek_v41::v41_exl3::{
-    fitq_decoder_pair, V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection, V41Exl3ProjectionKind,
+    V41Exl3Manifest, V41Exl3Naming, V41Exl3Projection, V41Exl3ProjectionKind,
 };
 pub use families::deepseek_v41::v41_exl3_residency::{
     ExpertOutputNormDescriptor, V41Exl3Layer, V41Exl3Load, V41Exl3Residency,

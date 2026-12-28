@@ -112,6 +112,15 @@ impl ServingCell<'_> {
         if self.vision {
             wanted.push(Measurement::Vision);
         }
-        unmeasured("nemochonk", &self.settings(), &wanted, MEASURED)
+        let mut warnings = unmeasured("nemochonk", &self.settings(), &wanted, MEASURED);
+        if self.fitq_decode.routed == fitq_decode::Policy::Int8 {
+            warnings.push(UnqualifiedWorkWarning::new(
+                "fitq2_slot_int8_decode",
+                "nemochonk",
+                format!("{}xRTX+{}xSpark/decode-rows={}", self.rtx, self.sparks, self.decode_rows),
+                "the FITQ 2.0 slot INT8 decode kernel has not run NemoChonk's routed experts on Sparks",
+            ));
+        }
+        warnings
     }
 }

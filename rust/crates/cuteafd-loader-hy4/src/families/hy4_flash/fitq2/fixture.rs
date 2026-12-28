@@ -5,7 +5,7 @@ use cuteafd_ffi::dense_trellis::{fitq_a8_decode_core_scratch_bytes, fitq_a8_deco
 use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, FITQ2_CODE_LADDER};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
-use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
+use cuteafd_loader_plan::plan::fitq_bank::offline_capacity_manifest;
 use serde_json::{json, Value};
 
 use super::*;
@@ -332,8 +332,6 @@ pub struct RecordedExports {
 
 #[derive(serde::Deserialize)]
 pub struct RecordedExport {
-    /// `slots`, or a two-code package: `pair`, and `k4` for `[4, q4k6]`.
-    pub package: String,
     pub spark: bool,
     pub width: usize,
     pub capacity: u32,
@@ -350,7 +348,7 @@ pub fn recorded_exports() -> RecordedExports {
 
 /// Install the programs of `routed` for `cards` and for every rank of `sparks`, with the recorded buffers. Returns the
 /// path of `PROGRAMS.json`, which is empty: only the experts' package is written.
-pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], sparks: &[usize]) -> std::path::PathBuf {
+pub fn write_programs(dir: &Path, routed: SlotPrograms, cards: &[usize], sparks: &[usize]) -> std::path::PathBuf {
     let programs = dir.join("PROGRAMS.json");
     std::fs::write(&programs, b"{\"programs\":[]}").unwrap();
     let package = dir.join("exl3").join(routed::package_name(routed));
@@ -371,8 +369,8 @@ pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], 
 }
 
 /// The record of one export, or `None` where the exporter makes none.
-fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32, kernel: SlotKernel) -> Option<Value> {
-    assert!(matches!(routed, Fitq2RoutedPrograms::Slots(_)), "Hy4-flash has slot programs only");
+fn export(routed: SlotPrograms, width: usize, spark: bool, capacity: u32, kernel: SlotKernel) -> Option<Value> {
+    assert!(matches!(routed, _), "Hy4-flash has slot programs only");
     let c6 = kernel == SlotKernel::C6Decode;
     if kernel.prefill() != (capacity > 128) || c6 && (spark || capacity > 80) { return None; }
     static RECORDED: std::sync::OnceLock<RecordedExports> = std::sync::OnceLock::new();
@@ -382,13 +380,13 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
     let dtype = |name: &str| if name.contains("scratch") { "torch.float32" } else { "torch.float16" };
     let buffers = if a8_decode {
         // The buffers of the 16-bit decode, which the recipe gives for every recorded capacity.
-        let mut buffers = offline_capacity_manifest(routed::GEOMETRY, OfflineRecipe::Slots { spark }, width, 512, capacity, false)
+        let mut buffers = offline_capacity_manifest(routed::GEOMETRY, spark, width, 512, capacity, false)
             ["buffers"].take();
         for (name, buffer) in buffers.as_object_mut().unwrap() { buffer["dtype"] = dtype(name).into(); }
         buffers
     } else {
-        let row = recorded.programs.iter().find(|row| (row.package.as_str(), row.spark, row.width, row.capacity, row.path.as_str())
-            == ("slots", spark, width, capacity, kernel.path()))?;
+        let row = recorded.programs.iter().find(|row| (row.spark, row.width, row.capacity, row.path.as_str())
+            == (spark, width, capacity, kernel.path()))?;
         recorded.buffers.iter().zip(&row.bytes).map(|(name, bytes)| {
             (name.clone(), json!({"bytes":bytes,"dtype":dtype(name),
                 "allocation":if row.aliased.contains(name) { "rotation_gate" } else { name }, "zero_on_create":name == "workspace"}))
@@ -397,7 +395,7 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
     let mut manifest = json!({
         "capacity":capacity, "hidden":1536, "intermediate":width, "experts":512, "top_k":16, "swiglu_limit":10.0,
         "compute":[12, u8::from(spark)], "sms":if spark { 48 } else { 188 }, "output_dtype":if spark { "bf16" } else { "fp32" },
-        "codebook":"fitq", "fitq_abi":1, "fitq2_routed_layout":"option_c_input_major", "bits":routed.bits(),
+        "codebook":"fitq", "fitq_abi":1, "fitq2_routed_layout":"option_c_input_major", "bits":routed.class.menu(),
         "decode_capacity":capacity <= 128, "direct":false, "trellis_lut":{"bytes":4096}, "buffers":buffers
     });
     if kernel.a8() {
@@ -405,14 +403,12 @@ fn export(routed: Fitq2RoutedPrograms, width: usize, spark: bool, capacity: u32,
         if a8_decode { manifest["a8_decode"] = true.into(); }
         else { manifest["fitq_ws_a8"] = json!({"shared_fc1_rotation":spark}); }
     }
-    if let Fitq2RoutedPrograms::Slots(SlotPrograms { class, .. }) = routed {
-        // The INT8 decode of a class H package is class X's.
-        let class = if a8_decode && class == SlotClass::H { SlotClass::X } else { class };
-        manifest["native_info_version"] = cuteafd_ffi::SLOT_NATIVE_INFO_VERSION.into();
-        manifest["fitq2_slots"] = json!({"abi_version":1, "slot_count":4, "slot_class":class.name(), "menu":kernel.menu(class),
-            "fitq_code_menu":kernel.menu_mask(class), "tile_order":"input_major", "path":kernel.path()});
-        if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = name.into(); }
-    }
+    // The INT8 decode of a class H package is class X's.
+    let class = if a8_decode && routed.class == SlotClass::H { SlotClass::X } else { routed.class };
+    manifest["native_info_version"] = cuteafd_ffi::SLOT_NATIVE_INFO_VERSION.into();
+    manifest["fitq2_slots"] = json!({"abi_version":1, "slot_count":4, "slot_class":class.name(), "menu":kernel.menu(class),
+        "fitq_code_menu":kernel.menu_mask(class), "tile_order":"input_major", "path":kernel.path()});
+    if let Some(name) = kernel.kernel() { manifest["fitq2_slots"]["kernel"] = name.into(); }
     Some(manifest)
 }
 

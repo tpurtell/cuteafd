@@ -758,8 +758,7 @@ mod tests {
             rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, write_slot_programs}}, memory::{device::Device, TEST}};
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
         use cuteafd_loader_glm54::families::glm54::{live, routed::{self, RoutedBank, RoutedRequest, GEOMETRY, PROGRAMS}, testing, Catalog};
-        use cuteafd_loader_placement::{formats::fitq2::Fitq2RoutedPrograms, plan::{checkpoint::{CheckpointView, CoreView},
-            fitq_decode, fitq_prefill}, V41Exl3Layer};
+        use cuteafd_loader_placement::{plan::{checkpoint::{CheckpointView, CoreView}, fitq_decode, fitq_prefill}, V41Exl3Layer};
         const CHILD: &str = "CUTEAFD_LOCAL_OUTPUT_CHILD";
         const HIDDEN: usize = GEOMETRY.hidden as usize;
         // The expert geometry holds for a whole process.
@@ -781,15 +780,14 @@ mod tests {
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Catalog::open(&view)?;
         let routed_programs = catalog.routed_programs(&view)?;
-        let Fitq2RoutedPrograms::Slots(slots) = routed_programs else { anyhow::bail!("expected slot programs") };
         let programs = testing::write_programs(dir.path(), routed_programs, &[1], &[]);
         let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &programs, cards: 1, sparks: 0, rows: 4096,
             decode_rows: 64, prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
         let layout = dir.path().join("exl3").join(routed::package_name(routed_programs)).join("rtx-tp1");
-        write_slot_programs(&layout, GEOMETRY, 1, slots.class, bank.tile_order, PROGRAMS, false, 4096)?;
+        write_slot_programs(&layout, GEOMETRY, 1, routed_programs.class, bank.tile_order, PROGRAMS, false, 4096)?;
         let capacities = PROGRAMS.capacities(Exl3RowPolicy::Nearest, 64)?;
         let directories: Vec<_> = capacities.iter().map(|&capacity| layout.join(PROGRAMS.export(capacity))).collect();
-        let modules = install_cpu_slot_modules(&directories, GEOMETRY, 1, slots.class, 4)?;
+        let modules = install_cpu_slot_modules(&directories, GEOMETRY, 1, routed_programs.class, 4)?;
         let plans = bank.card_layers(&view, 0, &[54])?.into_iter().map(|(layer, plan)| {
             let residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer), &plan)?;
             Ok((plan, residency))
@@ -811,7 +809,7 @@ mod tests {
         let planes = [HIDDEN * 33 / 32, 32, 32, HIDDEN * 2].map(|bytes| DeviceAllocation::new(&library, 128 * bytes, TEST));
         let [wire, ids, routes, shared] = planes.each_ref().map(|plane| plane.as_ref().unwrap().buffer.ptr);
         // The launches of a step in the main library: `w` decodes the wire rows, `f` reduces them into the output.
-        let mut step = |experts: &mut LocalExperts<'_>, decode: bool, rows: usize| -> Result<(Result<()>, String)> {
+        let step = |experts: &mut LocalExperts<'_>, decode: bool, rows: usize| -> Result<(Result<()>, String)> {
             let layer = LocalLayer::Backbone(54);
             let stream = std::ptr::null_mut();
             // SAFETY: the planes hold 128 rows, and the fake programs read nothing.
@@ -915,6 +913,7 @@ mod tests {
             std::fs::create_dir_all(&dir)?;
             Ok(std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?)
         };
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass::M, SlotKernel::A8Decode};
         let a8_decode_meta = |cap: u32| serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1",
             "capacity": cap,
@@ -924,7 +923,11 @@ mod tests {
             "decode_capacity": true,
             "direct": false,
             "fitq_abi": 1,
-            "bits": [10325, 10235],
+            "bits": M.menu(),
+            "native_info_version": 4,
+            "fitq2_routed_layout": "option_c_input_major",
+            "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": M.name(), "menu": A8Decode.menu(M),
+                "fitq_code_menu": A8Decode.menu_mask(M), "tile_order": "input_major", "path": A8Decode.path()},
         });
         let a16_meta = |cap: u32| serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1",

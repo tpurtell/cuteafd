@@ -183,19 +183,6 @@ def require_fitq_a8_decode_live(source: Path | None = None, revision: str | None
         )
 
 
-def supports_routed_fitq_a8_decode(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree compiles the routed FITQ INT8 decode (#1064)."""
-    kernels = _default_source(source) / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
-    return (kernels / "fitq2_routed_a8_decode.py").is_file()
-
-
-def require_routed_fitq_a8_decode(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_a8_decode(source):
-        raise ValueError(
-            f"EXL3 routed FITQ INT8 decode requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
-        )
-
-
 def supports_routed_fitq2_slots(source: Path | None = None) -> bool:
     """True when the verified SparkInfer tree compiles the FITQ 2.0 slot kernels of all four routed paths (#1053)."""
     kernels = _default_source(source) / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
@@ -258,97 +245,6 @@ def supports_routed_fitq(source: Path | None = None) -> bool:
     return mixed.is_file() and "def fitq_row_scale_table(" in mixed.read_text(encoding="utf-8")
 
 
-def supports_routed_fitq_ws_a8(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree compiles the #490 FITQ WS A8 fused
-    direct-reduce routed-expert prefill (typed scratch contract, runtime accum shift)."""
-    resolved = _default_source(source)
-    mixed = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
-    return mixed.is_file() and "class FitqWsA8ScratchContract" in mixed.read_text(encoding="utf-8")
-
-
-def require_routed_fitq_ws_a8(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_ws_a8(source):
-        raise ValueError(
-            f"EXL3 routed-expert FITQ WS A8 requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
-        )
-
-
-def supports_routed_fitq_ws_a8_shared_rotation(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree compiles the #622 shared FC1 rotation of
-    FITQ WS A8 (one INT8 row per token under one SUH for every expert)."""
-    resolved = _default_source(source)
-    mixed = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
-    return mixed.is_file() and "ws_shared_fc1_rotation: bool" in mixed.read_text(encoding="utf-8")
-
-
-def require_routed_fitq_ws_a8_shared_rotation(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_ws_a8_shared_rotation(source):
-        raise ValueError(
-            f"EXL3 FITQ WS A8 shared FC1 rotation requires a newer SparkInfer pin (current revision {_default_revision(revision)})"
-        )
-
-
-def supports_routed_fitq_segments(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree compiles row-address (merged-wave) FITQ WS
-    programs: A16 and the fused A8 in every FC1 rotation mode (#657 winner, #659)."""
-    resolved = _default_source(source)
-    mixed = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "mixed_trellis.py"
-    return mixed.is_file() and "fitq_ws_a8_fc2_split_rows: int" in mixed.read_text(encoding="utf-8")
-
-
-def require_routed_fitq_segments(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_segments(source):
-        raise ValueError(
-            f"EXL3 FITQ merged-wave (row-address) programs require a newer SparkInfer pin (current revision {_default_revision(revision)})"
-        )
-
-
-def supports_routed_fitq_q(source: Path | None = None) -> bool:
-    """True when SparkInfer registers routed FITQ Q codes."""
-    resolved = _default_source(source)
-    codebooks = resolved / "b12x" / "moe" / "_shared" / "trellis_codebooks.py"
-    return codebooks.is_file() and any(line.startswith("FITQ_Q_WIDTHS = ")
-                                       for line in codebooks.read_text(encoding="utf-8").splitlines())
-
-
-def require_routed_fitq_q(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_q(source):
-        raise ValueError(
-            "EXL3 routed-expert FITQ Q codes require a newer SparkInfer pin "
-            f"(current revision {_default_revision(revision)} has no FITQ_Q_WIDTHS)"
-        )
-
-
-def require_routed_fitq_q_a8(source: Path | None = None, revision: str | None = None) -> None:
-    """Both platforms require native-pair support in the general WS A8 kernel."""
-    resolved = _default_source(source)
-    if not (supports_routed_fitq_q(resolved) and supports_routed_fitq_ws_a8(resolved)
-            and supports_routed_fitq_q_spark_a8(resolved)):
-        raise ValueError(
-            f"FITQ Q WS A8 requires a SparkInfer pin with SM120 Q kernels (current revision {_default_revision(revision)})"
-        )
-
-
-def supports_routed_fitq_q_spark_a8(source: Path | None = None) -> bool:
-    """Check the native pair selector without importing CUDA dependencies."""
-    resolved = _default_source(source)
-    kernel = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16" / "fitq_ws_a8.py"
-    if not kernel.is_file():
-        return False
-    for node in ast.parse(kernel.read_text(encoding="utf-8")).body:
-        if isinstance(node, ast.FunctionDef) and node.name == "fitq_ws_a8_fused_eligibility":
-            return any(arg.arg == "native_pair" for arg in (*node.args.args, *node.args.kwonlyargs))
-    return False
-
-
-def require_routed_fitq_q_spark_a8(source: Path | None = None, revision: str | None = None) -> None:
-    if not supports_routed_fitq_q_spark_a8(source):
-        raise ValueError(
-            "EXL3 FITQ Q Spark packages require a newer SparkInfer pin "
-            f"(current revision {_default_revision(revision)} has no SM121 INT8 prefill for the Q codes)"
-        )
-
-
 def require_routed_fitq(source: Path | None = None, revision: str | None = None) -> None:
     if not supports_routed_fitq(source):
         raise ValueError(
@@ -409,48 +305,6 @@ def require_routed_mul1_sm120_decode(source: Path | None = None, revision: str |
         raise ValueError(
             "EXL3 SM120 persistent MUL1 routed decode requires a newer SparkInfer pin "
             f"(current revision {_default_revision(revision)} has no _mul1_routed_decode_override)"
-        )
-
-
-def supports_routed_ungated_clamped_relu2_fitq(source: Path | None = None) -> bool:
-    """True when the verified SparkInfer tree supports ungated ``clamped_relu2``
-    routed EXL3/FITQ 2.0 kernels (FP16/FP32 row scales, A16 decode/prefill,
-    SM120 WS A8 prefill, and physical W2 expert count validation)."""
-    resolved = _default_source(source)
-    kernels = resolved / "b12x" / "moe" / "_shared" / "kernels" / "w4a16"
-    mixed = kernels / "mixed_trellis.py"
-    kernel = kernels / "kernel.py"
-    a8 = kernels / "fitq_ws_a8.py"
-    if not (
-        supports_routed_fitq(resolved)
-        and supports_routed_fitq_q(resolved)
-        and mixed.is_file()
-        and kernel.is_file()
-        and a8.is_file()
-    ):
-        return False
-    mixed_text = mixed.read_text(encoding="utf-8")
-    kernel_text = kernel.read_text(encoding="utf-8")
-    a8_text = a8.read_text(encoding="utf-8")
-    return (
-        "CLAMPED_RELU2" in mixed_text
-        and '("relu2", CLAMPED_RELU2)' in mixed_text
-        and "tier0_fc1_e" in mixed_text
-        and "fc2_counts_list" in mixed_text
-        and "CLAMPED_RELU2" in kernel_text
-        and "activation_is_clamped_relu2" in kernel_text
-        and "CLAMPED_RELU2" in a8_text
-        and "is_gated_moe_activation" in a8_text
-    )
-
-
-def require_routed_ungated_clamped_relu2_fitq(
-    source: Path | None = None, revision: str | None = None
-) -> None:
-    if not supports_routed_ungated_clamped_relu2_fitq(source):
-        raise ValueError(
-            "EXL3 routed-expert ungated clamped_relu2 FITQ 2.0 requires a newer SparkInfer pin "
-            f"(current revision {_default_revision(revision)} has no ungated clamped_relu2 FITQ 2.0 support)"
         )
 
 

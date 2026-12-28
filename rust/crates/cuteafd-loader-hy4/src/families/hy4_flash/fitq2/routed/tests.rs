@@ -48,8 +48,8 @@ fn two_codes() -> &'static Package {
 }
 
 /// The slot programs of one class.
-fn class(class: SlotClass, c6_decode: bool) -> Fitq2RoutedPrograms {
-    Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode })
+fn class(class: SlotClass, c6_decode: bool) -> SlotPrograms {
+    SlotPrograms { class, c6_decode }
 }
 
 fn launch(programs: &Path) -> RoutedRequest<'_> {
@@ -67,24 +67,18 @@ fn recipes_give_the_buffers_of_every_recorded_export() {
     let recorded = recorded_exports();
     let mut seen = std::collections::BTreeMap::new();
     for row in &recorded.programs {
-        let recipe = match (row.package.as_str(), row.spark) {
-            ("slots", spark) => OfflineRecipe::Slots { spark },
-            ("pair", true) => OfflineRecipe::SparkPair,
-            (package, false) => OfflineRecipe::RtxPair { k4: package == "k4" },
-            other => panic!("{other:?}"),
-        };
-        let label = format!("{} spark {} width {} m{} {}", row.package, row.spark, row.width, row.capacity, row.path);
-        let made = offline_capacity_manifest(GEOMETRY, recipe, row.width, 512, row.capacity, row.path == "a8_prefill");
+        let label = format!("spark {} width {} m{} {}", row.spark, row.width, row.capacity, row.path);
+        let made = offline_capacity_manifest(GEOMETRY, row.spark, row.width, 512, row.capacity, row.path == "a8_prefill");
         let buffers = made["buffers"].as_object().unwrap();
         assert_eq!(buffers.len(), recorded.buffers.len(), "{label}");
         let bytes: Vec<_> = recorded.buffers.iter().map(|name| buffers[name]["bytes"].as_u64().unwrap()).collect();
         assert_eq!(bytes, row.bytes, "{label}: {:?}", recorded.buffers);
         let aliased: Vec<_> = recorded.buffers.iter().filter(|name| buffers[*name]["allocation"] != ***name).cloned().collect();
         assert_eq!(aliased, row.aliased, "{label}");
-        *seen.entry((row.package.as_str(), row.spark)).or_insert(0) += 1;
+        *seen.entry(row.spark).or_insert(0) += 1;
     }
     assert_eq!(seen.into_iter().collect::<Vec<_>>(),
-        [(("k4", false), 28), (("pair", false), 28), (("pair", true), 42), (("slots", false), 28), (("slots", true), 51)]);
+        [(false, 28), (true, 51)]);
 }
 
 /// The totals are sums over the exported files, made outside this code.
@@ -185,10 +179,10 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
 fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let c6 = package(pair(["fq2", "fq1p5"]));
-    let slots = Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true });
+    let slots = SlotPrograms { class: SlotClass::L, c6_decode: true };
     assert_eq!(c6.catalog.routed_programs()?, slots);
     assert_eq!(mixed().catalog.routed_programs()?,
-        Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::X, c6_decode: false }));
+        SlotPrograms { class: SlotClass::X, c6_decode: false });
     // One or two codes get slot programs as well, not the pair program that would decode them.
     let k4 = package(uniform("fq4"));
     assert_eq!(two_codes().catalog.routed_programs()?, class(SlotClass::M, false));
@@ -234,7 +228,7 @@ fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Res
         (&h5, SlotClass::H), (mixed(), SlotClass::X)] {
         let dir = tempfile::tempdir()?;
         let routed = package.catalog.routed_programs()?;
-        assert!(matches!(routed, Fitq2RoutedPrograms::Slots(slots) if slots.class == class), "{routed:?}");
+        assert_eq!(routed.class, class);
         let programs = write_programs(dir.path(), routed, &[1, 2], &[2]);
         for cards in [1, 2] {
             let bank = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { cards, ..int8(&programs) })?;
@@ -347,7 +341,7 @@ fn a_build_without_the_sparks_int8_decode_runs_on_the_cards_alone() -> Result<()
 fn the_smallest_installed_class_runs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let low = package(pair(["fq2", "fq1p5"]));
-    let of = |class, c6_decode| Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode });
+    let of = |class, c6_decode| SlotPrograms { class, c6_decode };
     let open = |package: &Package| RoutedBank::open(&package.view, &package.catalog,
         &RoutedRequest { sparks: 2, ..launch(&dir.path().join("PROGRAMS.json")) });
     let mut scratch = None;
@@ -453,15 +447,6 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
     // The INT8 programs of a Spark read one FC1 row for both matrices.
     refused(mixed(), &edit("tp2-rank1/m256-a8", "fitq_ws_a8", serde_json::json!({"shared_fc1_rotation":false})),
         &on(mixed(), 1, 2, int8), &["tp2-rank1/m256-a8", "shared_fc1_rotation"]);
-    // Row-addressed programs cannot read a FITQ 2.0 package.
-    for (layout, suffix) in [("rtx-tp1", "segments"), ("tp2-rank1", "segments-a8")] {
-        refused(mixed(), &|package| {
-            let segments = package.join(layout).join(format!("m{}-{suffix}", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
-            std::fs::create_dir_all(&segments).unwrap();
-            std::fs::write(segments.join("v41_exl3.json"), "{}").unwrap();
-        }, &on(mixed(), 1, 2, auto), &[layout, "row-addressed", suffix]);
-    }
-
     // A Spark's prefill replies hold sums, so no format that needs the experts' rows.
     refused(mixed(), &keep, &|launch| refusal(mixed(), RoutedRequest { sparks: 2, prefill_reply: SparkReplyFormat::Nvfp4, ..launch }),
         &["SPARK_PREFILL_REPLY_FORMAT"]);

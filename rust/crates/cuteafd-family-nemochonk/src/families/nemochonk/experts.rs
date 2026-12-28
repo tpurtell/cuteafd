@@ -1016,21 +1016,11 @@ impl<'a> MtpExpertsBackend<'a> {
             policy.label()
         );
         if policy.decode == fitq_prefill::Policy::Int8 {
-            ensure!(
-                catalog.routed.abi().is_paired() && catalog.routed_manifest.draft_fitq2_abi.is_paired(),
-                "NemoChonk FITQ 2.0 MTP INT8 decode is paired-only; slot packages are deferred"
-            );
-            ensure!(
-                workspace.rows <= fitq_decode::STRIPED_MAX_ROWS,
-                "NemoChonk FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {}",
-                fitq_decode::STRIPED_MAX_ROWS,
-                workspace.rows
-            );
-            fitq_decode::Decode {
-                core: fitq_prefill::Policy::Exact,
-                routed: fitq_prefill::Policy::Int8,
-            }
-            .check_tiers(catalog.routed_manifest.draft_decoder_tiers())?;
+            catalog.check_routed_int8_decode(
+                fitq_decode::Decode { core: fitq_prefill::Policy::Exact, routed: fitq_prefill::Policy::Int8 },
+                true,
+                false,
+            )?;
         }
         let mtp_plan = cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_mtp_routed_staging(
             catalog, view, tile_order,
@@ -1349,15 +1339,11 @@ impl<'a> RoutedExperts<'a> {
             policy.label()
         );
         if policy.decode == fitq_prefill::Policy::Int8 {
-            ensure!(
-                catalog.routed.abi().is_paired(),
-                "NemoChonk FITQ 2.0 trunk INT8 decode is paired-only; slot packages are deferred"
-            );
-            fitq_decode::Decode {
-                core: fitq_prefill::Policy::Exact,
-                routed: fitq_prefill::Policy::Int8,
-            }
-            .check_tiers(catalog.routed_manifest.decoder_tiers())?;
+            catalog.check_routed_int8_decode(
+                fitq_decode::Decode { core: fitq_prefill::Policy::Exact, routed: fitq_prefill::Policy::Int8 },
+                false,
+                true,
+            )?;
         }
 
         let mut loaded = Vec::with_capacity(world);
@@ -2049,7 +2035,7 @@ mod tests {
 
     #[test]
     fn exl3_package_directory_fails_closed_when_absent_and_bf16_ingress_geometry() {
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
 
         let flash = flash_config();
         let nano = NemoChonkConfig::from_params(
@@ -2064,13 +2050,13 @@ mod tests {
             &manifest,
             &flash,
             Exl3Codebook::FitqF32,
-            &[FITQ_Q3K2P5, FITQ_Q2K3P5],
+            SlotClass::M.menu(),
             1,
         )
         .unwrap_err();
         let msg = format!("{err:#}");
         assert!(
-            msg.contains("exl3-nemochonk_flash-kq3k2p5q2k3p5-fitq"),
+            msg.contains("exl3-nemochonk_flash-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"),
             "missing-package refusal must name exact FITQ package: {msg}"
         );
         assert!(
@@ -2095,10 +2081,12 @@ mod tests {
 
     #[test]
     fn validate_fitq2_routed_manifest_accepts_ungated_clamped_relu2_and_refuses_bad_contracts() {
-        use cuteafd_loader_io::formats::{
-            exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5},
-            fitq2::A8Block,
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+        use cuteafd_loader_io::formats::fitq2::{
+            slots::{SlotClass, SlotKernel},
+            A8Block,
         };
+        use cuteafd_loader_nemochonk::placement::families::nemochonk as recipe;
         use cuteafd_loader_placement::plan::fitq_prefill;
         use serde_json::json;
 
@@ -2107,31 +2095,33 @@ mod tests {
             &cuteafd_loader_nemochonk::plan::families::nemochonk::tests::nano_params_json(),
         )
         .unwrap();
-        let tiers = [FITQ_Q3K2P5, FITQ_Q2K3P5];
+        let tiers = SlotClass::M.menu();
 
         for cfg in [&nano, &flash] {
-            let valid = json!({
-                "schema": "cuteafd.v41-exl3-aot.v1",
-                "codebook": "fitq",
-                "fitq_abi": 1,
-                "fitq2_routed_layout": "option_c_input_major",
-                "activation": "clamped_relu2",
-                "swiglu_limit": cfg.squared_relu_tanh_clamp_scale,
-                "hidden": cfg.moe.expert_latent_dim,
-                "experts": cfg.moe.num_experts,
-                "top_k": cfg.moe.num_experts_per_tok,
-                "bits": tiers,
-                "input_format": "bf16",
-            });
+            let export = |tile_order| {
+                let mut manifest = slot_export_manifest(
+                    recipe::geometry(cfg),
+                    1,
+                    1,
+                    SlotClass::M,
+                    SlotKernel::A16Decode,
+                    tile_order,
+                    [12, 0],
+                    "fp32",
+                    80,
+                );
+                manifest["input_format"] = json!("bf16");
+                manifest
+            };
+            let valid = export(ExpertTileOrder::InputMajor);
 
             // Both Option-C layout spellings are accepted; missing or non-Option-C fails closed.
-            let mut n64 = valid.clone();
-            n64["fitq2_routed_layout"] = json!("option_c_n64_major");
+            let n64 = export(ExpertTileOrder::N64Major);
             assert_eq!(
                 validate_fitq2_routed_manifest(
                     &n64,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2144,7 +2134,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &missing_layout,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2156,7 +2146,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &bad_layout,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2173,14 +2163,14 @@ mod tests {
             ] {
                 for req in [fitq_prefill::Request::Auto, fitq_prefill::Request::Exact] {
                     assert_eq!(
-                        validate_fitq2_routed_manifest(&valid, cfg, &tiers, a8, req).unwrap(),
+                        validate_fitq2_routed_manifest(&valid, cfg, tiers, a8, req).unwrap(),
                         fitq_prefill::Policy::Exact
                     );
                 }
                 let err = validate_fitq2_routed_manifest(
                     &valid,
                     cfg,
-                    &tiers,
+                    tiers,
                     a8,
                     fitq_prefill::Request::Int8,
                 )
@@ -2208,7 +2198,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &f16_srow,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2222,7 +2212,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &wrong_act,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2236,7 +2226,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &wrong_limit,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2250,7 +2240,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &a8_manifest,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2264,7 +2254,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &wrong_hidden,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2274,7 +2264,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &valid,
                     cfg,
-                    &[4, 1046],
+                    SlotClass::L.menu(),
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2289,7 +2279,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &seg_manifest,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2302,7 +2292,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &wire_manifest,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2315,7 +2305,7 @@ mod tests {
                 validate_fitq2_routed_manifest(
                     &bad_compute,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2323,13 +2313,12 @@ mod tests {
                 "non-SM120/SM121 compute must fail closed"
             );
             let mut mismatched_rtx_out = valid.clone();
-            mismatched_rtx_out["compute"] = json!([12, 0]);
             mismatched_rtx_out["output_dtype"] = json!("bf16");
             assert!(
                 validate_fitq2_routed_manifest(
                     &mismatched_rtx_out,
                     cfg,
-                    &tiers,
+                    tiers,
                     Some(A8Block::Default),
                     fitq_prefill::Request::Auto,
                 )
@@ -2754,16 +2743,16 @@ mod tests {
                     );
                     if label == "Nano" {
                         // Nano geometry: E=512 (256 experts fq2p5 @ 80 B/tile + 256 experts fq3p5 @ 112 B/tile,
-                        // 2 tiers -> stride=1024), hidden=768 (48 tiles), global_inter=4096 (256 tiles),
+                        // one row set per expert -> stride=512), hidden=768 (48 tiles), global_inter=4096 (256 tiles),
                         // ungated (2 projections: w1/up + w2/down; no gate_suh), 28 MoE layers.
-                        // Descriptors: descriptor_map (3*1024*4=12_288) + global_to_combined (512*4=2_048)
-                        //            + dummy_scales (4 -> +252 B pad) + unit_scales (512*4=2_048) = 16_388 B.
+                        // Descriptors: descriptor_map (3*512*4=6_144) + global_to_combined (512*4=2_048)
+                        //            + dummy_scales (4 -> +252 B pad) + unit_scales (512*4=2_048) = 10_244 B.
                         // Row-scale headers: 4 tables (tier{0,1}_{w13,w2}_srow) * 16 B = 64 B.
                         // 256-byte region-start alignment padding inside 1 layer:
                         //   +252 B after dummy_scales (4 B) + 3 * 240 B after the first three srow tables
                         //   (each is 16 mod 256) = 972 B; inter-layer pad after final srow = 240 B.
                         const NANO_MOE_LAYERS: u64 = 28;
-                        const NANO_DESCRIPTORS: u64 = 16_388;
+                        const NANO_DESCRIPTORS: u64 = 10_244;
                         const NANO_SROW_HEADERS: u64 = 64;
                         const NANO_LAYER_ALIGN_PAD: u64 = 972;
                         const NANO_INTER_LAYER_PAD: u64 = 240;
@@ -2772,29 +2761,29 @@ mod tests {
                         //   tiles: 256*12_288*80*2 (fq2p5 w13+w2 = 503_316_480)
                         //        + 256*12_288*112*2 (fq3p5 w13+w2 = 704_643_072) = 1_207_959_552 B
                         //   srow:  2 * (256*4096*4 + 256*768*4) = 9_961_472 B
-                        //   signs: up_suh (1024*768*2=1_572_864) + down_svh (1_572_864)
-                        //        + inter_rot (1024*4096*2*2=16_777_216) = 19_922_944 B
-                        //   payload = 1_237_860_420 B; unrounded 1-layer arena = 1_237_861_392 B
-                        //   unrounded 28-layer arena = 28 * 1_237_861_392 + 27 * 240 = 34_660_125_456 B
+                        //   signs: up_suh (512*768*2=786_432) + down_svh (786_432)
+                        //        + inter_rot (512*4096*2*2=8_388_608) = 9_961_472 B
+                        //   payload = 1_227_892_804 B; unrounded 1-layer arena = 1_227_893_776 B
+                        //   unrounded 28-layer arena = 28 * 1_227_893_776 + 27 * 240 = 34_381_032_208 B
                         const NANO_TP1_TILES: u64 = 1_207_959_552;
                         const NANO_TP1_SROW: u64 = 9_961_472;
-                        const NANO_TP1_SIGNS: u64 = 19_922_944;
-                        const NANO_TP1_LAYER_UNROUNDED: u64 = 1_237_861_392;
-                        const NANO_TP1_RANK_UNROUNDED: u64 = 34_660_125_456;
+                        const NANO_TP1_SIGNS: u64 = 9_961_472;
+                        const NANO_TP1_LAYER_UNROUNDED: u64 = 1_227_893_776;
+                        const NANO_TP1_RANK_UNROUNDED: u64 = 34_381_032_208;
 
                         // TP2 half (local_inter=2048 -> 48*128=6_144 tiles/proj):
                         //   tiles: 256*6_144*80*2 (251_658_240)
                         //        + 256*6_144*112*2 (352_321_536) = 603_979_776 B
                         //   srow:  2 * (256*2048*4 + 256*768*4) = 5_767_168 B
-                        //   signs: up_suh (1_572_864) + down_svh (1_572_864)
-                        //        + inter_rot (1024*2048*2*2=8_388_608) = 11_534_336 B
-                        //   payload = 621_297_732 B; unrounded 1-layer arena = 621_298_704 B
-                        //   unrounded 28-layer arena = 28 * 621_298_704 + 27 * 240 = 17_396_370_192 B
+                        //   signs: up_suh (786_432) + down_svh (786_432)
+                        //        + inter_rot (512*2048*2*2=4_194_304) = 5_767_168 B
+                        //   payload = 615_524_420 B; unrounded 1-layer arena = 615_525_392 B
+                        //   unrounded 28-layer arena = 28 * 615_525_392 + 27 * 240 = 17_234_717_456 B
                         const NANO_TP2_TILES: u64 = 603_979_776;
                         const NANO_TP2_SROW: u64 = 5_767_168;
-                        const NANO_TP2_SIGNS: u64 = 11_534_336;
-                        const NANO_TP2_LAYER_UNROUNDED: u64 = 621_298_704;
-                        const NANO_TP2_RANK_UNROUNDED: u64 = 17_396_370_192;
+                        const NANO_TP2_SIGNS: u64 = 5_767_168;
+                        const NANO_TP2_LAYER_UNROUNDED: u64 = 615_525_392;
+                        const NANO_TP2_RANK_UNROUNDED: u64 = 17_234_717_456;
 
                         assert_eq!(sublayers.len() as u64, NANO_MOE_LAYERS);
                         let sample_plan = &trunk_plans[&sample_sub];

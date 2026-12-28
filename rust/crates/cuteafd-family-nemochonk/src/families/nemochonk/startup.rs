@@ -671,7 +671,6 @@ fn resolve_fitq2_spark_exl3_workspaces(
     executions: &cuteafd_core::SparkExecutions,
     fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
     fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Decode,
-    drafting: bool,
     manifest_path: &std::path::Path,
 ) -> Result<Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>> {
     workspace::spark_exl3_workspaces_from_fitq2_if_installed(
@@ -682,15 +681,12 @@ fn resolve_fitq2_spark_exl3_workspaces(
         executions,
         fitq_prefill,
         fitq_decode,
-        (drafting && fitq2.mtp_routed_is_fitq2).then(|| fitq2.routed_manifest.draft_decoder_tiers()),
         Some(fitq2.a8_block),
         Some(manifest_path),
     )
 }
 
 struct Fitq2RoutedStartupPlan {
-    programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
-    selection: RtxSelectionPolicy,
     trunk: Option<(
         cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
         cuteafd_loader_placement::formats::fitq2::RtxWorkspace,
@@ -711,22 +707,6 @@ fn routed_programs(resolved: &Resolved) -> cuteafd_loader_placement::plan::fitq_
     }
 }
 
-fn rtx_routed_decode_wiring(
-    resolved: &Resolved,
-) -> (
-    cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
-    RtxSelectionPolicy,
-) {
-    let programs = routed_programs(resolved);
-    let selection = if programs.decode == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8
-    {
-        RtxSelectionPolicy::Int8Decode
-    } else {
-        RtxSelectionPolicy::CanonicalDecode
-    };
-    (programs, selection)
-}
-
 fn plan_fitq2_routed_startup(
     resolved: &Resolved,
     geom: ExpertGeometry,
@@ -741,7 +721,7 @@ fn plan_fitq2_routed_startup(
             output: u64::try_from(output)?,
         })
     };
-    let (programs, selection) = rtx_routed_decode_wiring(resolved);
+    let programs = routed_programs(resolved);
     let trunk = if let Some(pkg) = trunk_pkg {
         let tile_order =
             fitq2::fitq2_package_tile_order_for(pkg, geom, max_expert_rows, programs)?;
@@ -773,12 +753,7 @@ fn plan_fitq2_routed_startup(
     } else {
         None
     };
-    Ok(Fitq2RoutedStartupPlan {
-        programs,
-        selection,
-        trunk,
-        mtp,
-    })
+    Ok(Fitq2RoutedStartupPlan { trunk, mtp })
 }
 
 fn fitq2_program_bank_request<'a>(
@@ -1070,9 +1045,6 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
-    let rtx_selection = fitq2_startup
-        .as_ref()
-        .map_or(RtxSelectionPolicy::CanonicalDecode, |p| p.selection);
     let mut trunk_fitq2_plan = None;
     let rtx_expert_ws = if onboard_may_run {
         Some(match &routed_backend {
@@ -1173,7 +1145,6 @@ pub(super) fn with_runtime<T>(
                 &executions,
                 resolved.fitq_prefill,
                 resolved.fitq_decode,
-                drafting,
                 args.manifest.as_path(),
             )?
         } else {
@@ -1268,7 +1239,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        rtx_selection,
+                        RtxSelectionPolicy::CanonicalDecode,
                     )?);
                 } else if ranks == 2 {
                     preloaded_trunk_exl3[rank] = Some(Exl3Tp2::preload_tp2_modules(
@@ -1276,7 +1247,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        rtx_selection,
+                        RtxSelectionPolicy::CanonicalDecode,
                     )?);
                 }
             }
@@ -1301,7 +1272,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        rtx_selection,
+                        RtxSelectionPolicy::CanonicalDecode,
                     )?);
                 }
             }
@@ -2843,7 +2814,7 @@ mod tests {
     #[test]
     fn fitq2_native_startup_check_admits_even_spark_worlds_and_refuses_uneven_or_bad_replies() {
         use cuteafd_core::spark_reply::{SparkReplyFormat, SparkReplyFormats};
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
         use cuteafd_loader_nemochonk::{
             families::nemochonk::{config::CoreNumericsMode, weights::RoutedBackend},
             plan::families::nemochonk::tests::{
@@ -2857,7 +2828,7 @@ mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            tiers: SlotClass::M.menu().to_vec(),
         };
 
         for (label, params, even_worlds, uneven_worlds) in [
@@ -3732,7 +3703,7 @@ mod tests {
         };
         use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
         use cuteafd_loader_placement::{
-            formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms},
+            formats::fitq2::ExpertTileOrder,
             plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill},
         };
         use cuteafd_loader_plan::plan::MediaMode;
@@ -3761,8 +3732,8 @@ mod tests {
         );
         let view = CheckpointView::select(ckpt_dir.path(), CoreView::Original)?;
         let cat = Fitq2Catalog::open(&cfg, &view, rtx_gpus)?;
-        assert_eq!(cat.routed, Fitq2RoutedPrograms::Slots(
-            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false }));
+        assert_eq!(cat.routed,
+            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false });
         let bank_dir = tempfile::tempdir()?;
         let manifest = write_synthetic_nemochonk_fitq2_program_bank(
             bank_dir.path(),
@@ -3779,7 +3750,7 @@ mod tests {
         assert_eq!(tiers.as_slice(), SlotClass::L.menu());
         let spark_exl3_ws = workspace::spark_exl3_workspaces_from_fitq2_if_installed(
             &cfg, *codebook, tiers, sparks, &executions, fitq_prefill::Request::Auto,
-            Decode::EXACT, None, inv.a8_block,
+            Decode::EXACT, inv.a8_block,
             Some(&manifest),
         )?
         .expect("the slot bank installs its SM121 Spark layouts");
@@ -3787,7 +3758,6 @@ mod tests {
         for rank in 0..sparks {
             let plans = cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_trunk_routed_staging(
                 &cfg, &cat, &view, sparks, rank, true, ExpertTileOrder::InputMajor)?;
-            assert!(plans.values().all(|plan| plan.abi == Fitq2RoutedAbi::Slots));
             assert_eq!(plans[&moe_layers[2]].tiers.len(), 1);
         }
 
@@ -3951,7 +3921,6 @@ mod tests {
                 &executions,
                 fitq_prefill::Request::Auto,
                 Decode::EXACT,
-                None,
                 inv.a8_block,
                 Some(&manifest),
             )?
@@ -4084,18 +4053,19 @@ mod tests {
             // `admission.planned_rank_bytes()`!).
             if label.starts_with("Nano 1xRTX+2Sparks") {
                 // Nano TP2 Spark rank (`hidden=768`, `local_inter=2048`, E=512: 256 fq2p5 @ 80 B/tile
-                // + 256 fq3p5 @ 112 B/tile, ungated w1+w2, 2 tiers -> stride=1024):
+                // + 256 fq3p5 @ 112 B/tile, ungated w1+w2; a slot layer has one row set per expert,
+                // so stride=512):
                 //   tiles:       603_979_776 B  (256*48*128*(80+112)*2)
                 //   srow+hdr:      5_767_232 B  (2*(256*2048*4 + 256*768*4) + 4*16)
-                //   signs:        11_534_336 B  (1024*(768*2 + 768*2 + 2048*2*2))
-                //   descriptors:      16_388 B  (3*1024*4 + 512*4 + 4 + 512*4)
+                //   signs:         5_767_168 B  (512*(768*2 + 768*2 + 2048*2*2))
+                //   descriptors:      10_244 B  (3*512*4 + 512*4 + 4 + 512*4)
                 //   align pad:           972 B  (252 + 240 + 240 + 240)
-                //   1-layer unrounded = 621_298_704 B; inter-layer pad = 240 B.
-                //   22 Spark layers (onboard=6): 22 * 621_298_704 + 21 * 240 = 13_668_576_528 B
-                //   28 Spark layers (onboard=0): 28 * 621_298_704 + 27 * 240 = 17_396_370_192 B
-                const NANO_SPARK_TP2_LAYER_UNROUNDED: u64 = 621_298_704;
-                const NANO_SPARK_22L_UNROUNDED: u64 = 13_668_576_528;
-                const NANO_SPARK_28L_UNROUNDED: u64 = 17_396_370_192;
+                //   1-layer unrounded = 615_525_392 B; inter-layer pad = 240 B.
+                //   22 Spark layers (onboard=6): 22 * 615_525_392 + 21 * 240 = 13_541_563_664 B
+                //   28 Spark layers (onboard=0): 28 * 615_525_392 + 27 * 240 = 17_234_717_456 B
+                const NANO_SPARK_TP2_LAYER_UNROUNDED: u64 = 615_525_392;
+                const NANO_SPARK_22L_UNROUNDED: u64 = 13_541_563_664;
+                const NANO_SPARK_28L_UNROUNDED: u64 = 17_234_717_456;
                 let hand_rank_resident = match onboard {
                     6 => NANO_SPARK_22L_UNROUNDED,
                     0 => NANO_SPARK_28L_UNROUNDED,
@@ -4380,9 +4350,8 @@ mod tests {
             "SM120 compute inside Spark rank package must fail closed"
         );
 
-        // #3792 IMPORTANT 5: `row_addresses: true` claiming `option_c_input_major` AND an
-        // adjacent `m{SEGMENT_MAX_ROWS}-segments/v41_exl3.json` directory MUST fail closed in
-        // `SparkAdmission::plan_fitq2`.
+        // #3792 IMPORTANT 5: `row_addresses: true` claiming `option_c_input_major` MUST fail
+        // closed in `SparkAdmission::plan_fitq2`.
         {
             let seg_flag_dir = tempfile::tempdir()?;
             let seg_flag_manifest = write_synthetic_nemochonk_fitq2_program_bank(
@@ -4422,51 +4391,6 @@ mod tests {
                 )
                 .is_err(),
                 "row_addresses=true claiming option_c_input_major must fail closed in SparkAdmission::plan_fitq2"
-            );
-
-            let seg_dir = tempfile::tempdir()?;
-            let seg_manifest = write_synthetic_nemochonk_fitq2_program_bank(
-                seg_dir.path(),
-                &nano_cfg,
-                &nano_cat,
-                &Fitq2BankFixtureOpts {
-                    rtx_worlds: vec![1],
-                    spark_worlds: vec![2],
-                    ..Default::default()
-                },
-            );
-            let seg_export = seg_dir
-                .path()
-                .join("share/exl3")
-                .join(&pkg)
-                .join("tp2-rank0")
-                .join(format!("m{}-segments", cuteafd_core::spark_executions::SEGMENT_MAX_ROWS));
-            std::fs::create_dir_all(&seg_export)?;
-            std::fs::write(
-                seg_export.join("v41_exl3.json"),
-                serde_json::to_vec(&serde_json::json!({
-                    "row_addresses": true,
-                    "fitq2_routed_layout": "option_c_input_major",
-                }))?,
-            )?;
-            assert!(
-                plan_fitq2_spark_admission(
-                    &nano_cfg,
-                    &nano_cat,
-                    &nano_view,
-                    geom,
-                    &working,
-                    1,
-                    2,
-                    model.clone(),
-                    fitq_prefill::Policy::Exact,
-                    &seg_manifest,
-                    None,
-                    None,
-                    &big_budgets,
-                )
-                .is_err(),
-                "segments directory inside Spark rank package must fail closed in SparkAdmission::plan_fitq2"
             );
         }
 
@@ -4650,132 +4574,23 @@ mod tests {
                 real_link.geometry().endpoints.endpoint,
                 real_link.geometry().endpoints.rings,
                 1,
-                real_exec.clone(),
+                real_exec,
             )?;
-            // Write minimal valid SM121 Option-C `v41_exl3.json` manifests for the tiny geometry.
             let tiny_pkg_root = tempfile::tempdir()?;
-            let row_policy = cuteafd_core::Exl3RowPolicy::for_geometry(real_geom);
-            let mut caps = std::collections::BTreeSet::new();
-            for extent in real_exec.owners() {
-                for cap in row_policy.capacities(extent.capacity as usize)? {
-                    caps.insert(cap);
-                }
-            }
-            let tiers = real_cat.routed_manifest.decoder_tiers();
             let mut rank_pkgs = Vec::new();
             let mut rank_plans = Vec::new();
             for rank in 0..2usize {
                 let pkg = tiny_pkg_root.path().join(format!("tp2-rank{rank}"));
-                let width = real_geom.intermediate as usize / 2;
-                let hidden = real_geom.hidden as usize;
-                let topk = real_geom.topk as usize;
-                for &cap in &caps {
-                    let cap_usize = cap as usize;
-                    let routed = cap_usize * topk;
-                    let cap_dir = pkg.join(format!("m{cap}"));
-                    std::fs::create_dir_all(&cap_dir)?;
-                    let lut_bytes = vec![0xA5u8; 4096];
-                    let lut_sha = sha(&lut_bytes);
-                    std::fs::write(cap_dir.join("trellis_lut.bin"), &lut_bytes)?;
-                    let buffers = serde_json::json!({
-                        "rotation_gate": {
-                            "shape": [routed, hidden],
-                            "dtype": "torch.float16",
-                            "bytes": routed * hidden * 2,
-                            "allocation": "rotation_gate",
-                            "zero_on_create": false
-                        },
-                        "rotation_up": {
-                            "shape": [routed, hidden],
-                            "dtype": "torch.float16",
-                            "bytes": routed * hidden * 2,
-                            "allocation": "rotation_gate",
-                            "zero_on_create": false
-                        },
-                        "fc1": {
-                            "shape": [routed, width],
-                            "dtype": "torch.float16",
-                            "bytes": routed * width * 2,
-                            "allocation": "fc1",
-                            "zero_on_create": false
-                        },
-                        "activated": {
-                            "shape": [routed, width],
-                            "dtype": "torch.float16",
-                            "bytes": routed * width * 2,
-                            "allocation": "activated",
-                            "zero_on_create": false
-                        },
-                        "fc2": {
-                            "shape": [routed, hidden],
-                            "dtype": "torch.float16",
-                            "bytes": routed * hidden * 2,
-                            "allocation": "rotation_gate",
-                            "zero_on_create": false
-                        },
-                        "output": {
-                            "shape": [cap_usize, hidden],
-                            "dtype": "torch.bfloat16",
-                            "bytes": cap_usize * hidden * 2,
-                            "allocation": "output",
-                            "zero_on_create": false
-                        },
-                        "workspace": {
-                            "shape": [194],
-                            "dtype": "torch.int32",
-                            "bytes": 776,
-                            "allocation": "workspace",
-                            "zero_on_create": true
-                        }
-                    });
-                    let meta = serde_json::json!({
-                        "schema": "cuteafd.v41-exl3-aot.v1",
-                        "compute": [12, 1],
-                        "sms": 48,
-                        "physical_sms": 48,
-                        "capacity": cap,
-                        "decode_capacity": cap <= 128,
-                        "hidden": hidden,
-                        "intermediate": width,
-                        "experts": real_geom.experts,
-                        "top_k": topk,
-                        "output_dtype": "bf16",
-                        "input_format": "bf16",
-                        "activation": "clamped_relu2",
-                        "codebook": "fitq",
-                        "fitq_abi": 1,
-                        "fitq2_routed_layout": "option_c_input_major",
-                        "bits": tiers,
-                        "swiglu_limit": real_cfg.squared_relu_tanh_clamp_scale,
-                        "sparkinfer_revision": "test",
-                        "direct": true,
-                        "route_block": 8,
-                        "warp_specialized": false,
-                        "descriptor_rows": 3,
-                        "row_addresses": false,
-                        "tile": [64, 256, 64, 256],
-                        "blocks_per_sm": 1,
-                        "trellis_lut": {
-                            "file": "trellis_lut.bin",
-                            "bytes": lut_bytes.len(),
-                            "sha256": lut_sha,
-                        },
-                        "objects": [
-                            {
-                                "label": "v41_exl3_core",
-                                "pointer_slots": ["up_suh_ptr"],
-                                "scalar_slots": ["active_m"]
-                            },
-                            {
-                                "label": "v41_exl3_sum",
-                                "pointer_slots": ["fc2_ptr", "output_ptr"],
-                                "scalar_slots": ["active_m"]
-                            }
-                        ],
-                        "buffers": buffers,
-                    });
-                    std::fs::write(cap_dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
-                }
+                crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs(
+                    &pkg,
+                    real_geom,
+                    2,
+                    real_cat.routed.class,
+                    cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+                    fitq_prefill::Policy::Exact.into(),
+                    true,
+                    256,
+                )?;
                 let plans_map = fitq2::plan_trunk_routed_staging(
                     &real_cfg,
                     &real_cat,
@@ -4846,7 +4661,7 @@ mod tests {
                     activation: cuteafd_core::ExpertActivation::ClampedRelu2,
                 },
                 naming: V41Exl3Naming::NemoChonk,
-                codebook: Exl3Codebook::FitqF32,
+                codebook: Exl3Codebook::Mul1,
                 projections: BTreeMap::new(),
                 decoder_tiers: trunk,
                 draft_decoder_tiers: draft,
@@ -4858,47 +4673,47 @@ mod tests {
             }
         };
 
-        // Case 1: distinct draft tier `[4]` beside trunk `[2020, 2030]`.
+        // Case 1: distinct draft tier `[4]` beside trunk `[3, 4]`.
         let trunk_pkg = exl3_root.join(format!(
             "{}/rtx-tp1",
-            Exl3Codebook::FitqF32.package_name("nemochonk_nano", &[2020, 2030])
+            Exl3Codebook::Mul1.package_name("nemochonk_nano", &[3, 4])
         ));
         let draft_pkg = exl3_root.join(format!(
             "{}/rtx-tp1",
-            Exl3Codebook::FitqF32.package_name("nemochonk_nano", &[4])
+            Exl3Codebook::Mul1.package_name("nemochonk_nano", &[4])
         ));
         assert_ne!(trunk_pkg, draft_pkg);
         std::fs::create_dir_all(&trunk_pkg)?;
-        let distinct_manifest = make_manifest(vec![2020, 2030], Some(vec![4]));
+        let distinct_manifest = make_manifest(vec![3, 4], Some(vec![4]));
         // With only trunk package installed, resolving draft tier `[4]` MUST fail closed!
         assert!(
             resolve_legacy_mtp_exl3_package_dir(
                 &native_lib,
                 &cfg,
-                Exl3Codebook::FitqF32,
-                &[2020, 2030],
+                Exl3Codebook::Mul1,
+                &[3, 4],
                 Some(&distinct_manifest),
             )
             .is_err(),
-            "legacy MC MTP with draft_decoder_tiers=[4] must not fall back to trunk [2020, 2030]"
+            "legacy MC MTP with draft_decoder_tiers=[4] must not fall back to trunk [3, 4]"
         );
         std::fs::create_dir_all(&draft_pkg)?;
         let resolved_distinct = resolve_legacy_mtp_exl3_package_dir(
             &native_lib,
             &cfg,
-            Exl3Codebook::FitqF32,
-            &[2020, 2030],
+            Exl3Codebook::Mul1,
+            &[3, 4],
             Some(&distinct_manifest),
         )?;
         assert_eq!(resolved_distinct, draft_pkg);
 
-        // Case 2: `draft_decoder_tiers == None` resolves trunk tiers `[2020, 2030]`.
-        let matching_manifest = make_manifest(vec![2020, 2030], None);
+        // Case 2: `draft_decoder_tiers == None` resolves trunk tiers `[3, 4]`.
+        let matching_manifest = make_manifest(vec![3, 4], None);
         let resolved_matching = resolve_legacy_mtp_exl3_package_dir(
             &native_lib,
             &cfg,
-            Exl3Codebook::FitqF32,
-            &[2020, 2030],
+            Exl3Codebook::Mul1,
+            &[3, 4],
             Some(&matching_manifest),
         )?;
         assert_eq!(resolved_matching, trunk_pkg);
@@ -5224,7 +5039,7 @@ mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let sparks = 2usize;
 
-        // 1. Pair package (`fq2p5+fq3p5` Flash): unified bank returns Some(per_rank); separated
+        // 1. Class M package (`fq2p5+fq3p5` Flash): unified bank returns Some(per_rank); separated
         //    SM120 coordinator (no local `tp2-rank*` dirs) returns Ok(None) so startup matches
         //    `placement::solve_fitq2` and `plan_fitq2_spark_admission`.
         let pair_dir = tempfile::tempdir()?;
@@ -5267,7 +5082,6 @@ mod tests {
             &pair_exec,
             fitq_prefill::Request::Auto,
             Decode::EXACT,
-            false,
             &unified_manifest,
         )?;
         assert_eq!(unified_ws.as_ref().map(Vec::len), Some(sparks));
@@ -5293,16 +5107,15 @@ mod tests {
             &pair_exec,
             fitq_prefill::Request::Auto,
             Decode::EXACT,
-            false,
             &sep_manifest,
         )?;
         assert!(
             sep_ws.is_none(),
-            "separated SM120 coordinator pair package must return Ok(None) to use offline Spark workspace bound"
+            "separated SM120 coordinator package must return Ok(None) to use offline Spark workspace bound"
         );
 
         // 2. Slot-class package (`SlotClass::L`): unified bank returns Some(per_rank); separated
-        //    SM120 coordinator returns Ok(None) like a pair's.
+        //    SM120 coordinator returns Ok(None).
         let slot_dir = tempfile::tempdir()?;
         let base_nano = NemoChonkConfig::from_params(&nano_params_json())?;
         let moe_layers: Vec<usize> = base_nano
@@ -5329,8 +5142,7 @@ mod tests {
         let slot_cat = Fitq2Catalog::open(&slot_cfg, &slot_view, 1)?;
         assert_eq!(
             slot_cat.routed,
-            cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(
-                cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false })
+            cuteafd_loader_io::formats::fitq2::slots::SlotPrograms { class: SlotClass::L, c6_decode: false }
         );
         let slot_backend = slot_cat.routed_backend();
         let RoutedBackend::Exl3 {
@@ -5362,7 +5174,6 @@ mod tests {
             &slot_exec,
             fitq_prefill::Request::Auto,
             Decode::EXACT,
-            false,
             &slot_sep_manifest,
         )?;
         assert!(separated.is_none());
@@ -5400,7 +5211,7 @@ mod tests {
         for (rows, waves) in [(128, 1), (2752, 3)] {
             let executions = recipe::spark_executions_for(&cfg, &backend, 64, rows, waves, programs.decode)?;
             let installed = resolve_fitq2_spark_exl3_workspaces(
-                &cfg, &catalog, *codebook, tiers, 2, &executions, resolved.fitq_prefill, resolved.fitq_decode, false, &manifest,
+                &cfg, &catalog, *codebook, tiers, 2, &executions, resolved.fitq_prefill, resolved.fitq_decode, &manifest,
             )?.context("missing SM121 TP2 layouts")?;
             let offline = workspace::spark_exl3_workspace(&cfg, geometry.intermediate / 2, &executions, &backend, programs.decode)?;
             assert_eq!(installed, [offline; 2]);
@@ -5417,12 +5228,11 @@ mod tests {
         Ok(())
     }
 
-    /// Regression test for `#31631`: separated SM120 coordinator `plan_fitq2_spark_admission`
-    /// budgets exact SM121 workspace bounds (`542,408,928 B` device, `665,600 B` pinned for
-    /// 2 Sparks; exact 4-Spark SM121 bound for 4 Sparks) and reconciles the real live
-    /// `ostrich.log` receipt (`+1 B` still fails closed).
+    /// Regression test for `#31631`: a separated SM120 coordinator has no Spark layouts to read, so
+    /// `plan_fitq2_spark_admission` budgets the offline SM121 workspace of the slot programs as an upper
+    /// bound. A worker that reports exactly the bound is admitted; one byte more is refused.
     #[test]
-    fn separated_fitq2_spark_admission_reconciles_live_sm121_receipt_for_2_and_4_sparks() -> Result<()> {
+    fn separated_fitq2_spark_admission_bounds_the_offline_slot_workspace_for_4_sparks() -> Result<()> {
         use cuteafd_core::{
             ModelAdmissionResponse, RemoteEngramAdmissionOutcome, RuntimeSample,
             SparkRuntimeInventory,
@@ -5483,396 +5293,170 @@ mod tests {
             .collect();
         let backend = cat.routed_backend();
 
-        for (world, expected_device, expected_pinned) in [
-            // 2 Sparks (`width = 3584`): exact live `#993` `ostrich.log` receipt (`#31631`).
-            (2usize, 542_408_928u64, 665_600u64),
-            // 4 Sparks (`width = 1792`): decode `14,971,564` + prefill `324,439,604` = `339,411,168 B`.
-            (4usize, 339_411_168u64, 665_600u64),
-        ] {
-            let executions = recipe::spark_executions_for(&cfg, &backend, 64, 2752, 3, Policy::Exact)?;
-            let width = u32::try_from(cfg.moe.expert_hidden_dim / world)?;
-            let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions, &backend, Policy::Exact)?;
-            assert_eq!(
-                (expected_ws.device_bytes, expected_ws.pinned_bytes),
-                (expected_device, expected_pinned),
-                "world={world} Spark SM121 workspace bound"
-            );
-
-            let inv = header_inventory(&cfg, &input, false, 1, world)?;
-            let solve_settings = recipe::Settings {
-                context: p::Context::resolve(262_144, Some(262_144)),
-                pool: Some(262_144),
-                target: None,
-                slots: 16,
-                marks: 2,
-                decode_rows: 64,
-                device_sampling: true,
-                prefill: p::PrefillShape { rows: 2752, waves: 3 },
-                kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
-                onboard: p::Pin::Exact(0),
-                mtp: false,
-                vision: MediaMode::Off,
-                vision_replicas: 1,
-                vision_peer_ranks: None,
-                media_cache_bytes: 0,
-                graphs: false,
-                host_prefix: None,
-                replies: Default::default(),
-                weight_limit: None,
-                peer_diagnostics: false,
-                rtx_expert_workspace: None,
-                mtp_expert_workspace: None,
-                fitq_prefill: fitq_prefill::Request::Exact,
-                fitq_decode: Default::default(),
-                trellis_scratch: None,
-                head_trellis_scratch: None,
-                mtp_trellis_scratch: None,
-                spark_exl3_workspaces: None,
-            };
-            let link = recipe::spark_link_for(&cfg, world, &solve_settings, inv.spark_ingress())
-                .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
-                .into_iter()
-                .next()
-                .expect("Spark link");
-            let model = ModelAdmission::for_clients(
-                geom,
-                link.geometry().endpoints.endpoint,
-                link.geometry().endpoints.rings,
-                1,
-                executions,
-            )?;
-            let working = SparkWorkingSet {
-                rtx_layers: vec![],
-                spark_layers: trunk_sublayers.clone(),
-                spark_ranks: world,
-                prefill_lanes: 1,
-            };
-            let gate_req = fitq2::Fitq2ProgramBankRequest {
-                manifest_path: &manifest,
-                rtx_gpus: 1,
-                sparks: world,
-                onboard_layers: 0,
-                mtp: false,
-                decode_rows: 64,
-                prefill_rows: 2752,
-                prefill_waves: 3,
-                fitq_prefill: fitq_prefill::Request::Exact,
-                fitq_decode: Default::default(),
-            };
-            let gate_report = gate_fitq2_native_before_mount(
-                &cfg,
-                &cat,
-                &gate_req,
-                Fitq2RoutedPlacementCheck {
-                    has_legacy_expert_catalog: false,
-                    drafting: false,
-                    mtp_is_exl3: false,
-                },
-            )?;
-            assert!(!gate_report.spark_bank_verified_locally);
-
-            let admission = plan_fitq2_spark_admission(
-                &cfg,
-                &cat,
-                &view,
-                geom,
-                &working,
-                1,
-                world,
-                model,
-                fitq_prefill::Policy::Exact,
-                &manifest,
-                None,
-                Some(&gate_report),
-                &vec![128usize << 30; world],
-            )?;
-            assert!(admission.execution_owners_are_upper_bounds());
-            assert_eq!(
-                admission.execution_owners(),
-                Some(vec![expected_ws; world].as_slice())
-            );
-
-            let (_, assignments) = admission.admitted();
-            let reports: Vec<ModelAdmissionResponse> = assignments
-                .iter()
-                .map(|a| ModelAdmissionResponse {
-                    rank: a.rank,
-                    resident_bytes: a.resident_bytes,
-                    slices: a.slices.clone(),
-                    runtime: SparkRuntimeInventory {
-                        detail: Default::default(),
-                        sample: RuntimeSample {
-                            device: 0,
-                            total_bytes: 130_594_156_544,
-                            free_bytes: 75_438_268_416,
-                            context_bytes: 269_484_032,
-                            module_bytes: 0,
-                            sms: 48,
-                            arch: "sm_121".into(),
-                            driver: "13.0".into(),
-                        },
-                        workspace_bytes: expected_device,
-                        pinned_workspace_bytes: expected_pinned,
-                    },
-                    mapped_ring_bytes: a.io.mapped_rings,
-                    host_exchange_bytes: a.io.host_exchange,
-                    row_indices_bytes: a.io.row_indices,
-                    remote_engram: RemoteEngramAdmissionOutcome::NotRequested,
-                })
-                .collect();
-            admission.reconcile_for_test(&reports)?;
-
-            // +1 byte over exact SM121 receipt still fails closed.
-            let mut over_dev = reports.clone();
-            over_dev[0].runtime.workspace_bytes = expected_device + 1;
-            assert!(
-                admission.reconcile_for_test(&over_dev).is_err(),
-                "world={world}: +1 B device workspace must fail reconciliation"
-            );
-            let mut over_pin = reports;
-            over_pin[0].runtime.pinned_workspace_bytes = expected_pinned + 1;
-            assert!(
-                admission.reconcile_for_test(&over_pin).is_err(),
-                "world={world}: +1 B pinned workspace must fail reconciliation"
-            );
-        }
-        Ok(())
-    }
-
-    /// Regression test for Review #4166 `[IMPORTANT] 2`:
-    /// verifies that NemoChonk startup (`plan_fitq2_routed_startup`, `rtx_routed_decode_wiring`,
-    /// `fitq2_program_bank_request`, and `settings`) actually selects `Policy::Int8` /
-    /// `RtxSelectionPolicy::Int8Decode` and verifies `m*-a8-decode` exports when
-    /// `EXL3_DECODE=rtx:int8` is requested. Forcing `decode: Policy::Exact` at startup fails this test.
-    #[test]
-    fn fitq2_startup_rtx_int8_wiring_selects_int8_decode_and_rejects_missing_or_disguised_a8()
-        -> Result<()>
-    {
-        use super::super::options;
-        use clap::Parser;
-        use cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog;
-        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
-            add_synthetic_nemochonk_fitq2_a8_decode_exports, nano_params_json,
-            write_fitq2_nemochonk_snapshot_with_sha, write_synthetic_nemochonk_fitq2_program_bank,
-            Fitq2BankFixtureOpts, Fitq2FixtureOpts,
-        };
-        use cuteafd_loader_placement::plan::{
-            checkpoint::{CheckpointView, CoreView},
-            fitq_decode, fitq_prefill,
-        };
-        use sha2::{Digest, Sha256};
-
-        #[derive(clap::Parser)]
-        struct ServeCli {
-            #[command(flatten)]
-            args: ServeArgs,
-        }
-
-        let snap_dir = tempfile::tempdir()?;
-        let base = NemoChonkConfig::from_params(&nano_params_json())?;
-        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
-        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
-            snap_dir.path(),
-            &nano_params_json(),
-            &Fitq2FixtureOpts {
-                core_code: "fq6",
-                routed_codes: vec!["fq2p5", "fq3p5"],
-                layer_routed_codes: vec![(base.n_layers, vec!["fq2", "fq3"])],
-                include_mtp: true,
-                ..Default::default()
-            },
-            &sha,
+        // Flash on 4 Sparks: 512 experts, topk 10, latent H=1536, W=7168/4=1792, BF16 output. The owners keep
+        // m1, m16 and m80 for decode (route block 8 up to m128) and m1 to m2752, 8 programs, for prefill
+        // (route block 64). Each keeps its largest buffers over its programs:
+        //                             decode, r = 80*10 routes    prefill, r = 2752*10 routes
+        //   rotation     r*H*2                  2_457_600                      84_541_440
+        //   fc1, act   2*r*W*2                  5_734_400                     197_263_360
+        //   output  rows*H*2                      245_760                       8_454_144
+        //   route slots    *4                      19_456                         292_864
+        //     (128*10 + 512*7 = 4_864 at m80;  4096*10 + 512*63 = 73_216 at m2752)
+        //   route blocks   *4                       2_432                           4_576
+        //   count, offsets, counts         16 + 513*4 + 512*4 = 4_116               4_116
+        //   fc1 and fc2 scratch   2*(48*4*8*256*2*4) = 6_291_456   2*(48*4*64*256*4) = 25_165_824
+        // plus, per program, (48*4 + 2)*4 = 776 B workspace, the 4096 B table and the slot programs' 64 B guard
+        // (4_936 B: 3 programs 14_808, 8 programs 39_488), plus the input of the step's live rows,
+        // rows*(H*2 + 10*8): 64 rows 201_728, 2752 rows 8_674_304.
+        //   decode 14_971_756 + prefill 324_440_116 = 339_411_872 B
+        // Pinned routes, rows*10*8: decode 64 rows 5_120, prefill 2752 rows x 3 waves 660_480.
+        let world = 4usize;
+        let (expected_device, expected_pinned) = (339_411_872u64, 665_600u64);
+        let executions = recipe::spark_executions_for(&cfg, &backend, 64, 2752, 3, Policy::Exact)?;
+        let width = u32::try_from(cfg.moe.expert_hidden_dim / world)?;
+        let expected_ws = workspace::spark_exl3_workspace(&cfg, width, &executions, &backend, Policy::Exact)?;
+        assert_eq!(
+            (expected_ws.device_bytes, expected_ws.pinned_bytes),
+            (expected_device, expected_pinned),
+            "4 Sparks SM121 workspace bound"
         );
-        let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
-        let cat = Fitq2Catalog::open(&cfg, &view, 1)?;
-        let geom = recipe::geometry(&cfg);
-        let moe_layers = cfg.moe_blocks().len();
 
-        let bank_dir = tempfile::tempdir()?;
-        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
-            bank_dir.path(),
+        let inv = header_inventory(&cfg, &input, false, 1, world)?;
+        let solve_settings = recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: cuteafd_loader_placement::family_options::NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(0),
+            mtp: false,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            vision_peer_ranks: None,
+            media_cache_bytes: 0,
+            graphs: false,
+            host_prefix: None,
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+            fitq_prefill: fitq_prefill::Request::Exact,
+            fitq_decode: Default::default(),
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
+            spark_exl3_workspaces: None,
+        };
+        let link = recipe::spark_link_for(&cfg, world, &solve_settings, inv.spark_ingress())
+            .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
+            .into_iter()
+            .next()
+            .expect("Spark link");
+        let model = ModelAdmission::for_clients(
+            geom,
+            link.geometry().endpoints.endpoint,
+            link.geometry().endpoints.rings,
+            1,
+            executions,
+        )?;
+        let working = SparkWorkingSet {
+            rtx_layers: vec![],
+            spark_layers: trunk_sublayers.clone(),
+            spark_ranks: world,
+            prefill_lanes: 1,
+        };
+        let gate_req = fitq2::Fitq2ProgramBankRequest {
+            manifest_path: &manifest,
+            rtx_gpus: 1,
+            sparks: world,
+            onboard_layers: 0,
+            mtp: false,
+            decode_rows: 64,
+            prefill_rows: 2752,
+            prefill_waves: 3,
+            fitq_prefill: fitq_prefill::Request::Exact,
+            fitq_decode: Default::default(),
+        };
+        let gate_report = gate_fitq2_native_before_mount(
             &cfg,
             &cat,
-            &Fitq2BankFixtureOpts {
-                rtx_worlds: vec![1, 2],
-                spark_worlds: vec![],
-                include_mtp: true,
-                ..Default::default()
+            &gate_req,
+            Fitq2RoutedPlacementCheck {
+                has_legacy_expert_catalog: false,
+                drafting: false,
+                mtp_is_exl3: false,
             },
-        );
-        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank_dir.path(), &cfg, &cat, &[1, 2], true);
+        )?;
+        assert!(!gate_report.spark_bank_verified_locally);
 
-        let parse_and_resolve = |extra: &[&str]| -> Result<(ServeArgs, Resolved)> {
-            let mut argv = vec![
-                "serve-nemochonk",
-                "--snapshot",
-                snap_dir.path().to_str().unwrap(),
-                "--native-lib",
-                "/tmp/fake.so",
-                "--host-cache-bytes",
-                "0",
-                "--vision",
-                "off",
-            ];
-            argv.extend_from_slice(extra);
-            let serve_args = ServeCli::try_parse_from(argv)?.args;
-            let resolved = options::resolve_for_checkpoint_view(
-                &serve_args.engine,
-                &cfg,
-                &view,
-                cat.has_mtp,
-                0,
-                &cat.routed_backend(),
-            )?;
-            Ok((serve_args, resolved))
-        };
-
-        let (_args_exact, resolved_exact) = parse_and_resolve(&[])?;
-        let (args_int8, resolved_int8) = parse_and_resolve(&["--exl3-decode", "rtx:int8"])?;
-        let rtx_int8 = "rtx:int8".parse::<fitq_decode::Request>().unwrap().opt_in();
-        assert_eq!(resolved_exact.fitq_decode, fitq_decode::Decode::EXACT);
-        assert_eq!(resolved_int8.fitq_decode, rtx_int8);
-        // The core, and with it the split of the vocabulary head over 2 RTX, does not depend on the routed decode (#1127).
-        for resolved in [&resolved_exact, &resolved_int8] {
-            assert!(cuteafd_loader_nemochonk::families::nemochonk::weights::splits_head(&cfg, 2, resolved.core_mode));
-        }
-
-        // 1. Wiring selects Int8 + RtxSelectionPolicy::Int8Decode for rtx:int8, Exact + CanonicalDecode for exact.
-        let (exact_progs, exact_sel) = rtx_routed_decode_wiring(&resolved_exact);
-        assert_eq!(exact_progs.decode, fitq_prefill::Policy::Exact);
-        assert_eq!(exact_sel, RtxSelectionPolicy::CanonicalDecode);
-
-        let (int8_progs, int8_sel) = rtx_routed_decode_wiring(&resolved_int8);
-        assert_eq!(int8_progs.decode, fitq_prefill::Policy::Int8);
-        assert_eq!(int8_sel, RtxSelectionPolicy::Int8Decode);
-
-        let trunk_pkg = fitq2::fitq2_layout_directory(
+        let admission = plan_fitq2_spark_admission(
+            &cfg,
+            &cat,
+            &view,
+            geom,
+            &working,
+            1,
+            world,
+            model,
+            fitq_prefill::Policy::Exact,
             &manifest,
             None,
-            &cfg,
-            cat.routed_manifest.decoder_tiers(),
-            "rtx-tp1",
+            Some(&gate_report),
+            &vec![128usize << 30; world],
         )?;
-        let mtp_pkg = fitq2::fitq2_layout_directory(
-            &manifest,
-            None,
-            &cfg,
-            cat.routed_manifest.draft_decoder_tiers(),
-            "rtx-tp1",
-        )?;
-
-        // 2. Startup FITQ 2.0 routed planning picks Int8 policy and m64-a8-decode workspace (< exact m80).
-        let exact_plan = plan_fitq2_routed_startup(
-            &resolved_exact,
-            geom,
-            1,
-            Some(&trunk_pkg),
-            4096,
-            Some(&mtp_pkg),
-        )?;
-        let int8_plan = plan_fitq2_routed_startup(
-            &resolved_int8,
-            geom,
-            1,
-            Some(&trunk_pkg),
-            4096,
-            Some(&mtp_pkg),
-        )?;
-        assert_eq!(int8_plan.programs.decode, fitq_prefill::Policy::Int8);
-        assert_eq!(int8_plan.selection, RtxSelectionPolicy::Int8Decode);
-        let (_, trunk_ws_int8, _) = int8_plan.trunk.expect("trunk fitq2 startup plan");
-        let (_, mtp_ws_int8, mtp_charged_int8) = int8_plan.mtp.expect("mtp fitq2 startup plan");
-        let (_, _, mtp_charged_exact) = exact_plan.mtp.expect("exact mtp startup plan");
-        assert_eq!(trunk_ws_int8.policy.decode, fitq_prefill::Policy::Int8);
-        assert_eq!(mtp_ws_int8.policy.decode, fitq_prefill::Policy::Int8);
-        assert!(
-            mtp_charged_int8.scratch < mtp_charged_exact.scratch,
-            "MTP int8 scratch {} must be < exact scratch {}",
-            mtp_charged_int8.scratch,
-            mtp_charged_exact.scratch
+        assert!(admission.execution_owners_are_upper_bounds());
+        assert_eq!(
+            admission.execution_owners(),
+            Some(vec![expected_ws; world].as_slice())
         );
 
-        // 3. Startup Fitq2ProgramBankRequest carries rtx:int8 and passes gate on the complete bank.
-        let gate_req = fitq2_program_bank_request(&manifest, 1, 0, moe_layers, true, &resolved_int8);
-        assert_eq!(gate_req.fitq_decode, rtx_int8);
-        let placement = Fitq2RoutedPlacementCheck {
-            has_legacy_expert_catalog: false,
-            drafting: true,
-            mtp_is_exl3: true,
-        };
-        gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement)?;
+        let (_, assignments) = admission.admitted();
+        let reports: Vec<ModelAdmissionResponse> = assignments
+            .iter()
+            .map(|a| ModelAdmissionResponse {
+                rank: a.rank,
+                resident_bytes: a.resident_bytes,
+                slices: a.slices.clone(),
+                runtime: SparkRuntimeInventory {
+                    detail: Default::default(),
+                    sample: RuntimeSample {
+                        device: 0,
+                        total_bytes: 128 << 30,
+                        free_bytes: 128 << 30,
+                        context_bytes: 0,
+                        module_bytes: 0,
+                        sms: 48,
+                        arch: "sm_121".into(),
+                        driver: "13.0".into(),
+                    },
+                    workspace_bytes: expected_device,
+                    pinned_workspace_bytes: expected_pinned,
+                },
+                mapped_ring_bytes: a.io.mapped_rings,
+                host_exchange_bytes: a.io.host_exchange,
+                row_indices_bytes: a.io.row_indices,
+                remote_engram: RemoteEngramAdmissionOutcome::NotRequested,
+            })
+            .collect();
+        admission.reconcile_for_test(&reports)?;
 
-        // 4. Settings propagation carries rtx:int8.
-        let s = settings(
-            &args_int8,
-            &cfg,
-            &resolved_int8,
-            cache::PrefixBudget {
-                marks: 0,
-                host_prefix: None,
-            },
-            128u64 << 30,
-            None,
-            Some(mtp_charged_int8),
-            None,
-            None,
-        );
-        assert_eq!(s.fitq_decode, rtx_int8);
-
-        // 5. Removing m16-a8-decode (while keeping 16-bit m16/m80 intact) fails BOTH startup
-        //    routed workspace planning AND the pre-mount bank gate under rtx:int8, while exact passes.
-        let trunk_m16_a8 = trunk_pkg.join("m16-a8-decode");
-        let backup_m16_a8 = bank_dir.path().join("m16-a8-decode.bak");
-        std::fs::rename(&trunk_m16_a8, &backup_m16_a8)?;
+        // One byte over the bound fails closed.
+        let mut over_dev = reports.clone();
+        over_dev[0].runtime.workspace_bytes = expected_device + 1;
         assert!(
-            plan_fitq2_routed_startup(
-                &resolved_int8,
-                geom,
-                1,
-                Some(&trunk_pkg),
-                4096,
-                Some(&mtp_pkg),
-            )
-            .is_err(),
-            "startup routed planning under rtx:int8 must fail when m16-a8-decode is missing"
+            admission.reconcile_for_test(&over_dev).is_err(),
+            "world={world}: +1 B device workspace must fail reconciliation"
         );
+        let mut over_pin = reports;
+        over_pin[0].runtime.pinned_workspace_bytes = expected_pinned + 1;
         assert!(
-            gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement).is_err(),
-            "pre-mount bank gate under rtx:int8 must fail when m16-a8-decode is missing"
-        );
-        // Exact startup planning still succeeds on the same directory.
-        plan_fitq2_routed_startup(
-            &resolved_exact,
-            geom,
-            1,
-            Some(&trunk_pkg),
-            4096,
-            Some(&mtp_pkg),
-        )?;
-        std::fs::rename(&backup_m16_a8, &trunk_m16_a8)?;
-
-        // 6. Disguising 16-bit m16/v41_exl3.json under m16-a8-decode fails BOTH startup planning and bank gate.
-        std::fs::copy(
-            trunk_pkg.join("m16/v41_exl3.json"),
-            trunk_m16_a8.join("v41_exl3.json"),
-        )?;
-        assert!(
-            plan_fitq2_routed_startup(
-                &resolved_int8,
-                geom,
-                1,
-                Some(&trunk_pkg),
-                4096,
-                Some(&mtp_pkg),
-            )
-            .is_err(),
-            "startup routed planning under rtx:int8 must reject 16-bit manifest under m16-a8-decode"
-        );
-        let gate_err = gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement)
-            .expect_err("bank gate under rtx:int8 must reject disguised 16-bit m16-a8-decode");
-        assert!(
-            format!("{gate_err:#}").contains("is not an int8 decode program"),
-            "unexpected gate error: {gate_err:#}"
+            admission.reconcile_for_test(&over_pin).is_err(),
+            "world={world}: +1 B pinned workspace must fail reconciliation"
         );
         Ok(())
     }

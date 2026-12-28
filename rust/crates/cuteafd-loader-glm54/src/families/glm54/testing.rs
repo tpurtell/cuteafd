@@ -3,9 +3,9 @@ use super::{catalog::{self, Forms, Operand, Role}, live, routed, GlmLoopConfig};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::Exl3RowPolicy;
 use cuteafd_loader_io::formats::fitq2::{fixture::{linear_extents, linear_matrix, linear_record, signs_record, write_package, PartSpec}, MANIFEST};
-use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_placement::formats::fitq2::SlotPrograms;
 use cuteafd_loader_placement::plan::checkpoint::{read_json, CheckpointView};
-use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe};
+use cuteafd_loader_plan::plan::fitq_bank::offline_capacity_manifest;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -487,7 +487,7 @@ pub fn dense_programs_of_with(cfg: &GlmLoopConfig, extra: &[&str]) -> Value {
 /// `PROGRAMS.json` for launches of `cfg` on one and two cards and the experts' programs beside it, for a decode size of
 /// 64 rows. The Sparks' programs are not in this build, so the exporter's recipe sizes them. `scratch` is what each
 /// attention, indexer and loop program takes.
-pub fn install(dir: &Path, cfg: &GlmLoopConfig, routed: Fitq2RoutedPrograms, scratch: impl Fn(&str) -> usize) -> PathBuf {
+pub fn install(dir: &Path, cfg: &GlmLoopConfig, routed: SlotPrograms, scratch: impl Fn(&str) -> usize) -> PathBuf {
     let path = write_programs(dir, routed, &[1, 2], &[]);
     let mut all = dense_programs_of(cfg);
     let list = all["programs"].as_array_mut().unwrap();
@@ -568,8 +568,7 @@ pub const CORE: [Operand; 6] = [Operand::QA, Operand::QB, Operand::O, Operand::G
 /// Install the INT8 programs of `routed` for each number of `cards` and for every rank of `sparks` beside an empty
 /// `PROGRAMS.json`, and return the path of that file. The records are complete; the buffers are those of the
 /// exporter's recipe.
-pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], sparks: &[usize]) -> PathBuf {
-    let Fitq2RoutedPrograms::Slots(slots) = routed else { panic!("GLM-5.4 has slot programs only") };
+pub fn write_programs(dir: &Path, routed: SlotPrograms, cards: &[usize], sparks: &[usize]) -> PathBuf {
     let programs = dir.join("PROGRAMS.json");
     std::fs::write(&programs, b"{\"programs\":[]}").unwrap();
     let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), cards, false))
@@ -578,15 +577,15 @@ pub fn write_programs(dir: &Path, routed: Fitq2RoutedPrograms, cards: &[usize], 
         let layout = dir.join("exl3").join(routed::package_name(routed)).join(layout);
         for capacity in routed::PROGRAMS.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
             let (kernel, prefill) = (routed::PROGRAMS.slot_kernel(capacity), capacity > 128);
-            let mut manifest = offline_capacity_manifest(routed::GEOMETRY, OfflineRecipe::Slots { spark },
+            let mut manifest = offline_capacity_manifest(routed::GEOMETRY, spark,
                 2048 / world, 256, capacity, prefill);
             for (key, value) in json!({
                 "intermediate":2048 / world, "experts":256, "top_k":8, "swiglu_limit":null, "compute":[12, u8::from(spark)],
                 "sms":if spark { 48 } else { 188 }, "output_dtype":if spark { "bf16" } else { "fp32" }, "codebook":"fitq", "fitq_abi":1, "fitq2_routed_layout":"option_c_input_major",
-                "bits":routed.bits(), "decode_capacity":!prefill, "direct":false, "activations":"a8",
+                "bits":routed.class.menu(), "decode_capacity":!prefill, "direct":false, "activations":"a8",
                 "native_info_version":cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
-                "fitq2_slots":{"abi_version":1, "slot_count":4, "slot_class":slots.class.name(), "menu":kernel.menu(slots.class),
-                    "fitq_code_menu":kernel.menu_mask(slots.class), "tile_order":"input_major", "path":kernel.path()},
+                "fitq2_slots":{"abi_version":1, "slot_count":4, "slot_class":routed.class.name(), "menu":kernel.menu(routed.class),
+                    "fitq_code_menu":kernel.menu_mask(routed.class), "tile_order":"input_major", "path":kernel.path()},
             }).as_object().unwrap() {
                 manifest[key] = value.clone();
             }

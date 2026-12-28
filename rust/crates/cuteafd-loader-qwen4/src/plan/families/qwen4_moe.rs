@@ -10,6 +10,8 @@ use cuteafd_loader_plan::plan::families::{bf16, bf16_or_f32, describe, leaf, req
 use crate::{families::qwen4::moe_fp8::Publication, families::qwen4::moe_fp8::Qwen4MoeFp8, families::qwen4::Qwen4Attention, families::qwen4::Qwen4Config};
 use crate::placement::families::qwen4::moe_experts::PACKAGE;
 use cuteafd_loader_placement::plan::checkpoint::Checkpoint;
+use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
+use cuteafd_loader_placement::formats::fitq2::{fitq2_layer_codes, fitq2_routed_programs_of};
 use cuteafd_loader_plan::{plan::family::ConfigError, plan::family::ExpertContract, plan::family::Family, plan::family::FamilyModel, plan::family::Hint, plan::family::RuntimeStatus};
 use cuteafd_loader_placement::{plan::format::Encoding, plan::format::QuantOperand, plan::format::ScaleEncoding};
 use cuteafd_loader_plan::plan::spec::*;
@@ -179,9 +181,8 @@ impl Family for Qwen4Moe {
                 }
             )],
         };
-        let fitq_pair = cuteafd_loader_placement::plan::experts_core::checkpoint_fitq_pair(checkpoint)
-            .map_err(|e| e.to_string());
-        Ok(Box::new(Model { cfg, spec, publication, codebook, fitq_pair, core_view: checkpoint.core_view() }))
+        Ok(Box::new(Model { cfg, spec, publication, codebook, fitq_slots: checkpoint_fitq_slots(checkpoint)
+            .map_err(|e| format!("{e:#}")), core_view: checkpoint.core_view() }))
     }
 
     fn classify(&self, _spec: &ModelSpec, name: &str) -> Option<TensorRole> {
@@ -244,7 +245,7 @@ impl Family for Qwen4Moe {
             };
             match config["quantization_config"]["quant_method"].as_str() {
                 // The decoder tiers follow the target layers' stored widths: k23 (K2 or K3) or k45 (K4 or
-                // K5) for MCG/MUL1, the ordered marker pair for FITQ. The first
+                // K5) for MCG/MUL1. The first
                 // preferred pair that covers the stored bits wins: a uniform K3 lands on k23's K3 tier (its
                 // own family would be [3, 4], which no package ships) and a uniform K5 on k45's K5 tier.
                 Some("exl3") => cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3_catalog_or_read(snapshot, shape, &[2, 3, 4, 5], checkpoint),
@@ -257,7 +258,7 @@ impl Family for Qwen4Moe {
 
 struct Model {
     // Keep the descriptor available for role discovery on partial downloads.
-    fitq_pair: Result<Option<[usize; 2]>, String>,
+    fitq_slots: Result<Option<SlotPrograms>, String>,
     cfg: Qwen4Config,
     spec: ModelSpec,
     publication: Publication,
@@ -385,7 +386,7 @@ impl FamilyModel for Model {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} MTP runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
                     // The MTP layer's experts run whole on RTX rank 0 from the target's package (#615).
-                    Publication::Exl3 => mc_routed(&self.fitq_pair, operand, "MC native MTP experts"),
+                    Publication::Exl3 => mc_routed(&self.fitq_slots, operand, "MC native MTP experts"),
                     Publication::Fitq2 => Err("native FITQ 2.0 MTP experts are inactive and inventoried via fitq_manifest.json".into()),
                 }
             }
@@ -402,7 +403,7 @@ impl FamilyModel for Model {
                 match self.publication {
                     Publication::Fp8 => require(operand.is_fp8_block(128, &[ScaleEncoding::F32]), ||
                         format!("{PACKAGE} runs E4M3 with FP32 128x128 scales; found {}", describe(operand))),
-                    Publication::Exl3 => mc_routed(&self.fitq_pair, operand, "MC routed experts"),
+                    Publication::Exl3 => mc_routed(&self.fitq_slots, operand, "MC routed experts"),
                     Publication::Fitq2 => Err("native FITQ 2.0 routed experts are validated via Qwen4Fitq2Catalog (fitq_manifest.json)".into()),
                 }
             }
@@ -479,7 +480,7 @@ impl FamilyModel for Model {
             return None;
         }
         if let Some((bits, codebook)) = operand.exl3_codebook().filter(|_| self.publication == Publication::Exl3) {
-            let package = mc_package(*self.fitq_pair.as_ref().ok()?, bits, codebook)?;
+            let package = mc_package(*self.fitq_slots.as_ref().ok()?, bits, codebook)?;
             return Some(ExpertContract {
                 // Spark ranks require an even H128 split of a measured package.
                 spark_worlds: cuteafd_loader_placement::plan::experts_core::spark_worlds(&package, self.cfg.moe_intermediate),
@@ -503,17 +504,34 @@ impl FamilyModel for Model {
 /// An MC EXL3 routed operand (target or MTP layer) at a width some qwen4moe package decodes
 /// ([`mc_package`]); whether the target's package decodes the MTP layer's width is checked
 /// where the package is known (`moe_plan::Exl3Experts::with_mtp`).
-fn mc_routed(fitq_pair: &Result<Option<[usize; 2]>, String>, operand: &QuantOperand, what: &str) -> Result<(), String> {
-    let fitq_pair = *fitq_pair.as_ref().map_err(Clone::clone)?;
-    require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(fitq_pair, bits, codebook).is_some()),
+fn mc_routed(fitq_slots: &Result<Option<SlotPrograms>, String>, operand: &QuantOperand, what: &str) -> Result<(), String> {
+    let fitq_slots = *fitq_slots.as_ref().map_err(Clone::clone)?;
+    require(operand.exl3_codebook().is_some_and(|(bits, codebook)| mc_package(fitq_slots, bits, codebook).is_some()),
         || format!(
         "{what} run EXL3 K4/K5 MCG or MUL1 (qwen4moe:exl3-k45[-mul1]), K2/K3 MCG or MUL1 \
-         (qwen4moe:exl3-k23[-mul1]) or the target FITQ decoder pair {fitq_pair:?}, found {}", describe(operand)))
+         (qwen4moe:exl3-k23[-mul1]) or the target's FITQ 2.0 slot class {:?}, found {}",
+        fitq_slots.map(|slots| slots.class.name()), describe(operand)))
 }
 
-fn mc_package(fitq_pair: Option<[usize; 2]>, bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Option<String> {
+/// The slot programs of the backbone's routed codes, before the family is queried about individual operands.
+/// Native MTP and dense/core projections cannot select this package.
+fn checkpoint_fitq_slots(checkpoint: &Checkpoint) -> anyhow::Result<Option<SlotPrograms>> {
+    let Some(view) = checkpoint.view.as_ref().filter(|view| view.fitq2().is_some()) else {
+        return Ok(None);
+    };
+    let codes = fitq2_layer_codes(view)?;
+    if codes.is_empty() {
+        return Ok(None);
+    }
+    let slots = fitq2_routed_programs_of(&codes, true)?;
+    slots.class.check_family("qwen4_moe")?;
+    Ok(Some(slots))
+}
+
+fn mc_package(fitq_slots: Option<SlotPrograms>, bits: usize, codebook: cuteafd_loader_io::Exl3Codebook) -> Option<String> {
     if codebook.is_fitq() {
-        return cuteafd_loader_placement::plan::experts_core::fitq_package("qwen4moe", fitq_pair?, bits);
+        let class = fitq_slots?.class;
+        return class.codes().contains(&bits).then(|| crate::families::qwen4::fitq2::planner_package_key(class.menu()));
     }
     let tiers = match bits {
         4 | 5 => "k45",

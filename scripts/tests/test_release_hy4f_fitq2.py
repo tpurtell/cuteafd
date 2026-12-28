@@ -152,21 +152,20 @@ def test_the_wanted_capacities_are_those_of_a_regular_build(release):
     assert tuple(map(int, capacities.split(";"))) == release.EXL3_CAPACITIES
 
 
-def test_glmf_fitq2_release_exports_the_target_for_cards_and_sparks_and_nextn_for_cards(release, monkeypatch, tmp_path):
+def test_glmf_fitq2_release_exports_the_target_for_cards_and_sparks(release, monkeypatch, tmp_path):
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     matrix = ROOT / release.DEFAULT_MATRIX
     target = "glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq"
-    draft = "glmf:exl3-k4q4k6-fitq"
     env, _ = release.derive(ROOT, matrix, "all", {})
     key = "CUTEAFD_RELEASE_COORDINATOR_ONLY_EXPERT_FAMILIES"
-    assert release.tokens(env[key]) == {draft}
-    assert release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"]) & {target, draft} == {target}
+    assert not release.tokens(env[key])
+    assert target in release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
     counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
     assert {count for count in counts if count.startswith("glmf:fitq=")} == {"glmf:fitq=1", "glmf:fitq=2", "glmf:fitq=4"}
     entries = [e for e in release.requirements(ROOT, matrix, "all") if e["name"].startswith("glmf-fitq2-export")]
     assert [entry["spark_count"] for entry in entries] == [1, 2, 4]
     for entry in entries:
-        assert entry["dual"] and entry["spark_experts"] == [target] and set(entry["experts"]) == {target, draft}
+        assert entry["dual"] and entry["spark_experts"] == [target] and entry["experts"] == [target]
         contract = entry["fitq_slot_packages"][target]
         layouts = {"coordinator": ["rtx-tp1", "rtx-tp2"],
                    "expert": [f"tp{entry['spark_count']}-rank{rank}" for rank in range(entry["spark_count"])]}

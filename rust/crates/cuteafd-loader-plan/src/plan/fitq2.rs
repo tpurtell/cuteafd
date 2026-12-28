@@ -14,11 +14,11 @@ use cuteafd_loader_io::formats::{
     fitq2::{check_slice, slots::code_kind, Kind, Manifest, Record},
 };
 pub use cuteafd_loader_placement::formats::fitq2::{
-    DenseProjectionStaging, ExpertTileOrder, Fitq2RoutedAbi, ResidentAccounting, RoutedLayerStaging,
+    DenseProjectionStaging, ExpertTileOrder, ResidentAccounting, RoutedLayerStaging,
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        fitq2_routed_abi, routed_slices, DenseSlice, MatrixBytes,
+        fitq2_layer_codes, fitq2_routed_programs_of, routed_slices, DenseSlice, MatrixBytes,
     },
     placement::AttentionPlacement,
     plan::{checkpoint::CheckpointView, fitq_prefill::Request},
@@ -67,10 +67,6 @@ pub struct Inventory {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dense_slices: Option<DenseSlices>,
     pub routed_codes: BTreeMap<String, Vec<usize>>,
-    /// The routed layout its native programs bind (#1053): `slots` once a layer needs the
-    /// general kernel's slot ABI, which then prices per-layer slots and one rotation set.
-    #[serde(skip_serializing_if = "Fitq2RoutedAbi::is_paired")]
-    pub routed_abi: Fitq2RoutedAbi,
     /// Routed expert tile storage order once a family opts into executable native staging.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expert_tile_order: Option<ExpertTileOrder>,
@@ -534,8 +530,10 @@ fn inventory(
         }
     }
     // First, so that a package no routed program decodes is refused by the name the family gives it.
-    let mut routed_abi = fitq2_routed_abi(view).context(UnsupportedRoutedCodes)?;
-    if family.is_some_and(|family| family.fitq2_slots_only()) { routed_abi = Fitq2RoutedAbi::Slots; }
+    let codes = fitq2_layer_codes(view)?;
+    if !codes.is_empty() {
+        fitq2_routed_programs_of(&codes, true).context(UnsupportedRoutedCodes)?;
+    }
     let (routed_layers, all_routed_slices) =
         routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
     let routed_per_rank = if routed_ep == 1 {
@@ -554,7 +552,6 @@ fn inventory(
     let mut inventory = Inventory {
         routed_tp,
         routed_ep,
-        routed_abi,
         routed_per_rank,
         routed_codes: routed_layers
             .into_iter()
@@ -752,7 +749,6 @@ mod tests {
             assert_eq!(inventory.routed_per_rank["model.layers.0.mlp"].tiles, tiles(&[a, b, c, c], &[a, b, c, b]));
             assert_eq!(inventory.routed_per_rank["model.layers.1.mlp"].tiles, tiles(&[a, c, a, c], &[a, c, a, c]));
             assert_eq!(inventory.routed_per_rank["model.layers.2.mlp"].tiles, tiles(&[a; 4], &[a; 4]));
-            assert_eq!(inventory.routed_abi, Fitq2RoutedAbi::Slots);
         }
         Ok(())
     }

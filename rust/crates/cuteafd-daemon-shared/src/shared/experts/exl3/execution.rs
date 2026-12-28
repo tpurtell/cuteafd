@@ -397,10 +397,6 @@ struct Manifest {
     /// and separate top-k sum around INT8 products.
     #[serde(default)]
     a8_decode: bool,
-    /// Present when the core's FC2 finalizes the exact top-k sum into the output
-    /// (SM121 FITQ WS A16 arrive-finalize, SparkInfer #647): the export ships no sum.
-    #[serde(default)]
-    fitq_ws_a16_fused_sum: Option<FusedSum>,
     #[serde(default)]
     warp_specialized: bool,
     /// A FITQ 2.0 slot-class binary (#1053, `native_info_version` 4): a general kernel serving every
@@ -425,19 +421,12 @@ fn default_route_block() -> usize { 8 }
 struct Dispatch {
     /// The separate weighted top-k sum object runs after the core.
     sum: bool,
-    /// The core writes the token output (A8 direct-reduce, fused top-k sum).
+    /// The core writes the token output (A8 direct-reduce).
     core_output_slot: Option<usize>,
     /// The sum object's output slot.
     output_slot: Option<usize>,
     /// The core reads the layer's down-projection svh (`down_svh_ptr`).
     down_svh: bool,
-}
-
-/// The exporter's record of a fused top-k sum core (`fitq_ws_a16_fused_sum_record`).
-#[derive(Debug, Clone, Deserialize)]
-struct FusedSum {
-    /// Int32 claim and arrival counters the core re-arms in every launch.
-    workspace_words: usize,
 }
 
 #[derive(Deserialize)]
@@ -481,20 +470,14 @@ impl Manifest {
     fn segment_geometry(&self) -> Result<cuteafd_core::spark_executions::Exl3SegmentGeometry> {
         ensure!(self.trellis_lut.bytes as u64 == cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES,
             "EXL3 segment trellis LUT extent mismatch");
-        // Three shipped contracts: FP8 K32 wire rows in, BF16 sums out (MCG/MUL1);
-        // BF16 rows decoded per member in, BF16 sums out (FITQ, #659); or BF16 rows
-        // in, native FP32 sums out (FP32-reply families, #662).
-        let fitq = self.codebook()?.is_fitq();
+        // Two shipped contracts, both A16: FP8 K32 wire rows in, BF16 sums out; or BF16
+        // rows in, native FP32 sums out (FP32-reply families, #662).
         let wire = self.wire_input()?;
-        ensure!(self.row_addresses && !self.direct
-            && ((self.output_dtype == "bf16" && wire != fitq)
-                || (self.output_dtype == "fp32" && !wire && !fitq)),
-            "EXL3 segment program must be row-addressed with BF16 output from FP8 K32 rows (MCG/MUL1) or BF16 rows (FITQ), or FP32 output from BF16 rows");
+        ensure!(self.row_addresses && !self.direct && self.activations.as_deref() != Some("a8")
+            && ((self.output_dtype == "bf16" && wire) || (self.output_dtype == "fp32" && !wire)),
+            "EXL3 segment program must be a row-addressed A16 program with BF16 output from FP8 K32 rows, or FP32 output from BF16 rows");
         let geometry = self.segment_geometry.context("EXL3 segment program lacks its geometry")?;
-        let a8 = self.activations.as_deref() == Some("a8");
-        ensure!(geometry.fitq_a8.is_some() == a8 && (!a8 || fitq),
-            "EXL3 segment geometry's FITQ WS A8 regions disagree with its activations");
-        ensure!(geometry.base() == cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
+        ensure!(geometry == cuteafd_core::spark_executions::Exl3SegmentGeometry::for_spark(
             geometry.hidden, geometry.intermediate, geometry.topk, geometry.experts),
             "EXL3 segment program differs from the planner's Spark segment policy");
         ensure!(geometry.maximum as usize == self.capacity && geometry.hidden as usize == self.hidden
@@ -579,21 +562,14 @@ impl Manifest {
     }
     /// The owner buffers of a row-addressed program inside its live-row arena:
     /// (name, offset, live bytes, zero on create). Row- and route-scaled planes
-    /// shrink with admitted rows; a FITQ WS A8 workspace is always its whole
-    /// zeroed contract extent, whatever the rows.
-    fn segment_buffers(&self, regions: &BTreeMap<String, (usize, usize)>,
-        fitq_ws_a8: Option<&super::fitq_ws_a8::Contract>) -> Result<Vec<(String, usize, usize, bool)>> {
+    /// shrink with admitted rows.
+    fn segment_buffers(&self, regions: &BTreeMap<String, (usize, usize)>) -> Result<Vec<(String, usize, usize, bool)>> {
         let mut owners = Vec::new();
         for (name, spec) in &self.buffers {
             if name != &spec.allocation || name == "input" { continue; }
             let (offset, bytes) = *regions.get(name).with_context(|| format!("EXL3 segment buffer {name} has no region"))?;
             ensure!(bytes <= spec.bytes, "EXL3 segment region {name} exceeds its compiled extent");
             owners.push((name.clone(), offset, bytes, spec.zero_on_create));
-        }
-        if let Some(contract) = fitq_ws_a8 {
-            ensure!(owners.iter().any(|(name, _, bytes, zero)| name == "workspace" && *zero
-                && Some(*bytes) == contract.workspace_words.checked_mul(4)),
-                "FITQ WS A8 segment workspace must be its whole zero-on-create contract extent");
         }
         Ok(owners)
     }
@@ -612,8 +588,7 @@ impl Manifest {
             && self.descriptor_rows.is_none_or(|rows| rows == 3) && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
             "a MUL1 A8 export must be a packed-route BF16-input prefill program above {} rows over ordinary weights",
             Exl3Prefill::DECODE_ROWS);
-        ensure!(self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none(),
-            "a MUL1 A8 export cannot carry a FITQ contract");
+        ensure!(self.fitq_ws_a8.is_none(), "a MUL1 A8 export cannot carry a FITQ contract");
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
         let sums = |name: &String| matches!(name.as_str(), "output_ptr" | "down_svh_ptr" | "accum_shift");
         ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"]
@@ -642,7 +617,7 @@ impl Manifest {
     }
 
     /// The slot contract of a FITQ 2.0 slot-class binary (DESIGN-1053 1.4(i), section 3), validated
-    /// against the rest of the export; `None` for every pair, flat and non-FITQ export.
+    /// against the rest of the export; `None` for an export without the record.
     fn slots(&self) -> Result<Option<SlotExport>> {
         use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, C6_MAX_ROWS};
         let Some(record) = &self.fitq2_slots else {
@@ -655,8 +630,8 @@ impl Manifest {
             self.fitq2_routed_layout.as_deref())?;
         let (kernel, prefill) = (export.kernel, export.kernel.prefill());
         ensure!(self.a8_decode == (kernel == SlotKernel::A8Decode)
-            && self.fitq_ws_a8.is_some() == (kernel == SlotKernel::A8Prefill) && self.fitq_ws_a16_fused_sum.is_none(),
-            "a FITQ 2.0 slot export of the {kernel:?} kernel carries another program's INT8 or fused-sum contract");
+            && self.fitq_ws_a8.is_some() == (kernel == SlotKernel::A8Prefill),
+            "a FITQ 2.0 slot export of the {kernel:?} kernel carries another program's INT8 contract");
         ensure!(self.codebook.as_deref() == Some("fitq") && self.fitq_abi == Some(1)
             && self.descriptor_rows.is_none_or(|rows| rows == 3) && !self.direct && !self.row_addresses
             && !self.wire_input()? && self.warp_specialized == prefill && self.decode_capacity == Some(!prefill)
@@ -684,7 +659,7 @@ impl Manifest {
             "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses,
             "fitq2_slots": self.fitq2_slots, "native_info_version": self.native_info_version,
             "fitq2_routed_layout": self.fitq2_routed_layout}))?
-            && self.fitq_ws_a8.is_none() && self.fitq_ws_a16_fused_sum.is_none()
+            && self.fitq_ws_a8.is_none()
             && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
             "an EXL3 int8 decode export carries another program's contract");
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
@@ -702,37 +677,23 @@ impl Manifest {
             (Some("a8"), None) if self.codebook()? == cuteafd_loader_io::Exl3Codebook::Mul1 => Ok(None),
             (Some("a8"), None) if self.a8_decode => Ok(None),
             (Some("a8"), Some(contract)) => {
-                ensure!(self.codebook()?.is_fitq() && !self.direct
-                    && self.row_addresses == contract.fc2_split_rows.is_some()
-                    && (!self.row_addresses || self.bits.iter().all(|&bits| matches!(bits, 4 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6)))
-                    && !self.wire_input()?
-                    && matches!(self.output_dtype.as_str(), "fp32" | "bf16"),
-                    "FITQ WS A8 export must be a packed-route BF16-input FITQ program with FP32 or BF16 sums");
+                ensure!(self.slots()?.is_some(), "only a FITQ 2.0 slot export carries a FITQ WS A8 contract");
                 ensure!(
                     self.is_gated() || !contract.shared_fc1_rotation,
                     "ungated FITQ WS A8 does not support shared_fc1_rotation"
                 );
-                // The tiers are the export's own (bound against the checkpoint's residency
-                // tiers); only tiers the pinned kernel cannot certify are refused (#680).
-                // A slot class's codes are its menu's ([`Self::slots`]).
-                if self.fitq2_slots.is_none() { super::fitq_ws_a8::check_tiers(&self.bits)?; }
-                if self.bits.iter().any(|&key| cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(key) != 0) {
-                    ensure!(self.warp_specialized && contract.broadcast_suh != contract.shared_fc1_rotation,
-                        "FITQ Q WS A8 requires one SUH for every expert, as separate or shared FC1 rows, and refuses \
-                         PerExpertGU");
-                    ensure!(contract.prerotate && contract.accum_bits == 32
-                        && self.capacity > Exl3Prefill::DECODE_ROWS as usize && self.route_block == 64,
-                        "FITQ Q WS A8 requires the packed 64-row prefill contract");
-                    // Separate rows are the RTX coordinator's programs, the shared row the Spark
-                    // workers' (#830; SM120 only as a loopback build).
-                    if contract.shared_fc1_rotation {
-                        ensure!(matches!(self.compute, Some([12, 0 | 1])) && self.output_dtype == "bf16",
-                            "FITQ Q WS A8 with a shared FC1 row requires the Spark BF16 contract");
-                    } else {
-                        ensure!(self.compute == Some([12, 0]) && self.output_dtype == "fp32"
-                            && !contract.in_kernel_finalize,
-                            "FITQ Q WS A8 with separate FC1 rows requires the SM120 FP32 contract");
-                    }
+                ensure!(contract.broadcast_suh != contract.shared_fc1_rotation,
+                    "FITQ WS A8 requires one SUH for every expert, as separate or shared FC1 rows, and refuses \
+                     PerExpertGU");
+                // Separate rows are the RTX coordinator's programs, the shared row the Spark
+                // workers' (#830; SM120 only as a loopback build).
+                if contract.shared_fc1_rotation {
+                    ensure!(matches!(self.compute, Some([12, 0 | 1])) && self.output_dtype == "bf16",
+                        "FITQ WS A8 with a shared FC1 row requires the Spark BF16 contract");
+                } else {
+                    ensure!(self.compute == Some([12, 0]) && self.output_dtype == "fp32"
+                        && !contract.in_kernel_finalize,
+                        "FITQ WS A8 with separate FC1 rows requires the SM120 FP32 contract");
                 }
                 contract.validate(self.intermediate, self.buffers.get("workspace")
                     .filter(|buffer| buffer.allocation == "workspace")
@@ -743,57 +704,34 @@ impl Manifest {
                 FITQ WS A8 contract (present: {})", contract.is_some()),
         }
     }
-    /// Whether the core finalizes the top-k sum itself, validated against the
-    /// export: a packed-route BF16-input FITQ WS A16 program whose only object is
-    /// the core, which reads `down_svh_ptr` and writes `output_ptr`.
-    fn fused_sum(&self) -> Result<bool> {
-        let Some(contract) = &self.fitq_ws_a16_fused_sum else { return Ok(false) };
-        let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
-        ensure!(self.codebook()?.is_fitq() && self.fitq_ws_a8()?.is_none()
-            && self.warp_specialized && !self.direct && !self.row_addresses && !self.wire_input()?
-            && self.fc2_dtype()? == PartialFc2Dtype::Fp16 && self.is_gated(),
-            "EXL3 fused top-k sum must be a packed-route BF16-input gated FITQ WS A16 program");
-        ensure!(labels == ["v41_exl3_core"]
-            && ["down_svh_ptr", "output_ptr"].iter().all(|slot| self.objects[0].pointer_slots.iter().any(|name| name == slot)),
-            "EXL3 fused top-k sum export must ship only a core with down_svh_ptr and output_ptr");
-        let workspace = self.buffers.get("workspace").filter(|buffer| buffer.allocation == "workspace")
-            .context("EXL3 fused top-k sum export lacks its workspace")?;
-        ensure!(contract.workspace_words > 0 && workspace.zero_on_create && workspace.dtype == "torch.int32"
-            && contract.workspace_words.checked_mul(4).is_some_and(|bytes| bytes <= workspace.bytes),
-            "EXL3 fused top-k sum workspace ({} bytes) cannot hold its {} counter words",
-            workspace.bytes, contract.workspace_words);
-        Ok(true)
-    }
     /// What a layer binding of this export launches for `epilogue`, and where the token
-    /// output goes: the separate weighted sum (its `output_ptr` rebound per call), the A8
-    /// direct-reduce (core and sum both write the output), or a fused-sum core alone.
+    /// output goes: the separate weighted sum (its `output_ptr` rebound per call), or the A8
+    /// direct-reduce (core and sum both write the output).
     fn dispatch(&self, epilogue: Exl3Epilogue) -> Result<Dispatch> {
         ensure!(self.objects.first().is_some_and(|object| object.label == "v41_exl3_core"),
             "EXL3 object ordering mismatch");
-        let fused = self.fused_sum()?;
         let a8 = self.fitq_ws_a8()?.is_some();
-        ensure!(!(fused || a8) || epilogue == Exl3Epilogue::Sum,
-            "FITQ WS A8 and fused top-k sum exports serve the weighted-sum epilogue only");
-        let sum = epilogue == Exl3Epilogue::Sum && !fused;
+        ensure!(!a8 || epilogue == Exl3Epilogue::Sum, "FITQ WS A8 exports serve the weighted-sum epilogue only");
+        let sum = epilogue == Exl3Epilogue::Sum;
         if sum {
             ensure!(self.objects.len() == 2 && self.objects[1].label == "v41_exl3_sum",
                 "EXL3 object ordering mismatch");
         }
         let core_has_svh = self.objects[0].pointer_slots.iter().any(|name| name == "down_svh_ptr");
         let core_has_out = self.objects[0].pointer_slots.iter().any(|name| name == "output_ptr");
-        if a8 && self.bits.iter().any(|&key| cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(key) != 0) {
+        if a8 {
             ensure!(core_has_svh && self.objects[0].scalar_slots.iter().any(|name| name == "accum_shift"),
-                "FITQ Q WS A8 core lacks its down_svh_ptr or certified accum_shift");
+                "FITQ WS A8 core lacks its down_svh_ptr or certified accum_shift");
         }
-        ensure!(fused || a8 || !(core_has_svh || core_has_out),
-            "unexpected down_svh_ptr/output_ptr on a non-fused EXL3 core");
+        ensure!(a8 || !(core_has_svh || core_has_out),
+            "unexpected down_svh_ptr/output_ptr on an EXL3 core that leaves its FC2 rows");
         let output = |object: &Object, what: &str| object.pointer_slots.iter().position(|name| name == "output_ptr")
             .with_context(|| format!("EXL3 {what} lacks its output pointer slot"));
         Ok(Dispatch {
             sum,
-            core_output_slot: if a8 || fused { Some(output(&self.objects[0], "token-sum core")?) } else { None },
+            core_output_slot: if a8 { Some(output(&self.objects[0], "token-sum core")?) } else { None },
             output_slot: if sum { Some(output(&self.objects[1], "weighted sum")?) } else { None },
-            down_svh: a8 || fused,
+            down_svh: a8,
         })
     }
     /// SparkInfer's warp-specialized kernel decodes MUL1 K2.5 for prefill over ordinary weights and BF16 rows only
@@ -843,26 +781,21 @@ impl Manifest {
         Ok(())
     }
     fn validate_native_contract(&self) -> Result<()> {
-        self.slots()?;
+        let slots = self.slots()?.is_some();
+        ensure!(!self.codebook()?.is_fitq() || slots, "FITQ exports are slot-class programs; this one has decoder tiers {:?}",
+            self.bits);
         self.check_mul1_k2p5_kernel()?;
         self.check_mul1_a8()?;
         self.check_a8_decode()?;
         self.fitq_ws_a8()?;
-        self.fused_sum()?;
         self.fc2_dtype()?;
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
             && self.native_info_version.is_none_or(|version| version == 2);
         let compact = self.descriptor_rows == Some(7) && self.native_info_version == Some(3)
             && self.bits.len() == 2 && self.wire_input()? == self.row_addresses;
         if compact && self.row_addresses {
-            ensure!(self.is_gated() && !self.codebook()?.is_fitq(),
-                "compact EXL3 segments require gated MCG or MUL1 weights");
+            ensure!(self.is_gated(), "compact EXL3 segments require gated MCG or MUL1 weights");
             self.segment_geometry()?;
-        }
-        let slots = self.slots()?.is_some();
-        if self.codebook()?.is_fitq() && !slots {
-            ensure!(cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().any(|pair| self.bits.as_slice() == pair),
-                "unsupported FITQ decoder tiers {:?}", self.bits);
         }
         ensure!(legacy || compact || slots, "EXL3 descriptor/version mismatch");
         Ok(())
@@ -891,13 +824,8 @@ impl Manifest {
             // the sum of tierN_num_experts. Bind the empty Ling decoder to
             // valid pointers with all extents zero, including its stride.
             let (source_tier, experts, counts) = self.tier_binding(layout, tier)?;
-            let source_bits = *layout.tiers.get(source_tier).context("missing EXL3 tier width")?;
             for (field, source) in tier_weight_sources(layout.codebook, source_tier) {
-                let mut bound = buffer(&source)?;
-                if field.ends_with("_global") && layout.codebook.is_fitq() {
-                    bound = fitq_row_scale_rows(source_bits, bound)?;
-                }
-                pointers.insert(format!("t{tier}_{field}_ptr"), bound);
+                pointers.insert(format!("t{tier}_{field}_ptr"), buffer(&source)?);
             }
             for (name, value) in [
                 ("num_experts", experts),
@@ -1011,9 +939,6 @@ impl Manifest {
         Ok(())
     }
 
-    /// Which form binds this layer (DESIGN-1053 1.4): a slot-class binary binds only slot-ABI
-    /// residencies whose codes all lie in its class menu; every other export binds only
-    /// legacy-layout residencies, of at most two codes. Refused by name before any other check.
     /// One resident layer's pointer and scalar bindings over the shared `workspace` pointers: its
     /// descriptor, rotation and sign tables, the epilogue's FC2 and output, and its tiers (the four
     /// ABI slots over `sentinel` for a slot-class binary, else the paired tiers). The FITQ WS A8
@@ -1048,8 +973,6 @@ impl Manifest {
             // larger devices cannot expand it.
             ("grid_x".into(), i32::try_from(self.sms.checked_mul(self.blocks_per_sm)
                 .context("EXL3 grid capacity overflow")?)?),
-            // A merged-wave A8 program's one FC2 pass covers every live row.
-            ("fc2_rows".into(), 1),
         ]);
         match sentinel {
             Some(guard) => bind_slot_tiers(self.experts, layout, buffer, guard, &mut pointers, &mut values)?,
@@ -1058,6 +981,9 @@ impl Manifest {
         Ok((pointers, values))
     }
 
+    /// Which form binds this layer (DESIGN-1053 1.4): a slot-class binary binds only slot-ABI
+    /// residencies whose codes all lie in its class menu; every other export binds only
+    /// two-tier residencies. Refused by name before any other check.
     fn check_fitq2_abi(&self, layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<Option<SlotExport>> {
         use cuteafd_loader_io::formats::exl3_storage::bits_tag;
         use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
@@ -1077,18 +1003,12 @@ impl Manifest {
                 Ok(Some(contract))
             }
             (Some(contract), Fitq2RoutedAbi::Paired) => anyhow::bail!(
-                "FITQ 2.0 slot class {} export cannot bind layer {:?}, which is laid out for the paired programs \
-                 (E x T descriptors); plan the checkpoint with the slot ABI", contract.class.name(), layout.layer),
+                "FITQ 2.0 slot class {} export cannot bind layer {:?}, which has the two-tier layout \
+                 (E x T descriptors)", contract.class.name(), layout.layer),
             (None, Fitq2RoutedAbi::Slots) => anyhow::bail!(
                 "FITQ 2.0 layer {:?} ({}) is laid out for the slot ABI (3 x E descriptors); only a slot-class \
-                 export binds it, not a paired or flat program", layout.layer, codes()),
-            (None, Fitq2RoutedAbi::Paired) => {
-                ensure!(!layout.codebook.is_fitq() || layout.tiers.len() <= 2,
-                    "FITQ 2.0 layer {:?} uses {} routed codes ({}): the paired programs decode at most 2 codes \
-                     per layer; plan the checkpoint with the slot ABI (#1053) and bind its slot-class export",
-                    layout.layer, layout.tiers.len(), codes());
-                Ok(None)
-            }
+                 export binds it", layout.layer, codes()),
+            (None, Fitq2RoutedAbi::Paired) => Ok(None),
         }
     }
 
@@ -1239,7 +1159,7 @@ impl<'a> Exl3Workspace<'a> {
         let manifests = Self::manifests(directories)?;
         let physical = cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_manifests(
             &manifests, format == Exl3InputFormat::Fp8K32, epilogue)?;
-        let (geometry, _, _) = Exl3Execution::segment_program_shared(segment_directory)?;
+        let geometry = Exl3Execution::segment_geometry_shared(segment_directory)?;
         let (seg_layout, seg_total) = geometry.named_layout(segment_rows)
             .context("EXL3 merged rows exceed the segments program")?;
         Ok(usize::try_from(physical.combined_with_segment(&seg_layout, seg_total)?)?)
@@ -1372,7 +1292,7 @@ impl<'a> Exl3Workspace<'a> {
     ) -> Result<(Rc<Self>, Rc<DeviceAllocation<'a>>)> {
         let manifests = Self::manifests(directories)?;
         let shared = Self::layout(&manifests, format, epilogue)?;
-        let (geometry, _, _) = Exl3Execution::segment_program_shared(segment_directory)?;
+        let geometry = Exl3Execution::segment_geometry_shared(segment_directory)?;
         let (seg_layout, seg_total) = geometry.named_layout(segment_rows)
             .context("EXL3 merged rows exceed the segments program")?;
         let regions: Vec<(&str, u64)> = shared
@@ -1847,8 +1767,6 @@ struct Table {
     pointers: Vec<*mut c_void>,
     scalars: Vec<i32>,
     live: usize,
-    /// A merged-wave A8 program's FC2 pass rows (every live row).
-    fc2_rows: Option<usize>,
     inputs: Vec<(usize, usize)>,
 }
 impl Table {
@@ -1863,7 +1781,7 @@ impl Table {
             let dynamic = match name.as_str() {
                 "rotation_input_ptr" => Some(0),
                 "raw_topk_ids" | "route_expert_ids_ptr" => Some(1),
-                "topk_weights_ptr" | "tail_topk_weights_ptr" => Some(2),
+                "topk_weights_ptr" => Some(2),
                 _ => None,
             };
             if let Some(slot) = dynamic {
@@ -1893,12 +1811,10 @@ impl Table {
             .iter()
             .position(|s| s == "active_m")
             .context("missing EXL3 live bound")?;
-        let fc2_rows = object.scalar_slots.iter().position(|s| s == "fc2_rows");
         Ok(Self {
             pointers: table,
             scalars,
             live,
-            fc2_rows,
             inputs,
         })
     }
@@ -1907,7 +1823,6 @@ impl Table {
             self.pointers[index] = inputs[slot].ptr;
         }
         self.scalars[self.live] = rows as i32;
-        if let Some(index) = self.fc2_rows { self.scalars[index] = rows as i32; }
     }
 }
 
@@ -2097,8 +2012,6 @@ impl<'a> Exl3Modules<'a> {
                     V41Exl3Kernel::from_sealed_library(export.open(EXL3_CORE_LIBRARY)?, export.geometry())?,
             } };
             let info = kernel.info();
-            ensure!(kernel.fused_sum() == meta.fused_sum()?,
-                "EXL3 binary/manifest disagree on the fused top-k sum");
             ensure!(
                 info.version == meta.native_info_version.unwrap_or(2)
                     && info.hidden == meta.hidden
@@ -2212,8 +2125,6 @@ enum Scratch<'a> {
 pub struct Exl3Execution<'a> {
     /// A row-addressed merged-wave program (`launch_layer_segments` only).
     row_addresses: bool,
-    /// The core finalizes the top-k sum (no sum launch, no FC2 rows after it).
-    fused_sum: bool,
     modules: Rc<Exl3Modules<'a>>,
     wire: Option<WireBuffer<'a>>,
     /// Inputs arrive as wire rows (decoded by `wire`, or read by the core).
@@ -2236,8 +2147,6 @@ pub struct Exl3Execution<'a> {
     group_rows: usize,
     topk: usize,
     library: &'a NativeLibrary,
-    /// A merged-wave FITQ WS A8 program's FC2 single-pass bound (`fc2_split_rows`).
-    merged_rows_cap: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2270,44 +2179,21 @@ impl<'a> Exl3Execution<'a> {
         Ok(())
     }
 
-    /// A segments program's verified arena geometry, read from its manifest
-    /// without loading code (planner and worker admission).
-    pub fn segment_geometry(directory: &Path) -> Result<cuteafd_core::spark_executions::Exl3SegmentGeometry> {
-        Ok(Self::segment_program(directory)?.0)
-    }
-
-    /// [`Self::segment_geometry`], the worker ingress format the program serves
-    /// (`Fp8K32` for wire cores and FITQ decoded-per-member waves; `Bf16` for
-    /// FP32-reply families), and whether the worker allocates a decoded BF16
-    /// plane (FITQ, #659).
-    pub fn segment_program(directory: &Path)
-        -> Result<(cuteafd_core::spark_executions::Exl3SegmentGeometry, Exl3InputFormat, bool)> {
-        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
-        meta.fitq_ws_a8()?;
-        let geometry = meta.segment_geometry()?;
-        let fitq = meta.codebook()?.is_fitq();
-        let ingress = if meta.wire_input()? || fitq { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 };
-        Ok((geometry, ingress, fitq))
-    }
-
-    /// [`Self::segment_program`] with the shared-slab invariant enforced: `"workspace"`
-    /// must be the only `zero_on_create` buffer declared by the segments manifest.
-    pub fn segment_program_shared(directory: &Path)
-        -> Result<(cuteafd_core::spark_executions::Exl3SegmentGeometry, Exl3InputFormat, bool)> {
+    /// A segments program's verified arena geometry, read from its manifest without loading
+    /// code, with the shared-slab invariant enforced: `"workspace"` must be the only
+    /// `zero_on_create` buffer it declares.
+    pub fn segment_geometry_shared(directory: &Path) -> Result<cuteafd_core::spark_executions::Exl3SegmentGeometry> {
         let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
         meta.validate_shared_segment_zeroed()?;
-        meta.fitq_ws_a8()?;
-        let geometry = meta.segment_geometry()?;
-        let fitq = meta.codebook()?.is_fitq();
-        let ingress = if meta.wire_input()? || fitq { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 };
-        Ok((geometry, ingress, fitq))
+        meta.segment_geometry()
     }
 
-    /// The worker ingress a segments program serves (FP8 K32 wire, including FITQ
-    /// waves decoded per member, or BF16 rows for FP32-reply families), after the
-    /// same contract check as [`Self::segment_geometry`].
+    /// The worker ingress a segments program reads (FP8 K32 wire, or BF16 rows for
+    /// FP32-reply families), after the same geometry check.
     pub fn segment_input_format(directory: &Path) -> Result<Exl3InputFormat> {
-        Ok(Self::segment_program(directory)?.1)
+        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
+        meta.segment_geometry()?;
+        Ok(if meta.wire_input()? { Exl3InputFormat::Fp8K32 } else { Exl3InputFormat::Bf16 })
     }
 
     /// Validate one native FITQ 2.0 routed AOT manifest against `geometry`, `capacity`,
@@ -2384,10 +2270,8 @@ impl<'a> Exl3Execution<'a> {
         )?;
         let meta: Manifest = serde_json::from_value(value)?;
         ensure!(
-            meta.output_dtype == "fp32"
-                && (meta.slots()?.is_some()
-                    || meta.bits == cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS),
-            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 Q2/Q3 or slot-class TP{tp} export"
+            meta.output_dtype == "fp32" && meta.slots()?.is_some(),
+            "GLM Flash m{capacity} needs the native SM120 FITQ 2.0 slot-class TP{tp} export"
         );
         Ok(())
     }
@@ -2592,18 +2476,11 @@ impl<'a> Exl3Execution<'a> {
         );
         // The fused direct-reduce owns a zeroed accumulator that every launch
         // returns to zero: one private zero-on-create allocation per execution
-        // (never a shared arena), driven by the token-sum epilogue. A merged-wave
-        // program's workspace is its own arena region, zeroed below (#659).
+        // (never a shared arena), driven by the token-sum epilogue.
         let fitq_ws_a8 = meta.fitq_ws_a8()?.cloned();
         ensure!(fitq_ws_a8.is_none() || epilogue == Exl3Epilogue::Sum,
             "FITQ WS A8 exports bind only a token-sum execution");
-        // A fused-sum core writes the token output in FC2 and leaves its FC2 rows dead:
-        // it serves the weighted-sum epilogue only, from owned scratch (its counters sit
-        // in the zero-on-create workspace, which no arena shares).
         let dispatch = meta.dispatch(epilogue)?;
-        let fused_sum = meta.fused_sum()?;
-        ensure!(!fused_sum || matches!(scratch, Scratch::Owned(_)),
-            "EXL3 fused top-k sum exports bind only an owned token-sum execution");
         let device = library.cuda_get_device()?;
         let members = match bank {
             Some(members) => {
@@ -2649,7 +2526,7 @@ impl<'a> Exl3Execution<'a> {
             .map_or(Exl3WorkspaceAlign::Standard, |arena| arena.align);
         if let Some((arena, regions, _rows)) = &segment {
             let arena_buf = arena.buffer();
-            for (name, offset, bytes, zero) in meta.segment_buffers(regions, fitq_ws_a8.as_ref())? {
+            for (name, offset, bytes, zero) in meta.segment_buffers(regions)? {
                 if matches!(arena, SegmentArena::Shared(_)) && zero {
                     ensure!(
                         name == "workspace",
@@ -2659,8 +2536,8 @@ impl<'a> Exl3Execution<'a> {
                 ensure!(offset + bytes <= arena_buf.bytes, "EXL3 segment region exceeds the arena");
                 let buffer = CuteafdDeviceBuffer { ptr: arena_buf.ptr.cast::<u8>().wrapping_add(offset).cast(), bytes,
                     ..arena_buf };
-                // The arena allocation is uninitialized: zero-on-create regions (the A8
-                // accumulator workspace) are zeroed before any launch reads them.
+                // The arena allocation is uninitialized: zero-on-create regions are zeroed
+                // before any launch reads them.
                 if zero { library.copy_h2d(buffer, &vec![0; bytes])?; }
                 pointers.insert(name, buffer);
             }
@@ -2668,17 +2545,6 @@ impl<'a> Exl3Execution<'a> {
                 if name == &spec.allocation || name == "input" { continue; }
                 let owner = *pointers.get(&spec.allocation).context("missing EXL3 segment alias owner")?;
                 pointers.insert(name.clone(), owner);
-            }
-            if fitq_ws_a8.is_some() {
-                // One FC2 pass over the merged route tables: the token-range split's
-                // half-wave tables are never used below `fc2_split_rows` (#659).
-                for (target, source) in [("fc2_routes_ptr", "packed_route_indices"), ("fc2_blocks_ptr", "block_expert_ids"),
-                    ("fc2_count_ptr", "packed_route_count"), ("tail_routes_ptr", "packed_route_indices"),
-                    ("tail_blocks_ptr", "block_expert_ids"), ("tail_count_ptr", "packed_route_count"),
-                    ("tail_activated_ptr", "activated"), ("tail_output_ptr", "output")] {
-                    let buffer = *pointers.get(source).with_context(|| format!("missing FITQ segment buffer {source}"))?;
-                    pointers.insert(target.into(), buffer);
-                }
             }
         }
         // Never resize to the current device's SM count: compiled grid barriers
@@ -2754,16 +2620,13 @@ impl<'a> Exl3Execution<'a> {
             let (mut pointers, mut values) = meta.layer_bindings(epilogue, dispatch.down_svh, &pointers,
                 &weight.layout, |name| weight.buffer(name), sentinel_buffer)?;
             if let Some(contract) = &fitq_ws_a8 {
-                if let Some(shared) = contract.suh_check() {
-                    weight.fitq_ws_a8_one_suh(library, meta.hidden, gated, shared)?;
-                }
-                let bound = weight.fitq_ws_a8_bound(library, meta.hidden, &meta.bits)?;
-                values.insert("accum_shift".into(), super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k,
-                    contract.accum_bits, bound)?);
+                weight.fitq_ws_a8_one_suh(library, meta.hidden, gated, contract.shared_fc1_rotation)?;
+                let bound = weight.fitq_ws_a8_bound(library, meta.hidden)?;
+                values.insert("accum_shift".into(), super::fitq_ws_a8::accum_shift(meta.intermediate, meta.top_k, bound)?);
                 bind_sum_input(contract, &mut pointers)?;
             }
             // Only the objects this epilogue runs are bound; a partial-reply family never
-            // builds the weighted sum, and a fused-sum core has none.
+            // builds the weighted sum.
             let core = Table::build(&meta.objects[0], &pointers, &values)?;
             let sum = dispatch.sum
                 .then(|| Table::build(&meta.objects[1], &pointers, &values))
@@ -2811,12 +2674,10 @@ impl<'a> Exl3Execution<'a> {
                 route_bytes[index + 1] = buffer.bytes as u64;
             }
         }
-        // A FITQ merged wave's BF16 plane holds every member's decoded rows at the
-        // admitted merged rows (#659); a singleton shares `arena`'s wire decode
-        // buffer when backed by an `Exl3Workspace`, or owns its own when unshared.
-        let decoded_rows = segment.as_ref().map_or(meta.capacity, |(_, _, rows)| *rows);
+        // A singleton shares `arena`'s wire decode buffer when backed by an
+        // `Exl3Workspace`, or owns its own when unshared.
         let wire = if modules.owner.wire.is_some() {
-            let wire_bytes = decoded_rows * meta.hidden * 2;
+            let wire_bytes = meta.capacity * meta.hidden * 2;
             if let Some(arena) = shared.as_ref() {
                 let invalid = || SharedWorkspaceError::Buffer {
                     name: "wire".into(),
@@ -2839,7 +2700,6 @@ impl<'a> Exl3Execution<'a> {
                 Some(WireBuffer::Owned(alloc))
             }
         } else { None };
-        let merged_rows_cap = fitq_ws_a8.as_ref().and_then(super::fitq_ws_a8::Contract::merged_rows_cap);
         if let Some((arena, _, rows)) = segment {
             let shared_segment_arena = match arena {
                 SegmentArena::Owned(owned) => {
@@ -2848,20 +2708,18 @@ impl<'a> Exl3Execution<'a> {
                 }
                 SegmentArena::Shared(shared_slab) => Some(shared_slab),
             };
-            ensure!(!fused_sum, "EXL3 segment programs keep a separate top-k sum");
             return Ok(Self {
-                fused_sum, wire, wire_rows: format == Exl3InputFormat::Fp8K32, _storage: storage,
+                wire, wire_rows: format == Exl3InputFormat::Fp8K32, _storage: storage,
                 _shared_workspace: None, _shared_segment_arena: shared_segment_arena,
                 _weights: weights, layers,
                 route_pointers, route_bytes, output_element_bytes: info.output_element_bytes,
                 fc2_dtype,
                 output: pointers.get("output").copied(), device, hidden: meta.hidden, capacity: rows,
-                group_rows, topk: meta.top_k, modules, library, row_addresses: true, merged_rows_cap,
+                group_rows, topk: meta.top_k, modules, library, row_addresses: true,
             });
         }
         Ok(Self {
             row_addresses: false,
-            fused_sum,
             wire,
             wire_rows: format == Exl3InputFormat::Fp8K32,
             _storage: storage,
@@ -2881,7 +2739,6 @@ impl<'a> Exl3Execution<'a> {
             topk: meta.top_k,
             modules,
             library,
-            merged_rows_cap: None,
         })
     }
 
@@ -2891,14 +2748,7 @@ impl<'a> Exl3Execution<'a> {
     /// token output itself, so only the weighted-sum launch serves it (there are no
     /// rotated FC2 rows for a partial or compressed-reply epilogue).
     pub fn fitq_ws_a8(&self) -> bool {
-        !self.fused_sum && self.layers.first().is_some_and(|layer| layer.core_output_slot.is_some())
-    }
-
-    /// An SM121 FITQ WS A16 execution whose FC2 finalizes the exact top-k sum (#647):
-    /// the core alone writes the token output, and leaves no FC2 rows for a partial or
-    /// compressed-reply epilogue.
-    pub fn fused_sum(&self) -> bool {
-        self.fused_sum
+        self.layers.first().is_some_and(|layer| layer.core_output_slot.is_some())
     }
 
     pub(crate) fn hy4_header_ready(&self) -> bool {
@@ -2941,40 +2791,6 @@ impl<'a> Exl3Execution<'a> {
     /// decode pass (one read of each row), rather than in the core.
     pub fn decodes_wire_rows(&self) -> bool {
         self.wire.is_some()
-    }
-
-    /// A FITQ merged-wave program's BF16 plane (#659): its row-address table
-    /// points here, at each member's rows in wave order, and
-    /// `decode_member` fills it from the members' staged FP8 K32 rows.
-    pub fn decoded_plane(&self) -> Option<CuteafdDeviceBuffer> {
-        self.wire.as_ref().filter(|_| self.row_addresses).map(WireBuffer::buffer)
-    }
-
-    /// Rows a merged wave of this program may hold (the FITQ WS A8 single FC2
-    /// pass bound, else the admitted arena).
-    pub fn merged_rows(&self) -> usize {
-        self.merged_rows_cap.map_or(self.capacity, |cap| cap.min(self.capacity))
-    }
-
-    /// Decode one member's staged FP8 K32 rows into the decoded plane, starting
-    /// at wave row `first`, with the decoder its singleton launch uses.
-    ///
-    /// # Safety
-    /// `input` holds `rows` wire rows that stay live until this work on
-    /// `stream` completes; `stream` orders it before the merged launch.
-    pub unsafe fn decode_member(&self, input: CuteafdDeviceBuffer, first: usize, rows: usize,
-        stream: *mut c_void) -> Result<()> {
-        let plane = self.decoded_plane().context("EXL3 merged wave has no BF16 decode plane")?;
-        let decoder = self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?;
-        let row = self.hidden * 2;
-        ensure!(rows > 0 && first + rows <= self.capacity && input.bytes >= rows * (self.hidden + self.hidden / 32),
-            "EXL3 merged member exceeds the decode plane or its staged rows");
-        let output = CuteafdDeviceBuffer { ptr: plane.ptr.cast::<u8>().wrapping_add(first * row).cast(),
-            bytes: rows * row, ..plane };
-        // SAFETY: forwarded caller contract; the plane slice is this member's alone.
-        unsafe { decoder.decode(CuteafdDeviceBuffer { bytes: rows * (self.hidden + self.hidden / 32), ..input },
-            output, rows, stream)?; }
-        Ok(())
     }
 
     /// Privately allocated payload; shared arenas are counted once by their planner.
@@ -3090,17 +2906,10 @@ impl<'a> Exl3Execution<'a> {
         }
         binding.core.bind(&inputs, rows);
         if let Some(slot) = binding.core_output_slot { binding.core.pointers[slot] = output.ptr; }
-        let sum = if self.fused_sum {
-            ensure!(binding.core_output_slot.is_some() && binding.sum.is_none(),
-                "EXL3 fused top-k sum binding mismatch");
-            None
-        } else {
-            let output_slot = binding.output_slot.context("EXL3 execution has no weighted sum epilogue")?;
-            let sum = binding.sum.as_mut().context("EXL3 execution has no weighted sum epilogue")?;
-            sum.bind(&inputs, rows);
-            sum.pointers[output_slot] = output.ptr;
-            Some(sum)
-        };
+        let output_slot = binding.output_slot.context("EXL3 execution has no weighted sum epilogue")?;
+        let sum = binding.sum.as_mut().context("EXL3 execution has no weighted sum epilogue")?;
+        sum.bind(&inputs, rows);
+        sum.pointers[output_slot] = output.ptr;
         // The packed core is a full-grid cooperative launch (SMs * blocks_per_sm):
         // fork b12x/moe/_shared/kernels/w4a16/mixed_trellis.py:973-978;
         // its grid barriers are at :1142/:1314. See stream-wait redesign #104.
@@ -3110,7 +2919,6 @@ impl<'a> Exl3Execution<'a> {
         let owner = &self.modules.owner;
         if let Some((n, step)) = live {
             let routes = owner.routes.as_ref().context("missing Hy4 m80 routes")?;
-            let sum = sum.context("missing Hy4 m80 sum")?;
             let views = std::array::from_fn(|i| CuteafdDeviceBuffer {
                 ptr: self.route_pointers[i], bytes: self.route_bytes[i] as usize,
                 device_id: self.device, flags: 0,
@@ -3127,9 +2935,7 @@ impl<'a> Exl3Execution<'a> {
             }
         } else {
             owner.kernel.launch_core(&binding.core.pointers, &binding.core.scalars, stream)?;
-            if let Some(sum) = sum {
-                owner.kernel.launch_sum(&sum.pointers, &sum.scalars, stream)?;
-            }
+            owner.kernel.launch_sum(&sum.pointers, &sum.scalars, stream)?;
         }
         output.bytes = rows * self.hidden * self.output_element_bytes;
         Ok(output)
@@ -3147,8 +2953,6 @@ impl<'a> Exl3Execution<'a> {
         outputs: CuteafdDeviceBuffer, rows: usize, stream: *mut c_void) -> Result<()> {
         ensure!(self.row_addresses, "EXL3 merged waves need a row-addressed program");
         ensure!(rows > 0 && rows <= self.capacity, "EXL3 merged rows exceed the admitted arena");
-        ensure!(self.merged_rows_cap.is_none_or(|cap| rows <= cap),
-            "FITQ WS A8 merged rows exceed the single FC2 pass bound (fc2_split_rows)");
         ensure!(self.library.cuda_get_device()? == self.device, "EXL3 execution on wrong device");
         let table = self.output.context("EXL3 segment program lacks its output table")?;
         ensure!(outputs.bytes >= rows * 8 && table.bytes >= rows * 8 && outputs.device_id == self.device,
@@ -3156,7 +2960,7 @@ impl<'a> Exl3Execution<'a> {
         // SAFETY: both tables are live device memory of at least `rows` addresses.
         unsafe { self.library.copy_d2d_async(CuteafdDeviceBuffer { bytes: rows * 8, ..table }, outputs, rows * 8, stream)?; }
         // SAFETY: forwarded caller contract.
-        unsafe { self.launch_layer_segments_core_unchecked(layer, inputs, rows, stream)?; }
+        unsafe { self.launch_layer_segments_core(layer, inputs, rows, stream)?; }
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
         let sum = binding.sum.as_mut().context("EXL3 segment program has no weighted sum")?;
         sum.bind(&inputs, rows);
@@ -3173,17 +2977,6 @@ impl<'a> Exl3Execution<'a> {
     /// As [`Self::launch_layer_segments`]; the caller runs every member's
     /// epilogue on `stream` before a later wave reuses the arena's FC2.
     pub unsafe fn launch_layer_segments_core(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3],
-        rows: usize, stream: *mut c_void) -> Result<PartialSources> {
-        let binding = self.layers.get(layer).context("EXL3 layer is not bound")?;
-        // The A8 direct-reduce leaves its accumulator for the finalize, and a fused-sum
-        // core leaves no FC2 rows: neither serves a partial or compressed epilogue.
-        ensure!(binding.core_output_slot.is_none(),
-            "FITQ WS A8 and fused top-k sum executions launch with their token sum");
-        // SAFETY: forwarded caller contract.
-        unsafe { self.launch_layer_segments_core_unchecked(layer, inputs, rows, stream) }
-    }
-
-    unsafe fn launch_layer_segments_core_unchecked(&mut self, layer: usize, inputs: [CuteafdDeviceBuffer; 3],
         rows: usize, stream: *mut c_void) -> Result<PartialSources> {
         ensure!(self.row_addresses, "EXL3 merged waves need a row-addressed program");
         ensure!(rows > 0 && rows <= self.capacity, "EXL3 merged rows exceed the admitted arena");
@@ -3229,10 +3022,9 @@ impl<'a> Exl3Execution<'a> {
                 "EXL3 input buffer contract mismatch");
         }
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
-        // The A8 direct-reduce leaves its accumulator for the finalize, and a fused-sum
-        // core leaves no FC2 rows: neither serves a partial or compressed epilogue.
-        ensure!(binding.core_output_slot.is_none(),
-            "FITQ WS A8 and fused top-k sum executions launch with their token sum");
+        // The A8 direct-reduce leaves its accumulator for the finalize: it serves no
+        // partial or compressed epilogue.
+        ensure!(binding.core_output_slot.is_none(), "FITQ WS A8 executions launch with their token sum");
         if let Some(decoded) = &self.wire {
             let decoded_buf = decoded.buffer();
             self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?.decode(inputs[0], decoded_buf, rows, stream)?;
@@ -3313,122 +3105,68 @@ mod tests {
         Ok(())
     }
 
-    /// A GLM Flash TP2 FITQ merged-wave program (#659), as the CPU export of the
-    /// pinned fork records it: BF16 row-address input, and for A8 the fork's own
-    /// arena regions and the single-pass FC2 bound.
-    fn fitq_segment_manifest(a8: bool) -> serde_json::Value {
-        use cuteafd_core::spark_executions::{Exl3SegmentGeometry, FitqA8SegmentExtents};
-        let mut geometry = Exl3SegmentGeometry::for_spark(4096, 1024, 8, 288);
-        if a8 {
-            geometry.fitq_a8 = Some(FitqA8SegmentExtents { rotation_row_bytes: 4096, rotation_per_token: true,
-                activated_stride_bytes: 1088, workspace_words: 4_202_880, fc2_bytes: 414_720 });
-        }
+    /// A GLM Flash TP2 MCG merged-wave program, as the exporter records it.
+    fn segment_manifest() -> serde_json::Value {
+        use cuteafd_core::spark_executions::Exl3SegmentGeometry;
+        let geometry = Exl3SegmentGeometry::for_spark(4096, 1024, 8, 288);
         let (layout, _) = geometry.named_layout(geometry.maximum).unwrap();
         let regions: Vec<_> = layout.iter().map(|&(name, offset, bytes)|
             serde_json::json!({"name": name, "offset": offset, "bytes": bytes})).collect();
-        let mut manifest = serde_json::json!({
+        serde_json::json!({
             "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
-            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 8192, "top_k": 8, "bits": [4, 1046],
-            "codebook": "fitq", "fitq_abi": 1, "swiglu_limit": null, "direct": false, "route_block": 64, "sms": 48,
-            "blocks_per_sm": 1, "objects": [], "row_addresses": true, "input_format": "bf16",
+            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 8192, "top_k": 8, "bits": [3, 4],
+            "swiglu_limit": null, "direct": false, "route_block": 64, "sms": 48,
+            "blocks_per_sm": 1, "objects": [], "row_addresses": true, "input_format": "e4m3_k32",
             "buffers": {"workspace": {"bytes": layout[11].2, "dtype": "torch.int32", "allocation": "workspace",
                 "zero_on_create": true}},
             "segment_geometry": geometry, "segment_scratch_regions": regions,
-            "trellis_lut": {"file": "trellis_lut.bin", "bytes": Exl3SegmentGeometry::LUT_BYTES, "sha256": "test"}});
-        if a8 {
-            manifest["activations"] = "a8".into();
-            manifest["fitq_ws_a8"] = serde_json::json!({"abi_version": super::super::fitq_ws_a8::ABI_VERSION,
-                "schedule": "fused", "accum_bits": 32, "workspace_words": 4_202_880, "tok_exp_off": 16_778_752,
-                "in_kernel_finalize": true, "activated_stride_bytes": 1088,
-                "sum_input": {"buffer": "fc2", "offset_bytes": 0}, "zero_initialized": true,
-                "exclusive_owner": true, "prefill_only": true, "shared_fc1_rotation": true, "fc2_split_rows": 6144});
-        }
-        manifest
+            "trellis_lut": {"file": "trellis_lut.bin", "bytes": Exl3SegmentGeometry::LUT_BYTES, "sha256": "test"}})
     }
 
     #[test]
-    fn fitq_segment_programs_read_bf16_rows_and_carry_their_a8_arena() -> Result<()> {
+    fn bf16_reply_segments_read_wire_rows_in_a16_and_hold_the_shared_arena() -> Result<()> {
         let parse = |value: serde_json::Value| serde_json::from_value::<Manifest>(value);
-        for a8 in [false, true] {
-            let manifest = parse(fitq_segment_manifest(a8))?;
-            let geometry = manifest.segment_geometry()?;
-            assert_eq!(geometry.fitq_a8.is_some(), a8);
-            assert!(!manifest.wire_input()?, "FITQ merged waves read decoded BF16 rows");
-            let contract = manifest.fitq_ws_a8()?;
-            assert_eq!(contract.and_then(|contract| contract.fc2_split_rows), a8.then_some(6144));
+        let manifest = parse(segment_manifest())?;
+        let geometry = manifest.segment_geometry()?;
+        // The arena is uninitialized memory: the bind zeroes the workspace, at its extent for any admitted rows.
+        for rows in [1u32, 2752, 5504] {
+            let (layout, _) = geometry.named_layout(rows).unwrap();
+            let regions = layout.iter().map(|&(name, offset, bytes)| (name.to_owned(), (offset as usize, bytes as usize)))
+                .collect::<BTreeMap<_, _>>();
+            let (offset, bytes) = regions["workspace"];
+            assert_eq!(manifest.segment_buffers(&regions)?, [("workspace".to_owned(), offset, bytes, true)], "rows {rows}");
         }
-        // FITQ has no wire loader; MCG/MUL1 merged programs still read wire rows.
-        let mut wire = fitq_segment_manifest(false);
-        wire["input_format"] = "e4m3_k32".into();
-        assert!(parse(wire)?.segment_geometry().unwrap_err().to_string().contains("BF16 rows (FITQ)"));
-        let mut mcg = fitq_segment_manifest(false);
-        mcg["codebook"] = serde_json::Value::Null;
-        assert!(parse(mcg)?.segment_geometry().is_err(), "an MCG program must read FP8 K32 rows");
-        // The A8 regions travel with A8 activations only, and must equal the core formula.
-        let mut a16_regions = fitq_segment_manifest(true);
-        a16_regions.as_object_mut().unwrap().remove("activations");
-        a16_regions.as_object_mut().unwrap().remove("fitq_ws_a8");
-        assert!(parse(a16_regions)?.segment_geometry().unwrap_err().to_string().contains("disagree with its activations"));
-        let mut drifted = fitq_segment_manifest(true);
-        drifted["segment_scratch_regions"][12]["bytes"] = 16.into();
+        let mut drifted = segment_manifest();
+        drifted["segment_scratch_regions"][11]["bytes"] = 16.into();
         assert!(parse(drifted)?.segment_geometry().unwrap_err().to_string().contains("shared formula"));
-        let mut unbounded = fitq_segment_manifest(true);
-        unbounded["fitq_ws_a8"].as_object_mut().unwrap().remove("fc2_split_rows");
-        assert!(parse(unbounded)?.fitq_ws_a8().is_err(), "a row-address A8 contract records its FC2 pass bound");
-        let mut singleton = fitq_segment_manifest(true);
-        singleton["row_addresses"] = false.into();
-        assert!(parse(singleton)?.fitq_ws_a8().is_err(), "only a row-address A8 contract records an FC2 pass bound");
+        for (key, value) in [("input_format", "bf16"), ("activations", "a8"), ("output_dtype", "fp32")] {
+            let mut other = segment_manifest();
+            other[key] = value.into();
+            assert!(parse(other)?.segment_geometry().unwrap_err().to_string().contains("row-addressed A16 program"), "{key}");
+        }
         Ok(())
     }
 
     #[test]
     fn shared_segment_zeroed_check_allows_only_workspace_and_refuses_other_zeroed_buffers() -> Result<()> {
         let parse = |value: serde_json::Value| serde_json::from_value::<Manifest>(value);
-        for a8 in [false, true] {
-            parse(fitq_segment_manifest(a8))?.validate_shared_segment_zeroed()?;
-        }
+        parse(segment_manifest())?.validate_shared_segment_zeroed()?;
         // Any additional zero_on_create owner buffer must fail closed before sharing a slab.
-        let mut extra = fitq_segment_manifest(false);
+        let mut extra = segment_manifest();
         extra["buffers"]["fc1_scratch"] = serde_json::json!({
             "bytes": 16, "dtype": "torch.int32", "allocation": "fc1_scratch", "zero_on_create": true
         });
         let err = parse(extra)?.validate_shared_segment_zeroed().unwrap_err().to_string();
         assert!(err.contains("fc1_scratch"), "{err}");
         // A zero_on_create alias pointing to workspace or another owner also fails closed.
-        let mut alias = fitq_segment_manifest(false);
+        let mut alias = segment_manifest();
         alias["buffers"]["ws_alias"] = serde_json::json!({
             "bytes": 16, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true
         });
         assert!(parse(alias)?.validate_shared_segment_zeroed().is_err());
-        let mut misbound = fitq_segment_manifest(false);
+        let mut misbound = segment_manifest();
         misbound["buffers"]["workspace"]["allocation"] = serde_json::json!("fc1");
         assert!(parse(misbound)?.validate_shared_segment_zeroed().is_err());
-        Ok(())
-    }
-
-    /// The segment arena is uninitialized device memory: the bind zeroes every
-    /// zero-on-create region, and an A8 program's accumulator workspace is one,
-    /// at its whole contract extent for any admitted rows (#659 review 2200).
-    #[test]
-    fn a8_segment_workspace_is_zeroed_at_its_whole_extent_for_any_rows() -> Result<()> {
-        let manifest: Manifest = serde_json::from_value(fitq_segment_manifest(true))?;
-        let contract = manifest.fitq_ws_a8()?.cloned().unwrap();
-        let geometry = manifest.segment_geometry()?;
-        for rows in [1u32, 2752, 5504, 6144] {
-            let (layout, _) = geometry.named_layout(rows).unwrap();
-            let regions = layout.iter().map(|&(name, offset, bytes)| (name.to_owned(), (offset as usize, bytes as usize)))
-                .collect::<BTreeMap<_, _>>();
-            let owners = manifest.segment_buffers(&regions, Some(&contract))?;
-            assert_eq!(owners, [("workspace".to_owned(), regions["workspace"].0, 4 * 4_202_880, true)], "rows {rows}");
-            // A region short of the contract extent never binds.
-            let mut short = regions.clone();
-            short.get_mut("workspace").unwrap().1 -= 4;
-            assert!(manifest.segment_buffers(&short, Some(&contract)).is_err());
-        }
-        // A zero-on-create flag lost from the export fails the contract before any bind.
-        let mut unzeroed = fitq_segment_manifest(true);
-        unzeroed["buffers"]["workspace"]["zero_on_create"] = false.into();
-        assert!(serde_json::from_value::<Manifest>(unzeroed)?.fitq_ws_a8().is_err());
         Ok(())
     }
 
@@ -3577,7 +3315,7 @@ mod tests {
                 validate(segment.clone())?;
                 for (field, bad, expected) in [
                     ("trellis_lut", serde_json::json!({"file":"lut","bytes":16,"sha256":"test"}), "LUT extent"),
-                    ("codebook", "fitq".into(), "gated MCG or MUL1"),
+                    ("codebook", "fitq".into(), "slot-class programs"),
                     ("activation", "relu2".into(), "gated MCG or MUL1"),
                 ] {
                     let mut invalid = segment.clone();
@@ -3608,25 +3346,6 @@ mod tests {
             Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
             layout.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
             assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
-            // A FITQ export binds only a FITQ residency that carries every tier's row scales.
-            let mut fitq_meta = metadata.clone();
-            fitq_meta["bits"] = serde_json::json!([4, 1046]);
-            layout.tiers = vec![4, 1046];
-            fitq_meta["codebook"] = serde_json::json!("fitq");
-            fitq_meta["fitq_abi"] = 1.into();
-            std::fs::write(&path, serde_json::to_vec(&fitq_meta)?)?;
-            assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
-            layout.codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
-            assert!(Exl3Execution::validate_planned_residency(root.path(), &layout, geometry).is_err());
-            for tier in 0..2 {
-                for plane in ["w13", "w2"] {
-                    layout.buffers.push(V41Exl3ResidentBuffer { name: format!("tier{tier}_{plane}_srow"), bytes: 16, initial_words: vec![] });
-                }
-            }
-            Exl3Execution::validate_planned_residency(root.path(), &layout, geometry)?;
-            layout.tiers = vec![4, 5];
-            layout.buffers.truncate(1);
-            layout.codebook = cuteafd_loader_io::Exl3Codebook::Mcg;
             std::fs::write(&path, serde_json::to_vec(&metadata)?)?;
             // Exercise the worker's full capacity preflight with only metadata:
             // no native library, weight files, or device arenas exist here.
@@ -4206,77 +3925,56 @@ mod tests {
         Ok(())
     }
 
+    /// The INT8 prefill of a slot class: separate FC1 rows and FP32 sums on the coordinator, one shared FC1 row and BF16
+    /// sums on a Spark (#830). Any mix of the two is refused.
     #[test]
-    fn fitq_ws_a8_exports_take_their_packaged_tiers() {
-        let manifest = |bits: &[usize]| serde_json::json!({
-            "schema":"cuteafd.v41-exl3-aot.v1", "output_dtype":"fp32", "sparkinfer_revision":"test",
-            "hidden":2048,"intermediate":512,"experts":256,"capacity":4096,"decode_capacity":false,"top_k":8,
-            "bits":bits,"codebook":"fitq","fitq_abi":1,"swiglu_limit":null,"direct":false,"route_block":64,"sms":188,
-            "blocks_per_sm":1,"activations":"a8",
-            "fitq_ws_a8":{"abi_version":super::super::fitq_ws_a8::ABI_VERSION,"schedule":"fused","accum_bits":32,
-                "workspace_words":4096,"tok_exp_off":8192,"in_kernel_finalize":false,"activated_stride_bytes":544,
-                "sum_input":{"buffer":"workspace","offset_bytes":1536},"zero_initialized":true,
-                "exclusive_owner":true,"prefill_only":true},
-            "buffers":{"workspace":{"bytes":16384,"dtype":"torch.int32","allocation":"workspace","zero_on_create":true}},
-            "objects":[],"trellis_lut":{"file":"lut","bytes":16,"sha256":"test"}
-        });
-        let check = |bits: &[usize]| serde_json::from_value::<Manifest>(manifest(bits)).unwrap()
-            .validate_native_contract().map_err(|error| format!("{error:#}"));
-        check(&[4, 1046]).unwrap();
-        let parsed = serde_json::from_value::<Manifest>(manifest(&[4, 1046])).unwrap();
-        assert_eq!(parsed.fitq_ws_a8().unwrap().unwrap().workspace_words, 4096);
-        for tiers in [&[2, 3][..], &[4, 6], &[2, 4], &[3, 6], &[3], &[4, 5], &[2, 3, 4], &[2, 2], &[3, 3], &[4, 4], &[6, 6]] {
-            let error = check(tiers).unwrap_err();
-            assert!(error.contains("FITQ WS A8 export decodes tiers"), "{error}");
-        }
-        for tiers in [[2020, 2030], [10325, 10235], [10345, 1035]] {
-            let mut q = manifest(&tiers);
-            q["compute"] = serde_json::json!([12, 0]);
-            q["warp_specialized"] = true.into();
-            q["fitq_ws_a8"]["broadcast_suh"] = true.into();
-            q["fitq_ws_a8"]["prerotate"] = true.into();
-            let validate = |m| serde_json::from_value::<Manifest>(m).unwrap().validate_native_contract();
-            validate(q.clone()).unwrap();
-            // A different intermediate must supply its own matching stride.
-            let mut other = q.clone();
-            other["intermediate"] = 128.into();
-            other["fitq_ws_a8"]["activated_stride_bytes"] = 144.into();
-            validate(other).unwrap();
-            for (key, invalid) in [("compute", serde_json::json!([12, 1])), ("compute", serde_json::Value::Null),
-                ("capacity", 128.into()), ("intermediate", 128.into()), ("warp_specialized", false.into())] {
-                let mut bad = q.clone();
-                bad[key] = invalid;
-                assert!(validate(bad).is_err(), "{key}");
+    fn fitq_ws_a8_slot_exports_hold_the_rtx_or_the_spark_contract() {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        let export = |class, tp, compute, output| slot_export_manifest(cuteafd_core::ExpertGeometry::QWEN4_MOE, tp, 1, class,
+            SlotKernel::A8Prefill, ExpertTileOrder::InputMajor, compute, output, 4096);
+        let validate = |m: &serde_json::Value| serde_json::from_value::<Manifest>(m.clone()).unwrap().validate_native_contract();
+        let refuse = |valid: &serde_json::Value, edits: &[(&str, serde_json::Value)]| for (key, invalid) in edits {
+            let mut bad = valid.clone();
+            bad[*key] = invalid.clone();
+            assert!(validate(&bad).is_err(), "{key}={invalid}");
+        };
+        for class in SlotClass::ALL {
+            let mut rtx = export(class, 1, [12, 0], "fp32");
+            validate(&rtx).unwrap();
+            let parsed = serde_json::from_value::<Manifest>(rtx.clone()).unwrap();
+            assert_eq!(parsed.fitq_ws_a8().unwrap().unwrap().workspace_words * 4, parsed.buffers["workspace"].bytes);
+            // A narrower rank supplies its own matching stride.
+            validate(&export(class, 4, [12, 0], "fp32")).unwrap();
+            refuse(&rtx, &[("compute", serde_json::json!([12, 1])), ("compute", serde_json::Value::Null),
+                ("capacity", 128.into()), ("intermediate", 128.into()), ("warp_specialized", false.into()),
+                ("bits", serde_json::json!([4, 1046]))]);
+            for (broadcast, shared) in [(true, true), (false, true), (false, false)] {
+                rtx["fitq_ws_a8"]["broadcast_suh"] = broadcast.into();
+                rtx["fitq_ws_a8"]["shared_fc1_rotation"] = shared.into();
+                assert!(validate(&rtx).is_err(), "broadcast {broadcast}, shared {shared} with the RTX's FP32 sums");
             }
-            q["fitq_ws_a8"]["shared_fc1_rotation"] = true.into();
-            assert!(validate(q.clone()).is_err());
-            q["fitq_ws_a8"]["broadcast_suh"] = false.into();
-            assert!(validate(q.clone()).is_err(), "a shared row with the RTX's FP32 sums");
-            // The Spark form (#830): one shared row, BF16 sums, every even world's width.
-            let mut spark = q.clone();
-            spark["output_dtype"] = "bf16".into();
-            spark["compute"] = serde_json::json!([12, 1]);
-            for (width, stride) in [(512, 544), (256, 272), (128, 144)] {
-                spark["intermediate"] = width.into();
-                spark["fitq_ws_a8"]["activated_stride_bytes"] = stride.into();
-                validate(spark.clone()).unwrap();
+            // Every even world's width.
+            for tp in [1, 2, 4] {
+                validate(&export(class, tp, [12, 1], "bf16")).unwrap();
             }
-            for (key, invalid) in [("compute", serde_json::Value::Null), ("compute", serde_json::json!([12, 2])),
+            let mut spark = export(class, 4, [12, 1], "bf16");
+            refuse(&spark, &[("compute", serde_json::Value::Null), ("compute", serde_json::json!([12, 2])),
                 ("output_dtype", "fp32".into()), ("capacity", 128.into()), ("intermediate", 64.into()),
-                ("warp_specialized", false.into())] {
-                let mut bad = spark.clone();
-                bad[key] = invalid;
-                assert!(validate(bad).is_err(), "Spark {key}");
-            }
+                ("warp_specialized", false.into())]);
             spark["fitq_ws_a8"]["prerotate"] = false.into();
-            assert!(validate(spark).is_err());
-            q["fitq_ws_a8"]["shared_fc1_rotation"] = false.into();
-            assert!(validate(q).is_err());
+            assert!(validate(&spark).is_err());
         }
         // The A8 contract still binds FITQ only.
-        let mut mcg = manifest(&[2, 3]);
-        mcg.as_object_mut().unwrap().remove("codebook");
-        assert!(serde_json::from_value::<Manifest>(mcg).unwrap().validate_native_contract().is_err());
+        let mut mcg = export(SlotClass::L, 1, [12, 0], "fp32");
+        for key in ["codebook", "fitq_abi", "fitq2_slots", "native_info_version"] {
+            mcg.as_object_mut().unwrap().remove(key);
+        }
+        mcg["bits"] = serde_json::json!([2, 3]);
+        let error = serde_json::from_value::<Manifest>(mcg.clone()).unwrap().fitq_ws_a8().unwrap_err().to_string();
+        assert!(error.contains("only a FITQ 2.0 slot export"), "{error}");
+        assert!(validate(&mcg).is_err());
     }
 
     /// MUL1 K2.5's A16 programs exist for the cooperative kernel only (#887), and a MUL1 int8 prefill program in
@@ -4296,7 +3994,6 @@ mod tests {
                 "bits":bits,"swiglu_limit":10.0,"direct":false,"route_block":64,"sms":188,
                 "blocks_per_sm":1,"buffers":{},"objects":[],"trellis_lut":{"file":"lut","bytes":16,"sha256":"test"}
             });
-            if codebook == Some("fitq") { manifest["fitq_abi"] = 1.into(); }
             if let Some(codebook) = codebook { manifest["codebook"] = codebook.into(); }
             for (key, value) in keys { manifest[*key] = value.clone(); }
             serde_json::from_value::<Manifest>(manifest).unwrap()
@@ -4335,15 +4032,19 @@ mod tests {
             }
         }
         // Only a MUL1 int8 program names a form.
-        for (codebook, tiers) in [(Some("mul1"), [25, 3]), (Some("fitq"), [4, 1046]), (None, [3, 4])] {
-            let error = check(codebook, &tiers, &[("a8_form", "fc2_rows".into())]).unwrap_err();
+        let mut slots = slot_manifest(cuteafd_loader_io::formats::fitq2::slots::SlotClass::L, 256);
+        slots["a8_form"] = "fc2_rows".into();
+        let slots = serde_json::from_value::<Manifest>(slots).unwrap().validate_native_contract().map_err(|error| format!("{error:#}"));
+        let form = [("a8_form", "fc2_rows".into())];
+        for refused in [check(Some("mul1"), &[25, 3], &form), check(None, &[3, 4], &form), slots] {
+            let error = refused.unwrap_err();
             assert!(error.contains("only a MUL1 int8 prefill export names a form"), "{error}");
         }
         // MCG has no int8 program at all.
         assert!(check(None, &[3, 4], &[("activations", "a8".into())]).is_err());
         // Warp-specialized A16 stays what it was for every other tier and codebook.
-        for (codebook, tiers) in [(Some("mul1"), &[3, 4][..]), (None, &[3, 4]), (Some("fitq"), &[4, 1046])] {
-            check(codebook, tiers, std::slice::from_ref(&ws)).unwrap();
+        for codebook in [Some("mul1"), None] {
+            check(codebook, &[3, 4], std::slice::from_ref(&ws)).unwrap();
         }
     }
 
@@ -4394,7 +4095,6 @@ mod tests {
 
     #[test]
     fn ling_class_banks_validate_their_own_activation_not_the_process_geometry() -> Result<()> {
-        use cuteafd_loader_ling3::families::ling3::routed::LingLayerSlice;
         let cfg = crate::shared::experts::ling_banks::tests::official();
         let once0 = cuteafd_core::ExpertGeometry::ling3("once0-v1").unwrap();
         let post10 = cuteafd_core::ExpertGeometry::ling3("post10-v1").unwrap();
@@ -4660,107 +4360,27 @@ mod tests {
         Ok(())
     }
 
-    /// #929 Gap 3 & Gap 5: Qwen4 SM120 FITQ Q pairs pin `m16` to `[64, 256, 64, 256]` so
-    /// `m1/m16/m80/m128` share one canonical decode reduction signature (`CanonicalDecode` selects
-    /// `m16` for 2..=16 rows), while `m256-a8`/`m1024-a8` validate under `FitqF32` (`fitq_abi: 1`).
+    /// #929 Gap 3 & Gap 5: Qwen4 SM120 slot decodes tile alike (`[64, 256, 64, 256]`), so `m1/m16/m80/m128`
+    /// share one canonical decode reduction signature (`CanonicalDecode` selects `m16` for 2..=16 rows), and
+    /// their `m256-a8`/`m1024-a8` prefills join the same plan.
     #[test]
-    fn qwen4_fitq_q_pair_canonical_decode_tile_parity_and_a8_contract() -> Result<()> {
-        use crate::shared::experts::rtx::RtxSelectionPolicy;
-        use cuteafd_loader_io::formats::exl3_storage::{
-            Exl3Codebook, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
-        };
+    fn qwen4_slot_exports_share_one_canonical_decode_reduction_with_their_a8_prefill() -> Result<()> {
+        use crate::shared::experts::rtx::{exl3::fitq2::fixture::slot_export_manifest, RtxSelectionPolicy};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::{SlotClass, SlotKernel}};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
 
-        let make_a16 = |cap: usize, width: usize, bits: [usize; 2], tile: [usize; 4]| serde_json::json!({
-            "schema": "cuteafd.v41-exl3-aot.v1",
-            "compute": [12, 0],
-            "output_dtype": "fp32",
-            "sparkinfer_revision": "test",
-            "hidden": 2048,
-            "intermediate": width,
-            "experts": 256,
-            "capacity": cap,
-            "decode_capacity": cap <= 128,
-            "top_k": 8,
-            "bits": bits,
-            "codebook": "fitq",
-            "fitq_abi": 1,
-            "swiglu_limit": serde_json::Value::Null,
-            "direct": false,
-            "route_block": 8,
-            "tile": tile,
-            "sms": 188,
-            "blocks_per_sm": 1,
-            "buffers": {},
-            "objects": [],
-            "trellis_lut": {"file": "lut", "bytes": 4096, "sha256": "test"}
-        });
-
-        let make_a8 = |cap: usize, width: usize, bits: [usize; 2]| {
-            let act_stride = (width + width / 16 + 15) & !15;
-            serde_json::json!({
-                "schema": "cuteafd.v41-exl3-aot.v1",
-                "compute": [12, 0],
-                "output_dtype": "fp32",
-                "sparkinfer_revision": "test",
-                "hidden": 2048,
-                "intermediate": width,
-                "experts": 256,
-                "capacity": cap,
-                "decode_capacity": false,
-                "top_k": 8,
-                "bits": bits,
-                "codebook": "fitq",
-                "fitq_abi": 1,
-                "swiglu_limit": serde_json::Value::Null,
-                "direct": false,
-                "route_block": 64,
-                "warp_specialized": true,
-                "activations": "a8",
-                "fitq_ws_a8": {
-                    "abi_version": super::super::fitq_ws_a8::ABI_VERSION,
-                    "schedule": "fused",
-                    "accum_bits": 32,
-                    "workspace_words": 4096,
-                    "tok_exp_off": 8192,
-                    "in_kernel_finalize": false,
-                    "activated_stride_bytes": act_stride,
-                    "sum_input": {"buffer": "workspace", "offset_bytes": super::super::fitq_ws_a8::SUM_INPUT_OFFSET},
-                    "zero_initialized": true,
-                    "exclusive_owner": true,
-                    "prefill_only": true,
-                    "prerotate": true,
-                    "broadcast_suh": true,
-                    "shared_fc1_rotation": false
-                },
-                "sms": 188,
-                "blocks_per_sm": 1,
-                "buffers": {
-                    "workspace": {"bytes": 16384, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true}
-                },
-                "objects": [
-                    {"label": "v41_exl3_core", "pointer_slots": ["down_svh_ptr", "output_ptr"], "scalar_slots": ["active_m", "accum_shift"]},
-                    {"label": "v41_exl3_sum", "pointer_slots": ["fc2_ptr", "output_ptr"], "scalar_slots": ["active_m"]}
-                ],
-                "trellis_lut": {"file": "lut", "bytes": 4096, "sha256": "test"}
-            })
-        };
-
-        for bits in [[FITQ_Q2K3P5, 4], [FITQ_Q3K2P5, FITQ_FQ3], [4, FITQ_Q3K4P5], [4, FITQ_Q3K5]] {
-            for width in [512usize, 256] {
+        let caps = [1usize, 16, 80, 128, 256, 1024];
+        for class in [SlotClass::L, SlotClass::M, SlotClass::H] {
+            for tp in [1usize, 2] {
                 let root = tempfile::tempdir()?;
                 let mut paths = Vec::new();
-                for cap in [1usize, 16, 80, 128] {
-                    let dir = root.path().join(format!("m{cap}"));
+                for cap in caps {
+                    let kernel = if cap <= 128 { SlotKernel::A16Decode } else { SlotKernel::A8Prefill };
+                    let dir = root.path().join(format!("m{cap}{}", if kernel.a8() { "-a8" } else { "" }));
                     std::fs::create_dir(&dir)?;
-                    let meta = make_a16(cap, width, bits, [64, 256, 64, 256]);
-                    Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
-                    std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
-                    paths.push(dir);
-                }
-                for cap in [256usize, 1024] {
-                    let dir = root.path().join(format!("m{cap}-a8"));
-                    std::fs::create_dir(&dir)?;
-                    let meta = make_a8(cap, width, bits);
+                    let meta = slot_export_manifest(cuteafd_core::ExpertGeometry::QWEN4_MOE, tp, 1, class, kernel,
+                        ExpertTileOrder::InputMajor, [12, 0], "fp32", cap as u32);
+                    assert_eq!(meta["tile"], serde_json::json!([64, 256, 64, 256]));
                     Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
                     let parsed: Manifest = serde_json::from_value(meta.clone())?;
                     parsed.validate_native_contract()?;
@@ -4768,7 +4388,6 @@ mod tests {
                     std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&meta)?)?;
                     paths.push(dir);
                 }
-                let caps = [1usize, 16, 80, 128, 256, 1024];
                 let plan = Exl3ReductionPlan::new(&paths)?;
                 for rows in 1..=128 {
                     let idx = RtxSelectionPolicy::CanonicalDecode.execution_index(
@@ -4776,14 +4395,16 @@ mod tests {
                         || plan.execution_index(rows, rows, caps.into_iter()),
                     )?;
                     let expected = if rows == 1 { 0 } else if rows <= 16 { 1 } else if rows <= 80 { 2 } else { 3 };
-                    assert_eq!(idx, expected, "{bits:?} width={width} rows={rows}: m16 must be selected for 2..=16");
+                    assert_eq!(idx, expected, "{class:?} TP{tp} rows={rows}: m16 must be selected for 2..=16");
                 }
                 assert_eq!(plan.execution_index(129, 129, caps.into_iter())?, 4);
                 assert_eq!(plan.execution_index(257, 257, caps.into_iter())?, 5);
 
-                // Unpinned `m16` `[128, 128, 128, 128]` breaks tile parity: `m16` is bypassed and `[m1, m16]` fails.
-                let bad_m16 = make_a16(16, width, bits, [128, 128, 128, 128]);
-                std::fs::write(paths[1].join("v41_exl3.json"), serde_json::to_vec(&bad_m16)?)?;
+                // An `m16` tiled `[128, 128, 128, 128]` breaks tile parity: `m16` is bypassed and `[m1, m16]` fails.
+                let file = paths[1].join("v41_exl3.json");
+                let mut bad_m16: serde_json::Value = serde_json::from_slice(&std::fs::read(&file)?)?;
+                bad_m16["tile"] = serde_json::json!([128, 128, 128, 128]);
+                std::fs::write(file, serde_json::to_vec(&bad_m16)?)?;
                 assert!(Exl3ReductionPlan::new(&paths[..2]).is_err());
                 let bypassed = Exl3ReductionPlan::new(&paths)?;
                 assert_eq!(bypassed.execution_index(16, 16, caps.into_iter())?, 2);
@@ -4792,92 +4413,7 @@ mod tests {
         Ok(())
     }
 
-    /// Real SM120 AOT smoke validator for #929: validates a freshly exported Qwen4 FITQ Q pair
-    /// package (`rtx-tp1` & `rtx-tp2`, `m1/m16/m80/m128/m256/m1024` + `m256-a8/m1024-a8`)
-    /// directly through `check_aot_manifest`, `Exl3Exports::check_export`, `validate_native_contract`,
-    /// `Exl3Workspace::plan`, and `Exl3ReductionPlan` (`CanonicalDecode` selecting `m16`).
-    #[test]
-    #[ignore = "reads real SM120 Qwen4 FITQ AOT package from CUTEAFD_TEST_QWEN4_FITQ_AOT_PACKAGE"]
-    fn real_qwen4_fitq_q_aot_package_passes_rust_contracts_and_canonical_decode() -> Result<()> {
-        use crate::shared::experts::rtx::RtxSelectionPolicy;
-        use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
-        use cuteafd_loader_placement::serving_capacity::{Exl3WorkspaceAlign, Exl3WorkspaceLayout};
-
-        let pkg = PathBuf::from(std::env::var("CUTEAFD_TEST_QWEN4_FITQ_AOT_PACKAGE")?);
-        let caps = [1u32, 16, 80, 128, 256, 1024];
-        let cap_usize: Vec<usize> = caps.iter().map(|&c| c as usize).collect();
-
-        for (layout_name, expected_width) in [("rtx-tp1", 512usize), ("rtx-tp2", 256usize)] {
-            let root = pkg.join(layout_name);
-            let a16 = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A16 };
-            let a8 = Exl3Exports { int8_decode: false, schedule: Exl3Schedule::Default, prefill: Exl3Prefill::A8 };
-
-            let mut a16_dirs = Vec::new();
-            let mut a8_dirs = Vec::new();
-            for &cap in &caps {
-                a16.check_export(&root, cap)?;
-                a8.check_export(&root, cap)?;
-                a16_dirs.push(a16.directory(&root, cap));
-                a8_dirs.push(a8.directory(&root, cap));
-            }
-
-            // Validate every exported manifest (both A16 and A8) through check_aot_manifest + Manifest contracts.
-            for dir in a16_dirs.iter().chain(&a8_dirs) {
-                let raw = std::fs::read(dir.join("v41_exl3.json"))?;
-                let meta: serde_json::Value = serde_json::from_slice(&raw)?;
-                Exl3Codebook::FitqF32.check_aot_manifest(&meta)?;
-                let parsed: Manifest = serde_json::from_value(meta)?;
-                assert_eq!(parsed.intermediate, expected_width);
-                parsed.validate_native_contract()?;
-                let dispatch = parsed.dispatch(Exl3Epilogue::Sum)?;
-                if parsed.activations.as_deref() == Some("a8") {
-                    assert!(dispatch.down_svh && dispatch.core_output_slot.is_some());
-                    let contract = parsed.fitq_ws_a8()?.expect("FITQ WS A8 contract");
-                    assert!(contract.broadcast_suh && !contract.shared_fc1_rotation && contract.prerotate);
-                    assert_eq!(contract.accum_bits, 32);
-                } else if parsed.decode_capacity == Some(true) {
-                    assert_eq!(parsed.tile.as_deref(), Some(&[64, 256, 64, 256][..]), "{}", dir.display());
-                }
-            }
-
-            // Verify Exl3Workspace::plan & Exl3WorkspaceLayout::from_manifests_with_align on both A16 and A8 paths.
-            let a16_ws = Exl3Workspace::plan(&a16_dirs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
-            let a8_ws = Exl3Workspace::plan(&a8_dirs, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
-            assert!(a16_ws > 0 && a8_ws > 0 && a16_ws != a8_ws, "{layout_name}: a16={a16_ws} a8={a8_ws}");
-            let a8_manifests = Exl3Workspace::manifests(&a8_dirs)?;
-            let planned_layout = Exl3WorkspaceLayout::from_manifests_with_align(
-                &a8_manifests, false, Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard,
-            )?;
-            let planned_total: u64 = planned_layout.owners.iter().map(|o| o.bytes).sum();
-            assert_eq!(planned_total, a8_ws as u64);
-
-            // Verify Exl3ReductionPlan & CanonicalDecode select m16 cleanly for 2..=16 rows!
-            for (tag, dirs) in [("a16", &a16_dirs), ("a8", &a8_dirs)] {
-                let plan = Exl3ReductionPlan::new(dirs)?;
-                for rows in 1..=128 {
-                    let idx = RtxSelectionPolicy::CanonicalDecode.execution_index(
-                        rows, rows, cap_usize.iter().copied(),
-                        || plan.execution_index(rows, rows, cap_usize.iter().copied()),
-                    )?;
-                    let expected = if rows == 1 { 0 } else if rows <= 16 { 1 } else if rows <= 80 { 2 } else { 3 };
-                    assert_eq!(idx, expected, "{layout_name} {tag} rows={rows}");
-                }
-                assert_eq!(plan.execution_index(129, 129, cap_usize.iter().copied())?, 4);
-                assert_eq!(plan.execution_index(257, 257, cap_usize.iter().copied())?, 5);
-            }
-            println!("{layout_name}: verified m1/m16/m80/m128 tile=[64,256,64,256] CanonicalDecode + m256-a8/m1024-a8 (a16_ws={a16_ws}, a8_ws={a8_ws})");
-        }
-        Ok(())
-    }
-    /// The SM121 GLM Flash FITQ TP2 m256 A16 core at pin 2b084e9d (#647): its FC2 finalizes
-    /// the top-k sum, so the core ships alone, reads `down_svh_ptr` and writes `output_ptr`.
-    /// Slot names are the exporter's, from the #679 CPU export.
-    const FUSED_CORE_SLOTS: [&str; 33] = ["rotation_input_ptr", "rotation_gate", "rotation_up",
-        "t0_w13_ptr", "t0_w2_ptr", "t0_w13_scales_ptr", "t0_w2_scales_ptr", "t0_w13_global_ptr", "t0_w2_global_ptr",
-        "t1_w13_ptr", "t1_w2_ptr", "t1_w13_scales_ptr", "t1_w2_scales_ptr", "t1_w13_global_ptr", "t1_w2_global_ptr",
-        "fc1", "activated", "fc2", "packed_route_indices", "raw_topk_ids", "block_expert_ids", "packed_route_count",
-        "descriptor_map_ptr", "global_to_combined_ptr", "topk_weights_ptr", "fc1_scratch", "fc2_scratch", "workspace",
-        "intermediate_rotations_ptr", "gate_suh_ptr", "up_suh_ptr", "trellis_lut_ptr", "down_svh_ptr"];
+    /// The pointer slots of a separate top-k sum.
     const SUM_SLOTS: [&str; 6] = ["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"];
 
     /// The slot core's pointer and scalar slots as the exporter lists them: SparkInfer
@@ -4995,6 +4531,13 @@ mod tests {
             edit(&mut manifest);
             assert!(check(manifest).is_err(), "{what}");
         }
+        // Only the INT8 prefill's core takes the token sum's pointers.
+        for slot in ["down_svh_ptr", "output_ptr"] {
+            let mut summing = slot_program(SlotClass::L, SlotKernel::A16Decode, 256);
+            summing["objects"][0]["pointer_slots"].as_array_mut().unwrap().push(slot.into());
+            let error = check(summing)?.dispatch(Exl3Epilogue::Sum).unwrap_err().to_string();
+            assert!(error.contains("unexpected down_svh_ptr/output_ptr"), "{slot}: {error}");
+        }
         // The Spark INT8 prefill: one FC1 row for both projections, BF16 sums, finalized in the core.
         let mut spark = slot_program(SlotClass::M, SlotKernel::A8Prefill, 256);
         spark["compute"] = serde_json::json!([12, 1]);
@@ -5003,7 +4546,7 @@ mod tests {
             ("in_kernel_finalize", true.into()), ("sum_input", serde_json::json!({"buffer": "fc2", "offset_bytes": 0}))] {
             spark["fitq_ws_a8"][key] = value;
         }
-        assert_eq!(check(spark.clone())?.fitq_ws_a8()?.unwrap().suh_check(), Some(true));
+        assert!(check(spark.clone())?.fitq_ws_a8()?.unwrap().shared_fc1_rotation);
         spark["activation"] = "clamped_relu2".into();
         assert!(check(spark).is_err(), "ungated experts have no Spark INT8 prefill");
         Ok(())
@@ -5142,7 +4685,7 @@ mod tests {
         use crate::shared::fitq2_staging::{stage_routed_layer, HostArenaSink};
         use cuteafd_loader_io::formats::{exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2}, fitq2::slots::SlotClass};
         use cuteafd_loader_placement::{
-            formats::{fitq2::{fitq2_routed_abi, plan_routed_staging_abi, ExpertTileOrder, Fitq2RoutedAbi},
+            formats::{fitq2::{plan_routed_staging, ExpertTileOrder, Fitq2RoutedAbi},
                 fitq2_writer_fixture::materialize_fitq2_writer_3code},
             plan::checkpoint::{CheckpointView, CoreView},
             V41Exl3Layer,
@@ -5150,7 +4693,6 @@ mod tests {
         let root = tempfile::tempdir()?;
         materialize_fitq2_writer_3code(root.path())?;
         let view = CheckpointView::select(root.path(), CoreView::Original)?;
-        assert_eq!(fitq2_routed_abi(&view)?, Fitq2RoutedAbi::Slots);
         let expected = [&[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2][..], &[FITQ_FQ1P25, FITQ_FQ2], &[FITQ_FQ1P25]];
         for world in [1, 2] {
             let meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::L, 256 / world))?;
@@ -5158,8 +4700,7 @@ mod tests {
             assert_eq!(meta.dispatch(Exl3Epilogue::Sum)?, Dispatch { sum: true, core_output_slot: None,
                 output_slot: Some(1), down_svh: false });
             assert!(meta.fitq_ws_a8()?.is_none(), "a8_decode carries no WS A8 contract");
-            let plans = plan_routed_staging_abi(&view, world, world - 1, false, false, ExpertTileOrder::InputMajor,
-                Fitq2RoutedAbi::Slots)?;
+            let plans = plan_routed_staging(&view, world, world - 1, false, false, ExpertTileOrder::InputMajor)?;
             for (layer, codes) in expected.iter().enumerate() {
                 let plan = &plans[&format!("model.layers.{layer}.mlp")];
                 let mut sink = HostArenaSink::new(plan.arena_layout("host")?);
@@ -5362,10 +4903,10 @@ mod tests {
     /// #1053 (a3): exports and residencies bind only in their own form, refused by name before any
     /// other check; a slot export refuses a layer whose codes leave its class menu.
     #[test]
-    fn slot_and_paired_forms_refuse_each_other_and_codes_outside_the_class() -> Result<()> {
+    fn slot_layers_refuse_other_exports_and_codes_outside_the_class() -> Result<()> {
         use cuteafd_loader_io::formats::{exl3_storage::FITQ_FQ3, fitq2::slots::SlotClass};
         use cuteafd_loader_placement::{
-            formats::{fitq2::{plan_routed_staging, plan_routed_staging_abi, ExpertTileOrder, Fitq2RoutedAbi},
+            formats::{fitq2::{plan_routed_staging, ExpertTileOrder},
                 fitq2_writer_fixture::materialize_fitq2_writer_3code},
             plan::checkpoint::{CheckpointView, CoreView},
             V41Exl3Layer,
@@ -5373,24 +4914,40 @@ mod tests {
         let root = tempfile::tempdir()?;
         materialize_fitq2_writer_3code(root.path())?;
         let view = CheckpointView::select(root.path(), CoreView::Original)?;
-        let slots = plan_routed_staging_abi(&view, 1, 0, false, false, ExpertTileOrder::InputMajor,
-            Fitq2RoutedAbi::Slots)?;
-        let paired = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let slots = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
         let residency = |plans: &BTreeMap<String, _>, layer: usize| super::super::fitq2::residency_for_fitq2_layer(
             V41Exl3Layer::Backbone(layer), &plans[&format!("model.layers.{layer}.mlp")]);
         let slot_meta: Manifest = serde_json::from_value(slot_manifest(SlotClass::L, 256))?;
-        let legacy: Manifest = serde_json::from_value(glmf_fitq_manifest(false))?;
+        let mut two_tier = slot_manifest(SlotClass::L, 256);
+        for key in ["fitq2_slots", "fitq2_routed_layout", "native_info_version", "fitq_abi"] {
+            two_tier.as_object_mut().unwrap().remove(key);
+        }
+        two_tier["bits"] = serde_json::json!([3, 4]);
+        two_tier["codebook"] = "mul1".into();
+        let two_tier: Manifest = serde_json::from_value(two_tier)?;
+        two_tier.validate_native_contract()?;
         fn refused(meta: &Manifest, layout: &cuteafd_loader_placement::V41Exl3Residency) -> String {
             format!("{:#}", meta.validate_residency(layout, writer_geometry()).unwrap_err())
         }
 
-        let error = refused(&legacy, &residency(&slots, 1)?);
+        let error = refused(&two_tier, &residency(&slots, 1)?);
         assert!(error.contains("laid out for the slot ABI") && error.contains("fq1p25 + fq2"), "{error}");
-        let error = refused(&slot_meta, &residency(&paired, 1)?);
-        assert!(error.contains("laid out for the paired programs"), "{error}");
-        // A legacy-layout 3-code layer still names its codes and the slot ABI.
-        let error = refused(&legacy, &residency(&paired, 0)?);
-        assert!(error.contains("3 routed codes (fq1p25 + fq1p75 + fq2)") && error.contains("slot ABI"), "{error}");
+        let mut two_tier_layout = residency(&slots, 1)?;
+        two_tier_layout.fitq2_abi = Default::default();
+        let error = refused(&slot_meta, &two_tier_layout);
+        assert!(error.contains("has the two-tier layout"), "{error}");
+        // A slot export binds only a FITQ residency that carries every tier's row scales.
+        slot_meta.validate_residency(&residency(&slots, 1)?, writer_geometry())?;
+        let mut other_codebook = residency(&slots, 1)?;
+        other_codebook.codebook = cuteafd_loader_io::Exl3Codebook::Mul1;
+        let error = refused(&slot_meta, &other_codebook);
+        assert!(error.contains("bind FP32 row-scale FITQ weights"), "{error}");
+        for table in ["tier0_w13_srow", "tier0_w2_srow", "tier1_w13_srow", "tier1_w2_srow"] {
+            let mut unscaled = residency(&slots, 1)?;
+            unscaled.buffers.retain(|buffer| buffer.name != table);
+            let error = refused(&slot_meta, &unscaled);
+            assert!(error.contains(&format!("lacks its {table} row-scale table")), "{error}");
+        }
         // fq3 lies in class M: the class L export refuses it and names the class it needs.
         let mut outside = residency(&slots, 2)?;
         outside.tiers = vec![FITQ_FQ3];
@@ -5406,8 +4963,14 @@ mod tests {
         }
         let mut manifest = slot_manifest(SlotClass::L, 256);
         manifest.as_object_mut().unwrap().remove("fitq2_slots");
-        let error = format!("{:#}", serde_json::from_value::<Manifest>(manifest)?.validate_native_contract().unwrap_err());
+        let refused = |manifest: &serde_json::Value| -> Result<String> {
+            Ok(format!("{:#}", serde_json::from_value::<Manifest>(manifest.clone())?.validate_native_contract().unwrap_err()))
+        };
+        let error = refused(&manifest)?;
         assert!(error.contains("lacks its fitq2_slots record"), "{error}");
+        manifest.as_object_mut().unwrap().remove("native_info_version");
+        let error = refused(&manifest)?;
+        assert!(error.contains("FITQ exports are slot-class programs"), "{error}");
         Ok(())
     }
 
@@ -5440,7 +5003,7 @@ mod tests {
     #[test]
     fn slot_layer_validation_names_each_corrupted_entry() -> Result<()> {
         use cuteafd_loader_placement::{
-            formats::{fitq2::{plan_routed_staging_abi, ExpertTileOrder, Fitq2RoutedAbi},
+            formats::{fitq2::{plan_routed_staging, ExpertTileOrder},
                 fitq2_writer_fixture::materialize_fitq2_writer_3code},
             plan::checkpoint::{CheckpointView, CoreView},
             V41Exl3Layer,
@@ -5448,8 +5011,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         materialize_fitq2_writer_3code(root.path())?;
         let view = CheckpointView::select(root.path(), CoreView::Original)?;
-        let plans = plan_routed_staging_abi(&view, 1, 0, false, false, ExpertTileOrder::InputMajor,
-            Fitq2RoutedAbi::Slots)?;
+        let plans = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
         let layout = super::super::fitq2::residency_for_fitq2_layer(V41Exl3Layer::Backbone(0),
             &plans["model.layers.0.mlp"])?;
         let words = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map").unwrap().initial_words.clone();
@@ -5623,81 +5185,6 @@ mod tests {
         validate_slot_layer(&ungated, false, &ungated_words, true, Some(mask))?;
         ungated_words[0] = 0;
         check(&ungated, false, &ungated_words, Some(mask), "ungated gate row must be -1");
-        Ok(())
-    }
-
-    fn glmf_fitq_manifest(fused: bool) -> serde_json::Value {
-        let core = FUSED_CORE_SLOTS.iter().copied().take(if fused { 33 } else { 32 })
-            .chain(fused.then_some("output_ptr")).collect::<Vec<_>>();
-        let mut objects = vec![serde_json::json!({"label": "v41_exl3_core", "pointer_slots": core,
-            "scalar_slots": ["tier0_num_experts", "active_m", "grid_x"]})];
-        if !fused {
-            objects.push(serde_json::json!({"label": "v41_exl3_sum", "pointer_slots": SUM_SLOTS,
-                "scalar_slots": ["weight_num_experts", "route_num_experts", "active_m"]}));
-        }
-        let mut manifest = serde_json::json!({
-            "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
-            "hidden": 4096, "intermediate": 1024, "experts": 288, "capacity": 256, "top_k": 8, "bits": [4, 1046],
-            "codebook": "fitq", "fitq_abi": 1, "swiglu_limit": 10.0, "direct": false, "route_block": 64, "sms": 48,
-            "blocks_per_sm": 1, "warp_specialized": true,
-            "buffers": {"workspace": {"bytes": 16648, "dtype": "torch.int32", "allocation": "workspace",
-                "zero_on_create": true}},
-            "objects": objects, "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}});
-        if fused {
-            manifest["fitq_ws_a16_fused_sum"] = serde_json::json!({"workspace_words": 4160});
-        }
-        manifest
-    }
-
-    #[test]
-    fn fitq_ws_a16_fused_sum_cores_launch_alone_and_other_exports_keep_their_sum() -> Result<()> {
-        let parse = |value: serde_json::Value| -> Result<Manifest> { Ok(serde_json::from_value(value)?) };
-        // Separate sum (SM120, SM121 decode and m4096, every other codebook): core, then sum.
-        let separate = parse(glmf_fitq_manifest(false))?;
-        separate.validate_native_contract()?;
-        assert!(!separate.fused_sum()?);
-        assert_eq!(separate.dispatch(Exl3Epilogue::Sum)?,
-            Dispatch { sum: true, core_output_slot: None, output_slot: Some(1), down_svh: false });
-        assert_eq!(separate.dispatch(Exl3Epilogue::PartialReplies)?,
-            Dispatch { sum: false, core_output_slot: None, output_slot: None, down_svh: false });
-        // Fused sum: the core alone writes the token output (rebound per call) from down_svh.
-        let fused = parse(glmf_fitq_manifest(true))?;
-        fused.validate_native_contract()?;
-        assert!(fused.fused_sum()?);
-        assert_eq!(fused.dispatch(Exl3Epilogue::Sum)?,
-            Dispatch { sum: false, core_output_slot: Some(33), output_slot: None, down_svh: true });
-        // Its FC2 rows are dead after the launch: no partial-reply epilogue.
-        assert!(fused.dispatch(Exl3Epilogue::PartialReplies).unwrap_err().to_string().contains("weighted-sum epilogue only"));
-        // A core-only export without the record has no weighted sum to bind.
-        let mut unrecorded = glmf_fitq_manifest(true);
-        unrecorded.as_object_mut().unwrap().remove("fitq_ws_a16_fused_sum");
-        assert!(parse(unrecorded)?.dispatch(Exl3Epilogue::Sum).unwrap_err().to_string().contains("object ordering"));
-        // The record is refused on anything but a core-only gated packed BF16-input FITQ WS A16 program.
-        let refusals: [(&str, fn(&mut serde_json::Value)); 9] = [
-            ("ships the sum", |m| { m["objects"] = glmf_fitq_manifest(false)["objects"].clone(); }),
-            ("no output slot", |m| { m["objects"][0]["pointer_slots"].as_array_mut().unwrap().pop(); }),
-            ("mcg", |m| { m.as_object_mut().unwrap().remove("codebook"); }),
-            ("not warp specialized", |m| { m["warp_specialized"] = false.into(); }),
-            ("wire input", |m| { m["input_format"] = "e4m3_k32".into(); }),
-            ("direct", |m| { m["direct"] = true.into(); m["route_block"] = 8.into(); }),
-            ("small workspace", |m| { m["buffers"]["workspace"]["bytes"] = (4160 * 4 - 4).into(); }),
-            ("unzeroed workspace", |m| { m["buffers"]["workspace"]["zero_on_create"] = false.into(); }),
-            ("no counters", |m| { m["fitq_ws_a16_fused_sum"]["workspace_words"] = 0.into(); }),
-        ];
-        for (what, edit) in refusals {
-            let mut manifest = glmf_fitq_manifest(true);
-            edit(&mut manifest);
-            let manifest = parse(manifest)?;
-            assert!(manifest.validate_native_contract().is_err() && manifest.dispatch(Exl3Epilogue::Sum).is_err(), "{what}");
-        }
-        for tiers in [[2, 3], [25, 3], [4, 6], [1022, 1023], [1032, 1033], [1046, 4]] {
-            let mut retired = glmf_fitq_manifest(false);
-            retired["bits"] = serde_json::json!(tiers);
-            assert!(parse(retired)?.validate_native_contract().is_err());
-        }
-        let mut tail = glmf_fitq_manifest(false);
-        tail["objects"][0]["pointer_slots"] = serde_json::json!(["down_svh_ptr", "output_ptr"]);
-        assert!(parse(tail)?.dispatch(Exl3Epilogue::Sum).is_err());
         Ok(())
     }
 }

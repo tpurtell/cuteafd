@@ -106,7 +106,6 @@ fn plan<'a>(
     for ((layer, p), residency) in selected.into_iter().zip(layers).zip(&rank.residencies) {
         ensure!(
             p.spark
-                && p.abi == source.abi
                 && p.world == tp
                 && p.rank == config.rank % tp
                 && matches!(residency.layer, cuteafd_loader_placement::V41Exl3Layer::Backbone(id) if id == layer)
@@ -708,12 +707,12 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
         memory::{device::Device, push_fitq2::RtxSet},
     };
     use cuteafd_loader_placement::formats::fitq2::{
-        fitq2_routed_abi, plan_routed_layer_staging_abi,
+        plan_routed_layer_staging_ep,
     };
     use cuteafd_transport::worker_selection::push::{Begin, coordinate, offer};
     let view = group.view;
     let rank = |gpu| -> Result<RtxSet> {
-        let layer = plan_routed_layer_staging_abi(
+        let layer = plan_routed_layer_staging_ep(
             view,
             "model.language_model.layers.1.mlp",
             2,
@@ -723,7 +722,6 @@ fn mixed_tp2(group: &Fitq2SparkGroup<'_>, sparks: &[Offer]) -> Result<()> {
             false,
             false,
             ExpertTileOrder::InputMajor,
-            fitq2_routed_abi(view)?,
         )?;
         let refs = [&layer];
         let routed = RoutedPush::new(&refs, u32::try_from(sparks.len() + gpu)?)?;

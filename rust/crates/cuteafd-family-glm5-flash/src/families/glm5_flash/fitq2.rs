@@ -1,8 +1,6 @@
 //! Mount a placed native dense shard independently of serving qualification.
 use super::head::GlmfHead;
-use crate::shared::experts::rtx::exl3::glmf_fitq2::draft::DraftBank;
 pub(crate) mod decode;
-pub mod mtp;
 mod routed;
 pub mod push;
 pub mod runtime;
@@ -10,7 +8,7 @@ use crate::shared::{
     dense_trellis::CoreWeights,
     fitq2_staging::{
         DeviceWeightArenaSink, Fitq2ArenaSink, Fitq2SourceReader, StagingStats, stage_bf16_rows,
-        stage_dense_projections, stage_exact_tensors, stage_routed_layer, take_dense_weights,
+        stage_dense_projections, stage_exact_tensors, take_dense_weights,
     },
     memory::{
         DeviceAllocation,
@@ -29,14 +27,10 @@ use cuteafd_loader_glm5_flash::placement::families::glm5_flash::{
     GlmfInputs,
     admission::{
         AdmittedGlmf, ProcessOwners,
-        fitq2::{Rtx, admit_rtx, check_decode_codes},
+        fitq2::{Rtx, admit_rtx},
     },
 };
-use cuteafd_loader_placement::plan::{
-    checkpoint::CheckpointView,
-    fitq_decode::RoutedPrograms,
-    fitq_prefill::Policy,
-};
+use cuteafd_loader_placement::plan::{checkpoint::CheckpointView, fitq_decode::RoutedPrograms};
 
 /// Resolve the same local package, TP width and row capacities as the RTX mount.
 /// This CPU-only entry point does not change launch selection.
@@ -93,14 +87,11 @@ fn rtx_requests_for_rows(
     use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
     use cuteafd_loader_io::Exl3Codebook;
     use cuteafd_loader_placement::{
-        formats::fitq2::Fitq2RoutedPrograms, placement::rtx_onboard::routed_capacity_manifest,
+        formats::fitq2::check_slot_export, placement::rtx_onboard::routed_capacity_manifest,
         plan::fitq_prefill::Policy,
     };
     let programs = routed_programs(view)?;
-    if programs.is_some_and(|programs| programs.abi().is_paired()) {
-        check_decode_codes(view, policy.decode, &[])?;
-    }
-    let routed_policy = programs.map_or(policy, |p| p.rtx(policy.prefill, policy.decode));
+    let routed_policy = programs.map_or(policy, |p| RoutedPrograms { c6_decode: p.c6_decode, ..policy });
     let owners = routed::requests(package, input.gpus.len(), rows_usize, routed_policy)?.owners;
     let mut int8_codes = Vec::new();
     if let Some(programs) = programs {
@@ -113,16 +104,9 @@ fn rtx_requests_for_rows(
             let meta =
                 routed_capacity_manifest(package, Exl3Codebook::FitqF32, capacity, routed_policy)?;
             let export = routed_policy.export(capacity);
-            programs
-                .check_slot_export(&meta)
+            check_slot_export(programs, &meta)
                 .with_context(|| format!("GLM Flash FITQ 2.0 routed export {export}"))?;
             routed_policy.check_codes(capacity, &meta, codes.iter().copied())?;
-            if let Fitq2RoutedPrograms::Paired(pair) = programs {
-                ensure!(
-                    meta["bits"] == serde_json::json!(pair),
-                    "GLM Flash paired FITQ 2.0 checkpoint requires paired {pair:?} export at {export}"
-                );
-            }
         }
         if policy.decode == Policy::Int8 {
             int8_codes.extend(codes);
@@ -377,7 +361,6 @@ fn solve_split<'a>(
 /// views, matrices decoded to BF16 and any prepared attention views under their native arena keys.
 pub struct DenseWeights<'a> {
     staged_embedding: Option<crate::shared::fitq2_staging::StagedView<'a>>,
-    pub mtp_routed: Option<DraftBank<'a>>,
     pub head: Option<GlmfHead<'a>>,
     pub layers: BTreeMap<usize, BTreeMap<String, CoreWeights<'a>>>,
     pub exact: BTreeMap<String, Allocation<'a>>,
@@ -495,71 +478,6 @@ fn mount_target<'a>(
     Ok(target)
 }
 
-/// Weight-only mount. The target lanes retain their execution workspace. The
-/// native MTP bank has no executor, KV or execution scratch in this path.
-pub struct LocalMtpMount<'a> {
-    pub admitted: AdmittedGlmf,
-    pub routed: Vec<crate::shared::experts::rtx::exl3::Exl3Tp2<'a>>,
-    pub target: Vec<DenseWeights<'a>>,
-    pub draft: DenseWeights<'a>,
-}
-
-/// Keep the admission and mount together so neither the draft plan nor its
-/// allocation can escape ahead of the target readers.
-pub fn load_local_with_mtp<'a>(
-    view: &CheckpointView,
-    input: GlmfInputs<'_>,
-    sms: usize,
-    devices: &[Device<'a>],
-    package: &std::path::Path,
-    policy: impl Into<RoutedPrograms>,
-    process: ProcessOwners,
-) -> Result<LocalMtpMount<'a>> {
-    use cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::fitq2::admit_rtx_with_mtp;
-    let ordinals = devices.iter().map(|d| d.id).collect::<Vec<_>>();
-    let rtx = local_rtx(view, &input, &ordinals, package, policy.into())?;
-    let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, sms, rtx, process)?;
-    ensure!(
-        admitted.solved.decisions.draft_home == Some(0),
-        "expected local MTP on rank zero"
-    );
-    let routed = load_routed(view, &admitted, devices, package)?;
-    let (target, draft) = mount_dense_with_mtp(devices, &plans, &draft)?;
-    Ok(LocalMtpMount {
-        admitted,
-        routed,
-        target,
-        draft,
-    })
-}
-
-pub(super) fn mount_nextn<'a>(device: Device<'a>, view: &CheckpointView) -> Result<DenseWeights<'a>> {
-    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
-    let draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
-    mount_draft(device, &draft)
-}
-
-fn mount_dense_with_mtp<'a>(
-    devices: &[Device<'a>],
-    plans: &[DenseRank<'_>],
-    draft: &DenseRank<'_>,
-) -> Result<(Vec<DenseWeights<'a>>, DenseWeights<'a>)> {
-    let target = mount_target(devices, plans)?;
-    // Only Rc-backed views escape load_dense. The last reader and its pinned
-    // MLA window have gone away before the DraftLoad allocation.
-    Ok((target, mount_draft(devices[0], draft)?))
-}
-
-fn mount_draft<'a>(device: Device<'a>, draft: &DenseRank<'_>) -> Result<DenseWeights<'a>> {
-    use cuteafd_core::memory_layout::ArenaTag;
-    let arena = DeviceWeightArena::new(
-        device,
-        draft.layout().clone(),
-        ArenaTag::drafter_weights("glmf/draft"),
-    )?;
-    load_dense(draft, device, &arena)
-}
-
 fn load_dense<'a>(
     plan: &DenseRank<'_>,
     device: Device<'a>,
@@ -597,12 +515,7 @@ fn load_dense<'a>(
         })?;
         stats.peak_transient_bytes = stats.peak_transient_bytes.max(a.pinned);
     }
-    // Release the pinned MLA reader before the routed staging budget takes over.
     drop(dense);
-    let routed = plan
-        .mtp_routed()
-        .map(|r| stage_routed_layer(plan.snapshot(), r, &mut sink))
-        .transpose()?;
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::EMBEDDING;
     let staged_embedding = plan.layout().view(EMBEDDING).map(|view| {
         let exact = plan.exact().iter().any(|t| t.record_name == EMBEDDING
@@ -611,34 +524,14 @@ fn load_dense<'a>(
         ensure!(exact != decoded, "FITQ embedding must have exactly one BF16 landing");
         sink.staged_view(arena, EMBEDDING)
     }).transpose()?;
-    let mut exact = sink.into_allocations()?;
-    let mtp_routed = if let Some((r, staged)) = plan.mtp_routed().zip(routed) {
-        ensure!(
-            staged.peak_transient_bytes as u64 <= r.transient_expert_staging_bytes,
-            "MTP routed staging exceeded planned peak ({} > {} bytes)",
-            staged.peak_transient_bytes,
-            r.transient_expert_staging_bytes
-        );
-        stats = combined_stats(stats, staged);
-        for (name, _) in &r.arena_regions {
-            exact
-                .remove(name)
-                .with_context(|| format!("missing MTP routed buffer {name}"))?;
-        }
-        // SAFETY: DenseRank::mtp checked every absolute NextN record. This
-        // exact plan was staged above and into_allocations verified coverage.
-        Some(unsafe { DraftBank::mounted(r, plan.a8_block(), arena, staged)? })
-    } else {
-        None
-    };
-    bind_dense(plan, exact, staged_embedding, mtp_routed, stats)
+    let exact = sink.into_allocations()?;
+    bind_dense(plan, exact, staged_embedding, stats)
 }
 
 fn bind_dense<'a>(
     plan: &DenseRank<'_>,
     mut exact: BTreeMap<String, Allocation<'a>>,
     staged_embedding: Option<crate::shared::fitq2_staging::StagedView<'a>>,
-    mtp_routed: Option<DraftBank<'a>>,
     stats: StagingStats,
 ) -> Result<DenseWeights<'a>> {
     let weights = take_dense_weights(plan.projections(), &mut exact)?;
@@ -668,19 +561,11 @@ fn bind_dense<'a>(
     };
     Ok(DenseWeights {
         staged_embedding,
-        mtp_routed,
         head,
         layers,
         exact,
         stats,
     })
-}
-
-// Each pass drops its staging buffers before the next pass.
-fn combined_stats(first: StagingStats, second: StagingStats) -> StagingStats {
-    StagingStats {
-        peak_transient_bytes: first.peak_transient_bytes.max(second.peak_transient_bytes),
-    }
 }
 
 fn stage(plan: &DenseRank<'_>, sink: &mut dyn Fitq2ArenaSink) -> Result<StagingStats> {
@@ -754,148 +639,6 @@ mod tests {
     use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_dense_checkpoint;
     use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
     use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
-
-    #[test]
-    fn glmf_fitq2_mtp_mount() -> Result<()> {
-        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_mtp_checkpoint;
-        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, plan_routed_staging};
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        fixture.configure_memory(&library, 0, 1 << 30)?;
-        fixture.immediate_copies(&library)?;
-        let device = Device {
-            library: &library,
-            id: 0,
-        };
-        let dir = tempfile::tempdir_in(fixture.directory())?;
-        let order = ExpertTileOrder::InputMajor;
-        generate_dense_checkpoint(dir.path())?;
-        let baseline = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let target = DenseRank::prepared(&baseline, 0, 1, None, 0)?.unwrap();
-        assert!(DenseRank::mtp(&baseline, order).is_err());
-        for code in [
-            "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
-            "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "plain8", "fq6", "bf16",
-        ] {
-            generate_mtp_checkpoint(dir.path(), code)?;
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
-            assert_eq!(target.layout(), backbone.layout());
-            assert!(backbone.mtp_routed().is_none());
-            assert_eq!(
-                plan_routed_staging(&view, 1, 0, false, false, order)?.len(),
-                2
-            );
-            let plan = DenseRank::mtp(&view, order)?;
-            let bank = plan.mtp_routed().unwrap();
-            assert_eq!(bank.projections.len(), 6);
-            assert_eq!(bank.tiers.len(), 2);
-            let (mounted, weights) = mount_dense_with_mtp(&[device], &[backbone], &plan)?;
-            assert!(mounted[0].head.is_some());
-            assert!(weights.head.is_none());
-            assert_eq!(weights.layers.len(), 1);
-            let cfg = super::super::GlmNextConfig::from_hf(&view.config()?)?;
-            mtp::check_mounted_input(&weights, &mounted[0], &cfg)?;
-            let mut reference = HostArenaSink::new(plan.layout().clone());
-            let mut dense = stage(&plan, &mut reference)?;
-            let check = |name: &str, buf: cuteafd_ffi::CuteafdDeviceBuffer| -> Result<()> {
-                let mut got = vec![0; buf.bytes];
-                library.copy_d2h_quiescent(&mut got, buf)?;
-                assert_eq!(got, reference.view_bytes(name)?);
-                Ok(())
-            };
-            let stem = "model.language_model.layers.2.eh_proj";
-            if code == "bf16" {
-                let name = format!("{stem}.weight");
-                assert_eq!(weights.layers[&2].len(), 7);
-                let buf = weights.exact[&name].buffer;
-                assert_eq!(buf.bytes, 256 * 512 * 2);
-                check(&name, buf)?;
-                let programs = library.programs()?;
-                // The memory fixture has no AOT projection. Reject the absent
-                // program at load time, before the first draft step.
-                let err = mtp::InputProjection::load(&weights, &mounted[0], &cfg, &programs, 3, Default::default())
-                    .err()
-                    .expect("missing BF16 program accepted");
-                assert!(
-                    matches!(
-                        err.downcast_ref::<cuteafd_ffi::draft_projection::ProjectionError>(),
-                        Some(cuteafd_ffi::draft_projection::ProjectionError::Shape {
-                            k: 512,
-                            n: 256,
-                            ..
-                        })
-                    ),
-                    "{err:#}"
-                );
-            } else {
-                assert_eq!(weights.layers[&2].len(), 8);
-                let eh = &weights.layers[&2]["eh_proj"];
-                assert_eq!(eh.shape, [256, 512]);
-                check(&format!("{stem}.trellis"), eh.payload.buffer)?;
-                check(&format!("{stem}.suh"), eh.suh.buffer)?;
-                check(&format!("{stem}.svh"), eh.svh.buffer)?;
-            }
-            assert!(
-                weights
-                    .exact
-                    .contains_key("model.language_model.layers.2.w_uk")
-            );
-            assert!(
-                weights
-                    .exact
-                    .contains_key("model.language_model.layers.2.shared_head.norm.weight")
-            );
-            let routed = weights.mtp_routed.unwrap();
-            let mut host = HostArenaSink::new(bank.arena_layout("reference")?);
-            let bank_stats = stage_routed_layer(view.snapshot(), bank, &mut host)?;
-            host.verify_complete()?;
-            assert_eq!(bank_stats, routed.stats);
-            assert_eq!(routed.layer(), cfg.layers);
-            assert_eq!(
-                routed.tiers(),
-                cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K2P5_Q2K3P5_TIERS
-            );
-            // This generated checkpoint exercises real mounted views, but
-            // its miniature dimensions must never reach a native launch.
-            assert!(
-                routed
-                    .requests(dir.path(), 1)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("geometry")
-            );
-            dense.peak_transient_bytes =
-                dense.peak_transient_bytes.max(plan.absorptions()[0].pinned);
-            assert_ne!(dense.peak_transient_bytes, bank_stats.peak_transient_bytes);
-            let peak = dense
-                .peak_transient_bytes
-                .max(bank_stats.peak_transient_bytes);
-            assert_eq!(weights.stats.peak_transient_bytes, peak);
-            assert!(peak as u64 <= plan.peak_transient_bytes());
-            // Exercise both orders so a larger second pass must raise the measured peak.
-            assert_eq!(combined_stats(bank_stats, dense), weights.stats);
-            // Reconstruct the arena base from an MLA view. The routed
-            // executor must use the exact admitted offsets in that same arena.
-            let uk = "model.language_model.layers.2.w_uk";
-            let base =
-                weights.exact[uk].buffer.ptr as usize - plan.layout().view(uk).unwrap().offset();
-            drop(weights.layers);
-            drop(weights.exact);
-            for (name, bytes) in &bank.arena_regions {
-                let buf = routed.buffer(name)?;
-                assert_eq!(
-                    buf.ptr as usize,
-                    base + plan.layout().view(name).unwrap().offset()
-                );
-                assert_eq!(buf.bytes, *bytes);
-                let mut got = vec![0; buf.bytes];
-                library.copy_d2h_quiescent(&mut got, buf)?;
-                assert_eq!(got, host.view_bytes(name)?);
-            }
-        }
-        Ok(())
-    }
 
     /// Both cards' views of a package with an `int8row` embedding are those of the package with the same rows in BF16.
     #[test]
@@ -1240,293 +983,6 @@ mod tests {
                     mla["self_attn.q_b_proj"].ranks,
                     if owners.is_some() { 1 } else { ranks }
                 );
-            }
-        }
-        Ok(())
-    }
-
-    /// CPU test for GLM Flash FITQ 2.0 slot-ABI MTP draft mounting and `DraftBank::requests`
-    /// (repo generators `generate_fixture_with_codes` & `generate_sparse_checkpoint`, no
-    /// synthetic `np.zeros`; end-to-end serving and live GPU verification are tracked in `#1133`).
-    #[test]
-    fn glmf_fitq2_mtp_slot_mount_and_draft_bank() -> Result<()> {
-        use crate::shared::experts::rtx::exl3::fitq2::fixture::{
-            write_rtx_package, write_rtx_slot_package,
-        };
-        use cuteafd_core::ExpertGeometry;
-        use cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
-        use cuteafd_loader_io::formats::{
-            exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ_TIERS},
-            fitq2::{
-                fixture::{FixtureLinearSpec, generate_sparse_checkpoint},
-                slots::{SLOT_SENTINEL_BYTES, SlotClass},
-            },
-        };
-        use cuteafd_loader_placement::{
-            formats::fitq2::{
-                ExpertTileOrder, Fitq2RoutedAbi, plan_routed_layer_staging_abi,
-                plan_routed_staging_abi,
-            },
-            serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout},
-        };
-
-        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-        let library = fixture.load()?;
-        fixture.configure_memory(&library, 0, 8 << 30)?;
-        fixture.immediate_copies(&library)?;
-        let device = Device {
-            library: &library,
-            id: 0,
-        };
-        let order = ExpertTileOrder::InputMajor;
-
-        // 1. Miniature generated checkpoint: 3-code slot backbone + 3-code slot MTP (`fq1p25/fq1p75/fq2`).
-        {
-            let dir = tempfile::tempdir_in(fixture.directory())?;
-            generate_fixture_with_codes(
-                dir.path(),
-                256,
-                256,
-                0,
-                Some("fq6"),
-                &[&["fq1p25", "fq1p75", "fq2"], &["fq2"]],
-                &["fq1p25", "fq1p75", "fq2"],
-            )?;
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let cfg = super::super::GlmNextConfig::from_hf(&view.config()?)?;
-            let backbone = DenseRank::prepared(&view, 0, 1, None, 0)?.unwrap();
-            assert_eq!(
-                plan_routed_staging_abi(&view, 1, 0, false, false, order, Fitq2RoutedAbi::Slots)?
-                    .len(),
-                2
-            );
-            let plan = DenseRank::mtp(&view, order)?;
-            let bank = plan.mtp_routed().unwrap();
-            assert_eq!(bank.abi, Fitq2RoutedAbi::Slots);
-            assert_eq!(bank.tiers.len(), 3);
-            let (_, weights) = mount_dense_with_mtp(&[device], &[backbone], &plan)?;
-            let routed = weights.mtp_routed.unwrap();
-            assert_eq!(routed.abi(), Fitq2RoutedAbi::Slots);
-            assert_eq!(routed.layer(), cfg.layers);
-            assert_eq!(routed.tiers(), &[FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]);
-            let mut host = HostArenaSink::new(bank.arena_layout("mtp-slot-ref")?);
-            let bank_stats = stage_routed_layer(view.snapshot(), bank, &mut host)?;
-            host.verify_complete()?;
-            assert_eq!(bank_stats, routed.stats);
-            for (name, bytes) in &bank.arena_regions {
-                let buf = routed.buffer(name)?;
-                assert_eq!(buf.bytes, *bytes);
-                let mut got = vec![0; buf.bytes];
-                library.copy_d2h_quiescent(&mut got, buf)?;
-                assert_eq!(got, host.view_bytes(name)?);
-            }
-            assert!(
-                routed
-                    .requests(dir.path(), 1)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("geometry")
-            );
-        }
-
-        // 2. Native GLM Flash geometry (H=4096, I=2048, E=288, layer 45) `DraftBank::requests`:
-        //    Class L C6-eligible vs Class M non-C6 + exact SparkInfer `f59acd76fc8f` workspace
-        //    bytes (including `slot_sentinel`) + fail-closed checks.
-        fixture.extent_only(&library)?;
-        let geometry = ExpertGeometry::GLM5_FLASH;
-        let mount_native_mtp = |codes: &[&str], abi| -> Result<(tempfile::TempDir, DraftBank<'_>)> {
-            let dir = tempfile::tempdir_in(fixture.directory())?;
-            let mut linears = Vec::with_capacity(288 * 3);
-            for expert in 0..288 {
-                let code = codes[expert % codes.len()];
-                for (leaf, shape, sign) in [
-                    ("gate_proj", [2048, 4096], "hidden"),
-                    ("up_proj", [2048, 4096], "hidden"),
-                    ("down_proj", [4096, 2048], "intermediate"),
-                ] {
-                    linears.push(FixtureLinearSpec {
-                        record_name: format!(
-                            "model.language_model.layers.45.mlp.experts.{expert}.{leaf}.weight"
-                        ),
-                        layer: 45,
-                        role: "proj".into(),
-                        shape,
-                        code: code.into(),
-                        sign_in: sign.into(),
-                        shard: 0,
-                    });
-                }
-            }
-            generate_sparse_checkpoint(
-                dir.path(),
-                1,
-                46,
-                Some(Some(128)),
-                &[("hidden", 4096, 45, 0), ("intermediate", 2048, 45, 0)],
-                &linears,
-                &[],
-            );
-            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            let plan = plan_routed_layer_staging_abi(
-                &view,
-                "model.language_model.layers.45.mlp",
-                1,
-                0,
-                1,
-                0,
-                false,
-                false,
-                order,
-                abi,
-            )?;
-            let layout = plan.arena_layout("glmf/mtp/slot")?;
-            let arena = DeviceWeightArena::new(
-                device,
-                layout,
-                cuteafd_core::memory_layout::ArenaTag::drafter_weights("glmf/draft"),
-            )?;
-            let mut sink = DeviceWeightArenaSink::new(device, &arena)?;
-            let stats = stage_routed_layer(view.snapshot(), &plan, &mut sink)?;
-            let _ = sink.into_allocations()?;
-            // SAFETY: `plan` was just staged completely into `arena` and verified by `into_allocations`.
-            let bank = unsafe { DraftBank::mounted(&plan, view.fitq2().unwrap().a8, &arena, stats)? };
-            Ok((dir, bank))
-        };
-
-        let pkg_l = tempfile::tempdir()?;
-        let pkg_l_no_c6 = tempfile::tempdir()?;
-        let pkg_m = tempfile::tempdir()?;
-        let pkg_paired = tempfile::tempdir()?;
-        write_rtx_slot_package(
-            pkg_l.path(),
-            geometry,
-            1,
-            SlotClass::L,
-            order,
-            [12, 0],
-            "fp32",
-            &[1, 80, 128],
-            true,
-            false,
-        )?;
-        write_rtx_slot_package(
-            pkg_l_no_c6.path(),
-            geometry,
-            1,
-            SlotClass::L,
-            order,
-            [12, 0],
-            "fp32",
-            &[1, 80, 128],
-            false,
-            false,
-        )?;
-        write_rtx_slot_package(
-            pkg_m.path(),
-            geometry,
-            1,
-            SlotClass::M,
-            order,
-            [12, 0],
-            "fp32",
-            &[1, 80, 128],
-            false,
-            false,
-        )?;
-        write_rtx_package(
-            pkg_paired.path(),
-            geometry,
-            1,
-            FITQ_FQ_TIERS,
-            order,
-            [12, 0],
-            "fp32",
-            false,
-        )?;
-
-        // Paired NextN routes use the requested decode ladder, independently
-        // of the target and of any A8 prefill exports.
-        let (_dir, paired) = mount_native_mtp(&["fq2", "fq3"], Fitq2RoutedAbi::Paired)?;
-        let exact = paired.requests(pkg_paired.path(), 64)?;
-        assert!(paired.requests_for(pkg_paired.path(), 64, Policy::Int8).is_err());
-        crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_decode(pkg_paired.path())?;
-        let int8 = paired.requests_for(pkg_paired.path(), 64, Policy::Int8)?;
-        assert_eq!(int8[1], exact[1]);
-        assert!(int8[0] < exact[0]); // m64 instead of m80
-        assert_eq!(paired.requests(pkg_paired.path(), 64)?, exact);
-        drop(paired);
-
-        let (_dir_l, bank_l) = mount_native_mtp(&["fq1p25", "fq1p75", "fq2"], Fitq2RoutedAbi::Slots)?;
-        assert_eq!(bank_l.abi(), Fitq2RoutedAbi::Slots);
-        let [scratch_l, out_l] = bank_l.requests(pkg_l.path(), 80)?;
-        assert_eq!(out_l, 80 * 4096 * 4);
-        let manifests_l = ["m1-c6", "m80-c6"].map(|name| {
-            serde_json::from_slice(&std::fs::read(pkg_l.path().join(name).join("v41_exl3.json")).unwrap())
-                .unwrap()
-        });
-        let layout_l = Exl3WorkspaceLayout::from_manifests(&manifests_l, true, Exl3Epilogue::Sum)?;
-        assert_eq!(
-            layout_l
-                .owners
-                .iter()
-                .filter(|o| o.name.ends_with(".slot_sentinel") && o.bytes == SLOT_SENTINEL_BYTES as u64)
-                .count(),
-            2
-        );
-        let expected_scratch_l: usize = layout_l.owners.iter().map(|o| o.bytes as usize).sum();
-        assert_eq!(scratch_l, expected_scratch_l);
-        // Missing `m80-c6` and paired package both fail closed.
-        assert!(bank_l.requests(pkg_l_no_c6.path(), 80).is_err());
-        assert!(bank_l.requests(pkg_paired.path(), 80).is_err());
-
-        let (_dir_m, bank_m) = mount_native_mtp(&["fq1p25", "fq2p5", "fq3"], Fitq2RoutedAbi::Slots)?;
-        assert_eq!(bank_m.abi(), Fitq2RoutedAbi::Slots);
-        let [scratch_m, out_m] = bank_m.requests(pkg_m.path(), 80)?;
-        assert_eq!(out_m, 80 * 4096 * 4);
-        let manifests_m = ["m1", "m80"].map(|name| {
-            serde_json::from_slice(&std::fs::read(pkg_m.path().join(name).join("v41_exl3.json")).unwrap())
-                .unwrap()
-        });
-        let layout_m = Exl3WorkspaceLayout::from_manifests(&manifests_m, true, Exl3Epilogue::Sum)?;
-        let expected_scratch_m: usize = layout_m.owners.iter().map(|o| o.bytes as usize).sum();
-        assert_eq!(scratch_m, expected_scratch_m);
-        // Wrong slot class (L for M) and paired package both fail closed.
-        assert!(bank_m.requests(pkg_l.path(), 80).is_err());
-        assert!(bank_m.requests(pkg_paired.path(), 80).is_err());
-
-        // 3. INT8 decode asks the installed programs for the codes: class X's program has fq5 and fq5p5, class H's
-        //    refuses them by name, and 16 bits runs either way (#1193). fq6 and fq4 are the drafters of the published
-        //    4bpw-auto and 4bpw-cal-v5 packages, whose class H menu comes from the target's experts.
-        use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode;
-        use cuteafd_loader_placement::plan::fitq_decode::NoInt8;
-        let package = |class, program| -> Result<tempfile::TempDir> {
-            let dir = tempfile::tempdir()?;
-            write_rtx_slot_package(dir.path(), geometry, 1, class, order, [12, 0], "fp32", &[1, 80, 128, 256], true, false)?;
-            write_slot_a8_decode(dir.path(), geometry, 1, [class, program], order, false)?;
-            Ok(dir)
-        };
-        let (h, h_with_x, x) = (package(SlotClass::H, SlotClass::H)?, package(SlotClass::H, SlotClass::X)?,
-            package(SlotClass::X, SlotClass::X)?);
-        for (codes, runs, refuses) in [
-            (&["fq6"][..], vec![&h, &h_with_x, &x], vec![]),
-            (&["fq4"], vec![&h, &h_with_x, &x], vec![]),
-            (&["fq4", "fq4p5", "fq5"], vec![&h_with_x, &x], vec![(&h, "fq5")]),
-            (&["fq4", "fq5", "fq5p5"], vec![&x], vec![]),
-        ] {
-            let (_dir, bank) = mount_native_mtp(codes, Fitq2RoutedAbi::Slots)?;
-            assert_eq!(bank.abi(), Fitq2RoutedAbi::Slots);
-            for package in runs {
-                for rows in [1, 16, 64, 128] {
-                    let [_, out] = bank.requests_for(package.path(), rows, Policy::Int8).with_context(|| format!("{codes:?}"))?;
-                    assert_eq!(out, rows * 4096 * 4, "{codes:?}");
-                }
-                bank.requests(package.path(), 80).with_context(|| format!("{codes:?} in 16 bits"))?;
-            }
-            for (package, code) in refuses {
-                let error = bank.requests_for(package.path(), 64, Policy::Int8).unwrap_err();
-                let NoInt8(why) = error.downcast_ref().context("auto needs a NoInt8 to fall back to 16 bits")?;
-                assert!(why.contains("slot class H") && why.contains(code), "{why}");
-                bank.requests(package.path(), 80)?;
             }
         }
         Ok(())

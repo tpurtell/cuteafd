@@ -402,7 +402,7 @@ fn solve(
 
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
     let inv = inventory(model, input, gpus, sparks)?;
-    let (decode, active_mtp_tiers) = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
+    let decode = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
         let view = input.checkpoint().view.as_ref().context(
             "NemoChonk FITQ 2.0 placement requires CheckpointView::select",
         )?;
@@ -410,18 +410,16 @@ fn solve(
         let decision = catalog.resolve_decode(
             cfg, input, opts.fitq_decode, super::decode_manifest(Some(opts)),
             gpus, sparks, usize::try_from(decode_rows)?, mtp,
+            !matches!(opts.resolve_onboard(inv.routed.len()), Some(placement::Onboard::Layers(0))),
         )?;
-        let tiers = (mtp && catalog.mtp_routed_is_fitq2)
-            .then(|| catalog.routed_manifest.draft_decoder_tiers().to_vec());
         let decode = decision.decode;
         report.exl3_decode = Some(decision);
-        (decode, tiers)
+        decode
     } else {
-        let decode = recipe::check_fitq2_decode(
+        recipe::check_fitq2_decode(
             opts.fitq_decode, &input.checkpoint().snapshot, &inv.routed_backend,
-            false, false, None, inv.a8_block, usize::try_from(decode_rows)?, sparks,
-        )?;
-        (decode, None)
+            false, inv.a8_block, usize::try_from(decode_rows)?, sparks,
+        )?
     };
     let kv = opts.nemochonk_kv;
 
@@ -520,7 +518,6 @@ fn solve(
                 &executions,
                 opts.fitq_prefill,
                 decode,
-                active_mtp_tiers.as_deref(),
                 inv.a8_block,
                 opts.workspace_manifest.as_deref(),
             )?
@@ -1003,7 +1000,6 @@ pub(super) fn solve_fitq2(
             &executions,
             effective_prefill,
             effective_decode,
-            (mtp && catalog.mtp_routed_is_fitq2).then(|| catalog.routed_manifest.draft_decoder_tiers()),
             inv.a8_block,
             manifest_path,
         )?
@@ -1011,22 +1007,20 @@ pub(super) fn solve_fitq2(
         None
     };
 
-    // Prefer exact installed SM120 RTX/MTP manifests (covering slot-class `slot_sentinel`
-    // as well as pair/flat banks); fall back to the exact offline SM120 formula when no
+    // Prefer exact installed SM120 RTX/MTP manifests (covering the slot class's `slot_sentinel`); fall back to the exact offline SM120 formula when no
     // valid C5/C6 SM120 bank is installed yet so pre-C5/C6 plans still preserve their
     // solved `memory_layout` while `verify_fitq2_program_bank` refuses executability.
     let rtx_expert_workspace = if !matches!(onboard, p::Pin::Exact(0)) {
         let RoutedBackend::Exl3 { codebook, tiers } = &inv.routed_backend else {
             unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
         };
-        workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
             cfg,
             *codebook,
             tiers,
             gpus,
             shape.rows.max(decode_rows),
             effective_prefill,
-            effective_decode,
             inv.a8_block,
             manifest_path,
         )
@@ -1036,14 +1030,13 @@ pub(super) fn solve_fitq2(
         None
     };
     let mtp_expert_workspace = if mtp && catalog.mtp_routed_is_fitq2 {
-        workspace::rtx_exl3_workspace_from_fitq2_if_installed_with_decode(
+        workspace::rtx_exl3_workspace_from_fitq2_if_installed(
             cfg,
             cuteafd_loader_io::Exl3Codebook::FitqF32,
             catalog.routed_manifest.draft_decoder_tiers(),
             1,
             decode_rows,
             effective_prefill,
-            effective_decode,
             inv.a8_block,
             manifest_path,
         )

@@ -1,28 +1,12 @@
-"""Native FITQ marker order and row-scale ABI shared by the offline exporters."""
+"""FITQ 2.0 codes and slot packages, shared by the offline exporters."""
 
 # Additional dense target codes beyond fq6 and plain8. Routed experts have their own code sets.
 QWEN4_MOE_EXTRA_DENSE_CODES = ("fq4p5", "fq5", "fq5p5")
 
-# The mixed compiler uses None for the non-Q t4 tier. Keep marker identity
-# through planning. A half-step marker is not a packed (version, K) tuple.
-FITQ_Q_CODES = {
-    2020: "fitq_fq2", 2030: "fitq_fq3",
-    10325: "fitq_q3k2p5", 10235: "fitq_q2k3p5", 4: None,
-    10345: "fitq_q3k4p5", 1035: "fitq_q3k5", 1046: "fitq_q4k6",
-}
-FITQ_K4_PAIR = (4, 1046)
-FITQ_NATIVE_PAIRS = (
-    (2020, 2030), (2020, 10325), (10325, 2030), (2030, 10235), (2030, 4),
-    (10325, 10235), (10235, 4), (10235, 10345),
-    (4, 10345), (4, 1035), (10345, 1035),
-)
-FITQ_Q_BITS = FITQ_NATIVE_PAIRS
 # The routed INT8 decode kernel (#1064): its row cap, and the exports that cover 1..64 rows. fq5 and fq5p5 have a body
 # in slot class X only (#1193).
 FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
-# What the engine runs: the geometries with paired routed INT8 decode, and FITQ 2.0's FP32 row scales.
-FITQ_A8_DECODE_GEOMETRIES = ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash")
-# Native compute capability and top-k reply type of both paired and slot decode programs.
+# Native compute capability and top-k reply type of the INT8 decode programs.
 FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "bf16")}
 # The geometries whose slot packages can hold routed INT8 decode, by role (NemoChonk's waits on paired 2x RTX
 # measurements on the coordinator), and the classes whose kernel exists.
@@ -31,15 +15,9 @@ LING33_EXPERTS = ("ling33_unclamped", "ling33_clamp10")
 LING33_SPARK_LAYOUTS = {1: (1, 1), 2: (1, 2), 4: (2, 2)}
 FITQ_SLOT_A8_DECODE_GEOMETRIES = {
     "coordinator": ("qwen4moe", "glmf", "hy4f", "glm", *LING33_EXPERTS),
-    "spark": (*FITQ_A8_DECODE_GEOMETRIES, "hy4f", "glm", *LING33_EXPERTS),
+    "spark": ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", *LING33_EXPERTS),
 }
 FITQ_SLOT_A8_DECODE_CLASSES = ("L", "M", "H", "X")
-FITQ_A8_DECODE_PAIRS = tuple(pair for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR) if 1035 not in pair)
-# Mirror exl3_storage::tier_tag.
-FITQ_NATIVE_TAGS = {
-    pair: "".join((FITQ_Q_CODES[key] or str(key)).removeprefix("fitq_") for key in pair)
-    for pair in (*FITQ_NATIVE_PAIRS, FITQ_K4_PAIR)
-}
 # The FITQ 2.0 slot packages (#1053) hold one width class: programs that serve every layer of up to four codes of its
 # menu. A package is named by the class menu of the routed INT8 decode, the narrowest of the kernel tables; each
 # program records the menu it was compiled with. Mirrors cuteafd-loader-io `fitq2::slots::SlotClass`.
@@ -49,24 +27,17 @@ FITQ_SLOT_CLASSES = {"L": _SLOT_L, "M": _SLOT_M, "H": (*_SLOT_M, 4, 10345, 1046)
                      "X": (*_SLOT_M, 4, 10345, 1035, 10355, 1046)}
 # The geometries with packages of a class: only those whose loader binds slot layers. X, which is H and fq5p5, serves
 # GLM Flash, Hy4-flash and both Ling-3.3 activation classes.
-# The experts of glm (GLM-5.4) run in INT8 only, so it has no class X and no pair packages, and its slot packages hold
-# no 16-bit program.
+# The experts of glm (GLM-5.4) run in INT8 only, so it has no class X, and its slot packages hold no 16-bit program.
 _SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", *LING33_EXPERTS)
 FITQ_SLOT_CLASS_GEOMETRIES = {"L": _SLOT_GEOMETRIES, "M": _SLOT_GEOMETRIES, "H": _SLOT_GEOMETRIES,
                               "X": ("glmf", "hy4f", *LING33_EXPERTS)}
 # Preserve the INT8-only policy separately from the checkpoint layout. Ling supports A16 too.
 FITQ_SLOT_ONLY_GEOMETRIES = ("glm",)
-FITQ_NO_PAIRS = (*FITQ_SLOT_ONLY_GEOMETRIES, *LING33_EXPERTS)
-# Gated geometries with a SwiGLU clamp (swiglu_limit=10.0): SparkInfer compiles INT8 prefill for
-# their native FITQ Q pairs on both SM120 coordinator and SM121 Spark.
-FITQ_CLAMPED_PAIR_A8_GEOMETRIES = ("glmf", "hy4f")
-# The codes that no pair program decodes.
-_SLOT_ONLY_TAGS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75",
-                   10355: "q3k5p5"}
-FITQ_SLOT_TAGS = {
-    menu: "".join(_SLOT_ONLY_TAGS.get(key) or (FITQ_Q_CODES[key] or str(key)).removeprefix("fitq_") for key in menu)
-    for menu in FITQ_SLOT_CLASSES.values()
-}
+# Mirror exl3_storage::tier_tag.
+_CODE_TAGS = {20050: "fq0p5", 20075: "fq0p75", 20100: "fq1", 20125: "fq1p25", 20150: "fq1p5", 20175: "fq1p75",
+              2020: "fq2", 10325: "q3k2p5", 2030: "fq3", 10235: "q2k3p5", 4: "4", 10345: "q3k4p5", 1035: "q3k5",
+              10355: "q3k5p5", 1046: "q4k6"}
+FITQ_SLOT_TAGS = {menu: "".join(_CODE_TAGS[key] for key in menu) for menu in FITQ_SLOT_CLASSES.values()}
 
 
 def fitq_slot_class(codebook, bits):
@@ -127,8 +98,7 @@ if __name__ == "__main__":
     if len(sys.argv) != 3:
         raise SystemExit("usage: _fitq_aot.py GEOMETRY TAG")
     geometry, tag = sys.argv[1:]
-    tiers = {tag: bits for bits, tag in {
-        **({} if geometry in FITQ_NO_PAIRS else FITQ_NATIVE_TAGS), **{menu: FITQ_SLOT_TAGS[menu] for menu in fitq_slot_classes(geometry).values()}}.items()}
+    tiers = {FITQ_SLOT_TAGS[menu]: menu for menu in fitq_slot_classes(geometry).values()}
     if tag not in tiers:
-        raise SystemExit(f"expected a native FITQ tier tag of {geometry}, got {tag}")
+        raise SystemExit(f"expected a FITQ 2.0 slot class tag of {geometry}, got {tag}")
     print(*tiers[tag], sep=";")

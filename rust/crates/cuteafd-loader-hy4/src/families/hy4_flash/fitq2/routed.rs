@@ -8,7 +8,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions, SparkReplyFormat};
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
-use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging};
+use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, RoutedLayerStaging};
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use cuteafd_loader_placement::plan::fitq_decode::{Decode, NoInt8, RoutedPrograms};
 use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
@@ -17,7 +17,7 @@ use cuteafd_loader_placement::serving_capacity::{
 };
 use cuteafd_loader_plan::plan::fitq_bank::{
     bank_a8_decode, bank_ships_a8, check_spark_decode_layers, load_installed_manifests, offline_capacity_manifest, package_root_beside,
-    pkg_root_has_spark_layouts, spark_program_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
+    pkg_root_has_spark_layouts, spark_program_workspace_bound, RoutedLayout, TileOrder,
 };
 use serde_json::Value;
 
@@ -51,7 +51,7 @@ pub struct RoutedRequest<'a> {
 pub struct RoutedBank {
     /// The routed package; each rank's layout is a directory in it.
     pub package: PathBuf,
-    pub routed: Fitq2RoutedPrograms,
+    pub routed: SlotPrograms,
     pub cards: usize,
     pub sparks: usize,
     pub rows: usize,
@@ -110,7 +110,7 @@ impl RoutedBank {
 
         // The cards' layout is checked even when the Sparks hold every layer: it fixes the tile order.
         let mut order = TileOrder::default();
-        let programs = routed.rtx(card_prefill, launch.decode);
+        let programs = RoutedPrograms { prefill: card_prefill, decode: launch.decode, c6_decode: routed.c6_decode };
         let ladder = Exl3RowPolicy::for_geometry(GEOMETRY);
         if launch.decode == Policy::Int8 {
             let int8 = int8_decode_capacities(programs, rows)?;
@@ -227,9 +227,8 @@ impl RoutedBank {
     }
 
     fn spark_manifest(&self, capacity: u32) -> Value {
-        let recipe = OfflineRecipe::Slots { spark: true };
         let rank = layout(self.routed, self.sparks, true);
-        offline_capacity_manifest(GEOMETRY, recipe, rank.width, rank.experts, capacity, self.spark_prefill.routed_a8(capacity))
+        offline_capacity_manifest(GEOMETRY, true, rank.width, rank.experts, capacity, self.spark_prefill.routed_a8(capacity))
     }
 
     /// The experts of `layers` on one card. Prefill and decode are resolved apart, and either in INT8 needs its blocks.
@@ -277,31 +276,29 @@ pub fn check_decode_blocks(view: &CheckpointView) -> Result<()> {
         .map_err(|error| NoInt8(format!("the checkpoint's activation blocks rule it out ({error:#})")).into())
 }
 
-/// `needed`, or on the slot layout the smallest class that is `installed` and decodes the same codes. With none of them,
+/// `needed`, or the smallest class that is `installed` and decodes the same codes. With none of them,
 /// it is `needed` again, whose package the caller finds missing. Only the coordinator chooses; the Sparks get the class
 /// with their layers.
-pub fn installed_programs(needed: Fitq2RoutedPrograms, installed: impl Fn(&str) -> Result<bool>)
-    -> Result<Fitq2RoutedPrograms> {
-    let Fitq2RoutedPrograms::Slots(slots) = needed else { return Ok(needed) };
-    for class in SlotClass::ALL.into_iter().filter(|class| *class >= slots.class) {
+pub fn installed_programs(needed: SlotPrograms, installed: impl Fn(&str) -> Result<bool>)
+    -> Result<SlotPrograms> {
+    for class in SlotClass::ALL.into_iter().filter(|class| *class >= needed.class) {
         // C6 has no class X programs: the generic 16-bit decode runs there.
-        let found = Fitq2RoutedPrograms::Slots(SlotPrograms { class,
-            c6_decode: slots.c6_decode && SlotKernel::C6Decode.serves(class) });
+        let found = SlotPrograms { class, c6_decode: needed.c6_decode && SlotKernel::C6Decode.serves(class) };
         if installed(&package_name(found))? { return Ok(found); }
     }
     Ok(needed)
 }
 
 /// The directory of the routed package that `routed` runs.
-pub fn package_name(routed: Fitq2RoutedPrograms) -> String {
-    Exl3Codebook::FitqF32.package_name("hy4f", routed.bits())
+pub fn package_name(routed: SlotPrograms) -> String {
+    Exl3Codebook::FitqF32.package_name("hy4f", routed.class.menu())
 }
 
 fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
 
 fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
 
-fn layout(routed: Fitq2RoutedPrograms, world: usize, spark: bool) -> RoutedLayout {
+fn layout(routed: SlotPrograms, world: usize, spark: bool) -> RoutedLayout {
     RoutedLayout {
         geometry: GEOMETRY,
         width: GEOMETRY.intermediate as usize / world,

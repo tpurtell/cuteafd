@@ -80,7 +80,6 @@ impl RtxSet {
                     .zip(right.layers.iter())
                     .all(|(a, b)| a.world == 2 && b.world == 2
                         && a.layer_prefix == b.layer_prefix
-                        && a.abi == b.abi
                         && a.tile_order == b.tile_order
                         && a.experts == b.experts
                         && a.hidden == b.hidden
@@ -437,7 +436,7 @@ fn real_fitq2_push_initialize() -> Result<()> {
     use crate::shared::fitq2_staging::{HostArenaSink, stage_routed_layer};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader_placement::{
-        formats::fitq2::{ExpertTileOrder, fitq2_routed_abi, plan_routed_layer_staging_abi},
+        formats::fitq2::{ExpertTileOrder, plan_routed_layer_staging_ep},
         plan::checkpoint::{CheckpointView, CoreView},
         push_load::{
             builder::{CheckedPlan, test_helpers::land},
@@ -467,7 +466,7 @@ fn real_fitq2_push_initialize() -> Result<()> {
         (1, false, ExpertTileOrder::InputMajor),
         (1, true, ExpertTileOrder::N64Major),
     ] {
-        let layer = plan_routed_layer_staging_abi(
+        let layer = plan_routed_layer_staging_ep(
             &view,
             prefix,
             2,
@@ -477,7 +476,6 @@ fn real_fitq2_push_initialize() -> Result<()> {
             spark,
             false,
             order,
-            fitq2_routed_abi(&view)?,
         )?;
         if groups > 1 {
             assert!(
@@ -694,7 +692,7 @@ mod tests {
     use super::*;
     use cuteafd_loader_placement::{
         formats::{
-            fitq2::{ExpertTileOrder, Fitq2RoutedAbi, plan_routed_layer_staging_abi},
+            fitq2::{ExpertTileOrder, plan_routed_layer_staging_ep},
             fitq2_writer_fixture::materialize_fitq2_writer_3code,
         },
         plan::checkpoint::{CheckpointView, CoreView},
@@ -708,7 +706,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         materialize_fitq2_writer_3code(dir.path())?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        plan_routed_layer_staging_abi(
+        plan_routed_layer_staging_ep(
             &view,
             "model.layers.0.mlp",
             2,
@@ -718,7 +716,6 @@ mod tests {
             spark,
             false,
             ExpertTileOrder::InputMajor,
-            Fitq2RoutedAbi::Slots,
         )
     }
 
@@ -838,8 +835,8 @@ mod tests {
         write_routed_code_fixture(dir.path(), 256, 256,
             &[&[("fq4", "fq3"), ("fq6", "fq4"), ("fq3", "fq6")], &[("fq6", "fq4"), ("fq4", "fq4"), ("fq3", "fq3")]])?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let layer = |index: usize| plan_routed_layer_staging_abi(&view, &format!("model.layers.{index}.mlp"), 2, 0, 1, 0, false,
-            false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots);
+        let layer = |index: usize| plan_routed_layer_staging_ep(&view, &format!("model.layers.{index}.mlp"), 2, 0, 1, 0, false,
+            false, ExpertTileOrder::InputMajor);
         let (first, second) = (layer(0)?, layer(1)?);
         let layers = [&first, &second];
         let push = RoutedPush::new(&layers, 0)?;

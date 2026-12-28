@@ -1,18 +1,18 @@
 //! Quantized operands of the optional, whole-rank-zero Qwen4 FITQ drafter.
 //! The backbone plan must never include these records. The draft uses its own
-//! expert codes, so its own pair or slot programs, independent of the target's.
-use super::{Qwen4Config, Qwen4Fitq2Topology, resolve_routed_pair};
+//! expert codes, so its own slot programs, independent of the target's.
+use super::{Qwen4Config, Qwen4Fitq2Topology};
 use crate::families::qwen4::core::mtp_expected;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{DType, ExpertGeometry, Exl3RowPolicy};
 use cuteafd_loader_io::formats::{
     dense_trellis::TrellisSide, exl3_contract::routed as is_routed, exl3_storage::FITQ_Q4K6,
-    fitq2::Kind,
+    fitq2::{slots::SlotPrograms, Kind},
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        DenseProjectionStaging, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging, ResidentAccounting, RtxWorkspace,
-        plan_dense_projection, plan_routed_layer_staging_abi, resident_accounting,
+        DenseProjectionStaging, ExpertTileOrder, RoutedLayerStaging, ResidentAccounting, RtxWorkspace,
+        fitq2_routed_programs_of, plan_dense_projection, plan_routed_layer_staging_ep, resident_accounting,
     },
     plan::checkpoint::CheckpointView,
     shared::dense_read::MountLoad,
@@ -29,7 +29,7 @@ use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::Path};
 pub struct MtpQuantized {
     pub dense: Vec<DenseProjectionStaging>,
     pub routed: RoutedLayerStaging,
-    pub programs: Fitq2RoutedPrograms,
+    pub programs: SlotPrograms,
 }
 
 impl MtpQuantized {
@@ -89,13 +89,12 @@ impl MtpQuantized {
     }
 }
 
-/// The draft's expert layer and the programs that run it: the exported pair of its codes or, when no
-/// pair decodes them, the slot programs (#1053).
+/// The draft's expert layer and the slot programs that run it (#1053).
 fn draft_experts(
     view: &CheckpointView,
     cfg: &Qwen4Config,
     order: ExpertTileOrder,
-) -> Result<(RoutedLayerStaging, Fitq2RoutedPrograms)> {
+) -> Result<(RoutedLayerStaging, SlotPrograms)> {
     const PREFIX: &str = "mtp.layers.0.mlp";
     let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
     let codes = manifest
@@ -107,15 +106,10 @@ fn draft_experts(
             _ => None,
         })
         .collect::<BTreeSet<_>>();
-    let programs = Fitq2RoutedPrograms::resolve(
-        resolve_routed_pair(&codes),
-        [(PREFIX.to_owned(), &codes)],
-        true,
-    )
-    .and_then(|programs| programs.for_family("qwen4_moe"))
-    .context("Qwen4 FITQ MTP draft experts")?;
-    let routed =
-        plan_routed_layer_staging_abi(view, PREFIX, 1, 0, 1, 0, false, false, order, programs.abi())?;
+    let programs = fitq2_routed_programs_of(&BTreeMap::from([(PREFIX.to_owned(), codes)]), true)
+        .and_then(|programs| programs.class.check_family("qwen4_moe").map(|()| programs))
+        .context("Qwen4 FITQ MTP draft experts")?;
+    let routed = plan_routed_layer_staging_ep(view, PREFIX, 1, 0, 1, 0, false, false, order)?;
     ensure!(
         routed.gated
             && routed.experts == cfg.experts
@@ -146,7 +140,7 @@ pub struct MtpNative {
     dense: Vec<DenseProjectionStaging>,
     fp8: BTreeMap<String, [usize; 2]>,
     pub routed: RoutedLayerStaging,
-    pub programs: Fitq2RoutedPrograms,
+    pub programs: SlotPrograms,
 }
 
 impl MtpNative {
@@ -346,7 +340,7 @@ impl MtpNative {
     /// target. Check the programs selected for each capacity before pricing it.
     pub fn installed_workspace(&self, manifest: &Path, topology: &Qwen4Fitq2Topology) -> Result<RtxWorkspace> {
         let geometry = ExpertGeometry::QWEN4_MOE;
-        let package = package_root_beside(manifest, &super::package_name(self.programs.bits()))?.join("rtx-tp1");
+        let package = package_root_beside(manifest, &super::package_name(self.programs.class.menu()))?.join("rtx-tp1");
         let layout = RoutedLayout {
             geometry, width: self.geometry.moe_intermediate, experts: self.geometry.experts,
             routed: self.programs, spark: false,
@@ -491,9 +485,8 @@ impl MtpNative {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::families::qwen4::fitq2::{
-        QWEN4_FITQ2_3BPW_PAIR, test_fixture::qwen4_moe_fitq2_config,
-    };
+    use crate::families::qwen4::fitq2::test_fixture::qwen4_moe_fitq2_config;
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_sparse_checkpoint,
     };
@@ -573,7 +566,7 @@ mod tests {
             } else {
                 let plan = plan?;
                 assert_eq!(plan.dense.len(), 10);
-                assert_eq!(plan.programs.pair(), Some(QWEN4_FITQ2_3BPW_PAIR));
+                assert_eq!(plan.programs, SlotPrograms { class: SlotClass::M, c6_decode: false });
                 assert_eq!(plan.routed.projections.len(), 3 * cfg.experts);
             }
         }

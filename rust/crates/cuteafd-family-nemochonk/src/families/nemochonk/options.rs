@@ -45,7 +45,7 @@ pub struct Args {
     /// `EXL3_PREFILL`: FITQ/EXL3 prefill precision (`auto` selects Spark A16 on NemoChonk, `exact`, or `int8`).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: fitq_prefill::Request,
-    /// `EXL3_DECODE`: `auto` uses INT8 where available for the FITQ 2.0 dense core and paired experts on RTX and Sparks.
+    /// `EXL3_DECODE`: `auto` uses INT8 where available for the FITQ 2.0 dense core and for experts that all run on Sparks.
     /// Use `exact` for 16 bits, or force `core:int8`, `rtx:int8` or `int8` (both).
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: fitq_decode::Request,
@@ -511,15 +511,12 @@ fn resolve_inner(
     let routed_prefill = recipe::check_fitq2_prefill(args.fitq_prefill, routed, a8_block)
         .map_err(OptionError::Exl3Prefill)?;
     let is_native_fitq2 = view.and_then(|v| v.fitq2()).is_some();
-    let is_slot_package = matches!(routed, RoutedBackend::Exl3 { tiers, .. } if tiers.len() > 2);
     let snapshot = view.map_or(std::path::Path::new("nemochonk"), |v| v.snapshot());
     let fitq_decode = recipe::check_fitq2_decode(
         args.fitq_decode,
         snapshot,
         routed,
         is_native_fitq2,
-        is_slot_package,
-        None,
         a8_block,
         requested as usize,
         spark_ranks,
@@ -1010,15 +1007,15 @@ pub(super) mod tests {
 
     #[test]
     fn mc_four_views_and_exl3_prefill_contract_31367() {
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::Exl3Codebook;
         use cuteafd_loader_nemochonk::families::nemochonk::weights::RoutedBackend;
         use cuteafd_loader_placement::plan::fitq_prefill;
 
         let flash = flash_config();
         let nano = nano_config();
-        let fitqp = RoutedBackend::Exl3 {
-            codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+        let mul1 = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::Mul1,
+            tiers: vec![3, 4],
         };
 
         for (flag, want_view, want_mode) in [
@@ -1033,7 +1030,7 @@ pub(super) mod tests {
                 true,
                 true,
                 2,
-                &fitqp,
+                &mul1,
             )
             .unwrap();
             assert_eq!(r.core_view, want_view);
@@ -1049,19 +1046,19 @@ pub(super) mod tests {
             true,
             true,
             2,
-            &fitqp,
+            &mul1,
         )
         .unwrap();
         assert_eq!(exact.routed_prefill, fitq_prefill::Policy::Exact);
 
-        // Forced --exl3-prefill int8 fails closed on general FITQ 2.5+3.5 (#31367).
+        // Forced --exl3-prefill int8 fails closed on ungated MUL1 experts (#31367).
         let err = resolve_for_checkpoint(
             &parse(&["--host-cache-bytes", "0", "--core-view", "k6-compact", "--exl3-prefill", "int8"]),
             &flash,
             true,
             true,
             2,
-            &fitqp,
+            &mul1,
         )
         .unwrap_err();
         assert!(matches!(err, OptionError::Exl3Prefill(_)), "got {err:?}");
@@ -1084,7 +1081,7 @@ pub(super) mod tests {
 
     #[test]
     fn fitq2_native_single_core_and_exl3_prefill_a8_block_size_contracts() {
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
         use cuteafd_loader_nemochonk::{
             families::nemochonk::weights::RoutedBackend,
             plan::families::nemochonk::tests::{
@@ -1098,7 +1095,7 @@ pub(super) mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let fitq2_backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            tiers: SlotClass::M.menu().to_vec(),
         };
 
         for (params, core_code, want_bits, a8_opt) in [

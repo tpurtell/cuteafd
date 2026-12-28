@@ -10,7 +10,7 @@
 //! and `exact` is always 16 bits.
 use super::fitq_prefill::{Mode, ROUTED_DECODE_ROWS};
 pub use super::fitq_prefill::Policy;
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use crate::formats::fitq2::Fitq2SlotsRecord;
 use cuteafd_loader_io::{formats::{exl3_storage::{FITQ_Q3K5, FITQ_Q3K5P5}, fitq2::slots::{code_kind, SlotKernel, C6_MAX_ROWS}}, Exl3Codebook};
 use std::{fmt, ops::Range, str::FromStr};
@@ -174,7 +174,7 @@ impl Decode {
     }
 
     /// The check of the routed `tiers` of a checkpoint whose INT8 decode programs have no form of the codes whose
-    /// centre is a half step off its INT8 weights: paired packages, and slot packages with the class's own program.
+    /// centre is a half step off its INT8 weights: slot packages with the class's own program.
     /// For the packages that may hold class X's INT8 decode, [`RoutedPrograms::check_codes`] asks the installed programs.
     pub fn check_tiers(self, tiers: &[usize]) -> Result<()> {
         ensure!(self.routed == Policy::Exact || !tiers.iter().any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].contains(tier)),
@@ -274,7 +274,7 @@ pub struct RoutedPrograms {
     pub prefill: Policy,
     pub decode: Policy,
     /// 16-bit decode steps of up to [`C6_MAX_ROWS`] rows run a FITQ 2.0 slot package's `m<capacity>-c6` programs
-    /// ([`Fitq2RoutedPrograms::rtx`](crate::formats::fitq2::Fitq2RoutedPrograms::rtx) sets it).
+    /// (the `c6_decode` of the checkpoint's [`SlotPrograms`](crate::formats::fitq2::SlotPrograms)).
     pub c6_decode: bool,
 }
 impl From<Policy> for RoutedPrograms {
@@ -288,10 +288,6 @@ impl RoutedPrograms {
     /// Staged weights serve both paths, so either INT8 program needs the A8 checkpoint contract.
     pub fn staging_policy(self) -> Policy {
         if self.decode.routed() { Policy::Int8 } else { self.prefill }
-    }
-
-    pub fn check_decode_tiers(self, tiers: &[usize]) -> Result<()> {
-        Decode { core: Policy::Exact, routed: self.decode }.check_tiers(tiers)
     }
 
     /// Spark workers bind a single shared ladder for all lanes. Never admit a decode
@@ -452,16 +448,13 @@ pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {
         Some(serde_json::Value::Bool(true)) => {}
         Some(other) => anyhow::bail!("invalid EXL3 a8_decode {other}"),
     }
-    ensure!(slots.is_none_or(|kernel| kernel == SlotKernel::A8Decode), "an EXL3 int8 decode export carries the {slots:?} \
-        slot kernel");
+    ensure!(slots == Some(SlotKernel::A8Decode), "an EXL3 int8 decode export carries the {slots:?} slot kernel");
     let absent = |key: &str| manifest.get(key).is_none_or(|value| value.is_null() || value == false);
     ensure!(manifest["activations"] == "a8" && manifest["codebook"] == "fitq" && manifest["decode_capacity"] == true
         && manifest["direct"] == false && manifest["fitq_abi"] == 1
         && manifest["capacity"].as_u64().is_some_and(|capacity| ROUTED_CAPACITIES.map(u64::from).contains(&capacity))
-        && manifest["bits"].as_array().is_some_and(|tiers| slots.is_some() || !tiers.iter()
-            .any(|tier| [FITQ_Q3K5, FITQ_Q3K5P5].iter().any(|&refused| tier.as_u64() == Some(refused as u64))))
-        && ["fitq_ws_a8", "fitq_ws_a16_fused_sum", "a8_form", "warp_specialized", "row_addresses",
-            "token_major_rotation", "decode_schedule", "route_block"].into_iter().all(absent),
+        && ["fitq_ws_a8", "a8_form", "warp_specialized", "row_addresses", "token_major_rotation", "decode_schedule",
+            "route_block"].into_iter().all(absent),
         "an EXL3 int8 decode export must be a packed FITQ 2.0 decode program of {ROUTED_CAPACITIES:?} rows without a \
          prefill contract");
     Ok(true)
@@ -744,8 +737,13 @@ mod tests {
 
     #[test]
     fn a_decode_export_never_passes_for_another_phase_or_precision() {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass::M;
+        let kernel = SlotKernel::A8Decode;
         let decode = json!({"activations": "a8", "a8_decode": true, "codebook": "fitq", "fitq_abi": 1,
-            "decode_capacity": true, "direct": false, "capacity": 16, "bits": [10325, 10235]});
+            "decode_capacity": true, "direct": false, "capacity": 16, "bits": M.menu(), "native_info_version": 4,
+            "fitq2_routed_layout": "option_c_input_major",
+            "fitq2_slots": {"abi_version": 1, "slot_count": 4, "slot_class": M.name(), "menu": kernel.menu(M),
+                "fitq_code_menu": kernel.menu_mask(M), "tile_order": "input_major", "path": kernel.path()}});
         let a16 = json!({"codebook": "fitq", "capacity": 16, "decode_capacity": true});
         let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Int8.into() };
         let exact = RoutedPrograms::from(Policy::Int8);
@@ -759,8 +757,9 @@ mod tests {
         assert!(super::super::fitq_prefill::manifest_a8(&decode).unwrap(), "no 16-bit check may take it");
         for (key, value) in [("a8_decode", json!(1)), ("activations", json!("a16")), ("codebook", json!("mul1")),
             ("fitq_abi", json!(2)), ("decode_capacity", json!(false)), ("direct", json!(true)),
-            ("capacity", json!(80)), ("bits", json!([4, 1035])), ("fitq_ws_a8", json!({})), ("warp_specialized", json!(true)),
-            ("route_block", json!(64)), ("fitq2_slots", json!({})), ("decode_schedule", json!("l2=1"))] {
+            ("capacity", json!(80)), ("fitq_ws_a8", json!({})), ("warp_specialized", json!(true)),
+            ("route_block", json!(64)), ("fitq2_slots", json!({})), ("fitq2_slots", json!(null)),
+            ("decode_schedule", json!("l2=1"))] {
             let mut broken = decode.clone();
             broken[key] = value;
             assert!(manifest_a8_decode(&broken).is_err(), "{key}");

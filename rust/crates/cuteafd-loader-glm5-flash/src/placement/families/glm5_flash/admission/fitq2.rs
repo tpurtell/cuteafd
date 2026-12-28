@@ -9,7 +9,7 @@ use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        ExpertTileOrder, fitq2_layer_codes, plan_routed_staging_abi, rank_arena_layout, routed_slices,
+        ExpertTileOrder, fitq2_layer_codes, plan_routed_staging, rank_arena_layout, routed_slices,
         verify_fitq2_ep_expert_block,
     },
     plan::checkpoint::CheckpointView,
@@ -231,14 +231,13 @@ impl Routed {
             routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
         let (_, inventory) = routed_slices(view, ranks, false, rtx.policy.staging_policy().routed())?;
         for (rank, &device) in rtx.devices.iter().enumerate() {
-            let routed = plan_routed_staging_abi(
+            let routed = plan_routed_staging(
                 view,
                 ranks,
                 rank,
                 false,
                 rtx.policy.staging_policy().routed(),
                 ExpertTileOrder::InputMajor,
-                programs.abi(),
             )?;
             let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
                 .context("missing GLM Flash FITQ routed layers")?;
@@ -587,74 +586,10 @@ pub fn plan_push<'i>(
     admit(input, process, &*price)
 }
 
-/// Admit a local RTX target and a whole, separately mounted native prediction
-/// layer on the vocabulary-head rank. This plans weights and load staging only.
-/// load_local_with_mtp retires target readers before DraftLoad. Execution scratch
-/// and draft KV still require a serving executor before launch can be enabled.
-pub fn admit_rtx_with_mtp<'a>(
-    view: &'a CheckpointView,
-    mut input: GlmfInputs<'_>,
-    sms: usize,
-    rtx: Rtx<'_>,
-    mut process: ProcessOwners,
-) -> Result<(AdmittedGlmf, Vec<DenseRank<'a>>, DenseRank<'a>)> {
-    ensure!(
-        input.drafter_bytes == 0
-            && input.drafter_weights.0 == 0
-            && input.drafter_scratch.iter().all(|&n| n == 0)
-            && input.drafter_requests.is_none()
-            && input.drafter_bridge.is_none()
-            && process.draft_arenas.is_empty()
-            && process.draft_tp2.is_empty()
-            && process.draft_push.is_none(),
-        "conflicting GLM Flash FITQ MTP owners"
-    );
-    let draft = DenseRank::mtp(view, ExpertTileOrder::InputMajor)?;
-    let layout = draft.layout();
-    input.drafter_bytes = layout.bytes() as u64;
-    input.drafter_weights = ResidentWeights(input.drafter_bytes);
-    // The shared recipe indexes candidate layouts by logical rank. With no
-    // remote bridge only rank zero is selectable, even for a TP2 target.
-    process.draft_arenas = vec![layout.clone(); input.gpus.len()];
-
-    let pinned = draft
-        .absorptions()
-        .iter()
-        .map(|a| a.pinned as u64)
-        .max()
-        .unwrap_or(0);
-    let pageable = draft
-        .peak_transient_bytes()
-        .checked_sub(pinned)
-        .context("GLM Flash FITQ MTP reader peak below pinned extent")?;
-    for (id, location, bytes) in [
-        ("glmf.fitq2.mtp.mla", p::Location::PINNED, pinned),
-        ("glmf.fitq2.mtp.load", p::Location::HOST, pageable),
-    ] {
-        if bytes > 0 {
-            process.allocations.push(p::Allocation::buffer(
-                id,
-                location,
-                bytes,
-                p::Lifetime {
-                    first: p::Phase::DraftLoad,
-                    last: p::Phase::DraftLoad,
-                },
-                Category::Staging,
-                "FITQ MTP reader",
-            ));
-        }
-    }
-    let (admitted, plans) = admit_rtx(view, input, sms, rtx, process)?;
-    Ok((admitted, plans, draft))
-}
-
 /// Refuses INT8 decode for expert codes without a program body, by name. [`admit_target`] asks it for every admission.
 /// Only slot class X's program has bodies for fq5 and fq5p5 (#1193), so these need an answer from the installed
-/// programs: `installed` holds the codes those decode. The mount asks it for a paired package before reading that: such a
-/// package holds no INT8 programs for these codes, and the refusal would otherwise name a missing file. The drafter's
-/// experts are not asked about: its bank checks its own codes.
-pub fn check_decode_codes(view: &CheckpointView, decode: Policy, installed: &[usize]) -> Result<()> {
+/// programs: `installed` holds the codes those decode.
+fn check_decode_codes(view: &CheckpointView, decode: Policy, installed: &[usize]) -> Result<()> {
     if decode == Policy::Exact {
         return Ok(());
     }
@@ -733,7 +668,7 @@ fn admit_target_with_static<'a>(
         .check_routed_rows(usize::try_from(input.decode_rows)?)?;
         check_decode_codes(view, rtx.policy.decode, &rtx.int8_codes)?;
     }
-    let routed_policy = programs.map_or(rtx.policy, |p| p.rtx(rtx.policy.prefill, rtx.policy.decode));
+    let routed_policy = programs.map_or(rtx.policy, |p| RoutedPrograms { c6_decode: p.c6_decode, ..rtx.policy });
     let has_static_override = static_override.is_some();
     let workspace_rows = static_override
         .as_ref()
@@ -921,14 +856,13 @@ mod tests {
 
         let programs = routed_programs(view)?.unwrap();
         let (_, mut inventory) = routed_slices(view, 2, false, false)?;
-        let routed = plan_routed_staging_abi(
+        let routed = plan_routed_staging(
             view,
             2,
             1,
             false,
             false,
             ExpertTileOrder::InputMajor,
-            programs.abi(),
         )?;
         let shards = routed_layers(&cfg, &routed, &inventory, programs)?.unwrap();
         routed_arena(&shards, cfg.experts, false, 2, 1, 0)?;
@@ -1021,112 +955,6 @@ mod tests {
                             && m.location == p::Location::coordinator(rank))
                 );
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn glmf_fitq2_mtp_admission() -> Result<()> {
-        for code in [
-            "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
-            "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8", "bf16",
-        ] {
-            check_mtp_admission(code)?;
-        }
-        Ok(())
-    }
-
-    fn check_mtp_admission(code: &str) -> Result<()> {
-        use crate::plan::families::glm5_flash::fitq2::generate_fixture;
-        let dir = tempfile::tempdir()?;
-        generate_fixture(dir.path(), 512, 256, 0, Some(code))?;
-        let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
-        let view = source.checkpoint().view.as_ref().unwrap();
-        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-        for ranks in 1..=2 {
-            let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
-            input.spark_ranks = 0;
-            input.prefill_lanes = 1;
-            input.expert_workspace = 0;
-            input.tp2_workspace = [0; 2];
-            let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-            let rtx = || Rtx {
-                devices: &[3, 1][..ranks],
-                policy: Policy::Exact.into(),
-                requests: vec![("scratch".into(), 3 << 20), ("output".into(), 2 << 20)],
-                int8_codes: vec![],
-            };
-            assert!(admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).is_err());
-            input.drafter_bytes = 0;
-            input.drafter_weights = ResidentWeights(0);
-            let (target, _) = admit_rtx(view, input.clone(), 188, rtx(), process.clone())?;
-            let (admitted, plans, draft) = admit_rtx_with_mtp(view, input, 188, rtx(), process)?;
-            assert!(plans.iter().all(|plan| plan.mtp_routed().is_none()));
-            assert_eq!(target.solved.decisions.draft_home, None);
-            assert_eq!(admitted.solved.decisions.draft_home, Some(0));
-            let layout = draft.layout();
-            assert!(
-                !target
-                    .solved
-                    .facts
-                    .allocations
-                    .iter()
-                    .any(|a| a.id == layout.id() || a.group == "FITQ MTP reader")
-            );
-            let facts = &admitted.solved.facts;
-            let roots: Vec<_> = facts
-                .allocations
-                .iter()
-                .filter(|a| a.id == layout.id())
-                .collect();
-            assert_eq!(roots.len(), 1);
-            assert_eq!(roots[0].location, p::Location::coordinator(0));
-            assert_eq!(roots[0].bytes, layout.bytes() as u64);
-            assert_eq!(
-                roots[0].lifetime,
-                p::Lifetime {
-                    first: p::Phase::DraftLoad,
-                    last: p::Phase::Growth
-                }
-            );
-            assert_eq!(
-                facts
-                    .resident_weights
-                    .iter()
-                    .filter(|w| w.id == layout.id())
-                    .map(|w| w.weights.0)
-                    .collect::<Vec<_>>(),
-                [layout.bytes() as u64]
-            );
-            let readers: Vec<_> = facts
-                .allocations
-                .iter()
-                .filter(|a| a.group == "FITQ MTP reader")
-                .collect();
-            let load = p::Lifetime {
-                first: p::Phase::DraftLoad,
-                last: p::Phase::DraftLoad,
-            };
-            assert!(readers.iter().all(|a| a.lifetime == load));
-            assert_eq!(
-                readers.iter().map(|a| a.bytes).sum::<u64>(),
-                draft.peak_transient_bytes()
-            );
-            let pinned = readers
-                .iter()
-                .find(|a| a.location == p::Location::PINNED)
-                .unwrap();
-            assert_eq!(pinned.bytes, draft.absorptions()[0].pinned as u64);
-            assert_eq!(
-                facts
-                    .driver_page_tables
-                    .iter()
-                    .filter(|m| m.backing == pinned.id
-                        && m.mapped_bytes == pinned.bytes
-                        && m.lifetime == load)
-                    .count(),
-                ranks
-            );
         }
         Ok(())
     }
@@ -1256,12 +1084,12 @@ mod tests {
             let mut combined = 0;
             for (rank, plan) in plans.iter().enumerate() {
                 // Two layers, each with one Q2 and one Q3 expert, three matrices each.
-                // F16 rotations have four slots (two experts x two tiers).
+                // F16 rotations have one row per expert.
                 let h = 256u64;
                 let i = 256 / ranks as u64;
                 let tiles = 3 * h * i * (2 + 3) / 8;
                 let scales = 2 * (2 * i + h) * 4;
-                let rotations = 4 * 3 * (h + i) * 2;
+                let rotations = 2 * 3 * (h + i) * 2;
                 // Four separately aligned descriptor, map, dummy and unit tables.
                 // Each of four scale views has a 16-byte header. Seven gaps of
                 // 240 bytes include one between layers. The final view has no tail.
@@ -1283,7 +1111,7 @@ mod tests {
                 // Only intermediate-axis storage splits. Hidden-axis down scales,
                 // hidden rotations, descriptors, headers and gaps are replicated.
                 let replicated =
-                    2 * (2 * h * 4 + 4 * 3 * h * 2 + 4 * 256 + 4 * 16) + 7 * (256 - 16);
+                    2 * (2 * h * 4 + 2 * 3 * h * 2 + 4 * 256 + 4 * 16) + 7 * (256 - 16);
                 combined += weights[0].bytes - replicated;
                 assert_eq!(
                     facts
@@ -1562,7 +1390,8 @@ mod tests {
             process.clone(),
         ).map(|(admitted, _)| admitted);
         let admitted = admit(view)?;
-        assert_eq!(admitted.fitq2_workspace.unwrap().policy, int8);
+        // The checkpoint's codes (fq2 and fq3) have C6 bodies.
+        assert_eq!(admitted.fitq2_workspace.unwrap().policy, RoutedPrograms { c6_decode: true, ..int8 });
 
         // With exact prefill, decode alone requires the 128-column activation contract.
         let path = dir.path().join(cuteafd_loader_io::formats::fitq2::MANIFEST);
@@ -1597,7 +1426,7 @@ mod tests {
         Ok(())
     }
 
-    /// Callers of the admission that never went through the mount get the same refusal, with and without the drafter.
+    /// Callers of the admission that never went through the mount get the same refusal.
     #[test]
     fn glmf_fitq2_admission_refuses_int8_decode_of_codes_without_a_body() -> Result<()> {
         use crate::plan::families::glm5_flash::fitq2::generate_fixture_with_codes;
@@ -1609,7 +1438,7 @@ mod tests {
         ] {
             let dir = tempfile::tempdir()?;
             // Only the second layer has the codes in question, so every layer has to be asked about.
-            generate_fixture_with_codes(dir.path(), 512, 8192, 0, Some("fq6"), &[&["fq4"], codes], &["fq2", "fq3"])?;
+            generate_fixture_with_codes(dir.path(), 512, 8192, 0, None, &[&["fq4"], codes], &[])?;
             let source = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
             let view = source.checkpoint().view.as_ref().unwrap();
             let cfg = GlmNextConfig::from_hf(&view.config()?)?;
@@ -1635,19 +1464,15 @@ mod tests {
                         policy: RoutedPrograms { prefill: Policy::Exact, decode, c6_decode: false },
                         requests: vec![("scratch".into(), 4 << 20), ("output".into(), 2 << 20)],
                     };
-                    for (path, admitted) in [
-                        ("admit_rtx", admit_rtx(view, input.clone(), 188, rtx(), process.clone()).map(|_| ())),
-                        ("admit_rtx_with_mtp", admit_rtx_with_mtp(view, input.clone(), 188, rtx(), process.clone()).map(|_| ())),
-                    ] {
-                        let label = format!("{path} {codes:?} at {decode:?} with programs for {int8_codes:?}, {ranks} RTX");
-                        if int8 || decode == Policy::Exact {
-                            admitted.context(label)?;
-                            continue;
-                        }
-                        let error = admitted.err().with_context(|| format!("accepted {label}"))?;
-                        assert!(error.is::<fitq_decode::NoInt8>() && error.to_string().contains("no fq5 or fq5p5 form"),
-                            "{label}: {error:#}");
+                    let admitted = admit_rtx(view, input.clone(), 188, rtx(), process.clone()).map(|_| ());
+                    let label = format!("{codes:?} at {decode:?} with programs for {int8_codes:?}, {ranks} RTX");
+                    if int8 || decode == Policy::Exact {
+                        admitted.context(label)?;
+                        continue;
                     }
+                    let error = admitted.err().with_context(|| format!("accepted {label}"))?;
+                    assert!(error.is::<fitq_decode::NoInt8>() && error.to_string().contains("no fq5 or fq5p5 form"),
+                        "{label}: {error:#}");
                 }
             }
         }
@@ -1660,7 +1485,6 @@ mod tests {
         use cuteafd_loader_io::formats::exl3_storage::{
             FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, tile_bytes,
         };
-        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
 
         // Include the widest routed triple from the GLM Flash Fisher allocation.
         for (label, layer0_codes, layer0_markers, expected_c6) in [
@@ -1697,8 +1521,6 @@ mod tests {
             let view = source.checkpoint().view.as_ref().unwrap();
             let cfg = GlmNextConfig::from_hf(&view.config()?)?;
             assert_eq!(cfg.experts, 3);
-            let programs = routed_programs(view)?.unwrap();
-            assert_eq!(programs.abi(), Fitq2RoutedAbi::Slots, "{label}");
 
             for ranks in 1..=2 {
                 let mut input = inputs(&cfg, ranks, inventory::PRO_TOTAL_BYTES);
@@ -1743,14 +1565,13 @@ mod tests {
                 };
                 let align256 = |n: u64| n.next_multiple_of(256);
                 // Layer 0: 3 slots (1 expert each); Layer 1: 1 slot (all 3 experts = fq2).
-                let staged = plan_routed_staging_abi(
+                let staged = plan_routed_staging(
                     view,
                     ranks,
                     0,
                     false,
                     false,
                     ExpertTileOrder::InputMajor,
-                    Fitq2RoutedAbi::Slots,
                 )?;
                 let l0 = &staged["model.layers.0.mlp"];
                 let l1 = &staged["model.language_model.layers.1.mlp"];

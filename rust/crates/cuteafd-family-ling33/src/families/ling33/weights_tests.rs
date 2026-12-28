@@ -12,7 +12,7 @@ use cuteafd_loader_io::formats::{
 };
 use cuteafd_loader_ling33::families::ling33::{cache::MlaOwners, catalog::CORE_WIDTHS, testing::{fitq2_config, official_config, LOW_CODES}, Ling33Attention};
 use cuteafd_loader_placement::plan::checkpoint::CoreView;
-use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi,
+use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_ep, ExpertTileOrder,
     RoutedLayerStaging};
 use rustix::fs::{setxattr, XattrFlags};
 use serde_json::{json, Value};
@@ -155,8 +155,8 @@ impl Package {
 
     /// The experts of MoE layers `layers` on one card (`sparks == 0`) or one Spark.
     pub(crate) fn experts(&self, layers: &[usize], rank: usize, [ep, tp]: [usize; 2], spark: bool) -> Vec<RoutedLayerStaging> {
-        layers.iter().map(|layer| plan_routed_layer_staging_abi(&self.view, &format!("model.layers.{layer}.mlp"), tp, rank % tp, ep, rank / tp,
-            spark, false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots).unwrap()).collect()
+        layers.iter().map(|layer| plan_routed_layer_staging_ep(&self.view, &format!("model.layers.{layer}.mlp"), tp, rank % tp, ep, rank / tp,
+            spark, false, ExpertTileOrder::InputMajor).unwrap()).collect()
     }
 }
 

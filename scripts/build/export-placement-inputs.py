@@ -208,12 +208,15 @@ def export_jobs(ernie55f_target=False):
     experts.update(("inkling2:mxfp8", "inkling2:nvfp4a4", "inkling2:exl3-k45",
                     "inkling2_mini:mxfp8", "inkling2_mini:nvfp4a4", "hy4f:exl3-k45-mul1",
                     "hy4:exl3-k45-mul1"))
-    # Published K4 checkpoints share t4/q4k6 tiers with FP16 row scales.
-    experts.update(("glmf:exl3-k4q4k6-fitq", "qwen4moe:exl3-k4q4k6-fitq"))
     # GLM-5.4 runs its experts on slot packages: class M holds the 3-bit package, H the 4-bit one.
     registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     slots = registry.fitq_slot_classes("glm")
     experts.update(f"glm:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
+    # Likewise Qwen4 MoE: class M holds its fq2 and fq3 checkpoint, H its fq4 and fq6 one.
+    slots = registry.fitq_slot_classes("qwen4moe")
+    experts.update(f"qwen4moe:exl3-k{registry.FITQ_SLOT_TAGS[slots[name]]}-fitq" for name in ("M", "H"))
+    # GLM Flash's published checkpoints (fq4 and fq6) run on class H.
+    experts.add(f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.fitq_slot_classes('glmf')['H']]}-fitq")
     # Ling-3.3's layers have two activation classes, a package each: class M holds the 2-bit checkpoint, H the 4-bit one.
     for geometry in registry.LING33_EXPERTS:
         slots = registry.fitq_slot_classes(geometry)
@@ -250,17 +253,11 @@ def export_jobs(ernie55f_target=False):
             codebook_args = ["--codebook", codebook] if codebook else []
             if codebook == "fitq":
                 # A slot package (#1053) names every code of its class; its exporter always adds the INT8 prefill.
-                pair = {tag: codes for codes, tag in (*registry.FITQ_NATIVE_TAGS.items(),
-                        *((menu, registry.FITQ_SLOT_TAGS[menu]) for menu in registry.fitq_slot_classes(family).values()))}[bits]
-                tiers = list(map(str, pair))
-                slot_class = registry.fitq_slot_class(codebook, pair)
-                if slot_class and registry.fitq_slot_a8_decode(family, slot_class):
+                slot_class = next(name for name, menu in registry.fitq_slot_classes(family).items()
+                                  if registry.FITQ_SLOT_TAGS[menu] == bits)
+                tiers = list(map(str, registry.FITQ_SLOT_CLASSES[slot_class]))
+                if registry.fitq_slot_a8_decode(family, slot_class):
                     codebook_args.append("--fitq-a8-decode")
-                # Match the native Qwen4 MoE FITQ 2.0 coordinator's routed programs.
-                if family == "qwen4moe" and pair in registry.FITQ_Q_BITS:
-                    codebook_args.append("--fitq-q-a8")
-                    if pair in registry.FITQ_A8_DECODE_PAIRS:
-                        codebook_args.append("--fitq-a8-decode")
             jobs.append((f"exl3/exl3-{family}-k{bits}{suffix}", "package_exl3_aot.py", [
                 "--geometry", family, "--bits", ",".join(tiers), "--capacities",
                 compare.EXL3_CAPACITIES_KIMIK3 if family == "kimik3" else compare.EXL3_CAPACITIES,

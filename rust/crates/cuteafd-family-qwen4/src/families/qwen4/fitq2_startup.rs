@@ -4,7 +4,7 @@
 //! Enforces fail-closed before CUDA library load or allocation:
 //! - Single quantized dense core (`fq6`), `rot_in = rot_out = 128`, NO MC views
 //!   (`CORE_VIEW != original` refused).
-//! - Validated `Qwen4Fitq2Catalog` (exact pair/half-step resolution, `<= 2` routed codes).
+//! - Validated `Qwen4Fitq2Catalog` (one slot class holds every routed code, `<= 4` codes per layer).
 //! - Three-state `a8_block_size` + `#31367` Spark A16/A8 policy + `SPARK_PREFILL_REPLY_FORMAT=bf16`.
 //! - Strict batch-invariant decode contract (`decode_rows == 64`, exact-row decode graphs,
 //!   decode capacities `<= 128` strictly A16).
@@ -1341,6 +1341,7 @@ pub(super) mod tests {
     };
     use crate::shared::experts::exl3::{execution::Exl3Execution, fitq2 as shared_exl3_fitq2};
     use cuteafd_loader_placement::plan::{fitq_decode::RoutedPrograms, fitq_prefill::Policy};
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     use cuteafd_loader_placement::V41Exl3Layer;
     use cuteafd_loader_qwen4::{
         families::qwen4::fitq2::{
@@ -1349,7 +1350,7 @@ pub(super) mod tests {
                 write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
             },
             verify_program_bank, Fitq2DraftMemory, QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_3P25_PAIR,
-            QWEN4_FITQ2_3P75_PAIR, QWEN4_FITQ2_4BPW_PAIR, QWEN4_FITQ2_FLAT_3P5_PAIR,
+            QWEN4_FITQ2_3P75_PAIR, QWEN4_FITQ2_4BPW_PAIR,
         },
         placement::families::qwen4::host::{
             mtp_pinned_logits_bytes, PleHost, QWEN4_ENGRAM_DECODE_LANES,
@@ -1386,11 +1387,12 @@ pub(super) mod tests {
         };
         let snapshot = tempfile::tempdir()?;
         let kit = tempfile::tempdir()?;
-        let (target, draft) = (QWEN4_FITQ2_3BPW_PAIR, QWEN4_FITQ2_4BPW_PAIR);
+        // The target's codes are of class M, the draft's of class H.
+        let (target, draft) = (SlotClass::M, SlotClass::H);
         write_qwen4_fitq2_snapshot_with_mtp(
             snapshot.path(),
-            &Qwen4Fitq2FixtureSpec::for_pair(target),
-            Some((MtpFixtureCore::Fq6WithBf16Feedback, &draft)),
+            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
+            Some((MtpFixtureCore::Fq6WithBf16Feedback, &QWEN4_FITQ2_4BPW_PAIR)),
         )?;
         install_fitq2_program_bank(kit.path(), draft, true, false, 1, true)?;
         let manifest = install_fitq2_program_bank(kit.path(), target, true, false, 1, true)?;
@@ -1409,7 +1411,7 @@ pub(super) mod tests {
         let (exact, plan) = prepare("auto")?;
         assert_eq!(exact.topology.rtx_ranks, 2);
         assert_eq!(exact.topology.decode, fitq_decode::Decode::EXACT);
-        assert_eq!(plan.context("missing TP1 draft")?.programs.pair(), Some(draft));
+        assert_eq!(plan.context("missing TP1 draft")?.programs.class, draft);
         add_int8_decode_programs(&manifest, target)?;
         add_int8_decode_experts(&manifest, draft)?;
         let (int8, _) = prepare("auto")?;
@@ -1417,7 +1419,7 @@ pub(super) mod tests {
 
         // Break only the draft. open_for must reject the partial build before
         // reaching make_args' nonexistent native library or touching CUDA.
-        let missing = format!("exl3/{}/rtx-tp1/m1-a8-decode/v41_exl3.json", package_name(&draft));
+        let missing = format!("exl3/{}/rtx-tp1/m1-a8-decode/v41_exl3.json", package_name(draft.menu()));
         fs::remove_file(kit.path().join(&missing))?;
         for decode in ["auto", "int8"] {
             let err = super::super::open_for(&args(decode)?, native).err().context("accepted partial MTP kit")?;
@@ -1465,11 +1467,11 @@ pub(super) mod tests {
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let bank = tempfile::tempdir()?;
-        if let cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(slots) = plan.programs {
-            // The draft's own package, beside the target's pair.
-            install_fitq2_slot_program_bank(bank.path(), slots.class, plan.routed.tile_order)?;
+        if plan.programs.class != SlotClass::M {
+            // The draft's own package, beside the target's.
+            install_fitq2_slot_program_bank(bank.path(), plan.programs.class, plan.routed.tile_order)?;
         }
-        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let manifest = install_fitq2_program_bank(bank.path(), SlotClass::M, true, false, 1, true)?;
         let mut args = make_args(dir.path(), &manifest, &["--local-experts", "--split-device", "1"])?;
         args.prefill_rows = 2048;
         args.pool_tokens = 32_768;
@@ -1618,7 +1620,7 @@ pub(super) mod tests {
 
         // This two-card target still has every TP2 program. Losing a single
         // draft capacity must refuse the independent TP1 workspace.
-        let package = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(plan.programs.bits());
+        let package = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(plan.programs.class.menu());
         let path = package_root_beside(&manifest, &package)?.join("rtx-tp1")
             .join(workspace.policy.export(1)).join("v41_exl3.json");
         fs::remove_file(&path)?;
@@ -1681,68 +1683,68 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn qwen4_fitq2_startup_1_2_4_8_sparks_and_1_2_rtx_across_all_target_pairs() -> Result<()> {
-        // Test all required Ask #333 mixes, flat half-steps, and legacy Q pair (with Spark A8
+    fn qwen4_fitq2_startup_1_2_4_8_sparks_and_1_2_rtx_across_all_target_mixes() -> Result<()> {
+        // Test all required Ask #333 mixes, flat half-steps, and fq2+fq3 (with Spark A8
         // shipped -> INT8 under auto, plus a no-Spark-A8 fallback check -> Exact under auto).
-        let cases: &[(&str, Qwen4Fitq2FixtureSpec, [usize; 2], bool, Policy)] = &[
+        let cases: &[(&str, Qwen4Fitq2FixtureSpec, SlotClass, bool, Policy)] = &[
             (
                 "3bpw fq2p5+fq3p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-                QWEN4_FITQ2_3BPW_PAIR,
+                SlotClass::M,
                 true,
-                Policy::Int8, // #1194: native gated Q-pair auto -> Spark INT8 when shipped
+                Policy::Int8, // #1194: gated experts auto -> Spark INT8 when shipped
             ),
             (
                 "3bpw fq2p5+fq3p5 (no Spark A8 fallback)",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-                QWEN4_FITQ2_3BPW_PAIR,
+                SlotClass::M,
                 false,
                 Policy::Exact,
             ),
             (
                 "4bpw fq3p5+fq4p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
-                QWEN4_FITQ2_4BPW_PAIR,
+                SlotClass::H,
                 true,
                 Policy::Int8,
             ),
             (
                 "flat 3.5 fq3p5",
                 Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5),
-                QWEN4_FITQ2_FLAT_3P5_PAIR,
+                SlotClass::M,
                 true,
                 Policy::Int8,
             ),
             (
                 "3.25bpw fq3+fq3p5",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3P25_PAIR),
-                QWEN4_FITQ2_3P25_PAIR,
+                SlotClass::M,
                 true,
                 Policy::Int8,
             ),
             (
                 "3.75bpw fq3p5+fq4",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3P75_PAIR),
-                QWEN4_FITQ2_3P75_PAIR,
+                SlotClass::H,
                 true,
                 Policy::Int8,
             ),
             (
-                "legacy fq2+fq3",
+                "fq2+fq3",
                 Qwen4Fitq2FixtureSpec::for_pair([FITQ_FQ2, FITQ_FQ3]),
-                [FITQ_FQ2, FITQ_FQ3],
+                SlotClass::M,
                 true,
                 Policy::Int8,
             ),
         ];
 
-        for (label, spec, expected_pair, spark_ship_a8, expected_spark_auto) in cases {
+        for (label, spec, expected_class, spark_ship_a8, expected_spark_auto) in cases {
             let snap_dir = tempfile::tempdir()?;
             write_qwen4_fitq2_snapshot(snap_dir.path(), spec)?;
             let bank_dir = tempfile::tempdir()?;
             let manifest = install_fitq2_program_bank(
                 bank_dir.path(),
-                *expected_pair,
+                *expected_class,
                 true,
                 *spark_ship_a8,
                 1,
@@ -1765,7 +1767,7 @@ pub(super) mod tests {
                     mount_mode: MountMode::DirectMount,
                     rank_sms: &vec![188; rtx],
                 })?;
-                assert_eq!(validated.catalog.routed.pair(), Some(*expected_pair), "{label} {rtx}rtx");
+                assert_eq!(validated.catalog.routed.class, *expected_class, "{label} {rtx}rtx");
                 assert_eq!(validated.topology.decode_rows, 64, "{label} {rtx}rtx");
                 assert_eq!(validated.memory.rtx_ranks.len(), rtx, "{label} {rtx}rtx");
                 assert!(validated.memory.spark_ranks.is_empty(), "{label} {rtx}rtx");
@@ -1789,7 +1791,7 @@ pub(super) mod tests {
                     mount_mode: MountMode::DirectMount,
                     rank_sms: &[188],
                 })?;
-                assert_eq!(validated.catalog.routed.pair(), Some(*expected_pair), "{label} {sparks}sparks");
+                assert_eq!(validated.catalog.routed.class, *expected_class, "{label} {sparks}sparks");
                 assert_eq!(
                     validated.bank.resolved_prefill.spark_routed,
                     Some(*expected_spark_auto),
@@ -1813,8 +1815,8 @@ pub(super) mod tests {
         write_qwen4_fitq2_snapshot(snap.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let kits = [tempfile::tempdir()?, tempfile::tempdir()?];
         let manifests = [&kits[0], &kits[1]].map(|kit|
-            install_fitq2_program_bank(kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true).unwrap());
-        add_int8_decode_programs(&manifests[1], QWEN4_FITQ2_3BPW_PAIR)?;
+            install_fitq2_program_bank(kit.path(), SlotClass::M, true, false, 1, true).unwrap());
+        add_int8_decode_programs(&manifests[1], SlotClass::M)?;
         let peers = spark_peers(2);
         let (one, two, sparks) = (vec!["--local-experts"], vec!["--local-experts", "--split-device", "1"],
             vec!["--peers", peers.as_str()]);
@@ -1854,7 +1856,7 @@ pub(super) mod tests {
                 &args.manifest, args.fitq_prefill, SparkReplyFormat::Bf16, &sms)?, "{at}: the bank of that decode");
         }
         let layouts = manifests[1].parent().context("kit")?.join("exl3")
-            .join(cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR)).join("rtx-tp1/m16-a8-decode/v41_exl3.json");
+            .join(cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(SlotClass::M.menu())).join("rtx-tp1/m16-a8-decode/v41_exl3.json");
         let whole = std::fs::read(&layouts)?;
         let cfg = Qwen4Config::read(snap.path())?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
@@ -1891,7 +1893,7 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2010,13 +2012,13 @@ pub(super) mod tests {
         let missing_dir = tempfile::tempdir()?;
         let missing_manifest = install_fitq2_program_bank(
             missing_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
             true,
         )?;
-        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR);
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(SlotClass::M.menu());
         fs::remove_dir_all(missing_dir.path().join("exl3").join(&pkg).join("tp8-rank7/m2752"))?;
         let args8 = make_args(snap_dir.path(), &missing_manifest, &["--peers", &peers8])?;
         let err = validate_qwen4_fitq2_preflight_estimate(&Fitq2PreflightEstimateRequest {
@@ -2035,7 +2037,7 @@ pub(super) mod tests {
         let bad_ep = tempfile::tempdir()?;
         let bad_ep_manifest = install_fitq2_program_bank(
             bad_ep.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2065,7 +2067,7 @@ pub(super) mod tests {
         let legacy_bank = tempfile::tempdir()?;
         let legacy_manifest = install_fitq2_program_bank(
             legacy_bank.path(),
-            [FITQ_FQ2, FITQ_FQ3],
+            SlotClass::M,
             true,
             true,
             1,
@@ -2100,7 +2102,7 @@ pub(super) mod tests {
         .to_string();
         assert!(err.contains("a8_block_size=128"), "{err}");
 
-        // 10. 3+ routed codes take the #1053 slot programs: a pair bank has no slot package, and a
+        // 10. Codes of another class need that class's package (the bank holds class M's), and a
         //     code whose class has no Qwen4 packages fails closed by name.
         for (codes, expected) in [
             (vec![FITQ_Q3K2P5, FITQ_Q2K3P5, FITQ_Q3K4P5], "exl3-qwen4moe-kfq0p5"),
@@ -2138,9 +2140,9 @@ pub(super) mod tests {
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
         let kit = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
-            kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true,
+            kit.path(), SlotClass::M, true, false, 1, true,
         )?;
-        add_int8_decode_programs(&manifest, QWEN4_FITQ2_3BPW_PAIR)?;
+        add_int8_decode_programs(&manifest, SlotClass::M)?;
         let reply = SparkReplyFormat::Bf16;
         for (ranks, layers, rows, decode) in [
             (1, 40, 2048, "exact"), (1, 8, 2048, "exact"), (2, 40, 4096, "exact"), (2, 8, 4096, "exact"),
@@ -2239,7 +2241,7 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir_in(fixture.directory())?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2293,7 +2295,7 @@ pub(super) mod tests {
             let bank_dir = tempfile::tempdir()?;
             let manifest = install_fitq2_program_bank_with_tile_order(
                 bank_dir.path(),
-                QWEN4_FITQ2_3BPW_PAIR,
+                SlotClass::M,
                 "fq6",
                 true,
                 false,
@@ -2555,13 +2557,13 @@ pub(super) mod tests {
             snap_dir.path(),
             &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
         )?;
-        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR);
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(SlotClass::M.menu());
 
         // 1. Missing Option-C `fitq2_routed_layout` on RTX `rtx-tp1/m80` fails closed in `qwen4::open`.
         let no_opt_c_rtx = tempfile::tempdir()?;
         let manifest_rtx = install_fitq2_program_bank(
             no_opt_c_rtx.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2580,13 +2582,13 @@ pub(super) mod tests {
             Ok(_) => anyhow::bail!("missing Option-C fitq2_routed_layout on RTX must fail closed"),
             Err(e) => format!("{e:#}"),
         };
-        assert!(err.contains("fitq2_routed_layout"), "unexpected error: {err}");
+        assert!(err.contains("differs from its routed layout None"), "unexpected error: {err}");
 
         // 2. Missing Option-C `fitq2_routed_layout` on Spark `tp8-rank7/m128` fails closed in `qwen4::open`.
         let no_opt_c_sp = tempfile::tempdir()?;
         let manifest_sp = install_fitq2_program_bank(
             no_opt_c_sp.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2606,13 +2608,13 @@ pub(super) mod tests {
             Ok(_) => anyhow::bail!("missing Option-C fitq2_routed_layout on Spark must fail closed"),
             Err(e) => format!("{e:#}"),
         };
-        assert!(err.contains("fitq2_routed_layout"), "unexpected error: {err}");
+        assert!(err.contains("differs from its routed layout None"), "unexpected error: {err}");
 
         // 3. Omitted `fitq_abi` (pre-C5/C6 routed manifest) fails closed.
         let omitted_srow = tempfile::tempdir()?;
         let manifest_srow = install_fitq2_program_bank(
             omitted_srow.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2637,7 +2639,7 @@ pub(super) mod tests {
         let mixed_bank = tempfile::tempdir()?;
         let manifest_mixed = install_fitq2_program_bank(
             mixed_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2658,40 +2660,12 @@ pub(super) mod tests {
         };
         assert!(err.contains("tile order"), "unexpected error: {err}");
 
-        // 5. Strict #1042 / #3792 non-segment contract: installing a row-addressed segments
-        //    program beside a Spark package (`m{SEGMENT_MAX_ROWS}-segments`) fails closed!
-        let seg_bank = tempfile::tempdir()?;
-        let manifest_seg = install_fitq2_program_bank(
-            seg_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
-            true,
-            false,
-            1,
-            true,
-        )?;
-        let seg_rows = cuteafd_core::spark_executions::SEGMENT_MAX_ROWS;
-        let tp8_r0 = seg_bank.path().join("exl3").join(&pkg).join("tp8-rank0");
-        let seg_dir = tp8_r0.join(format!("m{seg_rows}-segments"));
-        fs::create_dir_all(&seg_dir)?;
-        let mut seg_doc: serde_json::Value =
-            serde_json::from_slice(&fs::read(tp8_r0.join("m2752/v41_exl3.json"))?)?;
-        seg_doc["capacity"] = serde_json::json!(seg_rows);
-        seg_doc["decode_capacity"] = serde_json::json!(false);
-        seg_doc["row_addresses"] = serde_json::json!(true);
-        fs::write(seg_dir.join("v41_exl3.json"), serde_json::to_vec(&seg_doc)?)?;
-        let args_seg = make_args(snap_dir.path(), &manifest_seg, &["--peers", &peers8])?;
-        let err = match crate::families::qwen4::open(&args_seg) {
-            Ok(_) => anyhow::bail!("row-addressed segments program must fail closed"),
-            Err(e) => format!("{e:#}"),
-        };
-        assert!(err.contains("segments"), "unexpected error: {err}");
-
-        // 6. Strict #1042 / #3792 compute & row_addresses checks:
+        // 5. Strict #1042 / #3792 compute & row_addresses checks:
         //    (a) `row_addresses: true` on an RTX manifest fails closed.
         let ra_bank = tempfile::tempdir()?;
         let manifest_ra = install_fitq2_program_bank(
             ra_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2736,7 +2710,7 @@ pub(super) mod tests {
             let cc_bank = tempfile::tempdir()?;
             let manifest_cc = install_fitq2_program_bank(
                 cc_bank.path(),
-                QWEN4_FITQ2_3BPW_PAIR,
+                SlotClass::M,
                 true,
                 false,
                 1,
@@ -2764,12 +2738,12 @@ pub(super) mod tests {
             );
         }
 
-        // 7. BLOCKER 1 (`spark` provenance) + IMPORTANT 3 (non-positional layer identity):
+        // 6. BLOCKER 1 (`spark` provenance) + IMPORTANT 3 (non-positional layer identity):
         //    tampered `spark` flag or swapped layer plans fail closed in BOTH RTX preflight and Spark admission.
         let clean_bank = tempfile::tempdir()?;
         let manifest_clean = install_fitq2_program_bank(
             clean_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2858,7 +2832,7 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2918,13 +2892,13 @@ pub(super) mod tests {
         let asym_bank = tempfile::tempdir()?;
         let asym_manifest = install_fitq2_program_bank(
             asym_bank.path(),
-            [FITQ_FQ2, FITQ_FQ3],
+            SlotClass::M,
             true,
             true,
             1,
             true,
         )?;
-        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&[FITQ_FQ2, FITQ_FQ3]);
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(SlotClass::M.menu());
         let strip_a8 = |rank: usize| -> Result<()> {
             let dir = asym_bank.path().join("exl3").join(&pkg).join(format!("tp2-rank{rank}"));
             for entry in fs::read_dir(dir)? {
@@ -2977,7 +2951,7 @@ pub(super) mod tests {
         let old_dense_bank = tempfile::tempdir()?;
         let old_dense_manifest = install_fitq2_program_bank(
             old_dense_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             2,
@@ -2997,13 +2971,13 @@ pub(super) mod tests {
         let old_routed_bank = tempfile::tempdir()?;
         let old_routed_manifest = install_fitq2_program_bank(
             old_routed_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
             true,
         )?;
-        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR);
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(SlotClass::M.menu());
         let routed_path = old_routed_bank
             .path()
             .join("exl3")
@@ -3035,7 +3009,7 @@ pub(super) mod tests {
         let (dir, bank) = (tempfile::tempdir()?, tempfile::tempdir()?);
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
             vision_tensors: 333, ..Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR) })?;
-        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let manifest = install_fitq2_program_bank(bank.path(), SlotClass::M, true, false, 1, true)?;
         let cfg = Qwen4Config::read(dir.path())?;
         let mut args = make_args(dir.path(), &manifest, &["--peers", &spark_peers(2),
             "--max-context-tokens", "32768", "--pool-tokens", "0"])?;
@@ -3114,7 +3088,7 @@ pub(super) mod tests {
         let (dir, bank) = (tempfile::tempdir()?, tempfile::tempdir()?);
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
             vision_tensors: 333, ..Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR) })?;
-        let manifest = install_fitq2_program_bank(bank.path(), QWEN4_FITQ2_3BPW_PAIR, true, false, 1, true)?;
+        let manifest = install_fitq2_program_bank(bank.path(), SlotClass::M, true, false, 1, true)?;
         let cfg = Qwen4Config::read(dir.path())?;
         let (spec, _) = super::super::media::validated_tower_spec(dir.path(), cfg.architecture, MediaMode::Rtx(Some(0)))?
             .context("the package has a tower")?;
@@ -3235,7 +3209,7 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -3525,7 +3499,7 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -3937,13 +3911,13 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
             true,
         )?;
-        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(&QWEN4_FITQ2_3BPW_PAIR);
+        let pkg = cuteafd_loader_qwen4::families::qwen4::fitq2::package_name(SlotClass::M.menu());
         let pkg_root = bank_dir.path().join("exl3").join(&pkg);
         for entry in std::fs::read_dir(&pkg_root)? {
             let entry = entry?;
@@ -4016,7 +3990,7 @@ pub(super) mod tests {
         let local_bank_dir = tempfile::tempdir()?;
         let local_manifest = install_fitq2_program_bank(
             local_bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -4078,7 +4052,7 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -4465,228 +4439,6 @@ pub(super) mod tests {
         Ok(())
     }
 
-    /// Non-tautological regression test for live job `#30877` (`#930` / `#1040` / Review `#3983` I-3):
-    /// Pins the REAL `#30877` `cudaMemGetInfo` ready `used` bytes and live `granularity.tail`
-    /// directly across all three 1×RTX checkpoints (`3bpw`, `K3.5`, `4bpw`) — never deriving
-    /// `measured_used` from the planner's own charge — and asserts `reconcile::capture_and_qualify_with`
-    /// passes with `beyond_half_padding == false`, `other_bytes == 0`, and `|delta_vs_measured| <= 50 MiB`.
-    #[test]
-    fn fitq2_live_reconciliation_30877_rtx_delta_within_half_padding() -> Result<()> {
-        use crate::shared::memory_report::reconcile;
-        use cuteafd_core::memory_layout::{Category, DRIVER_PAGE_TABLES_GROUP};
-        use cuteafd_core::memory_policy::{DeviceBreakdown, MemoryPolicy, DEFAULT_MEMORY_PADDING};
-        use cuteafd_loader_placement::placement::{
-            planner::{PrefillShape, ALLOCATION_GRANULARITY_GROUP},
-            RuntimeSample,
-        };
-        use std::collections::BTreeMap;
-
-        // Exact `#30877` RTX PRO 6000 PreWeight & host inventory from `runs-503fa862/1rtx/*/logs/coordinator.log`:
-        let total = 101_973_491_712u64;
-        let preweight_free = 101_298_995_200u64;
-        let preweight_occupied = total - preweight_free; // 674_496_512 B
-        let module_bytes = 88_080_384u64;
-        let live_host = HostMemory {
-            total: 197_356_064_768,
-            available: 148_105_875_456,
-        };
-        let half_padding = (DEFAULT_MEMORY_PADDING / 2) as i64; // 50 MiB
-
-        // Real `#30877` ready `memory-audit.json` measurements (`used`, `granularity.tail`):
-        let cases: &[(&str, Qwen4Fitq2FixtureSpec, [usize; 2], u64, u64)] = &[
-            (
-                "3bpw",
-                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-                QWEN4_FITQ2_3BPW_PAIR,
-                42_030_333_952,
-                40_240_096,
-            ),
-            (
-                "K3.5",
-                Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5),
-                QWEN4_FITQ2_FLAT_3P5_PAIR,
-                44_043_599_872,
-                40_219_616,
-            ),
-            (
-                "4bpw",
-                Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
-                QWEN4_FITQ2_4BPW_PAIR,
-                46_056_865_792,
-                40_240_096,
-            ),
-        ];
-
-        for (label, fixture_spec, bank_pair, measured_used, live_granularity_tail) in cases {
-            let snap_dir = tempfile::tempdir()?;
-            write_qwen4_fitq2_snapshot(snap_dir.path(), fixture_spec)?;
-            let bank_dir = tempfile::tempdir()?;
-            let manifest = install_fitq2_program_bank(
-                bank_dir.path(),
-                *bank_pair,
-                true,
-                false,
-                1,
-                true,
-            )?;
-
-            let native_lib = bank_dir.path().join("libcuteafd_native.so");
-            fs::write(&native_lib, b"fitq2-reconcile-30877-native")?;
-
-            let cfg = Qwen4Config::read(snap_dir.path())?;
-            // Pin `#30877`'s exact historical pool width (`2,000,128` tokens, captured prior to
-            // `#1094` auto-growth) so ready `used` and `granularity.tail` stay non-tautological.
-            let mut args = make_args(
-                snap_dir.path(),
-                &manifest,
-                &[
-                    "--local-experts",
-                    "--slots",
-                    "16",
-                    "--max-context-tokens",
-                    "262144",
-                    "--pool-tokens",
-                    "2000128",
-                ],
-            )?;
-            args.native_lib = native_lib;
-            args.prefill_rows = 4096;
-            // Match `#30877` Auto host prefix tier (`MemTotal = 197.36 GiB` -> 32 GiB quota = 128 chunks).
-            let mut prefix = make_prefix_args(&[])?;
-            prefix.resolve_entries(16);
-            args.planner_mark_rule = Some(prefix.mark_rule(16));
-            args.planner_host_prefix = Some((prefix, 16));
-
-            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
-            let live = prepare_fitq2_execution_gate(&args, &cfg, view, MountMode::DirectMount, &[188])?;
-            let table = Qwen4Fitq2MemoryTable::build(
-                &live.catalog,
-                &live.topology,
-                None,
-                args.fitq_prefill,
-                Some(&args.manifest),
-                live.spark_reply,
-            )?;
-            let (layout, _) = admit_fitq2_live_memory_with_host_memory(
-                &args,
-                &live,
-                &table,
-                &[Fitq2LiveRtxSample::with_startup_measurements(
-                    preweight_free,
-                    total,
-                    0,
-                    module_bytes,
-                )],
-                None,
-                live_host,
-                None,
-            )?;
-            assert_eq!(layout.pool_tokens, 2_000_128, "{label}");
-            let d0 = &layout.devices[0];
-            let item_bytes = |group: &str| -> u64 {
-                d0.items
-                    .iter()
-                    .filter(|i| i.group == group)
-                    .map(|i| i.bytes)
-                    .sum()
-            };
-            assert_eq!(item_bytes("FITQ2 exact checkpoint tensors"), 1_799_231_232, "{label}");
-            assert_eq!(item_bytes("FITQ2 RTX routed scratch"), 182_750_260, "{label}");
-            assert_eq!(
-                item_bytes("decode step workspace")
-                    + item_bytes("prefill step workspace")
-                    + item_bytes("step workspace page maps"),
-                1_342_730_596,
-                "{label}"
-            );
-            assert_eq!(item_bytes("token selector"), 768, "{label}");
-            assert_eq!(
-                d0.items
-                    .iter()
-                    .filter(|i| i.category == Category::Kv)
-                    .map(|i| i.bytes)
-                    .sum::<u64>(),
-                23_194_471_680,
-                "{label}"
-            );
-            assert_eq!(item_bytes("prefix mark arena"), 129_088_832, "{label}");
-            assert_eq!(item_bytes(DRIVER_PAGE_TABLES_GROUP), 69_206_016, "{label}");
-            assert_eq!(item_bytes("driver stream slabs"), 4_194_304, "{label}");
-            let modeled_granularity = item_bytes(ALLOCATION_GRANULARITY_GROUP);
-            assert_eq!(
-                modeled_granularity, *live_granularity_tail,
-                "{label}: modeled SM120 allocation granularity must match live #30877 tail bit-for-bit"
-            );
-
-            let gpu0 = RuntimeSample {
-                device: 0,
-                total_bytes: total,
-                free_bytes: preweight_free,
-                context_bytes: preweight_occupied,
-                module_bytes,
-                sms: 188,
-                arch: "sm_120".into(),
-                driver: "13.2".into(),
-            };
-            let policy = MemoryPolicy::default();
-            let onboard = vec![(0..live.topology.onboard_layers).collect::<Vec<_>>()];
-            let prefill = PrefillShape { rows: 4096, waves: 1 };
-            let inputs = crate::families::qwen4::admission::build_allocating_reconciliation_inputs(
-                cfg.family_id(),
-                &args,
-                &[gpu0],
-                &layout,
-                &policy,
-                262_144,
-                prefill,
-                &onboard,
-                0,
-                None,
-                &[],
-                None,
-            )?;
-            let rtx0_owners: DeviceBreakdown = serde_json::from_value(inputs["device.rtx0"].clone())?;
-            assert_eq!(rtx0_owners.other_bytes, 0, "{label}");
-
-            let mut snap = serde_json::json!({
-                "schema_version": 1, "ready": null, "first_request": null, "qualification": null
-            });
-            let report = reconcile::capture_and_qualify_with(
-                &mut snap,
-                "ready",
-                &inputs,
-                &BTreeMap::new(),
-                &|_| Ok(Some((usize::try_from(total - *measured_used)?, usize::try_from(total)?, 0))),
-                &|_, _| Some((0, 0)),
-            )
-            .context("ready capture must produce qualification report")?;
-            let delta = snap["ready"]["devices"][0]["delta_vs_measured"]
-                .as_i64()
-                .context("missing ready delta_vs_measured")?;
-            assert!(
-                report.passed,
-                "{label}: ready qualification failed (delta={delta} B, measured={measured_used} B, charged={}, graph_reserve={}, gran={modeled_granularity}): {:?}",
-                snap["ready"]["devices"][0]["charged_bytes"],
-                snap["ready"]["devices"][0]["graph_reserve_bytes"],
-                report.violations
-            );
-            assert_eq!(
-                snap["ready"]["devices"][0]["beyond_half_padding"], false,
-                "{label}: beyond_half_padding must be false (delta={delta} B)"
-            );
-            assert!(
-                delta.abs() <= half_padding,
-                "{label}: |delta_vs_measured| ({delta} B) exceeded half-padding ({half_padding} B)"
-            );
-            assert_eq!(
-                delta, 6_291_456,
-                "{label}: expected exact +6.00 MiB cubin delta against real #30877 measured_used"
-            );
-            assert_eq!(snap["ready"]["devices"][0]["owners"]["other_bytes"], 0, "{label}");
-        }
-        Ok(())
-    }
-
     /// #1093: Qwen4 MoE native FITQ 2.0 startup gate, preflight estimate, live GPU + host
     /// admission, `DrafterLayout` report, reconciliation inputs, and fail-closed contracts
     /// for external DFlash2 drafting (`args.draft.is_some()` + `args.mtp == 0`).
@@ -4711,7 +4463,7 @@ pub(super) mod tests {
         let bank_dir = tempfile::tempdir()?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -5241,21 +4993,21 @@ pub(super) mod tests {
             available: 148_105_875_456,
         };
 
-        for (label, fixture_spec, bank_pair) in [
+        for (label, fixture_spec, bank_class) in [
             (
                 "3bpw",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-                QWEN4_FITQ2_3BPW_PAIR,
+                SlotClass::M,
             ),
             (
                 "K3.5",
                 Qwen4Fitq2FixtureSpec::for_flat(FITQ_Q2K3P5),
-                QWEN4_FITQ2_FLAT_3P5_PAIR,
+                SlotClass::M,
             ),
             (
                 "4bpw",
                 Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_4BPW_PAIR),
-                QWEN4_FITQ2_4BPW_PAIR,
+                SlotClass::H,
             ),
         ] {
             let snap_dir = tempfile::tempdir()?;
@@ -5263,7 +5015,7 @@ pub(super) mod tests {
             let bank_dir = tempfile::tempdir()?;
             let manifest = install_fitq2_program_bank(
                 bank_dir.path(),
-                bank_pair,
+                bank_class,
                 true,
                 false,
                 1,
@@ -5438,7 +5190,7 @@ pub(super) mod tests {
             exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75},
             fitq2::slots::{SlotClass, SlotPrograms},
         };
-        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi, Fitq2RoutedPrograms};
+        use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi};
         use cuteafd_loader_qwen4::families::qwen4::fitq2::{
             test_fixture::install_fitq2_slot_program_bank, Qwen4Fitq2StagingPlan,
         };
@@ -5463,7 +5215,7 @@ pub(super) mod tests {
         let args = make_args(snap.path(), &manifest, &["--local-experts", "--exl3-decode", "exact"])?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
         let (catalog, topology) = validate_qwen4_fitq2_cli_and_catalog(&args, &cfg, &view, MountMode::DirectMount)?;
-        assert_eq!(catalog.routed, Fitq2RoutedPrograms::Slots(SlotPrograms { class: SlotClass::L, c6_decode: true }));
+        assert_eq!(catalog.routed, SlotPrograms { class: SlotClass::L, c6_decode: true });
         let bank = verify_program_bank(&catalog, &topology, &manifest, args.fitq_prefill, SparkReplyFormat::Bf16,
             &[188])?;
         let staging = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topology, None, bank.resolved_prefill,

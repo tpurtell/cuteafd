@@ -1701,8 +1701,6 @@ def glmf_stage_worklist(name, geometry, whole_geometry, decode_rows, prefill_row
     rank-local geometry.
     """
     entries = glmf_stage_programs(geometry, decode_rows, prefill_rows, kv_caches)
-    from b12x.integration.cuteafd import glmf
-
     if name == "glmf_stage":
         work = [(name, *item) for item in entries]
     else:
@@ -1711,12 +1709,6 @@ def glmf_stage_worklist(name, geometry, whole_geometry, decode_rows, prefill_row
             return work
         work += [("glmf_stage", *item) for item in glmf_stage_programs(
             whole_geometry, decode_rows, prefill_rows, kv_caches) if item[0].startswith("rank_norm_")]
-    # NextN runs on one rank even with a split target. Keep the compensated
-    # packed projection distinct from both target index-cache layouts.
-    for rows in ([64, 128] if decode_rows == 128 else [decode_rows]):
-        params = dict(max_rows=rows, compensated_wk=True)
-        work.append(("glmf_stage", f"nextn_index_m{rows}", "index_producer", params,
-                     lambda p=params: glmf.compile_glmf_index_producer_aot(whole_geometry, **p)))
     return work
 
 

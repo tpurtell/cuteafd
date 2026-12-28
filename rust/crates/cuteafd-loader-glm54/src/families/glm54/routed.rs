@@ -12,7 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions};
 use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::{code_kind, SlotKernel}};
 use cuteafd_loader_placement::formats::fitq2::{
-    fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging,
+    fitq2_layer_codes, plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms, RoutedLayerStaging,
 };
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use cuteafd_loader_placement::plan::fitq_decode::{self, RoutedPrograms};
@@ -23,7 +23,7 @@ use cuteafd_loader_placement::serving_capacity::{
 use cuteafd_loader_plan::plan::{
     fitq_bank::{
         load_installed_manifests, offline_capacity_manifest, package_root_beside, pkg_root_has_spark_layouts,
-        spark_program_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
+        spark_program_workspace_bound, RoutedLayout, TileOrder,
     },
     spark_executions::admit_family,
 };
@@ -59,7 +59,7 @@ pub struct RoutedRequest<'a> {
 pub struct RoutedBank {
     /// The routed package; each rank's layout is a directory in it.
     pub package: PathBuf,
-    pub routed: Fitq2RoutedPrograms,
+    pub routed: SlotPrograms,
     pub cards: usize,
     pub sparks: usize,
     pub rows: usize,
@@ -80,7 +80,8 @@ impl RoutedBank {
         check_codes(fitq2_layer_codes(view)?.into_values().flatten())?;
         view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?.a8.require_a8()
             .context("GLM-5.4's experts run in INT8 only")?;
-        let routed = catalog.routed_programs(view)?.for_family(crate::plan::ID)?;
+        let routed = catalog.routed_programs(view)?;
+        routed.class.check_family(crate::plan::ID)?;
 
         let name = package_name(routed);
         let package = package_root_beside(launch.programs, &name)?;
@@ -112,7 +113,7 @@ impl RoutedBank {
         spark_program_workspace_bound(GEOMETRY, executions, PROGRAMS, |capacities| {
             if self.sparks_installed { return load_installed_manifests(&self.spark_dir(rank), capacities, PROGRAMS); }
             let rank = layout(self.routed, self.sparks, true);
-            Ok(capacities.iter().map(|&capacity| offline_capacity_manifest(GEOMETRY, OfflineRecipe::Slots { spark: true },
+            Ok(capacities.iter().map(|&capacity| offline_capacity_manifest(GEOMETRY, true,
                 rank.width, rank.experts, capacity, PROGRAMS.slot_kernel(capacity) == SlotKernel::A8Prefill)).collect())
         })
     }
@@ -143,8 +144,8 @@ impl RoutedBank {
 
     fn staged(&self, view: &CheckpointView, rank: usize, world: usize, spark: bool, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        layers.iter().map(|&layer| Ok((layer, plan_routed_layer_staging_abi(view, &catalog::routed_prefix(layer), world,
-            rank, 1, 0, spark, true, self.tile_order, self.routed.abi())?))).collect()
+        layers.iter().map(|&layer| Ok((layer, plan_routed_layer_staging_ep(view, &catalog::routed_prefix(layer), world,
+            rank, 1, 0, spark, true, self.tile_order)?))).collect()
     }
 }
 
@@ -255,15 +256,15 @@ pub fn check_buffer_turns(catalog: &Catalog, plan: &LayerPlan) -> Result<()> {
 }
 
 /// The directory of the routed package that `routed` runs.
-pub fn package_name(routed: Fitq2RoutedPrograms) -> String {
-    Exl3Codebook::FitqF32.package_name("glm", routed.bits())
+pub fn package_name(routed: SlotPrograms) -> String {
+    Exl3Codebook::FitqF32.package_name("glm", routed.class.menu())
 }
 
 fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
 
 fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
 
-fn layout(routed: Fitq2RoutedPrograms, world: usize, spark: bool) -> RoutedLayout {
+fn layout(routed: SlotPrograms, world: usize, spark: bool) -> RoutedLayout {
     RoutedLayout {
         geometry: GEOMETRY,
         width: GEOMETRY.intermediate as usize / world,

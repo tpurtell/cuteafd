@@ -185,7 +185,8 @@ Multi-core quant of the BF16 original:
 cards and measurements retained).
 Routed experts are uniform K4 EXL3 (MUL1 or FITQ codebook); the BF16
 core serves at `CORE_VIEW=original`. The routed packages are
-`exl3-qwen4moe-k45-mul1` and `exl3-qwen4moe-k4q4k6-fitq`, and `exl3-qwen4moe-k45` for MCG
+`exl3-qwen4moe-k45-mul1`, the FITQ 2.0 slot package of the checkpoint's codes
+(`exl3-qwen4moe-kfq0p5...-fitq`), and `exl3-qwen4moe-k45` for MCG
 (BF16-input RTX exports; FITQ adds the `m<capacity>-a8` prefill siblings that
 `EXL3_PREFILL=auto`, the default, selects).
 The `original` view keeps the MTP module in source BF16, its routed experts as two
@@ -248,7 +249,6 @@ Uniform MCG or MUL1 K3 checkpoints run on the K2/K3 package's K3 tier
 (`exl3-qwen4moe-k23`, `exl3-qwen4moe-k23-mul1`): the expert catalog prefers the [2, 3]
 tier pair, so K2 is unchanged and K4 still resolves [4, 5]. RTX-only, like MCG/MUL1 K2.
 
-The FITQp K4 routed package uses the `fitq_t4` and `fitq_q4k6` marker pair (4 and 1046).
 The `k6-compact` core uses `fitq_q4k6`, and `k8-compact` uses `fitq_plain8`.
 FITQ 2.0 uses FP32 row scales. Dense and routed programs declare `fitq_abi = 1`.
 Full release builds include all Qwen4 MoE FITQ 2.0 expert packages in the build registry.

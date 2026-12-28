@@ -191,80 +191,7 @@ fn generate_target_with_head(dir: &Path, routed: &[(i64, &[&str])], full: Option
 }
 
 #[test]
-#[ignore = "requires the native GLM Flash C6 Q2/Q3 coordinator package"]
-fn glmf_fitq2_admit_local() -> Result<()> {
-    let root = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE")?);
-    let dir = tempfile::tempdir()?;
-    checkpoint(dir.path())?;
-    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-    for tp in [1, 2] {
-        let package = root.join(format!("rtx-tp{tp}"));
-        for policy in [Policy::Exact, Policy::Int8] {
-            let mut input = inputs(&cfg, tp, inventory::PRO_TOTAL_BYTES);
-            input.spark_ranks = 0;
-            input.prefill_lanes = 1;
-            input.prefill_rows = 1024;
-            input.drafter_bytes = 0;
-            input.drafter_weights.0 = 0;
-            input.expert_workspace = 0;
-            input.tp2_workspace = [0; 2];
-            let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-            let (admitted, plans) =
-                admit_local(&view, input, 188, &[3, 1][..tp], &package, policy, process)?;
-            let workspace = admitted.fitq2_workspace.unwrap();
-            assert_eq!(workspace.rows, 1024);
-            assert_eq!(workspace.policy, policy.into());
-            // Independently retain the five C6 specializations and sum physical
-            // owners from the binding layout, excluding aliases.
-            use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout};
-            let manifests = [1, 80, 128, 256, 1024].map(|rows| {
-                let suffix = if policy == Policy::Int8 && rows > 128 {
-                    "-a8"
-                } else {
-                    ""
-                };
-                let file = package.join(format!("m{rows}{suffix}/v41_exl3.json"));
-                serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
-            });
-            let layout = Exl3WorkspaceLayout::from_manifests(&manifests, true, Exl3Epilogue::Sum)?;
-            let scratch = layout
-                .owners
-                .iter()
-                .map(|owner| owner.bytes as usize)
-                .sum::<usize>();
-            assert_eq!(workspace.requests, [scratch, 1024 * 4096 * 4]);
-            assert_eq!(plans.len(), tp);
-            eprintln!("TP{tp} {policy:?} {workspace:?}");
-            let facts = &admitted.solved.facts;
-            let charges: Vec<_> = facts
-                .allocations
-                .iter()
-                .filter(|a| a.group == "FITQ RTX workspace")
-                .collect();
-            assert_eq!(charges.len(), tp * (layout.owners.len() + 1));
-            let (_, specs) = routed::prepare(&admitted, &[3, 1][..tp], &package)?;
-            assert_eq!(specs.len(), tp);
-            for rank in 0..tp {
-                let location =
-                    cuteafd_loader_placement::placement::planner::Location::coordinator(rank as u8);
-                let mut actual = charges
-                    .iter()
-                    .filter(|a| a.location == location)
-                    .map(|a| a.bytes)
-                    .collect::<Vec<_>>();
-                let mut expected = layout.owners.iter().map(|o| o.bytes).collect::<Vec<_>>();
-                expected.push(1024 * 4096 * 4);
-                actual.sort_unstable();
-                expected.sort_unstable();
-                assert_eq!(actual, expected);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn spark_split(local: usize, package: Option<&Path>) -> Result<()> {
+fn glmf_fitq2_spark_only() -> Result<()> {
     use cuteafd_core::memory_layout::{Category, DriverPageTableModel};
     use cuteafd_loader_placement::{
         formats::fitq2::ExpertTileOrder,
@@ -275,22 +202,21 @@ fn spark_split(local: usize, package: Option<&Path>) -> Result<()> {
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let cfg = GlmNextConfig::from_hf(&view.config()?)?;
     let spark = tempfile::tempdir()?;
-    crate::shared::placement::fitq2_fixture::write_spark_fitq2_package(
+    crate::shared::placement::fitq2_fixture::write_spark_fitq2_slot_package(
         spark.path(),
         cuteafd_core::ExpertGeometry::GLM5_FLASH,
         2,
         1,
-        cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS,
+        cuteafd_loader_io::formats::fitq2::slots::SlotClass::M,
         ExpertTileOrder::InputMajor,
         &[1, 80, 128, 256],
         "bf16",
-        None,
-        None,
+        false,
     )?;
     let run = |cap| {
         let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
         input.spark_ranks = 2;
-        input.onboard = Onboard::Layers(local);
+        input.onboard = Onboard::Layers(0);
         input.prefill_rows = 256;
         input.prefill_lanes = 2;
         input.expert_workspace = 0;
@@ -304,27 +230,23 @@ fn spark_split(local: usize, package: Option<&Path>) -> Result<()> {
             input,
             188,
             &[1, 0],
-            package,
+            None,
             &[spark.path(); 2],
             Policy::Exact,
             process,
         )
     };
     let (admitted, _, workers) = run(96 << 30)?;
-    assert_eq!(admitted.working.rtx_layers, &[43, 44][..local]);
-    assert_eq!(admitted.working.spark_layers, &[43, 44][local..]);
-    assert_eq!(admitted.fitq2_workspace.is_some(), local > 0);
+    assert!(admitted.working.rtx_layers.is_empty());
+    assert_eq!(admitted.working.spark_layers, [43, 44]);
+    assert!(admitted.fitq2_workspace.is_none());
     let facts = &admitted.solved.facts;
-    if let Some(package) = package {
-        routed::prepare(&admitted, &[1, 0], package)?;
-    } else {
-        assert!(
-            !facts
-                .allocations
-                .iter()
-                .any(|a| a.group == "FITQ RTX workspace")
-        );
-    }
+    assert!(
+        !facts
+            .allocations
+            .iter()
+            .any(|a| a.group == "FITQ RTX workspace")
+    );
     let (_, assignments) = workers.admitted();
     let workspace = workers.execution_owners().unwrap();
     for rank in 0..2 {
@@ -379,18 +301,6 @@ fn spark_split(local: usize, package: Option<&Path>) -> Result<()> {
     run(cap)?;
     assert!(run(cap - 1).is_err());
     Ok(())
-}
-
-#[test]
-fn glmf_fitq2_spark_only() -> Result<()> {
-    spark_split(0, None)
-}
-
-#[test]
-#[ignore = "requires the native GLM Flash C6 Q2/Q3 coordinator package"]
-fn glmf_fitq2_admit_local_prefix_with_spark_suffix() -> Result<()> {
-    let root = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE")?);
-    spark_split(1, Some(&root.join("rtx-tp2")))
 }
 
 #[test]
@@ -468,28 +378,29 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
     let spark = tempfile::tempdir()?;
     let rtx = tempfile::tempdir()?;
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    let tiers = cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
+    let class = cuteafd_loader_io::formats::fitq2::slots::SlotClass::M;
     let order = ExpertTileOrder::InputMajor;
-    crate::shared::placement::fitq2_fixture::write_spark_fitq2_package(
+    crate::shared::placement::fitq2_fixture::write_spark_fitq2_slot_package(
         spark.path(),
         geometry,
         2,
         1,
-        tiers,
+        class,
         order,
         &[1, 80, 128, 256],
         "bf16",
-        None,
-        None,
+        false,
     )?;
-    crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_package(
+    crate::shared::experts::rtx::exl3::fitq2::fixture::write_rtx_slot_package(
         rtx.path(),
         geometry,
         2,
-        tiers,
+        class,
         order,
         [12, 0],
         "fp32",
+        &[1, 80, 128, 256],
+        true,
         false,
     )?;
     let run = |waves, limit, cap| {
@@ -605,78 +516,6 @@ fn glmf_fitq2_auto_selects_only_the_admitted_prefix_and_suffix() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn glmf_fitq2_routed_lane_receipts() -> Result<()> {
-    use crate::shared::experts::rtx::{RtxExpertLayer, exl3::fitq2::fixture::write_rtx_package};
-    use cuteafd_core::ExpertGeometry;
-    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
-    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
-
-    if receipt_child("glmf_fitq2_routed_lane_receipts")? {
-        return Ok(());
-    }
-    let geometry = ExpertGeometry::GLM5_FLASH;
-    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
-    let fixture = Fixture::build_for_tests()?;
-    let library = fixture.load()?;
-    fixture.extent_only(&library)?;
-    fixture.strict_device_free(&library, true)?;
-    let devices = [1, 0].map(|id| Device {
-        library: &library,
-        id,
-    });
-    for device in devices {
-        fixture.configure_memory(&library, device.id, 8 << 30)?;
-    }
-    let dir = tempfile::tempdir_in(fixture.directory())?;
-    checkpoint_with_routed(dir.path(), [42, 44])?;
-    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-    let package = tempfile::tempdir_in(fixture.directory())?;
-    write_rtx_package(
-        package.path(),
-        geometry,
-        2,
-        FITQ_FQ_TIERS,
-        ExpertTileOrder::InputMajor,
-        [12, 0],
-        "fp32",
-        false,
-    )?;
-    let _modules = cpu_modules(package.path(), 128, 4)?;
-    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
-    input.spark_ranks = 0;
-    input.prefill_lanes = 1;
-    input.prefill_rows = 128;
-    input.drafter_bytes = 0;
-    input.drafter_weights.0 = 0;
-    input.expert_workspace = 0;
-    input.tp2_workspace = [0; 2];
-    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-    let (admitted, _) = admit_local(
-        &view,
-        input,
-        188,
-        &[1, 0],
-        package.path(),
-        Policy::Exact,
-        process,
-    )?;
-    assert_eq!(admitted.working.rtx_layers, [42, 44]);
-    // The production mount must reconcile every non-view allocation with
-    // the named ledger, including one rank arena shared by both layers.
-    let lanes = load_routed(&view, &admitted, &devices, package.path())?;
-    assert_eq!(lanes.len(), 2);
-    for (device, lane) in devices.iter().zip(&lanes) {
-        assert_eq!(lane.device(), device.id);
-        assert_eq!(lane.layers(), [42, 44]);
-    }
-    drop(lanes);
-    assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
-    Ok(())
-}
-
 fn receipt_child(test: &str) -> Result<bool> {
     // The native process geometry is global. Keep this CPU fixture isolated.
     const CHILD: &str = "CUTEAFD_GLMF_FITQ2_RECEIPTS_CHILD";
@@ -699,172 +538,6 @@ fn receipt_child(test: &str) -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
-}
-
-fn cpu_modules(
-    package: &Path,
-    rows: usize,
-    element_bytes: u32,
-) -> Result<Vec<cuteafd_ffi::NativeLibrary>> {
-    use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
-    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
-    use sha2::{Digest, Sha256};
-    let geometry = ExpertGeometry::GLM5_FLASH;
-    // Each capacity has its own CPU module with a fixed ABI. Only device
-    // extents are retained. No kernel runs or installed exports are used.
-    let lock: serde_json::Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../../third_party/sparkinfer.lock.json"
-    )))?;
-    let mut modules = Vec::new();
-    for capacity in Exl3RowPolicy::for_geometry(geometry).capacities(rows)? {
-        let path = package.join(format!("m{capacity}"));
-        let manifest = path.join("v41_exl3.json");
-        let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-        let lut = [0u8; 4096];
-        std::fs::write(path.join("trellis_lut.bin"), lut)?;
-        doc["trellis_lut"]["sha256"] = format!("{:x}", Sha256::digest(lut)).into();
-        doc["sparkinfer_revision"] = lock["revision"].clone();
-        doc["direct"] = true.into();
-        std::fs::write(manifest, serde_json::to_vec(&doc)?)?;
-        let module = Fixture::build_for_tests()?;
-        let handle = module.load()?;
-        module.configure_exl3(
-            &handle,
-            &[
-                2,
-                geometry.hidden,
-                doc["intermediate"].as_u64().context("rank width")?.try_into()?,
-                geometry.experts,
-                capacity,
-                geometry.topk,
-                2,
-                1,
-                1,
-                2,
-                1,
-                FITQ_FQ_TIERS[0] as u32,
-                FITQ_FQ_TIERS[1] as u32,
-                0,
-                0,
-                element_bytes,
-            ],
-        )?;
-        std::os::unix::fs::symlink(module.module_path(), path.join("libcuteafd_exl3.so"))?;
-        modules.push(handle);
-    }
-    Ok(modules)
-}
-
-#[test]
-fn glmf_fitq2_spark_worker_mount() -> Result<()> {
-    use crate::shared::{
-        experts::service::glmf_fitq2::mount, placement::fitq2_fixture::write_spark_fitq2_package,
-    };
-    use cuteafd_core::ExpertGeometry;
-    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader_io::formats::exl3_storage::FITQ_FQ_TIERS;
-    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::Onboard};
-    use cuteafd_transport::{expert::SparkWorld, worker_selection::WorkerSelection};
-    if receipt_child("glmf_fitq2_spark_worker_mount")? {
-        return Ok(());
-    }
-    let geometry = ExpertGeometry::GLM5_FLASH;
-    cuteafd_core::set_expert_geometry(geometry).map_err(|_| anyhow::anyhow!("geometry set"))?;
-    let fixture = Fixture::build_for_tests()?;
-    let library = fixture.load()?;
-    fixture.extent_only(&library)?;
-    fixture.strict_device_free(&library, true)?;
-    fixture.configure_memory(&library, 0, 96 << 30)?;
-    let device = Device {
-        library: &library,
-        id: 0,
-    };
-    let dir = tempfile::tempdir_in(fixture.directory())?;
-    checkpoint_with_routed(dir.path(), [42, 44])?;
-    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-    let package = tempfile::tempdir_in(fixture.directory())?;
-    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(256)?;
-    write_spark_fitq2_package(
-        package.path(),
-        geometry,
-        2,
-        1,
-        FITQ_FQ_TIERS,
-        ExpertTileOrder::InputMajor,
-        &capacities,
-        "bf16",
-        None,
-        None,
-    )?;
-    let _modules = cpu_modules(package.path(), 256, 2)?;
-    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
-    input.spark_ranks = 2;
-    input.onboard = Onboard::Layers(0);
-    input.prefill_lanes = 2;
-    input.prefill_rows = 256;
-    input.drafter_bytes = 0;
-    input.drafter_weights.0 = 0;
-    input.expert_workspace = 0;
-    input.tp2_workspace = [0; 2];
-    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
-        .with_spark_capacities(vec![96 << 30; 2]);
-    let (_, _, admission) = admit_split(
-        &view,
-        input,
-        188,
-        &[1, 0],
-        None,
-        &[package.path(); 2],
-        Policy::Exact,
-        process,
-    )?;
-    let selection = admission.selection_for_test();
-    let model = selection.model().unwrap();
-    let world = SparkWorld::canonical(2)?;
-    let load = |selected: &WorkerSelection, budget| {
-        mount(device, &view, selected, world, 1, package.path(), budget)
-    };
-    let allocations = || -> Result<usize> { Ok(fixture.events()?.matches('D').count()) };
-    let initial = allocations()?;
-    let bad = WorkerSelection::new(selection.identity().clone(), &[42])?
-        .with_model(model.clone())?
-        .with_fitq_prefill(Policy::Exact);
-    assert!(
-        load(&bad, 96 << 30)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("suffix")
-    );
-    assert!(load(selection, admission.admitted().1[1].resident_bytes as usize).is_err());
-    assert!(
-        load(selection, 96 << 30)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("SM121")
-    );
-    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
-    fixture.configure_memory(&library, 0, 1 << 30)?;
-    assert!(
-        load(selection, 96 << 30)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("available")
-    );
-    fixture.configure_memory(&library, 0, 96 << 30)?;
-    assert_eq!(allocations()?, initial);
-    let mounted = load(selection, 96 << 30)?;
-    assert_eq!(mounted.assignment, admission.admitted().1[1]);
-    assert_eq!(mounted.workspace, admission.execution_owners().unwrap()[1]);
-    assert_eq!(mounted.workers.len(), model.executions.owners().count());
-    drop(mounted);
-    assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
-    Ok(())
 }
 
 fn cpu_slot_modules(
@@ -894,14 +567,11 @@ fn cpu_slot_modules(
 #[test]
 fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
     use crate::shared::{
-        experts::rtx::exl3::fitq2::fixture::{write_rtx_package, write_rtx_slot_package},
+        experts::rtx::exl3::fitq2::fixture::write_rtx_slot_package,
         placement::fitq2_fixture::write_spark_fitq2_slot_package,
     };
     use cuteafd_core::ExpertGeometry;
-    use cuteafd_loader_io::formats::{
-        exl3_storage::FITQ_FQ_TIERS,
-        fitq2::slots::{SLOT_SENTINEL_BYTES, SlotClass},
-    };
+    use cuteafd_loader_io::formats::fitq2::slots::{SLOT_SENTINEL_BYTES, SlotClass};
     use cuteafd_loader_placement::{
         formats::fitq2::ExpertTileOrder,
         placement::{Onboard, planner as p},
@@ -911,17 +581,6 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
 
     let geometry = ExpertGeometry::GLM5_FLASH;
     let order = ExpertTileOrder::InputMajor;
-    let paired_rtx_tp2 = tempfile::tempdir()?;
-    write_rtx_package(
-        paired_rtx_tp2.path(),
-        geometry,
-        2,
-        FITQ_FQ_TIERS,
-        order,
-        [12, 0],
-        "fp32",
-        false,
-    )?;
 
     let cases: &[(&str, &[(i64, &[&str])], SlotClass, bool)] = &[
         (
@@ -1048,8 +707,7 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
             }
         }
 
-        // Fail-closed at admission: paired package on slot checkpoint, wrong slot class, and
-        // missing `m80-c6` when C6-eligible.
+        // Fail-closed at admission: wrong slot class, and missing `m80-c6` when C6-eligible.
         {
             let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
             input.spark_ranks = 0;
@@ -1060,19 +718,6 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
             input.expert_workspace = 0;
             input.tp2_workspace = [0; 2];
             let process = || ProcessOwners::new((512 << 30, 512 << 30), 8 << 30);
-            assert!(
-                admit_local(
-                    &view,
-                    input.clone(),
-                    188,
-                    &[1, 0],
-                    paired_rtx_tp2.path(),
-                    Policy::Exact,
-                    process(),
-                )
-                .is_err(),
-                "{label} must reject paired fq2+fq3 package"
-            );
             let wrong_class = match class {
                 SlotClass::L => SlotClass::M,
                 SlotClass::M => SlotClass::L,
@@ -1201,47 +846,6 @@ fn glmf_fitq2_slot_admit_local_and_split_exact_bytes() -> Result<()> {
         assert!(run_auto(cap - 1).is_err(), "{label} must fail 1 byte below Spark cap");
     }
 
-    // Paired fq2+fq3 checkpoint MUST reject a slot package at admission too (zero regression).
-    {
-        let dir = tempfile::tempdir()?;
-        checkpoint_with_routed(dir.path(), [42, 44])?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let cfg = GlmNextConfig::from_hf(&view.config()?)?;
-        let slot_h = tempfile::tempdir()?;
-        write_rtx_slot_package(
-            slot_h.path(),
-            geometry,
-            2,
-            SlotClass::H,
-            order,
-            [12, 0],
-            "fp32",
-            &[1, 80, 128, 256],
-            true,
-            false,
-        )?;
-        let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
-        input.spark_ranks = 0;
-        input.prefill_lanes = 1;
-        input.prefill_rows = 256;
-        input.drafter_bytes = 0;
-        input.drafter_weights.0 = 0;
-        input.expert_workspace = 0;
-        input.tp2_workspace = [0; 2];
-        assert!(
-            admit_local(
-                &view,
-                input,
-                188,
-                &[1, 0],
-                slot_h.path(),
-                Policy::Exact,
-                ProcessOwners::new((512 << 30, 512 << 30), 8 << 30),
-            )
-            .is_err(),
-            "paired fq2+fq3 GLM Flash checkpoint must reject a slot package"
-        );
-    }
     Ok(())
 }
 
@@ -1330,16 +934,16 @@ fn glmf_fitq2_slot_experts_decode_in_int8_with_the_installed_programs() -> Resul
 /// FITQ 2.0 slot packages (C6 Class L and generic Classes M and H), verifying every physical
 /// owner (including `slot_sentinel` 64 B/cap and the shared rank arena), zero device-free
 /// leaks, and mount-time fail-closed rejection when a package is swapped to another slot
-/// class or paired ABI.
+/// class.
 #[test]
 fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
     use crate::shared::experts::rtx::{
         RtxExpertLayer,
-        exl3::fitq2::fixture::{write_rtx_package, write_rtx_slot_package},
+        exl3::fitq2::fixture::write_rtx_slot_package,
     };
     use cuteafd_core::ExpertGeometry;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader_io::formats::{exl3_storage::FITQ_FQ_TIERS, fitq2::slots::SlotClass};
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
 
     if receipt_child("glmf_fitq2_slot_routed_lane_receipts")? {
@@ -1475,7 +1079,7 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
                 let (_, _, remote) = solve_split(
                     &view, input.clone(), 188, &[devices[0].id, devices[1].id],
                     (local > 0).then_some(package.path()), SparkBank::Remote, Split::Shared,
-                    programs.rtx(Policy::Exact, Policy::Exact),
+                    RoutedPrograms { prefill: Policy::Exact, decode: Policy::Exact, c6_decode: programs.c6_decode },
                     ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
                         .with_spark_capacities(vec![96 << 30; 2]), None, local > 0,
                 )?;
@@ -1486,8 +1090,8 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
         }
 
         // Defense-in-depth at mount time (`load_routed`): swapping a generic admission onto a
-        // Class L package (same workspace bytes, different slot class) or a paired package MUST
-        // fail closed at `validate_planned_residency`.
+        // Class L package (same workspace bytes, different slot class) MUST fail closed at
+        // `validate_planned_residency`.
         if !c6_decode {
             let wrong_slot = tempfile::tempdir_in(fixture.directory())?;
             write_rtx_slot_package(
@@ -1507,22 +1111,6 @@ fn glmf_fitq2_slot_routed_lane_receipts() -> Result<()> {
             assert!(
                 load_routed(&view, &admitted, &devices, wrong_slot.path()).is_err(),
                 "{label} must fail closed at load_routed when swapped to Class L"
-            );
-
-            let paired = tempfile::tempdir_in(fixture.directory())?;
-            write_rtx_package(
-                paired.path(),
-                geometry,
-                2,
-                FITQ_FQ_TIERS,
-                order,
-                [12, 0],
-                "fp32",
-                false,
-            )?;
-            assert!(
-                load_routed(&view, &admitted, &devices, paired.path()).is_err(),
-                "{label} must fail closed at load_routed when swapped to paired package"
             );
         }
     }
@@ -1663,7 +1251,8 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
             input.drafter_weights.0 = 0;
             let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30).with_spark_capacities(vec![96 << 30; world]);
             let local = onboard != Onboard::Layers(0);
-            let policy = routed_programs(&view)?.context("no experts")?.rtx(prefill, decode);
+            let c6_decode = routed_programs(&view)?.context("no experts")?.c6_decode;
+            let policy = RoutedPrograms { prefill, decode, c6_decode };
             let sparks = match bank { SparkBank::Installed(packages) => Some(packages), SparkBank::Remote => None };
             let split = split_experts(&view, &input, sparks, policy)?;
             solve_split(&view, input, 188, &[1, 0], local.then_some(cards.path()), bank, split, policy, process, None, local)
@@ -1736,12 +1325,7 @@ fn glmf_fitq2_prepare_and_mount_tp2() -> Result<()> {
 }
 
 fn prepare_and_mount(cards: usize) -> Result<()> {
-    use crate::shared::experts::{exl3::aot_layout_directory_for, rtx::exl3::fitq2::fixture::write_rtx_package};
-    use cuteafd_core::ExpertGeometry;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader_io::{Exl3Codebook, formats::exl3_storage::FITQ_FQ_TIERS};
-    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
-    let geometry = ExpertGeometry::GLM5_FLASH;
     // One card has the drafter whole.
     let homes = [None, Some(true), Some(false)].into_iter().filter(|&split| cards == 2 || split != Some(true));
     let fixture = Fixture::build_for_tests()?;
@@ -1754,9 +1338,7 @@ fn prepare_and_mount(cards: usize) -> Result<()> {
     if cards == 1 { args.split_device = None; }
     generate_target(dir.path(), &TP2_ROUTED, Some(&cfg))?;
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-    let package = aot_layout_directory_for(&args.native_lib, &FITQ_FQ_TIERS, Exl3Codebook::FitqF32, &format!("rtx-tp{cards}"));
-    write_rtx_package(&package, geometry, cards, FITQ_FQ_TIERS, ExpertTileOrder::InputMajor, [12, 0], "fp32", false)?;
-    let _modules = cpu_modules(&package, 128, 4)?;
+    let (package, _modules) = tp2_routed_package(&args.native_lib, cards)?;
     let input = local_input(&cfg, cards);
     let draft = tempfile::tempdir_in(fixture.directory())?;
     cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), cfg.vocab_size);
@@ -1912,6 +1494,18 @@ fn prepare_and_mount(cards: usize) -> Result<()> {
 
 const TP2_ROUTED: [(i64, &[&str]); 2] = [(43, &["fq2", "fq3"]), (44, &["fq2", "fq3"])];
 
+/// The installed class M package of [`TP2_ROUTED`] for `cards`, with a CPU module for each program of up to 128 rows.
+fn tp2_routed_package(native_lib: &Path, cards: usize) -> Result<(std::path::PathBuf, Vec<cuteafd_ffi::NativeLibrary>)> {
+    use crate::shared::experts::{exl3::aot_layout_directory_for, rtx::exl3::fitq2::fixture::write_rtx_slot_package};
+    use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::SlotClass};
+    let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+    let package = aot_layout_directory_for(native_lib, SlotClass::M.menu(), Exl3Codebook::FitqF32, &format!("rtx-tp{cards}"));
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(128)?;
+    write_rtx_slot_package(&package, geometry, cards, SlotClass::M, INPUT_MAJOR, [12, 0], "fp32", &capacities, true, false)?;
+    let modules = cpu_slot_modules(&package, &capacities, SlotClass::M, true, cards, 4)?;
+    Ok((package, modules))
+}
+
 /// The settings of a start on two cards for a package that is still to be written to `dir`, and its config.
 fn tp2_launch(dir: &Path, native_lib: std::path::PathBuf) -> Result<(super::super::EngineArgs, GlmNextConfig)> {
     let mut args = super::super::draft_cli_tests::parse(&["--split-device", "1", "--decode-rows", "128", "--exl3-prefill", "exact",
@@ -1954,9 +1548,8 @@ fn scale_head(dir: &Path) -> Result<()> {
 /// it as BF16. A missing head or one of another shape is refused by its name.
 #[test]
 fn glmf_fitq2_drafter_takes_a_head_without_output_rotation() -> Result<()> {
-    use crate::shared::experts::{exl3::aot_layout_directory_for, rtx::exl3::fitq2::fixture::write_rtx_package};
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-    use cuteafd_loader_io::{Exl3Codebook, formats::{exl3_storage::FITQ_FQ_TIERS, fitq2::fixture::UNROTATED_HEAD}};
+    use cuteafd_loader_io::formats::fitq2::fixture::UNROTATED_HEAD;
 
     if receipt_child("glmf_fitq2_drafter_takes_a_head_without_output_rotation")? { return Ok(()); }
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
@@ -1967,9 +1560,7 @@ fn glmf_fitq2_drafter_takes_a_head_without_output_rotation() -> Result<()> {
     let devices = [0, 1].map(|id| Device { library: &library, id });
     for device in devices { fixture.configure_memory(&library, device.id, 32 << 30)?; }
     let native_lib = fixture.directory().join("liblifetime_fixture.so");
-    let package = aot_layout_directory_for(&native_lib, &FITQ_FQ_TIERS, Exl3Codebook::FitqF32, "rtx-tp2");
-    write_rtx_package(&package, geometry, 2, FITQ_FQ_TIERS, INPUT_MAJOR, [12, 0], "fp32", false)?;
-    let _modules = cpu_modules(&package, 128, 4)?;
+    let (_package, _modules) = tp2_routed_package(&native_lib, 2)?;
     let draft = tempfile::tempdir()?;
     cuteafd_loader_glm5_flash::plan::testing::write_dflash2(draft.path(), 8192);
     for (head, refusal) in [(Some((UNROTATED_HEAD, [8192, 4096])), None),
@@ -2750,11 +2341,11 @@ fn glmf_fitq2_exported_kit_decodes_the_published_mixes_in_int8() -> Result<()> {
     let decision = runtime::resolve_activations(&mut args, &view)?;
     assert_eq!((decision.decode.to_string().as_str(), decision.why_exact), (EXPERTS, None));
     let programs = routed_programs(&view)?.unwrap();
-    let package = kit.join("exl3").join(Exl3Codebook::FitqF32.package_name("glmf", programs.bits())).join("rtx-tp2");
+    let package = kit.join("exl3").join(Exl3Codebook::FitqF32.package_name("glmf", programs.class.menu())).join("rtx-tp2");
     for rows in [64, 1024, 4096] {
         for prefill in [Policy::Exact, Policy::Int8] {
             let [exact, int8] = [Policy::Exact, Policy::Int8]
-                .map(|decode| workspace_requests(&package, 2, rows, programs.rtx(prefill, decode)));
+                .map(|decode| workspace_requests(&package, 2, rows, RoutedPrograms { prefill, decode, c6_decode: programs.c6_decode }));
             println!("{rows} rows, {prefill} prefill: [scratch, output] {:?} at 16 bits, {:?} in INT8", exact?, int8?);
         }
     }

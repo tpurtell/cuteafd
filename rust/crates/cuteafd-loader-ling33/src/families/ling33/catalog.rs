@@ -9,7 +9,7 @@ use cuteafd_core::DType;
 use cuteafd_loader_io::formats::fitq2::Manifest;
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice,
-    Fitq2RoutedPrograms,
+    SlotPrograms, fitq2_routed_programs_of,
 };
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -240,7 +240,7 @@ pub fn expert_tensor(layer: usize, expert: usize, operand: Operand) -> Result<St
     Ok(expert_leaf(layer, expert, leaf))
 }
 
-/// The prefix of a layer's routed experts, as `plan_routed_layer_staging_abi` takes it.
+/// The prefix of a layer's routed experts, as `plan_routed_layer_staging_ep` takes it.
 pub fn routed_prefix(layer: usize) -> String {
     format!("{LAYERS}{layer}.mlp")
 }
@@ -531,9 +531,9 @@ impl Catalog {
     }
 
     /// The FITQ 2.0 slot class programs (`L`/`M`/`H`/`X`) that decode every routed expert layer.
-    pub fn routed_programs(&self, view: &CheckpointView) -> Result<Fitq2RoutedPrograms> {
+    pub fn routed_programs(&self, view: &CheckpointView) -> Result<SlotPrograms> {
         let codes = fitq2_layer_codes(view)?;
-        Fitq2RoutedPrograms::slots(codes.iter().map(|(layer, codes)| (layer.clone(), codes)), true)
+        fitq2_routed_programs_of(&codes, true)
     }
 
     /// Peak host staging bytes required across the named decoded matrices.

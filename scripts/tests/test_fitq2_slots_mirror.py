@@ -2,8 +2,7 @@
 
 ``rust/crates/cuteafd-loader-io/src/formats/fitq2/slots.rs`` copies SparkInfer's code ladder
 (``fitq2_slots.FITQ2_CODE_LADDER``), the class menus of every slot kernel (``KERNELS`` below) and
-default dispatch (``fitq2_slots.SLOT_DISPATCH_PATHS`` and ``FITQ2_SLOTS_FASTER_CELLS``; TJ Ask #336: the old
-programs stay the default for one and two codes). When the pinned tree ships the
+the routed paths (``fitq2_slots.SLOT_DISPATCH_PATHS``). When the pinned tree ships the
 slot ABI, they must match it exactly (a pin bump that changes a table fails here until the
 mirror follows). A pin without the slot ABI has nothing to compare (no slot-class binary can be
 exported from it).
@@ -51,7 +50,7 @@ def _rust_paths(name: str) -> tuple[str, ...]:
     return tuple(re.findall(r'"(\w+)"', block))
 
 
-def _rust_tables() -> tuple[list[str], dict[str, dict[str, list[str]]], set[tuple]]:
+def _rust_tables() -> tuple[list[str], dict[str, dict[str, list[str]]]]:
     source = SLOTS_RS.read_text(encoding="utf-8")
     ladder_block = re.search(r"FITQ2_CODE_LADDER: \[\(&str, usize\); 15\] = \[(.*?)\];", source, re.S)[1]
     ladder = re.findall(r'\("(fq\w+)", (\w+)\)', ladder_block)
@@ -63,19 +62,11 @@ def _rust_tables() -> tuple[list[str], dict[str, dict[str, list[str]]], set[tupl
         for cls, table in zip("LMHX", tables):
             block = re.search(rf"const {table}: \[usize; \d+\] = \[(.*?)\];", source, re.S)[1]
             classes[kernel][cls] = [by_symbol[s.strip()] for s in block.split(",") if s.strip()]
-    count, block = re.search(r"FITQ2_SLOTS_FASTER_CELLS: \[FasterCell; (\d+)\] = \[(.*?)\];", source, re.S).groups()
-    cells = set()
-    for path, compute, kinds, hidden, intermediate, capacity in re.findall(
-            r'FasterCell \{ path: "(\w+)", compute: \[12, (\d)\], kinds: &\[([^\]]*)\], hidden: (\d+), '
-            r"intermediate: (\d+), capacity: (\d+) \}", block):
-        cells.add((path, f"sm_12{compute}", tuple(re.findall(r'"(\w+)"', kinds)), (int(hidden), int(intermediate)),
-                   int(capacity)))
-    assert len(cells) == int(count), "a FITQ2_SLOTS_FASTER_CELLS row this parser cannot read"
-    return names, classes, cells
+    return names, classes
 
 
 def test_rust_tables_are_well_formed() -> None:
-    names, classes, cells = _rust_tables()
+    names, classes = _rust_tables()
     assert len(names) == 15 and len(set(names)) == 15
     int8 = classes["a8_decode"]
     assert int8["L"] == names[:8] and int8["M"] == names[:10]
@@ -83,7 +74,6 @@ def test_rust_tables_are_well_formed() -> None:
     assert all(menus["X"] == names for menus in classes.values() if "X" in menus)
     paths = _rust_paths("SLOT_DISPATCH_PATHS")
     assert len(set(paths)) == 4 and {kernel.split()[0] for kernel in KERNELS} == set(paths)
-    assert all(path in paths and len(kinds) <= 2 for path, _, kinds, _, _ in cells)
     assert re.search(r'SPARKINFER_SOURCE: &str = "[0-9a-f]{12}"', SLOTS_RS.read_text(encoding="utf-8"))
 
 
@@ -173,7 +163,7 @@ def test_slot_tables_match_the_pinned_sparkinfer() -> None:
     if not slots_py.is_file():
         pytest.skip(f"the pinned SparkInfer tree {source} predates the FITQ 2.0 slot ABI")
     assert "def compile_fitq2_slots(" in slots_py.read_text(encoding="utf-8")
-    names, classes, cells = _rust_tables()
+    names, classes = _rust_tables()
     assert list(ast.literal_eval(_assignment(slots_py, "FITQ2_CODE_LADDER"))) == names
     codes = ast.literal_eval(_assignment(source / W4A16 / "fitq2_routed_a8_decode.py", "A8R_CODES"))
     generic = ast.literal_eval(_assignment(source / W4A16 / "fitq2_slots_a16_decode.py", "A16G_MARKERS"))
@@ -188,7 +178,6 @@ def test_slot_tables_match_the_pinned_sparkinfer() -> None:
             # verify X matches the full code ladder while holding every engine-bound class exact.
             assert pinned_lists.pop("X") == names
         assert pinned_lists == classes[kernel], kernel
-    assert set(ast.literal_eval(_assignment(slots_py, "FITQ2_SLOTS_FASTER_CELLS"))) == cells
     assert ast.literal_eval(_assignment(slots_py, "SLOT_DISPATCH_PATHS")) == _rust_paths("SLOT_DISPATCH_PATHS")
     # Every path this engine binds has a slot kernel in the pinned tree (the pin may hold more).
     kernels = {ast.literal_eval(key) for key in _assignment(slots_py, "_DISPATCH_KINDS").keys}

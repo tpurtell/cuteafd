@@ -10,17 +10,17 @@
 //! `bits` and so its name are the INT8 decode's ([`SlotClass::menu`]). Class X (fq5p5) has no INT8 decode and
 //! no C6 program: its packages are named by the 16-bit decode's menu.
 //!
-//! The code ladder, the class menus and the default dispatch mirror SparkInfer
-//! (`b12x/moe/_shared/kernels/w4a16/fitq2_slots.py`: `FITQ2_CODE_LADDER`, `SLOT_DISPATCH_PATHS`,
-//! `FITQ2_SLOTS_FASTER_CELLS`, `fitq2_slots_dispatch`; `fitq2_slots_{a8_decode,c6_decode,a16_decode,ws_a8,ws_a16}.py`:
-//! the `*_CLASSES`), mirrored from [`SPARKINFER_SOURCE`]. The exporter records every class binary's
+//! The code ladder and the class menus mirror SparkInfer
+//! (`b12x/moe/_shared/kernels/w4a16/fitq2_slots.py`: `FITQ2_CODE_LADDER`, `SLOT_DISPATCH_PATHS`;
+//! `fitq2_slots_{a8_decode,c6_decode,a16_decode,ws_a8,ws_a16}.py`: the `*_CLASSES`), mirrored from
+//! [`SPARKINFER_SOURCE`]. The exporter records every class binary's
 //! menu and bitmask, the loader checks them against these tables, and
 //! `scripts/tests/test_fitq2_slots_mirror.py` pins them to the pinned SparkInfer source.
 use crate::formats::exl3_storage::{
     FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3,
     FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5, FITQ_Q4K6,
 };
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 
 /// The SparkInfer commit these tables were copied from (#1053 tickets (b) to (f), old programs by default; #1160, #1193).
 pub const SPARKINFER_SOURCE: &str = "367687c27fa5";
@@ -315,80 +315,8 @@ impl SlotClass {
     }
 }
 
-/// `SLOT_DISPATCH_PATHS`: the routed paths the dispatch policy covers.
+/// `SLOT_DISPATCH_PATHS`: the routed paths of the slot programs.
 pub const SLOT_DISPATCH_PATHS: [&str; 4] = ["a8_decode", "a16_decode", "a8_prefill", "a16_prefill"];
-
-/// The program of one routed layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-pub enum SlotProgram {
-    /// The slot class binary.
-    General,
-    /// The existing one-code program.
-    Flat,
-    /// The existing two-code program.
-    Paired,
-}
-
-/// A one- or two-code cell measured more than 2% faster on the slot kernel than on its old
-/// program, in the main run and in the placement-swapped run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FasterCell {
-    pub path: &'static str,
-    /// `[12, 0]` RTX PRO 6000, `[12, 1]` GB10.
-    pub compute: [i32; 2],
-    /// The layer's code kinds in ladder order.
-    pub kinds: &'static [&'static str],
-    pub hidden: usize,
-    pub intermediate: usize,
-    pub capacity: usize,
-}
-
-/// `FITQ2_SLOTS_FASTER_CELLS`: no cell is confirmed so far (#1053 (b)).
-pub const FITQ2_SLOTS_FASTER_CELLS: [FasterCell; 0] = [];
-
-/// `fitq2_slots_dispatch`: the default program of one routed layer on `path`. TJ Ask #336 lets the
-/// slot kernel replace the old programs directly only if it is never slower, which is not
-/// established, so one code runs the flat program and two codes the paired one unless
-/// [`FITQ2_SLOTS_FASTER_CELLS`] holds the cell. The slot kernel serves layers of 3 or 4 codes and
-/// every layer of a slot-class package (`slot_package`), which binds slot programs only.
-pub fn default_program(
-    path: &str,
-    compute: [i32; 2],
-    markers: &[usize],
-    hidden: usize,
-    intermediate: usize,
-    capacity: usize,
-    slot_package: bool,
-) -> Result<SlotProgram> {
-    ensure!(SLOT_DISPATCH_PATHS.contains(&path), "unknown FITQ 2.0 routed path {path:?}");
-    let mut indices = markers.iter().map(|&marker| ladder_index(marker)
-        .with_context(|| format!("{marker} is not a canonical FITQ 2.0 routed marker")))
-        .collect::<Result<Vec<_>>>()?;
-    indices.sort_unstable();
-    indices.dedup();
-    let kinds: Vec<&str> = indices.iter().map(|&index| FITQ2_CODE_LADDER[index].0).collect();
-    let old = match kinds.len() {
-        1 => SlotProgram::Flat,
-        2 => SlotProgram::Paired,
-        3..=SLOT_COUNT => SlotProgram::General,
-        _ => bail!("a FITQ 2.0 slot layer holds 1..={SLOT_COUNT} distinct codes, got {markers:?}"),
-    };
-    // Refuses codes without a body on this path.
-    let kernel = SlotKernel::ALL.into_iter().rev().find(|kernel| kernel.path() == path).expect("every path has a kernel");
-    let widest = SlotClass::ALL.into_iter().rev().find(|&class| kernel.serves(class)).expect("every kernel has a class");
-    for &index in &indices {
-        let (kind, code) = FITQ2_CODE_LADDER[index];
-        ensure!(kernel.menu(widest).contains(&code), "FITQ 2.0 code {kind} has no routed {path} slot body");
-    }
-    // The flat and the paired programs refuse fq5p5 (`FITQ_SLOT_ONLY_KEYS`), and those of the INT8 decode fq5 too
-    // (`_SLOT_ONLY_KINDS`).
-    let slot_only = |code: &usize| *code == FITQ_Q3K5P5 || *code == FITQ_Q3K5 && path == "a8_decode";
-    let old = if markers.iter().any(slot_only) { SlotProgram::General } else { old };
-    let faster = FITQ2_SLOTS_FASTER_CELLS.iter().any(|cell| cell.path == path && cell.compute == compute
-        && cell.kinds == kinds.as_slice()
-        && (cell.hidden, cell.intermediate, cell.capacity) == (hidden, intermediate, capacity));
-    Ok(if slot_package || faster { SlotProgram::General } else { old })
-}
 
 #[cfg(test)]
 mod tests {
@@ -487,52 +415,5 @@ mod tests {
             }
         }
         Ok(())
-    }
-
-    #[test]
-    fn default_dispatch_keeps_the_old_programs_for_one_and_two_codes() -> Result<()> {
-        let codes = SlotClass::H.menu();
-        for path in SLOT_DISPATCH_PATHS {
-            for compute in [[12, 0], [12, 1]] {
-                for (hidden, intermediate) in [(2048, 512), (4096, 1024), (4096, 2048)] {
-                    for capacity in [1, 8, 16, 64, 256, 4096] {
-                        let program = |markers: &[usize], slot_package| default_program(path, compute, markers,
-                            hidden, intermediate, capacity, slot_package);
-                        for (i, &a) in codes.iter().enumerate() {
-                            assert_eq!(program(&[a], false)?, SlotProgram::Flat);
-                            for &b in &codes[i + 1..] {
-                                assert_eq!(program(&[b, a, b], false)?, SlotProgram::Paired);
-                            }
-                        }
-                        let four = [FITQ_FQ0P5, FITQ_FQ1P25, FITQ_FQ2, FITQ_FQ3];
-                        assert_eq!(program(&four[..3], false)?, SlotProgram::General);
-                        assert_eq!(program(&four, false)?, SlotProgram::General);
-                        // The old programs have no fq5p5, and on the INT8 decode no fq5.
-                        for markers in [&[FITQ_Q3K5P5][..], &[4, FITQ_Q3K5P5]] {
-                            assert_eq!(program(markers, false)?, SlotProgram::General);
-                        }
-                        for (markers, old) in [(&[FITQ_Q3K5][..], SlotProgram::Flat), (&[4, FITQ_Q3K5], SlotProgram::Paired)] {
-                            assert_eq!(program(markers, false)?, if path == "a8_decode" { SlotProgram::General } else { old });
-                        }
-                        // A slot-class package binds slot programs for every layer.
-                        for count in 1..=four.len() {
-                            assert_eq!(program(&four[..count], true)?, SlotProgram::General);
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn default_dispatch_refuses_paths_codes_and_layers_it_cannot_serve() {
-        let error = |path, markers: &[usize]| format!("{:#}",
-            default_program(path, [12, 0], markers, 2048, 512, 8, false).unwrap_err());
-        assert!(error("a8d", &[FITQ_FQ2]).contains("unknown FITQ 2.0 routed path"));
-        assert!(error("a8_decode", &[2]).contains("not a canonical FITQ 2.0 routed marker"));
-        for markers in [&[][..], &[FITQ_FQ1, FITQ_FQ1P25, FITQ_FQ1P5, FITQ_FQ2, FITQ_FQ3]] {
-            assert!(error("a8_decode", markers).contains("distinct codes"));
-        }
     }
 }

@@ -1,4 +1,4 @@
-//! Exact-row dense INT8 decode shared by the target and the independent NextN lane.
+//! Exact-row dense INT8 decode of the target.
 pub(crate) use crate::shared::dense_trellis::a8_pairs::{Stacks, launch};
 use crate::shared::dense_trellis::{CoreWeights, Projection, codebook};
 use anyhow::{Context, Result, ensure};

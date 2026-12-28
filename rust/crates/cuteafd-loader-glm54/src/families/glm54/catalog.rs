@@ -9,7 +9,7 @@ use cuteafd_loader_io::formats::exl3_storage::fitq_dense_code;
 use cuteafd_loader_io::formats::fitq2::{Manifest, Record};
 use cuteafd_loader_io::media::vision_contracts::glm::GLM54;
 use cuteafd_loader_placement::formats::fitq2::{
-    dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice, Fitq2RoutedPrograms,
+    dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice, SlotPrograms, fitq2_routed_programs_of,
 };
 use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -329,14 +329,14 @@ impl Catalog {
             |stem| core_split(stem, attention).map(|split| if ranks == 1 { CoreSplit::Whole } else { split }))
     }
 
-    /// The slot programs that decode every expert. `Fitq2RoutedPrograms::for_family` says whether they are exported.
-    pub fn routed_programs(&self, view: &CheckpointView) -> Result<Fitq2RoutedPrograms> {
+    /// The slot programs that decode every expert. `SlotClass::check_family` says whether they are exported.
+    pub fn routed_programs(&self, view: &CheckpointView) -> Result<SlotPrograms> {
         let codes = fitq2_layer_codes(view)?;
-        Fitq2RoutedPrograms::slots(codes.iter().map(|(layer, codes)| (layer.clone(), codes)), true)
+        fitq2_routed_programs_of(&codes, true)
     }
 }
 
-/// The prefix of a layer's experts, as `plan_routed_layer_staging_abi` takes it.
+/// The prefix of a layer's experts, as `plan_routed_layer_staging_ep` takes it.
 pub fn routed_prefix(layer: usize) -> String {
     format!("{LAYERS}{layer}.mlp")
 }

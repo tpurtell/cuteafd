@@ -213,7 +213,7 @@ fn a_package_with_one_expert_code_opens() -> Result<()> {
     let view = CheckpointView::select(dir.path(), CoreView::Original)?;
     let catalog = Catalog::open(&view)?;
     let routed = catalog.routed_programs(&view)?;
-    assert!(matches!(routed, Fitq2RoutedPrograms::Slots(slots) if slots.class.name() == "M"));
+    assert_eq!(routed.class.name(), "M");
     let programs = testing::write_programs(dir.path(), routed, &[1], &[2]);
     let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { sparks: 2, ..launch(&programs) })?;
     assert!(bank.sparks_installed);

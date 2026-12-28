@@ -281,9 +281,8 @@ pub struct V41Exl3Manifest {
     /// their own package family (e.g. DeepSeek-V4.1 dSpark `[3, 4]` beside backbone
     /// `[25, 3]`). `None` means draft layers share `decoder_tiers`.
     pub draft_decoder_tiers: Option<Vec<usize>>,
-    /// The routed layout FITQ 2.0 backbone layers bind (#1053): `Slots` stages each layer's own
-    /// codes over one expert stride (`decoder_tiers` is then the slot class menu its exports
-    /// record).
+    /// The routed layout of the backbone layers: `Slots` for FITQ 2.0, which stages each layer's own codes over
+    /// one expert stride (`decoder_tiers` is then the slot class menu its exports record).
     pub fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
     /// The same for the draft/MTP layers, whose codes are their own (`draft_decoder_tiers`).
     pub draft_fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
@@ -339,68 +338,8 @@ impl V41Exl3Manifest {
     }
 }
 
-/// Canonical exported decoder pair for a uniform single-tier FITQ checkpoint.
-/// Established uniform codes retain `[2020, 2030]` and `[4, 1046]`; flat half steps
-/// (`2.5`, `3.5`, `4.5`, `5`) map to one exported FITQ 2.0 pair with an empty second tier.
-const FITQ_UNIFORM_PAIRS: &[(usize, [usize; 2])] = {
-    use cuteafd_loader_io::formats::exl3_storage::{
-        FITQ_FQ2, FITQ_FQ3, FITQ_FQ_TIERS, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K4P5, FITQ_Q3K5,
-        FITQ_Q4K6, FITQ_SPLIT_TIERS,
-    };
-    &[
-        (FITQ_FQ2, FITQ_FQ_TIERS),
-        (FITQ_FQ3, FITQ_FQ_TIERS),
-        (4, FITQ_SPLIT_TIERS),
-        (FITQ_Q4K6, FITQ_SPLIT_TIERS),
-        (FITQ_Q3K2P5, [FITQ_Q3K2P5, FITQ_FQ3]),
-        (FITQ_Q2K3P5, [FITQ_Q2K3P5, 4]),
-        (FITQ_Q3K4P5, [4, FITQ_Q3K4P5]),
-        (FITQ_Q3K5, [4, FITQ_Q3K5]),
-    ]
-};
-
-/// Decode the union of routed projection keys, never their numeric sort order.
-/// Uniform checkpoints map each established or half-step code to its canonical
-/// exported decoder pair with an empty second tier.
-pub fn fitq_decoder_pair(keys: &BTreeSet<usize>, book: cuteafd_loader_io::Exl3Codebook) -> Result<[usize; 2]> {
-    let pair = match keys.len() {
-        1 => {
-            let key = *keys.first().expect("nonempty FITQ routed marker set");
-            FITQ_UNIFORM_PAIRS
-                .iter()
-                .find_map(|&(code, pair)| (code == key).then_some(pair))
-                .with_context(|| format!(
-                    "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"
-                ))?
-        }
-        2 => {
-            let mut candidates = cuteafd_ffi::FITQ_ROUTED_PAIRS
-                .iter()
-                .copied()
-                .filter(|pair| keys.iter().all(|key| pair.contains(key)));
-            let pair = candidates.next().with_context(|| format!(
-                "unsupported or ambiguous FITQ routed marker set {keys:?}: expected one exported decoder pair"
-            ))?;
-            ensure!(candidates.next().is_none(), "ambiguous FITQ routed marker set {keys:?}");
-            pair
-        }
-        0 => anyhow::bail!("empty FITQ routed marker set: expected one exported decoder pair"),
-        codes => anyhow::bail!(
-            "FITQ routed marker set {keys:?} uses {codes} codes ({}): exported decoder programs carry \
-             2 tiers, and 3+ codes per layer need the #1053 slot kernels",
-            keys.iter().map(|&key| cuteafd_loader_io::formats::exl3_storage::bits_tag(key))
-                .collect::<Vec<_>>().join(" + ")
-        ),
-    };
-    ensure!(
-        cuteafd_ffi::FITQ_ROUTED_PAIRS.contains(&pair),
-        "unexported FITQ decoder pair {pair:?}"
-    );
-    ensure!(book.is_fitq(),
-        "FITQ 2.0 decoder pair {pair:?} requires FP32 row scales");
-    Ok(pair)
-}
-
+/// The two decoder tiers of MCG or MUL1 routed projections. FITQ 2.0 layers bind slot programs, whose tiers are
+/// each layer's own codes (`formats::fitq2`).
 pub fn decoder_family(
     projections: &BTreeMap<String, V41Exl3Projection>,
 ) -> Result<Vec<usize>> {
@@ -408,12 +347,7 @@ pub fn decoder_family(
         bits_tag, Exl3Codebook, EXL3_K2P5, MUL1_K2P5_TIERS,
     };
     let mut bits: BTreeSet<_> = projections.values().map(|p| p.bits).collect();
-    if fitq_projections(projections) {
-        let book = projections.values().next().context("missing FITQ projections")?.codebook;
-        ensure!(projections.values().all(|p| p.codebook == book),
-            "mixed FITQ codebooks or row-scale dtypes in one decoder package");
-        return Ok(fitq_decoder_pair(&bits, book)?.to_vec());
-    }
+    ensure!(!projections.values().any(|p| p.codebook.is_fitq()), "FITQ 2.0 routed experts have no decoder pair");
     // ExLlamaV3 half-rate MUL1 K=2.5 (width key 25, 40 int16/tile) decodes in the
     // ordered [25, 3] (k2p53-mul1) package, either uniform K=2.5 (leaving K=3 empty;
     // never synthesizing [25, 26]) or mixed K=2.5 + K=3. Never conflate with FITQ;
@@ -454,37 +388,14 @@ pub fn decoder_family(
     Ok(bits.into_iter().collect())
 }
 
-fn fitq_projections(projections: &BTreeMap<String, V41Exl3Projection>) -> bool {
-    projections.values().any(|p| p.codebook.is_fitq())
-}
-
 /// The checkpoint's decoder tiers, or the first tier pair of `preferred` (the pairs the family's
 /// packages ship, in order: `[a, a + 1, b, b + 1, ..]`) that covers every projection's bits. So the
 /// choice follows the checkpoint's stored widths: Qwen4 MoE prefers `[2, 3, 4, 5]`, putting a
-/// uniform K3 on k23 and a uniform K5 on k45. FITQ can use an explicitly
-/// exported pair, otherwise the marker union selects its pair. MUL1 K=2.5 always uses [25, 3].
+/// uniform K3 on k23 and a uniform K5 on k45. MUL1 K=2.5 always uses [25, 3].
 pub fn decoder_family_preferring(
     projections: &BTreeMap<String, V41Exl3Projection>,
     preferred: &[usize],
 ) -> Result<Vec<usize>> {
-    if fitq_projections(projections) {
-        let book = projections.values().next().context("missing FITQ projections")?.codebook;
-        ensure!(projections.values().all(|p| p.codebook == book),
-            "mixed FITQ codebooks or row-scale dtypes in one decoder package");
-        // Ordinary EXL3 preferences carry integer widths. A FITQ marker pair
-        // must match the exported ABI in the declared order, even for an empty tier.
-        if preferred.iter().any(|&key| key > 8) {
-            ensure!(preferred.len() % 2 == 0, "incomplete FITQ decoder pair");
-            let mut candidates = cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().filter(|pair|
-                preferred.chunks_exact(2).any(|choice| choice == pair.as_slice())
-                    && projections.values().all(|p| pair.contains(&p.bits)));
-            let selected = candidates.next()
-                .with_context(|| format!("no exported FITQ pair in {preferred:?} covers the routed experts"))?;
-            ensure!(candidates.next().is_none(), "ambiguous FITQ decoder pairs in {preferred:?}");
-            return Ok(selected.to_vec());
-        }
-        return decoder_family(projections);
-    }
     let family = decoder_family(projections)?;
     if projections.values().any(|p| p.bits == cuteafd_loader_io::formats::exl3_storage::EXL3_K2P5) {
         return Ok(family);

@@ -6,7 +6,6 @@ use super::{
     trellis_core::{CoreContract, CoreProjection, CoreSplit, CoreWeightLayout},
 };
 use crate::{
-    families::deepseek_v41::v41_exl3::fitq_decoder_pair,
     plan::checkpoint::CheckpointView,
     serving_capacity::WeightArenaLayout,
 };
@@ -21,8 +20,8 @@ use cuteafd_loader_io::{
             trellis_width, FITQ_Q4K6,
         },
         fitq2::{
-            check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes, is_low_fitq2_marker,
-            is_packed_fitq2_marker, slots::code_kind, tile_word_transform, Kind, Manifest, Record,
+            check_n64_major_geometry, check_slice, fitq2_marker_tile_bytes,
+            slots::code_kind, tile_word_transform, Kind, Manifest, Record,
             TileWordTransform,
         },
     },
@@ -32,6 +31,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
+
+pub use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
 
 /// Package selection and physical requests retained from admission through mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,55 +251,12 @@ impl RoutedWordTransform {
     }
 }
 
-/// Most distinct FITQ 2.0 codes one routed layer may plan (the slot ABI's four slots, #1053).
-pub const FITQ2_MAX_ROUTED_TIERS: usize = 4;
-
-/// Resolve the ordered routed decoder tiers for one layer's set of FITQ 2.0 markers.
+/// How a routed EXL3 residency is laid out for its native programs.
 ///
-/// - One or two standard `fq2..fq6` codes keep the exported `fitq_decoder_pair` rules (including
-///   1-bit-apart spacing and the canonical empty sibling of a flat layer).
-/// - One or two codes including a sub-2-bit low code (`20050..20175`, `#1051`/`#1052`) lift the
-///   1-bit-apart restriction and order ascending by tile bytes; a single low code is the canonical
-///   flat form `[x, x]`.
-/// - Three or four codes (#1053) extend the same ascending tile-byte order. They plan and price,
-///   but no routed kernel decodes them yet: the EXL3 executor refuses such layers at bind.
-pub fn fitq2_routed_tiers(codes: &BTreeSet<usize>) -> Result<Vec<usize>> {
-    ensure!(
-        !codes.is_empty() && codes.len() <= FITQ2_MAX_ROUTED_TIERS,
-        "FITQ 2.0 routed layers support 1 to {FITQ2_MAX_ROUTED_TIERS} distinct codes (got {codes:?})"
-    );
-    let has_low = codes
-        .iter()
-        .any(|&c| u32::try_from(c).is_ok_and(is_low_fitq2_marker));
-    if codes.len() <= 2 && !has_low {
-        return Ok(fitq_decoder_pair(codes, Exl3Codebook::FitqF32)?.to_vec());
-    }
-    let mut ordered = Vec::with_capacity(codes.len());
-    for &c in codes {
-        let marker = u32::try_from(c).context("FITQ 2.0 routed code overflow")?;
-        ensure!(
-            is_packed_fitq2_marker(marker),
-            "unsupported FITQ 2.0 routed code marker {marker}"
-        );
-        let width = fitq2_marker_tile_bytes(marker)
-            .with_context(|| format!("missing tile width for FITQ 2.0 marker {marker}"))?;
-        ordered.push((width, c));
-    }
-    ordered.sort_unstable();
-    Ok(match ordered.as_slice() {
-        [(_, only)] => vec![*only, *only],
-        _ => ordered.into_iter().map(|(_, code)| code).collect(),
-    })
-}
-
-/// How one routed FITQ 2.0 layer is laid out for its native programs (#1053, DESIGN-1053 1.4).
-///
-/// - `Paired`: today's exported pair and flat programs. Tiers are the legacy resolver's pair (a flat
-///   layer keeps its empty sibling), descriptors and rotation tables are strided `E x T`; byte-identical
-///   to every arena before #1053.
-/// - `Slots`: the general kernel's slot ABI. Tiers are the rank's own distinct codes (1..=4, ascending
-///   tile bytes, every slot resident), descriptors `3 x E` and one `E`-row set of rotation tables
-///   (`total_experts = E`, D10).
+/// - `Paired`: the two-tier programs of MCG and MUL1. Descriptors and rotation tables are strided `E x T`.
+/// - `Slots`: the slot ABI, which every FITQ 2.0 layer binds (#1053, #1477). Tiers are the rank's own distinct
+///   codes (1..=4, ascending tile bytes, every slot resident), descriptors `3 x E` and one `E`-row set of rotation
+///   tables (`total_experts = E`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Fitq2RoutedAbi {
@@ -354,75 +312,22 @@ pub fn fitq2_layer_codes(view: &CheckpointView) -> Result<BTreeMap<String, BTree
     Ok(codes)
 }
 
-/// The codes of every backbone (non-MTP) routed matrix, for [`CheckpointView::fitq2_routed_codes`].
-pub(crate) fn routed_codes(view: &CheckpointView) -> Result<BTreeSet<usize>> {
-    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
-    let count = layers(view)?;
-    Ok(manifest.records.iter().filter(|(name, _)| !mtp(name, count) && routed(name)).filter_map(|(_, record)| match record.kind {
-        Kind::Linear { marker, .. } => Some(marker as usize),
-        _ => None,
-    }).collect())
+/// The slot programs of a checkpoint's backbone layers (`gated`: the experts' activation).
+pub fn fitq2_routed_programs(view: &CheckpointView, gated: bool) -> Result<SlotPrograms> {
+    fitq2_routed_programs_of(&fitq2_layer_codes(view)?, gated)
 }
 
-/// The exported pair whose program decodes all of `codes`, if there is one.
-fn exported_pair(codes: &BTreeSet<usize>) -> Option<[usize; 2]> {
-    let tiers = fitq2_routed_tiers(codes).ok()?;
-    cuteafd_ffi::FITQ_ROUTED_PAIRS.iter().copied().find(|pair| pair.as_slice() == tiers.as_slice())
-}
-
-/// The routed ABI a checkpoint's backbone layers bind (DESIGN-1053 1.4), the one rule of every
-/// family: `Paired` when one exported pair decodes all their codes together (each layer then stages
-/// that pair, also when it holds only one of its codes); otherwise `Slots` (3+ codes, or codes no
-/// pair program decodes, such as the low pairs), whose codes must all lie in one slot class.
-pub fn fitq2_routed_abi(view: &CheckpointView) -> Result<Fitq2RoutedAbi> {
-    routed_abi_of(&fitq2_layer_codes(view)?)
-}
-
-fn routed_abi_of(codes: &BTreeMap<String, BTreeSet<usize>>) -> Result<Fitq2RoutedAbi> {
-    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-    if codes.is_empty() {
-        return Ok(Fitq2RoutedAbi::Paired);
+/// The slot programs of these layers (name, routed codes): every layer holds 1..=4 codes, and one slot class
+/// serves all of them. A code no slot kernel decodes (`plain8`) is refused by name, never mapped. The caller
+/// checks its family with [`SlotClass::check_family`].
+pub fn fitq2_routed_programs_of(codes: &BTreeMap<String, BTreeSet<usize>>, gated: bool) -> Result<SlotPrograms> {
+    let mut all = BTreeSet::new();
+    for (layer, codes) in codes {
+        fitq2_slot_tiers(codes).with_context(|| layer.clone())?;
+        all.extend(codes.iter().copied());
     }
-    let all = codes.values().flatten().copied().collect::<BTreeSet<_>>();
-    if exported_pair(&all).is_some() {
-        return Ok(Fitq2RoutedAbi::Paired);
-    }
-    for (prefix, layer) in codes {
-        fitq2_slot_tiers(layer).with_context(|| prefix.clone())?;
-    }
-    SlotClass::for_codes(all)
-        .context("FITQ 2.0 checkpoint needs the slot ABI, but no slot class holds all its routed codes")?;
-    Ok(Fitq2RoutedAbi::Slots)
-}
-
-/// The routed programs of a checkpoint staged by the shared planner ([`plan_routed_staging_abi`],
-/// NemoChonk): the family's exported pair (`pair`) when [`fitq2_routed_abi`] keeps the paired
-/// layout, otherwise the slot programs of its layers' codes (`gated`: the experts' activation).
-pub fn fitq2_shared_routed_programs(
-    view: &CheckpointView,
-    gated: bool,
-    pair: impl FnOnce() -> Result<Vec<usize>>,
-) -> Result<Fitq2RoutedPrograms> {
-    fitq2_routed_programs_of(&fitq2_layer_codes(view)?, gated, pair)
-}
-
-/// [`fitq2_shared_routed_programs`] for the routed codes of each layer.
-pub fn fitq2_routed_programs_of(
-    codes: &BTreeMap<String, BTreeSet<usize>>,
-    gated: bool,
-    pair: impl FnOnce() -> Result<Vec<usize>>,
-) -> Result<Fitq2RoutedPrograms> {
-    match routed_abi_of(codes)? {
-        Fitq2RoutedAbi::Paired => {
-            let tiers = pair()?;
-            let pair = <[usize; 2]>::try_from(tiers.as_slice())
-                .map_err(|_| anyhow::anyhow!("FITQ 2.0 decoder tiers {tiers:?} are not one pair"))?;
-            Ok(Fitq2RoutedPrograms::Paired(pair))
-        }
-        Fitq2RoutedAbi::Slots => {
-            Fitq2RoutedPrograms::slots(codes.iter().map(|(prefix, codes)| (prefix.clone(), codes)), gated)
-        }
-    }
+    ensure!(!all.is_empty(), "FITQ 2.0 checkpoint has no routed codes");
+    SlotPrograms::for_codes(all, gated).context("no FITQ 2.0 slot class holds every routed code")
 }
 
 /// Canonical Option-C `fitq2_routed_layout` manifest tag for `tile_order`.
@@ -466,8 +371,8 @@ pub struct SlotExport {
 }
 
 impl Fitq2SlotsRecord {
-    /// The `fitq2_slots` record of an export manifest, if it names one (absent or null: a paired
-    /// or flat program).
+    /// The `fitq2_slots` record of an export manifest, if it names one (absent or null: a two-tier program of
+    /// another codebook).
     pub fn of(manifest: &serde_json::Value) -> Result<Option<Self>> {
         match manifest.get("fitq2_slots") {
             None | Some(serde_json::Value::Null) => Ok(None),
@@ -518,134 +423,25 @@ impl Fitq2SlotsRecord {
     }
 }
 
-/// The routed programs a FITQ 2.0 checkpoint's backbone layers bind (#1053 (a4)), and so the
-/// routed package a serving family loads.
-///
-/// - `Paired`: one exported pair (or the flat form with its empty sibling) serves every layer on
-///   the legacy paired layout, byte-identical to before #1053.
-/// - `Slots`: the slot-class binaries of the general kernel, the smallest width class serving
-///   every routed code. Each layer stages its own 1..=4 codes (DESIGN-1053 1.4(i)).
-///
-/// [`Self::bits`] is what the package's exports record as `bits` (the pair, or the class's package
-/// menu), and so what names the package (`exl3-<family>-k<tags>-fitq`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fitq2RoutedPrograms {
-    Paired([usize; 2]),
-    Slots(cuteafd_loader_io::formats::fitq2::slots::SlotPrograms),
+/// The routed tiers of one layer on one rank, given the codes of the rank's own experts: those codes in ascending
+/// tile bytes, all of the package's class.
+pub fn slot_layer_tiers(slots: SlotPrograms, local_codes: &BTreeSet<usize>) -> Result<Vec<usize>> {
+    let tiers = fitq2_slot_tiers(local_codes)?;
+    ensure!(tiers.iter().all(|code| slots.class.codes().contains(code)),
+        "FITQ 2.0 routed codes {tiers:?} leave the slot class {} menu", slots.class.name());
+    Ok(tiers)
 }
 
-impl Fitq2RoutedPrograms {
-    /// `Paired(pair)` when the family resolved one exported pair for the checkpoint, otherwise
-    /// the slot programs of its layers' code sets. When neither serves, the error names both.
-    pub fn resolve<'a>(
-        pair: Result<[usize; 2]>,
-        layers: impl IntoIterator<Item = (String, &'a BTreeSet<usize>)>,
-        gated: bool,
-    ) -> Result<Self> {
-        let pair_error = match pair {
-            Ok(pair) => return Ok(Self::Paired(pair)),
-            Err(error) => error,
-        };
-        Self::slots(layers, gated).map_err(|slot_error| {
-            anyhow::anyhow!(
-                "no exported pair program decodes this FITQ 2.0 checkpoint ({pair_error:#}), and the slot ABI \
-                 cannot serve it either: {slot_error:#}"
-            )
-        })
-    }
-
-    /// The slot programs of these layers (name, routed codes): every layer holds 1..=4 codes, and
-    /// one slot class serves all of them. A code no slot kernel decodes (`plain8`) is refused by
-    /// name, never mapped. The caller checks its family with [`Self::for_family`].
-    pub fn slots<'a>(layers: impl IntoIterator<Item = (String, &'a BTreeSet<usize>)>, gated: bool) -> Result<Self> {
-        use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
-        let mut all = BTreeSet::new();
-        for (layer, codes) in layers {
-            fitq2_slot_tiers(codes).with_context(|| layer.clone())?;
-            all.extend(codes.iter().copied());
-        }
-        ensure!(!all.is_empty(), "FITQ 2.0 checkpoint has no routed codes");
-        let slots = SlotPrograms::for_codes(all.iter().copied(), gated)
-            .context("no FITQ 2.0 slot class holds every routed code")?;
-        Ok(Self::Slots(slots))
-    }
-
-    /// These programs, if the family has packages of their slot class
-    /// (`SlotClass::check_family`). Whether a pair is exported is the family's own check.
-    pub fn for_family(self, family: &str) -> Result<Self> {
-        if let Self::Slots(slots) = self {
-            slots.class.check_family(family)?;
-        }
-        Ok(self)
-    }
-
-    pub fn abi(self) -> Fitq2RoutedAbi {
-        match self {
-            Self::Paired(_) => Fitq2RoutedAbi::Paired,
-            Self::Slots(_) => Fitq2RoutedAbi::Slots,
-        }
-    }
-
-    pub fn pair(self) -> Option<[usize; 2]> {
-        match self {
-            Self::Paired(pair) => Some(pair),
-            Self::Slots(_) => None,
-        }
-    }
-
-    /// The `bits` every routed export of the package records, which also name the package.
-    pub fn bits(&self) -> &[usize] {
-        match self {
-            Self::Paired(pair) => pair,
-            Self::Slots(slots) => slots.class.menu(),
-        }
-    }
-
-    /// The programs an RTX lane runs over this package, by row count.
-    pub fn rtx(self, prefill: crate::plan::fitq_prefill::Policy, decode: crate::plan::fitq_prefill::Policy)
-        -> crate::plan::fitq_decode::RoutedPrograms {
-        let c6_decode = matches!(self, Self::Slots(slots) if slots.c6_decode);
-        crate::plan::fitq_decode::RoutedPrograms { prefill, decode, c6_decode }
-    }
-
-    /// The routed tiers of one layer on one rank, given the codes of the rank's own experts: the
-    /// pair on the paired layout, the rank's own codes in ascending tile bytes in the slot ABI.
-    pub fn layer_tiers(&self, local_codes: &BTreeSet<usize>) -> Result<Vec<usize>> {
-        match self {
-            Self::Paired(pair) => {
-                for code in local_codes {
-                    ensure!(pair.contains(code), "FITQ 2.0 routed code {code} is absent from pair {pair:?}");
-                }
-                Ok(pair.to_vec())
-            }
-            Self::Slots(slots) => {
-                let tiers = fitq2_slot_tiers(local_codes)?;
-                ensure!(tiers.iter().all(|code| slots.class.codes().contains(code)),
-                    "FITQ 2.0 routed codes {tiers:?} leave the slot class {} menu", slots.class.name());
-                Ok(tiers)
-            }
-        }
-    }
-
-    /// Check one routed export of a slot package (`v41_exl3.json`) against the runtime's record,
-    /// menu and tile-order rules ([`Fitq2SlotsRecord::export`]), and that its class is this
-    /// package's. Which program a capacity runs is [`RoutedPrograms::check_export`]'s
-    /// (crate::plan::fitq_decode) to check. `None` for a paired package, whose exports are checked
-    /// by their `bits`.
-    pub fn check_slot_export(&self, manifest: &serde_json::Value) -> Result<Option<SlotExport>> {
-        let Self::Slots(slots) = self else {
-            ensure!(Fitq2SlotsRecord::of(manifest)?.is_none(),
-                "a FITQ 2.0 slot-class export cannot serve a checkpoint planned on the paired layout");
-            return Ok(None);
-        };
-        let class = slots.class;
-        let found = Fitq2SlotsRecord::export_of(manifest)?.with_context(|| format!(
-            "FITQ 2.0 slot class {} package export lacks its fitq2_slots record (a paired or flat program \
-             cannot bind slot layers)", class.name()))?;
-        ensure!(found.package == class, "FITQ 2.0 slot export is class {}, but this checkpoint's codes need the class {} \
-            package", found.package.name(), class.name());
-        Ok(Some(found))
-    }
+/// Check one routed export of a slot package (`v41_exl3.json`) against the runtime's record, menu and tile-order
+/// rules ([`Fitq2SlotsRecord::export`]), and that its class is this package's. Which program a capacity runs is
+/// [`RoutedPrograms::check_export`](crate::plan::fitq_decode::RoutedPrograms::check_export)'s to check.
+pub fn check_slot_export(slots: SlotPrograms, manifest: &serde_json::Value) -> Result<SlotExport> {
+    let class = slots.class;
+    let found = Fitq2SlotsRecord::export_of(manifest)?.with_context(|| format!(
+        "FITQ 2.0 slot class {} package export lacks its fitq2_slots record", class.name()))?;
+    ensure!(found.package == class, "FITQ 2.0 slot export is class {}, but this checkpoint's codes need the class {} \
+        package", found.package.name(), class.name());
+    Ok(found)
 }
 
 /// Exact physical byte range of one manifest part inside its shard file.
@@ -1068,9 +864,6 @@ pub struct RoutedLayerStaging {
     pub layer_prefix: String,
     /// True when planned for an SM121 Spark worker rank, false when planned for an SM120 RTX rank.
     pub spark: bool,
-    /// The routed ABI this layout binds (`Paired` serializes as before #1053).
-    #[serde(skip_serializing_if = "Fitq2RoutedAbi::is_paired")]
-    pub abi: Fitq2RoutedAbi,
     pub world: usize,
     pub rank: usize,
     pub experts: usize,
@@ -1272,34 +1065,6 @@ pub fn plan_routed_layer_staging_ep(
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<RoutedLayerStaging> {
-    plan_routed_layer_staging_abi(
-        view,
-        layer_prefix,
-        world,
-        rank,
-        ep_groups,
-        ep_rank,
-        spark,
-        a8,
-        tile_order,
-        Fitq2RoutedAbi::Paired,
-    )
-}
-
-/// [`plan_routed_layer_staging_ep`] for a routed ABI ([`fitq2_routed_abi`]).
-#[allow(clippy::too_many_arguments)]
-pub fn plan_routed_layer_staging_abi(
-    view: &CheckpointView,
-    layer_prefix: &str,
-    world: usize,
-    rank: usize,
-    ep_groups: usize,
-    ep_rank: usize,
-    spark: bool,
-    a8: bool,
-    tile_order: ExpertTileOrder,
-    abi: Fitq2RoutedAbi,
-) -> Result<RoutedLayerStaging> {
     plan_routed_layer_staging_inner(
         view,
         layer_prefix,
@@ -1310,7 +1075,6 @@ pub fn plan_routed_layer_staging_abi(
         spark,
         a8,
         tile_order,
-        abi,
         None,
     )
 }
@@ -1363,7 +1127,6 @@ pub fn plan_partial_routed_layer_staging(
         false,
         a8,
         tile_order,
-        Fitq2RoutedAbi::Slots,
         Some(resident_experts),
     )
 }
@@ -1434,7 +1197,6 @@ fn plan_routed_layer_staging_inner(
     spark: bool,
     a8: bool,
     tile_order: ExpertTileOrder,
-    abi: Fitq2RoutedAbi,
     resident_subset: Option<&[usize]>,
 ) -> Result<RoutedLayerStaging> {
     ensure!(
@@ -1470,14 +1232,10 @@ fn plan_routed_layer_staging_inner(
         down: Option<(&'a str, &'a Record)>,
     }
     let mut by_expert = BTreeMap::<usize, ExpertRaw<'_>>::new();
-    let mut codes_seen = BTreeSet::<usize>::new();
 
     // The records are sorted by name, so a layer's own lie together.
     for (name, r) in manifest.records.range(prefix_with_sep.clone()..).take_while(|(name, _)| name.starts_with(&prefix_with_sep)) {
-        let Kind::Linear { marker, .. } = &r.kind else {
-            continue;
-        };
-        if (!allow_mtp && mtp(name, count)) || !routed(name) {
+        if !matches!(r.kind, Kind::Linear { .. }) || (!allow_mtp && mtp(name, count)) || !routed(name) {
             continue;
         }
         let tail = &name[prefix_with_sep.len()..];
@@ -1492,7 +1250,6 @@ fn plan_routed_layer_staging_inner(
             r.parts.contains_key("streams"),
             "{name}: routed FITQ 2.0 requires packed streams"
         );
-        codes_seen.insert(*marker as usize);
         let entry = by_expert.entry(expert).or_insert(ExpertRaw {
             gate: None,
             gate_is_w1: false,
@@ -1542,8 +1299,8 @@ fn plan_routed_layer_staging_inner(
     let partial_set: Option<BTreeSet<usize>> = match resident_subset {
         Some(selected) => {
             ensure!(
-                abi == Fitq2RoutedAbi::Slots && ep_groups == 1 && !spark,
-                "{layer_prefix}: partial-residency staging requires coordinator EP1 slot ABI"
+                ep_groups == 1 && !spark,
+                "{layer_prefix}: partial-residency staging is for a coordinator's EP1 layer"
             );
             ensure!(
                 selected.iter().all(|&e| e < experts),
@@ -1665,21 +1422,9 @@ fn plan_routed_layer_staging_inner(
             }
         }
     }
-    // Paired backbone layers stage the checkpoint's one pair on every EP rank, or their own pair in a
-    // checkpoint that has no common one; a slot layer binds only the codes this rank's experts use, so
-    // every resident slot holds at least one projection.
-    let tiers_markers = match abi {
-        Fitq2RoutedAbi::Paired => {
-            let pair = if allow_mtp { None } else { exported_pair(view.fitq2_routed_codes()?) };
-            pair.map_or_else(|| fitq2_routed_tiers(&codes_seen), |pair| Ok(pair.to_vec()))?
-        }
-        Fitq2RoutedAbi::Slots => fitq2_slot_tiers(&local_codes)?,
-    };
-    // Descriptor and rotation copies: E x T on the legacy path, one E-row set in the slot ABI.
-    let copies = match abi {
-        Fitq2RoutedAbi::Paired => tiers_markers.len(),
-        Fitq2RoutedAbi::Slots => 1,
-    };
+    // A slot layer binds only the codes this rank's experts use, so every resident slot holds at least one
+    // projection. Descriptors and rotation tables are one E-row set.
+    let tiers_markers = fitq2_slot_tiers(&local_codes)?;
 
     let gated = expected_gated.unwrap();
     let (hidden, global_intermediate) = expected_dims.unwrap();
@@ -1693,9 +1438,8 @@ fn plan_routed_layer_staging_inner(
     check_slice(hidden, local_intermediate)?;
 
     let kinds_len = if gated { 3 } else { 2 };
-    let stride = experts * copies;
     let descriptor_bits = if experts <= 512 { 9 } else { 10 };
-    let mut descriptor_map = vec![-1i32; 3 * stride];
+    let mut descriptor_map = vec![-1i32; 3 * experts];
     let mut counts = vec![[0usize; 3]; tiers_markers.len()];
     let mut locals = vec![[0usize; 3]; experts];
     let init_tier = if is_partial { u8::MAX } else { 0u8 };
@@ -1713,7 +1457,7 @@ fn plan_routed_layer_staging_inner(
         tiers_markers
             .iter()
             .position(|&t| t == marker as usize)
-            .with_context(|| format!("{layer_prefix}: code marker {marker} absent from pair"))
+            .with_context(|| format!("{layer_prefix}: code marker {marker} absent from the layer's slots"))
     };
 
     for (expert, fc1, down) in &parsed_experts {
@@ -1740,7 +1484,7 @@ fn plan_routed_layer_staging_inner(
                 "{layer_prefix}: expert descriptor slot overflow"
             );
             locals[*expert][slot] = local;
-            descriptor_map[slot * stride + *expert] = ((tier << descriptor_bits) | local) as i32;
+            descriptor_map[slot * experts + *expert] = ((tier << descriptor_bits) | local) as i32;
             counts[tier][slot] += 1;
             Ok(())
         };
@@ -1854,10 +1598,10 @@ fn plan_routed_layer_staging_inner(
     }
 
     // Rotation sign buffers (F16 +-1.0): one copy per tier on the legacy path, one in the slot ABI.
-    let gate_suh_bytes = if gated { stride * hidden * 2 } else { 0 };
-    let up_suh_bytes = stride * hidden * 2;
-    let down_svh_bytes = stride * hidden * 2;
-    let inter_rot_bytes = stride * local_intermediate * kinds_len * 2;
+    let gate_suh_bytes = if gated { experts * hidden * 2 } else { 0 };
+    let up_suh_bytes = experts * hidden * 2;
+    let down_svh_bytes = experts * hidden * 2;
+    let inter_rot_bytes = experts * local_intermediate * kinds_len * 2;
     if gated {
         arena_regions.push(("gate_suh".into(), gate_suh_bytes));
     }
@@ -1930,17 +1674,8 @@ fn plan_routed_layer_staging_inner(
         let srow_offset = tier.srow_header_bytes + tier_slot * row_scales_bytes;
 
         let make_rot_dests = |is_hidden: bool, buf_name: &str, bytes: usize| -> Vec<(String, usize)> {
-            (0..copies)
-                .map(|copy| {
-                    let global = copy * experts + expert;
-                    let off = if is_hidden {
-                        global * bytes
-                    } else {
-                        (global * kinds_len + slot_idx) * bytes
-                    };
-                    (buf_name.to_owned(), off)
-                })
-                .collect()
+            let off = if is_hidden { expert * bytes } else { (expert * kinds_len + slot_idx) * bytes };
+            vec![(buf_name.to_owned(), off)]
         };
 
         let (in_signs_destinations, out_signs_destinations) = match kind {
@@ -2126,7 +1861,6 @@ fn plan_routed_layer_staging_inner(
     let plan = RoutedLayerStaging {
         layer_prefix: layer_prefix.to_owned(),
         spark,
-        abi,
         world,
         rank,
         experts,
@@ -2169,19 +1903,6 @@ pub fn plan_routed_staging(
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<BTreeMap<String, RoutedLayerStaging>> {
-    plan_routed_staging_abi(view, world, rank, spark, a8, tile_order, Fitq2RoutedAbi::Paired)
-}
-
-/// [`plan_routed_staging`] for a routed ABI ([`fitq2_routed_abi`]).
-pub fn plan_routed_staging_abi(
-    view: &CheckpointView,
-    world: usize,
-    rank: usize,
-    spark: bool,
-    a8: bool,
-    tile_order: ExpertTileOrder,
-    abi: Fitq2RoutedAbi,
-) -> Result<BTreeMap<String, RoutedLayerStaging>> {
     let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
     let count = layers(view)?;
     let mut layer_prefixes = BTreeSet::<String>::new();
@@ -2196,18 +1917,7 @@ pub fn plan_routed_staging_abi(
     }
     let mut out = BTreeMap::new();
     for layer_prefix in layer_prefixes {
-        let staged = plan_routed_layer_staging_abi(
-            view,
-            &layer_prefix,
-            world,
-            rank,
-            1,
-            0,
-            spark,
-            a8,
-            tile_order,
-            abi,
-        )?;
+        let staged = plan_routed_layer_staging(view, &layer_prefix, world, rank, spark, a8, tile_order)?;
         out.insert(layer_prefix, staged);
     }
     Ok(out)
@@ -2248,8 +1958,8 @@ pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<u
     let kinds_len = if plan.gated { 3 } else { 2 };
     let expected_resident = if let Some(ref selected) = plan.resident_experts {
         ensure!(
-            plan.abi == Fitq2RoutedAbi::Slots && !plan.spark,
-            "{}: partial-residency FITQ 2.0 plan requires coordinator slot ABI",
+            !plan.spark,
+            "{}: a partial-residency FITQ 2.0 plan is a coordinator's",
             plan.layer_prefix
         );
         ensure!(
@@ -2918,9 +2628,10 @@ fn inspect(
     for layer in result.values_mut() {
         layer.codes.sort_by_key(|k| trellis_width(*k));
     }
-    if let Some(error) = result.values().find_map(|layer| fitq2_routed_tiers(&layer.codes.iter().copied().collect()).err()) {
-        // No pair program runs one of the layers. The slot programs run any codes of their class together.
-        if !matches!(fitq2_routed_abi(view), Ok(Fitq2RoutedAbi::Slots)) { return Err(error); }
+    // The slot programs run any codes of their class together.
+    if !result.is_empty() {
+        let codes = result.iter().map(|(layer, found)| (layer.clone(), found.codes.iter().copied().collect())).collect();
+        fitq2_routed_programs_of(&codes, true)?;
     }
     members.sort_unstable_by_key(|(shard, p, _)| (*shard, p.byte_offset));
     for (shard, part, code) in members {
@@ -2936,7 +2647,6 @@ mod tests {
     use crate::plan::checkpoint::{Checkpoint, CoreView};
     use cuteafd_loader_io::formats::{
         dense_trellis::TrellisSide,
-        exl3_storage::FITQ_SPLIT_TIERS,
         fitq2::{fixture::generate, MANIFEST},
     };
     use serde_json::Value;
@@ -3100,10 +2810,6 @@ mod tests {
         assert!(routed_plan(&view, 1, false, true).is_err());
         assert!(routed_plan(&view, 3, true, false).is_err());
         let checkpoint = Checkpoint::inventory_view(&view)?;
-        assert_eq!(
-            crate::plan::experts_core::checkpoint_fitq_pair(&checkpoint)?,
-            Some(FITQ_SPLIT_TIERS)
-        );
         assert_eq!(
             crate::formats::exl3_classify::classify_routed_exl3_codebook(
                 &checkpoint,
@@ -3302,48 +3008,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn low_code_routed_pairs_lift_one_bit_rule_while_standard_pairs_stay_strict() -> Result<()> {
-        use cuteafd_loader_io::formats::{
-            exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q3K2P5, FITQ_Q4K6},
-            fitq2::{
-                FITQ2_FQ0P5_MARKER, FITQ2_FQ0P75_MARKER, FITQ2_FQ1P25_MARKER, FITQ2_FQ1P5_MARKER,
-                FITQ2_FQ1P75_MARKER, FITQ2_FQ1_MARKER,
-            },
-        };
-        // All 8 fixed duel pairs from DESIGN-lowbit.md §6 plus low+fq6.
-        for (lo, hi) in [
-            (FITQ2_FQ0P5_MARKER as usize, FITQ_FQ2),
-            (FITQ2_FQ0P75_MARKER as usize, FITQ_FQ3),
-            (FITQ2_FQ1_MARKER as usize, FITQ_Q3K2P5),
-            (FITQ2_FQ1P25_MARKER as usize, FITQ_FQ3),
-            (FITQ2_FQ1P5_MARKER as usize, FITQ_FQ2),
-            (FITQ2_FQ1P75_MARKER as usize, FITQ_FQ2),
-            (FITQ2_FQ1P75_MARKER as usize, FITQ_Q3K2P5),
-            (FITQ2_FQ1P5_MARKER as usize, 4),
-            (FITQ2_FQ0P5_MARKER as usize, FITQ_Q4K6),
-        ] {
-            let set = BTreeSet::from([hi, lo]);
-            assert_eq!(fitq2_routed_tiers(&set)?, [lo, hi]);
-            assert_eq!(
-                RoutedWordTransform::from_marker(lo as u32)?,
-                RoutedWordTransform::Planar
-            );
-        }
-        // Single low code resolves to the canonical flat form.
-        assert_eq!(
-            fitq2_routed_tiers(&BTreeSet::from([FITQ2_FQ1P25_MARKER as usize]))?,
-            [FITQ2_FQ1P25_MARKER as usize, FITQ2_FQ1P25_MARKER as usize]
-        );
-        // Unsupported non-low wide gap (fq2 + fq4) still refuses; standard pairs and flats keep
-        // their exported decoder pair exactly.
-        assert!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ2, 4])).is_err());
-        assert_eq!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ3, FITQ_FQ2]))?, [FITQ_FQ2, FITQ_FQ3]);
-        assert_eq!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ2]))?, [FITQ_FQ2, FITQ_FQ3]);
-        assert_eq!(fitq2_routed_tiers(&BTreeSet::from([FITQ_Q4K6, 4]))?, [4, FITQ_Q4K6]);
-        Ok(())
-    }
-
     /// #1053: three and four codes per layer plan in ascending tile bytes (run 2's
     /// fq1p25 + fq1p75 + fq2; the design's T4 and T5 sets); five codes, plain8 and unknown markers refuse.
     #[test]
@@ -3352,7 +3016,7 @@ mod tests {
             FITQ_FQ0P5, FITQ_FQ0P75, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5,
             FITQ_Q4K6,
         };
-        let tiers = |codes: &[usize]| fitq2_routed_tiers(&codes.iter().copied().collect());
+        let tiers = |codes: &[usize]| fitq2_slot_tiers(&codes.iter().copied().collect());
         assert_eq!(tiers(&[FITQ_FQ2, FITQ_FQ1P75, FITQ_FQ1P25])?, [FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2]);
         assert_eq!(tiers(&[4, FITQ_FQ2, FITQ_FQ0P75])?, [FITQ_FQ0P75, FITQ_FQ2, 4]);
         assert_eq!(tiers(&[FITQ_FQ3, FITQ_FQ2, FITQ_FQ1P25, FITQ_FQ0P5])?,
@@ -3438,7 +3102,7 @@ mod tests {
             assert_eq!(l0.matrix_bytes, spark_slices["layers.0"]);
             l0.verify_accounting()?;
 
-            // EP2 x TP2 partitions the 2 experts across 2 EP groups while keeping the layer's canonical pair.
+            // EP2 x TP2 partitions the 2 experts across 2 EP groups, each with the code of its own expert.
             let ep0 = plan_routed_layer_staging_ep(
                 &view,
                 "layers.0",
@@ -3463,8 +3127,8 @@ mod tests {
             )?;
             assert!(ep0.spark && ep1.spark);
             assert_eq!((ep0.experts, ep1.experts), (1, 1));
-            assert_eq!((ep0.tiers[0].marker, ep0.tiers[1].marker), (FITQ_Q3K2P5 as u32, FITQ_Q2K3P5 as u32));
-            assert_eq!((ep1.tiers[0].marker, ep1.tiers[1].marker), (FITQ_Q3K2P5 as u32, FITQ_Q2K3P5 as u32));
+            let markers = |plan: &RoutedLayerStaging| plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>();
+            assert_eq!((markers(&ep0), markers(&ep1)), (vec![FITQ_Q3K2P5], vec![FITQ_Q2K3P5]));
             assert!(ep0.projections.iter().all(|p| p.record_name.contains(".experts.0.")));
             assert!(ep1.projections.iter().all(|p| p.record_name.contains(".experts.1.")));
             ep0.verify_accounting()?;
@@ -3513,131 +3177,27 @@ mod tests {
         Ok(())
     }
 
-    /// The legacy paired layout's plans, exactly as serialized before #1053 (a3): pair, flat
-    /// (empty sibling) and EP-split layers at TP1/TP2. The digest was taken from origin/dev
-    /// 1b4d88fe3b's planner; any change to a paired arena, descriptor, rotation copy or staging
-    /// recipe changes it.
-    fn legacy_paired_plan_digest() -> Result<String> {
-        use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
-        use sha2::{Digest, Sha256};
-        let layers: [&[(&str, &str)]; 3] = [
-            &[("fq2", "fq3"), ("fq3", "fq3"), ("fq3", "fq2"), ("fq2", "fq2")],
-            &[("fq3", "fq3"); 4],
-            &[("fq4", "fq6"), ("fq6", "fq6"), ("fq4", "fq4"), ("fq6", "fq4")],
-        ];
-        let dir = tempfile::tempdir()?;
-        let mut signs = Vec::<(String, usize, i64)>::new();
-        let mut linears = Vec::new();
-        for (layer, experts) in layers.iter().enumerate() {
-            let mlp = format!("L{layer}.in.mlp");
-            signs.push((mlp.clone(), 256, layer as i64));
-            for (expert, &(fc1, fc2)) in experts.iter().enumerate() {
-                let prefix = format!("model.layers.{layer}.mlp.experts.{expert}");
-                let down = format!("L{layer}.in.e{expert}.down");
-                signs.push((down.clone(), 256, layer as i64));
-                for (projection, shape, code, sign) in [("gate_proj", [256, 256], fc1, &mlp), ("up_proj", [256, 256], fc1, &mlp),
-                    ("down_proj", [256, 256], fc2, &down)] {
-                    linears.push(FixtureLinearSpec { record_name: format!("{prefix}.{projection}.weight"),
-                        layer: layer as i64, role: "proj".into(), shape, code: code.into(), sign_in: sign.clone(),
-                        shard: 0 });
-                }
-            }
-        }
-        let signs = signs.iter().map(|(name, n, layer)| (name.as_str(), *n, *layer, 0)).collect::<Vec<_>>();
-        let exacts = [("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)];
-        generate_custom_checkpoint(dir.path(), 1, 3, Some(Some(128)), &signs, &linears, &exacts);
-        let view = CheckpointView::select(dir.path(), crate::plan::checkpoint::CoreView::Original)?;
-        let mut digest = Sha256::new();
-        for world in [1, 2] {
-            for rank in 0..world {
-                for tile_order in [ExpertTileOrder::InputMajor, ExpertTileOrder::N64Major] {
-                    let mut plans = plan_routed_staging(&view, world, rank, false, false, tile_order)?;
-                    // The arena is compared, not the host bytes of the loader.
-                    plans.values_mut().for_each(|p| p.transient_expert_staging_bytes = 0);
-                    digest.update(serde_json::to_vec(&plans)?);
-                    let refs = plans.values().collect::<Vec<_>>();
-                    digest.update(serde_json::to_vec(&resident_accounting(&[], &[], &refs)?)?);
-                }
-            }
-        }
-        for ep_rank in 0..2 {
-            let mut plan = plan_routed_layer_staging_ep(&view, "model.layers.2.mlp", 1, 0, 2, ep_rank, true, false,
-                ExpertTileOrder::InputMajor)?;
-            plan.transient_expert_staging_bytes = 0;
-            digest.update(serde_json::to_vec(&plan)?);
-        }
-        Ok(format!("{:x}", digest.finalize()))
-    }
-
+    /// A layer stages its own experts, also beside a layer whose name begins alike.
     #[test]
-    fn legacy_paired_plans_stay_byte_identical() -> Result<()> {
-        assert_eq!(legacy_paired_plan_digest()?, "b6d44efb30fc052ef359bfa5ebfd1460f447ba0cbf3d43170d61372ac17c7f47");
-        Ok(())
-    }
-
-    /// #1053: a checkpoint takes the slot ABI only when no exported pair decodes all its layers' codes
-    /// together, and a paired layer with one of the pair's codes stages the checkpoint's pair.
-    #[test]
-    fn routed_abi_is_paired_unless_one_exported_pair_cannot_serve_every_layer() -> Result<()> {
+    fn a_layer_stages_its_own_records() -> Result<()> {
         use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5};
-        let abi = |layers: &[&[(&str, &str)]]| -> Result<Fitq2RoutedAbi> {
-            let dir = tempfile::tempdir()?;
-            write_routed_code_fixture(dir.path(), 256, 256, layers)?;
-            fitq2_routed_abi(&CheckpointView::select(dir.path(), CoreView::Original)?)
-        };
-        // fq2 + fq3 and a flat fq3 layer resolve to the one exported pair [2020, 2030].
-        assert_eq!(abi(&[&[("fq2", "fq3"), ("fq3", "fq2")], &[("fq3", "fq3"); 2]])?, Fitq2RoutedAbi::Paired);
-        assert_eq!(abi(&[&[("fq4", "fq6"), ("fq6", "fq4")]])?, Fitq2RoutedAbi::Paired);
-        // A flat fq3p5 layer alone takes [fq3p5, fq4]; beside fq2p5 it stages the checkpoint's pair.
-        assert_eq!(abi(&[&[("fq2p5", "fq3p5"); 2], &[("fq3p5", "fq3p5"); 2]])?, Fitq2RoutedAbi::Paired);
-        let dir = tempfile::tempdir()?;
-        write_routed_code_fixture(dir.path(), 256, 256, &[&[("fq2p5", "fq3p5"); 2], &[("fq3p5", "fq3p5"); 2]])?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let plans = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
-        assert_eq!(plans.len(), 2);
-        for plan in plans.values() {
-            assert_eq!(plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>(), [FITQ_Q3K2P5, FITQ_Q2K3P5]);
-        }
-        // Two layers on different exported pairs, a low pair, three codes: slots.
-        assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq6"); 2]])?, Fitq2RoutedAbi::Slots);
-        assert_eq!(abi(&[&[("fq0p5", "fq1"), ("fq1", "fq0p5")]])?, Fitq2RoutedAbi::Slots);
-        assert_eq!(abi(&[&[("fq1", "fq2"), ("fq3", "fq3")]])?, Fitq2RoutedAbi::Slots);
-        // fq5 and fq5p5 have slot bodies at 16 bits, and fq5p5 has no other program, so alone it takes slots too.
-        assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5"); 2]])?, Fitq2RoutedAbi::Slots);
-        assert_eq!(abi(&[&[("fq2", "fq3"); 2], &[("fq4", "fq5p5"); 2]])?, Fitq2RoutedAbi::Slots);
-        assert_eq!(abi(&[&[("fq5p5", "fq5p5"); 2]])?, Fitq2RoutedAbi::Slots);
-        Ok(())
-    }
-
-    /// A layer stages its own experts, also beside a layer whose name begins alike, and the pair follows the checkpoint
-    /// when records leave it after a first plan.
-    #[test]
-    fn a_layer_stages_its_own_records_with_the_pair_of_the_present_checkpoint() -> Result<()> {
-        use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{FITQ_Q2K3P5, FITQ_Q3K2P5};
         let dir = tempfile::tempdir()?;
         let mut layers: Vec<&[(&str, &str)]> = vec![&[("fq3p5", "fq3p5"); 2]; 11];
         layers[0] = &[("fq2p5", "fq3p5"); 2];
         layers[10] = &[("fq3p5", "fq3p5"); 3];
         write_routed_code_fixture(dir.path(), 256, 256, &layers)?;
-        let plan = |view: &CheckpointView, layer: usize| plan_routed_layer_staging(view, &format!("model.layers.{layer}.mlp"),
-            1, 0, false, false, ExpertTileOrder::InputMajor);
-        let markers = |plan: &RoutedLayerStaging| plan.tiers.iter().map(|t| t.marker as usize).collect::<Vec<_>>();
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         for (layer, experts) in [(1, 2), (10, 3)] {
-            let plan = plan(&view, layer)?;
-            assert_eq!((plan.experts, markers(&plan)), (experts, vec![FITQ_Q3K2P5, FITQ_Q2K3P5]));
+            let plan = plan_routed_layer_staging(&view, &format!("model.layers.{layer}.mlp"), 1, 0, false, false,
+                ExpertTileOrder::InputMajor)?;
+            assert_eq!(plan.experts, experts);
             assert!(plan.projections.iter().all(|p| p.record_name.starts_with(&format!("model.layers.{layer}.mlp."))));
         }
-        let rest = view.without(|name| name.starts_with("model.layers.0.mlp."))?;
-        assert_eq!(markers(&plan(&rest, 1)?), [FITQ_Q2K3P5, 4]);
-        assert!(plan(&rest, 0).is_err());
         Ok(())
     }
 
-    /// The inventory takes what the slot programs run: a layer with exactly two codes that no pair program decodes
-    /// together, beside a layer with three. The same two codes alone still need a pair program.
+    /// The inventory takes what the slot programs run: any two codes of a class in one layer, alone or beside a
+    /// layer with other codes.
     #[test]
     fn inventory_takes_a_two_code_layer_of_a_slot_package() -> Result<()> {
         use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
@@ -3648,7 +3208,7 @@ mod tests {
             routed_plan(&CheckpointView::select(dir.path(), CoreView::Original)?, 1, false, false)
         };
         let two: &[(&str, &str)] = &[("fq2", "fq6"), ("fq6", "fq2")];
-        assert!(fitq2_routed_tiers(&BTreeSet::from([FITQ_FQ2, FITQ_Q4K6])).is_err());
+        assert_eq!(layers(&[two])?["model.layers.0.mlp"].codes, [FITQ_FQ2, FITQ_Q4K6]);
         let plan = layers(&[&[("fq2", "fq3"), ("fq4", "fq6")], two])?;
         assert_eq!(plan["model.layers.0.mlp"].codes, [FITQ_FQ2, FITQ_FQ3, 4, FITQ_Q4K6]);
         assert_eq!(plan["model.layers.1.mlp"].codes, [FITQ_FQ2, FITQ_Q4K6]);
@@ -3658,7 +3218,7 @@ mod tests {
         // No slot program runs a layer with five codes, so nothing runs the two-code layer beside it.
         let five: &[(&str, &str)] = &[("fq2", "fq3"), ("fq4", "fq5"), ("fq6", "fq2")];
         let error = format!("{:#}", layers(&[two, five]).map(drop).unwrap_err());
-        assert!(error.contains("decoder pair"), "{error}");
+        assert!(error.contains("slot layers hold 1 to 4 distinct codes"), "{error}");
         Ok(())
     }
 
@@ -3683,8 +3243,8 @@ mod tests {
             &[("L0.in", 256, 0, 0), ("L0.e0.d", 256, 0, 0), ("L0.e1.d", 256, 0, 0)], &linears,
             &[("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)]);
         let view = CheckpointView::select(broken.path(), CoreView::Original)?;
-        let error = format!("{:#}", plan_routed_staging_abi(&view, 1, 0, false, false, ExpertTileOrder::InputMajor,
-            Fitq2RoutedAbi::Slots).unwrap_err());
+        let error = format!("{:#}", plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)
+            .unwrap_err());
         assert!(error.contains("experts.2") && error.contains("down"), "{error}");
         Ok(())
     }

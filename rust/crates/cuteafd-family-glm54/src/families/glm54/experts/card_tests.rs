@@ -54,7 +54,7 @@ pub(super) fn mount<'a>(library: &'a NativeLibrary, programs: &std::path::Path, 
     let catalog = Catalog::open(&view)?;
     let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs, cards, sparks: 0, rows: 4096, decode_rows,
         prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
-    ensure!(matches!(bank.routed, cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms::Slots(slots) if slots.class.name() == class), "{:?} is not class {class}", bank.routed);
+    ensure!(bank.routed.class.name() == class, "{:?} is not class {class}", bank.routed);
     println!("class {class}: {}", bank.package.display());
     let ids: Vec<i32> = (0..cards as i32).collect();
     let devices: Vec<Device<'_>> = ids.iter().map(|&id| Device { library, id }).collect();

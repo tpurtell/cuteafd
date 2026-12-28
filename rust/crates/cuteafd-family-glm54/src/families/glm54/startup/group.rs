@@ -328,7 +328,6 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
         admission::plan_transfer(&planned.launch, &planned.inputs, planned.admitted.clone())?;
 
     use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
-    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
     use rustix::fs::{XattrFlags, setxattr};
     let snapshot = planned.launch.view.snapshot();
     setxattr(
@@ -377,9 +376,7 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
         }
     }
     let bank = &planned.launch.bank;
-    let Fitq2RoutedPrograms::Slots(slots) = bank.routed else {
-        unreachable!()
-    };
+    let slots = bank.routed;
     write_slot_programs(
         &bank.card_dir(),
         routed::GEOMETRY,

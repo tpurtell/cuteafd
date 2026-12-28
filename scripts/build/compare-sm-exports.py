@@ -11,7 +11,6 @@ import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager, nullcontext
-import functools
 import hashlib
 import importlib.util
 import inspect
@@ -824,33 +823,23 @@ def _export_exl3(extra, output, compute=None):
         raise ValueError(f"unsupported EXL3 codebook: {codebook}")
     compact = "--compact-companions" in extra
     role = extra[extra.index("--role") + 1] if "--role" in extra else "coordinator"
-    # Ungated NemoChonk FITQ coordinator Q pairs (#1114), and MUL1 K=2.5 outside its warp-specialized cells
-    # run the cooperative kernel only (#631, #796, #887, #898); older baselines run cooperative for all
-    # FITQ coordinator Q pairs and all MUL1 K=2.5.
+    # MUL1 K=2.5 outside its warp-specialized cells runs the cooperative kernel only (#887, #898); older baselines
+    # run cooperative for all MUL1 K=2.5.
     def cooperative_cell(width, capacity):
-        if hasattr(package, "mul1_k2p5") and package.mul1_k2p5(codebook, bits):
-            if not hasattr(package, "MUL1_K2P5_WS_WIDTHS"):
-                return True
-            geom_kw = ({"geometry": geometry}
-                       if "geometry" in inspect.signature(package.cooperative_only_export).parameters else {})
-            return package.cooperative_only_export(
-                codebook, bits, role, width=width, capacity=capacity, compact=compact, **geom_kw)
-        if not hasattr(package, "fitq_cooperative_only"):
+        if not (hasattr(package, "mul1_k2p5") and package.mul1_k2p5(codebook, bits)):
             return False
-        if "geometry" in inspect.signature(package.fitq_cooperative_only).parameters:
-            return package.fitq_cooperative_only(codebook, bits, role, geometry)
-        return package.fitq_cooperative_only(codebook, bits, role)
-    fitq_q = hasattr(package, "fitq_q") and package.fitq_q(codebook, bits)
-    q_a8 = "--fitq-q-a8" in extra
-    if q_a8 and not fitq_q:
-        raise ValueError("--fitq-q-a8 requires a FITQ Q pair")
+        if not hasattr(package, "MUL1_K2P5_WS_WIDTHS"):
+            return True
+        parameters = inspect.signature(package.cooperative_only_export).parameters
+        return package.cooperative_only_export(
+            codebook, bits, *((role,) if "role" in parameters else ()), width=width, capacity=capacity,
+            compact=compact, **({"geometry": geometry} if "geometry" in parameters else {}))
     a8_decode = "--fitq-a8-decode" in extra
     # A baseline package that predates the FITQ 2.0 slot packages (#1053) has no selector.
     slot_class = package.fitq_slot_class(codebook, bits) if hasattr(package, "fitq_slot_class") else None
-    if a8_decode and (role != "coordinator" or compact or not (
-            package.fitq_slot_a8_decode(geometry, slot_class) if slot_class else
-            codebook == "fitq" and geometry in package.FITQ_A8_DECODE_GEOMETRIES and bits in package.FITQ_A8_DECODE_PAIRS)):
-        raise ValueError("--fitq-a8-decode requires a supported coordinator FITQ pair or slot class")
+    if a8_decode and (role != "coordinator" or compact
+                      or not (slot_class and package.fitq_slot_a8_decode(geometry, slot_class))):
+        raise ValueError("--fitq-a8-decode requires a coordinator FITQ 2.0 slot class with INT8 decode")
     if compact:
         if len(bits) != 2:
             raise ValueError("compact companions require two-tier Spark exports")
@@ -885,8 +874,7 @@ def _export_exl3(extra, output, compute=None):
                 options["codebook"] = codebook
             if compact:
                 options["compact_weights"] = True
-            tile = ((64, 128, 64, 128) if compact else
-                    package.decode_tile(geometry, width, rows, codebook=codebook, bits=bits))
+            tile = (64, 128, 64, 128) if compact else package.decode_tile(geometry, width, rows)
             if tile is not None:
                 options["tile"] = tile
             options["hidden"] = package.GEOMETRIES[geometry][0]
@@ -918,7 +906,7 @@ def _export_exl3(extra, output, compute=None):
                 # never pass it to a baseline package that predates the policy.
                 compact_kw = {"compact": True} if compact_ws else {}
                 options["warp_specialized"] = True
-                if codebook != "fitq" and package.wire_input(geometry, role, width, rows, **compact_kw):
+                if package.wire_input(geometry, role, width, rows, **compact_kw):
                     options["wire_input"] = True
                 stages = package.ws_input_stages(geometry, role, width, rows, **compact_kw)
                 if stages is not None:
@@ -951,30 +939,11 @@ def _export_exl3(extra, output, compute=None):
                     geometry, role, profile, rows, list(bits), **schedule_kwargs)) is not None:
                 default_options["decode_schedule"] = schedule
             recorded_construction(export, output / profile / f"m{rows}", width, experts, rows, bits, "auto", topk, dtype, **default_options)
-            if not compact and codebook != "fitq":
+            if not compact:
                 for schedule, schedule_options in package.decode_schedule_variants(geometry, role, profile, rows):
                     recorded_construction(export, output / profile / f"m{rows}-{schedule}", width, experts, rows, bits, "auto", topk,
                            dtype, **{**options, **schedule_options})
-            # FITQ WS A8 prefill siblings (#491) and the coordinator Q pair's (#830), exactly as
-            # package_exl3_aot.py exports them; a baseline package that predates them has no selector.
-            a8 = getattr(package, "fitq_ws_a8_export", None)
-            if q_a8 and role == "coordinator" and rows > 128:
-                activation = options.get("activation")
-                routing = "packed" if activation in getattr(package, "UNGATED_ACTIVATIONS", ()) else "auto"
-                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, routing, topk,
-                       dtype, compile_only=True, hidden=options["hidden"], codebook=codebook,
-                       swiglu_limit=package.swiglu_limit(geometry), warp_specialized=True, route_block=64,
-                       ws_dynamic_tiles=True, activations="a8", broadcast_suh=True, fitq_q_geometry=geometry,
-                       **({"activation": activation} if activation else {}))
-            elif (not fitq_q or q_a8) and a8 is not None and a8(role, profile, codebook, compact, default_options):
-                a8_options = getattr(package, "fitq_ws_a8_options",
-                                     lambda _role, options: {**options, "activations": "a8"})
-                if "geometry" in inspect.signature(a8_options).parameters:
-                    a8_options = functools.partial(a8_options, geometry=geometry, width=width,
-                                                   capacity=rows, bits=bits)
-                recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto", topk,
-                       dtype, **a8_options(role, default_options))
-            elif qualify and rows > 128:
+            if qualify and rows > 128:
                 recorded_construction(export, output / profile / f"m{rows}-{package.MUL1_A8_QUALIFICATION}",
                                       width, experts, rows, bits, "auto", topk, dtype, **package.mul1_a8_options(
                                           default_options, geometry=geometry, role=role, width=width, capacity=rows))
@@ -984,12 +953,6 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f"m{rows}-a8", width, experts, rows, bits, "auto",
                                       topk, dtype, **package.mul1_a8_options(
                                           default_options, geometry=geometry, role=role, width=width, capacity=rows))
-        if a8_decode:
-            options = package.a8_decode_options(geometry, width, bits)
-            routing = options.pop("routing")
-            for rows in package.FITQ_A8_DECODE_CAPACITIES:
-                recorded_construction(export, output / profile / f"m{rows}-a8-decode", width, experts, rows,
-                                      bits, routing, topk, dtype, compile_only=True, **options)
         # Baselines before row-address support must still export ordinary cells.
         if hasattr(package, 'segment_export_options') and 'row_addresses' in inspect.signature(export).parameters:
             options = package.segment_export_options(
@@ -1002,12 +965,6 @@ def _export_exl3(extra, output, compute=None):
                 recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments',
                                       width, experts, package.SEGMENT_MAX_ROWS, bits, 'auto', topk,
                                       'bf16', compile_only=True, **options)
-                # The FITQ merged-wave A8 twin (#659); a baseline that predates it has no selector.
-                twin = getattr(package, 'fitq_segment_a8_options', None)
-                if codebook == 'fitq' and twin is not None and (a8_options := twin(options)) is not None:
-                    recorded_construction(export, output / profile / f'm{package.SEGMENT_MAX_ROWS}-segments-a8',
-                                          width, experts, package.SEGMENT_MAX_ROWS, bits, 'auto', topk,
-                                          'bf16', compile_only=True, **a8_options)
 
 
 def export_exl3_routes(extra, output):

@@ -1,14 +1,9 @@
 """CPU-only contract tests for NemoChonk ungated clamped_relu2 FITQ 2.0 AOT (#993 Phase 3).
 
-Covers:
-1. export_b12x_exl3_aot.py validation for activation="clamped_relu2" (pin capability gate,
-   positive finite swiglu_limit, packed BF16-input routing, no shared_fc1_rotation /
-   row_addresses / wire_input / fc2_dtype=bf16, SM120 WS A8 broadcast_suh acceptance vs
-   SM121 refusal).
-2. wip_aot_scopes.py NemoChonk Flash & Nano FITQ 2.0 Format 3 scope derivation
-   (`layers.{sub}.experts.{e}.w{1,2}`, `CUTEAFD_WIP_NEMOCHONK_AOT=ON`,
-   even Spark counts admitted / uneven refused, official
-   MXFP4 checkpoints unchanged, zero collateral drift on non-NemoChonk scopes).
+Covers wip_aot_scopes.py NemoChonk Flash & Nano FITQ 2.0 Format 3 scope derivation
+(`layers.{sub}.experts.{e}.w{1,2}`, `CUTEAFD_WIP_NEMOCHONK_AOT=ON`,
+even Spark counts admitted / uneven refused, official
+MXFP4 checkpoints unchanged, zero collateral drift on non-NemoChonk scopes), and the MCQ FITQ 2.0 shapes.
 """
 from __future__ import annotations
 
@@ -17,7 +12,6 @@ import json
 from pathlib import Path
 import sys
 from types import ModuleType
-from unittest.mock import Mock
 
 import pytest
 
@@ -55,13 +49,13 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
         family, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": even_tp})
         assert family == "nemochonk"
         assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
-        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{geom}:exl3-kq3k2p5q2k3p5-fitq"
-        assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == f"{geom}:exl3-kq3k2p5q2k3p5-fitq"
+        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
+        assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
         assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={even_tp}"
 
         # 0-Spark local RTX layout emits coordinator package only.
         _, local_scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": "0"})
-        assert local_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{geom}:exl3-kq3k2p5q2k3p5-fitq"
+        assert local_scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
         assert local_scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local_scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
 
@@ -70,7 +64,7 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
             wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": uneven_tp})
 
         # exl3_spark_layouts derives non-compact rank paths for even NemoChonk worlds.
-        layouts = wip.exl3_spark_layouts(f"{geom}:exl3-kq3k2p5q2k3p5-fitq", int(even_tp))
+        layouts = wip.exl3_spark_layouts(f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq", int(even_tp))
         assert layouts == [f"tp{even_tp}-rank{r}/m1" for r in range(int(even_tp))]
 
 
@@ -137,7 +131,7 @@ def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_fall
             (snap / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": tp})
             assert fam == "nemochonk"
-            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{expected_geom}:exl3-kq3k2p5q2k3p5-fitq"
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{expected_geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{expected_geom}:fitq={tp}"
 
     # Missing moe.expert_hidden_dim without nano/flash in the slug still fails closed.
@@ -147,69 +141,6 @@ def test_wip_aot_scopes_nemochonk_rejects_unsupported_expert_hidden_dim_and_fall
     (ambiguous / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     with pytest.raises(ValueError, match="cannot derive NemoChonk geometry"):
         wip.config_scopes({"MODEL_ID": str(ambiguous), "RTX_GPUS": "1", "SPARK_COUNT": "2"})
-
-
-def test_export_b12x_exl3_aot_clamped_relu2_validation_and_pin_gate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    before = set(sys.modules)
-    try:
-        monkeypatch.setattr(sys, "path", [str(ROOT / "python/tools/aot"), str(ROOT / "python/tools/lib"), *sys.path])
-        pinned = ModuleType("_pinned_sparkinfer")
-        pinned.REVISION = "246f3646234f"
-        pinned.SOURCE = str(ROOT / "third_party/sparkinfer")
-        monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
-
-        caps = ModuleType("_sparkinfer_capabilities")
-        caps.require_routed_fitq = Mock()
-        caps.require_routed_fitq_q = Mock()
-        caps.require_routed_fitq_q_a8 = Mock()
-        caps.require_routed_fitq_q_spark_a8 = Mock()
-        caps.require_routed_fitq_ws_a8 = Mock()
-        caps.require_routed_fitq_ws_a8_shared_rotation = Mock()
-        caps.require_routed_fitq_segments = Mock()
-        caps.require_routed_ungated_clamped_relu2_fitq = Mock(
-            side_effect=ValueError("EXL3 routed-expert ungated clamped_relu2 FITQ 2.0 requires a newer SparkInfer pin")
-        )
-        monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
-        sys.modules.pop("export_b12x_exl3_aot", None)
-        import export_b12x_exl3_aot as exporter
-
-        # 1. Pinned 246f3646234f without ungated clamped_relu2 fails closed immediately.
-        with pytest.raises(ValueError, match="clamped_relu2 FITQ 2.0 requires a newer SparkInfer pin"):
-            exporter.export(
-                tmp_path / "out", 7168, 512, 16, (10325, 10235), "packed",
-                topk=10, output_dtype="fp32", hidden=1536, swiglu_limit=16.0,
-                activation="clamped_relu2", codebook="fitq",
-            )
-
-        # 2. With upgraded pin capability, invalid option combinations still fail closed before CUDA/torch.
-        caps.require_routed_ungated_clamped_relu2_fitq = Mock()
-        base = dict(
-            output=tmp_path / "out", intermediate=7168, experts=512, capacity=256,
-            bits=(10325, 10235), routing="packed", topk=10, output_dtype="fp32",
-            hidden=1536, swiglu_limit=16.0, activation="clamped_relu2",
-            codebook="fitq",
-        )
-        for bad_kwargs, pattern in (
-            ({"swiglu_limit": None}, "requires a positive clamp limit"),
-            ({"routing": "direct"}, "packed BF16-input routing"),
-            ({"token_major_rotation": True}, "packed BF16-input routing"),
-            ({"fc2_dtype": "bf16"}, "fc2_dtype='bf16' requires"),
-            ({"activations": "a8", "warp_specialized": True, "route_block": 64, "shared_fc1_rotation": True, "output_dtype": "bf16"},
-             "do not support shared_fc1_rotation"),
-            ({"activations": "a8", "warp_specialized": True, "route_block": 64, "broadcast_suh": False},
-             "no PerExpertGU"),
-            ({"activations": "a8", "warp_specialized": True, "route_block": 64, "broadcast_suh": True, "output_dtype": "bf16"},
-             "FP32 SiLU or clamped_relu2 coordinator prefill"),
-            ({"activations": "a8", "warp_specialized": True, "route_block": 64, "broadcast_suh": True, "swiglu_limit": None},
-             "FP32 SiLU or clamped_relu2 coordinator prefill"),
-        ):
-            with pytest.raises(ValueError, match=pattern):
-                exporter.export(**{**base, **bad_kwargs})
-    finally:
-        for mod in set(sys.modules) - before:
-            sys.modules.pop(mod, None)
 
 
 def _import_mcq_fitq2(monkeypatch: pytest.MonkeyPatch):
@@ -343,71 +274,3 @@ def test_nemochonk_fitq2_native_plan_128_rotation_and_ungated_routed_pairs(
     # Non-128-aligned matrix shapes fail closed immediately.
     with pytest.raises(ValueError, match="multiples of 128"):
         mcq_fitq2.check_matrix("layers.0.experts.0.w1.weight", (320, 256))
-
-
-def test_export_b12x_exl3_aot_nemochonk_nano_and_flash_fitq2_srow_f32_contracts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Nano (768/4096) and Flash (1536/7168) ungated clamped_relu2 FITQ 2.0 fail-closed A8 checks."""
-    before = set(sys.modules)
-    try:
-        monkeypatch.setattr(sys, "path", [str(ROOT / "python/tools/aot"), str(ROOT / "python/tools/lib"), *sys.path])
-        pinned = ModuleType("_pinned_sparkinfer")
-        pinned.REVISION = "246f3646234f"
-        pinned.SOURCE = str(ROOT / "third_party/sparkinfer")
-        monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", pinned)
-
-        caps = ModuleType("_sparkinfer_capabilities")
-        for attr in (
-            "require_routed_fitq",
-            "require_routed_fitq_q",
-            "require_routed_fitq_q_a8",
-            "require_routed_fitq_q_spark_a8",
-            "require_routed_fitq_ws_a8",
-            "require_routed_fitq_ws_a8_shared_rotation",
-            "require_routed_fitq_segments",
-            "require_routed_ungated_clamped_relu2_fitq",
-        ):
-            setattr(caps, attr, Mock())
-        monkeypatch.setitem(sys.modules, "_sparkinfer_capabilities", caps)
-        sys.modules.pop("export_b12x_exl3_aot", None)
-        import export_b12x_exl3_aot as exporter
-
-        for hidden, inter in ((768, 4096), (1536, 7168)):
-            base = dict(
-                output=tmp_path / f"out_{hidden}",
-                intermediate=inter,
-                experts=512,
-                capacity=256,
-                bits=(10325, 10235),
-                routing="packed",
-                topk=10,
-                output_dtype="bf16",
-                hidden=hidden,
-                swiglu_limit=16.0,
-                activation="clamped_relu2",
-                codebook="fitq",
-
-            )
-            # Non-WS A8 fails closed (#31367 Spark A16-only contract).
-            with pytest.raises(ValueError, match="warp-specialized"):
-                exporter.export(**{**base, "activations": "a8", "warp_specialized": False})
-            # Spark BF16 WS A8 with broadcast_suh also fails closed (requires coordinator FP32).
-            with pytest.raises(ValueError, match="FP32 SiLU or clamped_relu2 coordinator prefill"):
-                exporter.export(
-                    **{**base, "activations": "a8", "warp_specialized": True, "route_block": 64, "broadcast_suh": True}
-                )
-            with pytest.raises(ValueError, match="clamped_relu2 EXL3 A8 exports require fitq codebook"):
-                exporter.export(
-                    **{
-                        **base,
-                        "codebook": "mul1",
-                        "bits": (3, 4),
-                        "activations": "a8",
-                        "warp_specialized": True,
-                        "route_block": 64,
-                    }
-                )
-    finally:
-        for mod in set(sys.modules) - before:
-            sys.modules.pop(mod, None)

@@ -2,7 +2,7 @@ use super::{testing::*, *};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_io::formats::fitq2::{slots::FITQ2_CODE_LADDER, Kind, Manifest, Record};
-use cuteafd_loader_placement::formats::fitq2::{fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi};
+use cuteafd_loader_placement::formats::fitq2::{fitq2_layer_codes, plan_routed_layer_staging_ep, ExpertTileOrder};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, testing::{t, write_snapshot}};
 use cuteafd_loader_plan::plan::PlanInput;
@@ -406,10 +406,9 @@ fn two_cards_split_the_dense_matrices_like_glm_5_3() {
 #[test]
 fn slot_programs_serve_the_experts_of_every_layer() {
     let (view, catalog) = (package(), Catalog::open(package()).unwrap());
-    let programs = catalog.routed_programs(view).unwrap();
-    assert_eq!(programs.abi(), Fitq2RoutedAbi::Slots);
-    let layer = |layer, world, rank| plan_routed_layer_staging_abi(view, &catalog::routed_prefix(layer), world, rank, 1, 0,
-        true, true, ExpertTileOrder::InputMajor, programs.abi()).unwrap();
+    catalog.routed_programs(view).unwrap();
+    let layer = |layer, world, rank| plan_routed_layer_staging_ep(view, &catalog::routed_prefix(layer), world, rank, 1, 0,
+        true, true, ExpertTileOrder::InputMajor).unwrap();
     for rank in 0..4 {
         let plan = layer(3, 4, rank);
         assert_eq!((plan.experts, plan.hidden, plan.global_intermediate, plan.local_intermediate), (256, 6144, 2048, 512));
