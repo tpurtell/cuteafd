@@ -203,12 +203,13 @@ pub struct Manifest {
 }
 
 #[derive(Deserialize)]
-struct Descriptor {
+struct Descriptor<'a> {
     shape: Vec<usize>,
     layer: i64,
     role: String,
     shard: usize,
-    parts: BTreeMap<String, String>,
+    #[serde(borrow)]
+    parts: BTreeMap<&'a str, &'a str>,
 }
 
 // (internal kernel marker, words per 16x16 tile, normative FP32 unit)
