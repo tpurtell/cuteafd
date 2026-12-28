@@ -135,7 +135,7 @@ impl<'a> EngramDeviceRows<'a> {
     fn gathered_buffers(&self, gathered: &EngramGatherView<'_>) -> (CuteafdDeviceBuffer, CuteafdDeviceBuffer) {
         let mut weights = self.plane(self.storage.weights.buffer, 24 * 256);
         let mut scales = self.plane(self.storage.scales.buffer, 24 * 8);
-        if gathered.encoding == cuteafd_loader_placement::EngramEncoding::Nvfp4 {
+        if gathered.encoding.scales_in_weight_plane() {
             scales = weights;
             scales.ptr = scales.ptr.cast::<u8>().wrapping_add(gathered.weights.len()).cast();
         }
@@ -155,10 +155,8 @@ impl<'a> EngramDeviceRows<'a> {
         let (weights, scales) = self.gathered_buffers(gathered);
         let mask = self.plane(self.storage.text_mask.buffer, 1);
         let base = staging.bytes / (24 * (256 + 8) + 1);
-        // Staging stores fixed-capacity FP8 planes. FP4 scales live in weights.
-        let scale_offset = if gathered.encoding == cuteafd_loader_placement::EngramEncoding::Fp8 {
-            base * 24 * 256
-        } else { base * 24 * 128 };
+        // Staging stores fixed-capacity planes; NVFP4 packs scales in the weight plane.
+        let scale_offset = gathered.encoding.staging_scale_offset(base);
         let planes = [(weights, 0, gathered.weights.len()),
             (scales, scale_offset, gathered.scales.len()), (mask, base * 24 * (256 + 8), gathered.rows)]
             .map(|(destination, offset, bytes)| crate::shared::token_table::CopyPlane { destination, offset, bytes });
@@ -174,6 +172,11 @@ impl<'a> EngramDeviceRows<'a> {
         unsafe { match gathered.encoding {
             cuteafd_loader_placement::EngramEncoding::Fp8 => self.library.cuda_engram_dequant_bf16_async(weights, scales, embeddings, rows, self.stream.raw),
             cuteafd_loader_placement::EngramEncoding::Nvfp4 => self.library.cuda_engram_nvfp4_dequant_bf16_async(weights, scales, gathered.global_scale, embeddings, rows, self.stream.raw),
+            cuteafd_loader_placement::EngramEncoding::Int8Row
+            | cuteafd_loader_placement::EngramEncoding::PackedRowFq6 => anyhow::bail!(
+                "FITQ 2.0 Engram GPU dequant for {:?} is not yet wired (lands in PR 2a)",
+                gathered.encoding
+            ),
         } }
     }
     /// Early upload does not join/publish the unit chain. Only its matching
@@ -244,8 +247,7 @@ impl<'a> EngramDeviceRows<'a> {
         if self.staging.is_none() { self.staging = Some(crate::shared::memory::LayerStaging::new(
             self.library, cuteafd_loader_placement::EngramBatchStaging::payload_bytes(self.capacity), 2, "v41/engram-upload")?); }
         let (host, bytes) = self.staging.as_mut().unwrap().region(gathered.layer_index);
-        let scale = if gathered.encoding == cuteafd_loader_placement::EngramEncoding::Fp8 { self.capacity * 24 * 256 }
-            else { self.capacity * 24 * 128 };
+        let scale = gathered.encoding.staging_scale_offset(self.capacity);
         bytes[..gathered.weights.len()].copy_from_slice(gathered.weights);
         bytes[scale..scale + gathered.scales.len()].copy_from_slice(gathered.scales);
         let mask = self.capacity * 24 * (256 + 8);

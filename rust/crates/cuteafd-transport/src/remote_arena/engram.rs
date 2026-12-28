@@ -1630,10 +1630,17 @@ Committed_AS:     1000000 kB\n"
                         sf.path(),
                         0,
                         total_rows,
-                        RowFormat {
-                            dtype: DType::U8,
-                            width: sb,
-                            row_bytes: sb,
+                        match encoding {
+                            EngramEncoding::Int8Row | EngramEncoding::PackedRowFq6 => RowFormat {
+                                dtype: DType::F16,
+                                width: 1,
+                                row_bytes: sb,
+                            },
+                            _ => RowFormat {
+                                dtype: DType::U8,
+                                width: sb,
+                                row_bytes: sb,
+                            },
                         },
                     )
                     .unwrap()
@@ -1641,6 +1648,8 @@ Committed_AS:     1000000 kB\n"
                 let t = match encoding {
                     EngramEncoding::Fp8 => EngramTable::new(wm, sm).unwrap(),
                     EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wm, sm, 0.25).unwrap(),
+                    EngramEncoding::Int8Row => EngramTable::new_int8row(wm, sm).unwrap(),
+                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm).unwrap(),
                 };
                 tables.push(t);
                 files.push(wf);

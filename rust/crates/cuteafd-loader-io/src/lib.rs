@@ -51,10 +51,11 @@ pub use formats::expert_format::{
 };
 pub use formats::mapped_table::lookahead::{LookaheadHandle, UnitPlan as TableUnitPlan};
 pub use formats::mapped_table::{
-    mapped_table_stats, mapped_table_stats_with_intervals, GatherFailure, GatherLease, GatherPool,
-    GatherPoll, GatherReport, GatherTicket, GatherTiming, GatherWorker, MappedRows, MappedTable,
-    MappedTableError, MappedTableStatsReader, PendingGather, RowFormat, SparkTableRead,
-    SparkTableReader, SpotCheckTable, TablePart, TableStats, TableStatsSnapshot, WarmReport,
+    mapped_table_stats, mapped_table_stats_with_intervals, Fitq2MappedTableEncoding, GatherFailure,
+    GatherLease, GatherPool, GatherPoll, GatherReport, GatherTicket, GatherTiming, GatherWorker,
+    MappedFitq2Table, MappedRows, MappedTable, MappedTableError, MappedTableStatsReader,
+    PendingGather, RowFormat, SparkTableRead, SparkTableReader, SpotCheckTable, TablePart,
+    TableStats, TableStatsSnapshot, WarmReport,
 };
 pub use routed_shape::RoutedExpertShape;
 pub use snapshot::{
