@@ -83,7 +83,7 @@ fn bms_full_plan_accounts_only_full_layers_and_exact_mark_extent() -> Result<()>
     Ok(())
 }
 
-fn synthetic_checkpoint() -> Checkpoint {
+pub(super) fn synthetic_checkpoint() -> Checkpoint {
     use cuteafd_loader_io::catalog::SafetensorsTensorMetadata;
     use cuteafd_loader_placement::plan::checkpoint::CheckpointTensor;
     use cuteafd_core::DType;

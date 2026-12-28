@@ -1,0 +1,184 @@
+//! The DFlash2 drafter of LFM3: checked against the target, with everything it allocates.
+//!
+//! A tap at layer `i` is the residual stream after layer `i`'s FFN, the state the shared drafter names by that layer.
+//! The drafter has no mask token of its own: the block's rows after the anchor are the target's pad token. Its
+//! positions end at `max_position_embeddings`; an anchor whose block would pass that drafts nothing, and the target
+//! goes on alone.
+use super::Config;
+use anyhow::{ensure, Context, Result};
+use cuteafd_core::WindowedPlaneKvLayout;
+use cuteafd_loader_placement::plan::checkpoint::read_json;
+use cuteafd_loader_plan::{
+    draft_physical::{gqa_checkpoint_arena_requests_with_config, GlmDflashConfig},
+    draft_physical_layout::GlmDflashPhysicalLayout,
+    draft_representation::{GlmDraftCapacity, GlmDraftRepresentation},
+    plan::families::dflash::NATIVE,
+};
+use std::path::{Path, PathBuf};
+
+pub const MODEL: &str = "LiquidAI/LFM3-1.7B-DFlash2";
+pub const REVISION: &str = "2e5428869729d8afd7824b06d88c531d06593a92";
+/// The model the drafter names as its target. Quantized copies of it keep its layers and vocabulary.
+pub const TARGET: &str = "LiquidAI/LFM3-1.7B";
+
+/// Why two cards serve LFM3 without its drafter.
+pub const ONE_CARD: &str = "the LFM3 drafter runs on one RTX: on two, the tied embedding and output head are split by \
+    vocabulary rows between the cards, and the drafter reads both whole on its own card. Two cards serve LFM3 without \
+    a drafter (SPECULATOR=off)";
+
+#[derive(Debug, Clone, Copy)]
+pub struct DraftRequest<'a> {
+    pub snapshot: &'a Path,
+    /// Cards that hold the target.
+    pub ranks: usize,
+    /// Sequences that keep a context, and the most that draft in one batch.
+    pub context_slots: usize,
+    pub sequences: usize,
+    /// `DRAFT_FP8`: FP8 unless it says no.
+    pub fp8: Option<bool>,
+    pub kv_cache: WindowedPlaneKvLayout,
+    /// SMs of the card.
+    pub sms: usize,
+}
+
+/// A checked drafter. The plan counts it and the start binds it.
+#[derive(Debug, Clone)]
+pub struct Drafter {
+    pub snapshot: PathBuf,
+    pub config: GlmDflashConfig,
+    /// Positions the drafter was built for: a block lies below this.
+    pub positions: usize,
+    pub capacity: GlmDraftCapacity,
+    pub representation: GlmDraftRepresentation,
+    pub kv_cache: WindowedPlaneKvLayout,
+    /// On the target's card. The target's embedding and head are not in it.
+    pub layout: GlmDflashPhysicalLayout,
+    /// The one arena of its weights.
+    pub weights: Vec<(String, usize)>,
+}
+
+impl Drafter {
+    /// `target_raw` is the target's `config.json`, for its pad token.
+    pub fn open(target: &Config, target_raw: &serde_json::Value, request: &DraftRequest<'_>) -> Result<Self> {
+        ensure!(request.ranks == 1, "{ONE_CARD}");
+        let raw = read_json(&request.snapshot.join("config.json"))?;
+        ensure!(raw["architectures"].as_array().is_some_and(|names| names.iter().any(|name| name == NATIVE)),
+            "LFM3 drafts with {MODEL} ({NATIVE}), not with {}", raw["architectures"]);
+        ensure!(raw["target_model"] == TARGET, "the drafter was trained for {}, not for {TARGET}; LFM3 drafts with {MODEL}",
+            raw["target_model"]);
+        let mask = target_raw["pad_token_id"].as_u64().and_then(|id| u32::try_from(id).ok())
+            .context("the LFM3 target names no pad token, which masks the drafter's block")?;
+        let config = GlmDflashConfig::from_native_value(&raw, mask)?;
+        let layers = target.layer_types.len();
+        ensure!(config.hidden == target.hidden_size && config.vocab == target.vocab_size
+            && (mask as usize) < target.vocab_size,
+            "the drafter has hidden size {} and {} tokens, and LFM3 has {} and {} with pad token {mask}",
+            config.hidden, config.vocab, target.hidden_size, target.vocab_size);
+        ensure!(!config.taps.is_empty() && config.taps.windows(2).all(|pair| pair[0] < pair[1])
+            && config.taps.iter().all(|&layer| layer < layers),
+            "the drafter reads the states after layers {:?}, and LFM3 runs {layers} layers, in rising order", config.taps);
+        ensure!(!config.causal && config.window == cuteafd_loader_plan::draft_physical::RING,
+            "the LFM3 drafter attends its whole block over the last {} context rows",
+            cuteafd_loader_plan::draft_physical::RING);
+        let positions = raw["max_position_embeddings"].as_u64().and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= config.block)
+            .context("the drafter names no position range that holds one block")?;
+        let representation = GlmDraftRepresentation::resolve_from_config(&raw, request.fp8)?;
+        ensure!(representation != GlmDraftRepresentation::Nvfp4W4a16,
+            "the LFM3 drafter's q/k rows land in rotation order, which BF16 and FP8 at load do");
+        let capacity = GlmDraftCapacity::new(request.context_slots, request.sequences, config.block)?;
+        // `Fp8Rows::W8a16` (mode 0), as the engine loads it.
+        let layout = GlmDflashPhysicalLayout::read_tp_with_config(request.snapshot, &config, representation, capacity,
+            request.sms, 0, request.kv_cache, 0, 1)?;
+        let weights = gqa_checkpoint_arena_requests_with_config(request.snapshot, &config, representation, 0, 1)?;
+        Ok(Self { snapshot: request.snapshot.into(), config, positions, capacity, representation,
+            kv_cache: request.kv_cache, layout, weights })
+    }
+
+    /// Tokens the drafter proposes after an anchor at `position`: a whole block within its positions, or none.
+    pub fn drafts_at(&self, position: usize) -> usize {
+        drafts_at(position, self.config.block, self.positions)
+    }
+
+    /// Bytes of the weight arena.
+    pub fn weight_bytes(&self) -> u64 { self.weights.iter().map(|(_, bytes)| *bytes as u64).sum() }
+}
+
+/// See [`Drafter::drafts_at`]. The anchor is the block's first row, so the block covers `position..position + block`.
+pub fn drafts_at(position: usize, block: usize, positions: usize) -> usize {
+    if position.checked_add(block).is_some_and(|end| end <= positions) { block - 1 } else { 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_placement::plan::testing::{t, write_safetensors};
+
+    fn target() -> (Config, serde_json::Value) {
+        let checkpoint = crate::families::lfm3::tests::synthetic_checkpoint();
+        let mut raw = checkpoint.config.clone();
+        raw["pad_token_id"] = 124893.into();
+        (Config::parse(&checkpoint).unwrap(), raw)
+    }
+
+    /// Headers and `config.json` of the published drafter; no payload is read.
+    fn snapshot(config: &serde_json::Value) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(config).unwrap()).unwrap();
+        let cfg = GlmDflashConfig::from_native_value(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config(), 0).unwrap();
+        write_safetensors(&dir.path().join("model.safetensors"),
+            &cfg.tensor_shapes().iter().map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
+        dir
+    }
+
+    fn request(snapshot: &Path, ranks: usize, fp8: Option<bool>) -> DraftRequest<'_> {
+        DraftRequest { snapshot, ranks, context_slots: 16, sequences: 16, fp8, kv_cache: WindowedPlaneKvLayout::Bf16, sms: 188 }
+    }
+
+    #[test]
+    fn published_drafter_opens_with_the_target_pad_token_and_measured_arenas() -> Result<()> {
+        let (target, raw) = target();
+        let dir = snapshot(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        let mib = |bytes: u64| (bytes as f64 / 1048576.0 * 10.0).round() / 10.0;
+        let bf16 = Drafter::open(&target, &raw, &request(dir.path(), 1, Some(false)))?;
+        assert_eq!((bf16.config.mask_token, bf16.positions, bf16.config.block, bf16.config.taps.as_slice()),
+            (124893, 128000, 16, &[2, 6, 10, 18, 22][..]));
+        assert!(bf16.config.interleaved_rope);
+        assert_eq!((bf16.representation, mib(bf16.weight_bytes())), (GlmDraftRepresentation::Bf16Only, 646.2));
+        let fp8 = Drafter::open(&target, &raw, &request(dir.path(), 1, None))?;
+        assert_eq!((fp8.representation, mib(fp8.weight_bytes())), (GlmDraftRepresentation::Fp8Only, 393.8));
+        Ok(())
+    }
+
+    #[test]
+    fn two_cards_and_foreign_drafters_are_refused_by_reason() {
+        let (target, raw) = target();
+        let published = cuteafd_loader_plan::draft_physical::lfm3_drafter_config();
+        let dir = snapshot(&published);
+        let error = Drafter::open(&target, &raw, &request(dir.path(), 2, None)).unwrap_err().to_string();
+        assert!(error.contains("split by vocabulary rows") && error.contains("SPECULATOR=off"), "{error}");
+        let refused = |change: &dyn Fn(&mut serde_json::Value), raw: &serde_json::Value| {
+            let mut config = published.clone();
+            change(&mut config);
+            let dir = snapshot(&config);
+            Drafter::open(&target, raw, &request(dir.path(), 1, None)).unwrap_err().to_string()
+        };
+        assert!(refused(&|c| c["target_model"] = "LiquidAI/LFM3-8B".into(), &raw).contains("not for LiquidAI/LFM3-1.7B"));
+        assert!(refused(&|c| c["architectures"] = serde_json::json!(["DFlash2DraftModel"]), &raw).contains(MODEL));
+        assert!(refused(&|c| { c["target_layer_ids"] = serde_json::json!([2, 6, 10, 18, 24]);
+            c["native_model_kwargs"]["target_layer_ids"] = serde_json::json!([2, 6, 10, 18, 24]); }, &raw)
+            .contains("runs 24 layers"));
+        assert!(refused(&|c| { c["max_position_embeddings"] = 8.into();
+            c["native_model_kwargs"]["max_position_embeddings"] = 8.into(); }, &raw).contains("position range"));
+        let mut no_pad = raw.clone();
+        no_pad.as_object_mut().unwrap().remove("pad_token_id");
+        assert!(refused(&|_| {}, &no_pad).contains("pad token"));
+    }
+
+    #[test]
+    fn a_block_that_would_pass_the_last_position_drafts_nothing() {
+        // The anchor at 127,984 fills positions 127,984..128,000, the last block.
+        assert_eq!([0, 127_983, 127_984].map(|p| drafts_at(p, 16, 128_000)), [15; 3]);
+        assert_eq!([127_985, 127_999, 128_000, 262_143, usize::MAX].map(|p| drafts_at(p, 16, 128_000)), [0; 5]);
+    }
+}
