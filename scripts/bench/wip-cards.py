@@ -6420,9 +6420,10 @@ def claim_root(
     raptor and, for a both-role build, every host the slot is staged to
     (`staged`, the staging config's Spark ranks) plus any seed that may compile
     it. A coordinator-only export claims raptor alone. An unreachable automatic
-    seed outside the staging union is optional here. A grant on that host can
-    still fail. Any other failure, including an unreachable staged host, stops
-    the build. Claiming first keeps a root that a failed or interrupted run
+    seed outside the staging union is optional here. Return only confirmed
+    claims so wip.sh can reject an unclaimed winner before setup. Any other
+    failure, including an unreachable staged host, stops the build. Claiming
+    first keeps a root that a failed or interrupted run
     leaves behind owned by this task, so a later --resume never has to adopt an
     unowned root."""
     seed_hosts = [h for h in seed_candidates if h not in staged]
@@ -6464,7 +6465,8 @@ def claim_root(
                             reason=f'sealed at {rev_hint[0][:12]}, not {revision[:12]}',
                         ) from None
                 raise inline_check_error(error, host, 'owner marker', arm['instance']) from None
-            print(f'# build seed {host} unreachable; wip.sh will not choose it')
+            print(f'# build seed {host} unreachable; ownership unconfirmed')
+    return claimed_hosts
 
 
 def resolve_build_source(task, name, revision, *, dry=False):
@@ -7024,7 +7026,7 @@ def build_arms(
         if not dry:
             _save_build_plan(state, task, arms, resume=resume)
         try:
-            claim_root(
+            claimed_hosts = claim_root(
                 root, task, arm, revision, seed_candidates, hosts, dry,
                 owner=resolved_owner, item_id=resolved_item_id,
             )
@@ -7085,7 +7087,7 @@ def build_arms(
             )
             if not dry:
                 _save_build_plan(state, task, arms, resume=resume)
-            claim_root(
+            claimed_hosts = claim_root(
                 root, task, arm, revision, seed_candidates, hosts, dry,
                 owner=resolved_owner, item_id=resolved_item_id,
             )
@@ -7122,6 +7124,9 @@ def build_arms(
                         env['PEERSWARM_PEER'] = resolved_owner
                     if resolved_item_id is not None:
                         env['PEERSWARM_ITEM_ID'] = str(resolved_item_id)
+                    # Cleanup tracks every possible write, including SSH 255.
+                    # Only positive acknowledgements authorize the build.
+                    env['CUTEAFD_WIP_CARD_CLAIMED_HOSTS'] = ','.join(claimed_hosts or ())
                     env.pop('WIP_BUILD_SEED', None)
                     env.pop('WIP_SEED_HOST', None)
                     env.pop('WIP_SEED_ADDR', None)

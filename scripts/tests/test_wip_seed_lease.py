@@ -934,3 +934,39 @@ wip_distribute_sealed_expert
     assert "ssh emu transfer" not in trace
     assert "docker stop" in trace[-2]
     assert trace[-1] == "release-exec emu,ostrich,rhea"
+
+
+@pytest.mark.parametrize("claims,allowed", [
+    ("raptor,ostrich,rhea", False),
+    ("", False),
+    ("raptor,ostrich,rhea,kiwi", True),
+])
+def test_card_grant_requires_confirmed_claim_before_setup(fixture, claims, allowed):
+    result, trace = run(fixture, r'''
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+ssh "$seed_host" setup
+''', REQUESTED="rhea", WINNER="kiwi", CUTEAFD_WIP_CARD_CLAIMED_HOSTS=claims)
+    assert (result.returncode == 0) == allowed, result.stderr
+    assert trace == ["request sparks:1", "grant kiwi", *(["ssh kiwi setup"] if allowed else []), "release kiwi"]
+    if not allowed:
+        assert "kiwi: card build has no confirmed WIP root claim" in result.stderr
+
+
+def test_counted_seed_fingerprint_read_failure_is_explicit_before_recording(fixture):
+    flow = WIP[WIP.index("wip_build_selected_roles() {"):WIP.index("\nwip_build_selected_roles\n")]
+    result, trace = run(fixture, flow + r'''
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+wip_reused_coordinator=0
+wip_reused_expert=0
+build_expert() { :; }
+wip_retain_counterpart() { :; }
+wip_stage_expert_to_nest() { :; }
+wip_nest_rm_path() { :; }
+wip_build_selected_roles
+''', REQUESTED="rhea", WINNER="kiwi", ROLE="expert")
+    assert result.returncode != 0
+    assert "kiwi: cannot read sealed Spark slot fingerprint" in result.stderr
+    assert trace[-1] == "release kiwi"
+    assert not (fixture[2] / "state/slots/target/seed-host").exists()

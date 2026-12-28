@@ -56,7 +56,8 @@ seed, kakapo or cassowary, is never one), and the config's SPARK_*_HOST list
 stays the serving Sparks that receive the slot. Automatic builds request
 sparks:1 from the six RoCE hosts. The granted host builds the slot even when
 outside the serving list. Set WIP_SEED_HOST or WIP_BUILD_SEED to kakapo or
-cassowary to use the LAN pool with rhea/moa fallback. --seed pins a host.
+cassowary to use the LAN pool with rhea/moa fallback. A fabric name in either
+variable selects the RoCE pool without preferring that host. --seed pins a host.
 No seed SSH occurs before its actual lease grant; an unreachable
 granted seed fails rather than silently running on another host. Builds on one LAN-only seed share its CPU slots for
 both Cargo and CPU-only AOT exports (no GPU export lock). On a LAN-only seed
@@ -660,7 +661,7 @@ if ((dry_run)); then
   fi
   echo "  Spark leg: $( ((wip_spark_leg)) && echo on || echo off)"
   echo "  Spark hosts (${#wip_hosts[@]}): $(IFS=,; echo "${wip_hosts[*]}")"
-  if ((wip_spark_leg && !seed_explicit)) && [[ "$role" != coordinator && -z "$seed_option" ]]; then
+  if ((wip_spark_leg && !seed_explicit)) && [[ "$role" != coordinator ]] && ! release_is_lan_seed "$seed_host"; then
     echo "  seed host: sparks:1 (assigned at grant)"
     echo "  Spark targets: serving hosts excluding the granted seed"
   else
@@ -705,12 +706,7 @@ wip_seed_lock() {
 # Only fresh expert builds can move. Coordinator retries and retained
 # --from-slot halves have a specific source, even without an explicit --seed.
 wip_auto_fabric_seed() {
-  ((seed_explicit == 0)) && [[ "${role:-}" != coordinator ]] || return 1
-  [[ -n "${seed_option:-}" ]] || return 0
-  case "$1" in
-    ostrich|dodo|emu|kiwi|rhea|moa) return 0 ;;
-    *) return 1 ;;
-  esac
+  ((seed_explicit == 0)) && [[ "${role:-}" != coordinator ]] && ! release_is_lan_seed "$1"
 }
 
 wip_seed_needs_lease() {
@@ -1264,6 +1260,12 @@ PYGRANT
   if [[ -f "$wip_build_resource_dir/exit-code" ]] || ! kill -0 "$wip_build_resource_pid" 2>/dev/null; then
     wip_build_resource_release explicit
     return 1
+  fi
+  # An automatic candidate may have been unreachable during card ownership
+  # checks. A scheduler grant alone cannot authorize writes to its WIP root.
+  if [[ -v CUTEAFD_WIP_CARD_CLAIMED_HOSTS && ",${CUTEAFD_WIP_CARD_CLAIMED_HOSTS:-}," != *",$selected,"* ]]; then
+    wip_build_resource_release explicit
+    release_die "$selected: card build has no confirmed WIP root claim"
   fi
   wip_set_seed_host "$selected"
   wip_granted_seed="$seed_host"
@@ -3540,7 +3542,8 @@ wip_build_selected_roles() {
     wip_nest_rm_path "$(wip_nest_slot_dir "$slot")"
   fi
   if [[ -n "${wip_counted_seed:-}" ]]; then
-    wip_seed_fingerprint="$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")"
+    wip_seed_fingerprint="$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")" ||
+      release_die "$seed_host: cannot read sealed Spark slot fingerprint"
     [[ "$wip_seed_fingerprint" =~ ^[0-9a-f]{64}$ ]] || release_die "$seed_host: invalid Spark slot fingerprint"
   fi
   wip_write_slot_records
