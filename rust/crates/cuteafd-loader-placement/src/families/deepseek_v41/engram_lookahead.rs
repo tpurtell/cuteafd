@@ -79,6 +79,38 @@ impl LookaheadTable for EngramLayer {
         }
         self.mapped_placement()
     }
+    fn validate_before_publish(&self, row_id: u64, parts: [&[u8]; 2]) -> Result<()> {
+        let encoding = self.0.encoding();
+        if matches!(
+            encoding,
+            crate::EngramEncoding::Int8Row | crate::EngramEncoding::PackedRowFq6
+        ) {
+            let (w, s) = (encoding.weight_bytes(), encoding.scale_bytes());
+            let scale = if parts[1].is_empty() {
+                anyhow::ensure!(
+                    parts[0].len() == w + s,
+                    "engram lookahead row {row_id} width {} != expected {}",
+                    parts[0].len(),
+                    w + s
+                );
+                &parts[0][w..w + s]
+            } else {
+                anyhow::ensure!(
+                    parts[0].len() == w && parts[1].len() == s,
+                    "engram lookahead row {row_id} parts ({}, {}) != expected ({w}, {s})",
+                    parts[0].len(),
+                    parts[1].len()
+                );
+                parts[1]
+            };
+            cuteafd_loader_io::formats::fitq2::validate_fitq2_table_f16_scale(
+                "engram-lookahead",
+                row_id,
+                scale,
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// A prompt's Engram rows: compressed ids (None for image rows) after a forked history.
@@ -322,6 +354,193 @@ mod tests {
         };
         outcome.map_err(anyhow::Error::msg)?;
         drop(ahead);
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_lookahead_rejects_invalid_f16_scales_before_cache_publish_local_and_spark() -> Result<()> {
+        use cuteafd_core::DType;
+        use cuteafd_loader_io::formats::mapped_table::row_cache::DmaHold;
+        use crate::{EngramEncoding, SparkEngramRead, SparkEngramReader};
+
+        struct FakeSparkRead {
+            _hold: Option<DmaHold>,
+            polled: bool,
+        }
+        impl SparkEngramRead for FakeSparkRead {
+            fn poll(&mut self) -> Result<bool> {
+                self.polled = true;
+                self._hold = None;
+                Ok(true)
+            }
+            fn finish(&mut self) -> Result<()> {
+                self._hold = None;
+                Ok(())
+            }
+            fn uncached_row(&self, _index: usize) -> &[u8] {
+                &[]
+            }
+        }
+        struct FakeSparkReader {
+            cache: Arc<RowCache>,
+            row_bytes: Vec<u8>,
+        }
+        impl SparkEngramReader for FakeSparkReader {
+            fn start_read(
+                &self,
+                _cached_ids: &[u64],
+                cached_slots: &[u32],
+                hold: Option<DmaHold>,
+                _uncached_ids: &[u64],
+                _priority: ReadPriority,
+            ) -> Result<Box<dyn SparkEngramRead>> {
+                // Land the test payload directly into the reserved RowCache slots under DmaHold.
+                let width = self.cache.width();
+                for &slot in cached_slots {
+                    // SAFETY: `hold` owns exclusive DMA write access to `slot` until released in `poll`.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            self.cache.backing_ptr().add(slot as usize * width),
+                            width,
+                        )
+                    };
+                    dst.copy_from_slice(&self.row_bytes);
+                }
+                Ok(Box::new(FakeSparkRead { _hold: hold, polled: false }))
+            }
+            fn is_active(&self) -> bool { true }
+            fn scratch_bytes_per_lane(&self) -> usize { 0 }
+            fn cache(&self) -> &Arc<RowCache> { &self.cache }
+            fn fail_and_drain(&self, _reason: &str) {}
+        }
+
+        let make_fitq2_table = |layer: usize, encoding: EngramEncoding, scale_bits: u16, rows: &[u64]| -> Result<EngramTable> {
+            let w_bytes = encoding.weight_bytes();
+            let count = cuteafd_core::ENGRAM_ROWS[layer];
+            let weights = tempfile::NamedTempFile::new()?;
+            let scales = tempfile::NamedTempFile::new()?;
+            weights.as_file().set_len(count * w_bytes as u64)?;
+            scales.as_file().set_len(count * 2)?;
+            for &row in rows {
+                weights.as_file().write_all_at(&vec![0x55u8; w_bytes], row * w_bytes as u64)?;
+                scales.as_file().write_all_at(&scale_bits.to_le_bytes(), row * 2)?;
+            }
+            // SAFETY: unlinked temp files retain their inode for the test lifetime.
+            let wm = unsafe {
+                cuteafd_loader_io::MappedTable::single(
+                    weights.path(),
+                    0,
+                    count,
+                    cuteafd_loader_io::RowFormat::of(DType::U8, w_bytes)?,
+                )?
+            };
+            // SAFETY: unlinked temp files retain their inode for the test lifetime.
+            let sm = unsafe {
+                cuteafd_loader_io::MappedTable::single(
+                    scales.path(),
+                    0,
+                    count,
+                    cuteafd_loader_io::RowFormat::of(DType::F16, 1)?,
+                )?
+            };
+            let mut tbl = match encoding {
+                EngramEncoding::Int8Row => EngramTable::new_int8row(wm, sm)?,
+                EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm)?,
+                _ => unreachable!(),
+            };
+            tbl.set_cache_shares([4096, 1024])?;
+            Ok(tbl)
+        };
+
+        let history = EngramHistory::new(2)?;
+        let tokens: Vec<Option<u32>> = (0..64).map(|i| Some(100 + i)).collect();
+        let batch = history.prepare(0, &tokens, tokens.len())?;
+        let rows = [batch.prefetch_rows(0)?, batch.prefetch_rows(1)?];
+
+        // 1. Local lookahead with an invalid F16 scale (0x7e00 NaN on layer 0) must NOT publish
+        //    any corrupt row into RowCache (lookahead_rows stays 0 and acquire sees no Ready slot).
+        for encoding in [EngramEncoding::Int8Row, EngramEncoding::PackedRowFq6] {
+            let t0 = Arc::new(make_fitq2_table(0, encoding, 0x7e00, &rows[0])?);
+            let t1 = Arc::new(make_fitq2_table(1, encoding, 0x3c00, &rows[1])?);
+            let ahead = EngramLookahead::new([Arc::clone(&t0), Arc::clone(&t1)], 1)?;
+            let handle = ahead.start(history.fork()?, tokens.clone(), UnitPlan::new(vec![64], 1));
+            let gate = handle.last_table_gate();
+            // Wait until the planner abandons the corrupt piece (gate jumps to u64::MAX).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while gate.load(std::sync::atomic::Ordering::Acquire) < u64::MAX {
+                assert!(std::time::Instant::now() < deadline, "{encoding:?} local bad-scale lookahead did not settle");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(handle);
+            drop(ahead);
+            assert_eq!(t0.weights().stats().snapshot().lookahead_rows, 0, "{encoding:?} local corrupt scale must not publish");
+            let (_pins, lookups) = t0.cache().acquire_demand(&rows[0][..1], RowClass::Prefill);
+            assert!(
+                !matches!(lookups[0], Lookup::Ready(_)),
+                "{encoding:?} local corrupt row must never be Ready in RowCache"
+            );
+        }
+
+        // 2. Spark DMA lookahead landing a corrupt F16 scale (0xbc00 negative) directly into RowCache
+        //    must fail validate_before_publish BEFORE publish_landed, leaving 0 Ready rows!
+        for encoding in [EngramEncoding::Int8Row, EngramEncoding::PackedRowFq6] {
+            let mut t0 = make_fitq2_table(0, encoding, 0x3c00, &rows[0])?;
+            let mut t1 = make_fitq2_table(1, encoding, 0x3c00, &rows[1])?;
+            let mut bad_row = vec![0x42u8; encoding.row_bytes()];
+            let wb = encoding.weight_bytes();
+            bad_row[wb..wb + 2].copy_from_slice(&0xbc00u16.to_le_bytes()); // negative F16 (-1.0)
+            let bad_reader: Arc<dyn SparkEngramReader> = Arc::new(FakeSparkReader {
+                cache: Arc::clone(t0.cache()),
+                row_bytes: bad_row,
+            });
+            t0.attach_spark_reader(bad_reader)?;
+            let mut good_row = vec![0x42u8; encoding.row_bytes()];
+            good_row[wb..wb + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+            let good_reader: Arc<dyn SparkEngramReader> = Arc::new(FakeSparkReader {
+                cache: Arc::clone(t1.cache()),
+                row_bytes: good_row,
+            });
+            t1.attach_spark_reader(good_reader)?;
+
+            let (t0, t1) = (Arc::new(t0), Arc::new(t1));
+            let ahead = EngramLookahead::new([Arc::clone(&t0), Arc::clone(&t1)], 1)?;
+            let handle = ahead.start(history.fork()?, tokens.clone(), UnitPlan::new(vec![64], 1));
+            let gate = handle.last_table_gate();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while gate.load(std::sync::atomic::Ordering::Acquire) < u64::MAX {
+                assert!(std::time::Instant::now() < deadline, "{encoding:?} Spark bad-scale lookahead did not settle");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            drop(handle);
+            drop(ahead);
+            assert_eq!(t0.weights().stats().snapshot().lookahead_rows, 0, "{encoding:?} Spark corrupt scale must not publish");
+            let (_pins, lookups) = t0.cache().acquire_demand(&rows[0][..1], RowClass::Prefill);
+            assert!(
+                !matches!(lookups[0], Lookup::Ready(_)),
+                "{encoding:?} Spark corrupt row must never be Ready in RowCache"
+            );
+
+            // 3. Direct check that validate_before_publish reports the true physical row_id
+            //    (not row 0) for both paired local slices and single-slice Spark DMA landings.
+            let layer = EngramLayer(Arc::clone(&t0));
+            let target_row = 384_006_123u64;
+            let err_local = layer
+                .validate_before_publish(target_row, [&vec![0x11u8; wb], &0x7e00u16.to_le_bytes()])
+                .unwrap_err();
+            assert!(
+                err_local.to_string().contains(&format!("at row {target_row}")),
+                "{encoding:?} local diagnostic must report real row_id {target_row}: {err_local:#}"
+            );
+            let mut packed = vec![0x11u8; wb + 2];
+            packed[wb..wb + 2].copy_from_slice(&0xbc00u16.to_le_bytes());
+            let err_spark = layer
+                .validate_before_publish(target_row, [&packed, &[]])
+                .unwrap_err();
+            assert!(
+                err_spark.to_string().contains(&format!("at row {target_row}")),
+                "{encoding:?} spark diagnostic must report real row_id {target_row}: {err_spark:#}"
+            );
+        }
         Ok(())
     }
 }

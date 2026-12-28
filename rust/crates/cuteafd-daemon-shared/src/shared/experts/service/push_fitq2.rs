@@ -74,7 +74,7 @@ fn check_push(source: &Fitq2SparkSource, programs: RoutedPrograms) -> Result<()>
             programs == cuteafd_loader_glm54::families::glm54::routed::PROGRAMS,
             "GLM-5.4 Spark push requires INT8 prefill and decode"
         ),
-        "glm5_flash" | "ling33" if source.qwen4_catalog.is_none() => {}
+        "glm5_flash" | "hy4_flash" | "ling33" if source.qwen4_catalog.is_none() => {}
         family => anyhow::bail!("unsupported FITQ Spark push catalog for {family}"),
     }
     Ok(())
@@ -253,9 +253,9 @@ pub(super) fn load<'d>(
     Ok((backend::Weights::Exl3(Rc::new(weights)), remaining))
 }
 
-/// A real package on SparkNest, named by an environment variable.
+/// A package on SparkNest: a real one, named by an environment variable, or a fixture's.
 #[cfg(test)]
-struct RealPackage {
+struct PushedPackage {
     root: std::path::PathBuf,
     view: CheckpointView,
     source: Fitq2SparkSource,
@@ -263,7 +263,7 @@ struct RealPackage {
 }
 
 #[cfg(test)]
-impl RealPackage {
+impl PushedPackage {
     fn open(variable: &str, family: &str, tile_order: ExpertTileOrder) -> Result<Self> {
         let snapshot = std::path::PathBuf::from(std::env::var_os(variable).context("missing snapshot")?);
         let (root, _) = namespace(&snapshot)?;
@@ -418,6 +418,38 @@ impl RealPackage {
         }
         Ok((offers, assignments))
     }
+
+    /// The server's group refuses offers that differ in any way from its own plan. `selected` has two layers or more.
+    fn check_faults(&self, selected: &[usize], programs: RoutedPrograms, mut offers: Vec<Offer>, assignments: &[SparkAssignment])
+        -> Result<()> {
+        let group = self.group(selected, assignments, programs);
+        let refused = |offers: &[Offer]| assert!(group.checked(offers, None).is_err());
+        let (world, last) = (offers.len(), offers.len() - 1);
+        group.checked(&offers, None)?;
+        refused(&offers[..last]);
+        let (mut staged, rp) = self.source.stage_rank(selected, world, last, usize::MAX, programs, self.tile_order)?;
+        staged[0].1.projections[0].weights_part.byte_offset += 1;
+        let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let changed = push_placement(&rp, &layers)?;
+        assert_ne!(offers[last].placement[0], changed[0]);
+        assert_eq!(offers[last].placement[1], changed[1]);
+        let original = std::mem::replace(&mut offers[last].placement, changed);
+        refused(&offers);
+        if world > 1 {
+            offers[last].placement = offers[world / 2 - 1].placement.clone();
+            refused(&offers);
+        }
+        offers[last].placement = original;
+        offers[last].arena_bytes += 1;
+        refused(&offers);
+        offers[last].arena_bytes -= 1;
+        offers[last].rank += 1;
+        refused(&offers);
+        offers[last].rank -= 1;
+        offers[last].host.clear();
+        refused(&offers);
+        Ok(())
+    }
 }
 
 /// The programs of `EXL3_PREFILL=exact` with INT8 decode, GLM Flash's default beside Sparks.
@@ -429,7 +461,7 @@ fn int8_decode() -> RoutedPrograms {
 #[test]
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint and CPU lifetime fixture"]
 fn real_spark_fitq2_delivery() -> Result<()> {
-    let package = RealPackage::qwen4()?;
+    let package = PushedPackage::qwen4()?;
     let mut cfg = package.config(8, 7, &[0, 2], Policy::Exact.into())?;
     let (staged, rank) = package.source.plan_rank_staging(&cfg, package.tile_order)?;
     let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
@@ -441,11 +473,22 @@ fn real_spark_fitq2_delivery() -> Result<()> {
     package.check_delivery(8, 7, &[0, 2], Policy::Exact.into())
 }
 
-/// #1437: 1, 2 and 4 Sparks. The byte ranges of all expert layers, and the real bytes of one layer of each code mix.
 #[test]
 #[ignore = "requires the GLM Flash FITQ 2.0 package on SparkNest"]
 fn real_spark_fitq2_glm_flash() -> Result<()> {
-    let package = RealPackage::open("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE", "glm5_flash", ExpertTileOrder::InputMajor)?;
+    check_real_package(PushedPackage::open("CUTEAFD_TEST_GLMF_FITQ2_PACKAGE", "glm5_flash", ExpertTileOrder::InputMajor)?, &[1, 2, 4])
+}
+
+#[test]
+#[ignore = "requires a Hy4-flash or Hy4.1-flash FITQ 2.0 package on SparkNest"]
+fn real_spark_fitq2_hy4_flash() -> Result<()> {
+    let package = PushedPackage::open("CUTEAFD_TEST_HY4F_FITQ2_PACKAGE", "hy4_flash", ExpertTileOrder::InputMajor)?;
+    check_real_package(package, &cuteafd_loader_hy4::families::hy4_flash::fitq2::routed::SPARK_WORLDS)
+}
+
+/// The byte ranges of all expert layers in every world, and the real bytes of one layer of each code mix.
+#[cfg(test)]
+fn check_real_package(package: PushedPackage, worlds: &[usize]) -> Result<()> {
     let codes = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(&package.view)?;
     let layers: Vec<_> = package.source.layer_prefixes.keys().copied().collect();
     let mut mixes = std::collections::BTreeMap::new();
@@ -453,8 +496,10 @@ fn real_spark_fitq2_glm_flash() -> Result<()> {
         mixes.entry(codes.get(prefix).context("layer without codes")?.clone()).or_insert(layer);
     }
     eprintln!("code mixes and their first layers: {mixes:?}");
-    assert!(mixes.keys().any(|mix| mix.contains(&cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5)));
-    for world in [1, 2, 4] {
+    if package.source.family == "glm5_flash" {
+        assert!(mixes.keys().any(|mix| mix.contains(&cuteafd_loader_io::formats::exl3_storage::FITQ_Q3K5)));
+    }
+    for &world in worlds {
         package.check_group(world, &layers, int8_decode())?;
         for rank in 0..world {
             for &layer in mixes.values() {
@@ -596,29 +641,64 @@ fn real_spark_fitq2_group_int8_decode() -> Result<()> {
 
 #[cfg(test)]
 fn check_spark_group(programs: RoutedPrograms) -> Result<()> {
-    let package = RealPackage::qwen4()?;
-    let (source, tile_order) = (&package.source, package.tile_order);
+    let package = PushedPackage::qwen4()?;
     let selected = [0, 2];
-    let (mut offers, assignments) = package.check_group(8, &selected, programs)?;
-    let group = package.group(&selected, &assignments, programs);
-    mixed_tp2(&group, &offers)?;
-    assert!(group.checked(&offers[..7], None).is_err());
-    let (mut staged, rp) =
-        source.stage_rank(&selected, 8, 7, usize::MAX, group.programs, tile_order)?;
-    staged[0].1.projections[0].weights_part.byte_offset += 1;
-    let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-    let changed = push_placement(&rp, &layers)?;
-    assert_ne!(offers[7].placement[0], changed[0]);
-    assert_eq!(offers[7].placement[1], changed[1]);
-    offers[7].arena_bytes += 1;
-    assert!(group.checked(&offers, None).is_err());
-    offers[7].arena_bytes -= 1;
-    let original = offers[7].placement.clone();
-    offers[7].placement = offers[3].placement.clone();
-    assert!(group.checked(&offers, None).is_err());
-    offers[7].placement = original;
-    offers[7].rank = 0;
-    assert!(group.checked(&offers, None).is_err());
+    let (offers, assignments) = package.check_group(8, &selected, programs)?;
+    mixed_tp2(&package.group(&selected, &assignments, programs), &offers)?;
+    package.check_faults(&selected, programs, offers, &assignments)
+}
+
+/// #1507: Hy4-flash and Hy4.1-flash in every world, from a package of real shapes. Prefill and decode choose the INT8
+/// form of the experts apart, and the plan's price is what the receiver takes.
+#[test]
+fn hy4_flash_spark_push_groups_hold_what_the_mount_reads() -> Result<()> {
+    use cuteafd_loader_hy4::families::hy4_flash::fitq2::{fixture, routed::SPARK_WORLDS};
+    use cuteafd_loader_placement::push_load::{fitq2_spark_load, fitq2_spark_load_suffixes};
+    let dir = tempfile::tempdir()?;
+    fixture::write_with(dir.path(), |_| None, |_| {});
+    let view = CheckpointView::select(dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+    let source = Fitq2SparkSource::open(&view, "hy4_flash")?;
+    let package = PushedPackage { root: dir.path().canonicalize()?, view, source, tile_order: ExpertTileOrder::InputMajor };
+    crate::shared::memory::push_fitq2::register_spark_receiver();
+    // The first and the last expert layer and one between, which have other codes.
+    let selected = [1, 20, 41];
+    // The bytes to load all of `selected`, checked against those the plan adds up layer by layer, and the reader's staging.
+    let loading = |world, rank, programs| -> Result<(u64, u64)> {
+        let (staged, plan) = package.source.stage_rank(&selected, world, rank, usize::MAX, programs, package.tile_order)?;
+        let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+        let whole = |n: usize| -> Result<u64> { Ok(fitq2_spark_load(package.view.snapshot(), &layers[layers.len() - n..])?.bytes()) };
+        for (n, load) in fitq2_spark_load_suffixes(package.view.snapshot(), &layers).into_iter().enumerate() {
+            assert_eq!(load, Ok(whole(n)?), "the last {n} layers, rank {rank} of {world}");
+        }
+        Ok((whole(layers.len())?, plan.transient_staging_bytes))
+    };
+    let (mounted, reader) = loading(2, 1, int8_decode())?;
+    assert_eq!(mounted, reader, "a mounted package costs the reader's staging");
+    super::tests::sparknest_namespace(dir.path())?;
+    for world in SPARK_WORLDS {
+        for programs in [Policy::Exact.into(), int8_decode()] {
+            let (offers, assignments) = package.check_group(world, &selected, programs)?;
+            package.check_faults(&selected, programs, offers, &assignments)?;
+            for rank in 0..world {
+                let cfg = package.config(world, rank, &selected, programs)?;
+                let (staged, rp) = package.source.plan_rank_staging(&cfg, package.tile_order)?;
+                let layers = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
+                let delivery = plan(&cfg, &package.source, &layers, &rp, &package.root, 0)?;
+                let ring = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
+                let takes = ring.max(delivery.routed.pinned_bytes()) + delivery.routed.tail_bytes() + delivery.expected.heap_bytes();
+                assert_eq!(loading(world, rank, programs)?.0, takes as u64, "rank {rank} of {world}, {programs:?}");
+            }
+        }
+    }
+    // A layer whose shard can't be pushed rules out the splits that need it, and no other.
+    let (mut staged, _) = package.source.stage_rank(&selected, 2, 0, usize::MAX, int8_decode(), package.tile_order)?;
+    std::fs::copy(dir.path().join("config.json"), dir.path().join("unmarked"))?;
+    staged[1].1.projections[0].weights_part.shard = "unmarked".into();
+    let loads = fitq2_spark_load_suffixes(package.view.snapshot(), &staged.iter().map(|(_, p)| p).collect::<Vec<_>>());
+    assert!(loads[..2].iter().all(|load| load.is_ok()) && loads[2] == loads[3], "{loads:?}");
+    assert!(loads[2].as_ref().is_err_and(|why| why.contains("layers.20") && why.contains("unavailable FITQ push shard")), "{loads:?}");
+    let refused = package.source.stage_rank(&selected, 3, 0, usize::MAX, int8_decode(), package.tile_order);
+    assert!(refused.err().context("3 Sparks were staged")?.to_string().contains("does not support world=3"));
     Ok(())
 }
 

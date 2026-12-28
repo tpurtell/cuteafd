@@ -2344,6 +2344,7 @@ impl<'a> Hy4Engine<'a> {
             false,
             target_prefill,
             fitq2,
+            None,
         )
     }
 
@@ -2396,6 +2397,7 @@ impl<'a> Hy4Engine<'a> {
             false,
             None,
             fitq2,
+            None,
         )
     }
 
@@ -2426,6 +2428,7 @@ impl<'a> Hy4Engine<'a> {
         engram_warm: bool,
         target_prefill: Option<&cuteafd_loader_hy4::families::hy4_common::prefill::TargetPrefill>,
         fitq2: Option<&DensePrograms>,
+        pushed: Option<Vec<crate::shared::memory::weight_arena::DeviceWeightArena<'a>>>,
     ) -> Result<Self> {
         ensure!((1..=WIDE_DECODE_ROWS as usize).contains(&decode_rows),
             "Hy4-flash split-K decode exports cover at most {WIDE_DECODE_ROWS} rows; got {decode_rows}");
@@ -2465,7 +2468,7 @@ impl<'a> Hy4Engine<'a> {
         let head_rows = max_rows.min(DECODE_ROWS as usize);
         let weights_all =
             Hy4RankWeights::load_all(devices, programs, checkpoint, &cfg, placement.attention(),
-                max_rows, decode_rows, head_rows, fitq2, media)?;
+                max_rows, decode_rows, head_rows, fitq2, media, pushed)?;
         // SAFETY: checkpoint shard files remain immutable for the duration of the engine.
         let engram = unsafe {
             Hy4EngramHost::open_with_options(

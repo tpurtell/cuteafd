@@ -245,6 +245,8 @@ pub enum Slicing {
 /// An incomplete Spark tree or CUTEAFD_FP8_EXACT_SLICES=0 selects the legacy
 /// padded layout, except exact-even native splits need no width-specific package.
 /// NVFP4 retains H128 storage padding unless its exact-even width needs none.
+/// A padded layout is slow to push (#1527): its rows arrive as thousands of small fragments a
+/// slot, which the push consumer copies one by one.
 /// The worker validates its width against the planner recipe
 /// before allocation; the coordinator package tree never defines Spark slicing.
 pub fn exact_layout_directory(directory: &Path, tensors: &Fp8ExpertTensors, tp: usize,

@@ -2,6 +2,7 @@
 use crate::families::deepseek_v41::v41_attention_binding::QueryBinding;
 use crate::families::deepseek_v41::v41_compressor::{IndexBinding, IndexProposal, IndexScoreGeometry};
 use crate::families::deepseek_v41::v41_index_query::{IndexQueryOutput, IndexQueryGeometry};
+use crate::families::deepseek_v41::v41_core_matrix::Step;
 use crate::shared::memory::Tag;
 use crate::shared::memory::{DeviceAllocation, HostAllocation, LayerStaging, LoadStream};
 use anyhow::{ensure, Context, Result};
@@ -9,6 +10,9 @@ use cuteafd_ffi::{
     CuteafdDeviceBuffer, NativeLibrary, V41CandidateBlocks, V41IndexScores, V41IndexTopK,
 };
 use crate::shared::memory::row_window::{RowWindow, ScratchGuard};
+
+#[cfg(feature = "private-top512")]
+mod fused;
 
 #[cfg(test)]
 thread_local! {
@@ -176,6 +180,9 @@ impl IndexSelectionOutput<'_> {
 /// Per slot: LayerStaging pinned uploads, graph/phase/bindings and optional
 /// diagnostic AsyncAudit (including its pinned per-layer snapshots).
 pub struct IndexSelectionStorage<'a> {
+    // Drop the binding after the storage drain but before its borrowed stream.
+    #[cfg(feature = "private-top512")]
+    fused: Option<Rc<cuteafd_ffi::v41_selection::Binding<'a>>>,
     guard: Rc<ScratchGuard<'a>>,
     retained_blocks: bool,
     stream: Rc<LoadStream<'a>>,
@@ -262,12 +269,25 @@ impl<'a> IndexSelectionWave<'a> {
         Ok(cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::index_selection_storage_bytes(
             rows as u64, unit as u64)?[1] as usize)
     }
-    pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32]) -> Result<Rc<IndexSelectionStorage<'a>>> {
+    pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32],
+        #[cfg_attr(not(feature = "private-top512"), allow(unused_variables))]
+        step: Step) -> Result<Rc<IndexSelectionStorage<'a>>> {
         Self::storage_bytes(rows, unit)?;
         let sizes = Self::sizes(unit)?;
+        let stream = Rc::new(LoadStream { library, raw: library.cuda_stream_create()? });
         Ok(Rc::new(IndexSelectionStorage {
+            #[cfg(feature = "private-top512")]
+            // SAFETY: every storage retains this writer until after binding drop.
+            // The library owns the module and stays ready through graph teardown.
+            fused: match step {
+                // One CTA per query trades parallelism for less score traffic.
+                // Keep the parallel scorer for decode and speculative verify,
+                // independent of the live batch width and graph bucket.
+                Step::Decode => None,
+                Step::Prefill => Some(Rc::new(unsafe { library.v41_selector()?.bind(stream.raw)? })),
+            },
             guard: Rc::new(ScratchGuard::new(library, readers)?), retained_blocks: true,
-            stream: Rc::new(LoadStream { library, raw: library.cuda_stream_create()? }),
+            stream,
             buffers: sizes.into_iter().enumerate().map(|(i, bytes)| {
                 DeviceAllocation::new(library, match i {
                     9 => rows * 2048,
@@ -297,7 +317,7 @@ impl<'a> IndexSelectionWave<'a> {
     }
     pub fn new(library: &'a NativeLibrary, capacity: usize, budget: usize) -> Result<Self> {
         ensure!(Self::device_bytes(capacity)? <= budget, "index selection exceeds budget");
-        Self::on_storage(Self::storage(library, capacity, capacity, &[library.cuda_get_device()?])?)
+        Self::on_storage(Self::storage(library, capacity, capacity, &[library.cuda_get_device()?], Step::Decode)?)
     }
     /// Only selected IDs and source candidate blocks survive another stage.
     pub fn shared_device_bytes(capacity: usize) -> Result<usize> {
@@ -316,6 +336,8 @@ impl<'a> IndexSelectionWave<'a> {
             else { Ok(allocation.clone()) }
         }).collect::<Result<_>>()?;
         Ok(Rc::new(IndexSelectionStorage {
+            #[cfg(feature = "private-top512")]
+            fused: source.fused.clone(),
             guard: source.guard.clone(), retained_blocks: false,
             stream: source.stream.clone(), buffers, rows: source.rows, unit: source.unit,
             score: library.v41_index_scores()?, top: library.v41_index_topk()?,
@@ -724,22 +746,53 @@ impl<'a> IndexSelectionWave<'a> {
             unsafe {
                 crate::shared::memory::chain::join(self.storage.stream.library, self.storage.stream.raw)?;
                 self.acquire_scratch()?;
+            }
+        }
+        #[cfg(feature = "private-top512")]
+        let binding = self.storage.fused.as_ref().filter(|_| {
+            fused::eligible(width, tiles, use_candidates, self.audit || self.async_audit.is_some(),
+                forced_eager, groups.len())
+        }).cloned();
+        #[cfg(feature = "private-top512")]
+        let fused = binding.is_some();
+        #[cfg(not(feature = "private-top512"))]
+        let fused = false;
+        if !fused && defer {
+            // SAFETY: this layer owns its staging region until the stream drains.
+            unsafe {
                 self.storage.stream.library.copy_host_buffer_h2d_async(self.b(0), host, rows * 48, self.storage.stream.raw)?;
                 let mut lengths = host;
                 lengths.ptr = host.ptr.cast::<u8>().add(rows * 48).cast(); lengths.bytes = rows * 8;
                 self.storage.stream.library.copy_host_buffer_h2d_async(self.b(1), lengths, rows * 8, self.storage.stream.raw)?;
             }
-        } else {
+        } else if !fused {
             let (metadata, lengths) = (self.b(0), self.b(1));
             let (_, staged) = self.staging.region(query.layer);
             self.storage.stream.library.copy_h2d(metadata, &staged[..rows * 48])?;
             self.storage.stream.library.copy_h2d(lengths, &staged[rows * 48..rows * 56])?;
         }
+        let enqueue = |wave: &Self| {
+            #[cfg(feature = "private-top512")]
+            if let Some(binding) = binding.as_deref() {
+                // Fold the upload into the token graph (base clear + kernel). Fused
+                // scoring reads lengths from metadata, never the separate plane.
+                // SAFETY: the bank belongs to this wave, the key fixes layer and
+                // rows, and the pinned region is rewritten before every replay.
+                let stream = wave.storage.stream.raw;
+                unsafe {
+                    wave.storage.stream.library.copy_host_buffer_h2d_async(wave.b(0), host, rows * 48, stream)?;
+                    return wave.enqueue_fused(binding, &geometry, &sources, &groups,
+                        shared_blocks, rows, tiles, width, use_candidates, stream);
+                }
+            }
+            // SAFETY: the query and proposal leases cover this wave's launches.
+            unsafe { wave.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates) }
+        };
         if capture && self.graph.is_none() {
             let mut ticket = ticket.context("index capture ticket missing")?;
             // SAFETY: recording queues this wave's own work on its stream and runs nothing.
             let captured = unsafe { crate::shared::decode_graph::capture(self.storage.stream.library, self.storage.stream.raw, &mut ticket,
-                || self.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates)) }?;
+                || enqueue(self)) }?;
             if let Some((graph, nodes, parallel_width, spans, _)) = captured {
                 if let Err(error) = self.insert_graph(graph, fingerprint, ticket, nodes as u64, parallel_width, spans) {
                     // SAFETY: insertion failed before taking executable ownership.
@@ -752,7 +805,7 @@ impl<'a> IndexSelectionWave<'a> {
             if capture {
                 let g = self.graph.as_ref().context("selection graph missing")?.0;
                 crate::shared::decode_graph::launch(&self.storage.stream.library, g, self.storage.stream.raw, self.graphs.launch_tally())
-            } else { self.enqueue(&geometry, &sources, &groups, shared_blocks, rows, tiles, width, use_candidates) }
+            } else { enqueue(self) }
         };
         let launched = if crate::shared::decode_graph::census::enabled() {
             unsafe { self.storage.stream.library.cuda_graph_census_call(self.storage.stream.raw, c"index", rows, capture,

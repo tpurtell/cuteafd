@@ -336,6 +336,11 @@ pub fn manifest_shard_inventory_sha256(
                 hash_usize(&mut hasher, *rot_out);
                 hash_str(&mut hasher, sign_in);
             }
+            Kind::PackedRow { marker, unit_bits } => {
+                hasher.update([7u8]);
+                hasher.update(marker.to_le_bytes());
+                hasher.update(unit_bits.to_le_bytes());
+            }
         }
         hasher.update(rec.layer.to_le_bytes());
         hash_str(&mut hasher, &rec.role);

@@ -877,6 +877,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 replies,
             );
             let spark_solve_req = solve_req.clone();
+            if let Some(why) = inputs.unloadable() { tracing::warn!("{why}"); }
             let admitted = inputs.admit(solve_req).map_err(|error| match onboard_req {
                 Onboard::Layers(n) => anyhow::anyhow!(
                     "Hy4-flash RTX_EXPERT_LAYERS={n} refused by shared admission: {error}"
@@ -1011,7 +1012,9 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     // Only for expert layers on the Sparks: the tables of a FITQ 2.0 package stay on the coordinator.
                     Some(launch) => {
                         let budgets = spark_bytes.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
-                        super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets)?
+                        let loading: Vec<u64> = inputs.spark[onboard_count].iter().map(|charge| charge.load.clone())
+                            .collect::<Result<_, _>>().map_err(anyhow::Error::msg)?;
+                        super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets, &loading)?
                     }
                     None => SparkAdmission::plan_view(
                         &view,
@@ -1138,7 +1141,15 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             library.cuda_set_device(worker_args.device)?;
 
             // Use the same ordered reduction on singleton decode and multi-row verify.
-            let onboarded: Vec<Option<Exl3Tp2<'_>>> = if onboarded_layers.is_empty() {
+            use crate::shared::experts::rtx::push::PushPolicy;
+            let mut pushed = None;
+            let required = launch.as_ref().map(|l| PushPolicy::for_snapshot(l.view.snapshot())).transpose()?;
+            let onboarded: Vec<Option<Exl3Tp2<'_>>> = if let Some(launch) = launch.as_ref().filter(|_| required == Some(PushPolicy::Required)) {
+                let (experts, arenas) = super::fitq2::push::cards(&devices, launch, &inputs.targets, card_experts,
+                    inputs.target_mount_load.fitq2_lanes)?;
+                pushed = Some(arenas);
+                experts
+            } else if onboarded_layers.is_empty() {
                 (0..gpus).map(|_| None).collect()
             } else if let Some(launch) = &launch {
                 super::fitq2::experts::mount_cards(&devices, &launch.view, &launch.bank, card_experts)?
@@ -1208,6 +1219,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 effective_engram_warm,
                 inputs.target_prefill.as_ref(),
                 launch.as_ref().map(|launch| &launch.dense),
+                pushed,
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4_flash::Hy4DflyConfig::from_hf(&checkpoint.config, &cfg)?
@@ -1848,7 +1860,7 @@ mod tests {
             routed: routed.clone(),
             expert_usage: None,
             local: LocalPackage::Missing("synthetic".into()),
-            spark: vec![vec![SparkCharge { experts: 1 << 30, owners: 1 << 28, runtime: 1 << 28 }]; routed.len() + 1],
+            spark: vec![vec![SparkCharge { experts: 1 << 30, owners: 1 << 28, runtime: 1 << 28, load: Ok(0) }]; routed.len() + 1],
             links: hy4_place::spark_link(0, 1, prefill, replies)?,
             budgets: vec![
                 hy4_place::planned_budget(0, 96u64 << 30, 96u64 << 30, 1u64 << 30),

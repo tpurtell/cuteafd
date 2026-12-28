@@ -1158,8 +1158,36 @@ impl InProcessAsrSidecarSpec {
 }
 
 struct AsrJob {
+    // A deferred upload keeps its decoded PCM instead of the compressed input.
+    decoded: Option<(Vec<f32>, Duration)>,
     req: TranscriptionRequest,
     reply: tokio::sync::oneshot::Sender<Result<TranscriptionOutput, GatewayError>>,
+}
+
+impl AsrJob {
+    fn take_upload(&mut self, pool_tokens: usize) -> Result<(Vec<f32>, Duration), AsrRunError> {
+        if self.reply.is_closed() {
+            return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+        }
+        if let Some(upload) = self.decoded.take() {
+            return Ok(upload);
+        }
+        let req = &mut self.req;
+        if let Some(prompt) = req.prompt.as_deref() {
+            let max_prompt_bytes = MAX_PROMPT_BYTES.min(pool_tokens.saturating_mul(8));
+            if prompt.len() > max_prompt_bytes {
+                return Err(AsrRunError::Client(GatewayError::invalid(format!(
+                    "ASR prompt ({} bytes) exceeds {max_prompt_bytes} byte limit",
+                    prompt.len()
+                ))));
+            }
+        }
+        let prep_start = Instant::now();
+        let pcm_16k = decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
+        let prep = prep_start.elapsed();
+        req.audio_bytes = Vec::new();
+        Ok((pcm_16k, prep))
+    }
 }
 
 struct ChannelAsrBackend {
@@ -1182,7 +1210,7 @@ impl TranscriptionBackend for ChannelAsrBackend {
                 ));
             }
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-            match tx.try_send(AsrJob { req, reply: reply_tx }) {
+            match tx.try_send(AsrJob { decoded: None, req, reply: reply_tx }) {
                 Ok(()) => {}
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     let mut err = GatewayError::new(
@@ -1378,40 +1406,43 @@ fn retire_asr_runtime<T>(
     true
 }
 
-fn run_asr_worker_loop<R>(
-    mut rx: tokio::sync::mpsc::Receiver<AsrJob>,
-    mut runtime: std::mem::ManuallyDrop<R>,
-    library: Option<&NativeLibrary>,
-    worker_health: &EngineHealth,
-    worker_counters: &AsrStatsCounters,
-    gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
-    mut run_job: impl FnMut(&mut R, &TranscriptionRequest, &dyn Fn() -> bool) -> std::result::Result<TranscriptionOutput, AsrRunError>,
-) -> bool {
-    let mut faulted = false;
-    while let Some(job) = rx.blocking_recv() {
-        if job.reply.is_closed() {
-            continue;
+#[cfg(any(test, feature = "dev-asr-batch"))]
+mod batch;
+
+struct AsrWork<'a> {
+    rx: tokio::sync::mpsc::Receiver<AsrJob>,
+    counters: &'a AsrStatsCounters,
+    jobs: Vec<AsrJob>,
+    // The first job that could not join the current batch stays ahead of the channel.
+    deferred: Option<AsrJob>,
+}
+
+impl AsrWork<'_> {
+    fn next(&mut self) -> Option<AsrJob> {
+        self.deferred.take().or_else(|| self.rx.blocking_recv())
+    }
+
+    fn single(
+        &mut self,
+        run: impl FnOnce(&TranscriptionRequest, &dyn Fn() -> bool) -> Result<TranscriptionOutput, AsrRunError>,
+    ) -> Result<(), AsrRunError> {
+        let job = &self.jobs[0];
+        let res = run(&job.req, &|| job.reply.is_closed());
+        self.complete(0, res)
+    }
+
+    fn complete(
+        &mut self,
+        index: usize,
+        res: Result<TranscriptionOutput, AsrRunError>,
+    ) -> Result<(), AsrRunError> {
+        if let Err(err @ AsrRunError::StickyCudaFault { .. }) = res {
+            return Err(err);
         }
-        let is_cancelled = || job.reply.is_closed();
-        let run_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_job(&mut *runtime, &job.req, &is_cancelled)
-        }));
-        let res = match run_outcome {
-            Ok(res) => res,
-            Err(payload) => {
-                let msg = payload
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("unexpected panic in ASR worker");
-                Err(AsrRunError::Recoverable(format!(
-                    "isolated ASR worker panic (sidecar healthy): {msg}"
-                )))
-            }
-        };
+        let job = self.jobs.remove(index);
         match res {
             Ok(out) => {
-                worker_counters.completed.record(std::slice::from_ref(&out));
+                self.counters.completed.record(std::slice::from_ref(&out));
                 let _ = job.reply.send(Ok(out));
             }
             Err(AsrRunError::Cancelled(_)) => {
@@ -1421,58 +1452,96 @@ fn run_asr_worker_loop<R>(
                         "ASR transcription cancelled",
                     )));
                 }
-                continue;
             }
             Err(AsrRunError::Client(err)) => {
                 let _ = job.reply.send(Err(err));
             }
             Err(AsrRunError::Busy(reason)) => {
-                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason)
-                    .with_code("sidecar_busy");
+                let mut reply_err =
+                    GatewayError::new(ErrorKind::Overloaded, reason).with_code("sidecar_busy");
                 reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
                 let _ = job.reply.send(Err(reply_err));
             }
             Err(AsrRunError::Evicted(reason)) => {
-                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason)
-                    .with_code("evicted_for_primary_kv");
+                let mut reply_err =
+                    GatewayError::new(ErrorKind::Overloaded, reason).with_code("evicted_for_primary_kv");
                 reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
                 let _ = job.reply.send(Err(reply_err));
             }
-            Err(AsrRunError::Recoverable(reason)) => {
-                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason);
-                reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                let _ = job.reply.send(Err(reply_err));
+            Err(AsrRunError::Recoverable(reason)) => Self::reject(job, &reason),
+            Err(AsrRunError::StickyCudaFault { .. }) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn fail_active(&mut self, reason: &str) {
+        for job in self.jobs.drain(..) {
+            Self::reject(job, reason);
+        }
+    }
+
+    fn reject(job: AsrJob, reason: &str) {
+        let mut err = GatewayError::new(ErrorKind::Overloaded, reason.to_owned());
+        err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
+        let _ = job.reply.send(Err(err));
+    }
+}
+
+fn run_asr_worker_loop<R>(
+    rx: tokio::sync::mpsc::Receiver<AsrJob>,
+    mut runtime: std::mem::ManuallyDrop<R>,
+    library: Option<&NativeLibrary>,
+    worker_health: &EngineHealth,
+    worker_counters: &AsrStatsCounters,
+    gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+    mut run_job: impl FnMut(&mut R, &mut AsrWork<'_>) -> Result<(), AsrRunError>,
+) -> bool {
+    let mut work = AsrWork {
+        rx,
+        counters: worker_counters,
+        jobs: Vec::new(),
+        deferred: None,
+    };
+    let mut faulted = false;
+    while let Some(job) = work.next() {
+        if job.reply.is_closed() {
+            continue;
+        }
+        work.jobs.push(job);
+        let outcome = catch_unwind(AssertUnwindSafe(|| run_job(&mut *runtime, &mut work)));
+        let error = match outcome {
+            Ok(Ok(())) => {
+                debug_assert!(work.jobs.is_empty());
+                continue;
             }
-            Err(AsrRunError::StickyCudaFault { code, detail }) => {
+            Ok(Err(err)) => err,
+            Err(payload) => {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unexpected panic in ASR worker");
+                AsrRunError::Recoverable(format!("isolated ASR worker panic (sidecar healthy): {msg}"))
+            }
+        };
+        match error {
+            AsrRunError::StickyCudaFault { code, detail } => {
                 faulted = true;
-                let reason = format!(
-                    "fatal sticky CUDA fault in sidecar/qwen3-asr: code {code}: {detail}"
-                );
-                tracing::error!(
-                    %reason,
-                    "Qwen3-ASR sidecar faulted; marking sidecar 503 and quarantining native GPU owners"
-                );
+                let reason = format!("fatal sticky CUDA fault in sidecar/qwen3-asr: code {code}: {detail}");
+                tracing::error!(%reason, "Qwen3-ASR sidecar faulted; marking sidecar 503 and quarantining native GPU owners");
                 worker_health.record_failure(reason.clone());
-                let mut reply_err = GatewayError::new(ErrorKind::Overloaded, reason.clone());
-                reply_err.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                let _ = job.reply.send(Err(reply_err));
-                // Keep `runtime` alive while failing closed any queued/future jobs
-                // with 503 until process shutdown drops `tx`.
-                while let Some(pending) = rx.blocking_recv() {
-                    let mut e = GatewayError::new(ErrorKind::Overloaded, reason.clone());
-                    e.retry_after = Some(axum::http::HeaderValue::from_static("1"));
-                    let _ = pending.reply.send(Err(e));
+                work.fail_active(&reason);
+                // Quarantine the owner and fail even jobs already pulled off the channel.
+                while let Some(pending) = work.next() {
+                    AsrWork::reject(pending, &reason);
                 }
                 break;
             }
+            AsrRunError::Recoverable(reason) => work.fail_active(&reason),
+            other => work.fail_active(&format!("ASR worker failed: {other:?}")),
         }
     }
-    retire_asr_runtime(
-        runtime,
-        library,
-        faulted || !worker_health.is_healthy(),
-        gpu_turn,
-    )
+    retire_asr_runtime(runtime, library, faulted || !worker_health.is_healthy(), gpu_turn)
 }
 
 /// Live RAII handle for a running in-process Qwen3-ASR sidecar.
@@ -1652,6 +1721,13 @@ pub async fn spawn_in_process_asr_sidecar(
                 tp2_gpu_turn = boot.gpu_turn.is_some(),
                 "in-process Qwen3-ASR sidecar ready"
             );
+            #[cfg(feature = "dev-asr-batch")]
+            if boot.gpu_turn.is_none() && !boot.allow_spark_sm121 && (boot.pool_tokens as usize) > boot.max_new_tokens.saturating_mul(2) {
+                cuteafd_core::unqualified_work::warn_unqualified_work(
+                    "decode", "qwen3-asr", "static-rtx-batch-1..4",
+                    "Concurrent worker transcript parity and latency are unmeasured.",
+                );
+            }
             let guard = reconcile::record_sidecar_owners(accounting)?;
             if let Some(send) = ready.take() {
                 let _ = send.send(Ok(guard));
@@ -1668,24 +1744,35 @@ pub async fn spawn_in_process_asr_sidecar(
                 &worker_health,
                 &worker_counters,
                 boot.gpu_turn.as_deref(),
-                |(audio_rt, dec_rt), req, is_cancelled| {
-                    run_single_transcription(
-                        audio_rt,
-                        dec_rt,
-                        &worker_tok,
-                        &cfg,
-                        &page_table,
-                        &mut logits_buf,
-                        &mut rng_state,
-                        boot.pool_tokens as usize,
-                        boot.max_new_tokens,
-                        boot.gpu_turn.as_deref(),
-                        req,
-                        &never_cancelled,
-                        &worker_counters.partial,
-                        is_cancelled,
-                        false,
-                    )
+                |(audio_rt, dec_rt), work| {
+                    #[cfg(feature = "dev-asr-batch")]
+                    if boot.gpu_turn.is_none()
+                        && !boot.allow_spark_sm121
+                        && batch::run(work, audio_rt, dec_rt, &worker_tok, &cfg, &page_table, boot.max_new_tokens)?
+                    {
+                        return Ok(());
+                    }
+                    let upload = work.jobs[0].take_upload(boot.pool_tokens as usize);
+                    work.single(|req, is_cancelled| {
+                        run_single_transcription(
+                            audio_rt,
+                            dec_rt,
+                            &worker_tok,
+                            &cfg,
+                            &page_table,
+                            &mut logits_buf,
+                            &mut rng_state,
+                            boot.pool_tokens as usize,
+                            boot.max_new_tokens,
+                            boot.gpu_turn.as_deref(),
+                            req,
+                            upload?,
+                            &never_cancelled,
+                            &worker_counters.partial,
+                            is_cancelled,
+                            false,
+                        )
+                    })
                 },
             );
             if retired {
@@ -1963,6 +2050,7 @@ impl TranscriptionBackend for ElasticChannelAsrBackend {
             }
             let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
             match queue.try_push(AsrJob {
+                decoded: None,
                 req,
                 reply: reply_tx,
             }) {
@@ -3453,125 +3541,12 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
     };
 
     let run_result = catch_unwind(AssertUnwindSafe(|| {
-        let mut turn_wait = Duration::ZERO;
-        let (encoded, compute_start_ms, encoder) = {
-            let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
-            if is_cancelled() {
-                return Err(AsrRunError::Cancelled(CancelPhase::Queued));
-            }
-            let compute_start_ms = current_epoch_ms();
-            let t_enc = Instant::now();
-            let encoded = audio
-                .encode_audio(&pcm_16k)
-                .map_err(|e| classify_native_error("AuT encode", e))?;
-            (encoded, compute_start_ms, t_enc.elapsed())
-        };
-        let encode_ms = encoder.as_secs_f64() * 1000.0;
-        let actual_audio_tokens = A::encoded_token_count(&encoded);
-        if actual_audio_tokens != plan.audio_tokens {
-            return Err(AsrRunError::Recoverable(format!(
-                "AuT token count mismatch: expected {}, got {actual_audio_tokens}",
-                plan.audio_tokens
-            )));
-        }
-
-        // Phase 2 cancel check: IMMEDIATELY after AuT encode before decoder prefill!
-        if is_cancelled() {
-            return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
-        }
-
         let sample_temp = temperature > 0.0;
-        // On 2-GPU TP2 (`gpu_turn.is_some()`), split long prompt prefills into bounded
-        // 256-token chunks, releasing/re-acquiring `GpuTurn` and checking cancellation
-        // between chunks (pure ready-worker handover, zero throttling). Measured on
-        // 2x RTX PRO 6000:
-        // - `LFM3-1.7B-NVFP4` (TP2 heads + decode graphs): 300 s audio (3,918 prompt
-        //   tokens) drops from 387.4 ms single-turn prefill to 16 chunks (48.7 ms max),
-        //   raising during-300s-audio primary throughput from 5.88 to 18.59 tok/s
-        //   (whole-run 21.68 -> 33.03 tok/s); 60 s (798 tokens) drops from 29.8 ms to
-        //   4 chunks (10.0 ms max).
-        // - `GLM-5.3-Flash-EXL3-K4-MC` (`serve-glmf` custom scheduler loop, 2 concurrent
-        //   requests + 60 s real speech): 4 chunks (13.07 ms max, 37.25 ms total).
-        // On 1-GPU / Spark (`gpu_turn.is_none()`), run `prefill()` in one call with zero extra turns.
-        const PREFILL_TURN_CHUNK_TOKENS: usize = 256;
-        let mut prefill_chunks = 0usize;
-        let mut prefill_chunk_max = Duration::ZERO;
-        let mut prefill = Duration::ZERO;
-        let first_tok = if (gpu_turn.is_some() || decoder.prefer_chunked_prefill())
-            && plan.token_ids.len() > PREFILL_TURN_CHUNK_TOKENS
-        {
-                let mut audio_offset = 0usize;
-                let mut last_tok = 0u32;
-                let total_len = plan.token_ids.len();
-                let mut start_pos = 0usize;
-                while start_pos < total_len {
-                    if is_cancelled() {
-                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
-                    }
-                    let end_pos = (start_pos + PREFILL_TURN_CHUNK_TOKENS).min(total_len);
-                    let chunk = &plan.token_ids[start_pos..end_pos];
-                    let finalize = end_pos == total_len;
-                    let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
-                    if is_cancelled() {
-                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
-                    }
-                    let t_chunk = Instant::now();
-                    let maybe_tok = decoder
-                        .prefill_chunk(
-                            chunk,
-                            start_pos,
-                            &encoded,
-                            audio_offset,
-                            page_table,
-                            finalize,
-                            (finalize && sample_temp).then_some(&mut *logits_buf),
-                        )
-                        .map_err(|e| {
-                            classify_native_error(
-                                &format!("decoder prefill chunk @{start_pos}..{end_pos}"),
-                                e,
-                            )
-                        })?;
-                    let chunk_dur = t_chunk.elapsed();
-                    prefill_chunks += 1;
-                    prefill += chunk_dur;
-                    prefill_chunk_max = prefill_chunk_max.max(chunk_dur);
-                    audio_offset += chunk.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
-                    if let Some(tok) = maybe_tok {
-                        last_tok = tok;
-                    }
-                    start_pos = end_pos;
-                }
-                debug_assert_eq!(audio_offset, plan.audio_tokens);
-                last_tok
-            } else {
-                let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
-                if is_cancelled() {
-                    return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
-                }
-                let t_pre = Instant::now();
-                let tok = decoder
-                    .prefill(
-                        &plan.token_ids,
-                        &encoded,
-                        page_table,
-                        sample_temp.then_some(logits_buf),
-                    )
-                    .map_err(|e| classify_native_error("decoder prefill", e))?;
-                let dur = t_pre.elapsed();
-                prefill_chunks = 1;
-                prefill = dur;
-                prefill_chunk_max = dur;
-                tok
-            };
-        drop(encoded);
-        let prefill_ms = prefill.as_secs_f64() * 1000.0;
-
-        // Phase 3 cancel check: IMMEDIATELY after decoder prefill before decode step 0!
-        if is_cancelled() {
-            return Err(AsrRunError::Cancelled(CancelPhase::PostPrefill));
-        }
-
+        let (mut stages, first_tok) = AsrStages::prefill(
+            audio, decoder, &pcm_16k, &plan, page_table, sample_temp.then_some(&mut *logits_buf),
+            gpu_turn, &is_cancelled,
+        )?;
+        let mut turn_wait = stages.turn_wait;
         let mut next_tok = if sample_temp {
             sample_logits_temperature(logits_buf, temperature, rng_state)
         } else {
@@ -3650,12 +3625,193 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
             }
         }
         let decode = t_dec.elapsed().saturating_sub(turn_wait - prior_wait);
+        stages.turn_wait = turn_wait;
+        stages.finish(
+            tokenizer, &plan, forced_lang, duration_seconds, &generated, hit_eos, pos,
+            gpu_turn.is_some(), prep, decode, decode_bursts, decode_burst_max,
+        )
+    }));
+
+    match run_result {
+        Ok(res) => res,
+        Err(panic_payload) => {
+            let msg = panic_payload
+                .downcast_ref::<&str>()
+                .map(|s| (*s).to_owned())
+                .or_else(|| panic_payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(AsrRunError::Recoverable(format!(
+                "isolated ASR compute panic (worker healthy): {msg}"
+            )))
+        }
+    }
+}
+
+struct AsrStages {
+    compute_start_ms: u64,
+    encoder: Duration,
+    prefill: Duration,
+    prefill_chunks: usize,
+    prefill_chunk_max: Duration,
+    turn_wait: Duration,
+}
+
+impl AsrStages {
+    #[allow(clippy::too_many_arguments)]
+    fn prefill<A: AsrAudioOps, D: AsrDecoderOps<A>>(
+        audio: &mut A,
+        decoder: &mut D,
+        pcm_16k: &[f32],
+        plan: &AsrPromptPlan,
+        page_table: &[i32],
+        mut logits_buf: Option<&mut [f32]>,
+        gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Result<(Self, u32), AsrRunError> {
+        let mut turn_wait = Duration::ZERO;
+        let (encoded, compute_start_ms, encoder) = {
+            let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+            if is_cancelled() {
+                return Err(AsrRunError::Cancelled(CancelPhase::Queued));
+            }
+            let compute_start_ms = current_epoch_ms();
+            let t_enc = Instant::now();
+            let encoded = audio
+                .encode_audio(pcm_16k)
+                .map_err(|e| classify_native_error("AuT encode", e))?;
+            (encoded, compute_start_ms, t_enc.elapsed())
+        };
+        let actual_audio_tokens = A::encoded_token_count(&encoded);
+        if actual_audio_tokens != plan.audio_tokens {
+            return Err(AsrRunError::Recoverable(format!(
+                "AuT token count mismatch: expected {}, got {actual_audio_tokens}",
+                plan.audio_tokens
+            )));
+        }
+
+        // Phase 2 cancel check: IMMEDIATELY after AuT encode before decoder prefill!
+        if is_cancelled() {
+            return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+        }
+
+        // On 2-GPU TP2 (`gpu_turn.is_some()`), split long prompt prefills into bounded
+        // 256-token chunks, releasing/re-acquiring `GpuTurn` and checking cancellation
+        // between chunks (pure ready-worker handover, zero throttling). Measured on
+        // 2x RTX PRO 6000:
+        // - `LFM3-1.7B-NVFP4` (TP2 heads + decode graphs): 300 s audio (3,918 prompt
+        //   tokens) drops from 387.4 ms single-turn prefill to 16 chunks (48.7 ms max),
+        //   raising during-300s-audio primary throughput from 5.88 to 18.59 tok/s
+        //   (whole-run 21.68 -> 33.03 tok/s); 60 s (798 tokens) drops from 29.8 ms to
+        //   4 chunks (10.0 ms max).
+        // - `GLM-5.3-Flash-EXL3-K4-MC` (`serve-glmf` custom scheduler loop, 2 concurrent
+        //   requests + 60 s real speech): 4 chunks (13.07 ms max, 37.25 ms total).
+        // On 1-GPU / Spark (`gpu_turn.is_none()`), run `prefill()` in one call with zero extra turns.
+        const PREFILL_TURN_CHUNK_TOKENS: usize = 256;
+        let mut prefill_chunks = 0usize;
+        let mut prefill_chunk_max = Duration::ZERO;
+        let mut prefill = Duration::ZERO;
+        let first_tok = if (gpu_turn.is_some() || decoder.prefer_chunked_prefill())
+            && plan.token_ids.len() > PREFILL_TURN_CHUNK_TOKENS
+        {
+                let mut audio_offset = 0usize;
+                let mut last_tok = 0u32;
+                let total_len = plan.token_ids.len();
+                let mut start_pos = 0usize;
+                while start_pos < total_len {
+                    if is_cancelled() {
+                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                    }
+                    let end_pos = (start_pos + PREFILL_TURN_CHUNK_TOKENS).min(total_len);
+                    let chunk = &plan.token_ids[start_pos..end_pos];
+                    let finalize = end_pos == total_len;
+                    let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+                    if is_cancelled() {
+                        return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                    }
+                    let t_chunk = Instant::now();
+                    let maybe_tok = decoder
+                        .prefill_chunk(
+                            chunk,
+                            start_pos,
+                            &encoded,
+                            audio_offset,
+                            page_table,
+                            finalize,
+                            if finalize { logits_buf.as_deref_mut() } else { None },
+                        )
+                        .map_err(|e| {
+                            classify_native_error(
+                                &format!("decoder prefill chunk @{start_pos}..{end_pos}"),
+                                e,
+                            )
+                        })?;
+                    let chunk_dur = t_chunk.elapsed();
+                    prefill_chunks += 1;
+                    prefill += chunk_dur;
+                    prefill_chunk_max = prefill_chunk_max.max(chunk_dur);
+                    audio_offset += chunk.iter().filter(|&&id| id == TOKEN_AUDIO_PAD).count();
+                    if let Some(tok) = maybe_tok {
+                        last_tok = tok;
+                    }
+                    start_pos = end_pos;
+                }
+                debug_assert_eq!(audio_offset, plan.audio_tokens);
+                last_tok
+            } else {
+                let _turn = acquire_gpu_turn(gpu_turn, &mut turn_wait)?;
+                if is_cancelled() {
+                    return Err(AsrRunError::Cancelled(CancelPhase::PostEncode));
+                }
+                let t_pre = Instant::now();
+                let tok = decoder
+                    .prefill(
+                        &plan.token_ids,
+                        &encoded,
+                        page_table,
+                        logits_buf,
+                    )
+                    .map_err(|e| classify_native_error("decoder prefill", e))?;
+                let dur = t_pre.elapsed();
+                prefill_chunks = 1;
+                prefill = dur;
+                prefill_chunk_max = dur;
+                tok
+            };
+        drop(encoded);
+
+        // Phase 3 cancel check: IMMEDIATELY after decoder prefill before decode step 0!
+        if is_cancelled() {
+            return Err(AsrRunError::Cancelled(CancelPhase::PostPrefill));
+        }
+
+        Ok((Self { compute_start_ms, encoder, prefill, prefill_chunks, prefill_chunk_max, turn_wait }, first_tok))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        self,
+        tokenizer: &LoadedTokenizer,
+        plan: &AsrPromptPlan,
+        forced_lang: Option<String>,
+        duration_seconds: f64,
+        generated: &[u32],
+        hit_eos: bool,
+        pos: i32,
+        tp2_gpu_turn: bool,
+        prep: Duration,
+        decode: Duration,
+        decode_bursts: usize,
+        decode_burst_max: Duration,
+    ) -> Result<(TranscriptionOutput, TranscriptionTimings), AsrRunError> {
+        let Self { compute_start_ms, encoder, prefill, prefill_chunks, prefill_chunk_max, turn_wait } = self;
+        let encode_ms = encoder.as_secs_f64() * 1000.0;
+        let prefill_ms = prefill.as_secs_f64() * 1000.0;
         let decode_ms = decode.as_secs_f64() * 1000.0;
         let compute_end_ms = current_epoch_ms().max(compute_start_ms);
 
         let truncated = !hit_eos && generated.len() >= plan.effective_max_new_tokens;
         let raw_text = tokenizer
-            .decode_ids(&generated, false)
+            .decode_ids(generated, false)
             .map_err(|e| AsrRunError::Recoverable(format!("token decode failed: {e}")))?
             .text;
         let (detected_lang, text) = parse_asr_output(&raw_text, forced_lang.as_deref());
@@ -3669,7 +3825,7 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
             output_tokens = generated.len(),
             decode_steps = pos as usize - plan.token_ids.len(),
             truncated,
-            tp2_gpu_turn = gpu_turn.is_some(),
+            tp2_gpu_turn,
             audio_prep_us = prep.as_micros() as u64,
             encoder_us = encoder.as_micros() as u64,
             decoder_prefill_us = prefill.as_micros() as u64,
@@ -3701,20 +3857,6 @@ fn run_single_transcription_pcm_with_prep<A: AsrAudioOps, D: AsrDecoderOps<A>>(
                 decode_ms,
             },
         ))
-    }));
-
-    match run_result {
-        Ok(res) => res,
-        Err(panic_payload) => {
-            let msg = panic_payload
-                .downcast_ref::<&str>()
-                .map(|s| (*s).to_owned())
-                .or_else(|| panic_payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "unknown panic".into());
-            Err(AsrRunError::Recoverable(format!(
-                "isolated ASR compute panic (worker healthy): {msg}"
-            )))
-        }
     }
 }
 
@@ -3731,6 +3873,7 @@ fn run_single_transcription(
     configured_max_new_tokens: usize,
     gpu_turn: Option<&crate::shared::gpu_turn::GpuTurn>,
     req: &TranscriptionRequest,
+    (pcm_16k, prep): (Vec<f32>, Duration),
     cancelled: &AtomicBool,
     partial: &AsrUsage,
     extra_cancelled: impl Fn() -> bool,
@@ -3739,19 +3882,6 @@ fn run_single_transcription(
     if cancelled.load(Ordering::Acquire) || extra_cancelled() {
         return Err(AsrRunError::Cancelled(CancelPhase::Queued));
     }
-    if let Some(prompt) = req.prompt.as_deref() {
-        let max_prompt_bytes = MAX_PROMPT_BYTES.min(pool_tokens.saturating_mul(8));
-        if prompt.len() > max_prompt_bytes {
-            return Err(AsrRunError::Client(GatewayError::invalid(format!(
-                "ASR prompt ({} bytes) exceeds {max_prompt_bytes} byte limit",
-                prompt.len()
-            ))));
-        }
-    }
-    let prep_start = Instant::now();
-    let pcm_16k =
-        decode_audio_to_16k_mono(&req.audio_bytes, req.format).map_err(AsrRunError::Client)?;
-    let prep = prep_start.elapsed();
     let mut pending = PendingTranscript { samples: 0, outputs: Vec::new(), partial };
     for (index, chunk) in asr_chunks(&pcm_16k).enumerate() {
         let (out, _timings) = run_single_transcription_pcm_with_prep(
@@ -5252,6 +5382,7 @@ mod tests {
         // Fill the single queue slot with a pending job whose client later drops.
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         tx.try_send(AsrJob {
+            decoded: None,
             req: make_req(),
             reply: reply_tx,
         })
@@ -5637,8 +5768,8 @@ mod tests {
 
         let (reply1_tx, reply1_rx) = tokio::sync::oneshot::channel();
         let (reply2_tx, reply2_rx) = tokio::sync::oneshot::channel();
-        tx_a.try_send(AsrJob { req: make_req(), reply: reply1_tx }).unwrap();
-        tx_a.try_send(AsrJob { req: make_req(), reply: reply2_tx }).unwrap();
+        tx_a.try_send(AsrJob { decoded: None, req: make_req(), reply: reply1_tx }).unwrap();
+        tx_a.try_send(AsrJob { decoded: None, req: make_req(), reply: reply2_tx }).unwrap();
 
         let worker_a = {
             let turn = Arc::clone(&turn_a);
@@ -5654,7 +5785,7 @@ mod tests {
                     &health,
                     &counters,
                     Some(&turn),
-                    |_rt, _req, is_cancelled| {
+                    |_rt, work| work.single(|_req, is_cancelled| {
                         let mut wait = Duration::ZERO;
                         let _guard = acquire_gpu_turn(Some(&turn), &mut wait)?;
                         if is_cancelled() {
@@ -5673,7 +5804,7 @@ mod tests {
                             compute_start_ms: None,
                             compute_end_ms: None,
                         })
-                    },
+                    }),
                 )
             })
         };
@@ -5708,7 +5839,7 @@ mod tests {
         let drops_b = Arc::new(AtomicUsize::new(0));
         let (tx_b, rx_b) = tokio::sync::mpsc::channel::<AsrJob>(4);
         let (reply_b_tx, reply_b_rx) = tokio::sync::oneshot::channel();
-        tx_b.try_send(AsrJob { req: make_req(), reply: reply_b_tx }).unwrap();
+        tx_b.try_send(AsrJob { decoded: None, req: make_req(), reply: reply_b_tx }).unwrap();
         // Close sender immediately (graceful drain: no further jobs accepted).
         drop(tx_b);
 
@@ -5725,7 +5856,7 @@ mod tests {
                     &health,
                     &counters,
                     Some(&turn),
-                    |_rt, _req, is_cancelled| {
+                    |_rt, work| work.single(|_req, is_cancelled| {
                         let mut wait = Duration::ZERO;
                         let _guard = acquire_gpu_turn(Some(&turn), &mut wait)?;
                         if is_cancelled() {
@@ -5743,7 +5874,7 @@ mod tests {
                             compute_start_ms: None,
                             compute_end_ms: None,
                         })
-                    },
+                    }),
                 )
             })
         };
@@ -5771,8 +5902,8 @@ mod tests {
         let (tx_c, rx_c) = tokio::sync::mpsc::channel::<AsrJob>(4);
         let (r1_tx, r1_rx) = tokio::sync::oneshot::channel();
         let (r2_tx, r2_rx) = tokio::sync::oneshot::channel();
-        tx_c.try_send(AsrJob { req: make_req(), reply: r1_tx }).unwrap();
-        tx_c.try_send(AsrJob { req: make_req(), reply: r2_tx }).unwrap();
+        tx_c.try_send(AsrJob { decoded: None, req: make_req(), reply: r1_tx }).unwrap();
+        tx_c.try_send(AsrJob { decoded: None, req: make_req(), reply: r2_tx }).unwrap();
         drop(tx_c);
 
         let retired_c = run_asr_worker_loop(
@@ -5782,12 +5913,12 @@ mod tests {
             &health_c,
             &counters_c,
             None,
-            |_rt, _req, _| {
+            |_rt, work| work.single(|_req, _| {
                 Err(AsrRunError::StickyCudaFault {
                     code: 700,
                     detail: "simulated cuda fault".into(),
                 })
-            },
+            }),
         );
         assert!(!retired_c, "fatal fault must quarantine runtime instead of dropping");
         assert_eq!(drops_c.load(Ordering::SeqCst), 0);
@@ -6337,6 +6468,11 @@ mod tests {
         cancel_after_decode_step: Option<(usize, Arc<AtomicBool>)>,
         prefill_calls: usize,
         decode_calls: usize,
+        reservations: Vec<(Vec<i32>, usize)>,
+        widths: Vec<usize>,
+        fault_at_four: bool,
+        recoverable_at_call: Option<usize>,
+        cancel_at_four: Option<tokio::sync::oneshot::Receiver<Result<TranscriptionOutput, GatewayError>>>,
     }
 
     impl MockAsrAudio {
@@ -6357,6 +6493,11 @@ mod tests {
                 cancel_after_decode_step: None,
                 prefill_calls: 0,
                 decode_calls: 0,
+                reservations: Vec::new(),
+                widths: Vec::new(),
+                fault_at_four: false,
+                recoverable_at_call: None,
+                cancel_at_four: None,
             }
         }
     }
@@ -6395,6 +6536,7 @@ mod tests {
             _page_table: &[i32],
             _logits_out: Option<&mut [f32]>,
         ) -> Result<u32, Qwen3AsrError> {
+            self.reservations.push((_page_table.to_vec(), _token_ids.len()));
             self.prefill_calls += 1;
             if let Some(flag) = &self.cancel_after_prefill {
                 flag.store(true, Ordering::Release);
@@ -6419,6 +6561,246 @@ mod tests {
                 Ok(TOKEN_IM_END)
             } else {
                 Ok(b'B' as u32)
+            }
+        }
+    }
+
+    impl batch::BatchDecoder for MockAsrDecoder {
+        fn step(
+            &mut self,
+            ids: &[u32],
+            pos: &[i32],
+            tables: &[i32],
+            next: &mut [u32],
+        ) -> Result<(), Qwen3AsrError> {
+            self.widths.push(ids.len());
+            if self.recoverable_at_call == Some(self.widths.len()) {
+                return Err(Qwen3AsrError::Native(2));
+            }
+            if ids.len() == 4 {
+                drop(self.cancel_at_four.take());
+            }
+            if self.fault_at_four && ids.len() == 4 {
+                return Err(Qwen3AsrError::Native(700));
+            }
+            let mut used = std::collections::HashSet::new();
+            for (i, table) in tables.chunks_exact(tables.len() / ids.len()).enumerate() {
+                let (row, (pages, prompt)) = self
+                    .reservations
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, (pages, _))| pages[0] == table[0])
+                    .unwrap();
+                assert_eq!(pages, &table[..pages.len()]);
+                assert!(pages.iter().all(|&p| (0..128).contains(&p) && used.insert(p)));
+                let step = pos[i] as usize - prompt;
+                assert_eq!(ids[i], if step == 0 { b'A' } else { b'B' + row as u8 } as u32);
+                next[i] = if step + 1 == [8, 4, 2, 3][row] {
+                    TOKEN_IM_END
+                } else {
+                    (b'B' + row as u8) as u32
+                };
+            }
+            Ok(())
+        }
+    }
+
+    type TestAsrReply = tokio::sync::oneshot::Receiver<Result<TranscriptionOutput, GatewayError>>;
+
+    fn queue_batch_request(tx: &tokio::sync::mpsc::Sender<AsrJob>, index: usize, sampled: bool) -> TestAsrReply {
+        let (reply, receiver) = tokio::sync::oneshot::channel();
+        let level = if sampled { -90.0 } else { -24.0 };
+        let req = TranscriptionRequest {
+            audio_bytes: make_mono_pcm16_wav(16_000, &make_sine_pcm16_dbfs(16_000, 500, level)),
+            format: AudioFormat::Wav,
+            filename: None,
+            model: DEFAULT_MODEL_ID.into(),
+            language: None,
+            prompt: Some("a".repeat(index * 69)),
+            temperature: if sampled { 0.5 } else { 0.0 },
+            stream: Default::default(),
+            response_format: cuteafd_api::audio_transcriptions::TranscriptionResponseFormat::Json,
+        };
+        tx.try_send(AsrJob {
+            decoded: None,
+            req,
+            reply,
+        })
+        .unwrap();
+        receiver
+    }
+
+    // Place a sampled clip between greedy requests. The near-silence path
+    // completes it deterministically once the serial runner takes ownership.
+    fn run_four_queued(sampled: usize, fail_at: Option<usize>) -> Vec<Result<TranscriptionOutput, GatewayError>> {
+        let tokenizer = test_qwen2_tokenizer();
+        let cfg = test_ckpt_cfg();
+        let pages: Vec<_> = (0..128).collect();
+        let health = EngineHealth::new();
+        let counters = AsrStatsCounters::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let replies: Vec<_> = (0..4)
+            .map(|i| queue_batch_request(&tx, i, i == sampled))
+            .collect();
+        drop(tx);
+
+        let mut audio = MockAsrAudio::new();
+        let mut decoder = MockAsrDecoder::new();
+        decoder.recoverable_at_call = fail_at;
+        let mut heads = Vec::new();
+        let retired = run_asr_worker_loop(
+            rx,
+            std::mem::ManuallyDrop::new(()),
+            None,
+            &health,
+            &counters,
+            None,
+            |_, work| {
+                let index = work.jobs[0].req.prompt.as_ref().unwrap().len() / 69;
+                heads.push((index, work.rx.len()));
+                if batch::run(work, &mut audio, &mut decoder, &tokenizer, &cfg, &pages, 7)? {
+                    return Ok(());
+                }
+                let (pcm, _) = work.jobs[0].take_upload(8192)?;
+                work.single(|req, cancelled| {
+                    let (out, _) = run_single_transcription_pcm(
+                        &mut audio,
+                        &mut decoder,
+                        &tokenizer,
+                        &cfg,
+                        &pages,
+                        &mut [],
+                        &mut 1,
+                        8192,
+                        7,
+                        None,
+                        &pcm,
+                        None,
+                        req.prompt.as_deref(),
+                        req.temperature,
+                        &AtomicBool::new(false),
+                        cancelled,
+                        false,
+                    )?;
+                    Ok(out)
+                })
+            },
+        );
+        assert!(retired && health.is_healthy());
+        assert_eq!(
+            heads,
+            [(0, 3), (sampled, 3 - sampled), (sampled + 1, 2 - sampled)]
+        );
+        if fail_at.is_some() {
+            assert_eq!(&decoder.widths[..3], &[1, 2, 2]);
+        }
+        let results: Vec<_> = replies
+            .into_iter()
+            .map(|rx| rx.blocking_recv().expect("worker dropped queued reply"))
+            .collect();
+        assert_eq!(
+            counters.completed.requests.load(Ordering::Relaxed),
+            results.iter().filter(|r| r.is_ok()).count() as u64
+        );
+        results
+    }
+
+    #[test]
+    fn batch_defers_only_the_second_job_ahead_of_two_queued_requests() {
+        let results = run_four_queued(1, None);
+        let texts: Vec<_> = results
+            .iter()
+            .map(|r| r.as_ref().unwrap().text.as_str())
+            .collect();
+        assert_eq!(texts, ["ABBBBBB", "", "ACCC", "AD"]);
+    }
+
+    #[test]
+    fn recoverable_batch_error_rejects_only_submitted_rows_then_resumes_fifo() {
+        // At the third call rows 0 and 1 share a launch, job 2 is deferred,
+        // and job 3 remains in the channel.
+        let results = run_four_queued(2, Some(3));
+        for result in &results[..2] {
+            let err = result.as_ref().unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Overloaded);
+            assert_eq!(err.retry_after.as_ref().unwrap(), "1");
+            assert!(err.code.is_none());
+            assert!(err.message.contains("decoder batch failed (non-sticky)"));
+        }
+        assert_eq!(results[2].as_ref().unwrap().text, "");
+        assert_eq!(results[3].as_ref().unwrap().text, "AD");
+    }
+
+    #[test]
+    fn batch_compacts_disjoint_rows_and_quarantines_all_live_jobs_on_fault() {
+        let tokenizer = test_qwen2_tokenizer();
+        let cfg = test_ckpt_cfg();
+        let pages: Vec<_> = (0..128).collect();
+        // The five-page case forces FIFO deferral, decoded upload reuse, and page recycling.
+        for (fault, cancel, capacity) in [
+            (false, false, 128),
+            (true, false, 128),
+            (false, true, 128),
+            (false, false, 5),
+        ] {
+            let health = EngineHealth::new();
+            let counters = AsrStatsCounters::default();
+            let (tx, rx) = tokio::sync::mpsc::channel(5);
+            let mut replies = Vec::new();
+            for index in 0..(if fault { 5 } else { 4 }) {
+                replies.push(queue_batch_request(&tx, index, false));
+            }
+            drop(tx);
+            let mut audio = MockAsrAudio::new();
+            let mut decoder = MockAsrDecoder::new();
+            decoder.fault_at_four = fault;
+            if cancel {
+                decoder.cancel_at_four = replies.pop();
+            }
+            let retired = run_asr_worker_loop(
+                rx,
+                std::mem::ManuallyDrop::new(()),
+                None,
+                &health,
+                &counters,
+                None,
+                |_, work| {
+                    assert!(batch::run(
+                        work,
+                        &mut audio,
+                        &mut decoder,
+                        &tokenizer,
+                        &cfg,
+                        &pages[..capacity],
+                        7
+                    )?);
+                    Ok(())
+                },
+            );
+            assert_eq!(retired, !fault);
+            assert_eq!(health.is_healthy(), !fault);
+            assert_eq!(decoder.prefill_calls, 4);
+            if capacity == 128 {
+                assert_eq!(&decoder.widths[..4], &[1, 2, 3, 4]);
+            } else {
+                assert_eq!(decoder.widths.iter().max(), Some(&2));
+            }
+            assert_eq!(
+                counters.completed.requests.load(Ordering::Relaxed),
+                if fault { 0 } else { replies.len() as u64 }
+            );
+            for (i, reply) in replies.into_iter().enumerate() {
+                let res = reply.blocking_recv().unwrap();
+                if fault {
+                    assert_eq!(res.unwrap_err().kind, ErrorKind::Overloaded);
+                } else {
+                    let out = res.unwrap();
+                    assert_eq!(out.text, ["ABBBBBB", "ACCC", "AD", "AEE"][i]);
+                    assert_eq!(out.truncated, i == 0);
+                    assert_eq!(out.segments.len(), 1);
+                    assert_eq!(out.segments[0].text, out.text);
+                }
             }
         }
     }

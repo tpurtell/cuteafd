@@ -1164,7 +1164,6 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
             if let Some(draft) = draft.as_deref_mut() { draft.visit_graph_banks(f)?; }
             Ok(())
         }) }?;
-        requests.reconcile_completed();
         if let Some(reason) = cuteafd_transport::health::failure_reason() {
             anyhow::bail!("expert wire unavailable until restart: {reason}");
         }
@@ -1199,6 +1198,9 @@ pub(super) fn serve<'w, 'a, P: ServingTarget<'w, 'a>>(lib: &'a NativeLibrary, ar
                     "retired requests with release errors; the serve loop continues");
             }
         }
+        // Independent lanes mark retirement before joining. A single busy lane
+        // marks it in retire_done above and may now block until the next request.
+        requests.reconcile_completed();
         // Their units are free for admission and the reservation round only once reclaimed.
         prefixes.reclaim(requests, draft.as_deref_mut())?;
         // Queued prompts keep the lane they were announced on and decode there.

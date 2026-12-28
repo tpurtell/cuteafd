@@ -499,6 +499,13 @@ memory budgets. A launch awaiting generated-row verification reports
 `[UNQUALIFIED_WORK]`. A package that lies in SparkNest is pushed to the cards
 and the Sparks instead of read from the mount; the drafter follows in a push of its own.
 
+Developer builds with `dev-asr-batch` can decode up to four greedy,
+single-chunk Qwen3-ASR requests together on a static in-process RTX sidecar
+without a shared GPU turn. Each request reserves its full prompt and output
+budget in the existing KV pool. The default 8192-token pool and 4096-token
+output cap allow only one row. For a four-row experiment, use a 32768-token
+pool or a smaller output cap. Throughput and latency are unqualified.
+
 Developer builds with `dev-glmf-fitq2` can set `CUTEAFD_GLMF_NEXTN=1` on the
 GLM Flash FITQ2 server to test bundled NextN (off by default). Use local TP2
 on devices 0 and 1, one sequence, FP8 KV and decode graph buckets off.
@@ -570,6 +577,14 @@ native overlay scoring and 4-byte aligned packed queries, keys and proposals.
 Eager and captured launches reuse the same score and selection buffers.
 The MMA accumulation order changes. Serving fidelity and speed remain
 unqualified.
+
+For private V4.1 coordinator WIP builds, `CUTEAFD_WIP_CARGO_FEATURES=dev-private-top512`
+also sets `-DCUTEAFD_V41_PREFILL_TOP512=ON` (default OFF). It requires the
+V4.1 FP8 AOT build and a verified SparkInfer pin providing `_v41_top512`.
+The native library includes four fused MXFP4 selection kernels for eligible
+prefill groups. Decode, verification, audits and single-group capturable
+followers keep the existing selector. The coordinator preloads the kernels
+on each device during admission. Serving fidelity and speed remain unqualified.
 
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
@@ -878,7 +893,8 @@ programs of slot class X, which holds every expert code. A package runs on the s
 its codes, and the plan names it. In a slot, `./wip.sh --config CONFIG` picks the programs from
 the package, and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
 ([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0, 1, 2 or 4
-Sparks and always decode in 16 bits.
+Sparks and decode in INT8 by default ([`EXL3_DECODE`](#fitq-int8-decode)). From a package in SparkNest the cards
+receive their core and experts by push and the Sparks receive their experts by push. Both read other packages from the mount.
 `EXPERT_USAGE=on` (default) counts the canonical rank-0 routes, including Spark
 routes but excluding graph startup and TP2 replicas; `off` omits its owners.
 `CONSOLE_TEXT=off` disables console token text even for unlocked viewers.

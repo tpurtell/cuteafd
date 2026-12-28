@@ -99,8 +99,7 @@ impl PushPricing for Price<'_> {
     }
 
     fn spark(&self, layers: &[&RoutedLayerStaging]) -> Result<u64> {
-        let push = RoutedPush::new(layers, 0)?;
-        Ok((push.spark_pinned_peak()? + push.tail_bytes() + push.coverage_bytes(self.view.snapshot())?).try_into()?)
+        Ok(RoutedPush::new(layers, 0)?.spark_load(self.view.snapshot())?.bytes())
     }
 
     fn routed(&self, layers: &[&RoutedLayerStaging]) -> Result<RoutedReceiver> {

@@ -683,3 +683,63 @@ fn a_report_without_a_layout_is_checked_as_well() -> Result<()> {
     }
     Ok(())
 }
+
+/// #1507: what only loading takes on a Spark is counted while the weights load, and a Spark without room for it is refused
+/// by name. A package in SparkNest has no plan without the daemon, which knows the receiver.
+#[test]
+fn a_spark_needs_room_to_load() -> Result<()> {
+    use cuteafd_loader_placement::placement::planner::Phase;
+    let dir = tempfile::tempdir()?;
+    let view = package_with_source(dir.path(), codes, true);
+    let report = plan(&view, [1, 2], |_, _| {})?;
+    let ledger = report.phase_ledger.as_ref().context("no ledger")?;
+    let owned = |phase| ledger.phases.iter().find(|row| row.budget == "spark1" && row.phase == phase).unwrap().owned;
+    assert!(owned(Phase::Load) < owned(Phase::Ready), "the execution buffers come after the load");
+
+    let checkpoint = Checkpoint::open_view(&view)?;
+    let model = crate::plan::families::hy4_flash::Model::open(&checkpoint)?;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let launch = Launch::open(&checkpoint, model.fitq2.clone().context("no catalog")?, &LaunchRequest { programs: &installed().programs,
+        gpus: 1, attention: AttentionPlacement::Heads, sparks: 2, rows: DenseRows { prefill: 4096, decode: 64 },
+        prefill: Request::Auto, decode: Default::default(), buckets: Default::default(), prefill_reply: replies.prefill(false) })?;
+    let prefill = PrefillShape { rows: 4096, waves: 1 };
+    let mut inputs = admission::gather(&FactsRequest {
+        checkpoint: &checkpoint, experts: Experts::Fitq2(&launch), cfg: &model.cfg, model_core: &model.core,
+        kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, dfly2: true, tp2_dflash: false,
+        manifest_path: Some(&installed().programs), coordinator: Coordinator::Planned { rtx_bytes: vec![SimulatedHost::raptor().gpu_bytes] },
+        attention: AttentionPlacement::Heads, spark_ranks: 2, spark_bytes: vec![110 << 30; 2], prefill, decode_rows: 64,
+        context_tokens: 0, pool_tokens: None, target_pool_tokens: None, sequences: 16, host: (512 << 30, 400 << 30),
+        host_cache_bytes: None, prefix_entries: 64, prefix_mark_budget: 2 << 30, prefix_slots: None, replies, decode_graphs: true,
+        decode_graph_buckets: Default::default(), expert_usage: false, resident_weight_limit: None, vision: MediaMode::Auto,
+        vision_replicas: 1, media_cache_bytes: None,
+    })?;
+    let request = place::request(inputs.context, None, Onboard::Layers(20), prefill, Operation::Serving, None, replies);
+    let row = inputs.admit(request.clone())?.solved.phases.iter().find(|row| row.budget == "spark1" && row.phase == Phase::Load)
+        .cloned().context("no row")?;
+    let left = row.available - row.owned - row.opaque;
+    let load = inputs.spark[20][1].load.clone().map_err(anyhow::Error::msg)?;
+    inputs.spark[20][1].load = Ok(load + left);
+    inputs.admit(request.clone())?;
+    inputs.spark[20][1].load = Ok(load + left + 1);
+    let error = inputs.admit(request.clone()).err().context("one byte too many was admitted")?.to_string();
+    assert!(error.contains("spark1") && error.contains("checkpoint loading"), "{error}");
+
+    // Layer 21 can't be loaded on a Spark: every split that puts it there is out, by name, and no other.
+    assert_eq!(inputs.unloadable(), None);
+    for spark in inputs.spark[..=20].iter_mut().flatten() { spark.load = Err("model.layers.21: no such shard".into()); }
+    assert_eq!(inputs.unloadable().as_deref(), Some("Sparks can't load model.layers.21: no such shard"));
+    let error = inputs.admit(request.clone()).err().context("a layer that can't be loaded was admitted")?.to_string();
+    assert!(error.contains("Sparks can't load model.layers.21: no such shard"), "{error}");
+    let request = place::request(inputs.context, None, Onboard::Layers(21), prefill, Operation::Serving, None, replies);
+    assert_eq!(inputs.admit(request)?.onboard, 21);
+
+    rustix::fs::setxattr(view.snapshot(), "user.sparknest.cluster", br#"{"me":"test"}"#, rustix::fs::XattrFlags::empty())?;
+    // The cards also require a receiver, including when the solver is free to take every layer.
+    for (sparks, held) in [(2, Some(20)), (2, None), (0, None)] {
+        let error = why(plan(&view, [1, sparks], |_, options| {
+            options.onboard = held.map(cuteafd_loader_placement::placement::OnboardSetting::Layers);
+        }));
+        assert!(error.contains("needs the daemon's card receiver"), "{error}");
+    }
+    Ok(())
+}

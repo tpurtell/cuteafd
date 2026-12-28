@@ -2,7 +2,16 @@
 mod integrity;
 pub use integrity::parse as unique_json;
 mod rows;
-pub use rows::{Bf16Rows, RotatedRows, DECODE_ROWS, DECODE_THREADS};
+pub use rows::{
+    is_valid_fitq2_table_f16_scale, packedrow_fq6_row_bytes, packedrow_fq6_row_words,
+    validate_fitq2_table_f16_scale, Bf16Rows, RotatedRows, DECODE_ROWS, DECODE_THREADS,
+    FITQ2_FQ6_MARKER, FITQ2_FQ6_UNIT_BITS,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use rows::{
+    decode_int8row_row, decode_packedrow_fq6_piece, decode_packedrow_fq6_qvalues,
+    decode_packedrow_fq6_row,
+};
 pub mod slots;
 mod storage;
 pub mod transform;
@@ -94,8 +103,12 @@ pub enum Kind {
     /// A matrix that the family names in [`Forms::decoded`], with input blocks of 16 or 128 and output blocks of 64, or
     /// of 1 for no output rotation. No program runs it: [`Bf16Rows`] decodes it.
     Decoded { marker: u32, rot_in: usize, rot_out: usize, sign_in: String },
-    /// An embedding of 8 bits per value and one scale per row. [`Bf16Rows`] decodes it.
+    /// An embedding or mapped lookup table (`role: "table"`) of 8 bits per value and one F16 scale per row.
     Int8Row,
+    /// A mapped lookup table (`role: "table"`) packed row-by-row with a FITQ 2.0 trellis code
+    /// (currently `fq6`, marker `1046`) and one F16 scale per row. Stores the validated manifest
+    /// FP32 `unit` bit pattern (`unit_bits`). Never eagerly loaded into host RAM.
+    PackedRow { marker: u32, unit_bits: u32 },
     /// Stored, but never read: an encoded matrix of a part the engine takes from another checkpoint, or
     /// the input signs that only such matrices use.
     Unused,
@@ -132,6 +145,9 @@ pub struct Forms {
     pub int8row_embedding: bool,
     /// An encoded head without output rotation, read as [`Kind::InputRotated`].
     pub input_rotated_head: bool,
+    /// Page-cache-backed lookup tables (`role: "table"`, e.g. DeepSeek V4.1 Engram) stored as
+    /// `int8row` ([`Kind::Int8Row`]) or `packedrow` (`fq6`, [`Kind::PackedRow`]).
+    pub mapped_tables: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
     pub unused: Option<&'static str>,
     /// Names of the encoded matrices that are decoded to BF16 while loading, read as [`Kind::Decoded`]; a `*` between
@@ -361,10 +377,38 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
             };
             (extra, kind, parts)
         }
-        "int8row" if package.forms.int8row_embedding && name == package.embedding => {
+        "int8row"
+            if (package.forms.int8row_embedding && name == package.embedding)
+                || (package.forms.mapped_tables && name != package.embedding && r["role"] == "table") =>
+        {
             let &[rows, cols] = shape else { bail!("invalid int8row shape") };
             ensure!(rows > 0 && cols > 0, "invalid int8row shape {shape:?}");
             (&[], Kind::Int8Row, vec![("scale", "F16", vec![rows]), ("u8", "U8", shape.to_vec())])
+        }
+        "packedrow" if package.forms.mapped_tables && name != package.embedding && r["role"] == "table" => {
+            let &[rows, cols] = shape else { bail!("invalid packedrow shape") };
+            ensure!(
+                rows > 0 && cols > 0 && cols % 32 == 0,
+                "invalid packedrow shape {shape:?}"
+            );
+            ensure!(r["effort"].is_string(), "invalid packedrow effort");
+            let code_name = r["code"].as_str().context("missing code")?;
+            let (marker, _tile_words, unit) = code(code_name)?;
+            ensure!(
+                marker == FITQ2_FQ6_MARKER,
+                "packedrow code {code_name} is not supported (expected fq6)"
+            );
+            let unit_bits = (r["unit"].as_f64().context("missing unit")? as f32).to_bits();
+            ensure!(unit_bits == unit, "non-default unit");
+            let row_words = packedrow_fq6_row_words(cols)?;
+            (
+                &["code", "effort", "unit"],
+                Kind::PackedRow { marker, unit_bits },
+                vec![
+                    ("scale", "F16", vec![rows]),
+                    ("streams", "U32", vec![rows, row_words]),
+                ],
+            )
         }
         _ => bail!("storage kind {kind} is not supported by this engine"),
     };

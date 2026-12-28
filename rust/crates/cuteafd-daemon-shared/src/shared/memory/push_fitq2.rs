@@ -16,6 +16,7 @@ use cuteafd_loader_placement::{
     push_load::builder::{Builder, Destination, Fitq2RoutedSigns, SignWrite},
     serving_capacity::WeightArenaLayout,
 };
+use cuteafd_loader_placement::push_load::Fitq2SparkLoad;
 use std::path::Path;
 
 /// Bytes of tiles that one thread reorders at a time, whole tiles only.
@@ -154,6 +155,12 @@ impl RtxSet {
     }
 }
 
+/// Lets every plan count what a Spark takes to receive FITQ 2.0 layers: [`RoutedPush::spark_load`].
+pub fn register_spark_receiver() {
+    cuteafd_loader_placement::push_load::register_fitq2_spark_receiver(|snapshot, layers|
+        RoutedPush::new(layers, 0)?.spark_load(snapshot));
+}
+
 /// The projections whose tiles do not land in their final word order.
 fn moved(layer: &RoutedLayerStaging) -> impl Iterator<Item = &RoutedProjectionSource> {
     layer.projections.iter().filter(|p| p.word_transform.to_io() != TileWordTransform::Planar)
@@ -256,6 +263,12 @@ impl<'a> RoutedPush<'a> {
         use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
         let ring = DEFAULT_SLOTS.checked_mul(DEFAULT_SLOT_BYTES).context("Spark ring overflow")?;
         Ok(ring.max(self.pinned_bytes()))
+    }
+
+    /// What a Spark holds besides its arena while it receives and initializes these layers, planned at rank zero.
+    pub fn spark_load(&self, snapshot: &Path) -> Result<Fitq2SparkLoad> {
+        let held = self.tail_bytes().checked_add(self.coverage_bytes(snapshot)?).context("FITQ Spark receiver overflow")?;
+        Ok(Fitq2SparkLoad { scratch: self.spark_pinned_peak()?.try_into()?, held: held.try_into()? })
     }
 
     /// Each coordinator set retains its own checked destination footprint,

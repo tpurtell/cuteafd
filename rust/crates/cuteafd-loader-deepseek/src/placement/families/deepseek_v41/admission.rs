@@ -227,17 +227,42 @@ pub fn runtime_base_check(facts: &Facts, gpu: u8, used: u64)
     Ok((predicted, used.saturating_sub(others)))
 }
 
+const RDMA_RINGS: &str = "transport/rdma-rings";
+
+/// Match planner::validate_owners precedence. A physical owner can shadow a
+/// group or allowance of the same name. Only defer an entire shared backing
+/// when every member belongs to the rings.
+fn is_ring_backing(facts: &Facts, id: &str) -> bool {
+    let ring = |a: &Allocation| a.location == Location::PINNED && a.group == RDMA_RINGS && a.view.is_none();
+    if let Some(owner) = facts.allocations.iter().chain(&facts.deferred)
+        .chain(facts.sequential.iter().flat_map(|group| &group.members))
+        .find(|a| a.id == id && a.view.is_none())
+    {
+        return ring(owner);
+    }
+    if let Some(group) = facts.sequential.iter().find(|group| group.id == id) {
+        return !group.members.is_empty() && group.members.iter().all(ring);
+    }
+    id == RDMA_RINGS && facts.allowances.iter().any(|a| a.location == Location::PINNED && a.source == id)
+}
+
+/// When the coordinator samples device use relative to Spark endpoint creation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SparkBootstrap {
+    Pending,
+    Complete,
+}
+
 /// The Ready-resident device owners no allocator ledger row can see: the
 /// sampled runtime base (or its offline components), the SM120 library owners that
 /// `serving::blas_occupancy` charges as occupancy, and the driver's page
 /// tables and arena tails. A pre-pool measurement subtracts these named bytes
 /// before it calls the rest unattributed (#1634).
 ///
-/// KV is excluded: the pre-pool measurement runs before the cache exists, so
-/// its owners are planned but not yet on the device. Every other Ready-active
-/// owner has been created by then (the predicted base before the weights, the
-/// loading owners as they load).
-pub fn untracked_ready_owners(facts: &Facts, gpu: u8) -> Result<u64, Refusal> {
+/// KV comes after this measurement. Single RTX also bootstraps Spark links
+/// later, whereas TP2 has already opened them on the second device. Subtract
+/// only page tables present in the sample, leaving the Ready plan intact.
+pub fn untracked_ready_owners(facts: &Facts, gpu: u8, bootstrap: SparkBootstrap) -> Result<u64, Refusal> {
     let location = Location::coordinator(gpu);
     let mut total = 0u64;
     for allocation in &facts.allocations {
@@ -258,8 +283,12 @@ pub fn untracked_ready_owners(facts: &Facts, gpu: u8) -> Result<u64, Refusal> {
         && cuteafd_loader_placement::placement::sampled_baseline::is_source(&owner.source)) {
         total = total.checked_add(owner.bytes).ok_or(Refusal::Overflow("V4.1 sampled untracked owners"))?;
     }
-    total = total.checked_add(facts.table_bytes_at(location, Phase::Ready)?)
-        .ok_or(Refusal::Overflow("V4.1 Ready page tables"))?;
+    let tables = match bootstrap {
+        SparkBootstrap::Complete => facts.table_bytes_at(location, Phase::Ready)?,
+        SparkBootstrap::Pending => facts.table_bytes_matching(location, Phase::Ready,
+            |mapping| !is_ring_backing(facts, &mapping.backing))?,
+    };
+    total = total.checked_add(tables).ok_or(Refusal::Overflow("V4.1 pre-pool page tables"))?;
     total.checked_add(pre_pool_tails(facts, gpu)?).ok_or(Refusal::Overflow("V4.1 untracked arena tail"))
 }
 
@@ -2419,7 +2448,7 @@ fn build_v41_non_prefix_host_owners(
                 .and_then(|bytes| ring_bytes.checked_add(bytes))
                 .context("host transport overflow")?;
         }
-        add("transport/rdma-rings", ring_bytes, true, Category::Transport);
+        add(RDMA_RINGS, ring_bytes, true, Category::Transport);
         let request = geometry
             .compact_wire_bytes(prefill.rows as u32, false)
             .context("host egress overflow")?
@@ -3797,9 +3826,9 @@ mod runtime_base_tests {
             (sample, sample + 1234));
         assert_eq!(runtime_base_components(&facts, 0), RuntimeBaseComponents {
             context_bytes: sample, module_bytes: 0 });
-        assert_eq!(untracked_ready_owners(&facts, 0).unwrap(), sample);
+        assert_eq!(untracked_ready_owners(&facts, 0, SparkBootstrap::Complete).unwrap(), sample);
         assert_eq!(runtime_base_components(&facts, 1), RuntimeBaseComponents::default());
-        assert_eq!(untracked_ready_owners(&facts, 1).unwrap(), 0);
+        assert_eq!(untracked_ready_owners(&facts, 1, SparkBootstrap::Complete).unwrap(), 0);
     }
 
     #[test]
@@ -3819,7 +3848,85 @@ mod runtime_base_tests {
         }
         let tables = 10 << 20;
         assert_eq!(runtime_base_check(&facts, 0, tables + 123).unwrap(), (0, 123));
-        assert_eq!(untracked_ready_owners(&facts, 0).unwrap(), tables);
+        assert_eq!(untracked_ready_owners(&facts, 0, SparkBootstrap::Complete).unwrap(), tables);
+    }
+
+    #[test]
+    fn flash_1214_ring_tables_are_deferred_until_bootstrap() {
+        // Recorded host owners after prefix adoption. #21047 opens three
+        // decode and three prefill endpoint pairs. The rc2 EXL3 min plan
+        // shares part of its rings' table block with existing mappings.
+        let location = Location::coordinator(0);
+        for (embedding, intake, rings, before) in [
+            (0, 1_521_745_920, 3 * (134_217_728 + 344_260_608), 4 << 20),
+            (1_323_827_200, 1_014_497_280, 1_225_392_128, 6 << 20),
+        ] {
+            let mut f = facts(vec![]);
+            for (group, bytes) in [
+                ("embedding", embedding),
+                ("v41/engram-prefill", 221_954_304),
+                ("v41/engram-decode", 6_882_304),
+                ("transport/egress", 74_194_400),
+                ("expert-usage.gpu0.pinned", 245_760),
+                ("spark-intake", intake),
+                ("staging/tables-and-sync", 117_440_512),
+                (RDMA_RINGS, rings),
+            ] {
+                if bytes == 0 { continue; }
+                let id = format!("v41.owner.{}", f.allocations.len());
+                f.allocations.push(Allocation::buffer(&id, Location::PINNED, bytes, Lifetime::RESIDENT,
+                    if group.starts_with("transport/") { Category::Transport } else { Category::Staging }, group));
+                f.driver_page_tables.push(DriverPageTable {
+                    model: DriverPageTableModel::Sm120Portable, location, lifetime: Lifetime::RESIDENT,
+                    backing: id, mapped_bytes: bytes,
+                });
+            }
+            assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Pending).unwrap(), before);
+            assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Complete).unwrap(), 8 << 20);
+            assert_eq!(f.table_bytes_at(location, Phase::Ready).unwrap(), 8 << 20);
+            assert_eq!(untracked_ready_owners(&f, 1, SparkBootstrap::Pending).unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn pending_bootstrap_defers_only_an_explicit_pinned_ring_allowance() {
+        let mut f = facts(vec![]);
+        let bytes = 1 << 30;
+        f.allowances.push(Allowance { location: Location::PINNED, bytes, lifetime: Lifetime::RESIDENT,
+            assumed: false, source: RDMA_RINGS.into() });
+        f.driver_page_tables.push(DriverPageTable {
+            model: DriverPageTableModel::Sm120Portable, location: Location::coordinator(0),
+            lifetime: Lifetime::RESIDENT, backing: RDMA_RINGS.into(), mapped_bytes: bytes,
+        });
+        assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Pending).unwrap(), 0);
+        assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Complete).unwrap(), 2 << 20);
+        f.deferred.push(Allocation::buffer(RDMA_RINGS, Location::PINNED, bytes, Lifetime::RESIDENT,
+            Category::Transport, "transport/egress"));
+        assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Pending).unwrap(), 2 << 20);
+        f.deferred.clear();
+        f.allowances[0].location = Location::coordinator(0);
+        assert!(!is_ring_backing(&f, RDMA_RINGS));
+    }
+
+    #[test]
+    fn ring_groups_respect_member_identity_and_backing_precedence() {
+        // Sequential backings are load-only today. Exercise their resolution
+        // directly without introducing a sequential owner active at Ready.
+        let lifetime = Lifetime { first: Phase::Load, last: Phase::Load };
+        let buffer = |id: &str, group: &str| Allocation::buffer(id, Location::PINNED, 1 << 20,
+            lifetime, Category::Transport, group);
+        let mut f = facts(vec![]);
+        f.allowances.push(Allowance { location: Location::PINNED, bytes: 1 << 20, lifetime,
+            assumed: false, source: RDMA_RINGS.into() });
+        f.sequential.push(Sequential { id: RDMA_RINGS.into(),
+            members: vec![buffer("decode", RDMA_RINGS), buffer("prefill", RDMA_RINGS)] });
+        assert!(is_ring_backing(&f, RDMA_RINGS));
+        assert!(is_ring_backing(&f, "decode"));
+        f.sequential[0].members[1].group = "transport/egress".into();
+        assert!(!is_ring_backing(&f, RDMA_RINGS));
+        assert!(!is_ring_backing(&f, "prefill"));
+        f.allocations.push(buffer(RDMA_RINGS, RDMA_RINGS));
+        assert!(is_ring_backing(&f, RDMA_RINGS));
     }
 
     #[test]
@@ -3913,9 +4020,9 @@ mod measured_adoption_tests {
             mapped_bytes: 6 << 30,
         });
         let tables = DriverPageTableModel::Sm120Portable.bytes(6 << 30);
-        assert_eq!(untracked_ready_owners(&facts, 0).unwrap(),
+        assert_eq!(untracked_ready_owners(&facts, 0, SparkBootstrap::Complete).unwrap(),
             arch.context_bytes + (40 << 20) + (64 << 20) + (2 << 20) + tables);
-        assert_eq!(untracked_ready_owners(&facts, 1).unwrap(), 0,
+        assert_eq!(untracked_ready_owners(&facts, 1, SparkBootstrap::Complete).unwrap(), 0,
             "another GPU's owners are never subtracted from this one's device");
     }
 
@@ -3983,8 +4090,8 @@ mod measured_adoption_tests {
         adopt_prefix_mapping(&mut f, prefix, &[mapping, 0]).unwrap();
         assert_eq!(f.driver_page_tables.len(), 2);
         assert!(f.driver_page_tables.iter().all(|m| m.backing == "other"));
-        assert_eq!(untracked_ready_owners(&f, 0).unwrap(), mapping + (2 << 20));
-        assert_eq!(untracked_ready_owners(&f, 1).unwrap(), 2 << 20);
+        assert_eq!(untracked_ready_owners(&f, 0, SparkBootstrap::Complete).unwrap(), mapping + (2 << 20));
+        assert_eq!(untracked_ready_owners(&f, 1, SparkBootstrap::Complete).unwrap(), 2 << 20);
         assert!(adopt_prefix_mapping(&mut f, prefix, &[mapping, 0]).is_err());
     }
 

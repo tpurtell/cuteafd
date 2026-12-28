@@ -460,9 +460,11 @@ mod tests {
         let row_bytes = encoding.row_bytes();
         let w_bytes = encoding.weight_bytes();
         let s_bytes = encoding.scale_bytes();
-        let (w_dtype, s_dtype) = match encoding {
-            EngramEncoding::Fp8 => (DType::F8E4M3, DType::F8E8M0),
-            EngramEncoding::Nvfp4 => (DType::U8, DType::F8E4M3),
+        let (w_dtype, w_width, s_dtype, s_width) = match encoding {
+            EngramEncoding::Fp8 => (DType::F8E4M3, 256, DType::F8E8M0, 8),
+            EngramEncoding::Nvfp4 => (DType::U8, 128, DType::F8E4M3, 16),
+            EngramEncoding::Int8Row => (DType::U8, 256, DType::F16, 1),
+            EngramEncoding::PackedRowFq6 => (DType::U8, 192, DType::F16, 1),
         };
         for (layer, cols) in layer_cols.iter().enumerate() {
             let rows: u64 = cols.iter().copied().sum();
@@ -492,12 +494,14 @@ mod tests {
                 std::fs::write(&sp, &s)?;
                 // SAFETY: immutable temp files live through this test.
                 let wt =
-                    unsafe { MappedTable::single(&wp, 0, rows, RowFormat::of(w_dtype.clone(), w_bytes)?)? };
+                    unsafe { MappedTable::single(&wp, 0, rows, RowFormat::of(w_dtype.clone(), w_width)?)? };
                 let st =
-                    unsafe { MappedTable::single(&sp, 0, rows, RowFormat::of(s_dtype.clone(), s_bytes)?)? };
+                    unsafe { MappedTable::single(&sp, 0, rows, RowFormat::of(s_dtype.clone(), s_width)?)? };
                 let table = match encoding {
                     EngramEncoding::Fp8 => EngramTable::new(wt, st)?,
                     EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wt, st, 0.25)?,
+                    EngramEncoding::Int8Row => EngramTable::new_int8row(wt, st)?,
+                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wt, st)?,
                 };
                 sources.push(EngramLayerSource::from_engram_table(&table));
                 tables.push(table);

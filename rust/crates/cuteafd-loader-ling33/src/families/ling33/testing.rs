@@ -875,13 +875,14 @@ mod tests {
             pool_index_pages, CacheLayout, KdaState, MarkLayout, MlaOwners, StateLayout, CSA_REPLAY_ROW_BYTES,
             CSA_TAIL_BYTES, INDEX_PAGE_BYTES, INDEX_TOKENS_PER_PAGE,
         },
-        catalog::{Catalog, Stored},
+        catalog::{Catalog, Role, Stored},
         dense::{DenseCard, DenseCore, DensePrecision},
         launch::{Launch, LaunchRequest},
         programs::{Purpose, StepPrograms, Twins},
         routed_fp8,
         routed::{ep_tp, spark_rank_partition, ActivationClass, RoutedBank, RoutedRequest},
         step::StepShape,
+        Ling33Attention,
     };
     use cuteafd_core::{DType, FfnActivation, MlaKvLayout};
     use cuteafd_loader_io::formats::fitq2::Bf16Rows;
@@ -1979,6 +1980,26 @@ mod tests {
         assert!(warned(None, 16, MediaMode::Rtx(None), false, 4));
         assert!(warned(None, 16, MediaMode::Off, true, 4));
         assert!(warned(None, 16, MediaMode::Off, false, 5));
+    }
+
+    /// An MLA layer's FP8 matrices are on the card that has the layer: seven of nine on the first beside a drafter without Sparks, five otherwise.
+    #[test]
+    fn fp8_matrices_of_an_mla_layer_are_on_its_card() {
+        let dir = tempfile::tempdir().unwrap();
+        let programs = write_official_planner_inputs(dir.path());
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = Arc::new(Catalog::open(&view).unwrap());
+        for (sparks, drafts, wanted) in [(0, true, [7, 2]), (0, false, [5, 4]), (4, true, [5, 4])] {
+            let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &[188, 188], sparks, drafts,
+                kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32, decode_rows: 64, prefill_rows: 4096, waves: 1, context: 32768, sequences: 8,
+                prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO }).unwrap();
+            let layers = [0, 1].map(|gpu| launch.dense.cards[gpu].fp8.iter().filter(|matrix| matrix.name.contains(".attention.")).filter_map(|matrix| match catalog.get(&matrix.name).unwrap().role {
+                Role::Layer { layer, .. } if catalog.cfg.attention[layer] == Ling33Attention::SparseMla => Some(layer),
+                _ => None,
+            }).collect::<BTreeSet<_>>());
+            assert_eq!(layers.each_ref().map(BTreeSet::len), wanted, "{sparks} Sparks, drafter {drafts}: {layers:?}");
+            assert!(layers[0].is_disjoint(&layers[1]), "{layers:?}");
+        }
     }
 
     /// The vendor's checkpoint through the planner a user calls, on cards with 94.97 GiB and Sparks with 115 GiB.

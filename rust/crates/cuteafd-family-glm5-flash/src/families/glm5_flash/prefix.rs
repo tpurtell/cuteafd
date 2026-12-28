@@ -369,7 +369,7 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
         // mark's own units, or one KDA slot's regions); the copy stream is fenced against every
         // forward pass on both sides, and the cache drains it before it hands the units or the
         // slot to anyone else.
-        self.copies.ordered(rank, |stream| unsafe { runtime.memcpy_batch_async(&dsts, &srcs, &sizes, stream) })
+        self.copies.ordered(rank, |stream| unsafe { runtime.memcpy_batch_async(cuteafd_ffi::CopyKind::DeviceToDevice, &dsts, &srcs, &sizes, stream, &mut 0) })
     }
 
     /// The pool mark in `pages`, rank by rank (checks).

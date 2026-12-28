@@ -486,6 +486,11 @@ cuteafd_status_t cuteafd_copy_d2h_quiescent(void* dst, cuteafd_device_buffer_t s
 cuteafd_status_t cuteafd_copy_d2d(cuteafd_device_buffer_t dst, cuteafd_device_buffer_t src, size_t bytes);
 cuteafd_status_t cuteafd_copy_h2d_async(cuteafd_device_buffer_t dst, const void* src, size_t bytes,
                                     void* cuda_stream);
+// Longest list cuteafd_copy_h2d_batch_async hands to cudaMemcpyBatchAsync; longer lists are
+// issued as ordered cudaMemcpyAsync copies. Driver fault (#1527): some long host-to-device
+// batches crash, hang or leave copies unwritten; the exact condition is unknown. Same number
+// as HOST_TO_DEVICE_BATCH_MAX_COPIES in cuteafd-ffi, where the evidence is described.
+#define CUTEAFD_H2D_BATCH_MAX_COPIES 16
 cuteafd_status_t cuteafd_copy_h2d_batch_async(const cuteafd_device_buffer_t* dsts,
                                           const void* const* srcs, const size_t* bytes,
                                           size_t count, void* cuda_stream);

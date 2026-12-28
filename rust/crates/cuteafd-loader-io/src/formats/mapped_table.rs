@@ -31,12 +31,14 @@ use std::sync::{mpsc, Arc, Mutex, Weak};
 mod uring;
 mod reactor;
 mod affinity;
+pub mod fitq2;
 pub mod row_cache;
 pub mod lookahead;
 pub mod placement;
 pub mod remote;
 pub mod token_table;
 
+pub use fitq2::{Fitq2MappedTableEncoding, MappedFitq2Table};
 pub use remote::{SparkTableRead, SparkTableReader, SpotCheckTable};
 
 /// How a gather may use the shared read reactor.

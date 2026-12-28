@@ -8,6 +8,16 @@ use std::{fs::File, ops::Range, os::unix::fs::FileExt};
 pub const DECODE_ROWS: usize = 1024;
 /// The most threads a loader decodes one matrix with, each [`DECODE_ROWS`] rows at once.
 pub const DECODE_THREADS: usize = 16;
+/// SparkInfer internal marker for FITQ 2.0 `fq6` (Q4 coarse + 4-bit planar fine).
+pub const FITQ2_FQ6_MARKER: u32 = 1046;
+/// Normative FP32 quantization step (`0.0354977548122406`) for FITQ 2.0 `fq6`.
+pub const FITQ2_FQ6_UNIT_BITS: u32 = 0x3d11_6618;
+#[cfg(any(test, feature = "test-support"))]
+const FITQ2_FQ6_CENTRE: f32 = 120.0;
+#[cfg(any(test, feature = "test-support"))]
+const PACKEDROW_PIECE: usize = 256;
+#[cfg(any(test, feature = "test-support"))]
+const PACKEDROW_FQ6_PIECE_WORDS: usize = 48;
 const TILE: usize = 16;
 
 const K0: [u32; 4] = [0xa4b0_a0d3, 0x56a3_8bfb, 0x67bc_822d, 0xed74_4423];
@@ -193,6 +203,221 @@ fn int8_scale(name: &str, row: usize, bytes: &[u8]) -> Result<f32> {
 
 fn write_int8(row: usize, scale: f32, bytes: &[u8], out: &mut [u8]) -> Result<()> {
     write_row(row, bytes.iter().map(|u| scale * (f32::from(*u) - 128.0)), out)
+}
+
+/// Number of little-endian `u32` words stored per `packedrow (fq6)` row of width `cols`.
+///
+/// FITQ 2.0 splits each row into `cols / 256` full 256-value pieces (`48` `u32` words each:
+/// `16` coarse ring words + `32` planar 4-bit fine words) plus an optional tail ring of
+/// `r = cols % 256` values (`r % 32 == 0`, `r / 16` coarse words + `r / 8` fine words,
+/// zero padding bits). Both pieces simplify to `(cols / 16) * 3` words (`192 B` at `cols = 256`).
+pub fn packedrow_fq6_row_words(cols: usize) -> Result<usize> {
+    ensure!(
+        cols > 0 && cols % 32 == 0,
+        "packedrow fq6 width {cols} must be a positive multiple of 32"
+    );
+    (cols / 16)
+        .checked_mul(3)
+        .context("packedrow fq6 row word count overflow")
+}
+
+/// Byte width of one `packedrow (fq6)` stream row of width `cols` (`192` bytes for `cols = 256`).
+pub fn packedrow_fq6_row_bytes(cols: usize) -> Result<usize> {
+    packedrow_fq6_row_words(cols)?
+        .checked_mul(4)
+        .context("packedrow fq6 row byte width overflow")
+}
+
+/// Returns `true` iff `bits` is a valid little-endian IEEE 754 binary16 scale for a FITQ 2.0
+/// mapped lookup table (`role: "table"`, `int8row` or `packedrow`).
+///
+/// Upstream `fitq/format/tables.py` (`_floor_scale` + `_check_scale`) enforces strictly positive
+/// finite F16 scales (`0x0001..=0x7bff`): exact underflow to zero is floored to `2^-14`
+/// (`0x0400`), while tiny non-zero rows with `absmax / 127` in `[2^-24, 2^-14)` legitimately
+/// retain positive F16 subnormals. Zero (`+0.0`/`-0.0`), negative values, infinities, and NaNs
+/// are rejected fail-closed on gather (never by scanning 768M scales eagerly at load).
+#[inline]
+pub const fn is_valid_fitq2_table_f16_scale(bits: u16) -> bool {
+    let sign = bits & 0x8000;
+    let mag = bits & 0x7fff;
+    let exp = bits & 0x7c00;
+    sign == 0 && mag != 0 && exp != 0x7c00
+}
+
+/// Validate a 2-byte little-endian F16 row scale for a FITQ 2.0 mapped lookup table on gather.
+#[inline]
+pub fn validate_fitq2_table_f16_scale(name: &str, row: u64, scale_f16_le: &[u8]) -> Result<u16> {
+    ensure!(
+        scale_f16_le.len() == 2,
+        "{name}: invalid F16 scale slice length {} for row {row}",
+        scale_f16_le.len()
+    );
+    let bits = u16::from_le_bytes([scale_f16_le[0], scale_f16_le[1]]);
+    ensure!(
+        is_valid_fitq2_table_f16_scale(bits),
+        "{name}: invalid FITQ 2.0 table F16 scale 0x{bits:04x} ({}) at row {row}",
+        f16_to_f32(bits)
+    );
+    Ok(bits)
+}
+
+/// TEST-ONLY CPU reference decoder for one `packedrow (fq6)` piece (a full 256-value piece or a
+/// tail ring of `32..=224` values, multiple of 32) from `words` into quantized `u8` indices
+/// `out_q` (`0..=240`).
+///
+/// Production serving MUST NOT decode mapped lookup tables on CPU; rows remain quantized in
+/// `RowCache`, pinned staging, and Spark RemoteArena and are decoded on GPU.
+/// Matches upstream `fitq.format.header.split_rings_to_states` + `CodeChoice.qbytes_cpu` bit-for-bit.
+#[cfg(any(test, feature = "test-support"))]
+pub fn decode_packedrow_fq6_piece(words: &[u32], out_q: &mut [u8]) -> Result<()> {
+    let piece_cols = out_q.len();
+    ensure!(
+        piece_cols > 0 && piece_cols <= PACKEDROW_PIECE && piece_cols % 32 == 0,
+        "packedrow fq6 piece width {piece_cols} must be in 32..=256 and a multiple of 32"
+    );
+    let expected_words = packedrow_fq6_row_words(piece_cols)?;
+    ensure!(
+        words.len() == expected_words,
+        "packedrow fq6 piece has {} words, expected {expected_words}",
+        words.len()
+    );
+    let w_c = piece_cols / 16;
+    let (ring, fine_words) = words.split_at(w_c);
+    let ring_bits = w_c * 32;
+    for (t, values) in out_q.chunks_exact_mut(4).enumerate() {
+        let start = (8 * (t + 1) + ring_bits - 32) % ring_bits;
+        let (word, shift) = (start / 32, start % 32);
+        let pair = (u64::from(ring[word]) << 32) | u64::from(ring[(word + 1) % w_c]);
+        let state = ((pair << shift) >> 32) as u32;
+        let (a, b) = (state.wrapping_mul(K0[t % 4]), state.wrapping_mul(K1[t % 4]));
+        let coarse = nibble_sum(a).wrapping_add(nibble_sum(b));
+        let fine_val = (fine_words[t / 2] >> (4 * (t % 2))) & NIBBLES;
+        let q = 3u32
+            .wrapping_mul(coarse)
+            .wrapping_add(4u32.wrapping_mul(fine_val));
+        values.copy_from_slice(&q.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// TEST-ONLY CPU reference decoder for one full `packedrow (fq6)` row from little-endian stream
+/// bytes into quantized `u8` indices `out_q` (`0..=240`) with zero heap allocation.
+///
+/// Production serving MUST NOT decode mapped lookup tables on CPU.
+#[cfg(any(test, feature = "test-support"))]
+pub fn decode_packedrow_fq6_qvalues(stream_bytes: &[u8], out_q: &mut [u8]) -> Result<()> {
+    let cols = out_q.len();
+    let expected_bytes = packedrow_fq6_row_bytes(cols)?;
+    ensure!(
+        stream_bytes.len() == expected_bytes,
+        "packedrow fq6 row has {} stream bytes, expected {expected_bytes} for width {cols}",
+        stream_bytes.len()
+    );
+    let mut word_buf = [0u32; PACKEDROW_FQ6_PIECE_WORDS];
+    let mut byte_pos = 0usize;
+    for q_chunk in out_q.chunks_mut(PACKEDROW_PIECE) {
+        let piece_words = packedrow_fq6_row_words(q_chunk.len())?;
+        let piece_bytes = piece_words * 4;
+        for (dst, raw) in word_buf[..piece_words]
+            .iter_mut()
+            .zip(stream_bytes[byte_pos..byte_pos + piece_bytes].chunks_exact(4))
+        {
+            *dst = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        }
+        decode_packedrow_fq6_piece(&word_buf[..piece_words], q_chunk)?;
+        byte_pos += piece_bytes;
+    }
+    Ok(())
+}
+
+/// TEST-ONLY CPU reference decoder for one FITQ 2.0 `int8row` table row (`u8` payload + 2-byte
+/// little-endian F16 scale) into little-endian BF16 (`RNE`) with zero heap allocation.
+///
+/// Production serving MUST NOT call this as a runtime fallback; rows remain quantized until GPU
+/// dequantization. Validates the F16 scale on demand (`validate_fitq2_table_f16_scale`).
+/// Formula: `bf16_rn(f16_to_f32(scale) * (f32::from(u8[c]) - 128.0))`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn decode_int8row_row(
+    name: &str,
+    row: u64,
+    scale_f16_le: &[u8],
+    u8_row: &[u8],
+    out_bf16: &mut [u8],
+) -> Result<()> {
+    ensure!(
+        scale_f16_le.len() == 2 && !u8_row.is_empty() && u8_row.len().checked_mul(2) == Some(out_bf16.len()),
+        "{name}: invalid int8row row buffers (scale={}, u8={}, out={})",
+        scale_f16_le.len(),
+        u8_row.len(),
+        out_bf16.len()
+    );
+    let bits = validate_fitq2_table_f16_scale(name, row, scale_f16_le)?;
+    let scale = f16_to_f32(bits);
+    write_int8(usize::try_from(row).unwrap_or(usize::MAX), scale, u8_row, out_bf16)
+}
+
+/// TEST-ONLY CPU reference decoder for one FITQ 2.0 `packedrow (fq6)` table row (`U32` stream
+/// bytes + 2-byte little-endian F16 scale + manifest FP32 `unit_bits`) into little-endian BF16
+/// (`RNE`) with zero heap allocation.
+///
+/// Production serving MUST NOT call this as a runtime fallback; rows remain quantized until GPU
+/// dequantization. Validates both the canonical manifest `unit_bits` and the F16 scale on demand.
+/// Matches upstream `fitq.format.tables.rows_values` / `header.dequant_packed` bit-for-bit:
+/// `bf16_rn(((f32::from(q[c]) - 120.0) * f32::from_bits(unit_bits)) * f16_to_f32(scale))`.
+#[cfg(any(test, feature = "test-support"))]
+pub fn decode_packedrow_fq6_row(
+    name: &str,
+    row: u64,
+    unit_bits: u32,
+    scale_f16_le: &[u8],
+    stream_bytes: &[u8],
+    out_bf16: &mut [u8],
+) -> Result<()> {
+    ensure!(
+        unit_bits == FITQ2_FQ6_UNIT_BITS,
+        "{name}: non-canonical fq6 unit 0x{unit_bits:08x} (expected 0x{FITQ2_FQ6_UNIT_BITS:08x})"
+    );
+    ensure!(
+        scale_f16_le.len() == 2 && out_bf16.len() % 2 == 0 && !out_bf16.is_empty(),
+        "{name}: invalid packedrow fq6 row buffers (scale={}, out={})",
+        scale_f16_le.len(),
+        out_bf16.len()
+    );
+    let cols = out_bf16.len() / 2;
+    let expected_bytes = packedrow_fq6_row_bytes(cols)?;
+    ensure!(
+        stream_bytes.len() == expected_bytes,
+        "{name}: packedrow fq6 row has {} stream bytes, expected {expected_bytes} for width {cols}",
+        stream_bytes.len()
+    );
+    let bits = validate_fitq2_table_f16_scale(name, row, scale_f16_le)?;
+    let scale = f16_to_f32(bits);
+    let unit = f32::from_bits(unit_bits);
+    let row_idx = usize::try_from(row).unwrap_or(usize::MAX);
+    let mut word_buf = [0u32; PACKEDROW_FQ6_PIECE_WORDS];
+    let mut q_buf = [0u8; PACKEDROW_PIECE];
+    let mut byte_pos = 0usize;
+    for out_chunk in out_bf16.chunks_mut(PACKEDROW_PIECE * 2) {
+        let piece_cols = out_chunk.len() / 2;
+        let piece_words = packedrow_fq6_row_words(piece_cols)?;
+        let piece_bytes = piece_words * 4;
+        for (dst, raw) in word_buf[..piece_words]
+            .iter_mut()
+            .zip(stream_bytes[byte_pos..byte_pos + piece_bytes].chunks_exact(4))
+        {
+            *dst = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        }
+        decode_packedrow_fq6_piece(&word_buf[..piece_words], &mut q_buf[..piece_cols])?;
+        write_row(
+            row_idx,
+            q_buf[..piece_cols]
+                .iter()
+                .map(|&q| ((f32::from(q) - FITQ2_FQ6_CENTRE) * unit) * scale),
+            out_chunk,
+        )?;
+        byte_pos += piece_bytes;
+    }
+    Ok(())
 }
 
 #[derive(Debug)]

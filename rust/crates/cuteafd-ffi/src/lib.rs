@@ -26,6 +26,8 @@ pub use families::deepseek_v41::v41_candidate_blocks::V41CandidateBlocks;
 pub use families::deepseek_v41::v41_index_topk::V41IndexTopK;
 pub use families::deepseek_v41::v41_sparse_attention::{V41GroupedPrefill, V41SparseAttention, V41SparseBatch, V41SparseBatchRecipe, V41SparseSource, V41SparseWindow};
 pub use families::deepseek_v41::v41_index_scores::V41IndexScores;
+#[cfg(feature = "private-top512")]
+pub use families::deepseek_v41::v41_selection;
 pub use families::deepseek_v41::v41_kv::{V41Kv, V41KvStoreLayer, V41KvStoreLayers};
 pub use families::deepseek_v41::v41_live_rows::V41_LIVE_DECODE_SYMBOLS;
 pub use families::deepseek_v41::v41_vision::V41VisionOps;
@@ -566,7 +568,8 @@ mod allocatable_memory_tests {
     }
 }
 
-pub use cuda_runtime::{select_copy_mechanism, CopyMechanism, CudaRuntime};
+pub use cuda_runtime::{select_copy_mechanism, submit_copy_list, CopyKind, CopyMechanism, CudaRuntime,
+    HOST_TO_DEVICE_BATCH_MAX_COPIES};
 pub mod nvml;
 #[cfg(feature = "test-support")]
 pub mod test_support;
@@ -908,6 +911,15 @@ pub struct CuteafdRouteShardReductionBuffers {
     pub local: CuteafdDeviceBuffer,
     pub peers: [CuteafdDeviceBuffer; 3],
     pub output_f32: CuteafdDeviceBuffer,
+}
+
+/// A long host-to-device list as single copies: one `copy(destination, source, bytes)` per
+/// entry, in list order, each with its own view and length. Entries are never joined, even
+/// where one ends at the address at which the next begins with equal flags: views carry no
+/// allocation identity, and one push slot can feed several device allocations.
+fn host_to_device_singles(dsts: &[CuteafdDeviceBuffer], srcs: &[CuteafdHostBuffer], bytes: &[usize],
+    mut copy: impl FnMut(CuteafdDeviceBuffer, *const c_void, usize) -> Result<()>) -> Result<()> {
+    dsts.iter().zip(srcs).zip(bytes).try_for_each(|((dst, src), &bytes)| copy(*dst, src.ptr.cast_const(), bytes))
 }
 
 #[repr(C)]
@@ -2067,6 +2079,8 @@ impl PhysicalMemoryQuery {
 pub struct NativeLibrary {
     artifact_root: std::path::PathBuf,
     loaded_path: std::path::PathBuf,
+    #[cfg(feature = "private-top512")]
+    selector: OnceLock<std::result::Result<v41_selection::Module, String>>,
     lib: ManuallyDrop<Arc<Library>>,
     /// Standalone `libcuteafd_kernels.so` path resolved once at load time
     /// (capturing `CUTEAFD_KERNELS_LIB` or sibling/base layout; never re-read mid-process).
@@ -2697,6 +2711,8 @@ impl NativeLibrary {
         Ok(Self {
             artifact_root,
             loaded_path: path,
+            #[cfg(feature = "private-top512")]
+            selector: OnceLock::new(),
             lib: ManuallyDrop::new(lib),
             kernels_resolution,
             kernels_libs: ManuallyDrop::new(Mutex::new(Vec::new())),
@@ -4005,6 +4021,18 @@ impl NativeLibrary {
                     entry_bytes,
                 )?;
             }
+        }
+        if dsts.len() > cuda_runtime::HOST_TO_DEVICE_BATCH_MAX_COPIES {
+            // No batch call for a long host-to-device list (see the constant): one ordered single
+            // copy per entry on the same stream. Entries are never joined, because views carry no
+            // allocation identity: two that touch may belong to different allocations.
+            let single: CopyH2DAsyncFn = self.cuteafd_copy_h2d_async()?;
+            return host_to_device_singles(dsts, srcs, bytes, |dst, src, len| {
+                // SAFETY: the caller's contract for this entry; a failure leaves earlier copies
+                // queued on the caller's stream, which it drains as after any failed submission.
+                let status = unsafe { single(dst, src, len, cuda_stream) };
+                self.status_to_result("cuteafd_copy_h2d_async (entry of cuteafd_copy_h2d_batch_async)", status)
+            });
         }
         const STACK_COPIES: usize = 12;
         let mut small = [std::ptr::null(); STACK_COPIES];
@@ -6816,6 +6844,36 @@ mod tests {
     use std::env;
     use std::path::PathBuf;
     use std::slice;
+
+    /// #1527: 20 views that touch on both sides with equal device and flags, though 0..10 and
+    /// 10..20 belong to different device allocations and different host buffers. Each stays its
+    /// own copy; a failing copy ends the list.
+    #[test]
+    fn touching_views_of_different_owners_stay_separate_copies() {
+        let (len, base, host) = (4096usize, 0x10_0000usize, 0x90_0000usize);
+        let dsts: Vec<_> = (0..20).map(|i| CuteafdDeviceBuffer {
+            ptr: (base + i * len) as *mut c_void, bytes: if i < 10 { (10 - i) * len } else { (20 - i) * len },
+            device_id: 0, flags: 3,
+        }).collect();
+        let srcs: Vec<_> = (0..20).map(|i| CuteafdHostBuffer { ptr: (host + i * len) as *mut c_void, bytes: len, flags: 1 }).collect();
+        let bytes = vec![len; 20];
+        assert!(dsts.len() > HOST_TO_DEVICE_BATCH_MAX_COPIES);
+        let mut calls = Vec::new();
+        host_to_device_singles(&dsts, &srcs, &bytes, |dst, src, bytes| {
+            calls.push((dst.ptr as usize, dst.bytes, src as usize, bytes));
+            Ok(())
+        }).unwrap();
+        let expected: Vec<_> = (0..20).map(|i| (base + i * len, dsts[i].bytes, host + i * len, len)).collect();
+        assert_eq!(calls, expected);
+        let mut issued = 0;
+        let failed = host_to_device_singles(&dsts, &srcs, &bytes, |_, _, _| {
+            if issued == 12 { anyhow::bail!("copy 12 failed"); }
+            issued += 1;
+            Ok(())
+        });
+        assert!(failed.is_err());
+        assert_eq!(issued, 12, "nothing after the failing copy is issued");
+    }
 
     #[test]
     fn native_last_error_retries_and_retains_truncated_diagnostics() -> Result<()> {

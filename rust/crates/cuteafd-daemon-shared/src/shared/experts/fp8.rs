@@ -238,7 +238,8 @@ pub fn dense_package_directory(native_lib: &Path, geometry: &str) -> PathBuf {
 /// owning whole 128-row blocks, each stored at its own width) serves rank
 /// `rank` from its width's layout when every rank's width is packaged (all
 /// ranks decide alike). Otherwise the padded `tp<n>` layout.
-/// CUTEAFD_FP8_EXACT_SLICES=0 keeps the padded layout.
+/// CUTEAFD_FP8_EXACT_SLICES=0 keeps the padded layout, which is slow to push (see
+/// `exact_layout_directory`).
 pub fn exact_layout(directory: &Path, tensors: &Fp8ExpertTensors, tp: usize, rank: usize)
     -> (PathBuf, Slicing) {
     cuteafd_loader_placement::formats::fp8_experts::exact_layout_directory(directory, tensors, tp, rank)

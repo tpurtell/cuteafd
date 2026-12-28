@@ -28,4 +28,5 @@ cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan", features = ["test-support"] }
+rustix = { workspace = true, features = ["fs"] }
 tempfile.workspace = true

@@ -575,7 +575,8 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     }
     memory_checkpoint("TP2 transports")?;
     if let Some(draft) = &mut draft { draft.bind_policy((0..40).filter(|&layer| transport.has_local_layer(layer)).count()); }
-    let (context, mut staged_prefix) = admission::adopt_measured_pool(&lib, &args, &mut pool, draft.is_some())?;
+    let (context, mut staged_prefix) = admission::adopt_measured_pool(
+        &lib, &args, &mut pool, draft.is_some(), admission::SparkBootstrap::Complete)?;
     args.max_context_tokens = context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::set_resolved("kv-pool-size", &pool.global_bytes.to_string());

@@ -1158,7 +1158,7 @@ const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.3.mlp.linear_fc2.weight";
 /// Named too, but stored as it is: FITQ does that with a matrix whose error is above its limit.
 const EXACT_FC2: &str = "model.visual.blocks.4.mlp.linear_fc2.weight";
-const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, unused: None, decoded: &[
+const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"] };
 
 /// `kv_a` beside the `q_a` it shares its input signs with, and a vision matrix whose 144 inputs rotate in blocks of 16.
@@ -1240,4 +1240,127 @@ fn decoded_matrices_are_refused_by_name() {
         root["tensors"][FC2]["code"] = "fq3".into();
         root["tensors"][FC2]["unit"] = f64::from(f32::from_bits(0x3e18a01c)).into();
     }, FC2, "no decoder for code \"fq3\"");
+}
+
+#[test]
+fn mapped_tables_form_accepts_int8row_and_packedrow_fq6_and_fails_closed_otherwise() {
+    use super::fixture::{int8row_record_with_role, packedrow_fq6_record};
+    const L1_ENGRAM: &str = "layers.1.engram.embed.weight";
+    const L14_ENGRAM: &str = "layers.14.engram.embed.weight";
+    let tables_only = Forms { mapped_tables: true, ..Forms::default() };
+
+    let dir = tempfile::tempdir().unwrap();
+    let scales = [0x3c00u16, 0x0400, 0x0080, 0x4200];
+    let u8_payload: Vec<u8> = (0..4 * 256).map(|i| ((i * 37 + 13) % 251 + 1) as u8).collect();
+    let stream_payload: Vec<u8> = (0..4 * 192).map(|i| ((i * 53 + 7) % 241 + 1) as u8).collect();
+    write_package(
+        dir.path(),
+        json!({}),
+        vec![
+            (L1_ENGRAM, 1, int8row_record_with_role("table", [4, 256], &scales, u8_payload.clone())),
+            (L14_ENGRAM, 14, packedrow_fq6_record([4, 256], &scales, stream_payload.clone())),
+        ],
+        |_| {},
+    );
+
+    // Default forms and EVERY_FORM (mapped_tables: false) must refuse both mapped lookup tables.
+    for forms in [Forms::default(), EVERY_FORM] {
+        let err = format!("{:#}", open_package(dir.path(), forms).unwrap_err());
+        assert!(
+            err.contains("storage kind int8row is not supported")
+                || err.contains("storage kind packedrow is not supported"),
+            "{forms:?}: {err}"
+        );
+    }
+
+    // With mapped_tables: true, both parse into their exact typed Kinds and part shapes.
+    let manifest = open_package(dir.path(), tables_only).unwrap();
+    assert_eq!(manifest.records[L1_ENGRAM].kind, Kind::Int8Row);
+    assert_eq!(manifest.records[L1_ENGRAM].parts["scale"].shape, [4]);
+    assert_eq!(manifest.records[L1_ENGRAM].parts["u8"].shape, [4, 256]);
+    assert_eq!(
+        manifest.records[L14_ENGRAM].kind,
+        Kind::PackedRow {
+            marker: FITQ2_FQ6_MARKER,
+            unit_bits: FITQ2_FQ6_UNIT_BITS,
+        }
+    );
+    assert_eq!(manifest.records[L14_ENGRAM].parts["scale"].shape, [4]);
+    assert_eq!(manifest.records[L14_ENGRAM].parts["streams"].shape, [4, 48]);
+
+    // Bf16Rows must refuse Kind::PackedRow so no caller can eagerly preload a packedrow table.
+    let err = format!("{:#}", Bf16Rows::open(dir.path(), &manifest, L14_ENGRAM).unwrap_err());
+    assert!(err.contains(L14_ENGRAM) && err.contains("not decoded to BF16 rows"), "{err}");
+
+    // Fail-closed refusals on role, shape, code, noncanonical unit, effort, and extra fields.
+    for (name, edit, reason) in [
+        (
+            L1_ENGRAM,
+            Box::new(|r: &mut Value| { r["tensors"][L1_ENGRAM]["role"] = "embedding".into(); }) as Box<dyn Fn(&mut Value)>,
+            "storage kind int8row is not supported",
+        ),
+        (
+            L14_ENGRAM,
+            Box::new(|r: &mut Value| { r["tensors"][L14_ENGRAM]["role"] = "embedding".into(); }),
+            "storage kind packedrow is not supported",
+        ),
+        (
+            L14_ENGRAM,
+            Box::new(|r: &mut Value| { r["tensors"][L14_ENGRAM]["unit"] = json!(0.05); }),
+            "non-default unit",
+        ),
+        (
+            L14_ENGRAM,
+            Box::new(|r: &mut Value| {
+                r["tensors"][L14_ENGRAM]["code"] = "fq4".into();
+                r["tensors"][L14_ENGRAM]["unit"] = f64::from(f32::from_bits(0x3df62acf)).into();
+            }),
+            "packedrow code fq4 is not supported",
+        ),
+        (
+            L14_ENGRAM,
+            Box::new(|r: &mut Value| { r["tensors"][L14_ENGRAM]["shape"] = json!([4, 240]); }),
+            "invalid packedrow shape",
+        ),
+        (
+            L14_ENGRAM,
+            Box::new(|r: &mut Value| { r["tensors"][L14_ENGRAM]["effort"] = json!(1); }),
+            "invalid packedrow effort",
+        ),
+        (
+            L14_ENGRAM,
+            Box::new(|r: &mut Value| { r["tensors"][L14_ENGRAM]["rot_in"] = json!(128); }),
+            "unexpected tensor record fields",
+        ),
+    ] {
+        let bad_dir = tempfile::tempdir().unwrap();
+        write_package(
+            bad_dir.path(),
+            json!({}),
+            vec![
+                (L1_ENGRAM, 1, int8row_record_with_role("table", [4, 256], &scales, u8_payload.clone())),
+                (L14_ENGRAM, 14, packedrow_fq6_record([4, 256], &scales, stream_payload.clone())),
+            ],
+            |root| edit(root),
+        );
+        let err = format!("{:#}", open_package(bad_dir.path(), tables_only).unwrap_err());
+        assert!(err.contains(name) && err.contains(reason), "{name} ({reason}): {err}");
+    }
+
+    // Embedding record labeled role="table" must NOT bypass `int8row_embedding: false`
+    // even when `mapped_tables: true` (keeps embedding and mapped-table opt-ins independent).
+    const EMBEDDING: &str = "model.embed_tokens.weight";
+    for (label, record) in [
+        ("int8row", int8row_record_with_role("table", [4, 256], &scales, u8_payload)),
+        ("packedrow", packedrow_fq6_record([4, 256], &scales, stream_payload)),
+    ] {
+        let embed_dir = tempfile::tempdir().unwrap();
+        write_package(embed_dir.path(), json!({}), vec![(EMBEDDING, -1, record)], |_| {});
+        let err = format!("{:#}", open_package(embed_dir.path(), tables_only).unwrap_err());
+        assert!(
+            err.contains(EMBEDDING)
+                && err.contains(&format!("storage kind {label} is not supported")),
+            "embedding role=table {label} must be refused when int8row_embedding=false: {err}"
+        );
+    }
 }

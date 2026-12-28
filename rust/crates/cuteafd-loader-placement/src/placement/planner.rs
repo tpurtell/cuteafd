@@ -593,7 +593,14 @@ impl Facts {
     }
 
     pub fn table_bytes_at(&self, location: Location, phase: Phase) -> Result<u64, Refusal> {
-        let bytes = self.tables_at(location, phase).try_fold(0u64, |n, mapping|
+        self.table_bytes_matching(location, phase, |_| true)
+    }
+
+    /// Sum only mappings present at an intermediate observation within a phase.
+    /// Apply the shared context tail once, after filtering.
+    pub fn table_bytes_matching(&self, location: Location, phase: Phase,
+        mut present: impl FnMut(&DriverPageTable) -> bool) -> Result<u64, Refusal> {
+        let bytes = self.tables_at(location, phase).filter(|mapping| present(mapping)).try_fold(0u64, |n, mapping|
             n.checked_add(mapping.bytes()).ok_or(Refusal::Overflow("driver page tables")))?;
         match location.device {
             Device::Coordinator(_) => portable_table_bytes(bytes),

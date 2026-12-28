@@ -1594,8 +1594,14 @@ Committed_AS:     1000000 kB\n"
                 let mut s_lut = vec![0u8; 199 * sb];
                 for base in 0..199usize {
                     let row_slice = &mut s_lut[base * sb..(base + 1) * sb];
-                    for c in 0..sb {
-                        row_slice[c] = ((base + c * 11) % 199) as u8;
+                    if matches!(encoding, EngramEncoding::Int8Row | EngramEncoding::PackedRowFq6) {
+                        // Valid positive F16 scales (varying both low and high bytes across all 199 entries).
+                        let bits = 0x0400u16 + (((base as u16) * 0x0073) % 0x6c00);
+                        row_slice.copy_from_slice(&bits.to_le_bytes());
+                    } else {
+                        for c in 0..sb {
+                            row_slice[c] = ((base + c * 11) % 199) as u8;
+                        }
                     }
                 }
                 let mut wbuf = vec![0u8; total_rows as usize * wb];
@@ -1630,10 +1636,17 @@ Committed_AS:     1000000 kB\n"
                         sf.path(),
                         0,
                         total_rows,
-                        RowFormat {
-                            dtype: DType::U8,
-                            width: sb,
-                            row_bytes: sb,
+                        match encoding {
+                            EngramEncoding::Int8Row | EngramEncoding::PackedRowFq6 => RowFormat {
+                                dtype: DType::F16,
+                                width: 1,
+                                row_bytes: sb,
+                            },
+                            _ => RowFormat {
+                                dtype: DType::U8,
+                                width: sb,
+                                row_bytes: sb,
+                            },
                         },
                     )
                     .unwrap()
@@ -1641,6 +1654,8 @@ Committed_AS:     1000000 kB\n"
                 let t = match encoding {
                     EngramEncoding::Fp8 => EngramTable::new(wm, sm).unwrap(),
                     EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wm, sm, 0.25).unwrap(),
+                    EngramEncoding::Int8Row => EngramTable::new_int8row(wm, sm).unwrap(),
+                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm).unwrap(),
                 };
                 tables.push(t);
                 files.push(wf);
@@ -1701,10 +1716,14 @@ Committed_AS:     1000000 kB\n"
         let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
         assert_eq!(EngramEncoding::Fp8.row_bytes(), ENGRAM_FP8_ROW_BYTES);
         assert_eq!(EngramEncoding::Nvfp4.row_bytes(), ENGRAM_NVFP4_ROW_BYTES);
+        assert_eq!(EngramEncoding::Int8Row.row_bytes(), 258);
+        assert_eq!(EngramEncoding::PackedRowFq6.row_bytes(), 194);
         for (encoding, strided) in [
             (EngramEncoding::Fp8, false),
             (EngramEncoding::Fp8, true),
             (EngramEncoding::Nvfp4, false),
+            (EngramEncoding::Int8Row, false),
+            (EngramEncoding::PackedRowFq6, false),
         ] {
             // Column 0 has 1,100 rows (> 1,024) to exercise the exact 1,024-row sampling formula and
             // multi-op WR splitting; the other 23 columns have 32 rows each across all 48 columns / 3 ranks.

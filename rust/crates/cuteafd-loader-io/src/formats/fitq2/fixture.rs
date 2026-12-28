@@ -864,14 +864,53 @@ pub fn edit_package(dir: &Path, names: [&str; 2], edit: impl FnOnce(&mut BTreeMa
 
 /// An `int8row` record of `u8s` with one F16 scale per row, given as bits.
 pub fn int8row_record(shape: [usize; 2], scales: &[u16], u8s: Vec<u8>) -> (Value, Vec<PartSpec>) {
-    (json!({"kind":"int8row","role":"embedding","shape":shape}), vec![
+    int8row_record_with_role("embedding", shape, scales, u8s)
+}
+
+/// An `int8row` record with an explicit `role` (`"embedding"` or `"table"`).
+pub fn int8row_record_with_role(
+    role: &str,
+    shape: [usize; 2],
+    scales: &[u16],
+    u8s: Vec<u8>,
+) -> (Value, Vec<PartSpec>) {
+    (json!({"kind":"int8row","role":role,"shape":shape}), vec![
         PartSpec("scale", "F16", vec![shape[0]], scales.iter().flat_map(|s| s.to_le_bytes()).collect()),
         PartSpec("u8", "U8", shape.to_vec(), u8s),
     ])
 }
 
+/// A `packedrow (fq6)` lookup-table record (`role: "table"`) of `streams` words and F16 scales.
+pub fn packedrow_fq6_record(
+    shape: [usize; 2],
+    scales: &[u16],
+    streams_le_bytes: Vec<u8>,
+) -> (Value, Vec<PartSpec>) {
+    let row_words = packedrow_fq6_row_words(shape[1]).expect("valid packedrow fq6 width");
+    (
+        json!({
+            "kind": "packedrow",
+            "role": "table",
+            "shape": shape,
+            "code": "fq6",
+            "effort": "1x",
+            "unit": f32::from_bits(FITQ2_FQ6_UNIT_BITS) as f64,
+        }),
+        vec![
+            PartSpec("scale", "F16", vec![shape[0]], scales.iter().flat_map(|s| s.to_le_bytes()).collect()),
+            PartSpec("streams", "U32", vec![shape[0], row_words], streams_le_bytes),
+        ],
+    )
+}
+
 /// Every form of [`generate_every_form`]'s package.
-pub const EVERY_FORM: Forms = Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), decoded: &[] };
+pub const EVERY_FORM: Forms = Forms {
+    int8row_embedding: true,
+    input_rotated_head: true,
+    mapped_tables: false,
+    unused: Some("vit."),
+    decoded: &[],
+};
 
 /// Read a package folder.
 pub fn open_package(dir: &Path, forms: Forms) -> Result<Manifest> {

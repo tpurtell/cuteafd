@@ -75,7 +75,9 @@ fn the_gpus_exchange_rows_in_the_order_of_the_list() -> Result<()> {
 /// the Sparks GPU 1 sends its shared expert as it is.
 #[test]
 fn halves_of_fp8_matrices_go_over_in_fp32() -> Result<()> {
-    [&[][..], &[2]].into_iter().try_for_each(|sparks| on_official_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, true, &[0, 1])))
+    [&[][..], &[2]].into_iter().try_for_each(|sparks| on_official_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, true, &[0, 1])))?;
+    // As beside a drafter without Sparks: most MLA layers on the first card.
+    on_cards_drafting(TWO, Extra { official: true, owners: MlaOwners::MostOnFirst, ..Extra::default() }, |rig| check_exchange(rig, true, &[0, 1, 0, 0]))
 }
 
 /// `wanted`: the GPU that hands over the output of each MLA layer.
