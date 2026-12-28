@@ -484,13 +484,23 @@ pub struct KvTierServingStats {
     pub fallback_tier: Option<BackingTier>,
     pub primary_active: bool,
     pub fallback_active: bool,
+    /// True once new evictions/stores to the primary tier have been halted for this
+    /// `KvTierRuntime` instance's lifetime after a detached vault slot exhausted bounded
+    /// release retries (existing vaulted snapshots and active restores remain intact).
+    pub primary_eviction_halted: bool,
+    /// True once new evictions/stores to the fallback tier have been halted for this
+    /// `KvTierRuntime` instance's lifetime.
+    pub fallback_eviction_halted: bool,
     pub vaulted_snapshots: usize,
     pub restoring_conversations: usize,
     pub pending_cleanup: usize,
     pub unreleased_vault_slots: usize,
-    /// Monotonic count of detached unreleased vault slots abandoned after exhausting bounded
-    /// retries (Review #5389 #2); whenever incremented, the offending tier is also marked Down
-    /// so leaked vault capacity is both observable and bounded.
+    /// Count of detached unreleased vault slots abandoned after exhausting bounded release
+    /// retries (Review #5389 #2 / #5393 #1-#2/N1). Monotonic over the lifetime of this
+    /// `KvTierRuntime` instance (resets if the runtime is rebuilt). Whenever incremented, new
+    /// evictions/stores to the offending tier are halted for this runtime's lifetime so leaked
+    /// vault capacity is observable and bounded without dropping healthy vaulted snapshots or
+    /// failing active restores.
     pub abandoned_vault_slots: u64,
     pub quarantined_frames: usize,
     pub quarantined_buffers: usize,
@@ -523,7 +533,13 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     quarantined_state_slots: BTreeSet<i32>,
     /// Bounded retry counter per detached unreleased vault slot `(tier, vault_id, slot, gen)`.
     unreleased_slot_retries: BTreeMap<(BackingTier, u32, u32, u64), u32>,
-    /// Monotonic count of detached unreleased vault slots abandoned after `MAX_UNRELEASED_SLOT_RETRIES`.
+    /// Tiers halted for NEW evictions/stores for the lifetime of this `KvTierRuntime` instance
+    /// after abandoning a permanently wedged detached vault slot (Review #5393 #1-#2). Existing
+    /// vaulted snapshots and in-flight restores on these tiers remain intact; new evictions spill
+    /// to any remaining healthy non-halted tier or drop cleanly on card.
+    eviction_halted_tiers: BTreeSet<BackingTier>,
+    /// Count of detached unreleased vault slots abandoned after `MAX_UNRELEASED_SLOT_RETRIES`.
+    /// Monotonic over the lifetime of this `KvTierRuntime` instance (resets if rebuilt).
     abandoned_vault_slots: u64,
     max_poll_rounds_per_step: usize,
     next_conversation_id: u64,
@@ -582,6 +598,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             pending_slot_releases: BTreeMap::new(),
             quarantined_state_slots: BTreeSet::new(),
             unreleased_slot_retries: BTreeMap::new(),
+            eviction_halted_tiers: BTreeSet::new(),
             abandoned_vault_slots: 0,
             max_poll_rounds_per_step: 8,
             next_conversation_id: 1,
@@ -672,10 +689,21 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.pending_slot_releases.len() + self.quarantined_state_slots.len()
     }
 
-    /// Monotonic count of detached unreleased vault slots abandoned after exhausting bounded
-    /// release retries (Review #5389 #2).
+    /// Count of detached unreleased vault slots abandoned after exhausting bounded release
+    /// retries (Review #5389 #2 / #5393 N1). Monotonic over the lifetime of this `KvTierRuntime`
+    /// instance (resets if the runtime is rebuilt).
     pub fn abandoned_vault_slots(&self) -> u64 {
         self.abandoned_vault_slots
+    }
+
+    /// True if new evictions/stores to `tier` have been halted for this runtime's lifetime
+    /// after abandoning a permanently wedged detached vault slot (Review #5393 #1-#2).
+    pub fn is_eviction_halted(&self, tier: BackingTier) -> bool {
+        self.eviction_halted_tiers.contains(&tier)
+    }
+
+    fn tier_accepts_evictions(&self, tier: BackingTier) -> bool {
+        self.coordinator.tier_health(tier).is_active() && !self.eviction_halted_tiers.contains(&tier)
     }
 
     pub fn stats_snapshot(&self) -> KvTierServingStats {
@@ -688,6 +716,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             primary_active: self.coordinator.tier_health(primary_tier).is_active(),
             fallback_active: fallback_tier
                 .is_some_and(|t| self.coordinator.tier_health(t).is_active()),
+            primary_eviction_halted: self.eviction_halted_tiers.contains(&primary_tier),
+            fallback_eviction_halted: fallback_tier
+                .is_some_and(|t| self.eviction_halted_tiers.contains(&t)),
             vaulted_snapshots: self.coordinator.vaulted_snapshots().len(),
             restoring_conversations: self.coordinator.active_restore_ids().len(),
             pending_cleanup: self.coordinator.pending_cleanup_count(),
@@ -701,6 +732,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     /// JSON telemetry block published under `/v1/stats` `"kv_tier"` ONLY when KV tiering is on.
+    /// Note: `abandoned_vault_slots` is monotonic over the lifetime of this `KvTierRuntime`
+    /// instance and resets if the runtime is rebuilt.
     pub fn stats_json(&self) -> serde_json::Value {
         let snap = self.stats_snapshot();
         serde_json::json!({
@@ -711,8 +744,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             },
             "primary_tier": snap.primary_tier.map(BackingTier::label),
             "primary_active": snap.primary_active,
+            "primary_eviction_halted": snap.primary_eviction_halted,
             "fallback_tier": snap.fallback_tier.map(BackingTier::label),
             "fallback_active": snap.fallback_active,
+            "fallback_eviction_halted": snap.fallback_eviction_halted,
             "vaulted_snapshots": snap.vaulted_snapshots,
             "restoring_conversations": snap.restoring_conversations,
             "pending_cleanup": snap.pending_cleanup,
@@ -911,31 +946,31 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 .then_some(active.tier);
         }
         let primary_tier = self.primary.backing_tier();
-        if self.tier_has_free_capacity_for_unit(cache, primary_tier) {
+        if self.tier_accepts_evictions(primary_tier)
+            && self.tier_has_free_capacity_for_unit(cache, primary_tier)
+        {
             return Some(primary_tier);
         }
         let fallback_tier = self.fallback.as_ref().map(|f| f.backing_tier());
         if let Some(fb) = fallback_tier {
-            if self.tier_has_free_capacity_for_unit(cache, fb) {
+            if self.tier_accepts_evictions(fb) && self.tier_has_free_capacity_for_unit(cache, fb) {
                 return Some(fb);
             }
         }
-        if self.coordinator.tier_health(primary_tier).is_active()
+        if self.tier_accepts_evictions(primary_tier)
             && self.coordinator.has_droppable_vault_snapshot(primary_tier)
         {
             return Some(primary_tier);
         }
         if let Some(fb) = fallback_tier {
-            if self.coordinator.tier_health(fb).is_active()
-                && self.coordinator.has_droppable_vault_snapshot(fb)
-            {
+            if self.tier_accepts_evictions(fb) && self.coordinator.has_droppable_vault_snapshot(fb) {
                 return Some(fb);
             }
         }
-        if self.coordinator.tier_health(primary_tier).is_active() {
+        if self.tier_accepts_evictions(primary_tier) {
             return Some(primary_tier);
         }
-        fallback_tier.filter(|&fb| self.coordinator.tier_health(fb).is_active())
+        fallback_tier.filter(|&fb| self.tier_accepts_evictions(fb))
     }
 
     /// Registers an explicitly vaulted snapshot via [`KvTierCoordinator::record_vaulted_snapshot`],
@@ -1682,7 +1717,6 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     .filter(|u| u.tier == tier && u.conversation_id.is_none())
                     .map(|u| (u.vault_id, u.slot, u.generation))
                     .collect();
-                let mut abandoned_reason: Option<String> = None;
                 for (vid, slot, gen) in detached_before {
                     let key = (tier, vid, slot, gen);
                     if !still_detached.contains(&(vid, slot, gen)) {
@@ -1697,6 +1731,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                             {
                                 self.abandoned_vault_slots =
                                     self.abandoned_vault_slots.saturating_add(1);
+                                // Review #5393 #1-#2: halt ONLY new evictions/stores to `tier`
+                                // for this runtime's lifetime to strictly bound leaked vault
+                                // capacity without falsely asserting quiescence on other transfers
+                                // or dropping healthy already-vaulted snapshots / active restores
+                                // on `tier` (new evictions spill cleanly to any healthy fallback).
+                                self.eviction_halted_tiers.insert(tier);
                                 tracing::error!(
                                     tier = tier.label(),
                                     vault_id = vid,
@@ -1704,23 +1744,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                                     generation = gen,
                                     retries = *count,
                                     abandoned_vault_slots = self.abandoned_vault_slots,
-                                    "abandoning permanently wedged detached unreleased vault slot after bounded retries; marking tier Down to bound leaked vault capacity"
+                                    "abandoning permanently wedged detached unreleased vault slot after bounded retries; halting new evictions to this tier for this runtime's lifetime while preserving existing vaulted snapshots and in-flight restores"
                                 );
-                                if abandoned_reason.is_none() {
-                                    abandoned_reason = Some(format!(
-                                        "permanently wedged vault slot ({vid}:{slot}:{gen}) abandoned after {MAX_UNRELEASED_SLOT_RETRIES} failed release retries"
-                                    ));
-                                }
                             }
                             self.unreleased_slot_retries.remove(&key);
                         }
                     }
-                }
-                // Review #5389 #2: bound further leaked vault capacity by marking the offending
-                // tier quiescently Down once any detached vault slot is permanently abandoned.
-                if let Some(reason) = abandoned_reason {
-                    let _ =
-                        self.handle_tier_failure(cache, family, tier, true, &reason, &[], &[]);
                 }
             }
         }

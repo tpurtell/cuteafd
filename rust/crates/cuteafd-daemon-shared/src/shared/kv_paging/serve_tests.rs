@@ -4020,20 +4020,23 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
     let fin = telemetry.lock().unwrap().clone();
     assert!(
         fin.abandoned_vault_slots >= 1,
-        "Review #5389 #2: abandoned_vault_slots counter must increment when wedged slot is abandoned (got {})",
+        "Review #5389 #2 / #5393: abandoned_vault_slots counter must increment when wedged slot is abandoned (got {})",
         fin.abandoned_vault_slots
     );
     assert!(
-        !fin.primary_active,
-        "Review #5389 #2: offending vault tier must be marked Down to bound leaked vault capacity"
+        fin.primary_eviction_halted,
+        "Review #5393 #1-#2: offending vault tier must halt new evictions to bound leaked capacity"
+    );
+    assert!(
+        fin.primary_active,
+        "Review #5393 #1-#2: halting evictions must NOT mark tier Down or drop healthy snapshots"
     );
     assert_eq!(
         fin.unreleased_vault_slots, 0,
         "wedged detached slot must be removed after bounded retries"
     );
-    let stats_abandoned = stats
-        .lock()
-        .unwrap()
+    let stats_val = stats.lock().unwrap().clone();
+    let stats_abandoned = stats_val
         .pointer("/kv_tier/abandoned_vault_slots")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
@@ -4041,6 +4044,198 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
         stats_abandoned >= 1,
         "Review #5389 #2: /v1/stats kv_tier.abandoned_vault_slots must surface leaked-slot count"
     );
+    assert_eq!(
+        stats_val
+            .pointer("/kv_tier/primary_eviction_halted")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "Review #5393 #1-#2: /v1/stats must surface primary_eviction_halted=true"
+    );
+
+    // Part 2 (Review #5393 #1-#2): Spark primary (`AlwaysFailReleaseVault`) + healthy HostDdr5
+    // fallback: abandoning a wedged detached Spark slot halts ONLY new Spark evictions while
+    // keeping an existing healthy vaulted snapshot on Spark intact & restorable AND spilling new
+    // evictions cleanly to HostDdr5!
+    {
+        struct AlwaysFailSparkVault(HostDdr5Vault);
+        impl BackingVault for AlwaysFailSparkVault {
+            fn tier(&self) -> BackingTier { BackingVault::tier(&self.0) }
+            fn health(&self) -> &TierHealth { self.0.health() }
+            fn vault_count(&self) -> usize { self.0.vault_count() }
+            fn vault_layout(&self, id: u32) -> Result<KvVaultLayout, KvPagingError> { self.0.vault_layout(id) }
+            fn vault_geometry(&self, id: u32) -> Result<VaultComponentGeometry, KvPagingError> { self.0.vault_geometry(id) }
+            fn vault_capacity(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_capacity(id) }
+            fn vault_free_slots(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_free_slots(id) }
+            fn destination_address_space(&self, d: u32) -> u64 { self.0.destination_address_space(d) }
+            fn reserve_slot(&mut self, id: u32) -> Result<(u32, u64), KvPagingError> { self.0.reserve_slot(id) }
+            fn release_slot(&mut self, id: u32, slot: u32, _gen: u64) -> Result<(), KvPagingError> {
+                Err(KvPagingError::Rejected(format!("wedged spark vault {id} slot {slot}")))
+            }
+            fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_seal(req) }
+            fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_fetch(req) }
+            fn drive(&mut self) -> Result<(), KvPagingError> { self.0.drive() }
+            fn poll_ticket(&mut self, t: BackingTicket) -> VaultStatus { self.0.poll_ticket(t) }
+            fn has_pending_work(&self) -> bool { self.0.has_pending_work() }
+            fn mark_down(&mut self, q: bool, r: String) { self.0.mark_down(q, r); }
+        }
+        impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for AlwaysFailSparkVault {
+            fn backing_tier(&self) -> BackingTier { BackingTier::SparkRdma }
+            fn access_vault(
+                &mut self,
+                _cache: &mut PrefixCache<E, M>,
+                f: &mut dyn FnMut(&mut dyn BackingVault),
+            ) -> Result<(), KvPagingError> {
+                f(self);
+                Ok(())
+            }
+        }
+
+        let dev_mem2 = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+        let family2 = SimulatedKvFamily::new(4, TestDeviceMem::Vec(Arc::clone(&dev_mem2)));
+        let mut cache2: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            family2.layout(),
+            PrefixConfig {
+                entries: 8,
+                mark_slots: 0,
+                keep_logits: true,
+                min_tokens: 64,
+            },
+            None,
+        )?;
+        let spark_layouts = [
+            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let ddr5_layouts = [
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let spark_v = AlwaysFailSparkVault(HostDdr5Vault::with_tier(
+            BackingTier::SparkRdma,
+            &spark_layouts,
+            true,
+            Some(Arc::clone(&dev_mem2)),
+        )?);
+        let ddr5_v = HostDdr5Vault::new(&ddr5_layouts, true, Some(Arc::clone(&dev_mem2)))?;
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::Spark,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 2,
+                max_evict_units_per_step: 2,
+            },
+            Box::new(spark_v),
+            Some(Box::new(ddr5_v)),
+            Box::new(DualBankMapper::new(0, 0)),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+
+        // Vault two 1-page snapshots S1 and S2 onto 2-slot Spark vault.
+        let tok_s1 = vec![101u32; 64];
+        let tok_s2 = vec![102u32; 64];
+        for tok in [&tok_s1, &tok_s2] {
+            let a = cache2.admit_cold(&family2, 64, 64, |pages| ServingPlacement {
+                len: 64, slot: 0, pages, verified_tokens: tok.clone(),
+            })?;
+            cache2.capture_media(&family2, SnapshotKind::Turn, tok, &[], &a.placement, After::default())?;
+            cache2.release(&family2, &a.placement.pages)?;
+            cache2.tick();
+            assert_eq!(rt.ensure_free_pages(&mut cache2, &family2, 4, None)?, EvictStepResult::Sufficient);
+        }
+        assert_eq!(rt.coordinator().vaulted_snapshots().len(), 2);
+        let s2_id = rt
+            .coordinator()
+            .vaulted_snapshots()
+            .iter()
+            .find(|(_, s)| s.tokens == tok_s2)
+            .map(|(&id, _)| id)
+            .expect("S2 vaulted on Spark");
+
+        // Attempt `register_vaulted_snapshot` with duplicate `s2_id` on Spark: its rejected slot
+        // fails `release_slot` and enters detached `unreleased_vault_slots` while S2 stays intact!
+        let _ = rt.register_vaulted_snapshot(
+            &mut cache2,
+            VaultedSnapshot {
+                snapshot_id: s2_id,
+                kind: SnapshotKind::Turn,
+                last_use: 999,
+                tokens: vec![199u32; 64],
+                tier: BackingTier::SparkRdma,
+                units: vec![VaultedUnit {
+                    logical_unit_idx: 0,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    tier: BackingTier::SparkRdma,
+                    legs: vec![VaultSlotBinding {
+                        vault_id: 0,
+                        owner_rank: 0,
+                        format_tag: 1,
+                        slot: 0,
+                        generation: 99,
+                        subpage_rows: PAGE_ROWS as u16,
+                    }],
+                }],
+                pinned_by_restore: false,
+            },
+            VaultedSnapshotMeta {
+                kind: SnapshotKind::Turn,
+                original_tokens_len: 64,
+                after: After::default(),
+                media: Vec::new(),
+                identity: family2.record_format(),
+                session: None,
+                family_meta: (),
+                approximate_from: None,
+                requires_positional_mark: false,
+            },
+        );
+        assert_eq!(rt.coordinator().unreleased_vault_slot_count(), 1);
+
+        // Drive 16 `poll_and_step` ticks -> wedged Spark slot abandoned -> Spark evictions halted!
+        for _ in 0..16 {
+            let _ = rt.poll_and_step(&mut cache2, &family2)?;
+        }
+        assert_eq!(rt.abandoned_vault_slots(), 1);
+        assert!(rt.is_eviction_halted(BackingTier::SparkRdma));
+        assert!(!rt.is_eviction_halted(BackingTier::HostDdr5));
+        assert!(
+            rt.coordinator().tier_health(BackingTier::SparkRdma).is_active(),
+            "Review #5393 #1-#2: Spark tier stays Active for existing snapshots/restores"
+        );
+        assert_eq!(rt.coordinator().unreleased_vault_slot_count(), 0);
+
+        // 1. Existing healthy snapshot S2 on halted Spark is NOT dropped and remains matchable!
+        let identity2 = family2.record_format();
+        let mut query_s2 = tok_s2.clone();
+        query_s2.extend_from_slice(&[7u32; 8]);
+        let hit = rt
+            .match_vaulted_prefix(&query_s2, &[], true, &identity2, None)
+            .expect("Review #5393 #2: healthy vaulted S2 on halted Spark must remain restorable!");
+        assert_eq!(hit.snapshot_id, s2_id);
+        assert_eq!(hit.tier, BackingTier::SparkRdma);
+
+        // 2. New card pressure eviction MUST skip halted Spark and spill cleanly to HostDdr5!
+        let tok_s3 = vec![103u32; 64];
+        let a3 = cache2.admit_cold(&family2, 64, 64, |pages| ServingPlacement {
+            len: 64, slot: 0, pages, verified_tokens: tok_s3.clone(),
+        })?;
+        cache2.capture_media(&family2, SnapshotKind::Turn, &tok_s3, &[], &a3.placement, After::default())?;
+        cache2.release(&family2, &a3.placement.pages)?;
+        assert_eq!(rt.ensure_free_pages(&mut cache2, &family2, 4, None)?, EvictStepResult::Sufficient);
+        let s3_snap = rt
+            .coordinator()
+            .vaulted_snapshots()
+            .values()
+            .find(|s| s.tokens == tok_s3)
+            .expect("S3 must spill to HostDdr5 fallback when Spark evictions are halted");
+        assert_eq!(
+            s3_snap.tier,
+            BackingTier::HostDdr5,
+            "Review #5393 #1-#2: new eviction must spill cleanly to HostDdr5 instead of halted Spark"
+        );
+    }
     Ok(())
 }
 
