@@ -1861,11 +1861,11 @@ pub fn selected_host_geometry(report: &mut PlanReport, options: &LayoutOptions, 
 /// from a validated FITQ 2.0 manifest when present, else from the checkpoint's
 /// tensor headers (264 FP8/strided, 258 FITQ 2.0 int8row, 194 FITQ 2.0 fq6, 144 NVFP4).
 pub fn engram_row_bytes(checkpoint: &super::Checkpoint) -> anyhow::Result<usize> {
-    if let Some(manifest) = checkpoint.view.as_ref().and_then(|view| view.fitq2()) {
-        return cuteafd_loader_placement::placement::shared_helpers::engram_row_bytes_from_fitq2_manifest(manifest);
-    }
     let headers: Vec<_> = checkpoint.tensors.iter().map(|tensor| &tensor.meta).collect();
-    cuteafd_loader_placement::placement::shared_helpers::engram_row_bytes_from_headers(&headers)
+    cuteafd_loader_placement::placement::shared_helpers::engram_row_bytes_for_checkpoint(
+        &headers,
+        checkpoint.view.as_ref().and_then(|view| view.fitq2()),
+    )
 }
 
 #[derive(Clone, Copy)]

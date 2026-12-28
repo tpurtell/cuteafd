@@ -369,6 +369,19 @@ pub fn engram_row_bytes_from_fitq2_manifest(
     expected_width.context("V4.1 FITQ 2.0 manifest has no Engram table records")
 }
 
+/// Resolves the packed Engram `[weight|scale]` row width using a validated FITQ 2.0 manifest when
+/// present (independent of physical safetensors part names), falling back to checkpoint headers
+/// only for non-FITQ checkpoints.
+pub fn engram_row_bytes_for_checkpoint(
+    headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
+    fitq2_manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
+) -> Result<usize> {
+    match fitq2_manifest {
+        Some(manifest) => engram_row_bytes_from_fitq2_manifest(manifest),
+        None => engram_row_bytes_from_headers(headers),
+    }
+}
+
 pub fn engram_mapped_placement(
     headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
     shape: crate::EngramStagingShape,
@@ -439,6 +452,24 @@ pub fn engram_mapped_placement_from_fitq2_manifest(
         shape.preload_budget(host_budget, row_bytes),
     )
     .admit_tables(table_bytes))
+}
+
+/// Computes `MappedPlacement` for V4.1 Engram tables using a validated FITQ 2.0 manifest when
+/// present (independent of physical safetensors part names), falling back to checkpoint headers
+/// only for non-FITQ checkpoints.
+pub fn engram_mapped_placement_for_checkpoint(
+    headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
+    fitq2_manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
+    shape: crate::EngramStagingShape,
+    host_budget: u64,
+    preload_cap: u64,
+) -> Result<cuteafd_loader_io::formats::mapped_preload::MappedPlacement> {
+    match fitq2_manifest {
+        Some(manifest) => {
+            engram_mapped_placement_from_fitq2_manifest(manifest, shape, host_budget, preload_cap)
+        }
+        None => engram_mapped_placement(headers, shape, host_budget, preload_cap),
+    }
 }
 
 #[cfg(test)]
@@ -568,7 +599,23 @@ mod tests {
                 addendum: None,
             };
             assert_eq!(engram_row_bytes_from_fitq2_manifest(&manifest)?, expected_w);
-            let mp = engram_mapped_placement_from_fitq2_manifest(&manifest, shape, budget, 0)?;
+            let opaque_headers: Vec<_> = manifest
+                .records
+                .values()
+                .flat_map(|r| r.parts.values())
+                .collect();
+            assert!(engram_row_bytes_for_checkpoint(&opaque_headers, None).is_err());
+            assert_eq!(
+                engram_row_bytes_for_checkpoint(&opaque_headers, Some(&manifest))?,
+                expected_w
+            );
+            let mp = engram_mapped_placement_for_checkpoint(
+                &opaque_headers,
+                Some(&manifest),
+                shape,
+                budget,
+                0,
+            )?;
             assert_eq!(mp.mapped, 4);
             assert_eq!(mp.scale_bytes, (r0 + r1) * 2);
             assert_eq!(mp.table_bytes, (r0 + r1) * expected_w as u64);

@@ -852,52 +852,122 @@ mod tests {
                     }
                     assert_eq!(actual, expected_custom, "GPU {device} fq6 runtime unit=0.5 mismatch");
                     assert_ne!(actual, expected_bf16, "fq6 kernel ignored custom unit argument");
-
-                    // Invalid argument rejection checks.
-                    let d_mask = DeviceAllocation::new(&lib, 4, crate::shared::memory::TEST)?;
-                    for bad_unit in [0.0f32, -0.035f32, f32::NAN, f32::INFINITY] {
-                        assert!(unsafe {
-                            lib.cuda_engram_fq6_dequant_bf16_async(
-                                d_data.buffer, d_scales.buffer, bad_unit, None, d_out.buffer, rows as i32, stream.raw,
-                            )
-                        }.is_err());
-                    }
-                    // rows == 6 is not divisible by 24 -> mask must be rejected.
-                    assert!(unsafe {
-                        lib.cuda_engram_fq6_dequant_bf16_async(
-                            d_data.buffer, d_scales.buffer, f32::from_bits(FITQ2_FQ6_UNIT_BITS),
-                            Some(d_mask.buffer), d_out.buffer, rows as i32, stream.raw,
-                        )
-                    }.is_err());
-                    // Misaligned streams pointer (+2 B) must be rejected.
-                    let misaligned_streams = CuteafdDeviceBuffer {
-                        ptr: d_data.buffer.ptr.cast::<u8>().wrapping_add(2).cast(),
-                        bytes: d_data.buffer.bytes - 2,
-                        ..d_data.buffer
-                    };
-                    assert!(unsafe {
-                        lib.cuda_engram_fq6_dequant_bf16_async(
-                            misaligned_streams, d_scales.buffer, f32::from_bits(FITQ2_FQ6_UNIT_BITS),
-                            None, d_out.buffer, (rows - 1) as i32, stream.raw,
-                        )
-                    }.is_err());
-                } else {
-                    let d_out = DeviceAllocation::new(&lib, expected_bf16.len(), crate::shared::memory::TEST)?;
-                    let d_mask = DeviceAllocation::new(&lib, 4, crate::shared::memory::TEST)?;
-                    // rows == 6 is not divisible by 24 -> mask must be rejected.
-                    assert!(unsafe {
-                        lib.cuda_engram_int8row_dequant_bf16_async(
-                            d_data.buffer, d_scales.buffer, Some(d_mask.buffer), d_out.buffer, rows as i32, stream.raw,
-                        )
-                    }.is_err());
-                    assert!(unsafe {
-                        lib.cuda_engram_int8row_dequant_bf16_async(
-                            d_data.buffer, d_scales.buffer, None, d_out.buffer, 0, stream.raw,
-                        )
-                    }.is_err());
                 }
                 eprintln!("PASS GPU {device} golden `{name}` ({rows}x256, 0-bit exact BF16, sha256={expected_sha})");
             }
+
+            // Isolated FFI descriptor & argument rejection matrix at hash_rows = 24 (1 token,
+            // divisible by 24) so every guard in both `int8row` and `fq6` is individually
+            // observable without earlier checks shadowing later ones (OCR #5279 I1).
+            let rej_rows: i32 = 24;
+            let i8_bytes = (rej_rows as usize) * 256;
+            let fq6_bytes = (rej_rows as usize) * 192;
+            let scale_bytes = (rej_rows as usize) * 2;
+            let out_bytes = (rej_rows as usize) * 512;
+            let unit = f32::from_bits(FITQ2_FQ6_UNIT_BITS);
+
+            // Oversized backing allocations (+4 B / +1 row where needed) let alignment and
+            // divisibility checks fail solely on their own invariant, never on byte length.
+            let d_w_i8 = DeviceAllocation::new(&lib, i8_bytes + 256, crate::shared::memory::TEST)?;
+            let d_w_fq6 = DeviceAllocation::new(&lib, fq6_bytes + 192, crate::shared::memory::TEST)?;
+            let d_s = DeviceAllocation::new(&lib, scale_bytes + 4, crate::shared::memory::TEST)?;
+            let d_out = DeviceAllocation::new(&lib, out_bytes + 512, crate::shared::memory::TEST)?;
+            let d_mask = DeviceAllocation::new(&lib, 2, crate::shared::memory::TEST)?;
+            lib.copy_h2d(d_w_i8.buffer, &vec![0u8; i8_bytes + 256])?;
+            lib.copy_h2d(d_w_fq6.buffer, &vec![0u8; fq6_bytes + 192])?;
+            lib.copy_h2d(d_s.buffer, &vec![0u8; scale_bytes + 4])?;
+            lib.copy_h2d(d_mask.buffer, &[1u8, 1u8])?;
+
+            let w_i8_ok = CuteafdDeviceBuffer { ptr: d_w_i8.buffer.ptr, bytes: i8_bytes, ..d_w_i8.buffer };
+            let w_fq6_ok = CuteafdDeviceBuffer { ptr: d_w_fq6.buffer.ptr, bytes: fq6_bytes, ..d_w_fq6.buffer };
+            let s_ok = CuteafdDeviceBuffer { ptr: d_s.buffer.ptr, bytes: scale_bytes, ..d_s.buffer };
+            let out_ok = CuteafdDeviceBuffer { ptr: d_out.buffer.ptr, bytes: out_bytes, ..d_out.buffer };
+            let mask_ok = CuteafdDeviceBuffer { ptr: d_mask.buffer.ptr, bytes: 1, ..d_mask.buffer };
+
+            let null_buf = |bytes: usize| CuteafdDeviceBuffer {
+                ptr: std::ptr::null_mut(),
+                bytes,
+                ..d_out.buffer
+            };
+            let shrunk = |buf: CuteafdDeviceBuffer| CuteafdDeviceBuffer {
+                bytes: buf.bytes - 1,
+                ..buf
+            };
+            let shifted = |buf: CuteafdDeviceBuffer, delta: usize, bytes: usize| CuteafdDeviceBuffer {
+                ptr: buf.ptr.cast::<u8>().wrapping_add(delta).cast(),
+                bytes,
+                ..buf
+            };
+
+            // Baseline: valid 24-row masked calls succeed for both formats.
+            unsafe {
+                lib.cuda_engram_int8row_dequant_bf16_async(
+                    w_i8_ok, s_ok, Some(mask_ok), out_ok, rej_rows, stream.raw,
+                )?;
+                lib.cuda_engram_fq6_dequant_bf16_async(
+                    w_fq6_ok, s_ok, unit, Some(mask_ok), out_ok, rej_rows, stream.raw,
+                )?;
+                lib.cuda_stream_synchronize(stream.raw)?;
+            }
+
+            let zero_len_mask = CuteafdDeviceBuffer { ptr: d_mask.buffer.ptr, bytes: 0, ..d_mask.buffer };
+            let null_mask = null_buf(1);
+            let s_unaligned = shifted(d_s.buffer, 1, scale_bytes);
+            let out_unaligned = shifted(d_out.buffer, 1, out_bytes);
+            let fq6_unaligned = shifted(d_w_fq6.buffer, 2, fq6_bytes);
+
+            // Int8Row isolated single-field rejections (hash_rows = 24 unless testing row count).
+            let i8_rejections: [(&str, CuteafdDeviceBuffer, CuteafdDeviceBuffer, Option<CuteafdDeviceBuffer>, CuteafdDeviceBuffer, i32); 13] = [
+                ("null weights", null_buf(i8_bytes), s_ok, Some(mask_ok), out_ok, rej_rows),
+                ("null scales", w_i8_ok, null_buf(scale_bytes), Some(mask_ok), out_ok, rej_rows),
+                ("null out", w_i8_ok, s_ok, Some(mask_ok), null_buf(out_bytes), rej_rows),
+                ("undersized weights", shrunk(w_i8_ok), s_ok, Some(mask_ok), out_ok, rej_rows),
+                ("undersized scales", w_i8_ok, shrunk(s_ok), Some(mask_ok), out_ok, rej_rows),
+                ("undersized out", w_i8_ok, s_ok, Some(mask_ok), shrunk(out_ok), rej_rows),
+                ("null mask ptr", w_i8_ok, s_ok, Some(null_mask), out_ok, rej_rows),
+                ("zero-byte mask", w_i8_ok, s_ok, Some(zero_len_mask), out_ok, rej_rows),
+                ("misaligned scales (+1B)", w_i8_ok, s_unaligned, Some(mask_ok), out_ok, rej_rows),
+                ("misaligned out (+1B)", w_i8_ok, s_ok, Some(mask_ok), out_unaligned, rej_rows),
+                ("non-divisible mask rows=25", d_w_i8.buffer, d_s.buffer, Some(d_mask.buffer), d_out.buffer, 25),
+                ("zero hash_rows", w_i8_ok, s_ok, None, out_ok, 0),
+                ("negative hash_rows", w_i8_ok, s_ok, None, out_ok, -24),
+            ];
+            for (case, w, s, m, o, r) in i8_rejections {
+                assert!(
+                    unsafe { lib.cuda_engram_int8row_dequant_bf16_async(w, s, m, o, r, stream.raw) }.is_err(),
+                    "GPU {device} int8row failed to reject `{case}`"
+                );
+            }
+
+            // PackedRow (fq6) isolated single-field rejections.
+            let fq6_rejections: [(&str, CuteafdDeviceBuffer, CuteafdDeviceBuffer, f32, Option<CuteafdDeviceBuffer>, CuteafdDeviceBuffer, i32); 19] = [
+                ("null streams", null_buf(fq6_bytes), s_ok, unit, Some(mask_ok), out_ok, rej_rows),
+                ("null scales", w_fq6_ok, null_buf(scale_bytes), unit, Some(mask_ok), out_ok, rej_rows),
+                ("null out", w_fq6_ok, s_ok, unit, Some(mask_ok), null_buf(out_bytes), rej_rows),
+                ("undersized streams", shrunk(w_fq6_ok), s_ok, unit, Some(mask_ok), out_ok, rej_rows),
+                ("undersized scales", w_fq6_ok, shrunk(s_ok), unit, Some(mask_ok), out_ok, rej_rows),
+                ("undersized out", w_fq6_ok, s_ok, unit, Some(mask_ok), shrunk(out_ok), rej_rows),
+                ("null mask ptr", w_fq6_ok, s_ok, unit, Some(null_mask), out_ok, rej_rows),
+                ("zero-byte mask", w_fq6_ok, s_ok, unit, Some(zero_len_mask), out_ok, rej_rows),
+                ("misaligned streams (+2B)", fq6_unaligned, s_ok, unit, Some(mask_ok), out_ok, rej_rows),
+                ("misaligned scales (+1B)", w_fq6_ok, s_unaligned, unit, Some(mask_ok), out_ok, rej_rows),
+                ("misaligned out (+1B)", w_fq6_ok, s_ok, unit, Some(mask_ok), out_unaligned, rej_rows),
+                ("non-divisible mask rows=25", d_w_fq6.buffer, d_s.buffer, unit, Some(d_mask.buffer), d_out.buffer, 25),
+                ("zero hash_rows", w_fq6_ok, s_ok, unit, None, out_ok, 0),
+                ("negative hash_rows", w_fq6_ok, s_ok, unit, None, out_ok, -24),
+                ("unit == 0.0", w_fq6_ok, s_ok, 0.0, Some(mask_ok), out_ok, rej_rows),
+                ("unit < 0.0", w_fq6_ok, s_ok, -0.035, Some(mask_ok), out_ok, rej_rows),
+                ("unit == NaN", w_fq6_ok, s_ok, f32::NAN, Some(mask_ok), out_ok, rej_rows),
+                ("unit == +Inf", w_fq6_ok, s_ok, f32::INFINITY, Some(mask_ok), out_ok, rej_rows),
+                ("unit == -Inf", w_fq6_ok, s_ok, f32::NEG_INFINITY, Some(mask_ok), out_ok, rej_rows),
+            ];
+            for (case, w, s, u, m, o, r) in fq6_rejections {
+                assert!(
+                    unsafe { lib.cuda_engram_fq6_dequant_bf16_async(w, s, u, m, o, r, stream.raw) }.is_err(),
+                    "GPU {device} fq6 failed to reject `{case}`"
+                );
+            }
+            eprintln!("PASS GPU {device} FFI 24-row rejection matrix (13 int8row + 19 fq6 isolated cases)");
         }
         Ok(())
     }

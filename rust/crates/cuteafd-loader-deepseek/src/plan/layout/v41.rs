@@ -394,7 +394,12 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     //    (including exact Spark vision tower deduction on hosting ranks and capped carveout),
     //    evaluate RemoteArena HostFacts using the ONE shared `evaluate_spark_engram_candidate`
     //    policy, and re-solve once with the admitted encoder pinned.
-    let engram_row_bytes = admission::engram_row_bytes_from_headers(&header_refs)?;
+    let fitq2_manifest = checkpoint
+        .view
+        .as_ref()
+        .and_then(|view| view.fitq2())
+        .or_else(|| catalog.selected_view().and_then(|view| view.fitq2()));
+    let engram_row_bytes = admission::engram_row_bytes_for_checkpoint(&header_refs, fitq2_manifest)?;
     let (policy_commit, spark_engram_unavailable_reason) =
         admission::evaluate_spark_engram_candidate(
             engram_placement,
@@ -408,6 +413,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let probe_host = admission::HostFacts::prepare_onboarding_probe(
         &checkpoint.config,
         &header_refs,
+        fitq2_manifest,
         prefill_shape,
         links,
         ranks,
@@ -478,6 +484,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         admission::HostFacts::prepare_with_spark_plan_and_preflight(
             &checkpoint.config,
             &header_refs,
+            fitq2_manifest,
             prefill_shape,
             admission::V41SparkLinks::for_placement(catalog, onboard_layers, lanes, options.decode_rows),
             ranks,

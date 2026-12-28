@@ -1227,7 +1227,8 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         }
     };
     let headers = catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>();
-    let engram_row_bytes = admission::engram_row_bytes_from_headers(&headers)?;
+    let fitq2_manifest = catalog.selected_view().and_then(|view| view.fitq2());
+    let engram_row_bytes = admission::engram_row_bytes_for_checkpoint(&headers, fitq2_manifest)?;
     let (mut policy_commit, mut spark_engram_unavailable_reason) =
         match spark_engram_commit_selection {
             SparkEngramCommitSelection::Policy => admission::evaluate_spark_engram_candidate(
@@ -1360,6 +1361,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         admission::HostFacts::prepare_with_spark_plan_and_preflight(
             &config,
             &headers,
+            fitq2_manifest,
             prefill,
             links(onboard_layers),
             ranks,
@@ -1523,6 +1525,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
             let probe_host = admission::HostFacts::prepare_onboarding_probe(
                 &config,
                 &headers,
+                fitq2_manifest,
                 prefill,
                 links(0),
                 ranks,
