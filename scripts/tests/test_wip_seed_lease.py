@@ -1022,6 +1022,8 @@ export_env = "PEERSWARM_SPARK_HOSTS"
            "REQUESTED": "rhea", "CUTEAFD_WIP_EXPORT_WAIT_S": "5"}
     enabled = subprocess.run([binary, "--root", str(root), "resource", "pool-mode", "enable", "--by", "test"],
                              env=env, cwd=root, capture_output=True, text=True, timeout=10)
+    if enabled.returncode != 0 and "unrecognized subcommand" in (enabled.stderr or ""):
+        pytest.skip("installed peerswarm binary predates pool-mode")
     assert enabled.returncode == 0, enabled.stderr
     body = PRELUDE + HELPERS + r'''
 peerswarm_bin() { echo "$PEERSWARM_BIN"; }

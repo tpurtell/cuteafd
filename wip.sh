@@ -3555,6 +3555,7 @@ wip_build_selected_roles() {
     wip_nest_rm_path "$(wip_nest_slot_dir "$slot")"
   fi
   if [[ -n "${wip_counted_seed:-}" ]]; then
+    wip_require_lan_seed_lease "$seed_host"
     wip_seed_fingerprint="$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")" ||
       release_die "$seed_host: cannot read sealed Spark slot fingerprint"
     [[ "$wip_seed_fingerprint" =~ ^[0-9a-f]{64}$ ]] || release_die "$seed_host: invalid Spark slot fingerprint"
