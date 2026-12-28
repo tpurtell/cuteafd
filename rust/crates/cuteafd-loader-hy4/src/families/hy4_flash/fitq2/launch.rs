@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{SparkExecutions, SparkReplyFormat};
+use cuteafd_core::SparkReplyFormat;
 use cuteafd_loader_placement::formats::fitq2::{dense_batch_peak_transient_bytes, rank_arena_layout, resident_accounting, ResidentAccounting, RoutedLayerStaging};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
@@ -144,11 +144,6 @@ impl Launch {
             if n == 0 { return Ok((0, load)); }
             Ok((rank_arena_layout(0, "spark-fitq2", &plans(&staged[staged.len() - n..]))?.bytes() as u64, load))
         }).collect()
-    }
-
-    /// What the executions of Spark `rank` allocate.
-    pub fn spark_workspace(&self, rank: usize, executions: &SparkExecutions) -> Result<u64> {
-        self.bank.spark_workspace(rank, executions)?.total().context("Spark workspace overflow")
     }
 
     /// The weights of the first card, or with no expert layer on it, those of the first Spark beside its dense part.

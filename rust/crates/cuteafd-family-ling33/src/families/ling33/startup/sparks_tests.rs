@@ -108,7 +108,13 @@ fn is_planned_and_admitted(cards: usize, sparks: usize, code: Code, flags: &[&st
         let owners = admission.execution_owners().context("the admission keeps no workspace")?;
         for (rank, assignment) in assignments.iter().enumerate() {
             let workspace = planned.launch.bank.fitq().unwrap().spark_workspace_for(rank, &model.executions, &classes)?;
-            assert_eq!((assignment.rank as usize, owners[rank].total()), (rank, workspace.total()), "{case}, Spark {rank}");
+            assert_eq!((assignment.rank as usize, owners[rank]), (rank, workspace), "{case}, Spark {rank}");
+            let charge = &planned.inputs.spark_experts[held.len()][rank];
+            assert_eq!(charge.experts, assignment.resident_bytes, "{case}, Spark {rank}");
+            let io = assignment.io;
+            assert!(io.intake > 0 && workspace.device_bytes >= io.intake);
+            assert_eq!(charge.owners, workspace.device_bytes + workspace.pinned_bytes
+                + io.host_exchange + io.row_indices + io.mapped_rings + io.endpoint_staging, "{case}, Spark {rank}");
             let serve = assignment.resident_bytes + assignment.io.serve_owners(owners[rank])?;
             assert!(assignment.resident_bytes > 0 && serve <= budgets[rank] as u64, "{case}, Spark {rank}: {serve} of {}", budgets[rank]);
             // Halves and groups: every Spark of a layout holds as much as the others.
