@@ -60,6 +60,7 @@ GC_CLI = 'scripts/dev/cache-gc'
 GC_PRUNE = 'scripts/dev/prune-placement-inputs'
 GC_AGENT = 'scripts/lib/cache_gc_host_agent.py'
 GC_MULTIHOST = 'scripts/lib/cache_gc_multihost.py'
+GC_NEST_KACHE = 'scripts/lib/cache_gc_nest_kache.py'
 # Retire each exact baseline once all deployed checkouts have rolled.
 # #1478 retired EXLR8/PMUL from prune-placement-inputs, multihost, agent, and the parity manifest.
 # #1491 changed the CLI, multihost collector, and agent.
@@ -78,7 +79,8 @@ PREVIOUS_GC_AGENT_SHA = 'd8d1a29188a3a555c50109e7ef5406d2caa591e3945fec88eb2865d
 PRE_1138_GC_MULTIHOST_SHA = 'e5832474ce50b3255702eeccbf8b39422c226799b3a1335d8c01425c7f1669f3'
 PRE_1138_GC_AGENT_SHA = '46d8d864ee8bd8fcf32a45616aa62477457d513a99a3eb377f9637a92f909a12'
 GC_SCRIPTS = {
-    GC_CLI: 'fbe388b0778e60299a1380346c925c86f6a1a58e531700fef5ea65713cafbe82',
+    GC_CLI: '88f6da1f2eac757260cde4a94f0d619e58d0d5a281de525bc8a1800fbb483b74',
+    GC_NEST_KACHE: '4d26f53bd6ed9c37f129e387326ab8f98b6087428836bf4307ae3ab528da8354',
     GC_PRUNE: '98703640fdb3686f8ca701e0d3ab7cddb2f4f2853ef9ab9bae39b2bb10be0de0',
     GC_MULTIHOST: '0372bf85ab811f870f578ffcf31050ac39c47a2e65eadb1a2e140cda2a66bbfa',
     GC_AGENT: '2b68d14e24bccace2e90c61a4f0c5db62a791bd4eae8a394330d45fcb8125bf0',
@@ -87,8 +89,12 @@ GC_SCRIPTS = {
 # Roll this pin with the archive pair. The manifest is data, never a launcher.
 PARITY_MANIFEST = 'scripts/build/placement-parity-archives.json'
 GC_FILES = {**GC_SCRIPTS, PARITY_MANIFEST: '38e00b6f3197bd59c43cc375a422abbe4a2df39bc833eba657a79e8d5f50ea6c'}
+PRE_1560_GC_FILES = {
+    **{name: sha for name, sha in GC_FILES.items() if name != GC_NEST_KACHE},
+    GC_CLI: 'fbe388b0778e60299a1380346c925c86f6a1a58e531700fef5ea65713cafbe82',
+}
 PRE_1478_GC_FILES = {
-    **GC_FILES,
+    **PRE_1560_GC_FILES,
     GC_PRUNE: PRE_1478_PRUNE_SHA,
     GC_MULTIHOST: PRE_1478_GC_MULTIHOST_SHA,
     GC_AGENT: PRE_1478_GC_AGENT_SHA,
@@ -105,6 +111,7 @@ PRE_1491_GC_FILES = {
 def protected_gc(files):
     return files in (
         GC_FILES,
+        PRE_1560_GC_FILES,
         PRE_1478_GC_FILES,
         PRE_1491_GC_FILES,
         {**PRE_1491_GC_FILES, GC_MULTIHOST: PRE_1285_GC_MULTIHOST_SHA},
@@ -705,6 +712,11 @@ def collect(policy, attempt):
         files = {}
         for name in GC_FILES:
             path = Path(root) / name
+            if name == GC_NEST_KACHE:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue  # Only a complete pre-#1560 baseline permits absence.
             require(path.resolve(strict=True) == path, f'indirect GC checkout path {path}')
             files[name] = file_sha(path)
         require(protected_gc(files), f'unprotected GC checkout {root}')
