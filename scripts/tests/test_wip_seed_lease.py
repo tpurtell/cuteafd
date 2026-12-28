@@ -562,7 +562,7 @@ def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_p
     ps_spec.loader.exec_module(ps_mod)
     try:
         ps_bin = Path(ps_mod.peerswarm_bin())
-    except RuntimeError:
+    except (FileNotFoundError, RuntimeError):
         pytest.skip("peerswarm binary not available")
     if not (ps_bin.is_file() and os.access(ps_bin, os.X_OK)):
         pytest.skip("peerswarm binary not executable")
@@ -642,6 +642,7 @@ def test_seed_hold_real_peerswarm_backfills_ahead_of_hol_blocked_multilock(tmp_p
             PRELUDE
             .replace('peerswarm_bin() { command -v peerswarm; }', f'peerswarm_bin() {{ echo "{ps_bin}"; }}')
             .replace('peerswarm_repo_root() { echo /fixture; }', f'peerswarm_repo_root() {{ echo "{ws_root}"; }}')
+            + '\nspark_container=""\n'
         )
 
         # 1a. Bounded WIP Spark build (--max-run 120s <= 600s blocker) BACKFILLS onto idle moa immediately!
@@ -724,7 +725,7 @@ def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_p
     ps_spec.loader.exec_module(ps_mod)
     try:
         ps_bin = Path(ps_mod.peerswarm_bin())
-    except RuntimeError:
+    except (FileNotFoundError, RuntimeError):
         pytest.skip("peerswarm binary not available")
     if not (ps_bin.is_file() and os.access(ps_bin, os.X_OK)):
         pytest.skip("peerswarm binary not executable")
@@ -795,6 +796,7 @@ def test_seed_hold_real_peerswarm_drains_pipe_channel_before_lease_release(tmp_p
         PRELUDE
         .replace('peerswarm_bin() { command -v peerswarm; }', f'peerswarm_bin() {{ echo "{ps_bin}"; }}')
         .replace('peerswarm_repo_root() { echo /fixture; }', f'peerswarm_repo_root() {{ echo "{ws_root}"; }}')
+        + '\nspark_container=""\n'
     )
     bp = ROOT / "scripts/build/build-process.py"
     t0 = time.monotonic()

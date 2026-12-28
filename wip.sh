@@ -908,9 +908,12 @@ wip_build_resource_acquire() {
   lock="$(wip_seed_lock "$requested")"
   wip_build_resource_dir="$(mktemp -d "${TMPDIR:-/tmp}/wip-build-resource.XXXXXXXX")" || return 1
   local -a resource_args=(--root "$(peerswarm_repo_root)" resource hold
-    --owner "wip-$wip_parent_pid" --container "$spark_container"
+    --owner "wip-$wip_parent_pid"
     --ready-file "$wip_build_resource_dir/granted" --wait "$wait_seconds"
     --max-run "$wip_seed_max_run_s" --stop-grace 80)
+  if [[ -n "${spark_container:-}" ]]; then
+    resource_args+=(--container "$spark_container")
+  fi
   if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
     resource_args+=(--exclusive)
   fi
@@ -1087,7 +1090,7 @@ def _signal_parent_and_descendants():
 
     _walk(parent_pid)
 
-    # Protect every intermediate ancestor (e.g. `build_expert() (...)` bash subshell)
+    # Protect every intermediate ancestor (e.g. a build_expert bash subshell)
     # sitting between wip.sh and a build-process.py supervisor so wip.sh keeps waiting
     # until the supervisor finishes draining before releasing the seed lease.
     protected = set()
