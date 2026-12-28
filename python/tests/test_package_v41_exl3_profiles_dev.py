@@ -27,6 +27,10 @@ class PackageProfileDevTests(unittest.TestCase):
                 with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as temporary:
                     kwargs = dict(geometry=geometry, capacities=(80, 256, 2752),
                                   codebook='mul1' if geometry in package.MUL1_ONLY_GEOMETRIES else 'mcg')
+                    if geometry in package.LING33_EXPERTS:
+                        with self.assertRaisesRegex(ValueError, r'requires FITQ 2\.0 slot packages'):
+                            self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
+                        continue
                     if geometry == 'ernie55f' and 4 not in bits:
                         with self.assertRaisesRegex(ValueError, 'must preserve K4 SiTU'):
                             self.build_fixture(Path(temporary), 'coordinator', bits, **kwargs)
