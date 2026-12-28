@@ -40,6 +40,59 @@ impl<'a> Weights<'a> {
         Ok(vec![])
     }
 
+    /// Expert pull (#1518 / #1520 Step 3): per resident layer its id, its experts and where they
+    /// lie, plus any retained refcounted weight-arena owners so `pull_export::Export` cannot drop
+    /// source weights on an unproven copy-stream drain.
+    pub(super) fn export_layers(
+        &self,
+    ) -> (
+        Vec<super::pull_export::Layer>,
+        Vec<Box<dyn super::pull_export::SourceWeightOwner + 'a>>,
+    ) {
+        match self {
+            Self::Full(weights) => (
+                weights
+                    .iter()
+                    .filter_map(|weight| {
+                        let (experts, planes) = weight.export_planes()?;
+                        Some(super::pull_export::Layer::flat(
+                            weight.layer.layer() as u32,
+                            experts,
+                            planes,
+                        ))
+                    })
+                    .collect(),
+                Vec::new(),
+            ),
+            Self::Exl3(weights) => {
+                let layers: Vec<_> = weights
+                    .iter()
+                    .filter_map(|weight| {
+                        match crate::shared::experts::cache::spark_export_layer_for_exl3(weight) {
+                            Ok(layer) => layer,
+                            Err(error) => {
+                                tracing::warn!(
+                                    layer = ?weight.layout.layer,
+                                    %error,
+                                    "expert pull: skipping FITQ 2.0 Spark layer export"
+                                );
+                                None
+                            }
+                        }
+                    })
+                    .collect();
+                let owners: Vec<Box<dyn super::pull_export::SourceWeightOwner + 'a>> =
+                    if layers.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Box::new(Rc::clone(weights))]
+                    };
+                (layers, owners)
+            }
+            _ => (Vec::new(), Vec::new()),
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Full(weights) => weights.len(),

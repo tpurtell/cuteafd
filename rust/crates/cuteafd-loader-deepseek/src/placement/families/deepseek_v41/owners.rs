@@ -7,7 +7,160 @@ use serde_json::Value;
 use cuteafd_loader_placement::{placement::Demand, placement::ProgramSet};
 use super::resident::Fp8Head;
 use crate::serving_capacity::v41_routes::{self, DecodePrograms, Matrix, Rows, Step};
-use cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout;
+use cuteafd_loader_placement::formats::trellis_core::{CoreWeightLayout, ProjectionScratchLayout};
+
+/// Merged FITQ 2.0 dense projection scratch layout shared by `owners.rs` admission and
+/// `v41_core_matrix.rs` runtime allocation so `plan == runtime` holds to the exact byte.
+pub fn fitq2_merged_scratch_layout(
+    layouts: &[&CoreWeightLayout],
+    rows: usize,
+    step: Step,
+) -> Result<ProjectionScratchLayout> {
+    ensure!(!layouts.is_empty(), "FITQ 2.0 dense scratch requires at least one layout");
+    let effective_rows = if step == Step::Decode {
+        rows.min(v41_routes::DECODE_ROWS)
+    } else {
+        rows
+    };
+    let mut merged: Option<ProjectionScratchLayout> = None;
+    for layout in layouts {
+        ensure!(
+            layout.codebook.is_fitq(),
+            "{}: expected FITQ 2.0 codebook, got {}",
+            layout.stem,
+            layout.codebook.marker()
+        );
+        let [n, k] = layout.shape;
+        let part = ProjectionScratchLayout::for_exact_core(
+            k,
+            n,
+            effective_rows,
+            true,
+            layout.codebook.native_name(layout.bits),
+            layout.width(),
+        )?;
+        match &mut merged {
+            Some(acc) => acc.merge(&part)?,
+            None => merged = Some(part),
+        }
+    }
+    merged.context("missing FITQ 2.0 merged scratch layout")
+}
+
+/// Exact device allocation request list for one FITQ 2.0 dense owner (`ProjectionScratch`
+/// 64 KiB-aligned packed backing, plus the three `wo_a` staging buffers when the owner runs
+/// grouped `wo_a` slices).
+pub fn fitq2_owner_scratch_requests(
+    layouts: &[&CoreWeightLayout],
+    rows: usize,
+    step: Step,
+) -> Result<Vec<u64>> {
+    let effective_rows = if step == Step::Decode {
+        rows.min(v41_routes::DECODE_ROWS)
+    } else {
+        rows
+    };
+    let merged = fitq2_merged_scratch_layout(layouts, rows, step)?;
+    let mut requests = vec![u64::try_from(merged.packed_aligned_64k_bytes()?)?];
+    if layouts.iter().any(|layout| layout.stem.contains(".slice.")) {
+        requests.extend([
+            (effective_rows as u64).checked_mul(65536).context("FITQ 2.0 wo_a inv_rope overflow")?,
+            (effective_rows as u64).checked_mul(8192).context("FITQ 2.0 wo_a slice_in overflow")?,
+            (effective_rows as u64).checked_mul(2048).context("FITQ 2.0 wo_a slice_out overflow")?,
+        ]);
+    }
+    Ok(requests)
+}
+
+/// Refuse a `PROGRAMS.json` package that lacks any of the six native `#1405` `fq6` vision AOT
+/// programs (`fitq2_fq6_vision_k{K}_n{N}_r128_a8_{bias|nobias}`) required when V4.1 FITQ 2.0
+/// vision is enabled, or whose manifest metadata violates the runtime `Fitq2Fq6VisionProgram`
+/// contract (`abi_version == 1`, `geometry.max_rows == capacity_rows >= min_rows`, exact geometry
+/// match, and unique non-ambiguous selection). One error names every failing geometry.
+pub fn require_fitq2_vision_programs(package: &Value, capacity: usize) -> Result<()> {
+    use cuteafd_ffi::fitq2_vision::{geometry_matches_value, program_name, Fitq2Fq6VisionSpec};
+    ensure!(capacity > 0, "V4.1 FITQ 2.0 vision capacity must be positive");
+    let entries = package["programs"]
+        .as_array()
+        .context("PROGRAMS.json is missing its programs array")?;
+    let aligner_rows = capacity.div_ceil(9);
+    let mut errors = Vec::new();
+    let entry_valid = |entry: &Value, want: Fitq2Fq6VisionSpec| -> bool {
+        let g = &entry["geometry"];
+        let geom_ok = geometry_matches_value(g, want);
+        let abi_ok = g["abi_version"].as_u64() == Some(1);
+        let cap_ok = entry["capacity_rows"]
+            .as_u64()
+            .is_some_and(|cap| cap >= want.min_rows as u64 && g["max_rows"].as_u64() == Some(cap));
+        geom_ok && abi_ok && cap_ok
+    };
+    for &(k, n, aligner, has_bias) in &super::resident::V41_VISION_FQ6_GEOMETRIES {
+        let min_rows = if aligner { aligner_rows } else { capacity };
+        let want = Fitq2Fq6VisionSpec {
+            k,
+            n,
+            rot_in: 128,
+            min_rows,
+            precision: "a8",
+            has_bias,
+        };
+        let canonical = program_name(want);
+        let canonical_entries: Vec<&Value> = entries
+            .iter()
+            .filter(|entry| entry["name"].as_str() == Some(canonical.as_str()))
+            .collect();
+        match canonical_entries.as_slice() {
+            [only] => {
+                if !entry_valid(only, want) {
+                    errors.push(format!(
+                        "{canonical} failed geometry/ABI/capacity validation \
+                         (expected abi_version=1, K={k}, N={n}, rot_in=128, precision=a8, \
+                         has_bias={has_bias}, capacity_rows==max_rows>={min_rows})"
+                    ));
+                }
+            }
+            many if !many.is_empty() => {
+                errors.push(format!("duplicate canonical vision program {canonical} ({} entries)", many.len()));
+            }
+            _ => {
+                let geom_matches: Vec<&Value> = entries
+                    .iter()
+                    .filter(|entry| geometry_matches_value(&entry["geometry"], want))
+                    .collect();
+                match geom_matches.as_slice() {
+                    [] => errors.push(format!(
+                        "{canonical} (K={k}, N={n}, rot_in=128, precision=a8, has_bias={has_bias}, min_rows={min_rows})"
+                    )),
+                    [only] => {
+                        if !entry_valid(only, want) {
+                            let found_name = only["name"].as_str().unwrap_or("<unnamed>");
+                            errors.push(format!(
+                                "{found_name} (for {canonical}) failed ABI/capacity validation \
+                                 (expected abi_version=1 and capacity_rows==max_rows>={min_rows})"
+                            ));
+                        }
+                    }
+                    many => {
+                        let names: Vec<&str> = many
+                            .iter()
+                            .map(|e| e["name"].as_str().unwrap_or("<unnamed>"))
+                            .collect();
+                        errors.push(format!(
+                            "ambiguous vision programs for {canonical} (K={k}, N={n}, has_bias={has_bias}): {names:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "the PROGRAMS.json package failed native #1405 FITQ 2.0 fq6 vision gate: {}",
+            errors.join(", ")
+        );
+    }
+    Ok(())
+}
 
 const BLAS: u64 = 4 << 20;
 const VOCAB: u64 = 129280;
@@ -332,25 +485,45 @@ impl<'a> NativePrograms<'a> {
         Ok(self)
     }
 
-    /// The EXL3 matrices an owner (`draft == true` for `mtp.*` drafter owners, `false` for backbone/head owners)
-    /// of these `(inputs, outputs)` runs; `None` when they are FP8.
-    fn exl3(&self, draft: bool, matrices: &[(u64, u64)]) -> Result<Option<Vec<Matrix>>> {
+    /// Matching dense `CoreWeightLayout`s for an owner (`draft == true` for `mtp.*`, `false` for
+    /// backbone/head); `None` when the owner runs native FP8/BF16.
+    fn core_layouts(&self, draft: bool, matrices: &[(u64, u64)]) -> Result<Option<Vec<&CoreWeightLayout>>> {
         let mut found = Vec::new();
         for matrix in matrices {
             let Some(layouts) = self.trellis.get(matrix) else { continue };
             let matching: Vec<_> = layouts.iter().filter(|layout| layout.stem.starts_with("mtp.") == draft).collect();
             if !matching.is_empty() { found.push(matching); }
         }
-        ensure!(found.is_empty() || found.len() == matrices.len(), "one owner with FP8 and EXL3 matrices: {matrices:?}");
-        Ok(if found.is_empty() { None } else {
-            Some(found.into_iter().flatten().map(Matrix::of).collect::<Result<Vec<_>>>()?)
-        })
+        ensure!(found.is_empty() || found.len() == matrices.len(), "one owner with FP8 and EXL3/FITQ matrices: {matrices:?}");
+        if found.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(found.into_iter().flatten().collect()))
+        }
     }
 
-    /// Scratch of the owner that runs `matrices` one after another: the `fp8` kernels' own, or the one the EXL3 programs
-    /// share and what they keep beside it.
+    fn exl3(&self, draft: bool, matrices: &[(u64, u64)]) -> Result<Option<Vec<Matrix>>> {
+        let Some(layouts) = self.core_layouts(draft, matrices)? else { return Ok(None) };
+        Ok(Some(layouts.into_iter().map(Matrix::of).collect::<Result<Vec<_>>>()?))
+    }
+
+    /// Scratch of the owner that runs `matrices` one after another: the `fp8` kernels' own, the
+    /// FITQ 2.0 shared `ProjectionScratch` (+ `wo_a` slice buffers), or the MUL1 `v41_routes`
+    /// shared scratch.
     fn owner_scratch(&self, draft: bool, rows: Rows, matrices: &[(u64, u64)], fp8: impl FnOnce() -> Result<Vec<u64>>) -> Result<Vec<u64>> {
-        let Some(exl3) = self.exl3(draft, matrices)? else { return fp8() };
+        let Some(layouts) = self.core_layouts(draft, matrices)? else { return fp8() };
+        let any_fitq = layouts.iter().any(|layout| layout.codebook.is_fitq());
+        let all_fitq = layouts.iter().all(|layout| layout.codebook.is_fitq());
+        ensure!(any_fitq == all_fitq, "one owner mixes FITQ 2.0 and MUL1 dense matrices: {matrices:?}");
+        if all_fitq {
+            let (max_rows, step) = if rows.prefill > 0 {
+                (rows.prefill.max(rows.decode), Step::Prefill)
+            } else {
+                (rows.decode, Step::Decode)
+            };
+            return fitq2_owner_scratch_requests(&layouts, max_rows, step);
+        }
+        let exl3 = layouts.into_iter().map(Matrix::of).collect::<Result<Vec<_>>>()?;
         Ok(v41_routes::owner_bytes(&exl3, rows, self.sms as usize)?.map(|bytes| bytes as u64).to_vec())
     }
 
@@ -386,10 +559,14 @@ impl<'a> NativePrograms<'a> {
                 .context("V4.1 decode projection arena overflow"))
     }
 
-    /// The programs only V4.1 has that its EXL3 matrices run on this GPU (fused decode in <= 128-row pieces and prefill/`wo_a` programs).
+    /// The programs only V4.1 has that its MUL1 EXL3 matrices run on this GPU (fused decode in <= 128-row pieces and prefill/`wo_a` programs).
+    /// Standalone FITQ 2.0 dense projections use standard `dense_trellis_k6` programs rather than MUL1 `v41_core` programs.
     fn own_programs(&self) -> Result<std::collections::BTreeSet<String>> {
         let mut own = std::collections::BTreeSet::new();
         for layout in self.trellis.values().flatten() {
+            if layout.codebook.is_fitq() {
+                continue;
+            }
             // The drafter takes its context from a prefill unit, through the main projection and the KV ones; its other
             // matrices only draft. The vocabulary always counts as decode (`head_scratch`).
             let prefill = match layout.stem.as_str() {
@@ -402,12 +579,26 @@ impl<'a> NativePrograms<'a> {
         Ok(own)
     }
 
-    /// Refuse a package without the dense EXL3 programs of every matrix. One error names everything it lacks.
+    /// Refuse a package without the dense EXL3 or FITQ 2.0 programs of every matrix. One error names everything it lacks.
     pub fn require_trellis_programs(&self, package: &Value) -> Result<()> {
         use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
+        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
         use std::collections::{BTreeMap, BTreeSet};
         let mut missing = Vec::new();
+        let mut fitq_markers = Vec::new();
         for layout in self.trellis.values().flatten() {
+            if layout.codebook.is_fitq() {
+                let [n, k] = layout.shape;
+                let side = if layout.side == TrellisSide::Input { 2 } else { 1 };
+                let dtype = if layout.stem == "head" { TrellisDType::F32 } else { TrellisDType::Bf16 };
+                let book = layout.codebook.native_name(layout.bits);
+                fitq_markers.push(layout.bits);
+                if let Err(error) = validate_package_geometry_bits(package, k, n, side, layout.width(), book, 4096, dtype) {
+                    missing.push(format!("{k}x{n} K{} {book}{} ({error})", layout.width(),
+                        if side == 2 { " input half" } else { "" }));
+                }
+                continue;
+            }
             let Matrix::Dense { k, n, side, f32, .. } = Matrix::of(layout)? else { continue };
             let dtype = if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 };
             if let Err(error) = validate_package_geometry_bits(package, k, n, side, layout.bits,
@@ -416,7 +607,12 @@ impl<'a> NativePrograms<'a> {
                     if side == 2 { " input half" } else { "" }));
             }
         }
-        let missing_v41 = cuteafd_ffi::v41_core::missing(package, &self.own_programs()?)?;
+        let own = self.own_programs()?;
+        let missing_v41 = if own.is_empty() {
+            Vec::new()
+        } else {
+            cuteafd_ffi::v41_core::missing(package, &own)?
+        };
         let missing_v41_set: BTreeSet<&str> = missing_v41.iter().map(String::as_str).collect();
         let by_name: BTreeMap<&str, &Value> = package["programs"]
             .as_array()
@@ -426,6 +622,9 @@ impl<'a> NativePrograms<'a> {
             .collect();
         let mut checked_fused = BTreeSet::new();
         for layout in self.trellis.values().flatten() {
+            if layout.codebook.is_fitq() {
+                continue;
+            }
             let Some(fused) = Matrix::of(layout)?.fused_decode_program() else { continue };
             if !checked_fused.insert(fused.clone()) || missing_v41_set.contains(fused.as_str()) {
                 continue;
@@ -441,7 +640,19 @@ impl<'a> NativePrograms<'a> {
             }
         }
         missing.extend(missing_v41);
-        ensure!(missing.is_empty(), "the dense_trellis_k6 package lacks V4.1 EXL3 programs: {}", missing.join(", "));
+        if !missing.is_empty() {
+            let hint = (!fitq_markers.is_empty())
+                .then(|| cuteafd_loader_placement::formats::fitq2::dense_codes_hint(
+                    &package["families"]["dense_trellis_k6"],
+                    fitq_markers,
+                ))
+                .flatten();
+            let detail = match hint {
+                Some(hint) => format!("{}; {hint}", missing.join(", ")),
+                None => missing.join(", "),
+            };
+            anyhow::bail!("the dense_trellis_k6 package lacks V4.1 dense programs: {detail}");
+        }
         Ok(())
     }
 
@@ -508,16 +719,32 @@ impl<'a> NativePrograms<'a> {
 
     /// One compressor over `sources`, each naming whether it compresses row pairs (2, 8 and 14) or single
     /// rows (20): its workspace and unit planes, then each source's records at the `reserve` and its carry.
-    fn compressor(&self, reserve: u64, unit: u64, sources: &[bool]) -> Vec<u64> {
-        if sources.is_empty() { return Vec::new(); }
+    /// When layers 2/8/14 store `indexer.wk` as FITQ 2.0 packed projections, adds their shared scratch.
+    fn compressor(&self, reserve: u64, unit: u64, sources: &[bool], step: Step) -> Result<Vec<u64>> {
+        if sources.is_empty() { return Ok(Vec::new()); }
         let mut requests = vec![COMPRESSOR_WORKSPACE];
         requests.extend(planes(unit, &[10240, 8, 256, 256, 256, 1024]));
-        if sources.contains(&true) { requests.push(unit * 8); }
+        if sources.contains(&true) {
+            requests.push(unit * 8);
+            if self.is_exl3(512, 128) {
+                requests.extend(self.owner_scratch(false, self.rows(unit as usize, step), &[(512, 128)], || Ok(Vec::new()))?);
+            }
+        }
         for &paired in sources {
             requests.extend(planes(reserve, &[256, 32, 64, 4, 8]));
             requests.extend(planes(unit, if paired { &[2048, 2048] } else { &[1024] }));
         }
-        requests
+        Ok(requests)
+    }
+
+    fn engram_gate_scratch(&self, rows: u64, step: Step) -> Result<usize> {
+        if let Some(layouts) = self.core_layouts(false, &[(6144, 25600)])? {
+            if layouts.iter().all(|layout| layout.codebook.is_fitq()) {
+                return fitq2_merged_scratch_layout(&layouts, rows as usize, step)?
+                    .packed_rotated_first_bytes();
+            }
+        }
+        Ok(self.scratch(rows, 6144, 25600)? as usize)
     }
 
     fn index_query(&self, rows: u64, step: Step) -> Result<Vec<u64>> {
@@ -650,7 +877,7 @@ impl<'a> NativePrograms<'a> {
             // Compression ratio two at sources 2, 8 and 14; one at 20.
             let sources = [2usize, 8, 14, 20].into_iter()
                 .filter(|&l| !placed || v41_attention_gpu(l) == rank).map(|l| l != 20).collect::<Vec<_>>();
-            producers.extend(self.compressor(r, u, &sources));
+            producers.extend(self.compressor(r, u, &sources, Step::Prefill)?);
             if window_batch { producers.extend(vec![window_batch_bytes(u)?; slots]); }
             add(&mut out, "cache producers", producers);
             // Index lane (query, source selection, reindex follower on source 20's GPU).
@@ -669,8 +896,9 @@ impl<'a> NativePrograms<'a> {
             let gates = [1usize, 14].iter().filter(|&&l| !placed || v41_attention_gpu(l) == rank).count();
             if gates > 0 {
                 add(&mut out, "engram rows", planes(r, &ENGRAM_ROWS).collect());
+                let engram_scratch = self.engram_gate_scratch(u, Step::Prefill)?;
                 add(&mut out, "engram gates", vec![crate::serving_capacity::v41_workspace::engram(
-                    u as usize, self.scratch(u, 6144, 25600)? as usize)?.bytes() as u64; gates]);
+                    u as usize, engram_scratch)?.bytes() as u64; gates]);
             }
             if rank == ranks - 1 { add(&mut out, "target taps", vec![r * 30720]); }
             // Only slot 0 runs its target head; slots 1.. only run encoder units and allocate no head buffers.
@@ -749,8 +977,8 @@ impl<'a> NativePrograms<'a> {
                 // the GPU's window layers keeps only its proposal and commit
                 // destinations until the accepted rows commit.
                 let mut producers = self.window(rows, rows, if ranks == 1 { 40 } else { 20 }, Step::Decode)?;
-                if rank == 0 { for _ in 0..3 { producers.extend(self.compressor(rows, rows, &[true])); } }
-                if rank == ranks - 1 { producers.extend(self.compressor(rows, rows, &[false])); }
+                if rank == 0 { for _ in 0..3 { producers.extend(self.compressor(rows, rows, &[true], Step::Decode)?); } }
+                if rank == ranks - 1 { producers.extend(self.compressor(rows, rows, &[false], Step::Decode)?); }
                 add(&mut out, "cache producers", producers);
                 if window_batch {
                     add(&mut out, "window batch table", vec![window_batch_bytes(rows)?]);
@@ -765,8 +993,9 @@ impl<'a> NativePrograms<'a> {
                     // Keep it distinct from gate scratch so admission can assert
                     // k * unit_rows exactly, without charging the upload twice.
                     add(&mut out, "engram rows", planes(rows, &ENGRAM_ROWS).collect());
+                    let engram_scratch = self.engram_gate_scratch(rows, Step::Decode)?;
                     add(&mut out, "engram gates", vec![crate::serving_capacity::v41_workspace::engram(
-                        rows as usize, self.scratch(rows, 6144, 25600)? as usize)?.bytes() as u64; 2]);
+                        rows as usize, engram_scratch)?.bytes() as u64; 2]);
                 }
                 if rank == ranks - 1 { add(&mut out, "target taps", vec![rows * 30720]); }
                 add(&mut out, "target head", self.head(ranks, rank, head_mode, rows)?);

@@ -322,6 +322,19 @@ impl Census<'_> {
     }
 }
 
+/// Labels the prefix copy engine in startup `allocation_census`: a vault-only engine retained
+/// while the host prefix `SlabPool` is disabled (`cache.host_config().is_none()`) must not be
+/// mislabeled as an active `"host_cache"` prefix tier (R2.1 §4 external caller audit).
+pub(crate) fn host_engine_census_label<E: cuteafd_hostcache::copy::CopyEngine, M: Clone + Default>(
+    cache: &cuteafd_engine::prefix::PrefixCache<E, M>,
+) -> &'static str {
+    if cache.host_config().is_some() {
+        "host_cache"
+    } else {
+        "remote_arena_vault"
+    }
+}
+
 impl GlmEngine<'_> {
     /// Passive startup snapshot of the retained serving roots. This does not
     /// establish observed lifetimes or replace measured runtime/RSS deltas.
@@ -347,7 +360,7 @@ impl GlmEngine<'_> {
             Lifetime { first: Phase::Warmup, last: Phase::Growth }, Category::Workspace, "serving owners");
         selector.allocation_receipts(&mut inventory, "selector")?;
         if let Some(copy) = cache.host_engine() {
-            copy.allocation_receipts(&mut inventory, "host_cache")?;
+            copy.allocation_receipts(&mut inventory, host_engine_census_label(cache))?;
         }
         if let Some(skip) = &self.skip { skip.allocation_receipts(&mut inventory, "skip_intake")?; }
         census.owners(inventory.receipts);

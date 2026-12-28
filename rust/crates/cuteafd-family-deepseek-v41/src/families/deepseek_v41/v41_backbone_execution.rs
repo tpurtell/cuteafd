@@ -356,11 +356,11 @@ impl<'a> ProducerStorage<'a> {
     pub fn new_for(weights: &CacheProducerWeights<'a>, rows: usize, unit: usize) -> Result<Self> {
         ensure!(weights.placement.is_none() && weights.windows.len() == 40,
             "unplaced producer storage requires 40 unplaced window weights");
-        let library = weights.library;
+        let source_refs: Vec<&CompressorWeights<'a>> = weights.sources.iter().map(|s| s.get()).collect();
         Ok(Self {
             windows: weights.windows[0].build_storage(rows, unit, &(0..40).collect::<Vec<_>>(), Step::Prefill)?,
-            sources: vec![crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
-                library, rows, unit, &SOURCES)?; SOURCES.len()],
+            sources: vec![crate::families::deepseek_v41::v41_compressor::CompressorStorage::new_for(
+                &source_refs, rows, unit, &SOURCES, Step::Prefill)?; SOURCES.len()],
             batch_rows: unit,
         })
     }
@@ -569,9 +569,9 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
         ensure!(weights.placement.is_none() && weights.windows.len() == 40,
             "cache producer workspace requires 40 unplaced window weights");
         let mut total = weights.windows[0].storage_bytes(capacity as usize, capacity, 40, Step::Decode)?;
-        for layer in SOURCES {
+        for source in &weights.sources {
             total = total
-                .checked_add(CompressorWave::device_bytes(layer, capacity as usize)?)
+                .checked_add(source.wave_bytes(capacity as usize)?)
                 .context("source workspace budget overflow")?;
         }
         if Self::window_batch_enabled() {
@@ -593,8 +593,20 @@ impl<'w, 'a> BackboneExecution<'w, 'a> {
         // A private pass: its layers share scratch and one producer stream.
         let windows = weights.windows[0].build_storage(
             capacity as usize, capacity as usize, &(0..40).collect::<Vec<_>>(), Step::Decode)?;
-        let sources = SOURCES.iter().map(|&layer| crate::families::deepseek_v41::v41_compressor::CompressorStorage::new(
-            weights.library, capacity as usize, capacity as usize, &[layer])).collect::<Result<Vec<_>>>()?;
+        let sources = weights
+            .sources
+            .iter()
+            .zip(SOURCES)
+            .map(|(source, layer)| {
+                crate::families::deepseek_v41::v41_compressor::CompressorStorage::new_for(
+                    &[source.get()],
+                    capacity as usize,
+                    capacity as usize,
+                    &[layer],
+                    Step::Decode,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
         Self::on_storage(weights, ProducerStorage { windows, sources, batch_rows: capacity as usize })
     }
     /// Bytes of one prefill slot set's producer storage on one RTX

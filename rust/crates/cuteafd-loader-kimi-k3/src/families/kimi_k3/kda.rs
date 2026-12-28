@@ -142,6 +142,11 @@ mod tests {
                 assert_eq!(context.ranks[1].persistent_unit_bytes, page / 2);
                 let k1 = cache_geometry_for_ranks(&cfg, &[layers, layers], MlaKvLayout::Fp8, true).unwrap();
                 let mark = (layers * 65536) as u64;
+                let budget = crate::placement::families::kimi::prefix_budget_geometry(&cfg, 2,
+                    cuteafd_loader_placement::placement::AttentionPlacement::Context, format, None).unwrap();
+                let plain = k1.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>();
+                assert_eq!(budget.mark_bytes, plain + 2 * mark);
+                assert_eq!(cuteafd_core::prefix::mark_slots_with_host(1, 20, budget.mark_bytes, 2 * plain, false), 1);
                 for rank in 0..2 {
                     assert_eq!(context.ranks[rank].retained_mark_bytes, k1.ranks[rank].retained_mark_bytes + mark);
                     assert_eq!(context.ranks[rank].active_state_per_sequence_bytes, k1.ranks[rank].active_state_per_sequence_bytes + mark);

@@ -1567,6 +1567,54 @@ VmFlags: rd wr mr mw me ac sd hg\n",
     }
 
     #[test]
+    fn an_attached_port_budget_closes_on_an_unproven_drain_and_gets_its_credits_back_on_a_proven_one() {
+        use crate::remote_arena::port_budget::{Class, Limits, PortBudget};
+
+        for proven in [true, false] {
+            let mut backend = MockRemoteArenaBackend::new(2, 16, 4096, 4096);
+            backend.auto_execute_on_post = false;
+            if !proven {
+                backend.push_fault(MockFault::FailDrainQp { qp_idx: 0 });
+            }
+            let rkey = backend.remote_rkey();
+            let trace = Arc::clone(&backend.trace);
+            let mut engine = RemoteArenaEngine::with_failure_sink(
+                backend,
+                EngineConfig::default(),
+                test_sink(trace),
+            )
+            .unwrap();
+            assert!(engine.port_budget().is_none());
+            let budget = PortBudget::new(Limits::IDLE);
+            engine.attach_port_budget(Arc::clone(&budget)).unwrap();
+            let credit = engine
+                .port_budget()
+                .unwrap()
+                .try_read(Class::Pull, 0, 0, 256)
+                .unwrap();
+            engine
+                .submit(
+                    RemoteArenaOpcode::Read,
+                    vec![TransferOp {
+                        local_region: 0,
+                        local_offset: 0,
+                        remote_offset: 0,
+                        rkey,
+                        bytes: 256,
+                    }],
+                    Some(Box::new(credit)),
+                )
+                .unwrap();
+            let _ = engine.fail_and_drain("port budget drain test");
+            assert_eq!(budget.closed(), !proven);
+            assert_eq!(budget.drain(0), proven, "the read keeps its card");
+            budget.resume(0);
+            // The other card and a higher class get a read only when the drain was proven.
+            assert_eq!(budget.try_read(Class::Miss, 1, 1, 4096).is_some(), proven);
+        }
+    }
+
+    #[test]
     fn transfers_map_does_not_leak_across_barrier_dropped_ids_and_failed_transfers() {
         use crate::remote_arena::window::TransferId;
 
@@ -2135,6 +2183,38 @@ VmFlags: rd wr mr mw me ac sd hg\n",
                 assert!(line.contains(token), "missing {token:?} in {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_port_budget_attaches_only_to_engines_on_its_port() {
+        let dev = format!("mock-ra-budget-{}", std::process::id());
+        let engine = |port: u32| {
+            let mut backend = MockRemoteArenaBackend::new(1, 4, 65_536, 65_536);
+            backend.set_rdma_port(dev.clone(), port);
+            RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_| {})).unwrap()
+        };
+        let budget = crate::remote_arena::port_budget::PortBudget::for_port(&dev, 1);
+        assert_eq!(budget.port(), Some((dev.as_str(), 1)));
+        engine(1).attach_port_budget(Arc::clone(&budget)).unwrap();
+        let mut other = engine(2);
+        assert!(matches!(other.attach_port_budget(Arc::clone(&budget)), Err(RemoteArenaError::InvalidArgument(_))));
+        assert!(other.port_budget().is_none(), "another port's engine took the budget");
+    }
+
+    #[test]
+    fn a_port_budget_is_not_attached_while_transfers_are_pending() {
+        let mut backend = MockRemoteArenaBackend::new(1, 4, 65_536, 65_536);
+        backend.auto_execute_on_post = false;
+        let mut engine = RemoteArenaEngine::with_failure_sink(backend, EngineConfig::default(), Arc::new(|_| {})).unwrap();
+        let op = TransferOp { local_region: 0, local_offset: 0, remote_offset: 0, rkey: 1, bytes: 256 };
+        engine.submit(RemoteArenaOpcode::Read, vec![op], None).unwrap();
+        // The read out holds no credit: a budget attached now would not count it.
+        let budget = crate::remote_arena::port_budget::PortBudget::new(crate::remote_arena::port_budget::Limits::IDLE);
+        assert!(matches!(engine.attach_port_budget(Arc::clone(&budget)), Err(RemoteArenaError::InvalidArgument(_))));
+        assert!(engine.port_budget().is_none());
+        for qp in 0..engine.backend().num_qps() { engine.backend_mut().complete_qp(qp, false); }
+        engine.poll_once().unwrap();
+        engine.attach_port_budget(budget).unwrap();
     }
 
     #[test]

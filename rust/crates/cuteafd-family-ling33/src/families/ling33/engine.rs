@@ -606,7 +606,8 @@ impl<'a> Engine<'a> {
                     _ => buffer(Buf::Half)?,
                 };
                 let values = rows * self.cfg.hidden;
-                halves.push(n, turn, own.ptr, values * 2)?;
+                let own = view(own, 0, values * 2)?;
+                halves.push(n, turn, own.ptr, own.bytes)?;
                 halves.wait(n, turn)?;
                 let received = halves.recv_buffer(n, turn)?;
                 let parts = if n == 0 { [own, received] } else { [received, own] };

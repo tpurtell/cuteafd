@@ -9,8 +9,9 @@ use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGe
 use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
 use cuteafd_loader_io::formats::fitq2::slots::SlotPrograms;
 use cuteafd_loader_placement::formats::fitq2::{ExpertTileOrder, RoutedLayerStaging};
+use cuteafd_loader_placement::placement::Onboard;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
-use cuteafd_loader_placement::plan::fitq_decode::{Decode, NoInt8, RoutedPrograms};
+use cuteafd_loader_placement::plan::fitq_decode::{self, Decode, NoInt8, RoutedPrograms};
 use cuteafd_loader_placement::plan::fitq_prefill::{self, Policy, Request};
 use cuteafd_loader_placement::serving_capacity::{
     exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
@@ -65,8 +66,7 @@ pub struct RoutedBank {
     /// [`Self::spark_workspace`] bounds what they allocate.
     pub sparks_installed: bool,
     /// Why the Sparks' layouts of this build can't decode in INT8 where the cards do: an INT8 decode program is missing
-    /// or broken. Only the placement decides whether the Sparks hold experts at all, so [`Self::check_spark_layers`]
-    /// refuses after it.
+    /// or broken.
     pub spark_decode_refusal: Option<String>,
 }
 
@@ -78,6 +78,7 @@ impl RoutedBank {
         ensure!(sparks == 0 || SPARK_WORLDS.contains(&sparks),
             "Hy4-flash FITQ 2.0 experts run on {SPARK_WORLDS:?} Sparks, not on {sparks}");
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
+        let prefill = eligible_prefill(view, decode_rows, launch.prefill)?;
         Decode { core: Policy::Exact, routed: launch.decode }.check_routed_rows(decode_rows)?;
         if launch.decode == Policy::Int8 { check_decode_blocks(view)?; }
         fitq_prefill::check_spark_replies(launch.prefill, Some(Exl3Codebook::FitqF32), sparks > 0, launch.prefill_reply)?;
@@ -89,7 +90,6 @@ impl RoutedBank {
         let sparks_installed = pkg_root_has_spark_layouts(&package, sparks)?;
         let spark_dirs = || (0..sparks).map(|rank| package.join(spark_layout(sparks, rank)));
 
-        let prefill = eligible_prefill(view, decode_rows, launch.prefill)?;
         let card_dir = package.join(card_layout(cards));
         ensure!(card_dir.is_dir(), "this build has no expert programs for {cards} cards: {} is missing", card_dir.display());
         for dir in spark_dirs().filter(|_| sparks_installed) {
@@ -140,6 +140,20 @@ impl RoutedBank {
     fn check_spark_decode(&self, order: &mut TileOrder) -> Result<()> {
         (0..self.sparks).try_for_each(|rank| layout(self.routed, self.sparks, true)
             .check_int8_decode(&self.spark_dir(rank), self.rows, self.spark_programs(), order))
+    }
+
+    /// The solver spends spare memory on KV first. Exclude an unusable Spark suffix before that choice,
+    /// without moving any layer explicitly pinned to the Sparks.
+    pub fn cards_only_reason(&self, onboard: Onboard, routed: usize) -> Result<Option<String>> {
+        let Some(why) = &self.spark_decode_refusal else { return Ok(None) };
+        if let Onboard::Layers(count) = onboard {
+            self.check_spark_layers(routed.saturating_sub(count))?;
+            return Ok(None);
+        }
+        let reason = format!("every expert layer has to go on the cards because this build has only some of the INT8 \
+            decode programs for the Sparks: {why}. Rebuild the Sparks' package {} with hy4f in CUTEAFD_FITQ_A8_DECODE \
+            or decode the experts at 16 bits with {}=core:int8,rtx:exact", package_name(self.routed), fitq_decode::KEY);
+        Ok(Some(reason))
     }
 
     /// Refuses a placement with expert `layers` on Sparks whose layouts lack an INT8 decode program. The cards alone run
@@ -257,12 +271,18 @@ fn int8_decode_capacities(programs: RoutedPrograms, rows: usize) -> Result<Vec<u
 }
 
 fn eligible_prefill(view: &CheckpointView, decode_rows: usize, requested: Request) -> Result<Request> {
-    let prefill = requested.for_decode_rows(decode_rows.try_into()?)?;
+    use crate::placement::families::hy4_flash::WIDE_DECODE_ROWS;
+
+    // Decode and prefill share a program per capacity. A wider split-K export would
+    // also need to keep decode out of the INT8 prefill programs above m128.
+    const _: () = assert!(WIDE_DECODE_ROWS <= fitq_prefill::ROUTED_DECODE_ROWS);
+    ensure!(decode_rows <= WIDE_DECODE_ROWS as usize,
+        "Hy4-flash DECODE_ROWS={decode_rows} exceeds the split-K decode export limit of {WIDE_DECODE_ROWS} rows");
     if let Err(why) = view.fitq2().context("not a FITQ 2.0 package")?.a8.require_a8() {
-        ensure!(prefill.routed() != Request::Int8, "{}={requested} refused: {why:#}", fitq_prefill::KEY);
+        ensure!(requested.routed() != Request::Int8, "{}={requested} refused: {why:#}", fitq_prefill::KEY);
         return Ok(Request::Exact);
     }
-    Ok(prefill)
+    Ok(requested)
 }
 
 /// INT8 decode quantizes activations per (row, 128 columns), in the dense core and in the experts, so a package made for

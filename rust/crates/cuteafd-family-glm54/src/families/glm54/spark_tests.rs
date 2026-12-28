@@ -122,7 +122,9 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
             assert!(err.to_string().contains("disagrees with wave"), "{err:#}");
         }
 
-        let peer_shared = (gpus == 2).then(|| engine.buffer(1, 0, Buf::Shared)).transpose()?;
+        let peer_shared = if gpus == 2 {
+            (0..=WAVES).map(|wave| engine.buffer(1, wave, Buf::Shared)).collect::<Result<Vec<_>>>()?
+        } else { Vec::new() };
         let decode_wire = engine.buffer(0, 0, Buf::Wire)?;
         let slot_wires = [engine.buffer(0, 1, Buf::Wire)?, engine.buffer(0, 2, Buf::Wire)?];
         let decode_sentinel = vec![0x66u8; decode_wire.bytes];
@@ -177,6 +179,7 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
                 Ok(backend.placement(pages, slot as i32))
             };
 
+            let before = fixture.peer_operations(&library)?.len();
             // 1) Multi-unit prefill across 2 slots: 256 (>=1 MiB slot 0) + 256 (>=1 MiB slot 1) + 64 (<1 MiB slot 0).
             let mut req0 = alloc(&mut pool, 0, 700)?;
             let prompt = vec![9u32; 576];
@@ -209,17 +212,19 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
             let packed = backend.host().test_exchange.as_ref().unwrap().take_captured();
 
             // 3) Decode steps (1 row and 5 rows): ALWAYS host-staged.
-            let before = fixture.peer_operations(&library)?.len();
             backend.score_device(&mut [(&mut req0, &[7])], &pool)?;
             backend.score_device(&mut [(&mut req0, &[8, 9][..]), (&mut p1, &[5, 6, 7][..])], &pool)?;
             let decode = backend.host().test_exchange.as_ref().unwrap().take_captured();
-            if let Some(shared) = peer_shared {
-                // The looped layers use their physical placement on both visits. Only remote
-                // joins push GPU 1's shared buffer, and they exchange exactly the live rows.
+            if gpus == 2 {
+                // GPU 1 pushes Shared once per remote logical layer. Wave 0 is decode,
+                // wave 1 also gets the short tail and the packed unit. Ignore zero-byte signals.
                 let pushes = fixture.peer_operations(&library)?;
-                let bytes = pushes[before..].iter().filter(|op| op.bytes > 0 && op.src == shared.ptr as usize).map(|op| op.bytes).collect::<Vec<_>>();
-                let expected = [1usize, 5].into_iter().flat_map(|rows| std::iter::repeat_n(rows * cfg.hidden * 2, remote_logical_layers.len()));
-                assert_eq!(bytes, expected.collect::<Vec<_>>());
+                let rows_by_wave: [&[usize]; 3] = [&[1, 5], &[PREFILL_ROWS, 64, 200], &[PREFILL_ROWS]];
+                for (wave, shared) in peer_shared.iter().enumerate() {
+                    let bytes = pushes[before..].iter().filter(|op| op.bytes > 0 && op.src == shared.ptr as usize).map(|op| op.bytes).collect::<Vec<_>>();
+                    let expected = rows_by_wave[wave].iter().flat_map(|&rows| std::iter::repeat_n(rows * cfg.hidden * 2, remote_logical_layers.len()));
+                    assert_eq!(bytes, expected.collect::<Vec<_>>(), "wave {wave}, sends_device={sends_device}");
+                }
             }
 
             backend.host().test_exchange = None;

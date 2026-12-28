@@ -908,6 +908,7 @@ pub const EVERY_FORM: Forms = Forms {
     int8row_embedding: true,
     input_rotated_head: true,
     mapped_tables: false,
+    native_fq6_vision: false,
     unused: Some("vit."),
     decoded: &[],
 };

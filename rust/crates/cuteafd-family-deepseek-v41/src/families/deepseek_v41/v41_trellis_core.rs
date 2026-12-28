@@ -30,21 +30,23 @@ pub const WO_A_SLICE_OUT: usize = 1024;
 /// Default installed union manifest path matching the other CuteAFD families.
 const INSTALLED_MANIFEST: &str = "/opt/cuteafd/share/PROGRAMS.json";
 
-/// Whether `catalog` stores dense projection `stem` as an EXL3 trellis module.
+/// Whether `catalog` stores dense projection `stem` as an EXL3 or FITQ 2.0 dense trellis module.
 pub fn has_module(catalog: &OfficialV41Catalog, stem: &str) -> bool {
     catalog.tensor(&format!("{stem}.trellis")).is_ok()
+        || catalog.fitq2().is_some_and(|fitq2| fitq2.dense.contains_key(stem))
 }
 
-/// Whether `catalog` stores grouped `attn.wo_a` as 8 independent EXL3 slices
+/// Whether `catalog` stores grouped `attn.wo_a` as 8 independent EXL3/FITQ 2.0 slices
 /// (`{prefix}.slice.0..7`).
 pub fn has_grouped_wo_a(catalog: &OfficialV41Catalog, prefix: &str) -> bool {
     has_module(catalog, &format!("{prefix}.slice.0"))
 }
 
-/// Whether `catalog` uses EXL3 dense trellis weights for any backbone core,
+/// Whether `catalog` uses EXL3 or FITQ 2.0 dense trellis weights for any backbone core,
 /// head, or MTP dense projection.
 pub fn has_exl3_core(catalog: &OfficialV41Catalog) -> bool {
-    has_module(catalog, "layers.0.attn.wq_a")
+    catalog.fitq2().is_some()
+        || has_module(catalog, "layers.0.attn.wq_a")
         || has_module(catalog, "head")
         || has_module(catalog, "mtp.0.main_proj")
 }
@@ -112,12 +114,15 @@ pub fn open_programs_if_exl3<'a>(
     Ok(Some(open_programs(library)?))
 }
 
-/// Inspect the EXL3 module header metadata for `stem` inside `catalog`.
+/// Inspect the EXL3 or FITQ 2.0 dense module metadata for `stem` inside `catalog`.
 pub fn projection_from_catalog(
     catalog: &OfficialV41Catalog,
     stem: &str,
     split: CoreSplit,
 ) -> Result<CoreProjection> {
+    if let Some(proj) = catalog.exl3_core().get(stem).filter(|proj| proj.codebook.is_fitq()) {
+        return Ok(CoreProjection { split, ..proj.clone() });
+    }
     let mut members = BTreeMap::new();
     for suffix in ["trellis", "suh", "svh", "mul1", "mcg", "fitq", "fitq_srow"] {
         let name = format!("{stem}.{suffix}");
@@ -181,9 +186,11 @@ pub fn module_bytes_from_catalog(
     Ok(layout_from_catalog(catalog, stem, split, rank, ranks)?.bytes)
 }
 
-/// Total device bytes across all 8 `attn.wo_a.slice.{0..7}` EXL3 modules and the tables of their addresses.
+/// Total device bytes across all 8 `attn.wo_a.slice.{0..7}` EXL3/FITQ 2.0 modules (plus the
+/// MUL1 address tables when `catalog` is EXL3; FITQ 2.0 launches each slice via `dense_trellis_k6`
+/// directly and allocates no address table).
 pub fn grouped_wo_a_bytes(catalog: &OfficialV41Catalog, prefix: &str) -> Result<usize> {
-    let mut total = weight_layout::WO_A_TABLE_BYTES;
+    let mut total = if catalog.fitq2().is_some() { 0 } else { weight_layout::WO_A_TABLE_BYTES };
     for slice in 0..WO_A_SLICES {
         let stem = format!("{prefix}.slice.{slice}");
         let layout = layout_from_catalog(catalog, &stem, CoreSplit::Whole, 0, 1)?;
@@ -227,6 +234,247 @@ fn module_checkpoint(catalog: &OfficialV41Catalog, layout: &CoreWeightLayout) ->
         tensors,
         missing_shards: Vec::new(),
         shard_bytes: 0,
+    })
+}
+
+/// Record one standalone FITQ 2.0 dense projection into `arena` (or standalone allocation)
+/// over `dense`, sharing the exact mount and SparkNest coordinator-push path.
+pub fn record_fitq2_dense_projection<'a>(
+    device: Device<'a>,
+    snapshot: &Path,
+    staged: &cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging,
+    dense: &DenseLoad<'a>,
+    stream: *mut c_void,
+    mut allocate: impl FnMut(&str, usize) -> Result<crate::shared::memory::device::Allocation<'a>>,
+) -> Result<CoreWeights<'a>> {
+    use crate::shared::experts::rtx::dense::{Job, Operand, Rect, Step, TRANSFORM_BYTES};
+    use cuteafd_loader_io::formats::exl3_storage::Exl3Codebook;
+
+    let layout = staged.core_weight_layout();
+    staged.validate_against_core_layout(&layout)?;
+    let [global_n, global_k] = staged.global_shape;
+    let [local_n, local_k] = staged.local_shape;
+    let tbytes = staged.tile_bytes;
+    let is_plain8 = staged.marker == 8;
+
+    let payload = allocate(&format!("{}.trellis", staged.stem), staged.payload_bytes)?;
+    let suh = allocate(&format!("{}.suh", staged.stem), staged.input_signs_bytes)?;
+    let svh = allocate(&format!("{}.svh", staged.stem), staged.output_signs_bytes)?;
+
+    match staged.side {
+        TrellisSide::Output => {
+            let one_n128_bytes = (128usize / 16)
+                .checked_mul(local_k / 16)
+                .and_then(|t| t.checked_mul(tbytes))
+                .context("FITQ 2.0 dense output N128 block overflow")?;
+            let per_n128 = (TRANSFORM_BYTES / one_n128_bytes).max(1);
+            let mut band_offset = 0usize;
+            for band in &staged.output_bands {
+                ensure!(
+                    !band.is_empty() && band.start % 128 == 0 && band.end % 128 == 0 && band.end <= global_n,
+                    "{}: invalid FITQ 2.0 output band {band:?}",
+                    staged.stem
+                );
+                let band_n128 = band.len() / 128;
+                for nb0 in (0..band_n128).step_by(per_n128) {
+                    let chunk_n128 = per_n128.min(band_n128 - nb0);
+                    let chunk_n = chunk_n128 * 128;
+                    let chunk_bytes = chunk_n128 * one_n128_bytes;
+                    let row_start = band.start + nb0 * 128;
+                    let row_end = row_start + chunk_n;
+                    let rect = if is_plain8 {
+                        Rect::from_fitq2_part(
+                            snapshot,
+                            &staged.weights_part,
+                            global_k,
+                            row_start..row_end,
+                            staged.input_range.clone(),
+                        )?
+                    } else {
+                        Rect::from_fitq2_part(
+                            snapshot,
+                            &staged.weights_part,
+                            (global_n / 16) * tbytes,
+                            (staged.input_range.start / 16)..(staged.input_range.end / 16),
+                            (row_start / 16 * tbytes)..(row_end / 16 * tbytes),
+                        )?
+                    };
+                    let dst = crate::shared::prefix::view(
+                        payload.buffer,
+                        band_offset + nb0 * one_n128_bytes,
+                        chunk_bytes,
+                    )?;
+                    dense.step(
+                        Step {
+                            device: device.id,
+                            rects: vec![rect],
+                            jobs: vec![Job::Fitq2DenseTiles {
+                                marker: staged.marker,
+                                side: TrellisSide::Output,
+                                rows: chunk_n,
+                                cols: local_k,
+                                dst,
+                            }],
+                        },
+                        stream,
+                    )?;
+                }
+                band_offset += band_n128 * one_n128_bytes;
+            }
+            ensure!(
+                band_offset == staged.tiles_bytes,
+                "{}: FITQ 2.0 output tiles offset {band_offset} != {}",
+                staged.stem,
+                staged.tiles_bytes
+            );
+        }
+        TrellisSide::Input => {
+            ensure!(
+                staged.output_bands.len() == 1
+                    && staged.output_bands[0] == (0..local_n)
+                    && local_n == global_n,
+                "{}: FITQ 2.0 input-split requires full output span 0..{global_n}",
+                staged.stem
+            );
+            let one_k128_bytes = (local_n / 16)
+                .checked_mul(128 / 16)
+                .and_then(|t| t.checked_mul(tbytes))
+                .context("FITQ 2.0 dense input K128 block overflow")?;
+            let local_k128 = local_k / 128;
+            let per_k128 = (TRANSFORM_BYTES / one_k128_bytes).max(1);
+            for kb0 in (0..local_k128).step_by(per_k128) {
+                let chunk_k128 = per_k128.min(local_k128 - kb0);
+                let chunk_k = chunk_k128 * 128;
+                let chunk_bytes = chunk_k128 * one_k128_bytes;
+                let col_start = staged.input_range.start + kb0 * 128;
+                let col_end = col_start + chunk_k;
+                let rect = if is_plain8 {
+                    Rect::from_fitq2_part(
+                        snapshot,
+                        &staged.weights_part,
+                        global_k,
+                        0..local_n,
+                        col_start..col_end,
+                    )?
+                } else {
+                    Rect::from_fitq2_part(
+                        snapshot,
+                        &staged.weights_part,
+                        (global_n / 16) * tbytes,
+                        (col_start / 16)..(col_end / 16),
+                        0..(local_n / 16 * tbytes),
+                    )?
+                };
+                let dst = crate::shared::prefix::view(
+                    payload.buffer,
+                    kb0 * one_k128_bytes,
+                    chunk_bytes,
+                )?;
+                dense.step(
+                    Step {
+                        device: device.id,
+                        rects: vec![rect],
+                        jobs: vec![Job::Fitq2DenseTiles {
+                            marker: staged.marker,
+                            side: TrellisSide::Input,
+                            rows: local_n,
+                            cols: chunk_k,
+                            dst,
+                        }],
+                    },
+                    stream,
+                )?;
+            }
+        }
+    }
+
+    // Trailing FP32 row scales `s_row` follow tiles directly in the payload owner.
+    let mut srow_lands = Vec::with_capacity(staged.output_bands.len());
+    let mut srow_bytes = 0usize;
+    for band in &staged.output_bands {
+        let rect = Rect::from_fitq2_part(
+            snapshot,
+            &staged.s_row_part,
+            global_n * 4,
+            0..1,
+            (band.start * 4)..(band.end * 4),
+        )?;
+        let len = rect.bytes();
+        srow_lands.push((rect, srow_bytes));
+        srow_bytes += len;
+    }
+    ensure!(
+        srow_bytes == staged.row_scales_bytes
+            && staged.tiles_bytes + srow_bytes == payload.buffer.bytes,
+        "{}: FITQ 2.0 s_row extent mismatch",
+        staged.stem
+    );
+    let tail = crate::shared::prefix::view(payload.buffer, staged.tiles_bytes, srow_bytes)?;
+    dense.operand(Operand {
+        device: device.id,
+        buffer: tail,
+        lands: srow_lands,
+        bytes: srow_bytes,
+    })?;
+
+    // Unpack 1-bit input signs to F16 `suh`.
+    let in_len = usize::try_from(staged.in_signs_part.byte_length)?;
+    let in_rect = Rect::from_fitq2_part(snapshot, &staged.in_signs_part, in_len, 0..1, 0..in_len)?;
+    dense.step(
+        Step {
+            device: device.id,
+            rects: vec![in_rect],
+            jobs: vec![Job::Fitq2SignsF16 {
+                range: staged.input_range.clone(),
+                total: global_k,
+                dst: suh.buffer,
+            }],
+        },
+        stream,
+    )?;
+
+    // Unpack 1-bit output signs to F16 `svh` across all output bands in one step.
+    let out_len = usize::try_from(staged.out_signs_part.byte_length)?;
+    let out_rect = Rect::from_fitq2_part(snapshot, &staged.out_signs_part, out_len, 0..1, 0..out_len)?;
+    let mut svh_jobs = Vec::with_capacity(staged.output_bands.len());
+    let mut svh_offset = 0usize;
+    for band in &staged.output_bands {
+        let len = band.len() * 2;
+        let dst = crate::shared::prefix::view(svh.buffer, svh_offset, len)?;
+        svh_jobs.push(Job::Fitq2SignsF16 {
+            range: band.clone(),
+            total: global_n,
+            dst,
+        });
+        svh_offset += len;
+    }
+    ensure!(
+        svh_offset == svh.buffer.bytes,
+        "{}: FITQ 2.0 svh extent mismatch",
+        staged.stem
+    );
+    dense.step(
+        Step {
+            device: device.id,
+            rects: vec![out_rect],
+            jobs: svh_jobs,
+        },
+        stream,
+    )?;
+
+    ensure!(
+        payload.buffer.bytes + suh.buffer.bytes + svh.buffer.bytes == staged.resident_bytes,
+        "{}: FITQ 2.0 dense shard differs from admitted bytes",
+        staged.stem
+    );
+    Ok(CoreWeights {
+        payload,
+        suh,
+        svh,
+        shape: staged.local_shape,
+        side: staged.side,
+        bits: staged.marker as usize,
+        codebook: Exl3Codebook::FitqF32,
     })
 }
 
@@ -274,6 +522,31 @@ impl<'a> ModuleLoader<'a> {
         tag: ArenaTag<cuteafd_core::memory_layout::arena_class::Immutable>,
     ) -> Result<CoreWeights<'a>> {
         let result = (|| {
+            if let Some(fitq2) = catalog.fitq2() {
+                let side = side_for_split(split, ranks);
+                let staged = if ranks == 1 && rank == 0 && side == TrellisSide::Output {
+                    fitq2
+                        .dense
+                        .get(stem)
+                        .cloned()
+                        .with_context(|| format!("missing V4.1 FITQ 2.0 dense projection {stem}"))?
+                } else {
+                    let manifest = catalog
+                        .fitq2_manifest()
+                        .context("V4.1 FITQ 2.0 TP2 dense load requires full catalog manifest")?;
+                    fitq2.dense_for_rank(manifest, stem, side, rank, ranks)?
+                };
+                return self.device.run(|| {
+                    record_fitq2_dense_projection(
+                        self.device,
+                        catalog.snapshot(),
+                        &staged,
+                        &self.dense,
+                        self.stream,
+                        |name, bytes| weight_allocation(self.device, arena, name, bytes, tag),
+                    )
+                });
+            }
             let layout = layout_from_catalog(catalog, stem, split, rank, ranks)?;
             let checkpoint = module_checkpoint(catalog, &layout)?;
             self.device.run(|| {
@@ -313,8 +586,18 @@ impl<'a> ModuleLoader<'a> {
             slices.push(weights);
         }
         let slices = slices.try_into().ok().context("expected eight EXL3 wo_a slices")?;
-        let wo_a = weight_allocation(self.device, arena, &weight_layout::wo_a_tables_name(prefix), weight_layout::WO_A_TABLE_BYTES, tag)
-            .and_then(|tables| WoAWeights::new(self.device, slices, tables));
+        let wo_a = if catalog.fitq2().is_some() {
+            WoAWeights::new_fitq2(self.device, slices)
+        } else {
+            weight_allocation(
+                self.device,
+                arena,
+                &weight_layout::wo_a_tables_name(prefix),
+                weight_layout::WO_A_TABLE_BYTES,
+                tag,
+            )
+            .and_then(|tables| WoAWeights::new(self.device, slices, tables))
+        };
         if wo_a.is_err() { let _ = self.drain_stream(); }
         wo_a
     }
@@ -423,10 +706,13 @@ pub fn weights_inventory(
     weights.svh.inventory(inventory, &format!("{stem}.svh"))
 }
 
-/// [`weights_inventory`] of the eight slices, and the tables of their addresses.
+/// [`weights_inventory`] of the eight slices, and the MUL1 address tables when present.
 pub fn wo_a_inventory(weights: &WoAWeights<'_>, stem: &str, inventory: &mut crate::shared::memory::receipts::Inventory<'_>) -> Result<()> {
     for (slice, weights) in weights.slices.iter().enumerate() { weights_inventory(weights, &format!("{stem}.slice.{slice}"), inventory)?; }
-    weights.tables().inventory(inventory, &weight_layout::wo_a_tables_name(stem))
+    if let Some(tables) = weights.tables() {
+        tables.inventory(inventory, &weight_layout::wo_a_tables_name(stem))?;
+    }
+    Ok(())
 }
 
 /// Resident weight buffers in decode read order for L2 prefetch.
@@ -439,16 +725,18 @@ pub fn weights_bytes(weights: &CoreWeights<'_>) -> usize {
     weights.payload.buffer.bytes + weights.suh.buffer.bytes + weights.svh.buffer.bytes
 }
 
-/// Verify two [`CoreWeights`] share the exact same geometry, side, width, codebook,
-/// and device (required before rebinding a cached projection wave).
+/// Verify two [`CoreWeights`] share the exact same geometry, side, codebook, and device
+/// (plus exact `bits` for MUL1; standalone FITQ 2.0 permits mixed dense bitwidths across layers
+/// over the same invariant `ProjectionScratch`).
 pub fn ensure_compatible_weights(a: &CoreWeights<'_>, b: &CoreWeights<'_>, label: &str) -> Result<()> {
+    let bits_ok = (a.codebook.is_fitq() && b.codebook.is_fitq()) || a.bits == b.bits;
     ensure!(
         a.shape == b.shape
             && a.side == b.side
-            && a.bits == b.bits
+            && bits_ok
             && a.codebook == b.codebook
             && a.payload.buffer.device_id == b.payload.buffer.device_id,
-        "{label}: rebound EXL3 trellis weights differ in geometry, width, codebook, or device"
+        "{label}: rebound dense trellis weights differ in geometry, width, codebook, or device"
     );
     Ok(())
 }

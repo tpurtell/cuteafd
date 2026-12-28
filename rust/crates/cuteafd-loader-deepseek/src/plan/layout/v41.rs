@@ -93,7 +93,11 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         .context("missing V4.1 native FP8 allocation manifest")?)?;
     let sms = options.coordinator_sms(0);
     let catalog = input.expert_catalog()?;
+    if catalog.fitq2().is_some() && dspark {
+        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::DSPARK_UNSUPPORTED);
+    }
     let exl3 = catalog.exl3().is_some();
+    let fitq2_core = catalog.fitq2().is_some();
     let spark_ranks = report.placement.spark_ranks();
     let launch = v41::launch_prefill(catalog, options.fitq_prefill, options.decode_rows, spark_ranks)?;
     let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark, options.decode_rows.into())?
@@ -225,10 +229,16 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
     let mut reserves = Vec::new();
-    if exl3 {
+    if exl3 || fitq2_core {
         let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
-        programs.require_trellis_programs(&serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing {}", manifest.display()))?)?;
+        let package: serde_json::Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", manifest.display()))?;
+        programs.require_trellis_programs(&package)?;
+        if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty())
+            && report.vision != cuteafd_loader_plan::plan::MediaMode::Off
+        {
+            v41::owners::require_fitq2_vision_programs(&package, 9216)?;
+        }
     }
     let mut cards = Vec::with_capacity(ranks);
     for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
@@ -251,10 +261,21 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     // Encoders are enumerated against the pre-solve hardware; the shared solve
     // keeps the first candidate whose whole placement fits every phase.
     let towers = v41_towers(report);
-    let (vision_weights, vision_scratch) = match towers.vision {
-        Ok(bytes) => bytes,
-        Err(_) if report.vision == cuteafd_loader_plan::plan::MediaMode::Off => (0, 0),
-        Err(reason) => anyhow::bail!("bundled vision tower unavailable: {reason}"),
+    let vision_arena = if report.vision == cuteafd_loader_plan::plan::MediaMode::Off {
+        None
+    } else if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty()) {
+        Some(v41::weight_layout::vision_layout_from_catalog(catalog)?)
+    } else {
+        match towers.vision {
+            Ok((weights, _)) if weights > 0 => Some(v41::weight_layout::vision_layout_from_catalog(catalog)?),
+            Ok(_) => None,
+            Err(reason) => anyhow::bail!("bundled vision tower unavailable: {reason}"),
+        }
+    };
+    let (vision_weights, vision_scratch) = if let Some(arena) = &vision_arena {
+        (u64::try_from(arena.payload_bytes())?, v41::resident::vision_scratch_bytes_for_catalog(catalog)?)
+    } else {
+        (0, 0)
     };
     let mut encoders = encoder_candidates(report, options, &devices[..ranks], &sparks,
         vision_weights, vision_scratch);
@@ -315,8 +336,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let blas = v41::owners::blas_owners(ranks,
         if mode.target() { cuteafd_loader_placement::placement::planner::serving::BlasHead::Native }
         else { options.bf16_target_head }, dspark)?;
-    let vision_arena = (vision_weights > 0).then(|| v41::weight_layout::vision_layout_from_headers(
-        checkpoint.tensors.iter().map(|tensor| &tensor.meta))).transpose()?;
     let vision_extent = vision_arena.as_ref().map_or(0, |layout| layout.bytes() as u64);
 
     let solve_v41 = |host_facts: &admission::HostFacts,
@@ -455,9 +474,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         let mut spark_vision_per_rank = vec![0u64; spark_ranks];
         let vision_spark_ranks = encoder.spark_ranks();
         if !vision_spark_ranks.is_empty() {
-            let vision_bytes = admission::v41_spark_vision_bytes_from_headers(
-                checkpoint.tensors.iter().map(|tensor| &tensor.meta),
-            )?;
+            let vision_bytes = admission::v41_spark_vision_bytes_from_catalog(catalog)?;
             debug_assert_eq!(vision_bytes, vision_extent.saturating_add(encoder.scratch));
             for rank in vision_spark_ranks {
                 if rank < spark_ranks {

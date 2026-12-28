@@ -6353,14 +6353,14 @@ fn v41_exl3_plans_name_the_packages_they_lack() {
     let stated = programs["families"]["dense_trellis_k6"].as_object_mut().unwrap().remove("v41_programs").unwrap();
     std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
     let text = refusal();
-    assert!(text.contains("dense_trellis_k6 package lacks V4.1 EXL3 programs: v41_h128_ingress_bf16, v41_mul1_decode_k3_s1_i1280_o32768_bf16")
+    assert!(text.contains("dense_trellis_k6 package lacks V4.1 dense programs: v41_h128_ingress_bf16, v41_mul1_decode_k3_s1_i1280_o32768_bf16")
         && !text.contains("_k4_"), "{text}");
     programs["families"]["dense_trellis_k6"]["v41_programs"] = stated;
     programs["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
         .retain(|policy| policy["input_features"] != 1280 || policy["output_features"] != 32768);
     std::fs::write(&manifest, serde_json::to_vec(&programs).unwrap()).unwrap();
     let text = refusal();
-    assert!(text.contains("dense_trellis_k6 package lacks V4.1 EXL3 programs: 1280x32768 K")
+    assert!(text.contains("dense_trellis_k6 package lacks V4.1 dense programs: 1280x32768 K")
         && text.contains("1280x32768 K5 mul1") && text.contains("1280x32768 K3 mul1") && !text.contains("5120x1280 K"), "{text}");
     for package in ["exl3-v41_dspark-k34-mul1", "exl3-v41-k2p53-mul1"] {
         std::fs::remove_dir_all(share.join("exl3").join(package)).unwrap();

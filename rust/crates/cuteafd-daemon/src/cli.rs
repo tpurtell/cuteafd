@@ -7,11 +7,8 @@ pub(crate) use crate::shared::cli::*;
 fn parse_plan_expert_swap_boundary(
     text: &str,
 ) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
-    let mode: cuteafd_core::expert_cache::ExpertSwapBoundary = text
-        .parse()
-        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())?;
-    mode.validate_step2().map_err(|err| err.to_string())?;
-    Ok(mode)
+    text.parse()
+        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())
 }
 
 pub(crate) fn resolve_tp2_dflash(command: &mut Commands, matches: &clap::ArgMatches) -> anyhow::Result<()> {
@@ -556,8 +553,10 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
-    /// Partial-layer expert cache swap boundary (`#1520` Step 2b): `off` (default) or `static`;
-    /// `on` is rejected until Step 3 online swapping lands; unknown values fail closed.
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3): `off` (default), `static`,
+    /// or `on` (GLM-5.3-Flash FITQ 2.0 1×RTX + Sparks only; `on` requires non-speculative decoding
+    /// until Step 4 residency-independent combine preserves strict `spec == decode` bitwise
+    /// invariance; other families and unknown values fail closed).
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_plan_expert_swap_boundary)]
     pub(crate) expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Removed whole-layer GPU1 placement flag.

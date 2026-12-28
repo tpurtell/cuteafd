@@ -346,13 +346,18 @@ pub(super) fn layout(
     }
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
 
-    if remote_world == 0 || !auto_onboard || explicit_waves.is_some_and(|w| w > 1) {
-        return layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks);
+    if remote_world == 0 || !auto_onboard {
+        return layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks, &mut false);
     }
 
     let original_report = report.clone();
     let original_options = opts.clone();
-    let remote_memory = layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks);
+    let mut cards_only = false;
+    let remote_memory = layout_for_experts(model, input, report, opts, remote_world, available_spark_ranks, &mut cards_only);
+    // Keep a requested multi-wave layout. If the Spark bank is unusable, try the same waves locally.
+    if !cards_only && explicit_waves.is_some_and(|w| w > 1) {
+        return remote_memory;
+    }
     let remote_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(report, &remote_memory);
     if !remote_fits
         && (cuteafd_loader_plan::plan::layout::has_invalid_spark_policy(&original_options, remote_world)
@@ -364,15 +369,20 @@ pub(super) fn layout(
     let refused = (!report.placement_supported).then(|| report.hints.last().map(|hint| hint.what.clone())).flatten();
     let mut local_report = original_report;
     let mut local_options = original_options;
-    let mut local_memory = layout_for_experts(model, input, &mut local_report, &mut local_options, 0, available_spark_ranks);
+    let mut local_memory = layout_for_experts(model, input, &mut local_report, &mut local_options, 0, available_spark_ranks, &mut false);
     let local_fits = cuteafd_loader_plan::plan::layout::layout_pass_fits(&local_report, &local_memory);
-    if (!remote_fits && local_fits)
+    if cards_only || (!remote_fits && local_fits)
         || (remote_fits
             && local_fits
             && cuteafd_loader_plan::plan::layout::prefer_local_over_remote(&local_report, report, true))
     {
         if let Some(why) = refused {
-            local_memory.notes.push(format!("all experts are on the cards, because the layout with Sparks is refused: {why}"));
+            if local_fits {
+                local_memory.notes.push(format!("all experts are on the cards, because the layout with Sparks is refused: {why}"));
+            } else {
+                // Retain the actual local solver failure alongside the missing program, including for pinned waves.
+                local_report.refuse_placement(why, "Use a build with the Spark programs, or provide enough GPU memory for all layers.");
+            }
         }
         *report = local_report;
         *opts = local_options;
@@ -391,6 +401,7 @@ fn layout_for_experts(
     opts: &mut LayoutOptions,
     ranks: usize,
     available_spark_ranks: usize,
+    cards_only: &mut bool,
 ) -> MemoryLayout {
     let cfg = &model.cfg;
     let gpus = opts.rtx_bytes.len();
@@ -487,6 +498,17 @@ fn layout_for_experts(
                 }));
             match opened {
                 Ok(launch) => {
+                    // Reject just the remote pass. The existing local pass re-resolves prefill and keeps Engram peers.
+                    let routed = model.routed().len();
+                    let onboard = opts.resolve_onboard(routed).unwrap_or(Onboard::Auto);
+                    let refusal = launch.bank.cards_only_reason(onboard, routed)
+                        .unwrap_or_else(|error| Some(format!("{error:#}")));
+                    if let Some(why) = refusal {
+                        *cards_only = true;
+                        report.refuse_placement(format!("Hy4-flash FITQ 2.0 package refused: {why}"),
+                            "Use a build with these programs (--manifest), or keep all experts on the cards.");
+                        return empty(notes);
+                    }
                     report.exl3_decode = Some(launch.decode.clone());
                     report.experts = Some(fitq2_experts(launch.bank.routed));
                     Some(launch)
@@ -676,11 +698,6 @@ fn layout_for_experts(
     };
     let placed = admitted.placement;
     let onboarded = placed.onboard_layers;
-    if let Some(Err(error)) = launch.as_ref().map(|launch| launch.bank.check_spark_layers(model.routed().len() - onboarded)) {
-        report.refuse_placement(format!("Hy4-flash FITQ 2.0 package refused: {error:#}"),
-            "Use a build with these programs (--manifest), or keep all experts on the cards.");
-        return empty(notes);
-    }
     if let (Some(launch), Some(inventory)) = (&launch, &mut report.fitq2) {
         match launch.accounting(&inputs.targets[0], onboarded) {
             Ok(accounting) => {

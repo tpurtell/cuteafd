@@ -118,7 +118,7 @@ mod tests {
         let mut placed_engram = crate::families::deepseek_v41::v41_engram::placement::PlacedEngram::new(
             &placed_engram_weights,
             16,
-            crate::families::deepseek_v41::v41_engram::placement::PlacedEngram::device_bytes(&lib, placement, 16)?,
+            crate::families::deepseek_v41::v41_engram::placement::PlacedEngram::device_bytes(&placed_engram_weights, 16)?,
         )?;
         let reference_engram_weights = devices[1].own(|| {
             crate::families::deepseek_v41::v41_engram::layer::EngramLayerWeights::load(

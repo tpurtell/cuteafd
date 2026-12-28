@@ -110,3 +110,192 @@ def test_export_leases_use_the_export_wait_knob():
     for owner in ("wip-rust", "wip-native"):
         line = next(line for line in lines if f'--owner "{owner}"' in line)
         assert '--wait "${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}"' in line, owner
+
+
+def test_every_wip_lease_request_passes_max_run():
+    """#1555: every WIP resource hold and resource exec call in wip.sh passes --max-run
+    so WIP builds qualify for bounded backfill into idle Spark/build gaps."""
+    lines = _logical_lines()
+
+    # 1. Confirm host leases live in wip.sh, not inside-container build-wip-artifacts.sh.
+    inner_script = (ROOT / "scripts/build/build-wip-artifacts.sh").read_text()
+    assert "resource hold" not in inner_script and "resource exec" not in inner_script
+
+    # 2. The single `resource hold` site (wip_build_resource_acquire) must pass --max-run and --stop-grace.
+    hold_indices = [i for i, line in enumerate(lines) if "resource hold" in line and not line.lstrip().startswith("#")]
+    assert len(hold_indices) == 1, hold_indices
+    hold_block = "\n".join(lines[hold_indices[0] : hold_indices[0] + 6])
+    assert '--max-run "$wip_seed_max_run_s"' in hold_block, hold_block
+    assert "--stop-grace 80" in hold_block, hold_block
+
+    # 3. Every `wip_lease_exec` / `local -a args=(... --locks ...)` request must pass --max-run.
+    exec_count = 0
+    for index, line in enumerate(lines):
+        if re.match(r"\s*(local -a args=\(|wip_lease_exec )", line) and "--locks" in line:
+            statement = " ".join(lines[index : index + 3])
+            assert "--max-run" in statement, statement
+            exec_count += 1
+    assert exec_count >= 5, f"expected >= 5 wip_lease_exec lock requests, found {exec_count}"
+
+    for owner in ("wip-rust", "wip-native"):
+        line = next(line for line in lines if f'--owner "{owner}"' in line)
+        assert '--max-run "$wip_build_max_run_s"' in line, owner
+
+
+def test_build_max_run_default_override_and_invalid_refusal(tmp_path):
+    """Build/seed max-run defaults cover inner 7200s timeouts (7500s exec, 9000s seed hold),
+    honor CUTEAFD_WIP_BUILD_MAX_RUN_S / CUTEAFD_WIP_SEED_MAX_RUN_S overrides, and fail closed on invalid values."""
+    helpers = WIP[WIP.index("wip_clock_pause() {"):WIP.index("wip_build_resource_acquire() {")]
+    base = (
+        "set -euo pipefail\n"
+        'release_die() { echo "$*" >&2; exit 2; }\n'
+        f"{helpers}\n"
+        'wip_validate_build_max_run\n'
+        'printf "%s %s\\n" "$wip_build_max_run_s" "$wip_seed_max_run_s"\n'
+    )
+    # Default (unset and empty) -> 7500 (single-step exec) and 9000 (whole-lifecycle seed hold)
+    for override in (None, ""):
+        env = minimal_env()
+        env.pop("CUTEAFD_WIP_BUILD_MAX_RUN_S", None)
+        env.pop("CUTEAFD_WIP_SEED_MAX_RUN_S", None)
+        if override is not None:
+            env["CUTEAFD_WIP_BUILD_MAX_RUN_S"] = override
+            env["CUTEAFD_WIP_SEED_MAX_RUN_S"] = override
+        res = subprocess.run(["bash", "-c", base], env=env, capture_output=True, text=True)
+        assert res.returncode == 0, res.stderr
+        assert res.stdout.strip() == "7500 9000"
+
+    # CUTEAFD_WIP_BUILD_MAX_RUN_S is decoupled from the seed hold (never shrinks 9000s seed default)
+    res = subprocess.run(
+        ["bash", "-c", base],
+        env={**minimal_env(), "CUTEAFD_WIP_BUILD_MAX_RUN_S": "3600"},
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout.strip() == "3600 9000"
+
+    # CUTEAFD_WIP_SEED_MAX_RUN_S is independently configurable without affecting coordinator exec default
+    res_seed = subprocess.run(
+        ["bash", "-c", base],
+        env={**minimal_env(), "CUTEAFD_WIP_SEED_MAX_RUN_S": "10800"},
+        capture_output=True,
+        text=True,
+    )
+    assert res_seed.returncode == 0, res_seed.stderr
+    assert res_seed.stdout.strip() == "7500 10800"
+
+    # Invalid values -> fail closed (exit 2) for both env vars
+    for var in ("CUTEAFD_WIP_BUILD_MAX_RUN_S", "CUTEAFD_WIP_SEED_MAX_RUN_S"):
+        for bad in ("0", "-1", "-5400", "90m", "5400s", "5400.5", "05400", "abc", " 5400"):
+            res = subprocess.run(
+                ["bash", "-c", base],
+                env={**minimal_env(), var: bad},
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 2, (var, bad, res.returncode, res.stdout, res.stderr)
+            assert f"{var} must be positive integer seconds" in res.stderr, (var, bad, res.stderr)
+
+    # Startup validation in wip.sh itself also refuses invalid values before any Docker/SSH work.
+    for var in ("CUTEAFD_WIP_BUILD_MAX_RUN_S", "CUTEAFD_WIP_SEED_MAX_RUN_S"):
+        res_cli = subprocess.run(
+            ["bash", str(ROOT / "wip.sh"), "--wip-supervised", "--dry-run"],
+            env={**minimal_env(), var: "90m"},
+            capture_output=True,
+            text=True,
+        )
+        assert res_cli.returncode == 2, (var, res_cli.returncode, res_cli.stdout, res_cli.stderr)
+        assert f"{var} must be positive integer seconds" in res_cli.stderr
+
+
+def test_coordinator_build_phases_pass_max_run_and_report_124_without_retry(tmp_path):
+    """build_coordinator passes --max-run to wip-rust and wip-native, does not retry exit 124 on rust,
+    and reports a clear --max-run overrun error on both phases."""
+    helpers = WIP[WIP.index("wip_clock_pause() {"):WIP.index("wip_build_resource_acquire() {")]
+    build_coord = subprocess.run(
+        ["awk", "/^build_coordinator\\(\\) \\{/,/^}/", str(ROOT / "wip.sh")],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    stub_bin = tmp_path / "bin"
+    stub_bin.mkdir()
+    ps_log = tmp_path / "ps.calls"
+    (stub_bin / "peerswarm").write_text(
+        r'''#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$PS_LOG"
+exit "${STUB_PS_EXIT:-0}"
+''',
+        encoding="utf-8",
+    )
+    (stub_bin / "peerswarm").chmod(0o755)
+    (stub_bin / "docker").write_text(
+        r'''#!/usr/bin/env bash
+case "$1" in
+  image) echo sha256:0000 ;;
+  inspect) echo 103079215104 ;;
+  exec) exit 0 ;;
+esac
+''',
+        encoding="utf-8",
+    )
+    (stub_bin / "docker").chmod(0o755)
+
+    def _run_phase(phase: str, *, max_run: str | None = None, ps_exit: int = 0):
+        ps_log.unlink(missing_ok=True)
+        harness = (
+            f'set -euo pipefail\nrepo_root="{ROOT}"\n'
+            f'peerswarm_bin() {{ echo "{stub_bin / "peerswarm"}"; }}\n'
+            f'peerswarm_repo_root() {{ echo "{ROOT}"; }}\n'
+            'release_die() { echo "$*" >&2; exit 2; }\n'
+            "sync_local_source() { :; }\n"
+            "native_store_sync() { :; }\n"
+            "native_store_has() { return 1; }\n"
+            "wip_coordinator_native_locks() { echo build,export-mem; }\n"
+            "wip_exec() { :; }\n"
+            "role=coordinator; slot=s1; state_dir=/tmp/none; coordinator_container=wip-box\n"
+            "COORDINATOR_DOCKER_DEV=img; bf16_families=; audio_aot=OFF; wip_program_family=deepseek_v41\n"
+            "wip_coordinator_expert_families=\n"
+            f"{helpers}\n{build_coord}\n"
+            f"build_coordinator {phase} /tmp/src\n"
+        )
+        env = {
+            **minimal_env(),
+            "PATH": f"{stub_bin}:{os.environ['PATH']}",
+            "CUTEAFD_WIP_BUILD_SLOT": "on",
+            "PS_LOG": str(ps_log),
+            "STUB_PS_EXIT": str(ps_exit),
+        }
+        env.pop("CUTEAFD_WIP_BUILD_MAX_RUN_S", None)
+        if max_run is not None:
+            env["CUTEAFD_WIP_BUILD_MAX_RUN_S"] = max_run
+        res = subprocess.run(["bash", "-c", harness], env=env, capture_output=True, text=True, timeout=30)
+        calls = ps_log.read_text(encoding="utf-8").splitlines() if ps_log.exists() else []
+        return res, calls
+
+    # Rust phase default + override + exit 124 without retry (mentions both --max-run and inner 7200s timeout)
+    res_ok, calls_ok = _run_phase("rust")
+    assert res_ok.returncode == 0, res_ok.stderr
+    assert len(calls_ok) == 1 and "--max-run 7500" in calls_ok[0] and "--owner wip-rust" in calls_ok[0]
+
+    res_124, calls_124 = _run_phase("rust", max_run="1800", ps_exit=124)
+    assert res_124.returncode == 2
+    assert len(calls_124) == 1, f"rust phase must not retry after --max-run exit 124: {calls_124}"
+    assert "--max-run 1800" in calls_124[0]
+    assert "1800s --max-run lease bound" in res_124.stderr
+    assert "inner 7200s build-process.py timeout" in res_124.stderr
+    assert "CUTEAFD_WIP_BUILD_MAX_RUN_S" in res_124.stderr
+
+    # Native phase default + override + exit 124 (mentions both --max-run and inner 7200s timeout)
+    res_nat_ok, calls_nat_ok = _run_phase("native")
+    assert res_nat_ok.returncode == 0, res_nat_ok.stderr
+    assert len(calls_nat_ok) == 1 and "--max-run 7500" in calls_nat_ok[0] and "--owner wip-native" in calls_nat_ok[0]
+
+    res_nat_124, calls_nat_124 = _run_phase("native", max_run="2400", ps_exit=124)
+    assert res_nat_124.returncode == 2
+    assert len(calls_nat_124) == 1 and "--max-run 2400" in calls_nat_124[0]
+    assert "timed out on build,export-mem" in res_nat_124.stderr
+    assert "2400s --max-run lease bound" in res_nat_124.stderr
+    assert "inner 7200s build-process.py timeout" in res_nat_124.stderr
+    assert "CUTEAFD_WIP_BUILD_MAX_RUN_S" in res_nat_124.stderr

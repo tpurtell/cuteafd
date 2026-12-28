@@ -1,24 +1,19 @@
 //! The dense weights of all cards in one push group. The same [`fills`] as through the mount, so the same bytes.
 use super::weights::{fills, transpose, write_inv_freq, Card, Convert, Fill, Weights};
 use crate::shared::{
-    experts::rtx::push::load_fitq2_alone,
-    memory::{
-        device::Device,
-        push_fitq2::RtxSet,
-        push_fitq2_dense::{self, DenseContract, DenseHostDemand, Initializer, Selection, Slice},
-        weight_arena::{DeviceWeightArena, ReadyArena},
-    },
-    placement::SparkAdmission,
+    experts::rtx::push::fitq2_group::{self, Fitq2Group, Selector},
+    memory::{device::Allocation, push_fitq2_dense::{DenseContract, Initializer, Selection, Slice}},
     token_io::TokenEmbedding,
 };
+pub use crate::shared::experts::rtx::push::fitq2_group::Peers;
 use anyhow::{ensure, Context, Result};
 use cuteafd_loader_ling33::families::ling33::{catalog::CORE_WIDTHS, launch::Launch};
 use cuteafd_loader_placement::{
-    formats::fitq2::{DenseProjectionStaging, ExpertTileOrder},
+    formats::fitq2::DenseProjectionStaging,
     plan::checkpoint::CheckpointView,
     serving_capacity::WeightArenaLayout,
 };
-use std::{collections::BTreeMap, net::SocketAddr};
+use std::collections::BTreeMap;
 
 fn select(card: &Card) -> Result<BTreeMap<String, Selection>> {
     let mut out = BTreeMap::new();
@@ -51,26 +46,13 @@ fn select(card: &Card) -> Result<BTreeMap<String, Selection>> {
     Ok(out)
 }
 
-/// Who receives beside the cards.
-pub enum Peers<'p> {
-    Sparks { admission: SparkAdmission, peers: &'p [SocketAddr], tile_order: ExpertTileOrder },
-    /// The cards hold every expert.
-    None,
-}
-
-pub struct Delivered<'d> {
-    pub weights: Weights<'d>,
-    /// The card's experts, one arena per set.
-    pub routed: Vec<ReadyArena<'d>>,
-}
+pub type Delivered<'d> = fitq2_group::Delivered<'d, Weights<'d>>;
 
 pub struct Group<'p, const N: usize> {
     pub cards: [Card<'p>; N],
     /// The shape of every tensor.
     expected: BTreeMap<String, Vec<usize>>,
 }
-
-type Selector<'c> = dyn Fn(&CheckpointView, usize, &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> + 'c;
 
 impl<'p, const N: usize> Group<'p, N> {
     pub fn of(launch: &'p Launch) -> Result<Self> {
@@ -79,8 +61,14 @@ impl<'p, const N: usize> Group<'p, N> {
     }
 
     pub(super) fn new(cards: [Card<'p>; N], expected: BTreeMap<String, Vec<usize>>) -> Self { Self { cards, expected } }
+}
 
-    pub(super) fn selection(&self, view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> {
+impl<const N: usize> Fitq2Group<N> for Group<'_, N> {
+    type Weights<'d> = Weights<'d>;
+    fn view(&self) -> &CheckpointView { self.cards[0].view }
+    fn layout(&self, rank: usize) -> &WeightArenaLayout { self.cards[rank].arena }
+
+    fn selection(&self, view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, Selection>> {
         let card = &self.cards[rank];
         ensure!((card.gpu, card.gpus) == (rank, N) && card.view.snapshot() == view.snapshot()
             && card.view.fingerprint() == view.fingerprint(), "Ling-3.3 push group: card {rank} belongs to another launch");
@@ -88,43 +76,21 @@ impl<'p, const N: usize> Group<'p, N> {
         select(card)
     }
 
-    pub(super) fn contract<'c>(&'c self, selection: &'c Selector<'c>) -> DenseContract<'c> {
+    fn contract<'c>(&'c self, selection: &'c Selector<'c>) -> DenseContract<'c> {
         DenseContract { expected: &self.expected, widths: CORE_WIDTHS, split: &|stem| Card::split(N, stem), selection: Some(selection) }
     }
 
-    pub fn layouts(&self) -> [WeightArenaLayout; N] { self.cards.map(|card| card.arena.clone()) }
-
-    /// Host memory of every card's receiver, without its ring.
-    pub fn demand(&self) -> Result<[DenseHostDemand; N]> {
-        push_fitq2_dense::host_demand(self.cards[0].view, &self.layouts(),
-            Some(&self.contract(&|view, rank, staging| self.selection(view, rank, staging))))
-    }
-
-    /// Pushes everything. `admitted` are the host bytes of [`Self::demand`] in the plan, `sets` the experts of the cards.
-    pub fn deliver<'d>(&self, peers: Peers, devices: [Device<'d>; N], admitted: [usize; N], sets: Vec<[RtxSet; N]>)
-        -> Result<Vec<Delivered<'d>>> {
-        let count = sets.len();
-        let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| self.selection(view, rank, staging);
-        let contract = self.contract(&selection);
-        let owners = match peers {
-            Peers::Sparks { admission, peers, tile_order } =>
-                admission.load_fitq2_core_routed(peers, devices, self.layouts(), Some(contract), None, admitted, sets, tile_order)?,
-            Peers::None => load_fitq2_alone(self.cards[0].view, devices, self.layouts(), contract, admitted, sets)?,
-        };
-        ensure!(owners.len() == N, "Ling-3.3 push group: {} of {N} cards", owners.len());
-        owners.into_iter().enumerate().map(|(rank, owners)| {
-            ensure!(owners.exact.is_none() && owners.routed.len() == count && owners.core.allocation().device.id == devices[rank].id,
-                "Ling-3.3 push group: card {rank} received other weights than planned");
-            Ok(Delivered { weights: adopt(&self.cards[rank], &owners.core)?, routed: owners.routed })
-        }).collect()
+    fn bind<'d>(&self, rank: usize, views: BTreeMap<String, Allocation<'d>>) -> Result<Weights<'d>> {
+        bind(&self.cards[rank], views)
     }
 }
 
-/// Each view keeps the arena alive.
-pub(super) fn adopt<'d>(card: &Card, arena: &DeviceWeightArena<'d>) -> Result<Weights<'d>> {
-    ensure!(arena.layout() == card.arena, "Ling-3.3 push group: card {}'s arena differs from its plan", card.gpu);
-    let exact = card.arena.views().iter().map(|(name, extent)| Ok((name.clone(), arena.view(name, extent.bytes())?)))
-        .collect::<Result<_>>()?;
+#[cfg(test)]
+pub(super) fn adopt<'d>(card: &Card, arena: &crate::shared::memory::weight_arena::DeviceWeightArena<'d>) -> Result<Weights<'d>> {
+    bind(card, fitq2_group::committed_views(card.gpu, card.arena, arena)?)
+}
+
+fn bind<'d>(card: &Card, exact: BTreeMap<String, Allocation<'d>>) -> Result<Weights<'d>> {
     Weights::bind(card, exact, |table| TokenEmbedding::pushed_bf16(card.cfg.vocab, card.cfg.hidden, table))
         .with_context(|| format!("card {}", card.gpu))
 }

@@ -29,6 +29,7 @@ pub enum HeaderFamily {
     Hy4,
     Ernie55Flash,
     NemoChonk,
+    DeepseekV41,
 }
 
 /// Strictly structural NemoChonk detection from consolidated `params.json` fields:
@@ -197,6 +198,9 @@ pub fn detect_header_family(config: &Value) -> Option<HeaderFamily> {
     }
     if is_nemochonk_config(config) {
         return Some(HeaderFamily::NemoChonk);
+    }
+    if has_arch(config, "DeepseekV41ForCausalLM") || model_type(config) == Some("deepseek_v41") {
+        return Some(HeaderFamily::DeepseekV41);
     }
     None
 }
@@ -706,6 +710,16 @@ pub fn fitq2_forms(config: &Value) -> Forms {
             ],
             ..Forms::default()
         },
+        // DeepSeek V4.1 FITQ 2.0 (#1535): int8row embedding, input-rotated head, page-cache-backed
+        // Engram tables (int8row / packedrow fq6), and native #1405 packed fq6 vision matrices
+        // (zero persistent BF16 vision weight cache).
+        Some(HeaderFamily::DeepseekV41) => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            mapped_tables: true,
+            native_fq6_vision: true,
+            ..Forms::default()
+        },
         _ => Forms::default(),
     }
 }
@@ -865,5 +879,24 @@ mod tests {
         ] {
             assert!(!matches(unlisted), "{unlisted} must not be Forms::decoded");
         }
+    }
+
+    #[test]
+    fn deepseek_v41_fitq2_forms_use_native_fq6_vision_and_mapped_tables_without_decoded_cache() {
+        let v41 = json!({
+            "architectures": ["DeepseekV41ForCausalLM"],
+            "model_type": "deepseek_v41",
+        });
+        assert_eq!(detect_header_family(&v41), Some(HeaderFamily::DeepseekV41));
+        assert!(!eager_native_core_headers(&v41));
+        assert!(!eager_expert_header(&v41, "layers.0.ffn.experts.0.w1.weight"));
+        assert!(!fp8_native_tensor(&v41, "mtp.0.attn.wq_a.weight"));
+        let forms = fitq2_forms(&v41);
+        assert!(forms.int8row_embedding);
+        assert!(forms.input_rotated_head);
+        assert!(forms.mapped_tables);
+        assert!(forms.native_fq6_vision);
+        assert!(forms.unused.is_none());
+        assert!(forms.decoded.is_empty());
     }
 }

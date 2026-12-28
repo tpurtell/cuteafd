@@ -22,6 +22,7 @@ pub mod lifecycle;
 #[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod pacer;
+pub mod port_budget;
 pub mod window;
 
 pub use cuteafd_core::remote_arena::{

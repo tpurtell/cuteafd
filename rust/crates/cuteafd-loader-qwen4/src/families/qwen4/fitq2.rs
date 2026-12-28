@@ -304,6 +304,11 @@ pub fn manifest_shard_inventory_sha256(
                 hasher.update(marker.to_le_bytes());
                 hasher.update(unit_bits.to_le_bytes());
             }
+            Kind::NativeVisionFq6 { marker, sign_in } => {
+                hasher.update([8u8]);
+                hasher.update(marker.to_le_bytes());
+                hash_str(&mut hasher, sign_in);
+            }
         }
         hasher.update(rec.layer.to_le_bytes());
         hash_str(&mut hasher, &rec.role);

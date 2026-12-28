@@ -191,7 +191,10 @@ pub fn components<'a>(
         };
         add(record);
         let format = match &record.kind {
-            Kind::Linear { marker, sign_in } | Kind::InputRotated { marker, sign_in } | Kind::Decoded { marker, sign_in, .. } => {
+            Kind::Linear { marker, sign_in }
+            | Kind::InputRotated { marker, sign_in }
+            | Kind::Decoded { marker, sign_in, .. }
+            | Kind::NativeVisionFq6 { marker, sign_in } => {
                 if signs.insert(sign_in) { add(&manifest.records[sign_in]); }
                 format!("FITQ {}", code_name(*marker))
             }
@@ -563,7 +566,10 @@ fn inventory(
         .records
         .iter()
         .filter_map(|(name, r)| match &r.kind {
-            Kind::Linear { sign_in, .. } | Kind::InputRotated { sign_in, .. } | Kind::Decoded { sign_in, .. }
+            Kind::Linear { sign_in, .. }
+            | Kind::InputRotated { sign_in, .. }
+            | Kind::Decoded { sign_in, .. }
+            | Kind::NativeVisionFq6 { sign_in, .. }
                 if !mtp(name, count) => Some(sign_in),
             _ => None,
         })
@@ -578,6 +584,7 @@ fn inventory(
             Kind::Linear { .. }
             | Kind::InputRotated { .. }
             | Kind::Decoded { .. }
+            | Kind::NativeVisionFq6 { .. }
             | Kind::Int8Row
             | Kind::PackedRow { .. } => &mut inventory.dense_bytes,
             Kind::Unused => &mut inventory.inactive_bytes,

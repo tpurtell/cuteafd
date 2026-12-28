@@ -1179,8 +1179,34 @@ pub fn host_prefix_geometry_for_modes(
         }
         resident
     });
+    prefix_geometry(cfg, &resident, cache_format, context_split, draft)
+}
+
+/// The aggregate mark size is known before layer placement. Whole layers contribute
+/// once across the ranks, while split layers keep an open BMS page on each rank.
+pub fn prefix_budget_geometry(
+    cfg: &crate::families::kimi_k3::config::KimiK3Config,
+    ranks: usize,
+    attention: AttentionPlacement,
+    cache_format: cuteafd_core::MlaKvLayout,
+    draft: Option<&DraftLayout>,
+) -> anyhow::Result<cuteafd_core::prefix::HostCacheGeometry> {
+    let mut resident = vec![cfg.mla_layers(); ranks];
+    if attention == AttentionPlacement::Layers {
+        resident.iter_mut().skip(1).for_each(|layers| *layers = 0);
+    }
+    prefix_geometry(cfg, &resident, cache_format, attention == AttentionPlacement::Context, draft)
+}
+
+fn prefix_geometry(
+    cfg: &crate::families::kimi_k3::config::KimiK3Config,
+    resident: &[usize],
+    cache_format: cuteafd_core::MlaKvLayout,
+    context_split: bool,
+    draft: Option<&DraftLayout>,
+) -> anyhow::Result<cuteafd_core::prefix::HostCacheGeometry> {
     let geometry = crate::families::kimi_k3::kda::cache_geometry_for_ranks(
-        cfg, &resident, cache_format, context_split)?;
+        cfg, resident, cache_format, context_split)?;
     let page_bytes = geometry.ranks.iter().map(|rank| rank.persistent_unit_bytes).sum::<u64>();
     let mark_bytes = geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum::<u64>();
     host_prefix_geometry(page_bytes, mark_bytes, draft)

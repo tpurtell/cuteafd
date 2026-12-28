@@ -918,7 +918,7 @@ mod tests {
                     expert_usage: false, expert_usage_reader: Default::default(), cache_format,
                     devices: [0, 1], attention: Some(cuteafd_loader_placement::placement::AttentionPlacement::Context),
                     native_lib: &native, manifest: &manifest, peers: vec![], rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting::Auto,
-                    rows: 256, waves: 1, prefill_rows: Some(256), slots: 2, marks: 2, max_context: 8192,
+                    rows: 256, waves: 1, prefill_rows: Some(256), slots: 2, marks: crate::families::kimi_k3::startup::Marks::Fixed(2), max_context: 8192,
                     context: cuteafd_loader_placement::placement::planner::Context::pinned(8192), pool_tokens: Some(8192),
                     graphs: !bms, decode_graphs: !bms, decode_graph_buckets: crate::shared::decode_graph::DecodeGraphBuckets::Auto, ffn_mode: Default::default(), hosted_layers: None, draft: None, verify_rows: 0, decode_rows: 64, prefix: None,
                     prove_serve_admission: false,

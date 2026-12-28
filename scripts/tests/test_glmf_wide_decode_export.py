@@ -941,37 +941,69 @@ def test_mla_fp8_weight_exports_are_additive_and_cache_independent(exporter, cau
 def test_shared_mla_drafter_requested_names_exist_in_family_catalog(exporter, namespace):
     ffi = (ROOT / "rust/crates/cuteafd-ffi/src/shared/mla_draft.rs").read_text()
     implementation = ffi.split("impl<'a> MlaDraft<'a> {", 1)[1]
-    load = implementation.split("pub fn load(", 1)[1].split("pub fn load_fp8_weights(", 1)[0]
+    load = implementation.split("fn load_precision(", 1)[1].split("pub fn cache_format(", 1)[0]
     requested = re.findall(r'programs\.program\(&format!\("([^"]+)"', load)
     assert len(requested) == 3
     catalog = {f"{namespace}_{stem}" for stem, *_ in
                exporter.kimi_kda_programs(GEOMETRY, 64, 4096, 1048576)}
-    for window in ("full", "w4096"):
-        names = {name.replace("{program_namespace}", namespace).replace("{geometry}", "").replace("{}", window).replace("{cache}", "_fp8")
-                 for name in requested}
-        assert names <= catalog, sorted(names - catalog)
-        assert all(name.startswith(namespace + "_") for name in names)
+    for weight_tag in ("", "_fp8_weights"):
+        for window in ("full", "w4096"):
+            names = {name.replace("{namespace}", namespace).replace("{weight_tag}", weight_tag)
+                         .replace("{geometry}", "").replace("{}", window).replace("{cache}", "_fp8")
+                     for name in requested}
+            assert names <= catalog, sorted(names - catalog)
+            assert all(name.startswith(namespace + "_") for name in names)
     from daemon_sources import family_dir, shared_dir
     kimi = family_dir(ROOT, "kimi_k3")
     startup = (kimi / "startup.rs").read_text()
     admission = (kimi / "admission.rs").read_text()
-    shared = (shared_dir(ROOT) / "speculation/dflash.rs").read_text()
+    dflash2 = (shared_dir(ROOT) / "speculation/dflash_dflash2.rs").read_text()
     assert "MlaDraft::load_fp8_weights(programs, namespace, window, cache)" in startup
     assert "MlaDraft::load(programs, namespace, window, cache)" in startup
     assert f'load("{namespace}", MlaDraftWindow::Full)' in startup
     assert f'load("{namespace}", MlaDraftWindow::Sliding4096)' in startup
     assert re.search(r'DflashDrafter::load_mla_with\(device\.library, programs,\s*'
                      r'target_projection, namespace,', admission)
-    assert "MlaDraft::load(programs, program_namespace," in shared
+    assert "MlaDraft::load(programs, program_namespace," in dflash2
+    assert "MlaDraft::load_fp8_weights(programs, program_namespace," in dflash2
+
+
+def test_shared_ml4_drafter_requested_names_exist_in_family_catalog(exporter, monkeypatch):
+    package = sys.modules["b12x.integration.cuteafd"]
+    ml4 = _Compilers("b12x.integration.cuteafd.mistral_large4")
+    ml4.rope_attention = lambda g: g
+    ml4.ML4_DRAFT = types.SimpleNamespace(kv_cache="fp8", window_size=2048)
+    ml4.ML4_DRAFT_TP2 = types.SimpleNamespace(kv_cache="fp8", window_size=2048)
+    monkeypatch.setattr(package, "mistral_large4", ml4, raising=False)
+    monkeypatch.setitem(sys.modules, ml4.__name__, ml4)
+    g = types.SimpleNamespace(hidden=6144, index_head_dim=128, index_heads=32,
+                              dense_inter=24576, moe_inter=6144, index_norm_eps=1e-5)
+    catalog = {f"ml4_{stem}" for stem, *_ in exporter.ml4_programs(g, 64, 4096, 1048576)}
+    ffi = (ROOT / "rust/crates/cuteafd-ffi/src/shared/mla_draft.rs").read_text()
+    implementation = ffi.split("impl<'a> Ml4Draft<'a> {", 1)[1]
+    load = implementation.split("fn load_spec(", 1)[1].split("pub fn cache_format(", 1)[0]
+    requested = re.findall(r'programs\.program\(&format!\("([^"]+)"', load)
+    assert len(requested) == 3
+    for name_prefix in ("ml4_draft", "ml4_draft2"):
+        names = {name.replace("{}", name_prefix).replace("{suffix}", "") for name in requested}
+        assert names <= catalog, sorted(names - catalog)
+    from daemon_sources import shared_dir
+    dflash_ml4 = (shared_dir(ROOT) / "speculation/dflash_ml4.rs").read_text()
+    assert "Ml4Draft::load(programs," in dflash_ml4
+    assert "Ml4Draft::load_tp2(programs," in dflash_ml4
 
 
 @pytest.mark.parametrize("family", ["glm5", "glm5_flash"])
 def test_shared_gqa_drafter_requested_symbols_exist_in_native_catalog(family):
     # GQA uses the common native C ABI, not the family-prefixed AOT table.
     from daemon_sources import family_dir, shared_dir
-    shared = (shared_dir(ROOT) / "speculation/dflash.rs").read_text()
+    speculation = shared_dir(ROOT) / "speculation"
+    files = sorted(speculation.glob("dflash*.rs"))
+    assert {path.name for path in files} >= {"dflash.rs", "dflash_dflash2.rs", "dflash_ml4.rs"}
+    shared = "\n".join(path.read_text() for path in files)
     requested = set(re.findall(r"\.((?:glm_dflash_)[a-z0-9_]+)\(", shared))
-    assert requested
+    assert {"glm_dflash_attention", "glm_dflash_qk_rope", "glm_dflash_conv",
+            "glm_dflash_rmsnorm", "glm_dflash_silu_mul"} <= requested
     ffi = (ROOT / "rust/crates/cuteafd-ffi/src/families/glm5/glm_dflash.rs").read_text()
     # One entry per wrapper; a wrapper may resolve several symbols (format variants).
     symbols = {m.group(1): set(re.findall(r'b"(cuteafd_glm_dflash_\w+)"', m.group(2)))

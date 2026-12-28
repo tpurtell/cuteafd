@@ -118,7 +118,7 @@ def exl3_variants(package, geometry, args):
             variants = [("", default)]
             variants.extend(("-" + name, options | extra) for name, extra in
                             package.decode_schedule_variants(geometry, role, profile, rows))
-            if package.mul1_a8_export(geometry, codebook, bits, False, width, rows):
+            if package.mul1_a8_export(geometry, codebook, bits, False, width, rows, role=role):
                 variants.append(("-a8", package.mul1_a8_options(
                     default, geometry=geometry, role=role, width=width, capacity=rows)))
             for suffix, kwargs in variants:

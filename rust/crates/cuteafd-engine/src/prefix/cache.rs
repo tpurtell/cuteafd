@@ -241,6 +241,23 @@ pub struct HostPayload<M = ()> {
     pub draft: Option<super::DraftPageAttachment>,
 }
 
+/// Why a decoded answer retired without a turn snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmarkedTurn {
+    StreamClosed,
+    KvPressure,
+    CaptureSkipped,
+    CaptureError,
+    Evicted,
+    DecodeError,
+    SelectionError,
+    LogitsError,
+    LoopAbort,
+    ColdProbe,
+    EmitError,
+}
+
 /// Counters and gauges for `/v1/stats`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PrefixStats {
@@ -284,6 +301,9 @@ pub struct PrefixStats {
     pub marks_dropped: u64,
     pub captures_prompt: u64,
     pub captures_turn: u64,
+    /// Decode retirements without a turn snapshot, by reason (reporting schedulers only).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub turns_without_mark: BTreeMap<UnmarkedTurn, u64>,
     /// Prompt snapshots parked by a prefill cancelled at a chunk boundary.
     pub parked: u64,
     pub capture_skips: u64,
@@ -350,6 +370,25 @@ pub enum Captured {
     Queued(CaptureTicket),
 }
 
+/// Read-only descriptor of an inactive retained snapshot selected by v10's `freeing_victim`
+/// (`snapshot_only_pages`, zero running-request references even between steps).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvictableSnapshot {
+    pub id: EntryId,
+    pub kind: SnapshotKind,
+    pub last_use: u64,
+    pub tokens: Vec<u32>,
+    /// All physical pages owned by this snapshot.
+    pub pages: Vec<u32>,
+    /// Physical pages (including pool-backed mark pages) of this snapshot with zero
+    /// running-request references (may still be shared with another retained inactive snapshot).
+    pub snapshot_only_pages: Vec<u32>,
+    /// Physical pages (including pool-backed mark pages) whose SOLE remaining reference holder in
+    /// the pool is this snapshot (zero running-request refs AND zero other retained snapshot
+    /// refs). Evicting this snapshot physically frees every page in `sole_owner_pages`.
+    pub sole_owner_pages: Vec<u32>,
+}
+
 /// Storage whose queued copies could not be proven drained: never handed out again.
 struct Quarantined {
     _pages: Vec<u32>,
@@ -410,6 +449,15 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 if layout.mark_bytes > 0 {
                     host_config.min_tokens = host_config.min_tokens.min(u32::try_from(config.min_tokens.max(1)).unwrap_or(u32::MAX));
                 }
+                HostCache::with_rule(host_config, layout.host_layout(), engine, layout.reuse(), EvictionOrder::LeastRecent)
+                    .map_err(|e| PrefixError::Host(format!("{e:#}")))?
+            }),
+            // A vault-attached engine must remain reachable even when the prefix `SlabPool` is
+            // disabled (`bytes == 0`) or `config.entries == 0`. Force `bytes = 0` so `HostCache`
+            // allocates zero `SlabPool` chunks (`snapshots: None`) and prefix paths stay off.
+            // Non-vault engines with disabled host cache or `entries == 0` fall through to `None`.
+            Some((mut host_config, engine)) if engine.has_vault() => Some({
+                host_config.bytes = 0;
                 HostCache::with_rule(host_config, layout.host_layout(), engine, layout.reuse(), EvictionOrder::LeastRecent)
                     .map_err(|e| PrefixError::Host(format!("{e:#}")))?
             }),
@@ -570,7 +618,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// The host tier's configuration, when it is on.
     pub fn host_config(&self) -> Option<&cuteafd_hostcache::config::Config> {
-        self.host.as_ref().map(HostCache::config)
+        self.host.as_ref().filter(|h| h.enabled()).map(HostCache::config)
     }
 
     /// Once per prefill chunk: observe the host tier's store stream, then hold the chunk for at
@@ -579,15 +627,22 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     pub fn prefill_hold(&mut self) -> anyhow::Result<()> {
         self.tick();
         match &mut self.host {
-            Some(host) => {
-                host.prefill_hold()
-            }
-            None => Ok(()),
+            Some(host) if host.enabled() => host.prefill_hold(),
+            _ => Ok(()),
         }
     }
 
     /// Set only immediately before a capture; provenance never retains request handles.
     pub fn capture_session(&mut self, session: Option<String>) { self.capture_session = session; }
+
+    /// Exclude disabled caches and cancellations before the first token.
+    /// The caller skips first-token stops because only the prompt was committed.
+    pub fn note_unmarked_turn(&mut self, reason: UnmarkedTurn, generated: usize) {
+        if generated > 0 && self.enabled() {
+            *self.stats.turns_without_mark.entry(reason).or_default() += 1;
+            tracing::info!(target: "cuteafd::prefix", ?reason, generated, "turn snapshot not retained");
+        }
+    }
 
     pub fn enabled(&self) -> bool {
         self.config.entries > 0
@@ -620,7 +675,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     #[doc(hidden)]
     pub fn host_mut(&mut self) -> Option<&mut HostCache<E, HostPayload<M>>> { self.host.as_mut() }
 
-    /// Read the already-present host tier; absence never initializes one.
+    /// A zero-byte prefix tier can still own a transport. Use host_config for prefix availability.
     pub fn host_engine(&self) -> Option<&E> {
         self.host.as_ref().map(HostCache::engine)
     }
@@ -865,7 +920,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     fn host_compatible_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool,
         compatible: &dyn Fn(&M, usize) -> bool, identity: Option<&PrefixIdentity>)
         -> Option<(cuteafd_hostcache::snapshot::Hit, usize)> {
-        self.host.as_ref()?.resident_payloads()
+        self.host.as_ref().filter(|h| h.enabled())?.resident_payloads()
             .filter(|(_, _, payload)| identity.is_none_or(|i| payload.record_format == *i))
             .filter_map(|(meta, key, payload)| {
             let (resume, common, _) = media_resume(self.layout.reuse(), tokens, media, &meta.tokens,
@@ -908,7 +963,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     fn host_media_hit(&self, tokens: &[u32], media: &[MediaSpan], sampled: bool, identity: Option<&PrefixIdentity>)
         -> (Option<(cuteafd_hostcache::snapshot::Hit, usize)>, u64) {
-        let Some(host) = &self.host else { return (None, 0) };
+        let Some(host) = self.host.as_ref().filter(|h| h.enabled()) else { return (None, 0) };
         let mut best = None;
         let mut rank = ((0, false), false, 0);
         let mut collisions = 0;
@@ -930,7 +985,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     fn host_text_hit(&self, tokens: &[u32], sampled: bool, identity: Option<&PrefixIdentity>)
         -> (Option<(cuteafd_hostcache::snapshot::Hit, usize)>, bool) {
-        let Some(host) = self.host.as_ref() else { return (None, false) };
+        let Some(host) = self.host.as_ref().filter(|h| h.enabled()) else { return (None, false) };
         let mut query = tokens;
         loop {
             let Some(hit) = host.peek(query) else { return (None, false) };
@@ -1068,7 +1123,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 admitted = self.admit_draft(family, &mut placement, draft_capacity);
             }
             admitted?;
-            if self.host.is_some() && mark.is_some() { self.drain(family)?; }
+            if self.host_config().is_some() && mark.is_some() { self.drain(family)?; }
             Ok(())
         });
         if let Err(error) = restored {
@@ -1386,7 +1441,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     pub fn release<F: PrefixFamily<M>>(&mut self, family: &F, pages: &[u32]) -> Result<(), PrefixError> {
         self.drain(family)?;
         let freed = self.pool.release(pages);
-        if let Some(host) = &mut self.host {
+        if let Some(host) = self.host.as_mut().filter(|h| h.enabled()) {
             for page in freed {
                 host.device_page_freed(DevicePageId { compressor: 0, page: page.index, generation: page.generation });
             }
@@ -1490,7 +1545,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         if !entry.host_mirrored {
             return false;
         }
-        let Some(host) = &self.host else {
+        let Some(host) = self.host.as_ref().filter(|h| h.enabled()) else {
             return false;
         };
         if let Some(key) = entry.host_mark {
@@ -1531,6 +1586,114 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         });
         self.pool.free() >= pages
             || self.pool.free() + self.snapshot_only_pages().count() + lent >= pages
+    }
+
+    /// Physical page ids held strictly by retained snapshots (zero running-request references).
+    pub fn snapshot_only_page_ids(&self) -> Vec<u32> {
+        self.snapshot_only_pages().collect()
+    }
+
+    /// Number of currently retained device snapshots.
+    pub fn retained_entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Select the LRU inactive snapshot victim via v10's `freeing_victim` rule (prompt-first
+    /// tiebreak at equal `last_use`, strictly excluding snapshots all of whose pages are pinned by
+    /// running requests even between steps).
+    pub fn freeing_victim_snapshot(&self, keep: Option<EntryId>) -> Option<EvictableSnapshot> {
+        let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
+        let id = self.freeing_victim_with_set(keep, &freeable)?;
+        let entry = self.entries.get(&id)?;
+        let mut entry_refs: BTreeMap<u32, u32> = BTreeMap::new();
+        for &p in entry.pages.iter().chain(entry.mark_pages()) {
+            *entry_refs.entry(p).or_default() += 1;
+        }
+        let mut seen_snap_only = std::collections::BTreeSet::new();
+        let snapshot_only_pages = entry
+            .pages
+            .iter()
+            .chain(entry.mark_pages())
+            .copied()
+            .filter(|&p| freeable.contains(&p) && seen_snap_only.insert(p))
+            .collect();
+        let mut seen_sole = std::collections::BTreeSet::new();
+        let sole_owner_pages = entry
+            .pages
+            .iter()
+            .chain(entry.mark_pages())
+            .copied()
+            .filter(|&p| {
+                seen_sole.insert(p)
+                    && entry_refs.get(&p).copied().unwrap_or(0) == self.pool.refs(p)
+            })
+            .collect();
+        Some(EvictableSnapshot {
+            id,
+            kind: entry.kind,
+            last_use: entry.last_use,
+            tokens: entry.tokens.clone(),
+            pages: entry.pages.clone(),
+            snapshot_only_pages,
+            sole_owner_pages,
+        })
+    }
+
+    /// Retains an explicit pool reference for each page in `pages` independently of any retained
+    /// snapshot entry so live DMA (e.g. KV-tier store/restore) cannot have its pages recycled by
+    /// cache eviction or pressure. Fails closed if any page is out of bounds or unallocated.
+    pub fn retain_pages_for_dma(&mut self, pages: &[u32]) -> Result<(), PrefixError> {
+        for &page in pages {
+            if (page as usize) >= self.pool.total_pages() || self.pool.refs(page) == 0 {
+                return Err(PrefixError::Host(format!(
+                    "cannot retain unallocated or out-of-range page {page} for DMA"
+                )));
+            }
+        }
+        self.pool.share(pages);
+        Ok(())
+    }
+
+    /// Releases previously retained DMA page references back to the pool once transport DMA and
+    /// GPU consumer fences have proven quiescent completion.
+    pub fn release_dma_pages<F: PrefixFamily<M>>(
+        &mut self,
+        family: &F,
+        pages: &[u32],
+    ) -> Result<(), PrefixError> {
+        self.release(family, pages)
+    }
+
+    /// Returns `true` iff retained entry `id` still exists and holds EVERY remaining reference
+    /// in `self.pool` to each page in `pages` (zero running-request refs AND zero other retained
+    /// snapshot refs).
+    pub fn is_sole_entry_owner(&self, id: EntryId, pages: &[u32]) -> bool {
+        let Some(entry) = self.entries.get(&id) else {
+            return false;
+        };
+        let mut entry_refs: BTreeMap<u32, u32> = BTreeMap::new();
+        for &p in entry.pages.iter().chain(entry.mark_pages()) {
+            *entry_refs.entry(p).or_default() += 1;
+        }
+        pages.iter().all(|p| {
+            let owned = entry_refs.get(p).copied().unwrap_or(0);
+            owned > 0 && owned == self.pool.refs(*p)
+        })
+    }
+
+    /// Evict a previously selected retained snapshot after its exclusive move-out completes (or
+    /// when dropping an un-vaultable inactive snapshot under full-card + full-vault pressure).
+    /// Returns `Ok(true)` if the entry existed and was evicted.
+    pub fn evict_snapshot<F: PrefixFamily<M>>(
+        &mut self,
+        family: &F,
+        id: EntryId,
+    ) -> Result<bool, PrefixError> {
+        if !self.entries.contains_key(&id) {
+            return Ok(false);
+        }
+        self.evict(family, id)?;
+        Ok(true)
     }
 
     /// Pages every reference to which a retained snapshot holds.
@@ -1635,7 +1798,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 if let Err(source) = family.drain() {
                     self.quarantine.push(Quarantined { _pages: fork_pages, _mark: None, _draft: None });
                     self.stats.quarantined += 1;
-                    return Err(PrefixError::Family { what: "fork step drain", source });
+                    return Err(PrefixError::Drain { source });
                 }
                 self.pool.release(&fork_pages);
                 return Err(PrefixError::Family { what: "fork step copy", source });
@@ -1646,7 +1809,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Poll the host stream and release staging marks only after their last reader completes.
     pub fn tick(&mut self) {
-        if let Some(host) = &mut self.host {
+        if let Some(host) = self.host.as_mut().filter(|h| h.enabled()) {
             let report = host.tick();
             for entry in self.entries.values_mut() {
                 let Some(ticket) = entry.ticket else { continue };
@@ -1725,7 +1888,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// Only a full staging ring waits. Complete the oldest write without dropping its KV.
     fn reap_marks<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
         self.tick();
-        if self.host.is_none() || !self.staging_full() { return Ok(()); }
+        if self.host_config().is_none() || !self.staging_full() { return Ok(()); }
         let start = std::time::Instant::now();
         let mut waited = false;
         while self.staging_full() {
@@ -1871,9 +2034,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         stats.marks_in_use = self.arena.in_use() + detail[3];
         stats.marks_on_host = detail[4];
         stats.mark_family = self.layout.mark_bytes > 0;
-        stats.marks_lost = self.host.as_ref().map_or(0, |host| self.entries.values()
+        stats.marks_lost = self.host.as_ref().filter(|h| h.enabled()).map_or(0, |host| self.entries.values()
             .filter(|e| e.mark.is_none() && e.host_mark.is_some_and(|key| host.payload(key).is_none())).count());
-        stats.host = self.host.as_ref().map(HostCache::metrics);
+        stats.host = self.host.as_ref().filter(|h| h.enabled()).map(HostCache::metrics);
         stats
     }
 
@@ -1894,11 +2057,19 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// pages a running request or another snapshot also holds frees nothing. Once every snapshot
     /// sharing such pages with no live holder has gone, their pages free with the last one, so
     /// a page held only by snapshots counts as freeable when every holder is a snapshot.
-    fn freeing_victim(&self, keep: Option<EntryId>) -> Option<EntryId> {
-        let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
+    fn freeing_victim_with_set(
+        &self,
+        keep: Option<EntryId>,
+        freeable: &std::collections::BTreeSet<u32>,
+    ) -> Option<EntryId> {
         victim(self.entries.iter()
             .filter(|(&id, e)| Some(id) != keep && e.pages.iter().chain(e.mark_pages()).any(|p| freeable.contains(p)))
             .map(|(&id, e)| (id, e.kind, e.last_use)))
+    }
+
+    fn freeing_victim(&self, keep: Option<EntryId>) -> Option<EntryId> {
+        let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
+        self.freeing_victim_with_set(keep, &freeable)
     }
 
     fn drain<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
@@ -1975,7 +2146,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// back once the family's queued copies drained.
     fn evict<F: PrefixFamily<M>>(&mut self, family: &F, id: EntryId) -> Result<(), PrefixError> {
         let Some(entry) = self.entries.get(&id) else { return Ok(()) };
-        if let Some(host) = &mut self.host {
+        if let Some(host) = self.host.as_mut().filter(|h| h.enabled()) {
             match host.before_device_evict(entry.ticket) {
                 EvictDecision::Clean => {}
                 EvictDecision::WaitedClean { .. } => self.stats.host_evict_waits += 1,
@@ -1985,7 +2156,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             }
         }
         let entry = self.entries.remove(&id).expect("checked before release barrier");
-        if let (Some(key), Some(host)) = (entry.host_mark, self.host.as_mut()) { host.release_pin(key); }
+        if let (Some(key), Some(host)) = (entry.host_mark, self.host.as_mut().filter(|h| h.enabled())) { host.release_pin(key); }
         self.retained.bank_mut(entry.kind).remove_exact(&entry.tokens);
         self.stats.evictions += 1;
         self.release(family, &entry.pages)?;
@@ -2082,7 +2253,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Issue the write-behind host copy of a new snapshot (after its device copies drained).
     fn host_store<F: PrefixFamily<M>>(&mut self, family: &F, id: EntryId) -> Result<(), PrefixError> {
-        if self.host.is_none() {
+        if self.host_config().is_none() {
             return Ok(());
         }
         self.drain(family)?;
@@ -2140,7 +2311,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// own follow-up. Retire an idle host-backed entry, not its host allocation
     /// directly: the host cache then reclaims unpinned slabs in its normal order.
     fn host_pressure_victim(&self, incoming: EntryId) -> Option<EntryId> {
-        let host = self.host.as_ref()?;
+        let host = self.host.as_ref().filter(|h| h.enabled())?;
         let Entry { tokens, pages: own, .. } = self.entries.get(&incoming)?;
         let own: std::collections::HashSet<u32> = own.iter().copied().collect();
         // A page reference not owned by a retained or queued entry belongs to
@@ -2167,6 +2338,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// it. Anything short of a completed restore is a miss.
     fn promote<F: PrefixFamily<M>>(&mut self, family: &F, tokens: &[u32], media: &[MediaSpan], sampled: bool,
         compatible: Option<&dyn Fn(&M, usize) -> bool>) -> Result<Option<Hit>, PrefixError> {
+        if self.host_config().is_none() {
+            return Ok(None);
+        }
         // Only snapshots of the family's identity are selected: a rejected one moves no host LRU
         // or hit accounting, and nothing is allocated or copied for it.
         let identity = family.record_format();

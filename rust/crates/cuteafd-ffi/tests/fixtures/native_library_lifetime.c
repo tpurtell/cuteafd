@@ -740,6 +740,14 @@ struct device_allocation {
     struct device_allocation *next;
 };
 static struct device_allocation *device_allocations;
+/* The bytes of all live allocations on `device`. */
+size_t fixture_device_bytes(int device) {
+    size_t bytes = 0;
+    for (struct device_allocation *record = device_allocations; record; record = record->next)
+        if (record->device == device) bytes += record->bytes;
+    return bytes;
+}
+
 /* The device whose live allocation holds `ptr`, and the bytes from `ptr` to its end; -1 outside every allocation. */
 int fixture_device_extent(const void *ptr, size_t *bytes) {
     for (struct device_allocation *record = device_allocations; record; record = record->next) {

@@ -11,6 +11,8 @@ use thiserror::Error;
 const ROWS: usize = Layout::ROWS;
 const HEADS: usize = Layout::HEADS;
 const PAGE: usize = Layout::PAGE;
+const DFLASH_HIDDEN: usize = 7168;
+const ML4_HIDDEN: usize = 6144;
 const PRODUCER: &[&str] = &["x", "kv_slots", "positions", "inv_freq", "w_qkv_a", "q_a_norm",
     "kv_a_norm", "w_q_b", "w_uk", "kv_cache", "query", "q_resid", "scratch"];
 const ATTENTION: &[&str] = &["query", "kv_cache", "page_table", "cache_seqlens", "cu_seqlens_q",
@@ -33,9 +35,6 @@ pub enum MlaDraftError {
     Program(#[from] anyhow::Error),
 }
 type Result<T> = std::result::Result<T, MlaDraftError>;
-
-/// Ling-3.3's drafter never builds an [`MlaDraft`]: its programs have their own file and are launched by its steps.
-const LING33_HAS_ITS_OWN: MlaDraftError = MlaDraftError::Invalid("kind: Ling-3.3's drafter launches its own programs");
 
 /// ML4's five-tap context FC always uses canonical K16 TMA arithmetic.
 /// cuBLAS default-algorithm GEMMs are not invariant to restore chunk sizes.
@@ -93,12 +92,34 @@ fn validate_ml4_context_buffers(x: Buffer, weight: Buffer, out: Buffer, rows: us
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MlaDraftWindow { Full, Sliding4096, CausalSliding1024, BlockAnchored2048 }
+
+#[derive(Clone, Copy)]
+struct DflashWindowSpec {
+    kind: MlaDraftKind,
+    heads: usize,
+    causal: bool,
+    geometry_suffix: &'static str,
+    window_rows: Option<u64>,
+    non_attention_window: Option<u64>,
+}
+
 impl MlaDraftWindow {
     fn suffix(self) -> &'static str {
         match self { Self::Full => "full", Self::Sliding4096 => "w4096", Self::CausalSliding1024 => "causal_w1024", Self::BlockAnchored2048 => "w2048b" }
     }
     fn rows(self) -> Option<u64> {
         match self { Self::Full => None, Self::Sliding4096 => Some(4096), Self::CausalSliding1024 => Some(1024), Self::BlockAnchored2048 => Some(2048) }
+    }
+    fn dflash_spec(self) -> Result<DflashWindowSpec> {
+        match self {
+            Self::Full => Ok(DflashWindowSpec { kind: MlaDraftKind::Dflash2, heads: 64, causal: false,
+                geometry_suffix: "", window_rows: None, non_attention_window: None }),
+            Self::Sliding4096 => Ok(DflashWindowSpec { kind: MlaDraftKind::Dflash2, heads: 64, causal: false,
+                geometry_suffix: "", window_rows: Some(4096), non_attention_window: None }),
+            Self::CausalSliding1024 => Ok(DflashWindowSpec { kind: MlaDraftKind::CausalDflash2, heads: 96, causal: true,
+                geometry_suffix: "_causal_h96", window_rows: Some(1024), non_attention_window: Some(1024) }),
+            Self::BlockAnchored2048 => Err(MlaDraftError::Invalid("manifest rotary/window/gate contract")),
+        }
     }
 }
 
@@ -155,10 +176,7 @@ fn validate_combine_batch(batch: MlaDraftCombineBatch) -> Result<()> {
         (batch.output, attention)], batch.output.device_id)
 }
 
-/// BF16 low-rank operands. Unlike the target, draft output has no gate.
-/// DFlash2 fills every field; mtp_dspark has no q-LoRA: `qkv_a` holds `wq`,
-/// `q_b` holds `wkv_a_with_mqa`, `q_a_norm` the unit query-scale vectors
-/// ([64] zeros then [64] ones, BF16).
+/// DFlash2 MLA low-rank operands (BF16 or FP8 with scales). Unlike the target, draft output has no gate.
 #[derive(Clone, Copy, Debug)]
 pub struct MlaDraftWeights {
     pub qkv_a: Buffer, pub q_a_norm: Buffer, pub kv_a_norm: Buffer,
@@ -169,6 +187,31 @@ pub struct MlaDraftWeights {
 #[derive(Clone, Copy, Debug)]
 pub struct MlaDraftScales {
     pub qkv_a: Buffer, pub q_b: Buffer, pub uk: Buffer, pub uv: Buffer, pub output: Buffer,
+}
+
+/// Mistral Large 4's bundled mtp_dspark MLA operands (BF16, no q-LoRA; `unit_scale` holds
+/// `[heads]` zeros then `[heads]` ones for RoPE scaling).
+#[derive(Clone, Copy, Debug)]
+pub struct Ml4DraftWeights {
+    pub wq: Buffer,
+    pub unit_scale: Buffer,
+    pub kv_a_norm: Buffer,
+    pub wkv_a: Buffer,
+    pub uk: Buffer,
+    pub uv: Buffer,
+    pub wo: Buffer,
+}
+
+/// Absolute I64 positions drive RoPE through the FP32 `cos_sin` table `[positions, 64]`;
+/// I64 slots independently address physical cache rows (`-1` skips a write).
+#[derive(Clone, Copy, Debug)]
+pub struct Ml4DraftBatch {
+    pub rows: usize, pub requests: usize, pub page_table_width: usize,
+    pub cache_pages: usize, pub active_splits: usize, pub attention_scale: f32,
+    pub x: Buffer, pub slots: Buffer, pub positions: Buffer, pub cos_sin: Buffer,
+    pub cache: Buffer, pub page_table: Buffer, pub lengths: Buffer, pub query_offsets: Buffer,
+    pub query: Buffer, pub attention: Buffer, pub lse: Buffer, pub output: Buffer,
+    pub producer_scratch: Buffer, pub attention_scratch: Buffer, pub output_scratch: Buffer,
 }
 
 /// Absolute I64 positions drive RoPE; I64 slots independently address physical
@@ -283,69 +326,46 @@ fn validate_partial_batch(b: MlaDraftPartialBatch, context: usize, cache_format:
         (b.lse, b.rows * HEADS * 4), (b.scratch, scratch)], b.query.device_id)
 }
 
-/// Native noncausal block attention with checkpoint-supplied YaRN scales.
+/// Native DFlash2 rotary MLA block attention with checkpoint-supplied YaRN scales.
 /// Loading resolves every kernel before admission/capture, never on a request.
 pub struct MlaDraft<'a> {
     producer: Program<'a>, attention: Program<'a>, output: Program<'a>,
     layout: Layout,
     cache_format: MlaKvLayout,
-    kind: MlaDraftKind,
+    heads: usize,
     fp8_weights: bool,
 }
 
 impl<'a> MlaDraft<'a> {
     pub fn load(programs: &'a Programs<'a>, program_namespace: &str, window: MlaDraftWindow, cache_format: MlaKvLayout) -> Result<Self> {
-        let cache = cache_format.program_suffix();
-        let causal = window == MlaDraftWindow::CausalSliding1024;
-        let geometry = if causal { "_causal_h96" } else { "" };
-        let producer = programs.program(&format!("{program_namespace}_mla_draft_producer{geometry}{cache}_m64"), PRODUCER)?;
-        let attention = programs.program(&format!("{program_namespace}_mla_draft_attention_{}{cache}_m64", window.suffix()), ATTENTION)?;
-        let output = programs.program(&format!("{program_namespace}_mla_draft_output{geometry}_m64"), OUTPUT)?;
-        let layout = validate_manifest([producer.spec(), attention.spec(), output.spec()], window, cache_format)?;
-        Ok(Self { producer, attention, output, layout, cache_format,
-            kind: if causal { MlaDraftKind::CausalDflash2 } else { MlaDraftKind::Dflash2 }, fp8_weights: false })
+        Self::load_precision(programs, program_namespace, window, cache_format, false)
     }
 
     /// Complete single-copy FP8 body. Cache precision is independently selected.
     pub fn load_fp8_weights(programs: &'a Programs<'a>, namespace: &str, window: MlaDraftWindow,
         cache_format: MlaKvLayout) -> Result<Self> {
-        let causal = window == MlaDraftWindow::CausalSliding1024;
-        let geometry = if causal { "_causal_h96" } else { "" };
+        Self::load_precision(programs, namespace, window, cache_format, true)
+    }
+
+    fn load_precision(programs: &'a Programs<'a>, namespace: &str, window: MlaDraftWindow,
+        cache_format: MlaKvLayout, fp8_weights: bool) -> Result<Self> {
+        let spec = window.dflash_spec()?;
         let cache = cache_format.program_suffix();
-        let producer = programs.program(&format!("{namespace}_mla_draft_producer_fp8_weights{geometry}{cache}_m64"), PRODUCER_FP8)?;
+        let geometry = spec.geometry_suffix;
+        let (weight_tag, producer_ptrs, output_ptrs) = if fp8_weights {
+            ("_fp8_weights", PRODUCER_FP8, OUTPUT_FP8)
+        } else { ("", PRODUCER, OUTPUT) };
+        let producer = programs.program(&format!("{namespace}_mla_draft_producer{weight_tag}{geometry}{cache}_m64"), producer_ptrs)?;
         let attention = programs.program(&format!("{namespace}_mla_draft_attention_{}{cache}_m64", window.suffix()), ATTENTION)?;
-        let output = programs.program(&format!("{namespace}_mla_draft_output_fp8_weights{geometry}_m64"), OUTPUT_FP8)?;
-        let layout = validate_fp8_manifest([producer.spec(), attention.spec(), output.spec()], window, cache_format)?;
-        Ok(Self { producer, attention, output, layout, cache_format,
-            kind: if causal { MlaDraftKind::CausalDflash2 } else { MlaDraftKind::Dflash2 }, fp8_weights: true })
+        let output = programs.program(&format!("{namespace}_mla_draft_output{weight_tag}{geometry}_m64"), output_ptrs)?;
+        let specs = [producer.spec(), attention.spec(), output.spec()];
+        let layout = if fp8_weights {
+            validate_fp8_manifest(specs, window, cache_format)?
+        } else {
+            validate_manifest(specs, window, cache_format)?
+        };
+        Ok(Self { producer, attention, output, layout, cache_format, heads: spec.heads, fp8_weights })
     }
-
-    /// Mistral Large 4's bundled mtp_dspark (`ml4_draft_*`): every block row
-    /// windowed to the 2048 records before its block. Cache format selects the
-    /// matching compiled producer/attention export and fails closed when absent.
-    pub fn load_ml4(programs: &'a Programs<'a>, cache_format: MlaKvLayout) -> Result<Self> {
-        Self::load_ml4_kind(programs, MlaDraftKind::Ml4Dspark, cache_format)
-    }
-
-    /// Mistral Large 4's two-GPU head-split mtp_dspark (`ml4_draft2_*`, 32 heads/rank).
-    pub fn load_ml4_tp2(programs: &'a Programs<'a>, cache_format: MlaKvLayout) -> Result<Self> {
-        Self::load_ml4_kind(programs, MlaDraftKind::Ml4DsparkTp2, cache_format)
-    }
-
-    fn load_ml4_kind(programs: &'a Programs<'a>, kind: MlaDraftKind, cache_format: MlaKvLayout) -> Result<Self> {
-        let prefix = if kind == MlaDraftKind::Ml4DsparkTp2 { "ml4_draft2" } else { "ml4_draft" };
-        // Shipped FP8 exports use the unsuffixed names; BF16 and the K1 integer records need
-        // their own K2 exports (`_kvbf16`, `_kvi8`, ...) and fail closed until those programs
-        // exist in the manifest.
-        let suffix = cache_format.fp8_base_program_suffix(true);
-        let producer = programs.program(&format!("{prefix}_producer{suffix}_m64"), ML4_PRODUCER)?;
-        let attention = programs.program(&format!("{prefix}_attention{suffix}_m64"), ATTENTION)?;
-        let output = programs.program(&format!("{prefix}_output_m64"), OUTPUT)?;
-        let layout = validate_ml4_manifest_kind([producer.spec(), attention.spec(), output.spec()], kind, cache_format)?;
-        Ok(Self { producer, attention, output, layout, cache_format, kind, fp8_weights: false })
-    }
-
-    pub fn kind(&self) -> MlaDraftKind { self.kind }
 
     pub fn cache_format(&self) -> MlaKvLayout { self.cache_format }
 
@@ -356,7 +376,7 @@ impl<'a> MlaDraft<'a> {
     /// Preflight an entire multi-layer/chunk operation before its first cache write.
     pub fn check_produce(&self, w: MlaDraftWeights, b: MlaDraftBatch) -> Result<()> {
         self.check_weight_precision(w)?;
-        validate_producer_kind(self.kind, w, b, self.layout, self.cache_format)
+        validate_buffers(&producer_requirements(w, b, self.layout, self.cache_format, self.heads)?, b.x.device_id)
     }
 
     fn check_weight_precision(&self, w: MlaDraftWeights) -> Result<()> {
@@ -368,7 +388,7 @@ impl<'a> MlaDraft<'a> {
 
     pub fn check_launch(&self, w: MlaDraftWeights, b: MlaDraftBatch) -> Result<()> {
         self.check_weight_precision(w)?;
-        validate_batch_kind(self.kind, w, b, self.layout, self.cache_format)
+        validate_dflash_batch(w, b, self.layout, self.cache_format, self.heads)
     }
 
     /// Context-only projection uses the same producer, without attention or
@@ -383,27 +403,15 @@ impl<'a> MlaDraft<'a> {
                 w.q_b.ptr, scales.q_b.ptr, w.uk.ptr, scales.uk.ptr, b.cache.ptr,
                 b.query.ptr, b.q_resid.ptr, b.producer_scratch.ptr],
                 &[Scalar::F32(b.rotary_factor), Scalar::I32(b.rows as i32)], stream)?; }
-            return Ok(());
-        }
-        match self.kind {
+        } else {
             // SAFETY: host extents/devices/scalars are validated. The owner retains
             // storage and stream, and stages checked positions and physical slots.
-            MlaDraftKind::Dflash2 | MlaDraftKind::CausalDflash2 => unsafe {
+            unsafe {
                 self.producer.launch(&[b.x.ptr, b.slots.ptr, b.positions.ptr, b.inv_freq.ptr,
                     w.qkv_a.ptr, w.q_a_norm.ptr, w.kv_a_norm.ptr, w.q_b.ptr, w.uk.ptr,
                     b.cache.ptr, b.query.ptr, b.q_resid.ptr, b.producer_scratch.ptr],
                     &[Scalar::F32(b.rotary_factor), Scalar::I32(b.rows as i32)], stream)?;
-            },
-            // SAFETY: as above; `inv_freq` holds the FP32 cos|sin table [positions, 64]
-            // and `q_a_norm` the unit scale vectors ([heads] zeros, then [heads] ones).
-            MlaDraftKind::Ml4Dspark | MlaDraftKind::Ml4DsparkTp2 => unsafe {
-                let unit_b = w.q_a_norm.ptr.cast::<u8>().add(self.kind.heads() * 2).cast();
-                self.producer.launch(&[b.x.ptr, b.slots.ptr, b.positions.ptr, b.inv_freq.ptr,
-                    w.q_a_norm.ptr, unit_b, w.qkv_a.ptr, w.q_b.ptr, w.kv_a_norm.ptr, w.uk.ptr,
-                    b.cache.ptr, b.query.ptr, b.producer_scratch.ptr],
-                    &[Scalar::I32(b.rows as i32)], stream)?;
-            },
-            MlaDraftKind::Ling33Dspark => return Err(LING33_HAS_ITS_OWN),
+            }
         }
         Ok(())
     }
@@ -411,16 +419,14 @@ impl<'a> MlaDraft<'a> {
     /// Validate the final projection before a Context producer mutates cache.
     pub fn check_output(&self, w: MlaDraftWeights, b: MlaDraftBatch) -> Result<()> {
         self.check_weight_precision(w)?;
-        let hidden = self.kind.hidden();
-        let heads = self.kind.heads();
         if !(1..=ROWS).contains(&b.rows) { return Err(MlaDraftError::Invalid("output rows")); }
         let scalar_bytes = if w.fp8_scales.is_some() { 1 } else { 2 };
-        let mut requirements = vec![(b.attention, b.rows * heads * 512 * 2),
-            (w.uv, heads * 128 * 512 * scalar_bytes), (w.output, hidden * heads * 128 * scalar_bytes),
-            (b.output, b.rows * hidden * 2), (b.output_scratch, self.layout.scratch[2])];
+        let mut requirements = vec![(b.attention, b.rows * self.heads * 512 * 2),
+            (w.uv, self.heads * 128 * 512 * scalar_bytes), (w.output, DFLASH_HIDDEN * self.heads * 128 * scalar_bytes),
+            (b.output, b.rows * DFLASH_HIDDEN * 2), (b.output_scratch, self.layout.scratch[2])];
         if let Some(scales) = w.fp8_scales {
-            requirements.extend([(scales.uv, heads * 128 * 512 / 64 * 4),
-                (scales.output, hidden * heads * 128 / 128 * 4)]);
+            requirements.extend([(scales.uv, self.heads * 128 * 512 / 64 * 4),
+                (scales.output, DFLASH_HIDDEN * self.heads * 128 / 128 * 4)]);
         }
         validate_buffers(&requirements, b.output.device_id)
     }
@@ -461,21 +467,113 @@ impl<'a> MlaDraft<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Ml4Spec {
+    name: &'static str,
+    heads: usize,
+    kind: MlaDraftKind,
+}
+
+const ML4_WHOLE: Ml4Spec = Ml4Spec { name: "ml4_draft", heads: 64, kind: MlaDraftKind::Ml4Dspark };
+const ML4_TP2: Ml4Spec = Ml4Spec { name: "ml4_draft2", heads: 32, kind: MlaDraftKind::Ml4DsparkTp2 };
+
+/// Mistral Large 4's bundled mtp_dspark MLA attention (`ml4_draft_*` whole 64 heads,
+/// `ml4_draft2_*` TP2 32 heads/rank): no q-LoRA, hidden 6144, block-anchored window 2048.
+pub struct Ml4Draft<'a> {
+    producer: Program<'a>,
+    attention: Program<'a>,
+    output: Program<'a>,
+    layout: Layout,
+    cache_format: MlaKvLayout,
+    heads: usize,
+}
+
+impl<'a> Ml4Draft<'a> {
+    /// Whole 64-head mtp_dspark (`ml4_draft_*`).
+    pub fn load(programs: &'a Programs<'a>, cache_format: MlaKvLayout) -> Result<Self> {
+        Self::load_spec(programs, ML4_WHOLE, cache_format)
+    }
+
+    /// Two-GPU head-split mtp_dspark (`ml4_draft2_*`, 32 heads/rank).
+    pub fn load_tp2(programs: &'a Programs<'a>, cache_format: MlaKvLayout) -> Result<Self> {
+        Self::load_spec(programs, ML4_TP2, cache_format)
+    }
+
+    fn load_spec(programs: &'a Programs<'a>, spec: Ml4Spec, cache_format: MlaKvLayout) -> Result<Self> {
+        // Shipped FP8 exports use the unsuffixed names; BF16 and the K1 integer records need
+        // their own K2 exports (`_kvbf16`, `_kvi8`, ...) and fail closed until those programs
+        // exist in the manifest.
+        let suffix = cache_format.fp8_base_program_suffix(true);
+        let producer = programs.program(&format!("{}_producer{suffix}_m64", spec.name), ML4_PRODUCER)?;
+        let attention = programs.program(&format!("{}_attention{suffix}_m64", spec.name), ATTENTION)?;
+        let output = programs.program(&format!("{}_output_m64", spec.name), OUTPUT)?;
+        let layout = validate_ml4_manifest_spec([producer.spec(), attention.spec(), output.spec()], spec, cache_format)?;
+        Ok(Self { producer, attention, output, layout, cache_format, heads: spec.heads })
+    }
+
+    pub fn cache_format(&self) -> MlaKvLayout { self.cache_format }
+    pub fn scratch_bytes(&self) -> [usize; 3] { self.layout.scratch }
+    pub fn max_context(&self) -> usize { self.layout.context }
+    pub fn splits(&self) -> usize { self.layout.splits }
+
+    pub fn check_produce(&self, w: Ml4DraftWeights, b: Ml4DraftBatch) -> Result<()> {
+        validate_buffers(&ml4_producer_requirements(self.heads, w, b, self.layout, self.cache_format)?, b.x.device_id)
+    }
+
+    pub fn check_launch(&self, w: Ml4DraftWeights, b: Ml4DraftBatch) -> Result<()> {
+        validate_ml4_batch(self.heads, w, b, self.layout, self.cache_format)
+    }
+
+    pub fn produce(&self, w: Ml4DraftWeights, b: Ml4DraftBatch, stream: *mut c_void) -> Result<()> {
+        self.check_produce(w, b)?;
+        // SAFETY: host extents/devices/scalars are validated. `cos_sin` holds the FP32
+        // cos|sin table [positions, 64] and `unit_scale` holds [heads] zeros then [heads] ones.
+        unsafe {
+            let unit_b = w.unit_scale.ptr.cast::<u8>().add(self.heads * 2).cast();
+            self.producer.launch(&[b.x.ptr, b.slots.ptr, b.positions.ptr, b.cos_sin.ptr,
+                w.unit_scale.ptr, unit_b, w.wq.ptr, w.wkv_a.ptr, w.kv_a_norm.ptr, w.uk.ptr,
+                b.cache.ptr, b.query.ptr, b.producer_scratch.ptr],
+                &[Scalar::I32(b.rows as i32)], stream)?;
+        }
+        Ok(())
+    }
+
+    pub fn launch(&self, w: Ml4DraftWeights, b: Ml4DraftBatch, stream: *mut c_void) -> Result<()> {
+        self.check_launch(w, b)?;
+        self.produce(w, b, stream)?;
+        // SAFETY: the full batch was validated before any launch. Metadata,
+        // buffers and stream remain owned and ordered through completion.
+        unsafe {
+            self.attention.launch(&[b.query.ptr, b.cache.ptr, b.page_table.ptr, b.lengths.ptr,
+                b.query_offsets.ptr, b.attention.ptr, b.lse.ptr, b.attention_scratch.ptr],
+                &[Scalar::I32(b.rows as i32), Scalar::I32(b.requests as i32),
+                  Scalar::I64(b.page_table_width as i64), Scalar::I32(b.active_splits as i32),
+                  Scalar::F32(b.attention_scale)], stream)?;
+            self.output.launch(&[b.attention.ptr, w.uv.ptr, w.wo.ptr, b.output.ptr,
+                b.output_scratch.ptr], &[Scalar::I32(b.rows as i32)], stream)?;
+        }
+        Ok(())
+    }
+}
+
 fn validate_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow, cache_format: MlaKvLayout) -> Result<Layout> {
-    let causal = window == MlaDraftWindow::CausalSliding1024;
-    let kind = if causal { MlaDraftKind::CausalDflash2 } else { MlaDraftKind::Dflash2 };
+    let win = window.dflash_spec()?;
     for (i, spec) in specs.iter().enumerate() {
         let g = &spec.geometry;
         let pointers = [PRODUCER, ATTENTION, OUTPUT][i];
         let scalars: &[u8] = [b"fi".as_slice(), b"iilif".as_slice(), b"i".as_slice()][i];
+        let expected_non_attn_win = match win.non_attention_window {
+            Some(n) => g["window_size"].as_u64() == Some(n),
+            None => g["window_size"].is_null(),
+        };
         if (i != 2 && g["kv_cache"].as_str() != Some(cache_format.kernel_kv_cache(true)))
             || spec.capacity_rows as usize != ROWS || spec.scalar_kinds != scalars
             || !spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
-            || [("heads", kind.heads() as u64), ("hidden", 7168), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
+            || [("heads", win.heads as u64), ("hidden", DFLASH_HIDDEN as u64), ("q_lora_rank", 1536), ("kv_lora_rank", 512),
                 ("qk_nope_dim", 128), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64)]
                 .iter().any(|&(key, n)| g[key].as_u64() != Some(n))
             || g["name"].as_str() != Some("mla_block_draft") || g["norm_eps"].as_f64() != Some(1e-5)
-            || (i != 1 && if causal { g["window_size"].as_u64() != Some(1024) } else { !g["window_size"].is_null() }) {
+            || (i != 1 && !expected_non_attn_win) {
             return Err(MlaDraftError::Invalid("manifest geometry/pointers/scalars"));
         }
     }
@@ -483,14 +581,14 @@ fn validate_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow, cache_for
     let a = &specs[1].geometry;
     if p["rotary_style"].as_str() != Some("interleaved") || p["rotary_dim"].as_u64() != Some(64)
         || specs[2].geometry["output_gate"].as_bool() != Some(false)
-        || a["noncausal_block"].as_bool() != Some(!causal)
-        || match window.rows() { Some(n) => a["window_size"].as_u64() != Some(n),
+        || a["noncausal_block"].as_bool() != Some(!win.causal)
+        || match win.window_rows { Some(n) => a["window_size"].as_u64() != Some(n),
             None => !a["window_size"].is_null() } {
         return Err(MlaDraftError::Invalid("manifest rotary/window/gate contract"));
     }
     let context = a["max_context"].as_u64().filter(|&n| n > 0 && n <= 1048576)
         .ok_or(MlaDraftError::Invalid("manifest context"))? as usize;
-    let layout = Layout::for_kind(kind, context).map_err(|_| MlaDraftError::Invalid("manifest context"))?;
+    let layout = Layout::for_kind(win.kind, context).map_err(|_| MlaDraftError::Invalid("manifest context"))?;
     if [("num_splits", layout.splits), ("chunks_per_split", layout.chunks_per_split),
         ("partial_output_bytes", layout.partial_output_bytes), ("partial_lse_bytes", layout.partial_lse_bytes),
         ("scratch_bytes", layout.scratch[1])]
@@ -524,13 +622,11 @@ fn validate_fp8_manifest(specs: [&ProgramSpec; 3], window: MlaDraftWindow,
 /// window 2048, cache format matching `cache_format`).
 #[cfg(test)]
 fn validate_ml4_manifest(specs: [&ProgramSpec; 3], cache_format: MlaKvLayout) -> Result<Layout> {
-    validate_ml4_manifest_kind(specs, MlaDraftKind::Ml4Dspark, cache_format)
+    validate_ml4_manifest_spec(specs, ML4_WHOLE, cache_format)
 }
 
-fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind, cache_format: MlaKvLayout) -> Result<Layout> {
-    if !kind.is_ml4() { return Err(MlaDraftError::Invalid("ML4 draft manifest kind")); }
-    let expected_name = if kind == MlaDraftKind::Ml4DsparkTp2 { "ml4_draft2" } else { "ml4_draft" };
-    let heads = kind.heads() as u64;
+fn validate_ml4_manifest_spec(specs: [&ProgramSpec; 3], ml4: Ml4Spec, cache_format: MlaKvLayout) -> Result<Layout> {
+    let heads = ml4.heads as u64;
     let scalars: [&[u8]; 3] = [b"i", b"iilif", b"i"];
     for (i, spec) in specs.iter().enumerate() {
         let g = &spec.geometry;
@@ -546,10 +642,10 @@ fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind, cach
         };
         if spec.capacity_rows as usize != ROWS || spec.scalar_kinds != scalars[i]
             || !spec.pointers.iter().map(String::as_str).eq(pointers.iter().copied())
-            || [("heads", heads), ("hidden", 6144), ("q_lora_rank", 0), ("kv_lora_rank", 512),
+            || [("heads", heads), ("hidden", ML4_HIDDEN as u64), ("q_lora_rank", 0), ("kv_lora_rank", 512),
                 ("qk_nope_dim", 64), ("qk_rope_dim", 64), ("v_head_dim", 128), ("page_rows", 64),
                 ("window_size", 2048)].iter().any(|&(key, n)| g[key].as_u64() != Some(n))
-            || g["name"].as_str() != Some(expected_name) || g["norm_eps"].as_f64() != Some(1e-5)
+            || g["name"].as_str() != Some(ml4.name) || g["norm_eps"].as_f64() != Some(1e-5)
             || !kv_ok {
             return Err(MlaDraftError::Invalid("ML4 draft manifest geometry/pointers/scalars"));
         }
@@ -561,7 +657,7 @@ fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind, cach
     }
     let context = a["max_context"].as_u64().filter(|&n| n > 0 && n <= 1048576)
         .ok_or(MlaDraftError::Invalid("manifest context"))? as usize;
-    let layout = Layout::for_kind(kind, context)
+    let layout = Layout::for_kind(ml4.kind, context)
         .map_err(|_| MlaDraftError::Invalid("manifest context"))?;
     if [("num_splits", layout.splits), ("chunks_per_split", layout.chunks_per_split),
         ("partial_output_bytes", layout.partial_output_bytes), ("partial_lse_bytes", layout.partial_lse_bytes),
@@ -574,52 +670,35 @@ fn validate_ml4_manifest_kind(specs: [&ProgramSpec; 3], kind: MlaDraftKind, cach
     Ok(layout)
 }
 
-fn ml4_producer_requirements(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout,
+fn ml4_producer_requirements(heads: usize, w: Ml4DraftWeights, b: Ml4DraftBatch, l: Layout,
     cache_format: MlaKvLayout) -> Result<Vec<(Buffer, usize)>> {
     if !(1..=ROWS).contains(&b.rows) || b.cache_pages == 0 || b.cache_pages > i32::MAX as usize {
         return Err(MlaDraftError::Invalid("producer geometry"));
     }
     let cache = b.cache_pages.checked_mul(PAGE * cache_format.record_bytes())
         .ok_or(MlaDraftError::Invalid("cache extent overflow"))?;
-    let hidden = kind.hidden();
-    let heads = kind.heads();
     // The cos|sin table covers every position the owner stages (checked by the owner);
     // here at least one row.
-    Ok(vec![(b.x, b.rows * hidden * 2), (b.slots, b.rows * 8), (b.positions, b.rows * 8),
-        (b.inv_freq, 64 * 4), (w.q_a_norm, 2 * heads * 2), (w.qkv_a, heads * 128 * hidden * 2),
-        (w.q_b, 576 * hidden * 2), (w.kv_a_norm, 512 * 2), (w.uk, heads * 512 * 64 * 2),
+    Ok(vec![(b.x, b.rows * ML4_HIDDEN * 2), (b.slots, b.rows * 8), (b.positions, b.rows * 8),
+        (b.cos_sin, 64 * 4), (w.unit_scale, 2 * heads * 2), (w.wq, heads * 128 * ML4_HIDDEN * 2),
+        (w.wkv_a, 576 * ML4_HIDDEN * 2), (w.kv_a_norm, 512 * 2), (w.uk, heads * 512 * 64 * 2),
         (b.cache, cache), (b.query, b.rows * heads * 576 * 2), (b.producer_scratch, l.scratch[0])])
 }
 
-fn validate_producer_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout,
+fn validate_ml4_batch(heads: usize, w: Ml4DraftWeights, b: Ml4DraftBatch, l: Layout,
     cache_format: MlaKvLayout) -> Result<()> {
-    match kind {
-        MlaDraftKind::Dflash2 | MlaDraftKind::CausalDflash2 =>
-            validate_buffers(&producer_requirements(w, b, l, cache_format, kind.heads())?, b.x.device_id),
-        MlaDraftKind::Ml4Dspark | MlaDraftKind::Ml4DsparkTp2 =>
-            validate_buffers(&ml4_producer_requirements(kind, w, b, l, cache_format)?, b.x.device_id),
-        MlaDraftKind::Ling33Dspark => Err(LING33_HAS_ITS_OWN),
-    }
-}
-
-fn validate_batch_kind(kind: MlaDraftKind, w: MlaDraftWeights, b: MlaDraftBatch, l: Layout,
-    cache_format: MlaKvLayout) -> Result<()> {
-    if kind.is_dflash() { return validate_dflash_batch(w, b, l, cache_format, kind.heads()); }
-    if !kind.is_ml4() { return Err(LING33_HAS_ITS_OWN); }
     if b.requests == 0 || b.requests > b.rows || b.page_table_width == 0
         || b.page_table_width > l.context.div_ceil(PAGE) + 1
         || b.active_splits != l.splits || !b.attention_scale.is_finite() || b.attention_scale <= 0.0 {
         return Err(MlaDraftError::Invalid("batch/context/split/attention scale"));
     }
-    let hidden = kind.hidden();
-    let heads = kind.heads();
-    let mut requirements = ml4_producer_requirements(kind, w, b, l, cache_format)?;
+    let mut requirements = ml4_producer_requirements(heads, w, b, l, cache_format)?;
     let scratch = requirements.pop().ok_or(MlaDraftError::Invalid("producer scratch"))?;
     requirements.extend([(b.page_table, b.requests * b.page_table_width * 4),
         (b.lengths, b.requests * 4), (b.query_offsets, (b.requests + 1) * 4),
         (b.attention, b.rows * heads * 512 * 2), (b.lse, b.rows * heads * 4),
-        (b.output, b.rows * hidden * 2), (w.uv, heads * 128 * 512 * 2),
-        (w.output, hidden * heads * 128 * 2)]);
+        (b.output, b.rows * ML4_HIDDEN * 2), (w.uv, heads * 128 * 512 * 2),
+        (w.wo, ML4_HIDDEN * heads * 128 * 2)]);
     validate_buffers(&requirements, b.x.device_id)?;
     for plane in [scratch, (b.attention_scratch, l.scratch[1]), (b.output_scratch, l.scratch[2])] {
         let mut phase = requirements.clone();
@@ -637,12 +716,12 @@ fn producer_requirements(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_
     let cache = b.cache_pages.checked_mul(PAGE * cache_format.record_bytes())
         .ok_or(MlaDraftError::Invalid("cache extent overflow"))?;
     let scalar_bytes = if w.fp8_scales.is_some() { 1 } else { 2 };
-    let mut requirements = vec![(b.x, b.rows * 7168 * 2), (b.slots, b.rows * 8), (b.positions, b.rows * 8),
-        (b.inv_freq, 32 * 4), (w.qkv_a, 2112 * 7168 * scalar_bytes), (w.q_a_norm, 1536 * 2),
+    let mut requirements = vec![(b.x, b.rows * DFLASH_HIDDEN * 2), (b.slots, b.rows * 8), (b.positions, b.rows * 8),
+        (b.inv_freq, 32 * 4), (w.qkv_a, 2112 * DFLASH_HIDDEN * scalar_bytes), (w.q_a_norm, 1536 * 2),
         (w.kv_a_norm, 512 * 2), (w.q_b, heads * 192 * 1536 * scalar_bytes), (w.uk, heads * 512 * 128 * scalar_bytes),
         (b.cache, cache), (b.query, b.rows * heads * 576 * 2), (b.q_resid, b.rows * 1536 * 2)];
     if let Some(scales) = w.fp8_scales {
-        requirements.extend([(scales.qkv_a, 2112 * 7168 / 128 * 4),
+        requirements.extend([(scales.qkv_a, 2112 * DFLASH_HIDDEN / 128 * 4),
             (scales.q_b, heads * 192 * 1536 / 128 * 4), (scales.uk, heads * 512 * 128 / 64 * 4)]);
     }
     requirements.push((b.producer_scratch, l.scratch[0]));
@@ -672,11 +751,11 @@ fn validate_dflash_batch(w: MlaDraftWeights, b: MlaDraftBatch, l: Layout, cache_
     requirements.extend([(b.page_table, b.requests * b.page_table_width * 4),
         (b.lengths, b.requests * 4), (b.query_offsets, (b.requests + 1) * 4),
         (b.attention, b.rows * heads * 512 * 2), (b.lse, b.rows * heads * 4),
-        (b.output, b.rows * 7168 * 2), (w.uv, heads * 128 * 512 * if w.fp8_scales.is_some() { 1 } else { 2 }),
-        (w.output, 7168 * heads * 128 * if w.fp8_scales.is_some() { 1 } else { 2 })]);
+        (b.output, b.rows * DFLASH_HIDDEN * 2), (w.uv, heads * 128 * 512 * if w.fp8_scales.is_some() { 1 } else { 2 }),
+        (w.output, DFLASH_HIDDEN * heads * 128 * if w.fp8_scales.is_some() { 1 } else { 2 })]);
     if let Some(scales) = w.fp8_scales {
         requirements.extend([(scales.uv, heads * 128 * 512 / 64 * 4),
-            (scales.output, 7168 * heads * 128 / 128 * 4)]);
+            (scales.output, DFLASH_HIDDEN * heads * 128 / 128 * 4)]);
     }
     validate_buffers(&requirements, b.x.device_id)?;
     for plane in [scratch, (b.attention_scratch, l.scratch[1]), (b.output_scratch, l.scratch[2])] {
@@ -932,11 +1011,11 @@ mod tests {
         }
     }
 
-    fn ml4_specs_kind(kind: MlaDraftKind, context: usize, cache_format: MlaKvLayout) -> [ProgramSpec; 3] {
-        let layout = Layout::for_kind(kind, context).unwrap();
-        let name = if kind == MlaDraftKind::Ml4DsparkTp2 { "ml4_draft2" } else { "ml4_draft" };
+    fn ml4_specs_spec(ml4: Ml4Spec, context: usize, cache_format: MlaKvLayout) -> [ProgramSpec; 3] {
+        let layout = Layout::for_kind(ml4.kind, context).unwrap();
+        let name = ml4.name;
         std::array::from_fn(|i| {
-            let mut geometry = serde_json::json!({"name": name, "heads": kind.heads(), "hidden": 6144,
+            let mut geometry = serde_json::json!({"name": name, "heads": ml4.heads, "hidden": 6144,
                 "q_lora_rank": 0, "kv_lora_rank": 512, "qk_nope_dim": 64, "qk_rope_dim": 64,
                 "v_head_dim": 128, "page_rows": 64, "norm_eps": 1e-5, "window_size": 2048,
                 "kv_cache": cache_format.label()});
@@ -962,19 +1041,19 @@ mod tests {
     }
 
     fn ml4_specs(context: usize) -> [ProgramSpec; 3] {
-        ml4_specs_kind(MlaDraftKind::Ml4Dspark, context, MlaKvLayout::Fp8)
+        ml4_specs_spec(ML4_WHOLE, context, MlaKvLayout::Fp8)
     }
 
     #[test]
     fn ml4_draft2_tp2_manifest_is_isolated_from_whole_and_halves_scratch() {
         let whole = ml4_specs(1048576);
-        let tp2 = ml4_specs_kind(MlaDraftKind::Ml4DsparkTp2, 1048576, MlaKvLayout::Fp8);
-        let layout = validate_ml4_manifest_kind(tp2.each_ref(), MlaDraftKind::Ml4DsparkTp2, MlaKvLayout::Fp8).unwrap();
+        let tp2 = ml4_specs_spec(ML4_TP2, 1048576, MlaKvLayout::Fp8);
+        let layout = validate_ml4_manifest_spec(tp2.each_ref(), ML4_TP2, MlaKvLayout::Fp8).unwrap();
         assert_eq!(layout.scratch[0], 64 * 32 * 128 * 2 + 73728);
         assert_eq!(layout.scratch[1], 33_685_504);
         assert_eq!(layout.scratch[2], 524_288);
-        assert!(validate_ml4_manifest_kind(whole.each_ref(), MlaDraftKind::Ml4DsparkTp2, MlaKvLayout::Fp8).is_err());
-        assert!(validate_ml4_manifest_kind(tp2.each_ref(), MlaDraftKind::Ml4Dspark, MlaKvLayout::Fp8).is_err());
+        assert!(validate_ml4_manifest_spec(whole.each_ref(), ML4_TP2, MlaKvLayout::Fp8).is_err());
+        assert!(validate_ml4_manifest_spec(tp2.each_ref(), ML4_WHOLE, MlaKvLayout::Fp8).is_err());
     }
 
     #[test]
@@ -986,7 +1065,7 @@ mod tests {
         assert_eq!(layout.scratch[1..], Layout::new(1048576).unwrap().scratch[1..]);
         assert_eq!(Layout::new(1048576).unwrap(), Layout::for_kind(MlaDraftKind::Dflash2, 1048576).unwrap());
         // BF16 manifest passes for BF16 and fails closed against FP8 (and vice versa).
-        let bf16 = ml4_specs_kind(MlaDraftKind::Ml4Dspark, 1048576, MlaKvLayout::Bf16);
+        let bf16 = ml4_specs_spec(ML4_WHOLE, 1048576, MlaKvLayout::Bf16);
         assert!(validate_ml4_manifest(bf16.each_ref(), MlaKvLayout::Bf16).is_ok());
         assert!(validate_ml4_manifest(bf16.each_ref(), MlaKvLayout::Fp8).is_err());
         assert!(validate_ml4_manifest(good.each_ref(), MlaKvLayout::Bf16).is_err());
@@ -1002,6 +1081,37 @@ mod tests {
         assert!(validate_manifest(good.each_ref(), MlaDraftWindow::BlockAnchored2048, MlaKvLayout::Fp8).is_err());
         let kimi = specs(MlaDraftWindow::Sliding4096, 1048576);
         assert!(validate_ml4_manifest(kimi.each_ref(), MlaKvLayout::Fp8).is_err());
+    }
+
+    #[test]
+    fn ml4_draft_batch_checks_whole_and_tp2_extents_devices_and_aliases() {
+        for spec in [ML4_WHOLE, ML4_TP2] {
+            let l = Layout::for_kind(spec.kind, 1048576).unwrap();
+            let mut next = 0x100000usize;
+            let mut alloc = || { next += 0x10000000; Buffer { ptr: next as *mut c_void, bytes: 0x10000000, device_id: 1, flags: 0 } };
+            let w = Ml4DraftWeights { wq: alloc(), unit_scale: alloc(), kv_a_norm: alloc(),
+                wkv_a: alloc(), uk: alloc(), uv: alloc(), wo: alloc() };
+            let good = Ml4DraftBatch { rows: 64, requests: 8, page_table_width: 66, cache_pages: 520,
+                active_splits: l.splits, attention_scale: 0.2, x: alloc(), slots: alloc(),
+                positions: alloc(), cos_sin: alloc(), cache: alloc(), page_table: alloc(),
+                lengths: alloc(), query_offsets: alloc(), query: alloc(), attention: alloc(),
+                lse: alloc(), output: alloc(), producer_scratch: alloc(),
+                attention_scratch: alloc(), output_scratch: alloc() };
+            validate_ml4_batch(spec.heads, w, good, l, MlaKvLayout::Fp8).unwrap();
+            // Shared phase-disjoint scratch planes are valid.
+            let mut shared = good;
+            shared.attention_scratch = shared.producer_scratch;
+            shared.output_scratch = shared.producer_scratch;
+            validate_ml4_batch(spec.heads, w, shared, l, MlaKvLayout::Fp8).unwrap();
+            // Overlapping live buffers and under-sized weights fail closed.
+            let mut bad = good; bad.query = bad.cache;
+            assert!(validate_ml4_batch(spec.heads, w, bad, l, MlaKvLayout::Fp8).is_err());
+            let mut bad_w = w; bad_w.wq.bytes = spec.heads * 128 * ML4_HIDDEN * 2 - 1;
+            assert!(validate_ml4_batch(spec.heads, bad_w, good, l, MlaKvLayout::Fp8).is_err());
+            // Context-only producer does not require attention/output buffers.
+            let mut ctx = good; ctx.page_table.ptr = std::ptr::null_mut();
+            validate_buffers(&ml4_producer_requirements(spec.heads, w, ctx, l, MlaKvLayout::Fp8).unwrap(), ctx.x.device_id).unwrap();
+        }
     }
 
     #[test]

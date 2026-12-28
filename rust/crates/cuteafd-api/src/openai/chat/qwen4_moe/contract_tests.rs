@@ -343,6 +343,42 @@ async fn budget_streamed_flushes_visible_text_and_applies_outcome_truncation_con
 }
 
 #[tokio::test]
+async fn tool_eos_keeps_receiver_until_finish_unless_the_client_disconnects() {
+    for disconnect in [false, true] {
+        let p = profile();
+        let built = build(&p, NativeLimits::default(), &Default::default(), request()).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let input = async_stream::stream! {
+            while let Some(chunk) = rx.recv().await { yield chunk; }
+        };
+        let mut output = built.processor.process(input);
+        for token_id in call("look", "1").into_iter().chain([248046]) {
+            tx.send(InferenceChunk::Token { token_id }).unwrap();
+        }
+        // Pause the scheduler between EOS and Finish. Drain all available deltas.
+        while let std::task::Poll::Ready(next) = futures::poll!(output.next()) {
+            let chunk = next.expect("premature end").unwrap();
+            assert!(chunk.choices.iter().all(|choice| choice.finish_reason.is_none()));
+        }
+        let finish = InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop };
+        if disconnect {
+            drop(output);
+            assert!(tx.send(finish).is_err());
+        } else {
+            tx.send(finish).expect("completed tool call must accept the scheduler finish");
+            drop(tx);
+            let mut reasons = Vec::new();
+            while let Some(chunk) = output.next().await {
+                for choice in chunk.unwrap().choices {
+                    if let Some(reason) = choice.finish_reason { reasons.push(serde_json::to_value(reason).unwrap()); }
+                }
+            }
+            assert_eq!(reasons, vec![json!("tool_calls")]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn original_ids_and_request_tool_policy() {
     let p = profile();
     let mut ids = text("<tool_call>");

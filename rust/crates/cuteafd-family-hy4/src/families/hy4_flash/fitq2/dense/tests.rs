@@ -579,7 +579,7 @@ fn head_and_embedding_are_the_decoded_rows() -> Result<()> {
     let head_row = |r: usize| words(&[[0x3db5, 0x3e35, 0x3eb5, 0x3f35, 0x3fb5, 0x4035, 0x40b5, 0x4135][r / 32] | (r as u16 % 2) << 15; 128]);
     let table = [[0x0000, 0x0000, 0x42fe], [0x3f00, 0xbf00, 0x427e], [0x3f00, 0xbf00, 0x41fe], [0x3ec0, 0xbec0, 0x417e]];
     for gpus in [1, 2] {
-        let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0, pairs: Vec::new() };
+        let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0, decode_bytes: 0, pairs: Vec::new() };
         let dense = DensePrograms { core: BTreeMap::new(), host_rows: BTreeSet::from(["lm_head.weight".to_owned(), EMBEDDING.to_owned()]),
             cards: vec![card; gpus], rows: ROWS,
             modes: DenseModes { prefill: Policy::Int8, decode: Policy::Exact }, programs: BTreeSet::new() };
@@ -621,7 +621,7 @@ fn a_bf16_embedding_stays_loaded() -> Result<()> {
     let entries = fixture::programs(|_| {});
     let (_native, library) = installed(&entries);
     let programs = library.programs()?.with_manifest_value(entries.clone())?;
-    let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0, pairs: Vec::new() };
+    let card = DenseCard { staging: Default::default(), scratch: None, load_bytes: 0, decode_bytes: 0, pairs: Vec::new() };
     let dense = DensePrograms { core: BTreeMap::new(), host_rows: BTreeSet::new(), cards: vec![card; 2], rows: ROWS,
         modes: DenseModes { prefill: Policy::Int8, decode: Policy::Exact }, programs: BTreeSet::new() };
     let source = DenseSource { snapshot: dir.path(), manifest: &manifest, cfg: &cfg, dense: &dense };
@@ -750,5 +750,161 @@ fn loaded_programs_must_need_the_resolved_scratch() -> Result<()> {
     let arena = DeviceWeightArena::new(device, layout, ArenaTag::weights("hy4_flash/target"))?;
     let error = package.source(&dense).finish(device, 0, &arena, &programs, None, None).err().unwrap();
     assert!(format!("{error:#}").contains("need other scratch than was resolved"), "{error:#}");
+    Ok(())
+}
+
+/// Every matrix of both cards arrives in one group with the bytes the mounted loader stages for it alone.
+fn records_match_mounted(checkpoint: &Checkpoint, source: &DenseSource<'_>, pushed: &[PushedRecords<'_>], library: &NativeLibrary)
+    -> Result<usize> {
+    let mut matrices = 0;
+    for (card, records) in source.dense.cards.iter().zip(pushed) {
+        let arena = records.0.as_ref().context("no records")?;
+        assert_eq!(arena.layout(), &card.pushed_records()?.context("no matrices")?.0);
+        for matrix in &card.staging.decoded {
+            let plans = std::slice::from_ref(&matrix.source);
+            let mut mounted = HostArenaSink::new(dense_staging_arena_layout("reference", plans)?);
+            stage_dense_projections(&checkpoint.snapshot, plans, &mut mounted)?;
+            for (name, bytes) in matrix.source.arena_regions() {
+                assert!(read(library, arena.view(&name, bytes)?.buffer) == mounted.view_bytes(&name)?, "{name} differs");
+            }
+            matrices += 1;
+        }
+    }
+    Ok(matrices)
+}
+
+/// #1536: a pushed package brings all matrices that the cards decode in one group. Decoding them is what it was: the same
+/// programs run once for each matrix, one card and one matrix after the other, and leave the same bytes as from a mounted
+/// package. The records are freed with the last one.
+#[test]
+fn a_pushed_package_decodes_from_one_group() -> Result<()> {
+    use crate::shared::{experts::rtx::push::tests::serve_group, placement::fitq2_fixture::mark_namespace};
+    let package = package();
+    mark_namespace(package.dir.path())?;
+    let view = package.checkpoint.view.as_ref().unwrap();
+    let manifest = fixture::programs(|_| {});
+    for gpus in [1, 2] {
+        let (native, library) = installed(&manifest);
+        let programs = library.programs()?.with_manifest_value(manifest.clone())?;
+        let devices: Vec<_> = (0..gpus).map(|id| Device { library: &library, id: id as i32 }).collect();
+        // Every matrix: 42 kv_b, and five projections of each of the four Engram layers.
+        let all = package.resolve(&manifest, gpus, "auto")?;
+        let (socket, hub) = serve_group(package.dir.path(), gpus as u32, |_, _| Ok(()))?;
+        let source = package.source(&all);
+        let pushed = source.push_from(view, &devices, Some(socket))?;
+        hub.join().unwrap()?;
+        assert_eq!(records_match_mounted(&package.checkpoint, &source, &pushed, &library)?, 62 * gpus);
+        drop(pushed);
+
+        let some = package.only(&manifest, gpus, "auto", &[KV_B, KEY_PROJ]);
+        let source = package.source(&some);
+        let (socket, hub) = serve_group(package.dir.path(), gpus as u32, |_, _| Ok(()))?;
+        let pushed = source.push_from(view, &devices, Some(socket))?;
+        hub.join().unwrap()?;
+        let layouts = package.arenas(&some);
+        for (rank, records) in pushed.into_iter().enumerate() {
+            let kv_b_rows = 14336 / gpus;
+            let (kv_b, key) = (transposed_bytes(512, kv_b_rows), transposed_bytes(1536, 3072));
+            let pointer = records.0.as_ref().unwrap().allocation().buffer.ptr as usize;
+            assert!(native.device_extent(&library, pointer)?.is_some());
+            let load = |pushed| -> Result<_> {
+                let views = [format!("{KV_B}.weight"), KEY_PROJS.to_owned()].map(|name| {
+                    let bytes = layouts[rank].arena.view(&name).unwrap().bytes();
+                    (name, bytes)
+                });
+                let arena = DeviceWeightArena::new(devices[rank], WeightArenaLayout::new("test", views.to_vec())?,
+                    ArenaTag::weights("hy4_flash/target"))?;
+                let whole = arena.allocation().buffer;
+                devices[rank].run(|| library.copy_h2d(whole, &vec![0xA5; whole.bytes]))?;
+                native.write_on_launch(&library, index(&manifest, &format!("dense_trellis_k6_trellis_output_n{kv_b_rows}_bf16")), 2, kv_b)?;
+                native.write_on_launch(&library, index(&manifest, "dense_trellis_k6_trellis_output_n3072_bf16"), 2, key)?;
+                native.record_program_launches(&library)?;
+                source.finish(devices[rank], rank, &arena, &programs, None, pushed)?;
+                let launches: Vec<_> = native.program_launches(&library)?.into_iter()
+                    .map(|launch| (launch.index, launch.scalars[0], launch.device)).collect();
+                Ok((read(&library, whole), launches))
+            };
+            let mounted = load(None)?;
+            assert_eq!(mounted.1.len(), 2 * 3);
+            let got = load(Some(records))?;
+            assert_eq!(got.1, mounted.1, "card {rank} of {gpus}");
+            assert!(got.0 == mounted.0, "card {rank} of {gpus}: other decoded bytes");
+            assert!(native.device_extent(&library, pointer)?.is_none(), "card {rank} of {gpus} keeps the records");
+        }
+    }
+    Ok(())
+}
+
+/// SparkNest stops in the middle of the group, or a card fails when it finishes its records: the load ends with an error
+/// for both cards, none keeps the records, and the next try succeeds.
+#[test]
+fn a_failed_group_leaves_nothing() -> Result<()> {
+    use crate::shared::{experts::rtx::push::tests::serve_group, placement::fitq2_fixture::mark_namespace};
+    let package = package();
+    mark_namespace(package.dir.path())?;
+    let view = package.checkpoint.view.as_ref().unwrap();
+    let manifest = fixture::programs(|_| {});
+    for gpus in [1, 2] {
+        let (native, library) = installed(&manifest);
+        let devices: Vec<_> = (0..gpus).map(|id| Device { library: &library, id: id as i32 }).collect();
+        let dense = package.resolve(&manifest, gpus, "auto")?;
+        let source = package.source(&dense);
+        let last = gpus as u32 - 1;
+        let used = || devices.iter().map(|device| native.device_bytes(&library, device.id)).collect::<Result<Vec<_>>>();
+        let before = used()?;
+        for fault in ["SparkNest", "card"] {
+            let (seen, slots) = std::sync::mpsc::channel();
+            let (socket, hub) = serve_group(package.dir.path(), gpus as u32, move |rank, slot| {
+                seen.send((rank, slot)).ok();
+                ensure!(fault != "SparkNest" || (rank, slot) != (last, 3), "SparkNest stopped");
+                Ok(())
+            })?;
+            if fault == "card" { native.fail_h2d_after(&library, 5)?; }
+            let started = std::time::Instant::now();
+            let error = source.push_from(view, &devices, Some(socket)).err().with_context(|| format!("{fault}: loaded"))?;
+            assert!(started.elapsed().as_secs() < 60, "{fault}: {error:#}");
+            // The card fails at its first signs, after SparkNest has delivered everything.
+            assert_eq!(hub.join().unwrap().is_err(), fault == "SparkNest", "{fault}: {error:#}");
+            native.fail_h2d_after(&library, -1)?;
+            let slots: Vec<_> = slots.iter().collect();
+            assert!(slots.len() > 1, "{fault}: not in the middle, {slots:?}");
+            assert_eq!(used()?, before, "{fault}: {error:#}");
+        }
+        let (socket, hub) = serve_group(package.dir.path(), gpus as u32, |_, _| Ok(()))?;
+        let pushed = source.push_from(view, &devices, Some(socket))?;
+        hub.join().unwrap()?;
+        assert_eq!(records_match_mounted(&package.checkpoint, &source, &pushed, &library)?, 62 * gpus);
+        let records = dense.cards.iter().map(|card| Ok(card.pushed_records()?.unwrap().0.bytes())).collect::<Result<Vec<_>>>()?;
+        assert_eq!(used()?, before.iter().zip(&records).map(|(before, records)| before + records).collect::<Vec<_>>());
+        drop(pushed);
+        assert_eq!(used()?, before);
+    }
+    Ok(())
+}
+
+/// The same bytes for every matrix of a real package, served by a stand-in for SparkNest from the mounted files.
+#[test]
+#[ignore = "requires a Hy4-flash FITQ 2.0 package in CUTEAFD_TEST_HY4_FITQ2 and its PROGRAMS.json in CUTEAFD_TEST_HY4_PROGRAMS"]
+fn a_real_package_arrives_in_one_group() -> Result<()> {
+    use crate::shared::experts::rtx::push::tests::serve_group;
+    let snapshot = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_HY4_FITQ2")?);
+    let programs = std::path::PathBuf::from(std::env::var("CUTEAFD_TEST_HY4_PROGRAMS")?);
+    let checkpoint = Checkpoint::open(&snapshot)?;
+    let view = checkpoint.view.as_ref().context("no view")?;
+    let cfg = Hy4FlashConfig::from_hf(&serde_json::from_slice(&std::fs::read(snapshot.join("config.json"))?)?)?;
+    for gpus in [1, 2] {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let devices: Vec<_> = (0..gpus).map(|id| Device { library: &library, id: id as i32 }).collect();
+        let rows = DenseRows { prefill: 2048, decode: 64 };
+        let dense = resolve(&checkpoint, &programs, gpus, rows, "auto".parse().map_err(anyhow::Error::msg)?,
+            "exact".parse().map_err(anyhow::Error::msg)?, Default::default())?.context("no package")?;
+        let source = DenseSource::of(&checkpoint, &cfg, Some(&dense), gpus, rows.prefill, rows.decode)?.context("no source")?;
+        let (socket, hub) = serve_group(&snapshot, gpus as u32, |_, _| Ok(()))?;
+        let pushed = source.push_from(view, &devices, Some(socket))?;
+        hub.join().unwrap()?;
+        println!("{gpus} cards: {} matrices, {:?} bytes a card", records_match_mounted(&checkpoint, &source, &pushed, &library)?,
+            dense.cards.iter().map(|card| (card.pushed_records().unwrap().unwrap().0.bytes(), card.pushed_load_bytes().unwrap(), card.load_bytes)).collect::<Vec<_>>());
+    }
     Ok(())
 }

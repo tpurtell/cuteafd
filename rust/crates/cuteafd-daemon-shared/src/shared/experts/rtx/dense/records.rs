@@ -58,6 +58,40 @@ impl Rect {
         Ok(Self { row_bytes: total, rows: 0..1, cols: bytes, ..whole })
     }
 
+    /// Physical-part rectangle for a validated FITQ 2.0 manifest part (never matches HF suffixes).
+    pub fn from_fitq2_part(
+        snapshot: &std::path::Path,
+        part: &cuteafd_loader_placement::formats::fitq2::PhysicalPart,
+        row_bytes: usize,
+        rows: Range<usize>,
+        cols: Range<usize>,
+    ) -> Result<Self> {
+        ensure!(row_bytes > 0, "{}: zero row_bytes", part.tensor_name);
+        let total_bytes = usize::try_from(part.byte_length)?;
+        ensure!(
+            total_bytes % row_bytes == 0,
+            "{}: byte length {total_bytes} not divisible by row_bytes {row_bytes}",
+            part.tensor_name
+        );
+        let total_rows = total_bytes / row_bytes;
+        ensure!(
+            !rows.is_empty()
+                && rows.end <= total_rows
+                && !cols.is_empty()
+                && cols.end <= row_bytes,
+            "{}: rectangle rows={rows:?} cols={cols:?} outside [{total_rows}, {row_bytes}]",
+            part.tensor_name
+        );
+        Ok(Self {
+            name: part.tensor_name.clone(),
+            path: snapshot.join(&part.shard),
+            base: part.byte_offset,
+            row_bytes,
+            rows,
+            cols,
+        })
+    }
+
     pub fn width(&self) -> usize { self.cols.len() }
     pub fn bytes(&self) -> usize { self.rows.len() * self.cols.len() }
 
@@ -180,6 +214,23 @@ pub enum Job {
     /// the corresponding input-major bands. No output rotation on the tower.
     FitqVision { decoder: std::sync::Arc<cuteafd_loader_io::formats::fitq2::RotatedRows>,
         rows: Range<usize>, sign_bytes: usize, dst: CuteafdDeviceBuffer },
+    /// Native `#1405` FITQ 2.0 `fq6` vision tile chunk (`<= STEP_BYTES`, whole 192 B tiles):
+    /// applies `FITQ2_FQ6_STAGED_ORDER` interleave and uploads into `dst` (zero BF16 weight cache).
+    Fitq2VisionFq6Tiles { dst: CuteafdDeviceBuffer },
+    /// FITQ 2.0 1-bit sign bitset unpacked to F16 (`0x3c00`/`0xbc00`) for `range` of `total` signs.
+    Fitq2SignsF16 { range: Range<usize>, total: usize, dst: CuteafdDeviceBuffer },
+    /// FITQ 2.0 dense projection tile chunk (`<= STEP_BYTES`): retiles `plain8` (marker 8) or
+    /// stages/interleaves packed tiles (`fq4`/`fq6`/planar, `Output` or `Input` side) into `dst`.
+    Fitq2DenseTiles {
+        marker: u32,
+        side: cuteafd_loader_io::formats::dense_trellis::TrellisSide,
+        rows: usize,
+        cols: usize,
+        dst: CuteafdDeviceBuffer,
+    },
+    /// FITQ 2.0 `int8row` BF16 row block (`<= DECODE_ROWS` rows): stages `[scales (F16), u8]`
+    /// and decodes via `Bf16Rows::decode_int8_block` directly into `dst`.
+    Fitq2Int8Rows { rows: Range<usize>, cols: usize, dst: CuteafdDeviceBuffer },
     /// Initialize only this admitted destination slice; no source/staging owner.
     Zero { dst: CuteafdDeviceBuffer },
     /// Staged bytes `at..at + bytes` copied unchanged to `dst`.
@@ -502,7 +553,13 @@ impl Step {
                 Job::ScaleCodes { .. } => crate::shared::fp8_load_quant::scale_code_table_bytes(1)?,
                 // These transforms own additional non-retained host scratch;
                 // a MountLoad receipt must not silently claim to cover it.
-                Job::ResidualGate { .. } | Job::NarrowI64I32 { .. } | Job::FitqVision { .. } =>
+                Job::ResidualGate { .. }
+                | Job::NarrowI64I32 { .. }
+                | Job::FitqVision { .. }
+                | Job::Fitq2VisionFq6Tiles { .. }
+                | Job::Fitq2SignsF16 { .. }
+                | Job::Fitq2DenseTiles { .. }
+                | Job::Fitq2Int8Rows { .. } =>
                     anyhow::bail!("dense mount receipt does not cover this transform's host scratch"),
                 _ => 0,
             };
@@ -668,6 +725,84 @@ impl Step {
                 Job::FitqVision { dst, .. } => {
                     let bf16 = self.decode_vision(staged)?;
                     load_timing::upload(dst.bytes, || library.copy_h2d(dst, &bf16))?;
+                }
+                Job::Fitq2VisionFq6Tiles { dst } => {
+                    ensure!(
+                        dst.device_id == self.device && self.bytes() == dst.bytes && dst.bytes > 0,
+                        "FITQ 2.0 vision fq6 tile job extent/device mismatch"
+                    );
+                    let mut out = vec![0u8; dst.bytes];
+                    cuteafd_loader_io::formats::fitq2::stage_fq6_tiles_into(
+                        &staged[..self.bytes()],
+                        &mut out,
+                    )?;
+                    load_timing::upload(dst.bytes, || library.copy_h2d(dst, &out))?;
+                }
+                Job::Fitq2SignsF16 { ref range, total, dst } => {
+                    ensure!(
+                        dst.device_id == self.device
+                            && dst.bytes == range.len().checked_mul(2).context("FITQ 2.0 signs dst overflow")?,
+                        "FITQ 2.0 signs F16 job extent/device mismatch"
+                    );
+                    let mut out = vec![0u8; dst.bytes];
+                    cuteafd_loader_io::formats::fitq2::unpack_signs_f16_range_into(
+                        &staged[..self.bytes()],
+                        total,
+                        range.clone(),
+                        &mut out,
+                    )?;
+                    load_timing::upload(dst.bytes, || library.copy_h2d(dst, &out))?;
+                }
+                Job::Fitq2DenseTiles { marker, side, rows, cols, dst } => {
+                    ensure!(
+                        dst.device_id == self.device && self.bytes() == dst.bytes && dst.bytes > 0,
+                        "FITQ 2.0 dense tiles job extent/device mismatch"
+                    );
+                    let mut out = vec![0u8; dst.bytes];
+                    if marker == 8 {
+                        cuteafd_loader_io::formats::fitq2::stage_dense_plain8_shard_into(
+                            &staged[..self.bytes()],
+                            [rows, cols],
+                            side,
+                            0,
+                            1,
+                            &mut out,
+                        )?;
+                    } else {
+                        cuteafd_loader_io::formats::fitq2::stage_dense_packed_shard_into(
+                            marker,
+                            &staged[..self.bytes()],
+                            [rows, cols],
+                            side,
+                            0,
+                            1,
+                            &mut out,
+                        )?;
+                    }
+                    load_timing::upload(dst.bytes, || library.copy_h2d(dst, &out))?;
+                }
+                Job::Fitq2Int8Rows { ref rows, cols, dst } => {
+                    let scale_bytes = rows.len().checked_mul(2).context("FITQ 2.0 int8row scale overflow")?;
+                    let packed_bytes = rows.len().checked_mul(cols).context("FITQ 2.0 int8row payload overflow")?;
+                    let out_bytes = packed_bytes.checked_mul(2).context("FITQ 2.0 int8row bf16 overflow")?;
+                    ensure!(
+                        dst.device_id == self.device
+                            && self.bytes() == scale_bytes + packed_bytes
+                            && dst.bytes == out_bytes,
+                        "FITQ 2.0 int8row job extent/device mismatch"
+                    );
+                    let (scales, packed) = staged[..self.bytes()].split_at(scale_bytes);
+                    let mut out = vec![0u8; out_bytes];
+                    let name = self.rects.last().map_or("int8row", |r| r.name.as_str());
+                    cuteafd_loader_io::formats::fitq2::Bf16Rows::decode_int8_block(
+                        name,
+                        rows.clone(),
+                        cols,
+                        scales,
+                        packed,
+                        &mut out,
+                    )?;
+                    load_timing::upload(dst.bytes, || library.copy_h2d(dst, &out))?;
                 }
                 Job::NarrowF32Bf16 { at, bytes, dst } => {
                     ensure!(at + bytes <= staged.len() && bytes % 4 == 0 && dst.bytes >= bytes / 2,

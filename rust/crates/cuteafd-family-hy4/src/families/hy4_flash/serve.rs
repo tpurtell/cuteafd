@@ -146,6 +146,13 @@ pub struct ServeArgs {
 }
 
 impl ServeArgs {
+    fn resolved_peers(&self) -> cuteafd_bench::context::ResolvedSettings {
+        let csv = |peers: &[SocketAddr]| peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
+        cuteafd_bench::context::ResolvedSettings::default()
+            .value("peers", csv(&self.peers))
+            .value("engram-peers", csv(&self.engram_peers))
+    }
+
     /// The DSA and SWA records this launch stores; refused here before anything is loaded.
     fn kv_formats(&self) -> Result<KvFormats> { KvFormats::launch(self.kv_format, self.swa_format) }
 
@@ -671,14 +678,6 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
         &args.manifest,
     )?;
     args.prefix.resolve_entries(args.max_sequences);
-    let prefill = args.prefill()?;
-    cuteafd_bench::context::ResolvedSettings::prefill(prefill)
-        .value("decode-rows", decode_rows)
-        .value("dfly2", args.dfly2 == Some(true))
-        .value("attention-placement", resolved_attention)
-        .value("tp2-dflash", if args.tp2_dflash { "on" } else { "off" })
-        .publish();
-
     let encoding = ModelEncoding::Hy4Flash(Arc::new(Hy4Encoding::from_snapshot(&args.snapshot)?));
     let eos = encoding.eos_token_ids();
     ensure!(!eos.is_empty(), "Hy4-flash checkpoint resolved empty EOS set");
@@ -700,7 +699,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
     type Vision = (Option<Arc<cuteafd_api::openai::media::MediaPreparer>>, Option<Arc<std::sync::atomic::AtomicBool>>,
         Option<&'static str>);
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(usize, Vision)>>();
-    let worker_args = args.clone();
+    let mut worker_args = args.clone();
 
     let worker = tokio::task::spawn_blocking(move || -> Result<()> {
         let mut ready = Some(ready_tx);
@@ -732,28 +731,6 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 worker_args.exl3_decode.check_checkpoint(&checkpoint.snapshot, "hy4_flash", None)?;
             }
             let replies = cuteafd_core::spark_reply::requested();
-            // The programs of a FITQ 2.0 package, checked before anything is loaded.
-            let launch = model.fitq2.clone().map(|catalog| {
-                ensure!(worker_args.expert_package.is_none(),
-                    "--expert-package names one EXL3 layout; a FITQ 2.0 package takes its programs from beside --manifest");
-                Launch::open(&checkpoint, catalog, &LaunchRequest {
-                    programs: &worker_args.manifest,
-                    gpus,
-                    attention: attention_placement,
-                    sparks: worker_args.peers.len(),
-                    rows: DenseRows { prefill: usize::try_from(prefill.unit_rows)?, decode: decode_rows },
-                    prefill: worker_args.exl3_prefill,
-                    decode: worker_args.exl3_decode,
-                    buckets: worker_args.decode_graph_buckets.into(),
-                    prefill_reply: replies.prefill(false),
-                })
-            }).transpose()?;
-            if let Some(launch) = &launch { launch.decode.log(worker_args.exl3_decode); }
-            let experts = match (&launch, &catalog) {
-                (Some(launch), _) => Experts::Fitq2(launch),
-                (None, Some(catalog)) => Experts::Exl3(catalog),
-                (None, None) => anyhow::bail!("Hy4-flash checkpoint has no routed experts"),
-            };
             let routed_layers = cfg.routed_layers();
             let onboard_req = worker_args.rtx_expert_layers.resolve(routed_layers.len());
             if let Onboard::Layers(n) = onboard_req {
@@ -764,6 +741,55 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 );
             }
 
+            // The programs of a FITQ 2.0 package, checked before anything is loaded.
+            let open = |args: &ServeArgs, unit_rows: u64| model.fitq2.clone().map(|catalog| {
+                ensure!(args.expert_package.is_none(),
+                    "--expert-package names one EXL3 layout; a FITQ 2.0 package takes its programs from beside --manifest");
+                Launch::open(&checkpoint, catalog, &LaunchRequest {
+                    programs: &args.manifest,
+                    gpus,
+                    attention: attention_placement,
+                    sparks: args.peers.len(),
+                    rows: DenseRows { prefill: usize::try_from(unit_rows)?, decode: decode_rows },
+                    prefill: args.exl3_prefill,
+                    decode: args.exl3_decode,
+                    buckets: args.decode_graph_buckets.into(),
+                    prefill_reply: replies.prefill(false),
+                })
+            }).transpose();
+            // As in the planner's local pass, keep table peers but recompute prefill and the entire bank
+            // without expert peers. A direct server launch need not have gone through the planner.
+            let local = |args: &mut ServeArgs| {
+                args.engram_peers.clone_from(&validated_engram.engram_peers);
+                args.peers.clear();
+            };
+            if model.fitq2.is_some() && onboard_req == Onboard::Layers(routed_layers.len()) {
+                local(&mut worker_args);
+            }
+            let mut prefill = worker_args.prefill()?;
+            let mut launch = open(&worker_args, prefill.unit_rows)?;
+            let cards_only = match &launch {
+                Some(launch) => launch.bank.cards_only_reason(onboard_req, routed_layers.len())?,
+                None => None,
+            };
+            if let Some(why) = &cards_only {
+                tracing::warn!("{why}");
+                local(&mut worker_args);
+                prefill = worker_args.prefill()?;
+                launch = open(&worker_args, prefill.unit_rows)?;
+            }
+            cuteafd_bench::context::ResolvedSettings::prefill(prefill)
+                .value("decode-rows", decode_rows)
+                .value("dfly2", worker_args.dfly2 == Some(true))
+                .value("attention-placement", resolved_attention)
+                .value("tp2-dflash", if worker_args.tp2_dflash { "on" } else { "off" })
+                .publish();
+            if let Some(launch) = &launch { launch.decode.log(worker_args.exl3_decode); }
+            let experts = match (&launch, &catalog) {
+                (Some(launch), _) => Experts::Fitq2(launch),
+                (None, Some(catalog)) => Experts::Exl3(catalog),
+                (None, None) => anyhow::bail!("Hy4-flash checkpoint has no routed experts"),
+            };
             // SAFETY: every device owner retires inside this worker before NativeLibrary drops.
             let library = Arc::new(unsafe { cuteafd_ffi::NativeLibrary::load(&worker_args.native_lib)? });
             let programs = library.programs()?.with_manifest(&worker_args.manifest)?;
@@ -863,8 +889,12 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 vision_replicas: worker_args.media.vision_replicas,
                 media_cache_bytes: worker_args.media.media_cache_bytes,
             };
+            let explain_admission = |error: anyhow::Error| match &cards_only {
+                Some(why) => error.context(why.clone()),
+                None => error,
+            };
             let mut inputs = admission::gather(&facts_req)
-                .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+                .map_err(|refused| explain_admission(anyhow::anyhow!("{}: {}", refused.what, refused.how)))?;
             let mount = inputs.mount_owners().iter().map(|owner| owner.bytes).sum();
             charge_tower_push(inputs.vision.as_mut(), &view, gpus, mount)?;
             let solve_req = hy4_place::request(
@@ -883,7 +913,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     "Hy4-flash RTX_EXPERT_LAYERS={n} refused by shared admission: {error}"
                 ),
                 Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
-            })?;
+            }).map_err(explain_admission)?;
 
             let engram_mode = worker_args.engram_placement.into_mode();
             let engram_needs_sparks = !cfg.engram_layers.is_empty()
@@ -1009,11 +1039,17 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     && std::env::var("CUTEAFD_GRAPH_CENSUS").is_ok_and(|v| v == "1"))
                     .map(|catalog| (catalog, model_adm.clone()));
                 let mut admission = match &launch {
-                    // Only for expert layers on the Sparks: the tables of a FITQ 2.0 package stay on the coordinator.
                     Some(launch) => {
-                        let budgets = spark_bytes.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
-                        let loading: Vec<u64> = inputs.spark[onboard_count].iter().map(|charge| charge.load.clone())
-                            .collect::<Result<_, _>>().map_err(anyhow::Error::msg)?;
+                        let available = if working.spark_layers.is_empty() {
+                            engram_leftovers.as_deref().context("missing Spark Engram budgets")?
+                        } else {
+                            spark_bytes.as_slice()
+                        };
+                        let budgets = available.iter().map(|&bytes| Ok(usize::try_from(bytes)?)).collect::<Result<Vec<_>>>()?;
+                        let loading: Vec<u64> = if working.spark_layers.is_empty() { Vec::new() } else {
+                            inputs.spark[onboard_count].iter().map(|charge| charge.load.clone())
+                                .collect::<Result<_, _>>().map_err(anyhow::Error::msg)?
+                        };
                         super::fitq2::experts::admit_sparks(&view, &launch.catalog, &launch.bank, &working, model_adm, &budgets, &loading)?
                     }
                     None => SparkAdmission::plan_view(
@@ -1293,7 +1329,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 .then(|| worker_args.prefix.host_config_for(family.layout(), served_context, host_quota))
                 .transpose()?;
 
-            cuteafd_bench::context::ResolvedSettings::default()
+            worker_args.resolved_peers()
                 .value("expert-usage", expert_usage)
                 .value("max-context-tokens", served_context)
                 .value("pool-tokens", pool_tokens)
@@ -1621,7 +1657,7 @@ mod tests {
             let decode_rows = args.resolved_decode_rows(2)?;
             assert_eq!(decode_rows, 32);
             super::publish_activations(None, args.exl3_prefill, true, false)?;
-            cuteafd_bench::context::ResolvedSettings::default()
+            args.resolved_peers()
                 .value("decode-rows", decode_rows)
                 .value("dfly2", args.dfly2 == Some(true))
                 .value("tp2-dflash", if args.tp2_dflash { "on" } else { "off" })

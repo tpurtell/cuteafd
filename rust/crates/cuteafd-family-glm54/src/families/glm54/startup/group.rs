@@ -1,4 +1,5 @@
 //! Required-push admission and adoption for a mixed RTX and Spark launch.
+use crate::shared::experts::rtx::push::fitq2_group::{Fitq2Group, Peers};
 use super::*;
 use crate::families::glm54::weights::push::Group;
 use crate::shared::{
@@ -276,7 +277,8 @@ impl Planned {
         let layers = self.on_cards();
         let Receivers { dense, sets, cards } = transfer;
         let launch = &self.launch;
-        let delivered = Group::<N>::new(launch)?.deliver(admission, peers, devices, dense, sets)?;
+        let peers = Peers::Sparks { admission, peers, tile_order: launch.bank.tile_order };
+        let delivered = Group::<N>::new(launch)?.deliver(peers, devices, dense, sets)?;
         let mut mounted = Vec::new();
         let mut ranks = delivered.into_iter();
         let engine = Engine::open_with(

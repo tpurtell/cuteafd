@@ -114,10 +114,7 @@ fn k31_raw_and_streamed_scoring_match_ordinary_c16() -> Result<()> {
     let root = std::path::PathBuf::from(std::env::var("CUTEAFD_GOLDEN_OUT")?).join("paired-scoring");
     std::fs::create_dir(&root)?;
     let slots = cuteafd_core::concurrency::state_slots(16) as usize;
-    let mark_bytes = super::state::KdaLayout::for_ranks(&cfg, slots, 1, 1, 2)?.mark_bytes()
-        .checked_mul(2).context("proof mark extent")?;
-    let marks = args.prefix.mark_rule(16).slots(mark_bytes);
-    let mut options = super::serve::startup_options(&args, &cfg, [0, 1], slots, marks, prefill)?;
+    let mut options = super::serve::startup_options(&args, &cfg, [0, 1], slots, prefill)?;
     // Only the prequalification runtime refusal differs from serving. Every
     // allocation, graph, pool, context and onboarding input stays identical.
     options.role = startup::Role::Golden { skip_routed_experts: false };
@@ -247,7 +244,7 @@ fn k31_raw_and_streamed_scoring_match_ordinary_c16() -> Result<()> {
             "production_seal_commit":"10a265cea3f639b1c50a383fbc639fd000a501c5",
             "test_executable_commit":std::env::var("CUTEAFD_KIMI_PROOF_TEST_COMMIT")?,
             "view":crate::cli::core_view_settings(engine.target_view()), "attention":args.attention_placement,
-            "concurrency":16, "state_slots":slots, "marks":marks,
+            "concurrency":16, "state_slots":slots, "marks":family.slots(),
             "prefill":{"unit_rows":prefill.unit_rows,"waves":prefill.waves,"span_rows":prefill.span_rows},
             "pool_pages":family.layout().pages, "context":geometry.max_context,
             "ownership":loaded.ownership, "admission":admission_proof,

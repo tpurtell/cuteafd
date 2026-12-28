@@ -7,7 +7,8 @@ use super::{
     cache::{index_pages, owned_mla_layers, MlaOwners, PAGE_ROWS},
     Ling33Config,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
+pub use cuteafd_loader_placement::serving_capacity::step_layout::{StepLayout, Wave};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use std::ops::Range;
 
@@ -32,32 +33,6 @@ pub struct StepShape {
     pub context: usize,
     /// Most sequences in a step or unit (`CONCURRENCY`, `1..=64`).
     pub sequences: usize,
-}
-
-/// Who runs in a wave arena.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wave {
-    Decode,
-    Prefill { slot: usize },
-}
-
-impl std::fmt::Display for Wave {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Decode => f.write_str("decode"),
-            Self::Prefill { slot } => write!(f, "prefill.{slot}"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StepLayout {
-    /// Buffers that live within one layer. Sized for the larger of a decode step and a prefill unit.
-    pub step: WeightArenaLayout,
-    /// One arena for decode, then one per prefill unit in flight.
-    pub waves: Vec<(Wave, WeightArenaLayout)>,
-    /// The pinned host copy of each wave's uploaded tables, in the same order and under the same names.
-    pub uploads: Vec<(Wave, WeightArenaLayout)>,
 }
 
 type Fields = Vec<(String, usize)>;
@@ -218,28 +193,15 @@ impl StepShape {
 
     pub fn layout(&self, cfg: &Ling33Config) -> Result<StepLayout> {
         self.check()?;
-        let gpu = self.gpu;
-        let waves = || std::iter::once(Wave::Decode).chain((0..self.waves).map(|slot| Wave::Prefill { slot }));
-        Ok(StepLayout {
-            step: WeightArenaLayout::new(format!("ling33.step.{gpu}"), self.step(cfg))
-                .context("Ling-3.3-flash step arena")?,
-            waves: waves()
-                .map(|wave| {
-                    Ok((
-                        wave,
-                        WeightArenaLayout::new(format!("ling33.wave.{gpu}.{wave}"), self.wave(cfg, wave))?,
-                    ))
-                })
-                .collect::<Result<_>>()?,
-            uploads: waves()
-                .map(|wave| {
-                    Ok((
-                        wave,
-                        WeightArenaLayout::new(format!("ling33.upload.{gpu}.{wave}"), self.uploaded(wave))?,
-                    ))
-                })
-                .collect::<Result<_>>()?,
-        })
+        StepLayout::new(
+            "ling33",
+            "Ling-3.3-flash",
+            self.gpu,
+            self.waves,
+            self.step(cfg),
+            |wave| self.wave(cfg, wave),
+            |wave| self.uploaded(wave),
+        )
     }
 }
 
@@ -255,6 +217,7 @@ pub fn pinned_tables(uploads: &WeightArenaLayout) -> Vec<(String, &str, Range<us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     /// `"wire"` sits between `"input"` and `"delta"` in every wave arena so its
     /// enclosing 4 KiB host pages stay strictly inside the arena allocation for
@@ -278,10 +241,18 @@ mod tests {
                         sequences: 16,
                     };
                     let layout = shape.layout(&cfg)?;
+                    assert_eq!(layout.step.id(), "ling33.step.0");
                     assert_eq!(layout.waves.len(), 1 + waves);
+                    assert_eq!(layout.uploads.len(), 1 + waves);
+                    assert_eq!(layout.waves[0].1.id(), "ling33.wave.0.decode");
+                    assert_eq!(layout.uploads[0].1.id(), "ling33.upload.0.decode");
                     for slot in 0..waves {
                         let (kind, arena) = &layout.waves[1 + slot];
                         assert_eq!(*kind, Wave::Prefill { slot });
+                        let (upload_kind, upload) = &layout.uploads[1 + slot];
+                        assert_eq!(upload_kind, kind);
+                        assert_eq!(arena.id(), format!("ling33.wave.0.prefill.{slot}"));
+                        assert_eq!(upload.id(), format!("ling33.upload.0.prefill.{slot}"));
                         let wire = arena.view("wire").context("missing wire view")?;
                         assert_eq!(wire.bytes(), prefill_rows * (cfg.hidden + cfg.hidden / 32));
                         for shift in [0usize, 256, 512, PAGE - 256] {

@@ -335,6 +335,32 @@ fn the_next_prompt_repeats_the_tokens_the_model_wrote() {
 }
 
 #[test]
+fn tool_body_keeps_generated_split_after_a_separate_protocol_newline() {
+    let dir = bpe_tokenizer(false);
+    let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();
+    let prompt = "<|user|>code<|assistant|>";
+    let open = "<a>";
+    let body = "<function=the>\n123\n</function>\n";
+    let prefix = tokenizer.encode_prompt(prompt, &[]).unwrap();
+    let mut reply = tokenizer.encode_ids(open).unwrap();
+    reply.extend(format!("\n{body}").bytes().map(u32::from));
+    reply.extend(tokenizer.encode_ids("</think>").unwrap());
+    let next = |separator: &str, body: &str| {
+        let start = prompt.len() + open.len() + separator.len();
+        let text = format!("{prompt}{open}{separator}{body}</think><|user|>");
+        tokenizer.encode_prompt(&text, &[start..start, start..start + body.len()]).unwrap()
+    };
+    let turn = [prefix.as_slice(), reply.as_slice()].concat();
+    assert!(!next("\n", body).starts_with(&turn));
+    let changed = next("\n", "the 123");
+    let other_prefix = next("", body);
+    tokenizer.keep_reply(&prefix, &reply).unwrap();
+    assert!(next("\n", body).starts_with(&turn));
+    assert_eq!(next("\n", "the 123"), changed);
+    assert_eq!(next("", body), other_prefix);
+}
+
+#[test]
 fn a_reply_is_repeated_only_after_the_same_whole_conversation() {
     let dir = bpe_tokenizer(false);
     let tokenizer = LoadedTokenizer::from_snapshot(dir.path()).unwrap();

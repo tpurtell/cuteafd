@@ -183,6 +183,10 @@ impl RankLayout {
                         .context("residual coefficient host scratch overflow")?,
                     Job::FitqVision { decoder, dst, .. } => decoder.scratch_bytes()?
                         .checked_add(dst.bytes).context("vision push workspace overflow")?,
+                    Job::Fitq2VisionFq6Tiles { dst }
+                    | Job::Fitq2SignsF16 { dst, .. }
+                    | Job::Fitq2DenseTiles { dst, .. }
+                    | Job::Fitq2Int8Rows { dst, .. } => dst.bytes,
                     Job::NarrowI64I32 { .. } => 4,
                     Job::ScaleCodes { .. } => crate::shared::fp8_load_quant::scale_code_table_bytes(1)?,
                     _ => 0,
@@ -205,7 +209,12 @@ impl RankLayout {
             }
             for (_, step) in &self.steps {
                 for job in &step.jobs {
-                    if let Job::Widen { dst, .. } | Job::NarrowF32Bf16 { dst, .. } | Job::FitqVision { dst, .. } = job {
+                    if let Job::Widen { dst, .. }
+                    | Job::NarrowF32Bf16 { dst, .. }
+                    | Job::FitqVision { dst, .. }
+                    | Job::Fitq2VisionFq6Tiles { dst }
+                    | Job::Fitq2SignsF16 { dst, .. } = job
+                    {
                         targets.insert((dst.ptr as usize, dst.bytes));
                     }
                 }
