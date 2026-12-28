@@ -125,8 +125,8 @@ def test_every_wip_lease_request_passes_max_run():
     hold_indices = [i for i, line in enumerate(lines) if "resource hold" in line and not line.lstrip().startswith("#")]
     assert len(hold_indices) == 1, hold_indices
     hold_block = "\n".join(lines[hold_indices[0] : hold_indices[0] + 6])
-    assert '--max-run "$wip_build_max_run_s"' in hold_block, hold_block
-    assert "--stop-grace 30" in hold_block, hold_block
+    assert '--max-run "$wip_seed_max_run_s"' in hold_block, hold_block
+    assert "--stop-grace 80" in hold_block, hold_block
 
     # 3. Every `wip_lease_exec` / `local -a args=(... --locks ...)` request must pass --max-run.
     exec_count = 0
@@ -143,26 +143,29 @@ def test_every_wip_lease_request_passes_max_run():
 
 
 def test_build_max_run_default_override_and_invalid_refusal(tmp_path):
-    """CUTEAFD_WIP_BUILD_MAX_RUN_S defaults to 5400s, honors positive overrides, and fails closed on invalid values."""
+    """Build/seed max-run defaults cover inner 7200s timeouts (7500s exec, 9000s seed hold),
+    honor CUTEAFD_WIP_BUILD_MAX_RUN_S / CUTEAFD_WIP_SEED_MAX_RUN_S overrides, and fail closed on invalid values."""
     helpers = WIP[WIP.index("wip_clock_pause() {"):WIP.index("wip_build_resource_acquire() {")]
     base = (
         "set -euo pipefail\n"
         'release_die() { echo "$*" >&2; exit 2; }\n'
         f"{helpers}\n"
         'wip_validate_build_max_run\n'
-        'printf "%s\\n" "$wip_build_max_run_s"\n'
+        'printf "%s %s\\n" "$wip_build_max_run_s" "$wip_seed_max_run_s"\n'
     )
-    # Default (unset and empty) -> 5400
+    # Default (unset and empty) -> 7500 (single-step exec) and 9000 (whole-lifecycle seed hold)
     for override in (None, ""):
         env = minimal_env()
         env.pop("CUTEAFD_WIP_BUILD_MAX_RUN_S", None)
+        env.pop("CUTEAFD_WIP_SEED_MAX_RUN_S", None)
         if override is not None:
             env["CUTEAFD_WIP_BUILD_MAX_RUN_S"] = override
+            env["CUTEAFD_WIP_SEED_MAX_RUN_S"] = override
         res = subprocess.run(["bash", "-c", base], env=env, capture_output=True, text=True)
         assert res.returncode == 0, res.stderr
-        assert res.stdout.strip() == "5400"
+        assert res.stdout.strip() == "7500 9000"
 
-    # Explicit valid override -> honored verbatim
+    # Single knob CUTEAFD_WIP_BUILD_MAX_RUN_S overrides both when CUTEAFD_WIP_SEED_MAX_RUN_S is unset
     res = subprocess.run(
         ["bash", "-c", base],
         env={**minimal_env(), "CUTEAFD_WIP_BUILD_MAX_RUN_S": "3600"},
@@ -170,28 +173,40 @@ def test_build_max_run_default_override_and_invalid_refusal(tmp_path):
         text=True,
     )
     assert res.returncode == 0, res.stderr
-    assert res.stdout.strip() == "3600"
+    assert res.stdout.strip() == "3600 3600"
 
-    # Invalid values -> fail closed (exit 2)
-    for bad in ("0", "-1", "-5400", "90m", "5400s", "5400.5", "05400", "abc", " 5400"):
-        res = subprocess.run(
-            ["bash", "-c", base],
-            env={**minimal_env(), "CUTEAFD_WIP_BUILD_MAX_RUN_S": bad},
-            capture_output=True,
-            text=True,
-        )
-        assert res.returncode == 2, (bad, res.returncode, res.stdout, res.stderr)
-        assert "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds" in res.stderr, (bad, res.stderr)
-
-    # Startup validation in wip.sh itself also refuses invalid values before any Docker/SSH work.
-    res_cli = subprocess.run(
-        ["bash", str(ROOT / "wip.sh"), "--wip-supervised", "--dry-run"],
-        env={**minimal_env(), "CUTEAFD_WIP_BUILD_MAX_RUN_S": "90m"},
+    # Seed-specific override leaves single-step coordinator default intact (or pairs cleanly with explicit build override)
+    res_seed = subprocess.run(
+        ["bash", "-c", base],
+        env={**minimal_env(), "CUTEAFD_WIP_SEED_MAX_RUN_S": "10800"},
         capture_output=True,
         text=True,
     )
-    assert res_cli.returncode == 2, (res_cli.returncode, res_cli.stdout, res_cli.stderr)
-    assert "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds" in res_cli.stderr
+    assert res_seed.returncode == 0, res_seed.stderr
+    assert res_seed.stdout.strip() == "7500 10800"
+
+    # Invalid values -> fail closed (exit 2) for both env vars
+    for var in ("CUTEAFD_WIP_BUILD_MAX_RUN_S", "CUTEAFD_WIP_SEED_MAX_RUN_S"):
+        for bad in ("0", "-1", "-5400", "90m", "5400s", "5400.5", "05400", "abc", " 5400"):
+            res = subprocess.run(
+                ["bash", "-c", base],
+                env={**minimal_env(), var: bad},
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 2, (var, bad, res.returncode, res.stdout, res.stderr)
+            assert f"{var} must be positive integer seconds" in res.stderr, (var, bad, res.stderr)
+
+    # Startup validation in wip.sh itself also refuses invalid values before any Docker/SSH work.
+    for var in ("CUTEAFD_WIP_BUILD_MAX_RUN_S", "CUTEAFD_WIP_SEED_MAX_RUN_S"):
+        res_cli = subprocess.run(
+            ["bash", str(ROOT / "wip.sh"), "--wip-supervised", "--dry-run"],
+            env={**minimal_env(), var: "90m"},
+            capture_output=True,
+            text=True,
+        )
+        assert res_cli.returncode == 2, (var, res_cli.returncode, res_cli.stdout, res_cli.stderr)
+        assert f"{var} must be positive integer seconds" in res_cli.stderr
 
 
 def test_coordinator_build_phases_pass_max_run_and_report_124_without_retry(tmp_path):
@@ -259,25 +274,28 @@ esac
         calls = ps_log.read_text(encoding="utf-8").splitlines() if ps_log.exists() else []
         return res, calls
 
-    # Rust phase default + override + exit 124 without retry
+    # Rust phase default + override + exit 124 without retry (mentions both --max-run and inner 7200s timeout)
     res_ok, calls_ok = _run_phase("rust")
     assert res_ok.returncode == 0, res_ok.stderr
-    assert len(calls_ok) == 1 and "--max-run 5400" in calls_ok[0] and "--owner wip-rust" in calls_ok[0]
+    assert len(calls_ok) == 1 and "--max-run 7500" in calls_ok[0] and "--owner wip-rust" in calls_ok[0]
 
     res_124, calls_124 = _run_phase("rust", max_run="1800", ps_exit=124)
     assert res_124.returncode == 2
     assert len(calls_124) == 1, f"rust phase must not retry after --max-run exit 124: {calls_124}"
     assert "--max-run 1800" in calls_124[0]
-    assert "overran its 1800s --max-run bound" in res_124.stderr
+    assert "1800s --max-run lease bound" in res_124.stderr
+    assert "inner 7200s build-process.py timeout" in res_124.stderr
     assert "CUTEAFD_WIP_BUILD_MAX_RUN_S" in res_124.stderr
 
-    # Native phase default + override + exit 124
+    # Native phase default + override + exit 124 (mentions both --max-run and inner 7200s timeout)
     res_nat_ok, calls_nat_ok = _run_phase("native")
     assert res_nat_ok.returncode == 0, res_nat_ok.stderr
-    assert len(calls_nat_ok) == 1 and "--max-run 5400" in calls_nat_ok[0] and "--owner wip-native" in calls_nat_ok[0]
+    assert len(calls_nat_ok) == 1 and "--max-run 7500" in calls_nat_ok[0] and "--owner wip-native" in calls_nat_ok[0]
 
     res_nat_124, calls_nat_124 = _run_phase("native", max_run="2400", ps_exit=124)
     assert res_nat_124.returncode == 2
     assert len(calls_nat_124) == 1 and "--max-run 2400" in calls_nat_124[0]
-    assert "overran its 2400s --max-run bound on build,export-mem" in res_nat_124.stderr
+    assert "timed out on build,export-mem" in res_nat_124.stderr
+    assert "2400s --max-run lease bound" in res_nat_124.stderr
+    assert "inner 7200s build-process.py timeout" in res_nat_124.stderr
     assert "CUTEAFD_WIP_BUILD_MAX_RUN_S" in res_nat_124.stderr
