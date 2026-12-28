@@ -4609,6 +4609,44 @@ mod tests {
         Ok(())
     }
 
+    /// Every program of an exported Spark slot package has the buffers the offline formula gives it. The export is
+    /// `scripts/build/compare-sm-exports.py --_worker` in the Spark role with `--fitq-a8-decode`.
+    #[test]
+    #[ignore = "requires CUTEAFD_QWEN4_MOE_SPARK_SLOT_EXPORT pointing to an SM121 export of a Qwen4 MoE slot package"]
+    fn exported_spark_slot_programs_have_the_offline_buffers() -> Result<()> {
+        let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_MOE_SPARK_SLOT_EXPORT")?);
+        let (mut programs, mut differing) = (0, Vec::new());
+        for profile in fs::read_dir(&root)? {
+            let profile = profile?.path();
+            if !profile.is_dir() { continue; }
+            for program in fs::read_dir(&profile)? {
+                let path = program?.path().join("v41_exl3.json");
+                let real: Value = serde_json::from_slice(&fs::read(&path).with_context(|| path.display().to_string())?)?;
+                let number = |key: &str| real[key].as_u64().with_context(|| format!("{}: {key}", path.display()));
+                ensure!((real["compute"].clone(), number("sms")?, number("hidden")?, number("top_k")?)
+                    == (serde_json::json!([12, 1]), 48, 2048, 8), "{} is no Qwen4 MoE SM121 program", path.display());
+                let offline = offline_capacity_manifest(true, number("intermediate")? as usize,
+                    number("experts")? as usize, number("capacity")? as u32, real["fitq2_slots"]["path"] == "a8_prefill");
+                let fields = |manifest: &Value| manifest["buffers"].as_object().unwrap().iter().map(|(name, spec)| {
+                    (name.clone(), ["bytes", "dtype", "allocation", "zero_on_create"].map(|key| spec[key].clone()))
+                }).collect::<BTreeMap<_, _>>();
+                let (real_buffers, offline_buffers) = (fields(&real), fields(&offline));
+                if real_buffers != offline_buffers || real["trellis_lut"]["bytes"] != offline["trellis_lut"]["bytes"]
+                    || real["fitq2_slots"].is_null() {
+                    let names = real_buffers.keys().chain(offline_buffers.keys()).collect::<BTreeSet<_>>();
+                    differing.push(format!("{}: {:?}", path.display(), names.into_iter()
+                        .filter(|name| real_buffers.get(*name) != offline_buffers.get(*name))
+                        .map(|name| (name, real_buffers.get(name), offline_buffers.get(name))).collect::<Vec<_>>()));
+                }
+                programs += 1;
+            }
+        }
+        ensure!(programs > 0, "{} holds no programs", root.display());
+        println!("{programs} programs compared");
+        ensure!(differing.is_empty(), "{} of {programs} programs differ:\n{}", differing.len(), differing.join("\n"));
+        Ok(())
+    }
+
     #[test]
     fn spark_int8_decode_census_checks_ep_partitions() -> Result<()> {
         let cfg = Qwen4Config::from_moe_hf(&qwen4_moe_fitq2_config())?;
@@ -4616,6 +4654,8 @@ mod tests {
         let exec = cuteafd_core::SparkExecutions::admit(&[16, 64], 128, 128, 1, &[1, 16, 64, 256])?;
         // Recounted from SparkInfer 12dfcc9d0666 SM121 qwen4moe-L/tp2-rank1
         // v41_exl3.json files in m{1,16,64}-a8-decode and m256 (manifest SHA-256 prefix 1c476401735e4af0).
+        // Class M at SparkInfer 28fb22bc32cf has the same buffers: `exported_spark_slot_programs_have_the_offline_buffers`
+        // passed on all 51 programs of its Spark export (1, 2 and 4 Sparks).
         // Each owner takes the maximum per shared allocation through its covering export.
         // Each export adds zero-on-create storage, a private LUT and a slot sentinel.
         const PRIVATE_PER_EXPORT: u64 = 776 + 4_096 + 64;
