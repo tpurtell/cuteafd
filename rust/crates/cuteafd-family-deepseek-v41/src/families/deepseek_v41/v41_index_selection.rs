@@ -71,6 +71,14 @@ fn causal_only(width: usize, tiles: usize, use_candidates: bool, audit: bool) ->
     width <= 512 && tiles == 1 && !use_candidates && !audit
 }
 
+// Decoder replay has separate source and follower banks. Each sees its first
+// layer only once per request. Storage construction already initializes the
+// AOT scorer and binds the optional fused selector before any recording.
+fn first_replay_capture(step: Step, layer: usize, rows: usize, audit: bool) -> bool {
+    step == Step::Prefill && layer >= 20
+        && rows == cuteafd_core::coordinator_programs::V41_DECODER_REPLAY_ROWS as usize && !audit
+}
+
 fn tile_width(max_length: usize, bucket: usize) -> usize {
     max_length.max(1).div_ceil(bucket).saturating_mul(bucket).min(WIDTH)
 }
@@ -185,6 +193,7 @@ pub struct IndexSelectionStorage<'a> {
     fused: Option<Rc<cuteafd_ffi::v41_selection::Binding<'a>>>,
     guard: Rc<ScratchGuard<'a>>,
     retained_blocks: bool,
+    step: Step,
     stream: Rc<LoadStream<'a>>,
     buffers: Vec<Rc<DeviceAllocation<'a>>>,
     score: V41IndexScores<'a>,
@@ -270,7 +279,6 @@ impl<'a> IndexSelectionWave<'a> {
             rows as u64, unit as u64)?[1] as usize)
     }
     pub fn storage(library: &'a NativeLibrary, rows: usize, unit: usize, readers: &[i32],
-        #[cfg_attr(not(feature = "private-top512"), allow(unused_variables))]
         step: Step) -> Result<Rc<IndexSelectionStorage<'a>>> {
         Self::storage_bytes(rows, unit)?;
         let sizes = Self::sizes(unit)?;
@@ -286,7 +294,7 @@ impl<'a> IndexSelectionWave<'a> {
                 Step::Decode => None,
                 Step::Prefill => Some(Rc::new(unsafe { library.v41_selector()?.bind(stream.raw)? })),
             },
-            guard: Rc::new(ScratchGuard::new(library, readers)?), retained_blocks: true,
+            guard: Rc::new(ScratchGuard::new(library, readers)?), retained_blocks: true, step,
             stream,
             buffers: sizes.into_iter().enumerate().map(|(i, bytes)| {
                 DeviceAllocation::new(library, match i {
@@ -338,7 +346,7 @@ impl<'a> IndexSelectionWave<'a> {
         Ok(Rc::new(IndexSelectionStorage {
             #[cfg(feature = "private-top512")]
             fused: source.fused.clone(),
-            guard: source.guard.clone(), retained_blocks: false,
+            guard: source.guard.clone(), retained_blocks: false, step: source.step,
             stream: source.stream.clone(), buffers, rows: source.rows, unit: source.unit,
             score: library.v41_index_scores()?, top: library.v41_index_topk()?,
             candidates: library.v41_candidate_blocks()?,
@@ -737,7 +745,9 @@ impl<'a> IndexSelectionWave<'a> {
         // Prefill tails (and any other uncached large shape) bind eagerly.
         let forced_eager = self.window.is_windowed() || crate::shared::decode_graph::census::eager("index")
             || !super::graph_policy::captures_shape(rows as u32);
-        let mut capture = if forced_eager || !self.warmed { false } else { self.select_graph(&fingerprint)? };
+        let ready = self.warmed || first_replay_capture(self.storage.step, query.layer, rows,
+            self.audit || self.async_audit.is_some());
+        let mut capture = !forced_eager && ready && self.select_graph(&fingerprint)?;
         // Local ownership cancels admission on every metadata/capture failure.
         let ticket = self.capture_ticket.take();
         if defer {
@@ -1071,6 +1081,18 @@ impl Drop for IndexSelectionWave<'_> {
 #[cfg(test)]
 mod graph_tests {
     use super::*;
+
+    #[test]
+    fn first_replay_capture_covers_source_and_reindex_only_in_prefill() {
+        let rows = cuteafd_core::coordinator_programs::V41_DECODER_REPLAY_ROWS as usize;
+        for layer in [20, 24] {
+            assert!(first_replay_capture(Step::Prefill, layer, rows, false));
+            assert!(!first_replay_capture(Step::Decode, layer, rows, false));
+            assert!(!first_replay_capture(Step::Prefill, layer, rows - 1, false));
+            assert!(!first_replay_capture(Step::Prefill, layer, rows, true));
+        }
+        assert!(!first_replay_capture(Step::Prefill, 14, rows, false));
+    }
 
     #[test]
     fn startup_index_geometry_matches_partitioned_runtime_fingerprint() -> Result<()> {
