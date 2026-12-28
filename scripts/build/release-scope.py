@@ -1116,9 +1116,13 @@ def check_inventory(root, role, wanted, symbols=None):
                         kit = packager['verify_rtx'](share / 'PROGRAMS.json')
                         check_ling_bank_symbols(share / 'ling3', kit, 'RTX')
                     check_ling_coordinator(manifest, ling_symbols, dual=entry['dual'])
-                if entry['family'] == 'ling33' and 'ling33:fp8' in entry['experts']:
-                    missing = scopes_module(Path(__file__).resolve().parents[2]).ling33_missing_fp8_programs(manifest)
-                    require(not missing, f'PROGRAMS.json lacks Ling-3.3 FP8 programs {missing}')
+                if entry['family'] == 'ling33':
+                    scopes = scopes_module(Path(__file__).resolve().parents[2])
+                    require(scopes.ling33_manifest_ok(manifest),
+                            'PROGRAMS.json fails the SM120 Ling-3.3 program and card plan checks')
+                    if 'ling33:fp8' in entry['experts']:
+                        missing = scopes.ling33_missing_fp8_programs(manifest)
+                        require(not missing, f'PROGRAMS.json lacks Ling-3.3 FP8 programs {missing}')
                 if entry['family'] == 'lfm3':
                     require(scopes_module(Path(__file__).resolve().parents[2]).lfm3_manifest_ok(manifest),
                             'PROGRAMS.json lacks the fused SM120 LFM3 programs')

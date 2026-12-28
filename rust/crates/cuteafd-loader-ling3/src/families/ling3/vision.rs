@@ -37,6 +37,7 @@ pub struct VisionRead {
 /// Scratch includes the BLAS subregion. Neither backing is allocated here.
 #[derive(Clone, Debug)]
 pub struct LingVisionPlan {
+    model: LingModel,
     pub reads: Vec<VisionRead>,
     pub weights: WeightArenaLayout,
     pub scratch: WeightArenaLayout,
@@ -137,6 +138,8 @@ impl LingVisionPlan {
         let mut spec = VisionSpec {
             abi_version: 2,
             reserved: LING_STILL,
+            // Ling-3.3 sums the four BF16 position products in FP32.
+            geometry_reserved: u32::from(self.model == LingModel::Flash33),
             max_tokens: u32::try_from(self.max_output_rows)?,
             output_width: self.projector.output_width,
             weight_bytes: u64::try_from(self.weights.bytes())?,
@@ -301,6 +304,7 @@ impl LingVisionPlan {
             fc2_bias: offset("linear_proj.2.bias")?,
         };
         Ok(Self {
+            model: cfg.model,
             reads,
             weights,
             scratch,

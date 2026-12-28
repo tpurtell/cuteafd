@@ -576,7 +576,7 @@ def test_every_fitq_config_says_so_in_its_name():
 
 
 @pytest.mark.parametrize("config", ["all", "nemochonk-nano-mxfp4-min", *FITQ_CONFIGS])
-def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, monkeypatch, config):
+def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, monkeypatch, config, ling33_programs):
     """From the release entry to the image check, for every FITQ config named by itself: the entry brings its own
     family's part of the list, and no other (#1241). `all`: the entries of the full release; GLM Flash has no FITQ
     config of its own yet, and NemoChonk neither FITQ config nor release entry."""
@@ -597,6 +597,8 @@ def test_a_release_entry_wants_the_int8_decode_programs_of_its_family(tmp_path, 
     (tmp_path / "share").mkdir()
 
     def check(entry, header, programs):
+        if entry["family"] == "ling33":
+            programs = [*programs, *ling33_programs]
         (tmp_path / "share/PROGRAMS.json").write_text(json.dumps(
             {"programs": programs, "families": {"dense_trellis_k6": header}}))
         release.check_inventory(tmp_path, "coordinator", [entry], symbols=set())

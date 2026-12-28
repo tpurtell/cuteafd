@@ -488,6 +488,7 @@ impl TowerSpec {
         }).collect();
         let family = match self.image_family() {
             cuteafd_loader_io::media::ImageFamily::Mimo => "mimo_v2",
+            cuteafd_loader_io::media::ImageFamily::LingStill if self.native.geometry_reserved != 0 => "ling33",
             cuteafd_loader_io::media::ImageFamily::LingStill => "ling3",
             cuteafd_loader_io::media::ImageFamily::Qwen => "qwen4",
             cuteafd_loader_io::media::ImageFamily::GlmFlash => "glm5_flash",
