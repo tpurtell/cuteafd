@@ -309,25 +309,31 @@ fn a_plan_that_lacks_only_the_drafters_memory_names_the_way_out() {
     use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, Family, PlanInput, PlanOptions};
     static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
     const WAY_OUT: &str = "It fits without the drafter: SPECULATOR=off serves without it.";
-    let (case, host) = (Case::new(false), SimulatedHost::raptor());
-    let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
-    let refused = |gib: u64, drafts: bool| {
-        let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 2 }, vision: MediaMode::Off,
-            layout: Some(LayoutOptions { host_memory: Some(host.host_ram), rtx_bytes: vec![96 << 30], spark_bytes: gib << 30,
-                workspace_manifest: Some(case.programs.clone()), context_tokens: 262_144, concurrency: SLOTS as u64,
-                ling33_drafter_snapshot: drafts.then(|| case.drafter.clone()), ..Default::default() }), ..Default::default() }).unwrap();
-        (!report.fits).then(|| report.hints.iter().map(|hint| format!("{} {}", hint.what, hint.how)).collect::<String>())
-    };
-    let (mut small, mut enough) = (64, 128);
-    assert!(refused(small, false).is_some() && refused(enough, true).is_none());
-    while enough - small > 1 {
-        let gib = (small + enough) / 2;
-        if refused(gib, false).is_some() { small = gib } else { enough = gib }
+    let host = SimulatedHost::raptor();
+    // Two cards alone have the MLA layers elsewhere without the drafter, so there it is the cards that are too small.
+    for (two_bit, cards, sparks) in [(true, 2, 0), (false, 1, 2), (false, 2, 2)] {
+        let case = Case::new(two_bit);
+        let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
+        let refused = |gib: u64, drafts: bool| {
+            let (card, spark) = if sparks == 0 { (gib, 0) } else { (96, gib) };
+            let report = input.plan(&PlanOptions { placement: ExpertPlacement::from_spark_ranks(sparks), vision: MediaMode::Off,
+                layout: Some(LayoutOptions { host_memory: Some(host.host_ram), rtx_bytes: vec![card << 30; cards], spark_bytes: spark << 30,
+                    workspace_manifest: Some(case.programs.clone()), context_tokens: 262_144, concurrency: SLOTS as u64,
+                    ling33_drafter_snapshot: drafts.then(|| case.drafter.clone()), ..Default::default() }), ..Default::default() }).unwrap();
+            (!report.fits).then(|| report.hints.iter().map(|hint| format!("{} {}", hint.what, hint.how)).collect::<String>())
+        };
+        let what = format!("{cards} RTX, {sparks} Sparks");
+        let (mut small, mut enough) = (40, 128);
+        assert!(refused(small, false).is_some() && refused(enough, true).is_none(), "{what}");
+        while enough - small > 1 {
+            let gib = (small + enough) / 2;
+            if refused(gib, false).is_some() { small = gib } else { enough = gib }
+        }
+        let said = refused(enough, true).expect("the drafter takes memory of a card");
+        assert!(said.contains("lacks") && said.contains(WAY_OUT), "{what}, {enough} GiB: {said}");
+        let said = refused(small, true).unwrap();
+        assert!(said.contains("lacks") && !said.contains("SPECULATOR"), "{what}, {small} GiB: {said}");
     }
-    let said = refused(enough, true).expect("the drafter takes memory of the card");
-    assert!(said.contains("lacks") && said.contains(WAY_OUT), "{enough} GiB: {said}");
-    let said = refused(small, true).unwrap();
-    assert!(said.contains("lacks") && !said.contains("SPECULATOR"), "{small} GiB: {said}");
 }
 
 #[test]

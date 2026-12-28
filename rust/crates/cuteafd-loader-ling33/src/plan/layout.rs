@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit_by_route, gather, DraftFacts, FactsRequest, TooSmall},
+    admission::{admit_by_route, gather, name_the_way_out, DraftFacts, FactsRequest, TooSmall},
     cache::KdaState,
     catalog::{Catalog, Format},
     launch::{self, Bank, Launch, LaunchRequest},
@@ -54,7 +54,11 @@ pub(super) fn layout(
     } else {
         requested.spark_ranks()
     };
-    match with_sparks(catalog, input, report, options, sparks, onboard) {
+    let without_drafter = options.ling33_drafter_snapshot.is_some()
+        .then(|| (report.clone(), LayoutOptions { ling33_drafter_snapshot: None, ..options.clone() }));
+    let planned = with_sparks(catalog, input, report, options, sparks, onboard).map_err(|error| name_the_way_out(error, ||
+        without_drafter.is_some_and(|(mut report, mut options)| with_sparks(catalog, input, &mut report, &mut options, sparks, onboard).is_ok())));
+    match planned {
         Ok(memory) => memory,
         Err(error) => {
             let what = format!(

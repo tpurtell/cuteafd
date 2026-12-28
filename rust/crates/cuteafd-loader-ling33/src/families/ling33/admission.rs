@@ -317,20 +317,31 @@ pub fn admit(
     if !lacks_memory(&refusal) {
         return Err(refusal.into());
     }
-    Err(match inputs.shortfall(request.clone()) {
+    Err(match inputs.shortfall(request) {
         Ok(Some(shortfall)) => {
-            let mut remedy = match launch.catalog.format {
+            let remedy = match launch.catalog.format {
                 Format::Fitq2 => remedy(inputs.shape.gpus, inputs.sparks, onboard, launch.expert_bits()?),
                 Format::Fp8 => fp8_remedy(onboard),
             };
-            // The drafter is the default, so a layout that only lacks its memory says how to start (#1396).
-            if inputs.draft.is_some() && (Ling33Inputs { draft: None, ..inputs.clone() }).admit(request).is_ok() {
-                remedy = format!("It fits without the drafter: SPECULATOR=off serves without it. {remedy}");
-            }
             TooSmall { shortfall, refusal, remedy }.into()
         }
         _ => refusal.into(),
     })
+}
+
+/// The drafter is the default, so a launch that only lacks its memory says how to start (#1396). `fits_without_it` plans the
+/// launch again from its options, as `SPECULATOR=off` does: more than the drafter's own memory depends on it, such as the
+/// cards of the MLA layers.
+pub fn name_the_way_out(error: anyhow::Error, fits_without_it: impl FnOnce() -> bool) -> anyhow::Error {
+    match error.downcast::<TooSmall>() {
+        Ok(mut small) => {
+            if fits_without_it() {
+                small.remedy = format!("It fits without the drafter: SPECULATOR=off serves without it. {}", small.remedy);
+            }
+            small.into()
+        }
+        Err(error) => error,
+    }
 }
 
 // Installed by the serving crate (`cuteafd-family-ling33`) at daemon startup so push transfer
