@@ -221,6 +221,7 @@ impl<'a> Cards<'a> {
                     experts.enqueue_phase(phase, call.layer, rows, input, routes, stream, &mut || ())?;
                     combine.partial(experts.output().cast(), call.shared.ptr.cast(), hot_plus_shared.ptr, rows, hidden, stream)
                 }
+                Self::Whole { .. } => anyhow::bail!("masked partial expert execution requires FITQ 2.0 slot experts (FP8 whole-card experts are not supported)"),
                 Self::Two(_) => anyhow::bail!("masked partial expert execution requires a single coordinator GPU"),
                 #[cfg(any(test, feature = "test-support"))]
                 Self::Nothing => Ok(()),
