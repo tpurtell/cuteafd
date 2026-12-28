@@ -231,7 +231,7 @@ fn host_cache_rows(i: &GlmfInputs<'_>, geometry: &cuteafd_loader_placement::serv
         page_bytes: ranks.iter().map(|rank| rank.persistent_unit_bytes
             * if i.attention.mode == AttentionPlacement::Context { 2 } else { 1 }
             + rank.glmf_pool_mark_backing_unit_bytes(i.pool_marks)).sum(),
-        mark_bytes: geometry.ranks.iter().map(|rank| rank.retained_mark_bytes).sum(), draft_bytes: 0, draft_page_bytes: 0 })
+        mark_bytes: geometry.ranks.iter().zip(i.mark_rings).map(|(rank, rings)| rank.retained_mark_bytes + rings).sum(), draft_bytes: 0, draft_page_bytes: 0 })
 }
 
 /// One reused legacy dense reader; routed experts have independent owners.

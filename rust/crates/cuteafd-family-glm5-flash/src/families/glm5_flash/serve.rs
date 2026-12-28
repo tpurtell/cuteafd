@@ -327,6 +327,8 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
             let sms = crate::shared::peer_split::on_device(&opened.library, args.device, || opened.library.sm_count())?;
             args.nextn = Some(NextN::plan(&opened.view, &opened.cfg, &args, sms.try_into()?, Inputs::Serving)?);
         }
+        args.prefix_rings = args.kept_ring_bytes(prefix.keeps_draft())?;
+        cuteafd_bench::context::set_resolved("prefix-draft", if args.prefix_rings[0] > 0 { "on" } else { "off" });
         Ok(opened)
     }) {
         Ok(opened) => opened,
@@ -355,7 +357,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
                 index,
                 args.kda_state.bytes() as u64,
             )
-            .unwrap_or(0);
+            .unwrap_or(0) + args.prefix_rings.iter().sum::<u64>();
             let host_geom = cuteafd_core::prefix::HostCacheGeometry {
                 unit_rows: 256,
                 page_bytes: 1,
@@ -477,8 +479,8 @@ struct Active<'a> {
     counts: [usize; 4],
     constraint: Option<crate::shared::constraints::State<'a>>,
     placement: GlmfPlacement,
-    /// First position the DFlash2 drafter's context holds for this sequence
-    /// (the prefix-cache restore point; the drafter starts cold there).
+    /// First position the DFlash2 drafter's context holds for this sequence: that of the
+    /// snapshot it goes on from, or the restore point, where the drafter starts cold.
     draft_from: usize,
     /// The logit row that produced the last token, once the request finished
     /// normally (EOS or max_tokens with the client still there): what follows
@@ -724,16 +726,19 @@ mod media_tests {
     }
 }
 
+/// Snapshots with what the drafter's rings in their marks hold.
+type GlmfCache<'a> = PrefixCache<HostCopyEngine<'a>, crate::shared::speculation::dflash::RingSpan>;
+
 /// The prefix cache over `engine` (always present: with zero entries it is the page allocator),
 /// its marks in pool units or in the mark arena `arena`, sized by its rule over the engine's own
 /// marks: the `engine.mark_slots` the KV admission reserved ([`super::prefix::ArenaMarks::slots_on`]).
 fn prefix_cache<'e, 'a>(engine: &'e GlmfEngine<'a>, args: &PrefixArgs, (marks, arena): (PrefixMarks,
-    super::prefix::ArenaMarks), _concurrency: usize) -> Result<(GlmfPrefix<'e, 'a>, PrefixCache<HostCopyEngine<'a>>)> {
+    super::prefix::ArenaMarks), _concurrency: usize) -> Result<(GlmfPrefix<'e, 'a>, GlmfCache<'a>)> {
     let args = &args.with_scoring(64,
         engine.prefill_rows, engine.cfg.vocab_size)?;
     let entries = args.prefix_cache_entries;
     anyhow::ensure!(args.prefix_partial == Toggle::Off, "GLM 5.3 Flash restores exact snapshots only (KDA state)");
-    let family = GlmfPrefix::new(engine, marks, |mark| arena.slots(mark))?;
+    let family = GlmfPrefix::new(engine, marks, args.keeps_draft(), |mark| arena.slots(mark))?;
     anyhow::ensure!(family.slots() == engine.mark_slots, "the prefix mark arena holds {} marks of {} B, the KV \
         admission reserved {}", family.slots(), family.mark_bytes(), engine.mark_slots);
     let host = engine.admitted_host.clone().map(|config|
@@ -786,7 +791,7 @@ fn take_ring(free: &mut Vec<usize>, wanted: bool, misses: &mut u64) -> Option<us
 }
 
 /// Gives a finished or failed sequence's units, KDA slot and drafter slot back.
-fn release(family: &GlmfPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>, kda: &mut Vec<i32>,
+fn release(family: &GlmfPrefix<'_, '_>, cache: &mut GlmfCache<'_>, kda: &mut Vec<i32>,
     slots: &mut Vec<usize>, placement: &GlmfPlacement, slot: Option<usize>) {
     crate::shared::decode_graph::fatal_drain(family.finish_request(), "GLM Flash request acknowledgement");
     if let Err(error) = cache.release(family, &placement.units) {
@@ -889,7 +894,7 @@ fn prefill_memory_sample() -> serde_json::Value {
 /// Serving statistics for `/v1/stats`.
 #[allow(clippy::too_many_arguments)]
 fn publish(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
-    ring_misses: u64, cache: &PrefixCache<HostCopyEngine<'_>>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
+    ring_misses: u64, cache: &GlmfCache<'_>, media: &MediaAdmission<super::media::Prompt, super::media::Encoder>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, verify: &VerifyStats,
     memory_boundaries: &std::cell::RefCell<Vec<serde_json::Value>>, reserve: &Reserve, stalled: usize) {
     // The second reconciliation stage: the Ready row is resident only, so this one
@@ -1124,7 +1129,8 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
             cache.tick();
             let admit_started = Instant::now();
             // Lookup, fork of the retained pages and restore of the mark (byte-exact).
-            let build = |units| GlmfPlacement::new(units, kda);
+            if let (Some(drafter), Some(slot)) = (drafter, slot) { drafter.reset_context(slot)?; }
+            let build = |units| GlmfPlacement { ring: slot, ..GlmfPlacement::new(units, kda) };
             let admission = if cold { cache.admit_cold(&family, ready.job().tokens.len(), rows, build) }
                 else { cache.admit_media(&family, ready.job().keys.tokens(), ready.job().keys.spans(), rows, true, build) };
             let admitted = match admission {
@@ -1309,7 +1315,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
                 let prompt = (resume < p.tokens.len() && !probe::cold(&p.job.probe)).then(|| p.keys.tokens().to_vec());
                 let spans = p.keys.spans().to_vec();
                 let session = p.ticket.session();
-                let retain_prompt = |cache: &mut PrefixCache<HostCopyEngine<'_>>, placement: &GlmfPlacement| {
+                let retain_prompt = |cache: &mut GlmfCache<'_>, placement: &GlmfPlacement| {
                     if let (Some(prompt), Some(logits)) = (&prompt, &logits) {
                         cache.capture_session(session.clone());
                         if let Err(error) = cache.capture_media(&family, SnapshotKind::Prompt, prompt, &spans, placement,
@@ -1320,6 +1326,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
                 };
                 let job_events = p.job.events.clone();
                 let admitted = (|| -> Result<Active<'_>> {
+                    let context = drafter.zip(slot).map_or(Ok(None), |(d, slot)| d.context_start(slot, p.placement.len))?;
                     let loop_abort = loop_abort.guard(p.job.finish_detail.clone(), p.ticket.id());
                     let mut request = Active {
                         digest: media_digest(&p.tokens, p.keys.spans()),
@@ -1329,7 +1336,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, args: &super::EngineArgs, 
                         slot,
                         counts: [0; 4],
                         decoder: cuteafd_loader_io::streaming_token_decoder(snapshot, false)?,
-                        job: p.job, constraint: p.constraint, placement: p.placement, draft_from: resume, turn: None,
+                        job: p.job, constraint: p.constraint, placement: p.placement, draft_from: context.unwrap_or(resume), turn: None,
                         capacity: p.capacity, lease: p.lease, next: 0, generated: 0, buffered: 0, started: Instant::now(),
                         ticket: p.ticket,
                         loop_abort,
@@ -1465,7 +1472,7 @@ impl probe::verify_timing::VerifyTarget for TimingTarget<'_, '_, '_> {
 /// every unit and KDA slot goes back before the next request.
 #[allow(clippy::too_many_arguments)]
 fn verify_timing<'a>(engine: &GlmfEngine<'_>, opened: &Opened, family: &GlmfPrefix<'_, 'a>,
-    cache: &mut PrefixCache<HostCopyEngine<'a>>, selector: &mut TokenSelector<'_>, free_kda: &mut Vec<i32>,
+    cache: &mut GlmfCache<'a>, selector: &mut TokenSelector<'_>, free_kda: &mut Vec<i32>,
     job: NativeRequest, tokens: Vec<u32>, timing: Result<cuteafd_api::openai::probe::verify_timing::VerifyTiming>) {
     let probe = job.probe.clone().expect("verify timing is a probe");
     let mut placements: Vec<GlmfPlacement> = Vec::new();
@@ -1580,7 +1587,7 @@ impl LaneCommit for Commit<'_, '_, '_, '_> {
 #[allow(clippy::too_many_arguments)]
 async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Opened,
     verify_rows: usize, lane: &mut DecodeLane, active: &mut Vec<Active<'_>>, shared: &mut Option<DraftPolicy>,
-    selector: &mut TokenSelector<'_>, family: &GlmfPrefix<'_, '_>, cache: &mut PrefixCache<HostCopyEngine<'_>>,
+    selector: &mut TokenSelector<'_>, family: &GlmfPrefix<'_, '_>, cache: &mut GlmfCache<'_>,
     free_kda: &mut Vec<i32>, free_slots: &mut Vec<usize>, nextn: &mut Option<super::fitq2::mtp::qualification::Serving<'_, '_>>, trace: &mut Option<crate::shared::speculation_trace::Trace>)
     -> Result<Option<Vec<bool>>> {
     let drafter = engine.drafter.as_ref();
@@ -1892,7 +1899,7 @@ struct PrefillCx<'r, 'e, 'a> {
 /// One chunk of prompt `p` through its own pass (a lane wave where Spark prefill runs in lanes):
 /// the first token after its last chunk, the chunk's drafter context, its snapshot points.
 fn prefill_chunk<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_>,
-    cache: &mut PrefixCache<HostCopyEngine<'a>>, p: &mut Prefill<'_>,
+    cache: &mut GlmfCache<'a>, p: &mut Prefill<'_>,
     nextn: Option<&mut super::fitq2::mtp::qualification::Serving<'_, '_>>) -> Result<Chunk> {
     let PrefillCx { engine, library, family, caching, first_prefill_seen, memory_boundaries, offer } = *cx;
     let drafter = engine.drafter.as_ref();
@@ -2013,7 +2020,7 @@ fn draft_context_end(p: &Prefill<'_>, start: usize) -> usize {
 }
 
 /// Intermediate snapshot points prompt `p`'s current chunk ends at.
-fn capture_points<'a>(family: &GlmfPrefix<'_, 'a>, cache: &mut PrefixCache<HostCopyEngine<'a>>, p: &Prefill<'_>) {
+fn capture_points<'a>(family: &GlmfPrefix<'_, 'a>, cache: &mut GlmfCache<'a>, p: &Prefill<'_>) {
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
         cache.capture_session(p.ticket.session());
         if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
@@ -2060,7 +2067,7 @@ fn chunk_end(p: &Prefill<'_>) -> usize {
 /// `GlmfEngine::prefill_packed`): each prompt's first token, prompt row, drafter context and
 /// snapshot points as its own chunk takes them.
 fn prefill_group<'a>(cx: &PrefillCx<'_, '_, 'a>, selector: &mut TokenSelector<'_>,
-    cache: &mut PrefixCache<HostCopyEngine<'a>>, group: &mut [Prefill<'_>]) -> Vec<Result<Chunk>> {
+    cache: &mut GlmfCache<'a>, group: &mut [Prefill<'_>]) -> Vec<Result<Chunk>> {
     if let Err(error) = (cx.offer)() {
         let reason = error.to_string();
         return group.iter().map(|_| Err(anyhow::anyhow!(reason.clone()))).collect();

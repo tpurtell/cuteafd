@@ -492,7 +492,7 @@ fn replay(
         "prompt mismatch"
     );
     use crate::families::glm5_flash::prefix::{GlmfPrefix, PrefixMarks, paged_rows};
-    let family = GlmfPrefix::new(engine, PrefixMarks::Arena, |_| 0)?;
+    let family = GlmfPrefix::new(engine, PrefixMarks::Arena, false, |_| 0)?;
     ensure!(states.len() == 32 * cfg.hidden * 2);
     lib.cuda_set_device(engine.device)?;
     let upload = |data: &[u8]| -> Result<_> {

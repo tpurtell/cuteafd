@@ -176,6 +176,9 @@ pub struct EngineArgs {
     /// before an automatic pool is sized, by the planned admission and by the measured one alike.
     #[arg(skip)]
     pub mark_arena: prefix::ArenaMarks,
+    /// Bytes of the drafter's rings in every prefix mark, on each GPU ([`Self::kept_ring_bytes`]).
+    #[arg(skip)]
+    pub prefix_rings: [u64; 2],
     /// Where prefix-cache snapshots keep their KDA state marks: `arena`, a device arena of
     /// 2C + 2 marks (147.6 MB each with FP32 state) beside the KV pool, or `pool`, units of
     /// the KV pool itself (49 per mark), taken at capture and evicted (to the host tier when
@@ -2624,6 +2627,13 @@ fn check_options(args: &EngineArgs) -> Result<()> {
 }
 
 impl EngineArgs {
+    /// What a mark holds of this launch's drafter on each GPU, if marks keep it.
+    pub fn kept_ring_bytes(&self, keep: bool) -> Result<[u64; 2]> {
+        let Some(path) = self.draft.as_ref().filter(|_| keep) else { return Ok([0; 2]) };
+        cuteafd_loader_plan::draft_physical::prefix_ring_bytes(&serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?,
+            self.draft_kv_cache, if self.tp2_dflash { 2 } else { 1 })
+    }
+
     /// The target head's mode: explicit `--target-head`, else the shared setting (tensor by
     /// default). The FP8 head's own program ignores it.
     pub fn resolved_target_head(&self) -> head::TargetHead {
@@ -2792,6 +2802,7 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
         speculation,
         state_slots: args.slots as u64,
         mark_slots: marks as u64,
+        mark_rings: args.prefix_rings,
         pool_marks: args.prefix_marks == prefix::PrefixMarks::Pool,
         index: index.into(),
         kda_state_bytes: args.kda_state.bytes() as u64,
@@ -3655,7 +3666,7 @@ impl Opened {
         let started = Instant::now();
         // The prefix mark arena on the layout this engine serves, its index cache resolved above:
         // both admissions reserve these marks, and `prefix_cache` allocates as many.
-        let mark_slots = args.mark_arena.slots_on(&self.cfg, layers, index_cache, args.kda_state)?;
+        let mark_slots = args.mark_arena.slots_on(&self.cfg, layers, index_cache, args.kda_state, args.prefix_rings)?;
         let loader = weights::GlmfLoader { arenas: Default::default(), library: &self.library, checkpoint: &self.checkpoint, stream,
             kda_fp8: args.kda_fp8, kda_output_shard: args.kda_output_shard,
             // A packed head lands as BF16 and packs once every operand has landed (below).
@@ -4531,6 +4542,7 @@ pub async fn run_golden(mut args: GoldenArgs) -> Result<()> {
     // --resume-at captures into two arena marks (`prefix::resume_check`); pool marks take units.
     args.engine.mark_arena = if args.resume_at.is_some() && args.engine.prefix_marks == prefix::PrefixMarks::Arena {
         prefix::ArenaMarks::Slots(2) } else { prefix::ArenaMarks::None };
+    args.engine.prefix_rings = args.engine.kept_ring_bytes(args.resume_at.is_some())?;
     tokio::task::spawn_blocking(move || golden(args)).await?
 }
 

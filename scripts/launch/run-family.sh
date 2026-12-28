@@ -4140,6 +4140,14 @@ case $family in
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement") ;;
 esac
+# PREFIX_DRAFT: whether prefix marks hold the DFlash2 drafter's context (auto: with a host tier).
+prefix_draft_args=()
+case "$(get PREFIX_DRAFT auto)" in
+  auto) ;;
+  on|off) prefix_draft_args=(--prefix-draft "$(get PREFIX_DRAFT)") ;;
+  *) release_die "PREFIX_DRAFT must be auto, on or off" ;;
+esac
+family_args+=("${prefix_draft_args[@]}")
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
   minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk|qwen4_moe|glm54)
@@ -4934,7 +4942,7 @@ audio_encoder_hash=""
       plan_draft_args+=("${family_args[i]}" "${family_args[i+1]}")
     fi
   done
-  plan_draft_args+=(--host-cache-bytes "$plan_host_cache")
+  plan_draft_args+=(--host-cache-bytes "$plan_host_cache" "${prefix_draft_args[@]}")
   if [[ "$family" != ernie55_flash ]]; then
     case "$(get EXPERT_USAGE on)" in
       on) plan_draft_args+=(--expert-usage) ;;

@@ -6193,6 +6193,21 @@ def test_qwen_moe_warm_prefix_follows_the_resolved_default_speculator(tmp_path):
         assert "QWEN4_MOE_PREFIX_DRAFT=on requires one RTX coordinator" in refused.stderr, refused.stderr
 
 
+@pytest.mark.parametrize("family", ["glm5_flash"])
+def test_plan_and_server_get_the_same_prefix_draft(tmp_path, family):
+    for value in (None, "auto", "on", "off"):
+        keys = "SPARK_COUNT=2\nVISION=off\n" + (f"PREFIX_DRAFT={value}\n" if value else "")
+        result = _family_launch_result(tmp_path / str(value), SPLIT_CONFIGS[family], f"test/{family}", keys)
+        assert result.returncode == 0, result.stderr
+        commands = [line for line in result.stderr.splitlines()
+                    if " serve-" in line or "cuteafd plan" in line and "--deployment" in line]
+        assert len(commands) == 2, commands
+        for command in commands:
+            assert _kv_flag(command, "--prefix-draft") == (value if value in ("on", "off") else None), command
+    refused = _family_launch_result(tmp_path / "bad", SPLIT_CONFIGS[family], f"test/{family}", "SPARK_COUNT=2\nPREFIX_DRAFT=yes\n")
+    assert refused.returncode != 0 and "PREFIX_DRAFT must be auto, on or off" in refused.stderr
+
+
 def test_qwen_moe_drafter_rules_follow_the_serving_coordinator_count(tmp_path):
     """Two resolved cards with COORDINATOR_SPLIT=off serve from the first alone: the DFlash2
     default and the one-RTX warm-prefix rule read that serving count, not the resolved cards."""
