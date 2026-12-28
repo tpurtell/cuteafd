@@ -507,7 +507,9 @@ pub fn mark_slots_with_host(lanes: u64, entries: u64, slot_bytes: u64, budget_by
 /// drafts with what the drafter had seen. Without it the drafter starts empty at the restored row.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrefixDraft {
-    /// With a host tier, where marks cost main memory: on the cards only the staging marks grow.
+    /// With a host tier, where marks cost main memory: on the cards only the staging marks grow. The setting counts, not
+    /// what it comes to, because the size of a mark decides whether an automatic host tier fits: if it does not, the marks
+    /// on the cards are larger and fewer.
     #[default]
     Auto,
     On,
