@@ -3,6 +3,7 @@ use super::*;
 use cuteafd_core::expert_geometry::SparkWorkspaceBytes;
 use cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging;
 
+#[derive(Clone)]
 pub(super) struct Rank {
     rank: usize,
     resident: u64,
@@ -897,6 +898,32 @@ fn solve_static_partial<'a>(
                     break;
                 }
                 let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
+                // Complete (`resident_experts.is_none()`) layers run 100% locally (`skip_spark = true`)
+                // and must NEVER be entered into online swap tables; only genuine partial-residency
+                // layers (`resident_experts.is_some()`) are swappable! If every remote layer filled
+                // completely (`swappable_layer_ids.is_empty()`), drop online pull/export owners so
+                // an all-complete start runs cleanly as fixed static residency with `other_bytes == 0`.
+                let swappable_layer_ids: Vec<usize> = partial_staged
+                    .iter()
+                    .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
+                    .collect();
+                let attempt_online_active = online_mode && !swappable_layer_ids.is_empty();
+                let mut attempt_split = split;
+                if !attempt_online_active {
+                    attempt_split.online = None;
+                }
+                let attempt_candidates = if online_mode && !attempt_online_active {
+                    let mut stripped = (*candidates).clone();
+                    for ranks_c in stripped.values_mut() {
+                        for r in ranks_c {
+                            r.expert_export_arena = 0;
+                            r.expert_export_reg = 0;
+                        }
+                    }
+                    Rc::new(stripped)
+                } else {
+                    candidates.clone()
+                };
                 let mut all_rtx_layers = whole_staged.clone();
                 all_rtx_layers.extend(partial_staged);
                 all_rtx_layers.sort_by_key(|(id, _)| *id);
@@ -919,57 +946,20 @@ fn solve_static_partial<'a>(
                     sms,
                     active_rtx.clone(),
                     process.clone(),
-                    candidates.clone(),
+                    attempt_candidates,
                     push,
                     Some(StaticExpertOverride {
                         arena_layout: Some(arena_layout.clone()),
                         staging,
                         receiver,
-                        split,
+                        split: attempt_split,
                         workspace_rows,
                     }),
                 ) {
                     Ok((mut admitted, plans)) if admitted.placement.pool_tokens == target_pool_tokens => {
-                        let online = online_plan_meta.map(
-                            |(
-                                staging_slots,
-                                max_expert_pull_bytes,
-                                pull_slot_stride_bytes,
-                                pull_area_logical_bytes,
-                                pull_area_raw_bytes,
-                                lane_meta_stage_bytes,
-                                pull_words_bytes,
-                            )| {
-                                use cuteafd_core::expert_cache::PlanarProjectionKind;
-                                let mut expert_codes = BTreeMap::new();
-                                for spec in &layer_specs {
-                                    if partial_layer_ids.binary_search(&spec.layer_id).is_err() {
-                                        continue;
-                                    }
-                                    let codes: Vec<(u32, u32)> = spec
-                                        .experts
-                                        .iter()
-                                        .map(|exp| {
-                                            let fc1 = exp
-                                                .projections
-                                                .iter()
-                                                .find(|p| p.projection == PlanarProjectionKind::Up)
-                                                .map(|p| p.code_marker)
-                                                .unwrap_or(0);
-                                            let fc2 = exp
-                                                .projections
-                                                .iter()
-                                                .find(|p| p.projection == PlanarProjectionKind::Down)
-                                                .map(|p| p.code_marker)
-                                                .unwrap_or(0);
-                                            (fc1, fc2)
-                                        })
-                                        .collect();
-                                    expert_codes.insert(spec.layer_id, codes);
-                                }
-                                OnlineExpertCacheAdmission {
-                                    spark_world: world,
-                                    k_stage: DEFAULT_ONLINE_K_STAGE,
+                        let online = if attempt_online_active {
+                            online_plan_meta.map(
+                                |(
                                     staging_slots,
                                     max_expert_pull_bytes,
                                     pull_slot_stride_bytes,
@@ -977,12 +967,53 @@ fn solve_static_partial<'a>(
                                     pull_area_raw_bytes,
                                     lane_meta_stage_bytes,
                                     pull_words_bytes,
-                                    spark_export_arena_bytes: spark_export_arena,
-                                    spark_export_reg_bytes: spark_export_reg,
-                                    expert_codes,
-                                }
-                            },
-                        );
+                                )| {
+                                    use cuteafd_core::expert_cache::PlanarProjectionKind;
+                                    let mut expert_codes = BTreeMap::new();
+                                    for spec in &layer_specs {
+                                        if swappable_layer_ids.binary_search(&spec.layer_id).is_err() {
+                                            continue;
+                                        }
+                                        let codes: Vec<(u32, u32)> = spec
+                                            .experts
+                                            .iter()
+                                            .map(|exp| {
+                                                let fc1 = exp
+                                                    .projections
+                                                    .iter()
+                                                    .find(|p| p.projection == PlanarProjectionKind::Up)
+                                                    .map(|p| p.code_marker)
+                                                    .unwrap_or(0);
+                                                let fc2 = exp
+                                                    .projections
+                                                    .iter()
+                                                    .find(|p| p.projection == PlanarProjectionKind::Down)
+                                                    .map(|p| p.code_marker)
+                                                    .unwrap_or(0);
+                                                (fc1, fc2)
+                                            })
+                                            .collect();
+                                        expert_codes.insert(spec.layer_id, codes);
+                                    }
+                                    OnlineExpertCacheAdmission {
+                                        spark_world: world,
+                                        k_stage: DEFAULT_ONLINE_K_STAGE,
+                                        staging_slots,
+                                        max_expert_pull_bytes,
+                                        pull_slot_stride_bytes,
+                                        pull_area_logical_bytes,
+                                        pull_area_raw_bytes,
+                                        lane_meta_stage_bytes,
+                                        pull_words_bytes,
+                                        spark_export_arena_bytes: spark_export_arena,
+                                        spark_export_reg_bytes: spark_export_reg,
+                                        expert_codes,
+                                    }
+                                },
+                            )
+                        } else {
+                            None
+                        };
                         tracing::info!(
                             %boundary,
                             pinned_layers = pinned_p,
