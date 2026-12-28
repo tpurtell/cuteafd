@@ -19,4 +19,6 @@ pub mod weights;
 pub mod workspace;
 
 #[cfg(test)]
+mod draft_engine_tests;
+#[cfg(test)]
 mod bms_qualification;

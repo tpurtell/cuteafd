@@ -117,7 +117,7 @@ impl Args {
         -> Result<Option<cuteafd_loader_lfm3::families::lfm3::draft::Drafter>> {
         use cuteafd_loader_lfm3::families::lfm3::draft::{DraftRequest, Drafter};
         let Some(snapshot) = self.draft.as_deref() else { return Ok(None) };
-        ensure!(formats.full.bms_layout().is_none(), "the LFM3 drafter does not run over BMS KV pages; set SPECULATOR=off");
+        ensure!(formats.full.bms_layout().is_none(), "{}", cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS);
         Drafter::open_at(cfg, &self.snapshot, &DraftRequest {
             snapshot,
             ranks: self.devices().len(),
@@ -285,22 +285,38 @@ fn publish_provenance(
 /// Prefix the engine's retained-owner inventory puts before each admitted owner ID.
 const RETAINED: &str = "lfm3.retained.";
 
+/// A drafter owner that the engine keeps on a card after the drafter has loaded. Its host mask row, the pinned
+/// staging of its ordered uploads and what exists only while it loads are outside the comparison, on both sides.
+fn kept_draft_owner(owner: &p::Allocation) -> bool {
+    owner.location.domain == p::Domain::Device
+        && matches!(owner.lifetime.last, p::Phase::Warmup | p::Phase::Ready | p::Phase::Growth)
+}
+
+/// The owners the plan admits by name and the engine must hold: a weight arena, an `lfm3.r*` device owner, a kept
+/// drafter owner.
+fn admitted_owner(owner: &p::Allocation) -> bool {
+    owner.view.is_none()
+        && owner.location.domain == p::Domain::Device
+        && (owner.group == "weight arena"
+            || owner.id.starts_with("lfm3.r")
+            || (owner.id.starts_with("lfm3.draft.") && kept_draft_owner(owner)))
+}
+
+/// The receipts that must each be admitted: every owner the engine reports, and of the drafter's those it keeps.
+fn retained_owner(owner: &p::Allocation) -> bool {
+    owner.view.is_none() && (!owner.id.starts_with("lfm3.draft.") || kept_draft_owner(owner))
+}
+
 /// Reconcile the engine's physical device owners against the admitted plan
-/// before readiness: every admitted weight arena and `lfm3.r*` device owner is
-/// retained once, on its admitted GPU, at its admitted bytes, and nothing else
-/// is. The alternating peer exchange receives into `peer.recv.{slot}`; its
-/// slots together are the admitted `peer.recv` owner. Selector, pinned upload
-/// and host owners are outside the engine census.
+/// before readiness: every admitted weight arena, `lfm3.r*` device owner and
+/// kept drafter owner is retained once, on its admitted GPU, at its admitted
+/// bytes, and nothing else is. The alternating peer exchange receives into
+/// `peer.recv.{slot}`; its slots together are the admitted `peer.recv` owner.
+/// Selector, pinned upload and host owners are outside the engine census.
 pub(super) fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &[p::Receipt]) -> Result<()> {
     use std::collections::BTreeMap;
     let mut expected = BTreeMap::new();
-    for owner in planned.iter().filter(|owner| {
-        owner.view.is_none()
-            && owner.location.domain == p::Domain::Device
-            && (owner.group == "weight arena"
-                || owner.id.starts_with("lfm3.r")
-                || (owner.id.starts_with("lfm3.draft.") && owner.lifetime == p::Lifetime::RESIDENT))
-    }) {
+    for owner in planned.iter().filter(|owner| admitted_owner(owner)) {
         ensure!(
             expected.insert(owner.id.as_str(), (owner.location, owner.bytes)).is_none(),
             "duplicate admitted LFM3 owner {}",
@@ -308,7 +324,7 @@ pub(super) fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &
         );
     }
     let mut actual = BTreeMap::<String, (p::Location, u64)>::new();
-    for receipt in receipts.iter().filter(|r| r.allocation.view.is_none()) {
+    for receipt in receipts.iter().filter(|r| retained_owner(&r.allocation)) {
         let owner = &receipt.allocation;
         let id = owner.id.strip_prefix(RETAINED).unwrap_or(&owner.id);
         let id = match id.rsplit_once(".peer.recv.") {
