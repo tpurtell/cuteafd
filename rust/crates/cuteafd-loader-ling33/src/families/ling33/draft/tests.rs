@@ -224,6 +224,84 @@ fn the_example_layouts_have_room_for_the_default_drafter() {
     }
 }
 
+/// A launch with default settings and no decode graphs on two cards that a server measured (#40553).
+fn measured(case: &Case, sparks: usize, drafts: bool, vision: MediaMode) -> (Ling33Inputs, Admitted) {
+    let view = CheckpointView::select(case.dir.path(), CoreView::Original).unwrap();
+    let sms = [188u32; 2];
+    let launch = Launch::open(&view, Arc::new(Catalog::open(&view).unwrap()), &LaunchRequest { purpose: Purpose::Plan,
+        programs: &case.programs, sms: &sms, sparks, drafts, kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
+        decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: SLOTS,
+        prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO }).unwrap();
+    let card = |physical, free| admission::MeasuredCard { physical, limit: physical, free, pending_code: ONE_HANDLE };
+    let inputs = admission::gather(&admission::FactsRequest { checkpoint: &Checkpoint::open(case.dir.path()).unwrap(),
+        launch: &launch, cards: admission::Cards::Measured(vec![card(101_973_491_712, 101_275_926_528), card(101_970_345_984, 101_262_295_040)]),
+        sparks: vec![115 << 30; sparks], explicit_context: false, pool_tokens: None, target_pool_tokens: Some(2_097_152), vision,
+        vision_replicas: 1, media_cache_bytes: None, host: SimulatedHost::raptor().host_ram, host_cache_bytes: Some(0), prefix_entries: 0,
+        prefix_mark_budget: 0, prefix_slots: None, replies: Default::default(), decode_graphs: false,
+        expert_usage: false, resident_weight_limit: None,
+        draft: drafts.then(|| DraftFacts { snapshot: &case.drafter, kv_cache: MlaKvLayout::Fp8, sms: &sms, programs: &case.programs }) }).unwrap();
+    let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default()).unwrap();
+    (inputs, admitted)
+}
+
+/// A cuBLAS handle and what its library takes once on the card, in the code of every card.
+const ONE_HANDLE: u64 = 71_303_168;
+
+/// What the plan charges on card `gpu` under names with `part`.
+fn allowed(admitted: &Admitted, gpu: u8, part: &str) -> u64 {
+    admitted.solved.facts.allowances.iter().filter(|a| a.location == Location::coordinator(gpu) && a.source.contains(part)).map(|a| a.bytes).sum()
+}
+
+/// The drafter makes a cuBLAS handle on the first card and the tower one on its own, each for its thread. A plan has one for
+/// every card, and a second only where both are (#1396).
+#[test]
+fn a_card_with_the_drafters_and_the_towers_blas_handle_is_charged_for_both() {
+    use cuteafd_loader_plan::plan::encoder::EncoderKind::{Rtx, Spark};
+    let case = Case::new(true);
+    for (sparks, drafts, vision, home, handles) in [
+        (0, true, MediaMode::Auto, Some(Rtx { gpu: 0 }), [2, 1]),
+        (0, true, MediaMode::Off, None, [1, 1]),
+        (0, false, MediaMode::Auto, Some(Rtx { gpu: 1 }), [1, 1]),
+        (2, true, MediaMode::Auto, Some(Spark { rank: 0 }), [1, 1]),
+    ] {
+        let what = format!("{sparks} Sparks, drafter {drafts}, vision {vision:?}");
+        let (inputs, admitted) = measured(&case, sparks, drafts, vision);
+        assert_eq!(inputs.vision.as_ref().and_then(|tower| tower.admitted(&admitted.solved)).map(|tower| tower.kind), home, "{what}");
+        let charged = [0, 1].map(|gpu| {
+            assert_eq!(allowed(&admitted, gpu, "program code"), ONE_HANDLE, "{what}: card {gpu}");
+            let more = allowed(&admitted, gpu, "cublas-handle");
+            assert_eq!(more % (64 << 20), 0, "{what}: card {gpu}");
+            1 + more / (64 << 20)
+        });
+        assert_eq!(charged, handles, "{what}");
+
+        // The drafter takes no handle for an encoded head.
+        let mut encoded = inputs.clone();
+        encoded.dense.cards[0].head_scratch = encoded.dense.cards[0].scratch.clone();
+        let admitted = encoded.admit(encoded.request(Default::default(), Default::default())).unwrap();
+        assert_eq!(allowed(&admitted, 0, "cublas-handle"), 0, "{what}, encoded head");
+    }
+}
+
+/// The Ready check of the server, with what the first card of start #39619 used: the drafter and the tower are both there. That
+/// start had decode graphs, whose unused reserve hid what the plan had not charged; here the graphs are off.
+#[test]
+fn the_ready_check_accepts_what_a_card_with_the_drafter_and_the_tower_was_measured_to_use() {
+    use cuteafd_loader_placement::placement::planner::{reconcile_usage, Phase};
+    let (observed, owned, opaque) = (91_569_258_496u64, 90_418_354_040u64, 1_467_590_796u64);
+    let (graph_reserve, graph_arena) = (603_979_776u64, 222_298_112u64);
+    // Of that start's charge, only one handle and 20 MiB for the driver are left out: this is what they really took.
+    let took = (observed - graph_arena) - (owned + opaque - graph_reserve - ONE_HANDLE - (20 << 20));
+    assert_eq!(took >> 20, 149);
+
+    let (_, admitted) = measured(&Case::new(true), 0, true, MediaMode::Auto);
+    let ready = admitted.solved.phases.iter().find(|row| row.budget == "rtx0" && row.phase == Phase::Ready).unwrap();
+    let charged = ["program code", "driver-after-sample", "cublas-handle"].map(|part| allowed(&admitted, 0, part)).iter().sum::<u64>();
+    let used = ready.owned + ready.opaque - charged + took;
+    reconcile_usage(&admitted.solved, "rtx0", Phase::Ready, used)
+        .unwrap_or_else(|error| panic!("{} MiB charged for {} MiB: {error}", charged >> 20, took >> 20));
+}
+
 /// The drafter is the default, so a plan that only lacks its memory says how to start without it (#1396). One that doesn't
 /// fit without it either doesn't promise that.
 #[test]
