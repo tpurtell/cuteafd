@@ -254,6 +254,8 @@ pub struct Host<'a> {
     requests: u64,
     #[cfg(test)]
     pub(super) test_exchange: Option<crate::shared::spark_waves::test_support::MockExchange<'a>>,
+    #[cfg(test)]
+    pub(super) fail_next_online_tick: Option<String>,
 }
 
 impl<'a> Host<'a> {
@@ -334,7 +336,7 @@ impl<'a> Host<'a> {
                 card.head_scratch.as_ref().context("GLM-5.4's plan has no scratch for its LM head")?, Tag::workspace("glm54/head"))?, logit_rows)),
         };
         Ok(Self { partial, experts, onboard, spark, prefill_planes, head, drafter: None, usage: None, requests: 0,
-            #[cfg(test)] test_exchange: None })
+            #[cfg(test)] test_exchange: None, #[cfg(test)] fail_next_online_tick: None })
     }
 
     pub fn has_online_expert_cache(&self) -> bool {
@@ -347,24 +349,46 @@ impl<'a> Host<'a> {
 
     /// Before layer 0 / CUDA graph replay of a decode step: sync any changed `(descriptor_map,
     /// resident_bitset)` tables via ring-framed stream-ordered `sm_copy_regions` (zero `stream.drain()`).
-    pub fn begin_online_expert_step(&mut self, stream: *mut c_void) -> Result<Option<(SwapEpoch, usize)>> {
+    ///
+    /// # Safety
+    /// - `stream` must be a valid, live CUDA stream handle on GPU 0 that stays alive until all
+    ///   async copies queued on it complete (including on mid-batch error).
+    /// - The caller must pair a `Some(token)` result with [`Self::end_online_expert_step`] on the
+    ///   same `stream`, and must drain `stream` before dropping `self` (which owns `partial`).
+    pub unsafe fn begin_online_expert_step(&mut self, stream: *mut c_void) -> Result<Option<(SwapEpoch, usize)>> {
         let Some(partial) = &mut self.partial else { return Ok(None); };
         let bitsets_base = partial.bitsets.buffer.ptr;
         let Some(online) = &mut partial.online else { return Ok(None); };
-        online.begin_step(bitsets_base, stream).map(Some)
+        // SAFETY: `partial.bitsets` is owned by `partial` (allocated on GPU 0 covering every
+        // swappable layer's `bitset_device_offset..+bitset_bytes` and disjoint from every layer's
+        // `descriptor_map` and `lane_meta_stage`); `stream` and pairing/drain invariants are
+        // forwarded from this method's `# Safety` contract.
+        unsafe { online.begin_step(bitsets_base, stream).map(Some) }
     }
 
     /// After a decode step completes submission: record a non-blocking GPU completion event on `stream`.
-    pub fn end_online_expert_step(&mut self, token: Option<(SwapEpoch, usize)>, stream: *mut c_void) -> Result<()> {
+    ///
+    /// # Safety
+    /// - `stream` must be the same valid, live CUDA stream handle on GPU 0 passed to the matching
+    ///   [`Self::begin_online_expert_step`] call, and must remain live until completion or drain
+    ///   before dropping `self`.
+    /// - `token` must be the exact unreleased token returned by the immediately preceding
+    ///   [`Self::begin_online_expert_step`] call.
+    pub unsafe fn end_online_expert_step(&mut self, token: Option<(SwapEpoch, usize)>, stream: *mut c_void) -> Result<()> {
         let Some(token) = token else { return Ok(()); };
         let Some(partial) = &mut self.partial else { return Ok(()); };
         let Some(online) = &mut partial.online else { return Ok(()); };
-        online.end_step(token, stream)
+        // SAFETY: forwarded from this method's `# Safety` contract.
+        unsafe { online.end_step(token, stream) }
     }
 
     /// Legal step-boundary hook (invoked after step commit): drains route deltas, polls fences,
     /// commits ready swaps, and schedules new `#1518` pulls without stalling.
     pub fn tick_online_expert_cache(&mut self) -> Result<()> {
+        #[cfg(test)]
+        if let Some(reason) = self.fail_next_online_tick.take() {
+            bail!("{reason}");
+        }
         let Some(partial) = &mut self.partial else { return Ok(()); };
         let Some(online) = &mut partial.online else { return Ok(()); };
         online.tick()?;

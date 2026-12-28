@@ -351,14 +351,21 @@ impl<'a, M> Backend<'a, M> {
             job.warm_up = check;
             if let Some(pair) = host.pair() { pair.begin_checks(&[rows], check)?; }
             let lead_stream = self.engine.lead().stream.raw;
-            let online_step = host.begin_online_expert_step(lead_stream)?;
+            // SAFETY: `lead_stream` is GPU 0's live compute stream (owned by `self.engine`, which
+            // outlives `self.host`), paired with `end_online_expert_step` on the exact same
+            // `lead_stream` below, and `self.guarded` drains all streams via `self.terminate()` on
+            // any error or unwind (including if a multi-chunk `sm_copy_regions` fails mid-batch).
+            let online_step = unsafe { host.begin_online_expert_step(lead_stream)? };
             let run_res = (|| -> Result<DeviceLogits> {
                 let frame = self.engine.begin_decode(&self.window.borrow(), &spans)?;
                 self.engine.run(&frame, 0..list.ops.len(), &mut Call { engine: &self.engine, host, job: &mut job })?;
                 if let Some(pair) = host.pair() { pair.finish_checks()?; }
                 self.logits(rows)
             })();
-            if let Err(err) = host.end_online_expert_step(online_step, lead_stream) {
+            // SAFETY: `lead_stream` is the exact same live GPU 0 compute stream used in
+            // `begin_online_expert_step`, `online_step` is its returned token, and any error drains
+            // all streams via `self.guarded` -> `self.terminate()` before `host` drops.
+            if let Err(err) = unsafe { host.end_online_expert_step(online_step, lead_stream) } {
                 if run_res.is_ok() {
                     return Err(err);
                 }
@@ -521,7 +528,9 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             placement.len += tokens.len();
             self.window.borrow_mut().commit(placement.slot, placement.len)?;
         }
-        self.host.borrow_mut().tick_online_expert_cache()?;
+        // Route through `self.guarded` so a CUDA completion-event query error marks the backend
+        // failed and drains its streams cleanly rather than leaving a live backend after a failed tick.
+        self.guarded(|host| host.tick_online_expert_cache())?;
         Ok(Some(logits))
     }
     fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> { self.engine.lead().bms.is_some().then_some(self) }
@@ -592,7 +601,8 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
             if let Some((_, next)) = seq.neural_kept() { (seq.seq.ready, seq.seq.anchor) = (true, Some(next)); }
         }
         // Step-boundary online expert cache tick (`#1520` Step 3 / `#1567`): zero-stall, no-op in `off`/`static`.
-        self.host.borrow_mut().tick_online_expert_cache()?;
+        // Routed through `self.guarded` so any CUDA event query failure marks the backend failed and drains streams.
+        self.guarded(|host| host.tick_online_expert_cache())?;
         Ok(())
     }
 }

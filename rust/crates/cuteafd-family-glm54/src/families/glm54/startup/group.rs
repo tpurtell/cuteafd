@@ -232,6 +232,7 @@ fn price<const N: usize>(
     )?;
     check_placement(prior, &admitted)?;
     admitted.partial_expert_cache = prior.partial_expert_cache.clone();
+    admitted.partial_cache_fallback = prior.partial_cache_fallback.clone();
 
     Ok(Priced {
         inputs,

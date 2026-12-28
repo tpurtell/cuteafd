@@ -194,13 +194,30 @@ pub struct Glm54Inputs {
     pub partial_expert_cache: Option<PartialCacheContract>,
 }
 
+/// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartialCacheFallback {
+    /// All routed layers already live on cards (`ref_off_onboard_layers >= routed.len()`).
+    AllLayersOnCards,
+    /// GPU 0 had insufficient VRAM above the locked KV pool for split/pull buffers or partial experts.
+    CardVramShortfall { detail: String },
+    /// One or more Sparks lacked capacity for the remote expert layers plus online export buffers.
+    SparkCapacityShortfall { detail: String },
+    /// Another non-GPU / non-Spark budget (e.g. pinned host memory) lacked headroom.
+    HostOrOtherShortfall { detail: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct Admitted {
     pub placement: Placement,
     pub solved: ResolvedPlan,
     /// Admitted `#1567` unified partial/online expert cache (`None` in `EXPERT_SWAP_BOUNDARY=off`
-    /// or when fallback to whole-layer `off` occurs because zero partial experts fit).
+    /// or when fallback to whole-layer `off` occurs).
     pub partial_expert_cache: Option<cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission>,
+    /// Exact cause when an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off`
+    /// (`partial_expert_cache.is_none()`), so `plan` notes attribute Spark export vs card VRAM
+    /// shortfalls accurately.
+    pub partial_cache_fallback: Option<PartialCacheFallback>,
 }
 
 /// What a launch lacks that does not fit.
@@ -317,7 +334,12 @@ impl Glm54Inputs {
     pub fn admit(&self, request: Request) -> Result<Admitted, Refusal> {
         let solved = cuteafd_loader_placement::placement::sampled_baseline::solve_prepared(request, self.budgets.clone(), self,
             &self.pool, "GLM-5.4")?;
-        Ok(Admitted { placement: self.execution(&solved)?, solved, partial_expert_cache: None })
+        Ok(Admitted {
+            placement: self.execution(&solved)?,
+            solved,
+            partial_expert_cache: None,
+            partial_cache_fallback: None,
+        })
     }
 
     /// What the devices lack for `request`, or nothing if memory is not what it fails for.

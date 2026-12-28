@@ -1181,3 +1181,110 @@ fn glm54_admit_with_boundary_looped_priority_online_owners_complete_filtering_an
 
     Ok(())
 }
+
+/// Review #5391 `[IMPORTANT]` #3: When `EXPERT_SWAP_BOUNDARY=on` fails its online dry-run due to
+/// Spark export capacity (`+8 MiB`), `admit_with_boundary` retries an owner-free dry-run and
+/// accepts it ONLY when every cached remote layer fills 100% completely (`online == None`, zero
+/// phantom online owners). If card budget leaves partial layers (so online owners would be needed),
+/// the owner-free candidate is rejected and admission falls back cleanly to `Off` preserving
+/// `PartialCacheFallback::SparkCapacityShortfall`.
+#[test]
+fn glm54_online_spark_tight_complete_fill_succeeds_without_online_owners() -> anyhow::Result<()> {
+    use crate::families::glm54::admission::{admit_with_boundary, ExpertSwapOptions};
+    use crate::families::glm54::placement::PartialCacheFallback;
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, OWNER_LANE_META_STAGE, OWNER_PULL_AREA, OWNER_PULL_WORDS,
+    };
+    use cuteafd_core::remote_arena::{
+        OWNER_REMOTE_ARENA_EXPERT_EXPORT, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+
+    let launch = CASE.launch()?;
+    let replies = SparkReplyFormats::default();
+
+    // 512 GiB card with 74 of 75 layers pinned leaves 1 remote layer on 4 Sparks.
+    let mut big_card = Case { ..CASE }.gather_on(Cards::Planned(vec![512 * GIB]), Some(262_144));
+    big_card.draft = None;
+    big_card.resident_weight_limit = None;
+    let off_base = big_card.admit(big_card.request(Onboard::Layers(74), replies))?;
+
+    // Shrink every Spark budget to exact `Off` peak + headroom + 2 MiB: fits `Off`, strictly short
+    // of `On`'s 8 MiB Spark export arena (`spark_expert_export_bytes()`).
+    for rank in 0..big_card.sparks {
+        let id = format!("spark{rank}");
+        let peak = off_base
+            .solved
+            .phases
+            .iter()
+            .filter(|p| p.budget == id)
+            .map(|p| p.owned.saturating_add(p.opaque))
+            .max()
+            .unwrap();
+        let budget = big_card.budgets.iter_mut().find(|b| b.id == id).unwrap();
+        let tight = peak.saturating_add(budget.headroom).saturating_add(2 << 20);
+        budget.physical_bytes = tight;
+        budget.logical_bytes = tight;
+    }
+
+    // A) Full card budget: the 1 remaining remote layer fills 100% completely -> owner-free
+    //    candidate succeeds with `online == None` and zero phantom online owners!
+    let (_, complete) = admit_with_boundary(
+        &launch,
+        big_card.clone(),
+        Onboard::Layers(74),
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: None,
+            ranking: None,
+        },
+    )?;
+    let cache = complete
+        .partial_expert_cache
+        .as_ref()
+        .expect("Spark-tight all-complete fill must succeed via owner-free candidate");
+    assert!(complete.partial_cache_fallback.is_none());
+    assert!(cache.online.is_none(), "all-complete start must omit online metadata");
+    assert_eq!(cache.partial_layer_ids.len(), 1);
+    let remote_id = cache.partial_layer_ids[0];
+    let (_, remote_staging) = cache.rtx_layers.iter().find(|(id, _)| *id == remote_id).unwrap();
+    assert!(remote_staging.resident_experts.is_none());
+    assert!(
+        !complete.solved.facts.allocations.iter().any(|a| {
+            a.group == OWNER_PULL_AREA
+                || a.group == OWNER_LANE_META_STAGE
+                || a.group == OWNER_PULL_WORDS
+                || a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT
+                || a.group == OWNER_REMOTE_ARENA_REGISTRATION
+        }),
+        "all-complete owner-free fill must emit zero phantom online pull/export owners"
+    );
+
+    // B) Capped card budget (`128 MiB`): the 1 remaining remote layer stays partial (needs online
+    //    pull/export owners, which do NOT fit on the tight Sparks!) -> MUST reject owner-free
+    //    candidate and fall back cleanly to `Off` with `SparkCapacityShortfall`!
+    let (_, partial_fallback) = admit_with_boundary(
+        &launch,
+        big_card,
+        Onboard::Layers(74),
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: Some(128 << 20),
+            ranking: None,
+        },
+    )?;
+    assert!(
+        partial_fallback.partial_expert_cache.is_none(),
+        "owner-free candidate must NOT be accepted when partial layers remain"
+    );
+    assert!(
+        matches!(
+            partial_fallback.partial_cache_fallback,
+            Some(PartialCacheFallback::SparkCapacityShortfall { .. })
+        ),
+        "expected SparkCapacityShortfall fallback, got: {:?}",
+        partial_fallback.partial_cache_fallback
+    );
+    Ok(())
+}

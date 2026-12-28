@@ -6,7 +6,7 @@ use crate::shared::{
     token_io::{EmbedPlacement, TokenIoArgs},
     vision::still,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, WindowedPlaneKvLayout};
 use cuteafd_loader_glm54::{families::glm54::{launch, routed}, plan::{GLM54, ID}};
 use cuteafd_loader_placement::{
@@ -222,7 +222,12 @@ impl EngineArgs {
             let layer_id: usize = k
                 .parse()
                 .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
-            out.insert(layer_id, v);
+            if out.insert(layer_id, v).is_some() {
+                bail!(
+                    "duplicate numeric layer id {layer_id} (key {k:?}) in --expert-static-ranking-json {}",
+                    path.display()
+                );
+            }
         }
         Ok(Some(out))
     }

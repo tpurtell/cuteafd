@@ -916,3 +916,145 @@ fn sparknest_push_group_prices_glm54_partial_and_online_expert_cache() -> Result
     }
     Ok(())
 }
+
+/// Review #5391 `[IMPORTANT]` #4: `--expert-static-ranking-json` must fail closed when distinct
+/// JSON string keys parse to the same numeric layer ID (e.g. `"1"` and `"01"`), naming both the
+/// duplicated layer ID and the ranking file path.
+#[test]
+fn load_expert_static_ranking_rejects_duplicate_numeric_layer_keys() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dup_path = dir.path().join("dup_ranking.json");
+    std::fs::write(&dup_path, r#"{"1": [0, 1], "01": [1, 0]}"#)?;
+
+    let args = options([
+        "--snapshot".into(),
+        "/checkpoint".into(),
+        "--native-lib".into(),
+        "/native.so".into(),
+        "--expert-swap-boundary".into(),
+        "static".into(),
+        "--peers".into(),
+        "127.0.0.1:19441,127.0.0.1:19442".into(),
+        "--expert-static-ranking-json".into(),
+        dup_path.display().to_string(),
+    ])?;
+    let err = args
+        .load_expert_static_ranking()
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("duplicate numeric layer id 1") && err.contains(&dup_path.display().to_string()),
+        "expected duplicate layer id 1 and file path in error, got: {err}"
+    );
+
+    // Distinct numeric keys still load cleanly.
+    let ok_path = dir.path().join("valid_ranking.json");
+    std::fs::write(&ok_path, r#"{"1": [0, 1], "2": [1, 0]}"#)?;
+    let ok_args = options([
+        "--snapshot".into(),
+        "/checkpoint".into(),
+        "--native-lib".into(),
+        "/native.so".into(),
+        "--expert-swap-boundary".into(),
+        "static".into(),
+        "--peers".into(),
+        "127.0.0.1:19441,127.0.0.1:19442".into(),
+        "--expert-static-ranking-json".into(),
+        ok_path.display().to_string(),
+    ])?;
+    let loaded = ok_args.load_expert_static_ranking()?.expect("ranking loaded");
+    assert_eq!(loaded.get(&1), Some(&vec![0, 1]));
+    assert_eq!(loaded.get(&2), Some(&vec![1, 0]));
+    Ok(())
+}
+
+/// Review #5391 `[IMPORTANT]` #6: `tick_online_expert_cache()` errors in both `score_device` and
+/// `accept` must route through `Backend::guarded(...)`, marking the backend failed and draining
+/// streams cleanly so subsequent calls see `"GLM-5.4 has stopped after an error"`.
+#[test]
+fn online_tick_failure_in_score_device_and_accept_marks_backend_failed_and_drains() -> Result<()> {
+    for path in ["score_device", "accept"] {
+        let deployment = Deployment::with(
+            1,
+            MediaMode::Off,
+            |_| false,
+            &[
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--rtx-expert-layers",
+                "0",
+                "--expert-swap-boundary",
+                "on",
+                "--expert-static-budget-bytes",
+                "1073741824",
+            ],
+        )?;
+        let (launch, cfg) = (&deployment.planned.launch, &deployment.planned.launch.catalog.cfg);
+        let wire_row = cfg.hidden + cfg.hidden / 32;
+        let fixture = Fixture::build_with_live_rows()?;
+        let library = Arc::new(fixture.load()?);
+        let ids = deployment.args.devices();
+        fixture.configure_memory(&library, ids[0], 96 << 30)?;
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.immediate_copies(&library)?;
+        let mut manifest = deployment.manifest.clone();
+        manifest["programs"]
+            .as_array_mut()
+            .context("programs")?
+            .push(reply_reduce_manifest_entry(launch.shape.most_rows()));
+        fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
+        fixture.accept_program_launches(&library)?;
+
+        let device = Device { library: &library, id: ids[0] };
+        let programs = device.run(|| library.programs()?.with_manifest_value(manifest))?;
+        let engine = Engine::open(&programs, &[device], launch, deployment.planned.pages()?, &[])?;
+        let host = Host::on_fixture(&programs, &engine, &launch.dense.cards[0], BTreeSet::new(), None, false)?;
+        let window = engine.window_pool(4)?;
+        let sizes = deployment.planned.sizes()?;
+        let media = Glm54Images::from_config(
+            &testing::config(),
+            GlmLoopConfig::from_hf(&testing::config())?.vocab_size as u32,
+        )?;
+        let memory = Memory { plan: deployment.planned.admitted.solved.clone(), devices: ids.clone() };
+        let backend = Backend::new(engine, host, window, media, sizes, memory, PackingMode::default());
+        let reduce = bind_reply_reduce(&programs)?;
+        let mock = MockExchange::new_with_masks(
+            &library,
+            ids[0],
+            launch.shape.waves,
+            launch.shape.most_rows(),
+            cfg.hidden * 2,
+            cfg.topk,
+            wire_row,
+            true,
+            false,
+            Some(reduce),
+        )?;
+        backend.host().test_exchange = Some(mock);
+        backend.require_live()?;
+
+        let needle = format!("injected cuda_event_query failure in {path}");
+        backend.host().fail_next_online_tick = Some(needle.clone());
+        let err = if path == "score_device" {
+            let mut pool = RefPagePool::new(deployment.planned.pages()?, PAGE_ROWS);
+            let pages = pool.alloc(2).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let mut req = backend.placement(pages, 0);
+            backend
+                .score_device(&mut [(&mut req, &[11])], &pool)
+                .unwrap_err()
+                .to_string()
+        } else {
+            backend.accept(&mut [], false).unwrap_err().to_string()
+        };
+        assert!(err.contains(&needle), "{path}: unexpected error {err}");
+
+        // Backend MUST now be marked failed (not live after a failed tick!) and drained cleanly.
+        let dead = backend.require_live().unwrap_err().to_string();
+        assert!(
+            dead.contains("GLM-5.4 has stopped after an error"),
+            "{path}: backend must be marked failed after tick error, got: {dead}"
+        );
+    }
+    Ok(())
+}

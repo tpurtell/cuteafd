@@ -352,7 +352,7 @@ fn expert_swap_boundary_plan_static_on_warnings_and_refusals() {
         .unwrap()
         .notes
         .iter()
-        .any(|n| n.contains("EXPERT_SWAP_BOUNDARY=static: no card VRAM remained")));
+        .any(|n| n.contains("EXPERT_SWAP_BOUNDARY=static: insufficient card VRAM above the")));
 
     // 2) `static` succeeds on 1xRTX + 4xSpark with `pool_tokens=524288` (including with drafter,
     //    `Onboard::Auto` -> `P_min = 0`), preserves `off`'s exact KV pool, emits `[UNQUALIFIED_WORK]`,
@@ -474,4 +474,60 @@ fn expert_swap_boundary_plan_static_on_warnings_and_refusals() {
     });
     assert!(!all_pinned.fits);
     assert!(refusal(&all_pinned).contains("RTX_EXPERT_LAYERS="));
+}
+
+/// Review #5391 `[IMPORTANT]` #2: When `EXPERT_SWAP_BOUNDARY=on` falls back to whole-layer `off`
+/// because Sparks cannot fit online export allocations (`8 MiB` + registration overhead), the
+/// `plan` note must attribute the fallback to Spark capacity and must NOT falsely suggest lowering
+/// `POOL_TOKENS` or blame card VRAM.
+#[test]
+fn expert_swap_boundary_on_spark_shortfall_note_does_not_suggest_lowering_pool_tokens() {
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::placement::OnboardSetting;
+
+    // 1) Measure exact Spark peak + headroom needed by `off` at `onboard = Layers(0)` (all 75 on Sparks).
+    let off = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.pool_tokens = Some(524_288);
+        layout.onboard = Some(OnboardSetting::Layers(0));
+        layout.glm5_drafter_disabled = true;
+    });
+    assert!(off.fits, "{:?}", off.hints);
+    let ledger = off.phase_ledger.as_ref().unwrap();
+    let max_spark_need = (0..4)
+        .map(|rank| {
+            let id = format!("spark{rank}");
+            let headroom = ledger.budgets.iter().find(|b| b.id == id).unwrap().headroom;
+            let peak = ledger
+                .phases
+                .iter()
+                .filter(|p| p.budget == id)
+                .map(|p| p.owned.saturating_add(p.opaque))
+                .max()
+                .unwrap();
+            peak.saturating_add(headroom)
+        })
+        .max()
+        .unwrap();
+
+    // Give each Spark `max_spark_need + 2 MiB`: enough for `off`, strictly short of `on`'s 8 MiB export arena!
+    let tight_spark = max_spark_need + (2 << 20);
+    let online = plan(1, 4, |options| {
+        let layout = options.layout.as_mut().unwrap();
+        layout.expert_swap_boundary = ExpertSwapBoundary::On;
+        layout.pool_tokens = Some(524_288);
+        layout.onboard = Some(OnboardSetting::Layers(0));
+        layout.glm5_drafter_disabled = true;
+        layout.spark_bytes = tight_spark;
+    });
+    assert!(online.fits, "Spark-tight on must fall back cleanly to off: {:?}", online.hints);
+    let notes = &online.memory_layout.as_ref().unwrap().notes;
+    assert!(
+        notes.iter().any(|n| n.contains("EXPERT_SWAP_BOUNDARY=on: Spark capacity could not fit online expert export allocations")),
+        "expected Spark export fallback note, got: {notes:?}"
+    );
+    assert!(
+        notes.iter().all(|n| !n.contains("POOL_TOKENS") && !n.contains("insufficient card VRAM")),
+        "Spark shortfall note must NOT blame card VRAM or suggest lowering POOL_TOKENS: {notes:?}"
+    );
 }

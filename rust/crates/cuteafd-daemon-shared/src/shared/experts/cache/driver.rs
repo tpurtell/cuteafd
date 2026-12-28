@@ -27,6 +27,41 @@ use std::sync::Arc;
 /// Interval between periodic structured online expert cache telemetry logs (10 seconds).
 const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
 
+/// RAII owner for the CUDA ordering event ring so any error or unwind during [`OnlineStepDriver::start`]
+/// or driver teardown destroys every created CUDA event handle with zero leaks.
+struct StepEventRing<'a> {
+    library: &'a NativeLibrary,
+    events: Vec<*mut c_void>,
+}
+
+impl<'a> StepEventRing<'a> {
+    fn new(library: &'a NativeLibrary, depth: usize) -> Result<Self> {
+        let mut ring = Self {
+            library,
+            events: Vec::with_capacity(depth),
+        };
+        for _ in 0..depth {
+            ring.events.push(library.cuda_event_create_ordering()?);
+        }
+        Ok(ring)
+    }
+
+    fn get(&self, slot: usize) -> *mut c_void {
+        self.events[slot]
+    }
+}
+
+impl Drop for StepEventRing<'_> {
+    fn drop(&mut self) {
+        for event in self.events.drain(..) {
+            // SAFETY: every handle in `self.events` was created by `cuda_event_create_ordering`
+            // on `self.library`; during `OnlineStepDriver::start` error unwinds the events are
+            // unrecorded, and during normal teardown the caller drains the compute stream first.
+            let _ = unsafe { self.library.cuda_event_destroy(event) };
+        }
+    }
+}
+
 /// Reusable online step-boundary expert swap driver for one single-GPU coordinator lane.
 pub struct OnlineStepDriver<'a> {
     family_label: &'static str,
@@ -39,7 +74,7 @@ pub struct OnlineStepDriver<'a> {
     lane_meta_stage_frame_bytes: usize,
     /// Per genuinely partial-residency layer: `(descriptor_stage_offset, bitset_stage_offset, descriptor_device_ptr)`.
     layer_stage_map: BTreeMap<usize, (usize, usize, *mut c_void)>,
-    step_events: Vec<*mut c_void>,
+    step_events: StepEventRing<'a>,
     next_step_fence_id: u64,
     active_step_events: BTreeMap<u64, usize>,
     free_step_event_slots: VecDeque<usize>,
@@ -240,20 +275,11 @@ impl<'a> OnlineStepDriver<'a> {
             repack,
             start_ns,
         )?;
-        let mut step_events = Vec::with_capacity(ring_depth);
-        for _ in 0..ring_depth {
-            match library.cuda_event_create_ordering() {
-                Ok(ev) => step_events.push(ev),
-                Err(err) => {
-                    for ev in step_events {
-                        // SAFETY: newly created unused events.
-                        let _ = unsafe { library.cuda_event_destroy(ev) };
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        // Construct the observer BEFORE allocating the CUDA ordering event ring so any observer
+        // validation error allocates zero CUDA events, and wrap the ring in `StepEventRing` RAII
+        // so partial event-creation failures destroy all previously created handles automatically.
         let observer = Arc::new(WaveRouteObserver::new(swappable_layer_ids, num_experts)?);
+        let step_events = StepEventRing::new(library, ring_depth)?;
         Ok(Some(Self {
             family_label,
             library,
@@ -297,7 +323,7 @@ impl<'a> OnlineStepDriver<'a> {
         let Some(&slot) = self.active_step_events.get(&fence_id) else {
             return Ok(true);
         };
-        let event = self.step_events[slot];
+        let event = self.step_events.get(slot);
         // SAFETY: `event` is live on this driver until `Drop` after stream drain.
         let done = unsafe { self.library.cuda_event_query(event)? };
         if done {
@@ -322,7 +348,7 @@ impl<'a> OnlineStepDriver<'a> {
             let Some(&slot) = active_step_events.get(&fence_id) else {
                 return Ok(true);
             };
-            let event = step_events[slot];
+            let event = step_events.get(slot);
             // SAFETY: live ordering event owned by this driver.
             let done = unsafe { library.cuda_event_query(event)? };
             if done {
@@ -359,7 +385,19 @@ impl<'a> OnlineStepDriver<'a> {
     /// Before layer 0 / CUDA graph replay of a decode step: reserve a verified-idle ring frame and
     /// sync any layers whose complete `(descriptor_map, resident_bitset)` changed since the last
     /// step into their exact fixed device addresses via stream-ordered `sm_copy_regions`.
-    pub fn begin_step(
+    ///
+    /// # Safety
+    /// - `bitsets_base` must point to a valid, live device allocation on this driver's GPU that
+    ///   covers `state.bitset_device_offset .. state.bitset_device_offset + state.bitset_bytes()`
+    ///   for every swappable layer registered in [`Self::start`], and must not overlap any layer's
+    ///   `descriptor_map` device buffer or this driver's `lane_meta_stage` host-mapped alias.
+    /// - `stream` must be a valid, live CUDA stream handle on this driver's GPU and must remain
+    ///   live until all async copies enqueued on it have completed (including if a multi-chunk
+    ///   `sm_copy_regions` launch returns an error after an earlier chunk was already queued).
+    /// - The caller must pair a successful call with [`Self::end_step`] on the **same** `stream`
+    ///   (same-stream ordering protects this ring frame and any retired expert slots), and must
+    ///   drain `stream` before dropping this [`OnlineStepDriver`] or freeing `bitsets_base`.
+    pub unsafe fn begin_step(
         &mut self,
         bitsets_base: *mut c_void,
         stream: *mut c_void,
@@ -380,7 +418,7 @@ impl<'a> OnlineStepDriver<'a> {
                     .iter()
                     .next()
                     .context("online step event ring empty with no active events")?;
-                let oldest_event = self.step_events[oldest_slot];
+                let oldest_event = self.step_events.get(oldest_slot);
                 // SAFETY: live ordering event owned by this driver.
                 unsafe {
                     self.library.cuda_event_synchronize(oldest_event)?;
@@ -424,8 +462,10 @@ impl<'a> OnlineStepDriver<'a> {
                 ));
             }
             for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
-                // SAFETY: mapped pinned `lane_meta_stage_alias` ring frame is verified idle by its
-                // prior event completion and fixed device destinations stay live on `stream`.
+                // SAFETY: forwarded from caller's `begin_step` safety contract: mapped pinned
+                // `lane_meta_stage_alias` ring frame is verified idle by its prior event completion,
+                // `bitsets_base` and `desc_dev_ptr` are valid non-overlapping device ranges, and
+                // `stream` remains live until async completion / drain before teardown.
                 unsafe {
                     self.library.sm_copy_regions(chunk, stream)?;
                 }
@@ -438,9 +478,21 @@ impl<'a> OnlineStepDriver<'a> {
     /// End of a decode step: record a non-blocking GPU completion fence on `stream` into the
     /// reserved ring slot so evicted slots and this step's `lane_meta_stage` frame stay protected
     /// until the step completes on GPU (zero `stream.drain()`).
-    pub fn end_step(&mut self, (epoch, ring_slot): (SwapEpoch, usize), stream: *mut c_void) -> Result<()> {
-        let event = self.step_events[ring_slot];
-        // SAFETY: `event` belongs to this driver and `stream` is live on GPU 0.
+    ///
+    /// # Safety
+    /// - `stream` must be the same valid, live CUDA stream handle on this driver's GPU that was
+    ///   passed to the matching [`Self::begin_step`] call, and must remain live until recorded
+    ///   events complete or are drained before dropping this [`OnlineStepDriver`].
+    /// - `(epoch, ring_slot)` must be the exact unreleased token returned by the immediately
+    ///   preceding [`Self::begin_step`] call on this driver.
+    pub unsafe fn end_step(
+        &mut self,
+        (epoch, ring_slot): (SwapEpoch, usize),
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let event = self.step_events.get(ring_slot);
+        // SAFETY: `event` belongs to this driver's `StepEventRing` and `stream` is live on GPU 0
+        // per the caller's `end_step` safety contract.
         unsafe {
             self.library.cuda_event_record(event, stream)?;
         }
@@ -466,9 +518,6 @@ impl Drop for OnlineStepDriver<'_> {
             transport_down = t.transport_down,
             "EXPERT_SWAP_BOUNDARY=on driver drop summary"
         );
-        for event in self.step_events.drain(..) {
-            // SAFETY: caller drains compute stream before dropping this driver.
-            let _ = unsafe { self.library.cuda_event_destroy(event) };
-        }
+        // `self.step_events` (`StepEventRing`) destroys all CUDA ordering events automatically on drop.
     }
 }
