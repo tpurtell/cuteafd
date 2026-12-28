@@ -990,7 +990,6 @@ pub fn plan_balanced_static_startup_fill(
         let mut added_any = false;
         for st_idx in 0..states.len() {
             let layer = &layers[states[st_idx].spec_idx];
-            let total = layer.experts.len();
             if states[st_idx].resident.len() >= budget.per_layer_local_cap {
                 continue;
             }
@@ -1097,9 +1096,8 @@ pub fn plan_balanced_static_startup_fill(
                         .checked_add(p.slot_bytes)
                         .ok_or(ExpertCacheError::Overflow("global_pool_bytes"))?;
                 }
-                if states[st_idx].resident.len() <= total {
-                    break;
-                }
+                // One expert per layer per round.
+                break;
             }
         }
         if !added_any {

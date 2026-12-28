@@ -195,7 +195,9 @@ impl InstalledExperts {
 
 /// Whether the cards may hold expert layers, so that their package has to be installed.
 pub fn needs_rtx(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>) -> bool {
-    input.spark_ranks == 0 || input.onboard != cuteafd_loader_placement::placement::Onboard::Layers(0)
+    input.spark_ranks == 0
+        || input.onboard != cuteafd_loader_placement::placement::Onboard::Layers(0)
+        || input.expert_swap_boundary.is_static()
 }
 
 /// Where a launch with Sparks may put its expert layers.
@@ -367,6 +369,10 @@ pub fn admit(
     let Placed { split, programs: policy, routing } = place_experts(view, &input, routing, sparks.as_deref(),
         options.fitq_prefill, options.fitq_decode.opt_in())?;
     if let Split::Cards(why) = split {
+        ensure!(
+            !input.expert_swap_boundary.is_static(),
+            "GLM Flash EXPERT_SWAP_BOUNDARY=static requires Spark workers"
+        );
         input.spark_ranks = 0;
         let rtx = rtx(view, &input, &package, policy, true)?;
         let admitted = if process.push_required {
@@ -377,14 +383,19 @@ pub fn admit(
         return match why { Some(why) => admitted.context(why), None => admitted };
     }
     let rtx = rtx(view, &input, &package, policy, needs_rtx)?;
+    let decode_rtx = if input.expert_swap_boundary.is_static() {
+        Some(rtx_for_rows(view, &input, &package, policy, input.decode_rows, true)?)
+    } else {
+        None
+    };
     let programs = policy.for_sparks();
     let workspace = spark_workspace(routing.programs, input.spark_ranks, &spark_executions(&input, programs)?, programs)?;
     let quote = |link: cuteafd_loader_placement::placement::SparkEndpointOwners| Ok(vec![workspace; link.ranks]);
     if process.push_required {
         return plan_push(view, input, process, |input, process, price|
-            plan_workers(view, input, sms, rtx.clone(), process, Some(price), quote));
+            plan_workers(view, input, sms, rtx.clone(), decode_rtx.clone(), process, Some(price), quote));
     }
-    plan_workers(view, input, sms, rtx, process, None, quote)
+    plan_workers(view, input, sms, rtx, decode_rtx, process, None, quote)
 }
 
 /// The cards' part of the experts, priced from the installed programs. The planner numbers the visible ranks locally;
@@ -396,11 +407,22 @@ fn rtx(
     policy: RoutedPrograms,
     needs_rtx: bool,
 ) -> Result<crate::placement::families::glm5_flash::admission::fitq2::Rtx<'static>> {
+    let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
+    rtx_for_rows(view, input, package, policy, rows, needs_rtx)
+}
+
+fn rtx_for_rows(
+    view: &CheckpointView,
+    input: &crate::placement::families::glm5_flash::GlmfInputs<'_>,
+    package: &Path,
+    policy: RoutedPrograms,
+    rows: u64,
+    needs_rtx: bool,
+) -> Result<crate::placement::families::glm5_flash::admission::fitq2::Rtx<'static>> {
     use crate::placement::families::glm5_flash::admission::fitq2::Rtx;
     use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout, exl3_rtx_output_bytes};
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     let programs = routed_programs(view)?.context("missing GLM Flash FITQ routed layers")?;
-    let rows = crate::serving_capacity::glmf_expert_rows(input.prefill_rows, input.decode_rows);
     let cards = input.gpus.len();
     let devices = [0, 1].as_slice().get(..cards).context("GLM Flash FITQ runs on one or two cards")?;
     let capacities = policy.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), usize::try_from(rows)?)?;

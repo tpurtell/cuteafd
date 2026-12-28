@@ -399,7 +399,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             expert_workspace: if ranks == 1 { available.unwrap_or(0) } else { 0 },
             tp2_workspace: if ranks == 2 { [available.unwrap_or(0); 2] } else { [0; 2] },
             drafter_bytes: draft, drafter_weights, drafter_scratch, drafter_requests, drafter_bridge, requested_pool: options.pool_tokens.filter(|&n| n > 0), onboard,
-            expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary::Off,
+            expert_swap_boundary: options.expert_swap_boundary,
             expert_static_ranking: None,
             expert_static_budget_bytes: None,
 
@@ -485,11 +485,34 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         if fitq.is_none() && !process.push_required {
             process.mount_load = Some(glmf::admission::mount_load(checkpoint, ranks)?);
         }
+        if inputs.expert_swap_boundary.is_static() {
+            anyhow::ensure!(
+                fitq.is_some(),
+                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires a FITQ 2.0 checkpoint"
+            );
+            anyhow::ensure!(
+                ranks == 1,
+                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires 1 coordinator GPU (got {ranks})"
+            );
+            anyhow::ensure!(
+                spark_ranks > 0,
+                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires Spark workers"
+            );
+        }
         let selected = if let Some((view, _)) = fitq {
             fitq2::admit(view, inputs, sms as usize, options, process)?
         } else {
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?
         };
+        if let Some(cache) = &selected.static_expert_cache {
+            notes.push(format!(
+                "EXPERT_SWAP_BOUNDARY=static: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}",
+                selected.working.rtx_layers.len(),
+                cache.partial_layer_ids.len(),
+                cache.plan.cached_expert_count,
+                cache.arena_layout.bytes(),
+            ));
+        }
         report.encoder = selected.encoder.clone();
         if report.encoder.as_ref().is_some_and(|encoder| encoder.kind == EncoderKind::Off) {
             if let Some(component) = report.components.iter_mut().find(|component|
