@@ -265,6 +265,18 @@ impl ExclusiveAccounting {
     }
 }
 
+/// One unreleased vault slot binding retained after a failed [`BackingVault::release_slot`] so
+/// neither the failing leg nor any sibling leg is ever silently orphaned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnreleasedVaultSlot {
+    pub tier: BackingTier,
+    pub snapshot_id: Option<u64>,
+    pub conversation_id: Option<u64>,
+    pub vault_id: u32,
+    pub slot: u32,
+    pub generation: u64,
+}
+
 /// Owned cleanup entry holding a cancelled/timed-out/fence-blocked `MigrationTx` and/or held
 /// `PrefixCache` page references until EVERY leg reaches terminal quiescent status AND EVERY
 /// frame satisfies `fences.is_recyclable(frame, gen)`.
@@ -301,6 +313,10 @@ enum UnitEvictResult {
 
 /// Landing 1 exclusive whole-page tiering coordinator layered directly over v10 `PrefixCache` +
 /// `KvReserve` (zero duplicate `BackingDirectory`/`PageLease`).
+///
+/// This PR (`#1521` PR 3/3, `closes_item=false`) lands the shared coordinator state machine and
+/// daemon placement validation foundation; opted-in live serving-loop hookup is tracked in the
+/// follow-up serving-integration PR under `#1521`.
 pub struct KvTierCoordinator {
     config: KvTierConfig,
     fences: FrameFenceTracker,
@@ -309,6 +325,7 @@ pub struct KvTierCoordinator {
     restoring: BTreeMap<u64, RestoringConversation>,
     active_eviction: Option<ActiveEviction>,
     pending_cleanup: Vec<PendingCleanupItem>,
+    unreleased_vault_slots: Vec<UnreleasedVaultSlot>,
     accounting: ExclusiveAccounting,
     next_tx_id: u64,
     next_snapshot_id: u64,
@@ -328,6 +345,7 @@ impl KvTierCoordinator {
             restoring: BTreeMap::new(),
             active_eviction: None,
             pending_cleanup: Vec::new(),
+            unreleased_vault_slots: Vec::new(),
             accounting: ExclusiveAccounting::default(),
             next_tx_id: 1,
             next_snapshot_id: 1,
@@ -371,6 +389,54 @@ impl KvTierCoordinator {
 
     pub fn pending_cleanup_count(&self) -> usize {
         self.pending_cleanup.len()
+    }
+
+    /// Vault slot bindings whose [`BackingVault::release_slot`] returned an error and are
+    /// retained under coordinator ownership until successfully reclaimed via
+    /// [`Self::retry_unreleased_vault_slots`], [`Self::step_restore_nonblocking`], or
+    /// [`Self::poll_cleanup`].
+    pub fn unreleased_vault_slots(&self) -> &[UnreleasedVaultSlot] {
+        &self.unreleased_vault_slots
+    }
+
+    pub fn unreleased_vault_slot_count(&self) -> usize {
+        self.unreleased_vault_slots.len()
+    }
+
+    /// Retries releasing all retained [`UnreleasedVaultSlot`] entries belonging to `vault.tier()`.
+    ///
+    /// Attempts EVERY matching slot without stopping on the first error, removes every slot that
+    /// releases cleanly, and retains any still-failing slots under coordinator ownership. Returns
+    /// `Ok(released_count)` when every attempted slot for `vault.tier()` succeeded, or
+    /// `Err(first_err)` if one or more slots still failed.
+    pub fn retry_unreleased_vault_slots<V: BackingVault + ?Sized>(
+        &mut self,
+        vault: &mut V,
+    ) -> Result<usize, KvPagingError> {
+        let tier = vault.tier();
+        let entries = std::mem::take(&mut self.unreleased_vault_slots);
+        let mut released = 0usize;
+        let mut first_err: Option<KvPagingError> = None;
+        for entry in entries {
+            if entry.tier != tier {
+                self.unreleased_vault_slots.push(entry);
+                continue;
+            }
+            match vault.release_slot(entry.vault_id, entry.slot, entry.generation) {
+                Ok(()) => released += 1,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    self.unreleased_vault_slots.push(entry);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            Err(err)
+        } else {
+            Ok(released)
+        }
     }
 
     /// Physical card page IDs currently held unreleased inside `pending_cleanup` awaiting proven
@@ -471,8 +537,43 @@ impl KvTierCoordinator {
         out
     }
 
+    /// Attempts to release EVERY leg in `snap` (except any listed in `skip_slots`), NEVER
+    /// returning early on the first error, and retains every failed leg inside
+    /// `self.unreleased_vault_slots` so no sibling leg is skipped or silently orphaned.
+    fn release_snapshot_slots_or_retain<V: BackingVault + ?Sized>(
+        &mut self,
+        snap: &VaultedSnapshot,
+        conversation_id: Option<u64>,
+        skip_slots: &BTreeSet<(u32, u32, u64)>,
+        vault: &mut V,
+    ) -> Option<KvPagingError> {
+        let mut first_err: Option<KvPagingError> = None;
+        for unit in &snap.units {
+            for leg in &unit.legs {
+                if skip_slots.contains(&(leg.vault_id, leg.slot, leg.generation)) {
+                    continue;
+                }
+                if let Err(err) = vault.release_slot(leg.vault_id, leg.slot, leg.generation) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    self.unreleased_vault_slots.push(UnreleasedVaultSlot {
+                        tier: snap.tier,
+                        snapshot_id: Some(snap.snapshot_id),
+                        conversation_id,
+                        vault_id: leg.vault_id,
+                        slot: leg.slot,
+                        generation: leg.generation,
+                    });
+                }
+            }
+        }
+        first_err
+    }
+
     /// Removes `snapshot_id` from `self.vaulted` and releases every vault slot NOT listed in
-    /// `unproven_slots` (preventing reuse of slots touched by unproven `!quiescent` DMA).
+    /// `unproven_slots` (preventing reuse of slots touched by unproven `!quiescent` DMA),
+    /// retaining any failed releases in `self.unreleased_vault_slots`.
     /// Guards against wrong-tier slot release by verifying `snap.tier == vault.tier()`.
     fn invalidate_snapshot_reclaiming_quiescent_slots<V: BackingVault + ?Sized>(
         &mut self,
@@ -490,13 +591,7 @@ impl KvTierCoordinator {
         let Some(snap) = self.vaulted.remove(&snapshot_id) else {
             return;
         };
-        for unit in &snap.units {
-            for leg in &unit.legs {
-                if !unproven_slots.contains(&(leg.vault_id, leg.slot, leg.generation)) {
-                    let _ = vault.release_slot(leg.vault_id, leg.slot, leg.generation);
-                }
-            }
-        }
+        let _ = self.release_snapshot_slots_or_retain(&snap, None, unproven_slots, vault);
     }
 
     fn unproven_slots_of(tx: &MigrationTx) -> BTreeSet<(u32, u32, u64)> {
@@ -508,7 +603,8 @@ impl KvTierCoordinator {
     }
 
     /// Picks the LRU unpinned vaulted snapshot (prompt first at equal `last_use`, matching
-    /// `prefix/cache.rs:1899-1901`) and releases all of its component slots from `vault`.
+    /// `prefix/cache.rs:1899-1901`) and releases all of its component slots from `vault`,
+    /// retaining any failed slot release in `self.unreleased_vault_slots`.
     pub fn drop_lru_vault_snapshot<V: BackingVault + ?Sized>(
         &mut self,
         vault: &mut V,
@@ -523,11 +619,7 @@ impl KvTierCoordinator {
             return Ok(None);
         };
         let snap = self.vaulted.remove(&id).expect("selected vaulted victim");
-        for unit in &snap.units {
-            for leg in &unit.legs {
-                let _ = vault.release_slot(leg.vault_id, leg.slot, leg.generation);
-            }
-        }
+        let _ = self.release_snapshot_slots_or_retain(&snap, None, &BTreeSet::new(), vault);
         self.accounting.vault_lru_drops = self.accounting.vault_lru_drops.saturating_add(1);
         Ok(Some(id))
     }
@@ -555,7 +647,7 @@ impl KvTierCoordinator {
         F: PrefixFamily<M>,
         V: VaultHandle<E, M>,
     {
-        if self.pending_cleanup.is_empty() {
+        if self.pending_cleanup.is_empty() && self.unreleased_vault_slots.is_empty() {
             return Ok(CleanupPollReport::default());
         }
         let (mut report, ready_cache_items) =
@@ -651,7 +743,7 @@ impl KvTierCoordinator {
         &mut self,
         vault: &mut V,
     ) -> Result<CleanupPollReport, KvPagingError> {
-        if self.pending_cleanup.is_empty() {
+        if self.pending_cleanup.is_empty() && self.unreleased_vault_slots.is_empty() {
             return Ok(CleanupPollReport::default());
         }
         let (mut report, _none) = self.poll_cleanup_inner(vault, false)?;
@@ -821,6 +913,31 @@ impl KvTierCoordinator {
         }
 
         self.pending_cleanup.extend(remaining);
+
+        // Retry detached unreleased vault slots on this tier (skipping slots owned by an actively
+        // `Restoring` conversation, which retries them explicitly during completion).
+        if !self.unreleased_vault_slots.is_empty() {
+            let tier = vault.tier();
+            let slots = std::mem::take(&mut self.unreleased_vault_slots);
+            for entry in slots {
+                let owned_by_active_restore = entry.conversation_id.is_some_and(|cid| {
+                    self.restoring
+                        .get(&cid)
+                        .is_some_and(|c| c.state == RestoreState::Restoring)
+                });
+                if entry.tier != tier || owned_by_active_restore {
+                    self.unreleased_vault_slots.push(entry);
+                    continue;
+                }
+                if vault
+                    .release_slot(entry.vault_id, entry.slot, entry.generation)
+                    .is_err()
+                {
+                    self.unreleased_vault_slots.push(entry);
+                }
+            }
+        }
+
         Ok((report, ready_cache_items))
     }
 
@@ -1599,16 +1716,46 @@ impl KvTierCoordinator {
 
     /// Registers a pre-vaulted snapshot directly (used by multi-turn/restore orchestration &
     /// deterministic tests).
-    pub fn record_vaulted_snapshot(&mut self, mut snapshot: VaultedSnapshot) -> u64 {
+    ///
+    /// Rejects duplicate `snapshot_id`s (whether currently in `vaulted`, pinned by an active
+    /// restore, or still awaiting cleanup/unreleased-slot retirement) with a typed
+    /// [`KvPagingError::Rejected`] without mutating or replacing any existing binding.
+    pub fn record_vaulted_snapshot(
+        &mut self,
+        mut snapshot: VaultedSnapshot,
+    ) -> Result<u64, KvPagingError> {
         if snapshot.snapshot_id == 0 {
-            snapshot.snapshot_id = self.next_snapshot_id;
-            self.next_snapshot_id += 1;
-        } else if snapshot.snapshot_id >= self.next_snapshot_id {
-            self.next_snapshot_id = snapshot.snapshot_id + 1;
+            snapshot.snapshot_id = self.alloc_snapshot_id()?;
+        } else {
+            if self.vaulted.contains_key(&snapshot.snapshot_id)
+                || self
+                    .restoring
+                    .values()
+                    .any(|c| c.snapshot_id == snapshot.snapshot_id)
+                || self
+                    .pending_cleanup
+                    .iter()
+                    .any(|p| p.pinned_snapshot_id == Some(snapshot.snapshot_id))
+                || self
+                    .unreleased_vault_slots
+                    .iter()
+                    .any(|u| u.snapshot_id == Some(snapshot.snapshot_id))
+            {
+                return Err(KvPagingError::Rejected(format!(
+                    "duplicate vaulted snapshot_id {} is already registered or awaiting cleanup",
+                    snapshot.snapshot_id
+                )));
+            }
+            if snapshot.snapshot_id >= self.next_snapshot_id {
+                self.next_snapshot_id = snapshot
+                    .snapshot_id
+                    .checked_add(1)
+                    .ok_or(KvPagingError::Overflow("vaulted_snapshot_id"))?;
+            }
         }
         let id = snapshot.snapshot_id;
         self.vaulted.insert(id, snapshot);
-        id
+        Ok(id)
     }
 
     /// Pre-admission validation shared by `admit_returning_restore` and `restore_then_fork_step`.
@@ -2216,28 +2363,82 @@ impl KvTierCoordinator {
         snapshot_id: u64,
         vault: &mut V,
     ) -> Result<(), KvPagingError> {
+        let vault_tier = vault.tier();
         if let Some(snap) = self.vaulted.get(&snapshot_id) {
-            if snap.tier != vault.tier() {
+            if snap.tier != vault_tier {
                 return Err(KvPagingError::InvalidConfig(format!(
                     "complete_restore vault tier {:?} does not match snapshot {snapshot_id} tier {:?}",
-                    vault.tier(),
+                    vault_tier,
                     snap.tier
                 )));
             }
         }
+        if let Some(bad) = self
+            .unreleased_vault_slots
+            .iter()
+            .find(|u| u.conversation_id == Some(conversation_id) && u.tier != vault_tier)
+        {
+            return Err(KvPagingError::InvalidConfig(format!(
+                "complete_restore vault tier {:?} does not match unreleased slot tier {:?}",
+                vault_tier, bad.tier
+            )));
+        }
+
+        let mut first_err: Option<KvPagingError> = None;
         if let Some(snap) = self.vaulted.remove(&snapshot_id) {
-            for unit in &snap.units {
-                for leg in &unit.legs {
-                    vault.release_slot(leg.vault_id, leg.slot, leg.generation)?;
+            // Detach the snapshot from restorable lookup so no new restore can bind it, attempt to
+            // release EVERY leg across all units (never skipping later legs on an early error),
+            // and retain any failed legs in `self.unreleased_vault_slots`.
+            first_err = self.release_snapshot_slots_or_retain(
+                &snap,
+                Some(conversation_id),
+                &BTreeSet::new(),
+                vault,
+            );
+        } else if self
+            .unreleased_vault_slots
+            .iter()
+            .any(|u| u.conversation_id == Some(conversation_id))
+        {
+            // Snapshot was already detached on an earlier attempt that failed releasing one or
+            // more legs: retry all remaining unreleased legs for this conversation.
+            let entries = std::mem::take(&mut self.unreleased_vault_slots);
+            for entry in entries {
+                if entry.conversation_id != Some(conversation_id) {
+                    self.unreleased_vault_slots.push(entry);
+                    continue;
+                }
+                if let Err(err) = vault.release_slot(entry.vault_id, entry.slot, entry.generation) {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    self.unreleased_vault_slots.push(entry);
                 }
             }
-            self.accounting.vault_copies_deleted_after_restore = self
-                .accounting
-                .vault_copies_deleted_after_restore
-                .saturating_add(snap.units.len() as u64);
         }
-        let conv = self.restoring.get_mut(&conversation_id).expect("checked");
-        conv.state = RestoreState::Ready;
+
+        // Do NOT mark `RestoreState::Ready` or report completion while unreleased slots remain!
+        if self
+            .unreleased_vault_slots
+            .iter()
+            .any(|u| u.conversation_id == Some(conversation_id))
+        {
+            return Err(first_err.unwrap_or_else(|| {
+                KvPagingError::Rejected(format!(
+                    "restore for conversation {conversation_id} still has unreleased vault slots"
+                ))
+            }));
+        }
+
+        let total_units = {
+            let conv = self.restoring.get_mut(&conversation_id).expect("checked");
+            conv.state = RestoreState::Ready;
+            conv.total_units as u64
+        };
+        self.accounting.vault_copies_deleted_after_restore = self
+            .accounting
+            .vault_copies_deleted_after_restore
+            .saturating_add(total_units);
         self.accounting.restores_completed = self.accounting.restores_completed.saturating_add(1);
         Ok(())
     }
@@ -2661,6 +2862,9 @@ impl KvTierCoordinator {
                 self.pending_cleanup.push(item);
             }
         }
+
+        // Drop unreleased vault slots belonging to the dead tier (tier is unrecoverable).
+        self.unreleased_vault_slots.retain(|u| u.tier != tier);
 
         if !quiescent {
             self.fences
