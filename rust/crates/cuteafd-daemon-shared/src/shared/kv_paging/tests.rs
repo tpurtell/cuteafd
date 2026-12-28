@@ -3277,3 +3277,344 @@ fn migration_tx_direct_methods_reject_mismatched_tier_preserving_both_reservatio
 
     Ok(())
 }
+
+/// Review #5342 I1: `MigrationTx::submit_restore` MUST validate during preflight that every bank ID
+/// is in `0..group_banks` AND occurs exactly once across ALL legs BEFORE submitting any fetch.
+/// A malformed second leg (duplicate bank IDs with disjoint ranges, or out-of-range bank ID) must
+/// fail closed with `total_reads_submitted == 0` and leave `MigrationTx` cleanly retryable!
+#[test]
+fn migration_tx_submit_restore_preflight_rejects_duplicate_and_oob_bank_ids_before_posting() -> anyhow::Result<()> {
+    let page = plain_page(64, 64); // 4,096 B
+    let layouts = [
+        KvVaultLayout::new(4, 1, page, 1)?, // vault 0: 1 bank (bank 0)
+        KvVaultLayout::new(4, 2, page, 1)?, // vault 1: 2 banks (banks 0 and 1)
+    ];
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 * 1024]));
+    {
+        let mut mem = dev_mem.lock().unwrap();
+        mem[0..4096].fill(0x11);
+        mem[4096..8192].fill(0x22);
+        mem[8192..12288].fill(0x33);
+    }
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?;
+    let mut fences = FrameFenceTracker::new();
+
+    // Seal a valid 2-vault unit (vault 0: 1 bank; vault 1: 2 banks).
+    let store_specs = [
+        tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+        tx::StoreLegSpec { vault_id: 1, owner_rank: 0, format_tag: 2, subpage_rows: 64 },
+    ];
+    let mut stx = MigrationTx::reserve_store(
+        200,
+        64,
+        64,
+        vec![(0, 1)],
+        &store_specs,
+        Vec::new(),
+        &mut vault,
+        &mut fences,
+    )?;
+    let store_reqs = [
+        VaultStoreReq {
+            vault_id: 0,
+            slot: stx.legs[0].slot,
+            generation: stx.legs[0].generation,
+            bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+            producer_ready_token: 0,
+            device_id: 0,
+        },
+        VaultStoreReq {
+            vault_id: 1,
+            slot: stx.legs[1].slot,
+            generation: stx.legs[1].generation,
+            bank_ranges: vec![
+                DeviceRange { addr: 4096, bytes: 4096 },
+                DeviceRange { addr: 8192, bytes: 4096 },
+            ],
+            producer_ready_token: 0,
+            device_id: 0,
+        },
+    ];
+    stx.submit_store(&store_reqs, &mut vault)?;
+    stx.poll(&mut vault, &mut fences)?;
+    assert!(stx.is_committed());
+
+    let rspecs: Vec<tx::RestoreLegSpec> = stx
+        .legs
+        .iter()
+        .map(|l| tx::RestoreLegSpec {
+            vault_id: l.vault_id,
+            owner_rank: l.owner_rank,
+            format_tag: l.format_tag,
+            slot: l.slot,
+            generation: l.generation,
+            subpage_rows: l.subpage_rows,
+        })
+        .collect();
+    let mut rtx = MigrationTx::prepare_restore(
+        201,
+        64,
+        vec![(1, 1)],
+        &rspecs,
+        Vec::new(),
+        &vault,
+        &mut fences,
+    )?;
+
+    // 1. Valid leg 0 + malformed leg 1 with DUPLICATE bank IDs (0, 0) and DISJOINT ranges!
+    //    Preflight MUST reject BEFORE posting leg 0 -> `total_reads_submitted == 0`!
+    let dup_bank_reqs = [
+        VaultFetchReq {
+            vault_id: 0,
+            slot: rtx.legs[0].slot,
+            generation: rtx.legs[0].generation,
+            dst_ranges: vec![(0, DeviceRange { addr: 16384, bytes: 4096 })],
+            device_id: 0,
+        },
+        VaultFetchReq {
+            vault_id: 1,
+            slot: rtx.legs[1].slot,
+            generation: rtx.legs[1].generation,
+            dst_ranges: vec![
+                (0, DeviceRange { addr: 20480, bytes: 4096 }),
+                (0, DeviceRange { addr: 24576, bytes: 4096 }),
+            ],
+            device_id: 0,
+        },
+    ];
+    assert!(matches!(
+        rtx.submit_restore(&dup_bank_reqs, &mut vault),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert_eq!(
+        vault.total_reads_submitted, 0,
+        "malformed duplicate-bank second leg must submit ZERO reads on earlier legs"
+    );
+    assert!(!vault.has_pending_work());
+    assert_eq!(rtx.state, MigrationTxState::Reserved);
+
+    // 2. Valid leg 0 + malformed leg 1 with OUT-OF-RANGE bank ID (bank 2 >= group_banks 2)!
+    let oob_bank_reqs = [
+        VaultFetchReq {
+            vault_id: 0,
+            slot: rtx.legs[0].slot,
+            generation: rtx.legs[0].generation,
+            dst_ranges: vec![(0, DeviceRange { addr: 16384, bytes: 4096 })],
+            device_id: 0,
+        },
+        VaultFetchReq {
+            vault_id: 1,
+            slot: rtx.legs[1].slot,
+            generation: rtx.legs[1].generation,
+            dst_ranges: vec![
+                (0, DeviceRange { addr: 20480, bytes: 4096 }),
+                (2, DeviceRange { addr: 24576, bytes: 4096 }),
+            ],
+            device_id: 0,
+        },
+    ];
+    assert!(matches!(
+        rtx.submit_restore(&oob_bank_reqs, &mut vault),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert_eq!(
+        vault.total_reads_submitted, 0,
+        "malformed OOB-bank second leg must submit ZERO reads on earlier legs"
+    );
+    assert!(!vault.has_pending_work());
+    assert_eq!(rtx.state, MigrationTxState::Reserved);
+
+    // 3. Corrected retry with exact banks (0) and (0, 1) succeeds byte-exact!
+    let valid_reqs = [
+        VaultFetchReq {
+            vault_id: 0,
+            slot: rtx.legs[0].slot,
+            generation: rtx.legs[0].generation,
+            dst_ranges: vec![(0, DeviceRange { addr: 16384, bytes: 4096 })],
+            device_id: 0,
+        },
+        VaultFetchReq {
+            vault_id: 1,
+            slot: rtx.legs[1].slot,
+            generation: rtx.legs[1].generation,
+            dst_ranges: vec![
+                (0, DeviceRange { addr: 20480, bytes: 4096 }),
+                (1, DeviceRange { addr: 24576, bytes: 4096 }),
+            ],
+            device_id: 0,
+        },
+    ];
+    rtx.submit_restore(&valid_reqs, &mut vault)?;
+    rtx.poll(&mut vault, &mut fences)?;
+    assert!(rtx.is_committed());
+    assert_eq!(vault.total_reads_submitted, 2);
+    {
+        let mem = dev_mem.lock().unwrap();
+        assert!(mem[16384..20480].iter().all(|&b| b == 0x11));
+        assert!(mem[20480..24576].iter().all(|&b| b == 0x22));
+        assert!(mem[24576..28672].iter().all(|&b| b == 0x33));
+    }
+    Ok(())
+}
+
+/// Review #5342 I2: `ProgressDriver` and `ProgressDriverHandle` MUST use checked deadline
+/// arithmetic, reject `Duration::MAX` (and any unrepresentable timeout) cleanly at spawn and
+/// `run_until_quiescent`, and never panic when `Duration::MAX` is passed to explicit shutdown or
+/// `WakeSignal::shutdown_with_timeout` (notifying and joining the worker cleanly).
+#[test]
+fn progress_driver_rejects_unrepresentable_timeouts_without_panicking() {
+    struct IdleParticipant;
+    impl ProgressParticipant for IdleParticipant {
+        fn name(&self) -> &str {
+            "idle"
+        }
+        fn drive(&mut self) -> Result<bool, KvPagingError> {
+            Ok(false)
+        }
+        fn has_work_or_credits(&self) -> bool {
+            false
+        }
+    }
+
+    // 1. `spawn_with_shutdown_timeout(..., Duration::MAX)` fails closed BEFORE spawning a worker.
+    let wake_spawn = WakeSignal::new();
+    let spawn_err = ProgressDriverHandle::spawn_with_shutdown_timeout(
+        wake_spawn,
+        vec![Box::new(IdleParticipant)],
+        HostWait::Block,
+        Duration::from_millis(5),
+        Duration::MAX,
+    )
+    .err()
+    .expect("Duration::MAX must be rejected before spawning");
+    assert!(matches!(spawn_err, KvPagingError::InvalidConfig(_)));
+
+    // 2. `ProgressDriver::run_until_quiescent(..., Duration::MAX)` fails closed without panicking.
+    let driver = ProgressDriver::new(WakeSignal::new(), Duration::from_millis(5));
+    let mut parts: Vec<Box<dyn ProgressParticipant>> = vec![Box::new(IdleParticipant)];
+    assert!(matches!(
+        driver.run_until_quiescent(&mut parts, HostWait::Spin, Duration::MAX),
+        Err(KvPagingError::InvalidConfig(_))
+    ));
+
+    // 3. `WakeSignal::try_shutdown_with_timeout(Duration::MAX)` fails closed without installing
+    //    shutdown; infallible `shutdown_with_timeout(Duration::MAX)` clamps safely without panic.
+    let wake_sig = WakeSignal::new();
+    assert!(matches!(
+        wake_sig.try_shutdown_with_timeout(Duration::MAX),
+        Err(KvPagingError::InvalidConfig(_))
+    ));
+    assert!(!wake_sig.is_shutdown());
+    wake_sig.shutdown_with_timeout(Duration::MAX);
+    assert!(wake_sig.is_shutdown());
+    assert!(wake_sig.shutdown_deadline().is_some());
+
+    // 4. Explicit `shutdown_and_join_timeout(Duration::MAX)` on a live handle MUST NOT panic,
+    //    MUST still notify and join the worker thread cleanly, and returns `InvalidTimeout`.
+    let wake_explicit = WakeSignal::new();
+    let handle = ProgressDriverHandle::spawn_with_shutdown_timeout(
+        wake_explicit.clone(),
+        vec![Box::new(IdleParticipant)],
+        HostWait::Block,
+        Duration::from_millis(2),
+        Duration::from_millis(100),
+    )
+    .unwrap();
+    let shutdown_res = handle.shutdown_and_join_timeout(Duration::MAX);
+    assert_eq!(
+        shutdown_res,
+        Err(DriverShutdownError::InvalidTimeout {
+            timeout: Duration::MAX,
+        })
+    );
+    assert!(
+        wake_explicit.is_shutdown(),
+        "worker must be notified and joined even when explicit timeout is unrepresentable"
+    );
+}
+
+/// Review #5342 I3: `SparkVaultRegistry::reserve_on_engine` MUST perform all fallible `u32`
+/// capacity conversions and `SlotPool` allocations BEFORE mutating `engine` via
+/// `engine.reserve_vaults`, so any local construction failure leaves `engine` completely
+/// unreserved (same prefix capacity, `!has_vault()`, no port budget attached) and a subsequent
+/// valid retry succeeds!
+#[test]
+fn spark_vault_registry_failed_local_setup_leaves_engine_unreserved_for_retry() -> anyhow::Result<()> {
+    const BASE: u64 = 0x5800_0000;
+    let (mut engine, _shared, _failures) = make_mock_cluster_with_retained(
+        1,
+        16 << 20,
+        &[(BASE, 64 << 10, 0, true)],
+        Vec::new(),
+        Vec::new(),
+        None,
+    )?;
+    engine.set_owner_landing_verified_for_test(true);
+    static PORT_SEQ: AtomicU64 = AtomicU64::new(500);
+    let nic = format!(
+        "test-vault-reserve-order-{}",
+        PORT_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    engine.rank_engine_mut(0).backend_mut().set_rdma_port(&nic, 1);
+
+    let orig_prefix = engine.prefix_rank_bytes();
+    let limits = VaultLimits {
+        tickets: 4,
+        ops_per_ticket: 32,
+        timeout: Duration::from_secs(2),
+    };
+
+    // 1. Overflowing `u32` slot count MUST fail with `Overflow("spark_vault_slots_u32")` BEFORE
+    //    calling `engine.reserve_vaults` (never returning `Rejected("reserve_vaults failed: ...")`
+    //    and never mutating `engine`)!
+    let oversized_layout = [KvVaultLayout::new(
+        u64::from(u32::MAX) + 1,
+        1,
+        plain_page(1, 64),
+        1,
+    )?];
+    let err_u32 = SparkVaultRegistry::reserve_on_engine(&mut engine, &oversized_layout, limits)
+        .expect_err("u32 slot overflow must fail before reserve_vaults");
+    assert_eq!(err_u32, KvPagingError::Overflow("spark_vault_slots_u32"));
+    assert!(!engine.has_vault());
+    assert_eq!(engine.prefix_rank_bytes(), orig_prefix);
+    assert!(engine.port_budget().is_none());
+
+    // 2. Even with completely valid layouts that WOULD succeed in `engine.reserve_vaults`, a local
+    //    `SlotPool` allocation failure on vault 1 MUST happen BEFORE `engine.reserve_vaults` so
+    //    `engine` remains completely untouched!
+    let valid_layouts = [
+        KvVaultLayout::new(4, 1, plain_page(64, 656), 1)?,
+        KvVaultLayout::new(4, 1, plain_page(64, 132), 1)?,
+    ];
+    let err_pool = SparkVaultRegistry::reserve_on_engine_failing_pool_for_test(
+        &mut engine,
+        &valid_layouts,
+        limits,
+        1,
+    )
+    .expect_err("injected SlotPool failure must abort before reserve_vaults");
+    assert_eq!(
+        err_pool,
+        KvPagingError::Overflow("injected_slot_pool_alloc_failure")
+    );
+    assert!(
+        !engine.has_vault(),
+        "failed local SlotPool allocation must NOT leave engine reserved"
+    );
+    assert_eq!(
+        engine.prefix_rank_bytes(),
+        orig_prefix,
+        "failed local SlotPool allocation must NOT reduce prefix capacity"
+    );
+    assert!(engine.port_budget().is_none());
+
+    // 3. Corrected retry with the exact same valid layouts on the SAME engine succeeds cleanly!
+    let registry = SparkVaultRegistry::reserve_on_engine(&mut engine, &valid_layouts, limits)?;
+    assert!(engine.has_vault());
+    assert_eq!(registry.vault_count(), 2);
+    assert_eq!(registry.vault_capacity(0)?, 4);
+    assert_eq!(registry.vault_capacity(1)?, 4);
+    assert!(engine.prefix_rank_bytes() < orig_prefix);
+    Ok(())
+}

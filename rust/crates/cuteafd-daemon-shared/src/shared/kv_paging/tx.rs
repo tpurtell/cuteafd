@@ -845,7 +845,22 @@ impl MigrationTx {
                 )));
             }
             let page_bytes = layout.page().page_bytes;
+            let mut seen_banks = vec![false; expected_banks];
             for &(bank, range) in &req.dst_ranges {
+                let bank_idx = bank as usize;
+                if bank_idx >= expected_banks {
+                    return Err(KvPagingError::Rejected(format!(
+                        "fetch request {idx} bank {bank} out of range for vault {} (expected 0..{expected_banks})",
+                        req.vault_id
+                    )));
+                }
+                if seen_banks[bank_idx] {
+                    return Err(KvPagingError::Rejected(format!(
+                        "fetch request {idx} has duplicate bank {bank} for vault {}",
+                        req.vault_id
+                    )));
+                }
+                seen_banks[bank_idx] = true;
                 if range.bytes == 0 || range.bytes as u64 != page_bytes {
                     return Err(KvPagingError::Rejected(format!(
                         "fetch request {idx} bank {bank} bytes ({}) do not match vault {} page_bytes ({page_bytes})",

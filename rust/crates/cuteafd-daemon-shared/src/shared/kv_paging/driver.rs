@@ -19,6 +19,23 @@ use std::time::{Duration, Instant};
 /// Default bounded shutdown drain timeout for [`ProgressDriverHandle`].
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum representable driver timeout (`365` days). Larger values (including [`Duration::MAX`])
+/// can overflow [`Instant::checked_add`] across process uptime and are rejected fail-closed.
+pub const MAX_DRIVER_TIMEOUT: Duration = Duration::from_secs(365 * 24 * 3600);
+
+fn checked_deadline(now: Instant, timeout: Duration) -> Result<Instant, KvPagingError> {
+    if timeout > MAX_DRIVER_TIMEOUT {
+        return Err(KvPagingError::InvalidConfig(format!(
+            "driver timeout {timeout:?} exceeds representable maximum {MAX_DRIVER_TIMEOUT:?}"
+        )));
+    }
+    now.checked_add(timeout).ok_or_else(|| {
+        KvPagingError::InvalidConfig(format!(
+            "driver timeout {timeout:?} overflows Instant deadline arithmetic"
+        ))
+    })
+}
+
 #[derive(Debug, Default)]
 struct WakeState {
     epoch: u64,
@@ -37,6 +54,9 @@ pub enum DriverShutdownError {
         pending_participants: Vec<String>,
         stats: DriverStats,
     },
+
+    #[error("progress driver shutdown timeout {timeout:?} is unrepresentable")]
+    InvalidTimeout { timeout: Duration },
 
     #[error("progress driver participant failed during run/drain: {0}")]
     ParticipantFailed(#[from] KvPagingError),
@@ -65,14 +85,38 @@ impl WakeSignal {
         cvar.notify_all();
     }
 
-    /// Requests bounded shutdown drain of a background [`ProgressDriverHandle`].
+    /// Requests bounded shutdown drain of a background [`ProgressDriverHandle`], validating that
+    /// `timeout` is representable via checked deadline arithmetic.
     ///
     /// If already shutting down, retains the earlier deadline so repeated shutdown calls cannot
     /// extend the bound indefinitely.
+    pub fn try_shutdown_with_timeout(&self, timeout: Duration) -> Result<(), KvPagingError> {
+        let deadline = checked_deadline(Instant::now(), timeout)?;
+        self.install_shutdown_deadline(deadline, timeout);
+        Ok(())
+    }
+
+    /// Requests bounded shutdown drain of a background [`ProgressDriverHandle`] without ever
+    /// panicking (safe for `Drop` and infallible teardown paths).
+    ///
+    /// Unrepresentable timeouts (e.g. [`Duration::MAX`]) clamp safely to
+    /// [`DEFAULT_SHUTDOWN_TIMEOUT`] (or `Duration::ZERO` on extreme clock overflow) so the worker
+    /// is always notified and joined without panicking.
     pub fn shutdown_with_timeout(&self, timeout: Duration) {
+        let now = Instant::now();
+        let (deadline, effective_timeout) = match checked_deadline(now, timeout) {
+            Ok(dl) => (dl, timeout),
+            Err(_) => match now.checked_add(DEFAULT_SHUTDOWN_TIMEOUT) {
+                Some(dl) => (dl, DEFAULT_SHUTDOWN_TIMEOUT),
+                None => (now, Duration::ZERO),
+            },
+        };
+        self.install_shutdown_deadline(deadline, effective_timeout);
+    }
+
+    fn install_shutdown_deadline(&self, deadline: Instant, timeout: Duration) {
         let (lock, cvar) = &*self.inner;
         let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = Instant::now() + timeout;
         state.shutdown_deadline = Some(match state.shutdown_deadline {
             Some((existing, existing_timeout)) if existing <= deadline => {
                 (existing, existing_timeout)
@@ -198,7 +242,7 @@ impl ProgressDriver {
         timeout: Duration,
     ) -> Result<DriverStats, KvPagingError> {
         let started = Instant::now();
-        let deadline = started + timeout;
+        let deadline = checked_deadline(started, timeout)?;
         let mut stats = DriverStats {
             host_wait_mode_block: host_wait == HostWait::Block,
             ..DriverStats::default()
@@ -301,6 +345,7 @@ impl ProgressDriverHandle {
         poll_interval: Duration,
         shutdown_timeout: Duration,
     ) -> Result<Self, KvPagingError> {
+        let _ = checked_deadline(Instant::now(), shutdown_timeout)?;
         let thread_wake = wake.clone();
         let interval = poll_interval.max(Duration::from_micros(50));
         let handle = thread::Builder::new()
@@ -397,10 +442,23 @@ impl ProgressDriverHandle {
 
     /// Initiates paced, bounded shutdown drain using an explicit `shutdown_timeout` and joins
     /// the background thread.
+    ///
+    /// Rejects unrepresentable timeouts (e.g. [`Duration::MAX`]) with
+    /// [`DriverShutdownError::InvalidTimeout`] after cleanly notifying and joining the worker
+    /// using the validated `self.shutdown_timeout` (never panicking or leaking the worker thread).
     pub fn shutdown_and_join_timeout(
         mut self,
         shutdown_timeout: Duration,
     ) -> Result<DriverStats, DriverShutdownError> {
+        if checked_deadline(Instant::now(), shutdown_timeout).is_err() {
+            self.wake.shutdown_with_timeout(self.shutdown_timeout);
+            if let Some(handle) = self.thread.take() {
+                let _ = handle.join();
+            }
+            return Err(DriverShutdownError::InvalidTimeout {
+                timeout: shutdown_timeout,
+            });
+        }
         self.wake.shutdown_with_timeout(shutdown_timeout);
         if let Some(handle) = self.thread.take() {
             handle
