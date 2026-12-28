@@ -1,23 +1,25 @@
-//! `#1521` Landing 1 CPU Unit Gate Suite (`design.md` §7.1, zero GPU required).
-//!
-//! PR 1/3 + PR 2/3 slices: RACT net complete-bundle admission, `BackingVault` (`HostDdr5Vault` /
-//! `SparkRdmaVault` over `#1519`), atomic `MigrationTx`, dual-fence `FrameFenceTracker`,
-//! `PortBudget` pacing, and OS/condvar `ProgressDriver`.
+//! Full `#1521` Landing 1 CPU Unit Gate Suite (`design.md` §7.1, zero GPU required).
 
 use super::*;
 use crate::shared::memory::device::{Device, Stream as DeviceStream};
 use crate::shared::prefix::remote_copy::{
     tests::make_mock_cluster_with_retained, ProducerReady, VaultLimits, VaultStatus,
 };
-use cuteafd_core::prefix::{OpenPageRows, ReuseRule};
+use cuteafd_core::prefix::{OpenPageRows, ReuseRule, SnapshotKind};
 use cuteafd_core::remote_arena::{KvBankPage, KvVaultLayout, REMOTE_ARENA_THP_BYTES};
 use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
 use cuteafd_core::BmsPageLayout;
-use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners, PrefixCache, PrefixConfig};
-use cuteafd_hostcache::copy::DeviceRange;
+use cuteafd_engine::prefix::{
+    After, BoxError, FamilyLayout, MarkStore, PageOwners, PrefixCache, PrefixConfig,
+    PrefixFamily, RestoreCandidate, RestoreContext, RestorePlan, TailCopy,
+};
+use cuteafd_engine::reserve::{Demand, KvReserve, ReserveConfig};
+use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream, StubCopyEngine};
+use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::port_budget::{Class, Credit, Limits, PortBudget, TURN_AFTER};
 use cuteafd_transport::remote_arena::{SharedPortPressure, SharedPortState};
 use cuteafd_transport::wait_policy::HostWait;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,6 +38,148 @@ fn test_family_layout(page_rows: usize, pages: usize) -> FamilyLayout {
         page_owners: PageOwners::Uniform,
         draft_page_bytes: 0,
     }
+}
+
+// ============================================================================
+// Minimal CPU-only `PrefixFamily` fixture for real `PrefixCache` + `KvReserve`
+// ============================================================================
+
+struct CpuTestFamily {
+    layout: FamilyLayout,
+    override_commit: Option<usize>,
+    fail_copy: Cell<bool>,
+    fail_drain: Cell<bool>,
+}
+
+impl CpuTestFamily {
+    fn new(page_rows: usize, pages: usize) -> Self {
+        Self {
+            layout: test_family_layout(page_rows, pages),
+            override_commit: None,
+            fail_copy: Cell::new(false),
+            fail_drain: Cell::new(false),
+        }
+    }
+
+    fn with_commit_point(mut self, commit_rows: usize) -> Self {
+        self.override_commit = Some(commit_rows);
+        self
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CpuPlacement {
+    pages: Vec<u32>,
+}
+
+impl PrefixFamily<()> for CpuTestFamily {
+    type Placement = CpuPlacement;
+
+    fn layout(&self) -> FamilyLayout {
+        self.layout
+    }
+    fn pages<'a>(&self, placement: &'a Self::Placement) -> &'a [u32] {
+        &placement.pages
+    }
+    fn commit_point(&self, placement: &Self::Placement) -> usize {
+        self.override_commit
+            .unwrap_or(placement.pages.len() * self.layout.page_rows)
+    }
+    fn copy_rows(&self, _copy: TailCopy) -> Result<(), BoxError> {
+        if self.fail_copy.get() {
+            return Err("injected CpuTestFamily copy_rows failure".into());
+        }
+        Ok(())
+    }
+    fn bind(&self, _placement: &mut Self::Placement) -> Result<(), BoxError> {
+        Ok(())
+    }
+    fn capture(
+        &self,
+        _slot: cuteafd_engine::prefix::MarkSlot,
+        _placement: &Self::Placement,
+        _len: usize,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+    fn restore(
+        &self,
+        _slot: Option<cuteafd_engine::prefix::MarkSlot>,
+        _placement: &mut Self::Placement,
+        _len: usize,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+    fn plan_restore(&self, candidate: RestoreCandidate<'_>) -> RestorePlan {
+        RestorePlan::under(self.layout.reuse(), candidate)
+    }
+    fn restore_with(
+        &self,
+        _mark: Option<&cuteafd_engine::prefix::Mark>,
+        _meta: Option<&()>,
+        _placement: &mut Self::Placement,
+        _plan: &RestorePlan,
+        _context: &RestoreContext<'_>,
+    ) -> Result<(), BoxError> {
+        Ok(())
+    }
+    fn drain(&self) -> Result<(), BoxError> {
+        if self.fail_drain.get() {
+            return Err("injected CpuTestFamily drain failure".into());
+        }
+        Ok(())
+    }
+    fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+        vec![DeviceRange {
+            addr: u64::from(page) * self.layout.page_bytes as u64,
+            bytes: self.layout.page_bytes,
+        }]
+    }
+    fn mark_segments(&self, _slot: cuteafd_engine::prefix::MarkSlot) -> Vec<DeviceRange> {
+        Vec::new()
+    }
+    fn host_tail(&self) -> Vec<DeviceRange> {
+        vec![DeviceRange { addr: 0, bytes: 1 }]
+    }
+}
+
+struct NoopCopy(StubCopyEngine);
+impl NoopCopy {
+    fn new() -> Self {
+        Self(StubCopyEngine::new(Default::default(), 1 << 20, 0))
+    }
+}
+impl PinnedMemory for NoopCopy {
+    fn allocate_chunk(&mut self, bytes: usize) -> anyhow::Result<HostChunk> {
+        self.0.allocate_chunk(bytes)
+    }
+    fn release_chunk(&mut self, chunk: HostChunk) -> anyhow::Result<()> {
+        self.0.release_chunk(chunk)
+    }
+}
+impl CopyEngine for NoopCopy {
+    fn d2h(&mut self, stream: Stream, src: DeviceRange, dst: HostRange) -> anyhow::Result<()> {
+        self.0.d2h(stream, src, dst)
+    }
+    fn h2d(&mut self, stream: Stream, src: HostRange, dst: DeviceRange) -> anyhow::Result<()> {
+        self.0.h2d(stream, src, dst)
+    }
+    fn record(&mut self, stream: Stream) -> anyhow::Result<Event> {
+        self.0.record(stream)
+    }
+    fn completed(&mut self, event: Event) -> anyhow::Result<bool> {
+        self.0.completed(event)
+    }
+    fn wait(&mut self, event: Event, budget_ns: u64) -> anyhow::Result<bool> {
+        self.0.wait(event, budget_ns)
+    }
+    fn now_ns(&self) -> u64 {
+        self.0.now_ns()
+    }
+}
+
+fn seq_tokens(base: u32, len: usize) -> Vec<u32> {
+    (0..len).map(|i| base + i as u32).collect()
 }
 
 fn plain_page(records: u64, width: u64) -> KvBankPage {
@@ -3617,4 +3761,3936 @@ fn spark_vault_registry_failed_local_setup_leaves_engine_unreserved_for_retry() 
     assert_eq!(registry.vault_capacity(1)?, 4);
     assert!(engine.prefix_rank_bytes() < orig_prefix);
     Ok(())
+}
+
+// ============================================================================
+// §7.1.3 & §7.1.5 — KvTierCoordinator, KvReserve, PrefixCache & End-to-End
+// ============================================================================
+
+#[test]
+fn exclusive_accounting_zero_copy_out_when_fits_and_hot_plus_vault_at_full_seal() {
+    let family = CpuTestFamily::new(64, 8);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Two homogeneous vaults: vault 0 = latent (2 banks * 4096 B), vault 1 = index (1 bank * 1024 B).
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 256 << 10]));
+    let layouts = [
+        KvVaultLayout::new(4, 2, plain_page(64, 64), 1).unwrap(),
+        KvVaultLayout::new(4, 1, plain_page(64, 16), 1).unwrap(),
+    ];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 4,
+        max_evict_units_per_step: 4,
+    });
+
+    // 1. Workload fits on card (2 active/retained 64-tok snapshots inside 8-page card pool):
+    //    ZERO copy-out, ZERO vault writes!
+    let p1 = cache
+        .admit(&family, &seq_tokens(100, 64), 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Prompt, &seq_tokens(100, 64), &p1, After::default())
+        .unwrap());
+    cache.release(&family, &p1.pages).unwrap();
+
+    let p2 = cache
+        .admit(&family, &seq_tokens(200, 64), 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &seq_tokens(200, 64), &p2, After::default())
+        .unwrap());
+    cache.release(&family, &p2.pages).unwrap();
+
+    let acc_fit = coord.refresh_accounting(cache.pool().capacity() - cache.pool().free()).unwrap();
+    assert_eq!(acc_fit.hot_card_units, 2);
+    assert_eq!(acc_fit.exclusive_vault_units, 0);
+    assert_eq!(acc_fit.hot_card_tokens, 128);
+    assert_eq!(acc_fit.exclusive_vault_tokens, 0);
+    assert_eq!(acc_fit.total_unique_tokens, 128);
+    assert_eq!(acc_fit.vault_writes_submitted, 0);
+    assert_eq!(vault.total_writes_submitted, 0);
+    assert_eq!(vault.total_bytes_written, 0);
+
+    // Populate unique device bytes for page `p1.pages[0]`.
+    {
+        let mut mem = dev_mem.lock().unwrap();
+        let page0 = p1.pages[0] as usize;
+        let base = page0 * 16384;
+        mem[base..base + 4096].fill(0xA1);
+        mem[base + 4096..base + 8192].fill(0xA2);
+        mem[base + 8192..base + 9216].fill(0xB3);
+    }
+
+    // 2. Prefix-only card pressure: move LRU inactive snapshot (`p1`) exclusively to vault.
+    let leg_specs = [
+        tx::StoreLegSpec {
+            vault_id: 0,
+            owner_rank: 0,
+            format_tag: 0x11,
+            subpage_rows: 64,
+        },
+        tx::StoreLegSpec {
+            vault_id: 1,
+            owner_rank: 0,
+            format_tag: 0x22,
+            subpage_rows: 64,
+        },
+    ];
+    let outcome = coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |pages, legs| {
+                let base = u64::from(pages[0]) * 16384;
+                vec![
+                    VaultStoreReq {
+                        vault_id: legs[0].vault_id,
+                        slot: legs[0].slot,
+                        generation: legs[0].generation,
+                        bank_ranges: vec![
+                            DeviceRange { addr: base, bytes: 4096 },
+                            DeviceRange { addr: base + 4096, bytes: 4096 },
+                        ],
+                        producer_ready_token: 0,
+                        device_id: 0,
+                    },
+                    VaultStoreReq {
+                        vault_id: legs[1].vault_id,
+                        slot: legs[1].slot,
+                        generation: legs[1].generation,
+                        bank_ranges: vec![DeviceRange { addr: base + 8192, bytes: 1024 }],
+                        producer_ready_token: 0,
+                        device_id: 0,
+                    },
+                ]
+            },
+            16,
+        )
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        EvictOutcome::MovedToVault {
+            units_moved: 1,
+            vault_lru_dropped: 0,
+            ..
+        }
+    ));
+
+    // Exclusive single-copy accounting: 1 hot on card (64 tok) + 1 exclusively in vault (64 tok)
+    // == 128 unique tokens (card frame freed immediately after seal commit!).
+    let acc_after = coord.refresh_accounting(cache.pool().capacity() - cache.pool().free()).unwrap();
+    assert_eq!(acc_after.hot_card_units, 1);
+    assert_eq!(acc_after.exclusive_vault_units, 1);
+    assert_eq!(acc_after.hot_card_tokens, 64);
+    assert_eq!(acc_after.exclusive_vault_tokens, 64);
+    assert_eq!(acc_after.total_unique_tokens, 128);
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 3);
+    assert_eq!(vault.vault_free_slots(1).unwrap(), 3);
+}
+
+
+#[test]
+fn full_card_full_vault_drops_lru_vault_snapshot_then_clean_drop_without_touching_running() {
+    let family = CpuTestFamily::new(64, 4);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    // Vault capacity = 1 slot per component -> immediately full after 1 vaulted snapshot!
+    let layouts = [
+        KvVaultLayout::new(1, 1, plain_page(64, 64), 1).unwrap(),
+        KvVaultLayout::new(1, 1, plain_page(64, 16), 1).unwrap(),
+    ];
+    let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::Spark,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 2,
+        max_evict_units_per_step: 2,
+    });
+
+    // Keep 1 running request active on card (1 page pinned).
+    let running = cache
+        .admit(&family, &seq_tokens(1, 64), 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    // Capture 3 inactive snapshots filling remaining 3 card pages.
+    for base in [100u32, 200, 300] {
+        let p = cache
+            .admit(&family, &seq_tokens(base, 64), 64, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        assert!(cache
+            .capture(&family, SnapshotKind::Prompt, &seq_tokens(base, 64), &p, After::default())
+            .unwrap());
+        cache.release(&family, &p.pages).unwrap();
+    }
+    assert_eq!(cache.pool().free(), 0, "card is 100% full");
+
+    let leg_specs = [
+        tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+        tx::StoreLegSpec { vault_id: 1, owner_rank: 0, format_tag: 2, subpage_rows: 64 },
+    ];
+    let mk_reqs = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![
+            VaultStoreReq {
+                vault_id: legs[0].vault_id,
+                slot: legs[0].slot,
+                generation: legs[0].generation,
+                bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+            VaultStoreReq {
+                vault_id: legs[1].vault_id,
+                slot: legs[1].slot,
+                generation: legs[1].generation,
+                bank_ranges: vec![DeviceRange { addr: 4096, bytes: 1024 }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+        ]
+    };
+
+    // 1. First eviction fills the 1-slot vault.
+    let first = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    let first_snap_id = match first {
+        EvictOutcome::MovedToVault { snapshot_id, vault_lru_dropped: 0, .. } => snapshot_id,
+        other => panic!("expected MovedToVault, got {other:?}"),
+    };
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 0, "vault is now 100% full");
+
+    // 2. Second eviction under full-card + full-vault: drops LRU vault snapshot (`first_snap_id`)
+    //    and moves the newly evicted snapshot into the vault (zero jam!).
+    let second = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    let second_snap_id = match second {
+        EvictOutcome::MovedToVault { snapshot_id, vault_lru_dropped: 1, .. } => snapshot_id,
+        other => panic!("expected MovedToVault with 1 LRU drop, got {other:?}"),
+    };
+    assert!(!coord.vaulted_snapshots().contains_key(&first_snap_id));
+    assert!(coord.vaulted_snapshots().contains_key(&second_snap_id));
+    assert_eq!(coord.accounting().vault_lru_drops, 1);
+
+    // 3. Pin the sole vaulted snapshot (simulating active restore -> NO droppable vault snapshot).
+    //    Third eviction MUST drop the evicted inactive card snapshot cleanly (never jam, never
+    //    touch the running request!).
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), 64);
+    let lease = reserve.lease(64, 64, 1, 256).unwrap();
+    let admit = coord
+        .admit_returning_restore(
+            &mut reserve,
+            cache.target_room(),
+            &[],
+            &lease,
+            None,
+            false,
+            77,
+            second_snap_id,
+            vec![(0, 1)],
+        )
+        .unwrap();
+    assert!(matches!(admit, RestoreAdmission::Admitted { .. }));
+
+    let third = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(third, EvictOutcome::DroppedCleanly { .. }));
+    assert_eq!(coord.accounting().card_clean_drops, 1);
+
+    // 4. Only the running request remains on card: NO further evictable victims exist!
+    let fourth = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert_eq!(fourth, EvictOutcome::NoEvictableVictim);
+    assert_eq!(cache.pool().refs(running.pages[0]), 1, "running request page never evicted");
+    cache.release(&family, &running.pages).unwrap();
+}
+
+
+#[test]
+fn running_request_forked_from_snapshot_paused_between_steps_never_evicted() {
+    let family = CpuTestFamily::new(64, 6);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::Spark,
+        native_unit_rows: 64,
+        ..Default::default()
+    });
+
+    // Capture snapshot `S` (128 tokens = 2 pages) and release its original builder placement.
+    let s_tokens = seq_tokens(1000, 128);
+    let p_s = cache
+        .admit(&family, &s_tokens, 128, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Prompt, &s_tokens, &p_s, After::default())
+        .unwrap());
+    cache.release(&family, &p_s.pages).unwrap();
+
+    // Admit running request `R` forked from `S` (now paused between steps — holds live RefPagePool
+    // refs to `S`'s pages!).
+    let mut r_prompt = s_tokens.clone();
+    r_prompt.extend_from_slice(&seq_tokens(5000, 16));
+    let admitted_r = cache
+        .admit(&family, &r_prompt, 192, false, |pages| CpuPlacement { pages })
+        .unwrap();
+    assert_eq!(admitted_r.resume, 128, "R forked from snapshot S");
+    let r_placement = admitted_r.placement;
+
+    // Also capture an unrelated inactive snapshot `I` (64 tokens = 1 page, zero running refs).
+    let i_tokens = seq_tokens(2000, 64);
+    let p_i = cache
+        .admit(&family, &i_tokens, 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &i_tokens, &p_i, After::default())
+        .unwrap());
+    cache.release(&family, &p_i.pages).unwrap();
+
+    // `freeing_victim_snapshot` MUST select `I` (NOT older `S`, because `R` holds live refs on `S`!).
+    let victim1 = cache.freeing_victim_snapshot(None).unwrap();
+    assert_eq!(victim1.tokens, i_tokens, "must select inactive snapshot I, never S");
+
+    let leg_specs = [tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 }];
+    let moved = coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |_pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            8,
+        )
+        .unwrap();
+    assert!(matches!(moved, EvictOutcome::MovedToVault { units_moved: 1, .. }));
+
+    // With only `S` left (shared with paused running request `R`), `freeing_victim` MUST return
+    // None and NEVER evict `S` beneath `R`!
+    assert!(cache.freeing_victim_snapshot(None).is_none());
+    let second = coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |_pages, _| Vec::new(),
+            8,
+        )
+        .unwrap();
+    assert_eq!(second, EvictOutcome::NoEvictableVictim);
+    for &page in &r_placement.pages[..2] {
+        assert_eq!(cache.pool().refs(page), 2, "S + R both retain refs on shared pages");
+    }
+    cache.release(&family, &r_placement.pages).unwrap();
+}
+
+
+#[test]
+fn two_sixty_percent_returning_conversations_admitted_atomically_via_kv_reserve_no_deadlock() {
+    let family = CpuTestFamily::new(64, 10); // 10-page card pool (640 rows)
+    let cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 640).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::Spark,
+        native_unit_rows: 64,
+        ..Default::default()
+    });
+
+    // Two vaulted conversations, each needing 6 pages (384 rows = 60% of the 10-page card pool!).
+    for id in [1u64, 2] {
+        coord.record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: id,
+            kind: SnapshotKind::Turn,
+            last_use: id,
+            tokens: seq_tokens(id as u32 * 1000, 320),
+            tier: BackingTier::SparkRdma,
+            units: (0..5)
+                .map(|u| VaultedUnit {
+                    logical_unit_idx: u,
+                    native_unit_rows: 64,
+                    tier: BackingTier::SparkRdma,
+                    legs: vec![VaultSlotBinding {
+                        vault_id: 0,
+                        owner_rank: 0,
+                        format_tag: 1,
+                        slot: (id as u32 - 1) * 5 + u as u32,
+                        generation: 1,
+                        subpage_rows: 64,
+                    }],
+                })
+                .collect(),
+            pinned_by_restore: false,
+        });
+    }
+
+    // Each returning conversation needs 5 prompt pages + 63 output + 1 step row = 384 rows = 6 pages (60% of 10).
+    let lease1 = reserve.lease(320, 63, 1, 640).unwrap();
+    let lease2 = reserve.lease(320, 63, 1, 640).unwrap();
+    let full_room = cache.target_room();
+    assert_eq!(full_room.total(), 10);
+
+    // 1. First returning conversation is admitted atomically via ONE `KvReserve::admit` call.
+    let admit1 = coord
+        .admit_returning_restore(
+            &mut reserve,
+            full_room,
+            &[],
+            &lease1,
+            None,
+            false,
+            101,
+            1,
+            (0..6).map(|f| (f, 1)).collect(),
+        )
+        .unwrap();
+    let held1 = match admit1 {
+        RestoreAdmission::Admitted { pages } => pages,
+        RestoreAdmission::Waiting => panic!("first 60% conversation must be admitted"),
+    };
+    assert_eq!(held1, 6);
+
+    // 2. Second 60% returning conversation attempts admission while `C1` holds 6 of 10 pages:
+    //    `KvReserve::admit` MUST return `Waiting` (holding ZERO frames -> ZERO piecemeal deadlock!).
+    let remaining_room = cuteafd_engine::reserve::Room::uniform(10 - held1);
+    let demand1 = Demand {
+        lease: lease1,
+        held: held1,
+        pages: &[],
+        committed: 320,
+        produced: 0,
+        decoding: true,
+        draft: None,
+    };
+    let admit2 = coord
+        .admit_returning_restore(
+            &mut reserve,
+            remaining_room,
+            &[demand1],
+            &lease2,
+            None,
+            false,
+            102,
+            2,
+            Vec::new(),
+        )
+        .unwrap();
+    assert_eq!(admit2, RestoreAdmission::Waiting);
+    assert_eq!(reserve.stats().admission_waits, 1);
+    assert!(!coord.restoring_conversations().contains_key(&102));
+
+    // 3. Once `C1` finishes and releases its 6 pages, `C2` is atomically admitted cleanly!
+    let admit2_after = coord
+        .admit_returning_restore(
+            &mut reserve,
+            full_room,
+            &[],
+            &lease2,
+            None,
+            false,
+            102,
+            2,
+            (0..6).map(|f| (f, 2)).collect(),
+        )
+        .unwrap();
+    assert_eq!(admit2_after, RestoreAdmission::Admitted { pages: 6 });
+
+    // Also verify Landing 1 single-context bound declines oversized requests fail-closed.
+    assert_eq!(
+        coord.check_single_context_fits_card(1024, 640),
+        Err(KvPagingError::OversizedContext {
+            requested_tokens: 1024,
+            hot_card_tokens: 640
+        })
+    );
+}
+
+
+#[test]
+fn tier_failure_quiescent_false_permanent_quarantine_vs_quiescent_true_clean_recycle() {
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+
+    // Case A: `Failed { quiescent: true }` -> drops all vaulted snapshots & restoring conversations,
+    // marks Spark tier Down, recycles card frames strictly AFTER `FramePinSet` GPU events retire!
+    {
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::SparkRdma, &layouts).unwrap();
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::Spark,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+        coord.record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: 1,
+            kind: SnapshotKind::Prompt,
+            last_use: 1,
+            tokens: seq_tokens(1, 64),
+            tier: BackingTier::SparkRdma,
+            units: Vec::new(),
+            pinned_by_restore: false,
+        });
+        coord
+            .fences_mut()
+            .pin_step(FramePinSet {
+                step_id: 1,
+                lane: 0,
+                frames: vec![(40, 1)],
+                consumer_event: ConsumerEventId(501),
+            })
+            .unwrap();
+
+        let report = coord.on_tier_failure(
+            BackingTier::SparkRdma,
+            true,
+            "Spark rank 2 cleanly drained (#408)",
+            &mut vault,
+            &[(40, 1)],
+            &[0x1000],
+        );
+        assert!(report.quiescent);
+        assert_eq!(report.dropped_vaulted_snapshots, 1);
+        assert_eq!(report.quarantined_frames, 0);
+        assert_eq!(report.quarantined_buffers, 0);
+        assert!(!coord.tier_health(BackingTier::SparkRdma).is_active());
+        assert!(!vault.health().is_active());
+        assert!(coord.vaulted_snapshots().is_empty());
+        // Still pinned by GPU consumer event 501!
+        assert!(!coord.fences().is_recyclable(40, 1));
+        assert_eq!(coord.fences_mut().retire_consumer_event(ConsumerEventId(501)), vec![(40, 1)]);
+        assert!(coord.fences().is_recyclable(40, 1));
+    }
+
+    // Case B: `Failed { quiescent: false }` -> marks Spark tier Down, drops all vaulted snapshots,
+    // AND permanently quarantines affected frames AND landing buffers until restart!
+    {
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::SparkRdma, &layouts).unwrap();
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::Spark,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+        coord.record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: 2,
+            kind: SnapshotKind::Turn,
+            last_use: 2,
+            tokens: seq_tokens(2, 64),
+            tier: BackingTier::SparkRdma,
+            units: Vec::new(),
+            pinned_by_restore: false,
+        });
+        coord
+            .fences_mut()
+            .pin_step(FramePinSet {
+                step_id: 2,
+                lane: 0,
+                frames: vec![(41, 1)],
+                consumer_event: ConsumerEventId(502),
+            })
+            .unwrap();
+
+        let report = coord.on_tier_failure(
+            BackingTier::SparkRdma,
+            false,
+            "unproven Spark rank loss",
+            &mut vault,
+            &[(41, 1)],
+            &[0xDEAD_BEEF],
+        );
+        assert!(!report.quiescent);
+        assert_eq!(report.dropped_vaulted_snapshots, 1);
+        assert_eq!(report.quarantined_frames, 1);
+        assert_eq!(report.quarantined_buffers, 1);
+        assert!(coord.fences().is_quarantined(41, 1));
+        assert!(coord.fences().is_buffer_quarantined(0xDEAD_BEEF));
+
+        // Even after GPU consumer event completes, frame 41 MUST NEVER recycle!
+        assert!(coord.fences_mut().retire_consumer_event(ConsumerEventId(502)).is_empty());
+        assert!(!coord.fences().is_recyclable(41, 1));
+        assert!(matches!(
+            coord.fences_mut().pin_step(FramePinSet {
+                step_id: 3,
+                lane: 0,
+                frames: vec![(41, 1)],
+                consumer_event: ConsumerEventId(503),
+            }),
+            Err(KvPagingError::FrameQuarantined { frame: 41, frame_gen: 1 })
+        ));
+    }
+}
+
+
+#[test]
+fn fork_step_restores_vaulted_units_before_forking_and_deletes_vault_copies() {
+    let family = CpuTestFamily::new(64, 8);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 256 << 10]));
+    let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 4,
+        max_evict_units_per_step: 4,
+    });
+
+    // Capture a 2-page (128-token) snapshot and write recognizable bytes to its card pages.
+    let tokens = seq_tokens(300, 128);
+    let p = cache
+        .admit(&family, &tokens, 128, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    {
+        let mut mem = dev_mem.lock().unwrap();
+        let b0 = p.pages[0] as usize * 4096;
+        let b1 = p.pages[1] as usize * 4096;
+        mem[b0..b0 + 4096].fill(0x5A);
+        mem[b1..b1 + 4096].fill(0xA5);
+    }
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())
+        .unwrap());
+    cache.release(&family, &p.pages).unwrap();
+
+    // Evict exclusively to vault -> card becomes 100% free (8/8), vault holds 2 units!
+    let leg_specs = [tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 }];
+    let snap_id = match coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange {
+                        addr: u64::from(pages[0]) * 4096,
+                        bytes: 4096,
+                    }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            16,
+        )
+        .unwrap()
+    {
+        EvictOutcome::MovedToVault { snapshot_id, units_moved: 2, .. } => snapshot_id,
+        other => panic!("expected 2 units moved to vault, got {other:?}"),
+    };
+    assert_eq!(cache.pool().free(), 8);
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 6);
+
+    // Zero out original card bytes so restore must genuinely bring them back from vault.
+    dev_mem.lock().unwrap()[..8 * 4096].fill(0);
+
+    // Restore vaulted boundary units before executing `PrefixCache::fork_step(128 -> 192)`.
+    let lease = reserve.lease(128, 64, 1, 512).unwrap();
+    let forked = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            55,
+            snap_id,
+            128,
+            192,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_unit_idx, frames, legs| {
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    dst_ranges: vec![(
+                        0,
+                        DeviceRange {
+                            addr: u64::from(frames[0].0) * 4096,
+                            bytes: 4096,
+                        },
+                    )],
+                    device_id: 0,
+                }]
+            },
+            16,
+        )
+        .unwrap()
+        .expect("fork_step must succeed after restoring vaulted units");
+
+    assert_eq!(forked.len(), 3, "2 restored pages + 1 newly appended page");
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 8, "all vault copies deleted after restore");
+    assert!(coord.vaulted_snapshots().is_empty());
+    assert_eq!(coord.accounting().vault_copies_deleted_after_restore, 2);
+    {
+        let mem = dev_mem.lock().unwrap();
+        let r0 = forked[0] as usize * 4096;
+        let r1 = forked[1] as usize * 4096;
+        assert!(mem[r0..r0 + 4096].iter().all(|&b| b == 0x5A));
+        assert!(mem[r1..r1 + 4096].iter().all(|&b| b == 0xA5));
+    }
+    cache.release(&family, &forked).unwrap();
+}
+
+
+#[test]
+fn nonblocking_restore_lets_active_requests_keep_stepping_uninterrupted() {
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+    let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut fences = FrameFenceTracker::new();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 1, // paced: at most 1 unit per decode step
+        max_evict_units_per_step: 1,
+    });
+
+    // Seal 3 units into vault with distinct byte patterns (0x11, 0x22, 0x33).
+    let mut vaulted_units = Vec::new();
+    for u in 0..3usize {
+        {
+            let mut mem = dev_mem.lock().unwrap();
+            mem[u * 4096..(u + 1) * 4096].fill((u as u8 + 1) * 0x11);
+        }
+        let leg_specs = [tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 }];
+        let mut stx = MigrationTx::reserve_store(
+            u as u64 + 1, 64, 64, vec![(u as u32, 1)], &leg_specs, Vec::new(), &mut vault, &mut fences,
+        )
+        .unwrap();
+        stx.submit_store(
+            &[VaultStoreReq {
+                vault_id: 0, slot: stx.legs[0].slot, generation: stx.legs[0].generation,
+                bank_ranges: vec![DeviceRange { addr: (u * 4096) as u64, bytes: 4096 }],
+                producer_ready_token: 0, device_id: 0,
+            }],
+            &mut vault,
+        )
+        .unwrap();
+        stx.poll(&mut vault, &mut fences).unwrap();
+        assert!(stx.is_committed());
+        vaulted_units.push(VaultedUnit {
+            logical_unit_idx: u,
+            native_unit_rows: 64,
+            tier: BackingTier::HostDdr5,
+            legs: vec![VaultSlotBinding {
+                vault_id: 0,
+                owner_rank: 0,
+                format_tag: 1,
+                slot: stx.legs[0].slot,
+                generation: stx.legs[0].generation,
+                subpage_rows: 64,
+            }],
+        });
+    }
+
+    let snap_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        snapshot_id: 9,
+        kind: SnapshotKind::Turn,
+        last_use: 1,
+        tokens: seq_tokens(1, 192),
+        tier: BackingTier::HostDdr5,
+        units: vaulted_units,
+        pinned_by_restore: false,
+    });
+
+    // Inject 2-drive latency on each of the 3 restored units so restore spans multiple decode steps.
+    for _ in 0..3 {
+        vault.push_fault(HostVaultFault::DelayNextTicket { vault_id: 0, drives: 2 });
+    }
+
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let lease = reserve.lease(192, 63, 1, 512).unwrap();
+    let dest_frames = vec![(10, 1), (11, 1), (12, 1)];
+    assert_eq!(
+        coord
+            .admit_returning_restore(
+                &mut reserve,
+                cuteafd_engine::reserve::Room::uniform(8),
+                &[],
+                &lease,
+                None,
+                false,
+                88,
+                snap_id,
+                dest_frames,
+            )
+            .unwrap(),
+        RestoreAdmission::Admitted { pages: 4 }
+    );
+
+    // Simulate active requests stepping EVERY single tick without pausing while returning
+    // conversation 88 restores incrementally across decode gaps.
+    let mut active_steps_run = 0usize;
+    let mut steps_while_restoring = 0usize;
+    for _step in 0..20 {
+        active_steps_run += 1; // active GPU requests step uninterrupted!
+        let state = coord
+            .step_restore_nonblocking(88, &mut vault, |_unit_idx, frames, legs| {
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    dst_ranges: vec![(
+                        0,
+                        DeviceRange {
+                            addr: u64::from(frames[0].0) * 4096,
+                            bytes: 4096,
+                        },
+                    )],
+                    device_id: 0,
+                }]
+            })
+            .unwrap();
+        match state {
+            RestoreState::Restoring => steps_while_restoring += 1,
+            RestoreState::Ready => break,
+            RestoreState::Failed { reason, .. } => panic!("unexpected restore failure: {reason}"),
+        }
+    }
+    assert!(
+        steps_while_restoring >= 6,
+        "restore must span multiple paced steps without blocking active stepping (saw {steps_while_restoring})"
+    );
+    assert_eq!(active_steps_run, steps_while_restoring + 1);
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 8, "all 3 vault copies deleted after restore");
+    assert!(coord.vaulted_snapshots().is_empty());
+    let mem = dev_mem.lock().unwrap();
+    for u in 0..3usize {
+        let base = (10 + u) * 4096;
+        assert!(mem[base..base + 4096].iter().all(|&b| b == (u as u8 + 1) * 0x11));
+    }
+}
+
+
+#[test]
+fn kv_tier_default_off_is_exact_noop() {
+    let default_cfg = KvTierConfig::default();
+    assert_eq!(default_cfg.mode, KvTierMode::Off);
+    assert!(!default_cfg.mode.is_enabled());
+    assert_eq!(default_cfg.mode.backing_tier(), None);
+
+    let family = CpuTestFamily::new(64, 4);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 4,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let p = cache
+        .admit(&family, &seq_tokens(1, 64), 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Prompt, &seq_tokens(1, 64), &p, After::default())
+        .unwrap());
+    cache.release(&family, &p.pages).unwrap();
+
+    let layouts = [KvVaultLayout::new(2, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut coord = KvTierCoordinator::new(default_cfg);
+    assert!(!coord.is_enabled());
+    let outcome = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &[], |_, _| Vec::new(), 4)
+        .unwrap();
+    assert_eq!(outcome, EvictOutcome::Disabled);
+    assert_eq!(cache.retained_entry_count(), 1, "v10 prefix cache untouched when KV_TIER=off");
+    assert_eq!(vault.total_writes_submitted, 0);
+}
+
+
+#[test]
+fn cancel_and_timeout_restore_with_stuck_fetch_keeps_pages_pinned_until_poll_cleanup() {
+    let family = CpuTestFamily::new(64, 6);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 384).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 1,
+        max_evict_units_per_step: 4,
+    });
+
+    // Capture & evict a 1-unit (64-token) snapshot to vault.
+    let tokens = seq_tokens(400, 64);
+    let p = cache
+        .admit(&family, &tokens, 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    dev_mem.lock().unwrap()[p.pages[0] as usize * 4096..(p.pages[0] as usize + 1) * 4096]
+        .fill(0xCD);
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())
+        .unwrap());
+    cache.release(&family, &p.pages).unwrap();
+
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let snap_id = match coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange {
+                        addr: u64::from(pages[0]) * 4096,
+                        bytes: 4096,
+                    }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            8,
+        )
+        .unwrap()
+    {
+        EvictOutcome::MovedToVault { snapshot_id, .. } => snapshot_id,
+        other => panic!("expected MovedToVault, got {other:?}"),
+    };
+    assert_eq!(cache.pool().free(), 6);
+
+    // Inject a slow/stuck fetch taking 4 drives while `restore_then_fork_step` has `max_steps = 1`.
+    vault.push_fault(HostVaultFault::DelayNextTicket {
+        vault_id: 0,
+        drives: 4,
+    });
+    let lease = reserve.lease(64, 64, 1, 384).unwrap();
+    let err = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            901,
+            snap_id,
+            64,
+            128,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_unit_idx, frames, legs| {
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    dst_ranges: vec![(
+                        0,
+                        DeviceRange {
+                            addr: u64::from(frames[0].0) * 4096,
+                            bytes: 4096,
+                        },
+                    )],
+                    device_id: 0,
+                }]
+            },
+            1,
+        )
+        .unwrap_err();
+
+    // MUST NOT report `quiescent: true`, MUST NOT release destination page back to PrefixCache!
+    assert!(
+        matches!(err, KvPagingError::Transport { quiescent: false, .. }),
+        "poll-budget exhaustion on stuck fetch must report quiescent=false, got {err:?}"
+    );
+    assert_eq!(
+        cache.pool().free(),
+        5,
+        "destination page MUST stay pinned/unreleased while fetch is still in flight"
+    );
+    assert_eq!(coord.pending_cleanup_count(), 1);
+    let held_pages = coord.pending_cleanup_held_pages();
+    assert_eq!(held_pages.len(), 1);
+    assert_eq!(cache.pool().refs(held_pages[0]), 1);
+    assert!(
+        coord.vaulted_snapshots()[&snap_id].pinned_by_restore,
+        "vault snapshot must stay pinned while cancelled fetch still reads it"
+    );
+
+    // Subsequent `poll_cleanup` drives the stuck fetch without releasing prematurely.
+    let rep1 = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+    assert_eq!(rep1.remaining, 1);
+    assert!(rep1.released_pages.is_empty());
+    assert_eq!(cache.pool().free(), 5);
+
+    let rep2 = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+    assert_eq!(rep2.remaining, 1);
+    assert!(rep2.released_pages.is_empty());
+
+    // Final drive retires the fetch cleanly -> `poll_cleanup` releases the page & unpins snapshot!
+    let rep3 = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+    assert_eq!(rep3.drained_clean, 1);
+    assert_eq!(rep3.remaining, 0);
+    assert_eq!(rep3.released_pages, held_pages);
+    assert_eq!(cache.pool().free(), 6, "page safely returned to PrefixCache after drain");
+    assert!(!coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 3, "vault slot still intact after clean cancel");
+}
+
+
+#[test]
+fn cancel_and_fail_restore_with_unproven_dma_permanently_quarantines_never_releases() {
+    let family = CpuTestFamily::new(64, 6);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault =
+        HostDdr5Vault::with_tier(BackingTier::SparkRdma, &layouts, true, Some(Arc::clone(&dev_mem)))
+            .unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 384).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::Spark,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 1,
+        max_evict_units_per_step: 4,
+    });
+
+    // Capture & evict two 1-unit snapshots (one for cancel-quarantine, one for direct fail-quarantine).
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mut snap_ids = Vec::new();
+    for base in [100u32, 200] {
+        let tokens = seq_tokens(base, 64);
+        let p = cache
+            .admit(&family, &tokens, 64, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        assert!(cache
+            .capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())
+            .unwrap());
+        cache.release(&family, &p.pages).unwrap();
+        let snap_id = match coord
+            .evict_inactive_snapshot_to_vault(
+                &mut cache,
+                &family,
+                &mut vault,
+                None,
+                &leg_specs,
+                |pages, legs| {
+                    vec![VaultStoreReq {
+                        vault_id: legs[0].vault_id,
+                        slot: legs[0].slot,
+                        generation: legs[0].generation,
+                        bank_ranges: vec![DeviceRange {
+                            addr: u64::from(pages[0]) * 4096,
+                            bytes: 4096,
+                        }],
+                        producer_ready_token: 0,
+                        device_id: 0,
+                    }]
+                },
+                8,
+            )
+            .unwrap()
+        {
+            EvictOutcome::MovedToVault { snapshot_id, .. } => snapshot_id,
+            other => panic!("expected MovedToVault, got {other:?}"),
+        };
+        snap_ids.push(snap_id);
+    }
+    assert_eq!(cache.pool().free(), 6);
+
+    // Case A: Cancel while fetch later hits `Failed { quiescent: false }` during `poll_cleanup`.
+    vault.push_fault(HostVaultFault::FailNextTicket {
+        vault_id: 0,
+        after_drives: 3,
+        quiescent: false,
+        reason: "unproven RDMA fetch drain on cancel".into(),
+    });
+    let lease = reserve.lease(64, 64, 1, 384).unwrap();
+    let err = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            910,
+            snap_ids[0],
+            64,
+            128,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_u, frames, legs| {
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    dst_ranges: vec![(
+                        0,
+                        DeviceRange {
+                            addr: u64::from(frames[0].0) * 4096,
+                            bytes: 4096,
+                        },
+                    )],
+                    device_id: 0,
+                }]
+            },
+            1,
+        )
+        .unwrap_err();
+    assert!(matches!(err, KvPagingError::Transport { quiescent: false, .. }));
+    assert_eq!(coord.pending_cleanup_count(), 1);
+    let quarantined_page = coord.pending_cleanup_held_pages()[0];
+    let quarantined_gen = u64::from(cache.pool().generation(quarantined_page));
+    assert_eq!(cache.pool().free(), 5);
+
+    // Drive pending cleanup until the unproven fault triggers:
+    let mut final_rep = CleanupPollReport::default();
+    for _ in 0..4 {
+        final_rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+        if final_rep.remaining == 0 {
+            break;
+        }
+    }
+    assert_eq!(final_rep.quarantined, 1);
+    assert_eq!(final_rep.drained_clean, 0);
+    assert!(
+        final_rep.released_pages.is_empty(),
+        "quarantined page MUST NEVER be returned to PrefixCache"
+    );
+    assert_eq!(
+        cache.pool().free(),
+        5,
+        "PrefixCache free count must stay reduced (quarantined page never released)"
+    );
+    assert!(coord.fences().is_quarantined(quarantined_page, quarantined_gen));
+    assert!(!coord.fences().is_recyclable(quarantined_page, quarantined_gen));
+    assert!(!coord.vaulted_snapshots().contains_key(&snap_ids[0]));
+
+    // Case B: Direct `RestoreState::Failed { quiescent: false }` inside `restore_then_fork_step`
+    // also permanently quarantines the allocated destination page and NEVER releases it!
+    let mut vault2 =
+        HostDdr5Vault::with_tier(BackingTier::HostDdr5, &layouts, true, Some(Arc::clone(&dev_mem)))
+            .unwrap();
+    let mut coord2 = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        ..Default::default()
+    });
+    let tokens_b = seq_tokens(300, 64);
+    let pb = cache
+        .admit(&family, &tokens_b, 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &tokens_b, &pb, After::default())
+        .unwrap());
+    cache.release(&family, &pb.pages).unwrap();
+    let snap_b = match coord2
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault2,
+            None,
+            &leg_specs,
+            |pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange {
+                        addr: u64::from(pages[0]) * 4096,
+                        bytes: 4096,
+                    }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            8,
+        )
+        .unwrap()
+    {
+        EvictOutcome::MovedToVault { snapshot_id, .. } => snapshot_id,
+        other => panic!("expected MovedToVault, got {other:?}"),
+    };
+    let free_before_b = cache.pool().free();
+    vault2.push_fault(HostVaultFault::FailNextTicket {
+        vault_id: 0,
+        after_drives: 0,
+        quiescent: false,
+        reason: "immediate unproven fetch failure".into(),
+    });
+    let err_b = coord2
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            911,
+            snap_b,
+            64,
+            128,
+            &mut vault2,
+            |pages| CpuPlacement { pages },
+            |_u, frames, legs| {
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    dst_ranges: vec![(
+                        0,
+                        DeviceRange {
+                            addr: u64::from(frames[0].0) * 4096,
+                            bytes: 4096,
+                        },
+                    )],
+                    device_id: 0,
+                }]
+            },
+            4,
+        )
+        .unwrap_err();
+    assert!(matches!(err_b, KvPagingError::Transport { quiescent: false, .. }));
+    assert_eq!(
+        cache.pool().free(),
+        free_before_b - 1,
+        "direct Failed{{quiescent:false}} must NEVER release destination page back to PrefixCache"
+    );
+    assert_eq!(coord2.fences().quarantined_frame_count(), 1);
+}
+
+
+#[test]
+fn failed_quiescent_restore_with_live_gpu_consumer_pin_holds_pages_in_pending_cleanup() {
+    let family = CpuTestFamily::new(64, 4);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 32 << 10]));
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        ..Default::default()
+    });
+
+    // Vault 1 unit.
+    let tokens = seq_tokens(500, 64);
+    let p = cache
+        .admit(&family, &tokens, 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())
+        .unwrap());
+    cache.release(&family, &p.pages).unwrap();
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let snap_id = match coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange {
+                        addr: u64::from(pages[0]) * 4096,
+                        bytes: 4096,
+                    }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            8,
+        )
+        .unwrap()
+    {
+        EvictOutcome::MovedToVault { snapshot_id, .. } => snapshot_id,
+        other => panic!("expected MovedToVault, got {other:?}"),
+    };
+
+    // Allocate a destination page and pin it via an open GPU consumer event (777).
+    let admitted = cache
+        .admit_cold(&family, 64, 64, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    let dst_page = admitted.pages[0];
+    let dst_gen = u64::from(cache.pool().generation(dst_page));
+    coord
+        .fences_mut()
+        .pin_step(FramePinSet {
+            step_id: 99,
+            lane: 0,
+            frames: vec![(dst_page, dst_gen)],
+            consumer_event: ConsumerEventId(777),
+        })
+        .unwrap();
+
+    let lease = reserve.lease(64, 64, 1, 256).unwrap();
+    assert!(matches!(
+        coord
+            .admit_returning_restore(
+                &mut reserve,
+                cache.target_room(),
+                &[],
+                &lease,
+                None,
+                false,
+                920,
+                snap_id,
+                vec![(dst_page, dst_gen)],
+            )
+            .unwrap(),
+        RestoreAdmission::Admitted { .. }
+    ));
+    let free_while_held = cache.pool().free();
+
+    // Cancel restore while GPU consumer event 777 is still open: MUST NOT release `dst_page` yet!
+    let cancel_out = coord
+        .cancel_restore_with_cache(920, &mut cache, &family, vec![dst_page], &mut vault, 4)
+        .unwrap();
+    assert_eq!(
+        cancel_out,
+        CancelOutcome::PendingCleanup { remaining_txs: 1 }
+    );
+    assert_eq!(cache.pool().free(), free_while_held);
+    let rep_still = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+    assert_eq!(rep_still.remaining, 1);
+    assert_eq!(cache.pool().free(), free_while_held);
+
+    // Retire GPU consumer event 777 -> `poll_cleanup` now safely releases `dst_page`!
+    coord.fences_mut().retire_consumer_event(ConsumerEventId(777));
+    let rep_done = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+    assert_eq!(rep_done.drained_clean, 1);
+    assert_eq!(rep_done.remaining, 0);
+    assert_eq!(rep_done.released_pages, vec![dst_page]);
+    assert_eq!(cache.pool().free(), free_while_held + 1);
+}
+
+
+#[test]
+fn eviction_poll_budget_exhaustion_retains_tx_in_pending_cleanup_and_retires_cleanly() {
+    let family = CpuTestFamily::new(64, 4);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let layouts = [KvVaultLayout::new(2, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault =
+        HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        ..Default::default()
+    });
+
+    let tokens = seq_tokens(1, 64);
+    let p = cache
+        .admit(&family, &tokens, 64, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    let src_page = p.pages[0];
+    let src_gen = u64::from(cache.pool().generation(src_page));
+    assert!(cache
+        .capture(&family, SnapshotKind::Prompt, &tokens, &p, After::default())
+        .unwrap());
+    cache.release(&family, &p.pages).unwrap();
+
+    // Delay store ticket by 6 drives, poll budget = 1 (1 initial + 1 cancel poll -> still 4 left!).
+    vault.push_fault(HostVaultFault::DelayNextTicket {
+        vault_id: 0,
+        drives: 6,
+    });
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let out = coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |_pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange {
+                        addr: 0,
+                        bytes: 4096,
+                    }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            1,
+        )
+        .unwrap();
+
+    assert!(
+        matches!(
+            out,
+            EvictOutcome::RolledBack {
+                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+                ..
+            }
+        ),
+        "poll budget exhaustion MUST report PendingCleanup (never quarantined: false), got {out:?}"
+    );
+    assert_eq!(coord.pending_cleanup_count(), 1);
+    assert_eq!(
+        cache.retained_entry_count(),
+        1,
+        "source snapshot must remain valid on card"
+    );
+    assert!(
+        !coord.fences().is_recyclable(src_page, src_gen),
+        "source frame transport pin must remain live while tx drains in pending_cleanup"
+    );
+    assert_eq!(
+        vault.vault_free_slots(0).unwrap(),
+        1,
+        "vault slot stays reserved until pending leg finishes draining"
+    );
+
+    // Poll cleanup until the delayed store ticket drains cleanly -> pin & slot both released!
+    for _ in 0..8 {
+        let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+        if rep.remaining == 0 {
+            assert_eq!(rep.drained_clean, 1);
+            break;
+        }
+    }
+    assert_eq!(coord.pending_cleanup_count(), 0);
+    assert!(coord.fences().is_recyclable(src_page, src_gen));
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 2);
+}
+
+
+#[test]
+fn evict_inactive_snapshot_bounded_by_max_evict_units_per_step_and_cancellable() {
+    let family = CpuTestFamily::new(64, 10);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault =
+        HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 2,
+        max_evict_units_per_step: 2, // strictly at most 2 units per step!
+    });
+
+    // Capture a 5-unit (320-token) snapshot.
+    let tokens = seq_tokens(1000, 320);
+    let p = cache
+        .admit(&family, &tokens, 320, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())
+        .unwrap());
+    cache.release(&family, &p.pages).unwrap();
+
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mk_reqs = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange {
+                addr: 0,
+                bytes: 4096,
+            }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+
+    // Call 1: processes at most 2 units -> `InProgress`, card snapshot NOT evicted yet!
+    let s1 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(
+        s1,
+        EvictOutcome::InProgress {
+            units_moved_this_step: 2,
+            units_moved_total: 2,
+            total_units: 5,
+            ..
+        }
+    ));
+    assert_eq!(cache.retained_entry_count(), 1);
+    assert!(coord.vaulted_snapshots().is_empty(), "partial snapshot must not be published");
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 6);
+
+    // Call 2: processes next 2 units -> `InProgress` (4 of 5).
+    let s2 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(
+        s2,
+        EvictOutcome::InProgress {
+            units_moved_this_step: 2,
+            units_moved_total: 4,
+            total_units: 5,
+            ..
+        }
+    ));
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 4);
+
+    // Call 3: processes final 1 unit -> atomically publishes snapshot & evicts from card!
+    let s3 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(
+        s3,
+        EvictOutcome::MovedToVault {
+            units_moved: 5,
+            ..
+        }
+    ));
+    assert_eq!(cache.retained_entry_count(), 0);
+    assert_eq!(cache.pool().free(), 10);
+    assert_eq!(coord.vaulted_snapshots().len(), 1);
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 3);
+
+    // Mid-eviction cancellation cleans up earlier moved units without leaking vault slots!
+    let tokens2 = seq_tokens(2000, 192); // 3 units
+    let p2 = cache
+        .admit(&family, &tokens2, 192, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &tokens2, &p2, After::default())
+        .unwrap());
+    cache.release(&family, &p2.pages).unwrap();
+    let s_part = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(
+        s_part,
+        EvictOutcome::InProgress {
+            units_moved_this_step: 2,
+            total_units: 3,
+            ..
+        }
+    ));
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 1);
+    assert_eq!(
+        coord.cancel_active_eviction(&mut vault, 4).unwrap(),
+        CancelOutcome::DrainedClean
+    );
+    assert!(coord.active_eviction().is_none());
+    assert_eq!(
+        vault.vault_free_slots(0).unwrap(),
+        3,
+        "cancelled active eviction must release already-moved units cleanly"
+    );
+    assert_eq!(
+        cache.retained_entry_count(),
+        1,
+        "card snapshot remains valid after mid-eviction cancellation"
+    );
+}
+
+
+#[test]
+fn partial_multi_unit_restore_failure_invalidates_snapshot_and_reclaims_slots_safely() {
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let lease = reserve.lease(128, 64, 1, 512).unwrap();
+
+    let mut vault2 = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut fences2 = FrameFenceTracker::new();
+    let mut coord2 = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 1,
+        max_evict_units_per_step: 4,
+    });
+    let mut units2 = Vec::new();
+    for u in 0..2usize {
+        dev_mem.lock().unwrap()[u * 4096..(u + 1) * 4096].fill(0x20 + u as u8);
+        let leg_specs = [tx::StoreLegSpec {
+            vault_id: 0,
+            owner_rank: 0,
+            format_tag: 1,
+            subpage_rows: 64,
+        }];
+        let mut stx = MigrationTx::reserve_store(
+            u as u64 + 10,
+            64,
+            64,
+            vec![(u as u32, 1)],
+            &leg_specs,
+            Vec::new(),
+            &mut vault2,
+            &mut fences2,
+        )
+        .unwrap();
+        stx.submit_store(
+            &[VaultStoreReq {
+                vault_id: 0,
+                slot: stx.legs[0].slot,
+                generation: stx.legs[0].generation,
+                bank_ranges: vec![DeviceRange {
+                    addr: (u * 4096) as u64,
+                    bytes: 4096,
+                }],
+                producer_ready_token: 0,
+                device_id: 0,
+            }],
+            &mut vault2,
+        )
+        .unwrap();
+        stx.poll(&mut vault2, &mut fences2).unwrap();
+        units2.push(VaultedUnit {
+            logical_unit_idx: u,
+            native_unit_rows: 64,
+            tier: BackingTier::HostDdr5,
+            legs: vec![VaultSlotBinding {
+                vault_id: 0,
+                owner_rank: 0,
+                format_tag: 1,
+                slot: stx.legs[0].slot,
+                generation: stx.legs[0].generation,
+                subpage_rows: 64,
+            }],
+        });
+    }
+    let snap2 = coord2.record_vaulted_snapshot(VaultedSnapshot {
+        snapshot_id: 43,
+        kind: SnapshotKind::Turn,
+        last_use: 1,
+        tokens: seq_tokens(1, 128),
+        tier: BackingTier::HostDdr5,
+        units: units2,
+        pinned_by_restore: false,
+    });
+    assert!(matches!(
+        coord2
+            .admit_returning_restore(
+                &mut reserve,
+                cuteafd_engine::reserve::Room::uniform(8),
+                &[],
+                &lease,
+                None,
+                false,
+                402,
+                snap2,
+                vec![(6, 1), (7, 1)],
+            )
+            .unwrap(),
+        RestoreAdmission::Admitted { .. }
+    ));
+
+    let mk_fetch = |_unit_idx: usize, frames: &[(u32, u64)], legs: &[ComponentLeg]| {
+        vec![VaultFetchReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            dst_ranges: vec![(
+                0,
+                DeviceRange {
+                    addr: u64::from(frames[0].0) * 4096,
+                    bytes: 4096,
+                },
+            )],
+            device_id: 0,
+        }]
+    };
+
+    // Step 1: unit 0 succeeds! Vault slots remain reserved until full commit.
+    assert_eq!(
+        coord2
+            .step_restore_nonblocking(402, &mut vault2, mk_fetch)
+            .unwrap(),
+        RestoreState::Restoring
+    );
+    assert_eq!(coord2.restoring_conversations()[&402].restored_units, 1);
+    assert_eq!(
+        vault2.vault_free_slots(0).unwrap(),
+        2,
+        "vault slots held until ALL units commit"
+    );
+
+    // Step 2: unit 1 fails quiescently!
+    vault2.push_fault(HostVaultFault::FailNextTicket {
+        vault_id: 0,
+        after_drives: 0,
+        quiescent: true,
+        reason: "injected unit-1 fetch failure".into(),
+    });
+    let st2 = coord2
+        .step_restore_nonblocking(402, &mut vault2, mk_fetch)
+        .unwrap();
+    assert!(matches!(
+        st2,
+        RestoreState::Failed {
+            quiescent: true,
+            ..
+        }
+    ));
+
+    // Snapshot MUST be invalidated and ALL vault slots cleanly reclaimed (zero leaks, zero
+    // possibility of a subsequent restore reading freed/reused slots!).
+    assert!(
+        !coord2.vaulted_snapshots().contains_key(&snap2),
+        "partial multi-unit restore failure MUST invalidate snapshot"
+    );
+    assert_eq!(
+        vault2.vault_free_slots(0).unwrap(),
+        4,
+        "all vault slots must be cleanly reclaimed on partial failure"
+    );
+    // Subsequent restore attempt for `snap2` MUST fail cleanly!
+    let retry_err = coord2
+        .admit_returning_restore(
+            &mut reserve,
+            cuteafd_engine::reserve::Room::uniform(8),
+            &[],
+            &lease,
+            None,
+            false,
+            403,
+            snap2,
+            vec![(6, 2), (7, 2)],
+        )
+        .unwrap_err();
+    assert!(matches!(retry_err, KvPagingError::Rejected(_)));
+}
+
+
+#[test]
+fn restore_uses_explicit_pages_per_unit_stride_with_extra_frontier_pages_no_shift() {
+    // 1. 256-token native units on 64-token cache pages (`pages_per_unit = 4`):
+    //    2 vaulted units (8 pages) restored into 10 destination frames (2 extra frontier/output
+    //    pages!). Old formula `10 / 2 = 5` shifted unit 1 to frame 5 instead of frame 4!
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 256 << 10]));
+    let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut fences = FrameFenceTracker::new();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 256,
+        max_restore_units_per_step: 4,
+        max_evict_units_per_step: 4,
+    });
+
+    // Seal 2 complete 256-tok units (4x64-tok legs each) with unique byte patterns per 64-tok page!
+    let mut units = Vec::new();
+    for u in 0..2usize {
+        let leg_specs = [
+            tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+            tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+            tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+            tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+        ];
+        let src_frames: Vec<(u32, u64)> = (0..4).map(|k| ((u * 4 + k) as u32, 1)).collect();
+        for k in 0..4usize {
+            let page = u * 4 + k;
+            dev_mem.lock().unwrap()[page * 4096..(page + 1) * 4096].fill(0x40 + page as u8);
+        }
+        let mut stx = MigrationTx::reserve_store(
+            u as u64 + 1,
+            256,
+            256,
+            src_frames,
+            &leg_specs,
+            Vec::new(),
+            &mut vault,
+            &mut fences,
+        )
+        .unwrap();
+        let reqs: Vec<VaultStoreReq> = stx
+            .legs
+            .iter()
+            .enumerate()
+            .map(|(k, l)| VaultStoreReq {
+                vault_id: l.vault_id,
+                slot: l.slot,
+                generation: l.generation,
+                bank_ranges: vec![DeviceRange {
+                    addr: ((u * 4 + k) * 4096) as u64,
+                    bytes: 4096,
+                }],
+                producer_ready_token: 0,
+                device_id: 0,
+            })
+            .collect();
+        stx.submit_store(&reqs, &mut vault).unwrap();
+        stx.poll(&mut vault, &mut fences).unwrap();
+        assert!(stx.is_committed());
+        units.push(VaultedUnit {
+            logical_unit_idx: u,
+            native_unit_rows: 256,
+            tier: BackingTier::HostDdr5,
+            legs: stx
+                .legs
+                .iter()
+                .map(|l| VaultSlotBinding {
+                    vault_id: l.vault_id,
+                    owner_rank: l.owner_rank,
+                    format_tag: l.format_tag,
+                    slot: l.slot,
+                    generation: l.generation,
+                    subpage_rows: l.subpage_rows,
+                })
+                .collect(),
+        });
+    }
+
+    let snap_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        snapshot_id: 70,
+        kind: SnapshotKind::Turn,
+        last_use: 1,
+        tokens: seq_tokens(1, 512),
+        tier: BackingTier::HostDdr5,
+        units,
+        pinned_by_restore: false,
+    });
+
+    // Reserve with cache_page_rows = 64 -> pages_per_unit = 256 / 64 = 4!
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 1024).unwrap(), 64);
+    let lease = reserve.lease(512, 128, 1, 1024).unwrap();
+
+    // Insufficient destination frames (7 < 2 * 4 = 8) MUST be rejected before posting any fetch!
+    let too_few = coord
+        .admit_returning_restore(
+            &mut reserve,
+            cuteafd_engine::reserve::Room::uniform(12),
+            &[],
+            &lease,
+            None,
+            false,
+            700,
+            snap_id,
+            (10..17).map(|f| (f, 1)).collect(),
+        )
+        .unwrap_err();
+    assert!(matches!(too_few, KvPagingError::InvalidConfig(_)));
+    assert!(!coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+
+    // Allocate 10 destination frames (pages 10..20): 8 vaulted pages + 2 EXTRA frontier pages!
+    let dst_frames: Vec<(u32, u64)> = (10..20).map(|f| (f, 1)).collect();
+    // Sentinel-fill all 10 destination pages with 0xEE so we verify extra frontier pages stay untouched!
+    dev_mem.lock().unwrap()[10 * 4096..20 * 4096].fill(0xEE);
+
+    assert!(matches!(
+        coord
+            .admit_returning_restore(
+                &mut reserve,
+                cuteafd_engine::reserve::Room::uniform(12),
+                &[],
+                &lease,
+                None,
+                false,
+                701,
+                snap_id,
+                dst_frames,
+            )
+            .unwrap(),
+        RestoreAdmission::Admitted { .. }
+    ));
+
+    let mut observed_frame_slices: Vec<(usize, Vec<u32>)> = Vec::new();
+    let state = coord
+        .step_restore_nonblocking(701, &mut vault, |unit_idx, frames, legs| {
+            observed_frame_slices.push((unit_idx, frames.iter().map(|&(f, _)| f).collect()));
+            assert_eq!(frames.len(), 4, "each 256-tok unit must map to exactly 4 64-tok pages");
+            legs.iter()
+                .enumerate()
+                .map(|(k, l)| VaultFetchReq {
+                    vault_id: l.vault_id,
+                    slot: l.slot,
+                    generation: l.generation,
+                    dst_ranges: vec![(
+                        0,
+                        DeviceRange {
+                            addr: u64::from(frames[k].0) * 4096,
+                            bytes: 4096,
+                        },
+                    )],
+                    device_id: 0,
+                })
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(state, RestoreState::Ready);
+    assert_eq!(
+        observed_frame_slices,
+        vec![(0, vec![10, 11, 12, 13]), (1, vec![14, 15, 16, 17])]
+    );
+
+    let mem = dev_mem.lock().unwrap();
+    for logical_page in 0..8usize {
+        let dst = (10 + logical_page) * 4096;
+        assert!(
+            mem[dst..dst + 4096]
+                .iter()
+                .all(|&b| b == 0x40 + logical_page as u8),
+            "page {logical_page} must land at exact frame {} without shifting",
+            10 + logical_page
+        );
+    }
+    // Extra frontier pages 18 and 19 MUST remain completely untouched (0xEE)!
+    assert!(mem[18 * 4096..20 * 4096].iter().all(|&b| b == 0xEE));
+}
+
+
+#[test]
+fn restore_admission_rejects_duplicate_conversation_id_and_concurrent_snapshot_pin() {
+    let family = CpuTestFamily::new(64, 8);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault =
+        HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        ..Default::default()
+    });
+
+    for id in [1u64, 2] {
+        coord.record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: id,
+            kind: SnapshotKind::Turn,
+            last_use: id,
+            tokens: seq_tokens(id as u32 * 100, 64),
+            tier: BackingTier::HostDdr5,
+            units: vec![VaultedUnit {
+                logical_unit_idx: 0,
+                native_unit_rows: 64,
+                tier: BackingTier::HostDdr5,
+                legs: vec![VaultSlotBinding {
+                    vault_id: 0,
+                    owner_rank: 0,
+                    format_tag: 1,
+                    slot: id as u32 - 1,
+                    generation: 1,
+                    subpage_rows: 64,
+                }],
+            }],
+            pinned_by_restore: false,
+        });
+    }
+
+    let lease = reserve.lease(64, 64, 1, 512).unwrap();
+    let room = cache.target_room();
+    assert!(matches!(
+        coord
+            .admit_returning_restore(
+                &mut reserve,
+                room,
+                &[],
+                &lease,
+                None,
+                false,
+                501,
+                1,
+                vec![(0, 1)],
+            )
+            .unwrap(),
+        RestoreAdmission::Admitted { .. }
+    ));
+
+    // 1. Duplicate `conversation_id` (501) on a different snapshot (2): MUST be rejected BEFORE
+    //    touching `KvReserve` or setting pin on snapshot 2!
+    let waits_before = reserve.stats().admission_waits;
+    let dup_conv = coord
+        .admit_returning_restore(
+            &mut reserve,
+            room,
+            &[],
+            &lease,
+            None,
+            false,
+            501,
+            2,
+            vec![(1, 1)],
+        )
+        .unwrap_err();
+    assert!(matches!(dup_conv, KvPagingError::Rejected(_)));
+    assert_eq!(reserve.stats().admission_waits, waits_before);
+    assert!(!coord.vaulted_snapshots()[&2].pinned_by_restore);
+
+    // 2. Concurrent restore of the SAME `snapshot_id` (1) with a new conversation (502):
+    //    MUST be rejected BEFORE touching `KvReserve`!
+    let dup_snap = coord
+        .admit_returning_restore(
+            &mut reserve,
+            room,
+            &[],
+            &lease,
+            None,
+            false,
+            502,
+            1,
+            vec![(2, 1)],
+        )
+        .unwrap_err();
+    assert!(matches!(dup_snap, KvPagingError::Rejected(_)));
+    assert!(!coord.restoring_conversations().contains_key(&502));
+
+    // 3. Same checks enforced in `restore_then_fork_step` BEFORE touching `KvReserve` or `PrefixCache`!
+    let free_before = cache.pool().free();
+    let fork_dup_conv = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            501,
+            2,
+            64,
+            128,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_, _, _| Vec::new(),
+            4,
+        )
+        .unwrap_err();
+    assert!(matches!(fork_dup_conv, KvPagingError::Rejected(_)));
+    assert_eq!(cache.pool().free(), free_before);
+    assert!(!coord.vaulted_snapshots()[&2].pinned_by_restore);
+
+    let fork_dup_snap = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            503,
+            1,
+            64,
+            128,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_, _, _| Vec::new(),
+            4,
+        )
+        .unwrap_err();
+    assert!(matches!(fork_dup_snap, KvPagingError::Rejected(_)));
+    assert_eq!(cache.pool().free(), free_before);
+    assert!(!coord.restoring_conversations().contains_key(&503));
+}
+
+
+#[test]
+fn evict_two_inactive_snapshots_sharing_prefix_drops_older_cleanly_then_vaults_sole_owner() {
+    let family = CpuTestFamily::new(64, 6);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault =
+        HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 4,
+        max_evict_units_per_step: 4,
+    });
+
+    // S1: 128 tokens (2 pages), inactive.
+    let s1_tokens = seq_tokens(100, 128);
+    let p1 = cache
+        .admit(&family, &s1_tokens, 128, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert!(cache
+        .capture(&family, SnapshotKind::Prompt, &s1_tokens, &p1, After::default())
+        .unwrap());
+    cache.release(&family, &p1.pages).unwrap();
+
+    // S2: 192 tokens (3 pages), forked from S1 (shares pages [p0, p1] with S1!), also inactive.
+    let mut s2_tokens = s1_tokens.clone();
+    s2_tokens.extend_from_slice(&seq_tokens(500, 64));
+    let p2 = cache
+        .admit(&family, &s2_tokens, 192, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    assert_eq!(&p2.pages[..2], &p1.pages[..2], "S2 must share S1's prefix pages");
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &s2_tokens, &p2, After::default())
+        .unwrap());
+    cache.release(&family, &p2.pages).unwrap();
+
+    // Verify S1's pages have refcount 2 (shared between S1 and S2).
+    assert_eq!(cache.pool().refs(p1.pages[0]), 2);
+    assert_eq!(cache.pool().refs(p1.pages[1]), 2);
+    assert_eq!(cache.pool().refs(p2.pages[2]), 1);
+    assert_eq!(cache.pool().free(), 3);
+
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mk_reqs = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+
+    // 1. First eviction picks S1 (LRU): because S1's pages are shared with S2, MUST drop S1
+    //    cleanly with ZERO vault copies while keeping S2's 3 card pages intact!
+    let ev1 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(ev1, EvictOutcome::DroppedCleanly { .. }));
+    assert!(coord.vaulted_snapshots().is_empty(), "shared pages must NOT be duplicated in vault");
+    assert_eq!(vault.total_writes_submitted, 0);
+    assert_eq!(cache.pool().refs(p2.pages[0]), 1, "S2 still validly holds shared page 0");
+    assert_eq!(cache.pool().refs(p2.pages[1]), 1, "S2 still validly holds shared page 1");
+    assert_eq!(cache.pool().refs(p2.pages[2]), 1);
+    assert_eq!(cache.pool().free(), 3);
+
+    // 2. Second eviction picks S2: S2 is now SOLE owner of all 3 pages -> moves all 3 units
+    //    exclusively to vault and frees ALL 3 card pages!
+    let ev2 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_reqs, 8)
+        .unwrap();
+    assert!(matches!(ev2, EvictOutcome::MovedToVault { units_moved: 3, .. }));
+    assert_eq!(cache.pool().free(), 6, "all 3 card pages freed after sole owner vaulted");
+    let acc = coord.refresh_accounting(0).unwrap();
+    assert_eq!(acc.hot_card_units, 0);
+    assert_eq!(acc.exclusive_vault_units, 3);
+    assert_eq!(acc.total_unique_tokens, 192);
+}
+
+
+#[test]
+fn coordinator_with_spark_prefix_vault_and_remote_arena_engine_end_to_end() -> anyhow::Result<()> {
+    // Real end-to-end integration proving ZERO `&mut PrefixCache` borrow conflict when
+    // `KvTierCoordinator` operates directly on a `PrefixCache<RemoteArenaCopyEngine>` via
+    // `SparkPrefixVault`!
+    const DEV_BASE: u64 = 0x5500_0000;
+    let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let mut producer = ProducerReady::new(device)?;
+    producer.record(&stream)?;
+    let producers = [producer];
+
+    let latent_page = plain_page(64, 656); // 41,984 B
+    let index_page = plain_page(64, 132);  //  8,448 B
+    let latent_bytes = latent_page.page_bytes as usize;
+    let index_bytes = index_page.page_bytes as usize;
+    let page_stride = latent_bytes + index_bytes; // 50,432 B per card page
+
+    let dev_buf_bytes = (8 * page_stride).div_ceil(4096) * 4096;
+    let (mut engine, shared, failures) = make_mock_cluster_with_retained(
+        2,
+        16 << 20,
+        &[(DEV_BASE, dev_buf_bytes, 0, true)],
+        Vec::new(),
+        Vec::new(),
+        None,
+    )?;
+    engine.set_owner_landing_verified_for_test(true);
+    static PORT_SEQ: AtomicU64 = AtomicU64::new(100);
+    let nic = format!("test-spark-coord-e2e-{}", PORT_SEQ.fetch_add(1, Ordering::Relaxed));
+    for r in 0..2 {
+        engine.rank_engine_mut(r).backend_mut().set_rdma_port(&nic, 1);
+    }
+
+    let layouts = [
+        KvVaultLayout::new(4, 1, latent_page, 2)?,
+        KvVaultLayout::new(4, 1, index_page, 2)?,
+    ];
+    let mut registry = SparkVaultRegistry::reserve_on_engine(
+        &mut engine,
+        &layouts,
+        VaultLimits {
+            tickets: 4,
+            ops_per_ticket: 32,
+            timeout: Duration::from_secs(2),
+        },
+    )?;
+
+    // Place `RemoteArenaCopyEngine` INSIDE `PrefixCache` (zero SlabPool bytes, entries enabled).
+    let family = CpuTestFamily::new(64, 6);
+    let mut cache = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        Some((
+            cuteafd_hostcache::config::Config {
+                bytes: 0,
+                ..Default::default()
+            },
+            engine,
+        )),
+    )?;
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 384).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::Spark,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 4,
+        max_evict_units_per_step: 4,
+    });
+
+    // Capture a 2-unit (128-token) snapshot and write distinct device bytes per page!
+    let tokens = seq_tokens(777, 128);
+    let p = cache
+        .admit(&family, &tokens, 128, false, |pages| CpuPlacement { pages })?
+        .placement;
+    let p0_latent: Vec<u8> = (0..latent_bytes).map(|i| (i * 7 + 1) as u8).collect();
+    let p0_index: Vec<u8> = (0..index_bytes).map(|i| (i * 11 + 2) as u8).collect();
+    let p1_latent: Vec<u8> = (0..latent_bytes).map(|i| (i * 13 + 3) as u8).collect();
+    let p1_index: Vec<u8> = (0..index_bytes).map(|i| (i * 17 + 4) as u8).collect();
+    shared.write(0, p.pages[0] as usize * page_stride, &p0_latent);
+    shared.write(0, p.pages[0] as usize * page_stride + latent_bytes, &p0_index);
+    shared.write(0, p.pages[1] as usize * page_stride, &p1_latent);
+    shared.write(0, p.pages[1] as usize * page_stride + latent_bytes, &p1_index);
+    assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())?);
+    cache.release(&family, &p.pages)?;
+
+    // Construct borrow-split `SparkPrefixVault` (holds ZERO borrow of `cache`!) and run BOTH
+    // eviction AND `restore_then_fork_step` through `KvTierCoordinator`!
+    let mut spark_vault = SparkPrefixVault::new(&mut registry, &producers);
+    let leg_specs = [
+        tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+        tx::StoreLegSpec { vault_id: 1, owner_rank: 0, format_tag: 2, subpage_rows: 64 },
+    ];
+    let snap_id = match coord.evict_inactive_snapshot_to_vault(
+        &mut cache,
+        &family,
+        &mut spark_vault,
+        None,
+        &leg_specs,
+        |pages, legs| {
+            let base = DEV_BASE + (pages[0] as usize * page_stride) as u64;
+            vec![
+                VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange { addr: base, bytes: latent_bytes }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                },
+                VaultStoreReq {
+                    vault_id: legs[1].vault_id,
+                    slot: legs[1].slot,
+                    generation: legs[1].generation,
+                    bank_ranges: vec![DeviceRange {
+                        addr: base + latent_bytes as u64,
+                        bytes: index_bytes,
+                    }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                },
+            ]
+        },
+        64,
+    )? {
+        EvictOutcome::MovedToVault { snapshot_id, units_moved: 2, .. } => snapshot_id,
+        other => panic!("expected MovedToVault(2), got {other:?}"),
+    };
+    assert_eq!(cache.pool().free(), 6);
+    assert_eq!(spark_vault.registry().vault_free_slots(0)?, 2);
+    assert_eq!(spark_vault.registry().vault_free_slots(1)?, 2);
+
+    // Zero all device pages so restore must genuinely fetch from the `#1519` Spark vaults!
+    shared.write(0, 0, &vec![0u8; 6 * page_stride]);
+
+    let lease = reserve.lease(128, 64, 1, 384).unwrap();
+    let forked = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            888,
+            snap_id,
+            128,
+            192,
+            &mut spark_vault,
+            |pages| CpuPlacement { pages },
+            |_u, frames, legs| {
+                let base = DEV_BASE + (frames[0].0 as usize * page_stride) as u64;
+                vec![
+                    VaultFetchReq {
+                        vault_id: legs[0].vault_id,
+                        slot: legs[0].slot,
+                        generation: legs[0].generation,
+                        dst_ranges: vec![(0, DeviceRange { addr: base, bytes: latent_bytes })],
+                        device_id: 0,
+                    },
+                    VaultFetchReq {
+                        vault_id: legs[1].vault_id,
+                        slot: legs[1].slot,
+                        generation: legs[1].generation,
+                        dst_ranges: vec![(
+                            0,
+                            DeviceRange {
+                                addr: base + latent_bytes as u64,
+                                bytes: index_bytes,
+                            },
+                        )],
+                        device_id: 0,
+                    },
+                ]
+            },
+            64,
+        )?
+        .expect("Spark restore_then_fork_step must succeed");
+
+    assert_eq!(forked.len(), 3);
+    assert_eq!(spark_vault.registry().vault_free_slots(0)?, 4, "all Spark vault slots freed");
+    assert_eq!(spark_vault.registry().vault_free_slots(1)?, 4);
+    assert!(coord.vaulted_snapshots().is_empty());
+
+    let r0 = forked[0] as usize * page_stride;
+    let r1 = forked[1] as usize * page_stride;
+    assert_eq!(shared.read(0, r0, latent_bytes), p0_latent);
+    assert_eq!(shared.read(0, r0 + latent_bytes, index_bytes), p0_index);
+    assert_eq!(shared.read(0, r1, latent_bytes), p1_latent);
+    assert_eq!(shared.read(0, r1 + latent_bytes, index_bytes), p1_index);
+    cache.release(&family, &forked)?;
+    assert!(failures.lock().unwrap().is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn fork_step_rejects_stale_frontier_past_truncated_vaulted_prefix_and_accepts_truncated_frontier() {
+    let family = CpuTestFamily::new(64, 8).with_commit_point(150);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            min_tokens: 64,
+            mark_slots: 0,
+            keep_logits: false,
+        },
+        None,
+    )
+    .unwrap();
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        ..Default::default()
+    });
+
+    // Capture a 150-token snapshot (2 complete 64-tok units + 22-tok partial tail!).
+    let tokens_150 = seq_tokens(900, 150);
+    let p = cache
+        .admit(&family, &tokens_150, 192, false, |pages| CpuPlacement { pages })
+        .unwrap()
+        .placement;
+    {
+        let mut mem = dev_mem.lock().unwrap();
+        mem[p.pages[0] as usize * 4096..(p.pages[0] as usize + 1) * 4096].fill(0x31);
+        mem[p.pages[1] as usize * 4096..(p.pages[1] as usize + 1) * 4096].fill(0x32);
+    }
+    assert!(cache
+        .capture(&family, SnapshotKind::Turn, &tokens_150, &p, After::default())
+        .unwrap());
+    cache.release(&family, &p.pages).unwrap();
+
+    // Evict to vault: truncates partial tail from 150 -> 128 tokens (2 complete units)!
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let snap_id = match coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange {
+                        addr: u64::from(pages[0]) * 4096,
+                        bytes: 4096,
+                    }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            16,
+        )
+        .unwrap()
+    {
+        EvictOutcome::MovedToVault { snapshot_id, units_moved: 2, .. } => snapshot_id,
+        other => panic!("expected MovedToVault(2), got {other:?}"),
+    };
+    assert_eq!(coord.vaulted_snapshots()[&snap_id].tokens.len(), 128);
+    dev_mem.lock().unwrap()[..8 * 4096].fill(0);
+
+    // 1. Stale pre-truncation `frontier = 150 > 128` MUST be rejected fail-closed BEFORE touching
+    //    `KvReserve` or `PrefixCache` (never forking uninitialized tail rows 128..150!).
+    let lease = reserve.lease(128, 64, 1, 512).unwrap();
+    let stale_err = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            950,
+            snap_id,
+            150,
+            192,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_, _, _| Vec::new(),
+            8,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, KvPagingError::Rejected(_)),
+        "frontier past truncated vaulted prefix must fail closed, got {stale_err:?}"
+    );
+    assert_eq!(cache.pool().free(), 8);
+    assert!(!coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+
+    // 2. Consistent post-truncation `frontier = 128, end = 192` restores exact 128-tok prefix and
+    //    forks cleanly so tokens 128..150 are recomputed!
+    let forked = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            951,
+            snap_id,
+            128,
+            192,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_u, frames, legs| {
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    dst_ranges: vec![(
+                        0,
+                        DeviceRange {
+                            addr: u64::from(frames[0].0) * 4096,
+                            bytes: 4096,
+                        },
+                    )],
+                    device_id: 0,
+                }]
+            },
+            16,
+        )
+        .unwrap()
+        .expect("truncated frontier 128 must succeed");
+    assert_eq!(forked.len(), 3);
+    let mem = dev_mem.lock().unwrap();
+    assert!(mem[forked[0] as usize * 4096..(forked[0] as usize + 1) * 4096]
+        .iter()
+        .all(|&b| b == 0x31));
+    assert!(mem[forked[1] as usize * 4096..(forked[1] as usize + 1) * 4096]
+        .iter()
+        .all(|&b| b == 0x32));
+    cache.release(&family, &forked).unwrap();
+}
+
+
+/// Codex #49520 Blocker #2: pending stores queued into `pending_cleanup` hold explicit
+/// `PrefixCache` DMA page references so neither (a) forced cache pressure dropping/evicting
+/// snapshots nor (b) immediate full-vault retry can recycle source pages while store DMA is live
+/// (and non-quiescent failure permanently retains them unrecycled).
+#[test]
+fn pending_store_in_pending_cleanup_holds_dma_refs_against_cache_pressure_and_full_vault_retry() {
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mk_store = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+
+    // (a1) Forced cache pressure evicts snapshot while store is pending -> source page stays
+    //      pinned/non-recyclable until store reaches quiescent completion!
+    {
+        let family = CpuTestFamily::new(64, 3);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let layouts = [KvVaultLayout::new(2, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+
+        let tokens = seq_tokens(100, 64);
+        let p = cache
+            .admit(&family, &tokens, 64, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        let src_page = p.pages[0];
+        let src_gen = cache.pool().generation(src_page);
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+
+        vault.push_fault(HostVaultFault::DelayNextTicket { vault_id: 0, drives: 5 });
+        let ev = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
+        assert!(matches!(
+            ev,
+            EvictOutcome::RolledBack {
+                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+                ..
+            }
+        ));
+        assert_eq!(coord.pending_cleanup_held_pages(), vec![src_page]);
+        assert_eq!(cache.pool().refs(src_page), 2, "snapshot + pending store DMA ref");
+
+        // Force cache pressure: evict ALL snapshots via `clear` and try to allocate all 3 pages!
+        cache.clear(&family).unwrap();
+        assert_eq!(cache.retained_entry_count(), 0);
+        assert_eq!(
+            cache.pool().refs(src_page),
+            1,
+            "pending store DMA ref MUST keep source page allocated after snapshot eviction"
+        );
+        assert_eq!(cache.pool().generation(src_page), src_gen, "generation must not bump");
+        assert_eq!(cache.pool().free(), 2, "source page MUST NOT return to RefPagePool free list");
+        assert!(
+            cache.admit_cold(&family, 192, 192, |pages| CpuPlacement { pages }).is_err(),
+            "RefPagePool must not recycle source page while store DMA is live"
+        );
+
+        // Drain store to quiescent completion -> NOW source page is cleanly released!
+        for _ in 0..8 {
+            let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+            if rep.remaining == 0 {
+                assert_eq!(rep.drained_clean, 1);
+                assert_eq!(rep.released_pages, vec![src_page]);
+                break;
+            }
+        }
+        assert_eq!(cache.pool().refs(src_page), 0);
+        assert_eq!(cache.pool().free(), 3);
+        assert_ne!(cache.pool().generation(src_page), src_gen);
+    }
+
+    // (a2) Forced cache pressure + `Failed { quiescent: false }` -> source page stays
+    //      PERMANENTLY unrecycled (refcount >= 1 + quarantined in fences)!
+    {
+        let family = CpuTestFamily::new(64, 3);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let layouts = [KvVaultLayout::new(2, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::SparkRdma, &layouts).unwrap();
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::Spark,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+
+        let tokens = seq_tokens(200, 64);
+        let p = cache
+            .admit(&family, &tokens, 64, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        let src_page = p.pages[0];
+        let src_gen = u64::from(cache.pool().generation(src_page));
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+
+        vault.push_fault(HostVaultFault::FailNextTicket {
+            vault_id: 0,
+            after_drives: 4,
+            quiescent: false,
+            reason: "unproven store DMA failure".into(),
+        });
+        let ev = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
+        assert!(matches!(
+            ev,
+            EvictOutcome::RolledBack {
+                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+                ..
+            }
+        ));
+        cache.clear(&family).unwrap();
+        assert_eq!(cache.pool().refs(src_page), 1);
+
+        let mut final_rep = CleanupPollReport::default();
+        for _ in 0..8 {
+            final_rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+            if final_rep.remaining == 0 {
+                break;
+            }
+        }
+        assert_eq!(final_rep.quarantined, 1);
+        assert!(final_rep.released_pages.is_empty());
+        assert_eq!(
+            cache.pool().refs(src_page),
+            1,
+            "unproven store failure MUST permanently retain DMA ref so RefPagePool never recycles page"
+        );
+        assert_eq!(cache.pool().free(), 2);
+        assert!(coord.fences().is_quarantined(src_page, src_gen));
+    }
+
+    // (b) Immediate full-vault retry while a store is pending in `pending_cleanup`!
+    //     Use a 96-token snapshot (1 complete 64-tok unit on `src_page` + 32-tok partial tail on
+    //     `tail_page`) against a 1-slot vault so:
+    //     1. Unit 0 (`src_page`) parks in `pending_cleanup`, occupying the ONLY vault slot (`free=0`).
+    //     2. Immediate retry sees `tail_page` still snapshot-only, picks the snapshot, and drops
+    //        it cleanly (`DroppedCleanly` -> `cache.evict_snapshot`)!
+    //     3. `tail_page` (no DMA) frees cleanly, while `src_page` (LIVE STORE DMA!) STAYS PINNED
+    //        at `refs == 1` until `poll_cleanup` drains the store!
+    {
+        let family = CpuTestFamily::new(64, 4).with_commit_point(96);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let layouts = [KvVaultLayout::new(1, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+
+        let tokens = seq_tokens(300, 96);
+        let p = cache
+            .admit(&family, &tokens, 96, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        assert_eq!(p.pages.len(), 2);
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+        // Partial tail page was COW-copied into the snapshot; inspect the snapshot's actual pages!
+        let victim_pages = cache.freeing_victim_snapshot(None).unwrap().pages;
+        assert_eq!(victim_pages.len(), 2);
+        let src_page = victim_pages[0];
+        let tail_page = victim_pages[1];
+        let src_gen = cache.pool().generation(src_page);
+
+        vault.push_fault(HostVaultFault::DelayNextTicket { vault_id: 0, drives: 6 });
+        let ev1 = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
+        assert!(matches!(
+            ev1,
+            EvictOutcome::RolledBack {
+                outcome: CancelOutcome::PendingCleanup { remaining_txs: 1 },
+                ..
+            }
+        ));
+        assert_eq!(vault.vault_free_slots(0).unwrap(), 0, "vault is now full");
+        assert_eq!(cache.pool().refs(src_page), 2);
+        assert_eq!(cache.pool().refs(tail_page), 1);
+
+        // Immediate full-vault retry while unit 0's store is STILL pending!
+        let ev2 = coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 1)
+            .unwrap();
+        assert!(matches!(ev2, EvictOutcome::DroppedCleanly { .. }));
+        assert_eq!(cache.retained_entry_count(), 0);
+        assert_eq!(cache.pool().refs(tail_page), 0, "non-DMA tail page freed cleanly");
+        assert_eq!(
+            cache.pool().refs(src_page),
+            1,
+            "source page under live store DMA MUST NOT recycle during immediate full-vault retry!"
+        );
+        assert_eq!(cache.pool().generation(src_page), src_gen);
+        assert_eq!(cache.pool().free(), 3);
+
+        // Drain pending store -> `src_page` and vault slot both cleanly released!
+        for _ in 0..8 {
+            let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+            if rep.remaining == 0 {
+                assert_eq!(rep.drained_clean, 1);
+                assert_eq!(rep.released_pages, vec![src_page]);
+                break;
+            }
+        }
+        assert_eq!(cache.pool().refs(src_page), 0);
+        assert_eq!(cache.pool().free(), 4);
+        assert_eq!(vault.vault_free_slots(0).unwrap(), 1);
+    }
+}
+
+
+/// Codex #49517 Important: `restore_then_fork_step` properly accounts for `admit_cold`
+/// `card_pages` when `PrefixCache::fork_step` fails:
+/// (a) proven-safe out-of-room failure cleanly returns `card_pages` (zero capacity leak!),
+/// (b) failed-drain failure permanently retains/quarantines `card_pages` without releasing them!
+#[test]
+fn restore_then_fork_step_out_of_room_reclaims_pages_and_failed_drain_quarantines() {
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mk_store = |pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange { addr: u64::from(pages[0]) * 4096, bytes: 4096 }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+    let mk_fetch = |_u: usize, frames: &[(u32, u64)], legs: &[ComponentLeg]| {
+        vec![VaultFetchReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            dst_ranges: vec![(0, DeviceRange { addr: u64::from(frames[0].0) * 4096, bytes: 4096 })],
+            device_id: 0,
+        }]
+    };
+
+    // Case (a): Out-of-room `fork_step` failure cleanly returns original `admit_cold` pages!
+    {
+        let family = CpuTestFamily::new(64, 4);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+        let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+
+        let tokens = seq_tokens(100, 128); // 2 units
+        let p = cache.admit(&family, &tokens, 128, false, |pages| CpuPlacement { pages }).unwrap().placement;
+        assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+        let snap_id = match coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 8)
+            .unwrap()
+        {
+            EvictOutcome::MovedToVault { snapshot_id, units_moved: 2, .. } => snapshot_id,
+            other => panic!("expected MovedToVault(2), got {other:?}"),
+        };
+        assert_eq!(cache.pool().free(), 4);
+
+        // Lease covers 128 tokens (2 pages) so `reserve.admit` succeeds; `admit_cold` takes 2
+        // pages (leaving 2 free); then `fork_step(128 -> 320)` needs 3 fresh pages -> PoolExhausted!
+        let lease = reserve.lease(128, 64, 1, 512).unwrap();
+        let err = coord
+            .restore_then_fork_step(
+                &mut cache,
+                &family,
+                &mut reserve,
+                &[],
+                &lease,
+                false,
+                601,
+                snap_id,
+                128,
+                320,
+                &mut vault,
+                |pages| CpuPlacement { pages },
+                mk_fetch,
+                8,
+            )
+            .unwrap_err();
+        assert!(matches!(err, KvPagingError::Prefix(_)), "expected Prefix error, got {err:?}");
+        assert_eq!(
+            cache.pool().free(),
+            4,
+            "out-of-room fork_step failure MUST return all admit_cold card_pages (zero capacity leak!)"
+        );
+        assert_eq!(coord.fences().quarantined_frame_count(), 0);
+        assert_eq!(coord.pending_cleanup_count(), 0);
+        assert!(coord.restoring_conversations().is_empty());
+    }
+
+    // Case (b): Failed-drain `fork_step` failure permanently retains/quarantines original
+    // `admit_cold` pages without returning them to `PrefixCache`!
+    {
+        let family = CpuTestFamily::new(64, 8);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+        let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+
+        let tokens = seq_tokens(200, 128); // 2 units
+        let p = cache.admit(&family, &tokens, 128, false, |pages| CpuPlacement { pages }).unwrap().placement;
+        assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+        let snap_id = match coord
+            .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut vault, None, &leg_specs, mk_store, 8)
+            .unwrap()
+        {
+            EvictOutcome::MovedToVault { snapshot_id, units_moved: 2, .. } => snapshot_id,
+            other => panic!("expected MovedToVault(2), got {other:?}"),
+        };
+        assert_eq!(cache.pool().free(), 8);
+
+        // Fail `family.drain()` during partial-tail `fork_step(96 -> 128)` (enqueues TailCopy
+        // reading `card_pages[1]` and then fails drain -> PrefixError::Drain!).
+        family.fail_drain.set(true);
+        let mut captured_frames = Vec::new();
+        let lease = reserve.lease(128, 64, 1, 512).unwrap();
+        let err = coord
+            .restore_then_fork_step(
+                &mut cache,
+                &family,
+                &mut reserve,
+                &[],
+                &lease,
+                false,
+                602,
+                snap_id,
+                96,
+                128,
+                &mut vault,
+                |pages| CpuPlacement { pages },
+                |_u, frames, legs| {
+                    captured_frames.extend_from_slice(frames);
+                    vec![VaultFetchReq {
+                        vault_id: legs[0].vault_id,
+                        slot: legs[0].slot,
+                        generation: legs[0].generation,
+                        dst_ranges: vec![(0, DeviceRange { addr: u64::from(frames[0].0) * 4096, bytes: 4096 })],
+                        device_id: 0,
+                    }]
+                },
+                8,
+            )
+            .unwrap_err();
+        assert!(matches!(err, KvPagingError::Prefix(_)), "expected Prefix drain error, got {err:?}");
+        assert_eq!(cache.stats().quarantined, 1);
+        assert_eq!(captured_frames.len(), 2);
+        // BOTH original `admit_cold` source pages MUST remain permanently quarantined and unreleased!
+        for &(page, gen) in &captured_frames {
+            assert!(
+                coord.fences().is_quarantined(page, gen),
+                "source page ({page}, {gen}) must be permanently quarantined on failed fork_step drain"
+            );
+            assert!(
+                cache.pool().refs(page) >= 1,
+                "source page {page} must NEVER be released to PrefixCache after unproven fork_step drain"
+            );
+        }
+        // 2 original `admit_cold` pages + 1 quarantined COW tail page = 3 pages held (5 free of 8).
+        assert_eq!(cache.pool().free(), 5);
+    }
+}
+
+
+/// Codex #49522 Blocker #3: cancelling/timing out conversation `901` into `pending_cleanup`
+/// removes it from runnable `restoring` so BOTH `step_restore_nonblocking(901)` AND a second
+/// `cancel_restore*(901)` fail closed before drain!
+#[test]
+fn parked_cancelled_restore_rejects_restep_and_duplicate_cancel_before_drain() {
+    let family = CpuTestFamily::new(64, 6);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig { entries: 8, min_tokens: 64, mark_slots: 0, keep_logits: false },
+        None,
+    )
+    .unwrap();
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 << 10]));
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem))).unwrap();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 384).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 1,
+        max_evict_units_per_step: 4,
+    });
+
+    let tokens = seq_tokens(400, 64);
+    let p = cache.admit(&family, &tokens, 64, false, |pages| CpuPlacement { pages }).unwrap().placement;
+    assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default()).unwrap());
+    cache.release(&family, &p.pages).unwrap();
+
+    let leg_specs = [tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 }];
+    let snap_id = match coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange { addr: u64::from(pages[0]) * 4096, bytes: 4096 }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            8,
+        )
+        .unwrap()
+    {
+        EvictOutcome::MovedToVault { snapshot_id, .. } => snapshot_id,
+        other => panic!("expected MovedToVault, got {other:?}"),
+    };
+
+    // Timeout conversation 901 into `pending_cleanup`.
+    vault.push_fault(HostVaultFault::DelayNextTicket { vault_id: 0, drives: 5 });
+    let lease = reserve.lease(64, 64, 1, 384).unwrap();
+    let err = coord
+        .restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            901,
+            snap_id,
+            64,
+            128,
+            &mut vault,
+            |pages| CpuPlacement { pages },
+            |_u, frames, legs| {
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    dst_ranges: vec![(0, DeviceRange { addr: u64::from(frames[0].0) * 4096, bytes: 4096 })],
+                    device_id: 0,
+                }]
+            },
+            1,
+        )
+        .unwrap_err();
+    assert!(matches!(err, KvPagingError::Transport { quiescent: false, .. }));
+    assert_eq!(coord.pending_cleanup_count(), 1);
+    assert!(!coord.restoring_conversations().contains_key(&901));
+    let reads_before = vault.total_reads_submitted;
+    assert_eq!(reads_before, 1);
+
+    // Before drain: BOTH `step_restore_nonblocking(901)` AND repeated `cancel_restore*(901)`
+    // MUST fail closed with `KvPagingError::Rejected` and post ZERO extra fetches!
+    assert!(matches!(
+        coord.step_restore_nonblocking(901, &mut vault, |_u, frames, legs| {
+            vec![VaultFetchReq {
+                vault_id: legs[0].vault_id,
+                slot: legs[0].slot,
+                generation: legs[0].generation,
+                dst_ranges: vec![(0, DeviceRange { addr: u64::from(frames[0].0) * 4096, bytes: 4096 })],
+                device_id: 0,
+            }]
+        }),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert!(matches!(
+        coord.cancel_restore_detached(901, &mut vault, 4),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert!(matches!(
+        coord.cancel_restore_with_cache(901, &mut cache, &family, Vec::new(), &mut vault, 4),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert_eq!(vault.total_reads_submitted, reads_before, "zero resubmitted fetches while parked");
+    assert_eq!(cache.pool().free(), 5, "destination page remains pinned until cleanup drains");
+    assert!(coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+
+    // Drain cleanly via `poll_cleanup` -> releases page & unpins snapshot!
+    for _ in 0..8 {
+        let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+        if rep.remaining == 0 {
+            assert_eq!(rep.drained_clean, 1);
+            assert_eq!(rep.released_pages.len(), 1);
+            break;
+        }
+    }
+    assert_eq!(cache.pool().free(), 6);
+    assert!(!coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+}
+
+
+/// Codex #49522 Important #4: passing a mismatched-tier vault to evict/cancel/restore/step MUST
+/// fail closed UP FRONT with zero state mutation and zero wrong-tier slot release!
+#[test]
+fn mismatched_tier_vault_rejected_upfront_without_state_mutation_or_slot_release() {
+    let family = CpuTestFamily::new(64, 8);
+    let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig { entries: 8, min_tokens: 64, mark_slots: 0, keep_logits: false },
+        None,
+    )
+    .unwrap();
+    let layouts = [KvVaultLayout::new(6, 1, plain_page(64, 64), 1).unwrap()];
+    let mut host_vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut spark_vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::SparkRdma, &layouts).unwrap();
+    // Reserve slot (0, gen=1) on `spark_vault` to verify ZERO wrong-tier slot release!
+    let (sp_slot, sp_gen) = spark_vault.reserve_slot(0).unwrap();
+    assert_eq!((sp_slot, sp_gen), (0, 1));
+    assert_eq!(spark_vault.vault_free_slots(0).unwrap(), 5);
+
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 1,
+        max_evict_units_per_step: 1,
+    });
+    let leg_specs = [tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 }];
+    let mk_store = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+
+    // 1. Start a 2-unit eviction on `host_vault` (1 of 2 units moved -> ActiveEviction on HostDdr5).
+    let tokens = seq_tokens(100, 128);
+    let p = cache.admit(&family, &tokens, 128, false, |pages| CpuPlacement { pages }).unwrap().placement;
+    assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default()).unwrap());
+    cache.release(&family, &p.pages).unwrap();
+    let ev1 = coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut host_vault, None, &leg_specs, mk_store, 8)
+        .unwrap();
+    assert!(matches!(ev1, EvictOutcome::InProgress { units_moved_total: 1, total_units: 2, .. }));
+    assert_eq!(host_vault.vault_free_slots(0).unwrap(), 5);
+
+    // Passing `spark_vault` to `evict_inactive_snapshot_to_vault` OR `cancel_active_eviction` MUST
+    // fail closed UP FRONT without mutating `active_eviction` or releasing `spark_vault`'s slot 0!
+    assert!(matches!(
+        coord.evict_inactive_snapshot_to_vault(&mut cache, &family, &mut spark_vault, None, &leg_specs, mk_store, 8),
+        Err(KvPagingError::InvalidConfig(_))
+    ));
+    assert!(coord.active_eviction().is_some(), "active_eviction must stay intact on tier mismatch");
+    assert_eq!(spark_vault.vault_free_slots(0).unwrap(), 5, "zero wrong-tier slot release");
+
+    assert!(matches!(
+        coord.cancel_active_eviction(&mut spark_vault, 4),
+        Err(KvPagingError::InvalidConfig(_))
+    ));
+    assert!(coord.active_eviction().is_some());
+    assert_eq!(spark_vault.vault_free_slots(0).unwrap(), 5);
+
+    // Finish eviction on matching `host_vault` -> succeeds!
+    let snap_id = match coord
+        .evict_inactive_snapshot_to_vault(&mut cache, &family, &mut host_vault, None, &leg_specs, mk_store, 8)
+        .unwrap()
+    {
+        EvictOutcome::MovedToVault { snapshot_id, units_moved: 2, .. } => snapshot_id,
+        other => panic!("expected MovedToVault(2), got {other:?}"),
+    };
+    assert_eq!(host_vault.vault_free_slots(0).unwrap(), 4);
+
+    // 2. Passing `spark_vault` to `restore_then_fork_step` for a HostDdr5 snapshot MUST fail UP FRONT
+    //    with zero KvReserve/PrefixCache mutation and without pinning snapshot!
+    let lease = reserve.lease(128, 64, 1, 512).unwrap();
+    let free_before = cache.pool().free();
+    assert!(matches!(
+        coord.restore_then_fork_step(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            false,
+            801,
+            snap_id,
+            128,
+            192,
+            &mut spark_vault,
+            |pages| CpuPlacement { pages },
+            |_, _, _| Vec::new(),
+            8,
+        ),
+        Err(KvPagingError::InvalidConfig(_))
+    ));
+    assert_eq!(cache.pool().free(), free_before);
+    assert!(!coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+    assert_eq!(spark_vault.vault_free_slots(0).unwrap(), 5);
+
+    // 3. Admit restore on HostDdr5, then pass `spark_vault` to `step_restore_nonblocking` AND
+    //    `cancel_restore_detached` -> BOTH MUST fail closed with zero state mutation!
+    assert!(matches!(
+        coord
+            .admit_returning_restore(
+                &mut reserve,
+                cache.target_room(),
+                &[],
+                &lease,
+                None,
+                false,
+                802,
+                snap_id,
+                vec![(0, 1), (1, 1)],
+            )
+            .unwrap(),
+        RestoreAdmission::Admitted { .. }
+    ));
+    assert!(matches!(
+        coord.step_restore_nonblocking(802, &mut spark_vault, |_, _, _| Vec::new()),
+        Err(KvPagingError::InvalidConfig(_))
+    ));
+    assert_eq!(coord.restoring_conversations()[&802].restored_units, 0);
+    assert_eq!(spark_vault.vault_free_slots(0).unwrap(), 5);
+
+    assert!(matches!(
+        coord.cancel_restore_detached(802, &mut spark_vault, 4),
+        Err(KvPagingError::InvalidConfig(_))
+    ));
+    assert!(coord.restoring_conversations().contains_key(&802));
+    assert!(coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+    assert_eq!(spark_vault.vault_free_slots(0).unwrap(), 5);
+
+    // Cancel cleanly on matching `host_vault` -> succeeds!
+    assert_eq!(
+        coord.cancel_restore_detached(802, &mut host_vault, 4).unwrap(),
+        CancelOutcome::DrainedClean
+    );
+    assert!(!coord.vaulted_snapshots()[&snap_id].pinned_by_restore);
+    assert_eq!(spark_vault.vault_free_slots(0).unwrap(), 5);
+}
+
+
+/// Codex #49522 Important #5: when `PrefixCache::evict_snapshot` fails with `EvictDecision::Held`
+/// right before final eviction commit, NO vaulted binding may be published and ALL staged vault
+/// slots MUST be cleanly reclaimed!
+#[test]
+fn evict_snapshot_held_failure_publishes_no_vault_binding_and_reclaims_staged_slots() {
+    struct HeldBarrierCopy(StubCopyEngine);
+    impl PinnedMemory for HeldBarrierCopy {
+        fn allocate_chunk(&mut self, bytes: usize) -> anyhow::Result<HostChunk> {
+            self.0.allocate_chunk(bytes)
+        }
+        fn release_chunk(&mut self, chunk: HostChunk) -> anyhow::Result<()> {
+            self.0.release_chunk(chunk)
+        }
+    }
+    impl CopyEngine for HeldBarrierCopy {
+        fn d2h(&mut self, stream: Stream, src: DeviceRange, dst: HostRange) -> anyhow::Result<()> {
+            self.0.d2h(stream, src, dst)
+        }
+        fn h2d(&mut self, stream: Stream, src: HostRange, dst: DeviceRange) -> anyhow::Result<()> {
+            self.0.h2d(stream, src, dst)
+        }
+        fn record(&mut self, stream: Stream) -> anyhow::Result<Event> {
+            self.0.record(stream)
+        }
+        fn completed(&mut self, _event: Event) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn wait(&mut self, _event: Event, _budget_ns: u64) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+        fn release_barrier(&mut self, stream: Stream) -> anyhow::Result<()> {
+            if stream == Stream::Store {
+                anyhow::bail!("injected held store release barrier");
+            }
+            self.0.release_barrier(stream)
+        }
+        fn now_ns(&self) -> u64 {
+            self.0.now_ns()
+        }
+    }
+
+    let family = CpuTestFamily::new(64, 6);
+    let host_cfg = cuteafd_hostcache::config::Config {
+        bytes: 1 << 20,
+        chunk_bytes: 1 << 16,
+        min_tokens: 1,
+        ..Default::default()
+    };
+    let copy_engine = HeldBarrierCopy(StubCopyEngine::new(Default::default(), 1 << 20, 1 << 20));
+    let mut cache = PrefixCache::new(
+        family.layout(),
+        PrefixConfig { entries: 8, min_tokens: 64, mark_slots: 0, keep_logits: false },
+        Some((host_cfg, copy_engine)),
+    )
+    .unwrap();
+
+    let layouts = [KvVaultLayout::new(4, 1, plain_page(64, 64), 1).unwrap()];
+    let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 4,
+        max_evict_units_per_step: 4,
+    });
+
+    // Capture a 2-unit (128-token) snapshot: `HostCache` issues a pending store ticket that will
+    // return `EvictDecision::Held` when `cache.evict_snapshot` runs!
+    let tokens = seq_tokens(700, 128);
+    let p = cache.admit(&family, &tokens, 128, false, |pages| CpuPlacement { pages }).unwrap().placement;
+    assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default()).unwrap());
+    cache.release(&family, &p.pages).unwrap();
+    assert_eq!(cache.retained_entry_count(), 1);
+    assert_eq!(
+        cache.stats().host.unwrap().stores_issued,
+        1,
+        "HostCache must hold an in-flight store ticket so evict_snapshot hits EvictDecision::Held"
+    );
+    assert_eq!(vault.vault_free_slots(0).unwrap(), 4);
+
+    let leg_specs = [tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 }];
+    let err = coord
+        .evict_inactive_snapshot_to_vault(
+            &mut cache,
+            &family,
+            &mut vault,
+            None,
+            &leg_specs,
+            |_pages, legs| {
+                vec![VaultStoreReq {
+                    vault_id: legs[0].vault_id,
+                    slot: legs[0].slot,
+                    generation: legs[0].generation,
+                    bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+                    producer_ready_token: 0,
+                    device_id: 0,
+                }]
+            },
+            8,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, KvPagingError::Prefix(msg) if msg.contains("did not drain")),
+        "expected Held eviction failure from PrefixCache, got {err:?}"
+    );
+    assert!(
+        coord.vaulted_snapshots().is_empty(),
+        "NO vaulted snapshot binding may be published when evict_snapshot fails with Held"
+    );
+    assert_eq!(
+        vault.vault_free_slots(0).unwrap(),
+        4,
+        "ALL staged vault slots must be cleanly reclaimed when evict_snapshot fails"
+    );
+    assert_eq!(
+        cache.retained_entry_count(),
+        1,
+        "card snapshot must remain safely retained (strict single-copy invariant)"
+    );
+}
+
+
+/// Codex #5260 Important #3: when `PrefixCache::release` / `release_dma_pages` fails a dirty
+/// `family.drain()` before decrementing pool refs:
+/// 1. `poll_cleanup` with TWO ready cleanup batches MUST NOT drop the failed batch OR the second
+///    ready batch; once drain recovers, BOTH drain cleanly with zero leaked refs or pins!
+/// 2. Explicit quarantine (`quarantine_pending_cleanup`) when drain never recovers permanently
+///    quarantines held frames without returning pages to `PrefixCache`, and reclaims quiescent
+///    staged vault slots!
+/// 3. Eviction unit completion hitting a failing dirty `release_dma_pages` MUST NOT leak prior OR
+///    current staged vault slots OR unreleased DMA page refs!
+#[test]
+fn failed_dirty_family_drain_preserves_cleanup_batches_and_reclaims_eviction_staged_slots() {
+    let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mk_store = |_pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+
+    // --- Part 1: Two ready cleanup batches hitting a failing dirty family drain, then recovery ---
+    {
+        let family = CpuTestFamily::new(64, 10);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 8, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let mut vault =
+            HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            max_restore_units_per_step: 4,
+            max_evict_units_per_step: 4,
+        });
+
+        // Vault two independent 1-unit snapshots `snap_a` and `snap_b`.
+        let mut snap_ids = Vec::new();
+        for base in [100u32, 200u32] {
+            let tok = seq_tokens(base, 64);
+            let p = cache
+                .admit(&family, &tok, 64, false, |pages| CpuPlacement { pages })
+                .unwrap()
+                .placement;
+            assert!(cache
+                .capture(&family, SnapshotKind::Turn, &tok, &p, After::default())
+                .unwrap());
+            cache.release(&family, &p.pages).unwrap();
+            match coord
+                .evict_inactive_snapshot_to_vault(
+                    &mut cache,
+                    &family,
+                    &mut vault,
+                    None,
+                    &leg_specs,
+                    mk_store,
+                    8,
+                )
+                .unwrap()
+            {
+                EvictOutcome::MovedToVault { snapshot_id, .. } => snap_ids.push(snapshot_id),
+                other => panic!("expected MovedToVault, got {other:?}"),
+            }
+        }
+        let (snap_a, snap_b) = (snap_ids[0], snap_ids[1]);
+        assert_eq!(vault.vault_free_slots(0).unwrap(), 6);
+
+        // Allocate two destination pages `p_a` and `p_b`, admit restores for `conv 1` and `conv 2`,
+        // pin GPU consumer events so cancellation parks BOTH batches into `pending_cleanup`!
+        let adm_a = cache
+            .admit_cold(&family, 64, 64, |pages| CpuPlacement { pages })
+            .unwrap();
+        let adm_b = cache
+            .admit_cold(&family, 64, 64, |pages| CpuPlacement { pages })
+            .unwrap();
+        let p_a = adm_a.placement.pages[0];
+        let p_b = adm_b.placement.pages[0];
+        let g_a = u64::from(cache.pool().generation(p_a));
+        let g_b = u64::from(cache.pool().generation(p_b));
+
+        let lease = reserve.lease(64, 64, 1, 512).unwrap();
+        assert!(matches!(
+            coord
+                .admit_returning_restore(
+                    &mut reserve,
+                    cache.target_room(),
+                    &[],
+                    &lease,
+                    None,
+                    false,
+                    1,
+                    snap_a,
+                    vec![(p_a, g_a)],
+                )
+                .unwrap(),
+            RestoreAdmission::Admitted { .. }
+        ));
+        assert!(matches!(
+            coord
+                .admit_returning_restore(
+                    &mut reserve,
+                    cache.target_room(),
+                    &[],
+                    &lease,
+                    None,
+                    false,
+                    2,
+                    snap_b,
+                    vec![(p_b, g_b)],
+                )
+                .unwrap(),
+            RestoreAdmission::Admitted { .. }
+        ));
+
+        let ev_a = ConsumerEventId(11);
+        let ev_b = ConsumerEventId(12);
+        coord
+            .fences_mut()
+            .pin_step(FramePinSet {
+                step_id: 1,
+                lane: 0,
+                frames: vec![(p_a, g_a)],
+                consumer_event: ev_a,
+            })
+            .unwrap();
+        coord
+            .fences_mut()
+            .pin_step(FramePinSet {
+                step_id: 2,
+                lane: 0,
+                frames: vec![(p_b, g_b)],
+                consumer_event: ev_b,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            coord
+                .cancel_restore_with_cache(1, &mut cache, &family, vec![p_a], &mut vault, 4)
+                .unwrap(),
+            CancelOutcome::PendingCleanup { remaining_txs: 1 }
+        ));
+        assert!(matches!(
+            coord
+                .cancel_restore_with_cache(2, &mut cache, &family, vec![p_b], &mut vault, 4)
+                .unwrap(),
+            CancelOutcome::PendingCleanup { remaining_txs: 2 }
+        ));
+        assert_eq!(coord.pending_cleanup_count(), 2);
+
+        // Retire BOTH GPU consumer fences so BOTH cleanup batches are now READY to release!
+        coord.fences_mut().retire_consumer_event(ev_a);
+        coord.fences_mut().retire_consumer_event(ev_b);
+
+        // Make `cache` dirty (via `capture` without `release`) and inject failing `family.drain`!
+        let dirty_tok = seq_tokens(300, 64);
+        let dirty_p = cache
+            .admit(&family, &dirty_tok, 64, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        assert!(cache
+            .capture(&family, SnapshotKind::Turn, &dirty_tok, &dirty_p, After::default())
+            .unwrap());
+        family.fail_drain.set(true);
+
+        let err = coord
+            .poll_cleanup(&mut cache, &family, &mut vault)
+            .unwrap_err();
+        assert!(matches!(err, KvPagingError::Prefix(_)));
+
+        // BOTH the failed first batch AND the unvisited second batch MUST remain in `pending_cleanup`!
+        assert_eq!(
+            coord.pending_cleanup_count(),
+            2,
+            "failed release must NOT drop the failed batch or any remaining ready batch"
+        );
+        let held = coord.pending_cleanup_held_pages();
+        assert!(held.contains(&p_a), "first batch page must remain owned in pending_cleanup");
+        assert!(held.contains(&p_b), "second batch page must remain owned in pending_cleanup");
+        assert!(coord.vaulted_snapshots()[&snap_a].pinned_by_restore);
+        assert!(coord.vaulted_snapshots()[&snap_b].pinned_by_restore);
+        assert_eq!(cache.pool().refs(p_a), 1);
+        assert_eq!(cache.pool().refs(p_b), 1);
+
+        // Recover `family.drain`: BOTH batches drain cleanly with zero leaked refs or pins!
+        family.fail_drain.set(false);
+        let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+        assert_eq!(rep.drained_clean, 2);
+        assert_eq!(rep.remaining, 0);
+        assert!(rep.released_pages.contains(&p_a));
+        assert!(rep.released_pages.contains(&p_b));
+        assert_eq!(coord.pending_cleanup_count(), 0);
+        assert!(!coord.vaulted_snapshots()[&snap_a].pinned_by_restore);
+        assert!(!coord.vaulted_snapshots()[&snap_b].pinned_by_restore);
+        assert_eq!(cache.pool().refs(p_a), 0, "first batch page cleanly released");
+        assert_eq!(cache.pool().refs(p_b), 0, "second batch page cleanly released");
+
+        // Clean up unrelated request page.
+        cache.release(&family, &dirty_p.pages).unwrap();
+    }
+
+    // --- Part 2: Explicit quarantine when failing dirty family drain never recovers ---
+    {
+        let family = CpuTestFamily::new(64, 10);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 8, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let mut vault =
+            HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            max_restore_units_per_step: 4,
+            max_evict_units_per_step: 4,
+        });
+
+        let mut snap_ids = Vec::new();
+        for base in [400u32, 500u32] {
+            let tok = seq_tokens(base, 64);
+            let p = cache
+                .admit(&family, &tok, 64, false, |pages| CpuPlacement { pages })
+                .unwrap()
+                .placement;
+            assert!(cache
+                .capture(&family, SnapshotKind::Turn, &tok, &p, After::default())
+                .unwrap());
+            cache.release(&family, &p.pages).unwrap();
+            match coord
+                .evict_inactive_snapshot_to_vault(
+                    &mut cache,
+                    &family,
+                    &mut vault,
+                    None,
+                    &leg_specs,
+                    mk_store,
+                    8,
+                )
+                .unwrap()
+            {
+                EvictOutcome::MovedToVault { snapshot_id, .. } => snap_ids.push(snapshot_id),
+                other => panic!("expected MovedToVault, got {other:?}"),
+            }
+        }
+        assert_eq!(vault.vault_free_slots(0).unwrap(), 6);
+
+        let adm_a = cache
+            .admit_cold(&family, 64, 64, |pages| CpuPlacement { pages })
+            .unwrap();
+        let adm_b = cache
+            .admit_cold(&family, 64, 64, |pages| CpuPlacement { pages })
+            .unwrap();
+        let (p_a, p_b) = (adm_a.placement.pages[0], adm_b.placement.pages[0]);
+        let (g_a, g_b) = (
+            u64::from(cache.pool().generation(p_a)),
+            u64::from(cache.pool().generation(p_b)),
+        );
+        let lease = reserve.lease(64, 64, 1, 512).unwrap();
+        coord
+            .admit_returning_restore(
+                &mut reserve,
+                cache.target_room(),
+                &[],
+                &lease,
+                None,
+                false,
+                10,
+                snap_ids[0],
+                vec![(p_a, g_a)],
+            )
+            .unwrap();
+        coord
+            .admit_returning_restore(
+                &mut reserve,
+                cache.target_room(),
+                &[],
+                &lease,
+                None,
+                false,
+                11,
+                snap_ids[1],
+                vec![(p_b, g_b)],
+            )
+            .unwrap();
+
+        // Make `cache` dirty & break `family.drain` BEFORE cancelling -> even direct
+        // `cancel_restore_with_cache` parks ownership instead of dropping pages!
+        let dirty_tok = seq_tokens(600, 64);
+        let dirty_p = cache
+            .admit(&family, &dirty_tok, 64, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        assert!(cache
+            .capture(&family, SnapshotKind::Turn, &dirty_tok, &dirty_p, After::default())
+            .unwrap());
+        family.fail_drain.set(true);
+
+        assert!(matches!(
+            coord.cancel_restore_with_cache(10, &mut cache, &family, vec![p_a], &mut vault, 4),
+            Err(KvPagingError::Prefix(_))
+        ));
+        assert!(matches!(
+            coord.cancel_restore_with_cache(11, &mut cache, &family, vec![p_b], &mut vault, 4),
+            Err(KvPagingError::Prefix(_))
+        ));
+        assert_eq!(coord.pending_cleanup_count(), 2);
+
+        // Drain never recovers: explicit quarantine permanently quarantines both frames, keeps
+        // their `PrefixCache` refs unreturned, and reclaims all quiescent staged vault slots!
+        let qrep = coord.quarantine_pending_cleanup(&mut vault);
+        assert_eq!(qrep.quarantined, 2);
+        assert_eq!(qrep.remaining, 0);
+        assert!(coord.fences().is_quarantined(p_a, g_a));
+        assert!(coord.fences().is_quarantined(p_b, g_b));
+        assert_eq!(cache.pool().refs(p_a), 1, "quarantined page must NEVER return to PrefixCache");
+        assert_eq!(cache.pool().refs(p_b), 1, "quarantined page must NEVER return to PrefixCache");
+        assert_eq!(
+            vault.vault_free_slots(0).unwrap(),
+            8,
+            "quiescent staged vault slots MUST be reclaimed on explicit quarantine"
+        );
+        assert!(coord.vaulted_snapshots().is_empty());
+    }
+
+    // --- Part 3: Multi-unit eviction unit completion hitting failing dirty `release_dma_pages` ---
+    {
+        let family = CpuTestFamily::new(64, 8);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 8, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let mut vault =
+            HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts).unwrap();
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            max_restore_units_per_step: 4,
+            max_evict_units_per_step: 1,
+        });
+
+        // Capture a 2-unit (128-token) snapshot and release its live refs so it is evictable.
+        let tok2 = seq_tokens(800, 128);
+        let p2 = cache
+            .admit(&family, &tok2, 128, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        assert!(cache
+            .capture(&family, SnapshotKind::Turn, &tok2, &p2, After::default())
+            .unwrap());
+        cache.release(&family, &p2.pages).unwrap();
+        let unit1_page = p2.pages[1];
+
+        // Step 1: move unit 0 cleanly -> 1 staged vault slot held on `active_eviction`.
+        let step1 = coord
+            .evict_inactive_snapshot_to_vault(
+                &mut cache,
+                &family,
+                &mut vault,
+                None,
+                &leg_specs,
+                mk_store,
+                8,
+            )
+            .unwrap();
+        assert!(matches!(
+            step1,
+            EvictOutcome::InProgress {
+                units_moved_total: 1,
+                total_units: 2,
+                ..
+            }
+        ));
+        assert_eq!(vault.vault_free_slots(0).unwrap(), 7);
+
+        // Between step 1 and step 2, an unrelated live request captures (setting `cache.dirty`)
+        // and `family.drain()` begins failing!
+        let live_tok = seq_tokens(900, 64);
+        let live_p = cache
+            .admit(&family, &live_tok, 64, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        assert!(cache
+            .capture(&family, SnapshotKind::Turn, &live_tok, &live_p, After::default())
+            .unwrap());
+        family.fail_drain.set(true);
+
+        // Step 2: unit 1 commits to vault, then `release_dma_pages` hits failing dirty drain!
+        // MUST reclaim BOTH prior unit 0 AND current unit 1 staged vault slots AND retain unit 1's
+        // unreleased DMA page in `pending_cleanup`!
+        let err = coord
+            .evict_inactive_snapshot_to_vault(
+                &mut cache,
+                &family,
+                &mut vault,
+                None,
+                &leg_specs,
+                mk_store,
+                8,
+            )
+            .unwrap_err();
+        assert!(matches!(err, KvPagingError::Prefix(_)));
+        assert_eq!(
+            vault.vault_free_slots(0).unwrap(),
+            8,
+            "BOTH prior unit 0 AND current unit 1 staged vault slots MUST be reclaimed on failed release_dma_pages"
+        );
+        assert!(coord.active_eviction().is_none());
+        assert!(coord.vaulted_snapshots().is_empty());
+        assert_eq!(coord.pending_cleanup_count(), 1);
+        assert_eq!(coord.pending_cleanup_held_pages(), vec![unit1_page]);
+        assert_eq!(
+            cache.pool().refs(unit1_page),
+            2,
+            "snapshot ref + unreleased DMA ref must both still be accounted for"
+        );
+
+        // Recover drain: `poll_cleanup` releases the parked DMA ref cleanly, and retrying eviction
+        // of the 2-unit snapshot succeeds end-to-end with zero leaked slots or refs!
+        family.fail_drain.set(false);
+        let rep = coord.poll_cleanup(&mut cache, &family, &mut vault).unwrap();
+        assert_eq!(rep.drained_clean, 1);
+        assert_eq!(rep.remaining, 0);
+        assert_eq!(rep.released_pages, vec![unit1_page]);
+        assert_eq!(cache.pool().refs(unit1_page), 1);
+
+        // Step 1 + Step 2 retry completes cleanly.
+        let r1 = coord
+            .evict_inactive_snapshot_to_vault(
+                &mut cache,
+                &family,
+                &mut vault,
+                None,
+                &leg_specs,
+                mk_store,
+                8,
+            )
+            .unwrap();
+        assert!(matches!(r1, EvictOutcome::InProgress { units_moved_total: 1, total_units: 2, .. }));
+        let r2 = coord
+            .evict_inactive_snapshot_to_vault(
+                &mut cache,
+                &family,
+                &mut vault,
+                None,
+                &leg_specs,
+                mk_store,
+                8,
+            )
+            .unwrap();
+        assert!(matches!(r2, EvictOutcome::MovedToVault { units_moved: 2, .. }));
+        assert_eq!(vault.vault_free_slots(0).unwrap(), 6);
+        cache.release(&family, &live_p.pages).unwrap();
+    }
 }

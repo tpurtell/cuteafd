@@ -90,6 +90,39 @@ pub struct PrefixArgs {
     pub reserve: crate::shared::kv_reserve::ReserveArgs,
 }
 
+/// Declarative per-family prefix and KV-vault placement capabilities (R2.1 §5).
+///
+/// Replaces hardcoded `"only supported for DeepSeek V4.1"` checks with an explicit capability
+/// declaration so opted-in families support Spark `remote-arena/kv` vaults cleanly while
+/// non-opted-in families remain fail-closed on explicit `spark` and preserve `Auto -> Local`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FamilyPrefixCapabilities {
+    /// Whether this family declares support for Spark `remote-arena/kv` backing (prefix tier or
+    /// exclusive KV vaults).
+    pub supports_spark_kv_vault: bool,
+}
+
+impl FamilyPrefixCapabilities {
+    /// Default local-only family (`Auto -> Local`, explicit `Spark` fails closed).
+    pub const LOCAL_ONLY: Self = Self {
+        supports_spark_kv_vault: false,
+    };
+
+    /// Family declaring Spark `remote-arena/kv` support.
+    pub const SPARK_KV_VAULT: Self = Self {
+        supports_spark_kv_vault: true,
+    };
+
+    /// Declarative capability lookup by family identifier. Existing non-V4.1 families remain
+    /// local-only until explicitly opted in with a wired Spark KV vault backend.
+    pub fn for_family(family: &str) -> Self {
+        match family {
+            "deepseek_v41" => Self::SPARK_KV_VAULT,
+            _ => Self::LOCAL_ONLY,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum HostCachePlacementArg {
     #[default]
@@ -298,14 +331,28 @@ impl PrefixArgs {
     }
 
     /// Fail closed when `--host-cache-placement spark` / `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is
-    /// passed to a family or helper that only wires coordinator-local pinned RAM.
-    pub fn reject_spark_placement(&self, context: &str) -> Result<()> {
+    /// passed to a family whose [`FamilyPrefixCapabilities`] does not opt into Spark KV vault
+    /// support. `auto` and `local` remain accepted unchanged (`Auto -> Local` for local-only
+    /// families).
+    pub fn check_spark_placement(
+        &self,
+        capabilities: FamilyPrefixCapabilities,
+        context: &str,
+    ) -> Result<()> {
         anyhow::ensure!(
-            self.host_cache_placement != HostCachePlacementArg::Spark,
-            "HOST_CACHE_PLACEMENT=spark (--host-cache-placement spark) is only supported for \
-             DeepSeek V4.1 ({context} supports auto or local only)"
+            self.host_cache_placement != HostCachePlacementArg::Spark
+                || capabilities.supports_spark_kv_vault,
+            "HOST_CACHE_PLACEMENT=spark (--host-cache-placement spark) requires Spark KV vault \
+             support ({context} does not declare supports_spark_kv_vault; supports auto or local only)"
         );
         Ok(())
+    }
+
+    /// Fail closed when `--host-cache-placement spark` / `CUTEAFD_HOST_CACHE_PLACEMENT=spark` is
+    /// passed to a local-only family or helper (equivalent to
+    /// `check_spark_placement(FamilyPrefixCapabilities::LOCAL_ONLY, context)`).
+    pub fn reject_spark_placement(&self, context: &str) -> Result<()> {
+        self.check_spark_placement(FamilyPrefixCapabilities::LOCAL_ONLY, context)
     }
 
     /// [`Self::resolve_host_config`] over the host inventory `memory` reports (sampled only
@@ -364,18 +411,15 @@ impl PrefixArgs {
     }
 
     /// The host tier's configuration for a quota of `bytes` another admission already resolved
-    /// (V4.1 passes `allow_spark = true` when sizing `HOST_CACHE_PLACEMENT=spark` jointly with its
-    /// other owners): these flags' limits and the layout's chunk and eviction geometry.
-    pub fn host_config_for_placement(
+    /// for a family declaring `capabilities`.
+    pub fn host_config_for_capabilities(
         &self,
         layout: FamilyLayout,
         max_context: usize,
         bytes: u64,
-        allow_spark: bool,
+        capabilities: FamilyPrefixCapabilities,
     ) -> Result<cuteafd_hostcache::config::Config> {
-        if !allow_spark {
-            self.reject_spark_placement("local-only retained-prefix host tier")?;
-        }
+        self.check_spark_placement(capabilities, "retained-prefix host tier")?;
         anyhow::ensure!(bytes > 0,
             "host prefix quota resolves to zero; provide a positive quota or disable it explicitly for device retention");
         let chunk = Self::host_chunk_bytes(layout);
@@ -390,6 +434,27 @@ impl PrefixArgs {
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// The host tier's configuration for a quota of `bytes` another admission already resolved
+    /// (Spark-capable families pass `allow_spark = true` when sizing `HOST_CACHE_PLACEMENT=spark`
+    /// jointly with their other owners): these flags' limits and the layout's chunk and eviction
+    /// geometry.
+    pub fn host_config_for_placement(
+        &self,
+        layout: FamilyLayout,
+        max_context: usize,
+        bytes: u64,
+        allow_spark: bool,
+    ) -> Result<cuteafd_hostcache::config::Config> {
+        self.host_config_for_capabilities(
+            layout,
+            max_context,
+            bytes,
+            FamilyPrefixCapabilities {
+                supports_spark_kv_vault: allow_spark,
+            },
+        )
     }
 
     /// The host tier's pinned allocation granularity for `layout`.
@@ -772,18 +837,40 @@ mod tests {
         ] {
             let cli = Cli::parse_from(argv);
             let err = cli.prefix.resolve_host_config(layout, 32768, 1).unwrap_err();
-            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            assert!(err.to_string().contains("supports_spark_kv_vault"), "{err:#}");
             let err = cli.prefix.host_config(layout, 32768, 1).unwrap_err();
-            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
+            assert!(err.to_string().contains("supports_spark_kv_vault"), "{err:#}");
             let err = cli.prefix.host_config_for(layout, 32768, 512 << 20).unwrap_err();
-            assert!(err.to_string().contains("only supported for DeepSeek V4.1"), "{err:#}");
-            // V4.1 Spark-capable path succeeds!
+            assert!(err.to_string().contains("supports_spark_kv_vault"), "{err:#}");
+            // Declarative opt-in family succeeds!
+            assert!(cli
+                .prefix
+                .check_spark_placement(FamilyPrefixCapabilities::SPARK_KV_VAULT, "glm54")
+                .is_ok());
+            assert!(cli
+                .prefix
+                .check_spark_placement(FamilyPrefixCapabilities::LOCAL_ONLY, "glm5")
+                .is_err());
             let ok = cli
+                .prefix
+                .host_config_for_capabilities(
+                    layout,
+                    32768,
+                    512 << 20,
+                    FamilyPrefixCapabilities::SPARK_KV_VAULT,
+                )
+                .unwrap();
+            assert_eq!(ok.bytes, 512 << 20);
+            let ok2 = cli
                 .prefix
                 .host_config_for_placement(layout, 32768, 512 << 20, true)
                 .unwrap();
-            assert_eq!(ok.bytes, 512 << 20);
+            assert_eq!(ok2.bytes, 512 << 20);
         }
+        assert!(FamilyPrefixCapabilities::for_family("deepseek_v41").supports_spark_kv_vault);
+        assert!(!FamilyPrefixCapabilities::for_family("glm5").supports_spark_kv_vault);
+        assert!(!FamilyPrefixCapabilities::for_family("glm54").supports_spark_kv_vault);
+        assert!(!FamilyPrefixCapabilities::for_family("glm5_flash").supports_spark_kv_vault);
         for mode in ["auto", "local"] {
             let cli = Cli::parse_from([
                 "serve",

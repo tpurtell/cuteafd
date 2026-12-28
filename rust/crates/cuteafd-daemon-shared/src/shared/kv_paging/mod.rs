@@ -24,6 +24,7 @@
 
 pub mod admission;
 pub mod driver;
+pub mod manager;
 pub mod tx;
 pub mod vault;
 
@@ -41,6 +42,11 @@ pub use admission::{
 pub use driver::{
     DriverShutdownError, DriverStats, ProgressDriver, ProgressDriverHandle, ProgressParticipant,
     WakeSignal, DEFAULT_SHUTDOWN_TIMEOUT, MAX_DRIVER_TIMEOUT,
+};
+pub use manager::{
+    ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting,
+    KvTierConfig, KvTierCoordinator, RestoreAdmission, RestoreState, RestoringConversation,
+    TierFailureReport, VaultSlotBinding, VaultedSnapshot, VaultedUnit,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,
