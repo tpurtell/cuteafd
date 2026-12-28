@@ -3,10 +3,10 @@
 `inclusionAI/Ling-3.3-flash` (`model_type` `bailing_moe_v3_vl`, text part `bailing_hybrid`, family `ling33`,
 `cuteafd serve-ling33`), from FITQ 2.0 packages or from the original FP8 checkpoint.
 
-**Status, 2026-12-28: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
-no drafter, no decode graphs, no prefix cache and no Spark. The server can now run the drafter, which has run on two RTX with the same test package: [what has run on hardware](#what-has-run-on-hardware). The quality has
-not been measured with the published packages. **The original checkpoint has run on 2 RTX + 4 Sparks**, from [a push and from the mount](#the-original-checkpoint-on-2-rtx-and-4-sparks). The other numbers on this page are read from the checkpoint or calculated by the
-planner, and each section says which.
+**Status, 2026-12-29.** Both published FITQ 2.0 packages have served text in development builds.
+[Quality checks](#quality-against-the-original) used a provisional reference. Release qualification is pending.
+**The original checkpoint has run on 2 RTX + 4 Sparks**, from [a push and from the mount](#the-original-checkpoint-on-2-rtx-and-4-sparks).
+The other numbers on this page are read from the checkpoint or calculated by the planner, and each section says which.
 
 ## The model
 
@@ -54,7 +54,7 @@ default (calculated on 27 December 2026 at 8e16cd73c6, not measured):
 | 1 RTX + 2 Sparks | 34 | 2,160,896 |
 | 1 RTX + 4 Sparks | 34 | 2,138,880 |
 
-Two cards hold this package without a Spark. The package with 4 bits has no numbers yet, because it isn't finished.
+Two cards hold this package without a Spark. These estimates apply only to the quick encoding. The published 4-bit package has run on two RTX with two Sparks.
 
 - Other numbers of Sparks are refused. With 6, neither the 512 experts nor their 1,280 rows can be divided evenly.
 - 4 Sparks work as two groups with half of the experts each, and the two Sparks of a group have half of every expert. 2 Sparks
@@ -147,8 +147,9 @@ The launcher asks for no drafter unless `SPECULATOR=dspark` is set.
 ## The drafter
 
 `inclusionAI/Ling-3.3-flash-dspark` proposes up to 4 tokens for each request, and the model checks them in its next step.
-`SPECULATOR=dspark` turns it on. **It has run on two RTX with the 2-bit test package: one pass of the drafter takes 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514). Whether it gains against no drafter is measured with the published packages**, so the default
-stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
+`SPECULATOR=dspark` turns it on. On two RTX with the 2-bit test package, one pass took 2.4 ms for one request and 8.6 ms for 16 at once
+(one run, 28 December 2026, #1514). The published 4-bit package has also run with the drafter on two RTX and two Sparks.
+The default stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
 holds of it.
 
 Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (28 December 2026; the published
@@ -212,10 +213,9 @@ cuteafd bench fidelity run --url http://127.0.0.1:8000 --arm ling33-2bit --tier 
   `DECODE_ROWS` if that is more. So the test runs the prefill programs, but not at their largest size.
 - The reference is the FP8 original computed in FP32, because there is no BF16 release.
 
-| Package | Layout | Decode: KL, same top token | Prefill: KL, same top token |
-| --- | --- | --- | --- |
-| 4 bits | | not measured | not measured |
-| 2 bits | | not measured | not measured |
+The published 2-bit package ran on two RTX alone (#39776) and the 4-bit package on two RTX and two Sparks
+(#40476). Both runs compared decode and prefill on 27,107 generated rows from 64 local texts.
+The reference was provisional. Neither run qualifies the package against the family dataset.
 
 The original checkpoint itself has been compared with a **provisional** reference: [see below](#the-original-checkpoint-on-2-rtx-and-4-sparks).
 
@@ -254,8 +254,7 @@ expert halves of 4 Sparks. The machine that sent the package was busy with other
 | Memory of a Spark when ready, measured and charged | 69.6 of 70.4 GiB | 34.1 of 35.6 GiB | 16.1 of 17.9 GiB | 16.1 of 17.9 GiB |
 
 - The diagnostic takes the last 64 prefill rows of one fixed prompt of 211 tokens. Its KL covers only the tokens that are in both top-1024
-  sets, renormalized over them. It can show a fault in the engine, but it's no quality score: the quality of generated rows with the real
-  packages is still to be measured.
+  sets, renormalized over them. It can show a fault in the engine, but only [generated rows](#quality-against-the-original) count for quality.
 - 4 Sparks are two pairs with half of the experts each. If all experts of a row lie in one pair, the first expert layer on the Sparks
   gives the same bits as with 2 Sparks.
 - With 2 Sparks and 16-bit prefill, the same diagnostic gave 56 rows and 0.066.
@@ -357,7 +356,7 @@ As of 2026-12-28. With the quickly encoded 2-bit package, except for the row of 
 | Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Not yet compared with a card: layers 64 to 71, whose activation is limited |
 | Prefix cache on the cards and in main memory | snapshots, restores, eviction | yes: the restores of the self-test, and a repeated question and a second turn on the server |
 | Self-test `ling33-golden` | all cases | INT8, with prefix cache, 1 RTX + 2 or 4 Sparks and 2 RTX + 4 Sparks: all 129 compared cases equal bit for bit. 16-bit prefill: 29 of 34, because the check compared units of more than 129 rows. The check is corrected and hasn't run again |
-| Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | not yet |
+| Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | both published packages with a provisional reference |
 | Text answers | the chat format | yes, see above |
 | Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | pictures: yes, see above. Video: not yet |
 | Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | not yet; off by default |

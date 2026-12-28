@@ -9,9 +9,9 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
-Ling-3.3-flash (`ling33`, planned) has a separate development launcher.
-`SPECULATOR` unset or `auto` serves without a drafter until a run on the
-cards has shown what the drafter gains (#1396). `SPECULATOR=dspark` selects
+Ling-3.3-flash (`ling33`) requires a development build. Start with the
+[pinned FITQ 2.0 examples](#ling-33-flash-serving).
+Leaving `SPECULATOR` unset or choosing `auto` serves without a drafter. `SPECULATOR=dspark` selects
 `inclusionAI/Ling-3.3-flash-dspark` at
 `75169994ab632375fed7c84011b090390ab04abc`, and `DRAFT_KV_CACHE` the format
 of its rings. The launcher accepts `SPECULATOR_MODEL_ID` and
@@ -35,7 +35,7 @@ for WIP). The default includes `ling33`. Omitting `ling33` from an explicit
 checks require those programs.
 FITQ 2.0 expert packages use the same slot class for `ling33_unclamped` and
 `ling33_clamp10`. Four Sparks use two expert groups with two ranks each.
-Published FITQ configurations are pending.
+The pinned 2 bpw examples select slot class M and the 4 bpw examples select H.
 In the tables below, Ling is Ling-3.2 and Ling-3.3 is this model.
 The model page is [Ling-3.3-flash](models/ling33.md).
 
@@ -1108,14 +1108,17 @@ tokens, and video is refused.
 
 The [qualification examples](../examples/configs/README.md#families-under-qualification) pin the published
 2 and 4 bpw FITQ 2.0 checkpoints. Use a [development build](models/ling33.md#start-it) with the matching snapshot.
-The example layouts still need admission and quality checks with these revisions.
+Build the local example with `./wip.sh --slot SLOT --role coordinator --config FILE`.
+For a Spark example, fill in the hosts and RoCE addresses and use `--role both`.
+Start either with `./run.sh --config FILE --wip SLOT`. The example layouts await qualification.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1, 2 or 4 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
-The [hardware tests](models/ling33.md#what-has-run-on-hardware) covered a 2-bit test package on two RTX, and on one or two RTX with Sparks, and the
-original FP8 checkpoint on two RTX with 4 Sparks, pushed and mounted. Its other layouts are only planned. The server also accepts still images and
-video with the vision tower loaded. A launch drafts only with `SPECULATOR=dspark`; the [drafter](#the-drafter-of-ling-33-flash) has run with that
-test package only.
+The server also accepts still images and video with the vision tower loaded.
+The published 2 bpw package has run on two RTX alone and the 4 bpw package on two RTX with two Sparks.
+The latter run leaves admission for the four-Spark examples unverified.
+Both packages still need [quality checks against the family reference](models/ling33.md#quality-against-the-original).
+The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-and-4-sparks) has run on two RTX with 4 Sparks, pushed and mounted; its other layouts are only planned.
 
 | Option | Default | Accepted |
 | --- | --- | --- |
@@ -1168,7 +1171,8 @@ results.
 
 #### The drafter of Ling-3.3-flash
 
-`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). **It has run on two RTX with the 2-bit test package: one pass of the drafter takes 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514). Whether it gains against no drafter is measured with the published packages.** Until then `auto` means `off`.
+`SPECULATOR=dspark` loads `inclusionAI/Ling-3.3-flash-dspark`, a checkpoint of its own (12.86 GB). The launcher enables it only with `SPECULATOR=dspark`. Unset and `auto` resolve to `off`.
+The published 4 bpw package has served requests with and without dSpark on two RTX and two Sparks.
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
