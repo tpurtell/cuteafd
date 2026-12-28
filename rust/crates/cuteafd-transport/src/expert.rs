@@ -74,8 +74,11 @@ impl SparkWorld {
 const COMPRESSED_REPLY_FLAGS: u32 = crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_FP8_E4M3_UE8M0_K32
     | crate::EXPERT_PROTOCOL_V2_FLAG_RESPONSE_NVFP4_E2M1_FP8_E4M3;
 /// The reply agreement a response echoes from its request.
-const REPLY_FLAGS: u32 = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16 | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES
-    | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE | COMPRESSED_REPLY_FLAGS;
+const REPLY_FLAGS: u32 = EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16
+    | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES
+    | crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE
+    | crate::EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES
+    | COMPRESSED_REPLY_FLAGS;
 
 fn combined_output_dtype(flags: u32) -> ExpertV2Dtype {
     if cuteafd_core::expert_geometry().fp32_combined_reply() { ExpertV2Dtype::F32 }
@@ -91,6 +94,7 @@ fn validate_canonical_body(
     header: &crate::ExpertProtocolV2RequestHeader,
     max_rows: u32,
     row_at: impl Fn(usize) -> Result<crate::ExpertProtocolV2RowDescriptor>,
+    row_mask_at: impl Fn(usize) -> Result<u32>,
     mut route_at: impl FnMut(usize) -> Result<crate::ExpertProtocolV2RouteEntry>,
 ) -> Result<()> {
     ensure!(
@@ -120,6 +124,7 @@ fn validate_canonical_body(
                 .context("route count overflow")?,
         "native backbone needs top-k routes per token"
     );
+    let masked = header.flags & crate::EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES != 0;
     for row_index in 0..header.row_count {
         let row = row_at(row_index as usize)?;
         ensure!(
@@ -131,6 +136,8 @@ fn validate_canonical_body(
             topk <= 16,
             "native backbone supports at most 16 routes per token"
         );
+        let mask = row_mask_at(row_index as usize)?;
+        crate::protocol_v2::validate_row_route_mask(row_index as usize, geometry.topk, masked, mask)?;
         let mut ids = [u32::MAX; 16];
         for slot in 0..topk {
             let route = route_at(row_index as usize * topk + slot)?;
@@ -161,7 +168,13 @@ fn validate_reply_agreement(geometry: cuteafd_core::ExpertGeometry, ingress: Exp
     let reference = flags & crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE;
     ensure!(reference == 0 || response == crate::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES,
         "a partial reference needs per-expert partial replies");
-    let unexpected = flags & !(EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM | response | reference | COMPRESSED_REPLY_FLAGS);
+    let masked = flags & crate::EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES;
+    let unexpected = flags
+        & !(EXPERT_PROTOCOL_V2_FLAG_DEBUG_CHECKSUM
+            | response
+            | reference
+            | masked
+            | COMPRESSED_REPLY_FLAGS);
     ensure!(unexpected == 0, "native complete batches cannot use legacy reduction/compression or stream flags \
         (0x{unexpected:08x})");
     ensure!(geometry.partial_replies()
@@ -179,10 +192,11 @@ fn validate_canonical(
     header: &crate::ExpertProtocolV2RequestHeader,
     max_rows: u32,
     row_at: impl Fn(usize) -> Result<crate::ExpertProtocolV2RowDescriptor>,
+    row_mask_at: impl Fn(usize) -> Result<u32>,
     route_at: impl FnMut(usize) -> Result<crate::ExpertProtocolV2RouteEntry>,
 ) -> Result<()> {
     validate_reply_agreement(cuteafd_core::expert_geometry(), header.hidden_dtype, header.flags)?;
-    validate_canonical_body(header, max_rows, row_at, route_at)
+    validate_canonical_body(header, max_rows, row_at, row_mask_at, route_at)
 }
 
 /// Validated canonical row-major routing; the same request must reach every TP rank.
@@ -192,7 +206,13 @@ pub struct BackboneRequest<'a> {
 impl<'a> BackboneRequest<'a> {
     pub fn parse(frame: &'a [u8], max_rows: u32) -> Result<Self> {
         let view = ExpertProtocolV2RequestView::parse(frame)?;
-        validate_canonical(&view.header, max_rows, |i| view.row(i), |i| view.route(i))?;
+        validate_canonical(
+            &view.header,
+            max_rows,
+            |i| view.row(i),
+            |i| view.row_route_mask(i),
+            |i| view.route(i),
+        )?;
         Ok(Self { view })
     }
     /// Check a locally owned request using the worker's canonical contract,
@@ -203,6 +223,7 @@ impl<'a> BackboneRequest<'a> {
             &request.header,
             max_rows,
             |i| Ok(request.rows[i].clone()),
+            |i| Ok(request.route_masks.as_ref().map_or(0, |masks| masks[i])),
             |i| Ok(request.routes[i].clone()),
         )
     }
@@ -260,17 +281,45 @@ impl<'a> BackboneRequest<'a> {
     pub fn partial_reference(&self) -> bool {
         self.view.partial_reference()
     }
+    /// Masked per-row cold routes (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`).
+    pub fn masked_routes(&self) -> bool {
+        self.view.masked_routes()
+    }
+    /// Row `row`'s cold-route mask (byte +36; 0 when unmasked).
+    pub fn row_route_mask(&self, row: usize) -> Result<u32> {
+        self.view.row_route_mask(row)
+    }
     /// Fill caller-owned GPU-upload arrays without reordering or rounding routes.
+    /// Masking is explicitly gated on `EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`:
+    /// - `flag == 0, +36 == 0`: executes ALL canonical routes untouched.
+    /// - `flag == 1, +36 == mask`: executes only slots with bit `k == 1`; overwrites
+    ///   masked slots (`bit k == 0`, including `+36 == 0`) with `ids = -1, weights = 0.0`.
     pub fn copy_routes_into(&self, ids: &mut [i32], weights: &mut [f32]) -> Result<()> {
         let count = self.view.header.route_count as usize;
         ensure!(
             ids.len() >= count && weights.len() >= count,
             "native routing buffers are too short"
         );
-        for index in 0..count {
-            let route = self.view.route(index)?;
-            ids[index] = route.expert_id as i32;
-            weights[index] = route.gate_weight;
+        let masked = self.view.masked_routes();
+        let topk = cuteafd_core::expert_geometry().topk as usize;
+        let rows = self.view.header.row_count as usize;
+        ensure!(
+            rows.checked_mul(topk) == Some(count),
+            "native route count disagrees with canonical rows * topk"
+        );
+        for row in 0..rows {
+            let mask = if masked { self.view.row_route_mask(row)? } else { 0 };
+            for slot in 0..topk {
+                let index = row * topk + slot;
+                let route = self.view.route(index)?;
+                if masked && ((mask >> slot) & 1 == 0) {
+                    ids[index] = -1;
+                    weights[index] = 0.0;
+                } else {
+                    ids[index] = route.expert_id as i32;
+                    weights[index] = route.gate_weight;
+                }
+            }
         }
         Ok(())
     }
@@ -1202,5 +1251,120 @@ mod tests {
             assert!(!c.complete());
             assert_eq!(c.insert(&responses[0]).unwrap(), 0);
         }
+    }
+
+    /// #1520 §5.4 / §6.3: dual-zero test (`flag == 0, +36 == 0` executes ALL canonical routes vs
+    /// `flag == 1, +36 == 0` skips ALL routes), mixed/all-cold/all-hot on poisoned reused buffers,
+    /// stray-bit & unflagged-nonzero rejection, and echoed response flag agreement.
+    #[test]
+    fn masked_routes_dual_zero_poisoned_buffers_and_reply_echo() -> Result<()> {
+        let geometry = cuteafd_core::expert_geometry();
+        let topk = geometry.topk as usize;
+        let full_mask = (1u32 << topk) - 1;
+        let rows = 3u32;
+        let count = rows as usize * topk;
+
+        let base = request(rows);
+        let unmasked_frame = base.encode()?;
+        let all_hot_req = base.clone().with_masked_routes(vec![0; rows as usize])?;
+        let all_hot_frame = all_hot_req.encode()?;
+        assert_eq!(unmasked_frame.len(), all_hot_frame.len());
+
+        // Dual-zero check: both frames have `+36 == 0` for every row!
+        let hdr_len = crate::EXPERT_PROTOCOL_V2_REQUEST_HEADER_LEN;
+        for row in 0..rows as usize {
+            let off = hdr_len + row * crate::EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN + 36;
+            assert_eq!(&unmasked_frame[off..off + 4], &0u32.to_le_bytes());
+            assert_eq!(&all_hot_frame[off..off + 4], &0u32.to_le_bytes());
+        }
+
+        // Poisoned reused output buffers (nonzero sentinel IDs & NaN weights).
+        let mut ids = vec![999_999i32; count];
+        let mut weights = vec![f32::NAN; count];
+
+        // 1) `flag == 0, +36 == 0`: executes ALL canonical routes!
+        let unmasked = BackboneRequest::parse(&unmasked_frame, rows)?;
+        assert!(!unmasked.masked_routes());
+        unmasked.copy_routes_into(&mut ids, &mut weights)?;
+        for i in 0..count {
+            assert_eq!(ids[i], base.routes[i].expert_id as i32);
+            assert_eq!(weights[i].to_bits(), base.routes[i].gate_weight.to_bits());
+        }
+
+        // 2) `flag == 1, +36 == 0`: skips ALL routes (overwrites poisoned buffers to -1 / 0.0)!
+        ids.fill(777_777);
+        weights.fill(f32::NAN);
+        let all_hot = BackboneRequest::parse(&all_hot_frame, rows)?;
+        assert!(all_hot.masked_routes());
+        all_hot.copy_routes_into(&mut ids, &mut weights)?;
+        assert!(ids.iter().all(|&id| id == -1));
+        assert!(weights.iter().all(|&w| w == 0.0 && w.to_bits() == 0));
+
+        // 3) Mixed masks: row 0 = all-hot (0), row 1 = all-cold (full_mask), row 2 = alternating.
+        let alt = 0x5555_5555u32 & full_mask;
+        let mixed_req = base.clone().with_masked_routes(vec![0, full_mask, alt])?;
+        BackboneRequest::validate_owned(&mixed_req, rows)?;
+        let mixed_frame = mixed_req.encode()?;
+        let mixed = BackboneRequest::parse(&mixed_frame, rows)?;
+        ids.fill(123_456);
+        weights.fill(f32::NEG_INFINITY);
+        mixed.copy_routes_into(&mut ids, &mut weights)?;
+        for row in 0..rows as usize {
+            let mask = [0, full_mask, alt][row];
+            for slot in 0..topk {
+                let idx = row * topk + slot;
+                if (mask >> slot) & 1 != 0 {
+                    assert_eq!(ids[idx], base.routes[idx].expert_id as i32);
+                    assert_eq!(weights[idx].to_bits(), base.routes[idx].gate_weight.to_bits());
+                } else {
+                    assert_eq!(ids[idx], -1);
+                    assert_eq!(weights[idx], 0.0);
+                }
+            }
+        }
+
+        // 4) Stray bit >= topk and unflagged nonzero +36 fail closed!
+        let stray_bit = 1u32 << topk;
+        assert!(base.clone().with_masked_routes(vec![stray_bit, 0, 0]).is_err());
+        let mut raw_stray = mixed_frame.clone();
+        raw_stray[hdr_len + 36..hdr_len + 40].copy_from_slice(&stray_bit.to_le_bytes());
+        assert!(BackboneRequest::parse(&raw_stray, rows).is_err());
+        let mut raw_unflagged = unmasked_frame.clone();
+        raw_unflagged[hdr_len + 36..hdr_len + 40].copy_from_slice(&1u32.to_le_bytes());
+        assert!(BackboneRequest::parse(&raw_unflagged, rows).is_err());
+
+        // 5) Canonical validation STILL runs BEFORE masking (invalid expert_id even if masked off -> error!).
+        let mut bad_route = base.clone();
+        bad_route.routes[0].expert_id = geometry.experts;
+        let bad_masked = bad_route.with_masked_routes(vec![0; rows as usize])?;
+        assert!(BackboneRequest::validate_owned(&bad_masked, rows).is_err());
+        assert!(BackboneRequest::parse(&bad_masked.encode()?, rows).is_err());
+
+        // 6) Response echoes MASKED_ROUTES; flipping the echoed flag fails closed on both planes & chunks!
+        let payload = vec![0x22u8; mixed.plane_bytes()?];
+        let executors = [11u64, 22];
+        let mut planes = V41Tp4Planes::new_ranks(&mixed, &executors)?;
+        let mut receiver = V41Tp4ChunkReceiver::from_owned_ranks(&mixed_req, rows, &executors, mixed_frame.len().max(payload.len() + 128))?;
+        let encoded_replies: Vec<Vec<u8>> = executors
+            .iter()
+            .map(|&exec| {
+                let reply = mixed.response(exec, &payload)?.to_owned()?;
+                assert_ne!(reply.header.flags & crate::EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
+                reply.encode()
+            })
+            .collect::<Result<_>>()?;
+        for encoded in &encoded_replies {
+            planes.insert(encoded)?;
+            receiver.push(encoded, |_, _, _| Ok(()))?;
+        }
+        assert!(planes.complete() && receiver.complete());
+        // Flipping MASKED_ROUTES off in a reply must fail closed.
+        let mut flipped = mixed.response(11, &payload)?.to_owned()?;
+        flipped.header.flags &= !crate::EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES;
+        let flipped_frame = flipped.encode()?;
+        assert!(V41Tp4Planes::new_ranks(&mixed, &executors)?.insert(&flipped_frame).is_err());
+        assert!(V41Tp4ChunkReceiver::from_owned_ranks(&mixed_req, rows, &executors, mixed_frame.len().max(payload.len() + 128))?
+            .push(&flipped_frame, |_, _, _| Ok(())).is_err());
+        Ok(())
     }
 }

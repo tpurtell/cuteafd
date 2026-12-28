@@ -273,6 +273,10 @@ pub struct WaveSend {
     pub wire_row_bytes: usize,
     /// Device buffers in staging order: `[route_ids, route_weights, wire_input]`.
     pub sources: [CuteafdDeviceBuffer; 3],
+    /// Optional per-row `u32[rows]` cold-route bitmask device buffer (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`,
+    /// #1520 §5.4). Allowed on decode waves only (`decode == true`); v1 prefill always sends
+    /// unmasked (`flag == 0, +36 == 0`).
+    pub cold_masks: Option<CuteafdDeviceBuffer>,
     /// Optional packed-prefill request origins (used to compute `combined_reply` and
     /// applied identically to the built request on both staged and in-place sends).
     pub origins: Option<Arc<crate::shared::prefill_pipeline::ReplyOrigins>>,
@@ -446,6 +450,10 @@ impl PrefillRequestPlanes {
         stream: *mut c_void,
         build: BuildRequest,
     ) -> Result<WaveTicket> {
+        ensure!(
+            send.decode || send.cold_masks.is_none(),
+            "Spark prefill wave must be unmasked (flag == 0, +36 == 0)"
+        );
         let combined = Self::combined_reply(send.rows, send.decode, send.origins.as_deref());
         let origins = send.origins;
         let build: BuildRequest = Box::new(move |routes, wire| {
@@ -455,11 +463,16 @@ impl PrefillRequestPlanes {
             }
             Ok(request)
         });
-        let layout = RouteStaging::new(send.rows, send.topk, send.wire_row_bytes)?;
+        let layout = if send.cold_masks.is_some() {
+            RouteStaging::with_masks(send.rows, send.topk, send.wire_row_bytes)?
+        } else {
+            RouteStaging::new(send.rows, send.topk, send.wire_row_bytes)?
+        };
         let payload_bytes = waves.compact_payload(send.rows);
         match self.select(send.decode, send.slot, send.sources[2])? {
             Some(plane) => {
                 // SAFETY: forwarded from caller; `select` verified `plane.slice() == send.sources[2]`.
+                // Prefill is guaranteed unmasked (`send.cold_masks.is_none()` checked above).
                 unsafe {
                     waves.send_from(
                         send.rows,
@@ -473,20 +486,37 @@ impl PrefillRequestPlanes {
                     )
                 }
             }
-            None => {
-                // SAFETY: forwarded from caller; decode/verify stays strictly host-staged.
-                unsafe {
-                    waves.send(
-                        send.rows,
-                        payload_bytes,
-                        layout,
-                        send.sources,
-                        stream,
-                        combined,
-                        build,
-                    )
+            None => match send.cold_masks {
+                Some(masks) => {
+                    // SAFETY: forwarded from caller; decode/verify stays strictly host-staged.
+                    unsafe {
+                        waves.send_masked(
+                            send.rows,
+                            payload_bytes,
+                            layout,
+                            send.sources,
+                            masks,
+                            stream,
+                            combined,
+                            build,
+                        )
+                    }
                 }
-            }
+                None => {
+                    // SAFETY: forwarded from caller; decode/verify stays strictly host-staged.
+                    unsafe {
+                        waves.send(
+                            send.rows,
+                            payload_bytes,
+                            layout,
+                            send.sources,
+                            stream,
+                            combined,
+                            build,
+                        )
+                    }
+                }
+            },
         }
     }
 }
@@ -1425,17 +1455,23 @@ impl<T: Transport> Backend for Native<T> {
                 // wait (on the GPU) for this wave's landing.
                 // In place, that is the routes only: the arena's rows were
                 // never written and no host view of them is made.
-                let staged_bytes = if in_place.is_some() { 2 * layout.route_bytes } else { layout.bytes };
-                let routes = layout.routes(unsafe { arena.read(staged_bytes)? })?;
-                match in_place {
+                let staged_bytes = if in_place.is_some() { layout.route_meta_bytes() } else { layout.bytes };
+                let staged = unsafe { arena.read(staged_bytes)? };
+                let routes = layout.routes(staged)?;
+                let masks = layout.masks(staged)?;
+                let mut req = match in_place {
                     Some(payload) => {
                         ensure!(layout.wire_bytes <= self.unstaged_rows.len(),
                             "in-place wave of {} bytes exceeds the link's {}-byte request slot",
                             layout.wire_bytes, self.unstaged_rows.len());
                         build(routes, self.unstaged_rows.slice(..layout.wire_bytes))?.with_device_payload(payload)?
                     }
-                    None => build(routes, arena.payload(2 * layout.route_bytes, layout.wire_bytes)?)?,
+                    None => build(routes, arena.payload(layout.route_meta_bytes(), layout.wire_bytes)?)?,
+                };
+                if let Some(masks) = masks {
+                    req = req.with_masked_routes(masks)?;
                 }
+                req
             }
         };
         if let Some(expected) = expected_reply {
@@ -1602,6 +1638,8 @@ pub struct Intake {
     pub placed: bool,
     /// The slot the transport's next wave lands in (a rotating landing's phase).
     pub next_slot: usize,
+    /// Whether this link's staging slots reserve cold-route mask bytes (#1520 §5.4).
+    pub masked_routes: bool,
 }
 
 impl Intake {
@@ -1752,6 +1790,8 @@ pub struct Waves<'a> {
     released: bool,
     /// The transport sends device payloads ([`Self::send_from`]).
     in_place: bool,
+    /// Whether this exchange's link was bootstrapped with mask staging (#1520 §5.4).
+    masked_routes: bool,
     /// Per wave out in place: its sequence and its plane's mark ([`RequestPlane`]).
     sent_from: Vec<(u32, Arc<std::sync::atomic::AtomicBool>)>,
 }
@@ -1860,7 +1900,7 @@ impl<'a> Waves<'a> {
             pulls, pinned, ranges: intake.ranges, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: intake.ranks, row_bytes: intake.row_bytes,
             next_slot: intake.next_slot % cut.waves, geometry: intake.geometry, sequence: 0,
-            outstanding: VecDeque::new(), grouping, released: false, in_place, sent_from: Vec::new() })
+            outstanding: VecDeque::new(), grouping, released: false, in_place, masked_routes: intake.masked_routes, sent_from: Vec::new() })
     }
 
     /// Device planes of `slot` under the current cut, in rank order.
@@ -1878,6 +1918,9 @@ impl<'a> Waves<'a> {
     /// Whether this exchange sends eligible `RequestPlane` wire payloads directly from device memory.
     pub fn in_place_requests(&self) -> bool { self.in_place }
 
+    /// Whether this exchange's link was bootstrapped with cold-route mask staging (#1520 §5.4).
+    pub fn masked_routes(&self) -> bool { self.masked_routes }
+
     /// Whether each slot's request staging holds `bytes`.
     pub fn fits(&self, bytes: usize) -> bool { self.arenas.iter().all(|arena| arena.bytes() >= bytes) }
 
@@ -1885,7 +1928,7 @@ impl<'a> Waves<'a> {
     pub fn compact_payload(&self, rows: usize) -> usize { rows * self.row_bytes }
 
     fn submit(&mut self, rows: usize, payload_bytes: usize, source: Source, stage: Option<(*mut c_void, RouteStaging,
-        [CuteafdDeviceBuffer; 3])>) -> Result<WaveTicket> {
+        [CuteafdDeviceBuffer; 3], Option<CuteafdDeviceBuffer>)>) -> Result<WaveTicket> {
         let in_place = matches!(source, Source::Staged { in_place: Some(_), .. });
         let cut = self.geometry.cut();
         ensure!(self.outstanding.len() < cut.waves, WaveError::Admission(self.outstanding.len()));
@@ -1896,7 +1939,15 @@ impl<'a> Waves<'a> {
         let slot = self.next_slot;
         ensure!(!self.unread[slot], WaveError::Unconsumed(slot));
         let sequence = self.sequence.wrapping_add(1);
-        if let Some((stream, layout, sources)) = stage {
+        if let Some((stream, layout, sources, mask_source)) = stage {
+            if mask_source.is_some() || layout.has_masks() {
+                ensure!(
+                    self.masked_routes,
+                    "masked decode wave on a link bootstrapped without mask staging"
+                );
+            }
+            ensure!(mask_source.is_some() == layout.has_masks(),
+                "Spark staging mask buffer disagrees with RouteStaging layout");
             let arena = &self.arenas[slot];
             ensure!(layout.bytes <= arena.bytes(), "wave staging of {} bytes exceeds its {}-byte arena",
                 layout.bytes, arena.bytes());
@@ -1913,15 +1964,22 @@ impl<'a> Waves<'a> {
             // `cudaMemcpyAsync` here could overwrite the arena while the
             // worker still reads the slot's previous wave.
             let alias = self.arena_alias[slot];
-            let sizes = [layout.route_bytes, layout.route_bytes, layout.wire_bytes];
-            let offsets = [0, layout.route_bytes, 2 * layout.route_bytes];
-            ensure!(offsets[2] + sizes[2] == layout.bytes && layout.bytes <= arena.bytes(),
+            ensure!(layout.route_meta_bytes() + layout.wire_bytes == layout.bytes && layout.bytes <= arena.bytes(),
                 "Spark staging regions run past their {}-byte arena", arena.bytes());
-            let staged = if in_place { 2 } else { 3 };
-            let regions: Vec<(*mut c_void, *const c_void, u64)> = (0..staged).map(|i| {
-                ensure!(sources[i].bytes >= sizes[i] && !sources[i].ptr.is_null(), "Spark staging source is short or null");
-                Ok(((alias + offsets[i]) as *mut c_void, sources[i].ptr.cast_const(), sizes[i] as u64))
-            }).collect::<Result<_>>()?;
+            let mut regions: Vec<(*mut c_void, *const c_void, u64)> = Vec::with_capacity(4);
+            let mut push_region = |offset: usize, src: CuteafdDeviceBuffer, size: usize| -> Result<()> {
+                ensure!(src.bytes >= size && !src.ptr.is_null(), "Spark staging source is short or null");
+                regions.push(((alias + offset) as *mut c_void, src.ptr.cast_const(), size as u64));
+                Ok(())
+            };
+            push_region(0, sources[0], layout.route_bytes)?;
+            push_region(layout.route_bytes, sources[1], layout.route_bytes)?;
+            if let Some(masks) = mask_source {
+                push_region(2 * layout.route_bytes, masks, layout.mask_bytes)?;
+            }
+            if !in_place {
+                push_region(layout.route_meta_bytes(), sources[2], layout.wire_bytes)?;
+            }
             unsafe {
                 let previous = staging_reuse(sequence, cut.waves);
                 self.library.cuda_stream_wait_value32(stream, self.words.ptr(Counter::Landed), previous)?;
@@ -1959,7 +2017,25 @@ impl<'a> Waves<'a> {
     pub unsafe fn send(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging, sources: [CuteafdDeviceBuffer; 3],
         stream: *mut c_void, combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
         self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: None },
-            Some((stream, layout, sources)))
+            Some((stream, layout, sources, None)))
+    }
+
+    /// [`Self::send`] with per-row `u32[rows]` cold-route masks (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`,
+    /// #1520 §5.4). `masks` is staged in stream order by the same `sm_copy_regions` launch as routes
+    /// and wire rows; `layout` must be constructed with [`RouteStaging::with_masks`].
+    ///
+    /// # Safety
+    /// As [`Self::send`], plus `masks` is a live `rows * 4`-byte device buffer on `stream`'s device
+    /// written in `stream` order before this call.
+    pub unsafe fn send_masked(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
+        sources: [CuteafdDeviceBuffer; 3], masks: CuteafdDeviceBuffer, stream: *mut c_void,
+        combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
+        ensure!(
+            self.masked_routes,
+            "masked decode wave on a link bootstrapped without mask staging"
+        );
+        self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: None },
+            Some((stream, layout, sources, Some(masks))))
     }
 
     /// [`Self::send`] for a wave whose expert input rows are in `plane`. A
@@ -2003,7 +2079,35 @@ impl<'a> Waves<'a> {
             return unsafe { self.send(rows, payload_bytes, layout, sources, stream, combined_reply, build) };
         };
         let ticket = self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: Some(payload) },
-            Some((stream, layout, sources)))?;
+            Some((stream, layout, sources, None)))?;
+        plane.out.store(true, Ordering::Relaxed);
+        self.sent_from.push((ticket.sequence, plane.out.clone()));
+        Ok(ticket)
+    }
+
+    /// [`Self::send_from`] with per-row `u32[rows]` cold-route masks (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`,
+    /// #1520 §5.4). Stages routes and `masks` via `sm_copy_regions` while keeping `plane` in place
+    /// (falling back to [`Self::send_masked`] when below [`IN_PLACE_MIN_BYTES`] or without NIC device read).
+    ///
+    /// # Safety
+    /// As [`Self::send_from`], plus `masks` is a live `rows * 4`-byte device buffer on `stream`'s device
+    /// written in `stream` order before this call.
+    pub unsafe fn send_from_masked(&mut self, rows: usize, payload_bytes: usize, layout: RouteStaging,
+        routes: [CuteafdDeviceBuffer; 2], masks: CuteafdDeviceBuffer, plane: &RequestPlane,
+        stream: *mut c_void, combined_reply: bool, build: BuildRequest) -> Result<WaveTicket> {
+        ensure!(
+            self.masked_routes,
+            "masked decode wave on a link bootstrapped without mask staging"
+        );
+        // SAFETY: `RequestPlane::new_at`'s contract is `DevicePayload::at`'s; the fence is above.
+        let (slice, payload) = unsafe { plane.prepare_send(self.in_place, layout.wire_bytes)? };
+        let sources = [routes[0], routes[1], slice];
+        let Some(payload) = payload else {
+            // SAFETY: forwarded; the staging copies read `plane.slice()` in stream order.
+            return unsafe { self.send_masked(rows, payload_bytes, layout, sources, masks, stream, combined_reply, build) };
+        };
+        let ticket = self.submit(rows, payload_bytes, Source::Staged { layout, build, combined_reply, in_place: Some(payload) },
+            Some((stream, layout, sources, Some(masks))))?;
         plane.out.store(true, Ordering::Relaxed);
         self.sent_from.push((ticket.sequence, plane.out.clone()));
         Ok(ticket)
@@ -2316,6 +2420,7 @@ pub mod test_support {
         pub header: cuteafd_transport::ExpertProtocolV2RequestHeader,
         pub rows: Vec<cuteafd_transport::ExpertProtocolV2RowDescriptor>,
         pub routes: Vec<cuteafd_transport::ExpertProtocolV2RouteEntry>,
+        pub route_masks: Option<Vec<u32>>,
         pub hidden_payload: Vec<u8>,
         pub device_payload: Option<cuteafd_transport::DevicePayload>,
         pub landing: Option<Vec<cuteafd_transport::LandingSlice>>,
@@ -2346,6 +2451,7 @@ pub mod test_support {
                 header: request.header.clone(),
                 rows: request.rows.clone(),
                 routes: request.routes.clone(),
+                route_masks: request.route_masks.clone(),
                 hidden_payload: request.hidden_payload.to_vec(),
                 device_payload: request.device_payload(),
                 landing: landing.map(|s| s.to_vec()),
@@ -2416,14 +2522,46 @@ pub mod test_support {
             sends_device: bool,
             reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
         ) -> Result<Self> {
+            Self::new_with_masks(
+                library,
+                device_id,
+                slots,
+                unit_rows,
+                reply_row_bytes,
+                topk,
+                wire_row_bytes,
+                true,
+                sends_device,
+                reply_reduce,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_with_masks(
+            library: &'a Arc<NativeLibrary>,
+            device_id: i32,
+            slots: usize,
+            unit_rows: usize,
+            reply_row_bytes: usize,
+            topk: usize,
+            wire_row_bytes: usize,
+            masked_routes: bool,
+            sends_device: bool,
+            reply_reduce: Option<std::rc::Rc<cuteafd_ffi::programs::BoundProgram<'a>>>,
+        ) -> Result<Self> {
             let geometry = SlotGeometry::new(slots, unit_rows)?;
             let intake_bytes = slots.checked_mul(unit_rows)
                 .and_then(|rows| rows.checked_mul(reply_row_bytes))
                 .context("mock Spark intake byte extent overflow")?;
+            let layout = if masked_routes {
+                RouteStaging::with_masks(unit_rows, topk, wire_row_bytes)?
+            } else {
+                RouteStaging::new(unit_rows, topk, wire_row_bytes)?
+            };
             let captured = Arc::new(Mutex::new(Vec::new()));
-            let max_layout = RouteStaging::new(unit_rows, topk, wire_row_bytes)?;
+            let arena_bytes = layout.bytes.max(256);
             let arenas: Vec<_> = (0..slots)
-                .map(|_| StagingArena::with_library(Arc::clone(library), max_layout.bytes))
+                .map(|_| StagingArena::with_library(Arc::clone(library), arena_bytes))
                 .collect::<Result<_>>()?;
             let arena_alias: Vec<usize> = arenas
                 .iter()
@@ -2469,7 +2607,7 @@ pub mod test_support {
                 arenas: arenas.clone(),
                 unstaged_rows: bytes::Bytes::from(vec![
                     0u8;
-                    if sends_device { max_layout.bytes } else { 0 }
+                    if sends_device { arena_bytes } else { 0 }
                 ]),
                 words,
                 pulls: Pulls { base: 0 },
@@ -2517,6 +2655,7 @@ pub mod test_support {
                 grouping: Vec::new(),
                 released: false,
                 in_place: sends_device,
+                masked_routes,
                 sent_from: Vec::new(),
             };
             Ok(Self {

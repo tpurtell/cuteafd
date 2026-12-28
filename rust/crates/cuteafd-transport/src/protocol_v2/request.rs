@@ -16,13 +16,16 @@ use super::{
     ExpertProtocolV2RequestHeader, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
     ExpertProtocolV2WireStats, ExpertV2Dtype, MAGIC, REQUEST_CHECKSUM_OFFSET, REQUEST_KIND,
     VERSION, checked_u32, checked_usize, debug_checksum_enabled, decode_route_entry,
-    decode_row_descriptor, decode_row_region, encode_route_entry, encode_row_descriptor, request_checksum,
-    DevicePayload, PartialReplyPlan, PartialWire, EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES,
+    decode_row_descriptor, decode_row_region, decode_row_route_mask, encode_route_entry,
+    encode_row_descriptor, masked_routes_enabled, request_checksum,
+    DevicePayload, PartialReplyPlan, PartialWire, EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES,
+    EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REPLIES,
     precompile_warmup_enabled, push_u16, push_u32, push_u64, read_u16, read_u32, read_u64,
     request_header_len_from_flags, response_fp8_e4m3_row_scaled_enabled,
     response_nvfp4_e2m1_fp8_e4m3_enabled, spark_collective_part_count, spark_reduction_enabled,
     spark_row_sharded_reduction_enabled, stream_data_enabled, stream_final_enabled,
     stream_plan_enabled, validate_common_header, validate_flags, validate_header_len,
+    validate_row_route_mask,
 };
 
 impl ExpertProtocolV2Request {
@@ -158,6 +161,7 @@ impl ExpertProtocolV2Request {
             hidden_payload,
             device_payload: None,
             partial: None,
+            route_masks: None,
         };
         request.validate()?;
         Ok(request)
@@ -202,6 +206,7 @@ impl ExpertProtocolV2Request {
             hidden_payload: plan_payload.into(),
             device_payload: None,
             partial: None,
+            route_masks: None,
         };
         request.validate()?;
         Ok(request)
@@ -247,6 +252,7 @@ impl ExpertProtocolV2Request {
             hidden_payload: hidden_payload.into(),
             device_payload: None,
             partial: None,
+            route_masks: None,
         };
         request.validate()?;
         Ok(request)
@@ -271,6 +277,21 @@ impl ExpertProtocolV2Request {
 
     pub fn partial_reference(&self) -> bool {
         self.header.flags & super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE != 0
+    }
+
+    /// Attach per-row cold-route bitmasks (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`).
+    /// Low `route_count` bits select routes executed by Sparks (`1` = cold/Spark,
+    /// `0` = resident on RTX, Spark skips). Upper bits must be zero.
+    pub fn with_masked_routes(mut self, masks: Vec<u32>) -> Result<Self> {
+        self.header.flags |= EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES;
+        self.route_masks = Some(masks);
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// Whether `EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES` is set on this request.
+    pub fn masked_routes(&self) -> bool {
+        masked_routes_enabled(self.header.flags)
     }
 
     /// The partial reply payload this request asks for, trailers included under the
@@ -453,7 +474,12 @@ impl ExpertProtocolV2Request {
         out.resize(header_len, 0);
 
         for (index, row) in self.rows.iter().enumerate() {
-            encode_row_descriptor(out, row, self.partial.as_ref().map_or(0, |plan| plan.regions[index]));
+            encode_row_descriptor(
+                out,
+                row,
+                self.partial.as_ref().map_or(0, |plan| plan.regions[index]),
+                self.route_masks.as_ref().map_or(0, |masks| masks[index]),
+            );
         }
         for route in &self.routes {
             encode_route_entry(out, route);
@@ -559,6 +585,8 @@ impl ExpertProtocolV2Request {
             }
             None
         };
+        let masked = masked_routes_enabled(flags);
+        let mut route_masks = masked.then(|| Vec::with_capacity(rows_len));
         let rows = (0..rows_len)
             .map(|idx| {
                 let offset = rows_start + idx * EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN;
@@ -571,6 +599,11 @@ impl ExpertProtocolV2Request {
                     plan.regions.push(region as u8);
                 } else if region != 0 {
                     bail!("ExpertProtocolV2 request without partial replies carries partial region data");
+                }
+                let mask = decode_row_route_mask(bytes, offset)?;
+                validate_row_route_mask(idx, row.route_count, masked, mask)?;
+                if let Some(masks) = &mut route_masks {
+                    masks.push(mask);
                 }
                 Ok(row)
             })
@@ -614,6 +647,7 @@ impl ExpertProtocolV2Request {
             hidden_payload,
             device_payload: None,
             partial,
+            route_masks,
         };
         request.validate()?;
         Ok(request)
@@ -635,6 +669,19 @@ impl ExpertProtocolV2Request {
             (Some(plan), true) => plan.validate(self.rows.len())?,
             (None, false) => {}
             _ => bail!("ExpertProtocolV2 partial reply flag and plan disagree"),
+        }
+        match (&self.route_masks, self.masked_routes()) {
+            (Some(masks), true) => {
+                if masks.len() != self.rows.len() {
+                    bail!(
+                        "ExpertProtocolV2 route_masks has {} entries for {} rows",
+                        masks.len(),
+                        self.rows.len()
+                    );
+                }
+            }
+            (None, false) => {}
+            _ => bail!("ExpertProtocolV2 masked routes flag and route_masks disagree"),
         }
         if let Some(plan) = &self.partial {
             super::partial_region_records(plan.wide, plan.used_regions(), self.header.hidden_dim as usize,
@@ -723,7 +770,10 @@ impl ExpertProtocolV2Request {
                 bail!("ExpertProtocolV2 request device payload is invalid for this request");
             }
         }
+        let masked = self.masked_routes();
         for (row_index, row) in self.rows.iter().enumerate() {
+            let mask = self.route_masks.as_ref().map_or(0, |masks| masks[row_index]);
+            validate_row_route_mask(row_index, row.route_count, masked, mask)?;
             let end =
                 row.route_offset
                     .checked_add(row.route_count)

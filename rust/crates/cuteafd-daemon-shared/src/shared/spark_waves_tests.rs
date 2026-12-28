@@ -1082,7 +1082,7 @@ fn gpu_exchange_queues_a_step_ahead_and_lands_byte_exact() -> Result<()> {
             ranges.iter().map(|range| range.ptr as usize).collect(), hosts.clone(), words.clone(), delay, stagger,
             slots, max_rows.div_ceil(2) * row_bytes)?;
         let geometry = crate::shared::wave_geometry::SlotGeometry::new(slots, max_rows)?;
-        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing, placed: true, next_slot: 0 };
+        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing, placed: true, next_slot: 0, masked_routes: false };
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
         let mut exchange = Waves::start(&library, intake, echo, Vec::new(), arenas, false, storage.clone())?;
         let _ = words.set(exchange.words());
@@ -1205,7 +1205,7 @@ fn gpu_decode_reduction_captured_before_first_wave_reads_replay_format() -> Resu
         ranges.iter().map(|range| range.ptr as usize).collect(), Vec::new(), words.clone(), Duration::ZERO,
         Duration::ZERO, 1, rows * row_bytes)?;
     let intake = Intake { prefill: false, ranks, row_bytes, ranges,
-        geometry: crate::shared::wave_geometry::SlotGeometry::new(1, rows)?, landing: 3, placed: true, next_slot: 0 };
+        geometry: crate::shared::wave_geometry::SlotGeometry::new(1, rows)?, landing: 3, placed: true, next_slot: 0, masked_routes: false };
     let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
     let layout = RouteStaging::new(rows, 6, row_bytes)?;
     let exchange = Waves::start(&library, intake, echo, Vec::new(), vec![StagingArena::new(layout.bytes)?], false, storage)?;
@@ -1271,7 +1271,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     let echo = EchoWorld::new(library.clone(), ranks, row_bytes, 0, ranges.iter().map(|range| range.ptr as usize).collect(),
         hosts, words.clone(), Duration::from_secs(60), Duration::ZERO, waves, rows * row_bytes)?;
     let geometry = crate::shared::wave_geometry::SlotGeometry::new(waves, rows)?;
-    let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0 };
+    let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0, masked_routes: false };
     let ledger_owner = "test/reply-codec-terminal-close";
     let device = library.cuda_get_device()?;
     let receipt = || {
@@ -1335,7 +1335,7 @@ fn terminal_close_with_codec(compressed: bool) -> Result<()> {
     // worker that did not release it would leave this stream blocked).
     stream.finish()?;
     let geometry = Intake { prefill: true, ranks, row_bytes, ranges: owner.ranges(), geometry: owner.geometry(),
-        landing: 0, placed: true, next_slot: 0 };
+        landing: 0, placed: true, next_slot: 0, masked_routes: false };
     let reset = owner.exchange_storage(&geometry)?;
     assert_eq!(reset.control.buffer.ptr, control, "reset reuses counters");
     assert_eq!(reset.pull_block.as_ref().unwrap().buffer.ptr, pull_block, "reset reuses descriptors");
@@ -1770,7 +1770,7 @@ fn gpu_pinned_pull_waits_for_its_rank_and_the_control_clobbers() -> Result<()> {
         let buffers = echo.buffers.clone();
         echo.stagger = Duration::ZERO;
         let geometry = crate::shared::wave_geometry::SlotGeometry::new(1, rows)?;
-        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0 };
+        let intake = Intake { prefill: true, ranks, row_bytes, ranges, geometry, landing: 0, placed: true, next_slot: 0, masked_routes: false };
         let stagger = Arc::new(AtomicUsize::new(0));
         let storage = std::rc::Rc::new(ExchangeStorage::new(&library, &intake)?);
         let mut exchange = Waves::start(&library, intake, StaggerSwitch { echo, stagger: stagger.clone() }, Vec::new(),
@@ -2959,7 +2959,7 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
             pinned: 0, ranges: vec![intake_range.buffer], geometry, layouts: vec![None; slots],
             unread: vec![false; slots], uses: vec![0; slots], ranks: 1, row_bytes: reply_row,
             next_slot: 0, sequence: 0, outstanding: VecDeque::new(), grouping: Vec::new(),
-            released: false, in_place: sends_device, sent_from: Vec::new(),
+            released: false, in_place: sends_device, masked_routes: false, sent_from: Vec::new(),
         };
         let wait_captured = |expected_len: usize| -> Result<()> {
             let started = Instant::now();
@@ -3279,6 +3279,7 @@ fn prefill_request_planes_dispatches_prefill_in_place_keeps_decode_staged_and_ma
                     topk,
                     wire_row_bytes: wire_row,
                     sources: [view_of(arena, "route_ids")?, view_of(arena, "route_weights")?, view_of(arena, "wire")?],
+                    cold_masks: None,
                     origins,
                 };
                 let ticket = unsafe {
@@ -3294,6 +3295,7 @@ fn prefill_request_planes_dispatches_prefill_in_place_keeps_decode_staged_and_ma
                         topk,
                         wire_row_bytes: wire_row,
                         sources: [view_of(arena, "route_ids")?, view_of(arena, "route_weights")?, view_of(arena, "wire")?],
+                        cold_masks: None,
                         origins: None,
                     };
                     assert!(unsafe { planes.send(&mut mock.waves, dup, stream, make_build(99, slot, rows, false)) }.is_err());
@@ -3327,6 +3329,7 @@ fn prefill_request_planes_dispatches_prefill_in_place_keeps_decode_staged_and_ma
                     view_of(&decode_arena, "route_weights")?,
                     view_of(&decode_arena, "wire")?,
                 ],
+                cold_masks: None,
                 origins: None,
             };
             let dec_ticket = unsafe {
@@ -3386,6 +3389,673 @@ fn prefill_request_planes_dispatches_prefill_in_place_keeps_decode_staged_and_ma
     let dummy = DeviceAllocation::new(&library, 4096, crate::shared::memory::TEST)?;
     assert!(empty.select(true, 0, dummy.buffer)?.is_none());
     assert!(empty.select(false, 0, dummy.buffer).is_err());
+    Ok(())
+}
+
+/// #1520 §5.4 / §6.3: dual-zero test (`flag == 0, +36 == 0` executes ALL canonical routes vs
+/// `flag == 1, +36 == 0` skips ALL routes) across BOTH staged (`Waves::send` / `Waves::send_masked`)
+/// AND in-place (`Waves::send_from` / `Waves::send_from_masked`) paths, plus v1 prefill unmasked guard.
+#[test]
+fn spark_waves_masked_routes_dual_zero_staged_and_in_place() -> Result<()> {
+    use crate::shared::memory::{
+        device::Device,
+        weight_arena::DeviceArena,
+        DeviceAllocation,
+    };
+    use cuteafd_core::{memory_layout::ArenaTag, ExpertGeometry};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+    use cuteafd_transport::{
+        expert::{BackboneRequest, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+        EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, ExpertProtocolV2RowDescriptor, ExpertV2Dtype,
+        ExpertV2SourceKind,
+    };
+
+    let geometry = ExpertGeometry::DEEPSEEK_V41;
+    let _ = cuteafd_core::set_expert_geometry(geometry);
+    let geometry = cuteafd_core::expert_geometry();
+    let hidden = geometry.hidden as usize;
+    let topk = geometry.topk as usize;
+    let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+    let wire_row = dtype.row_bytes(hidden)?;
+    let reply_row = geometry.reply_row_bytes().context("reply_row_bytes")?;
+    // Choose row count so `unit_rows * wire_row >= IN_PLACE_MIN_BYTES` (1 MiB) for real in-place send!
+    let unit_rows = IN_PLACE_MIN_BYTES.div_ceil(wire_row);
+    let wire_bytes = unit_rows * wire_row;
+    let full_mask = (1u32 << topk) - 1;
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_device_flags(&library, 0)?;
+    let device0 = Device { library: &library, id: 0 };
+    let stream = library.cuda_stream_create()?;
+    struct StreamGuard<'a>(&'a NativeLibrary, *mut c_void);
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            let _ = unsafe { self.0.cuda_stream_destroy(self.1) };
+        }
+    }
+    let _stream_guard = StreamGuard(&library, stream);
+
+    let arena = DeviceArena::new(
+        device0,
+        WeightArenaLayout::new(
+            "test.masked.wave",
+            [
+                ("wire".into(), wire_bytes),
+                ("route_ids".into(), unit_rows * topk * 4),
+                ("route_weights".into(), unit_rows * topk * 4),
+                ("cold_masks_zero".into(), unit_rows * 4),
+                ("cold_masks_mixed".into(), unit_rows * 4),
+            ],
+        )?,
+        ArenaTag::workspace("test/masked_wave"),
+    )?;
+    let view_of = |name: &str| -> Result<CuteafdDeviceBuffer> {
+        let v = arena.layout().view(name).context("view")?;
+        crate::shared::prefix::view(arena.allocation().buffer, v.offset(), v.bytes())
+    };
+    let wire_buf = view_of("wire")?;
+    let ids_buf = view_of("route_ids")?;
+    let weights_buf = view_of("route_weights")?;
+    let zero_masks_buf = view_of("cold_masks_zero")?;
+    let mixed_masks_buf = view_of("cold_masks_mixed")?;
+
+    let wire_payload = vec![0x5cu8; wire_bytes];
+    library.copy_h2d(wire_buf, &wire_payload)?;
+    let expected_ids: Vec<u32> = (0..unit_rows)
+        .flat_map(|row| (0..topk).map(move |slot| ((row * topk + slot) % geometry.experts as usize) as u32))
+        .collect();
+    let expected_weights: Vec<f32> = (0..unit_rows * topk)
+        .map(|i| 0.125 + (i % 7) as f32 * 0.01)
+        .collect();
+    library.copy_h2d(
+        ids_buf,
+        &expected_ids.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+    )?;
+    library.copy_h2d(
+        weights_buf,
+        &expected_weights.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+    )?;
+    let zero_masks = vec![0u32; unit_rows];
+    let mixed_masks: Vec<u32> = (0..unit_rows)
+        .map(|r| match r % 3 {
+            0 => 0,
+            1 => full_mask,
+            _ => 0x5555_5555u32 & full_mask,
+        })
+        .collect();
+    library.copy_h2d(
+        zero_masks_buf,
+        &zero_masks.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+    )?;
+    library.copy_h2d(
+        mixed_masks_buf,
+        &mixed_masks.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+    )?;
+
+    let arenas = [arena];
+    let planes = unsafe { PrefillRequestPlanes::from_arenas(&arenas, "wire") }?;
+    let plane = planes.slot(0).context("slot 0 plane")?;
+
+    let make_build = |id: u64, decode: bool| -> BuildRequest {
+        let kind = if decode { ExpertV2SourceKind::Decode } else { ExpertV2SourceKind::Prefill };
+        Box::new(move |routes, wire| {
+            let descriptors = (0..unit_rows as u32)
+                .map(|r| ExpertProtocolV2RowDescriptor {
+                    row_id: u64::from(r),
+                    source_kind: kind,
+                    source_request_id: 1,
+                    token_position: u64::from(r),
+                    route_offset: r * topk as u32,
+                    route_count: topk as u32,
+                })
+                .collect();
+            let mut req = ExpertProtocolV2Request::new_bytes(
+                id,
+                1,
+                0,
+                hidden as u32,
+                dtype,
+                descriptors,
+                routes,
+                wire,
+            )?;
+            req.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            Ok(req)
+        })
+    };
+
+    // Exercise BOTH staged (`sends_device = false`) AND in-place (`sends_device = true`).
+    for sends_device in [false, true] {
+        let mut mock = test_support::MockExchange::new(
+            &library,
+            0,
+            2,
+            unit_rows,
+            reply_row,
+            topk,
+            wire_row,
+            sends_device,
+            None,
+        )?;
+        let payload_bytes = unit_rows * reply_row;
+        let unmasked_layout = RouteStaging::new(unit_rows, topk, wire_row)?;
+        let masked_layout = RouteStaging::with_masks(unit_rows, topk, wire_row)?;
+
+        // Wave 0: unmasked (`flag == 0, +36 == 0`) via staged `send` or in-place `send_from`.
+        let t0 = if sends_device {
+            unsafe {
+                mock.waves.send_from(
+                    unit_rows,
+                    payload_bytes,
+                    unmasked_layout,
+                    [ids_buf, weights_buf],
+                    plane,
+                    stream,
+                    single_reply_eligible(unit_rows, ExpertV2SourceKind::Prefill),
+                    make_build(10, false),
+                )?
+            }
+        } else {
+            unsafe {
+                mock.waves.send(
+                    unit_rows,
+                    payload_bytes,
+                    unmasked_layout,
+                    [ids_buf, weights_buf, wire_buf],
+                    stream,
+                    single_reply_eligible(unit_rows, ExpertV2SourceKind::Decode),
+                    make_build(10, true),
+                )?
+            }
+        };
+        mock.wait_landed(&t0)?;
+        let s0 = t0.slot();
+        mock.waves.land(t0, stream)?;
+        mock.waves.consumed(s0, stream)?;
+
+        // Wave 1: masked with all-zero masks (`flag == 1, +36 == 0`) via staged `send_masked` or in-place `send_from_masked`.
+        let t1 = if sends_device {
+            unsafe {
+                mock.waves.send_from_masked(
+                    unit_rows,
+                    payload_bytes,
+                    masked_layout,
+                    [ids_buf, weights_buf],
+                    zero_masks_buf,
+                    plane,
+                    stream,
+                    single_reply_eligible(unit_rows, ExpertV2SourceKind::Prefill),
+                    make_build(11, false),
+                )?
+            }
+        } else {
+            unsafe {
+                mock.waves.send_masked(
+                    unit_rows,
+                    payload_bytes,
+                    masked_layout,
+                    [ids_buf, weights_buf, wire_buf],
+                    zero_masks_buf,
+                    stream,
+                    single_reply_eligible(unit_rows, ExpertV2SourceKind::Decode),
+                    make_build(11, true),
+                )?
+            }
+        };
+        mock.wait_landed(&t1)?;
+        let s1 = t1.slot();
+        mock.waves.land(t1, stream)?;
+        mock.waves.consumed(s1, stream)?;
+
+        // Wave 2: masked with mixed all-hot / all-cold / alternating masks.
+        let t2 = if sends_device {
+            unsafe {
+                mock.waves.send_from_masked(
+                    unit_rows,
+                    payload_bytes,
+                    masked_layout,
+                    [ids_buf, weights_buf],
+                    mixed_masks_buf,
+                    plane,
+                    stream,
+                    single_reply_eligible(unit_rows, ExpertV2SourceKind::Prefill),
+                    make_build(12, false),
+                )?
+            }
+        } else {
+            unsafe {
+                mock.waves.send_masked(
+                    unit_rows,
+                    payload_bytes,
+                    masked_layout,
+                    [ids_buf, weights_buf, wire_buf],
+                    mixed_masks_buf,
+                    stream,
+                    single_reply_eligible(unit_rows, ExpertV2SourceKind::Decode),
+                    make_build(12, true),
+                )?
+            }
+        };
+        mock.wait_landed(&t2)?;
+        let s2 = t2.slot();
+        mock.waves.land(t2, stream)?;
+        mock.waves.consumed(s2, stream)?;
+
+        let captured = mock.take_captured();
+        assert_eq!(captured.len(), 3);
+        for wave in &captured {
+            assert_eq!(wave.device_payload.is_some(), sends_device);
+        }
+
+        // Re-encode each captured wave into a wire frame and parse with `BackboneRequest::parse` + `copy_routes_into`!
+        let reencode = |w: &test_support::CapturedWave| -> Result<Vec<u8>> {
+            let payload = if sends_device {
+                wire_payload.clone()
+            } else {
+                w.hidden_payload.clone()
+            };
+            let mut req = ExpertProtocolV2Request::new(
+                w.header.request_id,
+                w.header.placement_version,
+                w.header.layer_id,
+                w.header.hidden_dim,
+                w.header.hidden_dtype,
+                w.rows.clone(),
+                w.routes.clone(),
+                payload,
+            )?;
+            req.header.flags = w.header.flags & !EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES;
+            if let Some(masks) = &w.route_masks {
+                req = req.with_masked_routes(masks.clone())?;
+            }
+            req.encode()
+        };
+
+        let frame0 = reencode(&captured[0])?;
+        let frame1 = reencode(&captured[1])?;
+        let frame2 = reencode(&captured[2])?;
+        assert_eq!(frame0.len(), frame1.len());
+        assert_eq!(frame1.len(), frame2.len());
+        assert_eq!(captured[0].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
+        assert_ne!(captured[1].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
+        assert_eq!(captured[0].route_masks, None);
+        assert_eq!(captured[1].route_masks.as_deref(), Some(zero_masks.as_slice()));
+        assert_eq!(captured[2].route_masks.as_deref(), Some(mixed_masks.as_slice()));
+
+        // Dual-zero verification through `copy_routes_into` on poisoned buffers!
+        let mut out_ids = vec![888_888i32; unit_rows * topk];
+        let mut out_weights = vec![f32::NAN; unit_rows * topk];
+        let br0 = BackboneRequest::parse(&frame0, unit_rows as u32)?;
+        br0.copy_routes_into(&mut out_ids, &mut out_weights)?;
+        for i in 0..unit_rows * topk {
+            assert_eq!(out_ids[i], expected_ids[i] as i32);
+            assert_eq!(out_weights[i].to_bits(), expected_weights[i].to_bits());
+        }
+
+        out_ids.fill(888_888);
+        out_weights.fill(f32::NAN);
+        let br1 = BackboneRequest::parse(&frame1, unit_rows as u32)?;
+        br1.copy_routes_into(&mut out_ids, &mut out_weights)?;
+        assert!(out_ids.iter().all(|&id| id == -1), "sends_device={sends_device}: flag=1,+36=0 must skip all");
+        assert!(out_weights.iter().all(|&w| w == 0.0 && w.to_bits() == 0));
+
+        out_ids.fill(888_888);
+        out_weights.fill(f32::NAN);
+        let br2 = BackboneRequest::parse(&frame2, unit_rows as u32)?;
+        br2.copy_routes_into(&mut out_ids, &mut out_weights)?;
+        for row in 0..unit_rows {
+            let mask = mixed_masks[row];
+            for slot in 0..topk {
+                let idx = row * topk + slot;
+                if (mask >> slot) & 1 != 0 {
+                    assert_eq!(out_ids[idx], expected_ids[idx] as i32);
+                    assert_eq!(out_weights[idx].to_bits(), expected_weights[idx].to_bits());
+                } else {
+                    assert_eq!(out_ids[idx], -1);
+                    assert_eq!(out_weights[idx], 0.0);
+                }
+            }
+        }
+    }
+
+    // Verify `PrefillRequestPlanes::send` rejects masked prefill (v1 prefill MUST send flag == 0, +36 == 0)
+    // and accepts masked decode (`decode == true`)!
+    let mut mock = test_support::MockExchange::new(
+        &library,
+        0,
+        2,
+        unit_rows,
+        reply_row,
+        topk,
+        wire_row,
+        true,
+        None,
+    )?;
+    let bad_prefill = WaveSend {
+        decode: false,
+        slot: 0,
+        rows: unit_rows,
+        topk,
+        wire_row_bytes: wire_row,
+        sources: [ids_buf, weights_buf, wire_buf],
+        cold_masks: Some(zero_masks_buf),
+        origins: None,
+    };
+    assert!(unsafe { planes.send(&mut mock.waves, bad_prefill, stream, make_build(20, false)) }.is_err());
+
+    let ok_decode = WaveSend {
+        decode: true,
+        slot: 0,
+        rows: unit_rows,
+        topk,
+        wire_row_bytes: wire_row,
+        sources: [ids_buf, weights_buf, wire_buf],
+        cold_masks: Some(mixed_masks_buf),
+        origins: None,
+    };
+    let ticket = unsafe { planes.send(&mut mock.waves, ok_decode, stream, make_build(21, true))? };
+    mock.wait_landed(&ticket)?;
+    let rslot = ticket.slot();
+    mock.waves.land(ticket, stream)?;
+    mock.waves.consumed(rslot, stream)?;
+    let cap = mock.take_captured();
+    assert_eq!(cap.len(), 1);
+    assert_eq!(cap[0].device_payload, None);
+    assert_ne!(cap[0].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
+    assert_eq!(cap[0].route_masks.as_deref(), Some(mixed_masks.as_slice()));
+    let _ = DeviceAllocation::new(&library, 64, crate::shared::memory::TEST)?;
+    Ok(())
+}
+
+/// #1520 §5.4: exercise production `spark_intake::bootstrap_staging_bytes` with full-capacity
+/// masked decode waves (including odd `rows = 3` needing 16-byte wire alignment padding).
+/// Masked sizing succeeds end-to-end while default unmasked sizing fails closed in `submit`.
+#[test]
+fn production_bootstrap_staging_sizes_full_capacity_masked_decode_wave() -> Result<()> {
+    use crate::shared::memory::{device::Device, weight_arena::DeviceArena};
+    use cuteafd_core::{memory_layout::ArenaTag, ExpertGeometry};
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+    use cuteafd_transport::{
+        EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, ExpertProtocolV2RowDescriptor, ExpertV2Dtype,
+        ExpertV2SourceKind, SparkSessionShape,
+    };
+
+    let _ = cuteafd_core::set_expert_geometry(ExpertGeometry::DEEPSEEK_V41);
+    let geometry = cuteafd_core::expert_geometry();
+    let hidden = geometry.hidden as usize;
+    let topk = geometry.topk as usize;
+    let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+    let wire_row = dtype.row_bytes(hidden)?;
+    let reply_row = geometry.reply_row_bytes().context("reply_row_bytes")?;
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 1 << 40)?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_device_flags(&library, 0)?;
+    let device0 = Device { library: &library, id: 0 };
+    let stream = library.cuda_stream_create()?;
+    struct StreamGuard<'a>(&'a NativeLibrary, *mut c_void);
+    impl Drop for StreamGuard<'_> {
+        fn drop(&mut self) {
+            let _ = unsafe { self.0.cuda_stream_destroy(self.1) };
+        }
+    }
+    let _stream_guard = StreamGuard(&library, stream);
+
+    for rows in [3usize, 64] {
+        let shape_req = ExpertProtocolV2Request::new(
+            0,
+            1,
+            0,
+            hidden as u32,
+            dtype,
+            (0..rows as u32)
+                .map(|r| ExpertProtocolV2RowDescriptor {
+                    row_id: u64::from(r),
+                    source_kind: ExpertV2SourceKind::Decode,
+                    source_request_id: 1,
+                    token_position: u64::from(r),
+                    route_offset: r * topk as u32,
+                    route_count: topk as u32,
+                })
+                .collect(),
+            (0..rows as u32)
+                .flat_map(|r| {
+                    (0..topk as u32).map(move |slot| cuteafd_transport::ExpertProtocolV2RouteEntry {
+                        row_index: r,
+                        expert_id: slot,
+                        gate_weight: 0.0,
+                    })
+                })
+                .collect(),
+            vec![0u8; rows * wire_row],
+        )?;
+        let shape = SparkSessionShape::from_request(&shape_req)?;
+        let unmasked_bytes = crate::shared::spark_intake::bootstrap_staging_bytes(&shape, false)?;
+        let masked_bytes = crate::shared::spark_intake::bootstrap_staging_bytes(&shape, true)?;
+        let expected_layout = RouteStaging::with_masks(rows, topk, wire_row)?;
+        assert_eq!(masked_bytes, expected_layout.bytes);
+        assert_eq!(expected_layout.route_meta_bytes() % 16, 0);
+        assert!(masked_bytes > unmasked_bytes);
+
+        let arena = DeviceArena::new(
+            device0,
+            WeightArenaLayout::new_aligned_64k(
+                format!("test.prod_masked.{rows}"),
+                [
+                    ("wire".into(), rows * wire_row, 256),
+                    ("route_ids".into(), rows * topk * 4, 256),
+                    ("route_weights".into(), rows * topk * 4, 256),
+                    ("cold_masks".into(), rows * 4, 256),
+                    ("page_pad".into(), 4096, 256),
+                ],
+            )?,
+            ArenaTag::workspace("test/prod_masked"),
+        )?;
+        let view_of = |name: &str| -> Result<CuteafdDeviceBuffer> {
+            let v = arena.layout().view(name).context("view")?;
+            crate::shared::prefix::view(arena.allocation().buffer, v.offset(), v.bytes())
+        };
+        let wire_buf = view_of("wire")?;
+        let ids_buf = view_of("route_ids")?;
+        let weights_buf = view_of("route_weights")?;
+        let masks_buf = view_of("cold_masks")?;
+        let wire_payload: Vec<u8> = (0..rows * wire_row).map(|i| (i * 31 % 251) as u8).collect();
+        let masks: Vec<u32> = (0..rows).map(|r| (r as u32 + 1) & ((1u32 << topk) - 1)).collect();
+        library.copy_h2d(wire_buf, &wire_payload)?;
+        library.copy_h2d(ids_buf, &vec![0u8; rows * topk * 4])?;
+        library.copy_h2d(weights_buf, &vec![0u8; rows * topk * 4])?;
+        library.copy_h2d(
+            masks_buf,
+            &masks.iter().flat_map(|v| v.to_ne_bytes()).collect::<Vec<_>>(),
+        )?;
+
+        let make_build = |id: u64| -> BuildRequest {
+            Box::new(move |routes, wire| {
+                let descriptors = (0..rows as u32)
+                    .map(|r| ExpertProtocolV2RowDescriptor {
+                        row_id: u64::from(r),
+                        source_kind: ExpertV2SourceKind::Decode,
+                        source_request_id: 1,
+                        token_position: u64::from(r),
+                        route_offset: r * topk as u32,
+                        route_count: topk as u32,
+                    })
+                    .collect();
+                ExpertProtocolV2Request::new_bytes(
+                    id,
+                    1,
+                    0,
+                    hidden as u32,
+                    dtype,
+                    descriptors,
+                    routes,
+                    wire,
+                )
+            })
+        };
+
+        let arenas = [arena];
+        let planes = unsafe { PrefillRequestPlanes::from_arenas(&arenas, "wire") }?;
+
+        // Default unmasked production staging MUST reject a full-capacity masked wave by link state!
+        let mut unmasked_mock = test_support::MockExchange::new_with_masks(
+            &library,
+            0,
+            1,
+            rows,
+            reply_row,
+            topk,
+            wire_row,
+            false,
+            false,
+            None,
+        )?;
+        let err = unsafe {
+            planes.send(
+                &mut unmasked_mock.waves,
+                WaveSend {
+                    decode: true,
+                    slot: 0,
+                    rows,
+                    topk,
+                    wire_row_bytes: wire_row,
+                    sources: [ids_buf, weights_buf, wire_buf],
+                    cold_masks: Some(masks_buf),
+                    origins: None,
+                },
+                stream,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {err:#}"
+        );
+
+        // Even if an unmasked link's arena is oversized to fit `masked_bytes`, dispatch MUST still
+        // fail immediately by `masked_routes` link state (before touching arena sizing).
+        let mut oversized_unmasked = test_support::MockExchange::new_with_masks(
+            &library,
+            0,
+            1,
+            rows,
+            reply_row,
+            topk,
+            wire_row,
+            true,
+            false,
+            None,
+        )?;
+        assert!(oversized_unmasked.waves.fits(masked_bytes));
+        oversized_unmasked.waves.masked_routes = false;
+        let masked_layout = RouteStaging::with_masks(rows, topk, wire_row)?;
+        let state_err = unsafe {
+            oversized_unmasked.waves.send_masked(
+                rows,
+                rows * reply_row,
+                masked_layout,
+                [ids_buf, weights_buf, wire_buf],
+                masks_buf,
+                stream,
+                false,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(
+            format!("{state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {state_err:#}"
+        );
+        let plane0 = planes.slot(0).context("slot 0 plane")?;
+        let from_state_err = unsafe {
+            oversized_unmasked.waves.send_from_masked(
+                rows,
+                rows * reply_row,
+                masked_layout,
+                [ids_buf, weights_buf],
+                masks_buf,
+                plane0,
+                stream,
+                false,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(
+            format!("{from_state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {from_state_err:#}"
+        );
+        let dispatch_state_err = unsafe {
+            planes.send(
+                &mut oversized_unmasked.waves,
+                WaveSend {
+                    decode: true,
+                    slot: 0,
+                    rows,
+                    topk,
+                    wire_row_bytes: wire_row,
+                    sources: [ids_buf, weights_buf, wire_buf],
+                    cold_masks: Some(masks_buf),
+                    origins: None,
+                },
+                stream,
+                make_build(1),
+            )
+        }
+        .unwrap_err();
+        assert!(
+            format!("{dispatch_state_err:#}").contains("masked decode wave on a link bootstrapped without mask staging"),
+            "unexpected error: {dispatch_state_err:#}"
+        );
+
+        // Masked production staging MUST accept the full-capacity masked wave cleanly!
+        let mut masked_mock = test_support::MockExchange::new_with_masks(
+            &library,
+            0,
+            1,
+            rows,
+            reply_row,
+            topk,
+            wire_row,
+            true,
+            false,
+            None,
+        )?;
+        let ticket = unsafe {
+            planes.send(
+                &mut masked_mock.waves,
+                WaveSend {
+                    decode: true,
+                    slot: 0,
+                    rows,
+                    topk,
+                    wire_row_bytes: wire_row,
+                    sources: [ids_buf, weights_buf, wire_buf],
+                    cold_masks: Some(masks_buf),
+                    origins: None,
+                },
+                stream,
+                make_build(2),
+            )?
+        };
+        masked_mock.wait_landed(&ticket)?;
+        let slot = ticket.slot();
+        masked_mock.waves.land(ticket, stream)?;
+        masked_mock.waves.consumed(slot, stream)?;
+        let cap = masked_mock.take_captured();
+        assert_eq!(cap.len(), 1);
+        assert_ne!(cap[0].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 0);
+        assert_eq!(cap[0].route_masks.as_deref(), Some(masks.as_slice()));
+        assert_eq!(cap[0].hidden_payload, wire_payload);
+    }
     Ok(())
 }
 

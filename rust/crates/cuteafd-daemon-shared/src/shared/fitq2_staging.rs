@@ -583,6 +583,28 @@ impl Fitq2Stager {
                 }
             }
         }
+        if let Some(selected) = &plan.resident_experts {
+            // Zero cold experts' rows in expert-indexed rotation tables so direct staging
+            // matches SparkNest push (`arena.zero_padding()`) byte for byte (#1520 Step 2).
+            let kinds_len = if plan.gated { 3 } else { 2 };
+            let hidden_row = plan.hidden.checked_mul(2).context("FITQ hidden rotation row overflow")?;
+            let inter_row = plan
+                .local_intermediate
+                .checked_mul(kinds_len)
+                .and_then(|v| v.checked_mul(2))
+                .context("FITQ intermediate rotation row overflow")?;
+            for expert in 0..plan.experts {
+                if selected.binary_search(&expert).is_ok() {
+                    continue;
+                }
+                if plan.gated {
+                    sink.zero_view("gate_suh", expert * hidden_row, hidden_row)?;
+                }
+                sink.zero_view("up_suh", expert * hidden_row, hidden_row)?;
+                sink.zero_view("down_svh", expert * hidden_row, hidden_row)?;
+                sink.zero_view("intermediate_rotations", expert * inter_row, inter_row)?;
+            }
+        }
         self.run(routed_units(&plan.projections)?, sink).with_context(|| plan.layer_prefix.clone())
     }
 

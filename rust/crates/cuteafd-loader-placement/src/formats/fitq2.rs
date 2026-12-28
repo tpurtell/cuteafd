@@ -1045,6 +1045,10 @@ pub struct RoutedTierStaging {
     pub w2_srow_arena_bytes: usize,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Authoritative resident arena layout and streaming recipe for one routed FITQ 2.0 MoE layer.
 ///
 /// Buffer names and descriptor tables match `V41Exl3Residency` / `Exl3Execution` directly so
@@ -1071,13 +1075,17 @@ pub struct RoutedLayerStaging {
     pub global_to_combined: Vec<i32>,
     pub dummy_scales: Vec<i32>,
     pub unit_scales: Vec<i32>,
-    /// Per-expert tier index for FC1 (`u8[E]`) and FC2 (`u8[E]`).
+    /// Per-expert tier index for FC1 (`u8[E]`) and FC2 (`u8[E]`). Cold experts on partial layers hold `u8::MAX`.
     pub expert_fc1_tiers: Vec<u8>,
     pub expert_fc2_tiers: Vec<u8>,
     pub projections: Vec<RoutedProjectionSource>,
     pub arena_regions: Vec<(String, usize)>,
     pub matrix_bytes: MatrixBytes,
     pub replicated_rotation_bytes: u64,
+    /// Step 2 (#1520): zeroed cold-expert rotation rows in expert-indexed rotation tables on
+    /// partial-residency slot layers (`0` for all complete v10 layers).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cold_rotation_bytes: u64,
     pub srow_header_bytes: u64,
     pub empty_tier_guard_bytes: u64,
     pub descriptor_bytes: u64,
@@ -1085,9 +1093,43 @@ pub struct RoutedLayerStaging {
     pub arena_bytes: u64,
     /// Host bytes of the staging ring while this layer is loaded; not resident.
     pub transient_expert_staging_bytes: u64,
+    /// Step 2 (#1520): strictly sorted resident expert indices when this slot-ABI layer holds a
+    /// strict subset of experts (`0 < len < experts`); `None` for all complete v10 layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_experts: Option<Vec<usize>>,
 }
 
 impl RoutedLayerStaging {
+    /// True iff this layer stages a strict subset of experts (`#1520` partial residency).
+    pub fn is_partial_residency(&self) -> bool {
+        self.resident_experts.is_some()
+    }
+
+    /// Number of resident experts staged in this layer (`experts` for complete layers).
+    pub fn resident_count(&self) -> usize {
+        self.resident_experts.as_ref().map_or(self.experts, Vec::len)
+    }
+
+    /// Exact `ceil(experts / 64)`-word residency bitset (bit `e` is 1 iff expert `e` is resident).
+    pub fn resident_bitset(&self) -> Vec<u64> {
+        let mut words = vec![0u64; cuteafd_core::expert_cache::resident_bitset_words(self.experts)];
+        match &self.resident_experts {
+            Some(selected) => {
+                for &e in selected {
+                    if e < self.experts {
+                        words[e / 64] |= 1u64 << (e % 64);
+                    }
+                }
+            }
+            None => {
+                for e in 0..self.experts {
+                    words[e / 64] |= 1u64 << (e % 64);
+                }
+            }
+        }
+        words
+    }
+
     pub fn arena_layout(&self, id: impl Into<String>) -> Result<WeightArenaLayout> {
         let layout = WeightArenaLayout::new(id, self.arena_regions.clone())?;
         ensure!(
@@ -1104,6 +1146,7 @@ impl RoutedLayerStaging {
             .matrix_bytes
             .total()?
             .checked_add(self.replicated_rotation_bytes)
+            .and_then(|v| v.checked_add(self.cold_rotation_bytes))
             .and_then(|v| v.checked_add(self.srow_header_bytes))
             .and_then(|v| v.checked_add(self.empty_tier_guard_bytes))
             .and_then(|v| v.checked_add(self.descriptor_bytes))
@@ -1247,6 +1290,143 @@ pub fn plan_routed_layer_staging_abi(
     tile_order: ExpertTileOrder,
     abi: Fitq2RoutedAbi,
 ) -> Result<RoutedLayerStaging> {
+    plan_routed_layer_staging_inner(
+        view,
+        layer_prefix,
+        world,
+        rank,
+        ep_groups,
+        ep_rank,
+        spark,
+        a8,
+        tile_order,
+        abi,
+        None,
+    )
+}
+
+/// Plan the exact executable resident layout for a deterministic subset of experts
+/// (`resident_experts`, strictly sorted unique indices in `0..E`, non-empty, `<= 511`)
+/// in one FITQ 2.0 slot-ABI routed layer on a coordinator rank (`#1520` Step 2).
+///
+/// When `resident_experts` covers all `0..E` experts (`len == E <= 511`), this produces
+/// a complete slot-ABI layer (`resident_experts: None`, `skip_spark_wave == true`).
+/// When `0 < len < E`, cold experts receive `-1` in `descriptor_map`, only resident
+/// experts' weight tiles and row scales are staged, and expert-indexed rotations keep
+/// all `E` rows (unchanged `b12x` `SLOT_ABI_VERSION = 1`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_partial_routed_layer_staging(
+    view: &CheckpointView,
+    layer_prefix: &str,
+    world: usize,
+    rank: usize,
+    spark: bool,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+    resident_experts: &[usize],
+) -> Result<RoutedLayerStaging> {
+    ensure!(
+        !spark,
+        "{layer_prefix}: partial-residency FITQ 2.0 staging is coordinator-only (Sparks hold complete layers)"
+    );
+    ensure!(
+        !resident_experts.is_empty(),
+        "{layer_prefix}: partial-residency FITQ 2.0 staging requires at least one resident expert"
+    );
+    ensure!(
+        resident_experts.len() <= cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        "{layer_prefix}: partial-residency FITQ 2.0 v1 cap is <= {} experts, got {}",
+        cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        resident_experts.len()
+    );
+    ensure!(
+        resident_experts.windows(2).all(|w| w[0] < w[1]),
+        "{layer_prefix}: partial-residency resident_experts must be strictly sorted and unique"
+    );
+    plan_routed_layer_staging_inner(
+        view,
+        layer_prefix,
+        world,
+        rank,
+        1,
+        0,
+        false,
+        a8,
+        tile_order,
+        Fitq2RoutedAbi::Slots,
+        Some(resident_experts),
+    )
+}
+
+/// Materialize FITQ 2.0 slot-ABI staging plans (full or partial) for every `S`-cached
+/// remote layer in `fill_plan`, ordered by ascending `layer_id` (`#1520` Step 2).
+pub fn plan_fitq2_static_startup_fill(
+    view: &CheckpointView,
+    fill_plan: &cuteafd_core::expert_cache::StartupFillPlan,
+    layer_prefixes: &BTreeMap<usize, String>,
+    world: usize,
+    rank: usize,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<Vec<(usize, RoutedLayerStaging)>> {
+    let mut staged = Vec::new();
+    for layer in &fill_plan.layers {
+        if layer.pinned_whole || layer.resident_count == 0 {
+            continue;
+        }
+        let prefix = layer_prefixes
+            .get(&layer.layer_id)
+            .with_context(|| format!("missing FITQ 2.0 layer prefix for layer {}", layer.layer_id))?;
+        let plan = plan_partial_routed_layer_staging(
+            view,
+            prefix,
+            world,
+            rank,
+            false,
+            a8,
+            tile_order,
+            &layer.resident_experts,
+        )?;
+        ensure!(
+            plan.resident_count() == layer.resident_count
+                && plan.resident_bitset() == layer.resident_bitset
+                && plan.is_partial_residency() == layer.is_partial(),
+            "{prefix}: staged FITQ 2.0 residency disagrees with StartupFillPlan for layer {}",
+            layer.layer_id
+        );
+        staged.push((layer.layer_id, plan));
+    }
+    let staged_bytes = staged.iter().try_fold(0u64, |total, (_, plan)| {
+        total
+            .checked_add(plan.arena_bytes)
+            .context("FITQ 2.0 static startup fill arena overflow")
+    })?;
+    let charged_bytes = fill_plan
+        .ledger
+        .cache_arena_bytes
+        .checked_add(fill_plan.ledger.rotations_bytes)
+        .context("FITQ 2.0 static startup fill ledger overflow")?;
+    ensure!(
+        staged_bytes <= charged_bytes,
+        "FITQ 2.0 static startup fill stages {staged_bytes} bytes but the ledger charges {charged_bytes}"
+    );
+    Ok(staged)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_routed_layer_staging_inner(
+    view: &CheckpointView,
+    layer_prefix: &str,
+    world: usize,
+    rank: usize,
+    ep_groups: usize,
+    ep_rank: usize,
+    spark: bool,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+    abi: Fitq2RoutedAbi,
+    resident_subset: Option<&[usize]>,
+) -> Result<RoutedLayerStaging> {
     ensure!(
         world > 0 && rank < world,
         "invalid FITQ 2.0 routed rank {rank} for world {world}"
@@ -1354,8 +1534,30 @@ pub fn plan_routed_layer_staging_abi(
     let expert_start = ep_rank * experts;
     let expert_end = expert_start + experts;
 
+    let partial_set: Option<BTreeSet<usize>> = match resident_subset {
+        Some(selected) => {
+            ensure!(
+                abi == Fitq2RoutedAbi::Slots && ep_groups == 1 && !spark,
+                "{layer_prefix}: partial-residency staging requires coordinator EP1 slot ABI"
+            );
+            ensure!(
+                selected.iter().all(|&e| e < experts),
+                "{layer_prefix}: partial-residency expert index out of range 0..{experts}"
+            );
+            if selected.len() == experts {
+                None
+            } else {
+                Some(selected.iter().copied().collect())
+            }
+        }
+        None => None,
+    };
+    let is_partial = partial_set.is_some();
+
     let mut local_codes = BTreeSet::<usize>::new();
-    let mut parsed_experts = Vec::with_capacity(experts);
+    let mut parsed_experts = Vec::with_capacity(
+        partial_set.as_ref().map_or(experts, BTreeSet::len),
+    );
     let mut expected_gated: Option<bool> = None;
     let mut expected_dims: Option<(usize, usize)> = None;
 
@@ -1438,16 +1640,24 @@ pub fn plan_routed_layer_staging_abi(
             expected_dims = Some((hidden, global_intermediate));
         }
         if (expert_start..expert_end).contains(&expert) {
-            // Gate and up share their code (checked above).
-            let fc1_record = match &fc1 {
-                Fc1Source::Fused((_, r)) | Fc1Source::UngatedUp((_, r)) | Fc1Source::Split { up: (_, r), .. } => *r,
-            };
-            for record in [fc1_record, down.1] {
-                if let Kind::Linear { marker, .. } = record.kind {
-                    local_codes.insert(marker as usize);
+            let local_expert = expert - expert_start;
+            let include = partial_set
+                .as_ref()
+                .map_or(true, |set| set.contains(&local_expert));
+            if include {
+                // Gate and up share their code (checked above).
+                let fc1_record = match &fc1 {
+                    Fc1Source::Fused((_, r))
+                    | Fc1Source::UngatedUp((_, r))
+                    | Fc1Source::Split { up: (_, r), .. } => *r,
+                };
+                for record in [fc1_record, down.1] {
+                    if let Kind::Linear { marker, .. } = record.kind {
+                        local_codes.insert(marker as usize);
+                    }
                 }
+                parsed_experts.push((local_expert, fc1, down));
             }
-            parsed_experts.push((expert - expert_start, fc1, down));
         }
     }
     // Paired backbone layers stage the checkpoint's one pair on every EP rank, or their own pair in a
@@ -1483,8 +1693,9 @@ pub fn plan_routed_layer_staging_abi(
     let mut descriptor_map = vec![-1i32; 3 * stride];
     let mut counts = vec![[0usize; 3]; tiers_markers.len()];
     let mut locals = vec![[0usize; 3]; experts];
-    let mut expert_fc1_tiers = vec![0u8; experts];
-    let mut expert_fc2_tiers = vec![0u8; experts];
+    let init_tier = if is_partial { u8::MAX } else { 0u8 };
+    let mut expert_fc1_tiers = vec![init_tier; experts];
+    let mut expert_fc2_tiers = vec![init_tier; experts];
 
     // Pass 1: assign per-tier local slot indices and descriptor words.
     let marker_of = |r: &Record| -> u32 {
@@ -1670,7 +1881,7 @@ pub fn plan_routed_layer_staging_abi(
     }
 
     // Pass 2: build per-projection streaming source -> arena destination descriptors.
-    let mut projections = Vec::with_capacity(experts * kinds_len);
+    let mut projections = Vec::with_capacity(parsed_experts.len() * kinds_len);
     let mut matrix_bytes = MatrixBytes::default();
 
     let mut push_proj = |expert: usize,
@@ -1893,9 +2104,15 @@ pub fn plan_routed_layer_staging_abi(
         .input_signs
         .checked_add(matrix_bytes.output_signs)
         .context("FITQ 2.0 unique rotation overflow")?;
-    let replicated_rotation_bytes = total_rotation_arena_bytes
+    let extra_rotation_bytes = total_rotation_arena_bytes
         .checked_sub(unique_rotation_bytes)
-        .context("FITQ 2.0 replicated rotation underflow")?;
+        .context("FITQ 2.0 rotation accounting underflow")?;
+    let (replicated_rotation_bytes, cold_rotation_bytes) = if is_partial {
+        (0, extra_rotation_bytes)
+    } else {
+        (extra_rotation_bytes, 0)
+    };
+    let resident_experts = partial_set.map(|set| set.into_iter().collect());
 
     let arena = WeightArenaLayout::new(format!("fitq2/{layer_prefix}"), arena_regions.clone())?;
     let arena_bytes = arena.bytes() as u64;
@@ -1925,12 +2142,14 @@ pub fn plan_routed_layer_staging_abi(
         arena_regions,
         matrix_bytes,
         replicated_rotation_bytes,
+        cold_rotation_bytes,
         srow_header_bytes,
         empty_tier_guard_bytes,
         descriptor_bytes,
         arena_alignment_bytes,
         arena_bytes,
         transient_expert_staging_bytes,
+        resident_experts,
     };
     plan.verify_accounting()?;
     Ok(plan)
@@ -2021,9 +2240,28 @@ pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<u
         plan.layer_prefix
     );
     let expected_prefix = format!("{}.experts.", plan.layer_prefix);
-    let expected_projections = plan
-        .experts
-        .checked_mul(if plan.gated { 3 } else { 2 })
+    let kinds_len = if plan.gated { 3 } else { 2 };
+    let expected_resident = if let Some(ref selected) = plan.resident_experts {
+        ensure!(
+            plan.abi == Fitq2RoutedAbi::Slots && !plan.spark,
+            "{}: partial-residency FITQ 2.0 plan requires coordinator slot ABI",
+            plan.layer_prefix
+        );
+        ensure!(
+            !selected.is_empty()
+                && selected.len() < plan.experts
+                && selected.len() <= cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER
+                && selected.windows(2).all(|w| w[0] < w[1])
+                && selected.iter().all(|&e| e < plan.experts),
+            "{}: invalid partial-residency resident_experts list",
+            plan.layer_prefix
+        );
+        selected.len()
+    } else {
+        plan.experts
+    };
+    let expected_projections = expected_resident
+        .checked_mul(kinds_len)
         .context("FITQ 2.0 projection count overflow")?;
     ensure!(
         plan.projections.len() == expected_projections,
@@ -2063,6 +2301,24 @@ pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<u
         )?;
         global_experts.insert(global_expert);
         pairs.push((global_expert, proj.expert, proj.record_name.as_str()));
+    }
+    if let Some(ref selected) = plan.resident_experts {
+        let expected_set: BTreeSet<usize> = selected.iter().copied().collect();
+        ensure!(
+            global_experts == expected_set,
+            "{}: partial-residency FITQ 2.0 global experts {:?} differ from resident_experts {:?}",
+            plan.layer_prefix,
+            global_experts,
+            expected_set
+        );
+        for (global_expert, local_expert, record_name) in pairs {
+            ensure!(
+                local_expert == global_expert,
+                "{}: partial-residency FITQ 2.0 projection {record_name} local expert {local_expert} != global {global_expert}",
+                plan.layer_prefix
+            );
+        }
+        return Ok(global_experts);
     }
     ensure!(
         global_experts.len() == plan.experts,
@@ -2247,6 +2503,8 @@ pub struct ResidentAccounting {
     pub dense_arena_alignment_bytes: u64,
     pub routed_matrix_bytes: MatrixBytes,
     pub routed_replicated_rotation_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub routed_cold_rotation_bytes: u64,
     pub routed_srow_header_bytes: u64,
     pub routed_empty_tier_guard_bytes: u64,
     pub routed_descriptor_bytes: u64,
@@ -2273,6 +2531,7 @@ impl ResidentAccounting {
         add(&mut expected, self.dense_arena_alignment_bytes)?;
         add(&mut expected, self.routed_matrix_bytes.total()?)?;
         add(&mut expected, self.routed_replicated_rotation_bytes)?;
+        add(&mut expected, self.routed_cold_rotation_bytes)?;
         add(&mut expected, self.routed_srow_header_bytes)?;
         add(&mut expected, self.routed_empty_tier_guard_bytes)?;
         add(&mut expected, self.routed_descriptor_bytes)?;
@@ -2295,6 +2554,7 @@ impl ResidentAccounting {
         add(&mut self.dense_arena_alignment_bytes, next.dense_arena_alignment_bytes)?;
         self.routed_matrix_bytes.accumulate(&next.routed_matrix_bytes)?;
         add(&mut self.routed_replicated_rotation_bytes, next.routed_replicated_rotation_bytes)?;
+        add(&mut self.routed_cold_rotation_bytes, next.routed_cold_rotation_bytes)?;
         add(&mut self.routed_srow_header_bytes, next.routed_srow_header_bytes)?;
         add(&mut self.routed_empty_tier_guard_bytes, next.routed_empty_tier_guard_bytes)?;
         add(&mut self.routed_descriptor_bytes, next.routed_descriptor_bytes)?;
@@ -2354,6 +2614,10 @@ pub fn resident_accounting(
             &mut acc.routed_replicated_rotation_bytes,
             layer.replicated_rotation_bytes,
         )?;
+        add(
+            &mut acc.routed_cold_rotation_bytes,
+            layer.cold_rotation_bytes,
+        )?;
         add(&mut acc.routed_srow_header_bytes, layer.srow_header_bytes)?;
         add(
             &mut acc.routed_empty_tier_guard_bytes,
@@ -2374,6 +2638,7 @@ pub fn resident_accounting(
     add(&mut total, acc.dense_arena_alignment_bytes)?;
     add(&mut total, acc.routed_matrix_bytes.total()?)?;
     add(&mut total, acc.routed_replicated_rotation_bytes)?;
+    add(&mut total, acc.routed_cold_rotation_bytes)?;
     add(&mut total, acc.routed_srow_header_bytes)?;
     add(&mut total, acc.routed_empty_tier_guard_bytes)?;
     add(&mut total, acc.routed_descriptor_bytes)?;

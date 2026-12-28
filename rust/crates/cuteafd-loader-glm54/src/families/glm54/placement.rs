@@ -15,6 +15,7 @@ use super::{
 };
 use anyhow::Context as _;
 use cuteafd_core::memory_layout::{Category, HostLayout, MemoryKind};
+use std::collections::BTreeSet;
 use cuteafd_core::spark_reply::SparkReplyFormats;
 use cuteafd_loader_placement::placement::executor_modes::GLM54;
 use cuteafd_loader_placement::placement::planner::*;
@@ -170,6 +171,9 @@ pub struct Glm54Inputs {
     pub host_prefix: serving::HostPrefixOwners,
     pub budgets: Vec<Budget>,
     pub resident_weight_limit: Option<ResidentWeights>,
+    /// Opt-in `#1520` Step 2 deterministic static expert cache charge (`None` by default,
+    /// preserving 100% bit-identical v10 placement and owners when off).
+    pub static_expert_cache: Option<cuteafd_loader_placement::placement::expert_cache::StaticExpertCacheCharge>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,12 +466,12 @@ impl Glm54Inputs {
             .collect())
     }
 
-    /// What the cards allocate when they hold the first `held` layers of the order.
-    fn held_on_cards(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
+    /// Card expert execution workspace (`scratch`, `output`, request tail, and TP2 routes),
+    /// charged whenever `held > 0` OR `static_expert_cache` holds `S > 0` experts (`#1520` §2.1).
+    fn card_expert_workspace(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let mut out = Vec::new();
-        for (gpu, arenas) in self.card_experts.arenas.iter().enumerate() {
+        for gpu in 0..self.card_experts.arenas.len() {
             let location = Location::coordinator(gpu as u8);
-            out.extend(weight_arena_components(&arenas[held - 1], location, Lifetime::RESIDENT, maximum, MemoryKind::Experts)?);
             for (name, bytes) in ["scratch", "output"].into_iter().zip(self.card_experts.workspace) {
                 out.extend(buffer(format!("glm54.experts.{gpu}.{name}.{held}"), location, bytes, Lifetime::RESIDENT,
                     Category::Workspace, "expert programs on the card", maximum));
@@ -489,6 +493,17 @@ impl Glm54Inputs {
                 }
             }
         }
+        Ok(out)
+    }
+
+    /// What the cards allocate when they hold the first `held` layers of the order.
+    fn held_on_cards(&self, held: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
+        let mut out = Vec::new();
+        for (gpu, arenas) in self.card_experts.arenas.iter().enumerate() {
+            let location = Location::coordinator(gpu as u8);
+            out.extend(weight_arena_components(&arenas[held - 1], location, Lifetime::RESIDENT, maximum, MemoryKind::Experts)?);
+        }
+        out.extend(self.card_expert_workspace(held, maximum)?);
         Ok(out)
     }
 
@@ -524,6 +539,37 @@ impl Glm54Inputs {
         }
         if self.draft.as_ref().is_some_and(|draft| draft.drafter.home == DraftHome::Gpu1) && gpus == 1 {
             return Err(invalid("the drafter is on a second card, and there is one"));
+        }
+        if let Some(cache) = self
+            .static_expert_cache
+            .as_ref()
+            .filter(|cache| cache.plan.has_cached_experts())
+        {
+            let pinned = cache.plan.pinned_layer_count;
+            if pinned > self.routed.len() {
+                return Err(invalid(format!(
+                    "static expert cache pins {pinned} layers, exceeding {} routed layers",
+                    self.routed.len()
+                )));
+            }
+            if self.sparks == 0 && pinned != self.routed.len() {
+                return Err(invalid(
+                    "static expert cache leaves layers unpinned but there are no Sparks to hold them",
+                ));
+            }
+            let expected_pinned: BTreeSet<usize> = self.routed[..pinned].iter().copied().collect();
+            let actual_pinned: BTreeSet<usize> = cache
+                .plan
+                .layers
+                .iter()
+                .filter(|layer| layer.pinned_whole)
+                .map(|layer| layer.layer_id)
+                .collect();
+            if actual_pinned != expected_pinned {
+                return Err(invalid(format!(
+                    "static expert cache pinned layers {actual_pinned:?} do not match onboard order prefix {expected_pinned:?}"
+                )));
+            }
         }
         Ok(())
     }
@@ -568,15 +614,41 @@ impl Recipe for Glm54Inputs {
         if self.sparks > 0 {
             variables.push(Variable::ExpertHome { layers: self.routed.clone(), rank_sets: vec![(0..self.sparks as u8).collect()] });
         }
+        let active_static_cache = self
+            .static_expert_cache
+            .as_ref()
+            .filter(|cache| cache.plan.has_cached_experts());
         let mut requires = Vec::new();
         for held in 0..=self.routed.len() {
             // Sparks hold what the cards don't. With every layer on the cards there must be no Sparks in the launch.
-            if (held == self.routed.len()) != (self.sparks == 0) {
+            // When a static expert cache is active, lock `onboard` to `pinned_layer_count` so `Onboard::Auto`
+            // cannot silently choose a different `held` that omits the staged cache arena.
+            if (held == self.routed.len()) != (self.sparks == 0)
+                || active_static_cache.is_some_and(|cache| cache.plan.pinned_layer_count != held)
+            {
                 requires.push(Requires { when: Choice { variable: onboard, option: held }, any_of: vec![] });
                 continue;
             }
             let activation = Activation::choice(onboard, held);
-            if held > 0 { components.extend(when(self.held_on_cards(held, maximum)?, &activation)); }
+            let static_cache_for_held = active_static_cache
+                .filter(|cache| cache.plan.pinned_layer_count == held);
+            if held > 0 {
+                components.extend(when(self.held_on_cards(held, maximum)?, &activation));
+            } else if static_cache_for_held.is_some() {
+                // #1520 §2.1: P == 0 && S > 0 still runs card expert programs -> charge workspace cleanly!
+                components.extend(when(self.card_expert_workspace(0, maximum)?, &activation));
+            }
+            if let Some(cache) = static_cache_for_held {
+                for gpu in 0..self.gpus() {
+                    let cache_comps = cuteafd_loader_placement::placement::expert_cache::static_cache_components_without_exec_workspace(
+                        "glm54",
+                        gpu as u8,
+                        &cache.plan.ledger,
+                        maximum,
+                    )?;
+                    components.extend(when(cache_comps, &activation));
+                }
+            }
             if self.sparks > 0 { components.extend(when(self.held_on_sparks(held, maximum)?, &activation)); }
         }
         if self.gpus() == 2 {

@@ -126,12 +126,48 @@ impl<'a> Fitq2RoutedSigns<'a> {
                         .remove(name.as_str())
                         .context("missing FITQ sign writes")?;
                     ranges.sort_unstable_by_key(|r| r.start);
-                    let mut cursor = 0;
-                    for range in ranges {
-                        ensure!(range.start == cursor, "FITQ sign gap or overlap in {name}");
-                        cursor = range.end;
+                    if let Some(selected) = &layer.resident_experts {
+                        let kinds_len = if layer.gated { 3 } else { 2 };
+                        let expected: Vec<Range<usize>> = if name == "intermediate_rotations" {
+                            let row = layer
+                                .local_intermediate
+                                .checked_mul(2)
+                                .context("FITQ partial sign row overflow")?;
+                            selected
+                                .iter()
+                                .flat_map(|&e| {
+                                    (0..kinds_len).map(move |slot_idx| {
+                                        let start = (e * kinds_len + slot_idx) * row;
+                                        start..start + row
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            let row = layer
+                                .hidden
+                                .checked_mul(2)
+                                .context("FITQ partial sign row overflow")?;
+                            selected
+                                .iter()
+                                .map(|&e| {
+                                    let start = e * row;
+                                    start..start + row
+                                })
+                                .collect()
+                        };
+                        ensure!(
+                            ranges == expected
+                                && ranges.last().is_none_or(|last| last.end <= *bytes),
+                            "incomplete or overlapping partial FITQ signs in {name}"
+                        );
+                    } else {
+                        let mut cursor = 0;
+                        for range in ranges {
+                            ensure!(range.start == cursor, "FITQ sign gap or overlap in {name}");
+                            cursor = range.end;
+                        }
+                        ensure!(cursor == *bytes, "incomplete FITQ signs in {name}");
                     }
-                    ensure!(cursor == *bytes, "incomplete FITQ signs in {name}");
                 }
             }
             ensure!(coverage.is_empty(), "unexpected FITQ sign destination");
