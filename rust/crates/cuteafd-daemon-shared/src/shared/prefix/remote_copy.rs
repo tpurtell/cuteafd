@@ -648,6 +648,31 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             .context("prefix capacity overflow")
     }
 
+    /// Remaining per-rank bytes reserved for bottom-up ordinary prefix `SlabPool` chunks.
+    pub fn prefix_rank_bytes(&self) -> u64 {
+        self.prefix_rank_bytes
+    }
+
+    /// Observed equal per-rank RACT arena grant across all connected Spark ranks.
+    pub fn per_rank_arena_bytes(&self) -> u64 {
+        self.ranks.first().map_or(0, |r| r.arena_bytes)
+    }
+
+    /// True once `#1519` KV vaults have been reserved on this engine.
+    pub fn has_vault(&self) -> bool {
+        self.vaults.is_some()
+    }
+
+    /// True while any vault ticket still has queued ops or in-flight CQEs.
+    pub fn has_pending_vault_work(&self) -> bool {
+        self.vault_work_pending()
+    }
+
+    /// Shared coordinator RDMA port budget attached to this engine, if any.
+    pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
+        self.port_budget.as_ref()
+    }
+
     pub fn is_terminal(&self) -> bool {
         !matches!(self.terminal, TerminalState::Active)
     }
@@ -1674,6 +1699,10 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
 
     fn submission_count(&self) -> u64 {
         self.submissions
+    }
+
+    fn has_vault(&self) -> bool {
+        self.has_vault()
     }
 
     fn record(&mut self, stream: Stream) -> Result<Event> {

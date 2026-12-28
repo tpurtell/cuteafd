@@ -75,6 +75,13 @@ pub trait CopyEngine: PinnedMemory {
     fn submission_count(&self) -> u64 {
         0
     }
+    /// Whether this engine owns attached KV vaults that must remain reachable through
+    /// `PrefixCache::host_engine_mut` even when the ordinary prefix `SlabPool` is disabled
+    /// (`bytes == 0` or `entries == 0`). Default `false` so non-vault engines stay unreachable
+    /// when disabled.
+    fn has_vault(&self) -> bool {
+        false
+    }
     fn record(&mut self, stream: Stream) -> anyhow::Result<Event>;
     /// Non-blocking: has everything before `event` completed?
     fn completed(&mut self, event: Event) -> anyhow::Result<bool>;

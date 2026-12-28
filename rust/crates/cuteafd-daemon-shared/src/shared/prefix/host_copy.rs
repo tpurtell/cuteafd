@@ -82,6 +82,10 @@ impl<'a> HostCopyEngine<'a> {
         matches!(self, Self::Remote(_))
     }
 
+    pub fn has_vault(&self) -> bool {
+        matches!(self, Self::Remote(engine) if engine.has_vault())
+    }
+
     pub fn as_cuda(&self) -> Option<&CudaCopyEngine<'a>> {
         match self {
             Self::Cuda(engine) => Some(engine),
@@ -234,6 +238,10 @@ impl CopyEngine for HostCopyEngine<'_> {
             Self::Cuda(engine) => engine.submission_count(),
             Self::Remote(engine) => engine.submission_count(),
         }
+    }
+
+    fn has_vault(&self) -> bool {
+        self.has_vault()
     }
 
     fn record(&mut self, stream: Stream) -> Result<Event> {

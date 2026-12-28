@@ -794,6 +794,25 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
 }
 
 impl<'a, B: RemoteArenaBackend> KvVaultTransport<'_, 'a, B> {
+    /// Returns the registered homogeneous [`KvVaultLayout`] for `vault` if it belongs to this engine.
+    pub fn vault_layout(&self, vault: KvVault) -> Option<KvVaultLayout> {
+        let state = self.engine.vaults.as_ref()?;
+        if vault.engine != state.engine {
+            return None;
+        }
+        state.pools.get(vault.pool).map(|pool| pool.layout)
+    }
+
+    /// True while any vault ticket on this engine still has queued ops or in-flight CQEs.
+    pub fn has_pending_work(&self) -> bool {
+        self.engine.vault_work_pending()
+    }
+
+    /// Shared coordinator RDMA port budget attached to this engine, if any.
+    pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
+        self.engine.port_budget()
+    }
+
     fn failure(&self) -> Option<VaultError> {
         match &self.engine.terminal {
             TerminalState::Active => None,
