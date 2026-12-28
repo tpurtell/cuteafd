@@ -330,8 +330,10 @@ The mounted start missed the goal of 2 GB/s.
 
 **What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card;
 a hit in the prefix cache and its restores; video; decode graphs; more than 4 requests at once; key/value records other than `fp8`.
-Nor has the drafter's own head program: the run above still sent the drafter's rows through the model's head. Since #1501 this program reads
-the checkpoint's BF16 head directly. The CPU tests only show that the head gets there, as the program doesn't take the small head of the test model.
+
+The run with the drafter above still sent the drafter's rows through the model's head. Since #1501 the drafter's own head program reads the
+checkpoint's BF16 head directly. It has run in one start with 2 RTX and 4 Sparks (29 December 2026, commit `b7cb1b64c0`): the texts of 8 of 8
+single requests were identical to those of the start without the drafter.
 
 ### Distance from an FP32 reference
 
