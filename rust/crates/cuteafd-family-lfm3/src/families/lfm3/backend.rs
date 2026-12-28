@@ -1,6 +1,7 @@
 //! Target-only backend for the common request, sampling, scoring and prefix scheduler.
 use super::{
     batch::{Placement as Address, Tables},
+    draft,
     bms::PreparedStep,
     engine::{BmsRunner, Engine},
     prefix::{Placement, Prefix},
@@ -24,6 +25,7 @@ use crate::shared::{
     speculation_trace::Deferred,
     token_io::{DeviceLogits, TokenSelector},
 };
+use crate::shared::{draft::state::DraftState, speculation::dflash::TAP_ROWS};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{
@@ -201,14 +203,6 @@ pub(super) fn pack_rows(
     Ok((count, segments, tables, tokens))
 }
 
-#[derive(Default)]
-pub struct TargetOnly;
-impl scheduler::DraftState for TargetOnly {
-    fn pending_rows(&self) -> usize {
-        0
-    }
-    fn close(&mut self, _: u32) {}
-}
 
 /// Elastic VMM wake/reinit/LaunchGate controller attached to an in-process LFM3 sidecar
 /// `Runtime` when `ELASTIC_VMM=on` (`None` when `ELASTIC_VMM=off` -> zero overhead).
@@ -829,6 +823,10 @@ impl BmsPageSealer for Runtime<'_> {
 }
 
 impl<'a> Runtime<'a> {
+    /// The drafter of the one card, if this target was loaded with it.
+    fn spec(&self) -> Option<&draft::Speculation<'a>> {
+        self.engine.ranks[0].spec.as_ref()
+    }
     pub fn new(
         engine: Engine<'a>,
         decode_rows: usize,
@@ -944,12 +942,14 @@ impl<'a> Runtime<'a> {
             greedy: None,
         }
     }
-    /// One target row per sequence: LFM3 has no drafter (`Drafts::None`).
+    /// A decode step over each member's rows: one row without drafts, an anchor and its drafts with them. A plain
+    /// step commits its rows here; a speculative one leaves the frontier and the conv histories to `accept`.
     fn verify(
         &self,
         members: &mut [(&mut Placement, &[u32])],
         pool: &RefPagePool,
         cycle: Option<Cycle>,
+        speculative: bool,
     ) -> Result<Option<DeviceLogits>> {
         let _elastic_guard = self.enter_elastic_inference()?;
         if self.engine.bms() {
@@ -985,6 +985,7 @@ impl<'a> Runtime<'a> {
             "decode",
             members.len(),
             count,
+            speculative,
         )?;
         let logits = DeviceLogits {
             ptr: buffer.ptr,
@@ -994,8 +995,10 @@ impl<'a> Runtime<'a> {
             stream: self.engine.ranks[0].stream.raw,
             greedy: None,
         };
-        for (p, tokens) in members {
-            p.len += tokens.len()
+        if !speculative {
+            for (p, tokens) in members {
+                p.len += tokens.len()
+            }
         }
         Ok(Some(logits))
     }
@@ -1047,8 +1050,11 @@ impl<'a> Runtime<'a> {
                 self.engine
                     .forward_bms_prefill(&prepared, &padded_tokens, &segments)?;
             } else {
-                self.engine
-                    .forward(&tables, &padded_tokens, &segments)?;
+                // The drafter reads the call's last rows, whichever units they fall in.
+                self.engine.tapped(
+                    || draft::prefill_tap(tokens.len(), first..end).into_iter().collect(),
+                    || self.engine.forward(&tables, &padded_tokens, &segments),
+                )?;
             }
             p.len += live;
             if let Some(scoring) = scoring {
@@ -1286,7 +1292,7 @@ impl<'e, 'a> CandidateRuntime<'e, 'a> {
 
 impl<'a> Backend<'a> for Runtime<'a> {
     type Placement = Placement;
-    type Draft = TargetOnly;
+    type Draft = DraftState;
     type History = ();
     type Coordinates = ();
     type Encoder = Encoder;
@@ -1458,12 +1464,12 @@ impl<'a> Backend<'a> for Runtime<'a> {
             rows: s.prefill_rows,
             chunk_rows: s.prefill_rows,
             max_context: s.max_context,
-            taps: None,
+            taps: self.spec().map(|_| TAP_ROWS),
         })
     }
     fn prefill_packed(
         &self,
-        sequences: &mut [scheduler::PrefillSeq<'_, Placement, TargetOnly>],
+        sequences: &mut [scheduler::PrefillSeq<'_, Placement, DraftState>],
         pool: &RefPagePool,
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
     ) -> Result<Vec<Result<()>>> {
@@ -1471,9 +1477,17 @@ impl<'a> Backend<'a> for Runtime<'a> {
         ensure!(
             sequences
                 .iter()
-                .all(|s| s.start == s.placement.len && !s.neural),
+                .all(|s| s.start == s.placement.len && (!s.neural || self.spec().is_some())),
             "invalid LFM3 packed member frontier or drafter"
         );
+        // Each member's last rows, one after another in the tap rows; the shared plan bounds their sum.
+        let taps = match (self.spec(), self.packed_limits()) {
+            (Some(_), Some(limits)) => crate::shared::prefill_packing::plan(
+                &sequences.iter().map(|s| (s.placement.len, s.tokens.len())).collect::<Vec<_>>(),
+                &limits,
+            )?,
+            _ => Vec::new(),
+        };
         let total_rows: usize = sequences.iter().map(|s| s.tokens.len()).sum();
         let (count, segments, tables, padded_tokens) = self.packed(
             &sequences
@@ -1485,15 +1499,39 @@ impl<'a> Backend<'a> for Runtime<'a> {
             total_rows,
             None,
         )?;
-        let outcomes = self.engine.packed_prefill(
-            &tables,
-            &padded_tokens,
-            &segments,
-            count,
-            |i, buffer| on_logits(i, self.head_logits(buffer, 1)),
+        let outcomes = self.engine.tapped(
+            || {
+                taps.iter()
+                    .filter(|segment| segment.tap_rows > 0)
+                    .map(|segment| draft::TapSpan {
+                        first: segment.first + segment.rows - segment.tap_rows,
+                        rows: segment.tap_rows,
+                        to: segment.tap_offset,
+                    })
+                    .collect()
+            },
+            || {
+                self.engine.packed_prefill(
+                    &tables,
+                    &padded_tokens,
+                    &segments,
+                    count,
+                    |i, buffer| on_logits(i, self.head_logits(buffer, 1)),
+                )
+            },
         )?;
         for (s, span) in sequences.iter_mut().zip(&segments) {
             s.placement.len = span.tokens.end;
+        }
+        if let Some(spec) = self.spec() {
+            let rows = draft::packed_context(
+                sequences.iter().zip(&taps).map(|(s, segment)| (s.neural, s.placement.slot, *segment)),
+                spec.positions,
+            );
+            self.engine.execute(|| spec.update(&rows))?;
+            for s in sequences.iter_mut().filter(|s| s.neural) {
+                s.draft.extend(s.start, s.next);
+            }
         }
         Ok(outcomes)
     }
@@ -1503,21 +1541,20 @@ impl<'a> Backend<'a> for Runtime<'a> {
         speculative: bool,
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        ensure!(!speculative, "LFM3 has no drafter to verify");
-        self.verify(s, pool, Some(Cycle::Decode))
+        self.verify(s, pool, Some(Cycle::Decode), speculative)
     }
     fn score_device(
         &self,
         s: &mut [(&mut Placement, &[u32])],
         pool: &RefPagePool,
     ) -> Result<Option<DeviceLogits>> {
-        self.verify(s, pool, None)
+        self.verify(s, pool, None, false)
     }
     fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
         self.engine.step_rows(rows, self.decode_rows)
     }
     fn max_verify_rows_per_sequence(&self) -> Option<usize> {
-        Some(VERIFY_ROWS_PER_SEQUENCE)
+        Some(self.spec().map_or(VERIFY_ROWS_PER_SEQUENCE, |spec| spec.block()))
     }
     fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> Deferred {
         let contexts = contexts.to_vec();
@@ -1525,33 +1562,98 @@ impl<'a> Backend<'a> for Runtime<'a> {
             move || serde_json::json!({"kind":"lfm3_gqa","rows":rows,"contexts":contexts}),
         )
     }
+    /// The chunk's last rows were tapped during its prefill call: they become context.
     fn prefill_draft(
         &self,
-        _: &Placement,
-        _: usize,
-        _: &[u32],
-        _: Option<u32>,
-        _: &mut TargetOnly,
+        p: &Placement,
+        start: usize,
+        chunk: &[u32],
+        next: Option<u32>,
+        seq: &mut DraftState,
     ) -> Result<()> {
+        let Some(spec) = self.spec() else { return Ok(()) };
+        ensure!(
+            !chunk.is_empty() && p.len == start + chunk.len(),
+            "LFM3 draft prefill differs from the committed target frontier"
+        );
+        let rows = draft::prefill_context(p.slot, start, chunk.len(), spec.positions);
+        self.engine.execute(|| spec.update(&rows))?;
+        seq.extend(start, next);
         Ok(())
     }
     fn draft(
         &self,
-        _: &mut [scheduler::DraftSeq<'_, Placement, TargetOnly>],
-        _: &mut scheduler::DraftTiming,
+        sequences: &mut [scheduler::DraftSeq<'_, Placement, DraftState>],
+        timing: &mut scheduler::DraftTiming,
         _: &mut TokenSelector<'_>,
     ) -> Result<Vec<Vec<u32>>> {
-        bail!("the LFM3 target checkpoint contains no neural drafter")
+        let spec = self.spec().context("the LFM3 target was loaded without its drafter")?;
+        let started = Instant::now();
+        let mut output = vec![Vec::new(); sequences.len()];
+        for seq in sequences.iter_mut() {
+            seq.seq.confidence.clear();
+        }
+        // A request with no whole block left before the drafter's last position gets none and goes on alone.
+        let selected = draft::drafting(sequences, spec.block(), spec.positions)?;
+        let embed = self.engine.ranks[0].weights.embed.buffer;
+        for batch in selected.chunks(spec.drafter.max_batch_sequences()) {
+            let rows = batch.iter().map(|(_, seq, _)| *seq).collect::<Vec<_>>();
+            let depths = batch.iter().map(|(_, _, depth)| *depth).collect::<Vec<_>>();
+            let proposals = self.engine.execute(|| spec.draft(&rows, &depths, embed))?;
+            ensure!(proposals.len() == batch.len(), "LFM3 draft output count differs from its batch");
+            for ((index, _, depth), proposal) in batch.iter().zip(proposals) {
+                ensure!(
+                    proposal.tokens.len() == *depth,
+                    "LFM3 draft token count {} differs from requested depth {depth}",
+                    proposal.tokens.len()
+                );
+                sequences[*index].seq.confidence = proposal.confidence;
+                output[*index] = proposal.tokens;
+            }
+            timing.steps += 1;
+        }
+        timing.seconds += started.elapsed().as_secs_f64();
+        Ok(output)
+    }
+    fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
+        self.spec().map_or(cuteafd_core::HeadScore::None, |spec| spec.drafter.score_source())
+    }
+    fn configure_draft_scores(&self, traced: bool, scored: bool) {
+        if let Some(spec) = self.spec() {
+            spec.drafter.set_selector_readback(traced, scored);
+        }
+    }
+    fn draft_head<'d>(&self, draft: &'d DraftState) -> Option<&'d [f32]> {
+        self.spec().map(|_| draft.confidence.as_slice())
+    }
+    /// A request that ends between a speculative step and its accept leaves rows in the replay record.
+    fn cancel(&self, p: &Placement) -> Result<()> {
+        if let Some(spec) = self.spec() {
+            spec.cancel(p.slot);
+        }
+        Ok(())
     }
     fn bms_sealer(&self) -> Option<&dyn BmsPageSealer> {
         self.engine.bms().then_some(self as &dyn BmsPageSealer)
     }
-    /// Decode commits in `verify`; there is no proposal to roll back or replay.
+    /// Without a drafter decode commits in `verify` and there is nothing to do. With one, a speculative step's
+    /// kept rows go from the replay record into the conv histories, and every drafting request's kept rows become
+    /// drafter context.
     fn accept(
         &self,
-        _: &mut [scheduler::Verified<'_, Placement, TargetOnly, ()>],
-        _: bool,
+        verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>],
+        speculative: bool,
     ) -> Result<()> {
+        let Some(spec) = self.spec() else {
+            ensure!(!speculative, "LFM3 speculative accept without a drafter");
+            return Ok(());
+        };
+        let accepted = draft::accept(verified, speculative, spec.positions)?;
+        if speculative {
+            self.engine.commit_conv(Some(&accepted.commits))?;
+        }
+        self.engine.execute(|| spec.update(&accepted.context))?;
+        draft::continue_drafts(verified);
         Ok(())
     }
     fn prepare_request_for_elastic_sidecar(

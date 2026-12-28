@@ -3,6 +3,7 @@ pub mod admission;
 pub mod backend;
 pub mod batch;
 mod bms;
+pub mod draft;
 pub mod engine;
 mod ffn_control;
 pub mod golden;

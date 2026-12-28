@@ -260,7 +260,9 @@ pub(super) fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &
     for owner in planned.iter().filter(|owner| {
         owner.view.is_none()
             && owner.location.domain == p::Domain::Device
-            && (owner.group == "weight arena" || owner.id.starts_with("lfm3.r"))
+            && (owner.group == "weight arena"
+                || owner.id.starts_with("lfm3.r")
+                || (owner.id.starts_with("lfm3.draft.") && owner.lifetime == p::Lifetime::RESIDENT))
     }) {
         ensure!(
             expected.insert(owner.id.as_str(), (owner.location, owner.bytes)).is_none(),
