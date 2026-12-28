@@ -152,6 +152,145 @@
           "selected_capture_bytes": 220200960
         }
       ]
+    },
+    {
+      "ranks": 2,
+      "spark_ranks": 4,
+      "onboard_layers": 11,
+      "entries": [
+        {
+          "rows": 8,
+          "columns": 64,
+          "replay_hits": 28112
+        },
+        {
+          "rows": 1,
+          "columns": 32,
+          "replay_hits": 25144
+        },
+        {
+          "rows": 4,
+          "columns": 64,
+          "replay_hits": 17472
+        },
+        {
+          "rows": 1,
+          "columns": 128,
+          "replay_hits": 14280
+        },
+        {
+          "rows": 4,
+          "columns": 32,
+          "replay_hits": 3584
+        },
+        {
+          "rows": 4,
+          "columns": 128,
+          "replay_hits": 3528
+        },
+        {
+          "rows": 8,
+          "columns": 32,
+          "replay_hits": 448
+        },
+        {
+          "rows": 8,
+          "columns": 128,
+          "replay_hits": 392
+        },
+        {
+          "rows": 16,
+          "columns": 64,
+          "replay_hits": 112
+        },
+        {
+          "rows": 64,
+          "columns": 32,
+          "replay_hits": 56
+        },
+        {
+          "rows": 1,
+          "columns": 64,
+          "replay_hits": 0,
+          "unreplayed_captures": 56
+        },
+        {
+          "rows": 64,
+          "columns": 128,
+          "replay_hits": 0,
+          "unreplayed_captures": 56
+        }
+      ],
+      "arenas": [
+        {
+          "phase": "cache-off",
+          "device": 0,
+          "charged_bytes": 413138944,
+          "level_bytes": 413138944,
+          "reserve_bytes": 616562688,
+          "hard_stopped": false,
+          "requests": {
+            "hits": 368517,
+            "misses": 112,
+            "captures": 112,
+            "evictions": 0,
+            "donor_rekeys": 0,
+            "eager_runs": 0
+          },
+          "selected_capture_bytes": 232545688
+        },
+        {
+          "phase": "cache-off",
+          "device": 1,
+          "charged_bytes": 413138944,
+          "level_bytes": 413138944,
+          "reserve_bytes": 631242752,
+          "hard_stopped": false,
+          "requests": {
+            "hits": 368517,
+            "misses": 112,
+            "captures": 112,
+            "evictions": 0,
+            "donor_rekeys": 0,
+            "eager_runs": 0
+          },
+          "selected_capture_bytes": 232545688
+        },
+        {
+          "phase": "golden",
+          "device": 0,
+          "charged_bytes": 413138944,
+          "level_bytes": 413138944,
+          "reserve_bytes": 616562688,
+          "hard_stopped": false,
+          "requests": {
+            "hits": 381538,
+            "misses": 112,
+            "captures": 112,
+            "evictions": 0,
+            "donor_rekeys": 0,
+            "eager_runs": 0
+          },
+          "selected_capture_bytes": 243269632
+        },
+        {
+          "phase": "golden",
+          "device": 1,
+          "charged_bytes": 413138944,
+          "level_bytes": 413138944,
+          "reserve_bytes": 631242752,
+          "hard_stopped": false,
+          "requests": {
+            "hits": 381538,
+            "misses": 112,
+            "captures": 112,
+            "evictions": 0,
+            "donor_rekeys": 0,
+            "eager_runs": 0
+          },
+          "selected_capture_bytes": 243269632
+        }
+      ]
     }
   ]
 }

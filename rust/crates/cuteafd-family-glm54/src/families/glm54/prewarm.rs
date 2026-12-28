@@ -109,6 +109,20 @@ mod tests {
     }
 
     #[test]
+    fn tp2_four_sparks_warm_both_reference_and_golden_strides() {
+        let layout = Layout { history_pages: 2048, context: 131072, topk: 1, decode_rows: 64 };
+        let baseline = plan(&layout, 2, None).unwrap();
+        let shapes = plan(&layout, 2, Some((4, 11))).unwrap();
+        // #40164 captured (1, 64) and (64, 128) once per reader without a replay.
+        let measured = [(8, 64), (4, 64), (1, 128), (4, 128), (8, 128), (16, 64), (1, 64), (64, 128)];
+        assert_eq!(shapes, [baseline.as_slice(), &measured].concat());
+        assert_eq!(plan(&layout, 2, Some((4, 10))).unwrap(), baseline);
+        let short = Layout { context: 128 * PAGE_ROWS, ..layout };
+        assert_eq!(plan(&short, 2, Some((4, 11))).unwrap(),
+            [baseline.as_slice(), &[(8, 64), (4, 64), (16, 64), (1, 64)]].concat());
+    }
+
+    #[test]
     fn clipped_context_and_row_buckets() {
         let layout = Layout { history_pages: 200, context: 257 * PAGE_ROWS, topk: 1, decode_rows: 7 };
         let entry = |rows, columns| Entry { rows, columns, replay_hits: 1, unreplayed_captures: 0 };
