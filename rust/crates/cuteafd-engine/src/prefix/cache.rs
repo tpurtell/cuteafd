@@ -241,6 +241,23 @@ pub struct HostPayload<M = ()> {
     pub draft: Option<super::DraftPageAttachment>,
 }
 
+/// Why a decoded answer retired without a turn snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmarkedTurn {
+    StreamClosed,
+    KvPressure,
+    CaptureSkipped,
+    CaptureError,
+    Evicted,
+    DecodeError,
+    SelectionError,
+    LogitsError,
+    LoopAbort,
+    ColdProbe,
+    EmitError,
+}
+
 /// Counters and gauges for `/v1/stats`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct PrefixStats {
@@ -286,7 +303,7 @@ pub struct PrefixStats {
     pub captures_turn: u64,
     /// Decode retirements without a turn snapshot, by reason (reporting schedulers only).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub turns_without_mark: BTreeMap<&'static str, u64>,
+    pub turns_without_mark: BTreeMap<UnmarkedTurn, u64>,
     /// Prompt snapshots parked by a prefill cancelled at a chunk boundary.
     pub parked: u64,
     pub capture_skips: u64,
@@ -620,10 +637,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Count once per decoded answer, excluding disabled caches and first-token
     /// stops (whose entire committed state is already the prompt).
-    pub fn note_unmarked_turn(&mut self, reason: &'static str, generated: usize) {
-        if self.enabled() {
+    pub fn note_unmarked_turn(&mut self, reason: UnmarkedTurn, generated: usize) {
+        if generated > 0 && self.enabled() {
             *self.stats.turns_without_mark.entry(reason).or_default() += 1;
-            tracing::info!(target: "cuteafd::prefix", reason, generated, "turn snapshot not retained");
+            tracing::info!(target: "cuteafd::prefix", ?reason, generated, "turn snapshot not retained");
         }
     }
 

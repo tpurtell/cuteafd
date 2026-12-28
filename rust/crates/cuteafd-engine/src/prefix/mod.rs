@@ -22,7 +22,7 @@ mod tests;
 mod context_tests;
 
 pub use admission::{AdmissionPoll, AdmissionStats, DeferredAdmission};
-pub use cache::{Admitted, Captured, EvictableSnapshot, Hit, HostPayload, PrefixCache, PrefixConfig, PrefixError, PrefixStats, SlabReclaimer, Source};
+pub use cache::{Admitted, Captured, EvictableSnapshot, Hit, HostPayload, PrefixCache, PrefixConfig, PrefixError, PrefixStats, SlabReclaimer, Source, UnmarkedTurn};
 pub use chain::{content_id, page_chain, CONTENT_CLASS};
 pub use cuteafd_core::prefix::{OpenPageRows, ReuseRule, SnapshotKind};
 pub use draft::{DraftBinding, DraftPageAttachment, DraftPageError, DraftPageId, DraftPagePool,

@@ -283,7 +283,7 @@ pub trait Backend<'a> {
 use cuteafd_engine::media::{MediaAdmission, MediaPoll, MediaReady, MediaWaiter};
 use crate::shared::probe;
 use crate::shared::token_io::{RowResult, SelectBatch, SelectPlacement, TokenSelector};
-use cuteafd_engine::prefix::{AdmissionPoll, After, PointPlan, PrefixCache, PrefixFamily, SnapshotKind};
+use cuteafd_engine::prefix::{AdmissionPoll, After, PointPlan, PrefixCache, PrefixFamily, SnapshotKind, UnmarkedTurn};
 use crate::shared::draft::history::{self, Policy, Proposal};
 use crate::shared::prefill_share::{add_phases, isolated_phases, Chunk, DecodeShareArgs, PrefillQueue};
 use anyhow::Context;
@@ -2571,7 +2571,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         reserve.round(cache, family, &mut active, &mut stalled, &holding, |cache, mut request| {
             if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
             let closed = request.job.events.is_closed();
-            cache.note_unmarked_turn(if closed { "stream_closed" } else { "kv_pressure" }, request.generated);
+            cache.note_unmarked_turn(if closed { UnmarkedTurn::StreamClosed } else { UnmarkedTurn::KvPressure }, request.generated);
             if !closed { let _ = request.finish(InferenceFinishReason::Length); }
             accepted_events.retire(&request.job.events);
             crate::shared::serve::retire(&mut request.ticket, request.generated, &mut requests, &mut generated_total);
@@ -2592,7 +2592,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             // Re-check cancellation after waiting for the paired GPU turn so
             // disconnected clients launch zero unnecessary decode work.
             if active.iter().all(|a| a.job.events.is_closed()) {
-                for request in &active { cache.note_unmarked_turn("stream_closed", request.generated); }
+                for request in &active { cache.note_unmarked_turn(UnmarkedTurn::StreamClosed, request.generated); }
                 (cycle, vec![true; active.len()])
             } else {
                 let Some(finished) = runtime.block_on(lanes.run_one(|lease| decode_round(lease, engine, &geometry, drafts,
@@ -2632,9 +2632,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 match cache.capture_media(family, SnapshotKind::Turn, rows, spans, &request.placement,
                     After::from_logits(row, true)) {
                     Ok(true) => tracing::debug!(frontier = rows.len(), generated = request.generated, "turn snapshot retained"),
-                    Ok(false) => cache.note_unmarked_turn("capture_skipped", request.generated),
+                    Ok(false) => cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated),
                     Err(error) => {
-                        cache.note_unmarked_turn("capture_error", request.generated);
+                        cache.note_unmarked_turn(UnmarkedTurn::CaptureError, request.generated);
                         tracing::warn!("turn snapshot not retained: {error:#}");
                     }
                 }
@@ -2901,7 +2901,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         Err(reason) => {
             tracing::warn!(%reason, "elastic sidecar evicted mid-decode; returning fail-closed 503");
             for request in active.drain(..) {
-                cache.note_unmarked_turn("evicted", request.generated);
+                cache.note_unmarked_turn(UnmarkedTurn::Evicted, request.generated);
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
                 let _ = request.job.events.send(Err(NativeFailure::ElasticUnavailable(reason.clone())));
                 free_slots.push(request.placement.slot());
@@ -2944,7 +2944,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         Err(error) => {
             tracing::warn!("decode step failed: {error:#}");
             for request in active.drain(..) {
-                cache.note_unmarked_turn("decode_error", request.generated);
+                cache.note_unmarked_turn(UnmarkedTurn::DecodeError, request.generated);
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
                 let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
                 accepted_events.retire(&request.job.events);
@@ -2965,7 +2965,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let finished: Vec<bool> = active.iter_mut().zip(&sequences).zip(&starts).enumerate()
         .map(|(index, ((request, rows), &start))| {
         if let Some(error) = poisoned[index].take() {
-            cache.note_unmarked_turn("selection_error", request.generated);
+            cache.note_unmarked_turn(UnmarkedTurn::SelectionError, request.generated);
             let _ = request.job.events.send(Err(NativeFailure::Worker(error)));
             accepted_events.retire(&request.job.events);
             outcomes[index] = history::outcome(request.ticket.id(), rows.len(), 1, true);
@@ -2997,12 +2997,12 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                         match logits.row_host(engine.library(), offset + j) {
                             Ok(row) => request.turn = Some(row),
                             Err(error) => {
-                                cache.note_unmarked_turn("logits_error", request.generated);
+                                cache.note_unmarked_turn(UnmarkedTurn::LogitsError, request.generated);
                                 tracing::warn!("turn logits unavailable: {error:#}");
                             }
                         }
                     } else if done && caching {
-                        cache.note_unmarked_turn(if request.looped { "loop_abort" } else { "cold_probe" }, request.generated);
+                        cache.note_unmarked_turn(if request.looped { UnmarkedTurn::LoopAbort } else { UnmarkedTurn::ColdProbe }, request.generated);
                     }
                     if done || rows.get(j + 1) != Some(&token) {
                         break;
@@ -3011,7 +3011,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                 Err(error) => {
                     let closed = request.job.events.is_closed();
                     let _ = request.job.events.send(Err(NativeFailure::Worker(format!("{error:#}"))));
-                    cache.note_unmarked_turn(if closed { "stream_closed" } else { "emit_error" }, request.generated);
+                    cache.note_unmarked_turn(if closed { UnmarkedTurn::StreamClosed } else { UnmarkedTurn::EmitError }, request.generated);
                     accepted_events.retire(&request.job.events);
                     finished = true;
                     cancelled = true;
@@ -4139,7 +4139,8 @@ mod probed_decode_tests {
         assert!(matches!(live.try_recv()?.unwrap(), InferenceChunk::Finish { finish_reason: InferenceFinishReason::Stop }));
         drop(live);
         assert!(active[1].turn.is_none());
-        assert_eq!(cache.stats().turns_without_mark["stream_closed"], 1);
+        cache.note_unmarked_turn(UnmarkedTurn::StreamClosed, 0);
+        assert_eq!(serde_json::to_value(cache.stats().turns_without_mark)?, serde_json::json!({"stream_closed": 1}));
         let a = &active[0];
         let logits = a.turn.as_ref().context("normal EOS lost its turn")?;
         assert_eq!(logits, &row(0, 5));

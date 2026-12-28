@@ -20,6 +20,9 @@ pub trait TextParser: Send {
     fn finish(&mut self) -> Vec<OutputChunk>;
     fn finish_length(&mut self) -> Vec<OutputChunk> { self.finish() }
     fn stop(&self) -> Option<&GlmStop>;
+    /// True only after an unsuppressed EOS ID whose scheduler sends Finish
+    /// immediately after the token. A stop parsed from text has no such guarantee.
+    fn expects_eos_finish(&self) -> bool { false }
     fn tool_calls(&self) -> usize;
     /// A native parser may reject malformed or truncated protocol output.
     fn error(&self) -> Option<String> { None }
@@ -342,19 +345,23 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                     }
                     if stop_filter.matched().is_some() { break; }
                 }
-                // Qwen4 MoE emits the original EOS ID followed immediately by Finish.
-                // Publishing the parsed stop first can drop the receiver between those
-                // sends, making a completed turn look cancelled to the scheduler. Only
-                // a token EOS has this contract. Text markers and client stops still
-                // end immediately, and dropping the caller still drops the receiver.
-                if token_event && matches!(parser.stop(), Some(GlmStop::Marker(_))) {
-                    if !matches!(inference.next().await, Some(InferenceChunk::Finish { .. })) {
-                        yield Err(StreamError::Decode { detail: "expected native finish after EOS token".into() });
-                        return;
+                // A client stop or decoded text marker can occur mid-generation,
+                // even mid-chunk. Close immediately: waiting could stall the client
+                // or let the engine cache unseen output past the requested stop.
+                // Text schedulers suppress the EOS ID and flush through Finish.
+                if stop_filter.matched().is_some() { break; }
+                if parser.stop().is_some() {
+                    // An explicit token EOS is different. Keep the receiver alive for
+                    // its paired Finish so the scheduler can commit the final row.
+                    if token_event && parser.expects_eos_finish() {
+                        let Some(InferenceChunk::Finish { finish_reason }) = inference.next().await else {
+                            yield Err(StreamError::Decode { detail: "expected native finish after EOS token".into() });
+                            return;
+                        };
+                        backend_finish = Some(finish_reason);
                     }
                     break;
                 }
-                if stop_filter.matched().is_some() || parser.stop().is_some() { break; }
             }
             if !started {
                 for out in generator.generate(OutputChunk::Start { system_fingerprint: None, usage: prompt_usage }).await {
@@ -431,8 +438,9 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
             } else {
                 match parser.stop() {
                     Some(GlmStop::Sequence(sequence)) => (FinishReason::StopSequence, Some(sequence.clone())),
-                    Some(GlmStop::Marker(_)) => (if calls { FinishReason::ToolCalls } else { FinishReason::Stop }, None),
-                    None => (match backend_finish {
+                    Some(GlmStop::Marker(_)) if !parser.expects_eos_finish() =>
+                        (if calls { FinishReason::ToolCalls } else { FinishReason::Stop }, None),
+                    Some(GlmStop::Marker(_)) | None => (match backend_finish {
                         Some(InferenceFinishReason::Stop) if calls => FinishReason::ToolCalls,
                         Some(InferenceFinishReason::Stop) => FinishReason::Stop,
                         Some(InferenceFinishReason::Length) => FinishReason::Length,
@@ -500,6 +508,74 @@ mod tests {
         }
         let (reason, stop_seq, count) = finish.expect("finish chunk");
         (text, reason, stop_seq, count)
+    }
+
+    #[tokio::test]
+    async fn text_markers_and_client_stops_do_not_request_another_chunk() {
+        for (min_tokens, marker, expected) in [
+            (0, "<|endoftext|>", FinishReason::Stop),
+            (0, "STOP", FinishReason::StopSequence),
+            (1, "STOP", FinishReason::StopSequence),
+        ] {
+            let policy = cuteafd_core::StopPolicy { ignore_eos: false, min_tokens };
+            let parser = GlmOutputParser::new(GlmParserOptions {
+                thinking: false, tools: None, id: "test".into(),
+                stop_sequences: if min_tokens == 0 { vec!["STOP".into()] } else { Vec::new() },
+            }).with_stop_policy(policy);
+            let stops = if min_tokens > 0 { vec!["STOP".into()] } else { Vec::new() };
+            let input = futures::stream::iter([
+                InferenceChunk::Text { content: "hello".into(), content_tokens: 1 },
+                InferenceChunk::Text { content: format!("{marker}unseen"), content_tokens: 1 },
+            ]).chain(futures::stream::poll_fn(|_| panic!("polled past a parser stop")));
+            let mut out = Box::pin(GlmStreamProcessor::new(Echo, parser)
+                .with_stop_policy(policy, stops).process(input));
+            let mut visible = String::new();
+            let mut finishes = Vec::new();
+            while let Some(chunk) = out.next().await {
+                match chunk.unwrap() {
+                    OutputChunk::Raw { content } => visible.push_str(&content),
+                    OutputChunk::Finish { reason, .. } => finishes.push(reason),
+                    _ => {}
+                }
+            }
+            assert_eq!(visible, "hello");
+            assert_eq!(finishes, [expected]);
+        }
+    }
+
+    #[tokio::test]
+    async fn token_client_stop_does_not_request_another_chunk() {
+        use crate::openai::chat::qwen4_moe::{fixtures, output::OutputParser};
+        let parser = OutputParser::new(&fixtures::encoding(), false, vec!["STOP".into()]);
+        let input = futures::stream::iter(b"STOP".map(|id| InferenceChunk::Token { token_id: id.into() }))
+            .chain(futures::stream::poll_fn(|_| panic!("polled past client stop")));
+        let mut out = Box::pin(GlmStreamProcessor::new(Echo, parser).process(input));
+        let mut finishes = Vec::new();
+        while let Some(chunk) = out.next().await {
+            if let OutputChunk::Finish { reason, .. } = chunk.unwrap() { finishes.push(reason); }
+        }
+        assert_eq!(finishes, [FinishReason::StopSequence]);
+    }
+
+    #[tokio::test]
+    async fn token_eos_preserves_the_native_finish_reason() {
+        use crate::openai::chat::qwen4_moe::{fixtures, output::OutputParser};
+        for (finish_reason, expected) in [
+            (InferenceFinishReason::Length, FinishReason::Length),
+            (InferenceFinishReason::ContentFilter, FinishReason::ContentFilter),
+        ] {
+            let parser = OutputParser::new(&fixtures::encoding(), false, Vec::new());
+            let input = futures::stream::iter([
+                InferenceChunk::Token { token_id: 248046 },
+                InferenceChunk::Finish { finish_reason },
+            ]).chain(futures::stream::poll_fn(|_| panic!("polled past native finish")));
+            let mut out = Box::pin(GlmStreamProcessor::new(Echo, parser).process(input));
+            let mut finishes = Vec::new();
+            while let Some(chunk) = out.next().await {
+                if let OutputChunk::Finish { reason, .. } = chunk.unwrap() { finishes.push(reason); }
+            }
+            assert_eq!(finishes, [expected]);
+        }
     }
 
     #[tokio::test]
