@@ -2030,6 +2030,25 @@ class PackageProfileTests(unittest.TestCase):
                         self.assertEqual(call.kwargs.get('ws_dynamic_tiles', False),
                                          package.ws_dynamic_tiles(family, role, width, cap))
 
+    def test_native_slot_packages_require_full_width_menus_and_only_a16(self):
+        for codebook, geometry in (('mul1', 'v41'), ('mcg', 'glmf')):
+            menu = package.EXL3_SLOT_MENUS[codebook]
+            for invalid in (menu[:-1], menu[::-1], menu + menu[-1:]):
+                with self.assertRaisesRegex(ValueError, 'complete slot menu'):
+                    package.check_codebook(geometry, codebook, invalid)
+            for role in ('coordinator', 'spark'):
+                package.check_codebook(geometry, codebook, menu, role)
+                width = package.GEOMETRIES[geometry][1] // (2 if role == 'spark' else 1)
+                exports = package.slot_exports(geometry, role, width, codebook, (1, 64, 256))
+                self.assertEqual([(rows, schedule, opts['path']) for rows, schedule, opts in exports],
+                                 [(1, None, 'a16_decode'), (64, None, 'a16_decode'), (256, None, 'a16_prefill')])
+                first, last, prefill = [opts for _, _, opts in exports]
+                self.assertEqual(first, last)
+                self.assertEqual(first['slot_kernel'], 'generic')
+                self.assertNotIn('slot_kernel', prefill)
+                self.assertEqual(prefill['ws_dynamic_tiles'], role == 'coordinator')
+                self.assertTrue(all(opts['slot_class'] == codebook for _, _, opts in exports))
+
     def test_fitq_packages_are_slot_packages_of_their_geometries_only(self):
         slot_m = package.FITQ_SLOT_CLASSES['M']
         for role, geometry, bits, profiles in (

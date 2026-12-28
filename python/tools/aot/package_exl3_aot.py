@@ -105,6 +105,13 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                                     manifest['mul1_a8_qualification'], manifest.get('requested_capacities'))
         if manifest['compute'] != [12, 0] or not manifest.get('requested_layouts'):
             raise ValueError('MUL1 A8 qualification requires explicit SM120 layouts')
+    native = 'native_slot_menu' in manifest
+    if native:
+        if (package_codebook not in EXL3_SLOT_MENUS or mul1_decode or qualify
+                or not manifest.get('requested_layouts') or not manifest.get('requested_capacities')
+                or manifest['native_slot_menu'] != list(EXL3_SLOT_MENUS[package_codebook])):
+            raise ValueError('EXL3 standalone slots require a complete native A16 menu and layout contract')
+        check_codebook(manifest['geometry'], package_codebook, manifest['native_slot_menu'], manifest['role'])
     required_fp32, shipped_fp32 = set(), set()
     a8_decode_capacities: dict[str, set[int]] = {}
     required_partial, shipped_partial = set(), set()
@@ -121,10 +128,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         seen.add(directory)
         meta = json.loads((package / directory / 'v41_exl3.json').read_text())
         slot_class = fitq_slot_class(package_codebook, meta['bits'])
+        if native and ('exl3_slots' not in meta or meta.get('activations', 'a16') != 'a16'
+                       or meta.get('codebook') != package_codebook or variant.get('codebook') != package_codebook):
+            raise ValueError(f'EXL3 standalone slots require native A16 programs: {directory}')
         if 'exl3_slots' in meta:
-            if not mul1_decode or 'fitq2_slots' in meta or 'fitq2_routed_layout' in meta:
+            if (not (native or mul1_decode) or 'fitq2_slots' in meta or 'fitq2_routed_layout' in meta
+                    or (mul1_decode and variant.get('schedule') != A8_DECODE_SCHEDULE)):
                 raise ValueError(f'EXL3 unexpected native slot program: {directory}')
-            slot_class = 'mul1'
+            slot_class = package_codebook
         if len(meta['bits']) != 2 and slot_class is None:
             raise ValueError(f'EXL3 packages require two decoder tiers: {directory}')
         if meta.get('compute') != manifest['compute']:
@@ -200,8 +211,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 raise ValueError(f'EXL3 variant metadata mismatch: {directory}/{key}')
         if (variant.get('codebook', 'mcg') != package_codebook
                 or meta.get('codebook', 'mcg') != package_codebook
-                or variant.get('codebook') == 'mcg'
-                or meta.get('codebook') == 'mcg'):
+                or (not native and 'mcg' in (variant.get('codebook'), meta.get('codebook')))):
             raise ValueError(f'EXL3 variant codebook mismatch: {directory}')
         for record in (variant, meta):
             if record.get('fitq_abi') != abi:
@@ -212,17 +222,18 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         contract = (7, 3) if compact else (3, 4 if slot_class else 2)
         if slot_class is not None:
             check_slot_variant(manifest, variant, meta, slot_class)
-            if slot_class != 'mul1':
+            if not mul1_decode:
                 slot_layouts.setdefault(layout, []).append(variant)
         elif 'fitq2_slots' in meta:
             raise ValueError(f'EXL3 variant is a slot program in a two-tier package: {directory}')
         for record in (variant, meta):
             if (record.get('descriptor_rows', 3), record.get('native_info_version', 2)) != contract:
                 raise ValueError(f'EXL3 variant descriptor contract mismatch: {directory}')
-        if package_codebook == 'fitq' and manifest['role'] == 'spark':
+        if (native or package_codebook == 'fitq') and manifest['role'] == 'spark':
             world = profile_world(layout)
             if compact or world is None or world < 1 or not even_world(manifest['geometry'], world):
-                raise ValueError(f'EXL3 FITQ Spark packages require even non-compact worlds: {directory}')
+                kind = 'native slot' if native else 'FITQ'
+                raise ValueError(f'EXL3 {kind} Spark packages require even non-compact worlds: {directory}')
         if compact:
             geometry = manifest['geometry']
             widths = compact_widths.get(geometry)
@@ -446,7 +457,8 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         first, capacities = shipped[0], {v['capacity'] for v in shipped if v.get('schedule') != A8_DECODE_SCHEDULE}
         wanted = {(capacity, schedule) for capacity, schedule, _ in slot_exports(
             manifest['geometry'], manifest['role'], first['intermediate'],
-            fitq_slot_class('fitq', first['bits']), manifest.get('requested_capacities') or sorted(capacities),
+            package_codebook if native else fitq_slot_class('fitq', first['bits']),
+            manifest.get('requested_capacities') or sorted(capacities),
             a8_decode=layout in a8_decode_capacities)}
         if wanted != {(v['capacity'], v.get('schedule')) for v in shipped}:
             raise ValueError(f'EXL3 slot package does not hold the programs of its capacities: {layout}')
@@ -670,6 +682,12 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
     if geometry in MUL1_ONLY_GEOMETRIES and codebook != 'mul1' and not (
             codebook == 'fitq' and geometry in FITQ_GEOMETRIES):
         raise ValueError(f"EXL3 geometry {geometry} requires --codebook mul1 (checkpoint ships no MCG)")
+    if codebook in EXL3_SLOT_MENUS and bits is not None and len(bits) > 2:
+        if tuple(bits) != EXL3_SLOT_MENUS[codebook]:
+            raise ValueError(f'EXL3 {codebook} requires its complete slot menu {EXL3_SLOT_MENUS[codebook]}')
+        if geometry == 'ergo' or (role == 'spark' and geometry in PARTIAL_REPLY_GEOMETRIES | FP32_REPLY_GEOMETRIES):
+            raise ValueError('native slots lack BF16 FC2 and row-addressed reply programs')
+        return
     if bits is not None and MUL1_K2P5 in bits and codebook != 'fitq':
         if not (codebook == 'mul1' and geometry in MUL1_K2P5_GEOMETRIES and list(bits) == MUL1_K2P5_BITS):
             raise ValueError('EXL3 MUL1 K=2.5 (bits 25 3) ships as v41 MUL1 only')
@@ -1319,14 +1337,15 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
                  a8_decode: bool = False) -> list[tuple[int, str | None, dict]]:
     """(capacity, schedule, export options) of every program a slot package holds for one rank width (#1053).
 
-    MUL1 adds INT8 decode siblings to two-tier programs. For ordinary FITQ slots,
+    Native menus select A16 alone. MUL1 with a8_decode adds only INT8 siblings to two-tier programs. For ordinary FITQ slots,
     every capacity has a 16-bit program: the generic decode kernel up to 128 rows, the warp-specialized prefill kernel
     above, which also has an INT8 prefill program. INT8 decode is selected independently for the
     coordinator and Spark packages (#1057, #1105). All decode programs of a layout use one
     tile, so that all of them reduce alike.
 
     A geometry in FITQ_SLOT_ONLY_GEOMETRIES runs INT8 only: it always has INT8 decode, and no 16-bit program."""
-    int8_only = geometry in FITQ_SLOT_ONLY_GEOMETRIES
+    native = slot_class in EXL3_SLOT_MENUS
+    int8_only = not native and geometry in FITQ_SLOT_ONLY_GEOMETRIES
     hidden = GEOMETRIES[geometry][0]
     ungated = activation(geometry) in UNGATED_ACTIVATIONS
     shared = dict(slot_class=slot_class, hidden=hidden, swiglu_limit=swiglu_limit(geometry))
@@ -1334,9 +1353,9 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
         shared['activation'] = activation(geometry)
     tile_n = 256 if width % 256 == 0 and hidden % 256 == 0 else 128
     decode_tile_ = {'tile': (64, tile_n, 64, tile_n)}
-    if slot_class == 'mul1':
+    if native and a8_decode:
         # Keep the ordinary two-tier programs. Only the decode siblings use slots.
-        if not a8_decode or geometry != 'v41' or role not in FITQ_A8_DECODE_TARGETS:
+        if slot_class != 'mul1' or geometry != 'v41' or role not in FITQ_A8_DECODE_TARGETS:
             return []
         return [(capacity, A8_DECODE_SCHEDULE, {**shared, **decode_tile_, 'path': 'a8_decode'})
                 for capacity in FITQ_A8_DECODE_CAPACITIES]
@@ -1349,6 +1368,9 @@ def slot_exports(geometry: str, role: str, width: int, slot_class: str, capaciti
                     and slot_class in SLOT_C6_CLASSES):
                 exports.append((capacity, SLOT_C6_SCHEDULE,
                                 {**shared, **decode_tile_, 'path': 'a16_decode', 'slot_kernel': 'c6'}))
+            continue
+        if native:
+            exports.append((capacity, None, {**shared, 'path': 'a16_prefill', 'ws_dynamic_tiles': role == 'coordinator'}))
             continue
         # Dynamic tile claims on the coordinator, the Spark cell's tile and claims otherwise.
         tiling = ({'ws_dynamic_tiles': True} if role == 'coordinator'
@@ -1370,7 +1392,7 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
     """One program of a slot package: every value the engine and the planner read from its record is the one
     `slot_exports` asks for, or the pinned kernel's own (its code menu)."""
     def refuse(what: str):
-        name = 'MUL1' if slot_class == 'mul1' else 'FITQ 2.0'
+        name = slot_class.upper() if slot_class in EXL3_SLOT_MENUS else 'FITQ 2.0'
         raise ValueError(f"EXL3 invalid {name} slot program ({what}): {variant['directory']}")
 
     geometry, role = manifest['geometry'], manifest['role']
@@ -1382,10 +1404,11 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
         refuse('no such program')
     path, kernel = options['path'], options.get('slot_kernel')
     spark, prefill, int8_prefill = role == 'spark', path.endswith('_prefill'), path == 'a8_prefill'
-    if slot_class == 'mul1':
+    if slot_class in EXL3_SLOT_MENUS:
         bits = list(EXL3_SLOT_MENUS[slot_class])
         if meta.get('exl3_slots') != dict(abi_version=1, slot_count=4, slot_class=slot_class,
-                                         menu=bits, tile_order='input_major', path=path):
+                                         menu=bits, tile_order='input_major', path=path,
+                                         **({'kernel': kernel} if kernel else {})):
             refuse('exl3_slots record')
     else:
         bits = list(FITQ_SLOT_CLASSES[slot_class])
@@ -1400,7 +1423,7 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
                 compute=[12, 1] if spark else [12, 0],
                 direct=False, requires_route_preparation=True, decode_capacity=not prefill,
                 swiglu_limit=swiglu_limit(geometry))
-    if slot_class != 'mul1':
+    if slot_class not in EXL3_SLOT_MENUS:
         form.update(fitq2_routed_layout='option_c_input_major', fitq_abi=1)
     # Keys the exporter leaves out at their default.
     defaults = dict(warp_specialized=(prefill, False), route_block=(64 if prefill else 8, 8),
@@ -2172,9 +2195,10 @@ def package_capacities(geometry: str, requested: str) -> list[int]:
 
 def build(args: argparse.Namespace) -> None:
     codebook = getattr(args, 'codebook', 'mcg')
-    slot_class = fitq_slot_class(codebook, args.bits)
+    native = codebook in EXL3_SLOT_MENUS and tuple(args.bits) == EXL3_SLOT_MENUS[codebook]
+    slot_class = codebook if native else fitq_slot_class(codebook, args.bits)
     if len(args.bits) != 2 and slot_class is None:
-        raise ValueError('EXL3 packages require two decoder tiers')
+        raise ValueError('EXL3 packages require two decoder tiers or a complete slot menu')
     validate_destination(args.output)
     geometry = getattr(args, 'geometry', 'dsv4p')
     check_codebook(geometry, codebook, args.bits, args.role)
@@ -2201,7 +2225,7 @@ def build(args: argparse.Namespace) -> None:
         if unknown:
             raise ValueError(f'unknown EXL3 profiles for {geometry} {args.role}: {sorted(unknown)}')
         profiles = [entry for entry in profiles if entry[0] in only]
-    if codebook == 'fitq' and args.role == 'spark':
+    if slot_class and args.role == 'spark':
         uneven = sorted({entry[0] for entry in profiles if not even_world(geometry, int(entry[0].split('-')[0][2:]))})
         if only & set(uneven):
             raise ValueError(f'FITQ has no compact storage for uneven Spark profiles: {sorted(only & set(uneven))}')
@@ -2215,7 +2239,7 @@ def build(args: argparse.Namespace) -> None:
         getattr(args, 'require_layout', []), args.role, geometry, companions)
     requested_layouts = sorted(set(requested_layouts) | {
         destination for *_, destinations in companions for destination in destinations})
-    if qualify:
+    if qualify or native:
         requested_layouts = sorted(set(requested_layouts) | {d for *_, destinations in profiles for d in destinations})
     profiles += companions
     tiles = tile_overrides(getattr(args, 'tile', []), capacities, args.role, geometry)
@@ -2237,10 +2261,10 @@ def build(args: argparse.Namespace) -> None:
     # Loopback compiles Spark layouts for SM120 and cannot carry native INT8 decode.
     expected_compute = (12, 1) if args.role == 'spark' and not getattr(args, 'loopback', False) else (12, 0)
     a8_decode = getattr(args, 'fitq_a8_decode', False) or (
-        slot_class is not None and geometry in FITQ_SLOT_ONLY_GEOMETRIES)
+        codebook == 'fitq' and slot_class is not None and geometry in FITQ_SLOT_ONLY_GEOMETRIES)
     mul1_decode = getattr(args, 'mul1_a8_decode', False)
     if mul1_decode:
-        if (geometry != 'v41' or codebook != 'mul1' or qualify or a8_decode or getattr(args, 'loopback', False)
+        if (native or geometry != 'v41' or codebook != 'mul1' or qualify or a8_decode or getattr(args, 'loopback', False)
                 or not any(c <= 128 for c in capacities)):
             raise ValueError('--mul1-a8-decode requires a native V4.1 MUL1 package with exact decode')
         _sparkinfer_capabilities_module().require_routed_fitq2_slots()
@@ -2479,6 +2503,8 @@ def build(args: argparse.Namespace) -> None:
                     'runtime': {'library': 'libcute_dsl_runtime.so', 'sha256': digest(args.runtime),
                                 'provider': 'installed nvidia-cutlass-dsl CUDA runtime; release entrypoint sets its library path'}}
         manifest['geometry'] = geometry
+        if native:
+            manifest['native_slot_menu'] = list(args.bits)
         if mul1_decode:
             manifest['mul1_a8_decode'] = True
         if qualify:
