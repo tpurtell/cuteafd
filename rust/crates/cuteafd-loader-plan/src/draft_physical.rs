@@ -134,6 +134,7 @@ impl GlmDflashConfig {
             && (raw.num_attention_heads / raw.num_key_value_heads).checked_mul(d.block_size).is_some_and(|rows| rows <= 64),
             "DFlash2 kernels take 128- or 64-wide heads and at most 64 queries per kv head and block \
              (got {} heads, {} kv, block {})", raw.num_attention_heads, raw.num_key_value_heads, d.block_size);
+        ensure!(raw.num_hidden_layers > 0, "DFlash2 must have at least one layer");
         // No record takes more than 4 bytes a value, so the sizes of the rings ([`Self::ring_bytes`]) cannot overflow.
         ensure!([raw.num_key_value_heads, raw.head_dim, 2 * 4 * RING].into_iter()
             .try_fold(raw.num_hidden_layers, usize::checked_mul).is_some(),
@@ -842,11 +843,11 @@ mod arena_tests {
             assert_eq!(prefix_ring_bytes(&config, kv, 1).unwrap(), [whole, 0]);
             assert_eq!(prefix_ring_bytes(&config, kv, 2).unwrap(), [whole / 2; 2]);
         }
-        for (field, value) in [("num_hidden_layers", usize::MAX / (1 << 23)), ("num_hidden_layers", usize::MAX)] {
-            let mut huge = config.clone();
-            huge[field] = value.into();
-            let error = prefix_ring_bytes(&huge, cuteafd_core::GqaPlaneKvLayout::Fp8, 1).unwrap_err();
-            assert!(format!("{error:#}").contains("overflow"), "{error:#}");
+        for (layers, refusal) in [(usize::MAX / (1 << 23), "overflow"), (usize::MAX, "overflow"), (0, "at least one layer")] {
+            let mut wrong = config.clone();
+            wrong["num_hidden_layers"] = layers.into();
+            let error = prefix_ring_bytes(&wrong, cuteafd_core::GqaPlaneKvLayout::Fp8, 1).unwrap_err();
+            assert!(format!("{error:#}").contains(refusal), "{error:#}");
         }
         let mut other = config.clone();
         other["architectures"] = serde_json::json!(["DSparkDraftModel"]);

@@ -521,7 +521,8 @@ impl RingSpans {
     pub fn set(&self, slot: usize, span: RingSpan) { self.spans.borrow_mut()[slot] = span; }
 
     /// `rows` (slot and position) are about to be written: what the rings hold then, for [`Self::written`]. A row that does
-    /// not follow starts a new run. If the update fails, nobody knows what the rings of its slots hold.
+    /// not follow starts a new run. If the update fails, nobody knows what the rings of its slots hold. The iterator must
+    /// not read these spans itself: they are borrowed while it runs.
     pub fn writing(&self, rows: impl Iterator<Item = (usize, usize)>) -> Vec<(usize, RingSpan)> {
         let mut spans = self.spans.borrow_mut();
         let mut staged: Vec<(usize, RingSpan)> = Vec::new();
