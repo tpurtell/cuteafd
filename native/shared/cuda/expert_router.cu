@@ -694,3 +694,68 @@ extern "C" int32_t cuteafd_ergo_router_select_live(float* logits,const float* bi
   select_ergo_live_kernel<<<rows,512,0,reinterpret_cast<cudaStream_t>(stream)>>>(logits,bias,ids,weights,live_rows_ptr);
   return cudaGetLastError();
 }
+
+namespace {
+__global__ void split_routes_by_bitset_kernel(
+    const uint32_t* __restrict__ route_ids,
+    const uint64_t* __restrict__ resident_bitset,
+    int32_t* __restrict__ rtx_ids,
+    uint32_t* __restrict__ cold_masks,
+    int32_t rows,
+    int32_t topk,
+    int32_t experts) {
+  const int row = blockIdx.x * blockDim.x + threadIdx.x;
+  if (row >= rows) return;
+  uint32_t cold_mask = 0u;
+  const int base = row * topk;
+  for (int k = 0; k < topk; ++k) {
+    const uint32_t eid = route_ids[base + k];
+    const bool is_hot = (eid < static_cast<uint32_t>(experts)) &&
+        (((resident_bitset[eid >> 6] >> (eid & 63u)) & 1ull) != 0ull);
+    if (is_hot) {
+      rtx_ids[base + k] = static_cast<int32_t>(eid);
+    } else {
+      rtx_ids[base + k] = -1;
+      cold_mask |= (1u << k);
+    }
+  }
+  cold_masks[row] = cold_mask;
+}
+}  // namespace
+
+// Split `[rows, topk]` canonical route IDs against a `ceil(experts / 64)`-word
+// residency bitset (#1520): hot resident routes copy into `rtx_ids` (cold -> -1),
+// and per-row `cold_masks[row]` bit `k` is set iff slot `k` must run on Sparks.
+extern "C" int32_t cuteafd_split_routes_by_bitset(
+    const uint32_t* route_ids,
+    const uint64_t* resident_bitset,
+    int32_t* rtx_ids,
+    uint32_t* cold_masks,
+    int32_t rows,
+    int32_t topk,
+    int32_t experts,
+    void* stream) {
+  if (rows < 1 || rows > 4096 || topk < 1 || topk > 16 || experts < 1 || experts > 1024 ||
+      topk > experts) {
+    return cudaErrorInvalidValue;
+  }
+  const uint64_t route_bytes = static_cast<uint64_t>(rows) * static_cast<uint64_t>(topk) * 4ull;
+  const uint64_t bitset_bytes = static_cast<uint64_t>((experts + 63) / 64) * 8ull;
+  const uint64_t mask_bytes = static_cast<uint64_t>(rows) * 4ull;
+  if (!span(route_ids, route_bytes, 4) || !span(resident_bitset, bitset_bytes, 8) ||
+      !span(rtx_ids, route_bytes, 4) || !span(cold_masks, mask_bytes, 4)) {
+    return cudaErrorInvalidValue;
+  }
+  if (!disjoint(rtx_ids, route_bytes, cold_masks, mask_bytes) ||
+      !disjoint(rtx_ids, route_bytes, route_ids, route_bytes) ||
+      !disjoint(rtx_ids, route_bytes, resident_bitset, bitset_bytes) ||
+      !disjoint(cold_masks, mask_bytes, route_ids, route_bytes) ||
+      !disjoint(cold_masks, mask_bytes, resident_bitset, bitset_bytes)) {
+    return cudaErrorInvalidValue;
+  }
+  constexpr int kBlock = 64;
+  const int grid = (rows + kBlock - 1) / kBlock;
+  split_routes_by_bitset_kernel<<<grid, kBlock, 0, reinterpret_cast<cudaStream_t>(stream)>>>(
+      route_ids, resident_bitset, rtx_ids, cold_masks, rows, topk, experts);
+  return cudaGetLastError();
+}

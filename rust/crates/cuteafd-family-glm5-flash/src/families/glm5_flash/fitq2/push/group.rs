@@ -169,18 +169,22 @@ pub(crate) fn prepare<'v>(
     let mut routed = Vec::new();
     let mut deliveries = Vec::new();
     let mut sets = Vec::new();
-    let (workspace, specs) = if admitted.working.rtx_layers.is_empty() { (None, Vec::new()) } else {
+    let has_rtx = !admitted.working.rtx_layers.is_empty()
+        || admitted
+            .static_expert_cache
+            .as_ref()
+            .is_some_and(|c| !c.rtx_layers.is_empty());
+    let (workspace, specs) = if !has_rtx { (None, Vec::new()) } else {
         let (workspace, specs) = routed::prepare(admitted, ordinals, package)?;
         (Some(workspace), specs)
     };
     for (rank, spec) in specs.iter().enumerate() {
-        let delivery = spec.delivery(
-            view,
-            ordinals[rank],
-            package,
-            &admitted.working.rtx_layers,
-            workspace.context("missing GLM Flash expert workspace")?,
-        )?;
+        let ws = workspace.context("missing GLM Flash expert workspace")?;
+        let delivery = if let Some(cache) = &admitted.static_expert_cache {
+            spec.delivery_plans(view, ordinals[rank], package, cache.rtx_layers.clone(), ws)?
+        } else {
+            spec.delivery(view, ordinals[rank], package, &admitted.working.rtx_layers, ws)?
+        };
         let cost = price.routed(&delivery.layers())?;
         sets.push(delivery.set(cost.tail, cost.pinned)?);
         routed.push(cost);

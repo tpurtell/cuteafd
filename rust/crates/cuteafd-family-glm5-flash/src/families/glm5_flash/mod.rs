@@ -228,6 +228,20 @@ pub struct EngineArgs {
     /// layer of the target model), or an exact N.
     #[arg(long, env = "RTX_EXPERT_LAYERS", value_parser = parse_onboard)]
     pub rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
+    /// Partial-layer static expert cache boundary (`#1520` Step 2b): `off` (default, v10 whole-layer
+    /// placement) or `static` (balanced static partial startup fill across remote layers overlapped
+    /// with masked Spark decode waves; prefill remains unmasked on Sparks). `on` is rejected until
+    /// Step 3 online swapping lands; unknown values fail closed.
+    #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Diagnostic test-only JSON map (`{"<layer_id>": [<expert_id>, ...]}`) supplying an independent
+    /// per-layer expert preference permutation for `EXPERT_SWAP_BOUNDARY=static` upper-bound measurement.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
+    pub expert_static_ranking_json: Option<PathBuf>,
+    /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static` partial expert cache arena
+    /// (for exact card-budget-matched A/B comparisons).
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
+    pub expert_static_budget_bytes: Option<u64>,
     #[arg(long)]
     pub experts_snapshot: Option<PathBuf>,
     /// TP1 FP8 package directory (default `<libdir>/fp8/fp8-glmf/tp1`).
@@ -1296,6 +1310,33 @@ mod draft_cli_tests {
         for option in ["max", "50%", "x"] {
             assert!(option.parse::<cuteafd_loader_placement::placement::OnboardSetting>().is_err(), "{option}");
         }
+    }
+
+    #[test]
+    fn expert_swap_boundary_cli_and_option_validation() {
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        // Default is strictly Off (v10 bit-identical).
+        assert_eq!(parse(&[]).expert_swap_boundary, ExpertSwapBoundary::Off);
+        assert_eq!(parse(&["--expert-swap-boundary", "off"]).expert_swap_boundary, ExpertSwapBoundary::Off);
+        let static_args = parse(&["--expert-swap-boundary", "static", "--peers", "127.0.0.1:19441"]);
+        assert_eq!(static_args.expert_swap_boundary, ExpertSwapBoundary::Static);
+        check_options(&static_args).unwrap();
+        // `on` fails closed cleanly with online-swapping error; `cohort` and unknowns fail closed.
+        let on_err = Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+            "--expert-swap-boundary", "on"]).err().expect("on must fail closed").to_string();
+        assert!(on_err.contains("online swapping is not yet enabled"), "{on_err}");
+        for bad in ["cohort", "auto", "dynamic", ""] {
+            assert!(Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+                "--expert-swap-boundary", bad]).is_err(), "{bad:?} must fail closed");
+        }
+        // Static requires single GPU + Spark peers + active experts.
+        assert!(check_options(&parse(&["--expert-swap-boundary", "static"])).is_err());
+        assert!(check_options(&parse(&["--expert-swap-boundary", "static", "--peers", "127.0.0.1:19441",
+            "--split-device", "1"])).is_err());
+        assert!(check_options(&parse(&["--expert-swap-boundary", "static", "--peers", "127.0.0.1:19441",
+            "--skip-experts"])).is_err());
+        // Diagnostic overrides require static mode.
+        assert!(check_options(&parse(&["--expert-static-budget-bytes", "1048576"])).is_err());
     }
 
     #[test]
@@ -2564,6 +2605,22 @@ fn check_options(args: &EngineArgs) -> Result<()> {
          is not supported yet: use --fp8-head true or false");
     ensure!(args.decode_graph_buckets != crate::shared::decode_graph::DecodeGraphBuckets::On || args.decode_graphs,
         "--decode-graph-buckets on requires --decode-graphs true");
+    args.expert_swap_boundary.validate_step2()?;
+    if args.expert_swap_boundary.is_static() {
+        ensure!(
+            args.split_device.is_none(),
+            "EXPERT_SWAP_BOUNDARY=static Step 2b supports 1 coordinator GPU (drop --split-device)"
+        );
+        ensure!(
+            args.peers.is_some() && !args.skip_experts,
+            "EXPERT_SWAP_BOUNDARY=static requires Spark --peers and active routed experts"
+        );
+    } else {
+        ensure!(
+            args.expert_static_ranking_json.is_none() && args.expert_static_budget_bytes.is_none(),
+            "--expert-static-ranking-json / --expert-static-budget-bytes require EXPERT_SWAP_BOUNDARY=static"
+        );
+    }
     Ok(())
 }
 
@@ -2628,6 +2685,34 @@ pub fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
 
 fn parse_onboard(text: &str) -> std::result::Result<cuteafd_loader_placement::placement::OnboardSetting, String> {
     text.parse()
+}
+
+fn parse_expert_swap_boundary(
+    text: &str,
+) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
+    let mode: cuteafd_core::expert_cache::ExpertSwapBoundary = text
+        .parse()
+        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())?;
+    mode.validate_step2().map_err(|err| err.to_string())?;
+    Ok(mode)
+}
+
+fn load_expert_static_ranking(
+    path: Option<&std::path::Path>,
+) -> Result<Option<std::sync::Arc<std::collections::BTreeMap<usize, Vec<usize>>>>> {
+    let Some(path) = path else { return Ok(None) };
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
+    let map: std::collections::BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
+    let mut parsed = std::collections::BTreeMap::new();
+    for (k, v) in map {
+        let layer_id: usize = k
+            .parse()
+            .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
+        parsed.insert(layer_id, v);
+    }
+    Ok(Some(std::sync::Arc::new(parsed)))
 }
 
 /// The workspace one RTX of a TP2 pair needs for the EXL3 routed experts of `catalog`, at the prefill [`rtx_prefill`]
@@ -2727,6 +2812,9 @@ pub(crate) fn build_glmf_admission_inputs<'a>(
         drafter_bridge,
         requested_pool: (args.pool_tokens > 0).then_some(args.pool_tokens as u64),
         onboard,
+        expert_swap_boundary: args.expert_swap_boundary,
+        expert_static_ranking: load_expert_static_ranking(args.expert_static_ranking_json.as_deref())?,
+        expert_static_budget_bytes: args.expert_static_budget_bytes,
     })
 }
 
@@ -2940,6 +3028,11 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
         ensure!(args.token_io.embed_placement == crate::shared::token_io::EmbedPlacement::Gpu,
             "GLM Flash FITQ requires a GPU embedding");
         fitq2::runtime::resolve_activations(&mut resolved, &view)?;
+    } else {
+        ensure!(
+            !args.expert_swap_boundary.is_static(),
+            "EXPERT_SWAP_BOUNDARY=static Step 2b requires a FITQ 2.0 checkpoint"
+        );
     }
     let record = args.mla_kv_cache.glm_flash()?;
     let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_glm5_flash::FAMILIES, &view, false, false)?;
@@ -3580,8 +3673,9 @@ impl Opened {
         let remote_draft = false;
         let inventory = self.admission_inventory(args, &programs, layers, split_device, attention, &launch)?;
         let routed = self.cfg.dense[..layers].iter().filter(|&&d| !d).count();
-        let auto_onboard = runtime_onboard(&raw_args, routed, routed)
-            == cuteafd_loader_placement::placement::Onboard::Auto;
+        let auto_onboard = !raw_args.expert_swap_boundary.is_static()
+            && runtime_onboard(&raw_args, routed, routed)
+                == cuteafd_loader_placement::placement::Onboard::Auto;
         let peer_list: Vec<String> = if args.serving_spark_peers.is_empty() {
             args.peers.as_deref().unwrap_or("").split(',')
                 .filter(|peer| !peer.is_empty()).map(str::to_owned).collect()
@@ -4082,13 +4176,22 @@ impl Opened {
         let spark = !spark_layers.is_empty();
         if moe {
             let local_layers = whole_layers[0].clone();
+            let mut shared_fitq_lane: Option<std::rc::Rc<engine::LocalLane<'_>>> = None;
+            if let Some(cache) = &admitted.static_expert_cache {
+                let lane = whole_lane.take().context("missing FITQ static partial RTX lane")?;
+                let shared = std::rc::Rc::new(engine::LocalLane::new(&self.library, lane)?);
+                engine.install_static_partial(std::rc::Rc::clone(&shared), cache)?;
+                shared_fitq_lane = Some(shared);
+            }
             if !local_layers.is_empty() {
                 let budget = usize::try_from(placement.expert_ranges.first().context("local expert arena admission")?.peak_bytes)?;
                 let mut expert_args = args.clone();
                 expert_args.local_experts = true;
                 expert_args.peers = None;
-                let experts = if let Some(lane) = whole_lane.take() {
-                    engine::Experts::LocalNative(engine::LocalLane::new(&self.library, lane)?)
+                let experts = if let Some(shared) = shared_fitq_lane.take() {
+                    engine::Experts::LocalNative(shared)
+                } else if let Some(lane) = whole_lane.take() {
+                    engine::Experts::LocalNative(std::rc::Rc::new(engine::LocalLane::new(&self.library, lane)?))
                 } else {
                     let pushed = pushed_whole.take().map(|ranks| {
                         ensure!(ranks.len() == gpus, "GLM Flash committed whole rank count differs from admission");
@@ -4374,6 +4477,9 @@ impl Opened {
                 timeout: std::time::Duration::from_secs(120), max_frame_bytes: 64 << 20 }, self.cfg.hidden * 2,
             args.prefill_waves, u32::try_from(args.prefill_rows)?)?;
         transport.enable_terminal_ownership(self.library.clone())?;
+        if args.expert_swap_boundary.is_static() {
+            transport.enable_masked_routes()?;
+        }
         let shape = engine::spark_session_shape(&self.cfg, args.expert_rows(), self.checkpoint.spark_input_is_bf16())?;
         transport.bootstrap(&shape)?;
         let started = Instant::now();

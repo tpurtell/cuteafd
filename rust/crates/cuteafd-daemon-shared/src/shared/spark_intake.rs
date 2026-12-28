@@ -3460,7 +3460,10 @@ mod tests {
                     SparkWaveStaging::Standalone { slot_bytes: masked_staging.max(256) as u64 }
                 );
 
-                // Registered egress: `endpoint_with_masks` accepts full-capacity masked staging cleanly.
+                // Registered egress: `endpoint_with_masks` selects `SparkWaveStaging::Registered`
+                // with zero-copy slot bytes strictly exceeding masked staging (`compact_wire_bytes_for
+                // >= align16(96 + 40*R + 12*R*K) + R*W > align16(4*R + 8*R*K) + R*W`), and
+                // `validate_admitted_bootstrap` accepts it cleanly.
                 let reg_masked_link = PreparedSparkLink::endpoint_with_masks(
                     "test.decode.reg",
                     0,
@@ -3472,9 +3475,67 @@ mod tests {
                     Default::default(),
                     Lifetime::TARGET,
                 )?;
+                let reg_bytes = registered_egress_bytes(&shape)?;
+                assert!(
+                    reg_bytes > masked_staging.max(256),
+                    "registered egress ({reg_bytes}) must exceed masked staging ({masked_staging})"
+                );
+                assert_eq!(
+                    reg_masked_link.geometry().waves.staging,
+                    SparkWaveStaging::Registered { slot_bytes: reg_bytes as u64 }
+                );
+                assert_eq!(reg_masked_link.geometry().unused_egress_bytes, None);
                 SparkLink::validate_admitted_bootstrap(&reg_masked_link, &shape, masked_staging, true)?;
             }
         }
+        // Non-16B-aligned FP8-K32 wire rows (`hidden = 768` -> `792 % 16 == 8`) must be rejected
+        // fail-closed by BOTH `endpoint_with_masks` AND `bootstrap_staging_bytes(..., true)`.
+        let mut unaligned_geom = cuteafd_core::ExpertGeometry::GLM5_FLASH;
+        unaligned_geom.hidden = 768;
+        let unaligned_row_bytes = SparkIngress::Fp8K32.request_row_bytes(768);
+        assert_eq!(unaligned_row_bytes % 16, 8);
+        let unaligned_owners = SparkEndpointOwners {
+            ranks: 2,
+            geometry: unaligned_geom,
+            endpoint: SparkEndpoint {
+                ring_depth: None,
+                capacity: 64,
+                ingress: SparkIngress::Fp8K32,
+                partial_reply_bytes: None,
+            },
+            rings,
+        };
+        assert!(PreparedSparkLink::endpoint_with_masks(
+            "test.unaligned",
+            0,
+            unaligned_owners,
+            1,
+            false,
+            true,
+            SparkIntakeCandidates::Probed,
+            Default::default(),
+            Lifetime::TARGET,
+        ).is_err());
+        let unaligned_req = ExpertProtocolV2Request::new(
+            1, 1, 0, 768, ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+            vec![ExpertProtocolV2RowDescriptor {
+                row_id: 0,
+                source_kind: ExpertV2SourceKind::Decode,
+                source_request_id: 1,
+                token_position: 0,
+                route_offset: 0,
+                route_count: unaligned_geom.topk,
+            }],
+            (0..unaligned_geom.topk).map(|e| ExpertProtocolV2RouteEntry {
+                row_index: 0,
+                expert_id: e,
+                gate_weight: 0.0,
+            }).collect(),
+            vec![0; unaligned_row_bytes],
+        )?;
+        let unaligned_shape = SparkSessionShape::from_request(&unaligned_req)?;
+        assert!(bootstrap_staging_bytes(&unaligned_shape, false).is_ok());
+        assert!(bootstrap_staging_bytes(&unaligned_shape, true).is_err());
         Ok(())
     }
 

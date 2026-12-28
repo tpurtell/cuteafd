@@ -12,6 +12,7 @@ pub fn expert_request_payload_offset(header: usize, row_bytes: usize, route_byte
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteStagingError {
     Zero(&'static str),
+    UnalignedWireRowBytes(u64),
     ProtocolOverflow(&'static str),
     ArithmeticOverflow(&'static str),
 }
@@ -20,6 +21,10 @@ impl std::fmt::Display for RouteStagingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match *self {
             Self::Zero(what) => write!(f, "Spark staging {what} must be positive"),
+            Self::UnalignedWireRowBytes(bytes) => write!(
+                f,
+                "Spark masked staging wire row bytes ({bytes}) must be a multiple of 16 for vector copies"
+            ),
             Self::ProtocolOverflow(what) => write!(f, "Spark staging {what} exceeds protocol fields"),
             Self::ArithmeticOverflow(what) => write!(f, "Spark staging {what} overflow"),
         }
@@ -76,6 +81,9 @@ impl RouteStagingSize {
         }
         if wire_row_bytes == 0 {
             return Err(RouteStagingError::Zero("wire row bytes"));
+        }
+        if masked_routes && wire_row_bytes % 16 != 0 {
+            return Err(RouteStagingError::UnalignedWireRowBytes(wire_row_bytes));
         }
         if u32::try_from(rows).is_err() {
             return Err(RouteStagingError::ProtocolOverflow("row count"));
@@ -1694,11 +1702,11 @@ mod tests {
         }
         for masked in [false, true] {
             assert!(matches!(
-                RouteStagingSize::compute(0, 8, 4, masked),
+                RouteStagingSize::compute(0, 8, 16, masked),
                 Err(RouteStagingError::Zero("rows"))
             ));
             assert!(matches!(
-                RouteStagingSize::compute(1, 0, 4, masked),
+                RouteStagingSize::compute(1, 0, 16, masked),
                 Err(RouteStagingError::Zero("top-k"))
             ));
             assert!(matches!(
@@ -1706,17 +1714,58 @@ mod tests {
                 Err(RouteStagingError::Zero("wire row bytes"))
             ));
             assert!(matches!(
-                RouteStagingSize::compute(u64::MAX, 8, 4, masked),
+                RouteStagingSize::compute(u64::MAX, 8, 16, masked),
                 Err(RouteStagingError::ProtocolOverflow(_))
             ));
             assert!(matches!(
-                RouteStagingSize::compute(u32::MAX as u64, 2, 4, masked),
+                RouteStagingSize::compute(u32::MAX as u64, 2, 16, masked),
                 Err(RouteStagingError::ProtocolOverflow(_))
             ));
             assert!(matches!(
-                RouteStagingSize::compute(1, 8, u64::MAX, masked),
+                RouteStagingSize::compute(1, 8, u64::MAX & !15, masked),
                 Err(RouteStagingError::ArithmeticOverflow(_))
             ));
+        }
+        // Masked staging requires 16-byte-aligned wire rows so sm_copy_regions stays vectorized
+        // (e.g. FP8-K32 `hidden + hidden/32` is 16B-aligned iff `hidden % 512 == 0`).
+        for bad_row_bytes in [1u64, 4, 8, 15, 24, 40, 768 + 768 / 32] {
+            assert!(RouteStagingSize::compute(1, 8, bad_row_bytes, false).is_ok());
+            assert_eq!(
+                RouteStagingSize::compute(1, 8, bad_row_bytes, true),
+                Err(RouteStagingError::UnalignedWireRowBytes(bad_row_bytes))
+            );
+        }
+        // Verify compact_wire_bytes_for strictly exceeds masked staging across all production geometries.
+        for geom in [
+            ExpertGeometry::GLM5_FLASH,
+            ExpertGeometry::GLM5,
+            ExpertGeometry::DEEPSEEK_V41,
+            ExpertGeometry::DEEPSEEK_V4_PRO,
+            ExpertGeometry::KIMI_K3,
+        ] {
+            for ingress in [SparkIngress::Fp8K32, SparkIngress::Bf16] {
+                let row_bytes = ingress.request_row_bytes(geom.hidden as usize);
+                if row_bytes % 16 != 0 {
+                    continue;
+                }
+                for rows in [1u32, 4, 8, 32, 64, 128, 2752] {
+                    let masked = RouteStagingSize::compute(
+                        u64::from(rows),
+                        u64::from(geom.topk),
+                        row_bytes as u64,
+                        true,
+                    )
+                    .unwrap();
+                    let (wire, _) = geom.compact_wire_bytes_for(rows, row_bytes).unwrap();
+                    assert!(
+                        (wire as u64) > masked.bytes.max(256),
+                        "{:?} {:?} rows={rows}: compact_wire ({wire}) must exceed masked staging ({})",
+                        geom.key(),
+                        ingress,
+                        masked.bytes
+                    );
+                }
+            }
         }
     }
 }

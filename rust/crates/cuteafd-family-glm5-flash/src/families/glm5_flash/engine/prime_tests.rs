@@ -112,8 +112,8 @@ fn startup_launches_every_set_of_expert_programs_on_one_card_and_two() -> Result
         // SAFETY: every operand of the sums is the fixture's host memory.
         let combine = || unsafe { FusedCombine::from_host_kernels_for_tests(&library, ExchangeDtype::Bf16) };
         if cards == 1 {
-            engine.local = Some((LAYERS.to_vec(), Experts::LocalNative(LocalLane { experts: RefCell::new(lane(0, RtxShard::Whole)?),
-                combine: combine() })));
+            engine.local = Some((LAYERS.to_vec(), Experts::LocalNative(Rc::new(LocalLane { experts: RefCell::new(lane(0, RtxShard::Whole)?),
+                combine: combine() }))));
         } else {
             let stream_owner = Rc::new(Stream::new(devices[1])?);
             let ranks = [RankDevice { device: 0, stream: engine.stream }, RankDevice { device: 1, stream: stream_owner.raw }];

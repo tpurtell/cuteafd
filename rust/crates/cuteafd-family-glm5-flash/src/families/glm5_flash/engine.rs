@@ -679,7 +679,7 @@ impl PackedRoutes {
 pub enum Experts<'a> {
     Local(LocalExperts<'a>),
     LocalExl3(LocalExl3<'a>),
-    LocalNative(LocalLane<'a>),
+    LocalNative(Rc<LocalLane<'a>>),
     /// Spark ranks serving the routed experts over RoCE (one BF16 partial per
     /// rank); one transport per prefill lane (decode uses the first).
     /// `decode_handoff` bounds each Spark decode request.
@@ -687,6 +687,103 @@ pub enum Experts<'a> {
     /// Profiling only: the router, the wire rows and the shared expert run,
     /// the routed experts contribute nothing (the coordinator's own work).
     Skip,
+}
+
+/// Optional GPU-event diagnostic wave tracer (`CUTEAFD_EXPERT_STATIC_TRACE=1`).
+/// Zero allocations, zero events, and zero host syncs when disabled.
+struct StaticPartialTrace {
+    ev_start: *mut c_void,
+    ev_rtx: *mut c_void,
+    ev_done: *mut c_void,
+    /// `(rows, d_cold) -> (count, sum_rtx_us, sum_wave_us)`.
+    buckets: std::collections::BTreeMap<(usize, usize), (usize, f64, f64)>,
+    /// `layer -> (count, sum_d_hot, sum_d_cold, sum_rtx_us, sum_wave_us)`.
+    per_layer: std::collections::BTreeMap<usize, (usize, u64, u64, f64, f64)>,
+    calls: usize,
+}
+
+impl StaticPartialTrace {
+    fn new(library: &NativeLibrary) -> Result<Self> {
+        let ev_start = library.cuda_event_create()?;
+        let ev_rtx = library.cuda_event_create()?;
+        let ev_done = library.cuda_event_create()?;
+        Ok(Self {
+            ev_start,
+            ev_rtx,
+            ev_done,
+            buckets: std::collections::BTreeMap::new(),
+            per_layer: std::collections::BTreeMap::new(),
+            calls: 0,
+        })
+    }
+
+    fn record(&mut self, layer: usize, rows: usize, d_hot: usize, d_cold: usize, rtx_us: f64, wave_us: f64) {
+        self.calls += 1;
+        let b = self.buckets.entry((rows, d_cold)).or_insert((0, 0.0, 0.0));
+        b.0 += 1;
+        b.1 += rtx_us;
+        b.2 += wave_us;
+        let l = self.per_layer.entry(layer).or_insert((0, 0, 0, 0.0, 0.0));
+        l.0 += 1;
+        l.1 += d_hot as u64;
+        l.2 += d_cold as u64;
+        l.3 += rtx_us;
+        l.4 += wave_us;
+        if self.calls % 2000 == 0 {
+            self.log_summary("periodic");
+        }
+    }
+
+    fn log_summary(&self, reason: &str) {
+        if self.calls == 0 {
+            return;
+        }
+        let buckets: Vec<_> = self.buckets.iter().map(|(&(rows, d_cold), &(n, sr, sw))| {
+            serde_json::json!({
+                "rows": rows,
+                "d_cold": d_cold,
+                "n": n,
+                "mean_rtx_us": sr / n as f64,
+                "mean_wave_us": sw / n as f64,
+            })
+        }).collect();
+        let layers: Vec<_> = self.per_layer.iter().map(|(&layer, &(n, sdh, sdc, sr, sw))| {
+            serde_json::json!({
+                "layer": layer,
+                "n": n,
+                "mean_d_hot": sdh as f64 / n as f64,
+                "mean_d_cold": sdc as f64 / n as f64,
+                "mean_rtx_us": sr / n as f64,
+                "mean_wave_us": sw / n as f64,
+            })
+        }).collect();
+        tracing::info!(
+            reason,
+            calls = self.calls,
+            summary = %serde_json::json!({"buckets": buckets, "layers": layers}),
+            "EXPERT_SWAP_BOUNDARY=static wave timing trace"
+        );
+    }
+}
+
+/// `#1520` Step 2b static partial-layer expert cache on GPU 0 (decode/verify overlapped
+/// with masked Spark waves; prefill remains 100% unmasked on Sparks).
+struct StaticPartialCache<'a> {
+    lane: Rc<LocalLane<'a>>,
+    bitsets: Dev<'a>,
+    layers: std::collections::BTreeMap<usize, (usize, bool)>,
+    first_layer: usize,
+    max_rows: usize,
+    rtx_ids: Dev<'a>,
+    cold_masks: Dev<'a>,
+    hot_plus_shared: Dev<'a>,
+    trace: Option<RefCell<StaticPartialTrace>>,
+}
+
+impl StaticPartialCache<'_> {
+    fn bitset_ptr(&self, offset: usize) -> *mut c_void {
+        self.bitsets.buffer.ptr.wrapping_byte_add(offset)
+    }
 }
 
 /// Whole routed layers on the engine's one card.
@@ -1737,6 +1834,7 @@ pub struct GlmfEngine<'a> {
     terminal: Cell<crate::shared::peer_split::TerminalState>,
     tp2: Option<Tp2Experts<'a>>,
     local: Option<(Vec<usize>, Experts<'a>)>,
+    static_partial: Option<StaticPartialCache<'a>>,
     expert_routing: Option<crate::shared::placement::layers::ExpertRouting>,
     /// The drafter (DFlash2 or dSpark): every step taps its target layers.
     pub drafter: Option<super::dspark::Drafter<'a>>,
@@ -2042,7 +2140,7 @@ impl<'a> GlmfEngine<'a> {
             peer: None, exchange: None, drafter: None, pool_logical_host: RefCell::new(vec![0; pool_pages]), pool_pages,
             table_pages, table_pool_pages, decode_workspace: RefCell::new(None),
             prefill_slots: RefCell::new(Vec::new()),
-            experts: None, packed_row_cap: Cell::new(None), packed_programs: Default::default(), tp2: None, local: None, expert_routing: None, dense_nvfp4: None, profile: RefCell::new([0.0; 3]), graphs: RefCell::new(GraphBank::with_family("glm5_flash")),
+            experts: None, packed_row_cap: Cell::new(None), packed_programs: Default::default(), tp2: None, local: None, static_partial: None, expert_routing: None, dense_nvfp4: None, profile: RefCell::new([0.0; 3]), graphs: RefCell::new(GraphBank::with_family("glm5_flash")),
             use_graphs: true,
             decode_graph_buckets: DecodeGraphBuckets::Auto,
             decode_buckets_active: Cell::new(false),
@@ -2224,7 +2322,9 @@ impl<'a> GlmfEngine<'a> {
             has_moe,
             self.ranks(),
             !self.core.is_empty(),
-            self.tp2.is_some() || matches!(&self.local, Some((_, Experts::LocalNative(local))) if local.sums_f32()),
+            self.tp2.is_some()
+                || matches!(&self.local, Some((_, Experts::LocalNative(local))) if local.sums_f32())
+                || self.static_partial.as_ref().is_some_and(|partial| partial.lane.sums_f32()),
             self.embedding.device_gather() && self.embedding.supports_live_gather(),
         );
         let caps = LiveDecodeCaps {
@@ -2473,20 +2573,66 @@ impl<'a> GlmfEngine<'a> {
 
     /// The same for FP32 lanes on the one card: a decode graph that captures them must not load or bind anything.
     fn prime_local(&self) -> Result<()> {
-        let Some((layers, Experts::LocalNative(local))) = &self.local else { return Ok(()) };
-        if !local.sums_f32() { return Ok(()); }
+        if let Some((layers, Experts::LocalNative(local))) = &self.local {
+            if !local.sums_f32() { return Ok(()); }
+            let decode = self.decode_workspace_of(0)?;
+            let lanes = self.prefill_slots_of(0, if self.pipelined() { self.prefill_waves } else { 1 })?;
+            let wide = self.prefill_rows >= self.decode_rows;
+            let w = if wide { &lanes[0] } else { decode.as_ref().context("priming decode workspace")? };
+            let (layer, rows) = (layers[0], w.rows);
+            let weights = &self.weights.layers[layer];
+            // SAFETY: startup owns this workspace and stream; no graph has been captured.
+            unsafe { self.library.cuda_zero_bytes_async(w.x.buffer, rows * self.cfg.hidden * 2, self.stream)?; }
+            self.router_on(0, w, weights, rows, &[Span { first: 0, rows }])?;
+            self.ffn(w, weights, self.cfg.moe_intermediate, if wide { PREFILL_CAP } else { decode_cap(rows) },
+                w.shared.buffer.ptr, Scalar::I32(rows as i32))?;
+            self.prime_lane(0, local.experts.borrow_mut().as_mut(), &local.combine, w)?;
+            // SAFETY: the engine owns this stream.
+            return unsafe { self.library.cuda_stream_synchronize(self.stream) };
+        }
+        let Some(partial) = &self.static_partial else { return Ok(()) };
+        if !partial.lane.sums_f32() { return Ok(()); }
         let decode = self.decode_workspace_of(0)?;
-        let lanes = self.prefill_slots_of(0, if self.pipelined() { self.prefill_waves } else { 1 })?;
-        let wide = self.prefill_rows >= self.decode_rows;
-        let w = if wide { &lanes[0] } else { decode.as_ref().context("priming decode workspace")? };
-        let (layer, rows) = (layers[0], w.rows);
+        let w = decode.as_ref().context("priming static partial decode workspace")?;
+        let (layer, rows) = (partial.first_layer, w.rows);
+        ensure!(rows <= partial.max_rows, "static partial prime rows {rows} exceed max_rows {}", partial.max_rows);
+        let &(bitset_off, _) = partial.layers.get(&layer).context("missing first static partial layer bitset")?;
         let weights = &self.weights.layers[layer];
         // SAFETY: startup owns this workspace and stream; no graph has been captured.
         unsafe { self.library.cuda_zero_bytes_async(w.x.buffer, rows * self.cfg.hidden * 2, self.stream)?; }
         self.router_on(0, w, weights, rows, &[Span { first: 0, rows }])?;
-        self.ffn(w, weights, self.cfg.moe_intermediate, if wide { PREFILL_CAP } else { decode_cap(rows) },
+        self.ffn(w, weights, self.cfg.moe_intermediate, decode_cap(rows),
             w.shared.buffer.ptr, Scalar::I32(rows as i32))?;
-        self.prime_lane(0, local.experts.borrow_mut().as_mut(), &local.combine, w)?;
+        let mut experts = partial.lane.experts.borrow_mut();
+        if experts.uses_fp8_input() {
+            let grid = self.quantize_grid.blocks(rows, self.cfg.hidden);
+            // SAFETY: the scale section follows the FP8 values in the admitted wire buffer.
+            self.run_on(0, false, "expert_input_quant", &[("source_ptr", w.x.buffer.ptr),
+                ("values_ptr", w.wire.buffer.ptr), ("scale_rows_ptr", unsafe {
+                    w.wire.buffer.ptr.cast::<u8>().add(self.cfg.hidden).cast() }),
+                ("scale_mma_ptr", w.scratch.buffer.ptr)], &[Scalar::I32(rows as i32), Scalar::I32(grid as i32)])?;
+        }
+        // Split routes through layer's resident bitset so cold slots become -1 before priming.
+        // SAFETY: route_ids, bitset, rtx_ids and cold_masks are live device buffers of `rows` rows.
+        unsafe {
+            self.library.split_routes_by_bitset(
+                w.route_ids.buffer.ptr,
+                partial.bitset_ptr(bitset_off),
+                partial.rtx_ids.buffer.ptr,
+                partial.cold_masks.buffer.ptr,
+                rows,
+                self.cfg.topk,
+                self.cfg.experts,
+                self.stream,
+            )?;
+        }
+        let input = tp2_input(experts.as_ref(), w.wire.buffer.ptr, w.x.buffer.ptr);
+        let routes = Routes { ids: partial.rtx_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+        // SAFETY: startup keeps decode workspace + split buffers live until stream sync below.
+        unsafe {
+            prime_programs(experts.as_mut(), input, routes, rows, self.stream)?;
+        }
+        self.add_shared(0, experts.as_ref(), &partial.lane.combine, w, rows, w.delta.buffer.ptr)?;
         // SAFETY: the engine owns this stream.
         unsafe { self.library.cuda_stream_synchronize(self.stream) }
     }
@@ -2511,6 +2657,119 @@ impl<'a> GlmfEngine<'a> {
         Ok(())
     }
 
+    /// Install `#1520` Step 2b static partial-layer expert cache on GPU 0 before binding homes.
+    /// Allocates the exact admitted bitset and split buffers (`OWNER_LANE_META`, `OWNER_SPLIT_WORK`)
+    /// so `memory_report::reconcile` reports `other_bytes == 0`.
+    pub fn install_static_partial(
+        &mut self,
+        lane: Rc<LocalLane<'a>>,
+        cache: &cuteafd_loader_glm5_flash::placement::families::glm5_flash::admission::StaticExpertCacheAdmission,
+    ) -> Result<()> {
+        ensure!(
+            self.expert_routing.is_none() && self.static_partial.is_none(),
+            "install static partial expert cache before binding homes"
+        );
+        ensure!(
+            self.ranks() == 1 && !cache.partial_layer_ids.is_empty(),
+            "static partial expert cache requires 1 coordinator GPU and nonempty partial layers"
+        );
+        let installed = native_local_layers(lane.experts.borrow().as_ref(), self.device)?;
+        for &layer in &cache.partial_layer_ids {
+            ensure!(
+                self.weights.layers.get(layer).is_some_and(|w| !w.dense)
+                    && installed.binary_search(&layer).is_ok(),
+                "static partial expert layer {layer} missing from installed RTX lane {installed:?}"
+            );
+        }
+        let bitset_bytes = usize::try_from(cache.bitset_bytes)?;
+        let expected_words = cuteafd_core::expert_cache::resident_bitset_words(self.cfg.experts);
+        ensure!(
+            cache.bitset_stride_bytes == expected_words * 8,
+            "static partial bitset stride {} != expected {}",
+            cache.bitset_stride_bytes,
+            expected_words * 8
+        );
+        let mut host_bitsets = vec![0u8; bitset_bytes];
+        let mut layers = std::collections::BTreeMap::new();
+        let mut partial_idx = 0usize;
+        for &(layer_id, ref staging) in &cache.rtx_layers {
+            if cache.partial_layer_ids.binary_search(&layer_id).is_err() {
+                continue;
+            }
+            let offset = partial_idx
+                .checked_mul(cache.bitset_stride_bytes)
+                .context("static partial bitset offset overflow")?;
+            let end = offset
+                .checked_add(cache.bitset_stride_bytes)
+                .context("static partial bitset end overflow")?;
+            ensure!(end <= host_bitsets.len(), "static partial bitset exceeds admitted table");
+            let mask = staging.resident_bitset();
+            ensure!(mask.len() == expected_words, "layer {layer_id} bitset word count mismatch");
+            for (word_idx, &word) in mask.iter().enumerate() {
+                let dst = offset + word_idx * 8;
+                host_bitsets[dst..dst + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let resident_count: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+            let all_resident = resident_count == self.cfg.experts;
+            layers.insert(layer_id, (offset, all_resident));
+            partial_idx += 1;
+        }
+        ensure!(
+            layers.len() == cache.partial_layer_ids.len(),
+            "static partial bitset count {} != partial layer count {}",
+            layers.len(),
+            cache.partial_layer_ids.len()
+        );
+        let bitsets = Dev::new(
+            self.library,
+            bitset_bytes,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
+        )?;
+        self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
+        let rtx_ids = Dev::new(
+            self.library,
+            usize::try_from(cache.split_rtx_ids_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+        let cold_masks = Dev::new(
+            self.library,
+            usize::try_from(cache.split_cold_masks_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+        let hot_plus_shared = Dev::new(
+            self.library,
+            usize::try_from(cache.split_hot_shared_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+        let trace = if std::env::var_os("CUTEAFD_EXPERT_STATIC_TRACE").is_some() {
+            Some(RefCell::new(StaticPartialTrace::new(self.library)?))
+        } else {
+            None
+        };
+        let first_layer = cache.partial_layer_ids[0];
+        tracing::info!(
+            partial_layers = layers.len(),
+            cached_experts = cache.plan.cached_expert_count,
+            arena_bytes = cache.arena_layout.bytes(),
+            ref_off_onboard_layers = cache.reference_off_onboard_layers,
+            ref_off_arena_bytes = cache.reference_off_arena_bytes,
+            trace = trace.is_some(),
+            "GLM Flash EXPERT_SWAP_BOUNDARY=static installed on GPU 0"
+        );
+        self.static_partial = Some(StaticPartialCache {
+            lane,
+            bitsets,
+            layers,
+            first_layer,
+            max_rows: self.decode_rows,
+            rtx_ids,
+            cold_masks,
+            hot_plus_shared,
+            trace,
+        });
+        Ok(())
+    }
+
     pub fn install_local(&mut self, layers: Vec<usize>, experts: Experts<'a>) -> Result<()> {
         ensure!(self.expert_routing.is_none() && self.local.is_none(), "install local experts before binding homes");
         ensure!(!layers.is_empty() && layers.windows(2).all(|ids| ids[0] < ids[1])
@@ -2528,7 +2787,16 @@ impl<'a> GlmfEngine<'a> {
             }
             _ => anyhow::bail!("local expert backend required"),
         };
-        ensure!(installed == layers, "GLM Flash installed local inventory {installed:?} differs from admitted {layers:?}");
+        let expected = if let (Experts::LocalNative(_), Some(partial)) = (&experts, &self.static_partial) {
+            let mut union = layers.clone();
+            union.extend(partial.layers.keys().copied());
+            union.sort_unstable();
+            union.dedup();
+            union
+        } else {
+            layers.clone()
+        };
+        ensure!(installed == expected, "GLM Flash installed local inventory {installed:?} differs from admitted {expected:?}");
         self.local = Some((layers, experts));
         Ok(())
     }
@@ -5550,6 +5818,27 @@ impl<'a> GlmfEngine<'a> {
                 return Ok(());
             }
             Experts::Spark { transport, decode_handoff } => {
+                if decode {
+                    if let Some(partial) = &self.static_partial {
+                        if let Some(&(bitset_off, skip_spark)) = partial.layers.get(&index) {
+                            if skip_spark {
+                                shared()?;
+                                let routes = Routes { ids: w.route_ids.buffer.ptr, weights: w.route_weights.buffer.ptr };
+                                return self.run_lane(0, partial.lane.experts.borrow_mut().as_mut(), &partial.lane.combine,
+                                    index, w, routes, t, w.delta.buffer.ptr, true);
+                            }
+                            let mut transport = transport.borrow_mut();
+                            let exchange = transport.exchange()?;
+                            let mut shared_ffn = Some(|| self.ffn(w, layer, self.cfg.moe_intermediate, cap,
+                                w.shared.buffer.ptr, rows));
+                            for range in spark_handoff_chunks(true, t, *decode_handoff)? {
+                                self.moe_static_partial_slice(w, partial, bitset_off, index,
+                                    range.start, range.len(), exchange, &mut shared_ffn)?;
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
                 // The compact reducer adds the shared expert plane to the rank partials.
                 let mut transport = transport.borrow_mut();
                 let exchange = transport.exchange()?;
@@ -5567,6 +5856,189 @@ impl<'a> GlmfEngine<'a> {
             }
         }
         self.run("add", &[("a", w.routed_ptr()?), ("b", w.shared.buffer.ptr), ("out", w.delta.buffer.ptr)], &[rows])
+    }
+
+    /// Overlapped `#1520` Step 2b decode/verify execution for a partially-resident layer:
+    /// 1. GPU `split_routes_by_bitset` splits `route_ids` into `rtx_ids` (`-1` for cold) + `cold_masks`.
+    /// 2. `Waves::send_masked` dispatches cold routes to Sparks FIRST (zero host sync).
+    /// 3. Concurrently on GPU 0: shared FFN + RTX hot-slot FITQ 2.0 GEMM + `FusedCombine` -> `hot_plus_shared` + L2 prefetch.
+    /// 4. `Waves::land` + `Waves::reduce(slot, hot_plus_shared, delta, len, stream)`.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_static_partial_slice(
+        &self,
+        w: &Workspace<'_>,
+        partial: &StaticPartialCache<'a>,
+        bitset_off: usize,
+        index: usize,
+        first: usize,
+        len: usize,
+        exchange: &mut crate::shared::spark_waves::Waves<'_>,
+        shared_ffn: &mut Option<impl FnOnce() -> Result<()>>,
+    ) -> Result<()> {
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        ensure!(len <= partial.max_rows, "static partial decode slice {len} exceeds max_rows {}", partial.max_rows);
+        let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
+        let route_offset = first.checked_mul(topk * 4).context("static partial route offset overflow")?;
+        let route_bytes = len.checked_mul(topk * 4).context("static partial route length overflow")?;
+        let out_offset = first.checked_mul(h * 2).context("static partial output offset overflow")?;
+        let out_bytes = len.checked_mul(h * 2).context("static partial output length overflow")?;
+        let wire_row = if bf16 { h * 2 } else { h + h / 32 };
+        let wire_offset = first.checked_mul(wire_row).context("static partial wire offset overflow")?;
+        let wire_bytes = len.checked_mul(wire_row).context("static partial wire length overflow")?;
+
+        let ids_slice = crate::shared::prefix::view(w.route_ids.buffer, route_offset, route_bytes)?;
+        let weights_slice = crate::shared::prefix::view(w.route_weights.buffer, route_offset, route_bytes)?;
+        let wire_slice = crate::shared::prefix::view(if bf16 { w.x.buffer } else { w.wire.buffer }, wire_offset, wire_bytes)?;
+        let x_slice = crate::shared::prefix::view(w.x.buffer, out_offset, out_bytes)?;
+        let shared_slice = crate::shared::prefix::view(w.shared.buffer, out_offset, out_bytes)?;
+        let delta_slice = crate::shared::prefix::view(w.delta.buffer, out_offset, out_bytes)?;
+        let rtx_ids_slice = crate::shared::prefix::view(partial.rtx_ids.buffer, 0, route_bytes)?;
+        let cold_masks_slice = crate::shared::prefix::view(partial.cold_masks.buffer, 0, len * 4)?;
+        let hot_shared_slice = crate::shared::prefix::view(partial.hot_plus_shared.buffer, 0, out_bytes)?;
+
+        // SAFETY: all slices are live device buffers on `self.stream` for `len` rows.
+        unsafe {
+            self.library.split_routes_by_bitset(
+                ids_slice.ptr,
+                partial.bitset_ptr(bitset_off),
+                rtx_ids_slice.ptr,
+                cold_masks_slice.ptr,
+                len,
+                topk,
+                self.cfg.experts,
+                self.stream,
+            )?;
+        }
+        if let Some(trace) = &partial.trace {
+            let ev_start = trace.borrow().ev_start;
+            // SAFETY: stream and event belong to this engine.
+            unsafe { self.library.cuda_event_record(ev_start, self.stream)?; }
+        }
+        let wave = self.spark_send_masked_slice(
+            index, first, len, ids_slice, weights_slice, wire_slice, cold_masks_slice, exchange,
+            || {
+                if let Some(run_shared) = shared_ffn.take() {
+                    run_shared()?;
+                }
+                let mut rtx_experts = partial.lane.experts.borrow_mut();
+                let input = tp2_input(rtx_experts.as_ref(), wire_slice.ptr, x_slice.ptr);
+                let rtx_routes = Routes { ids: rtx_ids_slice.ptr, weights: weights_slice.ptr };
+                // SAFETY: `rtx_ids_slice` has `-1` for all cold routes; `input` and `weights_slice`
+                // are live in stream order on `self.stream`.
+                unsafe {
+                    rtx_experts.enqueue_phase(
+                        UsagePhase::Decode,
+                        index,
+                        len,
+                        input,
+                        rtx_routes,
+                        self.stream,
+                        &mut || self.abort_tp2_or_terminate(),
+                    )?;
+                }
+                if rtx_experts.partial() == PartialDtype::F32 {
+                    // SAFETY: `rtx_experts.output()` holds FP32 hot sums; `shared_slice` holds BF16 shared output.
+                    unsafe {
+                        partial.lane.combine.partial_live(
+                            rtx_experts.output().cast(),
+                            shared_slice.ptr.cast(),
+                            hot_shared_slice.ptr,
+                            len,
+                            h,
+                            self.active_live_rows(0),
+                            self.stream,
+                        )?;
+                    }
+                } else {
+                    self.run_on(
+                        0,
+                        false,
+                        "add",
+                        &[("a", rtx_experts.output()), ("b", shared_slice.ptr), ("out", hot_shared_slice.ptr)],
+                        &[Scalar::I32(len as i32)],
+                    )?;
+                }
+                if let Some(trace) = &partial.trace {
+                    let ev_rtx = trace.borrow().ev_rtx;
+                    // SAFETY: stream and event belong to this engine.
+                    unsafe { self.library.cuda_event_record(ev_rtx, self.stream)?; }
+                }
+                self.exchange_window(index, true, false)
+            },
+        )?;
+        let _range = crate::shared::probe::verify_timing::range(Some(self.library), || "exchange wait".into());
+        let slot = wave.slot();
+        exchange.land(wave, self.stream)?;
+        // SAFETY: `hot_shared_slice` holds `bf16(rtx_hot + shared)` and `delta_slice` is the live
+        // `[first..first+len, h]` output; Spark cold replies are ordered after `land`.
+        unsafe {
+            exchange.reduce(slot, hot_shared_slice.ptr.cast(), delta_slice.ptr.cast(), len, self.stream)?;
+        }
+        if let Some(trace) = &partial.trace {
+            let (ev_start, ev_rtx, ev_done) = {
+                let t = trace.borrow();
+                (t.ev_start, t.ev_rtx, t.ev_done)
+            };
+            // SAFETY: stream and events belong to this engine; diagnostic path only (`CUTEAFD_EXPERT_STATIC_TRACE=1`).
+            unsafe {
+                self.library.cuda_event_record(ev_done, self.stream)?;
+                self.library.cuda_stream_synchronize(self.stream)?;
+            }
+            let rtx_us = f64::from(unsafe { self.library.cuda_event_elapsed_ms(ev_start, ev_rtx)? }) * 1000.0;
+            let wave_us = f64::from(unsafe { self.library.cuda_event_elapsed_ms(ev_start, ev_done)? }) * 1000.0;
+            let mut ids_host = vec![0u8; route_bytes];
+            let mut masks_host = vec![0u8; len * 4];
+            self.library.copy_d2h_quiescent(&mut ids_host, ids_slice)?;
+            self.library.copy_d2h_quiescent(&mut masks_host, cold_masks_slice)?;
+            let mut hot_set = std::collections::BTreeSet::new();
+            let mut cold_set = std::collections::BTreeSet::new();
+            for row in 0..len {
+                let mask = u32::from_le_bytes(masks_host[row * 4..row * 4 + 4].try_into().unwrap());
+                for k in 0..topk {
+                    let off = (row * topk + k) * 4;
+                    let eid = u32::from_le_bytes(ids_host[off..off + 4].try_into().unwrap());
+                    if ((mask >> k) & 1) != 0 {
+                        cold_set.insert(eid);
+                    } else {
+                        hot_set.insert(eid);
+                    }
+                }
+            }
+            trace.borrow_mut().record(index, len, hot_set.len(), cold_set.len(), rtx_us, wave_us);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spark_send_masked_slice(
+        &self,
+        index: usize,
+        first: usize,
+        t: usize,
+        ids: cuteafd_ffi::CuteafdDeviceBuffer,
+        weights: cuteafd_ffi::CuteafdDeviceBuffer,
+        wire: cuteafd_ffi::CuteafdDeviceBuffer,
+        masks: cuteafd_ffi::CuteafdDeviceBuffer,
+        exchange: &mut crate::shared::spark_waves::Waves<'_>,
+        during_wave: impl FnOnce() -> Result<()>,
+    ) -> Result<crate::shared::spark_waves::WaveTicket> {
+        let kind = ExpertV2SourceKind::Decode;
+        let (h, topk, bf16) = (self.cfg.hidden, self.cfg.topk, self.spark_bf16);
+        let wire_row = if bf16 { h * 2 } else { h + h / 32 };
+        let layout = crate::shared::experts::staging::RouteStaging::with_masks(t, topk, wire_row)?;
+        ensure!(exchange.ranks() <= MAX_RANKS, "{} Spark ranks exceed the reduction planes", exchange.ranks());
+        let combined_reply = crate::shared::spark_waves::single_reply_eligible(t, kind);
+        let payload = exchange.compact_payload(t);
+        let build: crate::shared::spark_waves::BuildRequest = Box::new(move |routes, wire| {
+            spark_request_bytes(h, topk, index, first, t, routes, wire, kind, bf16)
+        });
+        // SAFETY: ids, weights, wire and masks hold this layer's `first..first + t` rows in
+        // stream order; `send_masked` stages them before later stream work.
+        let ticket = unsafe {
+            exchange.send_masked(t, payload, layout, [ids, weights, wire], masks, self.stream, combined_reply, build)?
+        };
+        during_wave()?;
+        Ok(ticket)
     }
 
     /// Layer `index`'s wave on the link's exchange: routes and wire rows copy
@@ -5712,6 +6184,15 @@ impl Drop for GlmfEngine<'_> {
         crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), "GLM Flash engine");
         self.graphs = RefCell::new(GraphBank::new());
         if let Some(peer) = &mut self.peer { peer.graphs = RefCell::new(GraphBank::new()); }
+        if let Some(partial) = self.static_partial.take() {
+            if let Some(trace) = partial.trace.map(RefCell::into_inner) {
+                trace.log_summary("engine_drop");
+                for event in [trace.ev_start, trace.ev_rtx, trace.ev_done] {
+                    // SAFETY: streams have drained above; no launch references these events.
+                    let _ = unsafe { self.library.cuda_event_destroy(event) };
+                }
+            }
+        }
         if let Some(ops) = self.ops.take() {
             let ops = ops.into_inner();
             for event in ops.pool.into_iter().chain(ops.pending.into_iter().flat_map(|(_, a, b)| [a, b])) {

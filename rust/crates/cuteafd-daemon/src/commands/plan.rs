@@ -999,6 +999,13 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
         }
     }
     if args.rtx_expert_layers.is_none() { args.rtx_expert_layers = get("RTX_EXPERT_LAYERS").filter(|v| *v != "auto").map(|v| v.parse().map_err(anyhow::Error::msg)).transpose()?; }
+    if !args.explicit_settings.contains("expert_swap_boundary") {
+        if let Some(value) = get("EXPERT_SWAP_BOUNDARY") {
+            let parsed: cuteafd_core::expert_cache::ExpertSwapBoundary = value.parse()?;
+            parsed.validate_step2()?;
+            args.expert_swap_boundary = parsed;
+        }
+    }
     Ok(())
 }
 
@@ -6235,6 +6242,7 @@ mod tests {
             draft_head: crate::shared::speculation::dflash::DraftHead::Exact,
             drafter_gib: 0.0,
             rtx_expert_layers: None,
+            expert_swap_boundary: Default::default(),
             deprecated_peer_expert_ranges: false,
             exchange_f32: false,
             attention_placement: "auto".into(),

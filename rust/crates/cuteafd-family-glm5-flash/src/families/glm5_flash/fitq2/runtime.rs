@@ -158,7 +158,7 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
     ensure!(&selected == cfg, "FITQ launch configuration differs from checkpoint");
     validate_geometry(&input)?;
     let world = input.spark_ranks;
-    let needs_rtx = needs_rtx(&input);
+    let needs_rtx = needs_rtx(&input) || input.expert_swap_boundary.is_static();
     let InstalledExperts { rtx: package, sparks, routing } = InstalledExperts::find(view, &args.native_lib, devices.len(), world, needs_rtx)?;
     let spark_packages = sparks.as_ref().map(|dirs| dirs.iter().map(|dir| dir.as_path()).collect::<Vec<_>>());
     let decode = args.fitq_decode.opt_in();
@@ -221,12 +221,17 @@ pub(in crate::families::glm5_flash) fn prepare_tp2<'a>(
         )?
     };
     validate_exact(view, cfg, &plans)?;
+    let has_rtx = !admitted.working.rtx_layers.is_empty()
+        || admitted
+            .static_expert_cache
+            .as_ref()
+            .is_some_and(|c| !c.rtx_layers.is_empty());
     ensure!(
         workers.is_some() == !admitted.working.spark_layers.is_empty()
             && admitted.solved.decisions.draft_home == draft_home
             && admitted.placement.layers.len() == cfg.layers
             && admitted.placement.tp2.is_some() == (devices.len() == 2 && !admitted.working.rtx_layers.is_empty())
-            && admitted.fitq2_workspace.is_some() == !admitted.working.rtx_layers.is_empty(),
+            && admitted.fitq2_workspace.is_some() == has_rtx,
         "GLM Flash FITQ placement differs from the launch"
     );
     let push_group = push_mode
@@ -390,7 +395,12 @@ impl Pending<'_> {
             target.iter().all(|rank| rank.mtp_routed.is_none()),
             "unexpected FITQ MTP rank"
         );
-        let lanes = if admitted.working.rtx_layers.is_empty() { 0 } else { devices.len() };
+        let has_rtx = !admitted.working.rtx_layers.is_empty()
+            || admitted
+                .static_expert_cache
+                .as_ref()
+                .is_some_and(|c| !c.rtx_layers.is_empty());
+        let lanes = if !has_rtx { 0 } else { devices.len() };
         ensure!(routed.len() == lanes, "{} GLM Flash expert lanes, expected {lanes}", routed.len());
         let lanes = routed.into_iter().map(|lane| Box::new(lane) as Box<dyn RtxExpertLayer + 'a>).collect();
         let mut ranks: Vec<DenseWeights<'a>> = target;
