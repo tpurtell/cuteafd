@@ -222,6 +222,9 @@ impl<'a> Speculation<'a> {
             "the LFM3 drafter shares a BF16 table of {} x {} on its card", config.vocab, config.hidden);
         ensure!(admitted.capacity.context_slots == slots, "the drafter keeps {} contexts for {slots} slots",
             admitted.capacity.context_slots);
+        let fp8_rows = crate::shared::fp8_linear::Fp8Rows::Wide;
+        ensure!(fp8_rows.code() == i32::from(plan::FP8_ROWS),
+            "the plan sized the LFM3 drafter's FP8 scratch for another mode than {fp8_rows:?}");
         let pair = SpecPrograms::load(programs, rows)?;
         if live { pair.bind_live(programs)?; }
         let file = if crate::shared::experts::rtx::dense::is_recording() { Vec::new() } else {
@@ -239,7 +242,7 @@ impl<'a> Speculation<'a> {
                 ArenaTag::drafter_weights("lfm3/draft"))?;
             let drafter = DflashDrafter::load_with_config(library, programs, TargetProjection::Bf16, &admitted.snapshot, config,
                 file, stream.raw, admitted.capacity.context_slots, admitted.capacity.max_batch_sequences, mask, false,
-                admitted.representation, crate::shared::fp8_linear::Fp8Scales::Amax, crate::shared::fp8_linear::Fp8Rows::W8a16,
+                admitted.representation, crate::shared::fp8_linear::Fp8Scales::Amax, fp8_rows,
                 admitted.kv_cache, |id, name, bytes| {
                     ensure!(id == device.id, "the drafter's weights belong on device {}, not on {id}", device.id);
                     arena.view(name, bytes)

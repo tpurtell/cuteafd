@@ -61,6 +61,10 @@ pub struct DraftRequest<'a> {
     pub sms: usize,
 }
 
+/// How the drafter's FP8 matrices run, as `Fp8Rows::code` numbers it: `Wide`, one pass per 128 rows. A block has 16
+/// rows, so 16 requests take two passes where `W8a16` takes four; the bits are the same.
+pub const FP8_ROWS: u8 = 1;
+
 /// A checked drafter. The plan counts it and the start binds it.
 #[derive(Debug, Clone)]
 pub struct Drafter {
@@ -112,9 +116,8 @@ impl Drafter {
         ensure!(representation != GlmDraftRepresentation::Nvfp4W4a16,
             "the LFM3 drafter's q/k rows land in rotation order, which BF16 and FP8 at load do");
         let capacity = GlmDraftCapacity::new(request.context_slots, request.sequences, config.block)?;
-        // `Fp8Rows::W8a16` (mode 0), as the engine loads it.
         let layout = GlmDflashPhysicalLayout::read_tp_with_config(request.snapshot, &config, representation, capacity,
-            request.sms, 0, request.kv_cache, 0, 1)?;
+            request.sms, FP8_ROWS, request.kv_cache, 0, 1)?;
         let weights = gqa_checkpoint_arena_requests_with_config(request.snapshot, &config, representation, 0, 1)?;
         Ok(Self { snapshot: request.snapshot.into(), config, positions, capacity, representation,
             kv_cache: request.kv_cache, layout, weights })
