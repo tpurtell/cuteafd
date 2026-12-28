@@ -246,6 +246,7 @@ pub fn consume<'a, A: PushDestination>(
     let mut copies = Copies::new(device)?;
     let mut done = false;
     let mut started = false;
+    let mut first = joined;
     let looped = (|| -> Result<()> {
     while !done {
         if copies.pending.len() == window {
@@ -268,7 +269,12 @@ pub fn consume<'a, A: PushDestination>(
                 Poll::Closed => anyhow::bail!("push closed before Done"),
             }
         };
-        last = Some(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        if last.is_none() {
+            first = now;
+            super::load_timing::log_step(Some(device.id), "wait for the first event", 0, first - joined);
+        }
+        last = Some(now);
         if let Event::Filled { len, .. } = &event { slots += 1; payload += u64::from(*len); }
         match event {
             Event::Progress { .. } => {}
@@ -338,12 +344,16 @@ pub fn consume<'a, A: PushDestination>(
             other => anyhow::bail!("unexpected push event {other:?}"),
         }
     }
-    while !copies.pending.is_empty() {
-        copies.complete(&mut arena, &rank)?;
-    }
-    Ok(())
+    super::load_timing::log_step(Some(device.id), "receive", payload as usize, first.elapsed());
+    super::load_timing::step(Some(device.id), "last copies", 0, || -> Result<()> {
+        while !copies.pending.is_empty() {
+            copies.complete(&mut arena, &rank)?;
+        }
+        Ok(())
+    })
     })();
     looped.map_err(|error| error.context(delivered(slots, payload, last)))?;
+    let teardown = std::time::Instant::now();
     drop(copies);
     ensure!(
         !device.library.is_quarantined_after_failed_drain(),
@@ -351,5 +361,6 @@ pub fn consume<'a, A: PushDestination>(
     );
     drop(rank);
     drop(ring);
+    super::load_timing::log_step(Some(device.id), "release the ring", 0, teardown.elapsed());
     arena.done().map_err(|error| error.context(delivered(slots, payload, last)))
 }

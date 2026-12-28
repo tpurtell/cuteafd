@@ -74,6 +74,8 @@ pub mod push_host_arena;
 pub mod push_engram;
 #[path = "memory/push_initialize.rs"]
 pub mod push_initialize;
+#[path = "memory/push_finish.rs"]
+mod push_finish;
 #[path = "memory/push_fitq2.rs"]
 pub mod push_fitq2;
 #[path = "memory/push_fitq2_exact.rs"]

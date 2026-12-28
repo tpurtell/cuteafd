@@ -122,6 +122,12 @@ fn coordinate_inner(streams: &mut [TcpStream],
     prepare: impl FnOnce(&[Offer]) -> Result<cuteafd_loader_placement::push_load::PushGroup>) -> Result<Outcome> {
     let mut offers = Vec::new();
     let mut failures = Vec::new();
+    let mut at = std::time::Instant::now();
+    // The time since the step before, over all ranks: a rank's own steps are in its own log.
+    let mut step = |step: &'static str| {
+        tracing::info!(step, elapsed_ms = at.elapsed().as_millis() as u64, "weight push step");
+        at = std::time::Instant::now();
+    };
     for (rank, stream) in streams.iter().enumerate() {
         match read(stream)? {
             Frame::Offer { offer: Some(offer), .. } => {
@@ -133,6 +139,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
             _ => anyhow::bail!("expected push placement offer"),
         }
     }
+    step("group: every rank has offered");
     let group = if failures.is_empty() {
         match prepare(&offers) {
             Ok(group) if (0..streams.len()).all(|rank| group.credentials(rank).is_some()) => Some(group),
@@ -140,6 +147,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
             Err(error) => { failures.push((None, format!("push setup: {error:#}"))); None }
         }
     } else { None };
+    step("group: prepared");
     let Some(mut group) = group else {
         // Every rank learns the real cause: one that may not mount must name it.
         let reason = Some(bounded(failures.iter().map(|(rank, cause)| match rank {
@@ -162,9 +170,11 @@ fn coordinate_inner(streams: &mut [TcpStream],
         }
     }
     let mut rejected = None;
+    step("group: every rank has joined");
     if failures.is_empty() {
         let delivered = (|| -> Result<()> {
             group.start()?;
+            step("group: SparkNest has started");
             let mut buf = vec![0; super::CONTROL_LIMIT];
             while !matches!(group.next()?, cuteafd_loader_placement::push_load::proto::Event::Done) {
                 rejected = pending_rejection(streams, &mut buf)?;
@@ -179,6 +189,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
             failures.push((None, format!("delivery: {error:#}")));
         }
     }
+    step("group: SparkNest has delivered");
     // On failure, cancel before waiting for consumers. On success, retain the
     // hub until every rank has consumed its own Done and initialized its arena.
     let group = if failures.is_empty() && rejected.is_none() { Some(group) } else { drop(group); None };
@@ -191,6 +202,7 @@ fn coordinate_inner(streams: &mut [TcpStream],
         }
     }
     drop(group);
+    step("group: every rank has finished");
     let success = failures.is_empty() && rejected.is_none();
     // A control frame requires its newline. Stage every body first so a
     // broken rank cannot release an earlier candidate during this pass.

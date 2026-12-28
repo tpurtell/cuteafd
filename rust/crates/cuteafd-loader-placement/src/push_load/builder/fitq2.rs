@@ -10,11 +10,26 @@ use cuteafd_loader_io::formats::fitq2::transform::{
 };
 use std::ops::Range;
 
-struct SignSlice {
-    packed: Range<usize>,
+/// The signs of one place in the arena, as F16.
+pub struct SignWrite {
+    packed: usize,
     total: usize,
     selected: Range<usize>,
-    destinations: Vec<Destination>,
+    /// Where they go, from the start of the rank.
+    pub at: usize,
+}
+
+impl SignWrite {
+    pub fn bytes(&self) -> usize {
+        self.selected.len() * 2
+    }
+
+    /// From the rank's delivered packed tail into `out`, which has [`Self::bytes`].
+    pub fn unpack(&self, tail: &[u8], out: &mut [u8]) -> Result<()> {
+        let packed = self.packed..self.packed + sign_bitset_bytes(self.total)?;
+        let bits = tail.get(packed).context("FITQ signs outside the tail")?;
+        Ok(unpack_signs_f16_range_into(bits, self.total, self.selected.clone(), out)?)
+    }
 }
 
 /// One rank's packed host tail and post-delivery writes into its admitted arena.
@@ -22,7 +37,7 @@ struct SignSlice {
 pub struct Fitq2RoutedSigns<'a> {
     arena: Destination,
     parts: Vec<&'a PhysicalPart>,
-    slices: Vec<SignSlice>,
+    writes: Vec<SignWrite>,
     packed_bytes: usize,
     scratch_bytes: usize,
 }
@@ -37,14 +52,14 @@ impl<'a> Fitq2RoutedSigns<'a> {
         let mut plan = Self {
             arena,
             parts: vec![],
-            slices: vec![],
+            writes: vec![],
             packed_bytes: 0,
             scratch_bytes: 0,
         };
         let mut records = HashMap::<_, Range<usize>>::new();
-        let mut selections = HashMap::new();
         for layer in layers {
             let mut coverage = HashMap::<&str, Vec<Range<usize>>>::new();
+            let first = plan.writes.len();
             for p in &layer.projections {
                 for (part, total, selected, bytes, targets) in [
                     (
@@ -82,18 +97,6 @@ impl<'a> Fitq2RoutedSigns<'a> {
                             e.insert(start..plan.packed_bytes).clone()
                         }
                     };
-                    // Fused gate/up can select distinct ranges of the same record.
-                    let index = *selections
-                        .entry((packed.start, total, selected.clone()))
-                        .or_insert_with(|| {
-                            plan.slices.push(SignSlice {
-                                packed,
-                                total,
-                                selected: selected.clone(),
-                                destinations: vec![],
-                            });
-                            plan.slices.len() - 1
-                        });
                     plan.scratch_bytes = plan.scratch_bytes.max(bytes);
                     for (name, offset) in targets {
                         let view = layout
@@ -104,14 +107,16 @@ impl<'a> Fitq2RoutedSigns<'a> {
                             .context("FITQ sign offset overflow")?;
                         ensure!(end <= view.bytes(), "FITQ signs exceed {name}");
                         coverage.entry(name).or_default().push(*offset..end);
-                        plan.slices[index].destinations.push(Destination {
-                            offset: arena.offset + (view.offset() + offset) as u64,
-                            bytes: bytes as u64,
-                            ..arena
+                        plan.writes.push(SignWrite {
+                            packed: packed.start,
+                            total,
+                            selected: selected.clone(),
+                            at: usize::try_from(arena.offset)? + view.offset() + offset,
                         });
                     }
                 }
             }
+            plan.writes[first..].sort_unstable_by_key(|write| write.at);
             for (name, bytes) in &layer.arena_regions {
                 if matches!(
                     name.as_str(),
@@ -137,35 +142,14 @@ impl<'a> Fitq2RoutedSigns<'a> {
     pub fn packed_bytes(&self) -> usize {
         self.packed_bytes
     }
+    /// Bytes of the largest write.
     pub fn scratch_bytes(&self) -> usize {
         self.scratch_bytes
     }
 
-    /// After checked delivery and drain. The writer must consume the bytes
-    /// before returning, including on failure, since scratch is reused.
-    pub fn initialize(
-        &self,
-        tail: &[u8],
-        scratch: &mut [u8],
-        mut write: impl FnMut(Destination, &[u8]) -> Result<()>,
-    ) -> Result<()> {
-        ensure!(
-            tail.len() == self.packed_bytes && scratch.len() >= self.scratch_bytes,
-            "wrong FITQ sign buffer size"
-        );
-        for slice in &self.slices {
-            let data = &mut scratch[..slice.selected.len() * 2];
-            unpack_signs_f16_range_into(
-                &tail[slice.packed.clone()],
-                slice.total,
-                slice.selected.clone(),
-                data,
-            )?;
-            for &dst in &slice.destinations {
-                write(dst, data)?;
-            }
-        }
-        Ok(())
+    /// Every place that gets signs, in the order of the arena: a record that several matrices share comes once for each.
+    pub fn writes(&self) -> &[SignWrite] {
+        &self.writes
     }
 }
 
@@ -471,24 +455,14 @@ fn real_fitq2_routed_matrices() -> Result<()> {
                 )?;
             }
         }
-        let mut scratch = vec![0; signs.scratch_bytes()];
-        assert!(
-            signs
-                .initialize(&tail[1..], &mut scratch, |_, _| unreachable!())
-                .is_err()
-        );
-        assert!(
-            signs
-                .initialize(&tail, &mut scratch[1..], |_, _| unreachable!())
-                .is_err()
-        );
+        assert!(signs.writes().windows(2).all(|two| two[0].at + two[0].bytes() <= two[1].at));
         let mut actual = HashMap::new();
-        signs.initialize(&tail, &mut scratch, |dst, data| {
-            assert_eq!(dst.rank, arena.rank);
-            assert_eq!(dst.bytes, data.len() as u64);
-            assert!(actual.insert(dst.offset, data.to_vec()).is_none());
-            Ok(())
-        })?;
+        for write in signs.writes() {
+            let mut data = vec![0; write.bytes()];
+            write.unpack(&tail, &mut data)?;
+            assert!(write.unpack(&tail[..write.packed], &mut data).is_err());
+            assert!(actual.insert(write.at as u64, data).is_none());
+        }
         let mut unique = HashMap::new();
         for p in &layer.projections {
             for (part, range, dests) in [
@@ -533,10 +507,10 @@ fn real_fitq2_routed_matrices() -> Result<()> {
         assert!(actual.is_empty());
         assert_eq!(unique.values().map(Vec::len).sum::<usize>(), tail.len());
         eprintln!(
-            "rank {rank} unique={} packed={} scratch={}",
+            "rank {rank} unique={} packed={} largest={}",
             unique.len(),
             tail.len(),
-            scratch.len()
+            signs.scratch_bytes()
         );
         let mut short = Builder::new(&mount, vec![end - 1]);
         assert!(short.fitq2_routed_signs(&snapshot, &signs, start).is_err());
