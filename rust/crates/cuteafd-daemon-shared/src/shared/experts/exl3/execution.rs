@@ -105,6 +105,16 @@ impl Exl3Exports {
         else { self.schedule.scheduled(capacity).then_some(self.schedule.name()) }
     }
 
+    /// The refusal of a Spark whose coordinator chose INT8 prefill and whose own build lacks the programs `missing`.
+    /// The coordinator's `auto` cannot see a separately built Spark's package, so the Spark names both ways out.
+    pub fn missing_int8_prefill(missing: &[PathBuf], shipped: &str) -> anyhow::Error {
+        let missing = missing.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+        anyhow::anyhow!("the coordinator chose INT8 prefill for the routed experts, but this Spark's EXL3 package \
+            does not ship its INT8 prefill programs: {missing} missing{shipped}. The Spark build is older than the \
+            coordinator's: rebuild the Spark half at the coordinator's revision, or set EXL3_PREFILL=exact to \
+            prefill at 16 bits (A16)")
+    }
+
     /// Packaged exports must match their variant's exact schedule identity and
     /// carry the selected activations. Standalone explicit directories retain
     /// the scheduled/default label check.
@@ -121,9 +131,7 @@ impl Exl3Exports {
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 .and_then(|meta| meta.get("bits").map(|bits| format!(" (its m{capacity} A16 export decodes tiers {bits})")))
                 .unwrap_or_default();
-            anyhow::bail!("int8 prefill runs the A8 program {} for m{capacity} routed prefill, but the \
-                EXL3 package does not ship it{shipped}; use a package built with its a8 siblings or set \
-                EXL3_PREFILL=exact (A16)", directory.display());
+            return Err(Self::missing_int8_prefill(&[directory.join("v41_exl3.json")], &shipped));
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),

@@ -22,8 +22,26 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// SM count every SM121 export records.
-const SPARK_SMS: u64 = 48;
+/// The SM count an export's programs and buffers are compiled with, and that [`offline_capacity_manifest`] sizes
+/// them with: SparkInfer's `EXL3_AOT_MAX_SMS` of the target, whatever the exporting device has.
+pub const fn export_sms(spark: bool) -> u64 {
+    if spark { 48 } else { 188 }
+}
+
+/// Refuse an export compiled with another SM count than [`export_sms`]: its buffers are not the ones the plan
+/// sized. `physical_sms` names the exporting device. A Spark's is its 48. A card's is free: one SM120 build serves
+/// the cards with 188 SMs and those with 170.
+pub fn check_export_sms(manifest: &Value, spark: bool) -> Result<()> {
+    let sms = export_sms(spark);
+    ensure!(
+        manifest["sms"].as_u64() == Some(sms)
+            && (!spark || manifest["physical_sms"].as_u64().is_none_or(|physical| physical == sms)),
+        "SM count mismatch (expected {sms}): the export has sms={} and physical_sms={}",
+        manifest["sms"],
+        manifest["physical_sms"]
+    );
+    Ok(())
+}
 
 /// Resolve the installed EXL3 routed package directory (`exl3/<pkg>` or `../lib/exl3/<pkg>`)
 /// beside `PROGRAMS.json`.
@@ -316,14 +334,7 @@ impl RoutedLayout {
             manifest.get("compute"),
             if self.spark { "121" } else { "120" }
         );
-        if self.spark {
-            ensure!(
-                manifest["sms"].as_u64() == Some(SPARK_SMS)
-                    && manifest["physical_sms"].as_u64().is_none_or(|p| p == SPARK_SMS),
-                "{}: SM count mismatch (expected {SPARK_SMS})",
-                path.display()
-            );
-        }
+        check_export_sms(manifest, self.spark).map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))?;
         Exl3Codebook::FitqF32
             .check_aot_manifest(manifest)
             .with_context(|| format!("{}: FITQ FP32 row-scale manifest check", path.display()))?;
@@ -450,7 +461,7 @@ pub fn offline_capacity_manifest(
     a8: bool,
 ) -> Value {
     // export_b12x_exl3_aot passes EXL3_AOT_MAX_SMS, even on a 170-SM card.
-    let sms: u64 = if spark { 48 } else { 188 };
+    let sms = export_sms(spark);
     let (hidden, experts, topk) = (u64::from(geometry.hidden), experts as u64, u64::from(geometry.topk));
     let width = width as u64;
     let rows = u64::from(capacity);

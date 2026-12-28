@@ -208,6 +208,47 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
     Ok(())
 }
 
+/// Every slot program is compiled with the SM count the offline formula sizes its buffers with: 188 on a card, also
+/// when the exporting card has 170 SMs (one SM120 build serves both), and 48 on a Spark.
+#[test]
+fn slot_exports_have_the_sm_count_of_the_offline_buffers() -> Result<()> {
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_plan::plan::fitq_bank::{export_sms, RoutedLayout};
+
+    let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+    let (class, order) = (SlotClass::M, ExpertTileOrder::InputMajor);
+    let path = std::path::Path::new("m/v41_exl3.json");
+    for spark in [false, true] {
+        let layout = RoutedLayout { geometry, spark, width: geometry.intermediate as usize / 2,
+            experts: geometry.experts as usize, routed: SlotPrograms { class, c6_decode: false } };
+        let (sms, other) = (export_sms(spark), if spark { 20 } else { 170 });
+        for (kernel, cap) in [(SlotKernel::A16Decode, 16), (SlotKernel::A8Decode, 16), (SlotKernel::A16Prefill, 256),
+            (SlotKernel::A8Prefill, 256)] {
+            let at = format!("{kernel:?}, spark={spark}");
+            let doc = slot_export_manifest(geometry, 2, 1, class, kernel, order, [12, u32::from(spark)],
+                if spark { "bf16" } else { "fp32" }, cap);
+            assert_eq!(doc["sms"], sms, "{at}");
+            assert_eq!(layout.check_manifest(&doc, path, cap, kernel)?, order, "{at}");
+
+            // The exporting device: a card with fewer SMs is the same build, a Spark has its 48.
+            let mut device = doc.clone();
+            device["physical_sms"] = other.into();
+            assert_eq!(layout.check_manifest(&device, path, cap, kernel).is_ok(), !spark, "{at}");
+
+            // Compiled with another count: buffers the plan did not size.
+            let mut compiled = doc.clone();
+            compiled["sms"] = other.into();
+            let refused = layout.check_manifest(&compiled, path, cap, kernel).unwrap_err().to_string();
+            assert!(refused.contains(&format!("SM count mismatch (expected {sms})")), "{at}: {refused}");
+            compiled.as_object_mut().unwrap().remove("sms");
+            assert!(layout.check_manifest(&compiled, path, cap, kernel).is_err(), "{at}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn spark_int8_decode_and_prefill_check_distinct_slot_contracts_and_package_labels() -> Result<()> {
     use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
@@ -440,6 +481,10 @@ fn fitq_prefill_binds_packaged_k4_a8_siblings_and_names_absent_ones() -> Result<
                 let error = format!("{:#}", result.unwrap_err());
                 assert!(error.contains(&format!("m{capacity}-a8")) && error.contains("does not ship it")
                     && error.contains("decodes tiers [4,1046]") && error.contains("EXL3_PREFILL=exact"), "{error}");
+                // The Spark names the program, why it is missing and both ways out.
+                assert!(error.contains(&format!("m{capacity}-a8/v41_exl3.json missing"))
+                    && error.contains("The Spark build is older than the coordinator's")
+                    && error.contains("rebuild the Spark half at the coordinator's revision"), "{error}");
             }
         }
     }

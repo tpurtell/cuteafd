@@ -9146,8 +9146,7 @@ mod fitq2_native_tests {
         }
     }
 
-    /// A Spark export of the INT8 decode program has 48 SMs; a card's has no such rule (one SM120 build serves cards
-    /// of different SM counts).
+    /// An INT8 decode export names its target, and it is the export's.
     #[test]
     fn nemochonk_fitq2_int8_decode_manifest_targets() {
         use crate::families::nemochonk::fitq2::verify_fitq2_routed_manifest_for;
@@ -9174,14 +9173,57 @@ mod fitq2_native_tests {
                 assert!(verify(&doc, None, width).is_err());
                 assert!(verify(&doc, Some([12, 1 - compute[1]]), width).is_err());
             }
-            let mut card = export([12, 0], 3584);
-            card["sms"] = 170.into();
-            card["physical_sms"] = 170.into();
-            verify(&card, Some([12, 0]), 3584).unwrap();
-            let mut spark = export([12, 1], 3584);
-            spark["sms"] = 20.into();
-            let refused = format!("{:#}", verify(&spark, Some([12, 1]), 3584).unwrap_err());
-            assert!(refused.contains("48 SM Spark export"), "{refused}");
+        }
+    }
+
+    /// Every program of a package is compiled with the SM count the plan sizes its buffers with: 188 on a card,
+    /// also when the exporting card has 170 SMs (one SM120 build serves both), and 48 on a Spark.
+    #[test]
+    fn nemochonk_fitq2_exports_have_the_sm_count_of_the_offline_workspace() {
+        use crate::families::nemochonk::{fitq2::verify_fitq2_routed_manifest_for, workspace::a8_prefill_export_records};
+        use cuteafd_loader_io::formats::fitq2::{slots::{SlotClass, SlotKernel}, A8Block};
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::{Mode, Request}};
+
+        let cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let class = SlotClass::M;
+        let backend = RoutedBackend::Exl3 { codebook: Exl3Codebook::FitqF32, tiers: class.menu().to_vec() };
+        let int8_decode = "rtx:int8".parse::<fitq_decode::Request>().unwrap().opt_in();
+        let int8_prefill = Request::of(Mode::Exact, Mode::Int8);
+        let width = 3584;
+        for compute in [[12, 0], [12, 1]] {
+            let spark = compute == [12, 1];
+            for kernel in [SlotKernel::A16Decode, SlotKernel::A8Decode, SlotKernel::A16Prefill, SlotKernel::A8Prefill] {
+                let capacity = if matches!(kernel, SlotKernel::A16Prefill | SlotKernel::A8Prefill) { 256 } else { 64 };
+                let mut doc = build_real_nemochonk_exl3_manifest(&cfg, width, capacity, compute, &backend);
+                doc["fitq2_slots"] = slot_record(class, kernel, "input_major");
+                if kernel.a8() { doc["activations"] = "a8".into(); }
+                if kernel == SlotKernel::A8Decode { doc["a8_decode"] = true.into(); }
+                if kernel == SlotKernel::A8Prefill {
+                    let [buffers, contract] = a8_prefill_export_records(&cfg, width as u64, capacity, spark).unwrap();
+                    (doc["buffers"], doc["fitq_ws_a8"]) = (buffers, contract);
+                }
+                let prefill = if kernel == SlotKernel::A8Prefill { int8_prefill } else { Request::Exact };
+                let decode = if kernel == SlotKernel::A8Decode { int8_decode } else { fitq_decode::Decode::EXACT };
+                let verify = |doc: &Value| verify_fitq2_routed_manifest_for(doc, &cfg, class.menu(), Some(width),
+                    Some(compute), Some(A8Block::Default), prefill, decode, Some(capacity));
+                let at = format!("{kernel:?} on {compute:?}");
+                assert_eq!(doc["sms"], if spark { 48 } else { 188 }, "{at}");
+                verify(&doc).unwrap_or_else(|error| panic!("{at}: {error:#}"));
+
+                // The exporting device: a card with fewer SMs is the same build, a Spark has its 48.
+                let mut device = doc.clone();
+                device["physical_sms"] = if spark { 20 } else { 170 }.into();
+                assert_eq!(verify(&device).is_ok(), !spark, "{at}");
+
+                // Compiled with another count: buffers the plan did not size.
+                let mut compiled = doc.clone();
+                compiled["sms"] = if spark { 20 } else { 170 }.into();
+                let refused = format!("{:#}", verify(&compiled).unwrap_err());
+                assert!(refused.contains(&format!("SM count mismatch (expected {})", if spark { 48 } else { 188 })),
+                    "{at}: {refused}");
+                compiled.as_object_mut().unwrap().remove("sms");
+                assert!(verify(&compiled).is_err(), "{at}");
+            }
         }
     }
 

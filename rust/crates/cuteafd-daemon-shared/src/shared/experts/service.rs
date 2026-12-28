@@ -1060,6 +1060,19 @@ impl Fitq2SparkSource {
             config.capacity
         );
 
+        // Before any manifest is read: a Spark build without the INT8 prefill programs names them all, and the
+        // ways out.
+        let mut missing = Vec::new();
+        for &cap in caps.iter().filter(|&&cap| programs.prefill.routed_a8(cap)) {
+            let path = directory.join(programs.export(cap)).join("v41_exl3.json");
+            if !path.try_exists().with_context(|| path.display().to_string())? {
+                missing.push(path);
+            }
+        }
+        if !missing.is_empty() {
+            return Err(crate::shared::experts::exl3::execution::Exl3Exports::missing_int8_prefill(&missing, ""));
+        }
+
         let mut tile_order: Option<ExpertTileOrder> = None;
         for cap in caps {
             let meta = routed_capacity_manifest(directory, Exl3Codebook::FitqF32, cap, programs)?;
@@ -4014,6 +4027,19 @@ mod fitq2_service_tests {
                 let (_, plan) = source.plan_rank_staging(&cfg, order)?;
                 let own = SparkAdmission::fitq2_workspace(&model, geometry, world, 1, rank, &package, programs, order, &plan.residencies)?;
                 assert_eq!(own, spark_workspace(routed, world, &model.executions, programs)?, "{at}");
+                // A Spark whose own build lacks the INT8 prefill program that the coordinator chose names it, says
+                // that its build is the older one, and gives both ways out. It reads the package only: this worker
+                // has no native library and has read no weight.
+                if prefill == Policy::Int8 {
+                    let (export, away) = (package.join("m256-a8"), package.join("away"));
+                    std::fs::rename(&export, &away)?;
+                    let refusal = format!("{:#}", source.validate_package_and_tile_order(&cfg, &package).unwrap_err());
+                    for part in ["m256-a8/v41_exl3.json missing", "The Spark build is older than the coordinator's",
+                        "rebuild the Spark half at the coordinator's revision", "EXL3_PREFILL=exact"] {
+                        assert!(refusal.contains(part), "{at}: {part:?} is not in {refusal}");
+                    }
+                    std::fs::rename(&away, &export)?;
+                }
                 // A Spark whose own build lacks a program refuses by name.
                 std::fs::remove_dir_all(package.join("m16-a8-decode"))?;
                 let refusal = format!("{:#}", source.validate_package_and_tile_order(&cfg, &package).unwrap_err());

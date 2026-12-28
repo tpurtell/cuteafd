@@ -2124,7 +2124,10 @@ scratch, under INT8 they replace it. Decode and the LM head keep their own progr
 keeps the exact chain at 16 bits, and `core:int8` is refused for it.
 
 A Spark worker that prefills in INT8 does not merge prefill waves: the merged-wave program is a 16-bit one, so each
-unit runs its own INT8 program.
+unit runs its own INT8 program. When the Sparks run a separate build, `auto` decides from the coordinator's package
+alone and never falls back to 16 bits for an older Spark build: such a Spark refuses to start before it loads any
+weight, names its missing `m<capacity>-a8` programs, and asks to rebuild the Spark half at the coordinator's revision
+or to set `EXL3_PREFILL=exact`.
 
 Benchmark cards report what ran as `exl3-prefill`: `int8`, `exact`, or each part by name when they differ, such as
 `core:int8,rtx:exact` for a compact FITQ core beside an expert package without INT8 programs. A card shows it as a

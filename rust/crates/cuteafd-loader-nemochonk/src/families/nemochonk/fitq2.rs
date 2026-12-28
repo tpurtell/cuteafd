@@ -1664,11 +1664,6 @@ pub fn verify_fitq2_routed_manifest_for(
             matches!(expected_compute, Some([12, 0 | 1])),
             "NemoChonk FITQ 2.0 routed int8 decode requires an explicit SM120 or SM121 target"
         );
-        ensure!(
-            expected_compute != Some([12, 1])
-                || (manifest["sms"] == 48 && manifest.get("physical_sms").is_none_or(|sms| sms == 48)),
-            "NemoChonk SM121 int8 decode requires a 48 SM Spark export"
-        );
     } else {
         fitq_prefill::check_a8_form(manifest)?;
         let is_a8 = fitq_prefill::manifest_a8(manifest)?;
@@ -1752,6 +1747,12 @@ pub fn verify_fitq2_routed_manifest_for(
         );
     }
     verify_fitq2_routed_compute_and_output_dtype(manifest, expected_compute)?;
+    // Every program of the export's target, 16-bit and INT8, decode and prefill. A caller that names no target may
+    // hold a record without one.
+    if let Some(minor) = manifest.pointer("/compute/1").and_then(Value::as_u64) {
+        cuteafd_loader_plan::plan::fitq_bank::check_export_sms(manifest, minor == 1)
+            .context("NemoChonk FITQ 2.0 routed manifest")?;
+    }
     let bits: Vec<usize> = manifest
         .get("bits")
         .and_then(Value::as_array)

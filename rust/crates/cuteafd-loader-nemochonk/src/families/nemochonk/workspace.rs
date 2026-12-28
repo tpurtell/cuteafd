@@ -925,8 +925,8 @@ pub fn trellis_scratch_bytes_for_decode(
 
 /// Maximum SM count compiled into SM120/SM121 EXL3 AOT workspaces
 /// (`b12x/moe/_shared/kernels/w4a16/mixed_trellis.py`: `EXL3_AOT_MAX_SMS`).
-const SM120_EXL3_AOT_MAX_SMS: u64 = 188;
-const SM121_EXL3_AOT_MAX_SMS: u64 = 48;
+const SM120_EXL3_AOT_MAX_SMS: u64 = cuteafd_loader_plan::plan::fitq_bank::export_sms(false);
+const SM121_EXL3_AOT_MAX_SMS: u64 = cuteafd_loader_plan::plan::fitq_bank::export_sms(true);
 /// Minimum direct-owner allocation floor enforced by `Exl3WorkspaceLayout::from_manifests`.
 const EXL3_MIN_OWNER_BYTES: u64 = 16;
 
