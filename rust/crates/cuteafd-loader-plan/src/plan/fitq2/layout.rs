@@ -160,6 +160,7 @@ mod tests {
             experts,
             owners: 64,
             runtime: 128,
+            load: Ok(0),
         };
         let sparks = [
             vec![rank(1024), rank(768)],
@@ -199,7 +200,9 @@ mod tests {
         assert!(expert_bytes(1, &[vec![]], &[vec![], vec![]]).is_err());
         let rank = |experts| SparkCharge {
             experts,
-            ..Default::default()
+            owners: 0,
+            runtime: 0,
+            load: Ok(0),
         };
         assert!(expert_bytes(0, &[], &[vec![rank(u64::MAX), rank(1)]]).is_err());
         Ok(())
