@@ -51,7 +51,6 @@ fn admit_rank(
     rank: usize,
     plan: &Fp8MoeTp2Plan,
     budget: usize,
-    check_arena: bool,
 ) -> Result<usize> {
     let resident = plan.resident_layer_bytes.checked_mul(layers.len())
         .context("FP8 MoE TP2 resident size overflow")?;
@@ -60,20 +59,18 @@ fn admit_rank(
         "FP8 MoE TP2 rank {rank} needs {resident} resident + {} workspace bytes; budget {budget}",
         plan.workspace_bytes
     );
-    if check_arena {
-        let layout = crate::shared::experts::weight_layout::layout(
-            device_id,
-            "fp8",
-            cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
-                tensors,
-                layers,
-                2,
-                rank,
-                plan.slicing,
-            )?,
-        )?;
-        crate::shared::experts::weight_layout::admit(&layout, 0, plan.workspace_bytes, budget)?;
-    }
+    let layout = crate::shared::experts::weight_layout::layout(
+        device_id,
+        "fp8",
+        cuteafd_loader_placement::serving_capacity::fp8_expert_regions(
+            tensors,
+            layers,
+            2,
+            rank,
+            plan.slicing,
+        )?,
+    )?;
+    crate::shared::experts::weight_layout::admit(&layout, 0, plan.workspace_bytes, budget)?;
     Ok(resident)
 }
 
@@ -85,8 +82,8 @@ fn admit_pair(
     budgets: [usize; 2],
 ) -> Result<[usize; 2]> {
     Ok([
-        admit_rank(device_ids[0], tensors, layers, 0, &plans[0], budgets[0], true)?,
-        admit_rank(device_ids[1], tensors, layers, 1, &plans[1], budgets[1], true)?,
+        admit_rank(device_ids[0], tensors, layers, 0, &plans[0], budgets[0])?,
+        admit_rank(device_ids[1], tensors, layers, 1, &plans[1], budgets[1])?,
     ])
 }
 
@@ -148,7 +145,12 @@ impl<'a> Fp8MoeTp2<'a> {
 
     pub fn load(device: Device<'a>, tensors: &Fp8ExpertTensors, directory: &Path,
         layers: Vec<usize>, rank: usize, max_rows: usize, budget: usize) -> Result<Self> {
-        Self::bind_rank(device, tensors, directory, layers, rank, max_rows, budget, None, None)
+        validate_layers(&layers, tensors.shape(), rank)?;
+        let coordinator = tensors.for_coordinator().for_layer_metadata(layers[0])?;
+        let plan = Self::plan(&coordinator, directory, &layers, rank, max_rows)?;
+        let resident = admit_rank(device.id, &coordinator, &layers, rank, &plan, budget)?;
+        let _scope = cuteafd_ffi::memory_ledger::scope("experts/TP2 FP8 expert layer halves");
+        Self::bind_admitted_rank(device, &coordinator, &plan, resident, layers, rank, max_rows, budget, None, None)
     }
 
     /// Committed rank payloads use the same package, workspace and output admission as mount loading.
@@ -161,41 +163,17 @@ impl<'a> Fp8MoeTp2<'a> {
     pub fn pushed_pair_policy(devices:[Device<'a>;2],tensors:&Fp8ExpertTensors,directory:&Path,
         layers:Vec<usize>,max_rows:usize,budgets:[usize;2],pushed:[Vec<Fp8Layer<'a>>;2],
         policy:Option<&cuteafd_loader_plan::plan::fp8_prefill::Policy>) -> Result<[Self;2]> {
-        ensure!(devices[0].id != devices[1].id && std::ptr::eq(devices[0].library, devices[1].library),
-            "invalid pushed FP8 MoE TP2 device pair");
-        validate_layers(&layers, tensors.shape(), 0)?;
-        for rank in 0..2 {
-            let plan = Self::plan(tensors, directory, &layers, rank, max_rows)?;
-            let required = plan.resident_layer_bytes.checked_mul(layers.len())
-                .and_then(|bytes| bytes.checked_add(plan.workspace_bytes)).context("FP8 TP2 admission overflow")?;
-            ensure!(required <= budgets[rank], "pushed FP8 TP2 rank {rank} exceeds admitted budget");
-        }
-        let [left, right] = pushed;
-        Ok([Self::bind_rank(devices[0], tensors, directory, layers.clone(), 0, max_rows, budgets[0], Some(left), policy)?,
-            Self::bind_rank(devices[1], tensors, directory, layers, 1, max_rows, budgets[1], Some(right), policy)?])
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn bind_rank(
-        device: Device<'a>,
-        tensors: &Fp8ExpertTensors,
-        directory: &Path,
-        layers: Vec<usize>,
-        rank: usize,
-        max_rows: usize,
-        budget: usize,
-        pushed: Option<Vec<Fp8Layer<'a>>>,
-        policy: Option<&cuteafd_loader_plan::plan::fp8_prefill::Policy>,
-    ) -> Result<Self> {
-        validate_layers(&layers, tensors.shape(), rank)?;
-        let coordinator = tensors.for_coordinator().for_layer_metadata(layers[0])?;
-        let plan = Self::plan(&coordinator, directory, &layers, rank, max_rows)?;
-        let resident = admit_rank(device.id, &coordinator, &layers, rank, &plan, budget, pushed.is_none())?;
+        let (coordinator, plans) = Self::plan_pair(devices, tensors, directory, &layers, max_rows)?;
+        let residents = admit_pair([devices[0].id, devices[1].id], &coordinator, &layers, &plans, budgets)?;
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/TP2 FP8 expert layer halves");
-        let modules = policy
-            .map(|policy| device.run(|| crate::shared::experts::fp8::Fp8Modules::load(&plan.directory, None, policy)))
-            .transpose()?;
-        Self::bind_admitted_rank(device, &coordinator, &plan, resident, layers, rank, max_rows, budget, pushed, modules)
+        let [left, right] = pushed;
+        let bind = |rank: usize, layers, weights| {
+            let modules = policy.map(|policy| devices[rank].run(||
+                crate::shared::experts::fp8::Fp8Modules::load(&plans[rank].directory, None, policy))).transpose()?;
+            Self::bind_admitted_rank(devices[rank], &coordinator, &plans[rank], residents[rank], layers,
+                rank, max_rows, budgets[rank], Some(weights), modules)
+        };
+        Ok([bind(0, layers.clone(), left)?, bind(1, layers, right)?])
     }
 
     #[allow(clippy::too_many_arguments)]
