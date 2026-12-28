@@ -68,6 +68,8 @@ struct Matrix {
     name: String,
     data: PhysicalPart,
     scales: PhysicalPart,
+    first: usize,
+    full_rows: usize,
     rows: usize,
     cols: usize,
     start: usize,
@@ -163,6 +165,17 @@ impl Recipe {
         expected: Option<&BTreeMap<String, Vec<usize>>>,
         selected: Option<BTreeMap<String, Selection>>,
     ) -> Result<Self> {
+        Self::build(view, layout, projections, expected, selected, None)
+    }
+
+    fn build(
+        view: &CheckpointView,
+        layout: &WeightArenaLayout,
+        projections: Vec<Projection>,
+        expected: Option<&BTreeMap<String, Vec<usize>>>,
+        selected: Option<BTreeMap<String, Selection>>,
+        row_ranges: Option<&BTreeMap<String, Range<usize>>>,
+    ) -> Result<Self> {
         ensure!(
             layout.bytes() == layout.view_bytes(),
             "FITQ requires an ordinary packed arena"
@@ -239,9 +252,10 @@ impl Recipe {
         }
         let mut matrices = Vec::new();
         let mut decoder_bytes = 0;
-        if let Some(expected) = expected {
+        if expected.is_some() || row_ranges.is_some_and(|ranges| !ranges.is_empty()) {
             let records = &view.fitq2().context("missing FITQ manifest")?.records;
             for (name, record) in records {
+                if row_ranges.is_some_and(|ranges| !ranges.contains_key(name)) { continue; }
                 if record.kind != Kind::Int8Row && record.kind.encoding().is_none() {
                     continue;
                 }
@@ -252,16 +266,20 @@ impl Recipe {
                     anyhow::bail!("invalid FITQ matrix")
                 };
                 let values = rows.checked_mul(cols).context("FITQ row overflow")?;
+                let range = row_ranges.map_or(0..rows, |ranges| ranges[name].clone());
                 ensure!(
                     encoded.insert(name.clone())
-                        && expected.get(name) == Some(&record.shape)
+                        && expected.is_none_or(|shapes| shapes.get(name) == Some(&record.shape))
+                        && !range.is_empty() && range.end <= rows
                         && values > 0
-                        && values.checked_mul(2) == Some(target.bytes()),
+                        && (range.len() * cols).checked_mul(2) == Some(target.bytes()),
                     "{name}: invalid FITQ matrix layout"
                 );
                 let (rotated, packed, field, scale, width) =
                     if let Some(encoding) = record.kind.encoding() {
                         let decoder = RotatedRows::new(encoding, [rows, cols]).with_context(|| name.clone())?;
+                        ensure!(range.start % decoder.row_step() == 0 && range.end % decoder.row_step() == 0,
+                            "{name}: incomplete FITQ row blocks");
                         // Packed signs in the tail, shared with the encoded matrices that link to the same record.
                         let mut packed_signs = |record: &Record, field, total: usize| -> Result<Range<usize>> {
                             let part = PhysicalPart::from_record(record, field)?;
@@ -309,13 +327,15 @@ impl Recipe {
                     name: name.clone(),
                     data,
                     scales,
-                    rows,
+                    full_rows: rows,
+                    first: range.start,
+                    rows: range.len(),
                     cols,
                     start: target.offset(),
                     tail,
                 });
                 tail = tail
-                    .checked_add(width * rows)
+                    .checked_add(width * range.len())
                     .context("FITQ scale tail overflow")?;
             }
         }
@@ -334,7 +354,9 @@ impl Recipe {
             pinned,
         };
         recipe.pinned = pinned.max(push_finish::window(push_finish::WINDOW, recipe.reordered().map(|piece| Ok(piece?.0)))?);
-        if let Some(selected) = selected {
+        if let Some(ranges) = row_ranges {
+            ensure!(recipe.matrices.len() == ranges.len(), "missing FITQ row matrix");
+        } else if let Some(selected) = selected {
             recipe.select(view, layout, &encoded, selected)?;
         } else {
             recipe.exact = exact_views(view, layout, |name| encoded.contains(name))?;
@@ -416,27 +438,29 @@ impl Recipe {
                     let run = rows.len() / 16 * tile;
                     b.rows(
                         &data,
-                        (rows.start / 16 * tile) as u64,
+                        ((e.first + rows.start) / 16 * tile) as u64,
                         (e.cols / 16).try_into()?,
                         run.try_into()?,
-                        (e.rows / 16 * tile) as u64,
+                        (e.full_rows / 16 * tile) as u64,
                         run as u64,
                         dst,
                     )?;
                 } else {
-                    b.contiguous(&data, (rows.start * e.cols) as u64, len as u64, dst)?;
+                    b.contiguous(&data, ((e.first + rows.start) * e.cols) as u64, len as u64, dst)?;
                 }
             }
+            let width = e.scales.byte_length / e.full_rows as u64;
+            let bytes = e.rows as u64 * width;
             b.contiguous(
                 &source(&e.scales)?,
-                0,
-                e.scales.byte_length,
+                e.first as u64 * width,
+                bytes,
                 Destination {
                     rank,
                     offset: host
                         .checked_add(e.tail as u64)
                         .context("FITQ scale offset overflow")?,
-                    bytes: e.scales.byte_length,
+                    bytes,
                 },
             )?;
         }
@@ -740,7 +764,7 @@ impl PushDestination for Receiver<'_, '_> {
                     match &e.rotated {
                         Some((decoder, signs)) => decoder.decode(
                             &e.name,
-                            rows.clone(),
+                            e.first + rows.start..e.first + rows.end,
                             &scales[4 * rows.start..4 * rows.end],
                             signs.each_ref().map(|signs| &tail[signs.clone()]),
                             packed,
@@ -748,7 +772,7 @@ impl PushDestination for Receiver<'_, '_> {
                         ),
                         None => Bf16Rows::decode_int8_block(
                             &e.name,
-                            rows.clone(),
+                            e.first + rows.start..e.first + rows.end,
                             e.cols,
                             &scales[2 * rows.start..2 * rows.end],
                             packed,
@@ -947,6 +971,48 @@ pub(crate) fn prepare_packed<'a, 'd, const N: usize>(
         ranks.push((plan, Combined::new(left, offset, right)?));
     }
     Ok(ranks.into_iter().unzip())
+}
+
+/// Encoded views of a combined arena. The caller must fill all remaining views
+/// (including family-specific packed operands) before publishing the weights.
+pub struct EncodedRank<'a> {
+    pub layout: &'a WeightArenaLayout,
+    pub projections: &'a [Projection],
+    pub rows: BTreeMap<String, Range<usize>>,
+}
+
+impl EncodedRank<'_> {
+    fn recipe(&self, view: &CheckpointView) -> Result<Recipe> {
+        Recipe::build(view, self.layout, self.projections.to_vec(), None, None, Some(&self.rows))
+    }
+
+    pub fn demand(&self, view: &CheckpointView) -> Result<DenseHostDemand> {
+        let recipe = self.recipe(view)?;
+        let (_, _, staging) = recipe.price(self.layout)?;
+        Ok(DenseHostDemand { tail: recipe.tail, staging })
+    }
+}
+
+/// The standalone FITQ group for preplanned projections, optionally with routed experts.
+pub fn load_encoded<'d, const N: usize>(
+    view: &CheckpointView,
+    devices: [Device<'d>; N],
+    ranks: [EncodedRank<'_>; N],
+    sets: Vec<[super::push_fitq2::RtxSet; N]>,
+) -> Result<Vec<super::push_fitq2_exact::CoordinatorWeights<'d>>> {
+    use crate::shared::experts::rtx::push::{CoordinatorExperts, CoordinatorPush, PushPolicy};
+    let policy = PushPolicy::for_snapshot(view.snapshot())?;
+    ensure!(policy == PushPolicy::Required && matches!(N, 1 | 2), "expected a SparkNest FITQ rank group");
+    let mut core: [_; N] = std::array::from_fn(|_| None);
+    let mut dense = Vec::new();
+    for ((rank, device), out) in ranks.into_iter().zip(devices).zip(&mut core) {
+        let budget = rank.demand(view)?.staging.bytes()?;
+        dense.push(rank.recipe(view)?.prepare(rank.layout.clone(), device, out, budget)?);
+    }
+    let push = CoordinatorPush::prepare_alone_view(view, None, N, CoordinatorExperts::fitq2_sets(sets))?;
+    let (received, ()) = push.receive_sets_with(devices.to_vec(), None, 0, Some(Ok(dense.into_iter().unzip())), || ());
+    let received = policy.committed(received)?.context("required FITQ group did not commit")?;
+    super::push_fitq2_exact::CoordinatorWeights::committed(core, std::array::from_fn(|_| None), received)
 }
 
 pub(crate) fn prepare<'a, 'd, const N: usize>(
@@ -1471,6 +1537,24 @@ fn pushed_decoded_matrices_match_mounted() -> Result<()> {
     ensure!(exact.iter().map(|tensor| tensor.record_name.as_str()).eq([EXACT_FC2]));
     stage_exact_tensors(snapshot, &exact, &mut mounted)?;
     mounted.verify_complete()?;
+
+    // A card may own just a band of vocabulary rows. Test the source offset and
+    // full tile stride independently of the local destination for both encodings.
+    let (root, _) = namespace(snapshot)?;
+    for (name, [n, k], step) in [(KV_A, kv_a, 64), (FC2, fc2, 16)] {
+        for band in [0..step, step..n] {
+            let bytes = band.len() * k * 2;
+            let layout = WeightArenaLayout::new("band", [(name.to_owned(), bytes)])?;
+            let rank = EncodedRank { layout: &layout, projections: &[], rows: BTreeMap::from([(name.to_owned(), band.clone())]) };
+            let mut output = None;
+            let (plan, receiver) = rank.recipe(&view)?.prepare(layout.clone(), device, &mut output, rank.demand(&view)?.staging.bytes()?)?;
+            land_receiver(&root, device, &layout, &plan, receiver)?;
+            let arena = output.context("missing band")?.into_weights(ArenaTag::weights("fitq2/coordinator"))?;
+            let mut data = vec![0; bytes];
+            library.copy_d2h_quiescent(&mut data, arena.view(name, bytes)?.buffer)?;
+            ensure!(data == mounted.view_bytes(name)?[band.start*k*2..band.end*k*2], "{name} band differs");
+        }
+    }
 
     let contract = || DenseContract { expected: &expected, widths: &[6, 8], selection: None, split: &split };
     let [demand] = host_demand(&view, std::slice::from_ref(&layout).try_into()?, Some(&contract()))?;

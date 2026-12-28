@@ -140,11 +140,13 @@ pub enum LocalPackage {
     Missing(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparkCharge {
     pub experts: u64,
     pub owners: u64,
     pub runtime: u64,
+    /// Held only while the experts load, or why the Spark can't load them. The owners come after it.
+    pub load: Result<u64, String>,
 }
 
 /// What the encoded dense part of a FITQ 2.0 package needs on one card besides its weights.
@@ -378,9 +380,18 @@ impl Hy4Inputs {
         }).collect()
     }
 
+    /// The last expert layer the Sparks cannot load and the reason for refusal.
+    pub fn unloadable(&self) -> Option<String> {
+        let why = self.spark.iter().flatten().rev().find_map(|spark| spark.load.as_ref().err())?;
+        Some(format!("Sparks can't load {why}"))
+    }
+
     pub fn admit(&self, request: Request) -> Result<AdmittedHy4, Refusal> {
         let solved = cuteafd_loader_placement::placement::sampled_baseline::solve_prepared(request, self.budgets.clone(), self,
-            &self.pool, "Hy4-flash")?;
+            &self.pool, "Hy4-flash").map_err(|error| match self.unloadable() {
+                Some(why) => Refusal::InvalidFact(format!("{error}; {why}")),
+                None => error,
+            })?;
         let placement = self.execution(&solved)?;
         let onboard = placement.onboard_layers;
         Ok(AdmittedHy4 { placement, solved, onboard })
@@ -1074,7 +1085,8 @@ impl Recipe for Hy4Inputs {
         for (option, &count) in counts.iter().enumerate() {
             let activation = Activation::choice(onboard, option);
             let local = count == 0 || matches!(self.local, LocalPackage::Installed { .. });
-            let remote = count == self.routed.len() || self.spark_ranks > 0;
+            let remote = count == self.routed.len()
+                || self.spark_ranks > 0 && self.spark[count].iter().all(|spark| spark.load.is_ok());
             let linked = self.spark_ranks == 0 || count < self.routed.len();
             if !local || !remote || !linked {
                 requires.push(Requires { when: Choice { variable: onboard, option }, any_of: vec![] });
@@ -1153,17 +1165,19 @@ impl Recipe for Hy4Inputs {
             if count < self.routed.len() {
                 for (rank, charge) in self.spark[count].iter().enumerate() {
                     let location = Location { device: Device::Spark(rank as u8), domain: Domain::Managed };
-                    for (kind, group, bytes, category) in [
-                        ("experts", "routed experts (header-exact intermediate slices)", charge.experts, Category::Experts),
-                        ("owners", "Spark rank I/O and execution owners", charge.owners, Category::Workspace),
-                        ("startup", cuteafd_core::memory_layout::spark_runtime_reserve_group(), charge.runtime, Category::Runtime),
+                    let load = Lifetime { first: Phase::Load, last: Phase::Load };
+                    for (kind, group, bytes, category, lifetime) in [
+                        ("experts", "routed experts (header-exact intermediate slices)", charge.experts, Category::Experts, Lifetime::RESIDENT),
+                        ("load", "Spark expert loading", *charge.load.as_ref().unwrap_or(&0), Category::Staging, load),
+                        ("owners", "Spark rank I/O and execution owners", charge.owners, Category::Workspace, Lifetime::TARGET),
+                        ("startup", cuteafd_core::memory_layout::spark_runtime_reserve_group(), charge.runtime, Category::Runtime, Lifetime::RESIDENT),
                     ] {
                         components.extend(
                             buffer(
                                 format!("hy4_flash.spark.{rank}.{kind}.{count}"),
                                 location,
                                 bytes,
-                                Lifetime::RESIDENT,
+                                lifetime,
                                 category,
                                 group,
                                 maximum,

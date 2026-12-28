@@ -723,6 +723,7 @@ impl<'a> Hy4RankWeights<'a> {
         max_head_rows: usize,
         fitq2: Option<&DensePrograms>,
         media: crate::shared::vision::push::Contribution,
+        pushed: Option<Vec<DeviceWeightArena<'a>>>,
     ) -> Result<Vec<Self>> {
         let gpus = devices.len();
         ensure!(matches!(gpus, 1 | 2), "Hy4-flash supports 1 or 2 coordinator GPUs, not {gpus}");
@@ -738,6 +739,8 @@ impl<'a> Hy4RankWeights<'a> {
         let layouts = target_arenas(checkpoint, cfg, &core, &modes, gpus)?;
         ensure!(layouts.len() == gpus, "target_arenas rank count mismatch");
 
+        let delivered = pushed.is_some();
+        let mut pushed = pushed.map(Vec::into_iter);
         let library = devices[0].library;
         let dense = DenseLoad::mount(library);
         let mount = cuteafd_loader_hy4::families::hy4_flash::weight_layout::target_mount_load(checkpoint, parts)?;
@@ -753,11 +756,14 @@ impl<'a> Hy4RankWeights<'a> {
             for (rank, layout) in layouts.into_iter().enumerate() {
                 let device = devices[rank];
                 let source = source_rank(rank, parts);
-                let arena = DeviceWeightArena::new(
-                    device,
-                    layout.arena.clone(),
-                    ArenaTag::weights("hy4_flash/target"),
-                )?;
+                let arena = if let Some(owners) = &mut pushed {
+                    let owner = owners.next().context("missing pushed Hy4 target")?;
+                    ensure!(owner.layout() == &layout.arena && owner.allocation().device.id == device.id,
+                        "pushed Hy4 target differs from the admitted rank");
+                    owner
+                } else {
+                    DeviceWeightArena::new(device, layout.arena.clone(), ArenaTag::weights("hy4_flash/target"))?
+                };
 
                 // Load compact-core EXL3/FP8 projections directly into their preplanned arena views.
                 // A FITQ 2.0 package is staged once the recorded load has landed ([`DenseSource::finish`]).
@@ -922,7 +928,8 @@ impl<'a> Hy4RankWeights<'a> {
         if let Some(source) = &fitq2 {
             for rank in &mut ranks {
                 let loaded = rank.embedding.take();
-                (rank.native, rank.embedding) = source.finish(rank.device, rank.rank, &rank.arena, programs, loaded)?;
+                (rank.native, rank.embedding) = source.finish(rank.device, rank.rank, &rank.arena, programs, loaded,
+                    checkpoint.view.as_ref().filter(|_| delivered))?;
             }
             return Ok(ranks);
         }

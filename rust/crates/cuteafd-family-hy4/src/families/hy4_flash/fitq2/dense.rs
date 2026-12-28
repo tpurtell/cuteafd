@@ -26,7 +26,7 @@ use cuteafd_loader_io::{formats::fitq2::{Bf16Rows, Manifest}, Exl3Codebook};
 use cuteafd_loader_placement::{
     formats::{fitq2::dense_staging_arena_layout, trellis_core::ProjectionScratchLayout},
     placement::AttentionPlacement,
-    plan::{checkpoint::Checkpoint, fitq_decode, fitq_prefill::{Mode, Request}},
+    plan::{checkpoint::{Checkpoint, CheckpointView}, fitq_decode, fitq_prefill::{Mode, Request}},
     serving_capacity::decode_graph_buckets::BucketsMode,
 };
 use std::{collections::{BTreeMap, BTreeSet}, ops::Range, path::Path};
@@ -96,23 +96,28 @@ impl<'c> DenseSource<'c> {
     /// Stage the core, decode `kv_b` and the Engram projections on the card and the vocabulary on the host. `loaded` is
     /// the embedding of a package that stores it as BF16, which the plain loader has filled. It is returned as it is.
     pub(in crate::families::hy4_flash) fn finish<'a>(&self, device: Device<'a>, rank: usize, arena: &DeviceWeightArena<'a>, programs: &'a Programs<'a>,
-        loaded: Option<TokenEmbedding<'a>>)
+        loaded: Option<TokenEmbedding<'a>>, pushed: Option<&CheckpointView>)
         -> Result<(Hy4NativeCore<'a>, Option<TokenEmbedding<'a>>)> {
         let card = &self.dense.cards[rank];
-        let (staged, _) = stage_dense_in_combined_arena(device, self.snapshot, arena, &card.staging.native)?;
+        let staged = if pushed.is_some() {
+            adopted(arena, &card.staging.native)?
+        } else {
+            stage_dense_in_combined_arena(device, self.snapshot, arena, &card.staging.native)?.0
+        };
         let core = load_core(device, programs, staged, card, self.dense.rows, self.dense.modes)?;
         for matrix in &card.staging.decoded {
-            self.decode(device, arena, programs, matrix)
+            self.decode(device, arena, programs, matrix, pushed)
                 .with_context(|| format!("decoding {} to BF16", matrix.source.record_name))?;
         }
         let mut embedding = loaded;
         for name in &self.dense.host_rows {
             // The second card has no embedding.
             let Some(bytes) = arena.layout().view(name).map(|view| view.bytes()) else { continue };
+            if pushed.is_some() && name != EMBEDDING { continue; }
             let rows = Bf16Rows::open(self.snapshot, self.manifest, name)?;
             let target = arena.view(name, bytes)?;
             if name == EMBEDDING {
-                embedding = Some(TokenEmbedding::decoded(rows, target)?);
+                embedding = Some(if pushed.is_some() { TokenEmbedding::resident(rows, target)? } else { TokenEmbedding::decoded(rows, target)? });
             } else {
                 // Two cards have half of the head's outputs each. The catalog admits 120832 outputs only, whose halves
                 // are whole blocks of 128, as the arena splits them.
@@ -126,7 +131,7 @@ impl<'c> DenseSource<'c> {
     }
 
     /// Decode one matrix to its place in the arena. Its records and scratch are freed on return.
-    fn decode<'a>(&self, device: Device<'a>, arena: &DeviceWeightArena<'a>, programs: &Programs<'_>, matrix: &DecodedMatrix)
+    fn decode<'a>(&self, device: Device<'a>, arena: &DeviceWeightArena<'a>, programs: &Programs<'_>, matrix: &DecodedMatrix, pushed: Option<&CheckpointView>)
         -> Result<()> {
         let source = &matrix.source;
         let [n, k] = source.local_shape;
@@ -139,11 +144,28 @@ impl<'c> DenseSource<'c> {
         let target = arena.view(&matrix.view, bytes)?;
         let plans = std::slice::from_ref(source);
         let layout = dense_staging_arena_layout("hy4_flash/decoded", plans)?;
-        let records = DeviceWeightArena::new(device, layout, ArenaTag::weights(HY4_FLASH_NATIVE_TAGS.transient_kv_b))?;
-        let (weights, _) = stage_dense_projections_to_device_arena(device, self.snapshot, &records, plans)?;
+        let records;
+        let weights = if let Some(checkpoint) = pushed {
+            let rank = super::push::transient(&layout, source);
+            records = crate::shared::memory::push_fitq2_dense::load_encoded(checkpoint, [device], [rank], vec![])?
+                .pop().context("missing pushed Hy4 projection")?.core;
+            adopted(&records, plans)?
+        } else {
+            records = DeviceWeightArena::new(device, layout, ArenaTag::weights(HY4_FLASH_NATIVE_TAGS.transient_kv_b))?;
+            stage_dense_projections_to_device_arena(device, self.snapshot, &records, plans)?.0
+        };
         decode_to_bf16(device, programs, &weights[&source.stem], &ProgramKey::new(source).decode_scratch()?, order,
             HY4_FLASH_NATIVE_TAGS, view(target.buffer, matrix.offset, n * k * 2)?)
     }
+}
+
+fn adopted<'a>(arena: &DeviceWeightArena<'a>, plans: &[cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging])
+    -> Result<BTreeMap<String, CoreWeights<'a>>> {
+    let mut views = plans.iter().flat_map(|p| p.arena_regions()).map(|(name, bytes)| {
+        let allocation = arena.view(&name, bytes)?;
+        Ok((name, allocation))
+    }).collect::<Result<_>>()?;
+    crate::shared::fitq2_staging::take_dense_weights(plans, &mut views)
 }
 
 /// The core of a FITQ 2.0 package, from its staged weights. Each matrix loads the programs of its own code.

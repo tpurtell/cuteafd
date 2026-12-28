@@ -212,7 +212,8 @@ pub fn build_spark_charges(
                     .collect::<Result<Vec<_>, _>>()?,
             )?
             .bytes as u64)
-        })
+        },
+        |_, _| Ok(0))
 }
 
 /// [`build_spark_charges`] of a FITQ 2.0 package.
@@ -224,14 +225,15 @@ fn fitq2_spark_charges(
     capacity_rows: u64,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     let ranks = launch.bank.sparks;
-    let arenas = (0..ranks).map(|rank| launch.spark_arenas(rank)).collect::<anyhow::Result<Vec<_>>>()?;
+    let experts = (0..ranks).map(|rank| launch.spark_experts(rank)).collect::<anyhow::Result<Vec<_>>>()?;
     spark_charges(routed, ranks, prefill, decode_rows, capacity_rows, &launch.bank.spark_exports()?,
         |_, rank, executions| launch.bank.spark_workspace(rank, executions),
-        |working, rank| Ok(arenas[rank][working.spark_layers.len()]))
+        |working, rank| Ok(experts[rank][working.spark_layers.len()].0),
+        |working, rank| experts[rank][working.spark_layers.len()].1.clone())
 }
 
 /// The charges of every Spark by the number of routed layers the cards hold. `workspace` is what a Spark's
-/// executions allocate, `arena` what its experts take.
+/// executions allocate, `arena` what its experts take, `load` what it holds beside them only while they load.
 #[allow(clippy::too_many_arguments)]
 fn spark_charges(
     routed: &[usize],
@@ -242,6 +244,7 @@ fn spark_charges(
     exports: &[u32],
     workspace: impl Fn(&SparkWorkingSet, usize, &cuteafd_core::SparkExecutions) -> anyhow::Result<SparkWorkspaceBytes>,
     arena: impl Fn(&SparkWorkingSet, usize) -> anyhow::Result<u64>,
+    load: impl Fn(&SparkWorkingSet, usize) -> Result<u64, String>,
 ) -> anyhow::Result<Vec<Vec<SparkCharge>>> {
     if ranks == 0 {
         return Ok(vec![Vec::new(); routed.len() + 1]);
@@ -275,14 +278,14 @@ fn spark_charges(
             (0..ranks)
                 .map(|rank| {
                     if count == routed.len() {
-                        return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0 });
+                        return Ok(SparkCharge { experts: 0, owners: 0, runtime: 0, load: Ok(0) });
                     }
                     let io = working.rank_endpoints_io(rank, geometry, &[endpoint], rings)?;
                     // Both packages keep the input and routes in the execution slot and the
                     // BF16 output in its program scratch.
                     let owners = io.serve_owners(workspace(&working, rank, &executions)?)?;
                     let resident = arena(&working, rank)?;
-                    Ok(SparkCharge { experts: resident, owners, runtime })
+                    Ok(SparkCharge { experts: resident, owners, runtime, load: load(&working, rank) })
                 })
                 .collect()
         })
@@ -645,7 +648,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Check dense tensor header extents.",
         ))?;
     if let Experts::Fitq2(launch) = &request.experts {
-        target_mount_load.fitq2_lanes = launch.card_staging_bytes().map_err(|error| refused(
+        target_mount_load.fitq2_lanes = launch.card_load_bytes(&targets).map_err(|error| refused(
             format!("Hy4-flash FITQ 2.0 load staging refused: {error:#}"),
             "Check the package's tensor extents.",
         ))?;
