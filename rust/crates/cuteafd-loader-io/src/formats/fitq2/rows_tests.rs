@@ -361,7 +361,7 @@ fn linear_outputs_refuse_shapes_without_whole_blocks() {
 const KV_A: &str = "model.layers.15.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.0.mlp.linear_fc2.weight";
 /// What a family with these two parts names.
-const DECODED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, unused: None, decoded: &[
+const DECODED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight",
     "model.visual.pos_embed.weight",
     "model.visual.blocks.*.attn.qkv.weight",
@@ -553,4 +553,229 @@ fn ling33_decode_time() {
         println!("{code} {shape:?} x {count} done");
     }
     println!("vision, kv_a: {one:.3?} s on one thread, {many:.3?} s as staged");
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0);
+    s.as_bytes()
+        .chunks_exact(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+/// Bit-exact verification of `int8row` and `packedrow (fq6)` mapped tables against the upstream
+/// FITQ 2.0 Python oracle (`fitq.format.tables` + `fitq.format.header` -> `fitq2_mapped_tables_golden.json`).
+#[test]
+fn mapped_int8row_and_packedrow_fq6_match_upstream_fitq_oracle_bit_exact() {
+    use super::super::fixture::{int8row_record_with_role, packedrow_fq6_record};
+    use crate::MappedFitq2Table;
+
+    let golden: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/fitq2_mapped_tables_golden.json"
+    ))
+    .unwrap();
+    let cases = golden["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 6);
+    let forms = Forms { mapped_tables: true, ..Forms::default() };
+
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let kind = case["kind"].as_str().unwrap();
+        let rows = case["shape"][0].as_u64().unwrap() as usize;
+        let cols = case["shape"][1].as_u64().unwrap() as usize;
+        let scale_bits: Vec<u16> = case["scales_f16_bits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| u16::try_from(v.as_u64().unwrap()).unwrap())
+            .collect();
+        let data = unhex(case["data_hex"].as_str().unwrap());
+        let expected_bf16 = unhex(case["bf16_hex"].as_str().unwrap());
+        let expected_sha = case["bf16_sha256"].as_str().unwrap();
+        assert_eq!(hex(&Sha256::digest(&expected_bf16)), expected_sha, "{name}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let record_name = format!("layers.1.engram.{name}");
+        let rec_spec = match kind {
+            "int8row" => int8row_record_with_role("table", [rows, cols], &scale_bits, data.clone()),
+            "packedrow" => {
+                assert_eq!(case["unit_f32_bits"].as_u64().unwrap() as u32, FITQ2_FQ6_UNIT_BITS);
+                // Also verify exact q-values per row against upstream `packed_row_qvalues`.
+                let expected_q = unhex(case["q_hex"].as_str().unwrap());
+                let row_bytes = packedrow_fq6_row_bytes(cols).unwrap();
+                for r in 0..rows {
+                    let mut q_out = vec![0u8; cols];
+                    decode_packedrow_fq6_qvalues(
+                        &data[r * row_bytes..(r + 1) * row_bytes],
+                        &mut q_out,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        q_out,
+                        &expected_q[r * cols..(r + 1) * cols],
+                        "{name} row {r} q-values differ from upstream fitq"
+                    );
+                }
+                packedrow_fq6_record([rows, cols], &scale_bits, data.clone())
+            }
+            other => panic!("unexpected golden kind {other}"),
+        };
+        write_package(dir.path(), json!({}), vec![(record_name.as_str(), 1, rec_spec)], |_| {});
+        let manifest = open_package(dir.path(), forms).unwrap();
+        // SAFETY: immutable temp shard lives for the test.
+        let table = unsafe {
+            MappedFitq2Table::open_record(dir.path(), &record_name, &manifest.records[&record_name])
+                .unwrap()
+        };
+        assert_eq!(table.rows(), rows as u64);
+        assert_eq!(table.cols(), cols);
+
+        // 1. Gather all rows in forward order and verify bit-exact BF16 equality.
+        let all_ids: Vec<u64> = (0..rows as u64).collect();
+        let mut got_bf16 = vec![0u8; rows * cols * 2];
+        table.gather_bf16_into(&all_ids, &mut got_bf16).unwrap();
+        assert_eq!(
+            got_bf16, expected_bf16,
+            "{name}: MappedFitq2Table::gather_bf16_into diverged from upstream fitq oracle"
+        );
+        assert_eq!(hex(&Sha256::digest(&got_bf16)), expected_sha, "{name}");
+
+        // 2. Gather permuted + duplicate row IDs and verify exact per-row slices.
+        let perm = [rows as u64 - 1, 0, rows as u64 / 2, rows as u64 - 1];
+        let mut perm_bf16 = vec![0u8; perm.len() * cols * 2];
+        table.gather_bf16_into(&perm, &mut perm_bf16).unwrap();
+        for (slot, &row_id) in perm.iter().enumerate() {
+            let r = row_id as usize;
+            assert_eq!(
+                &perm_bf16[slot * cols * 2..(slot + 1) * cols * 2],
+                &expected_bf16[r * cols * 2..(r + 1) * cols * 2],
+                "{name} perm slot {slot} row {r}"
+            );
+        }
+    }
+}
+
+/// Verify on-gather scale validation (zero, negative, Inf, NaN rejected; positive subnormal and
+/// SCALE_FLOOR accepted), noncanonical unit rejection, and 64-bit addressing past `2^31 / stride`
+/// on sparse official-sized (384M-row) FITQ 2.0 mapped tables without eager loading.
+#[test]
+fn mapped_fitq2_table_enforces_scale_validation_and_64bit_high_row_offsets() {
+    use crate::MappedFitq2Table;
+
+    // 1. Scale validator boundary checks.
+    for valid in [0x0001u16, 0x03ff, 0x0400, 0x3c00, 0x7bff] {
+        assert!(is_valid_fitq2_table_f16_scale(valid), "0x{valid:04x} should be valid");
+        assert!(validate_fitq2_table_f16_scale("t", 0, &valid.to_le_bytes()).is_ok());
+    }
+    for invalid in [0x0000u16, 0x8000, 0x8001, 0xbc00, 0x7c00, 0xfc00, 0x7e00, 0xfe01] {
+        assert!(!is_valid_fitq2_table_f16_scale(invalid), "0x{invalid:04x} must fail");
+        assert!(validate_fitq2_table_f16_scale("t", 7, &invalid.to_le_bytes()).is_err());
+    }
+    // Noncanonical unit rejected directly by test-only decoder.
+    let mut out = vec![0u8; 256 * 2];
+    let err = decode_packedrow_fq6_row(
+        "t",
+        0,
+        0x3d00_0000,
+        &0x3c00u16.to_le_bytes(),
+        &vec![0x55u8; 192],
+        &mut out,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("non-canonical fq6 unit"), "{err:#}");
+
+    // 2. Sparse 384M-row mapped tables: place live rows past `2^31 / stride` (offset > 98 GiB / 73 GiB)
+    //    and confirm zero eager scan (bad scale at untouched row 0 never triggers until gathered!).
+    const BIG_ROWS: usize = 384_006_168;
+    const HIGH_ROW: u64 = 384_006_167;
+    let dir = tempfile::tempdir().unwrap();
+
+    // int8row: 384M * 256 B = ~98.3 GiB data + ~768 MiB scales
+    let int8_path = dir.path().join("engram_int8.safetensors");
+    let int8_data_off = 512u64;
+    let int8_scale_off = int8_data_off + BIG_ROWS as u64 * 256;
+    let f = File::create(&int8_path).unwrap();
+    f.set_len(int8_scale_off + BIG_ROWS as u64 * 2).unwrap();
+    // Row 0 deliberately left zero-scaled (0x0000) to prove open_record does ZERO eager scale scan!
+    let hi_u8: Vec<u8> = (0..256).map(|c| ((c * 19 + 5) % 255) as u8).collect();
+    f.write_all_at(&hi_u8, int8_data_off + HIGH_ROW * 256).unwrap();
+    f.write_all_at(&0x3c00u16.to_le_bytes(), int8_scale_off + HIGH_ROW * 2).unwrap();
+    let mut parts = BTreeMap::new();
+    parts.insert("u8".into(), SafetensorsTensorMetadata {
+        name: "layers.1.engram.embed.weight.q".into(),
+        dtype: cuteafd_core::DType::U8,
+        shape: vec![BIG_ROWS, 256],
+        byte_offset: int8_data_off,
+        byte_length: BIG_ROWS as u64 * 256,
+    });
+    parts.insert("scale".into(), SafetensorsTensorMetadata {
+        name: "layers.1.engram.embed.weight.scales".into(),
+        dtype: cuteafd_core::DType::F16,
+        shape: vec![BIG_ROWS],
+        byte_offset: int8_scale_off,
+        byte_length: BIG_ROWS as u64 * 2,
+    });
+    let rec = Record {
+        kind: Kind::Int8Row,
+        shape: vec![BIG_ROWS, 256],
+        layer: 1,
+        role: "table".into(),
+        shard: "engram_int8.safetensors".into(),
+        parts,
+    };
+    // SAFETY: immutable sparse file lives through the test.
+    let table = unsafe { MappedFitq2Table::open_record(dir.path(), "layers.1.engram.embed.weight", &rec).unwrap() };
+    let mut bf16_hi = vec![0u8; 512];
+    table.gather_bf16_into(&[HIGH_ROW], &mut bf16_hi).unwrap();
+    let mut expected_hi = vec![0u8; 512];
+    decode_int8row_row("ref", HIGH_ROW, &0x3c00u16.to_le_bytes(), &hi_u8, &mut expected_hi).unwrap();
+    assert_eq!(bf16_hi, expected_hi);
+    // Gathering untouched row 0 with 0x0000 scale MUST fail closed on gather.
+    let err = table.gather_bf16_into(&[0], &mut bf16_hi).unwrap_err();
+    assert!(err.to_string().contains("invalid FITQ 2.0 table F16 scale 0x0000"), "{err:#}");
+
+    // packedrow (fq6): 384M * 192 B = ~73.7 GiB streams + ~768 MiB scales
+    let fq6_path = dir.path().join("engram_fq6.safetensors");
+    let fq6_data_off = 512u64;
+    let fq6_scale_off = fq6_data_off + BIG_ROWS as u64 * 192;
+    let f2 = File::create(&fq6_path).unwrap();
+    f2.set_len(fq6_scale_off + BIG_ROWS as u64 * 2).unwrap();
+    let hi_streams: Vec<u8> = (0..192).map(|c| ((c * 41 + 17) % 251 + 1) as u8).collect();
+    f2.write_all_at(&hi_streams, fq6_data_off + HIGH_ROW * 192).unwrap();
+    f2.write_all_at(&0x0400u16.to_le_bytes(), fq6_scale_off + HIGH_ROW * 2).unwrap();
+    let mut parts2 = BTreeMap::new();
+    parts2.insert("streams".into(), SafetensorsTensorMetadata {
+        name: "layers.14.engram.embed.weight.streams".into(),
+        dtype: cuteafd_core::DType::Unknown("U32".into()),
+        shape: vec![BIG_ROWS, 48],
+        byte_offset: fq6_data_off,
+        byte_length: BIG_ROWS as u64 * 192,
+    });
+    parts2.insert("scale".into(), SafetensorsTensorMetadata {
+        name: "layers.14.engram.embed.weight.scales".into(),
+        dtype: cuteafd_core::DType::F16,
+        shape: vec![BIG_ROWS],
+        byte_offset: fq6_scale_off,
+        byte_length: BIG_ROWS as u64 * 2,
+    });
+    let rec2 = Record {
+        kind: Kind::PackedRow {
+            marker: FITQ2_FQ6_MARKER,
+            unit_bits: FITQ2_FQ6_UNIT_BITS,
+        },
+        shape: vec![BIG_ROWS, 256],
+        layer: 14,
+        role: "table".into(),
+        shard: "engram_fq6.safetensors".into(),
+        parts: parts2,
+    };
+    // SAFETY: immutable sparse file lives through the test.
+    let table2 = unsafe { MappedFitq2Table::open_record(dir.path(), "layers.14.engram.embed.weight", &rec2).unwrap() };
+    let mut bf16_fq6 = vec![0u8; 512];
+    table2.gather_bf16_into(&[HIGH_ROW], &mut bf16_fq6).unwrap();
+    let mut expected_fq6 = vec![0u8; 512];
+    decode_packedrow_fq6_row("ref", HIGH_ROW, FITQ2_FQ6_UNIT_BITS, &0x0400u16.to_le_bytes(), &hi_streams, &mut expected_fq6).unwrap();
+    assert_eq!(bf16_fq6, expected_fq6);
+    // Row 0 (zero scale) fails closed on gather.
+    assert!(table2.gather_bf16_into(&[0], &mut bf16_fq6).is_err());
 }

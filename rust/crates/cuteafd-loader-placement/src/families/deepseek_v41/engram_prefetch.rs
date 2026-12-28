@@ -12,11 +12,45 @@ pub use cuteafd_loader_io::formats::mapped_table::remote::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngramEncoding { Fp8, Nvfp4 }
+pub enum EngramEncoding {
+    Fp8,
+    Nvfp4,
+    Int8Row,
+    PackedRowFq6,
+}
 impl EngramEncoding {
-    pub fn weight_bytes(self) -> usize { match self { Self::Fp8 => 256, Self::Nvfp4 => 128 } }
-    pub fn scale_bytes(self) -> usize { match self { Self::Fp8 => 8, Self::Nvfp4 => 16 } }
+    pub fn weight_bytes(self) -> usize {
+        match self {
+            Self::Fp8 | Self::Int8Row => 256,
+            Self::Nvfp4 => 128,
+            Self::PackedRowFq6 => 192,
+        }
+    }
+    pub fn scale_bytes(self) -> usize {
+        match self {
+            Self::Fp8 => 8,
+            Self::Nvfp4 => 16,
+            Self::Int8Row | Self::PackedRowFq6 => 2,
+        }
+    }
     pub fn row_bytes(self) -> usize { self.weight_bytes() + self.scale_bytes() }
+    /// True when per-row scales exceed the 8-byte FP8 scale plane and are packed into the tail
+    /// of the 256-byte weight plane instead (NVFP4: 128 B weights + 16 B scales).
+    /// FP8 (256+8), Int8Row (256+2), and PackedRowFq6 (192+2) use the separate scale plane with
+    /// zero host staging or GPU scratch growth.
+    pub const fn scales_in_weight_plane(self) -> bool {
+        matches!(self, Self::Nvfp4)
+    }
+    /// Byte offset of the scale plane inside a `capacity`-token fixed Engram staging payload
+    /// (`capacity * (24 * (256 + 8) + 1)` bytes). Shared by pinned gather staging and borrowed
+    /// upload paths so plane offsets cannot drift.
+    pub const fn staging_scale_offset(self, capacity: usize) -> usize {
+        if self.scales_in_weight_plane() {
+            capacity * 24 * 128
+        } else {
+            capacity * 24 * 256
+        }
+    }
 }
 
 pub struct EngramTable {
@@ -305,6 +339,61 @@ impl EngramTable {
         ensure!(global_scale.is_finite() && global_scale > 0.0, "invalid NVFP4 engram global scale");
         Self::assemble(weights, Some(scales), EngramEncoding::Nvfp4, global_scale)
     }
+    /// Build a mapped FITQ 2.0 `int8row` Engram table (`256 B` U8 weights + `2 B` F16 scales,
+    /// `258 B/row`, zero eager scale/table loads).
+    pub fn new_int8row(weights: MappedTable, scales: MappedTable) -> Result<Self> {
+        ensure!(
+            weights.rows() == scales.rows()
+                && weights.row_bytes() == 256
+                && weights.format().dtype == cuteafd_core::DType::U8
+                && scales.row_bytes() == 2
+                && scales.format().dtype == cuteafd_core::DType::F16,
+            "FITQ 2.0 int8row engram requires paired 256-byte U8 rows and 2-byte F16 scales"
+        );
+        Self::assemble(weights, Some(scales), EngramEncoding::Int8Row, 1.0)
+    }
+    /// Build a mapped FITQ 2.0 `packedrow (fq6)` Engram table (`192 B` packed U32 streams mapped
+    /// as opaque U8 + `2 B` F16 scales, `194 B/row`, zero eager scale/table loads).
+    pub fn new_packedrow_fq6(streams: MappedTable, scales: MappedTable) -> Result<Self> {
+        ensure!(
+            streams.rows() == scales.rows()
+                && streams.row_bytes() == 192
+                && streams.format().dtype == cuteafd_core::DType::U8
+                && scales.row_bytes() == 2
+                && scales.format().dtype == cuteafd_core::DType::F16,
+            "FITQ 2.0 packedrow (fq6) engram requires paired 192-byte stream rows and 2-byte F16 scales"
+        );
+        Self::assemble(streams, Some(scales), EngramEncoding::PackedRowFq6, 1.0)
+    }
+    /// Map a FITQ 2.0 Engram table (`int8row` or `packedrow (fq6)`, width `256`) directly from a
+    /// validated manifest record with zero eager scale/table loads.
+    ///
+    /// # Safety
+    /// The underlying checkpoint shard file must remain immutable until this table is dropped.
+    pub unsafe fn from_fitq2_record(
+        snapshot: &std::path::Path,
+        name: &str,
+        record: &cuteafd_loader_io::formats::fitq2::Record,
+    ) -> Result<Self> {
+        // SAFETY: forwarded from this function's immutable-shard contract.
+        let mapped = unsafe { cuteafd_loader_io::MappedFitq2Table::open_record(snapshot, name, record)? };
+        ensure!(
+            mapped.cols() == 256,
+            "{name}: V4.1 FITQ 2.0 engram table requires width 256, found {}",
+            mapped.cols()
+        );
+        let (data, scales, encoding) = mapped.into_parts();
+        data.name_stats(format!("{name}.data"));
+        scales.name_stats(format!("{name}.scale"));
+        match encoding {
+            cuteafd_loader_io::Fitq2MappedTableEncoding::Int8Row { .. } => {
+                Self::new_int8row(data, scales)
+            }
+            cuteafd_loader_io::Fitq2MappedTableEncoding::PackedRowFq6 { .. } => {
+                Self::new_packedrow_fq6(data, scales)
+            }
+        }
+    }
     pub fn weights(&self) -> &MappedTable {
         &self.weights
     }
@@ -557,6 +646,100 @@ mod tests {
             table.spark_reader().expect("original reader preserved"),
             &matching_reader
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_engram_tables_map_official_384m_sparse_shards_with_zero_eager_reads() -> Result<()> {
+        use cuteafd_core::DType;
+        use cuteafd_loader_io::formats::fitq2::{
+            Kind, Record, FITQ2_FQ6_MARKER, FITQ2_FQ6_UNIT_BITS,
+        };
+        use cuteafd_loader_io::SafetensorsTensorMetadata;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::FileExt;
+
+        const ROWS: usize = 384_006_168;
+        const HIGH_ROW: u64 = 384_006_167;
+        let dir = tempfile::tempdir()?;
+
+        for (encoding, shard_name, data_field, data_dtype, data_shape, data_w, kind) in [
+            (
+                EngramEncoding::Int8Row,
+                "model-00064-of-00065.safetensors",
+                "u8",
+                DType::U8,
+                vec![ROWS, 256],
+                256usize,
+                Kind::Int8Row,
+            ),
+            (
+                EngramEncoding::PackedRowFq6,
+                "model-00053-of-00054.safetensors",
+                "streams",
+                DType::Unknown("U32".into()),
+                vec![ROWS, 48],
+                192usize,
+                Kind::PackedRow {
+                    marker: FITQ2_FQ6_MARKER,
+                    unit_bits: FITQ2_FQ6_UNIT_BITS,
+                },
+            ),
+        ] {
+            let path = dir.path().join(shard_name);
+            let data_off = 512u64;
+            let scale_off = data_off + ROWS as u64 * data_w as u64;
+            let file = std::fs::File::create(&path)?;
+            file.set_len(scale_off + ROWS as u64 * 2)?;
+            let row_data: Vec<u8> = (0..data_w).map(|i| ((i * 29 + 11) % 251 + 1) as u8).collect();
+            let row_scale = 0x3c00u16.to_le_bytes();
+            file.write_all_at(&row_data, data_off + HIGH_ROW * data_w as u64)?;
+            file.write_all_at(&row_scale, scale_off + HIGH_ROW * 2)?;
+
+            let mut parts = BTreeMap::new();
+            parts.insert(
+                data_field.into(),
+                SafetensorsTensorMetadata {
+                    name: format!("layers.1.engram.embed.weight.{data_field}"),
+                    dtype: data_dtype,
+                    shape: data_shape,
+                    byte_offset: data_off,
+                    byte_length: ROWS as u64 * data_w as u64,
+                },
+            );
+            parts.insert(
+                "scale".into(),
+                SafetensorsTensorMetadata {
+                    name: "layers.1.engram.embed.weight.scales".into(),
+                    dtype: DType::F16,
+                    shape: vec![ROWS],
+                    byte_offset: scale_off,
+                    byte_length: ROWS as u64 * 2,
+                },
+            );
+            let record = Record {
+                kind,
+                shape: vec![ROWS, 256],
+                layer: 1,
+                role: "table".into(),
+                shard: shard_name.into(),
+                parts,
+            };
+
+            // SAFETY: immutable sparse shard outlives the table in this test.
+            let table = unsafe {
+                EngramTable::from_fitq2_record(dir.path(), "layers.1.engram.embed.weight", &record)?
+            };
+            assert_eq!(table.encoding(), encoding);
+            assert_eq!(table.row_width(), data_w + 2);
+            assert!(!table.encoding().scales_in_weight_plane());
+            assert_eq!(table.encoding().staging_scale_offset(64), 64 * 24 * 256);
+
+            let mut packed = vec![0u8; data_w + 2];
+            table.pack_rows(&[HIGH_ROW], &mut packed)?;
+            assert_eq!(&packed[..data_w], row_data.as_slice());
+            assert_eq!(&packed[data_w..], row_scale.as_slice());
+        }
         Ok(())
     }
 }

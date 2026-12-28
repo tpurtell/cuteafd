@@ -511,6 +511,8 @@ mod tests {
                 let table = match encoding {
                     EngramEncoding::Fp8 => EngramTable::new(wt, st)?,
                     EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wt, st, 0.25)?,
+                    EngramEncoding::Int8Row => EngramTable::new_int8row(wt, st)?,
+                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wt, st)?,
                 };
                 sources.push(EngramLayerSource::from_engram_table(&table));
                 tables.push(table);

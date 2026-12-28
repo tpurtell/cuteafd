@@ -136,6 +136,110 @@ impl EngramRowSource {
         }
     }
 
+    /// Derives a paired Engram source from a validated FITQ 2.0 lookup-table record
+    /// (`int8row` `256+2=258 B` or `packedrow (fq6)` `192+2=194 B`).
+    pub fn from_fitq2_record(
+        snapshot: &Path,
+        name: &str,
+        record: &cuteafd_loader_io::formats::fitq2::Record,
+    ) -> Result<Self> {
+        let &[rows, cols] = record.shape.as_slice() else {
+            return Err(BuildError::Layout(format!(
+                "{name}: FITQ 2.0 Engram record requires 2-D shape"
+            )));
+        };
+        if rows == 0 || cols != 256 {
+            return Err(BuildError::Layout(format!(
+                "{name}: V4.1 FITQ 2.0 Engram requires positive rows and width 256, found [{rows}, {cols}]"
+            )));
+        }
+        let rows_u64 = rows as u64;
+        let shard_path = snapshot.join(&record.shard);
+        let scale = record
+            .parts
+            .get("scale")
+            .ok_or_else(|| BuildError::Layout(format!("{name}: missing FITQ 2.0 scale part")))?;
+        if scale.shape != [rows] || scale.byte_length != mul(rows_u64, 2)? {
+            return Err(BuildError::Layout(format!(
+                "{name}: invalid FITQ 2.0 scale shape or byte length"
+            )));
+        }
+        let (encoding, data) = match &record.kind {
+            cuteafd_loader_io::formats::fitq2::Kind::Int8Row => {
+                let u8_part = record
+                    .parts
+                    .get("u8")
+                    .ok_or_else(|| BuildError::Layout(format!("{name}: missing FITQ 2.0 int8row u8 part")))?;
+                if u8_part.shape != [rows, 256] || u8_part.byte_length != mul(rows_u64, 256)? {
+                    return Err(BuildError::Layout(format!(
+                        "{name}: invalid FITQ 2.0 int8row u8 shape or byte length"
+                    )));
+                }
+                (EngramEncoding::Int8Row, u8_part)
+            }
+            cuteafd_loader_io::formats::fitq2::Kind::PackedRow { marker, unit_bits } => {
+                if *marker != cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_MARKER
+                    || *unit_bits != cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_UNIT_BITS
+                {
+                    return Err(BuildError::Layout(format!(
+                        "{name}: unsupported FITQ 2.0 packedrow code/unit (marker={marker}, unit=0x{unit_bits:08x})"
+                    )));
+                }
+                let streams = record
+                    .parts
+                    .get("streams")
+                    .ok_or_else(|| BuildError::Layout(format!("{name}: missing FITQ 2.0 packedrow streams part")))?;
+                if streams.shape != [rows, 48] || streams.byte_length != mul(rows_u64, 192)? {
+                    return Err(BuildError::Layout(format!(
+                        "{name}: invalid FITQ 2.0 packedrow streams shape or byte length"
+                    )));
+                }
+                (EngramEncoding::PackedRowFq6, streams)
+            }
+            other => {
+                return Err(BuildError::Layout(format!(
+                    "{name}: unsupported FITQ 2.0 Engram record kind {other:?}"
+                )));
+            }
+        };
+        Ok(Self::Paired {
+            weight_bytes: encoding.weight_bytes(),
+            scale_bytes: encoding.scale_bytes(),
+            weights: vec![TablePart {
+                path: shard_path.clone(),
+                offset: data.byte_offset,
+                rows: rows_u64,
+            }],
+            scales: vec![TablePart {
+                path: shard_path,
+                offset: scale.byte_offset,
+                rows: rows_u64,
+            }],
+        })
+    }
+
+    /// Derives all Engram layer sources from a validated FITQ 2.0 manifest.
+    pub fn from_fitq2_manifest(
+        snapshot: &Path,
+        manifest: &cuteafd_loader_io::formats::fitq2::Manifest,
+        layer_ids: &[usize],
+    ) -> Result<Vec<Self>> {
+        if layer_ids.is_empty() {
+            return Err(invalid("checkpoint has no Engram layer IDs"));
+        }
+        layer_ids
+            .iter()
+            .map(|&layer| {
+                let name = format!("layers.{layer}.engram.embed.weight");
+                let record = manifest
+                    .records
+                    .get(&name)
+                    .ok_or_else(|| BuildError::Layout(format!("missing FITQ 2.0 Engram record {name}")))?;
+                Self::from_fitq2_record(snapshot, &name, record)
+            })
+            .collect()
+    }
+
     /// Derives all Engram layer sources from an [`OfficialV41Catalog`] (supports pre-interleaved
     /// `strided_*` FP8, OG paired FP8, and OG paired NVFP4).
     pub fn from_v41_catalog(catalog: &OfficialV41Catalog) -> Result<Vec<Self>> {
@@ -1533,18 +1637,38 @@ mod tests {
         // across 2 layers and 4 Spark ranks.
         let layer_cols: [&[u64]; 2] = [&[1, 31, 32, 33, 70], &[2, 17, 64, 65, 130]];
 
-        for (encoding, row_bytes, w_dtype, s_dtype) in [
+        for (encoding, row_bytes, w_dtype, w_width, s_dtype, s_width) in [
             (
                 EngramEncoding::Fp8,
                 ENGRAM_FP8_ROW_BYTES,
                 DType::F8E4M3,
+                256usize,
                 DType::F8E8M0,
+                8usize,
             ),
             (
                 EngramEncoding::Nvfp4,
                 ENGRAM_NVFP4_ROW_BYTES,
                 DType::U8,
+                128usize,
                 DType::F8E4M3,
+                16usize,
+            ),
+            (
+                EngramEncoding::Int8Row,
+                EngramEncoding::Int8Row.row_bytes(),
+                DType::U8,
+                256usize,
+                DType::F16,
+                1usize,
+            ),
+            (
+                EngramEncoding::PackedRowFq6,
+                EngramEncoding::PackedRowFq6.row_bytes(),
+                DType::U8,
+                192usize,
+                DType::F16,
+                1usize,
             ),
         ] {
             let map = EngramColumnMap::from_layer_columns(&layer_cols, row_bytes, 4).unwrap();
@@ -1623,16 +1747,18 @@ mod tests {
 
                 // SAFETY: immutable temp files outlive the MappedTables in this test.
                 let wt = unsafe {
-                    MappedTable::open(&w_parts, RowFormat::of(w_dtype.clone(), w_bytes).unwrap())
+                    MappedTable::open(&w_parts, RowFormat::of(w_dtype.clone(), w_width).unwrap())
                         .unwrap()
                 };
                 let st = unsafe {
-                    MappedTable::open(&s_parts, RowFormat::of(s_dtype.clone(), s_bytes).unwrap())
+                    MappedTable::open(&s_parts, RowFormat::of(s_dtype.clone(), s_width).unwrap())
                         .unwrap()
                 };
                 let table = match encoding {
                     EngramEncoding::Fp8 => EngramTable::new(wt, st).unwrap(),
                     EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wt, st, 0.25).unwrap(),
+                    EngramEncoding::Int8Row => EngramTable::new_int8row(wt, st).unwrap(),
+                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wt, st).unwrap(),
                 };
                 sources.push(EngramLayerSource::from_engram_table(&table));
                 tables.push(table);

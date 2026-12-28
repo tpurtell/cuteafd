@@ -110,6 +110,13 @@ pub trait LookaheadTable: Send + Sync + 'static {
     /// [`Placement::Remote`] tables bypass the running call (`Placement::Spark`
     /// runs full look-ahead, RFC #425 R2 §4c).
     fn placement(&self) -> super::placement::Placement;
+    /// Validate a completed row (either `[weight, scale]` slices for local reads or
+    /// `[packed_row, &[]]` for direct-to-cache Spark DMA landings) BEFORE publishing it into
+    /// [`RowCache`]. Returning an error leaves the slot unpublished (`State::Failed` on drop)
+    /// so corrupt rows can never enter `RowCache`.
+    fn validate_before_publish(&self, _parts: [&[u8]; 2]) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A read in flight.
@@ -226,7 +233,15 @@ impl DecodeSlot {
                     match read.poll() {
                         Ok(true) => {
                             let read = piece.reads[index].take().expect("landed");
-                            if publish(&mut piece.pins[index], read, table.as_ref(), true).is_ok() { progressed = true; }
+                            match publish(&mut piece.pins[index], read, table.as_ref(), true) {
+                                Ok(_) => progressed = true,
+                                Err(error) => tracing::warn!(
+                                    lane,
+                                    table = index,
+                                    %error,
+                                    "token-table decode look-ahead row failed pre-publish validation; rows stay unpublished"
+                                ),
+                            }
                         }
                         Ok(false) => {}
                         Err(error) => {
@@ -763,8 +778,14 @@ fn poll(plan: &mut Plan, tables: &[Arc<dyn LookaheadTable>]) -> Result<bool> {
 
 fn publish(pins: &mut Pins, (read, slots): Read, table: &dyn LookaheadTable, piece: bool) -> Result<u64> {
     let rows = if read.landed_in_cache() {
+        for &slot in &slots {
+            table.validate_before_publish([pins.row(slot), &[]])?;
+        }
         pins.publish_landed(&slots)?
     } else {
+        for i in 0..slots.len() {
+            table.validate_before_publish(read.row(i))?;
+        }
         pins.publish_all(slots.iter().enumerate().map(|(i, &slot)| (slot, read.row(i))))?
     };
     table.stats().record_lookahead(rows, piece);

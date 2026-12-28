@@ -200,6 +200,7 @@ pub fn components<'a>(
                 format!("FITQ {}", code_name(*marker))
             }
             Kind::Int8Row => "int8row".into(),
+            Kind::PackedRow { marker, .. } => format!("packedrow ({})", code_name(*marker)),
             Kind::Unused => {
                 plan.status = Status::Unused;
                 "FITQ (not used)".into()
@@ -577,7 +578,11 @@ fn inventory(
             _ if mtp(name, count) => &mut inventory.inactive_bytes,
             Kind::Exact => &mut inventory.exact_bytes,
             Kind::Linear { .. } if routed(name) => &mut inventory.routed_bytes,
-            Kind::Linear { .. } | Kind::InputRotated { .. } | Kind::Decoded { .. } | Kind::Int8Row => &mut inventory.dense_bytes,
+            Kind::Linear { .. }
+            | Kind::InputRotated { .. }
+            | Kind::Decoded { .. }
+            | Kind::Int8Row
+            | Kind::PackedRow { .. } => &mut inventory.dense_bytes,
             Kind::Unused => &mut inventory.inactive_bytes,
         };
         for part in r.parts.values() {

@@ -29,7 +29,7 @@ pub struct EngramBatchStaging {
 enum EngramPreparedRead {
     Local {
         read: RowRead,
-        targets: Vec<(Option<u32>, usize)>,
+        targets: Vec<(u64, Option<u32>, usize)>,
         /// When true, this local read is an immediate failover from a failed Spark start_read:
         /// copy rows directly to staging and leave unpublished cache slots to `Pins::drop`
         /// (never touching any slot that may remain DMA-quarantined).
@@ -37,10 +37,10 @@ enum EngramPreparedRead {
     },
     Spark {
         read: Box<dyn SparkEngramRead>,
-        /// `(cache_slot, staging_slot)` for rows landing directly into `RowCache` under `DmaHold`.
-        cached_targets: Vec<(u32, usize)>,
-        /// `staging_slot` for each uncached row landing in the per-lane registered scratch buffer.
-        uncached_targets: Vec<usize>,
+        /// `(row_id, cache_slot, staging_slot)` for rows landing directly into `RowCache` under `DmaHold`.
+        cached_targets: Vec<(u64, u32, usize)>,
+        /// `(row_id, staging_slot)` for each uncached row landing in the per-lane registered scratch buffer.
+        uncached_targets: Vec<(u64, usize)>,
         /// Complete `(row_id, staging_slot)` list so a mid-burst Spark failure can re-read every
         /// miss cleanly from the local `MappedTable` with zero corrupt bytes (RFC #425 R2 §3, §4c).
         failover_rows: Vec<(u64, usize)>,
@@ -60,12 +60,35 @@ pub struct PreparedEngram {
     priority: ReadPriority,
     encoding: EngramEncoding, global_scale: f32,
 }
-/// Copy one cached row (weight bytes then scale bytes) into its canonical slot.
-fn place(weights: &mut [u8], scales: &mut [u8], scale_base: usize, encoding: EngramEncoding, slot: usize, row: &[u8]) {
+/// Validate a FITQ 2.0 table row's F16 scale on gather (never eagerly scanning all 768M scales at load).
+#[inline]
+fn check_gathered_scale(encoding: EngramEncoding, row_id: u64, scale_bytes: &[u8]) -> Result<()> {
+    if matches!(encoding, EngramEncoding::Int8Row | EngramEncoding::PackedRowFq6) {
+        cuteafd_loader_io::formats::fitq2::validate_fitq2_table_f16_scale("engram", row_id, scale_bytes)?;
+    }
+    Ok(())
+}
+
+/// Copy one cached row (weight bytes then scale bytes) into its canonical slot, validating
+/// FITQ 2.0 F16 row scales on gather.
+fn place(
+    weights: &mut [u8],
+    scales: &mut [u8],
+    scale_base: usize,
+    encoding: EngramEncoding,
+    slot: usize,
+    row_id: u64,
+    row: &[u8],
+) -> Result<()> {
     let (w, s) = (encoding.weight_bytes(), encoding.scale_bytes());
+    check_gathered_scale(encoding, row_id, &row[w..w + s])?;
     weights[slot * w..(slot + 1) * w].copy_from_slice(&row[..w]);
-    if encoding == EngramEncoding::Fp8 { scales[slot * s..(slot + 1) * s].copy_from_slice(&row[w..w + s]); }
-    else { weights[scale_base + slot * s..scale_base + (slot + 1) * s].copy_from_slice(&row[w..w + s]); }
+    if encoding.scales_in_weight_plane() {
+        weights[scale_base + slot * s..scale_base + (slot + 1) * s].copy_from_slice(&row[w..w + s]);
+    } else {
+        scales[slot * s..(slot + 1) * s].copy_from_slice(&row[w..w + s]);
+    }
+    Ok(())
 }
 
 /// Token-major native rows: 24 embeddings of width 256 per token.
@@ -188,12 +211,13 @@ impl EngramBatchStaging {
         let payload = self.payload.bytes_mut();
         let (weights, rest) = payload.split_at_mut(capacity * 24 * 256);
         let (scales, text_mask) = rest.split_at_mut(capacity * 24 * 8);
-        // FP4's packed weights and scales fit in the original FP8 weight arena.
+        // NVFP4's packed weights (128 B) and scales (16 B) share the 256 B weight arena;
+        // FP8 (256+8), Int8Row (256+2), and PackedRowFq6 (192+2) use the separate scale plane.
         // Keep the FP8 allocation/budget unchanged and never expand mapped rows.
-        let scale_base = capacity * 24 * 128;
+        let scale_base = encoding.staging_scale_offset(capacity);
         // Distinct rows in token order (staging writes stay sequential); every
         // text slot is written by its row or its duplicate copy, so only image
-        // rows take the defaults (zero embeddings, unit scales).
+        // rows take the defaults (masked out by `text_mask == 0`).
         self.first.clear();
         self.dups.clear();
         let mut addresses = Vec::with_capacity(rows * 24);
@@ -218,11 +242,32 @@ impl EngramBatchStaging {
                     }
                 } else {
                     let span = token * 24..(token + 1) * 24;
-                    weights[span.start * weight_bytes..span.end * weight_bytes].fill(0);
-                    if encoding == EngramEncoding::Fp8 {
-                        scales[span.start * scale_bytes..span.end * scale_bytes].fill(127);
-                    } else {
-                        weights[scale_base + span.start * scale_bytes..scale_base + span.end * scale_bytes].fill(0x38);
+                    match encoding {
+                        EngramEncoding::Fp8 => {
+                            weights[span.start * weight_bytes..span.end * weight_bytes].fill(0);
+                            scales[span.start * scale_bytes..span.end * scale_bytes].fill(127);
+                        }
+                        EngramEncoding::Nvfp4 => {
+                            weights[span.start * weight_bytes..span.end * weight_bytes].fill(0);
+                            weights[scale_base + span.start * scale_bytes..scale_base + span.end * scale_bytes]
+                                .fill(0x38);
+                        }
+                        EngramEncoding::Int8Row => {
+                            // u8 = 128 (zero-point) with scale = 1.0 F16 (0x3c00) decodes to literal BF16 +0.0.
+                            weights[span.start * weight_bytes..span.end * weight_bytes].fill(128);
+                            for dst in scales[span.start * scale_bytes..span.end * scale_bytes].chunks_exact_mut(2) {
+                                dst.copy_from_slice(&0x3c00u16.to_le_bytes());
+                            }
+                        }
+                        EngramEncoding::PackedRowFq6 => {
+                            // No 256-dim fq6 stream encodes all 256 entries to exact q = 120; fill finite
+                            // neutral bytes + 1.0 F16 scale (0x3c00) and require dequantizers to emit
+                            // literal BF16 +0.0 (0x0000) whenever `text_mask[token] == 0`.
+                            weights[span.start * weight_bytes..span.end * weight_bytes].fill(0);
+                            for dst in scales[span.start * scale_bytes..span.end * scale_bytes].chunks_exact_mut(2) {
+                                dst.copy_from_slice(&0x3c00u16.to_le_bytes());
+                            }
+                        }
                     }
                 }
                 token += 1;
@@ -234,7 +279,7 @@ impl EngramBatchStaging {
         let mut misses = Vec::new();
         for ((lookup, &address), &slot) in lookups.iter().zip(&addresses).zip(&slots) {
             match *lookup {
-                Lookup::Ready(cached) => place(weights, scales, scale_base, encoding, slot, pins.row(cached)),
+                Lookup::Ready(cached) => place(weights, scales, scale_base, encoding, slot, address, pins.row(cached))?,
                 // Prefill and decode both join a row another reader is filling
                 // rather than read it again (its pages are already in flight).
                 Lookup::Wait(cached) => pending.push((cached, slot, address)),
@@ -258,11 +303,11 @@ impl EngramBatchStaging {
                     Some(c) => {
                         cached_ids.push(address);
                         cached_slots.push(c);
-                        cached_targets.push((c, staging_slot));
+                        cached_targets.push((address, c, staging_slot));
                     }
                     None => {
                         uncached_ids.push(address);
-                        uncached_targets.push(staging_slot);
+                        uncached_targets.push((address, staging_slot));
                     }
                 }
             }
@@ -288,7 +333,7 @@ impl EngramBatchStaging {
                     let ids: Vec<u64> = misses.iter().map(|m| m.0).collect();
                     Some(EngramPreparedRead::Local {
                         read: table.start_local_read(&ids, priority, GatherMode::default())?,
-                        targets: misses.into_iter().map(|(_, cached, slot)| (cached, slot)).collect(),
+                        targets: misses,
                         skip_publish: true,
                     })
                 }
@@ -297,7 +342,7 @@ impl EngramBatchStaging {
             let ids: Vec<u64> = misses.iter().map(|m| m.0).collect();
             Some(EngramPreparedRead::Local {
                 read: table.start_local_read(&ids, priority, GatherMode::default())?,
-                targets: misses.into_iter().map(|(_, cached, slot)| (cached, slot)).collect(),
+                targets: misses,
                 skip_publish: false,
             })
         };
@@ -309,7 +354,7 @@ impl EngramBatchStaging {
     pub fn finish(&mut self, table: &EngramTable, prepared: PreparedEngram) -> Result<()> {
         let PreparedEngram { mut pins, pending, read, rows, layer, priority, encoding, global_scale } = prepared;
         let (weight_bytes, scale_bytes) = (encoding.weight_bytes(), encoding.scale_bytes());
-        let scale_base = self.capacity * 24 * 128;
+        let scale_base = encoding.staging_scale_offset(self.capacity);
         let (weights, rest) = self.payload.bytes_mut().split_at_mut(self.capacity * 24 * 256);
         let (scales, _) = rest.split_at_mut(self.capacity * 24 * 8);
         let (mut fallback, mut device) = (0, 0);
@@ -319,28 +364,44 @@ impl EngramBatchStaging {
                     read.finish(table)?;
                     fallback = targets.len();
                     device = read.misses();
+                    // Validate FITQ 2.0 F16 scales BEFORE publishing into RowCache so corrupt
+                    // rows can never poison subsequent cache hits.
+                    for (i, &(row_id, _, _)) in targets.iter().enumerate() {
+                        let [_, s] = read.row(i);
+                        check_gathered_scale(encoding, row_id, s)?;
+                    }
                     let mut row = [0u8; 280];
                     if !skip_publish {
-                        pins.publish_all(targets.iter().enumerate().filter_map(|(i, (cached, _))| cached.map(|c| (c, read.row(i)))))?;
+                        pins.publish_all(targets.iter().enumerate().filter_map(|(i, &(_, cached, _))| cached.map(|c| (c, read.row(i)))))?;
                     }
-                    for (i, &(_, slot)) in targets.iter().enumerate() {
+                    for (i, &(row_id, _, slot)) in targets.iter().enumerate() {
                         let [w, s] = read.row(i);
                         row[..w.len()].copy_from_slice(w);
                         row[w.len()..w.len() + s.len()].copy_from_slice(s);
-                        place(weights, scales, scale_base, encoding, slot, &row[..w.len() + s.len()]);
+                        place(weights, scales, scale_base, encoding, slot, row_id, &row[..w.len() + s.len()])?;
                     }
                 }
                 EngramPreparedRead::Spark { mut read, cached_targets, uncached_targets, failover_rows } => {
                     match read.finish() {
                         Ok(()) => {
                             fallback = cached_targets.len() + uncached_targets.len();
-                            let cache_slots: Vec<u32> = cached_targets.iter().map(|&(c, _)| c).collect();
-                            pins.publish_landed(&cache_slots)?;
-                            for &(cached, staging_slot) in &cached_targets {
-                                place(weights, scales, scale_base, encoding, staging_slot, pins.row(cached));
+                            // Validate FITQ 2.0 F16 scales BEFORE publishing landed Spark DMA slots
+                            // into RowCache so corrupt rows can never poison subsequent cache hits.
+                            for &(row_id, cached, _) in &cached_targets {
+                                let landed = pins.row(cached);
+                                check_gathered_scale(encoding, row_id, &landed[weight_bytes..weight_bytes + scale_bytes])?;
                             }
-                            for (u_idx, &staging_slot) in uncached_targets.iter().enumerate() {
-                                place(weights, scales, scale_base, encoding, staging_slot, read.uncached_row(u_idx));
+                            for (u_idx, &(row_id, _)) in uncached_targets.iter().enumerate() {
+                                let landed = read.uncached_row(u_idx);
+                                check_gathered_scale(encoding, row_id, &landed[weight_bytes..weight_bytes + scale_bytes])?;
+                            }
+                            let cache_slots: Vec<u32> = cached_targets.iter().map(|&(_, c, _)| c).collect();
+                            pins.publish_landed(&cache_slots)?;
+                            for &(row_id, cached, staging_slot) in &cached_targets {
+                                place(weights, scales, scale_base, encoding, staging_slot, row_id, pins.row(cached))?;
+                            }
+                            for (u_idx, &(row_id, staging_slot)) in uncached_targets.iter().enumerate() {
+                                place(weights, scales, scale_base, encoding, staging_slot, row_id, read.uncached_row(u_idx))?;
                             }
                         }
                         Err(err) => {
@@ -359,11 +420,11 @@ impl EngramBatchStaging {
                             fallback = failover_rows.len();
                             device = local.misses();
                             let mut row = [0u8; 280];
-                            for (i, &(_, staging_slot)) in failover_rows.iter().enumerate() {
+                            for (i, &(row_id, staging_slot)) in failover_rows.iter().enumerate() {
                                 let [w, s] = local.row(i);
                                 row[..w.len()].copy_from_slice(w);
                                 row[w.len()..w.len() + s.len()].copy_from_slice(s);
-                                place(weights, scales, scale_base, encoding, staging_slot, &row[..w.len() + s.len()]);
+                                place(weights, scales, scale_base, encoding, staging_slot, row_id, &row[..w.len() + s.len()])?;
                             }
                         }
                     }
@@ -372,7 +433,7 @@ impl EngramBatchStaging {
         }
         let mut failed = Vec::new();
         for &(cached, slot, address) in &pending {
-            if pins.wait(cached) { place(weights, scales, scale_base, encoding, slot, pins.row(cached)); }
+            if pins.wait(cached) { place(weights, scales, scale_base, encoding, slot, address, pins.row(cached))?; }
             else { failed.push((slot, address)); }
         }
         if !failed.is_empty() {
@@ -382,11 +443,11 @@ impl EngramBatchStaging {
             let mut read = table.start_local_read(&ids, priority, GatherMode::default())?;
             read.finish(table)?;
             let mut row = [0u8; 280];
-            for (i, &(slot, _)) in failed.iter().enumerate() {
+            for (i, &(slot, row_id)) in failed.iter().enumerate() {
                 let [w, s] = read.row(i);
                 row[..w.len()].copy_from_slice(w);
                 row[w.len()..w.len() + s.len()].copy_from_slice(s);
-                place(weights, scales, scale_base, encoding, slot, &row[..w.len() + s.len()]);
+                place(weights, scales, scale_base, encoding, slot, row_id, &row[..w.len() + s.len()])?;
             }
             fallback += failed.len();
             device += read.misses();
@@ -406,11 +467,11 @@ impl EngramBatchStaging {
         drop(pins);
         for &(source, slot) in &self.dups {
             weights.copy_within(source * weight_bytes..(source + 1) * weight_bytes, slot * weight_bytes);
-            if encoding == EngramEncoding::Fp8 {
-                scales.copy_within(source * scale_bytes..(source + 1) * scale_bytes, slot * scale_bytes);
-            } else {
+            if encoding.scales_in_weight_plane() {
                 weights.copy_within(scale_base + source * scale_bytes..scale_base + (source + 1) * scale_bytes,
                     scale_base + slot * scale_bytes);
+            } else {
+                scales.copy_within(source * scale_bytes..(source + 1) * scale_bytes, slot * scale_bytes);
             }
         }
         self.ready = Some((rows, layer, encoding, global_scale));
@@ -418,14 +479,17 @@ impl EngramBatchStaging {
     }
     pub fn view(&self) -> Result<EngramGatherView<'_>> {
         let (rows, layer_index, encoding, global_scale) = self.ready.context("engram staging is not complete")?;
-        let scale_base = self.capacity * 24 * 128;
+        let scale_base = encoding.staging_scale_offset(self.capacity);
         let (weights, rest) = self.payload.bytes().split_at(self.capacity * 24 * 256);
         let (scales, text_mask) = rest.split_at(self.capacity * 24 * 8);
         Ok(EngramGatherView {
             encoding, global_scale,
             weights: &weights[..rows * 24 * encoding.weight_bytes()],
-            scales: if encoding == EngramEncoding::Fp8 { &scales[..rows * 24 * 8] }
-                else { &weights[scale_base..scale_base + rows * 24 * 16] },
+            scales: if encoding.scales_in_weight_plane() {
+                &weights[scale_base..scale_base + rows * 24 * encoding.scale_bytes()]
+            } else {
+                &scales[..rows * 24 * encoding.scale_bytes()]
+            },
             text_mask: &text_mask[..rows],
             rows,
             layer_index,
@@ -597,6 +661,7 @@ mod tests {
             let table = match encoding {
                 EngramEncoding::Fp8 => EngramTable::new(map(&weights, wb)?, map(&scales, sb)?)?,
                 EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(map(&weights, wb)?, map(&scales, sb)?, 0.125)?,
+                EngramEncoding::Int8Row | EngramEncoding::PackedRowFq6 => unreachable!("tested separately"),
             };
             for copies in [2,1,2] {
                 let batches = vec![&batch; copies];
@@ -888,6 +953,179 @@ mod tests {
         }
         time_groups("warm")?;
         println!("clock read: {clock_ns:.1} ns ({:.1} ns per row at groups of 8)", clock_ns / 8.0);
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_int8row_and_packedrow_fq6_staging_handles_mixed_images_text_duplicates_and_bad_scales() -> Result<()> {
+        use cuteafd_core::DType;
+        use cuteafd_loader_io::formats::fitq2::{
+            decode_int8row_row, decode_packedrow_fq6_row, FITQ2_FQ6_UNIT_BITS,
+        };
+        use cuteafd_loader_io::{MappedTable, RowFormat};
+        use std::os::unix::fs::FileExt;
+
+        let history = cuteafd_core::EngramHistory::new(0)?;
+        // Mix image tokens (None), distinct text tokens, and repeated text tokens (duplicate row hits).
+        let tokens = [None, Some(10), Some(20), None, Some(10), Some(20), Some(30), None];
+        let batch = history.prepare(0, &tokens, tokens.len())?;
+        let text_addrs: Vec<u64> = batch
+            .hashes()
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| batch.is_image(i) == Some(false))
+            .flat_map(|(_, h)| h[0].iter().copied())
+            .collect();
+        assert!(!text_addrs.is_empty());
+
+        for encoding in [EngramEncoding::Int8Row, EngramEncoding::PackedRowFq6] {
+            let w_bytes = encoding.weight_bytes();
+            let s_bytes = encoding.scale_bytes();
+            assert!(!encoding.scales_in_weight_plane());
+            assert_eq!(encoding.staging_scale_offset(16), 16 * 24 * 256);
+
+            let data_file = tempfile::NamedTempFile::new()?;
+            let scale_file = tempfile::NamedTempFile::new()?;
+            data_file.as_file().set_len(ENGRAM_ROWS[0] * w_bytes as u64)?;
+            scale_file.as_file().set_len(ENGRAM_ROWS[0] * s_bytes as u64)?;
+
+            let valid_scales = [0x3c00u16, 0x0400, 0x0080, 0x4200, 0x3555];
+            for &addr in &text_addrs {
+                let payload: Vec<u8> = (0..w_bytes)
+                    .map(|b| (((addr as usize * 31 + b * 17 + 5) % 251) + 1) as u8)
+                    .collect();
+                let scale_bits = valid_scales[(addr as usize) % valid_scales.len()];
+                data_file
+                    .as_file()
+                    .write_all_at(&payload, addr * w_bytes as u64)?;
+                scale_file
+                    .as_file()
+                    .write_all_at(&scale_bits.to_le_bytes(), addr * 2)?;
+            }
+
+            // SAFETY: immutable sparse temp files outlive the table.
+            let wm = unsafe {
+                MappedTable::single(
+                    data_file.path(),
+                    0,
+                    ENGRAM_ROWS[0],
+                    RowFormat::of(DType::U8, w_bytes)?,
+                )?
+            };
+            // SAFETY: immutable sparse temp files outlive the table.
+            let sm = unsafe {
+                MappedTable::single(
+                    scale_file.path(),
+                    0,
+                    ENGRAM_ROWS[0],
+                    RowFormat::of(DType::F16, 1)?,
+                )?
+            };
+            let table = match encoding {
+                EngramEncoding::Int8Row => EngramTable::new_int8row(wm, sm)?,
+                EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm)?,
+                _ => unreachable!(),
+            };
+
+            let mut staging = EngramBatchStaging::new(16)?;
+            // Gather twice to test both cold-miss local fill and warm RowCache hit paths.
+            for pass in 0..2 {
+                let view = staging.gather(&table, &[&batch], 0)?;
+                assert_eq!(view.encoding, encoding);
+                assert_eq!(view.rows, tokens.len());
+                assert_eq!(view.weights.len(), tokens.len() * 24 * w_bytes);
+                assert_eq!(view.scales.len(), tokens.len() * 24 * s_bytes);
+                assert_eq!(view.text_mask.len(), tokens.len());
+
+                // Verify masked image rows emit literal BF16 +0.0 (0x0000) and text rows match
+                // direct per-row decoding bit-for-bit (including duplicated token rows).
+                for tok in 0..tokens.len() {
+                    let is_text = tokens[tok].is_some();
+                    assert_eq!(view.text_mask[tok], u8::from(is_text), "{encoding:?} pass {pass} tok {tok}");
+                    for head in 0..24 {
+                        let slot = tok * 24 + head;
+                        let w_slice = &view.weights[slot * w_bytes..(slot + 1) * w_bytes];
+                        let s_slice = &view.scales[slot * s_bytes..(slot + 1) * s_bytes];
+                        if !is_text {
+                            // Image rows must never carry zero/invalid scales; int8row decodes directly
+                            // to literal BF16 +0.0, and mask-aware fq6 emits literal BF16 +0.0.
+                            assert_eq!(s_slice, &0x3c00u16.to_le_bytes());
+                            let mut bf16 = vec![0xFFu8; 512];
+                            match encoding {
+                                EngramEncoding::Int8Row => {
+                                    assert!(w_slice.iter().all(|&b| b == 128));
+                                    decode_int8row_row("img", slot as u64, s_slice, w_slice, &mut bf16)?;
+                                }
+                                EngramEncoding::PackedRowFq6 => {
+                                    // Mask-aware contract: text_mask[tok] == 0 => literal BF16 +0.0.
+                                    if view.text_mask[tok] == 0 {
+                                        bf16.fill(0);
+                                    } else {
+                                        decode_packedrow_fq6_row(
+                                            "img",
+                                            slot as u64,
+                                            FITQ2_FQ6_UNIT_BITS,
+                                            s_slice,
+                                            w_slice,
+                                            &mut bf16,
+                                        )?;
+                                    }
+                                }
+                                _ => unreachable!(),
+                            }
+                            assert!(
+                                bf16.iter().all(|&b| b == 0),
+                                "{encoding:?} masked image row must be literal BF16 +0.0"
+                            );
+                        } else {
+                            let addr = batch.hashes()[tok][0][head];
+                            let expected_w: Vec<u8> = (0..w_bytes)
+                                .map(|b| (((addr as usize * 31 + b * 17 + 5) % 251) + 1) as u8)
+                                .collect();
+                            let expected_s =
+                                valid_scales[(addr as usize) % valid_scales.len()].to_le_bytes();
+                            assert_eq!(w_slice, expected_w.as_slice(), "{encoding:?} pass {pass} tok {tok} head {head}");
+                            assert_eq!(s_slice, expected_s.as_slice(), "{encoding:?} pass {pass} tok {tok} head {head}");
+                        }
+                    }
+                }
+            }
+
+            // Duplicate token check: tokens[1] and tokens[4] are both Some(10) after image/text breaks;
+            // verify identical hash addresses produced bit-identical staged rows.
+            let h1 = batch.hashes()[1][0];
+            let h4 = batch.hashes()[4][0];
+            let view = staging.view()?;
+            for head in 0..24 {
+                if h1[head] == h4[head] {
+                    let s1 = 24 + head;
+                    let s4 = 4 * 24 + head;
+                    assert_eq!(
+                        &view.weights[s1 * w_bytes..(s1 + 1) * w_bytes],
+                        &view.weights[s4 * w_bytes..(s4 + 1) * w_bytes]
+                    );
+                    assert_eq!(
+                        &view.scales[s1 * s_bytes..(s1 + 1) * s_bytes],
+                        &view.scales[s4 * s_bytes..(s4 + 1) * s_bytes]
+                    );
+                }
+            }
+
+            // On-gather bad F16 scale rejection: untouched rows in the sparse file have scale 0x0000;
+            // gathering a brand-new token with unpopulated hashes must fail closed AND leave view invalid.
+            let bad_batch = history.prepare(0, &[Some(999)], 1)?;
+            let err = staging
+                .gather(&table, &[&bad_batch], 0)
+                .err()
+                .expect("bad F16 scale must fail gather");
+            assert!(
+                err.to_string().contains("invalid FITQ 2.0 table F16 scale 0x0000"),
+                "{encoding:?}: {err:#}"
+            );
+            assert!(staging.view().is_err(), "failed gather must invalidate staging view");
+            // Repeating the same bad gather must still fail (never published into RowCache).
+            assert!(staging.gather(&table, &[&bad_batch], 0).is_err());
+        }
         Ok(())
     }
 }
