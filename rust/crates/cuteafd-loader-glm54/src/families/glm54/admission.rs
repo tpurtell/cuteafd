@@ -280,7 +280,7 @@ pub fn admit_with_boundary(
         memory_layout::Category,
     };
     use cuteafd_loader_placement::{
-        formats::fitq2::{rank_arena_layout, ExpertTileOrder, Fitq2RoutedAbi, RoutedLayerStaging},
+        formats::fitq2::{rank_arena_layout, ExpertTileOrder, RoutedLayerStaging},
         placement::{
             expert_cache::{
                 extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
@@ -311,10 +311,7 @@ pub fn admit_with_boundary(
         inputs.sparks > 0,
         "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (2 or 4 Sparks)"
     );
-    ensure!(
-        launch.bank.routed.abi() == Fitq2RoutedAbi::Slots,
-        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires a FITQ 2.0 slot-ABI checkpoint"
-    );
+    // GLM-5.4 `bank.routed` is unconditionally `SlotPrograms` (slot-ABI).
     if online_mode {
         ensure!(
             launch.bank.tile_order == ExpertTileOrder::InputMajor,

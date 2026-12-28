@@ -33,7 +33,7 @@ use cuteafd_loader_glm54::families::glm54::{routed, window::PAGE_ROWS};
 use cuteafd_loader_placement::{
     formats::fitq2::{
         plan_partial_routed_layer_staging, plan_routed_layer_staging_abi, ExpertTileOrder,
-        Fitq2RoutedAbi, Fitq2RoutedPrograms,
+        Fitq2RoutedAbi,
     },
     V41Exl3Layer,
 };
@@ -886,9 +886,7 @@ fn sparknest_push_group_prices_glm54_partial_and_online_expert_cache() -> Result
             XattrFlags::empty(),
         )?;
         let bank = &planned.launch.bank;
-        let Fitq2RoutedPrograms::Slots(slots) = bank.routed else {
-            unreachable!()
-        };
+        let slots = bank.routed;
         write_slot_programs(
             &bank.card_dir(),
             routed::GEOMETRY,
