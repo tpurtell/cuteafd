@@ -178,7 +178,11 @@ fn exl3_config(config: &serde_json::Value, companion: Option<&Companion>) -> Res
 /// [`with_engram_source`]).
 pub fn open_v41_catalog(snapshot: &Path, engram: Option<&Path>) -> Result<OfficialV41Catalog> {
     let view = with_engram_source(CheckpointView::select(snapshot, CoreView::Original)?, engram)?;
-    if !is_v41_exl3(&view.config()?) { return read_official_v41_role_catalog(snapshot, "full catalog", |_| true); }
+    if !is_v41_exl3(&view.config()?) {
+        let mut catalog = read_official_v41_role_catalog(snapshot, "full catalog", |_| true)?;
+        catalog.set_selected_source(view);
+        return Ok(catalog);
+    }
     read_v41_exl3_catalog(&Checkpoint::open_view_for_role(&view, "full catalog", |_| true)?)
 }
 
@@ -429,6 +433,20 @@ mod tests {
             assert_eq!(spark.exl3().unwrap().decoder_tiers(), tiers);
             assert!(read_official_v41_engram_catalog(&snapshot).unwrap_err().to_string().contains("ENGRAM_PLACEMENT=spark"));
         }
+    }
+
+    #[test]
+    fn open_v41_catalog_retains_selected_view_for_non_exl3_checkpoint() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        crate::plan::testing::write_v41_snapshot(dir.path());
+        let catalog = open_v41_catalog(dir.path(), None)?;
+        let view = catalog
+            .selected_view()
+            .context("non-EXL3 open_v41_catalog must retain selected CheckpointView")?;
+        assert_eq!(view.snapshot(), dir.path());
+        assert!(view.companion().is_none());
+        assert_eq!(catalog.engram_row_bytes()?, 264);
+        Ok(())
     }
 
     #[test]
