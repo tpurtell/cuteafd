@@ -142,7 +142,8 @@ impl V41Exl3Info {
         );
         ensure!(
             words[6] == 4
-                && slot_class_fits_menu(words[11], words[12])
+                && (slot_class_fits_menu(words[11], words[12])
+                    || geometry.family() == Some("v41") && words[11..14] == [5, 0, 0])
                 && words[13] <= 1
                 && words[14] == 1,
             "invalid EXL3 slot native header (slots {}, class {}, menu {:#x}, tile order {}, ABI {}): {words:?}",
@@ -577,6 +578,14 @@ mod info_tests {
     /// version in place of concrete tiers, and always ships its separate top-k sum.
     #[test]
     fn slot_native_info_carries_class_menu_and_tile_order() {
+        let mul1 = [4, 5120, 2304, 384, 16, 6, 4, 44, 20, 6, 3, 5, 0, 0, 1, 4];
+        let parse = |words| V41Exl3Info::from_words_for_geometry(words, cuteafd_core::ExpertGeometry::DEEPSEEK_V41);
+        assert_eq!(parse(mul1).unwrap().slots.unwrap().class_id, 5);
+        for index in [12, 13] {
+            let mut bad = mul1;
+            bad[index] = 1;
+            assert!(parse(bad).is_err());
+        }
         let base = [4u32, 2048, 512, 256, 8, 8, 4, 44, 20, 6, 3, 2, 0x3ff, 1, 1, 4];
         let info = V41Exl3Info::from_words_for_geometry(base, cuteafd_core::ExpertGeometry::QWEN4_MOE).unwrap();
         assert_eq!((info.tier_count, info.bits), (0, [0; 4]));

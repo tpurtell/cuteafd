@@ -412,6 +412,17 @@ pub fn check_capacity(capacity: u32, manifest: &serde_json::Value) -> Result<()>
 /// so placement never sizes an export the engine rejects at startup.
 pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {
     let slots = Fitq2SlotsRecord::export_of(manifest)?.map(|slots| slots.kernel);
+    let mul1 = !manifest["exl3_slots"].is_null();
+    if mul1 {
+        let record = &manifest["exl3_slots"];
+        ensure!(slots.is_none() && manifest["fitq_abi"].is_null() && manifest["fitq2_routed_layout"].is_null()
+            && manifest["native_info_version"] == 4 && manifest["codebook"] == "mul1"
+            && manifest["a8_decode"] == true && manifest["bits"] == serde_json::json!([2, 25, 3, 4, 5, 6])
+            && record["abi_version"] == 1 && record["slot_count"] == 4 && record["slot_class"] == "mul1"
+            && record["menu"] == manifest["bits"] && record["tile_order"] == "input_major"
+            && record["path"] == "a8_decode" && record["kernel"].is_null(),
+            "invalid native MUL1 int8 decode slot contract");
+    }
     match manifest.get("a8_decode") {
         None => {
             ensure!(slots != Some(SlotKernel::A8Decode), "a FITQ 2.0 slot export of the int8 decode path records no a8_decode");
@@ -420,14 +431,14 @@ pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {
         Some(serde_json::Value::Bool(true)) => {}
         Some(other) => anyhow::bail!("invalid EXL3 a8_decode {other}"),
     }
-    ensure!(slots == Some(SlotKernel::A8Decode), "an EXL3 int8 decode export carries the {slots:?} slot kernel");
+    ensure!(mul1 || slots == Some(SlotKernel::A8Decode), "an EXL3 int8 decode export carries the {slots:?} slot kernel");
     let absent = |key: &str| manifest.get(key).is_none_or(|value| value.is_null() || value == false);
-    ensure!(manifest["activations"] == "a8" && manifest["codebook"] == "fitq" && manifest["decode_capacity"] == true
-        && manifest["direct"] == false && manifest["fitq_abi"] == 1
+    ensure!(manifest["activations"] == "a8" && manifest["decode_capacity"] == true
+        && manifest["direct"] == false && (mul1 || manifest["codebook"] == "fitq" && manifest["fitq_abi"] == 1)
         && manifest["capacity"].as_u64().is_some_and(|capacity| ROUTED_CAPACITIES.map(u64::from).contains(&capacity))
         && ["fitq_ws_a8", "a8_form", "warp_specialized", "row_addresses", "token_major_rotation", "decode_schedule",
             "route_block"].into_iter().all(absent),
-        "an EXL3 int8 decode export must be a packed FITQ 2.0 decode program of {ROUTED_CAPACITIES:?} rows without a \
+        "an EXL3 int8 decode export must be a packed slot decode program of {ROUTED_CAPACITIES:?} rows without a \
          prefill contract");
     Ok(true)
 }
@@ -442,6 +453,25 @@ mod tests {
     const INT8: Request = Request { core: Mode::Int8, routed: Mode::Int8 };
     const CORE: Request = Request { core: Mode::Int8, routed: Mode::Exact };
     const ROUTED: Request = Request { core: Mode::Exact, routed: Mode::Int8 };
+
+    #[test]
+    fn mul1_decode_slots_are_opt_in_and_require_the_native_contract() {
+        let programs = RoutedPrograms { prefill: Policy::Exact, decode: Policy::Int8, c6_decode: false };
+        let manifest = json!({
+            "capacity": 16, "activations": "a8", "decode_capacity": true, "a8_decode": true,
+            "direct": false, "codebook": "mul1", "native_info_version": 4, "bits": [2, 25, 3, 4, 5, 6],
+            "exl3_slots": {"abi_version": 1, "slot_count": 4, "slot_class": "mul1",
+                "menu": [2, 25, 3, 4, 5, 6], "tile_order": "input_major", "path": "a8_decode"}
+        });
+        programs.check_export(16, &manifest).unwrap();
+        assert!(RoutedPrograms::from(Policy::Exact).check_export(16, &manifest).is_err());
+        for path in ["/bits", "/native_info_version", "/a8_decode", "/exl3_slots/menu", "/exl3_slots/path",
+            "/exl3_slots/tile_order", "/exl3_slots/slot_count", "/exl3_slots/abi_version", "/exl3_slots/slot_class"] {
+            let mut bad = manifest.clone();
+            *bad.pointer_mut(path).unwrap() = json!(null);
+            assert!(programs.check_export(16, &bad).is_err(), "{path}");
+        }
+    }
 
     /// The launcher gives the server the plan's answer, so the plan's reason for 16 bits comes with it.
     #[test]
