@@ -32,8 +32,7 @@ use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_T
 use cuteafd_loader_glm54::families::glm54::{routed, window::PAGE_ROWS};
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        plan_partial_routed_layer_staging, plan_routed_layer_staging_abi, ExpertTileOrder,
-        Fitq2RoutedAbi,
+        plan_partial_routed_layer_staging, plan_routed_layer_staging_ep, ExpertTileOrder,
     },
     V41Exl3Layer,
 };
@@ -585,14 +584,14 @@ fn glm54_online_swap_commit_failed_link_recovery_cancelling_retention_and_comple
     let partial_plan = plan_partial_routed_layer_staging(
         &view, prefix, 1, 0, false, false, ExpertTileOrder::InputMajor, &[0, 1],
     )?;
-    let complete_plan = plan_routed_layer_staging_abi(
-        &view, prefix, 1, 0, 1, 0, false, false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots,
+    let complete_plan = plan_routed_layer_staging_ep(
+        &view, prefix, 1, 0, 1, 0, false, false, ExpertTileOrder::InputMajor,
     )?;
     assert!(partial_plan.resident_experts.is_some());
     assert!(complete_plan.resident_experts.is_none());
 
-    let spark0 = plan_routed_layer_staging_abi(
-        &view, prefix, 2, 0, 1, 0, true, false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots,
+    let spark0 = plan_routed_layer_staging_ep(
+        &view, prefix, 2, 0, 1, 0, true, false, ExpertTileOrder::InputMajor,
     )?;
     let spark_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &spark0)?;
     let spark_spec = build_fitq2_spark_export_spec(&spark_res, ExpertTileOrder::InputMajor)?;
