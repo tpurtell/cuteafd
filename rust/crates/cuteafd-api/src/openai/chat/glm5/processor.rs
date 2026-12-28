@@ -231,6 +231,7 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
             let mut backend_finish = None;
             let mut notified_suppressed_stop = false;
             while let Some(chunk) = inference.next().await {
+                let token_event = matches!(chunk, InferenceChunk::Token { .. });
                 let (pre_outputs, pre_stops_active, outputs, stops_active) = match chunk {
                     InferenceChunk::Ready { system_fingerprint, prompt_usage: usage } => {
                         prompt_usage = usage;
@@ -340,6 +341,18 @@ impl<G: ChunkGenerator, P: TextParser> GlmStreamProcessor<G, P> {
                         }
                     }
                     if stop_filter.matched().is_some() { break; }
+                }
+                // Qwen4 MoE emits the original EOS ID followed immediately by Finish.
+                // Publishing the parsed stop first can drop the receiver between those
+                // sends, making a completed turn look cancelled to the scheduler. Only
+                // a token EOS has this contract. Text markers and client stops still
+                // end immediately, and dropping the caller still drops the receiver.
+                if token_event && matches!(parser.stop(), Some(GlmStop::Marker(_))) {
+                    if !matches!(inference.next().await, Some(InferenceChunk::Finish { .. })) {
+                        yield Err(StreamError::Decode { detail: "expected native finish after EOS token".into() });
+                        return;
+                    }
+                    break;
                 }
                 if stop_filter.matched().is_some() || parser.stop().is_some() { break; }
             }
