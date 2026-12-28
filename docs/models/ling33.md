@@ -329,11 +329,14 @@ The mounted start missed the goal of 2 GB/s.
   were answered correctly. A picture without a question was described correctly in the thought, which then reached the limit of 1,024 tokens.
 
 **What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card;
-a hit in the prefix cache and its restores; video; decode graphs; more than 4 requests at once; key/value records other than `fp8`.
+a hit in the prefix cache and its restores; video; decode graphs; more than 16 requests at once; key/value records other than `fp8`.
 
 The run with the drafter above still sent the drafter's rows through the model's head. Since #1501 the drafter's own head program reads the
 checkpoint's BF16 head directly. It has run in one start with 2 RTX and 4 Sparks (29 December 2026, commit `b7cb1b64c0`): the texts of 8 of 8
 single requests were identical to those of the start without the drafter.
+
+The same start answered 16 different requests at once: every answer was readable, ended by itself and had the expected word. Their texts were not
+compared with another run.
 
 ### Distance from an FP32 reference
 
