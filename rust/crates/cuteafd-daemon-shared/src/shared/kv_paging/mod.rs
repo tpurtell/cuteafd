@@ -40,7 +40,7 @@ pub use admission::{
 };
 pub use driver::{
     DriverShutdownError, DriverStats, ProgressDriver, ProgressDriverHandle, ProgressParticipant,
-    WakeSignal, DEFAULT_SHUTDOWN_TIMEOUT,
+    WakeSignal, DEFAULT_SHUTDOWN_TIMEOUT, MAX_DRIVER_TIMEOUT,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,

@@ -293,11 +293,21 @@ impl SlotPool {
         for slot in 0..capacity {
             free.push_back(slot);
         }
+        let mut generations = Vec::new();
+        generations
+            .try_reserve_exact(cap)
+            .map_err(|_| KvPagingError::Overflow("slot_pool_generations"))?;
+        generations.resize(cap, 0);
+        let mut in_use = Vec::new();
+        in_use
+            .try_reserve_exact(cap)
+            .map_err(|_| KvPagingError::Overflow("slot_pool_in_use"))?;
+        in_use.resize(cap, false);
         Ok(Self {
             capacity,
             free,
-            generations: vec![0; cap],
-            in_use: vec![false; cap],
+            generations,
+            in_use,
         })
     }
 
@@ -467,28 +477,66 @@ pub struct SparkVaultRegistry {
 impl SparkVaultRegistry {
     /// Reserves all homogeneous component `layouts` atomically on `engine` via `#1519`'s
     /// fallible [`RemoteArenaCopyEngine::reserve_vaults`] (honoring `#1519`'s port
-    /// attachment validation!). A failure leaves `engine` untouched.
+    /// attachment validation!).
+    ///
+    /// Performs ALL fallible local geometry validation, `u32` capacity conversions, and `SlotPool`
+    /// allocations BEFORE calling `engine.reserve_vaults`, so any local or transport failure
+    /// leaves `engine` completely unreserved and ready for a corrected retry.
     pub fn reserve_on_engine<B: RemoteArenaBackend>(
         engine: &mut RemoteArenaCopyEngine<'_, B>,
         layouts: &[KvVaultLayout],
         limits: VaultLimits,
     ) -> Result<Self, KvPagingError> {
-        let mut geometries = Vec::with_capacity(layouts.len());
-        for &layout in layouts {
+        Self::reserve_on_engine_with(engine, layouts, limits, |_idx, cap| SlotPool::new(cap))
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserve_on_engine_failing_pool_for_test<B: RemoteArenaBackend>(
+        engine: &mut RemoteArenaCopyEngine<'_, B>,
+        layouts: &[KvVaultLayout],
+        limits: VaultLimits,
+        fail_vault_idx: usize,
+    ) -> Result<Self, KvPagingError> {
+        Self::reserve_on_engine_with(engine, layouts, limits, |idx, cap| {
+            if idx == fail_vault_idx {
+                Err(KvPagingError::Overflow("injected_slot_pool_alloc_failure"))
+            } else {
+                SlotPool::new(cap)
+            }
+        })
+    }
+
+    fn reserve_on_engine_with<B: RemoteArenaBackend>(
+        engine: &mut RemoteArenaCopyEngine<'_, B>,
+        layouts: &[KvVaultLayout],
+        limits: VaultLimits,
+        mut build_slot_pool: impl FnMut(usize, u32) -> Result<SlotPool, KvPagingError>,
+    ) -> Result<Self, KvPagingError> {
+        let mut geometries = Vec::new();
+        geometries
+            .try_reserve_exact(layouts.len())
+            .map_err(|_| KvPagingError::Overflow("spark_vault_geometries_reserve"))?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(layouts.len())
+            .map_err(|_| KvPagingError::Overflow("spark_vault_slots_reserve"))?;
+        let mut owned_layouts = Vec::new();
+        owned_layouts
+            .try_reserve_exact(layouts.len())
+            .map_err(|_| KvPagingError::Overflow("spark_vault_layouts_reserve"))?;
+        for (idx, &layout) in layouts.iter().enumerate() {
             geometries.push(VaultComponentGeometry::full_density(layout)?);
+            let cap = u32::try_from(layout.slots())
+                .map_err(|_| KvPagingError::Overflow("spark_vault_slots_u32"))?;
+            slots.push(build_slot_pool(idx, cap)?);
+            owned_layouts.push(layout);
         }
         let handles = engine
             .reserve_vaults(layouts, limits)
             .map_err(|e| KvPagingError::Rejected(format!("reserve_vaults failed: {e:#}")))?;
-        let mut slots = Vec::with_capacity(layouts.len());
-        for &layout in layouts {
-            let cap = u32::try_from(layout.slots())
-                .map_err(|_| KvPagingError::Overflow("spark_vault_slots_u32"))?;
-            slots.push(SlotPool::new(cap)?);
-        }
         Ok(Self {
             handles,
-            layouts: layouts.to_vec(),
+            layouts: owned_layouts,
             geometries,
             slots,
             health: TierHealth::Active,
