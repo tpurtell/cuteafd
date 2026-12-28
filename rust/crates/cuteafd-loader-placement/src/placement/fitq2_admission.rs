@@ -87,10 +87,12 @@ pub fn lacks_memory(refusal: &Refusal) -> bool {
 }
 
 /// What one Spark allocates.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SparkCharge {
     pub experts: u64,
     pub owners: u64,
+    /// Loader memory released before allocating the serving owners, or why this suffix cannot load.
+    pub load: Result<u64, String>,
     pub runtime: u64,
 }
 

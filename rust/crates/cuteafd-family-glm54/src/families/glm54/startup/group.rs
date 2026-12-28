@@ -9,6 +9,7 @@ use crate::shared::{
 };
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+#[cfg(test)]
 use cuteafd_loader_glm54::families::glm54::placement::spark_location;
 use cuteafd_loader_io::media::GLM54_MAX_IMAGE_TOKENS;
 use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase};
@@ -105,20 +106,6 @@ fn price<const N: usize>(
             ));
         }
     };
-
-    // The resident arena is already owned by held_on_sparks. The packed signs
-    // span receive and initialization, whose pinned buffers never overlap.
-    let mut remote = inputs.routed[prior.placement.onboard_layers..].to_vec();
-    remote.sort_unstable();
-    for rank in 0..inputs.sparks {
-        let staged = launch.bank.spark_layers(&launch.view, rank, &remote)?;
-        let plans = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-        let push = RoutedPush::new(&plans, 0)?;
-        let location = spark_location(rank);
-        charge(rank, "spark_pinned", location, push.spark_pinned_peak()?);
-        charge(rank, "spark_signs", location, push.tail_bytes());
-        charge(rank, "spark_coverage", location, push.coverage_bytes(launch.view.snapshot())?);
-    }
 
     let mut ranks = Vec::new();
     let mut bytes = [0; N];
@@ -323,7 +310,7 @@ impl Planned {
 }
 
 #[cfg(test)]
-fn install_group(planned: &Planned) -> Result<Admitted> {
+fn install_group(planned: &mut Planned) -> Result<Admitted> {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(register_push_planner);
     let mounted =
@@ -345,6 +332,11 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
         br#"["test"]"#,
         XattrFlags::empty(),
     )?;
+    // The fixture became a push snapshot after the mounted plan was built.
+    crate::shared::memory::push_fitq2::register_spark_receiver();
+    let held = mounted.placement.onboard_layers;
+    let before = planned.inputs.spark_experts[held].clone();
+    planned.inputs.spark_experts = planned.launch.spark_charges()?;
     let forecast = admission::plan_transfer(&planned.launch, &planned.inputs, mounted.clone())?;
     for rank in 0..planned.inputs.sparks {
         let staged =
@@ -357,6 +349,10 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
         let extra = worker.spark_pinned_peak()?
             + worker.tail_bytes()
             + worker.coverage_bytes(planned.launch.view.snapshot())?;
+        let owners = before[rank].owners;
+        let reader = *before[rank].load.as_ref().unwrap();
+        let receiver = extra as u64;
+        assert_eq!(planned.inputs.spark_experts[held][rank].load, Ok(receiver));
         let id = format!("spark{rank}");
         for phase in [
             Phase::Load,
@@ -366,14 +362,10 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
             Phase::Ready,
             Phase::Growth,
         ] {
-            let delta = if phase == Phase::Load {
-                extra as u64
-            } else {
-                0
-            };
+            let loading = phase == Phase::Load;
             assert_eq!(
-                mounted.solved.remaining(&id, phase).unwrap(),
-                forecast.solved.remaining(&id, phase).unwrap() + delta,
+                mounted.solved.remaining(&id, phase).unwrap() + if loading { reader.saturating_sub(owners) } else { 0 },
+                forecast.solved.remaining(&id, phase).unwrap() + if loading { receiver.saturating_sub(owners) } else { 0 },
                 "{id} during {phase}"
             );
         }
