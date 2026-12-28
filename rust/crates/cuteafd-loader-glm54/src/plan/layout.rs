@@ -1,14 +1,15 @@
 //! `cuteafd plan --layout` for GLM-5.4. It opens the same launch and gathers the same facts as the server.
 use super::ID;
 use crate::families::glm54::{
-    admission::{admit, gather, plan_transfer, Cards, FactsRequest, MeasuredCard, TooSmall},
+    admission::{admit, gather, plan_transfer, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
-    placement::{spark_location, Glm54Inputs},
+    placement::Glm54Inputs,
     routed, Catalog, Purpose,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout, MemoryLayout};
+use cuteafd_core::memory_layout::MemoryLayout;
+use cuteafd_loader_plan::plan::fitq2::layout as fitq_layout;
 use cuteafd_loader_placement::{placement::{executor_modes::GLM54, Onboard, ResidentWeights}, plan::fitq_decode::Decision};
 use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, requested_prefill_waves, resolve_prefill, unsupported_prefill, HostMemorySample, LayoutOptions,
@@ -86,12 +87,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
             options.draft_context_slots.map(usize::try_from).transpose()?),
         sequences: draft_sequences, fp8: options.glm5_draft_bf16.then_some(false), kv_cache: options.windowed_draft_format(),
         sms: *sms.last().context("a card")? as usize })).transpose()?;
-    let cards = match options.measured_cards(ID)? {
-        Some(sampled) => Cards::Measured(sampled.iter().map(|c| MeasuredCard {
-            physical: c.physical_bytes, limit: c.logical_bytes, free: c.free_bytes, pending_code: c.pending_code(),
-        }).collect()),
-        None => Cards::Planned(options.rtx_bytes.clone()),
-    };
+    let cards = fitq_layout::cards(options, ID)?;
     let inputs = gather(&FactsRequest {
         checkpoint,
         launch: &launch,
@@ -134,9 +130,7 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         inventory.resident_accounting = Some(launch.accounting(held)?);
     }
     let dense: u64 = inputs.dense.cards.iter().map(|card| card.arena.bytes() as u64).sum();
-    let widest = inputs.spark_experts[held].iter().map(|charge| charge.experts).max().unwrap_or(0);
-    let experts = if held > 0 { inputs.card_experts.arenas.iter().map(|arenas| arenas[held - 1].bytes() as u64).sum() } else { 0 }
-        + inputs.spark_experts[held].iter().map(|charge| charge.experts).sum::<u64>();
+    let (experts, widest) = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts);
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
     report.bytes_by_owner.insert("routed expert weights".into(), experts);
     report.spark_rank_share = widest as f64 / experts as f64;
@@ -149,20 +143,15 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         inputs.shape.prefill_rows, inputs.shape.waves),
         format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}"),
         "GLM-5.4: the memory of decode graphs is not measured yet; it is scaled from GLM-5.3".into()];
-    let mut devices = Vec::new();
-    for (gpu, items) in placed.items.iter().enumerate() {
-        let mut items = items.clone();
-        items.extend(cuteafd_loader_placement::placement::reserve::gpu_item(ID));
-        notes.push(format!("rtx{gpu}: dense weights {:.2} GiB", inputs.dense.cards[gpu].arena.bytes() as f64 / GIB));
-        devices.push(DeviceLayout { kind: DeviceKind::Rtx, index: gpu as u32,
-            capacity_bytes: inputs.budgets[gpu].physical_bytes.min(inputs.budgets[gpu].logical_bytes),
-            worker_budget_bytes: 0, items, kv_tokens: placed.pool_tokens });
-    }
-    for rank in 0..inputs.sparks {
-        let capacity = options.spark_capacity(rank);
-        devices.push(DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: capacity,
-            worker_budget_bytes: capacity, items: admitted.solved.items(spark_location(rank))?, kv_tokens: 0 });
-    }
+    let devices = fitq_layout::devices(
+        ID,
+        &placed,
+        &admitted.solved,
+        &inputs.budgets,
+        (0..inputs.sparks).map(|rank| options.spark_capacity(rank)),
+        |gpu| inputs.dense.cards[gpu].arena.bytes(),
+        &mut notes,
+    )?;
     if inputs.sparks > 0 {
         notes.push(format!("Sparks: {} of {} expert layers in {} slices, the largest {:.2} GiB; worlds {:?}",
             inputs.routed.len() - held, inputs.routed.len(), inputs.sparks, widest as f64 / GIB, routed::SPARK_WORLDS));
