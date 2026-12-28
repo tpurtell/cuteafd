@@ -2232,6 +2232,13 @@ alone, against none of four with the default. MCG, MUL1 and FP8 checkpoints don'
 MoE the recurrent layers have a switch of their own at 64 rows, with every checkpoint and setting, so a reply after a
 cache hit can still differ there ([Qwen4 MoE](models/qwen4_moe.md)).
 
+### V4.1 MUL1 decode exports
+
+The build-only CMake option `CUTEAFD_V41_MUL1_A8_DECODE=ON` adds INT8 routed decode programs
+for 1, 16 and 64 rows to ordinary V4.1 RTX and Spark packages. It defaults to off and requires
+a SparkInfer revision with MUL1 INT8 slots. Compact Spark layouts and dSpark keep their existing
+programs. The option does not change runtime selection.
+
 ### FITQ INT8 decode
 
 `EXL3_DECODE` sets whether decode and verify steps of a FITQ 2.0 checkpoint run INT8 or 16-bit activations. It is

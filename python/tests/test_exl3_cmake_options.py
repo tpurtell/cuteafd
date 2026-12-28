@@ -519,6 +519,24 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
 
+    def test_mul1_decode_opt_in_only_affects_v41_backbone(self):
+        for arch in ('120', '121'):
+            with tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness(arch))
+                for enabled in (False, True):
+                    result = self.cmake(root, build, [
+                        '-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1',
+                        *(['-DCUTEAFD_V41_MUL1_A8_DECODE=ON'] if enabled else [])])
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    commands = [line for line in (build / 'build.ninja').read_text().splitlines()
+                                if 'package_exl3_aot.py build' in line]
+                    self.assertTrue(commands)
+                    for cmd in commands:
+                        self.assertEqual('--mul1-a8-decode' in cmd, enabled and '--geometry v41 ' in cmd)
+                    stamp = build / 'exl3_v41_k2p53_mul1_config.stamp'
+                    self.assertEqual('|mul1-a8-decode' in stamp.read_text(), enabled)
+
     def test_v41_exl3_backbone_and_dspark_cmake_rules(self):
         # SM120 builds both exl3-v41-k2p53-mul1 and exl3-v41_dspark-k34-mul1.
         for arch in ('120', '120f'):

@@ -26,7 +26,7 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
+    EXL3_SLOT_MENUS, FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -41,7 +41,6 @@ MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 FITQ2_SLOT_CLASS_IDS = {"M": 2, "X": 4}
 # Native info v4 words 11..12. EXL3 classes each have one immutable full
 # menu, so the FITQ ladder mask is always zero. 25 is the MUL1 K2.5 key.
-EXL3_SLOT_MENUS = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
 SLOT_CLASS_IDS = {**FITQ2_SLOT_CLASS_IDS, "mul1": 5, "mcg": 6}
 FITQ2_SLOT_TILE_ORDERS = ("input_major", "n64_major")
 FITQ2_SLOT_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
