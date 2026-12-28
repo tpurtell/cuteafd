@@ -1269,6 +1269,9 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
     if stage_ling33_dspark:
         _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
                   "75169994ab632375fed7c84011b090390ab04abc")
+    if family_config.get("model_type") == "lfm3":
+        _snapshot(hf, "LiquidAI/LFM3-1.7B-DFlash2", {"architectures": ["DFlash2DraftLfm3"]},
+                  "2e5428869729d8afd7824b06d88c531d06593a92")
     if family_config.get("model_type") == "glm_loop":
         _snapshot(hf, "Inferact/GLM-5.4-DFlash2", {"architectures": ["DFlash2DraftModel"]},
                   "428b793910c9be5b32fe2113d88fd7c65943a44d")
@@ -4399,6 +4402,30 @@ def test_lfm3_peer_graph_hooks_reach_plan_and_serve(tmp_path):
     assert "CUTEAFD_DIAG_FAULT_GATHER_TIMEOUT" not in plan
 
 
+@pytest.mark.parametrize("keys,drafts,fp8", [
+    ("", False, None), ("SPECULATOR=auto\n", False, None), ("SPECULATOR=off\n", False, None),
+    ("SPECULATOR=dflash2\n", True, None), ("SPECULATOR=dflash2\nSPECULATOR_FP8=off\n", True, "false"),
+])
+def test_lfm3_drafts_only_when_asked_and_plan_and_server_get_the_same_drafter(tmp_path, keys, drafts, fp8):
+    """#1531: unset and auto stay target-only; SPECULATOR=dflash2 on one RTX names the official drafter at its pinned
+    revision to the plan and to the server."""
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + keys,
+        extra_args=("--wip", "lfm3-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    if not drafts:
+        assert "--draft " not in serve and "--drafter-snapshot" not in plan and "--draft-fp8" not in serve
+        return
+    pinned = "models--LiquidAI--LFM3-1.7B-DFlash2/snapshots/2e5428869729d8afd7824b06d88c531d06593a92"
+    assert _kv_flag(serve, "--draft").endswith(pinned) and _kv_flag(plan, "--drafter-snapshot").endswith(pinned)
+    assert _kv_flag(plan, "--speculator") == "dflash2"
+    assert _kv_flag(serve, "--draft-fp8") == fp8
+
+
 @pytest.mark.parametrize("graphs,buckets,expect_err", [
     ("on", None, None),
     ("on", "auto", None),
@@ -4438,6 +4465,8 @@ def test_lfm3_decode_graph_buckets_wired_forwards_explicit_values(tmp_path, grap
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "ATTENTION_PRECISION=fp8\n", "LFM3 has no FP8 attention tier"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "DECODE_LANES=2\n", "LFM3 supports one decode lane"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to lfm3"),
+    # The official DFlash2 drafter runs on one RTX only (#1531): two are refused by reason before any plan.
+    ("RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "SPECULATOR=dflash2\n", "split by vocabulary rows between the cards"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "VISION=spark\n", "LFM3 has no bundled media execution owner"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "AUDIO=rtx\n", "LFM3 has no bundled media execution owner"),
     ("RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n", "EMBEDDING=host\n", "lfm3 serves GPU token embeddings only"),
