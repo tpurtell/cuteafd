@@ -2,7 +2,7 @@
 //! drafter, the engine of one card, the drafter attached to it, and the engine's owners reconciled against the plan.
 //! The snapshots are those the plan command's test plans (`cuteafd_loader_lfm3::families::lfm3::testing`): the
 //! published target and drafter as headers over an all-zero payload.
-use super::{admission, engine::Engine, serve::reconcile_runtime_inventory};
+use super::{admission, engine::Engine, serve::{drafter_report, reconcile_runtime_inventory}};
 use crate::shared::{prefix::{budget::HostMemory, PrefixArgs}, token_io::SelectPlacement};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -26,6 +26,30 @@ fn the_engine_keeps_the_drafter_the_plan_admitted_owner_by_owner() -> Result<()>
     let bytes = |format: Ring| rings.iter().find(|(ring, _)| *ring == format).unwrap().1;
     assert!(bytes(Ring::Fp8) != bytes(Ring::Bf16) && bytes(Ring::I8) != bytes(Ring::Bf16)
         && bytes(Ring::I8) != bytes(Ring::Fp8), "{rings:?}");
+    Ok(())
+}
+
+/// The server names the drafter it runs, with its card and its admitted bytes, and has nothing to warn about.
+fn reports_the_drafter(plan: &p::ResolvedPlan, weights: u64) -> Result<()> {
+    use crate::shared::draft::report::{resolve_serving, Kind, Placement, Rank};
+    let layout = drafter_report(&[0], plan)?;
+    assert_eq!((layout.kind, layout.placement, layout.lead), (Kind::Dflash2, Some(Placement::Whole), Some(Rank::CudaRank(0))));
+    let owners: u64 = plan.facts.allocations.iter().filter(|owner| owner.view.is_none()
+        && owner.category == cuteafd_core::memory_layout::Category::Drafter
+        && owner.lifetime.contains(p::Phase::Ready, plan.facts.phase_order))
+        .map(|owner| owner.bytes).sum();
+    let [bytes] = layout.arena_bytes[..] else { anyhow::bail!("one card: {:?}", layout.arena_bytes) };
+    assert!(owners > weights && (owners..owners + (32 << 20)).contains(&bytes), "{bytes} reported, {owners} admitted");
+    let draft = cuteafd_bench::report::Setting { name: "draft".into(), value: Some("/hf/LFM3-1.7B-DFlash2".into()),
+        default: None, source: "cli".into() };
+    let mut context = cuteafd_bench::context::ServerContext { family: Some("lfm3".into()), settings: vec![draft],
+        ..Default::default() };
+    assert!(resolve_serving(&context, None).1.is_some(), "a start that publishes nothing is warned about");
+    context.drafter = Some(layout.clone());
+    assert_eq!(resolve_serving(&context, None), (layout, None));
+    // The start itself publishes it.
+    assert!(include_str!("serve.rs").split("mod tests {").next().unwrap()
+        .contains("report::publish(drafter_report(&devices, &admitted.plan)?)"));
     Ok(())
 }
 
@@ -62,6 +86,8 @@ fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64
         admission::Settings { formats, context: p::Context::pinned(8192), pool: Some(32768), slots: 4, rows: 256,
             head_rows: 64, prefix: &prefix, selector: SelectPlacement::Device, graphs: &graphs, drafter: Some(&drafter) },
         &[(90 << 30, 96 << 30)], None, HostMemory { total: 128 << 30, available: 96 << 30 }, scratch))?;
+
+    reports_the_drafter(&admitted.plan, drafter.weight_bytes())?;
 
     let mut engine = Engine::open(&programs, &checkpoint, &[0], formats, &admitted.capacity, false)?;
     // Recorded: the weights' payload is not read. A real load then runs the drafter once on zeros, which allocates

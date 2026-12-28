@@ -362,6 +362,12 @@ pub(super) fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &
     Ok(())
 }
 
+/// What the server reports of the DFlash2 drafter (`/v1/stats`, bench reports): whole, on the one card.
+pub(super) fn drafter_report(devices: &[i32], plan: &p::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
+    use crate::shared::draft::report::{admitted, Kind, Placement};
+    admitted(Kind::Dflash2, Placement::Whole, 0, devices, plan)
+}
+
 fn console_layout(
     args: &Args,
     model: &str,
@@ -618,6 +624,9 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
                 &admitted.plan.facts.allocations,
                 &engine.inventory(&devices)?.receipts,
             )?;
+            if drafter.is_some() {
+                crate::shared::draft::report::publish(drafter_report(&devices, &admitted.plan)?);
+            }
             crate::shared::memory_report::release_load_staging(&library)?;
             engine.enable_graphs(&graph_policy)?;
             engine.prewarm_graphs(decode_rows)?;
