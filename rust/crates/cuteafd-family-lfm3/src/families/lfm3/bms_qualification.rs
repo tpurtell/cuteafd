@@ -298,6 +298,7 @@ fn solve(
             weight_limit: crate::shared::memory::budget::resident_weight_limit(),
             host_prefix,
             graphs: &graphs,
+            drafter: None,
         },
         budgets,
         scratch,

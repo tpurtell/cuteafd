@@ -94,6 +94,9 @@ pub struct Rank<'a> {
     pub weights: Target<'a>,
     pub programs: RankPrograms<Twin<'a>>,
     pub index: usize,
+    /// The drafter and the recording convolution, on the one card that drafts. `None`: the target alone, and no
+    /// launch of this file differs from a build without them.
+    pub spec: Option<super::draft::Speculation<'a>>,
 }
 /// Rank-local ungraphed candidate sealer. This contains exactly one
 /// RankSealer, so rank 0 can never seal rank 1 before rank 1's writer.
@@ -422,6 +425,10 @@ impl<'a> Rank<'a> {
         } else {
             self.rms_norm(w.hidden, block.pre.buffer, w.norm, rows)?;
         }
+        if let (Some(spec), Some(_), Some(layer)) = (&self.spec, prev_ffn_sum, index.checked_sub(1)) {
+            // The stream now holds the previous layer's output.
+            spec.tap(layer, w.hidden)?;
+        }
         match &block.operator {
             Operator::Conv {
                 projection,
@@ -429,18 +436,18 @@ impl<'a> Rank<'a> {
                 output,
             } => {
                 self.projection(&p.conv_in, w.norm, projection.buffer, w.projection, rows)?;
-                self.launch(
-                    &p.conv,
-                    &[
-                        w.projection,
-                        taps.buffer,
-                        cache,
-                        w.first,
-                        w.state_slots,
-                        w.op,
-                    ],
-                    &[count, Scalar::I64(7 * (w.heads as i64) * 128)],
-                )?;
+                let operands = [w.projection, taps.buffer, cache, w.first, w.state_slots, w.op];
+                let scalars = [count, Scalar::I64(7 * (w.heads as i64) * 128)];
+                match self.spec.as_ref().filter(|spec| spec.recording()) {
+                    // The same convolution; the rows' gated inputs go to the record and the history stays.
+                    Some(spec) => {
+                        ensure!(tables.decode, "only an LFM3 decode step records its convolutions");
+                        let mut recorded = operands.to_vec();
+                        recorded.push(spec.replay(index, rows)?);
+                        self.launch(&spec.programs.record, &recorded, &scalars)?
+                    }
+                    None => self.launch(&p.conv, &operands, &scalars)?,
+                }
                 self.projection(&p.output, w.op, output.buffer, w.delta, rows)
             }
             Operator::Gqa {

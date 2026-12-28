@@ -36,6 +36,54 @@ fn shard_with_col_unit(
     Ok(rect)
 }
 
+/// Rows of the q/k projections and entries of the q/k norms that land in another order than the checkpoint stores
+/// them: each head's dimensions in [`GlmDflashConfig::rope_source`] order, one row or one entry per rectangle.
+/// The kernels then rotate the pairs the checkpoint was trained with.
+pub struct RowOrder {
+    matrices: std::collections::HashSet<String>,
+    vectors: std::collections::HashSet<String>,
+    order: Vec<usize>,
+}
+
+impl RowOrder {
+    pub fn rope(cfg: &cuteafd_loader_plan::draft_physical::GlmDflashConfig) -> Option<Self> {
+        let (matrices, vectors) = cfg.rope_ordered()?;
+        Some(Self { matrices: matrices.into_iter().collect(), vectors: vectors.into_iter().collect(),
+            order: (0..cfg.head_dim).map(|i| cfg.rope_source(i)).collect() })
+    }
+
+    fn touches(&self, name: &str) -> bool { self.matrices.contains(name) || self.vectors.contains(name) }
+
+    /// `rect` as the rectangles that land in its place, in landing order. A rank's row shard holds whole heads.
+    fn apply(&self, rect: Rect) -> Result<Vec<Rect>> {
+        let dim = self.order.len();
+        if self.matrices.contains(&rect.name) {
+            ensure!(rect.rows.start % dim == 0 && rect.rows.len() % dim == 0,
+                "{}: rows {:?} do not hold whole {dim}-wide heads", rect.name, rect.rows);
+            Ok((0..rect.rows.len()).map(|row| {
+                let source = row / dim * dim + self.order[row % dim];
+                rect.sub(source..source + 1)
+            }).collect())
+        } else if self.vectors.contains(&rect.name) {
+            ensure!(rect.rows.len() == 1 && rect.width() == 2 * dim,
+                "{}: not one BF16 norm vector of {dim} entries", rect.name);
+            Ok(self.order.iter().map(|&source| {
+                let at = rect.cols.start + 2 * source;
+                Rect { cols: at..at + 2, ..rect.clone() }
+            }).collect())
+        } else {
+            Ok(vec![rect])
+        }
+    }
+}
+
+/// The checkpoint names of `rects` joined by `+`, each run of rectangles of one tensor named once.
+fn joined_names(rects: &[Rect]) -> String {
+    let mut names: Vec<&str> = rects.iter().map(|rect| rect.name.as_str()).collect();
+    names.dedup();
+    names.join("+")
+}
+
 fn prefetched_rect<'b>(bytes: &'b [u8], base: usize, rect: &Rect) -> Result<Cow<'b, [u8]>> {
     let start = base.checked_add(rect.rows.start.checked_mul(rect.row_bytes)
         .context("drafter prefetched row overflow")?).context("drafter prefetched extent overflow")?;
@@ -656,6 +704,7 @@ pub struct Load<'a, 'b> {
     dense: DenseLoad<'a>,
     prefetched: Option<Prefetched>,
     allocate: Option<std::cell::RefCell<&'b mut WeightAllocator<'a, 'b>>>,
+    order: Option<RowOrder>,
 }
 
 enum Prefetched {
@@ -669,6 +718,19 @@ impl<'a, 'b> Load<'a, 'b> {
         self
     }
 
+    /// Land the tensors `order` names in its order. `None` leaves every tensor as the checkpoint stores it.
+    pub fn with_row_order(mut self, order: Option<RowOrder>) -> Self {
+        self.order = order;
+        self
+    }
+
+    fn ordered(&self, rects: Vec<Rect>) -> Result<Vec<Rect>> {
+        let Some(order) = &self.order else { return Ok(rects) };
+        let mut out = Vec::with_capacity(rects.len());
+        for rect in rects { out.extend(order.apply(rect)?); }
+        Ok(out)
+    }
+
     pub fn allocation(&self, name: &str, bytes: usize) -> Result<DeviceAllocation<'a>> {
         if let Some(allocate) = &self.allocate {
             checked_allocation(self.library, name, bytes, &mut **allocate.borrow_mut())
@@ -678,11 +740,11 @@ impl<'a, 'b> Load<'a, 'b> {
     }
     pub fn open(library: &'a NativeLibrary, snapshot: &Path) -> Result<Self> {
         Ok(Self { library, source: Source::open(snapshot)?, dense: DenseLoad::mount(library),
-            prefetched: None, allocate: None })
+            prefetched: None, allocate: None, order: None })
     }
 
     pub fn open_file(library: &'a NativeLibrary, path: &Path) -> Result<Self> {
-        Ok(Self { library, source: Source::open_file(path)?, dense: DenseLoad::mount(library), prefetched: None, allocate: None })
+        Ok(Self { library, source: Source::open_file(path)?, dense: DenseLoad::mount(library), prefetched: None, allocate: None, order: None })
     }
 
     /// Preserve the existing overlapped mount read when no Recorder is active.
@@ -695,7 +757,7 @@ impl<'a, 'b> Load<'a, 'b> {
     }
 
     pub fn with_shared_prefetched_file(library: &'a NativeLibrary, path: &Path, bytes: std::rc::Rc<Vec<u8>>) -> Result<Self> {
-        let mut load = Self { library, source: Source::open_file(path)?, dense: DenseLoad::mount(library), prefetched: None, allocate: None };
+        let mut load = Self { library, source: Source::open_file(path)?, dense: DenseLoad::mount(library), prefetched: None, allocate: None, order: None };
         if !crate::shared::experts::rtx::dense::is_recording() { load.prefetched = Some(Prefetched::File(bytes)); }
         Ok(load)
     }
@@ -744,7 +806,7 @@ impl<'a, 'b> Load<'a, 'b> {
     }
 
     pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<DeviceAllocation<'a>> {
-        self.operand(vec![self.source.rect(name, shape)?])
+        self.operand(self.ordered(vec![self.source.rect(name, shape)?])?)
     }
 
     pub fn native_tensor(&self, name: &str, shape: &[usize], dtype: DType) -> Result<DeviceAllocation<'a>> {
@@ -761,7 +823,7 @@ impl<'a, 'b> Load<'a, 'b> {
     }
 
     fn operand(&self, rects: Vec<Rect>) -> Result<DeviceAllocation<'a>> {
-        let name = rects.iter().map(|r| r.name.as_str()).collect::<Vec<_>>().join("+");
+        let name = joined_names(&rects);
         let bytes = rects.iter().try_fold(0usize, |n, r| n.checked_add(r.bytes())).context("drafter operand overflow")?;
         self.land_operand(rects, self.allocation(&name, bytes.max(256))?)
     }
@@ -852,7 +914,7 @@ impl<'a, 'b> Load<'a, 'b> {
     }
 
     pub fn concat(&self, parts: &[(&str, usize)], cols: usize) -> Result<DeviceAllocation<'a>> {
-        self.operand(self.parts(parts, cols)?)
+        self.operand(self.ordered(self.parts(parts, cols)?)?)
     }
 
     fn parts(&self, parts: &[(&str, usize)], cols: usize) -> Result<Vec<Rect>> {
@@ -861,7 +923,7 @@ impl<'a, 'b> Load<'a, 'b> {
 
     pub fn matrix(&self, parts: &[(&str, usize)], cols: usize, fp8: bool, scales: Fp8Scales,
         stream: *mut c_void) -> Result<Weight<'a>> {
-        self.matrix_rects(self.parts(parts, cols)?, fp8, scales, stream)
+        self.matrix_rects(self.ordered(self.parts(parts, cols)?)?, fp8, scales, stream)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -869,7 +931,7 @@ impl<'a, 'b> Load<'a, 'b> {
         rank: usize, ranks: usize, fp8: bool, scales: Fp8Scales, stream: *mut c_void) -> Result<Weight<'a>> {
         let rects = self.parts(parts, cols)?.into_iter().map(|rect| shard(rect, axis, rank, ranks))
             .collect::<Result<Vec<_>>>()?;
-        self.matrix_rects(rects, fp8, scales, stream)
+        self.matrix_rects(self.ordered(rects)?, fp8, scales, stream)
     }
 
     /// Load a matrix using the shared representation-specific [`GqaMatrixStorage`] recipe.
@@ -914,6 +976,8 @@ impl<'a, 'b> Load<'a, 'b> {
         ranks: usize,
     ) -> Result<Nvfp4Weight<'a>> {
         ensure!(!parts.is_empty() && cols > 0 && parts.len() <= 64, "invalid NVFP4 W4A16 matrix parts");
+        ensure!(!self.order.as_ref().is_some_and(|order| parts.iter().any(|(name, _)| order.touches(name))),
+            "NVFP4 W4A16 drafter matrices land in checkpoint row order only");
         ensure!(matches!(ranks, 1 | 2) && rank < ranks, "drafter NVFP4 shard rank {rank} of {ranks}");
         let local_cols = if matches!(axis, Some(ShardAxis::Columns)) {
             ensure!(cols % ranks == 0, "NVFP4 W4A16 column shard cuts K={cols}");
@@ -1020,7 +1084,7 @@ impl<'a, 'b> Load<'a, 'b> {
         let cols = rects.first().context("drafter matrix has no source parts")?.width() / 2;
         ensure!(cols > 0 && rects.iter().all(|rect| rect.width() == cols * 2), "drafter matrix source widths differ");
         let rows = rects.iter().try_fold(0usize, |n, rect| n.checked_add(rect.rows.len())).context("drafter matrix overflow")?;
-        let name = rects.iter().map(|rect| rect.name.as_str()).collect::<Vec<_>>().join("+");
+        let name = joined_names(&rects);
         let mut plane = |name: &str, bytes| -> Result<Allocation<'a>> {
             if let Some(allocator) = &self.allocate {
                 let device = self.library.cuda_get_device()?;
@@ -1148,22 +1212,37 @@ fn view(buffer: CuteafdDeviceBuffer, at: usize, bytes: usize) -> Result<CuteafdD
     Ok(CuteafdDeviceBuffer { ptr: unsafe { buffer.ptr.cast::<u8>().add(at) }.cast(), bytes, ..buffer })
 }
 
+/// A run of rectangles of one tensor (its rows in another order, [`RowOrder`]) is one source like a whole tensor:
+/// its own sequence of whole tiles.
 fn pack_steps(rects: Vec<Rect>, cols: usize, rule: Fp8Scales, packed: CuteafdDeviceBuffer,
     scale: CuteafdDeviceBuffer) -> Result<Vec<Step>> {
     let mut first = 0usize;
     let mut steps = Vec::new();
     let (row_bytes, window) = cuteafd_loader_plan::draft_physical::fp8_pack_window(cols)?;
     let scale_cols = cols / 128 * 4;
-    for rect in rects {
-        ensure!(rect.rows.len() % 16 == 0 && rect.width() == row_bytes, "drafter FP8 source must hold whole 16-row tiles");
-        for start in (0..rect.rows.len()).step_by(window) {
-            let rows = window.min(rect.rows.len() - start);
+    for source in rects.chunk_by(|a, b| a.name == b.name) {
+        let total = source.iter().map(|rect| rect.rows.len()).sum::<usize>();
+        ensure!(total % 16 == 0 && source.iter().all(|rect| rect.width() == row_bytes),
+            "drafter FP8 source must hold whole 16-row tiles");
+        // The next row to stage: a rectangle of the source and a row of it.
+        let (mut at, mut row) = (0usize, 0usize);
+        for start in (0..total).step_by(window) {
+            let rows = window.min(total - start);
+            let mut staged = Vec::new();
+            let mut left = rows;
+            while left > 0 {
+                let take = left.min(source[at].rows.len() - row);
+                staged.push(source[at].sub(row..row + take));
+                left -= take;
+                row += take;
+                if row == source[at].rows.len() { at += 1; row = 0; }
+            }
             let values_at = first.checked_mul(cols).context("drafter FP8 value offset overflow")?;
             let scales_at = first.checked_mul(scale_cols).context("drafter FP8 scale offset overflow")?;
             let job = Job::W8a16Pack { n: rows, k: cols, rule,
                 packed: view(packed, values_at, rows * cols)?,
                 scale: view(scale, scales_at, rows * scale_cols)? };
-            steps.push(Step { device: packed.device_id, rects: vec![rect.sub(start..start + rows)], jobs: vec![job] });
+            steps.push(Step { device: packed.device_id, rects: staged, jobs: vec![job] });
             first = first.checked_add(rows).context("drafter FP8 row count overflow")?;
         }
     }
@@ -1251,7 +1330,8 @@ mod tests {
         super::super::dflash::DflashConfig { hidden: 128, intermediate: 128, layers: 2,
             heads: 1, kv_heads: 1, head_dim: 128, eps: 1e-6, theta: 10000., block: 8,
             group: 16, mask_token: 0, rank: 256, taps: vec![0], vocab: 16,
-            window: 2048, row_window: true, sample_from_anchor: false, post_selector_softcap: None, head_logit_multiplier: None, causal: false }
+            window: 2048, row_window: true, sample_from_anchor: false, post_selector_softcap: None, head_logit_multiplier: None, causal: false,
+            names: cuteafd_loader_plan::draft_physical::DraftTensorNames::Qwen3, interleaved_rope: false }
     }
 
     fn write_drafter(root: &Path) -> Result<()> {
@@ -1265,6 +1345,197 @@ mod tests {
                 |hash, byte| (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)).to_le_bytes();
             let bytes = (0..tensor.byte_length).map(|i| (i as u8).wrapping_mul(29) ^ seed[i as usize % seed.len()]).collect::<Vec<_>>();
             file.write_all_at(&bytes, tensor.byte_offset)?;
+        }
+        Ok(())
+    }
+
+    /// A drafter the checkpoint stores with interleaved rotary pairs: two heads, so a head offset shows.
+    fn interleaved() -> super::super::dflash::DflashConfig {
+        super::super::dflash::DflashConfig { hidden: 256, intermediate: 256, layers: 1, heads: 2, kv_heads: 1,
+            names: cuteafd_loader_plan::draft_physical::DraftTensorNames::Native, interleaved_rope: true, ..config() }
+    }
+
+    /// Element `i` of every tensor is a different small multiple of 1/16, so sums of squares are exact.
+    fn dyadic(name: &str, i: u64) -> u16 {
+        let seed = name.bytes().fold(7u64, |hash, byte| hash.wrapping_mul(31).wrapping_add(u64::from(byte)));
+        let value = ((i.wrapping_mul(37).wrapping_add(seed) % 47) as f32 - 23.0) / 16.0;
+        (value.to_bits() >> 16) as u16
+    }
+
+    /// Writes the drafter with its q/k rows and norm entries in checkpoint order, or already in the order `order` lands.
+    fn write_ordered(root: &Path, cfg: &super::super::dflash::DflashConfig, landed: bool) -> Result<()> {
+        std::fs::create_dir_all(root)?;
+        let path = root.join("model.safetensors");
+        write_safetensors(&path, &cfg.tensor_shapes().iter().map(|(name, shape)| t(name, "BF16", shape)).collect::<Vec<_>>());
+        let (matrices, vectors) = cfg.rope_ordered().context("interleaved drafter")?;
+        let dim = cfg.head_dim;
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        for tensor in read_safetensors_metadata(&path)? {
+            let cols = *tensor.shape.last().context("shape")? as u64;
+            let bytes = (0..tensor.byte_length / 2).flat_map(|i| {
+                let source = if !landed { i } else if matrices.contains(&tensor.name) {
+                    let (row, col) = ((i / cols) as usize, i % cols);
+                    (row / dim * dim + cfg.rope_source(row % dim)) as u64 * cols + col
+                } else if vectors.contains(&tensor.name) { cfg.rope_source(i as usize) as u64 } else { i };
+                dyadic(&tensor.name, source).to_le_bytes()
+            }).collect::<Vec<_>>();
+            file.write_all_at(&bytes, tensor.byte_offset)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rope_row_order_names_one_row_per_head_dimension_and_keeps_rank_shards_whole() -> Result<()> {
+        let cfg = interleaved();
+        let order = RowOrder::rope(&cfg).context("interleaved drafter")?;
+        assert!(RowOrder::rope(&config()).is_none());
+        let rect = |name: &str, rows: std::ops::Range<usize>, row_bytes| Rect { name: name.into(), path: "draft".into(), base: 64,
+            row_bytes, rows, cols: 0..row_bytes };
+        let q = "layers.0.self_attn.q_proj.weight";
+        let rows = |rects: &[Rect]| rects.iter().map(|rect| { assert_eq!(rect.rows.len(), 1); rect.rows.start }).collect::<Vec<_>>();
+        let landed = order.apply(rect(q, 0..256, 512))?;
+        assert_eq!(rows(&landed)[..3], [0, 2, 4]);
+        assert_eq!(rows(&landed)[63..66], [126, 1, 3]);
+        assert_eq!(rows(&landed)[127..130], [127, 128, 130]);
+        assert_eq!(rows(&landed)[255], 255);
+        // The second rank's rows of a two-head projection are the second head, in the same order.
+        let peer = order.apply(shard(rect(q, 0..256, 512), ShardAxis::Rows, 1, 2)?)?;
+        assert_eq!(rows(&peer), rows(&landed)[128..]);
+        assert!(order.apply(rect(q, 0..192, 512)).is_err());
+        let norm = order.apply(rect("layers.0.self_attn.q_layernorm.weight", 0..1, 256))?;
+        assert_eq!(norm.iter().map(|rect| (rect.rows.clone(), rect.cols.clone())).take(2).collect::<Vec<_>>(),
+            [(0..1, 0..2), (0..1, 4..6)]);
+        assert_eq!(norm[64].cols, 2..4);
+        // Values and every other tensor land as stored.
+        assert_eq!(order.apply(rect("layers.0.self_attn.v_proj.weight", 0..128, 512))?.len(), 1);
+        assert_eq!(joined_names(&[landed, vec![rect("k", 0..16, 512)]].concat()), format!("{q}+k"));
+        // FP8 packs the ordered rows as one source: whole tiles, staged in landing order.
+        let mut values = vec![0u8; 256 * 256];
+        let mut scales = vec![0u8; 256 * 256 / 128 * 4];
+        let buffer = |data: &mut [u8]| CuteafdDeviceBuffer { ptr: data.as_mut_ptr().cast(),
+            bytes: data.len(), device_id: 1, ..Default::default() };
+        let steps = pack_steps(order.apply(rect(q, 0..256, 512))?, 256, Fp8Scales::Amax, buffer(&mut values), buffer(&mut scales))?;
+        let staged: Vec<usize> = steps.iter().flat_map(|step| step.rects.iter().flat_map(|rect| rect.rows.clone())).collect();
+        assert_eq!(staged, rows(&order.apply(rect(q, 0..256, 512))?));
+        assert!(steps.iter().all(|step| matches!(step.jobs[0], Job::W8a16Pack { n, .. } if n % 16 == 0)));
+        Ok(())
+    }
+
+    /// The loader's order is the checkpoint's rotation: the kernels rotate dimension `i` with `i + 64`, the
+    /// checkpoint `2i` with `2i + 1`, and landing the even dimensions first makes them the same pairs.
+    #[test]
+    fn rope_row_order_lands_the_checkpoint_rotation_for_the_rotate_half_kernels() -> Result<()> {
+        use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.immediate_copies(&library)?;
+        fixture.configure_memory(&library, 1, 1 << 30)?;
+        let device = Device { library: &library, id: 1 };
+        let root = tempfile::tempdir_in(fixture.directory())?;
+        let cfg = interleaved();
+        let plain = super::super::dflash::DflashConfig { interleaved_rope: false, ..cfg.clone() };
+        let (stored, landed) = (root.path().join("stored"), root.path().join("landed"));
+        write_ordered(&stored, &cfg, false)?;
+        write_ordered(&landed, &cfg, true)?;
+        let load = |snapshot: &Path, cfg: &super::super::dflash::DflashConfig, representation, prefetched: bool|
+            -> Result<std::collections::BTreeMap<String, Vec<u8>>> { device.run(|| {
+            let bytes = std::fs::read(snapshot.join("model.safetensors"))?;
+            let load = if prefetched { Load::with_prefetched(&library, snapshot, bytes)? } else { Load::open(&library, snapshot)? }
+                .with_row_order(RowOrder::rope(cfg));
+            let owners = std::cell::RefCell::new(Vec::new());
+            gqa_weight_recipe(cfg, 0, 1,
+                |name, shape| { owners.borrow_mut().push((name.to_owned(), Weight::Bf16(load.tensor(name, shape)?))); Ok(()) },
+                |parts, cols, _| {
+                    let value = load.matrix(parts, cols, representation == GlmDraftRepresentation::Fp8Only,
+                        Fp8Scales::Best, std::ptr::null_mut())?;
+                    owners.borrow_mut().push((parts.iter().map(|(name, _)| *name).collect::<Vec<_>>().join("+"), value));
+                    Ok(())
+                })?;
+            let mut out = std::collections::BTreeMap::new();
+            for (name, owner) in owners.into_inner() {
+                let buffers = match &owner {
+                    Weight::Bf16(owner) => vec![(name.clone(), owner.buffer)],
+                    Weight::Fp8(owner) => { let (payload, scales) = owner.buffers();
+                        vec![(format!("{name}.payload"), payload), (format!("{name}.scales"), scales)] },
+                    Weight::Nvfp4(_) => anyhow::bail!("no NVFP4 here"),
+                };
+                for (name, buffer) in buffers {
+                    let mut data = vec![0; buffer.bytes];
+                    library.copy_d2h_quiescent(&mut data, buffer)?;
+                    out.insert(name, data);
+                }
+            }
+            Ok(out)
+        }) };
+        let mut q_norm = Vec::new();
+        for representation in [GlmDraftRepresentation::Bf16Only, GlmDraftRepresentation::Fp8Only] {
+            let expected = load(&landed, &plain, representation, true)?;
+            assert_ne!(expected, load(&stored, &plain, representation, true)?);
+            for prefetched in [true, false] {
+                assert_eq!(load(&stored, &cfg, representation, prefetched)?, expected, "{representation:?} {prefetched}");
+            }
+            q_norm = expected["layers.0.self_attn.q_layernorm.weight"].clone();
+        }
+
+        // One row of q/k/v activations in the checkpoint's dimension order, and the reference rotation on it.
+        let (dim, heads, kv) = (cfg.head_dim, cfg.heads, cfg.kv_heads);
+        let bf16 = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+        let narrow = |v: f32| { let bits = v.to_bits(); ((bits + 0x7fff + ((bits >> 16) & 1)) >> 16) as u16 };
+        let round = |v: f32| bf16(narrow(v));
+        let stored_norm = |name: &str, e: usize| bf16(dyadic(name, e as u64));
+        let x: Vec<u16> = (0..(heads + 2 * kv) * dim).map(|i| dyadic("activation", i as u64)).collect();
+        let position = 5i64;
+        let reference = |head: usize, name: &str| -> Vec<u16> {
+            let v: Vec<f32> = (0..dim).map(|e| bf16(x[head * dim + e])).collect();
+            let inv = 1.0 / (v.iter().map(|a| a * a).sum::<f32>() / dim as f32 + cfg.eps).sqrt();
+            let n: Vec<f32> = (0..dim).map(|e| round(round(v[e] * inv) * stored_norm(name, e))).collect();
+            let mut y = vec![0u16; dim];
+            for i in 0..dim / 2 {
+                let angle = position as f32 / cfg.theta.powf((2 * i) as f32 / dim as f32);
+                let (c, s) = (round(angle.cos()), round(angle.sin()));
+                y[2 * i] = narrow(round(round(n[2 * i] * c) - round(n[2 * i + 1] * s)));
+                y[2 * i + 1] = narrow(round(round(n[2 * i + 1] * c) + round(n[2 * i] * s)));
+            }
+            y
+        };
+        // What the landed projections produce: the q and k heads in landing order; values as stored.
+        let landed_x: Vec<u16> = (0..x.len()).map(|i| {
+            let (head, e) = (i / dim, i % dim);
+            if head < heads + kv { x[head * dim + cfg.rope_source(e)] } else { x[i] }
+        }).collect();
+        let k_norm: Vec<u8> = (0..dim).flat_map(|e| dyadic("layers.0.self_attn.k_layernorm.weight",
+            cfg.rope_source(e) as u64).to_le_bytes()).collect();
+        let (q, k) = device.run(|| {
+            let put = |bytes: &[u8]| -> Result<DeviceAllocation<'_>> {
+                let owner = DeviceAllocation::new(&library, bytes.len().max(256), Tag::staging("test/rope-order"))?;
+                library.copy_h2d(view(owner.buffer, 0, bytes.len())?, bytes)?;
+                Ok(owner)
+            };
+            let bytes = |values: &[u16]| values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+            let (qkv, qn, kn) = (put(&bytes(&landed_x))?, put(&q_norm)?, put(&k_norm)?);
+            let positions = put(&position.to_le_bytes())?;
+            let slots = put(&0i32.to_le_bytes())?;
+            let (q_out, k_out, v_out) = (put(&vec![0; heads * dim * 2])?, put(&vec![0; kv * dim * 2])?, put(&vec![0; kv * dim * 2])?);
+            // SAFETY: every operand is a live allocation of the extent the kernel reads or writes for one row.
+            unsafe {
+                library.glm_dflash_qk_rope(qkv.buffer.ptr, qn.buffer.ptr, kn.buffer.ptr, positions.buffer.ptr, slots.buffer.ptr,
+                    q_out.buffer.ptr, k_out.buffer.ptr, v_out.buffer.ptr, 1, heads, kv, cfg.theta, cfg.eps,
+                    cuteafd_core::WindowedPlaneKvLayout::Bf16, dim, std::ptr::null_mut())?;
+            }
+            let read = |owner: &DeviceAllocation<'_>, n: usize| -> Result<Vec<u16>> {
+                let mut data = vec![0u8; n * 2];
+                library.copy_d2h_quiescent(&mut data, view(owner.buffer, 0, n * 2)?)?;
+                Ok(data.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+            };
+            Ok((read(&q_out, heads * dim)?, read(&k_out, kv * dim)?))
+        })?;
+        for head in 0..heads + kv {
+            let (name, got) = if head < heads { ("layers.0.self_attn.q_layernorm.weight", &q[head * dim..][..dim]) }
+                else { ("layers.0.self_attn.k_layernorm.weight", &k[(head - heads) * dim..][..dim]) };
+            let want = reference(head, name);
+            for e in 0..dim {
+                assert_eq!(got[e], want[cfg.rope_source(e)], "head {head} landed dimension {e}");
+            }
         }
         Ok(())
     }

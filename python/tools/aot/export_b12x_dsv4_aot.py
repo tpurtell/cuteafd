@@ -4298,6 +4298,14 @@ def build_worklist(args, props):
         # Native decoder projections use MXFP8; only context fusion is BF16.
         work.append(("draft_bf16", "k30720_n6144", "bf16_projection", {"max_rows": 2048},
                      lambda: compile_draft_bf16_projection(30720, 6144)))
+    if "lfm3" in geometries:
+        # The LFM3 drafter's BF16 matrices that this export has no program for yet: all eight when LFM3 is exported
+        # without a family of the shared list, three beside one.
+        import lfm3_programs
+        existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
+        work += [("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 4096},
+                  lambda k=k, n=n: compile_draft_bf16_projection(k, n))
+                 for k, n in sorted(lfm3_programs.draft_bf16_shapes()) if f"k{k}_n{n}" not in existing]
     if "native_attention" not in geometries and any(name in geometries for name in
             ("glm", "glm2", "kimik3", "kimik31", "step5", "step52", "muse", "muse2", "ml4")):
         work += [("native_attention", *item) for item in native_attention_programs()]

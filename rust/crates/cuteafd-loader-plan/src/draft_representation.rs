@@ -156,6 +156,7 @@ pub fn draft_weight_role(name: &str) -> Option<DraftWeightRole> {
     }
     if name == "fc.weight" || name == "candidate_selector.hidden_projection.weight"
         || name.ends_with(".kernel_projection.weight") || name.contains(".mlp.") && name.ends_with("_proj.weight")
+        || [".mlp.w1.weight", ".mlp.w2.weight", ".mlp.w3.weight"].iter().any(|native| name.ends_with(native))
         || name.contains(".self_attn.") && name.ends_with("_proj.weight")
         || name.ends_with(".self_attn.kv_a_proj_with_mqa.weight") {
         return Some(BodyLinear);

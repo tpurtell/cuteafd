@@ -5,7 +5,8 @@
 or two RTX with heads split (TP2), with no Spark role. The checkpoint is a
 hybrid of short causal convolutions and gated GQA attention (full layers plus
 a 256-token sliding window), with ModelOpt NVFP4 W4A4 dense FFNs. There is no
-media tower and no speculator, so `SPECULATOR` stays `off`.
+media tower. `SPECULATOR` is `off` by default; one RTX can draft with the official DFlash2
+drafter ([Speculation](#speculation)).
 
 Complete release builds carry the LFM3 coordinator programs
 (`CUTEAFD_RELEASE_LFM3_AOT=ON`), and `serve-lfm3` serves from the release
@@ -64,20 +65,70 @@ sits 0.10 points under the 0.93 bar; cards keep the `fp8`/`fp8` default and
 treat `i8:i4m`/`i4m`/`i4` as opt-in capacity options. The 2-RTX (TP2) layout
 has no fidelity measurement yet.
 
-## Speculation and Gate 4 exemption
+## Speculation
 
-`LiquidAI/LFM3-1.7B-NVFP4` ships no bundled drafter, and LiquidAI publishes no
-official external DFlash2 or dSpark drafter for LFM3. CuteAFD does not bolt
-unvalidated third-party drafters onto checkpoints, so `serve-lfm3` runs
-target-only (`SPECULATOR=off`, `Drafts::None`) and refuses speculative
-verification. Target-only decode on RTX PRO 6000 already measures 536.34 /
-3,676.88 / 7,428.45 tok/s (1× RTX TP1) and 672.65 / 4,179.06 / 7,631.67 tok/s
-(2× RTX TP2 heads) at C1 / C8 / C16 (separate qualification sweeps, clean
-thermals), so scoping an unofficial drafter over LFM3's 13 causal convolution
-layers is unwarranted.
+LFM3 serves target-only by default (`SPECULATOR=off`, also what `auto` and unset mean).
+`SPECULATOR=dflash2` on one RTX adds LiquidAI's official drafter
+`LiquidAI/LFM3-1.7B-DFlash2` (revision `2e5428869729d8afd7824b06d88c531d06593a92`;
+`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it). It stays opt-in for two
+measured reasons (#1531, 2026-12-28, 1× RTX PRO 6000 at 425 W, `LFM3-1.7B-NVFP4`, `DECODE_ROWS=64`):
 
-Accordingly, LFM3 carries the shared **no-speculator Gate 4 exemption** for
-release cards ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-for-a-new-family)):
+- **Slower at 16 requests.** 512 tokens a request, default draft policy:
+
+  | Requests | Without a drafter | With DFlash2 | Ratio |
+  | --- | --- | --- | --- |
+  | 1 (decode) | 564 tok/s | 1,067 tok/s | 1.89 |
+  | 16 (whole wave) | 8,031 tok/s | 6,505 tok/s | 0.81 |
+
+  The two columns of the last row are from different runs of the same day (three waves without, four with the
+  drafter). Each wave is 16 answers of 512 tokens. Without a drafter all 16 end together; with it they end between
+  0.6 and 1.3 s, and the later half of the wave runs with fewer than 16. While all 16 are active the
+  drafter's steps make about 8,240 tok/s against about 8,200 without it, so with a queue that refills the slots
+  the two should be close; that was not measured.
+  Such a step takes 5.3 ms: 2.3 ms drafter pass, 2.6 ms verify, 0.35 ms the rest. 64 decode rows leave
+  each request room for about 3 drafts there; 2.6 are drafted and 1.7 accepted, so this is not the drafter's
+  own limit. The pass runs the drafter's FP8 matrices 128 rows at a time. 64 at a time gave the same texts, a pass of
+  2.7 ms and 6,243 tok/s; up to 4 requests both are the same.
+- **Cold drafts after a prefix hit.** In a second turn that resumed at a prefix mark, 2.23 of 15 fixed
+  drafts were accepted a round. The reference drafter accepts 6.72 on the same text with the engine's
+  2,048 context rows, and 2.18 with only the rows since the hit. This is one dialogue whose answer copies
+  numbers from the first turn, so an ordinary chat probably loses less.
+
+With 15 fixed drafts and one request at a time, four prompts gave 3.08 accepted drafts a round in the
+engine and 3.19 in the reference (380 rounds).
+
+- **What runs.** Five drafter layers (hidden 2048, 16 query and 4 KV heads) read the target's
+  residual stream after layers 2, 6, 10, 18 and 22 and propose 15 tokens after each anchor. The
+  target verifies the block in one decode step and keeps the longest matching prefix, so the
+  output is the target's own. The drafter takes its input rows from the target's embedding
+  table and projects through the same table; neither is copied.
+- **Memory.** About 394 MiB of drafter weights as FP8 at load (the default) or 646 MiB as stored
+  BF16 (`SPECULATOR_FP8=off`), plus its context rings, and a replay record of 13 conv layers ×
+  `DECODE_ROWS` × 4,096 B (3.4 MB at 64 rows). The plan counts all of it.
+- **Convolution state.** With a drafter every decode step records its rows' gated convolution
+  inputs and leaves the 13 conv histories alone; the kept rows are shifted in when the step is
+  accepted. Attention needs nothing: rejected rows lie past the frontier.
+- **One RTX only.** On two RTX the tied embedding and output head are split by vocabulary rows
+  between the cards, and the drafter reads both whole on its own card. `SPECULATOR=dflash2` with
+  two RTX is refused with that reason by the launcher, the planner and `serve-lfm3`; two RTX
+  serve without a drafter. BMS KV pages (`i4m`, `i8:i4m`) are refused with a drafter too.
+- **Past position 128,000.** The drafter was trained for 128,000 positions. Once a whole block
+  no longer fits below that, the request goes on target-only to the end of the 262,144 context.
+- **Prefix cache.** Marks hold no drafter state. After a prefix hit the drafter starts cold at
+  the restored frontier and warms up over the following tokens (the loss is measured above).
+- **Not there.** No token tree, no longer blocks, no drafter on the in-process LFM3 sidecar
+  (`SIDECAR_LFM3`).
+- **Drafter rings.** `DRAFT_KV_CACHE` stores them as `fp8` (the default), `bf16` or `i8`; the plan
+  charges the format that is set.
+
+Target-only decode on RTX PRO 6000 measures 536.34 / 3,676.88 / 7,428.45 tok/s (1× RTX TP1) and
+672.65 / 4,179.06 / 7,631.67 tok/s (2× RTX TP2 heads) at C1 / C8 / C16 (separate qualification
+sweeps, clean thermals).
+
+### Gate 4
+
+The published cards are target-only and carry the shared **no-speculator Gate 4 exemption**
+([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-for-a-new-family)):
 - `cuteafd bench` records baseline `spec_lossless` as `skipped` (`no speculator`)
   and the `spec_lossless_set` panel as `unsupported`
   (`no speculator: nothing to check`; reported as `skipped` by `wip-cards.py`).
@@ -87,7 +138,7 @@ release cards ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-f
   delta across 4,465 generated rows) and eager-vs-graphed decode plus exact
   prefix-restore checks (`lfm3-golden --check-decode-graphs --prefix-check-at`).
 
-Revisit speculation only if LiquidAI publishes an official LFM3 drafter.
+A card with the drafter needs the lossless check instead of the exemption.
 
 ## Changelog
 
