@@ -7367,6 +7367,15 @@ mod admission_tests {
         impl PrefixFamily<()> for CpuV41Family {
             type Placement = CpuPlacement;
             fn layout(&self) -> FamilyLayout { self.0 }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only(
+                    "deepseek_v41_cpu_test",
+                    self.0.page_rows,
+                    self.0.mark_bytes > 0,
+                    self.0.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+                    self.0.draft_bytes > 0 || self.0.draft_page_bytes > 0,
+                )
+            }
             fn pages<'p>(&self, p: &'p CpuPlacement) -> &'p [u32] { &p.pages }
             fn commit_point(&self, p: &CpuPlacement) -> usize { p.len }
             fn capture(&self, _: MarkSlot, _: &CpuPlacement, _: usize) -> std::result::Result<(), BoxError> { Ok(()) }

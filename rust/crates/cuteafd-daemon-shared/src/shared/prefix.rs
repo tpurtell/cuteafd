@@ -137,12 +137,16 @@ impl FamilyPrefixCapabilities {
         supports_kv_tier_serving: true,
     };
 
-    /// Declarative capability lookup by family identifier. Existing non-V4.1 families remain
-    /// local-only until explicitly opted in with a wired KV-tier / Spark vault backend.
+    /// Declarative capability lookup derived from the exhaustive 23-family
+    /// [`cuteafd_core::prefix::ALL_FAMILY_KV_TIER_DESCRIPTORS`] catalog. Unlisted/unknown family
+    /// IDs fail closed as [`Self::LOCAL_ONLY`].
     pub fn for_family(family: &str) -> Self {
-        match family {
-            "deepseek_v41" => Self::SPARK_KV_VAULT,
-            _ => Self::LOCAL_ONLY,
+        let Some(desc) = cuteafd_core::prefix::family_kv_tier_descriptor(family) else {
+            return Self::LOCAL_ONLY;
+        };
+        Self {
+            supports_spark_kv_vault: desc.supports_spark_kv_vault,
+            supports_kv_tier_serving: desc.supports_kv_tier_host_ddr5 || desc.supports_kv_tier_spark,
         }
     }
 }
@@ -407,6 +411,14 @@ impl PrefixArgs {
         capabilities: FamilyPrefixCapabilities,
         context: &str,
     ) -> Result<()> {
+        let family_hint = context
+            .strip_prefix("family ")
+            .unwrap_or(context)
+            .split_whitespace()
+            .next()
+            .and_then(cuteafd_core::prefix::family_kv_tier_descriptor)
+            .map(|d| format!("; detail: {}", d.summary_reason))
+            .unwrap_or_default();
         match self.kv_tier.into_mode() {
             crate::shared::kv_paging::KvTierMode::Off => Ok(()),
             crate::shared::kv_paging::KvTierMode::Spark => {
@@ -414,7 +426,7 @@ impl PrefixArgs {
                     capabilities.supports_kv_tier_serving && capabilities.supports_spark_kv_vault,
                     "KV_TIER=spark (--kv-tier spark) requires shared KV tiering and Spark KV \
                      vault support ({context} does not declare supports_kv_tier_serving + \
-                     supports_spark_kv_vault; use --kv-tier off)"
+                     supports_spark_kv_vault; use --kv-tier off{family_hint})"
                 );
                 Ok(())
             }
@@ -422,7 +434,7 @@ impl PrefixArgs {
                 anyhow::ensure!(
                     capabilities.supports_kv_tier_serving,
                     "KV_TIER=host_ddr5 (--kv-tier host-ddr5) requires shared KV tiering support \
-                     ({context} does not declare supports_kv_tier_serving; use --kv-tier off)"
+                     ({context} does not declare supports_kv_tier_serving; use --kv-tier off{family_hint})"
                 );
                 anyhow::ensure!(
                     self.host_cache_bytes.enabled(),
@@ -1034,5 +1046,25 @@ mod tests {
             .check_kv_tier(FamilyPrefixCapabilities::KV_TIER_HOST_DDR5, "glm54")
             .unwrap_err();
         assert!(err.to_string().contains("HOST_CACHE_BYTES"), "{err:#}");
+
+        // Declarative 23-family capability lookup matches catalog exactly.
+        assert_eq!(
+            FamilyPrefixCapabilities::for_family("deepseek_v41"),
+            FamilyPrefixCapabilities::SPARK_KV_VAULT
+        );
+        for host_fam in ["hy4", "minimax_m3"] {
+            assert_eq!(
+                FamilyPrefixCapabilities::for_family(host_fam),
+                FamilyPrefixCapabilities::KV_TIER_HOST_DDR5,
+                "{host_fam}"
+            );
+        }
+        for local_fam in ["glm54", "glm5", "glm5_flash", "ling33", "nemochonk", "qwen4", "unknown"] {
+            assert_eq!(
+                FamilyPrefixCapabilities::for_family(local_fam),
+                FamilyPrefixCapabilities::LOCAL_ONLY,
+                "{local_fam}"
+            );
+        }
     }
 }

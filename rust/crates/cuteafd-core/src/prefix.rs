@@ -1377,3 +1377,533 @@ mod staging_tests {
         assert_eq!(g.conversations(1024, 0, 1024), 0);
     }
 }
+
+/// Structured `[UNQUALIFIED_WORK]` area name for opt-in `#1521` KV tiering (`--kv-tier`).
+pub const KV_TIER_UNQUALIFIED_AREA: &str = "kv_tier";
+
+/// High-level paged KV + positional-state architecture declared explicitly by every family's
+/// `PrefixFamily::kv_tier_spec` (`#1521`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum KvTierPageKind {
+    /// Standard uniform paged GQA/MSA KV (pages alone are the complete state when non-BMS and
+    /// mark-free; e.g. MiniMax M3 without drafter/BMS).
+    StandardPagedKv,
+    /// Pure paged MLA (+ DSA index) KV without recurrent or sliding-window state (pages alone
+    /// are the complete state when non-BMS; e.g. Hy4, GLM-5.3).
+    MlaPagedKv,
+    /// Compressed MLA / encoder-decoder KV with multi-ratio source units and positional window
+    /// marks (e.g. DeepSeek V4, DeepSeek V4.1).
+    CompressedMlaHybrid,
+    /// Paged MLA (+ DSA/index) combined with positional marks (looped window, SWA rings, KDA,
+    /// linear/recurrent state, or conv tails; e.g. GLM-5.4, GLM-5.3-Flash, Hy4-flash, ERNIE 5.5
+    /// Flash, Kimi K3, Ling-3, Ling-3.3, NemoChonk).
+    MlaHybridWithMarks,
+    /// Paged GQA/CSA combined with positional marks (SWA rings, GDN recurrent state, or short
+    /// conv state; e.g. Ergo, Inkling 2, Inkling 2 Mini, LFM3, MiMo V2, Muse Glimmer, Muse
+    /// Spark, Qwen3.5 dense, Qwen4, Step-5).
+    GqaHybridWithMarks,
+}
+
+impl KvTierPageKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::StandardPagedKv => "standard_paged_kv",
+            Self::MlaPagedKv => "mla_paged_kv",
+            Self::CompressedMlaHybrid => "compressed_mla_hybrid",
+            Self::MlaHybridWithMarks => "mla_hybrid_with_marks",
+            Self::GqaHybridWithMarks => "gqa_hybrid_with_marks",
+        }
+    }
+}
+
+/// Which backing tiers a supported family currently satisfies end-to-end without silent drops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct KvTierBackingSupport {
+    /// Exclusive whole-page KV tiering into coordinator pinned Host DDR5 (`--kv-tier host-ddr5`).
+    pub host_ddr5: bool,
+    /// Exclusive whole-page KV tiering into Spark `#1519` RDMA vaults (`--kv-tier spark`).
+    pub spark_rdma: bool,
+}
+
+impl KvTierBackingSupport {
+    pub const NONE: Self = Self {
+        host_ddr5: false,
+        spark_rdma: false,
+    };
+
+    pub const HOST_DDR5_ONLY: Self = Self {
+        host_ddr5: true,
+        spark_rdma: false,
+    };
+
+    pub const SPARK_AND_HOST_DDR5: Self = Self {
+        host_ddr5: true,
+        spark_rdma: true,
+    };
+
+    pub const fn any(self) -> bool {
+        self.host_ddr5 || self.spark_rdma
+    }
+}
+
+/// Explicit `#1521` KV-tier serving eligibility for one family configuration.
+///
+/// Every family declares either [`Self::Supported`] (strictly when its serving loop, page
+/// geometry, and staging contract are satisfied with zero silent KV drops) or
+/// [`Self::Unsupported`] with a concrete, actionable fail-closed reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum KvTierEligibility {
+    Supported {
+        /// Backing tiers wired end-to-end for this family configuration.
+        backing: KvTierBackingSupport,
+        /// Native allocation unit in tokens (must equal `FamilyLayout::page_rows`).
+        native_unit_rows: u16,
+        /// True only after live hardware qualification passes on target GPUs (`#1566` impl/verify
+        /// split: `false` emits structured `[UNQUALIFIED_WORK]` on enable).
+        hardware_verified: bool,
+    },
+    Unsupported {
+        /// Actionable fail-closed explanation naming the unmet contract (custom scheduler loop,
+        /// vaulted positional mark payloads, BMS open-page marks, pooled draft pages, page
+        /// replicas, etc.).
+        reason: &'static str,
+    },
+}
+
+/// Declarative `#1521` KV-tiering specification returned by every `PrefixFamily::kv_tier_spec`.
+///
+/// No default or wildcard catch-all is provided on `PrefixFamily`: adding a new model family
+/// requires an explicit declaration of its canonical name, KV layout kind, scheduler contract,
+/// and live eligibility (validated against its real `FamilyLayout`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FamilyKvTierSpec {
+    /// Canonical family identifier matching `cuteafd`'s family registry (`"hy4"`, `"glm54"`, ...).
+    pub family: &'static str,
+    /// Paged KV and positional-state classification.
+    pub page_kind: KvTierPageKind,
+    /// True when the family runs through the shared `qwen::scheduler::schedule` loop that owns
+    /// `KvTierRuntime`; false for families with custom serving loops.
+    pub uses_shared_scheduler: bool,
+    /// Whether this live configuration carries positional marks (`layout.mark_bytes > 0`).
+    pub has_positional_marks: bool,
+    /// Whether this live configuration uses `PageOwners::Parity` (TP2 ContextSplit).
+    pub parity_pool: bool,
+    /// Whether this live configuration attaches pooled full-context draft pages or fixed draft
+    /// rings (`layout.draft_page_bytes > 0 || layout.draft_bytes > 0`).
+    pub has_draft_state: bool,
+    /// Explicit KV-tier eligibility (`Supported` vs fail-closed `Unsupported { reason }`).
+    pub eligibility: KvTierEligibility,
+}
+
+impl FamilyKvTierSpec {
+    /// Declares a mark-free shared-scheduler family configuration eligible for opt-in Host DDR5
+    /// exclusive KV tiering (`--kv-tier host-ddr5`, default `off`).
+    pub const fn supported_host_ddr5(
+        family: &'static str,
+        page_kind: KvTierPageKind,
+        native_unit_rows: u16,
+        parity_pool: bool,
+        hardware_verified: bool,
+    ) -> Self {
+        Self {
+            family,
+            page_kind,
+            uses_shared_scheduler: true,
+            has_positional_marks: false,
+            parity_pool,
+            has_draft_state: false,
+            eligibility: KvTierEligibility::Supported {
+                backing: KvTierBackingSupport::HOST_DDR5_ONLY,
+                native_unit_rows,
+                hardware_verified,
+            },
+        }
+    }
+
+    /// Declares a family configuration ineligible for `#1521` KV tiering with an actionable
+    /// fail-closed reason.
+    pub const fn unsupported(
+        family: &'static str,
+        page_kind: KvTierPageKind,
+        uses_shared_scheduler: bool,
+        has_positional_marks: bool,
+        parity_pool: bool,
+        has_draft_state: bool,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            family,
+            page_kind,
+            uses_shared_scheduler,
+            has_positional_marks,
+            parity_pool,
+            has_draft_state,
+            eligibility: KvTierEligibility::Unsupported { reason },
+        }
+    }
+
+    /// Test-fixture constructor mirroring a mock `PrefixFamily`'s runtime layout flags.
+    pub const fn test_only(
+        family: &'static str,
+        page_rows: usize,
+        has_positional_marks: bool,
+        parity_pool: bool,
+        has_draft_state: bool,
+    ) -> Self {
+        let native_unit_rows = if page_rows > u16::MAX as usize {
+            u16::MAX
+        } else {
+            page_rows as u16
+        };
+        if !has_positional_marks && !has_draft_state && native_unit_rows > 0 {
+            Self::supported_host_ddr5(
+                family,
+                KvTierPageKind::StandardPagedKv,
+                native_unit_rows,
+                parity_pool,
+                false,
+            )
+        } else {
+            Self::unsupported(
+                family,
+                KvTierPageKind::GqaHybridWithMarks,
+                true,
+                has_positional_marks,
+                parity_pool,
+                has_draft_state,
+                "test fixture carries positional marks or draft state unsupported by whole-page KV tiering (#1521)",
+            )
+        }
+    }
+
+    pub const fn supports_host_ddr5(&self) -> bool {
+        matches!(
+            self.eligibility,
+            KvTierEligibility::Supported {
+                backing: KvTierBackingSupport { host_ddr5: true, .. },
+                ..
+            }
+        )
+    }
+
+    pub const fn supports_spark_rdma(&self) -> bool {
+        matches!(
+            self.eligibility,
+            KvTierEligibility::Supported {
+                backing: KvTierBackingSupport { spark_rdma: true, .. },
+                ..
+            }
+        )
+    }
+
+    pub const fn unsupported_reason(&self) -> Option<&'static str> {
+        match self.eligibility {
+            KvTierEligibility::Supported { .. } => None,
+            KvTierEligibility::Unsupported { reason } => Some(reason),
+        }
+    }
+}
+
+/// Static canonical per-family KV-tier descriptor used by CLI startup validation, `cuteafd plan`,
+/// and exhaustive 23-family contract tests (before a GPU engine or `PrefixFamily` is constructed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct FamilyKvTierDescriptor {
+    pub family: &'static str,
+    pub page_kind: KvTierPageKind,
+    pub uses_shared_scheduler: bool,
+    /// Whether this family declares Spark `remote-arena/kv` prefix-tier vault support (`HOST_CACHE_PLACEMENT=spark`).
+    pub supports_spark_kv_vault: bool,
+    /// Whether this family has at least one configuration wired for `#1521` `KV_TIER=host-ddr5` serving.
+    pub supports_kv_tier_host_ddr5: bool,
+    /// Whether this family has at least one configuration wired for `#1521` `KV_TIER=spark` serving.
+    pub supports_kv_tier_spark: bool,
+    /// Human-readable summary of live support / fail-closed reason.
+    pub summary_reason: &'static str,
+}
+
+/// Exhaustive declarative catalog of all 23 model families (across all 21 `cuteafd-family-*` crates).
+pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
+    FamilyKvTierDescriptor {
+        family: "deepseek_v4",
+        page_kind: KvTierPageKind::CompressedMlaHybrid,
+        uses_shared_scheduler: false,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "deepseek_v4 uses a custom serving loop outside shared::qwen::scheduler with positional window marks and replicated C128 pages (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "deepseek_v41",
+        page_kind: KvTierPageKind::CompressedMlaHybrid,
+        uses_shared_scheduler: false,
+        supports_spark_kv_vault: true,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "deepseek_v41 uses the custom V4.1 native scheduler with positional SWA/Engram/draft marks, V41Meta, and peer FP4 replicas (use HOST_CACHE_PLACEMENT=spark for retained prefix cache; #1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "ergo",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "ergo carries positional SWA window marks (and optional pooled draft pages / BMS open-page marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "ernie55_flash",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "ernie55_flash carries positional SWA marks (and optional fixed draft rings / BMS open-page marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "glm5",
+        page_kind: KvTierPageKind::MlaPagedKv,
+        uses_shared_scheduler: false,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "glm5 uses a custom serving loop outside shared::qwen::scheduler (with optional BMS open-page marks / pooled draft pages); KvTierRuntime hookup is not wired yet (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "glm5_flash",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: false,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "glm5_flash uses a custom serving loop outside shared::qwen::scheduler with KDA positional marks (Arena/Pool) and replicated KV pages (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "glm54",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "glm54 carries positional second-cycle looped-window marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "hy4",
+        page_kind: KvTierPageKind::MlaPagedKv,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: true,
+        supports_kv_tier_spark: false,
+        summary_reason: "hy4 supports opt-in KV_TIER=host-ddr5 on non-BMS mark-free MLA-DSA launches (Uniform and Parity ContextSplit; BMS open-page marks and KV_TIER=spark fail closed; #1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "hy4_flash",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "hy4_flash carries positional SWA-512 ring marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "inkling2",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "inkling2 carries positional SWA/conv sequence marks (and optional pooled draft pages / draft marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "inkling2_mini",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "inkling2_mini carries positional SWA-1024 and short-conv marks (and optional pooled draft pages / draft marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "kimi_k3",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "kimi_k3 carries positional KDA recurrent marks, SnapshotMeta, and optional pooled draft pages / BMS marks; vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "lfm3",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "lfm3 carries positional short-conv recurrent marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "ling3",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "ling3 carries positional KDA recurrent and conv-tail marks (and optional pooled draft pages / BMS marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "ling33",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "ling33 carries positional recurrent, conv-tail, open-block, and optional BMS/draft-ring marks; vaulted mark payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "mimo_v2",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: false,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "mimo_v2 uses a custom serving loop outside shared::qwen::scheduler with positional SWA ring marks (and optional draft/BMS marks; #1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "minimax_m3",
+        page_kind: KvTierPageKind::StandardPagedKv,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: true,
+        supports_kv_tier_spark: false,
+        summary_reason: "minimax_m3 supports opt-in KV_TIER=host-ddr5 on non-BMS mark-free launches with SPECULATOR=off (dSpark drafter window marks, BMS open-page marks, and KV_TIER=spark fail closed; #1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "muse_glimmer",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "muse_glimmer carries positional sliding-window marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "muse_spark",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "muse_spark carries positional sliding-window marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "nemochonk",
+        page_kind: KvTierPageKind::MlaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "nemochonk carries positional Rank-3 GDP recurrent marks (and optional pooled draft pages / BMS marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "qwen3_5",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "qwen3_5 carries positional FP32 GDN recurrent marks (and optional pooled draft pages / BMS marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "qwen4",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "qwen4 carries positional GDN recurrent marks and Frontier metadata (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+    },
+    FamilyKvTierDescriptor {
+        family: "step5",
+        page_kind: KvTierPageKind::GqaHybridWithMarks,
+        uses_shared_scheduler: true,
+        supports_spark_kv_vault: false,
+        supports_kv_tier_host_ddr5: false,
+        supports_kv_tier_spark: false,
+        summary_reason: "step5 carries positional SWA window marks and Frontier metadata (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+    },
+];
+
+/// Normalizes checkpoint/variant family aliases to their canonical `PrefixFamily` ID.
+pub fn canonical_kv_tier_family_id(family: &str) -> &str {
+    match family {
+        "mistral_large4" => "glm5",
+        "qwen4_moe" => "qwen4",
+        other => other,
+    }
+}
+
+/// Looks up the static declarative `#1521` descriptor for a canonical family ID (or known alias).
+pub fn family_kv_tier_descriptor(family: &str) -> Option<&'static FamilyKvTierDescriptor> {
+    let canonical = canonical_kv_tier_family_id(family);
+    ALL_FAMILY_KV_TIER_DESCRIPTORS
+        .iter()
+        .find(|d| d.family == canonical)
+}
+
+/// Builds the structured `[UNQUALIFIED_WORK]` warning emitted whenever `--kv-tier` is enabled on
+/// an unverified family (`#1521` / `#1566` impl-vs-verify split; never emitted when `off`).
+pub fn kv_tier_unqualified_warning(
+    family: &'static str,
+    tier_label: &str,
+    page_kind: KvTierPageKind,
+    parity_pool: bool,
+) -> crate::unqualified_work::UnqualifiedWorkWarning {
+    let cell = format!(
+        "tier={tier_label}/page_kind={}/parity={parity_pool}/tracking=#1521",
+        page_kind.label()
+    );
+    crate::unqualified_work::UnqualifiedWorkWarning::new(
+        KV_TIER_UNQUALIFIED_AREA,
+        family,
+        cell,
+        "opt-in KV tiering (#1521) enabled on an unverified family; live hardware verification pending",
+    )
+}
+
+#[cfg(test)]
+mod kv_tier_spec_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn catalog_covers_all_23_unique_families_with_explicit_reasons() {
+        assert_eq!(ALL_FAMILY_KV_TIER_DESCRIPTORS.len(), 23);
+        let mut seen = BTreeSet::new();
+        for d in ALL_FAMILY_KV_TIER_DESCRIPTORS {
+            assert!(seen.insert(d.family), "duplicate family descriptor: {}", d.family);
+            assert!(!d.summary_reason.is_empty(), "empty summary_reason for {}", d.family);
+            assert!(d.summary_reason.contains("#1521"), "reason for {} must reference #1521", d.family);
+            if d.supports_kv_tier_host_ddr5 || d.supports_kv_tier_spark {
+                assert!(
+                    d.uses_shared_scheduler,
+                    "supported family {} must use shared scheduler",
+                    d.family
+                );
+            }
+            assert_eq!(family_kv_tier_descriptor(d.family), Some(d));
+        }
+        assert_eq!(family_kv_tier_descriptor("mistral_large4").map(|d| d.family), Some("glm5"));
+        assert_eq!(family_kv_tier_descriptor("qwen4_moe").map(|d| d.family), Some("qwen4"));
+        assert!(family_kv_tier_descriptor("nonexistent_family").is_none());
+    }
+
+    #[test]
+    fn unqualified_warning_formats_area_family_and_tracking_item() {
+        let w = kv_tier_unqualified_warning("hy4", "host_ddr5", KvTierPageKind::MlaPagedKv, false);
+        assert_eq!(w.area, "kv_tier");
+        assert_eq!(w.family, "hy4");
+        assert!(w.cell.contains("tier=host_ddr5"));
+        assert!(w.cell.contains("page_kind=mla_paged_kv"));
+        assert!(w.cell.contains("tracking=#1521"));
+        assert!(w.format().starts_with("[UNQUALIFIED_WORK] area=kv_tier family=hy4 "));
+    }
+}

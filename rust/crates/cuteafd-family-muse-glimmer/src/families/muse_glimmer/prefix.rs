@@ -196,6 +196,18 @@ impl PrefixFamily for Prefix<'_> {
     fn record_format(&self) -> PrefixIdentity {
         self.identity
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "muse_glimmer",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "muse_glimmer carries positional sliding-window marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
     fn layout(&self) -> FamilyLayout {
         FamilyLayout {
             open_page: cuteafd_core::prefix::OpenPageRows::of(self.kv[0].layout.open_page.is_some(), true),

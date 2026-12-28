@@ -162,9 +162,20 @@ pub struct CudaCopyEngine<'a> {
     /// A failed drain deliberately retains these references through shutdown.
     owners: Vec<Rc<Allocation<'a>>>,
     retained: Vec<Rc<dyn SnapshotOwner + 'a>>,
+    /// Admitted `HOST_CACHE_BYTES` quota handed to `#1521` `CudaPrefixHostVault` when
+    /// `KV_TIER=host-ddr5` disables the v10 non-exclusive `SlabPool` (`None` when `KV_TIER=off`).
+    exclusive_vault_quota_bytes: Option<u64>,
 }
 
 impl<'a> CudaCopyEngine<'a> {
+    pub fn exclusive_vault_quota_bytes(&self) -> Option<u64> {
+        self.exclusive_vault_quota_bytes
+    }
+
+    pub fn set_exclusive_vault_quota_bytes(&mut self, bytes: u64) {
+        self.exclusive_vault_quota_bytes = Some(bytes);
+    }
+
     /// Registrations and retained references borrow named device owners; do not charge them twice.
     pub fn allocation_receipts(&self,
         inventory: &mut crate::shared::memory::receipts::Inventory<'_>, name: &str) -> Result<()> {
@@ -237,7 +248,7 @@ impl<'a> CudaCopyEngine<'a> {
             "host snapshot cache copy mechanism");
         Self { library, template, regions, chunks: Vec::new(), streams, mapping: None, staged: None, staged_device: None, next_event: 0,
             started: Instant::now(), runtime, submissions: 0, batch_dsts: Vec::new(),
-            batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new() }
+            batch_srcs: Vec::new(), batch_sizes: Vec::new(), ordered: Vec::new(), routed: Vec::new(), owners: Vec::new(), retained: Vec::new(), exclusive_vault_quota_bytes: None }
     }
     /// Free bytes per registered GPU. A pinned backing that is mapped into these
     /// contexts reserves page-table bytes on each of them, which no allocation

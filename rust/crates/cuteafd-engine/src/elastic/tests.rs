@@ -318,6 +318,16 @@ impl PrefixFamily for SimpleFamily {
         }
     }
 
+    fn kv_tier_spec(&self) -> crate::prefix::FamilyKvTierSpec {
+        crate::prefix::FamilyKvTierSpec::test_only(
+            "test_simple_elastic",
+            self.page_rows,
+            self.mark_bytes > 0,
+            false,
+            false,
+        )
+    }
+
     fn pages<'p>(&self, placement: &'p Self::Placement) -> &'p [u32] {
         &placement.pages
     }

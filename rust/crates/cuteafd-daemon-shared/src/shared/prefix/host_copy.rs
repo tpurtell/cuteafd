@@ -83,7 +83,33 @@ impl<'a> HostCopyEngine<'a> {
     }
 
     pub fn has_vault(&self) -> bool {
-        matches!(self, Self::Remote(engine) if engine.has_vault())
+        match self {
+            Self::Remote(engine) => engine.has_vault(),
+            Self::Cuda(engine) => engine.exclusive_vault_quota_bytes().is_some(),
+        }
+    }
+
+    /// When `KV_TIER=host-ddr5` is enabled on a family backed by `CudaCopyEngine`, transfers the
+    /// admitted `HOST_CACHE_BYTES` quota exclusively to `#1521` `CudaPrefixHostVault` and zeroes
+    /// `config.bytes` so `PrefixCache::new` retains the registered `CudaCopyEngine` with zero v10
+    /// `SlabPool` chunks (preventing dual caching and quota double-spend).
+    ///
+    /// Strictly a zero-overhead no-op when `kv_tier == KvTierModeArg::Off`.
+    pub fn prepare_for_kv_tier(
+        kv_tier: crate::shared::prefix::KvTierModeArg,
+        host: Option<(cuteafd_hostcache::config::Config, Self)>,
+    ) -> Option<(cuteafd_hostcache::config::Config, Self)> {
+        if kv_tier.into_mode() != crate::shared::kv_paging::KvTierMode::HostDdr5 {
+            return host;
+        }
+        match host {
+            Some((mut config, Self::Cuda(mut engine))) if config.bytes > 0 => {
+                engine.set_exclusive_vault_quota_bytes(config.bytes);
+                config.bytes = 0;
+                Some((config, Self::Cuda(engine)))
+            }
+            other => other,
+        }
     }
 
     pub fn as_cuda(&self) -> Option<&CudaCopyEngine<'a>> {

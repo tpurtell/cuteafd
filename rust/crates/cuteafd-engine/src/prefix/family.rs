@@ -2,7 +2,9 @@
 use super::entry::Mark;
 use super::marks::MarkSlot;
 use super::pages::TailCopy;
-use cuteafd_core::prefix::{OpenPageRows, ReuseRule};
+use cuteafd_core::prefix::{
+    FamilyKvTierSpec, KvTierEligibility, OpenPageRows, ReuseRule,
+};
 use cuteafd_core::PrefixIdentity;
 use cuteafd_hostcache::copy::DeviceRange;
 use cuteafd_hostcache::pool::Layout;
@@ -259,6 +261,73 @@ impl FamilyLayout {
     }
 }
 
+/// Validates that a family's declarative [`FamilyKvTierSpec`] matches its real runtime
+/// [`FamilyLayout`] and satisfies every fail-closed safety invariant before `KvTierRuntime` may
+/// ever admit or evict snapshots for it.
+pub fn validate_family_kv_tier_spec(
+    spec: &FamilyKvTierSpec,
+    layout: FamilyLayout,
+) -> Result<(), &'static str> {
+    if spec.family.is_empty() {
+        return Err("FamilyKvTierSpec::family must be non-empty");
+    }
+    if spec.has_positional_marks != (layout.mark_bytes > 0) {
+        return Err("FamilyKvTierSpec::has_positional_marks disagrees with FamilyLayout::mark_bytes");
+    }
+    if spec.parity_pool != (layout.page_owners == PageOwners::Parity) {
+        return Err("FamilyKvTierSpec::parity_pool disagrees with FamilyLayout::page_owners");
+    }
+    let layout_has_draft = layout.draft_bytes > 0 || layout.draft_page_bytes > 0;
+    if spec.has_draft_state != layout_has_draft {
+        return Err(
+            "FamilyKvTierSpec::has_draft_state disagrees with FamilyLayout::{draft_bytes, draft_page_bytes}",
+        );
+    }
+    match spec.eligibility {
+        KvTierEligibility::Supported {
+            backing,
+            native_unit_rows,
+            ..
+        } => {
+            if !spec.uses_shared_scheduler {
+                return Err("Supported FamilyKvTierSpec requires uses_shared_scheduler == true");
+            }
+            if !backing.any() {
+                return Err("Supported FamilyKvTierSpec must enable at least one backing tier");
+            }
+            if spec.has_positional_marks || layout.mark_bytes > 0 {
+                return Err(
+                    "Supported FamilyKvTierSpec cannot carry positional marks (vaulted mark payloads not implemented)",
+                );
+            }
+            if spec.has_draft_state || layout_has_draft {
+                return Err(
+                    "Supported FamilyKvTierSpec cannot carry draft pages/rings (vaulted draft payloads not implemented)",
+                );
+            }
+            if layout.mark_store != MarkStore::Arena {
+                return Err("Supported FamilyKvTierSpec requires MarkStore::Arena (no pool-backed marks)");
+            }
+            if layout.open_page != OpenPageRows::NoBmsPages {
+                return Err(
+                    "Supported FamilyKvTierSpec cannot have BMS open-page staging rows",
+                );
+            }
+            if layout.page_rows == 0 || usize::from(native_unit_rows) != layout.page_rows {
+                return Err(
+                    "Supported FamilyKvTierSpec::native_unit_rows disagrees with FamilyLayout::page_rows",
+                );
+            }
+        }
+        KvTierEligibility::Unsupported { reason } => {
+            if reason.is_empty() {
+                return Err("Unsupported FamilyKvTierSpec must provide a non-empty reason");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The device side of snapshots for one family. Every call only enqueues work on the family's
 /// stream (in stream order with its forward passes); [`PrefixFamily::drain`] waits for it. The
 /// cache drains before it publishes a snapshot to the host tier and before it releases pages or
@@ -272,6 +341,13 @@ pub trait PrefixFamily<M: Clone + Default = ()> {
     type Placement;
 
     fn layout(&self) -> FamilyLayout;
+
+    /// Declarative `#1521` KV-tiering specification for this family configuration.
+    ///
+    /// Intentionally has NO default implementation: every `PrefixFamily` must explicitly declare
+    /// its canonical family ID, KV layout kind, scheduler contract, and live eligibility so new
+    /// families cannot silently bypass KV-tier admission checks.
+    fn kv_tier_spec(&self) -> FamilyKvTierSpec;
     /// Reserve live growth and private proposal/tail credit before request publication.
     fn admit_draft_pages(&self, placement: &mut Self::Placement, capacity: usize) -> Result<(), BoxError> {
         let _ = (placement, capacity);

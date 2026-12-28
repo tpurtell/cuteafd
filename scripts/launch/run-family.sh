@@ -1859,6 +1859,8 @@ v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
 case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_host_cache_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
+v41_kv_tier="$(get KV_TIER off)"
+case "$v41_kv_tier" in off|spark|host-ddr5|host_ddr5) ;; *) release_die "KV_TIER must be off, spark, or host-ddr5" ;; esac
 case "$SPECULATOR" in dspark|off) ;; *) release_die "SPECULATOR must be dspark or off for DeepSeek V4.1" ;; esac
 # Unset follows DRAFT_POLICY over the drafter's native seven-token block.
 draft_length="$DRAFT_LENGTH"
@@ -2066,6 +2068,7 @@ esac
 # Select and admit the count before touching any serving container or Spark.
 count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preload-gib "$v41_mapped_scale_preload_gib")
 [[ "${v41_host_cache_placement:-auto}" == auto ]] || count_args+=(--host-cache-placement "$v41_host_cache_placement")
+[[ "${v41_kv_tier:-off}" == off ]] || count_args+=(--kv-tier "$v41_kv_tier")
 [[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 [[ "${v41_engram_warm:-off}" != on ]] || count_args+=(--engram-warm)
 count_args+=(${engram_args[@]+"${engram_args[@]}"})
@@ -2666,6 +2669,7 @@ args+=(--http-queue-depth "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" --http-queue-wait-
 [[ "$RTX_EXPERT_LAYERS" == auto ]] || args+=(--rtx-expert-layers "$RTX_EXPERT_LAYERS")
 args+=(--host-cache-bytes "$HOST_CACHE_BYTES")
 [[ "${v41_host_cache_placement:-auto}" == auto ]] || args+=(--host-cache-placement "$v41_host_cache_placement")
+[[ "${v41_kv_tier:-off}" == off ]] || args+=(--kv-tier "$v41_kv_tier")
 [[ -z "$KV_POOL_SIZE" ]] || args+=(--kv-pool-size "$KV_POOL_SIZE")
 if [[ -n "${POOL_TOKENS:-}" ]]; then
   planner_tokens="$POOL_TOKENS"; [[ "$planner_tokens" != auto ]] || planner_tokens=0
@@ -4138,7 +4142,10 @@ case $family in
     host_cache_default=auto
     [[ "$family" != nemochonk ]] || host_cache_default=0
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
-    [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement") ;;
+    [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement")
+    family_kv_tier="$(get KV_TIER off)"
+    case "$family_kv_tier" in off|spark|host-ddr5|host_ddr5) ;; *) release_die "KV_TIER must be off, spark, or host-ddr5" ;; esac
+    [[ "$family_kv_tier" == off ]] || family_args+=(--kv-tier "$family_kv_tier") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in

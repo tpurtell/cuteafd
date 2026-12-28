@@ -64,8 +64,9 @@ pub use manager::{
     VaultedSnapshot, VaultedUnit,
 };
 pub use serve::{
-    BeginRestoreOutcome, EvictStepResult, KvTierPageMapper, KvTierRuntime, KvTierServingStats,
-    OwnedSparkServingVault, RestoreCompletion, SchedulerWakeParticipant, ServingVault,
+    build_shared_kv_tier_runtime, BeginRestoreOutcome, CudaPrefixHostVault, EvictStepResult,
+    KvTierPageMapper, KvTierRuntime, KvTierServingStats, OwnedSparkServingVault,
+    PrefixFamilyPageMapper, RestoreCompletion, SchedulerWakeParticipant, ServingVault,
     SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport, SparkPrefixServingVault,
     StepProgressReport, VaultedPrefixMatch, VaultedSnapshotMeta,
 };
