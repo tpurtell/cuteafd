@@ -503,13 +503,15 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         options.host_cache_bytes != Some(0), options.mimo_prefix_entries);
     // The coordinator records both target and drafter in the target snapshot's push group.
     let mut draft_mark_bytes = 0;
+    if options.tp2_dflash {
+        anyhow::ensure!(!options.glm5_drafter_disabled, "TP2 DFlash requires an active DFlash2 drafter");
+        anyhow::ensure!(gpus == 2 && options.drafter_bytes == 0,
+            "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
+    }
     let draft = if options.glm5_drafter_disabled {
-        anyhow::ensure!(!options.tp2_dflash, "TP2 DFlash requires an active DFlash2 drafter");
         DraftFacts::default()
     } else if checkpoint.model_type() == Some("mistral_large4") {
         let (facts, mark_layout) = if options.tp2_dflash {
-            anyhow::ensure!(gpus == 2 && options.drafter_bytes == 0,
-                "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
             let layouts = glm::ml4_tp2_draft_layouts(&checkpoint.snapshot, slots, sequences, context as usize, sms,
                 options.ml4_draft_kv)?;
             let facts = DraftFacts::ml4_tp2(&layouts, (storage == LocalStorage::Push).then_some(checkpoint))?;
@@ -534,8 +536,6 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
                 &local.bf16_projection_shapes(representation), capacity, usize::try_from(decode_rows)?)?;
         }
         if options.tp2_dflash {
-            anyhow::ensure!(gpus == 2 && options.drafter_bytes == 0,
-                "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
             DraftFacts::gqa_tp2(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache, storage)?
         } else {
             DraftFacts::gqa(&snapshot, representation, capacity, sms, 0, options.draft_kv_cache, storage)?
@@ -748,6 +748,27 @@ mod tests {
             onboard: Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(0)),
             glm5_drafter_disabled: true, host_memory: Some(crate::plan::testing::SimulatedHost::raptor().host_ram),
             host_cache_bytes: Some(0), ..Default::default() }
+    }
+
+    #[test]
+    fn glm_drafter_package_geometry() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::placement::AttentionPlacement;
+        let root = tempfile::tempdir()?;
+        write_snapshot(root.path(), &glm5_config(), &glm5_tensors(|n, r, k| fp8(n, r, k, None)), None);
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(root.path(), crate::FAMILIES)?;
+        let cfg = GlmDsaConfig::from_hf(&input.checkpoint().config)?;
+        let draft = tempfile::tempdir()?;
+        std::fs::write(draft.path().join("config.json"),
+            include_str!("../../../../cuteafd-loader-glm54/tests/425aa615-glm53-dflash2-config.json"))?;
+        let manifest = native_manifest();
+        for (gpus, reason) in [(1, "TP2 DFlash requires two coordinator GPUs"), (2, "drafter requires draft_bf16_")] {
+            let options = LayoutOptions { glm5_drafter_disabled: false, glm5_draft_bf16: true, tp2_dflash: true,
+                glm5_drafter_snapshot: Some(draft.path().into()), ..native_fixture_options(gpus) };
+            let error = production_serving(&options, input.checkpoint(), &cfg, 65536, AttentionPlacement::Heads,
+                gpus, 32768, 64, LocalStorage::Mount, Some(&manifest)).err().expect("invalid drafter must be refused");
+            assert!(error.to_string().contains(reason), "{error:#}");
+        }
+        Ok(())
     }
 
     #[test]
