@@ -1259,7 +1259,7 @@ A8_DECODE_SCHEDULE = 'a8-decode'
 
 
 def supports_a8_decode(geometry: str, role: str, bits) -> bool:
-    """Native INT8 programs for one rank. SM121 supports the slot kernels on ungated experts too."""
+    """Native INT8 programs for one rank. The slot decode kernel runs ungated experts too, on both roles."""
     return (geometry in FITQ_SLOT_A8_DECODE_GEOMETRIES.get(role, ())
             and fitq_slot_class('fitq', bits) is not None)
 

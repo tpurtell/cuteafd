@@ -4826,8 +4826,9 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     programs_json
 }
 
-/// Add synthetic slot `m{1,16,64}-a8-decode` routed exports to the installed TP2 Spark layouts (`activations = "a8"`,
-/// `a8_decode = true`, the INT8 decode kernel's `fitq2_slots` record, no `route_block`, plus ELF64 libraries, LUT, and route manifests)
+/// Add synthetic slot `m{1,16,64}-a8-decode` routed exports to every installed layout of the trunk's and the
+/// drafter's packages, the cards' and the Sparks' (`activations = "a8"`, `a8_decode = true`, the INT8 decode
+/// kernel's `fitq2_slots` record, no `route_block`, plus ELF64 libraries, LUT, and route manifests)
 /// alongside an existing synthetic FITQ 2.0 bank written by
 /// [`write_synthetic_nemochonk_fitq2_program_bank`].
 #[cfg(any(test, feature = "test-support"))]
@@ -4843,17 +4844,16 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
     let share = kit_root.join("share");
     let family = super::exl3_package_family(cfg).expect("Nano or Flash geometry for bank fixture");
     let hidden = cfg.moe.expert_latent_dim;
-    let inter = cfg.moe.expert_hidden_dim;
     let topk = cfg.moe.num_experts_per_tok;
 
-    let add_layout = |class: SlotClass, layout_name: &str, width: usize| {
-        let pkg_name = Exl3Codebook::FitqF32.package_name(family, class.menu());
-        let layout_dir = share.join("exl3").join(&pkg_name).join(layout_name);
+    let add_layout = |class: SlotClass, layout_dir: &Path| {
+        let layout_name = layout_dir.file_name().unwrap().to_str().unwrap();
         let base_dir = layout_dir.join("m1");
         let base_doc: Value = serde_json::from_slice(
             &std::fs::read(base_dir.join("v41_exl3.json")).expect("base m1 manifest"),
         )
         .unwrap();
+        let width = base_doc["intermediate"].as_u64().unwrap() as usize;
         let elf_bytes = std::fs::read(base_dir.join("libcuteafd_exl3.so")).unwrap();
         let lut_bytes = std::fs::read(base_dir.join("trellis_lut.bin")).unwrap();
         let route_elf_bytes = std::fs::read(base_dir.join("routes/libv41_exl3_routes.so")).unwrap();
@@ -4908,12 +4908,15 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
         }
     };
 
-    let trunk = catalog.routed.class;
-    let pkg = share.join("exl3").join(Exl3Codebook::FitqF32.package_name(family, trunk.menu()));
-    for rank in 0..2 {
-        let layout = format!("tp2-rank{rank}");
-        if pkg.join(&layout).is_dir() {
-            add_layout(trunk, &layout, inter / 2);
+    let mut classes = vec![catalog.routed.class];
+    if catalog.has_mtp && catalog.mtp_routed_is_fitq2 && draft_slot_class(catalog) != catalog.routed.class {
+        classes.push(draft_slot_class(catalog));
+    }
+    for class in classes {
+        let pkg = share.join("exl3").join(Exl3Codebook::FitqF32.package_name(family, class.menu()));
+        let Ok(layouts) = std::fs::read_dir(&pkg) else { continue };
+        for layout in layouts {
+            add_layout(class, &layout.unwrap().path());
         }
     }
 }
@@ -5600,7 +5603,8 @@ mod fitq2_native_tests {
         // The formula adds each decode program's absent-slot guard to a two-tier (MCG or MUL1) drafter's workspace.
         let rows = cuteafd_core::Exl3RowPolicy::for_geometry(crate::placement::families::nemochonk::geometry(&mtp_cfg))
             .capacities(64).unwrap().len() as u64;
-        let price = |tiers: &[usize]| crate::families::nemochonk::workspace::mtp_exl3_workspace_parts(&mtp_cfg, tiers, 64).unwrap();
+        let price = |tiers: &[usize]| crate::families::nemochonk::workspace::mtp_exl3_workspace_parts(&mtp_cfg, tiers, 64,
+            cuteafd_loader_placement::plan::fitq_decode::Policy::Exact).unwrap();
         let (slot, two_tier) = (price(SlotClass::M.menu()), price(&[4, 5]));
         assert_eq!((slot.scratch - two_tier.scratch, slot.output), (64 * rows, two_tier.output));
     }
@@ -8710,7 +8714,7 @@ mod fitq2_native_tests {
         use cuteafd_core::{Exl3RowPolicy, EXL3_CAPACITIES};
         use cuteafd_loader_io::formats::fitq2::{slots::SlotClass, A8Block};
         use cuteafd_loader_placement::{
-            plan::fitq_prefill,
+            plan::{fitq_decode::{Decode, Policy}, fitq_prefill},
             serving_capacity::{
                 exl3_rtx_output_bytes, Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout,
             },
@@ -8767,6 +8771,7 @@ mod fitq2_native_tests {
                             width as u64,
                             max_rows,
                             &mul1_backend,
+                            Policy::Exact,
                         )
                         .unwrap();
                         assert_eq!(
@@ -8775,7 +8780,7 @@ mod fitq2_native_tests {
                             "{name} rtx-tp{rtx_gpus} rows={max_rows}: formula != manifest layout"
                         );
                         if rtx_gpus == 1 && max_rows <= 128 {
-                            let mtp = workspace::mtp_exl3_workspace_parts(cfg, mul1_tiers, max_rows).unwrap();
+                            let mtp = workspace::mtp_exl3_workspace_parts(cfg, mul1_tiers, max_rows, Policy::Exact).unwrap();
                             assert_eq!(
                                 (mtp.scratch, mtp.output),
                                 (expected_scratch, expected_output),
@@ -8797,7 +8802,7 @@ mod fitq2_native_tests {
             + 16 + 513 * 4 + 512 * 4                // packed_route_count, expert_offsets, expert_counts
             + 2 * (188 * 4 * 8 * 256) * 2 * 4       // fc1_scratch, fc2_scratch, FP32
             + 3 * ((188 * 4 + 2) * 4 + 4096); // each program's workspace and decode table
-        let flash_mtp_64 = workspace::mtp_exl3_workspace_parts(&flash_cfg, mul1_tiers, 64).unwrap();
+        let flash_mtp_64 = workspace::mtp_exl3_workspace_parts(&flash_cfg, mul1_tiers, 64, Policy::Exact).unwrap();
         // The output has the 64 decode rows, not the program's 80.
         assert_eq!((flash_mtp_64.scratch, flash_mtp_64.output), (scratch, 64 * 1536 * 4));
         assert_eq!(flash_mtp_64.total().unwrap(), scratch + 64 * 1536 * 4);
@@ -8830,13 +8835,14 @@ mod fitq2_native_tests {
             1,
             2752,
             fitq_prefill::Request::Auto,
+            Decode::EXACT,
             Some(A8Block::Default),
             Some(&programs_json),
         )
         .unwrap()
         .expect("installed SM120 slot package");
-        let two_tier =
-            workspace::rtx_exl3_workspace_parts_for_backend(&nano_cfg, nano_width as u64, 2752, &mul1_backend).unwrap();
+        let two_tier = workspace::rtx_exl3_workspace_parts_for_backend(&nano_cfg, nano_width as u64, 2752,
+            &mul1_backend, Policy::Exact).unwrap();
         let sentinel_bytes =
             cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES as u64;
         // 8 retained capacities for m2752: m1, m16, m80, m128, m256, m1024, m2048, m2752. The wider
@@ -8846,9 +8852,10 @@ mod fitq2_native_tests {
         // The offline formula agrees, at every row count.
         for rows in [1, 128, 256, 1024, 4096] {
             let installed = workspace::rtx_exl3_workspace_from_fitq2_if_installed(&nano_cfg, Exl3Codebook::FitqF32,
-                slot_tiers, 1, rows, fitq_prefill::Request::Auto, Some(A8Block::Default), Some(&programs_json)).unwrap().unwrap();
+                slot_tiers, 1, rows, fitq_prefill::Request::Auto, Decode::EXACT, Some(A8Block::Default),
+                Some(&programs_json)).unwrap().unwrap();
             let offline = workspace::rtx_exl3_workspace_parts_for_backend(&nano_cfg, nano_width as u64, rows,
-                &slot_backend).unwrap();
+                &slot_backend, Policy::Exact).unwrap();
             assert_eq!(offline, installed, "{rows} rows");
         }
     }
@@ -8965,6 +8972,60 @@ mod fitq2_native_tests {
             }
         }
 
+        // 2b. The cards: the installed `rtx-tp{1,2}/m{1,16,64}-a8-decode` and prefill programs give the workspace of
+        //     the offline formula, for the trunk on 1 and 2 cards and for the drafter (the whole width on one card),
+        //     in class M and class X.
+        for class in [SlotClass::M, SlotClass::X] {
+            let tiers = class.menu();
+            let backend = RoutedBackend::Exl3 { codebook: Exl3Codebook::FitqF32, tiers: tiers.to_vec() };
+            for (family, cfg) in [("nemochonk_nano", &nano_cfg), ("nemochonk_flash", &flash_cfg)] {
+                let pkg = share.join("exl3").join(Exl3Codebook::FitqF32.package_name(family, tiers));
+                for gpus in [1usize, 2] {
+                    let width = cfg.moe.expert_hidden_dim / gpus;
+                    let write = |export: String, doc: &Value| {
+                        let dir = pkg.join(format!("rtx-tp{gpus}")).join(export);
+                        std::fs::create_dir_all(&dir).unwrap();
+                        std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(doc).unwrap()).unwrap();
+                    };
+                    for cap in cuteafd_core::EXL3_CAPACITIES {
+                        write(format!("m{cap}"), &build_real_nemochonk_exl3_manifest(cfg, width, cap, [12, 0], &backend));
+                    }
+                    for cap in fitq_decode::ROUTED_CAPACITIES {
+                        let mut doc = build_real_nemochonk_exl3_manifest(cfg, width, cap, [12, 0], &backend);
+                        doc["fitq2_slots"] = slot_record(class, SlotKernel::A8Decode, "input_major");
+                        doc["activations"] = "a8".into();
+                        doc["a8_decode"] = true.into();
+                        write(format!("m{cap}-a8-decode"), &doc);
+                    }
+                    for rows in [1u64, 16, 64, 128, 2752, 4096] {
+                        let label = format!("{family} class {class:?} rtx-tp{gpus} rows={rows}");
+                        let price = |decode: fitq_decode::Decode| {
+                            let installed = workspace::rtx_exl3_workspace_from_fitq2_if_installed(cfg,
+                                Exl3Codebook::FitqF32, tiers, gpus, rows, fitq_prefill::Request::Auto, decode,
+                                Some(A8Block::Default), Some(&programs_json)).unwrap().expect("installed card layout");
+                            let offline = workspace::rtx_exl3_workspace_parts_for_backend(cfg, width as u64, rows,
+                                &backend, decode.routed).unwrap();
+                            assert_eq!(installed, offline, "{label} {decode}");
+                            if gpus == 1 && rows <= 128 {
+                                assert_eq!(workspace::mtp_exl3_workspace_parts(cfg, tiers, rows, decode.routed).unwrap(),
+                                    installed, "{label} {decode}: drafter");
+                            }
+                            installed
+                        };
+                        let (int8, exact) = (price(rtx_int8.opt_in()), price(fitq_decode::Decode::EXACT));
+                        assert_eq!(int8.output, exact.output, "{label}");
+                        // One row binds m1 either way, whose buffers have the same sizes. At 64 rows INT8 binds
+                        // m64 where 16 bits binds m80.
+                        if rows == 1 {
+                            assert_eq!(int8.scratch, exact.scratch, "{label}");
+                        } else if rows == 64 {
+                            assert!(int8.scratch < exact.scratch, "{label}: int8 {}, exact {}", int8.scratch, exact.scratch);
+                        }
+                    }
+                }
+            }
+        }
+
         // 3. A missing m64-a8-decode fails closed under rtx:int8.
         let executions =
             recipe::spark_executions_for(&nano_cfg, &backend, 64, 2752, 3, fitq_prefill::Policy::Int8).unwrap();
@@ -8974,75 +9035,239 @@ mod fitq2_native_tests {
         assert!(missing.contains("tp2-rank1/m64-a8-decode"), "{missing}");
     }
 
-    /// NemoChonk's packages hold INT8 decode programs for the Sparks only: a launch with experts on the cards
-    /// refuses routed INT8 by name and `auto` keeps them at 16 bits; a launch with every expert on Sparks takes
-    /// it, from the `m{1,16,64}-a8-decode` exports of its Spark layouts.
+    /// NemoChonk's routed INT8 decode runs on the slot kernel wherever its experts run: on 1 and 2 cards with no
+    /// Sparks and the MTP drafter active, and on Sparks, for a class M and a class X package.
     #[test]
-    fn nemochonk_fitq2_routed_int8_decode_runs_on_sparks_only() {
+    fn nemochonk_fitq2_routed_int8_decode_runs_on_cards_and_sparks() {
         use crate::families::nemochonk::fitq2::{verify_fitq2_program_bank, Fitq2ProgramBankRequest};
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
         use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
 
         let rtx_int8: fitq_decode::Request = "rtx:int8".parse().unwrap();
-        let snap_dir = tempfile::tempdir().unwrap();
-        let cfg = write_fitq2(snap_dir.path(), &nano_params_json(), &Fitq2FixtureOpts::default());
-        let view = CheckpointView::select(snap_dir.path(), CoreView::Original).unwrap();
-        let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
-        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
-        let bank = tempfile::tempdir().unwrap();
-        let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank.path(), &cfg, &cat,
-            &Fitq2BankFixtureOpts { rtx_worlds: vec![1], spark_worlds: vec![2], ..Default::default() });
-        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &cfg, &cat);
-        let resolve = |request, sparks, mtp, rtx_layers| {
-            cat.resolve_decode(&cfg, &input, request, Some(&manifest), 1, sparks, 64, mtp, rtx_layers)
-        };
-        for (sparks, mtp, rtx_layers) in [(0, false, true), (0, false, false), (2, true, false), (2, false, true)] {
-            let refused = format!("{:#}", resolve(rtx_int8, sparks, mtp, rtx_layers).unwrap_err());
-            assert!(refused.contains("Sparks only"), "{refused}");
-            let automatic = resolve(fitq_decode::Request::AUTO, sparks, mtp, rtx_layers).unwrap();
-            assert_eq!(automatic.decode.routed, fitq_prefill::Policy::Exact);
-            assert!(automatic.why_exact.unwrap().contains("Sparks only"));
-        }
-        assert_eq!(resolve(rtx_int8, 2, false, false).unwrap().decode, rtx_int8.opt_in());
-        assert_eq!(resolve(fitq_decode::Request::AUTO, 2, false, false).unwrap().decode.routed,
-            fitq_prefill::Policy::Int8);
+        for (codes, class) in [(vec!["fq2p5", "fq3p5"], SlotClass::M), (vec!["fq5", "fq5p5"], SlotClass::X)] {
+            let snap_dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2(snap_dir.path(), &nano_params_json(),
+                &Fitq2FixtureOpts { routed_codes: codes, ..Default::default() });
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original).unwrap();
+            let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+            let moe = cfg.moe_blocks().len();
+            for gpus in [1usize, 2] {
+                let cat = Fitq2Catalog::open(&cfg, &view, gpus).unwrap();
+                assert_eq!(cat.routed, slots(class));
+                assert!(cat.has_mtp && cat.mtp_routed_is_fitq2);
+                let bank = tempfile::tempdir().unwrap();
+                let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank.path(), &cfg, &cat,
+                    &Fitq2BankFixtureOpts { rtx_worlds: vec![gpus], spark_worlds: vec![2], ..Default::default() });
+                let resolve = |request, sparks, rows, mtp| {
+                    cat.resolve_decode(&cfg, &input, request, Some(&manifest), gpus, sparks, rows, mtp)
+                };
+                // Without INT8 decode programs `auto` keeps the experts at 16 bits and says why.
+                let automatic = resolve(fitq_decode::Request::AUTO, 0, 64, true).unwrap();
+                assert_eq!(automatic.decode, fitq_decode::Decode::EXACT);
+                assert!(automatic.why_exact.is_some());
+                add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &cfg, &cat);
+                for (sparks, mtp) in [(0, true), (0, false), (2, true), (2, false)] {
+                    let label = format!("class {class:?}, {gpus} RTX, {sparks} Sparks, drafter {mtp}");
+                    assert_eq!(resolve(rtx_int8, sparks, 64, mtp).unwrap().decode, rtx_int8.opt_in(), "{label}");
+                    assert_eq!(resolve(rtx_int8, sparks, 128, mtp).unwrap().decode, rtx_int8.opt_in(), "{label}");
+                    let automatic = resolve(fitq_decode::Request::AUTO, sparks, 64, mtp).unwrap();
+                    assert_eq!(automatic.decode, rtx_int8.opt_in(), "{label}: {:?}", automatic.why_exact);
+                }
+                assert!(resolve(rtx_int8, 0, 129, true).is_err());
 
-        let request = |onboard_layers, mtp, fitq_decode| Fitq2ProgramBankRequest {
-            manifest_path: &manifest,
-            rtx_gpus: 1,
-            sparks: 2,
-            onboard_layers,
-            mtp,
-            decode_rows: 64,
-            prefill_rows: 2752,
-            prefill_waves: 3,
-            fitq_prefill: fitq_prefill::Request::Auto,
-            fitq_decode,
-        };
-        let report = verify_fitq2_program_bank(&cfg, &cat, &request(0, false, rtx_int8.opt_in()))
-            .unwrap_or_else(|e| panic!("{e:#}"));
-        assert!(report.spark_bank_verified_locally && report.spark_routed_manifests_verified > 0);
-        for (onboard_layers, mtp) in [(6, false), (0, true)] {
-            let refused = format!("{:#}",
-                verify_fitq2_program_bank(&cfg, &cat, &request(onboard_layers, mtp, rtx_int8.opt_in())).unwrap_err());
-            assert!(refused.contains("Sparks only"), "{refused}");
+                let request = |sparks, onboard_layers, mtp, decode_rows, fitq_decode| Fitq2ProgramBankRequest {
+                    manifest_path: &manifest,
+                    rtx_gpus: gpus,
+                    sparks,
+                    onboard_layers,
+                    mtp,
+                    decode_rows,
+                    prefill_rows: 2752,
+                    prefill_waves: 3,
+                    fitq_prefill: fitq_prefill::Request::Auto,
+                    fitq_decode,
+                };
+                // All experts on the cards with the drafter, at 64 and at 128 decode rows.
+                for rows in [64, 128] {
+                    let report = verify_fitq2_program_bank(&cfg, &cat, &request(0, moe, true, rows, rtx_int8.opt_in()))
+                        .unwrap_or_else(|e| panic!("class {class:?}, {gpus} RTX, {rows} rows: {e:#}"));
+                    assert!(report.rtx_routed_manifests_verified > 0 && report.mtp_routed_manifests_verified > 0);
+                }
+                // Some layers on the cards and the others on Sparks, and every layer on Sparks beside the drafter.
+                for (onboard, mtp) in [(6, false), (0, true), (0, false)] {
+                    let report = verify_fitq2_program_bank(&cfg, &cat, &request(2, onboard, mtp, 64, rtx_int8.opt_in()))
+                        .unwrap_or_else(|e| panic!("class {class:?}, {gpus} RTX + 2 Sparks, {onboard} onboard: {e:#}"));
+                    assert!(report.spark_bank_verified_locally && report.spark_routed_manifests_verified > 0);
+                    assert_eq!(report.rtx_routed_manifests_verified > 0, onboard > 0);
+                    assert_eq!(report.mtp_routed_manifests_verified > 0, mtp);
+                }
+                // A 16-bit program under the name of an INT8 decode export is refused, and so is a missing one, on
+                // the cards as on the Sparks.
+                let pkg = bank.path().join("share/exl3").join(cuteafd_loader_io::Exl3Codebook::FitqF32
+                    .package_name("nemochonk_nano", cat.routed_manifest.decoder_tiers()));
+                for (layout, sparks, onboard) in [(format!("rtx-tp{gpus}"), 0, moe), ("tp2-rank0".to_owned(), 2, 0)] {
+                    let layout = pkg.join(layout);
+                    let saved = std::fs::read(layout.join("m16-a8-decode/v41_exl3.json")).unwrap();
+                    std::fs::copy(layout.join("m16/v41_exl3.json"), layout.join("m16-a8-decode/v41_exl3.json")).unwrap();
+                    let int8 = request(sparks, onboard, false, 64, rtx_int8.opt_in());
+                    let disguised = format!("{:#}", verify_fitq2_program_bank(&cfg, &cat, &int8).unwrap_err());
+                    assert!(disguised.contains("is not an int8 decode program"), "{disguised}");
+                    std::fs::remove_file(layout.join("m16-a8-decode/v41_exl3.json")).unwrap();
+                    let missing = format!("{:#}", verify_fitq2_program_bank(&cfg, &cat, &int8).unwrap_err());
+                    assert!(missing.contains("m16-a8-decode"), "{missing}");
+                    verify_fitq2_program_bank(&cfg, &cat, &request(sparks, onboard, false, 64, fitq_decode::Decode::EXACT))
+                        .unwrap();
+                    std::fs::write(layout.join("m16-a8-decode/v41_exl3.json"), saved).unwrap();
+                }
+            }
         }
-        // A 16-bit program under the name of an INT8 decode export is refused, and so is a missing one.
-        let pkg = bank.path().join("share/exl3").join(cuteafd_loader_io::Exl3Codebook::FitqF32
-            .package_name("nemochonk_nano", cat.routed_manifest.decoder_tiers()));
-        let layout = pkg.join("tp2-rank0");
-        std::fs::copy(layout.join("m16/v41_exl3.json"), layout.join("m16-a8-decode/v41_exl3.json")).unwrap();
-        let disguised = format!("{:#}",
-            verify_fitq2_program_bank(&cfg, &cat, &request(0, false, rtx_int8.opt_in())).unwrap_err());
-        assert!(disguised.contains("is not an int8 decode program"), "{disguised}");
-        std::fs::remove_dir_all(layout.join("m16-a8-decode")).unwrap();
-        let missing = format!("{:#}",
-            verify_fitq2_program_bank(&cfg, &cat, &request(0, false, rtx_int8.opt_in())).unwrap_err());
-        assert!(missing.contains("m16-a8-decode"), "{missing}");
-        verify_fitq2_program_bank(&cfg, &cat, &request(0, false, fitq_decode::Decode::EXACT)).unwrap();
     }
 
-    /// With every expert on Sparks, `auto` keeps the experts at 16 bits where the checkpoint's activation block has
-    /// no INT8 decode.
+    /// A Spark export of the INT8 decode program has 48 SMs; a card's has no such rule (one SM120 build serves cards
+    /// of different SM counts).
+    #[test]
+    fn nemochonk_fitq2_int8_decode_manifest_targets() {
+        use crate::families::nemochonk::fitq2::verify_fitq2_routed_manifest_for;
+        use cuteafd_loader_io::formats::fitq2::{slots::{SlotClass, SlotKernel}, A8Block};
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+
+        let cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+        let rtx_int8 = "rtx:int8".parse::<fitq_decode::Request>().unwrap().opt_in();
+        for class in [SlotClass::M, SlotClass::X] {
+            let backend = RoutedBackend::Exl3 { codebook: Exl3Codebook::FitqF32, tiers: class.menu().to_vec() };
+            let export = |compute: [u64; 2], width| {
+                let mut doc = build_real_nemochonk_exl3_manifest(&cfg, width, 64, compute, &backend);
+                doc["fitq2_slots"] = slot_record(class, SlotKernel::A8Decode, "input_major");
+                doc["activations"] = "a8".into();
+                doc["a8_decode"] = true.into();
+                doc
+            };
+            let verify = |doc: &Value, compute, width| verify_fitq2_routed_manifest_for(doc, &cfg, class.menu(),
+                Some(width), compute, Some(A8Block::Default), fitq_prefill::Request::Auto, rtx_int8, Some(64));
+            for (compute, width) in [([12, 0], 7168), ([12, 0], 3584), ([12, 1], 3584)] {
+                let doc = export(compute, width);
+                assert_eq!(verify(&doc, Some(compute), width).unwrap(), fitq_prefill::Policy::Exact, "{class:?} {compute:?}");
+                // The target is named, and it is the export's.
+                assert!(verify(&doc, None, width).is_err());
+                assert!(verify(&doc, Some([12, 1 - compute[1]]), width).is_err());
+            }
+            let mut card = export([12, 0], 3584);
+            card["sms"] = 170.into();
+            card["physical_sms"] = 170.into();
+            verify(&card, Some([12, 0]), 3584).unwrap();
+            let mut spark = export([12, 1], 3584);
+            spark["sms"] = 20.into();
+            let refused = format!("{:#}", verify(&spark, Some([12, 1]), 3584).unwrap_err());
+            assert!(refused.contains("48 SM Spark export"), "{refused}");
+        }
+    }
+
+    /// The plan of a launch whose experts decode in INT8 on the cards: `EXL3_DECODE=auto` takes INT8 with every
+    /// expert on 2 cards and the drafter active, the trunk's and the drafter's workspaces are those of the installed
+    /// `m{1,16,64}-a8-decode` programs, and the plan warns that nothing has run them on hardware, naming the place.
+    #[test]
+    fn nemochonk_fitq2_routed_int8_decode_plans_on_cards_with_the_installed_workspace_and_a_warning() {
+        use cuteafd_loader_io::{formats::fitq2::slots::SlotClass, Exl3Codebook};
+        use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+
+        const TRUNK: &str = "onboarded RTX routed-expert scratch";
+        const DRAFT: &str = "MTP routed expert scratch";
+        let owner = |report: &PlanReport, device: &str, group: &str| -> u64 {
+            let layout = report.memory_layout.as_ref().expect("memory_layout");
+            let device = layout.devices.iter().find(|d| d.name() == device).expect("a card");
+            device.items.iter().filter(|item| item.group == group).map(|item| item.bytes).sum()
+        };
+        let areas = |report: &PlanReport| -> Vec<&'static str> {
+            report.unqualified_work_warnings.iter().map(|w| w.area)
+                .filter(|area| area.starts_with("fitq2_slot_int8_decode")).collect()
+        };
+        // Flash holds every expert on 2 cards, not on 1.
+        for (params, codes, class, layouts) in [
+            (flash_params_json(), vec!["fq2p5", "fq3p5"], SlotClass::M, &[(2usize, 0usize), (1, 2)][..]),
+            (nano_params_json(), vec!["fq5", "fq5p5"], SlotClass::X, &[(2, 0), (1, 0), (1, 2)]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg = write_fitq2(dir.path(), &params, &Fitq2FixtureOpts { routed_codes: codes, ..Default::default() });
+            let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+            let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+            let moe = cfg.moe_blocks().len();
+            for &(gpus, sparks) in layouts {
+                let label = format!("class {class:?}, {gpus} RTX + {sparks} Sparks");
+                let cat = Fitq2Catalog::open(&cfg, &view, gpus).unwrap();
+                assert_eq!(cat.routed, slots(class), "{label}");
+                let bank = tempfile::tempdir().unwrap();
+                let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank.path(), &cfg, &cat,
+                    &Fitq2BankFixtureOpts {
+                        rtx_worlds: vec![gpus],
+                        spark_worlds: if sparks > 0 { vec![sparks] } else { Vec::new() },
+                        ..Default::default()
+                    });
+                augment_dense_a8(&manifest, &cfg, &[gpus]);
+                add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &cfg, &cat);
+                let plan = |request: fitq_decode::Request| {
+                    let mut opts = plan_options(gpus, sparks, 16, 64);
+                    opts.vision = MediaMode::Off;
+                    opts.fitq_decode = request;
+                    let layout = opts.layout.as_mut().unwrap();
+                    layout.spark_rank_bytes = vec![115u64 << 30; sparks];
+                    layout.native_mtp_layers = 3;
+                    layout.prefill_rows = 2752;
+                    layout.decode_graphs = false;
+                    layout.host_cache_bytes = Some(0);
+                    layout.workspace_manifest = Some(manifest.clone());
+                    layout.fitq_decode = request;
+                    let report = input.plan(&opts).unwrap();
+                    assert!(report.executable(), "{label} {request}: {:?}", report.hints);
+                    report
+                };
+                let (automatic, exact) = (plan(fitq_decode::Request::AUTO), plan(fitq_decode::Request::EXACT));
+                let decision = automatic.exl3_decode.as_ref().expect("the decode decision");
+                assert_eq!(decision.decode.to_string(), "int8", "{label}: {:?}", decision.why_exact);
+                assert_eq!(plan(fitq_decode::Request::INT8).memory_layout, automatic.memory_layout, "{label}");
+
+                // The workspace of the installed programs, for the trunk on every card and the drafter on the head card.
+                let installed = |decode: fitq_decode::Decode, tiers: &[usize], cards, rows| {
+                    workspace::rtx_exl3_workspace_from_fitq2_if_installed(&cfg, Exl3Codebook::FitqF32, tiers, cards,
+                        rows, fitq_prefill::Request::Auto, decode, Some(cat.a8_block), Some(&manifest))
+                        .unwrap().expect("installed card layout").scratch
+                };
+                let int8 = decision.decode;
+                let onboarded = automatic.onboard_layers.expect("solved onboard_layers");
+                assert_eq!(exact.onboard_layers, Some(onboarded), "{label}");
+                if sparks == 0 {
+                    assert_eq!(onboarded, moe, "{label}");
+                }
+                let head = format!("rtx{}", crate::families::nemochonk::weights::head_rank(gpus));
+                let draft = cat.routed_manifest.draft_decoder_tiers();
+                for (report, decode) in [(&automatic, int8), (&exact, fitq_decode::Decode::EXACT)] {
+                    if onboarded > 0 {
+                        for card in 0..gpus {
+                            assert_eq!(owner(report, &format!("rtx{card}"), TRUNK),
+                                installed(decode, cat.routed_manifest.decoder_tiers(), gpus, 2752), "{label} {decode}: rtx{card}");
+                        }
+                    }
+                    assert_eq!(owner(report, &head, DRAFT), installed(decode, draft, 1, 64), "{label} {decode}: drafter");
+                }
+                // 64 decode rows bind m64 where 16 bits binds m80.
+                assert!(owner(&automatic, &head, DRAFT) < owner(&exact, &head, DRAFT), "{label}");
+
+                // One warning for each place the experts run, and none at 16 bits.
+                let mut wanted = vec!["fitq2_slot_int8_decode_rtx"];
+                if sparks > 0 && onboarded < moe {
+                    wanted.push("fitq2_slot_int8_decode_sparks");
+                }
+                assert_eq!(areas(&automatic), wanted, "{label}");
+                assert!(areas(&exact).is_empty(), "{label}");
+                let warning = automatic.unqualified_work_warnings.iter()
+                    .find(|w| w.area == "fitq2_slot_int8_decode_rtx").unwrap();
+                assert!(warning.detail.contains("on the cards (RTX)"), "{}", warning.detail);
+                assert!(warning.cell.contains(&format!("layout={gpus}xRTX+{sparks}xSpark"))
+                    && warning.cell.contains("exl3-decode=int8"), "{}", warning.cell);
+            }
+        }
+    }
+
+    /// `auto` keeps the experts at 16 bits where the checkpoint's activation block has no INT8 decode.
     #[test]
     fn nemochonk_fitq2_auto_decode_checkpoint_fallbacks() {
         use cuteafd_loader_placement::plan::fitq_decode::Request;
@@ -9063,7 +9288,7 @@ mod fitq2_native_tests {
                 &Fitq2BankFixtureOpts { rtx_worlds: vec![1], spark_worlds: vec![2], ..Default::default() });
             augment_dense_a8(&path, &cfg, &[1]);
             add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &cfg, &cat);
-            let decision = cat.resolve_decode(&cfg, &input, Request::AUTO, Some(&path), 1, 2, 64, false, false).unwrap();
+            let decision = cat.resolve_decode(&cfg, &input, Request::AUTO, Some(&path), 1, 2, 64, false).unwrap();
             assert_eq!(decision.decode.to_string(), expected);
         }
     }

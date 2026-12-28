@@ -76,6 +76,10 @@ pub enum Measurement {
     LosslessSpeculation,
     PrefixCache,
     Vision,
+    /// The FITQ 2.0 slot INT8 decode kernel over the routed experts that run on the cards.
+    SlotInt8DecodeOnCards,
+    /// The same kernel over the routed experts that run on Sparks.
+    SlotInt8DecodeOnSparks,
 }
 
 impl Measurement {
@@ -85,6 +89,8 @@ impl Measurement {
             Self::LosslessSpeculation => "lossless_speculation",
             Self::PrefixCache => "prefix_cache",
             Self::Vision => "vision",
+            Self::SlotInt8DecodeOnCards => "fitq2_slot_int8_decode_rtx",
+            Self::SlotInt8DecodeOnSparks => "fitq2_slot_int8_decode_sparks",
         }
     }
 
@@ -94,6 +100,8 @@ impl Measurement {
             Self::LosslessSpeculation => "speculative output has not been compared with plain decoding on hardware with these settings",
             Self::PrefixCache => "prefix-cache restores have not been compared with a fresh prefill on hardware with these settings",
             Self::Vision => "image input has not been measured on hardware with these settings",
+            Self::SlotInt8DecodeOnCards => "the FITQ 2.0 slot INT8 decode kernel has not run this family's routed experts on the cards (RTX)",
+            Self::SlotInt8DecodeOnSparks => "the FITQ 2.0 slot INT8 decode kernel has not run this family's routed experts on Sparks",
         }
     }
 }
@@ -302,5 +310,22 @@ mod tests {
             "[UNQUALIFIED_WORK] area=lossless_speculation family=test cell=checkpoint=k4/layout=2xRTX+0xSpark: "
         ));
         assert_eq!(unmeasured("test", &cell("1xRTX+0xSpark"), &[Measurement::PrefixCache], MEASURED).len(), 1);
+    }
+
+    /// The slot INT8 decode kernel warns for each place it runs a family's experts, and a row that names one of them
+    /// and no setting ends that warning in every cell.
+    #[test]
+    fn slot_int8_decode_warns_by_place_until_a_row_names_it() {
+        let cell = [("layout", "2xRTX+2xSpark".to_owned())];
+        let wanted = [Measurement::SlotInt8DecodeOnCards, Measurement::SlotInt8DecodeOnSparks];
+        let warnings = unmeasured("test", &cell, &wanted, &[]);
+        assert_eq!(warnings.iter().map(|w| w.area).collect::<Vec<_>>(),
+            ["fitq2_slot_int8_decode_rtx", "fitq2_slot_int8_decode_sparks"]);
+        assert!(warnings[0].detail.ends_with("on the cards (RTX)") && warnings[1].detail.ends_with("on Sparks"));
+        let cards = [MeasuredCells(&[Measurement::SlotInt8DecodeOnCards], &[])];
+        let left = unmeasured("test", &cell, &wanted, &cards);
+        assert_eq!(left.iter().map(|w| w.area).collect::<Vec<_>>(), ["fitq2_slot_int8_decode_sparks"]);
+        let both = [MeasuredCells(&[Measurement::SlotInt8DecodeOnCards, Measurement::SlotInt8DecodeOnSparks], &[])];
+        assert!(unmeasured("test", &cell, &wanted, &both).is_empty());
     }
 }

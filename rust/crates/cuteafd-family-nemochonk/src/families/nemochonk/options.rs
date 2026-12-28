@@ -45,7 +45,7 @@ pub struct Args {
     /// `EXL3_PREFILL`: FITQ/EXL3 prefill precision (`auto` selects Spark A16 on NemoChonk, `exact`, or `int8`).
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: fitq_prefill::Request,
-    /// `EXL3_DECODE`: `auto` uses INT8 where available for the FITQ 2.0 dense core and for experts that all run on Sparks.
+    /// `EXL3_DECODE`: `auto` uses INT8 where available for the FITQ 2.0 dense core and the experts on RTX and Sparks.
     /// Use `exact` for 16 bits, or force `core:int8`, `rtx:int8` or `int8` (both).
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: fitq_decode::Request,

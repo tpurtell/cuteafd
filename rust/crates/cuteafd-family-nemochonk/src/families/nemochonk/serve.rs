@@ -95,7 +95,6 @@ pub(super) fn checked(
             let resolve = |request| catalog.resolve_decode(
                 cfg, input, request, path, resolved.devices.len(), args.peers.len(),
                 resolved.decode_rows, resolved.mtp > 0,
-                !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0)),
             );
             let decision = resolve(args.engine.fitq_decode)?;
             decision.log(args.engine.fitq_decode);
@@ -530,69 +529,71 @@ mod tests {
         .unwrap_err();
         assert!(rr_err.to_string().contains("MTP"), "unexpected reply_ref error: {rr_err:#}");
 
-        // 4. Automatic decode checks the same program bank as the planner. The experts decode in INT8 only where
-        //    all of them run on Sparks (`--rtx-expert-layers 0`, no drafter); the dense core does everywhere.
+        // 4. Automatic decode checks the same program bank as the planner. The experts decode in INT8 wherever they
+        //    run: on 1 and 2 cards with the drafter, with and without Sparks.
         use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
             add_synthetic_nemochonk_fitq2_a8_decode_exports, augment_dense_a8,
             write_synthetic_nemochonk_fitq2_program_bank, Fitq2BankFixtureOpts,
         };
         const PEERS: &str = "127.0.0.1:19000,127.0.0.1:19001";
-        let sparks_only = |extra: &[&str]| {
-            let mut args = vec!["--peers", PEERS, "--rtx-expert-layers", "0", "--mtp", "0"];
-            args.extend_from_slice(extra);
-            parse_serve(flash_dir.path(), &args)
-        };
+        const LAUNCHES: [&[&str]; 4] = [
+            &[],
+            &["--split-device", "1"],
+            &["--peers", PEERS],
+            &["--peers", PEERS, "--rtx-expert-layers", "0", "--mtp", "0"],
+        ];
         let bank = tempfile::tempdir().unwrap();
         let catalog = cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog::open(
             &flash_cfg, &flash_view, 1,
         ).unwrap();
-        let mut auto = sparks_only(&[]);
-        auto.manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        let mut manifest = write_synthetic_nemochonk_fitq2_program_bank(
             bank.path(), &flash_cfg, &catalog,
-            &Fitq2BankFixtureOpts { rtx_worlds: vec![1], spark_worlds: vec![2], ..Default::default() },
+            &Fitq2BankFixtureOpts { rtx_worlds: vec![1, 2], spark_worlds: vec![2], ..Default::default() },
         );
-        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
+        let auto = |manifest: &Path, launch: &[&str]| {
+            let mut args = parse_serve(flash_dir.path(), launch);
+            args.manifest = manifest.to_path_buf();
+            let (resolved, _) = checked(&args, &flash_input, &flash_cfg).unwrap_or_else(|e| panic!("{launch:?}: {e:#}"));
+            assert_eq!(resolved.mtp > 0, !launch.contains(&"--mtp"), "{launch:?}");
+            resolved.fitq_decode.to_string()
+        };
+        for launch in LAUNCHES {
+            assert_eq!(auto(&manifest, launch), "exact", "{launch:?}");
+        }
         add_synthetic_nemochonk_fitq2_a8_decode_exports(bank.path(), &flash_cfg, &catalog);
-        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "core:exact,rtx:int8");
-        let complete = auto.manifest.with_file_name("complete.json");
-        std::fs::copy(&auto.manifest, &complete).unwrap();
-        auto.manifest = complete;
-        augment_dense_a8(&auto.manifest, &flash_cfg, &[1]);
-        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "int8");
-        // With the drafter and expert layers on the cards, the experts stay at 16 bits.
-        let mut cards = args_2s.clone();
-        cards.manifest = auto.manifest.clone();
-        assert_eq!(checked(&cards, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "core:int8,rtx:exact");
-        auto.engine.fitq_decode = "exact".parse().unwrap();
-        assert_eq!(checked(&auto, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
+        for launch in LAUNCHES {
+            assert_eq!(auto(&manifest, launch), "core:exact,rtx:int8", "{launch:?}");
+        }
+        let complete = manifest.with_file_name("complete.json");
+        std::fs::copy(&manifest, &complete).unwrap();
+        manifest = complete;
+        augment_dense_a8(&manifest, &flash_cfg, &[1, 2]);
+        for launch in LAUNCHES {
+            assert_eq!(auto(&manifest, launch), "int8", "{launch:?}");
+        }
+        let mut exact = parse_serve(flash_dir.path(), &["--exl3-decode", "exact"]);
+        exact.manifest = manifest;
+        assert_eq!(checked(&exact, &flash_input, &flash_cfg).unwrap().0.fitq_decode.to_string(), "exact");
 
+        // An explicit choice is taken as asked.
         for (label, dir, input, cfg, args, expected) in [
             ("core:int8 1x RTX", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "core:int8"][..], "core:int8,rtx:exact"),
             ("core:int8 2x RTX", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "core:int8"][..], "core:int8,rtx:exact"),
             ("core:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--peers", PEERS][..], "core:int8,rtx:exact"),
             ("core:int8 DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "core:int8", "--max-sequences", "32", "--decode-rows", "128"][..], "core:int8,rtx:exact"),
+            ("rtx:int8 1x RTX", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "rtx:int8"][..], "core:exact,rtx:int8"),
+            ("rtx:int8 2x RTX", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "rtx:int8"][..], "core:exact,rtx:int8"),
+            ("rtx:int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "rtx:int8", "--peers", PEERS][..], "core:exact,rtx:int8"),
+            ("rtx:int8 DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "rtx:int8", "--max-sequences", "32", "--decode-rows", "128"][..], "core:exact,rtx:int8"),
+            ("int8 1x RTX", nano_dir.path(), &nano_input, &nano_cfg, &["--exl3-decode", "int8"][..], "int8"),
+            ("int8 2x RTX", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "int8"][..], "int8"),
+            ("int8 1x RTX + Sparks", flash_dir.path(), &flash_input, &flash_cfg, &["--exl3-decode", "int8", "--peers", PEERS][..], "int8"),
+            ("int8 2x RTX DECODE_ROWS=128", flash_dir.path(), &flash_input, &flash_cfg, &["--split-device", "1", "--exl3-decode", "int8", "--max-sequences", "32", "--decode-rows", "128"][..], "int8"),
         ] {
             let (res, _) = checked(&parse_serve(dir, args), input, cfg)
                 .unwrap_or_else(|e| panic!("{label}: {e:#}"));
+            assert!(res.mtp > 0, "{label}: the drafter is active");
             assert_eq!(res.fitq_decode.to_string(), expected, "{label}");
-        }
-        for (extra, expected) in [
-            (&["--exl3-decode", "int8"][..], "int8"),
-            (&["--exl3-decode", "rtx:int8"][..], "core:exact,rtx:int8"),
-            (&["--exl3-decode", "int8", "--max-sequences", "32", "--decode-rows", "128"][..], "int8"),
-        ] {
-            let (res, _) = checked(&sparks_only(extra), &flash_input, &flash_cfg)
-                .unwrap_or_else(|e| panic!("{extra:?}: {e:#}"));
-            assert_eq!(res.fitq_decode.to_string(), expected, "{extra:?}");
-        }
-        for args in [
-            &["--exl3-decode", "rtx:int8"][..],
-            &["--exl3-decode", "int8", "--peers", PEERS][..],
-            &["--exl3-decode", "int8", "--peers", PEERS, "--rtx-expert-layers", "0"][..],
-            &["--exl3-decode", "int8", "--peers", PEERS, "--mtp", "0"][..],
-        ] {
-            let refused = checked(&parse_serve(flash_dir.path(), args), &flash_input, &flash_cfg).unwrap_err();
-            assert!(format!("{refused:#}").contains("Sparks only"), "{args:?}: {refused:#}");
         }
     }
 }

@@ -147,6 +147,9 @@ pub(super) struct Runtime<'r, 'a> {
     pub resolved: &'r Resolved,
     pub prefix: &'r PrefixArgs,
     pub onboard_layers: usize,
+    /// Whether routed experts run on the cards (onboarded layers, or the drafter's EXL3 experts) and on Sparks.
+    pub rtx_experts: bool,
+    pub spark_experts: bool,
     pub vision_placement: Option<EncoderPlacement>,
     pub media_encoder: crate::shared::qwen::Encoder,
     pub media_preparer: Option<Arc<MediaPreparer>>,
@@ -707,6 +710,11 @@ fn routed_programs(resolved: &Resolved) -> cuteafd_loader_placement::plan::fitq_
     }
 }
 
+/// How the cards' expert lanes pick their exports under the resolved routed programs.
+fn rtx_selection(resolved: &Resolved) -> RtxSelectionPolicy {
+    crate::shared::experts::rtx::exl3::fitq2::selection(routed_programs(resolved))
+}
+
 fn plan_fitq2_routed_startup(
     resolved: &Resolved,
     geom: ExpertGeometry,
@@ -1045,6 +1053,8 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
+    // The preloaded modules are the ones the routed executions bind: INT8 decode programs where the launch resolved them.
+    let rtx_selection = rtx_selection(&resolved);
     let mut trunk_fitq2_plan = None;
     let rtx_expert_ws = if onboard_may_run {
         Some(match &routed_backend {
@@ -1239,7 +1249,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        RtxSelectionPolicy::CanonicalDecode,
+                        rtx_selection,
                     )?);
                 } else if ranks == 2 {
                     preloaded_trunk_exl3[rank] = Some(Exl3Tp2::preload_tp2_modules(
@@ -1247,7 +1257,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        RtxSelectionPolicy::CanonicalDecode,
+                        rtx_selection,
                     )?);
                 }
             }
@@ -1272,7 +1282,7 @@ pub(super) fn with_runtime<T>(
                         pkg,
                         rows,
                         geom,
-                        RtxSelectionPolicy::CanonicalDecode,
+                        rtx_selection,
                     )?);
                 }
             }
@@ -1901,6 +1911,8 @@ pub(super) fn with_runtime<T>(
         resolved: &resolved,
         prefix: &prefix,
         onboard_layers: placed.onboard_layers,
+        rtx_experts: placed.onboard_layers > 0 || (drafting && mtp_is_exl3),
+        spark_experts: !peers.is_empty() && placed.onboard_layers < trunk_sublayers.len(),
         vision_placement,
         media_encoder: media.encoder,
         media_preparer: media.preparer,
@@ -1944,6 +1956,8 @@ pub(super) fn serve(
             kv: runtime.resolved.kv,
             host_prefix: runtime.adapter.shape().host_prefix_bytes > 0,
             fitq_decode: runtime.resolved.fitq_decode,
+            rtx_experts: runtime.rtx_experts,
+            spark_experts: runtime.spark_experts,
         };
         let ready_media = ReadyMedia {
             placement: runtime.vision_placement,
@@ -5458,6 +5472,103 @@ mod tests {
             admission.reconcile_for_test(&over_pin).is_err(),
             "world={world}: +1 B pinned workspace must fail reconciliation"
         );
+        Ok(())
+    }
+
+    /// `EXL3_DECODE=rtx:int8` reaches the cards: the preloaded modules, the routed workspaces of the trunk (1 and 2
+    /// cards) and of the drafter, and the bank check before the mount all take the `m{1,16,64}-a8-decode` programs,
+    /// for a class M and a class X package. A missing INT8 decode program, or a 16-bit one under its name, stops
+    /// startup; 16-bit decode does not read them.
+    #[test]
+    fn fitq2_startup_rtx_int8_selects_the_int8_decode_programs_on_the_cards() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            add_synthetic_nemochonk_fitq2_a8_decode_exports, nano_params_json,
+            write_fitq2_nemochonk_snapshot_with_sha, write_synthetic_nemochonk_fitq2_program_bank,
+            Fitq2BankFixtureOpts, Fitq2FixtureOpts,
+        };
+        use cuteafd_loader_placement::plan::{checkpoint::{CheckpointView, CoreView}, fitq_decode};
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let rtx_int8 = "rtx:int8".parse::<fitq_decode::Request>().unwrap().opt_in();
+        for (codes, class) in [(vec!["fq2p5", "fq3p5"], SlotClass::M), (vec!["fq5", "fq5p5"], SlotClass::X)] {
+            let snap_dir = tempfile::tempdir()?;
+            let cfg = write_fitq2_nemochonk_snapshot_with_sha(snap_dir.path(), &nano_params_json(),
+                &Fitq2FixtureOpts { routed_codes: codes, ..Default::default() }, &sha);
+            let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
+            let geom = recipe::geometry(&cfg);
+            let moe_layers = cfg.moe_blocks().len();
+            for ranks in [1usize, 2] {
+                let label = format!("class {class:?}, {ranks} RTX");
+                let cat = fitq2::Fitq2Catalog::open(&cfg, &view, ranks)?;
+                assert_eq!(cat.routed.class, class, "{label}");
+                assert!(cat.has_mtp && cat.mtp_routed_is_fitq2, "{label}");
+                let bank_dir = tempfile::tempdir()?;
+                let manifest = write_synthetic_nemochonk_fitq2_program_bank(bank_dir.path(), &cfg, &cat,
+                    &Fitq2BankFixtureOpts { rtx_worlds: vec![ranks], ..Default::default() });
+                add_synthetic_nemochonk_fitq2_a8_decode_exports(bank_dir.path(), &cfg, &cat);
+                let resolve = |decode: &str| -> Result<Resolved> {
+                    let args = Cli::try_parse_from(["nemochonk", "--host-cache-bytes", "0", "--vision", "off",
+                        "--exl3-decode", decode])?.args;
+                    Ok(options::resolve_for_checkpoint_view(&args, &cfg, &view, cat.has_mtp, 0, &cat.routed_backend())?)
+                };
+                let (exact, int8) = (resolve("exact")?, resolve("rtx:int8")?);
+                assert!(int8.mtp > 0, "{label}: the drafter is active");
+                assert_eq!((exact.fitq_decode, int8.fitq_decode), (Decode::EXACT, rtx_int8), "{label}");
+
+                // 1. The modules preloaded before the weights are the ones the routed executions bind.
+                assert_eq!(rtx_selection(&exact), RtxSelectionPolicy::CanonicalDecode, "{label}");
+                assert_eq!(rtx_selection(&int8), RtxSelectionPolicy::Int8Decode, "{label}");
+                assert_eq!(routed_programs(&int8).decode, Policy::Int8);
+
+                // 2. The routed workspaces: 64 decode rows bind m64-a8-decode where 16 bits binds m80.
+                let trunk_pkg = fitq2::fitq2_layout_directory(&manifest, None, &cfg,
+                    cat.routed_manifest.decoder_tiers(), &format!("rtx-tp{ranks}"))?;
+                let mtp_pkg = fitq2::fitq2_layout_directory(&manifest, None, &cfg,
+                    cat.routed_manifest.draft_decoder_tiers(), "rtx-tp1")?;
+                let plan = |resolved: &Resolved| {
+                    plan_fitq2_routed_startup(resolved, geom, ranks, Some(&trunk_pkg), 4096, Some(&mtp_pkg))
+                };
+                let (exact_plan, int8_plan) = (plan(&exact)?, plan(&int8)?);
+                let (_, trunk_ws, _) = int8_plan.trunk.expect("the trunk's startup plan");
+                let (_, mtp_ws, mtp_int8) = int8_plan.mtp.expect("the drafter's startup plan");
+                let (_, _, mtp_exact) = exact_plan.mtp.expect("the drafter's startup plan at 16 bits");
+                assert_eq!((trunk_ws.policy.decode, mtp_ws.policy.decode), (Policy::Int8, Policy::Int8), "{label}");
+                assert!(mtp_int8.scratch < mtp_exact.scratch, "{label}: {} >= {}", mtp_int8.scratch, mtp_exact.scratch);
+
+                // 3. The bank check before the mount, with every expert layer and the drafter on the cards.
+                let gate = |resolved: &Resolved| {
+                    let request = fitq2_program_bank_request(&manifest, ranks, 0, moe_layers, true, resolved);
+                    assert_eq!(request.fitq_decode, resolved.fitq_decode);
+                    gate_fitq2_native_before_mount(&cfg, &cat, &request, Fitq2RoutedPlacementCheck {
+                        has_legacy_expert_catalog: false,
+                        drafting: true,
+                        mtp_is_exl3: true,
+                    })
+                };
+                let report = gate(&int8)?;
+                assert!(report.rtx_routed_manifests_verified > 0 && report.mtp_routed_manifests_verified > 0, "{label}");
+
+                // 4. A missing m16-a8-decode stops the workspace planning and the bank check; 16 bits passes.
+                let m16 = trunk_pkg.join("m16-a8-decode");
+                let aside = bank_dir.path().join("m16-a8-decode.aside");
+                std::fs::rename(&m16, &aside)?;
+                assert!(plan(&int8).is_err() && gate(&int8).is_err(), "{label}: missing m16-a8-decode");
+                plan(&exact)?;
+                gate(&exact)?;
+                std::fs::rename(&aside, &m16)?;
+                // 5. So does a 16-bit program under its name.
+                std::fs::copy(trunk_pkg.join("m16/v41_exl3.json"), m16.join("v41_exl3.json"))?;
+                assert!(plan(&int8).is_err(), "{label}: a 16-bit m16-a8-decode");
+                let refused = format!("{:#}", gate(&int8).expect_err("a 16-bit m16-a8-decode"));
+                assert!(refused.contains("is not an int8 decode program"), "{label}: {refused}");
+            }
+        }
+        // No other selection is written into the startup: the preload takes the resolved one.
+        let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
+        assert_eq!(startup.matches("RtxSelectionPolicy::").count(), 0);
+        assert_eq!(startup.matches("                        rtx_selection,\n").count(), 3);
         Ok(())
     }
 }

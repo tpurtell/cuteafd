@@ -10,6 +10,9 @@ use cuteafd_loader_placement::plan::{checkpoint::Checkpoint, fitq_decode, fitq_p
 
 use crate::families::nemochonk::NemoChonkConfig;
 
+/// No hardware result yet. The slot INT8 decode warnings (`Measurement::SlotInt8DecodeOnCards` and
+/// `SlotInt8DecodeOnSparks`) each end with one passed run: its row names the measurement and no setting, so that it
+/// covers every cell.
 const MEASURED: &[MeasuredCells] = &[];
 
 #[derive(Debug, Clone, Copy)]
@@ -30,6 +33,10 @@ pub struct ServingCell<'a> {
     pub kv: NemoChonkKvFormats,
     pub host_prefix: bool,
     pub fitq_decode: fitq_decode::Decode,
+    /// Whether routed experts run on the cards: onboarded trunk layers, or the active drafter's FITQ 2.0 experts.
+    pub rtx_experts: bool,
+    /// Whether routed experts run on Sparks.
+    pub spark_experts: bool,
 }
 
 impl ServingCell<'_> {
@@ -112,15 +119,16 @@ impl ServingCell<'_> {
         if self.vision {
             wanted.push(Measurement::Vision);
         }
-        let mut warnings = unmeasured("nemochonk", &self.settings(), &wanted, MEASURED);
+        // Nothing has run the slot INT8 decode kernel over NemoChonk's ungated experts on hardware: one warning for
+        // each place this launch runs them.
         if self.fitq_decode.routed == fitq_decode::Policy::Int8 {
-            warnings.push(UnqualifiedWorkWarning::new(
-                "fitq2_slot_int8_decode",
-                "nemochonk",
-                format!("{}xRTX+{}xSpark/decode-rows={}", self.rtx, self.sparks, self.decode_rows),
-                "the FITQ 2.0 slot INT8 decode kernel has not run NemoChonk's routed experts on Sparks",
-            ));
+            if self.rtx_experts {
+                wanted.push(Measurement::SlotInt8DecodeOnCards);
+            }
+            if self.spark_experts {
+                wanted.push(Measurement::SlotInt8DecodeOnSparks);
+            }
         }
-        warnings
+        unmeasured("nemochonk", &self.settings(), &wanted, MEASURED)
     }
 }

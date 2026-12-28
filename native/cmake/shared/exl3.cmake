@@ -279,9 +279,8 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
     if(ling33_slots OR CUTEAFD_EXL3_GEOMETRY STREQUAL "glm")
       set(export_fitq_decode ON)
     elseif(CUTEAFD_EXL3_GEOMETRY IN_LIST CUTEAFD_FITQ_A8_DECODE)
-      # Every slot class has its own INT8 decode, on both roles. NemoChonk's is Spark-only.
-      if(CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f)$"
-         OR (CUTEAFD_EXL3_ROLE STREQUAL "spark" AND CUTEAFD_EXL3_GEOMETRY MATCHES "^(nemochonk_nano|nemochonk_flash)$"))
+      # Every slot class has its own INT8 decode, on both roles.
+      if(CUTEAFD_EXL3_GEOMETRY MATCHES "^(qwen4moe|glmf|hy4f|nemochonk_nano|nemochonk_flash)$")
         set(export_fitq_decode ON)
       endif()
     endif()

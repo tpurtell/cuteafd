@@ -121,13 +121,12 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(arch=arch):
                 off = commands(arch, '-DCUTEAFD_FITQ_A8_DECODE=')
                 self.assertFalse(any('a8-decode' in line for line in off[0] + list(off[1].values())))
-                # Both classes of these three on both roles. NemoChonk's INT8 decode is Spark-only.
-                having = {'qwen4moe', 'glmf', 'hy4f'} | ({'nemochonk_flash', 'nemochonk_nano'} if arch == '121' else set())
+                # Both classes of all five on both roles.
                 every = ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f')
-                for named in (every[:1], every[-1:], every):
+                for named in (every[:1], every[2:3], every[-1:], every):
                     on, stamps = commands(arch, f'-DCUTEAFD_FITQ_A8_DECODE={";".join(named)}')
                     asked = [line for line in on if '--fitq-a8-decode' in line]
-                    tags = {(family, tag) for family in having & set(named) for tag in (SLOT_M, SLOT_X)}
+                    tags = {(family, tag) for family in named for tag in (SLOT_M, SLOT_X)}
                     self.assertEqual(len(asked), len(tags))
                     self.assertEqual({name for name, text in stamps.items() if '|fitq-a8-decode' in text},
                                      {f'exl3_{family}_k{tag}_fitq_config.stamp' for family, tag in tags})

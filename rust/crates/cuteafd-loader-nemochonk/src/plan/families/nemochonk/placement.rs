@@ -410,7 +410,6 @@ fn solve(
         let decision = catalog.resolve_decode(
             cfg, input, opts.fitq_decode, super::decode_manifest(Some(opts)),
             gpus, sparks, usize::try_from(decode_rows)?, mtp,
-            !matches!(opts.resolve_onboard(inv.routed.len()), Some(placement::Onboard::Layers(0))),
         )?;
         let decode = decision.decode;
         report.exl3_decode = Some(decision);
@@ -697,6 +696,8 @@ fn solve(
         kv,
         host_prefix: host_prefix.is_some(),
         fitq_decode: decode,
+        rtx_experts: onboarded > 0 || (mtp && inv.mtp_expert_backend.is_exl3()),
+        spark_experts: sparks > 0 && onboarded < inv.routed.len(),
     };
     report.unqualified_work_warnings.extend(cell.unmeasured());
 
@@ -1021,6 +1022,7 @@ pub(super) fn solve_fitq2(
             gpus,
             shape.rows.max(decode_rows),
             effective_prefill,
+            effective_decode,
             inv.a8_block,
             manifest_path,
         )
@@ -1037,6 +1039,7 @@ pub(super) fn solve_fitq2(
             1,
             decode_rows,
             effective_prefill,
+            effective_decode,
             inv.a8_block,
             manifest_path,
         )
@@ -1204,6 +1207,8 @@ pub(super) fn solve_fitq2(
         kv,
         host_prefix: host_prefix.is_some(),
         fitq_decode: effective_decode,
+        rtx_experts: onboarded > 0 || (mtp && catalog.mtp_routed_is_fitq2),
+        spark_experts: sparks > 0 && onboarded < inv.routed.len(),
     };
     Ok(Fitq2SolveOutcome {
         host_ledger: host_ledger(&plan, total, free, host_headroom, host_prefix)?,

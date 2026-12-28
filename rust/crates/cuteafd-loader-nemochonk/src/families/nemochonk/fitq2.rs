@@ -1660,11 +1660,12 @@ pub fn verify_fitq2_routed_manifest_for(
     );
     if expect_a8_decode {
         ensure!(
-            expected_compute == Some([12, 1]),
-            "NemoChonk FITQ 2.0 routed int8 decode runs on Sparks only (SM121)"
+            matches!(expected_compute, Some([12, 0 | 1])),
+            "NemoChonk FITQ 2.0 routed int8 decode requires an explicit SM120 or SM121 target"
         );
         ensure!(
-            manifest["sms"] == 48 && manifest.get("physical_sms").is_none_or(|sms| sms == 48),
+            expected_compute != Some([12, 1])
+                || (manifest["sms"] == 48 && manifest.get("physical_sms").is_none_or(|sms| sms == 48)),
             "NemoChonk SM121 int8 decode requires a 48 SM Spark export"
         );
     } else {
@@ -2647,7 +2648,6 @@ impl Fitq2Catalog {
         sparks: usize,
         rows: usize,
         mtp: bool,
-        rtx_layers: bool,
     ) -> Result<fitq_decode::Decision> {
         use fitq_decode::{Decode, NoInt8, Policy, Request};
         let active_draft = mtp && self.has_mtp && self.mtp_routed_is_fitq2;
@@ -2656,8 +2656,7 @@ impl Fitq2Catalog {
             crate::placement::families::nemochonk::check_fitq2_decode(
                 decode.into(), &input.checkpoint().snapshot, &self.routed_backend(),
                 true, Some(self.a8_block), rows, sparks,
-            )?;
-            self.check_routed_int8_decode(decode, active_draft, rtx_layers || sparks == 0)
+            )
         };
         // Explicit choices have no fallback, even in an inventory-only check.
         check(request.opt_in())?;
@@ -2688,20 +2687,6 @@ impl Fitq2Catalog {
             (a, b) => a.or(b),
         };
         Ok(fitq_decode::Decision { decode: Decode { core, routed }, why_exact })
-    }
-
-    /// The check of an INT8 decode of the routed experts. NemoChonk's slot packages hold INT8 decode programs for the
-    /// Sparks only, so no expert may run on the cards: not the active MTP drafter's (`active_draft`), and no trunk
-    /// layer (`rtx_layers`: the launch may keep some there).
-    pub fn check_routed_int8_decode(&self, decode: fitq_decode::Decode, active_draft: bool, rtx_layers: bool)
-        -> Result<()> {
-        if decode.routed == fitq_decode::Policy::Exact {
-            return Ok(());
-        }
-        ensure!(!active_draft && !rtx_layers, fitq_decode::NoInt8(format!(
-            "NemoChonk has int8 decode programs for experts on Sparks only, and this launch runs {} on the cards",
-            if active_draft { "the MTP drafter's experts" } else { "expert layers" })));
-        Ok(())
     }
 
     fn check_dense_decode_bank(
@@ -2784,7 +2769,6 @@ pub fn verify_fitq2_program_bank(
         &catalog.routed_backend(),
         Some(catalog.a8_block),
     )?;
-    let mtp_fitq2_active = req.mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2;
     let decode = crate::placement::families::nemochonk::check_fitq2_decode(
         req.fitq_decode.into(),
         Path::new("nemochonk"),
@@ -2794,7 +2778,6 @@ pub fn verify_fitq2_program_bank(
         req.decode_rows,
         req.sparks,
     )?;
-    catalog.check_routed_int8_decode(decode, mtp_fitq2_active, req.onboard_layers > 0 || req.sparks == 0)?;
     let programs = RoutedPrograms {
         prefill: policy,
         decode: decode.routed,

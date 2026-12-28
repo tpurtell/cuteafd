@@ -227,7 +227,7 @@ include("{DSV4_CMAKE}")
     assert argv_narrow[argv_narrow.index("--fitq-a8-decode-families") + 1] == "qwen4moe"
 
     # 2. Routed EXL3 coordinator build with default CUTEAFD_FITQ_A8_DECODE activates --fitq-a8-decode
-    #    on the glmf and qwen4moe slot packages; NemoChonk's INT8 decode is Spark-only.
+    #    on the glmf, qwen4moe and NemoChonk slot packages.
     fitq_aot = _load_module("fitq_a8_defaults_cmake_tags", ROOT / "python/tools/lib/_fitq_aot.py")
     tag = fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES["X"]]
     exl3_src = tmp_path / "exl3_default"
@@ -254,10 +254,7 @@ include("{EXL3_CMAKE}")
     subprocess.run(["cmake", "-S", str(exl3_src), "-B", str(exl3_build), "-G", "Ninja"], check=True, timeout=60)
     stamps = {p.name: p.read_text() for p in exl3_build.glob("exl3_*_config.stamp")}
     assert len(stamps) == 4
-    assert {name for name, text in stamps.items() if "|fitq-a8-decode" in text} == {
-        f"exl3_qwen4moe_k{tag}_fitq_config.stamp",
-        f"exl3_glmf_k{tag}_fitq_config.stamp",
-    }
+    assert {name for name, text in stamps.items() if "|fitq-a8-decode" in text} == set(stamps)
 
 
 @pytest.mark.parametrize("arch,counts", [(120, ""), (121, ""), (121, "4"), (121, "6")])
@@ -312,11 +309,12 @@ include("{EXL3_CMAKE}")
 
 
 def test_release_scope_wants_the_routed_int8_decode_of_every_slot_class():
-    """The coordinator package of each geometry with INT8 decode there, and every Spark package (NemoChonk's have it on
-    Sparks only), fq5 and fq5p5 included."""
+    """The coordinator package and the Spark package of every geometry with slot packages, NemoChonk's ungated experts
+    and fq5 and fq5p5 included."""
     release = _load_module("fitq_a8_defaults_release_scope", RELEASE_SCOPE)
     fitq_aot = _load_module("fitq_a8_defaults_slot_menus", ROOT / "python/tools/lib/_fitq_aot.py")
     geometries = fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES
+    assert set(geometries["coordinator"]) == set(geometries["spark"]) == set(fitq_aot.FITQ_SLOT_GEOMETRIES)
     slots = {f"{geometry}:exl3-k{fitq_aot.FITQ_SLOT_TAGS[menu]}-fitq": name for geometry in geometries["spark"]
              for name, menu in fitq_aot.FITQ_SLOT_CLASSES.items()}
     assert len(slots) == 2 * len(fitq_aot.FITQ_SLOT_GEOMETRIES)

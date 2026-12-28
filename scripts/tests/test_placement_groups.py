@@ -106,7 +106,10 @@ def test_dense_union_and_package_owners():
     glmf = [name for name in assigned if name.startswith("exl3/exl3-glmf-kfq0p5")]
     assert [assigned[name] for name in qwen] == ["qwen", "qwen"]
     assert len(glmf) == 1
-    slots = hy4f + glm + ling + qwen + glmf
+    # NemoChonk's: slot classes M and X of Nano and of Flash, no cap on the codes (#1477).
+    nemo = [name for name in assigned if name.startswith("exl3/exl3-nemochonk_") and name.endswith("-fitq")]
+    assert [assigned[name] for name in nemo] == ["nemochonk"] * 4
+    slots = hy4f + glm + ling + qwen + glmf + nemo
     ling_fp8 = {"fp8/fp8-ling33", "fp8/fp8-ling33_post10"}
     assert {name: assigned[name] for name in ling_fp8} == dict.fromkeys(ling_fp8, "ling33")
     assert len(assigned) == 29 + len(packages) + len(slots) + len(ling_fp8)
@@ -1923,14 +1926,15 @@ def test_grouped_package_options_reject_invalid_arguments(args):
 SLOT_M_BITS = "20050,20075,20100,20125,20150,20175,2020,10325,2030,10235"
 
 
-@pytest.mark.parametrize("geometry,bits", [("nemochonk_nano", SLOT_M_BITS), ("nemochonk_flash", SLOT_M_BITS)])
-def test_fitq_int8_decode_rejects_unsupported_packages_before_export(tmp_path, monkeypatch, geometry, bits):
+# Every slot package decodes in INT8 on the cards (#1477); a package of another codebook still doesn't.
+@pytest.mark.parametrize("geometry,bits,codebook", [("glmf", "3,4", "mcg"), ("glmf", "3,4", "mul1")])
+def test_fitq_int8_decode_rejects_unsupported_packages_before_export(tmp_path, monkeypatch, geometry, bits, codebook):
     from scripts.lib.placement_groups.native_packages import exl3_variants, package_options
     from scripts.tests.test_compare_sm_exports import _recorded_exl3
 
     package = _module("grouped_invalid_decode", "python/tools/aot/package_exl3_aot.py")
     extra = ["--role", "coordinator", "--geometry", geometry, "--capacities", "128",
-             "--bits", bits, "--codebook", "fitq", "--fitq-a8-decode"]
+             "--bits", bits, "--codebook", codebook, "--fitq-a8-decode"]
     options = package_options({"exporter": "package_exl3_aot.py", "args": extra})
     monkeypatch.setattr(package, "profiles_for_role", lambda *_: pytest.fail("selected a profile before validation"))
     with pytest.raises(ValueError, match="--fitq-a8-decode requires"):

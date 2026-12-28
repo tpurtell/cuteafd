@@ -117,6 +117,18 @@ def test_placement_job_specs_match_what_the_exporters_derive():
             assert has_p3c_flag == expects_p3c, (kind, name, extra)
 
 
+def test_the_jobs_build_both_slot_classes_of_nemochonk_with_int8_decode():
+    """#1477: a NemoChonk checkpoint has no cap on its codes, and its experts decode in INT8 on the cards."""
+    registry = _publisher().load('placement_fitq_jobs', ROOT / 'python/tools/lib/_fitq_aot.py')
+    jobs = {name: (exporter, args) for name, exporter, args in JOBS['all']}
+    for geometry in ('nemochonk_nano', 'nemochonk_flash'):
+        for menu in registry.FITQ_SLOT_CLASSES.values():
+            exporter, args = jobs[f'exl3/exl3-{geometry}-k{registry.FITQ_SLOT_TAGS[menu]}-fitq']
+            assert exporter == 'package_exl3_aot.py'
+            assert args[args.index('--bits') + 1] == ','.join(map(str, menu))
+            assert args[args.index('--role') + 1] == 'coordinator' and '--fitq-a8-decode' in args
+
+
 @pytest.mark.parametrize('config, family, geometry, slot, sparks', [
     ('hy4.1-flash-fitq2-4bpw-1rtx-1spark', 'hy4_flash', 'hy4f', 'X', 1),
     ('hy4.1-flash-fitq2-4bpw-min', 'hy4_flash', 'hy4f', 'X', 0),

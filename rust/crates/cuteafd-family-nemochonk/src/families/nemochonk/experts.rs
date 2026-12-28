@@ -1016,11 +1016,12 @@ impl<'a> MtpExpertsBackend<'a> {
             policy.label()
         );
         if policy.decode == fitq_prefill::Policy::Int8 {
-            catalog.check_routed_int8_decode(
-                fitq_decode::Decode { core: fitq_prefill::Policy::Exact, routed: fitq_prefill::Policy::Int8 },
-                true,
-                false,
-            )?;
+            ensure!(
+                workspace.rows <= fitq_decode::STRIPED_MAX_ROWS,
+                "NemoChonk FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {}",
+                fitq_decode::STRIPED_MAX_ROWS,
+                workspace.rows
+            );
         }
         let mtp_plan = cuteafd_loader_nemochonk::families::nemochonk::fitq2::plan_mtp_routed_staging(
             catalog, view, tile_order,
@@ -1338,13 +1339,6 @@ impl<'a> RoutedExperts<'a> {
             "NemoChonk native FITQ 2.0 trunk routed experts run A16 prefill only (got {})",
             policy.label()
         );
-        if policy.decode == fitq_prefill::Policy::Int8 {
-            catalog.check_routed_int8_decode(
-                fitq_decode::Decode { core: fitq_prefill::Policy::Exact, routed: fitq_prefill::Policy::Int8 },
-                false,
-                true,
-            )?;
-        }
 
         let mut loaded = Vec::with_capacity(world);
         for rank in 0..world {

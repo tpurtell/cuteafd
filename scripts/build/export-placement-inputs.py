@@ -210,10 +210,12 @@ def export_jobs(ernie55f_target=False):
                     "hy4:exl3-k45-mul1"))
     # FITQ 2.0 experts run on slot packages. Class M holds the 3-bit package of GLM-5.4, the fq2 and fq3 checkpoint of
     # Qwen4 MoE and the 2-bit checkpoint of Ling-3.3 (a package for each of its two activation classes); class X holds
-    # the 4-bit ones. GLM Flash's published checkpoints (fq4 and fq6) run on class X.
+    # the 4-bit ones. GLM Flash's published checkpoints (fq4 and fq6) run on class X. A NemoChonk checkpoint has no cap
+    # on its codes, so Nano and Flash have both classes.
     registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     slots = {name: registry.FITQ_SLOT_TAGS[menu] for name, menu in registry.FITQ_SLOT_CLASSES.items()}
-    experts.update(f"{geometry}:exl3-k{tag}-fitq" for geometry in ("glm", "qwen4moe", *registry.LING33_EXPERTS)
+    experts.update(f"{geometry}:exl3-k{tag}-fitq"
+                   for geometry in ("glm", "qwen4moe", "nemochonk_nano", "nemochonk_flash", *registry.LING33_EXPERTS)
                    for tag in slots.values())
     experts.add(f"glmf:exl3-k{slots['X']}-fitq")
     # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only

@@ -10,11 +10,10 @@ FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "
 LING33_EXPERTS = ("ling33_unclamped", "ling33_clamp10")
 # World -> (EP groups, TP ranks per group). Ranks within each group share the expert subset.
 LING33_SPARK_LAYOUTS = {1: (1, 1), 2: (1, 2), 4: (2, 2)}
-# The geometries whose slot packages can hold routed INT8 decode, by role (NemoChonk's waits on paired 2x RTX
-# measurements on the coordinator).
+# The geometries whose slot packages can hold routed INT8 decode, by role.
 FITQ_SLOT_A8_DECODE_GEOMETRIES = {
-    "coordinator": ("qwen4moe", "glmf", "hy4f", "glm", *LING33_EXPERTS),
-    "spark": ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", *LING33_EXPERTS),
+    role: ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", *LING33_EXPERTS)
+    for role in ("coordinator", "spark")
 }
 # The FITQ 2.0 slot packages (#1053) hold one width class: programs that serve every layer of up to four codes of its
 # menu. Class M ends at fq3p5, class X holds every code (#1477). A package is named by the class menu of the routed

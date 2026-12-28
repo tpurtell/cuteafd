@@ -33,11 +33,13 @@ The recipes use the original BF16 core, FP8 trunk DSA cache, BF16 draft
 cache. Auto speculation selects three MTP steps when the
 checkpoint contains the weights. Keep `PREFIX_PARTIAL=off` for exact GDP
 frontiers. Regular SM120 coordinator builds export NemoChonk's dense-core
-INT8 decode programs by default (`nemochonk` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`); routed INT8
-decode programs exist for Sparks only. At runtime, native
-FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core. The routed
-experts run at 16 bits on the RTX cards, and in INT8 when all of them are on Sparks. The planner
+INT8 decode programs by default (`nemochonk` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`), and the routed INT8
+decode programs of Nano and Flash with them (`nemochonk_nano`, `nemochonk_flash`), as SM121 Spark builds do. At runtime, native
+FITQ 2.0 checkpoints use `EXL3_DECODE=auto` to select INT8 for the dense core and for the routed
+experts, on the RTX cards and on Sparks, trunk and MTP drafter. The planner
 checks both parts separately and explains any fallback to 16 bits. Use `EXL3_DECODE=exact` to run both parts at 16 bits.
+The routed INT8 decode programs have not run NemoChonk's experts on hardware yet, so a launch that uses them warns
+until one run on the cards and one on Sparks have passed.
 
 The prefix cache also takes a snapshot in front of the first user message (tools and system prompt of 1,024 tokens or
 more), so that a new conversation with the same beginning goes on from there. Measured on 2026-12-27 with the 2.75-bit
@@ -48,8 +50,8 @@ Sparks and prompts with images take the same path but have not been measured. `P
 
 - `core:int8` selects only the dense core, including the four stacked GDP projections
   and DSA input reuse, on one or two RTX cards with or without Sparks.
-- `rtx:int8` selects only the routed experts. It is refused if an expert
-  layer or a FITQ 2.0 MTP drafter runs on the cards.
+- `rtx:int8` selects only the routed experts, on one or two RTX cards with or without Sparks,
+  with a FITQ 2.0 MTP drafter as well.
 - `int8` requires both parts. All three INT8 selections support up to 128 decode rows
   in stripes of at most 64.
 

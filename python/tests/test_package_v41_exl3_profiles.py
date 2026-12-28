@@ -2240,8 +2240,8 @@ class PackageProfileTests(unittest.TestCase):
                 path.write_text(json.dumps(original))
                 variant = next(v for v in manifest['variants'] if v['directory'] == directory)
                 self.assertTrue(package.a8_decode_contract(manifest, variant, original))
-                # NemoChonk's coordinator packages have no INT8 decode.
-                self.assertFalse(package.a8_decode_contract({**manifest, 'geometry': 'nemochonk_nano'}, variant, original))
+                # A geometry without slot packages has no INT8 decode.
+                self.assertFalse(package.a8_decode_contract({**manifest, 'geometry': 'kimik3'}, variant, original))
                 # An unsupported ABI is invalid even when every variant agrees.
                 manifest['fitq_abi'] = 2
                 for variant in manifest['variants']:
@@ -2252,14 +2252,11 @@ class PackageProfileTests(unittest.TestCase):
                 (out / 'manifest.json').write_text(json.dumps(manifest))
                 with self.assertRaisesRegex(ValueError, 'FITQ ABI mismatch'):
                     package.verify(out)
-        # A package without an INT8 decode form and another codebook refuse the option.
-        slot_m = package.FITQ_SLOT_CLASSES['M']
-        for role, geometry, bits, codebook in (('coordinator', 'nemochonk_nano', slot_m, 'fitq'),
-                                               ('coordinator', 'qwen4moe', (3, 4), 'mul1')):
-            with self.subTest(refused=(role, geometry, codebook)), tempfile.TemporaryDirectory() as root:
-                with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
-                    self.build_fixture(Path(root), role, bits, geometry=geometry, capacities=(1,), codebook=codebook,
-                                       fitq_a8_decode=True)
+        # Another codebook refuses the option.
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, '--fitq-a8-decode requires'):
+                self.build_fixture(Path(root), 'coordinator', (3, 4), geometry='qwen4moe', capacities=(1,),
+                                   codebook='mul1', fitq_a8_decode=True)
 
     def test_int8_decode_refuses_mismatched_role_before_export(self):
         for role, wrong in (('spark', 'fp32'), ('coordinator', 'bf16')):
@@ -2312,8 +2309,8 @@ class PackageProfileTests(unittest.TestCase):
             for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash', 'hy4f'):
                 for cls, bits in package.FITQ_SLOT_CLASSES.items():
                     with self.subTest(role=role, geometry=geometry, cls=cls):
-                        allowed = geometry in ('glmf', 'hy4f', 'qwen4moe') or role == 'spark'
-                        self.assertEqual(package.supports_a8_decode(geometry, role, bits), allowed)
+                        self.assertTrue(package.supports_a8_decode(geometry, role, bits))
+        self.assertFalse(package.supports_a8_decode('nemochonk_flash', 'coordinator', (4, 5)))
 
     def test_spark_int8_decode_adds_native_bf16_siblings_to_every_layout(self):
         for geometry in ('qwen4moe', 'glmf', 'nemochonk_nano', 'nemochonk_flash'):
@@ -2361,12 +2358,12 @@ class PackageProfileTests(unittest.TestCase):
                 ('qwen4moe', 'coordinator', 'M', ('rtx-tp1', 'rtx-tp2')),
                 ('qwen4moe', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
                 ('qwen4moe', 'spark', 'M', ('tp1-rank0', 'tp2-rank0', 'tp2-rank1', *(f'tp4-rank{r}' for r in range(4)))),
-                ('nemochonk_nano', 'coordinator', 'X', None), ('nemochonk_nano', 'spark', 'M', None),
-                ('nemochonk_nano', 'spark', 'X', None)):
+                ('nemochonk_nano', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
+                ('nemochonk_flash', 'coordinator', 'M', ('rtx-tp1', 'rtx-tp2')),
+                ('nemochonk_nano', 'spark', 'M', None), ('nemochonk_nano', 'spark', 'X', None)):
             gated = geometry in ('qwen4moe', 'glmf', 'hy4f', 'glm')
             menu = package.FITQ_SLOT_CLASSES[slot_class]
-            decode_supported = geometry != 'nemochonk_nano' or role == 'spark'
-            for a8_decode in (False, True) if decode_supported else (False,):
+            for a8_decode in (False, True):
                 with self.subTest(geometry=geometry, role=role, a8_decode=a8_decode), tempfile.TemporaryDirectory() as root:
                     out, manifest, pairs, _ = self.build_fixture(
                         Path(root), role, menu, geometry=geometry, capacities=capacities, codebook='fitq',
@@ -2545,9 +2542,7 @@ class PackageProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'FITQ 2.0 slot packages'):
             package.check_codebook('glm', 'fitq', [2020, 2030], 'coordinator')
         package.check_codebook('glm', 'mul1', [4, 5], 'coordinator')
-        for change, message in ((dict(loopback=True), 'slot packages take no'),
-                                (dict(geometry='nemochonk_nano', fitq_a8_decode=True), '--fitq-a8-decode requires'),
-                                (dict(geometry='nemochonk_flash', fitq_a8_decode=True), '--fitq-a8-decode requires')):
+        for change, message in ((dict(loopback=True), 'slot packages take no'),):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as root:
                 role = change.pop('role', 'spark' if change.get('loopback') else 'coordinator')
                 with self.assertRaisesRegex(ValueError, message):

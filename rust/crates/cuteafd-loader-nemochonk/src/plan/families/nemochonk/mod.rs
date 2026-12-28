@@ -1228,10 +1228,6 @@ impl Family for NemoChonk {
         let decision = match catalog.resolve_decode(
             &cfg, ctx.input, requested_decode, manifest_path.filter(|path| path.is_file()), ctx.rtx_gpus, sparks,
             planned_decode_rows, planned_mtp,
-            !ctx.options.layout.as_ref().is_some_and(|layout| matches!(
-                layout.resolve_onboard(cfg.moe_blocks().len()),
-                Some(cuteafd_loader_placement::placement::Onboard::Layers(0))
-            )),
         ) {
             Ok(decision) => decision,
             Err(err) => {
@@ -1246,7 +1242,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 decode refused: {err}"),
-                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (routed experts, all on Sparks, DECODE_ROWS<=128), EXL3_DECODE=int8 (both, DECODE_ROWS<=128), or EXL3_DECODE=exact.".into(),
+                        how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (routed experts on RTX and Sparks, DECODE_ROWS<=128), EXL3_DECODE=int8 (both, DECODE_ROWS<=128), or EXL3_DECODE=exact.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));
