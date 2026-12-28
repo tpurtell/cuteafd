@@ -73,16 +73,22 @@ LFM3 serves target-only by default (`SPECULATOR=off`, also what `auto` and unset
 `SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it). It stays opt-in for two
 measured reasons (#1531, 2026-12-28, 1× RTX PRO 6000 at 425 W, `LFM3-1.7B-NVFP4`, `DECODE_ROWS=64`):
 
-- **Slower at 16 requests.** Median of three waves, 512 tokens a request, default draft policy:
+- **Slower at 16 requests.** 512 tokens a request, default draft policy:
 
   | Requests | Without a drafter | With DFlash2 | Ratio |
   | --- | --- | --- | --- |
   | 1 (decode) | 564 tok/s | 1,067 tok/s | 1.89 |
-  | 16 (whole wave) | 8,031 tok/s | 5,864 tok/s | 0.73 |
+  | 16 (whole wave) | 8,031 tok/s | 6,505 tok/s | 0.81 |
 
-  At 16 requests a step takes 2.0 ms without the drafter and 5.75 ms with it: 2.74 ms drafter pass,
-  2.60 ms verify, 0.40 ms the rest (medians of 123 steps, one wave). 64 decode rows leave each request
-  room for about 3 drafts there; 2.55 are drafted and 1.67 accepted, so this is not the drafter's own limit.
+  The two columns of the last row are from different runs of the same day (three waves without, four with the
+  drafter). Each wave is 16 answers of 512 tokens. Without a drafter all 16 end together; with it they end between
+  0.6 and 1.3 s, and the later half of the wave runs with fewer than 16. While all 16 are active the
+  drafter's steps make about 8,240 tok/s against about 8,200 without it, so with a queue that refills the slots
+  the two should be close; that was not measured.
+  Such a step takes 5.3 ms: 2.3 ms drafter pass, 2.6 ms verify, 0.35 ms the rest. 64 decode rows leave
+  each request room for about 3 drafts there; 2.6 are drafted and 1.7 accepted, so this is not the drafter's
+  own limit. The pass runs the drafter's FP8 matrices 128 rows at a time. 64 at a time gave the same texts, a pass of
+  2.7 ms and 6,243 tok/s; up to 4 requests both are the same.
 - **Cold drafts after a prefix hit.** In a second turn that resumed at a prefix mark, 2.23 of 15 fixed
   drafts were accepted a round. The reference drafter accepts 6.72 on the same text with the engine's
   2,048 context rows, and 2.18 with only the rows since the hit. This is one dialogue whose answer copies
