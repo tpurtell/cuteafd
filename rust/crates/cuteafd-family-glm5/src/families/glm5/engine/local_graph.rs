@@ -505,8 +505,7 @@ impl<'a> GlmEngine<'a> {
 
                 // Multi-kernel o_proj (K6/K8/native) exceeds 2 nodes and captures cleanly.
                 let graph_combine = layer0.core.contains_key("o")
-                    || layer0.attention_native.contains_key("o")
-                    || !layer0.native_projections.is_empty();
+                    || layer0.attention_native.contains_key("o");
                 let recv1 = self.context_local_wait_partial(1, cslot)?;
                 if graph_combine {
                     let key1 = Self::local_key(index, 2, graph_rows, &ranked[1], false, Previous::First, false);

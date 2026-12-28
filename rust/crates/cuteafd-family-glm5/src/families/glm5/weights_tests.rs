@@ -87,8 +87,8 @@ fn attention_residency_does_not_depend_on_optional_operand_names() {
                 dense: false, full_indexer: false,
                 mlp_numerics: cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
                 split: true, attention_split: owner.is_none(), attention_owner: owner,
-                attention_resident: resident, operands: HashMap::new(), native: HashMap::new(),
-                core: Default::default(), native_projections: HashMap::new(), attention_native: Default::default(),
+                attention_resident: resident, operands: HashMap::new(),
+                core: Default::default(), attention_native: Default::default(),
             };
             assert_eq!(layer.holds_attention(), resident, "owner={owner:?}, rank={rank}");
             assert!(layer.range("q_a_norm").is_none());
@@ -208,7 +208,7 @@ fn head_split_operands_match_the_mount_golden() -> Result<()> {
     let (arenas, mount) = golden_inventory(&library, &catalog, &cfg)?;
     let loader = GlmLoader { library: &library, catalog: &catalog, stream, device: 0,
         peers: vec![crate::shared::peer_split::RankDevice { device: 1, stream }], arenas: Some(arenas), allocation_prefix: String::new(), push: None };
-    let (model, shares) = loader.model(&cfg, cfg.layers, None, false, mount)?;
+    let (model, shares) = loader.model(&cfg, cfg.layers, None, mount)?;
     let layers: Vec<Vec<GlmLayer<'_>>> = std::iter::once(model.layers).chain(shares).collect();
     let actual = digests(&library, &layers, &model.norm, model.head.bf16()?)?;
     let path = cuteafd_core::paths::crate_manifest_dir("cuteafd-family-glm5").join("src/families/glm5/weights_golden.json");
@@ -245,7 +245,7 @@ fn pushed_head_split_operands_match_the_mount_golden() -> Result<()> {
     let (arenas, mount) = golden_inventory(&library, &catalog, &cfg)?;
     let loader = GlmLoader { library: &library, catalog: &catalog, stream, device: 0,
         peers: vec![crate::shared::peer_split::RankDevice { device: 1, stream }], arenas: Some(arenas), allocation_prefix: String::new(), push: Some(sink.clone()) };
-    let (model, shares) = loader.model(&cfg, cfg.layers, None, false, mount)?;
+    let (model, shares) = loader.model(&cfg, cfg.layers, None, mount)?;
     let (records, deferred) = sink.take();
     let (sparks, world) = (6usize, 8usize);
     for gpu in 0..2 {
@@ -302,27 +302,6 @@ fn native_decode_prefetch_keeps_projection_order_before_budget_and_peer_has_no_h
         _ => names.iter().position(|&n| n == name).map(|i| range(20 + i)),
     };
     assert_eq!(decode_ranges(fp8, |_| Vec::new()), crate::shared::l2_prefetch::operands(&names, fp8));
-}
-
-#[test]
-fn exlr8_prefetch_enumerates_each_resident_encoding_in_read_order() {
-    use crate::shared::l2_prefetch::Range;
-    for rank in 0..2 {
-        for components in [vec!["suh", "trellis", "svh"], vec!["q4", "s4"],
-            vec!["fp8", "e8m0"], vec!["bf16"]] {
-            let expected = components.iter().enumerate().map(|(i, _)|
-                (std::ptr::without_provenance::<c_void>(100 * (rank + 1) + i), 1 << 20))
-                .collect::<Vec<Range>>();
-            // Reverse insertion cannot change read order, unlike HashMap iteration.
-            let resident = components.iter().zip(&expected).rev().map(|(component, &range)|
-                (cuteafd_loader_placement::plan::exlr8::dense::requests::key("q_a", component), range)).collect::<HashMap<_, _>>();
-            let actual = native_projection_ranges("q_a", |key| resident.get(key).copied());
-            assert_eq!(actual, expected);
-            assert_eq!(crate::shared::l2_prefetch::prefix(&actual, 1 << 19),
-                [(expected[0].0, 1 << 19)]);
-            assert!(native_projection_ranges("kv_a", |key| resident.get(key).copied()).is_empty());
-        }
-    }
 }
 
 #[test]

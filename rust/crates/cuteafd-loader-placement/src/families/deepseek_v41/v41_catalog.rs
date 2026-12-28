@@ -138,15 +138,6 @@ impl V41CoordinatorTensorReader {
 }
 
 impl OfficialV41Catalog {
-    /// Transport tests use miniature payloads, never a serving admission contract.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn exlr8_transport_fixture(snapshot: &Path, experts: RoutedExpertShape) -> Self {
-        Self { source: CatalogSource::Legacy, reader: Default::default(), exl3_arena_bytes: Default::default(), format: crate::plan::checkpoint::CheckpointFormat::Exlr8,
-            config: None, experts, snapshot: snapshot.into(), tensors: Vec::new(),
-            exl3: None, exl3_core: Default::default(), nvfp4: None, fp8: None }
-    }
-
     pub(super) fn has_indexed_tensor(&self, name: &str) -> bool {
         match &self.source {
             CatalogSource::Selected(view) => view.weight_map().is_some_and(|map| map.contains_key(name)),
@@ -186,42 +177,6 @@ impl OfficialV41Catalog {
             exl3: None, exl3_core: Default::default(),
             nvfp4: None,
             fp8: Some(fp8),
-        }
-    }
-
-    pub fn from_exlr8(snapshot: &Path, experts: RoutedExpertShape) -> Self {
-        Self {
-            source: CatalogSource::Legacy,
-            reader: Default::default(),
-            exl3_arena_bytes: Default::default(),
-            format: crate::plan::checkpoint::CheckpointFormat::Exlr8,
-            config: None,
-            experts,
-            snapshot: snapshot.to_path_buf(),
-            tensors: Vec::new(),
-            exl3: None, exl3_core: Default::default(),
-            nvfp4: None,
-            fp8: None,
-        }
-    }
-
-    pub fn from_selected_pmul(
-        view: &crate::plan::checkpoint::CheckpointView,
-        format: crate::plan::checkpoint::CheckpointFormat,
-        experts: RoutedExpertShape,
-    ) -> Self {
-        Self {
-            source: CatalogSource::Selected(view.clone()),
-            reader: Default::default(),
-            exl3_arena_bytes: Default::default(),
-            format,
-            config: None,
-            experts,
-            snapshot: view.snapshot().to_path_buf(),
-            tensors: Vec::new(),
-            exl3: None, exl3_core: Default::default(),
-            nvfp4: None,
-            fp8: None,
         }
     }
 
@@ -276,21 +231,9 @@ impl OfficialV41Catalog {
         self.tensors.iter().any(|tensor| pred(&tensor.metadata.name))
     }
 
-    /// Clear arena cache and validate/handle PMUL1x & EXLR8 draft-selection rules.
-    /// Returns `Ok(true)` if the catalog was handled (PMUL1x or EXLR8) and needs no family tensor filtering.
-    pub fn ensure_exlr8_draft_allowed(&mut self, uses_checkpoint: bool) -> Result<bool> {
+    /// Clear cached per-layer EXL3 arena sizing before mutating draft selection.
+    pub fn clear_exl3_arena_cache(&mut self) {
         self.exl3_arena_bytes.get_mut().expect("catalog arena cache poisoned").clear();
-        if self.pmul1x().is_some() {
-            ensure!(!uses_checkpoint, "Kimi PMUL1x has no bundled draft experts");
-            return Ok(true);
-        }
-        if self.format == crate::plan::checkpoint::CheckpointFormat::Exlr8 {
-            ensure!(!uses_checkpoint, "EXLR8 MTP drafter not wired; use the default GLM DFlash2 external drafter");
-            self.experts.draft_stages = 0;
-            self.experts.draft_experts = 0;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     pub fn retain_non_draft(&mut self, keep: impl Fn(&str) -> bool) -> Result<()> {
@@ -311,16 +254,6 @@ impl OfficialV41Catalog {
     }
 
     pub fn format(&self) -> crate::plan::checkpoint::CheckpointFormat { self.format }
-
-    pub fn pmul1x(&self) -> Option<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
-        self.selected_view().and_then(|view| view.opened_pmul1x())
-    }
-
-    pub fn exlr8_codec(&self) -> Option<crate::plan::checkpoint::Exlr8Codec> {
-        use crate::plan::checkpoint::{CheckpointFormat, Exlr8Codec};
-        if self.format == CheckpointFormat::Exlr8 { Some(Exlr8Codec::E4m3V2) }
-        else { self.selected_view().and_then(|view| view.hybrid_codec()) }
-    }
 
     /// Package-fixed MXFP4 scale layout. Other native families retain UE8M0
     /// until their packages adopt the same checked transform.
@@ -1798,7 +1731,7 @@ pub mod tests {
         assert!(catalog.exl3_spark_arena_bytes(catalog.experts.layers, 6).is_err());
         assert!(catalog.exl3_spark_arena_bytes(0, 0).is_err());
         assert!(catalog.exl3_spark_arena_bytes(0, 9).is_err());
-        catalog.ensure_exlr8_draft_allowed(true)?;
+        catalog.clear_exl3_arena_cache();
         assert!(catalog.exl3_arena_bytes.lock().unwrap().is_empty());
         assert_eq!(catalog.exl3_spark_arena_bytes(0, 6)?.len(), 6);
         Ok(())

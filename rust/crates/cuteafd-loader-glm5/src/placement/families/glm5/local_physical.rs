@@ -4,7 +4,6 @@ use cuteafd_loader_placement::OfficialV41Catalog;
 use cuteafd_loader_placement::V41Exl3Layer;
 use crate::families::glm5::GlmDsaConfig;
 use cuteafd_loader_placement::{placement::planner::Allocation, placement::planner::Lifetime, placement::planner::Location, placement::planner::View};
-use cuteafd_loader_placement::{plan::exlr8, plan::exlr8::residency::ExpertSet, plan::exlr8::residency::MetadataInput, plan::exlr8::ExecutionVariant, plan::exlr8::PrefillActivations};
 use cuteafd_loader_placement::{serving_capacity::expert_weight_arena_id, serving_capacity::PackedWeightRegions, serving_capacity::WeightArenaLayout};
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::Category;
@@ -33,7 +32,6 @@ pub struct LocalPhysicalInput {
     pub storage: LocalStorage,
     pub route_checks: bool,
     pub peer_diagnostics: bool,
-    pub activations: PrefillActivations,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -57,7 +55,6 @@ pub struct LocalPhysicalSource {
     weights: [BTreeMap<usize, LayerStorage>; 2],
     backend: LocalPhysicalInventory,
     rows: usize,
-    activations: PrefillActivations,
     topk: usize,
     world: usize,
     format: GlmLocalFormat,
@@ -70,28 +67,24 @@ impl LocalPhysicalSource {
     pub(super) fn test_source(world: usize, layers: std::ops::Range<usize>, rows: usize) -> Self {
         Self { weights: std::array::from_fn(|rank| if rank < world {
             layers.clone().map(|layer| (layer, LayerStorage { bytes: 4096,
-                views: vec![(String::new(), 0, 4096)] })).collect()
+                views: vec![("0".into(), 0, 4096)] })).collect()
         } else { BTreeMap::new() }), backend: LocalPhysicalInventory::default(),
-            rows, activations: PrefillActivations::A16, topk: 8, world, format: GlmLocalFormat::Exlr8 }
+            rows, topk: 8, world, format: GlmLocalFormat::Exl3 }
     }
 
     pub fn read(cfg: &GlmDsaConfig, catalog: &OfficialV41Catalog, local: &LocalInventory,
-        input: &LocalPhysicalInput, exlr8: Option<&MetadataInput>) -> Result<Self> {
+        input: &LocalPhysicalInput) -> Result<Self> {
         validate_input(cfg, input)?;
         ensure!((1..=2).contains(&local.world)
-            && (local.world == 2 || matches!(local.format, GlmLocalFormat::Exlr8 | GlmLocalFormat::Exl3)),
+            && (local.world == 2 || local.format == GlmLocalFormat::Exl3),
             "GLM local physical source has no executor for this format/world");
         let mut source = Self { weights: Default::default(), backend: Default::default(),
-            rows: input.max_rows, activations: input.activations, topk: cfg.topk, world: local.world,
+            rows: input.max_rows, topk: cfg.topk, world: local.world,
             format: local.format };
         if input.layers.is_empty() { return Ok(source); }
-        let programs = if local.format == GlmLocalFormat::Exlr8 {
-            Some(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&local.package)?)?)
-        } else { None };
         for rank in 0..source.world {
             let prefix = format!("glm.expert.routed.rank.{rank}");
             let location = Location::coordinator(rank as u8);
-            let mut unit_limit = None;
             for &layer in &input.layers {
                 let weight = match local.format {
                     GlmLocalFormat::Exl3 => {
@@ -101,15 +94,6 @@ impl LocalPhysicalSource {
                         LayerStorage { bytes,
                             views: plan.buffers.iter().zip(offsets).enumerate().map(|(index, (spec, offset))|
                                 (index.to_string(), offset, spec.bytes.max(16))).collect() }
-                    }
-                    GlmLocalFormat::Exlr8 => {
-                        let (bytes, units) = exlr8.context("EXLR8 selected metadata missing")?
-                            .admission_geometry(layer, local.world, rank, ExpertSet::Routed)?;
-                        ensure!(unit_limit.is_none_or(|previous| previous == units),
-                            "EXLR8 local layers have inconsistent unit limits");
-                        unit_limit = Some(units);
-                        LayerStorage { bytes,
-                            views: vec![(String::new(), 0, bytes)] }
                     }
                     GlmLocalFormat::Nvfp4 { w4a4: true } => {
                         use cuteafd_loader_placement::formats::fp8_experts::Fp8Projection;
@@ -134,21 +118,6 @@ impl LocalPhysicalSource {
             }
             match local.format {
                 GlmLocalFormat::Exl3 => source.backend.exl3_workspace(&local.package, &prefix, location, input.max_rows)?,
-                GlmLocalFormat::Exlr8 => {
-                    for (index, (variant, rows)) in [(ExecutionVariant::DecodeCompact, 64),
-                        (ExecutionVariant::DecodeGrouped, 64), (ExecutionVariant::Prefill, input.max_rows)]
-                        .into_iter().enumerate() {
-                        if index == 2 && input.max_rows == 64 { continue; }
-                        let layout = exlr8::execution_workspace_from_manifest(programs.as_ref().unwrap(),
-                            cuteafd_ffi::exlr8::KernelFamily::Glm, rows, variant,
-                            unit_limit.context("EXLR8 local unit limit missing")?, input.activations)?;
-                        for allocation in layout.allocations(&format!("{prefix}.execution.{index}"), location, Lifetime::TARGET)? {
-                            source.backend.record(allocation);
-                        }
-                    }
-                    source.backend.add(format!("{prefix}.output"), location,
-                        product(input.max_rows, cfg.hidden, 2)?, Category::Experts)?;
-                }
                 GlmLocalFormat::Nvfp4 { .. } => {
                     let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(
                         local.package.parent().context("NVFP4 package parent missing")?.join("manifest.json"))?)?;
@@ -168,7 +137,7 @@ impl LocalPhysicalSource {
     }
 
     pub fn inventory(&self, input: &LocalPhysicalInput) -> Result<LocalPhysicalInventory> {
-        ensure!(input.max_rows == self.rows && input.activations == self.activations
+        ensure!(input.max_rows == self.rows
             && (1..=4).contains(&input.lanes) && input.layers.windows(2).all(|p| p[0] < p[1]),
             "GLM local physical source differs from requested geometry");
         if input.layers.is_empty() { return Ok(LocalPhysicalInventory::default()); }
@@ -191,7 +160,6 @@ impl LocalPhysicalSource {
                                     .context("NVFP4 plane missing")?), *bytes));
                             }
                         }
-                        GlmLocalFormat::Exlr8 => unreachable!(),
                     }
                 }
                 let format = if self.format == GlmLocalFormat::Exl3 { "exl3" } else { "fp8" };
@@ -282,8 +250,8 @@ impl LocalPhysicalSource {
 
 impl LocalPhysicalInventory {
     pub fn new(cfg: &GlmDsaConfig, catalog: &OfficialV41Catalog, local: &LocalInventory,
-        input: &LocalPhysicalInput, exlr8: Option<&MetadataInput>) -> Result<Self> {
-        LocalPhysicalSource::read(cfg, catalog, local, input, exlr8)?.inventory(input)
+        input: &LocalPhysicalInput) -> Result<Self> {
+        LocalPhysicalSource::read(cfg, catalog, local, input)?.inventory(input)
     }
 
     /// Real per-rank retained loader peak, excluding pair routes and checks.

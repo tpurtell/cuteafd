@@ -2,8 +2,6 @@
 use super::*;
 
 const ASSEMBLY_HELPERS: &[&str] = &[
-    "scripts/build/import-pmul-aot.py",
-    "scripts/build/package-pmul-programs.py",
     "scripts/qualify/deepseek_v41/inspect-cute-object.py",
     "scripts/build/kernel-records.py",
     "scripts/build/verify-sparkinfer-source.py",
@@ -148,9 +146,7 @@ fn catalog_projection(bytes: &[u8], labels_xxh128: &str) -> Result<Value> {
     for entry in programs {
         let name = entry["name"].as_str().context("invalid catalog name")?;
         ensure!(
-            !name.is_empty()
-                && !name.starts_with("kimi_pmul1x_k1p5_")
-                && entry.get("labels").is_none(),
+            !name.is_empty() && entry.get("labels").is_none(),
             "unexpected measured catalog entry"
         );
         let labels = if let Some(cards) = entry.get("card_plans") {

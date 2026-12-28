@@ -67,6 +67,14 @@ pub struct V41Exl3Residency {
     /// tiers, `3 x E` descriptors, one rotation set); `Paired` everything else, as before.
     #[serde(skip_serializing_if = "crate::formats::fitq2::Fitq2RoutedAbi::is_paired")]
     pub fitq2_abi: crate::formats::fitq2::Fitq2RoutedAbi,
+    /// Step 2 (#1520): true iff this slot-ABI layer holds a strict subset of experts
+    /// (cold experts encoded as `-1` in `descriptor_map`); false for all v10 whole layers.
+    #[serde(default, skip_serializing_if = "false_value")]
+    pub partial_residency: bool,
+    /// Step 2 (#1520): per-expert residency bitset (`ceil(E / 64)` u64 words) for partial-residency
+    /// slot layers; `None` for all complete v10 layers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bitset: Option<Vec<u64>>,
     pub intermediate_start: usize,
     pub experts: usize,
     pub intermediate: usize,
@@ -870,6 +878,8 @@ impl V41Exl3Manifest {
             ling_slice,
             ergo_spark_grouped,
             fitq2_abi: if slots { crate::formats::fitq2::Fitq2RoutedAbi::Slots } else { Default::default() },
+            partial_residency: false,
+            resident_bitset: None,
             intermediate_start: partition.start,
             experts,
             intermediate: width,

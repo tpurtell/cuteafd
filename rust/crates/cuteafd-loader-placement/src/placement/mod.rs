@@ -20,6 +20,7 @@ use thiserror::Error;
 pub mod bms;
 pub mod engram;
 pub mod executor_modes;
+pub mod expert_cache;
 pub mod expert_usage;
 pub mod fitq2_admission;
 pub mod rtx_onboard;

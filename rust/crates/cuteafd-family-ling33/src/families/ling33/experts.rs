@@ -75,11 +75,7 @@ pub fn adopt<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Bank, che
 }
 
 /// The checked experts of one card.
-#[derive(Debug, Clone)]
-pub struct CardExperts {
-    pub layers: Vec<(usize, RoutedLayerStaging)>,
-    pub check: RtxRoutedPreflight,
-}
+pub use crate::shared::experts::rtx::exl3::fitq2::CardExperts;
 
 /// Check the staged `layers` of card `rank` against the programs, inside `budget`.
 fn check_card(view: &CheckpointView, bank: &RoutedBank, packages: &[ExpertPackage], rank: usize, device: i32,
@@ -92,9 +88,7 @@ fn check_card(view: &CheckpointView, bank: &RoutedBank, packages: &[ExpertPackag
 /// Refuses a card that binds another workspace than the plan counted for the packages with a layer on it.
 fn check_planned(cfg: &Ling33Config, bank: &RoutedBank, rank: usize, card: &CardExperts) -> Result<()> {
     let planned = bank.card_workspace_for(&classes_for_layers(cfg, &card.check.layer_ids))?;
-    ensure!(card.check.workspace.requests == planned,
-        "card {rank} binds a workspace of {:?} bytes, and the plan counted {planned:?}", card.check.workspace.requests);
-    Ok(())
+    card.check_workspace(rank, planned)
 }
 
 /// Check `layers` on every card against the programs, each inside its budget. What the plan counted is not compared.
@@ -123,9 +117,9 @@ pub fn mount_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
     ensure!(devices.len() == bank.cards, "{} cards for expert programs of {}", devices.len(), bank.cards);
     if cards.is_empty() { return Ok(devices.iter().map(|_| None).collect()); }
     ensure!(cards.len() == bank.cards, "{} checked cards of {}", cards.len(), bank.cards);
-    devices.iter().zip(cards).enumerate().map(|(rank, (&device, CardExperts { layers, check }))| {
-        let ids: Vec<usize> = layers.iter().map(|(layer, _)| *layer).collect();
-        check.verify_mount(rank, bank.rows, bank.programs, &ids)?;
+    devices.iter().zip(cards).enumerate().map(|(rank, (&device, card))| {
+        card.verify_mount(rank, bank.rows, bank.programs)?;
+        let CardExperts { layers, check } = card;
         let plans = layers.into_iter().map(|(layer, plan)| (V41Exl3Layer::Backbone(layer), plan)).collect();
         let shard = if bank.cards == 1 { RtxShard::Whole } else { RtxShard::Tp2 { rank: rank as u8 } };
         let weights = Exl3Tp2Weights::load_fitq2_packages(device, view, &check.packages, shard, plans, check.workspace,
@@ -142,9 +136,9 @@ pub fn adopt_cards<'a>(devices: &[Device<'a>], view: &CheckpointView, bank: &Rou
     ensure!(cards.len() == arenas.len(), "{} pushed expert arenas for {} cards with experts", arenas.len(), cards.len());
     if cards.is_empty() { return Ok(devices.iter().map(|_| None).collect()); }
     ensure!(cards.len() == bank.cards, "{} checked cards of {}", cards.len(), bank.cards);
-    devices.iter().zip(cards).zip(arenas).enumerate().map(|(rank, ((&device, CardExperts { layers, check }), arena))| {
-        let ids: Vec<usize> = layers.iter().map(|(layer, _)| *layer).collect();
-        check.verify_mount(rank, bank.rows, bank.programs, &ids)?;
+    devices.iter().zip(cards).zip(arenas).enumerate().map(|(rank, ((&device, card), arena))| {
+        card.verify_mount(rank, bank.rows, bank.programs)?;
+        let CardExperts { layers, check } = card;
         ensure!(arena.device().id == device.id && std::ptr::eq(arena.device().library, device.library),
             "the pushed expert arena of card {rank} belongs to another device");
         Ok(Some(Exl3Tp2Weights::adopt_fitq2(device, GEOMETRY, view, &check, &layers, arena)?.execution()?))

@@ -174,7 +174,3 @@ mod tests {
         Ok(())
     }
 }
-
-/// The immutable decode and prefill execution owners of a K1.5 Spark.
-pub use cuteafd_loader_placement::placement::shared_helpers::pmul_owner_bytes;
-pub use cuteafd_loader_plan::plan::layout::spark_slots::pmul_executions;

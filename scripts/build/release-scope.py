@@ -19,14 +19,14 @@ import tarfile
 import types
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'AUDIO', 'CONTEXT_SPLIT', 'EXLR8', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'LING33', 'ERGO')
+SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'MUSE_GLIMMER', 'NEMOCHONK', 'AUDIO', 'CONTEXT_SPLIT', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'LING33', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
-         'FP8_MOE_BF16_FAMILIES', 'EXLR8_FAMILIES', 'FITQ_DENSE_CODES')
+         'FP8_MOE_BF16_FAMILIES', 'FITQ_DENSE_CODES')
 # The codes besides fq6 and plain8 that a release and the placement export (export-placement-inputs.py) have dense core
 # programs of, and the families that have them. FITQ picks the code of each core matrix, so a package can hold any.
 FITQ_DENSE_CODES = ('fq0p5', 'fq0p75', 'fq1', 'fq1p25', 'fq1p5', 'fq1p75', 'fq2', 'fq2p5', 'fq3', 'fq3p5',
                     'fq4', 'fq4p5', 'fq5', 'fq5p5')
-FITQ_DENSE_CODE_SWITCHES = ('HY4F_AOT', 'GLMF_AOT', 'GLM54_AOT', 'LING33_AOT', 'QWEN4_MOE_AOT')
+FITQ_DENSE_CODE_SWITCHES = ('HY4F_AOT', 'GLMF_AOT', 'GLM54_AOT', 'LING33_AOT', 'QWEN4_MOE_AOT', 'NEMOCHONK_AOT', 'MUSE_GLIMMER_AOT')
 # v2.0.0 shipped set: complete releases retain this previous-release floor.
 PREVIOUS_RELEASE_FLOOR = {
     'EXPERT_FAMILIES': {'dsv4p:exl3-k23', 'glm:exl3-k45', 'glmf:exl3-k34', 'qwen4:exl3-k45',
@@ -206,9 +206,15 @@ FITQ2_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-K4', '56c2f29778262b091d4d3301fa5a3486037de7a3'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q4k6-fitq'),
 }
+# The two Ling-3.3 activation geometries share the routed slot class of each
+# published width map (scripts/tests/fixtures/fitq2-core-codes.json).
+LING33_OFFLINE_SLOTS = {
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw', 'b905f8354be8aada1c3989eeaea73f4137f017ef'): 'M',
+    ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'H',
+}
+LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 # The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
 # (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4). GLM Flash also runs on eight, which no release ships.
-LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
 FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4), 'glmf': (1, 2, 4), **{g: (1, 2, 4) for g in LING33_EXPERTS}}
 
 
@@ -260,20 +266,30 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'ml4={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'mistral_large4', values, scopes
-        family, package = FITQ2_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')), (None, None))
+        pin = values.get('MODEL_ID'), values.get('MODEL_REVISION')
+        family, package = FITQ2_OFFLINE_PACKAGES.get(pin, (None, None))
+        if pin in LING33_OFFLINE_SLOTS:
+            family = 'ling33'
+            registry = wip._load_fitq_aot_registry()
+            menu = registry.FITQ_SLOT_CLASSES[LING33_OFFLINE_SLOTS[pin]]
+            tag = registry.FITQ_SLOT_TAGS[menu]
+            package = ';'.join(f'{g}:exl3-k{tag}-fitq' for g in sorted(LING33_EXPERTS))
         if package and wip.checkpoint_snapshot(values) is None:
             require(values.get('FAMILY', family) == family, f'{values["MODEL_ID"]} is a {family} package')
             scopes = wip.family_scopes([], wip.read_config)
             scopes[f'CUTEAFD_WIP_{wip.PROGRAM_SWITCHES[family]}_AOT'] = 'ON'
             if family == 'glm54':  # As config_scopes.
                 scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
+            if family == 'ling33' and values.get('VISION', 'auto') != 'off':
+                scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
-                geometry = package.split(':')[0]
-                worlds = FITQ_ENGINE_WORLDS[geometry]
-                require(count in worlds, f'{family} FITQ 2.0 packages require Spark TP in {worlds}')
-                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'{geometry}:fitq={count}'
+                geometries = sorted(pkg.split(':')[0] for pkg in tokens(package))
+                for geometry in geometries:
+                    worlds = FITQ_ENGINE_WORLDS[geometry]
+                    require(count in worlds, f'{family} FITQ 2.0 packages require Spark TP in {worlds}')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = ';'.join(f'{g}:fitq={count}' for g in geometries)
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return family, values, scopes
         # The pinned local Nano qualification profiles also feed offline placement
@@ -631,7 +647,6 @@ def requirements(repo, matrix, scope):
                             roles=sorted(tokens(scopes['CUTEAFD_WIP_SPARK_TP_ROLES'])),
                             nvfp4='nvfp4' in values.get('MODEL_ID', '').lower(),
                             audio=scopes.get('CUTEAFD_WIP_AUDIO_AOT') == 'ON',
-                            exlr8=scopes.get('CUTEAFD_WIP_EXLR8_AOT') == 'ON',
                             context_split=family in ('deepseek_v4', 'glm5', 'glm54', 'glm5_flash') and dual)
         if 'nemochonk_flash:mxfp4' in spark_experts:
             # The Spark inventory checker runs over stdin without a checkout.
@@ -1186,18 +1201,6 @@ def check_inventory(root, role, wanted, symbols=None):
                 if contract not in verified:
                     check_qwen4_moe_kit(root, role, entry['qwen4_moe_kit'])
                     verified.add(contract)
-            if entry.get('exlr8'):
-                # Each role's table carries the fork's EXLR8 set for that role (the
-                # exporter records it); the coordinator's sits beside the family programs.
-                exlr8_role = 'coordinator' if role == 'coordinator' else 'spark'
-                manifest = read_json(share / 'PROGRAMS.json')
-                key = {'glm5': 'exlr8', 'glm5_flash': 'exlr8_glmf'}.get(entry['family'])
-                require(key is not None, f'unsupported EXLR8 checkpoint family {entry["family"]}')
-                recorded = manifest.get('families', {}).get(key, {})
-                names = {p.get('name') for p in manifest.get('programs', []) if p.get('family') == key}
-                require(recorded.get('role') == exlr8_role, f'PROGRAMS.json has no EXLR8 {exlr8_role} programs')
-                require(names and names == set(recorded.get('programs', [])),
-                        f'PROGRAMS.json EXLR8 programs {sorted(names)} differ from the recorded set')
             if entry['family'] == 'deepseek_v41':
                 require(bool(read_json(share / 'V41_EXPERT_AOT.json').get('variants')), 'V41_EXPERT_AOT.json has no variants')
                 if role == 'expert':

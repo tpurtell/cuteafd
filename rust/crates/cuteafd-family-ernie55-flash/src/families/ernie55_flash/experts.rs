@@ -233,7 +233,7 @@ pub fn admit(view: &CheckpointView, catalog: &OfficialV41Catalog,
     let endpoints = link.geometry().endpoints;
     let model = ModelAdmission::for_clients(geometry, endpoints.endpoint, endpoints.rings, 1, spark.executions.clone())?;
     let admission = SparkAdmission::plan_view(view, geometry, Some(catalog), working,
-        working.spark_ranks, model, None)?;
+        working.spark_ranks, model)?;
     let owners = fit.devices.iter().filter(|device| device.kind == cuteafd_core::memory_layout::DeviceKind::Spark)
         .enumerate().map(|(rank, device)| -> Result<_> {
             ensure!(usize::try_from(device.index)? == rank, "ERNIE Spark owner rank order");

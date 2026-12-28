@@ -40,7 +40,7 @@ def catalog_only(exporter, args, props):
     """Keep family and operation from the worklist even when the public stem is shared.
 
     The native catalog contains just names and labels. For example, MiniMax
-    and shared-core both request exlr8_dense_* so a prefix cannot assign owners.
+    uses a shared dense MXFP8 stem so a prefix cannot assign owners.
     """
     if (props.major, props.minor) != (12, 0) or args.only:
         raise ValueError("placement requires the complete SM120 catalog")

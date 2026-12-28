@@ -10,7 +10,7 @@ use cuteafd_loader_io::formats::{
     fitq2::slots::code_kind,
     fitq2::fixture::{int8row_record, linear_record, low_tile, patterned_bytes, signs_record, write_package, PartSpec},
 };
-use cuteafd_loader_ling33::families::ling33::{catalog::{is_vision_tensor, Stored, CORE_WIDTHS}, testing::{fitq2_config, official_config, official_tensors, LOW_CODES},
+use cuteafd_loader_ling33::families::ling33::{cache::MlaOwners, catalog::{is_vision_tensor, Stored, CORE_WIDTHS}, testing::{fitq2_config, official_config, official_tensors, LOW_CODES},
     Ling33Attention};
 use cuteafd_loader_placement::plan::{checkpoint::CoreView, testing::write_snapshot};
 use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi,
@@ -47,6 +47,12 @@ pub(crate) fn package(codes: &[&str], exact: impl Fn(&str) -> bool) -> Package {
 
 /// As [`package`], for a model of another size.
 pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str) -> bool) -> Package {
+    package_with_head(cfg, codes, exact, [128, 1])
+}
+
+/// As [`package_of`], with the head's rotations: `[128, 1]` is the stock package's, decoded to BF16 at load; with
+/// `[128; 2]` the head stays encoded.
+pub(crate) fn package_with_head(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str) -> bool, head: [usize; 2]) -> Package {
     let mut records: Vec<Item> = Vec::new();
     let mut seed = 1;
     let plain = |seed: u32, dtype: &'static str, shape: &[usize]| {
@@ -122,7 +128,7 @@ pub(crate) fn package_of(cfg: Ling33Config, codes: &[&str], exact: impl Fn(&str)
         }
     }
     put("model.norm.weight".into(), -1, None, "BF16", &[hidden]);
-    put(HEAD.into(), -1, Some(("plain8", [cfg.vocab, hidden], [128, 1], "HEAD.in")), "BF16", &[cfg.vocab, hidden]);
+    put(HEAD.into(), -1, Some(("plain8", [cfg.vocab, hidden], head, "HEAD.in")), "BF16", &[cfg.vocab, hidden]);
     if exact(EMBEDDING) { put(EMBEDDING.into(), -1, None, "BF16", &[cfg.vocab, hidden]); }
     // The signs the matrices ask for.
     let mut inputs = BTreeMap::new();
@@ -199,7 +205,7 @@ impl Package {
 }
 
 /// `DenseCore::resolve` for the small package, which `Catalog` refuses: KDA by heads over both cards, the sparse MLA whole on
-/// one after the other.
+/// one after the other, or as `owners` says.
 pub(crate) struct Planned { pub arena: WeightArenaLayout, pub staging: Vec<DenseProjectionStaging>, pub fp8: Vec<Fp8Matrix>, gpu: usize, gpus: usize }
 
 impl Planned {
@@ -209,12 +215,14 @@ impl Planned {
     }
 }
 
-pub(crate) fn plan(package: &Package, gpu: usize, gpus: usize) -> Planned {
+pub(crate) fn plan(package: &Package, gpu: usize, gpus: usize) -> Planned { plan_over(package, gpu, gpus, MlaOwners::ByTurns) }
+
+pub(crate) fn plan_over(package: &Package, gpu: usize, gpus: usize, owners: MlaOwners) -> Planned {
     let cfg = &package.cfg;
     let sparse = cfg.layers_with(SparseMla);
     let owns = |name: &str| match name.strip_prefix("model.layers.").and_then(|rest| rest.split_once('.')) {
         Some((layer, rest)) if rest.starts_with("attention.") =>
-            sparse.iter().position(|l| l.to_string() == layer).is_none_or(|n| n % gpus == gpu),
+            sparse.iter().position(|l| l.to_string() == layer).is_none_or(|n| owners.card(n, gpus) == gpu),
         Some(_) => true,
         None => gpu == 0,
     };

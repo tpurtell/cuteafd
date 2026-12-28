@@ -387,7 +387,6 @@ def test_placement_compile_entrypoint_uses_admitted_pool(tmp_path, monkeypatch, 
     monkeypatch.delenv('CUTEAFD_PLACEMENT_PROGRAM_WORKERS', raising=False)
     monkeypatch.setattr(publisher, 'source_hashes', lambda kind: {})
     monkeypatch.setattr(publisher, 'require_job_specs', lambda: None)
-    monkeypatch.setattr(publisher, 'pmul_inputs', lambda: {})
     monkeypatch.setattr(publisher, 'target_candidate_source', lambda: (tmp_path / 'source',
                         tmp_path / 'lock', {'revision': 'pinned', 'source_tree_sha256': 'pinned-tree'}))
     monkeypatch.setattr(publisher.compare, 'load_file', lambda name, path:
@@ -462,8 +461,6 @@ def _source_publication(publisher, path, fingerprint):
 
 def test_reattest_copies_compiled_bytes_and_records_the_checkouts_selection_tier(tmp_path, monkeypatch):
     publisher = _publisher()
-    monkeypatch.delenv("CUTEAFD_PMUL_AOT_ROOT", raising=False)
-    monkeypatch.delenv("CUTEAFD_PMUL_SPARK_PROGRAMS", raising=False)
     monkeypatch.setattr(publisher.compare, 'load_file', lambda name, path: type('F', (), {'check_path': staticmethod(lambda p: None)}))
     ours = publisher.source_hashes('all')
     source, output = tmp_path / 'store' / ('a' * 40), tmp_path / 'store' / ('b' * 40)
@@ -478,10 +475,6 @@ def test_reattest_copies_compiled_bytes_and_records_the_checkouts_selection_tier
     assert metadata['reattested_from']['engine_commit'] == 'a' * 40
     assert (output / 'share/PROGRAMS.json').read_bytes() == (source / 'share/PROGRAMS.json').read_bytes()
     assert metadata['files'] == json.loads((source / 'INPUTS.json').read_text())['files']
-    (source / 'share/PROGRAMS.spark.json').touch()
-    with pytest.raises(ValueError, match="unexpected PMUL"):
-        publisher.reattest(tmp_path / "orphan-worker", source)
-    assert not (tmp_path / "orphan-worker/INPUTS.json").exists()
     # A different compiled tier, a modified source file or a current link is refused.
     for case in ('compiled', 'modified', 'current'):
         other = tmp_path / case / ('a' * 40)

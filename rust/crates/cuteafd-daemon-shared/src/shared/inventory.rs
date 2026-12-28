@@ -173,7 +173,7 @@ mod phase_tests {
     fn selected_modules_load_before_admission_sample_and_failure_stops_sampling() {
         use std::cell::RefCell;
         let events = RefCell::new(Vec::new());
-        let selected = ["exlr8_dense_native", "glmf_stage_kda_projected_m64"];
+        let selected = ["glmf_dense_native", "glmf_stage_kda_projected_m64"];
         let value = super::after_modules(7, &mut |device| {
             assert_eq!(device, 7);
             events.borrow_mut().extend(selected);

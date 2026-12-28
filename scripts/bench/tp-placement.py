@@ -19,8 +19,7 @@ except `fitted`):
   layer-rotation contiguous runs shifted by L: the heavy ranks move per layer,
                  every expert of a layer shares them.
   rotated        rank = (U*e + u + L) mod N for uneven worlds (#408).
-                 Static policies keep divisible worlds contiguous, unlike the
-                 raw EXLR8 checkpoint ownership primitive in the Rust loader.
+                 Static policies keep divisible worlds contiguous.
   fitted         offline experiment only: per (layer, expert), the set of heavy
                  ranks chosen by local search on fit-half routes.
 
@@ -422,7 +421,7 @@ def rank_output(act: np.ndarray, w2: np.ndarray, weights: np.ndarray, owned: lis
     BF16 partials in FP32 rank order and rounds once (route_reduce.cu).
     `two_class` models two width-class launches combined separately, then
     added in FP32 and rounded (a second BF16 rounding per rank).
-    `f32_partials` keeps rank partials in FP32 on the wire (EXLR8's reply)."""
+    `f32_partials` keeps rank partials in FP32 on the wire."""
     out = np.zeros(w2.shape[1], np.float32)
     for mask in owned:
         partial = np.zeros(w2.shape[1], np.float32)

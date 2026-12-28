@@ -174,7 +174,7 @@ impl<'a> GlmfEngine<'a> {
         }
         if rank == 0 {
             self.ffn(w, layer, self.cfg.dense_intermediate, cap, out, rows)
-        } else if layer.has("w_gate_up_fp8") || native::dense_ffn(layer) {
+        } else if layer.has("w_gate_up_fp8") {
             self.ffn_on(1, w, layer, self.cfg.dense_intermediate, cap, out, rows)
         } else {
             Ok(())

@@ -308,7 +308,7 @@ pub fn deliver<'a>(library: &'a NativeLibrary,
         spark_rings(config.max_frame_bytes)?, 1,
         inkling2::spark_executions_for_rows(inputs.prefill, catalog.exl3().is_some(), inputs.decode_rows)?)?;
     let spark = SparkAdmission::plan_view(view, ExpertGeometry::INKLING2, Some(&catalog),
-        &working, inputs.spark_ranks, model, None)?;
+        &working, inputs.spark_ranks, model)?;
     let devices = std::iter::once(options.device).chain(options.split_device).map(|id| Device { library, id }).collect();
     let (target, membership) = super::weights::PendingTarget::prepare(devices,
         view, checkpoint, &catalog, inputs, admitted, media)?;

@@ -368,34 +368,31 @@ impl<'a, 'p> ResidentExperts<'a, 'p> {
         Ok(())
     }
 
+    /// One layer bound at each of the ascending `capacities`, as `rank` = (world, rank) holds it.
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_resident_layer(
         device: Device<'a>,
         linked: &'p Programs<'a>,
         layer_id: usize,
-        capacity: usize,
+        capacities: &[usize],
         units: usize,
         owned: usize,
+        rank: (usize, usize),
     ) -> Result<Self> {
         let sm = arch(device)?;
-        let (program, scratch) =
-            device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?;
+        let programs = capacities.iter().map(|&capacity| {
+            let (program, scratch) =
+                device.run(|| cuteafd_ffi::qwen4_moe::select(linked, sm, u32::try_from(capacity)?, units, owned))?;
+            Ok((capacity, (program, usize::try_from(scratch)?)))
+        }).collect::<Result<BTreeMap<_, _>>>()?;
         let alloc = || Allocation::new(device, 64, Tag::workspace("qwen4moe/test/weight"));
         let weights = [alloc()?, alloc()?, alloc()?, alloc()?, alloc()?, alloc()?, alloc()?];
-        let mut layers = BTreeMap::new();
-        layers.insert(
-            layer_id,
-            Layer {
-                programs: BTreeMap::from([(capacity, (program, usize::try_from(scratch)?))]),
-                weights: Planes::Mounted(weights),
-            },
-        );
         Ok(Self {
             device,
             geometry: cuteafd_core::ExpertGeometry::QWEN4_MOE,
-            capacities: vec![capacity],
-            rank: (1, 0),
-            layers,
+            capacities: capacities.to_vec(),
+            rank,
+            layers: BTreeMap::from([(layer_id, Layer { programs, weights: Planes::Mounted(weights) })]),
         })
     }
 }

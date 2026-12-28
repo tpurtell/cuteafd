@@ -5,7 +5,7 @@
 
 **Status, 2026-12-28: first text answers on two RTX, from a quickly encoded 2-bit package that is only for tests of the engine.** That run had
 no drafter, no decode graphs, no prefix cache and no Spark. The server can now run the drafter, which has run on two RTX with the same test package: [what has run on hardware](#what-has-run-on-hardware). The quality has
-not been measured, and no package has been published. **The original checkpoint has run on 2 RTX + 4 Sparks**, from [a push and from the mount](#the-original-checkpoint-on-2-rtx-and-4-sparks). The other numbers on this page are read from the checkpoint or calculated by the
+not been measured with the published packages. **The original checkpoint has run on 2 RTX + 4 Sparks**, from [a push and from the mount](#the-original-checkpoint-on-2-rtx-and-4-sparks). The other numbers on this page are read from the checkpoint or calculated by the
 planner, and each section says which.
 
 ## The model
@@ -25,10 +25,10 @@ Ling-3.2-flash has the same `model_type`. The two are told apart by `index_compr
 
 ## Packages
 
-| Package | Weights | State on 2026-12-27 |
+| Package | Weights | State on 2026-12-28 |
 | --- | --- | --- |
-| FITQ 2.0, 4 bits per weight | 287.2 GB, calculated by the converter's bit plan | being encoded |
-| FITQ 2.0, 2 bits per weight | 147.7 GB, calculated by the converter's bit plan | being encoded in the same run |
+| [FITQ 2.0, 4 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw/tree/1c0a68c9df5c4274242aeceb5a975e1be661dd67) | 271.022 GiB on disk | Published, awaiting qualification |
+| [FITQ 2.0, 2 bits per weight](https://huggingface.co/wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw/tree/b905f8354be8aada1c3989eeaea73f4137f017ef) | 141.326 GiB on disk | Published, awaiting qualification |
 | FITQ 2.0, 2 bits, quick encoding for the first start | 152.2 GB, the folder on disk | encoded; only for tests of the engine. Its answers and its speed don't stand for the published packages |
 
 - The code can differ from layer to layer, between the experts of a layer, and between an expert's two matrices (`gate_up` and `down`).
@@ -60,7 +60,8 @@ Two cards hold this package without a Spark. The package with 4 bits has no numb
 - 4 Sparks work as two groups with half of the experts each, and the two Sparks of a group have half of every expert. 2 Sparks
   have half of every expert each.
 - With two cards, both share the KDA heads and the MLPs, and each MLA layer lies whole on one of them (`ATTENTION_PLACEMENT=layers`,
-  the only placement there). The first card has 5 of the 9, the embedding and the head.
+  the only placement there). The first card has 5 of the 9, the embedding and the head. With the drafter and without Sparks it has 7
+  of the 9, because the drafter takes room on the second card: [the drafter](#the-drafter).
 - `RTX_EXPERT_LAYERS=auto` puts as many expert layers on the cards as fit, from layer 4 upwards. With `all` no Spark is started.
 
 ## The original FP8 checkpoint
@@ -114,8 +115,17 @@ So this model needs little KV per token, but every request and every snapshot ha
 
 ## Start it
 
-There is no example config yet, because no package is published. The model runs from a build slot. The launcher asks
-for no drafter unless `SPECULATOR=dspark` is set.
+Choose a [qualification config](../../examples/configs/README.md#families-under-qualification) and make its pinned
+snapshot available before building. For example, on two RTX without Sparks, run
+
+```sh
+config=examples/configs/ling33-fitq2-2bpw-min.config
+./wip.sh --slot ling33 --role coordinator --config "$config"
+./run.sh --config "$config" --wip ling33
+```
+
+For Spark layouts, replace the hostnames and lane addresses and build with `--role both`.
+The launcher asks for no drafter unless `SPECULATOR=dspark` is set.
 
 [options.md](../options.md#ling-33-flash-serving) lists all options with their defaults.
 
@@ -137,21 +147,41 @@ for no drafter unless `SPECULATOR=dspark` is set.
 ## The drafter
 
 `inclusionAI/Ling-3.3-flash-dspark` proposes up to 4 tokens for each request, and the model checks them in its next step.
-`SPECULATOR=dspark` turns it on. **It has run on two RTX with the 2-bit test package; numbers follow with the published packages, and with many requests at once it does not pay yet (#1501)**, so the default
+`SPECULATOR=dspark` turns it on. **It has run on two RTX with the 2-bit test package: one pass of the drafter takes 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514). Whether it gains against no drafter is measured with the published packages**, so the default
 stays `off`. [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot
 holds of it.
 
-Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (27 December 2026, with the list of
-programs of the build that ran the card test of `i4m`):
+Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (28 December 2026; the published
+2-bit package gives the same with the drafter and 512 tokens less without it):
 
 | | Without drafter | With drafter, `fp8` rings |
 | --- | --- | --- |
-| First card when ready | 94.33 GiB | 85.96 GiB, 0.10 of it for the exchange with the drafter |
-| Second card when ready | 88.84 GiB | 94.33 GiB, 12.24 of it for the drafter |
-| KV pool | 4,649,472 tokens | 2,011,392 tokens |
+| First card when ready | 94.26 GiB | 94.26 GiB, 0.10 of it for the exchange with the drafter |
+| Second card when ready | 88.79 GiB | 93.19 GiB, 12.24 of it for the drafter |
+| MLA layers on the cards | 5 and 4 | 7 and 2 |
+| KV pool | 4,628,224 tokens | 3,249,664 tokens |
 
-The experts stay divided evenly between the cards, so the second card's room decides the pool and about 9 GiB of the
-first stay unused. On one RTX without Sparks the 2-bit package doesn't fit, with or without the drafter (59.3 and
+The experts stay divided evenly between the cards. The pool ends where one card is full, so the second card keeps only the
+MLA layers 15 and 47 with their part of the pool. With 5 and 4 layers the pool would be 1,983,488 tokens, and 8.9 GiB of
+the first card would stay unused.
+
+7 and 2 is slightly slower than 5 and 4. Measured on 28 December 2026 with the 2-bit test package (jobs #39891 and #39981,
+four starts with 7 and 2, three with 5 and 4, medians of the starts):
+
+| | 5 and 4 | 7 and 2 |
+| --- | --- | --- |
+| Prefill of 22,000 tokens | 164.1 µs a token | 166.8 (+1.7%) |
+| Decode, 1 request | 20.36 ms a round | 20.51 (+0.7%) |
+| Decode, 16 requests, runs with 3,994 tokens of answers | 43.8 ms a round (8 runs) | 43.9 (4 runs) |
+| Decode, 16 requests, runs with 3,921 tokens of answers | 47.5 ms a round (1 run) | 47.5 (6 runs) |
+
+A round is one step in which the model checks the drafter's tokens. The texts of 16 requests at once vary between runs of the
+same build, and the shorter set takes fewer but longer rounds, so the two sets are listed apart. Over all runs of 16 the median
+round is 4.8% longer with 7 and 2, because more of those runs gave the shorter set. Where the extra time in prefill comes from
+is not known.
+
+A launch with Sparks keeps 5 and 4 with a drafter too: several prefill units are in flight there, and what 7 and 2 would cost
+them has not been measured. On one RTX without Sparks the 2-bit package doesn't fit, with or without the drafter (59.3 and
 71.6 GiB are missing while it loads).
 
 ## Check of a launch
@@ -300,6 +330,8 @@ The mounted start missed the goal of 2 GB/s.
 
 **What has not run with this checkpoint:** any other layout, among them every one with 1 RTX or with more than 4 Sparks; layers 64 to 71 on a card;
 a hit in the prefix cache and its restores; video; decode graphs; more than 4 requests at once; key/value records other than `fp8`.
+Nor has the drafter's own head program: the run above still sent the drafter's rows through the model's head. Since #1501 this program reads
+the checkpoint's BF16 head directly. The CPU tests only show that the head gets there, as the program doesn't take the small head of the test model.
 
 ### Distance from an FP32 reference
 

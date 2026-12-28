@@ -1482,12 +1482,14 @@ fn build_routed_layer_staging_from_indexed(
         arena_regions,
         matrix_bytes,
         replicated_rotation_bytes,
+        cold_rotation_bytes: 0,
         srow_header_bytes,
         empty_tier_guard_bytes,
         descriptor_bytes,
         arena_alignment_bytes,
         arena_bytes,
         transient_expert_staging_bytes,
+        resident_experts: None,
     };
     plan.verify_accounting()?;
     Ok(plan)

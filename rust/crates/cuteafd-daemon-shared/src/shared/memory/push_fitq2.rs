@@ -2,6 +2,8 @@
 use super::{
     HostAllocation, Tag,
     device::Stream,
+    load_timing::step,
+    push_finish::{self, Piece},
     weight_arena::{Coverage, DeliveredArena, ExpectedCoverage, ReadyArena},
 };
 use crate::shared::fitq2_staging::routed_initial_words;
@@ -10,14 +12,16 @@ use cuteafd_loader_io::formats::fitq2::{
     TileWordTransform, fitq2_marker_tile_bytes, stage_tile_words_into, tile_word_transform,
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::{RoutedLayerStaging, rank_arena_layout},
-    push_load::builder::{Builder, Destination, Fitq2RoutedSigns},
+    formats::fitq2::{RoutedLayerStaging, RoutedProjectionSource, rank_arena_layout},
+    push_load::builder::{Builder, Destination, Fitq2RoutedSigns, SignWrite},
     serving_capacity::WeightArenaLayout,
 };
 use std::path::Path;
 
-// Whole tiles only. The extra tile preserves the source during each permutation.
-const BLOCK: usize = 64 << 10;
+/// Bytes of tiles that one thread reorders at a time, whole tiles only.
+const BLOCK: usize = 256 << 10;
+/// The most pinned bytes of signs at a time. They are small, and each takes an entry in the list of its window.
+const SIGNS: usize = 16 << 20;
 
 /// A separately retired RTX set. The coordinator and driver share the
 /// selected checkpoint metadata, never a device allocation.
@@ -150,6 +154,11 @@ impl RtxSet {
     }
 }
 
+/// The projections whose tiles do not land in their final word order.
+fn moved(layer: &RoutedLayerStaging) -> impl Iterator<Item = &RoutedProjectionSource> {
+    layer.projections.iter().filter(|p| p.word_transform.to_io() != TileWordTransform::Planar)
+}
+
 pub struct RoutedPush<'a> {
     layers: &'a [&'a RoutedLayerStaging],
     layout: WeightArenaLayout,
@@ -168,7 +177,7 @@ impl<'a> RoutedPush<'a> {
             bytes: layout.bytes() as u64,
         };
         let signs = Fitq2RoutedSigns::plan(layers, destination)?;
-        let mut pinned = signs.scratch_bytes();
+        let mut pinned = 0usize;
         for layer in layers {
             routed_initial_words(layer, |name, words| {
                 let bytes = words.len().checked_mul(4).context("descriptor overflow")?;
@@ -190,17 +199,45 @@ impl<'a> RoutedPush<'a> {
                     "invalid FITQ tile transform for {}",
                     p.record_name
                 );
-                if p.word_transform.to_io() != TileWordTransform::Planar {
-                    pinned = pinned.max(block_bytes(p.tiles_bytes, p.tile_bytes) + p.tile_bytes);
-                }
             }
         }
-        Ok(Self {
+        let mut push = Self {
             layers,
             layout,
             destination,
             signs,
             pinned,
+        };
+        push.pinned = pinned.max(push_finish::window(SIGNS, push.signs().map(|piece| Ok(piece?.0)))?)
+            .max(push_finish::window(push_finish::WINDOW, push.reordered().map(|piece| Ok(piece?.0)))?);
+        Ok(push)
+    }
+
+    /// The signs in the order of the arena, a record that several matrices share once for each place. They come from the
+    /// host tail, so nothing is read back.
+    fn signs(&self) -> impl Iterator<Item = Result<(Piece, &SignWrite)>> {
+        self.signs.writes().iter().map(|write| Ok((Piece { at: write.at, read: 0, write: write.bytes() }, write)))
+    }
+
+    /// The tiles that need another word order than the package's, with their marker and their size, in the order of the
+    /// arena: the layers follow each other there, so only one layer's projections are sorted at a time. Both tile orders
+    /// land at their final positions, only the words within a tile move.
+    fn reordered(&self) -> impl Iterator<Item = Result<(Piece, (u32, usize))>> + use<'_, 'a> {
+        self.layers.iter().flat_map(move |layer| {
+            let places = moved(layer).map(|p| Ok((self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?, p)))
+                .collect::<Result<Vec<_>>>();
+            let (mut places, error) = match places {
+                Ok(places) => (places, None),
+                Err(error) => (Vec::new(), Some(Err(error))),
+            };
+            places.sort_unstable_by_key(|(at, _)| *at);
+            error.into_iter().chain(places.into_iter().flat_map(|(at, p)| {
+                let width = BLOCK / p.tile_bytes * p.tile_bytes;
+                (0..p.tiles_bytes).step_by(width).map(move |pos| {
+                    let bytes = width.min(p.tiles_bytes - pos);
+                    Ok((Piece { at: at + pos, read: bytes, write: bytes }, (p.marker, p.tile_bytes)))
+                })
+            }))
         })
     }
 
@@ -318,11 +355,14 @@ impl<'a> RoutedPush<'a> {
         admitted_pinned: usize,
     ) -> Result<ReadyArena<'d>> {
         self.check_pinned(admitted_pinned)?;
-        self.verify_delivery(
-            owner.footprint(),
-            owner.region(0)?.bytes,
-            owner.validation().len(),
-        )?;
+        let id = Some(owner.device().id);
+        step(id, "experts: check the delivery", 0, || {
+            self.verify_delivery(
+                owner.footprint(),
+                owner.region(0)?.bytes,
+                owner.validation().len(),
+            )
+        })?;
         owner.initialize(|arena| {
             let device = arena.device();
             let stream = Stream::new(device)?;
@@ -344,55 +384,34 @@ impl<'a> RoutedPush<'a> {
             };
             // zero_padding drains before returning. This includes empty-tier
             // weights and scale guards, even the portion after a Q header.
-            arena.zero_padding()?;
-            let scratch = scratch.bytes_mut();
-            self.signs
-                .initialize(arena.validation(), scratch, |dst, data| {
-                    upload(dst.offset as usize, data)
-                })?;
-            for layer in self.layers {
-                routed_initial_words(layer, |name, words| {
-                    let data = &mut scratch[..words.len() * 4];
-                    for (out, word) in data.chunks_exact_mut(4).zip(words) {
-                        out.copy_from_slice(&word.to_le_bytes());
-                    }
-                    upload(self.offset(layer, name, 0, data.len())?, data)
-                })?;
-                for p in &layer.projections {
-                    if p.word_transform.to_io() == TileWordTransform::Planar {
-                        continue;
-                    }
-                    // Both tile orders landed at their final tile positions.
-                    // Only the words within a tile still need staging.
-                    let at = self.offset(layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
-                    let width = block_bytes(p.tiles_bytes, p.tile_bytes);
-                    let (block, temp) = scratch.split_at_mut(width);
-                    let temp = &mut temp[..p.tile_bytes];
-                    for pos in (0..p.tiles_bytes).step_by(width) {
-                        let data = &mut block[..width.min(p.tiles_bytes - pos)];
-                        let start = at + pos;
-                        let src = arena.buffer(start..start + data.len())?;
-                        // Synchronous read on a private stream after Done. The
-                        // blocking pinned upload completes before reuse.
-                        if let Err(error) = stream.copy_d2h(data, src) {
-                            stream.drain_or_abort("FITQ pushed tile readback");
-                            return Err(error);
+            step(id, "experts: zero the padding", 0, || arena.zero_padding())?;
+            let tail = arena.validation();
+            step(id, "experts: signs", self.signs.writes().iter().map(SignWrite::bytes).sum(), || {
+                push_finish::rewrite(arena, &stream, &mut scratch, SIGNS, self.signs(), |write, _, out| write.unpack(tail, out))
+            })?;
+            step(id, "experts: tables", 0, || -> Result<()> {
+                let scratch = scratch.bytes_mut();
+                for layer in self.layers {
+                    routed_initial_words(layer, |name, words| {
+                        let data = &mut scratch[..words.len() * 4];
+                        for (out, word) in data.chunks_exact_mut(4).zip(words) {
+                            out.copy_from_slice(&word.to_le_bytes());
                         }
-                        for tile in data.chunks_exact_mut(p.tile_bytes) {
-                            temp.copy_from_slice(tile);
-                            stage_tile_words_into(p.marker, temp, tile)?;
-                        }
-                        upload(start, data)?;
-                    }
+                        upload(self.offset(layer, name, 0, data.len())?, data)
+                    })?;
                 }
-            }
+                Ok(())
+            })?;
+            let tiles = self.layers.iter().flat_map(|layer| moved(layer)).map(|p| p.tiles_bytes).sum();
+            step(id, "experts: word order of the tiles", tiles, || {
+                push_finish::rewrite(arena, &stream, &mut scratch, push_finish::WINDOW, self.reordered(), |&(marker, tile), raw, out| {
+                    raw.chunks_exact(tile).zip(out.chunks_exact_mut(tile))
+                        .try_for_each(|(raw, out)| Ok(stage_tile_words_into(marker, raw, out)?))
+                })
+            })?;
             stream.destroy()
         })
     }
-}
-
-fn block_bytes(bytes: usize, tile: usize) -> usize {
-    bytes.min(BLOCK / tile * tile)
 }
 
 #[test]
@@ -795,6 +814,352 @@ mod tests {
             .verify_delivery(&ExpectedCoverage::spans(&spans), device, tail)
             .unwrap_err();
         assert_eq!(err.to_string(), "unexpected FITQ delivered bytes");
+        Ok(())
+    }
+
+    /// Only one layer at a time is sorted, yet the tiles of a rank come in the order of its arena, each block once.
+    #[test]
+    fn tiles_of_two_layers_come_in_the_order_of_the_arena() -> Result<()> {
+        use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        let dir = tempfile::tempdir()?;
+        write_routed_code_fixture(dir.path(), 256, 256,
+            &[&[("fq4", "fq3"), ("fq6", "fq4"), ("fq3", "fq6")], &[("fq6", "fq4"), ("fq4", "fq4"), ("fq3", "fq3")]])?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let layer = |index: usize| plan_routed_layer_staging_abi(&view, &format!("model.layers.{index}.mlp"), 2, 0, 1, 0, false,
+            false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots);
+        let (first, second) = (layer(0)?, layer(1)?);
+        let layers = [&first, &second];
+        let push = RoutedPush::new(&layers, 0)?;
+        let pieces = push.reordered().map(|piece| Ok(piece?.0)).collect::<Result<Vec<_>>>()?;
+        let bytes = layers.iter().flat_map(|layer| moved(layer)).map(|p| p.tiles_bytes).sum::<usize>();
+        ensure!(layers.iter().all(|layer| moved(layer).count() == 6), "the fixture has other codes");
+        let planned = layers.iter().flat_map(|layer| moved(layer).map(|p| push.offset(layer, &p.tiles_buffer, p.tiles_offset, 1)));
+        ensure!(!planned.collect::<Result<Vec<_>>>()?.is_sorted(), "the projections are in the order of the arena already");
+        ensure!(pieces.windows(2).all(|two| two[0].at + two[0].read <= two[1].at), "out of order");
+        assert_eq!(pieces.iter().map(|piece| piece.read).sum::<usize>(), bytes);
+        // The signs of a layer fill four regions without a gap, so each is one copy, however many matrices write to it.
+        let signs = push.signs().map(|piece| Ok(piece?.0)).collect::<Result<Vec<_>>>()?;
+        ensure!(signs.windows(2).all(|two| two[0].at + two[0].write <= two[1].at), "signs out of order");
+        let copies = 1 + signs.windows(2).filter(|two| two[0].at + two[0].write != two[1].at).count();
+        ensure!(copies <= 8 && signs.len() >= 3 * copies, "{copies} copies for {} places", signs.len());
+        Ok(())
+    }
+
+    /// The smallest window and the full one finish a rank alike, and no rank is ready after a failed copy: what the group
+    /// commits on is the return of `initialize`, so every batch must have arrived by then.
+    #[test]
+    fn a_rank_is_ready_only_with_every_batch_of_its_finish_on_the_device() -> Result<()> {
+        use super::super::{TEST_ARENA, device::Device, weight_arena::{ArenaLayout, LoadingArena}};
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        for layer in [writer_layer()?, writer_rank(false, 0)?] {
+            let layers = [&layer];
+            let mut plan = RoutedPush::new(&layers, 0)?;
+            let (bytes, tail) = (plan.device_bytes(), plan.tail_bytes());
+            let mut spans = vec![(bytes as u64, tail as u64)];
+            for p in &layer.projections {
+                for (name, offset, len) in [(&p.tiles_buffer, p.tiles_offset, p.tiles_bytes), (&p.srow_buffer, p.srow_offset, p.row_scales_bytes)] {
+                    if len > 0 { spans.push((plan.offset(&layer, name, offset, len)? as u64, len as u64)); }
+                }
+            }
+            spans.sort_unstable();
+            let source = (0..bytes + tail).map(|i| (i * 31 % 253) as u8).collect::<Vec<_>>();
+            let deliver = || -> Result<DeliveredArena<'_>> {
+                let layout = ArenaLayout::new([bytes], bytes)?.with_validation(tail, tail)?;
+                let mut loading = LoadingArena::new(device, layout, ExpectedCoverage::spans(&spans), TEST_ARENA)?;
+                for &(at, len) in &spans {
+                    let part = &source[at as usize..(at + len) as usize];
+                    if at < bytes as u64 {
+                        library.copy_h2d(loading.destination(at as usize, part.len())?, part)?;
+                        loading.copied(at, len)?;
+                    } else {
+                        loading.copy_validation(at, part)?;
+                    }
+                }
+                loading.done()
+            };
+            let image = |ready: ReadyArena<'_>| -> Result<Vec<u8>> {
+                let mut image = vec![0; bytes];
+                library.copy_d2h_quiescent(&mut image, ready.region(0)?.buffer())?;
+                Ok(image)
+            };
+            let full = plan.pinned;
+            let want = image(plan.initialize(deliver()?, full)?)?;
+            // The packed records lie in the tail in the order in which the projections first name them.
+            let (mut records, mut end) = (std::collections::HashMap::new(), bytes);
+            for p in &layer.projections {
+                for (range, total, part, places) in [
+                    (&p.in_sign_range, p.global_shape[1], &p.in_signs_part, &p.in_signs_destinations),
+                    (&p.out_sign_range, p.global_shape[0], &p.out_signs_part, &p.out_signs_destinations),
+                ] {
+                    ensure!(range.end <= total && part.byte_length > 0 && !places.is_empty(), "bad fixture");
+                    let start = *records.entry((&part.shard, part.byte_offset)).or_insert_with(|| {
+                        end += part.byte_length as usize;
+                        end - part.byte_length as usize
+                    });
+                    let signs = range.clone().flat_map(|i| [0, if source[start + i / 8] >> (i % 8) & 1 == 1 { 0xbc } else { 0x3c }])
+                        .collect::<Vec<u8>>();
+                    for (name, offset) in places {
+                        let at = plan.offset(&layer, name, *offset, signs.len())?;
+                        ensure!(want[at..at + signs.len()] == signs, "wrong signs of {} in {name}", p.record_name);
+                    }
+                }
+            }
+            // One record of signs, one block of tiles or one table at a time.
+            let mut words = 0;
+            routed_initial_words(&layer, |_, w| { words = words.max(w.len() * 4); Ok(()) })?;
+            let blocks = plan.reordered().map(|piece| piece.map(|(piece, _)| piece.read + piece.write))
+                .try_fold(0, |most, bytes| anyhow::Ok(most.max(bytes?)))?;
+            plan.pinned = plan.signs.scratch_bytes().max(words).max(blocks);
+            ensure!(plan.pinned < full, "the fixture has one record only");
+            let small = image(plan.initialize(deliver()?, plan.pinned)?)?;
+            ensure!(small == want, "the window size changes the weights");
+            fixture.fail_h2d_after(&library, i32::try_from(spans.len() - 1)?)?;
+            ensure!(plan.initialize(deliver()?, plan.pinned).is_err(), "a failed copy left a ready rank");
+            fixture.fail_h2d_after(&library, -1)?;
+        }
+        Ok(())
+    }
+
+    /// #1520 Step 2: one-card `static` partial-residency FITQ 2.0 layer loads byte-for-byte
+    /// identically through SparkNest push (`RoutedPush` + `Fitq2RoutedSigns` + `RtxSet`) and
+    /// direct mount (`HostArenaSink`), with `-1` cold descriptors, zeroed cold rotation rows,
+    /// `other_bytes == 0`, and passes `validate_slot_layer(partial_residency = true)`.
+    #[test]
+    fn partial_residency_fitq2_push_matches_mount_byte_for_byte_and_validates() -> Result<()> {
+        use super::super::{
+            TEST_ARENA,
+            device::Device,
+            weight_arena::{ArenaLayout, LoadingArena},
+        };
+        use crate::shared::experts::exl3::{
+            execution::validate_slot_layer,
+            fitq2::residency_for_fitq2_layer,
+        };
+        use crate::shared::fitq2_staging::{HostArenaSink, stage_routed_layer};
+        use cuteafd_core::expert_cache::{
+            ExpertSwapBoundary, PRIORITY_TIER_STANDARD, StartupFillBudget,
+            V1_MAX_LOCAL_SLOTS_PER_LAYER, plan_deterministic_startup_fill,
+        };
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_placement::{
+            V41Exl3Layer,
+            formats::fitq2::{
+                plan_fitq2_static_startup_fill, plan_partial_routed_layer_staging,
+                resident_accounting,
+            },
+            placement::expert_cache::fitq2_startup_layer_specs,
+        };
+        use std::{collections::BTreeMap, fs::File, os::unix::fs::FileExt};
+
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+        // Fill the fixture shard payloads past the safetensors header with non-zero deterministic
+        // pattern bytes so any offset/row/rotation mismatch shows up immediately!
+        for entry in std::fs::read_dir(dir.path())? {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("safetensors") {
+                let mut bytes = std::fs::read(&path)?;
+                let hdr_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+                let data_start = 8 + hdr_len;
+                for (i, b) in bytes[data_start..].iter_mut().enumerate() {
+                    *b = ((i * 37 + 13) % 251 + 1) as u8;
+                }
+                std::fs::write(&path, bytes)?;
+            }
+        }
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+        // 1) Drive deterministic startup fill planner -> materialize partial & full layers.
+        let spec_inputs = vec![
+            (0usize, "model.layers.0.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+            (1usize, "model.layers.1.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+            (2usize, "model.layers.2.mlp".to_owned(), PRIORITY_TIER_STANDARD, false),
+        ];
+        let specs = fitq2_startup_layer_specs(&view, &spec_inputs, 1, 0)?;
+        let l0_two_experts = specs[0].rotation_bytes
+            + specs[0].per_layer_fixed_bytes
+            + specs[0].experts[0].projections.iter().map(|p| p.slot_bytes).sum::<u64>()
+            + specs[0].experts[1].projections.iter().map(|p| p.slot_bytes).sum::<u64>();
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: l0_two_experts + (64 << 10),
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 4096,
+            exec_workspace_bytes: 32 << 10,
+            decode_lanes: 1,
+            split_work_bytes: 4096,
+        };
+        let fill_plan = plan_deterministic_startup_fill(&specs, &budget)?;
+        assert!(fill_plan.layer(0).unwrap().is_partial());
+        assert!(!fill_plan.layer(0).unwrap().skip_spark_wave);
+        assert_eq!(fill_plan.ledger.other_bytes, 0);
+        let prefixes: BTreeMap<usize, String> = spec_inputs
+            .iter()
+            .map(|(id, p, _, _)| (*id, p.clone()))
+            .collect();
+        let filled_layers = plan_fitq2_static_startup_fill(
+            &view,
+            &fill_plan,
+            &prefixes,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(filled_layers.len(), 1);
+        assert!(filled_layers[0].1.is_partial_residency());
+
+        // 2) Also test non-contiguous partial subset `[0, 3]` on 3-code layer 0 (expert 3 mixes
+        //    FC1=`fq2` and FC2=`fq1p75`, leaving tier 1 w13 and tier 2 w2 as empty 16-byte guards!).
+        let layer = plan_partial_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+            &[0, 3],
+        )?;
+        layer.verify_accounting()?;
+        let accounting = resident_accounting(&[], &[], &[&layer])?;
+        assert_eq!(accounting.other_bytes, 0);
+        assert!(accounting.routed_cold_rotation_bytes > 0);
+
+        let refs = [&layer];
+        let push_plan = RoutedPush::new(&refs, 0)?;
+        let (device_bytes, tail_bytes, pinned_bytes) = (
+            push_plan.device_bytes(),
+            push_plan.tail_bytes(),
+            push_plan.pinned_bytes(),
+        );
+        // RtxSet validates whole one-card static partial residency cleanly!
+        let rtx_set = RtxSet::new(
+            dir.path(),
+            vec![layer.clone()].into(),
+            device_bytes,
+            tail_bytes,
+            pinned_bytes,
+        )?;
+        rtx_set.check_whole()?;
+
+        // Simulate SparkNest push delivery of tiles, s_row, and packed sign tail from checkpoint shards.
+        let mut device_image = vec![0xa5u8; device_bytes];
+        let mut tail_image = Vec::<u8>::new();
+        let mut spans = Vec::<(u64, u64)>::new();
+        for p in &layer.projections {
+            let file = File::open(dir.path().join(&p.weights_part.shard))?;
+            let dst = push_plan.offset(&layer, &p.tiles_buffer, p.tiles_offset, p.tiles_bytes)?;
+            let pitch = p.global_shape[0] / 16;
+            let stride = pitch * p.tile_bytes;
+            let row_len = p.n_tile_range.len() * p.tile_bytes;
+            for k in 0..p.k_tile_range.len() {
+                let src_off = p.weights_part.byte_offset
+                    + ((p.k_tile_range.start + k) * stride + p.n_tile_range.start * p.tile_bytes) as u64;
+                file.read_exact_at(
+                    &mut device_image[dst + k * row_len..dst + (k + 1) * row_len],
+                    src_off,
+                )?;
+            }
+            spans.push((dst as u64, p.tiles_bytes as u64));
+
+            let sfile = File::open(dir.path().join(&p.s_row_part.shard))?;
+            let sdst = push_plan.offset(&layer, &p.srow_buffer, p.srow_offset, p.row_scales_bytes)?;
+            sfile.read_exact_at(
+                &mut device_image[sdst..sdst + p.row_scales_bytes],
+                p.s_row_part.byte_offset + (p.s_row_range.start * 4) as u64,
+            )?;
+            spans.push((sdst as u64, p.row_scales_bytes as u64));
+        }
+        // Build the exact packed sign tail in `Fitq2RoutedSigns` deduplicated order.
+        let mut seen_parts = std::collections::HashSet::new();
+        for p in &layer.projections {
+            for part in [&p.in_signs_part, &p.out_signs_part] {
+                if seen_parts.insert((part.shard.clone(), part.byte_offset, part.byte_length)) {
+                    let f = File::open(dir.path().join(&part.shard))?;
+                    let start = tail_image.len();
+                    tail_image.resize(start + part.byte_length as usize, 0);
+                    f.read_exact_at(&mut tail_image[start..], part.byte_offset)?;
+                }
+            }
+        }
+        assert_eq!(tail_image.len(), tail_bytes);
+        spans.push((device_bytes as u64, tail_bytes as u64));
+        spans.sort_unstable();
+        let expected_cov = ExpectedCoverage::spans(&spans);
+        push_plan.verify_delivery(&expected_cov, device_bytes, tail_bytes)?;
+
+        // Run `RoutedPush::initialize` on the CPU lifetime fixture and compare byte-for-byte
+        // against mounted `HostArenaSink` + `stage_routed_layer`!
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let device = Device { library: &library, id: 0 };
+        let arena_layout = ArenaLayout::new([device_bytes], device_bytes)?
+            .with_validation(tail_bytes, tail_bytes)?;
+        let mut loading = LoadingArena::new(device, arena_layout, expected_cov, TEST_ARENA)?;
+        device.run(|| library.copy_h2d(loading.destination(0, device_bytes)?, &device_image))?;
+        for &(at, len) in &spans {
+            if at < device_bytes as u64 {
+                loading.copied(at, len)?;
+            } else {
+                loading.copy_validation(at, &tail_image)?;
+            }
+        }
+        let ready = push_plan.initialize(loading.done()?, pinned_bytes)?;
+        let mut pushed = vec![0u8; device_bytes];
+        library.copy_d2h_quiescent(&mut pushed, ready.region(0)?.buffer())?;
+
+        let mut oracle = HostArenaSink::new(layer.arena_layout("mounted")?);
+        stage_routed_layer(dir.path(), &layer, &mut oracle)?;
+        oracle.verify_complete()?;
+        for (name, _) in &layer.arena_regions {
+            let expected = oracle.view_bytes(name)?;
+            let at = push_plan.offset(&layer, name, 0, expected.len())?;
+            assert_eq!(
+                &pushed[at..at + expected.len()],
+                expected,
+                "partial FITQ 2.0 push region {name} differs from mounted oracle"
+            );
+        }
+
+        // Verify cold experts' rotation rows are all-zero while resident experts' rows are F16 +-1.0!
+        let up_suh = oracle.view_bytes("up_suh")?;
+        let row_bytes = layer.hidden * 2;
+        for expert in 0..layer.experts {
+            let slice = &up_suh[expert * row_bytes..(expert + 1) * row_bytes];
+            if expert == 0 || expert == 3 {
+                assert!(
+                    slice.chunks_exact(2).all(|b| {
+                        let w = u16::from_le_bytes([b[0], b[1]]);
+                        w == 0x3c00 || w == 0xbc00
+                    }),
+                    "resident expert {expert} up_suh must be F16 +-1.0"
+                );
+            } else {
+                assert!(
+                    slice.iter().all(|&b| b == 0),
+                    "cold expert {expert} up_suh must be deterministically zeroed"
+                );
+            }
+        }
+
+        // Verify residency + partial slot-layer validator accept the pushed layer!
+        let residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &layer)?;
+        assert!(residency.partial_residency);
+        let desc = residency
+            .buffers
+            .iter()
+            .find(|b| b.name == "descriptor_map")
+            .unwrap();
+        validate_slot_layer(
+            &residency,
+            true,
+            &desc.initial_words,
+            residency.partial_residency,
+            residency.resident_bitset.as_deref(),
+        )?;
         Ok(())
     }
 }

@@ -1,5 +1,4 @@
 //! Initialize only installed code; keep owners alive through execution teardown.
-use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
 use super::*;
 use crate::shared::experts::{
     exl3::{execution::{Exl3Epilogue, Exl3InputFormat, Exl3Modules}, worker::Exl3Worker},
@@ -36,8 +35,6 @@ pub(super) enum WarmModules<'a> {
     ErgoExl3(&'a cuteafd_ffi::programs::Programs<'a>),
     ErgoMxfp4(&'a cuteafd_ffi::programs::Programs<'a>),
     Fp8(Option<Vec<Fp8Group>>),
-    Pmul1x(&'a cuteafd_ffi::programs::Programs<'a>),
-    Exlr8(&'a cuteafd_ffi::programs::Programs<'a>),
     /// Qwen4 MoE warms nothing: its rank programs bind from the linked role table.
     Qwen4Moe(&'a cuteafd_ffi::programs::Programs<'a>),
 }
@@ -265,8 +262,7 @@ pub(super) fn is_ergo_spark_grouped(catalog: &OfficialV41Catalog, world: usize) 
 /// backend that needs programs can never be handed `None`.
 pub(super) fn requires_programs(catalog: &OfficialV41Catalog) -> Result<bool> {
     let ergo = catalog.routed_experts().geometry()?.family() == Some("ergo");
-    Ok(catalog.exlr8_codec().is_some()
-        || (ergo && catalog.exl3().is_some())
+    Ok((ergo && catalog.exl3().is_some())
         || super::ergo_mxfp4::is_checkpoint(catalog)?
         || Exl3Epilogue::for_catalog(catalog) == Exl3Epilogue::PartialReplies
         || cuteafd_core::spark_reply::requested().can_compress())
@@ -351,20 +347,6 @@ impl<'a> WarmModules<'a> {
     pub(super) fn load(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         config: &NativeExpertServiceConfig,
         programs: Option<&'a cuteafd_ffi::programs::Programs<'a>>) -> Result<Self> {
-        if catalog.exlr8_codec() == Some(Exlr8Codec::Pmul1xF16K1p5) {
-            use cuteafd_ffi::pmul1x::{KernelPair, Role, Schedule};
-            let model = config.model_admission.as_ref().context("Kimi PMUL1x requires sealed Spark admission")?;
-            crate::shared::spark_topology::require_pmul1x_admission(model, cuteafd_core::spark_reply::requested())?;
-            let programs = programs.context("Kimi PMUL1x requires installed Spark role programs")?;
-            programs.pmul1x_role(Role::Spark)?;
-            for schedule in [Schedule::Decode, Schedule::Prefill] {
-                KernelPair::bind(programs, Role::Spark, schedule)?;
-            }
-            if model.executions.prefill.buffered_units > 1 {
-                KernelPair::bind(programs, Role::Spark, Schedule::Segments)?;
-            }
-            return Ok(Self::Pmul1x(programs));
-        }
         if catalog.exl3().is_some()
             && catalog.routed_experts().geometry()?.family() == Some("ergo") {
             let programs = programs.context("Ergo requires its source-locked PROGRAMS.json")?;
@@ -436,33 +418,9 @@ impl<'a> WarmModules<'a> {
                 fp8::validate_reply_formats(tensors.format(), cuteafd_core::spark_reply::requested())?;
             }
             let programs = programs.context("compressed Spark reply admission requires a program table")?;
-            let kind = if catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2) {
-                if cuteafd_core::expert_geometry().hidden == 4096 { "exlr8_glmf" } else { "exlr8" }
-            } else if catalog.fp8().is_some() { "fp8" }
+            let kind = if catalog.fp8().is_some() { "fp8" }
             else if catalog.exl3().is_some() { "exl3" } else { "native" };
             crate::shared::experts::reply::validate_exports(programs, kind)?;
-        }
-        if catalog.exlr8_codec() == Some(Exlr8Codec::E4m3V2) {
-            let programs = programs.context("EXLR8 module owner requires validated programs")?;
-            let geometry = catalog.routed_experts().geometry()?;
-            let family = cuteafd_ffi::exlr8::KernelFamily::from_geometry(geometry.hidden as usize,
-                geometry.intermediate as usize / 128, geometry.topk as usize, geometry.experts as usize)?;
-            let decode_rows = (config.capacity as usize)
-                .min(cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS);
-            // Both decode instances are part of every Spark EXLR8 image;
-            // validation here precedes any workspace allocation.
-            crate::shared::experts::exlr8::Exlr8Execution::decode_compact_workspace_bytes(programs, family,
-                decode_rows, 16)?;
-            programs.program(family.program(cuteafd_ffi::exlr8::KernelKind::Group), &["ids", "x", "signs_in", "group_expert", "route_slots", "route_group_lane", "group_count", "activation"])?;
-            crate::shared::experts::exlr8::Exlr8Execution::decode_grouped_workspace_bytes(programs, family,
-                decode_rows, 16)?;
-            if config.capacity as usize > cuteafd_core::expert_geometry::EXLR8_EXECUTION_ROWS {
-                crate::shared::experts::exlr8::Exlr8Execution::workspace_bytes_with_limit(programs, family,
-                    config.capacity as usize, cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed, 16,
-                    config.exlr8_prefill_activations)?;
-                programs.program(family.program(cuteafd_ffi::exlr8::KernelKind::GroupedGroup), &["ids", "x", "signs_in", "group_expert", "route_slots", "route_group_lane", "group_count", "activation"])?;
-            }
-            return Ok(Self::Exlr8(programs));
         }
         if catalog.fp8().is_some() {
             ensure!(
@@ -514,14 +472,6 @@ impl<'a> WarmModules<'a> {
     pub(super) fn ergo_exl3(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
         match self { Self::ErgoExl3(programs) => Ok(*programs),
             _ => anyhow::bail!("Ergo EXL3 module owner/backend mismatch") }
-    }
-    pub(super) fn pmul1x(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
-        match self { Self::Pmul1x(programs) => Ok(*programs),
-            _ => anyhow::bail!("PMUL1x module owner/backend mismatch") }
-    }
-    pub(super) fn exlr8(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
-        match self { Self::Exlr8(programs) => Ok(*programs),
-            _ => anyhow::bail!("EXLR8 module owner/backend mismatch") }
     }
     pub(super) fn qwen4moe(&self) -> Result<&'a cuteafd_ffi::programs::Programs<'a>> {
         match self { Self::Qwen4Moe(programs) => Ok(*programs),
@@ -588,7 +538,7 @@ impl<'a> WarmModules<'a> {
 mod tests {
     /// r5 witness: every Spark worker refused "Ergo MXFP4 needs its source-locked
     /// PROGRAMS.json" because the worker only resolved the table for EXL3 partial
-    /// replies, compressed replies or EXLR8, and Ergo MXFP4 replies BF16 by default.
+    /// replies or compressed replies, and Ergo MXFP4 replies BF16 by default.
     #[test]
     fn ergo_mxfp4_workers_resolve_the_program_table_with_default_replies() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -723,8 +673,6 @@ mod tests {
             fitq_programs: Default::default(),
             fp8_package: None,
             snapshot,
-            exlr8_manifest: None,
-            exlr8_prefill_activations: Default::default(),
             rank: 0,
             world: 4,
             model_admission: Some(cuteafd_transport::worker_selection::ModelAdmission {
@@ -819,7 +767,7 @@ mod tests {
         -> anyhow::Result<crate::shared::experts::service::NativeExpertServiceConfig> {
         Ok(crate::shared::experts::service::NativeExpertServiceConfig {
             attention: Default::default(), library, exl3_aot_dir: None, exl3_schedule: Default::default(),
-            fitq_programs: Default::default(), fp8_package: None, snapshot, exlr8_manifest: None, exlr8_prefill_activations: Default::default(),
+            fitq_programs: Default::default(), fp8_package: None, snapshot,
             rank: 0, world, model_admission: None, selected_layers: None, capacity: 4096, device_budget: 1 << 40,
             max_frame_bytes: 64 << 20, rdma_endpoints: 1, declared_world: crate::shared::spark_topology::world(world)?,
             native_spark_roles: crate::shared::experts::service::NativeSparkRoles::None, bf16_ingress: false, ergo_replies: None,
@@ -898,7 +846,7 @@ mod tests {
         // A pair takes its rows and its slice six times; the plan's bound covers the tables that come on top.
         let scratch = |width: u32| routed_fp8::CAPACITIES.map(|rows| u64::from(rows) * 8 * (2 * 4096 + 6 * u64::from(width)));
         for sparks in [4usize, 6] {
-            let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &[188, 188], sparks,
+            let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &[188, 188], sparks, drafts: false,
                 decode_rows: 64, prefill_rows: 4096, waves: 2, context: 32768, sequences: 8, kv_cache: cuteafd_core::MlaKvLayout::Fp8, kda_state: cuteafd_loader_ling33::families::ling33::cache::KdaState::F32,
                 prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
             let Bank::Fp8(bank) = &launch.bank else { anyhow::bail!("not the FP8 experts") };
@@ -1161,8 +1109,6 @@ mod tests {
             fitq_programs: Default::default(),
             fp8_package: None,
             snapshot,
-            exlr8_manifest: None,
-            exlr8_prefill_activations: Default::default(),
             rank: 0,
             world: 2,
             model_admission: None,

@@ -578,7 +578,7 @@ mod tests {
             partial_reply_bytes: None };
         let model = super::super::serve::spark_model(&backend.exports(), endpoint, waves, 1, 64 << 20)?;
         let startup = SparkAdmission::plan_view(view, cuteafd_core::ExpertGeometry::STEP5,
-            Some(catalog), &working, sparks, model, None)?;
+            Some(catalog), &working, sparks, model)?;
         let (_, assignments) = startup.admitted();
         let host_rings = report.host_ledger.as_ref().context("Step-5 host ledger")?.items.iter()
             .filter(|item| item.group == "Step-5 host transport rings").map(|item| item.bytes).sum::<u64>();

@@ -466,6 +466,11 @@ int cuteafd_vocabulary_head_launch_width(void *opaque, const uint16_t *input,
     output[0] = (float)input[0];
     return 0;
 }
+/* The tensor-core head of a BF16 weight: the same operands and the same marker. */
+int cuteafd_vocabulary_head_launch_tensor_op(void *head, const uint16_t *input,
+        const uint16_t *weight, float *output, int rows, void *stream) {
+    return cuteafd_vocabulary_head_launch_width(head, input, weight, output, rows, stream);
+}
 int cuteafd_v41_vocabulary_head_create(void *workspace, uint64_t bytes, int mode, void **out) {
     return cuteafd_vocabulary_head_create_vocab(workspace, bytes, 5120, 128, 129280, mode, out);
 }
@@ -1353,10 +1358,10 @@ int cuteafd_embed_inject(const uint16_t *features, const uint32_t *indices, uint
 
 int cuteafd_sm_copy_regions(void *const *destinations, const void *const *sources,
     const uint64_t *bytes, uint32_t count, void *stream) {
-    if (!immediate_copies || extent_only || !destinations || !sources || !bytes ||
-        !stream || count < 1 || count > 64) return 1;
+    if (!immediate_copies || !destinations || !sources || !bytes || !stream || count < 1 || count > 64) return 1;
     for (uint32_t i = 0; i < count; ++i) {
         if (!destinations[i] || !sources[i]) return 1;
+        if (extent_only) continue;
         if (queued_experts) {
             if (enqueue((struct queued_op){ .stream = stream, .dst = destinations[i],
                 .src = sources[i], .bytes = (size_t)bytes[i], .rows = 1 })) return 1;

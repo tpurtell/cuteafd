@@ -7,8 +7,7 @@
 use super::{Ling33Attention, Ling33Config};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::exl3_storage::{core_width, fitq_dense_code, FITQ_DENSE_WIDTHS};
-use cuteafd_loader_io::formats::fitq2::{Bf16Rows, Kind, Manifest, Record};
+use cuteafd_loader_io::formats::fitq2::Manifest;
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slices, fitq2_layer_codes, plan_dense_staging, DenseProjectionStaging, DenseSlice,
     Fitq2RoutedPrograms, PhysicalPart,
@@ -17,7 +16,9 @@ use cuteafd_loader_placement::formats::trellis_core::CoreSplit;
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView};
 use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
-use cuteafd_loader_plan::plan::fitq2::code_name;
+use cuteafd_loader_plan::plan::fitq2::catalog as fitq;
+pub use fitq::{Stored, CORE_WIDTHS};
+pub(super) use fitq::Forms;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const LAYERS: &str = "model.layers.";
@@ -27,8 +28,10 @@ pub const HEAD: &str = "lm_head.weight";
 pub const VISION: &str = "model.visual.";
 pub const VISION_PROJ: &str = "linear_proj.";
 
-/// Program widths (`core_width`) of the dense matrices: `fq0p5` through `fq6` and `plain8`.
-pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
+const FAMILY: &str = "Ling-3.3-flash";
+
+pub type Tensor = fitq::Tensor<Role>;
+pub(super) type Expected = fitq::Expected<Role>;
 
 pub use cuteafd_loader_placement::media::ling::{
     MAX_MERGED_ROWS as VISION_MAX_MERGED_ROWS, expected_tensors as vision_tensor_shapes,
@@ -95,24 +98,6 @@ pub enum Role {
     Vision,
 }
 
-/// How the package stores a tensor.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Stored {
-    /// Unencoded: FP32 for `A_log`, `dt_bias`, and `expert_bias`; BF16 for all other exact tensors.
-    Exact(DType),
-    /// Encoded in `code`, by its program marker (`fq6` is 1046, `plain8` is 8). FITQ programs read it directly.
-    Fitq { code: usize },
-    /// 8 bits per value and one F16 scale per row: `model.word_embeddings.weight`, decoded to BF16 rows on host.
-    Int8Row,
-    /// Encoded matrix decoded to BF16 rows on the host via [`Bf16Rows`] (`#1404`, Ask `#425`):
-    /// `lm_head` (`plain8` `rot_out=1`), `kv_a_proj_with_mqa` (`plain8` `rot_in=128, rot_out=64`),
-    /// and the 111 stock `fq6` vision matrices (`rot_out=1`). Device sees BF16 (`2 * rows * cols`),
-    /// while the planner retains this storage form so host staging charges [`Bf16Rows::host_bytes`].
-    Decoded { code: usize, rot_in: usize, rot_out: usize },
-    /// FP8 E4M3 rows with one FP32 scale per [`FP8_BLOCK`] rows and columns in `<name>_scale_inv`. Programs read it directly.
-    Fp8,
-}
-
 /// Rows, and columns, that share a scale of an FP8 matrix. The last block may be smaller.
 pub const FP8_BLOCK: usize = 128;
 
@@ -123,29 +108,6 @@ pub fn scale_name(matrix: &str) -> String {
 
 pub fn scale_shape(shape: &[usize]) -> Vec<usize> {
     shape.iter().map(|side| side.div_ceil(FP8_BLOCK)).collect()
-}
-
-impl Stored {
-    /// Whether the host decodes this tensor to BF16 rows via [`Bf16Rows`] while loading.
-    pub fn is_decoded(&self) -> bool {
-        matches!(self, Self::Int8Row | Self::Decoded { .. })
-    }
-
-    /// The unencoded element dtype held on the device (`None` for matrices that programs read as they are stored).
-    pub fn device_dtype(&self) -> Option<DType> {
-        match self {
-            Self::Exact(dtype) => Some(dtype.clone()),
-            Self::Int8Row | Self::Decoded { .. } => Some(DType::Bf16),
-            Self::Fitq { .. } | Self::Fp8 => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Tensor {
-    pub role: Role,
-    pub shape: Vec<usize>,
-    pub stored: Stored,
 }
 
 /// Which of its two forms a checkpoint has.
@@ -172,33 +134,6 @@ pub struct Catalog {
     pub tensors: BTreeMap<String, Tensor>,
     /// Where the vendor's checkpoint has each tensor, scales included. Empty for a package, whose manifest says it.
     parts: BTreeMap<String, PhysicalPart>,
-}
-
-/// The forms the loader and engine accept a tensor in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Forms {
-    /// BF16 only.
-    Bf16,
-    /// F32 only.
-    F32,
-    /// BF16 or `int8row`.
-    Embedding,
-    /// `lm_head`: BF16, `Kind::InputRotated` (`rot_out=1`, decoded via `Bf16Rows`), or `Kind::Linear` in `CORE_WIDTHS`.
-    Head,
-    /// Decoded BF16 matrix (`kv_a_proj_with_mqa` and the 111 vision matrices): `Kind::Decoded` or exact BF16.
-    DecodedBf16,
-    /// Dense FITQ core (`CORE_WIDTHS`), or left in exact BF16.
-    Core,
-    /// Routed FITQ expert (`Kind::Linear` only).
-    Expert,
-    /// FP8 with block scales, which only the vendor's checkpoint has.
-    Fp8,
-}
-
-pub(super) struct Expected {
-    pub role: Role,
-    pub shape: Vec<usize>,
-    pub forms: Forms,
 }
 
 const COMMON_LAYER: [(Operand, &str); 4] = [
@@ -577,41 +512,6 @@ pub fn core_split(stem: &str, attention: AttentionPlacement) -> Option<CoreSplit
     }
 }
 
-pub(super) fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored> {
-    let unencoded = if forms == Forms::F32 { DType::F32 } else { DType::Bf16 };
-    Ok(match (&record.kind, forms) {
-        (
-            Kind::Exact,
-            Forms::Bf16 | Forms::F32 | Forms::Embedding | Forms::Head | Forms::DecodedBf16 | Forms::Core,
-        ) => {
-            let found = &record
-                .parts
-                .get("data")
-                .with_context(|| format!("{name}: no data"))?
-                .dtype;
-            ensure!(*found == unencoded, "{name}: expected {unencoded:?}, found {found:?}");
-            Stored::Exact(unencoded)
-        }
-        (Kind::Linear { marker, .. }, Forms::Core | Forms::Head | Forms::Expert) => {
-            let code = *marker as usize;
-            ensure!(
-                forms == Forms::Expert || (fitq_dense_code(code) && CORE_WIDTHS.contains(&core_width(code))),
-                "{name}: no Ling-3.3-flash program runs a dense matrix in {} (only fq0p5 to fq6 and plain8)",
-                code_name(*marker)
-            );
-            Stored::Fitq { code }
-        }
-        (Kind::InputRotated { marker, .. }, Forms::Head) => {
-            Stored::Decoded { code: *marker as usize, rot_in: 128, rot_out: 1 }
-        }
-        (Kind::Decoded { marker, rot_in, rot_out, .. }, Forms::DecodedBf16) => {
-            Stored::Decoded { code: *marker as usize, rot_in: *rot_in, rot_out: *rot_out }
-        }
-        (Kind::Int8Row, Forms::Embedding) => Stored::Int8Row,
-        (kind, _) => bail!("{name}: Ling-3.3-flash has no program for this tensor stored as {kind:?}"),
-    })
-}
-
 impl Catalog {
     pub fn open(view: &CheckpointView) -> Result<Self> {
         let cfg = Ling33Config::from_hf(&view.config()?)?;
@@ -685,18 +585,9 @@ impl Catalog {
     }
 
     pub(super) fn from_manifest(cfg: Ling33Config, manifest: &Manifest) -> Result<Self> {
-        let mut expected = expected(&cfg);
-        let mut tensors = BTreeMap::new();
-        for (name, record) in manifest.records.iter().filter(|(_, record)| record.kind != Kind::Signs) {
-            let Expected { role, shape, forms } = expected
-                .remove(name)
-                .with_context(|| format!("{name} is not a tensor of Ling-3.3-flash"))?;
-            ensure!(record.shape == shape, "{name}: expected {shape:?}, found {:?}", record.shape);
-            tensors.insert(name.clone(), Tensor { role, shape, stored: stored(name, record, forms)? });
-        }
-        if let Some(name) = expected.keys().next() {
-            bail!("the package lacks {name} ({} tensors missing)", expected.len());
-        }
+        let tensors = fitq::tensors(FAMILY, manifest, expected(&cfg), |name, record, forms| {
+            fitq::stored(FAMILY, name, record, forms)
+        })?;
         Ok(Self { cfg, format: Format::Fitq2, tensors, parts: BTreeMap::new() })
     }
 
@@ -726,9 +617,7 @@ impl Catalog {
     }
 
     pub fn get(&self, name: &str) -> Result<&Tensor> {
-        self.tensors
-            .get(name)
-            .with_context(|| format!("{name} is not a tensor of Ling-3.3-flash"))
+        fitq::get(FAMILY, &self.tensors, name)
     }
 
     pub fn layer(&self, layer: usize, operand: Operand) -> Result<&Tensor> {
@@ -808,30 +697,17 @@ impl Catalog {
         Fitq2RoutedPrograms::slots(codes.iter().map(|(layer, codes)| (layer.clone(), codes)), true)
     }
 
-    /// Peak host staging bytes required by [`Bf16Rows`] across the named decoded matrices (`names`).
+    /// Peak host staging bytes required across the named decoded matrices.
     /// Matrices are decoded sequentially on host during load, so the maximum over `names` bounds peak RAM.
     pub fn decoded_host_bytes<'a>(
         &self,
         view: &CheckpointView,
         names: impl IntoIterator<Item = &'a str>,
     ) -> Result<usize> {
-        let mut peak = 0usize;
-        for name in names {
-            let tensor = self.get(name)?;
-            if !tensor.stored.is_decoded() {
-                continue;
-            }
-            let record = view
-                .fitq2()
-                .context("Ling-3.3-flash needs a FITQ 2.0 manifest")?
-                .records
-                .get(name)
-                .with_context(|| format!("missing FITQ 2.0 record {name}"))?;
-            let &[rows, cols] = tensor.shape.as_slice() else {
-                bail!("{name}: decoded tensor is not a 2D matrix ({:?})", tensor.shape);
-            };
-            peak = peak.max(Bf16Rows::host_bytes(&record.kind, [rows, cols])?);
+        if self.format == Format::Fp8 {
+            // The host decodes nothing of the vendor's checkpoint.
+            return names.into_iter().try_fold(0, |none, name| self.get(name).map(|_| none));
         }
-        Ok(peak)
+        fitq::decoded_host_bytes(FAMILY, &self.tensors, view, names)
     }
 }

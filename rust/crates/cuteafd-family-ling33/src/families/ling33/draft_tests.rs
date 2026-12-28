@@ -72,7 +72,7 @@ pub(in crate::families::ling33) fn drafting(gpus: usize, kv: MlaKvLayout, rings:
 /// As [`drafting`], with rings laid out for sequences of `context` rows, and with the core of the vendor's checkpoint if it is `official`.
 fn drafting_within(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, context: usize, official: bool, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
-    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30, official };
+    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30, official, ..Extra::default() };
     on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv }, extra, |mut rig| {
         let (_, library) = rig.fixture();
         let dir = tempfile::tempdir()?;
@@ -182,9 +182,8 @@ impl<'a> Bench<'a> {
 /// does. Planted mistake: every row of a step goes into the context.
 #[test]
 fn the_rings_end_where_the_sequence_does() -> Result<()> {
-    // The encoded core of a FITQ package, and the vendor's, whose head is BF16 and has a launch of its own.
-    for (gpus, official) in [(1, false), (2, false), (1, true), (2, true)] {
-        drafting_within(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, CONTEXT, official, |mut bench| {
+    for gpus in [1, 2] {
+        drafting(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, |mut bench| {
             // 100 rows, all of them staged. 5,000 in one call, of which the drafter gets its window, as from a launch
             // whose prefill calls are longer than that.
             for (slot, rows) in [(0, 100), (1, 5000)] {
@@ -208,9 +207,24 @@ fn the_rings_end_where_the_sequence_does() -> Result<()> {
             assert_eq!(bench.frontier(2)?, (0, 2602));
             bench.backend().engine().drain()?;
             bench.backend().require_live()
-        }).with_context(|| format!("{gpus} GPUs, the vendor's core: {official}"))?;
+        }).with_context(|| format!("{gpus} GPUs"))?;
     }
     Ok(())
+}
+
+/// The head of the vendor's checkpoint is in BF16, so the drafter's own head program reads it, and not the target's launch. The program
+/// takes it in the shape of the real model only, which is how the small one shows the way: the first draft with it ends there at the latest. The starts at real
+/// size (`the_server_with_a_drafter_on_one_card_holds_what_its_plan_says`) have such a head too, as FITQ's are decoded to BF16.
+#[test]
+fn the_vendors_head_goes_to_the_drafters_own_program() {
+    for gpus in [1, 2] {
+        let error = drafting_within(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, CONTEXT, true, |mut bench| {
+            let (mut request, mut draft) = (bench.admit(0, 164)?, DraftState::default());
+            bench.prefill(&bench.rig.pages, &mut request, &mut draft, 100)?;
+            bench.round(&mut request, &mut draft, 3)
+        }).expect_err("the small head was taken");
+        assert!(format!("{error:#}").contains("[157184, 4096]"), "{gpus} GPUs: {error:#}");
+    }
 }
 
 /// A block that would cross the end of the context is not drafted: its request goes on without drafts, alone and beside
@@ -412,7 +426,7 @@ fn a_push_of_the_drafter_is_priced_from_its_headers() -> Result<()> {
     use crate::shared::experts::rtx::dense::RankLayout;
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
     for gpus in [1, 2] {
-        let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?, memory: 32 << 30, official: false };
+        let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(MlaKvLayout::Fp8, 4096)?, memory: 32 << 30, ..Extra::default() };
         on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv: MlaKvLayout::Fp8 }, extra, |rig| {
             let (_, library) = rig.fixture();
             let dir = tempfile::tempdir()?;

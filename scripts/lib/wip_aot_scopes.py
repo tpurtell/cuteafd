@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
-import struct
 import subprocess
 import sys
 
@@ -508,118 +506,6 @@ def exl3_codebook_suffix(family, values):
     return {'.mcg': '', '.mul1': '-mul1'}[present[0]]
 
 
-def _safetensors_metadata(path: Path) -> dict:
-    with path.open('rb') as handle:
-        size = struct.unpack('<Q', handle.read(8))[0]
-        if size > 64 * 1024 * 1024:
-            raise ValueError(f'oversized safetensors header: {path}')
-        header = json.loads(handle.read(size))
-    meta = header.get('__metadata__')
-    return meta if isinstance(meta, dict) else {}
-
-
-def _is_native_kimi_exlr8_v4(snapshot: Path) -> bool:
-    experts = snapshot / 'experts'
-    if not experts.is_dir():
-        return False
-    probe = experts / 'exlr8-layer-001.index.safetensors'
-    if not probe.is_file():
-        candidates = sorted(experts.glob('exlr8-layer-*.index.safetensors'))
-        if not candidates:
-            return False
-        probe = candidates[0]
-    meta = _safetensors_metadata(probe)
-    return (meta.get('format') == 'exlr8-v4'
-            and meta.get('scheme') == 'exlr8-trellis-v4'
-            and meta.get('model') == 'KimiK31ForConditionalGeneration')
-
-
-def kimi_pmul_scope(values):
-    """Select the routed build input from native EXLR8 v4 or MC-bound Kimi PMUL metadata."""
-    snapshot = checkpoint_snapshot(values)
-    selected_manifest = (values.get('EXLR8_MANIFEST') or '').strip()
-    if snapshot is None:
-        if not selected_manifest:
-            return False
-        if not re.fullmatch(r'[A-Za-z0-9_-]+', selected_manifest):
-            raise ValueError('EXLR8_MANIFEST must be a published name, not a path')
-        if (values.get('CORE_VIEW') or 'original') != 'original':
-            raise ValueError('native EXLR8 v4 Kimi requires CORE_VIEW=original')
-        return True
-    manifest_path = snapshot / 'cuteafd-mc.json'
-    if _is_native_kimi_exlr8_v4(snapshot):
-        if manifest_path.is_file():
-            raise ValueError('native EXLR8 v4 Kimi cannot also carry cuteafd-mc.json')
-        if not selected_manifest or not re.fullmatch(r'[A-Za-z0-9_-]+', selected_manifest):
-            raise ValueError('native EXLR8 v4 Kimi requires EXLR8_MANIFEST=<name>')
-        if (values.get('CORE_VIEW') or 'original') != 'original':
-            raise ValueError('native EXLR8 v4 Kimi requires CORE_VIEW=original')
-        v4_path = snapshot / 'manifests' / f'exlr8-manifest-{selected_manifest}.json'
-        if not v4_path.is_file():
-            raise ValueError(f'missing EXLR8 v4 manifest: {v4_path.name}')
-        v4 = json.loads(v4_path.read_bytes())
-        requires = v4.get('requires') if isinstance(v4, dict) else None
-        if (not isinstance(v4, dict) or v4.get('format') != 'exlr8-v4-manifest'
-                or v4.get('name') != selected_manifest or v4.get('version') != '1'
-                or not isinstance(requires, dict)
-                or requires.get('trellis') != ['k1p5 pmul1x-f16', 'k2 pmul1x-f16']):
-            raise ValueError(f'invalid EXLR8 v4 Kimi manifest: {v4_path.name}')
-        return True
-    def declarations(config):
-        return [parent['quantization_config'] for parent in (config, config.get('text_config') or {})
-                if 'quantization_config' in parent]
-    def marked(q):
-        if not isinstance(q, dict):
-            return False
-        r = q.get('routed_experts')
-        return (q.get('checkpoint_format') == 'exlr8-v4' or q.get('format') == 'exlr8-v4'
-                or isinstance(r, dict) and (r.get('format') == 'exlr8-v4'
-                    or r.get('codebook') == 'pmul1x-f16' or r.get('width') == 'k1p5'))
-    original = checkpoint_config(values) or {}
-    manifest = json.loads(manifest_path.read_bytes()) if manifest_path.is_file() else {}
-    feature = 'exlr8-pmul1x-f16-k1p5' in manifest.get('required_features', [])
-    declared = any(marked(q) for q in declarations(original))
-    if not feature and not declared:
-        if selected_manifest:
-            raise ValueError('EXLR8_MANIFEST requires a native EXLR8 v4 Kimi checkpoint')
-        return False
-    if not feature or not declared or values.get('EXLR8_MANIFEST'):
-        raise ValueError('Kimi PMUL requires its MC feature and typed EXLR8-v4 config without a v2 manifest')
-    from mc_manifest import view_fingerprint
-    if manifest['required_features'] != ['exlr8-pmul1x-f16-k1p5']:
-        raise ValueError('unsupported required feature in Kimi PMUL MC')
-    view = values.get('CORE_VIEW') or 'original'
-    stored = 'original' if view == 'fp8-compact' else view
-    configs = {'original': 'config.json', 'k6-compact': 'config.k6.json', 'k8-compact': 'config.k8.json'}
-    variants = {v['name']: v for v in manifest['variants']}
-    for selected in dict.fromkeys(('original', stored)):
-        if selected not in configs or selected not in variants:
-            raise ValueError('unknown Kimi PMUL core view')
-        name = configs[selected]
-        variant = variants[selected]
-        raw = (snapshot / name).read_bytes()
-        digests = variant.get('metadata_sha256', {})
-        if (variant.get('config') != name or hashlib.sha256(raw).hexdigest() != digests.get(name)
-                or variant.get('fingerprint') != view_fingerprint(selected, manifest['shared_inventory_sha256'], digests)):
-            raise ValueError('Kimi PMUL MC config digest mismatch')
-        qs = declarations(json.loads(raw))
-        if not qs:
-            raise ValueError('missing Kimi PMUL routed codec')
-        for q in qs:
-            routed = q.get('routed_experts', {}) if isinstance(q, dict) else {}
-            # HF expects integer generic bits, so the published hybrid omits that field.
-            # Its required routed_experts.bits owns the width. A supplied generic width must agree.
-            if (not isinstance(routed, dict) or not isinstance(q, dict) or
-                    q.get('quant_method') != 'exlr8' or q.get('format') != 'exlr8-v4' or
-                    q.get('checkpoint_format') != 'exlr8-v4' or ('bits' in q and q['bits'] != 1.5) or
-                    routed.get('format') != 'exlr8-v4' or routed.get('bits') != 1.5 or
-                    routed.get('width') != 'k1p5' or routed.get('codebook') != 'pmul1x-f16' or
-                    routed.get('layout') != 'native-unit' or routed.get('tensor_namespace') !=
-                    'language_model.model.layers.{layer}.block_sparse_moe.experts.exlr8.'):
-                raise ValueError('invalid Kimi PMUL routed codec declaration')
-    return True
-
-
 _FITQ2_MANIFEST = 'fitq_manifest.json'
 _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
@@ -641,7 +527,8 @@ _LING33_VISION_DECODED_RE = re.compile(
 )
 # Families whose core linears may have a code that the build adds on request; without one it has fq6 and plain8.
 _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4', 'hy4_flash': 'Hy4-flash',
-                              'ling33': 'Ling-3.3-flash', 'qwen4_moe': 'Qwen4 MoE'}
+                              'ling33': 'Ling-3.3-flash', 'qwen4_moe': 'Qwen4 MoE', 'nemochonk': 'NemoChonk',
+                              'muse_glimmer': 'Muse-Glimmer'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
@@ -868,7 +755,15 @@ def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: b
     return manifest
 
 
-def _validate_dense_fitq2(values):
+def _check_dense_code(family, manifest_path, name, code, dense_codes):
+    if not isinstance(code, str) or code not in _FITQ2_ROUTED_MARKERS:
+        raise ValueError(f'unsupported FITQ 2.0 core linear code {code!r} for {name} in {manifest_path}')
+    if code not in dense_codes:
+        raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
+                         f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
+
+
+def _validate_dense_fitq2(family, values):
     config = checkpoint_config(values, default_model='')
     if config is None or _validate_fitq2_config(config) is None:
         return
@@ -876,7 +771,14 @@ def _validate_dense_fitq2(values):
     if snapshot is not None:
         manifest_path = snapshot / _FITQ2_MANIFEST
         if manifest_path.is_file() or manifest_path.is_symlink():
-            _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
+            manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
+            dense_codes = {'fq6', *os.environ.get(_FITQ2_DENSE_CODES_KEY, '').split(';')}
+            tensors = manifest.get('tensors', {})
+            if not isinstance(tensors, dict):
+                raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: expected tensors map')
+            for name, record in tensors.items():
+                if isinstance(record, dict) and record.get('kind') == 'packed':
+                    _check_dense_code(family, manifest_path, name, record.get('code'), dense_codes)
 
 
 def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
@@ -896,8 +798,6 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
             f'FITQ 2.0 checkpoint for {family} has no MC views; '
             f'CORE_VIEW={core_view!r} is unsupported (use original or omit CORE_VIEW)'
         )
-    if str(values.get('EXLR8_MANIFEST') or '').strip():
-        raise ValueError(f'FITQ 2.0 checkpoint for {family} cannot also set EXLR8_MANIFEST')
     model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
     snapshot = checkpoint_snapshot(values, default_model='')
     if snapshot is None:
@@ -960,11 +860,16 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
             raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
         kind = record.get('kind')
         draft = draft_prefix is not None and name.startswith(draft_prefix)
-        if kind == 'signs' or (not draft and _is_mtp_tensor(name, backbone_layers)):
+        if kind == 'signs':
+            continue
+        # NemoChonk binds the drafter's dense projections from this same bank.
+        # Keep its routed MTP experts out of trunk package selection.
+        routed = is_routed_tensor(name)
+        dense_mtp = family == 'nemochonk' and name.startswith('mtp_layers.') and not routed
+        if not draft and not dense_mtp and _is_mtp_tensor(name, backbone_layers):
             continue
         if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
             continue
-        routed = is_routed_tensor(name)
         # Stock fitq v2.0.1 Forms::decoded tensors for Ling-3.3-flash (#1404):
         # kv_a (plain8 rot_in=128 rot_out=64) and all 111 vision matrices (fq6 rot_in in {16,128} rot_out=1).
         if family == 'ling33' and not routed and kind in ('packed', 'plain8'):
@@ -1041,11 +946,7 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
                 if family in _FITQ2_DENSE_CODE_FAMILIES and not routed:
                     if family == 'qwen4_moe' and code != 'fq6' and code not in registry.QWEN4_MOE_EXTRA_DENSE_CODES:
                         raise ValueError(f'unsupported Qwen4 MoE core linear code {code!r} for {name} in {manifest_path}')
-                    if code not in _FITQ2_ROUTED_MARKERS:
-                        raise ValueError(f'unsupported FITQ 2.0 core linear code {code!r} for {name} in {manifest_path}')
-                    if code not in dense_codes:
-                        raise ValueError(f'{_FITQ2_DENSE_CODE_FAMILIES[family]} core linear {name} in {manifest_path} has '
-                                         f'code {code!r}, which needs {_FITQ2_DENSE_CODES_KEY} to name it')
+                    _check_dense_code(family, manifest_path, name, code, dense_codes)
         if not routed:
             continue
         if kind != 'packed':
@@ -1208,7 +1109,7 @@ def family_scopes(cards, config_reader):
             if count or values.get('SPARK_HOSTS') or values.get('EXPERT_BACKEND') == 'spark':
                 raise ValueError('Muse-Glimmer is a 0-Spark dense model and has no Spark expert layout')
             env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
-            _validate_dense_fitq2(values)
+            _validate_dense_fitq2(family, values)
         if family == 'ling3':
             env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
             if not 0 <= count <= 8:
@@ -1249,12 +1150,9 @@ def family_scopes(cards, config_reader):
         if family == 'kimi_k3':
             tp = count
             env['CUTEAFD_WIP_' + PROGRAM_SWITCHES[family] + '_AOT'] = 'ON'
-            if kimi_pmul_scope(values):
-                env['CUTEAFD_WIP_REQUIRES_PMUL'] = '1'
-            else:
-                scopes.add('kimik3:exl3-k23' + exl3_codebook_suffix(family, values))
-                if count:
-                    counts.add(f'kimik3={tp}')
+            scopes.add('kimik3:exl3-k23' + exl3_codebook_suffix(family, values))
+            if count:
+                counts.add(f'kimik3={tp}')
         if family == 'muse_spark':
             # EXL3 K4 experts, intermediate-sliced on the Sparks (partial replies) and
             # whole or TP2 on onboarded RTX layers: one package on both roles.
@@ -1475,23 +1373,11 @@ def family_scopes(cards, config_reader):
                     if count not in (1, 2, 4):
                         raise ValueError(f'Qwen4 MoE MC EXL3 Spark experts need 1, 2 or 4 Sparks, not {count}')
                     counts.add(f'qwen4moe={count}')
-        # EXLR8 v2 checkpoints retain family coordinator programs without expert packages;
-        # Kimi EXLR8 v4 uses PMUL programs (CUTEAFD_WIP_REQUIRES_PMUL), not GLM EXLR8 v2 AOT.
-        exlr8 = bool(values.get('EXLR8_MANIFEST')) and family != 'kimi_k3'
-        if exlr8 and is_fitq2_card:
-            raise ValueError(f'FITQ 2.0 checkpoint for {family} cannot also set EXLR8_MANIFEST')
-        if exlr8:
-            env['CUTEAFD_WIP_EXLR8_AOT'] = 'ON'
         for fam, tag, switch in [('glm5', 'glm', 'GLM'), ('glm5_flash', 'glmf', 'GLMF'), ('mimo_v2', 'mimof', 'MIMO'), ('qwen4', 'qwen4', 'QWEN4'), ('step5', 'step5', 'STEP5')]:
             if family == fam:
                 if fam == 'mimo_v2' and is_pro_variant(values, 6144):
                     tag = 'mimop'
                 env['CUTEAFD_WIP_' + switch + '_AOT'] = 'ON'
-                if exlr8:
-                    families = set(filter(None, env.get('CUTEAFD_WIP_EXLR8_FAMILIES', '').split(';')))
-                    families.add(tag)
-                    env['CUTEAFD_WIP_EXLR8_FAMILIES'] = ';'.join(sorted(families))
-                    continue
                 fmt = expert_format(family, values)
                 if fam == 'glm5_flash' and fmt == 'fitq':
                     if not 0 <= count <= 8:

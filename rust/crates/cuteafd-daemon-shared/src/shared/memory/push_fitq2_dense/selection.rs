@@ -251,6 +251,8 @@ impl Recipe {
 }
 
 impl Local {
+    pub(super) fn bytes(&self) -> usize { self.bytes }
+
     pub(super) fn check(&self, coverage: &ExpectedCoverage) -> Result<()> {
         ensure!(
             !self.generated

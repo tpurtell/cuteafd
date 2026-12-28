@@ -189,7 +189,7 @@ pub(super) fn plan_against_cards(counts: &[usize], decode_rows: &[usize]) -> Res
             for &decode_rows in decode_rows {
                 let case = format!("{cards} cards, {decode_rows} decode rows, INT8 in prefill and decode {int8:?}");
                 let launch = Launch::open(&view, catalog.clone(), &LaunchRequest { purpose: Purpose::Plan, programs: &programs,
-                    sms: &[188, 188][..cards], sparks: 0, decode_rows, prefill_rows: ROWS, waves: 1, context: 1 << 17, sequences: 4,
+                    sms: &[188, 188][..cards], sparks: 0, drafts: false, decode_rows, prefill_rows: ROWS, waves: 1, context: 1 << 17, sequences: 4,
                     kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32, prefill, decode })?;
                 let bank = launch.bank.fitq().unwrap();
                 assert_eq!(([bank.programs.prefill == Policy::Int8, bank.programs.decode == Policy::Int8], bank.rows), (int8, ROWS), "{case}");

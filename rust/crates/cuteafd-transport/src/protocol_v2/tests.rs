@@ -2140,3 +2140,73 @@ fn ernie_session_budgets_bf16_requests_and_indexed_f32_replies() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn masked_routes_wire_layout_preserves_length_partial_region_and_rejects_stray_bits() -> Result<()> {
+    let base = request(3, ExpertV2SourceKind::Decode)?;
+    let plain_frame = base.encode()?;
+    assert_eq!(EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, 1 << 23);
+
+    // Every row in `request(...)` has route_count == 1 (bit 0 allowed; bits 1..32 stray).
+    let masked = base.clone().with_masked_routes(vec![0, 1, 0])?;
+    let masked_frame = masked.encode()?;
+    // Exact frame length and zero alignment padding unchanged (#1520 §5.4).
+    assert_eq!(masked_frame.len(), plain_frame.len());
+    assert_eq!(masked.wire_stats(), base.wire_stats());
+
+    // Roundtrip through both owned decode and zero-copy view.
+    let decoded = ExpertProtocolV2Request::decode(&masked_frame)?;
+    assert_eq!(decoded, masked);
+    assert!(decoded.masked_routes());
+    assert_eq!(decoded.route_masks.as_deref(), Some(&[0u32, 1, 0][..]));
+    let view = ExpertProtocolV2RequestView::parse(&masked_frame)?;
+    assert!(view.masked_routes());
+    assert_eq!(
+        (0..3).map(|r| view.row_route_mask(r).unwrap()).collect::<Vec<_>>(),
+        [0, 1, 0]
+    );
+
+    // Byte +36 holds the mask; byte +10 preserves partial-reply regions simultaneously!
+    let with_partial = base
+        .clone()
+        .with_partial_replies(PartialReplyPlan { wide: PartialWire::Fp8, regions: vec![0, 1, 2] })?
+        .with_masked_routes(vec![1, 0, 1])?;
+    let partial_frame = with_partial.encode()?;
+    assert_eq!(partial_frame.len(), plain_frame.len());
+    let partial_view = ExpertProtocolV2RequestView::parse(&partial_frame)?;
+    assert!(partial_view.partial_replies() && partial_view.masked_routes());
+    assert_eq!((0..3).map(|r| partial_view.row_region(r).unwrap()).collect::<Vec<_>>(), [0, 1, 2]);
+    assert_eq!((0..3).map(|r| partial_view.row_route_mask(r).unwrap()).collect::<Vec<_>>(), [1, 0, 1]);
+    assert_eq!(ExpertProtocolV2Request::decode(&partial_frame)?, with_partial);
+
+    // Stray bit (>= route_count) fails closed in builder, decode, and view!
+    assert!(base.clone().with_masked_routes(vec![0b10, 0, 0]).is_err());
+    let header_len = EXPERT_PROTOCOL_V2_REQUEST_HEADER_LEN;
+    let mut stray_masked = masked_frame.clone();
+    stray_masked[header_len + 36..header_len + 40].copy_from_slice(&0b10u32.to_le_bytes());
+    assert!(ExpertProtocolV2Request::decode(&stray_masked).is_err());
+    assert!(ExpertProtocolV2RequestView::parse(&stray_masked).is_err());
+
+    // Unflagged nonzero +36 fails closed in decode and view!
+    let mut unflagged_nonzero = plain_frame.clone();
+    unflagged_nonzero[header_len + 36..header_len + 40].copy_from_slice(&1u32.to_le_bytes());
+    assert!(ExpertProtocolV2Request::decode(&unflagged_nonzero).is_err());
+    assert!(ExpertProtocolV2RequestView::parse(&unflagged_nonzero).is_err());
+
+    // Flag/field disagreement and streamed ingress fail closed.
+    let mut wrong_len = base.clone();
+    wrong_len.header.flags |= EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES;
+    wrong_len.route_masks = Some(vec![0, 1]);
+    assert!(wrong_len.validate().is_err());
+    assert!(validate_flags(EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, "request").is_ok());
+    assert!(validate_flags(EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES, "response").is_ok());
+    assert!(validate_flags(
+        EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES | EXPERT_PROTOCOL_V2_FLAG_STREAM_PLAN,
+        "request"
+    ).is_err());
+    assert!(validate_flags(
+        EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES | EXPERT_PROTOCOL_V2_FLAG_STREAM_DATA,
+        "request"
+    ).is_err());
+    Ok(())
+}

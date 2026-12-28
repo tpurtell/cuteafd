@@ -6691,8 +6691,8 @@ mod installed_ring_receipts {
             let setting = |prefix: &str| config.lines().find_map(|s| s.strip_prefix(prefix)).unwrap();
             let snapshot = hub.join(format!("models--{}", setting("MODEL_ID=").replace('/', "--")))
                 .join("snapshots").join(setting("MODEL_REVISION="));
-            let selected = CheckpointView::select_with_manifest(&snapshot, view, None)?;
-            let checkpoint = CheckpointIdentity::from_view(&selected, None)?.fingerprint;
+            let selected = CheckpointView::select(&snapshot, view)?;
+            let checkpoint = CheckpointIdentity::from_view(&selected)?.fingerprint;
             let split = matches!(name, "glm5" | "mimo_v2");
             let ingress = if name == "qwen4_moe_fp8" { SparkIngress::Bf16 } else { SparkIngress::Fp8K32 };
             let mut endpoints = Vec::new();

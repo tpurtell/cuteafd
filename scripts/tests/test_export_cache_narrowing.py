@@ -282,7 +282,6 @@ def test_pycache_env_and_metadata_isolation_with_miss_reasons(tmp_path, monkeypa
             "CUTEAFD_MODEL_REVISION": "rev123",
             "CUTEAFD_CACHE_ROOT": "/tmp/other-cache",
             "CUTEAFD_BUILD_ROOT": "/tmp/other-build",
-            "CUTEAFD_PMUL_AOT_DIR": "/tmp/pmul",
         },
         write_bytecode=False,
     )
@@ -573,7 +572,6 @@ nvfp4_aot="${{CUTEAFD_WIP_NVFP4_AOT:-ON}}"
 audio_aot="${{CUTEAFD_WIP_AUDIO_AOT:-OFF}}"
 v41_nvfp4_aot=OFF
 [[ "$nvfp4_aot" != ON || "$v41_aot" != ON ]] || v41_nvfp4_aot=ON
-exlr8_aot="${{CUTEAFD_WIP_EXLR8_AOT:-OFF}}"
 live_row_families="${{CUTEAFD_WIP_LIVE_ROW_FAMILIES-glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo}}"
 live_row_families="${{live_row_families//,/;}}"
 lfm3_aot="${{CUTEAFD_WIP_LFM3_AOT:-OFF}}"
@@ -603,10 +601,8 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
         "scripts/build/native-key-files.py",
         "scripts/build/kernel-input-rules.json",
         "scripts/build/host-isa.sh",
-        "scripts/build/import-pmul-aot.py",
         "scripts/build/mxfp4-layouts.json",
         "scripts/build/package-ling3-spark.py",
-        "scripts/build/package-pmul-programs.py",
         "scripts/build/package-qwen4moe-program-kit.py",
         "scripts/build/prepare-xgrammar-unicode.py",
         "scripts/build/spark-package-ranges.json",

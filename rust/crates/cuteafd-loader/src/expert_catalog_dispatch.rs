@@ -29,9 +29,6 @@ pub fn bundled_dspark_ownership(catalog: &OfficialV41Catalog, requested: bool) -
 }
 
 pub fn select_catalog_draft(catalog: &mut OfficialV41Catalog, ownership: DraftOwnership) -> Result<()> {
-    if catalog.ensure_exlr8_draft_allowed(ownership.uses_checkpoint())? {
-        return Ok(());
-    }
     if ownership.uses_checkpoint() {
         return Ok(());
     }
@@ -163,7 +160,7 @@ mod tests {
         sample("inventory")?;
         let catalog = read_expert_catalog(snapshot)?;
         sample("catalog_before_native")?;
-        let identity = cuteafd_loader_placement::plan::checkpoint::identity::CheckpointIdentity::from_snapshot(snapshot, None)?;
+        let identity = cuteafd_loader_placement::plan::checkpoint::identity::CheckpointIdentity::from_snapshot(snapshot)?;
         assert!(!identity.fingerprint.is_empty());
         sample("identity")?;
         let status = std::fs::read_to_string("/proc/self/status")?;

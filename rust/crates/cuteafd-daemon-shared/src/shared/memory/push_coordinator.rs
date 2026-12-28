@@ -9,12 +9,10 @@ use cuteafd_loader_placement::{push_load::builder::Builder, push_load::builder::
 
 /// One coordinator GPU's admitted expert layers, laid out as today's mount
 /// arenas, one region per layer: EXL3 residencies of TP2 halves or of whole
-/// (world 1) layers and draft stages, native EXLR8 world-1/2 unit arenas, or native
-/// MXFP4 TP2 planes (the Spark native images at world 2, packed after Done).
+/// (world 1) layers and draft stages, or native MXFP4 TP2 planes (the Spark
+/// native images at world 2, packed after Done).
 pub struct CoordinatorExpertPlan {
     pub residencies: Vec<V41Exl3Residency>,
-    pub pmul1x: Option<(super::push_pmul1x::RankPlan,cuteafd_ffi::pmul1x::RolePrograms)>,
-    pub exlr8: Vec<cuteafd_loader_placement::plan::exlr8::residency::Residency>,
     /// Native planes per layer (empty for EXL3).
     pub native: Vec<cuteafd_loader_placement::push_load::native::NativePlanes>,
     pub native_layers: Vec<crate::shared::experts::layer::ExpertLayer>,
@@ -41,7 +39,7 @@ impl CoordinatorExpertPlan {
         set.check_rank(gpu)?;
         let layout = set.layout();
         let validation = ValidationLayout::exl3(&[], layout.bytes() as u64, usize::MAX)?;
-        Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native: Vec::new(),
+        Ok(Self { residencies: Vec::new(), native: Vec::new(),
             native_layers: Vec::new(), fp8: None, layers: Vec::new(), gpu, world: 2, layout,
             validation, scales: Default::default(), fitq2: Some(set), qwen4moe: None })
     }
@@ -53,29 +51,6 @@ impl CoordinatorExpertPlan {
         let residencies = layers.iter().map(|&layer| manifest.residency(V41Exl3Layer::Backbone(layer), 2, gpu))
             .collect::<Result<Vec<_>>>()?;
         Self::exl3(residencies, layers.to_vec(), gpu, admitted)
-    }
-
-    pub fn pmul1x(catalog: &OfficialV41Catalog, programs: &cuteafd_ffi::pmul1x::RolePrograms,
-        layers: &[usize], world: usize, gpu:usize, admitted:usize) -> Result<Self> {
-        ensure!(matches!(world,1|2) && gpu < world && programs.role()==cuteafd_ffi::pmul1x::Role::Rtx,
-            "PMUL RTX push requires RTX programs and a whole or TP2 rank");
-        let source=catalog.pmul1x().context("PMUL RTX push requires selected routed catalog")?;
-        let plan=super::push_pmul1x::RankPlan::one(source,layers,world,gpu,admitted)?;
-        let layout=plan.layout.clone();
-        let validation=ValidationLayout::exl3(&[],layout.bytes() as u64,usize::MAX)?;
-        Ok(Self { pmul1x:Some((plan,programs.clone())), exlr8:Vec::new(), residencies:Vec::new(),
-            native:Vec::new(),native_layers:Vec::new(),fp8:None,layers:layers.to_vec(),gpu,world,layout,
-            validation,scales:Default::default(),fitq2: None, qwen4moe:None })
-    }
-
-    pub fn exlr8(catalog: &OfficialV41Catalog, manifest: &str, layers: &[usize], world: usize, gpu: usize,
-        admitted: usize) -> Result<Self> {
-        ensure!((1..=2).contains(&world) && gpu < world && !layers.is_empty()
-            && layers.windows(2).all(|ids| ids[0] < ids[1]), "EXLR8 RTX needs ordered layers on one or two GPUs");
-        let plan = super::push_exlr8::RankPlan::new(catalog.snapshot(), manifest, layers, world, gpu, admitted)?;
-        let validation = ValidationLayout::exl3(&[], plan.layout.bytes() as u64, usize::MAX)?;
-        Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: plan.residencies, native: Vec::new(), native_layers: Vec::new(), fp8: None,
-            layers: layers.to_vec(), gpu, world, layout: plan.layout, validation, scales: Default::default(), fitq2: None, qwen4moe: None })
     }
 
     /// Whole (world 1) EXL3 residencies on one coordinator GPU, backbone
@@ -109,7 +84,7 @@ impl CoordinatorExpertPlan {
         let validation = ValidationLayout::exl3(&residencies, layout.bytes() as u64, usize::MAX)?;
         let layout = layout.with_validation(validation.bytes(), validation.bytes())?;
         let world = residencies.first().map_or(1, |r| r.world);
-        Ok(Self { residencies, pmul1x: None, exlr8: Vec::new(), native: Vec::new(), native_layers: Vec::new(), fp8: None, layers, gpu, world,
+        Ok(Self { residencies, native: Vec::new(), native_layers: Vec::new(), fp8: None, layers, gpu, world,
             layout, validation, scales: Default::default(), fitq2: None, qwen4moe: None })
     }
 
@@ -121,7 +96,7 @@ impl CoordinatorExpertPlan {
         let maps = set.arena.layers.iter().map(|layer| layer.map()).collect::<Vec<_>>();
         let world = maps.first().context("empty Qwen4 MoE rank set")?.world;
         ensure!(maps.iter().all(|map| map.world == world && map.rank == gpu), "Qwen4 MoE set differs from its GPU");
-        Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native: Vec::new(), native_layers: Vec::new(), fp8: None,
+        Ok(Self { residencies: Vec::new(), native: Vec::new(), native_layers: Vec::new(), fp8: None,
             layers: maps.iter().map(|map| map.layer).collect(), gpu, world, layout, validation,
             scales: Default::default(), fitq2: None, qwen4moe: Some(set) })
     }
@@ -168,7 +143,7 @@ impl CoordinatorExpertPlan {
             let (world, rank) = shard.context("native expert set has no checkpoint shard")?;
             let plan = super::push_fp8::RankPlan::from_tensors(&tensors, &selected, world, rank, admitted)?;
             let validation = ValidationLayout::exl3(&[], plan.layout.bytes() as u64, usize::MAX)?;
-            return Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native: Vec::new(),
+            return Ok(Self { residencies: Vec::new(), native: Vec::new(),
                 native_layers: selections.to_vec(), layers: selected.iter().map(|&(layer, _)| layer).collect(),
                 gpu, world, layout: plan.layout.clone(), validation, scales: Default::default(), fp8: Some(plan), fitq2: None, qwen4moe: None });
         }
@@ -205,38 +180,23 @@ impl CoordinatorExpertPlan {
         }
         let layout = layout.with_generated(generated)?;
         let scales = super::push_native::ScalePlan::selected(catalog, scale_layers)?;
-        Ok(Self { residencies: Vec::new(), pmul1x: None, exlr8: Vec::new(), native, native_layers: selections.to_vec(),
+        Ok(Self { residencies: Vec::new(), native, native_layers: selections.to_vec(),
             fp8: None, layers: Vec::new(), gpu, world: 1, layout, validation, scales, fitq2: None, qwen4moe: None })
     }
 
-    /// EXLR8 keeps its source/index metadata through serving and constructs one
-    /// layer's relocated descriptors at a time after Done. Mount upload banks
-    /// are not used by push; its receive rings are admitted separately below.
-    pub fn exlr8_host_bytes(&self) -> Result<usize> {
-        let (mut retained, mut scratch) = if let Some((plan,_))=&self.pmul1x {
-            (plan.planning_bytes()?,plan.relocation_bytes()?)
-        } else {(0usize,0usize)};
-        for residency in &self.exlr8 {
-            let host = residency.host_bytes();
-            retained = retained.checked_add(host).context("EXLR8 retained host overflow")?;
-            scratch = scratch.max(residency.descriptor_host_bytes()?);
-        }
+    fn native_host_bytes(&self) -> Result<usize> {
         let native = self.native.iter().try_fold(0usize, |bytes, planes|
             bytes.checked_add(planes.scalar_bytes()).context("coordinator native scalar overflow"))?;
         let vectors = self.native.iter().filter(|p| p.nvfp4)
             .map(|p| p.experts.checked_mul(128).context("coordinator native vector scratch overflow"))
             .collect::<Result<Vec<_>>>()?.into_iter().max().unwrap_or(0);
-        retained.checked_add(scratch.max(self.fp8.as_ref().map_or(0, |p| p.host_scratch)))
-            .and_then(|bytes| bytes.checked_add(native)).and_then(|bytes| bytes.checked_add(vectors))
+        self.fp8.as_ref().map_or(0, |p| p.host_scratch)
+            .checked_add(native).and_then(|bytes| bytes.checked_add(vectors))
             .context("coordinator host admission overflow")
     }
 
-    /// Source and index metadata carried into the published EXLR8 owners.
     pub fn retained_host_bytes(&self) -> Result<usize> {
-        let seals = self.pmul1x.as_ref().map_or(Some(0), |(plan,programs)|
-            plan.tables.len().checked_mul(programs.seal().len())).context("PMUL serving seal heap overflow")?;
-        self.exlr8.iter().try_fold(seals, |bytes, residency|
-            bytes.checked_add(residency.host_bytes()).context("EXLR8 retained host overflow"))
+        Ok(0)
     }
 
     pub fn transient_host_bytes(&self) -> Result<usize> {
@@ -248,7 +208,7 @@ impl CoordinatorExpertPlan {
     pub fn host_bytes(&self) -> Result<usize> {
         if let Some(set) = &self.fitq2 { return set.host_bytes(); }
         let scales = self.scales.host_peak()?;
-        self.exlr8_host_bytes()?.checked_add(self.validation.bytes())
+        self.native_host_bytes()?.checked_add(self.validation.bytes())
             .and_then(|bytes| bytes.checked_add(scales))
             .context("coordinator expert host admission overflow")
     }
@@ -295,7 +255,6 @@ impl CoordinatorExpertPlan {
     pub fn append_split(&self, builder: &mut Builder, catalog: Option<&OfficialV41Catalog>,
         rank: u32, base: u64, host: u64) -> Result<()> {
         ensure!(base.checked_add(self.layout.bytes() as u64).is_some_and(|end| host >= end), "expert host tail overlaps device planes");
-        if let Some((plan,_)) = &self.pmul1x { return plan.append(builder,rank,base); }
         if let Some(set) = &self.fitq2 { return set.append(builder, rank, base, host); }
         if let Some(set) = &self.qwen4moe {
             return set.sources.append_push(&set.arena, builder, rank, base);
@@ -304,14 +263,6 @@ impl CoordinatorExpertPlan {
         if let Some(plan) = &self.fp8 {
             return plan.append_tensors(builder, &catalog.fp8().context("FP8 expert headers absent")?.for_coordinator(),
                 rank, self.world, if self.world == 1 { 0 } else { self.gpu }, base);
-        }
-        if !self.exlr8.is_empty() {
-            for (index, residency) in self.exlr8.iter().enumerate() {
-                let range = self.layout.region(index)?;
-                builder.exlr8(catalog.snapshot(), residency, Destination {
-                    rank, offset: base + range.start as u64, bytes: range.len() as u64 })?;
-            }
-            return Ok(());
         }
         if !self.native.is_empty() {
             let mut scalar_offset = self.layout.bytes() as u64;

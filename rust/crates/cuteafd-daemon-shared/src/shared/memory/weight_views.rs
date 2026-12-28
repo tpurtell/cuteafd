@@ -2,7 +2,7 @@
 //! These aliases borrow the ready rank owner; none owns or frees device memory.
 use super::weight_arena::WeightView;
 use anyhow::{ensure, Result};
-use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, plan::exlr8::residency::Residency, V41Exl3Residency};
+use cuteafd_loader_placement::{formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing, V41Exl3Residency};
 
 pub struct RegionLayout {
     regions: Vec<(usize, usize)>,
@@ -115,22 +115,6 @@ impl RegionLayout {
     }
 }
 
-pub struct Exlr8Descriptors {
-    pub pointers: Vec<u64>,
-    pub bits: Vec<i32>,
-    pub compact: (Vec<i32>, Vec<i32>, usize),
-}
-impl Exlr8Descriptors {
-    pub fn relocate(residency: &Residency, base: u64) -> Result<Self> {
-        let (pointers, bits) = residency.descriptors(base)?;
-        Ok(Self {
-            pointers,
-            bits,
-            compact: residency.compact_descriptors()?,
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,7 +146,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn real_exl3_and_exlr8_descriptors_match_mount_at_same_base() -> Result<()> {
+    fn real_exl3_descriptors_match_mount_at_same_base() -> Result<()> {
         if let Some(snapshot) = std::env::var_os("CUTEAFD_PUSH_EXL3") {
             let catalog = cuteafd_loader::read_expert_catalog(std::path::Path::new(&snapshot))?;
             for world in [4, 6] {
@@ -187,25 +171,6 @@ mod tests {
                     for (index, buffer) in residency.buffers.iter().enumerate() {
                         assert_eq!(layout.regions[index].1, buffer.bytes.max(16));
                     }
-                }
-            }
-        }
-        if let Some(snapshot) = std::env::var_os("CUTEAFD_PUSH_EXLR8") {
-            for world in [4, 6] {
-                for rank in 0..world {
-                    let residency = Residency::plan(
-                        std::path::Path::new(&snapshot),
-                        "up1",
-                        3,
-                        world,
-                        rank,
-                        cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed,
-                    )?;
-                    let (mount_pointers, mount_bits) = residency.descriptors(0x10000000)?;
-                    let push = Exlr8Descriptors::relocate(&residency, 0x10000000)?;
-                    assert_eq!(push.pointers, mount_pointers);
-                    assert_eq!(push.bits, mount_bits);
-                    assert_eq!(push.compact, residency.compact_descriptors()?);
                 }
             }
         }

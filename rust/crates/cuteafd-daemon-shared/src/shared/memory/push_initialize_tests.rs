@@ -208,6 +208,7 @@ fn exl3_semantics_reject_nonfinite_and_upload_exact_descriptors() -> Result<()> 
         world: 1,
         rank: 0,
         codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
+        partial_residency: false, resident_bitset: None,
         ling_slice: None, intermediate_start: 0,
         experts: 1,
         intermediate: 128,
@@ -421,73 +422,6 @@ fn native_transform_failures_drain_or_quarantine_before_free() -> Result<()> {
             assert!(!library.is_quarantined_after_failed_drain());
             assert!(events.find('S').unwrap() < events.find('d').unwrap());
             assert_eq!(events.matches('d').count(), 2);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires an allocated CPU build slot and explicit NVMe fixture directory"]
-fn exlr8_relocated_and_compact_descriptors_match_mount() -> Result<()> {
-    use cuteafd_loader_placement::{plan::exlr8::residency::ExpertSet, plan::exlr8::residency::Residency};
-    let fixture = Fixture::build()?;
-    let library = fixture.load()?;
-    let device = Device {
-        library: &library,
-        id: 0,
-    };
-    for set in [ExpertSet::Routed, ExpertSet::Shared] {
-        let residency = Residency {
-            layer: 0,
-            world: 1,
-            rank: 0,
-            hidden: 256,
-            experts: 1,
-            units: 1,
-            set,
-            set_id: String::new(),
-            manifest: String::new(),
-            loads: vec![],
-            signs: [vec![1; 256], vec![255; 256]],
-            signs_offsets: [0, 256],
-            pointers_offset: 512,
-            bits_offset: 768,
-            compact_offsets: [1024, 1280],
-            resident_bytes: 1536,
-            payload_bytes: 0,
-            staging_bytes: 0,
-        };
-        let arena = delivered(device, &[1; 512], residency.resident_bytes)?;
-        let base = arena.region(0)?.ptr as u64;
-        let (pointers, bits) = residency.descriptors(base)?;
-        let ready = initialize(
-            arena,
-            &[Layer::Exlr8 {
-                region: 0,
-                residency: &residency,
-            }],
-            None,
-            0,
-        )?;
-        let mut actual = vec![0; residency.resident_bytes];
-        library.copy_d2h_quiescent(&mut actual, ready.region(0)?.buffer())?;
-        assert_eq!(
-            &actual[512..512 + pointers.len() * 8],
-            pointers
-                .into_iter()
-                .flat_map(u64::to_le_bytes)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(
-            &actual[768..768 + bits.len() * 4],
-            bits.into_iter()
-                .flat_map(i32::to_le_bytes)
-                .collect::<Vec<_>>()
-        );
-        if set == ExpertSet::Routed {
-            assert_eq!(&actual[1024..1028], 1i32.to_le_bytes());
-        } else {
-            assert!(actual[1024..].iter().all(|&v| v == 0));
         }
     }
     Ok(())

@@ -285,15 +285,50 @@ impl PreparedSparkLink {
         waves: usize, prefill: bool, registered_egress: bool, modes: SparkIntakeCandidates,
         reply: cuteafd_core::SparkReplyFormat, lifetime: super::planner::Lifetime)
         -> Result<Self, super::planner::Refusal> {
+        Self::endpoint_inner(prefix, gpu, endpoints, waves, prefill, registered_egress, false, modes, reply, lifetime)
+    }
+
+    /// Like [`Self::endpoint`], reserving per-row `u32` cold-route mask staging
+    /// padded to a 16-byte boundary before `wire` for links that may dispatch
+    /// masked decode waves (#1520 §5.4). Default [`Self::endpoint`] stays
+    /// unmasked and bit-identical.
+    #[allow(clippy::too_many_arguments)]
+    pub fn endpoint_with_masks(prefix: &str, gpu: u8, endpoints: SparkEndpointOwners,
+        waves: usize, prefill: bool, registered_egress: bool, modes: SparkIntakeCandidates,
+        reply: cuteafd_core::SparkReplyFormat, lifetime: super::planner::Lifetime)
+        -> Result<Self, super::planner::Refusal> {
+        Self::endpoint_inner(prefix, gpu, endpoints, waves, prefill, registered_egress, true, modes, reply, lifetime)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn endpoint_inner(prefix: &str, gpu: u8, endpoints: SparkEndpointOwners,
+        waves: usize, prefill: bool, registered_egress: bool, masked_routes: bool,
+        modes: SparkIntakeCandidates, reply: cuteafd_core::SparkReplyFormat,
+        lifetime: super::planner::Lifetime)
+        -> Result<Self, super::planner::Refusal> {
         use super::planner::Refusal;
         let endpoint = endpoints.endpoint;
         let geometry = endpoints.geometry;
         let rows = u64::from(endpoint.capacity);
         let request_row = endpoint.ingress.request_row_bytes(geometry.hidden as usize);
         let row_bytes = request_row as u64;
-        let staging = rows.checked_mul(u64::from(geometry.topk)).and_then(|bytes| bytes.checked_mul(8))
-            .and_then(|bytes| bytes.checked_add(rows.checked_mul(row_bytes)?))
-            .ok_or(Refusal::Overflow("Spark request staging"))?.max(256);
+        let staging = cuteafd_core::RouteStagingSize::compute(
+            rows,
+            u64::from(geometry.topk),
+            row_bytes,
+            masked_routes,
+        )
+        .map_err(|err| match err {
+            cuteafd_core::RouteStagingError::ArithmeticOverflow(_) => {
+                Refusal::Overflow("Spark request staging")
+            }
+            other @ (cuteafd_core::RouteStagingError::Zero(_)
+            | cuteafd_core::RouteStagingError::ProtocolOverflow(_)) => {
+                Refusal::InvalidFact(other.to_string())
+            }
+        })?
+        .bytes
+        .max(256);
         let egress = if registered_egress {
             Some(geometry.compact_wire_bytes_for(endpoint.capacity, request_row)
                 .ok_or_else(|| Refusal::InvalidFact("invalid Spark registered egress geometry".into()))?.0 as u64)
@@ -588,7 +623,7 @@ impl SparkWorkingSet {
 pub struct SparkAssignment {
     pub rank: u32,
     pub resident_bytes: u64,
-    pub slices: Vec<cuteafd_core::RoutedSparkSlice>,
+    pub slices: Vec<cuteafd_core::SparkSlice>,
     pub io: SparkIoBytes,
 }
 
@@ -603,39 +638,6 @@ pub enum SparkResidentLayout {
 }
 
 impl SparkAssignment {
-    /// Reconstruct the ABI v1 resident image and native source map on the
-    /// coordinator from the selected, authenticated routed catalog.
-    pub fn from_pmul1x(catalog: &crate::plan::exlr8::pmul1x::Pmul1xCatalog,
-        working: &SparkWorkingSet, world: usize, rank: usize,
-        endpoints: &[cuteafd_core::SparkEndpoint], rings: cuteafd_core::SparkRings,
-        programs: &cuteafd_ffi::pmul1x::RolePrograms) -> anyhow::Result<Self> {
-        use anyhow::ensure;
-        use crate::plan::exlr8::residency::pmul1x::PmulRankData;
-        use cuteafd_core::expert_geometry::Pmul1xSlice;
-        ensure!(programs.role() == cuteafd_ffi::pmul1x::Role::Spark, "PMUL1x assignment requires Spark programs");
-        ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world,
-            "PMUL1x Spark rank {rank} outside supported world {world}");
-        ensure!(working.spark_layers.is_empty() || working.spark_ranks == world,
-            "PMUL1x working set uses {} Spark ranks but assignment uses {world}", working.spark_ranks);
-        ensure!(working.spark_layers.windows(2).all(|pair| pair[0] < pair[1]),
-            "PMUL1x Spark assignment layers must be strictly ordered");
-        let mut slices = Vec::with_capacity(working.spark_layers.len());
-        let mut regions = Vec::with_capacity(working.spark_layers.len());
-        for &layer in &working.spark_layers {
-            let layout = PmulRankData::layout(layer, world, rank)?;
-            regions.push(layout.resident_bytes());
-            let slice = Pmul1xSlice::for_rank(catalog.identity(), programs.seal(), layer, world, rank)?;
-            slices.push(cuteafd_core::RoutedSparkSlice::Pmul1x(slice));
-        }
-        Ok(Self {
-            rank: u32::try_from(rank)?,
-            resident_bytes: crate::serving_capacity::WeightArenaLayout::spark_backing_bytes(
-                u64::try_from(crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?)?,
-            slices,
-            io: working.rank_endpoints_io(rank, cuteafd_core::ExpertGeometry::KIMI_K3, endpoints, rings)?,
-        })
-    }
-
     pub fn from_catalog(catalog: &crate::OfficialV41Catalog, working: &SparkWorkingSet,
         rank: usize, layout: SparkResidentLayout, endpoints: &[cuteafd_core::SparkEndpoint],
         rings: cuteafd_core::SparkRings) -> anyhow::Result<Self> {
@@ -752,7 +754,7 @@ impl SparkAssignment {
                 }
             };
             regions.extend(resident);
-            assignment.slices.push(slice.into());
+            assignment.slices.push(slice);
         }
         assignment.resident_bytes = u64::try_from(
             crate::serving_capacity::PackedWeightRegions::new(regions)?.bytes)?;
@@ -1333,8 +1335,8 @@ mod tests {
             match field {
                 0 => invalid.rank = 3,
                 1 => invalid.resident_bytes += 1,
-                2 => invalid.slices[0].legacy_mut().unwrap().projection_counts[0][1] += 1,
-                3 => invalid.slices[0].legacy_mut().unwrap().stored_width += 128,
+                2 => invalid.slices[0].projection_counts[0][1] += 1,
+                3 => invalid.slices[0].stored_width += 128,
                 4 => invalid.mapped_ring_bytes += 1,
                 5 => invalid.host_exchange_bytes += 1,
                 6 => invalid.row_indices_bytes += 1,

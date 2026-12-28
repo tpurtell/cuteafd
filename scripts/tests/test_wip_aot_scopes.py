@@ -641,7 +641,8 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
 
     # A core code whose dense programs the build was not asked for is refused by name.
     key = "CUTEAFD_WIP_FITQ_DENSE_CODES"
-    for family, title in (("hy4_flash", "Hy4-flash"), ("glm5_flash", "GLM 5.3 Flash")):
+    for family, title in (("hy4_flash", "Hy4-flash"), ("glm5_flash", "GLM 5.3 Flash"),
+                          ("nemochonk", "NemoChonk")):
         for code in ("fq0p5", "fq1p5", "fq1p75", "fq4", "fq4p5", "fq5", "fq5p5"):
             snap = _write_fitq2_snapshot(tmp_path / f"core-{family}-{code}", family=family, routed_codes=("fq2",), core_code=code)
             card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
@@ -873,7 +874,7 @@ def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) ->
         assert set(routed) <= set(kernels["a16_decode generic"][name]), code
 
 
-def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
+def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatch) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_nemochonk", SCRIPT)
 
     for variant, geom, even_worlds, bad_worlds in (
@@ -895,6 +896,22 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path) -> None:
         assert local["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
         assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
+
+        path = snap / "fitq_manifest.json"
+        manifest = json.loads(path.read_text())
+        dim, shared = (5632, 7168) if variant == "flash" else (3072, 4096)
+        for suffix, n in (("attention.wq", 8192 if variant == "flash" else 4096), ("shared_experts.w1", shared)):
+            name = f"mtp_layers.0.{suffix}.weight"
+            manifest["tensors"][name] = _fitq2_packed_record(name, "fq5", [n, dim], 6, "mtp", f"L6.in.mtp.k{dim}")
+            path.write_text(json.dumps(manifest))
+            with monkeypatch.context() as env:
+                env.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+                with pytest.raises(ValueError, match=f"NemoChonk core linear {name} .*fq5.*CUTEAFD_WIP_FITQ_DENSE_CODES"):
+                    wip.config_scopes({"MODEL_ID": str(snap)})
+                env.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq5")
+                assert wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}) == (fam0, local)
+            del manifest["tensors"][name]
+        path.write_text(json.dumps(manifest))
 
         for tp in even_worlds:
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(tp)})
@@ -1317,7 +1334,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         with pytest.raises(ValueError, match=pattern):
             wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
 
-    # 6. Forbidden overrides and MC conflict (EXPERT_CODEBOOK, CORE_VIEW != original, EXLR8_MANIFEST, cuteafd-mc.json).
+    # 6. Forbidden overrides and MC conflict (EXPERT_CODEBOOK, CORE_VIEW != original, cuteafd-mc.json).
     valid = _write_fitq2_snapshot(tmp_path / "valid-qwen", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
     with pytest.raises(ValueError, match="EXPERT_CODEBOOK override is not supported"):
         wip.config_scopes({"MODEL_ID": str(valid), "EXPERT_CODEBOOK": "fitq", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
@@ -1325,8 +1342,6 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         with pytest.raises(ValueError, match="no MC views"):
             wip.config_scopes({"MODEL_ID": str(valid), "CORE_VIEW": bad_view, "RTX_GPUS": "1", "SPARK_COUNT": "0"})
     assert wip.config_scopes({"MODEL_ID": str(valid), "CORE_VIEW": "original", "RTX_GPUS": "1", "SPARK_COUNT": "0"})[0] == "qwen4_moe"
-    with pytest.raises(ValueError, match="EXLR8_MANIFEST"):
-        wip.config_scopes({"MODEL_ID": str(valid), "EXLR8_MANIFEST": "v2", "RTX_GPUS": "1", "SPARK_COUNT": "0"})
     mc_conflict = _write_fitq2_snapshot(tmp_path / "mc-conflict", family="qwen4_moe", routed_codes=("fq2p5", "fq3p5"))
     (mc_conflict / "cuteafd-mc.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="cuteafd-mc.json"):
@@ -1503,12 +1518,23 @@ def test_muse_glimmer_wip_scopes_bf16_fitq2_vision_and_spark_refusal(tmp_path: P
     assert scopes_f["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
     assert wip.config_quant_format(json.loads((fitq_snap / "config.json").read_text())) == "fitq"
 
+    import pytest
+    path = fitq_snap / "fitq_manifest.json"
+    manifest = json.loads(path.read_text())
+    next(iter(manifest["tensors"].values()))["code"] = "fq4p5"
+    path.write_text(json.dumps(manifest))
+    with monkeypatch.context() as env:
+        env.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
+        with pytest.raises(ValueError, match="Muse-Glimmer core linear .*fq4p5.*CUTEAFD_WIP_FITQ_DENSE_CODES"):
+            wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "2"})
+        env.setenv("CUTEAFD_WIP_FITQ_DENSE_CODES", "fq4p5")
+        assert wip.config_scopes({"MODEL_ID": str(fitq_snap), "RTX_GPUS": "2"}) == (fam_f, scopes_f)
+
     # Bad container version or unknown required_features in fitq_manifest.json fails closed.
     bad_snap = tmp_path / "glimmer-fitq-bad"
     bad_snap.mkdir()
     (bad_snap / "config.json").write_text((fitq_snap / "config.json").read_text())
     (bad_snap / "fitq_manifest.json").write_text(json.dumps({"format": "FITQ", "version": 1, "meta": {}}))
-    import pytest
     with pytest.raises(ValueError, match="unsupported FITQ manifest container"):
         wip.config_scopes({"MODEL_ID": str(bad_snap), "RTX_GPUS": "1"})
     (bad_snap / "fitq_manifest.json").write_text(
@@ -1727,6 +1753,34 @@ def _ling33_fitq2_snapshot(
     }
     (root / "fitq_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return root
+
+
+def test_ling33_published_qualification_scopes_without_local_weights(monkeypatch) -> None:
+    release = _load_module("release_ling33_fitq", ROOT / "scripts/build/release-scope.py")
+    wip = release.scopes_module(ROOT)
+    monkeypatch.setattr(release, "scopes_module", lambda repo: wip)
+    monkeypatch.setattr(wip, "checkpoint_snapshot", lambda values: None)
+    registry = wip._load_fitq_aot_registry()
+    pins = {2: ("b905f8354be8aada1c3989eeaea73f4137f017ef", "M"),
+            4: ("1c0a68c9df5c4274242aeceb5a975e1be661dd67", "H")}
+    for bits, size, rtx, sparks in ((2, "min", 2, 0), (2, "max", 2, 2), (4, "min", 1, 4), (4, "max", 2, 4)):
+        entry = {"config": f"examples/configs/ling33-fitq2-{bits}bpw-{size}.config", "set": {}}
+        family, values, scopes = release.entry_scopes(ROOT, entry, {})
+        revision, slot = pins[bits]
+        assert values["MODEL_ID"] == f"wrldsuksgo2mars/Ling-3.3-flash-FITQ2-{bits}bpw"
+        assert values["MODEL_REVISION"] == revision
+        assert values["RTX_GPUS"] == str(rtx)
+        assert values["COORDINATOR_GPUS"] == ("0,1" if rtx == 2 else "0")
+        assert values["SPARK_COUNT"] == str(sparks)
+        assert values["EXPERT_BACKEND"] == ("spark" if sparks else "local")
+        assert family == "ling33"
+        assert scopes["CUTEAFD_WIP_LING33_AOT"] == scopes["CUTEAFD_WIP_VISION_ATTENTION_AOT"] == "ON"
+        tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[slot]]
+        packages = f"ling33_clamp10:exl3-k{tag}-fitq;ling33_unclamped:exl3-k{tag}-fitq"
+        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == packages
+        assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (packages if sparks else "")
+        assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (
+            f"ling33_clamp10:fitq={sparks};ling33_unclamped:fitq={sparks}" if sparks else "")
 
 
 def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_path: Path, monkeypatch) -> None:

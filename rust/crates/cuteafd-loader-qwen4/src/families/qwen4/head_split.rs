@@ -23,12 +23,17 @@ pub const MOE_LINK_BYTES: u64 = 2;
 
 /// One GPU's receive storage for the partials, one entry per allocation in their order: four fixed slots per
 /// prefill lane (layer parity x attention or MoE) at the wider link format, the slots' flags with one
-/// spare, and the abort word.
+/// spare, optional wait progress, and the abort word.
 pub fn exchange_requests(hidden: u64, rows: u64, lanes: u64) -> Option<Vec<u64>> {
-    let slots = lanes.checked_mul(4)?;
+    partial_requests(hidden, rows, lanes, cuteafd_loader_placement::serving_capacity::peer_wait_diagnostics())
+}
+
+fn partial_requests(hidden: u64, rows: u64, lanes: u64, diagnostics: bool) -> Option<Vec<u64>> {
+    let slots = usize::try_from(lanes.checked_mul(4)?).ok()?;
     let slot = rows.checked_mul(hidden)?.checked_mul(ATTENTION_LINK_BYTES.max(MOE_LINK_BYTES))?.max(256);
-    let mut requests = vec![slot; usize::try_from(slots).ok()?];
-    requests.extend([slots.checked_add(1)?.checked_mul(16)?.max(256), 256]);
+    let sizes = vec![usize::try_from(slot).ok()?; slots];
+    let mut requests = cuteafd_loader_placement::serving_capacity::peer_storage::peer_exchange_requests(&sizes, diagnostics).ok()?;
+    requests.push(256); // Abort publisher.
     Some(requests)
 }
 
@@ -206,12 +211,19 @@ mod tests {
             assert_eq!(record(&cfg, format), format.record_bytes(2, 256), "whole {format} records keep their size");
         }
         assert!(half.tp2_half().unwrap_err().to_string().contains("two KV heads"));
-        // Four slots of FP32 rows, five flags, an abort word.
-        let expected = |lanes: usize, rows: u64, flags| [vec![rows * 2560 * 4; 4 * lanes], vec![flags, 256]].concat();
-        assert_eq!(exchange_requests(2560, 4096, 1).unwrap(), expected(1, 4096, 256));
-        assert_eq!(exchange_requests(2560, 2048, 4).unwrap(), expected(4, 2048, 17 * 16));
         let moe = Qwen4Config { architecture: Qwen4Architecture::Moe, ..cfg };
         assert!(moe.tp2_half().unwrap_err().to_string().contains("Flash Next only"));
+    }
+
+    #[test]
+    fn partial_exchange_charges_progress_between_control_and_abort() {
+        for (lanes, rows, control, progress) in [(1, 4096, 256, 256), (3, 2752, 256, 13 * 48), (4, 2048, 17 * 16, 17 * 48)] {
+            let mut expected = vec![rows * 2560 * 4; 4 * lanes as usize];
+            expected.extend([control, 256]);
+            assert_eq!(partial_requests(2560, rows, lanes, false).unwrap(), expected);
+            expected.insert(expected.len() - 1, progress);
+            assert_eq!(partial_requests(2560, rows, lanes, true).unwrap(), expected);
+        }
     }
 
     #[test]

@@ -154,6 +154,28 @@ impl<'a> ExpertProtocolV2RequestView<'a> {
         self.header.flags & super::EXPERT_PROTOCOL_V2_FLAG_PARTIAL_REFERENCE != 0
     }
 
+    /// Masked per-row cold routes (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`).
+    pub fn masked_routes(&self) -> bool {
+        super::masked_routes_enabled(self.header.flags)
+    }
+
+    /// Row `index`'s cold-route bitmask (byte +36; 0 without the flag).
+    pub fn row_route_mask(&self, index: usize) -> Result<u32> {
+        if self.stream_data_enabled() {
+            bail!("ExpertProtocolV2 stream data frame has no row descriptors");
+        }
+        if index >= self.header.row_count as usize {
+            bail!(
+                "ExpertProtocolV2 request row index {index} exceeds row count {}",
+                self.header.row_count
+            );
+        }
+        let offset = index
+            .checked_mul(super::EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN)
+            .context("row route mask offset overflow")?;
+        super::decode_row_route_mask(self.row_descriptor_bytes, offset)
+    }
+
     /// Row `index`'s partial-reply region (0 BF16, 1 wide, 2 other compressed; 0 without the flag).
     pub fn row_region(&self, index: usize) -> Result<u16> {
         let offset = index.checked_mul(super::EXPERT_PROTOCOL_V2_ROW_DESCRIPTOR_LEN)
@@ -373,6 +395,7 @@ impl<'a> ExpertProtocolV2RequestView<'a> {
         } else {
             None
         };
+        let masked = self.masked_routes();
         let mut used = [false; 3];
         for row_index in 0..descriptor_rows {
             let row = self.row(row_index)?;
@@ -385,6 +408,8 @@ impl<'a> ExpertProtocolV2RequestView<'a> {
             } else if region != 0 {
                 bail!("ExpertProtocolV2 request without partial replies carries partial region data");
             }
+            let mask = self.row_route_mask(row_index)?;
+            super::validate_row_route_mask(row_index, row.route_count, masked, mask)?;
             let end =
                 row.route_offset
                     .checked_add(row.route_count)

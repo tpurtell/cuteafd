@@ -4,7 +4,7 @@
 //! The memory planner and the engine both open [`Launch`], so they refuse the same launches and
 //! price the exact same buffers and programs.
 use super::{
-    cache::{KdaState, StateLayout},
+    cache::{KdaState, MlaOwners, StateLayout},
     catalog::{Catalog, Format},
     dense::{DenseCore, DensePrecision},
     programs::{lists, Purpose, StepPrograms, Twins, LIVE},
@@ -70,6 +70,8 @@ pub struct LaunchRequest<'a> {
     pub sms: &'a [u32],
     /// Sparks sharing offboarded routed experts (`0` for 2x RTX 2bpw, or `1`, `2`, `4`).
     pub sparks: usize,
+    /// Whether the launch has a drafter.
+    pub drafts: bool,
     pub decode_rows: usize,
     pub prefill_rows: usize,
     pub waves: usize,
@@ -87,6 +89,7 @@ impl LaunchRequest<'_> {
         StepShape {
             gpus: self.sms.len(),
             gpu: 0,
+            owners: MlaOwners::of(self.sms.len(), self.sparks, self.drafts),
             decode_rows: self.decode_rows,
             prefill_rows: self.prefill_rows,
             waves: self.waves,
@@ -357,6 +360,7 @@ impl Launch {
         StateLayout::new(
             &self.catalog.cfg,
             self.shape.gpus,
+            self.shape.owners,
             gpu,
             self.kv_cache,
             self.kda_state,

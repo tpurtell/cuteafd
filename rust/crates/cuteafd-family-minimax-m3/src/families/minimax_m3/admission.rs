@@ -358,7 +358,7 @@ mod tests {
         crate::shared::placement::SparkAdmission::plan_view(&view, ExpertGeometry::MINIMAX_M3,
             Some(&catalog), &cuteafd_loader_placement::placement::SparkWorkingSet {
                 rtx_layers: vec![], spark_layers: (3..cfg.layers).collect(), spark_ranks: 4, prefill_lanes: 1 },
-            4, model, None)?;
+            4, model)?;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
         fixture.configure_memory(&library, 0, 96usize << 30)?;

@@ -61,6 +61,7 @@ impl Fp8Call {
             topk,
             wire_row_bytes: hidden + hidden / 32,
             sources: [self.route_ids, self.route_weights, self.input],
+            cold_masks: None,
             origins,
         };
         let build: BuildRequest = Box::new(move |routes, wire| {

@@ -32,32 +32,6 @@ const GIB: u64 = 1 << 30;
 /// the K2/K3 tier set, TP6 width 512.
 pub const PACKAGE: &str = "kimik3:exl3-k23";
 
-/// The external MC core view is independent of the routed projection codec.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RoutedWeights {
-    Exl3(cuteafd_loader_io::Exl3Codebook),
-    Pmul1xF16K1p5,
-}
-
-impl RoutedWeights {
-    pub fn from_checkpoint(checkpoint: &Checkpoint) -> Result<Option<Self>> {
-        use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
-        if checkpoint.view.as_ref().and_then(|view| view.hybrid_codec()) == Some(Exlr8Codec::Pmul1xF16K1p5) {
-            return Ok(Some(Self::Pmul1xF16K1p5));
-        }
-        Ok(classify_routed_codebook(checkpoint)?.map(Self::Exl3))
-    }
-}
-
-/// Validate the native source and Spark reply contract before admitting a runtime role.
-pub fn pmul_source(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, replies: cuteafd_core::spark_reply::SparkReplyFormats)
-    -> Result<&cuteafd_loader_placement::plan::exlr8::pmul1x::Pmul1xCatalog> {
-    ensure!(!replies.can_compress(), "Kimi PMUL1x supports compact BF16 Spark replies");
-    view.pmul1x_catalog()
-}
-
-pub const PMUL_FORMAT: &str = "exlr8-v4/k1p5/pmul1x-f16";
-
 /// Coordinator streams live at the load peak, per GPU: the retained exchange
 /// stream (`startup.rs:292`) and lane compute stream (`startup.rs:304`), the
 /// shared push copy set (`shared/memory/push_consumer.rs:99`, `COPY_STREAMS`),
@@ -88,7 +62,7 @@ pub(super) struct Model {
     complete: bool,
     /// Routed formats observed (`exl3-k2`, ...).
     expert_formats: Vec<String>,
-    routed: Option<RoutedWeights>,
+    routed: Option<cuteafd_loader_io::Exl3Codebook>,
     /// Coordinator text bytes by TP2 residency (embedding, head and MLA excluded).
     coordinator: Residency,
     /// One canonical latent/router frontend, alternating by routed ordinal.
@@ -121,7 +95,6 @@ fn text(name: &str) -> Option<&str> { name.strip_prefix(TEXT) }
 impl Model {
     fn open(checkpoint: &Checkpoint) -> Result<Self> {
         let cfg = KimiK3Config::from_hf(&checkpoint.config)?;
-        let native_exlr8_v4 = checkpoint.is_native_exlr8_v4();
         let has_vision_tensors = checkpoint
             .tensor_names()
             .any(|name| name.starts_with("vision_tower.") || name.starts_with("mm_projector."));
@@ -189,18 +162,16 @@ impl Model {
                 add(format!("{m}.routed_expert_down_proj.weight"), vec![cfg.latent, h], DType::Bf16);
                 add(format!("{m}.routed_expert_up_proj.weight"), vec![h, cfg.latent], DType::Bf16);
                 add(format!("{m}.routed_expert_norm.weight"), vec![cfg.latent], DType::Bf16);
-                if !native_exlr8_v4 {
-                    let shared = cfg.moe_intermediate * cfg.shared_experts;
-                    for (proj, n, k) in [("gate", shared, h), ("up", shared, h), ("down", h, shared)] {
-                        add(format!("{m}.shared_experts.{proj}_proj.weight"), vec![n, k], DType::Bf16);
-                    }
+                let shared = cfg.moe_intermediate * cfg.shared_experts;
+                for (proj, n, k) in [("gate", shared, h), ("up", shared, h), ("down", h, shared)] {
+                    add(format!("{m}.shared_experts.{proj}_proj.weight"), vec![n, k], DType::Bf16);
                 }
             }
         }
         let spec = spec(&cfg, checkpoint);
         let mla = vec![Residency::default(); cfg.layers];
         let mut model = Self { vision_shapes, has_vision_tensors, cfg, spec, tensors, bytes: BTreeMap::new(), complete: true, expert_formats: Vec::new(),
-            routed: RoutedWeights::from_checkpoint(checkpoint)?,
+            routed: classify_routed_codebook(checkpoint)?,
             coordinator: Residency::default(), frontends: [0; 2], mla,
             core: crate::families::kimi_k3::core::CoreInventory::default() };
         // A missing projection can make a whole runtime group look mixed.
@@ -232,7 +203,6 @@ impl Model {
             if let Some(role) = KIMI_K3.classify(&model.spec, &tensor.meta.name) {
                 *model.bytes.entry(role.component).or_default() += tensor.meta.byte_length;
                 if model.core.projections.contains_key(format::split_stem(&tensor.meta.name).0) { continue; }
-                if native_exlr8_v4 && role.component == Component::SharedExpert { continue; }
                 if let Some((layer, rest)) = text(&tensor.meta.name).and_then(|r| indexed(r, "layers."))
                     .filter(|_| role.component != Component::RoutedExpert) {
                     let stem = format::split_stem(&tensor.meta.name).0;
@@ -266,14 +236,6 @@ impl Model {
                 model.frontends[ordinal % 2] += replicated;
             }
         }
-        if native_exlr8_v4 {
-            let shared_tp1 = cuteafd_loader_placement::plan::exlr8::v4::SharedPmulK2Layout::for_rank(0, 1)?;
-            let moe_layers = model.cfg.dense.iter().filter(|dense| !**dense).count() as u64;
-            let split_per_layer = (shared_tp1.packed_bytes() + shared_tp1.channel_scale_bytes()) as u64 * 3;
-            let replicated_per_layer = shared_tp1.block_scale_bytes() as u64 * 3 + shared_tp1.sign_bytes() as u64 * 2;
-            model.coordinator.split += split_per_layer * moe_layers;
-            model.coordinator.replicated += replicated_per_layer * moe_layers;
-        }
         let mut formats = std::collections::BTreeSet::new();
         for tensor in &checkpoint.tensors {
             if let Some(bits) = tensor.meta.name.strip_suffix(".trellis")
@@ -281,9 +243,6 @@ impl Model {
                 .and(tensor.meta.shape.get(2)).map(|packed| packed / 16) {
                 formats.insert(format!("exl3-k{bits}"));
             }
-        }
-        if model.routed == Some(RoutedWeights::Pmul1xF16K1p5) {
-            formats.insert(PMUL_FORMAT.into());
         }
         model.expert_formats = formats.into_iter().collect();
         Ok(model)
@@ -307,11 +266,8 @@ pub fn classify_routed_codebook(checkpoint: &Checkpoint) -> Result<Option<cuteaf
 }
 
 pub fn routed_exl3_codebook(checkpoint: &Checkpoint) -> Result<cuteafd_loader_io::formats::exl3_storage::Exl3Codebook> {
-    match RoutedWeights::from_checkpoint(checkpoint)? {
-        Some(RoutedWeights::Exl3(codebook)) => Ok(codebook),
-        Some(RoutedWeights::Pmul1xF16K1p5) => anyhow::bail!("selected routed experts are PMUL1x-F16 K1.5"),
-        None => anyhow::bail!("Kimi K3 checkpoint has no routed EXL3 expert projections"),
-    }
+    classify_routed_codebook(checkpoint)?
+        .ok_or_else(|| anyhow::anyhow!("Kimi K3 checkpoint has no routed EXL3 expert projections"))
 }
 
 fn spec(cfg: &KimiK3Config, checkpoint: &Checkpoint) -> ModelSpec {
@@ -423,9 +379,6 @@ impl Family for KimiK3 {
         if rest.starts_with("output_attn_res_") { return Some(TensorRole::new(Component::ResidualMix)); }
         let (layer, rest) = indexed(rest, "layers.")?;
         if layer >= spec.layers.len() { return None; }
-        if rest.starts_with("block_sparse_moe.experts.exlr8.") {
-            return Some(TensorRole::layer(Component::RoutedExpert, layer));
-        }
         if let Some(expert) = rest.strip_prefix("block_sparse_moe.experts.")
             .and_then(|r| r.split_once('.')).and_then(|(e, _)| e.parse().ok()) {
             return Some(TensorRole::expert(Component::RoutedExpert, layer, expert));
@@ -451,19 +404,8 @@ impl Family for KimiK3 {
             _ => None,
         }
     }
-    fn pmul_uses_push(&self, snapshot: &std::path::Path) -> anyhow::Result<bool> {
-        crate::families::kimi_k3::pmul::uses_push(snapshot)
-    }
-
-
     fn matches_expert_catalog_config(&self, config: &serde_json::Value) -> bool {
         kimi_catalog_config(config)
-    }
-    fn read_hybrid_expert_catalog(
-        &self,
-        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
-    ) -> Option<anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog>> {
-        Some(read_kimi_pmul_catalog(view))
     }
     fn read_expert_catalog(
         &self,
@@ -535,7 +477,7 @@ impl FamilyModel for Model {
         }
         if role.component == Component::RoutedExpert && matches!(operand.exl3_routed(), Some((2, _))) {
             let (_, codebook) = operand.exl3_routed().unwrap();
-            if self.routed != Some(RoutedWeights::Exl3(codebook)) {
+            if self.routed != Some(codebook) {
                 return Err(format!("{stem}: Kimi routed EXL3 codebook {} conflicts with selected {:?}",
                     codebook.marker(), self.routed));
             }
@@ -563,7 +505,7 @@ impl FamilyModel for Model {
     }
     fn experts(&self, operand: &QuantOperand) -> Option<ExpertContract> {
         operand.exl3_routed()
-            .filter(|&(bits, codebook)| bits == 2 && self.routed == Some(RoutedWeights::Exl3(codebook)))
+            .filter(|&(bits, codebook)| bits == 2 && self.routed == Some(codebook))
             .map(|(_, codebook)| {
                 let package = format!("{PACKAGE}{}", codebook.package_suffix());
                 ExpertContract {
@@ -600,32 +542,12 @@ fn kimi_expert_shape(config: &serde_json::Value) -> anyhow::Result<cuteafd_loade
     })
 }
 
-pub fn read_kimi_pmul_catalog(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView) -> anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog> {
-    let shape = kimi_expert_shape(&view.config()?)?;
-    view.pmul1x_catalog()?;
-    let format = if view.is_native_exlr8_v4() {
-        cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8V4
-    } else {
-        cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::HfIndexed
-    };
-    Ok(cuteafd_loader_placement::OfficialV41Catalog::from_selected_pmul(view, format, shape))
-}
-
 fn read_kimi_expert_catalog(
     snapshot: &std::path::Path,
     config: &serde_json::Value,
     checkpoint: Option<&Checkpoint>,
 ) -> anyhow::Result<cuteafd_loader_placement::OfficialV41Catalog> {
     use anyhow::ensure;
-    let selected;
-    let view = match checkpoint.and_then(|cp| cp.view.as_ref()) {
-        Some(view) => view,
-        None => {
-            selected = cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(snapshot, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
-            &selected
-        }
-    };
-    if view.hybrid_codec().is_some() { return read_kimi_pmul_catalog(view); }
     let shape = kimi_expert_shape(config)?;
     ensure!(config["quantization_config"]["quant_method"] == "exl3",
         "Kimi Spark experts require the checkpoint's native EXL3 K2/K3 format");

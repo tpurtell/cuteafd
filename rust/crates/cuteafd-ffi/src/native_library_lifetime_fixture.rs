@@ -1069,7 +1069,7 @@ mod device_free_tests {
             "cuteafd_sum_tp2_routes_async", "cuteafd_v41_sparse_attention_batch",
             "cuteafd_v41_sparse_attention_batch_aot", "cuteafd_v41_sparse_attention_batch_validate",
             "cuteafd_v41_sparse_attention_bounded", "cuteafd_v41_sparse_attention_heads32_batch_aot",
-            "cuteafd_vocabulary_head_launch_tensor_invariant", "cuteafd_vocabulary_head_launch_tensor_op",
+            "cuteafd_vocabulary_head_launch_tensor_invariant",
             "cuteafd_l2_prefetch",
         ] {
             assert!(unsafe { library.lib.get::<unsafe extern "C" fn()>(name.as_bytes()) }.is_err(), "{name}");

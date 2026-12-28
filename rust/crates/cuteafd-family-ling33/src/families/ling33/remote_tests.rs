@@ -219,10 +219,10 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
         assert!(4000 * wire_row >= IN_PLACE_MIN_BYTES, "packed [2000, 2000] unit must exceed 1 MiB");
 
         let shapes = (0..gpus)
-            .map(|gpu| StepShape { gpus, gpu, decode_rows: DECODE, prefill_rows: PREFILL_ROWS, waves: WAVES, context: LARGE_CONTEXT, sequences: SLOTS })
+            .map(|gpu| StepShape { gpus, gpu, owners: MlaOwners::ByTurns, decode_rows: DECODE, prefill_rows: PREFILL_ROWS, waves: WAVES, context: LARGE_CONTEXT, sequences: SLOTS })
             .collect::<Vec<_>>();
         let states = (0..gpus)
-            .map(|gpu| StateLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, MARKS, DECODE))
+            .map(|gpu| StateLayout::new(&cfg, gpus, MlaOwners::ByTurns, gpu, MlaKvLayout::Fp8, KdaState::F32, SLOTS, MARKS, DECODE))
             .collect::<Result<Vec<_>>>()?;
         let mut manifest = dense_programs_of(&cfg, true);
         let entries = manifest["programs"].as_array_mut().context("programs")?;
@@ -249,7 +249,7 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
 
         let devices = (0..gpus).map(|gpu| Device { library: &library, id: gpu as i32 }).collect::<Vec<_>>();
         let programs = devices[0].run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
-        let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus)).collect::<Vec<_>>();
+        let planned = (0..gpus).map(|gpu| dense_plan(&package, gpu, gpus, MlaOwners::ByTurns)).collect::<Vec<_>>();
         let arenas = planned.iter().zip(&devices).map(|(p, &dev)| DeviceWeightArena::new(dev, p.arena.clone(), TEST_ARENA)).collect::<Result<Vec<_>>>()?;
         let precision = DensePrecision { prefill: Policy::Exact, decode: Policy::Exact };
         let dense = planned.iter().zip(&shapes).map(|(p, shape)| dense_card(&manifest, p, shape, precision)).collect::<Result<Vec<_>>>()?;
@@ -259,7 +259,7 @@ fn prefill_uses_gpu_direct_send_from_decode_stays_staged_and_matches_packed_orig
             let card = planned[gpu].card(&package);
             let weights = Weights::load(devices[gpu], &card, &arenas[gpu], mount_host_bytes(&card)?)?;
             parts.push(Part { device: devices[gpu], weights, card: &dense[gpu], step: shapes[gpu].layout(&cfg)?,
-                cache: CacheLayout::new(&cfg, gpus, gpu, MlaKvLayout::Fp8, LARGE_PAGES, SLOTS)?, states: st });
+                cache: CacheLayout::new(&cfg, gpus, MlaOwners::ByTurns, gpu, MlaKvLayout::Fp8, LARGE_PAGES, SLOTS)?, states: st });
         }
         let plan = Plan { precision, programs: &step_programs_meta,
             kda_state: KdaState::F32, decode_rows: DECODE, prefill_rows: PREFILL_ROWS, logit_rows: DECODE, context: LARGE_CONTEXT };

@@ -133,7 +133,7 @@ pub fn fills(catalog: &Catalog, view: &CheckpointView, card: &DenseCard, gpu: us
             let element = match &found.stored {
                 Stored::Exact(dtype) => if *dtype == cuteafd_core::DType::F32 { 4 } else { 2 },
                 Stored::Int8Row | Stored::Decoded { .. } => { out.push(Fill::Rows { tensor }); at = extent.bytes(); continue; }
-                Stored::Fitq { .. } => bail!("{tensor} is encoded and has no region of its own"),
+                Stored::Fitq { .. } | Stored::Fp8 => bail!("{tensor} is encoded and has no region of its own"),
             };
             let (height, stride) = match found.shape[..] { [n, k] => (n, k * element), _ => (1, found.shape.iter().product::<usize>() * element) };
             let split = core_split(tensor.strip_suffix(".weight").unwrap_or(&tensor), AttentionPlacement::Context);

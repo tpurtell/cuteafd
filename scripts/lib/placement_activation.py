@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 def candidate(args, fingerprints, head):
-    """Rebind reviewed production declarations and compare every assembled byte, including PMUL."""
+    """Rebind reviewed production declarations and compare every assembled byte."""
     # The plan anchors the discovery and offline directories. Refuse symlinks
     # anywhere in this path, just as the offline store does for its roots.
     plan = Path(args.placement_plan).absolute()
@@ -47,15 +47,12 @@ def candidate(args, fingerprints, head):
     selected, groups = offline["bind"](declared, False)
     if offline["bind"](declared, False, trees=sources.snapshot(ROOT, commit=head)) != (selected, groups):
         raise ValueError("working placement inputs differ from the landed tree")
-    packets = (Path(args.pmul_root), Path(args.pmul_worker))
-    if not selected.pmul_aot_inputs or selected.pmul_aot_inputs != selection.pmul(*packets):
-        raise ValueError("both pinned PMUL packets and the worker union are required")
     source = plan.parent / "placement-offline"
     snapshot = store.read(source, selected, groups, args.receipt_xxh128)
     if snapshot.receipt_bytes > store.BUDGET:
         raise ValueError("placement receipt budget exceeded")
     fragments, _ = store._load_groups(source, groups)
-    files, empty = assembly.assemble(selected, fragments, packets, ROOT)
+    files, empty = assembly.assemble(selected, fragments, ROOT)
     header = switch.read(snapshot.directory / "SET.json", args.receipt_xxh128)
     if files != snapshot.files or sorted(set(empty)) != header["empty"]:
         raise ValueError("staged planner views differ from independent assembly")
@@ -65,7 +62,7 @@ def candidate(args, fingerprints, head):
                         plan=hexdigest(args.plan_xxh128), discovery=hexdigest(args.discovery_sha256, 64),
                         selection=selected.selection_xxh128,
                         toolchain=toolchain.host_identity(ROOT, locked, "development"),
-                        pmul=selected.pmul_aot_inputs, fingerprints=fingerprints)
+                        fingerprints=fingerprints)
 
 
 def remote(host, command, payload=None):

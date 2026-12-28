@@ -1099,31 +1099,9 @@ mod tests {
         let by_name: BTreeMap<&str, &serde_json::Value> = entries.iter()
             .map(|p| (p["name"].as_str().expect("program name"), p)).collect();
         assert_eq!(by_name.len(), entries.len(), "duplicate names in published PROGRAMS.json");
-        // Optional PMUL packages own the literal `kimi_` namespace: 6 routed K1.5 coordinator
-        // exports (`kimi_pmul1x_k1p5`) and 24 shared K2 coordinator exports (`kimi_pmul1x_k2_shared`).
-        use cuteafd_ffi::pmul1x::{Role, RolePrograms};
-        let pmul_k1p5_names: BTreeSet<String> = if entries.iter().any(|p| p["family"] == "kimi_pmul1x_k1p5") {
-            RolePrograms::from_manifest(&manifest, Role::Rtx)?.names().collect()
-        } else {
-            BTreeSet::new()
-        };
-        let pmul_k2_names: BTreeSet<String> = if entries.iter().any(|p| p["family"] == "kimi_pmul1x_k2_shared") {
-            for tp in [1usize, 2] {
-                assert_eq!(
-                    cuteafd_ffi::pmul_k2::check_manifest(&manifest, tp)?,
-                    cuteafd_ffi::pmul_k2::ManifestStatus::Complete
-                );
-            }
-            cuteafd_ffi::pmul_k2::inventory().into_iter().map(|s| s.name()).collect()
-        } else {
-            BTreeSet::new()
-        };
-        for (&name, program) in &by_name {
-            let is_k1p5 = pmul_k1p5_names.contains(name);
-            let is_k2 = pmul_k2_names.contains(name);
-            assert_eq!(name.starts_with("kimi_"), is_k1p5 || is_k2, "unexpected Kimi program name {name}");
-            assert_eq!(program["family"] == "kimi_pmul1x_k1p5", is_k1p5, "wrong PMUL K1.5 family for {name}");
-            assert_eq!(program["family"] == "kimi_pmul1x_k2_shared", is_k2, "wrong PMUL K2 family for {name}");
+
+        for name in by_name.keys() {
+            assert!(!name.starts_with("kimi_"), "unexpected Kimi program name {name}");
         }
 
         let kimi_split: Vec<&str> = entries.iter()

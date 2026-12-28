@@ -524,7 +524,7 @@ impl Opened {
                 let prefill = args.resolved_prefill_for(self.cfg.architecture)?;
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, geometry, Some(catalog),
                     &working, peers.len(), super::admission::moe_exl3_spark_model(&backend.exports(), rows, prefill.waves,
-                        decode_rows)?, None)?;
+                        decode_rows)?)?;
                 let admission = if !remote.is_empty() {
                     let spark = admitted.exl3_spark.as_ref()
                         .context("Qwen4 MoE MC EXL3 Spark admission requires solver-priced Spark owners")?;
@@ -551,7 +551,7 @@ impl Opened {
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4,
                     Some(catalog), &working, peers.len(), super::admission::spark_model(backend,
                         args.prefill_wave_rows(), args.resolved_prefill()?.waves,
-                        decode_rows, self.spark_bf16())?, None)?;
+                        decode_rows, self.spark_bf16())?)?;
                 if let Some(sessions) = engram_plan.as_ref().and_then(|p| p.engram_sessions.as_deref()) {
                     ensure!(sessions.len() == peers.len(), "Qwen4 probed Spark session count ({}) differs \
                         from peer count ({})", sessions.len(), peers.len());
@@ -1226,7 +1226,7 @@ mod tests {
                 let experts = Exl3Experts::read(&catalog, Some(&manifest), 40, 1, 2752, request)?
                     .with_sparks(&catalog, Some(&manifest), 2, 2752, 3, 64, MountMode::PushGroup, request)?;
                 let admission = crate::shared::placement::SparkAdmission::plan_view(&view, cuteafd_core::ExpertGeometry::QWEN4_MOE,
-                    Some(&catalog), &working, 2, model.clone(), None)?;
+                    Some(&catalog), &working, 2, model.clone())?;
                 let unsealed = serde_json::to_string(admission.selection_for_test())?;
                 let bound = bind_qwen4_moe_exl3_spark_admission(admission, &catalog,
                     &admitted_spark_ranks(&experts, &spark_layers)?, &spark_layers)?;
@@ -1244,7 +1244,7 @@ mod tests {
     #[test]
     fn qwen4_moe_exl3_spark_admission_reconciles_with_solver_and_live_ostrich_receipt() -> Result<()> {
         use cuteafd_core::expert_geometry::{
-            ExpertGeometry, ModelAdmissionResponse, RoutedSparkSlice, RuntimeSample, SparkRuntimeDetail,
+            ExpertGeometry, ModelAdmissionResponse, RuntimeSample, SparkRuntimeDetail,
             SparkRuntimeInventory, SparkSlice,
         };
         use cuteafd_loader::plan::testing;
@@ -1279,7 +1279,6 @@ mod tests {
                 &working,
                 2,
                 model.clone(),
-                None,
             )
         };
         let admitted_ranks = admitted_spark_ranks(&experts, &spark_layers)?;
@@ -1320,16 +1319,14 @@ mod tests {
                     rank,
                     resident_bytes,
                     slices: (0..40u32)
-                        .map(|layer| {
-                            RoutedSparkSlice::Legacy(SparkSlice {
-                                unit_map: None,
-                                layer,
-                                first: rank * 256,
-                                width: 256,
-                                stored_width: 256,
-                                tiers: vec![4, 5],
-                                projection_counts: vec![[256, 256, 256], [0, 0, 0]],
-                            })
+                        .map(|layer| SparkSlice {
+                            unit_map: None,
+                            layer,
+                            first: rank * 256,
+                            width: 256,
+                            stored_width: 256,
+                            tiers: vec![4, 5],
+                            projection_counts: vec![[256, 256, 256], [0, 0, 0]],
                         })
                         .collect(),
                     mapped_ring_bytes: LIVE_MAPPED_RINGS,

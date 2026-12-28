@@ -17,7 +17,7 @@ use cuteafd_loader_plan::plan::layout::{
     planner_host_memory, requested_prefill_waves, resolve_prefill, unsupported_prefill,
     HostMemorySample, LayoutOptions,
 };
-use cuteafd_loader_plan::plan::{ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger};
+use cuteafd_loader_plan::plan::{encoder::{EncoderKind, EncoderPlacement}, ExpertPlacement, PlanInput, PlanReport, SolvedPhaseLedger};
 use std::sync::Arc;
 
 const GIB: f64 = (1u64 << 30) as f64;
@@ -26,12 +26,14 @@ fn empty(note: String) -> MemoryLayout {
     MemoryLayout { devices: Vec::new(), pool_tokens: 0, waste: Vec::new(), notes: vec![note] }
 }
 
-/// The official checkpoint ran with exactly these settings, pushed and mounted, on 28 December 2026 (commit `92757ea73c`,
-/// before the server had a drafter: docs/models/ling33.md). Every other launch of it is untested.
-fn untested(format: Format, inputs: &Ling33Inputs, held: usize, pool: u64, graphs: bool) -> Option<String> {
-    let ran = (inputs.shape.gpus, inputs.sparks, held, pool, inputs.shape.sequences) == (2, 4, 20, 1 << 20, 4)
-        && (inputs.kv_cache, inputs.kda_state) == (cuteafd_core::MlaKvLayout::Fp8, KdaState::F32)
-        && inputs.draft.is_none() && inputs.vision.is_none() && inputs.mark_slots == 0 && !graphs;
+/// The official checkpoint has run in one layout, 2 RTX + 4 Sparks with `fp8` records: with 17, 19 and 20 expert layers on the cards, up
+/// to 16 sequences, with and without the drafter, and with the image tower on a Spark (28 December 2026, docs/models/ling33.md). What lies
+/// between those runs counts as run, and everything else is untested.
+fn untested(format: Format, inputs: &Ling33Inputs, held: usize, encoder: Option<&EncoderPlacement>, graphs: bool) -> Option<String> {
+    let fp8 = cuteafd_core::MlaKvLayout::Fp8;
+    let ran = (inputs.shape.gpus, inputs.sparks) == (2, 4) && (17..=20).contains(&held) && inputs.shape.sequences <= 16
+        && (inputs.kv_cache, inputs.kda_state) == (fp8, KdaState::F32) && inputs.draft.as_ref().is_none_or(|draft| draft.drafter.kv_cache == fp8)
+        && !encoder.is_some_and(|tower| matches!(tower.kind, EncoderKind::Rtx { .. })) && !graphs;
     (format == Format::Fp8 && !ran).then(|| {
         format!("Ling-3.3-flash: the official FP8 checkpoint is untested on {} RTX and {} Spark(s) with these settings", inputs.shape.gpus, inputs.sparks)
     })
@@ -101,7 +103,7 @@ fn with_sparks(
         LING33.check_attention(report.requested_attention, gpus, gpus == 2 && options.head_split)?;
     ensure!(
         gpus == 1 || report.attention_placement == LING33.attention,
-        "Ling-3.3-flash on two cards alternates whole MLA layers (ATTENTION_PLACEMENT=layers); \
+        "Ling-3.3-flash on two cards keeps every MLA layer whole on one card (ATTENTION_PLACEMENT=layers); \
          it has no programs for {}",
         report.attention_placement
     );
@@ -126,6 +128,7 @@ fn with_sparks(
             programs: &programs,
             sms: &sms,
             sparks,
+            drafts: options.ling33_drafter_snapshot.is_some(),
             decode_rows: report.decode_rows as usize,
             prefill_rows: prefill.unit_rows as usize,
             waves: prefill.waves as usize,
@@ -243,7 +246,7 @@ fn fill(
             None => "Ling-3.3-flash: official FP8 weights as stored, with 16-bit inputs".into(),
         },
     ];
-    if let Some(note) = untested(launch.catalog.format, inputs, held, placed.pool_tokens, options.decode_graphs) {
+    if let Some(note) = untested(launch.catalog.format, inputs, held, report.encoder.as_ref(), options.decode_graphs) {
         notes.push(note);
     }
     if options.decode_graphs {

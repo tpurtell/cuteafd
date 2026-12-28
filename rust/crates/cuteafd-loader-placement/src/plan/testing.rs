@@ -1,7 +1,6 @@
 //! Checkpoint fixtures for planner tests (this crate's and the daemon's CLI
 //! tests): headers with the real geometry of each family over sparse,
 //! all-zero payloads, so a fixture costs no disk.
-pub mod exlr8;
 pub mod process;
 pub mod header_templates;
 pub use header_templates::snapshot_with_source;

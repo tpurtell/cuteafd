@@ -474,11 +474,6 @@ def validate_spark_consistency(state, name, arm):
             if not exempt and not expected_layers:
                 raise ValueError(f'arm {name}: {family}-golden with --spark-hosts requires --expert-layers '
                                  '(e.g. --expert-layers 3-90)')
-        coord_exlr8 = option_value(argv, '--exlr8-prefill-activations')
-        worker_exlr8 = option_value(worker_args, '--exlr8-prefill-activations')
-        if coord_exlr8 is not None and worker_exlr8 is not None and coord_exlr8 != worker_exlr8:
-            raise ValueError(f'arm {name}: --worker-arg --exlr8-prefill-activations={worker_exlr8!r} disagrees with '
-                             f'coordinator --exlr8-prefill-activations={coord_exlr8!r}')
 
 
 def placeholder_values(state):

@@ -437,13 +437,13 @@ mod tests {
             PlanInput::open_view_with_families(&flash_view, cuteafd_loader_nemochonk::FAMILIES)
                 .unwrap();
 
-        // Even Spark worlds (2, 7) pass `serve::checked` cleanly with Fitq2Native { bits: 6 }.
+        // Even Spark worlds (2, 7) pass `serve::checked` cleanly with Fitq2Native.
         let args_2s = parse_serve(
             flash_dir.path(),
             &["--peers", "127.0.0.1:19000,127.0.0.1:19001"],
         );
         let (res_2s, _) = checked(&args_2s, &flash_input, &flash_cfg).unwrap();
-        assert_eq!(res_2s.core_mode, CoreNumericsMode::Fitq2Native { bits: 6 });
+        assert_eq!(res_2s.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(6) });
 
         let args_7s = parse_serve(
             flash_dir.path(),
@@ -493,7 +493,7 @@ mod tests {
             PlanInput::open_view_with_families(&nano_view, cuteafd_loader_nemochonk::FAMILIES)
                 .unwrap();
         let (res_nano, _) = checked(&parse_serve(nano_dir.path(), &[]), &nano_input, &nano_cfg).unwrap();
-        assert_eq!(res_nano.core_mode, CoreNumericsMode::Fitq2Native { bits: 8 });
+        assert_eq!(res_nano.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(8) });
         checked(
             &parse_serve(
                 nano_dir.path(),

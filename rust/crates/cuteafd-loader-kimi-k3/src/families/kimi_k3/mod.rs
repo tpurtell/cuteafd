@@ -10,7 +10,6 @@ pub mod kda;
 pub mod mla;
 pub mod records;
 pub mod reference;
-pub mod pmul;
 pub mod spark;
 pub mod w8;
 pub mod weight_layout;

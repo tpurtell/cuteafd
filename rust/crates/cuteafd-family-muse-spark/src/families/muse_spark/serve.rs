@@ -348,7 +348,7 @@ pub(super) fn with_backend<T>(args: &ServeArgs, run: impl FnOnce(&super::backend
     let spark = super::admission::spark_plan(placement, prefill, cutoff, sequences, args.peers.len(), decode_rows)?;
     let admission_plan = crate::shared::placement::SparkAdmission::plan_view(&view,
         cuteafd_core::ExpertGeometry::MUSE_SPARK, Some(&catalog), &spark.working, args.peers.len(),
-        spark.model.clone(), None)?;
+        spark.model.clone())?;
     let context = cuteafd_loader_placement::placement::planner::Context::resolve(cfg.max_position as u64, args.max_context).served(placement.pool_tokens);
     // The BF16 token embedding on the entry GPU (single residency; rank 1 gathers over
     // peer access), filled in the background while the layers load.

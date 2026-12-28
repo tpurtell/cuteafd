@@ -14,10 +14,6 @@ pub const FP8_RECIPE: &str = "row-major-e4m3-f32-block128-rne-amax448-qualified-
 pub struct CheckpointView {
     snapshot: PathBuf,
     fitq2: Option<Arc<fitq2::Manifest>>,
-    hybrid_codec: Option<super::Exlr8Codec>,
-    exlr8_v4_manifest: Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
-    pmul1x: Arc<std::sync::OnceLock<crate::plan::exlr8::pmul1x::Pmul1xCatalog>>,
-    dense_checksums: Arc<std::sync::RwLock<BTreeMap<String, Arc<crate::plan::exlr8::v4::DenseBlockChecksums>>>>,
     mode: CoreView,
     original_core_dtype: Option<String>,
     config_name: String,
@@ -109,15 +105,6 @@ fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) 
         addendum: manifest.addendum.clone() }, parts)
 }
 
-/// Validated metadata-only view selection without opening weight indices,
-/// quantize configs, or tensor shards.
-#[derive(Debug, Clone)]
-pub struct SelectedConfig {
-    pub config: Value,
-    pub codec: Option<super::Exlr8Codec>,
-    pub exlr8_v4_manifest: Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
-}
-
 fn check_exl3_quantization(name: &str, quant: &Value) -> Result<()> {
     ensure!(quant["codebook"] != "fitq" && quant.get("fitq_format").is_none(),
         "{name}: EXL3 FITQ is unsupported; use a standalone FITQ 2.0 checkpoint");
@@ -173,136 +160,34 @@ fn read_selected_config(
     Ok((mc, config_name, config_bytes, config))
 }
 
-fn check_native_v4(snapshot: &Path, has_mc: bool) -> Result<bool> {
-    let is_v4 = crate::plan::exlr8::v4::recognizes(snapshot)?;
-    if has_mc {
-        ensure!(
-            !is_v4,
-            "checkpoint cannot combine {MC_MANIFEST} with native EXLR8 v4 experts"
-        );
-        return Ok(false);
-    }
-    Ok(is_v4)
-}
-
-fn validate_native_v4(
-    snapshot: &Path,
-    mode: CoreView,
-    config: &Value,
-    exlr8_manifest: Option<&str>,
-) -> Result<crate::plan::exlr8::v4::V4ManifestIdentity> {
-    ensure!(
-        mode == CoreView::Original,
-        "CORE_VIEW={mode} is unsupported on native EXLR8 v4 checkpoints; use original"
-    );
-    let selected = exlr8_manifest
-        .context("native EXLR8 v4 Kimi checkpoint requires --exlr8-manifest k1p5")?;
-    let validated = crate::plan::exlr8::v4::validate_manifest(snapshot, selected)?;
-    super::routed::require_kimi_k31_release_geometry(config, "native EXLR8 v4 Kimi requires the Kimi K3.1 architecture")?;
-    Ok(validated)
-}
-
-fn select_codec_and_manifest(
-    snapshot: &Path,
-    mode: CoreView,
-    mc: Option<&Manifest>,
-    config: &Value,
-    exlr8_manifest: Option<&str>,
-) -> Result<(
-    Option<super::Exlr8Codec>,
-    Option<crate::plan::exlr8::v4::V4ManifestIdentity>,
-)> {
-    if check_native_v4(snapshot, mc.is_some())? {
-        let validated = validate_native_v4(snapshot, mode, config, exlr8_manifest)?;
-        return Ok((Some(super::Exlr8Codec::Pmul1xF16K1p5), Some(validated)));
-    }
-    let codec = super::routed::select(config, mode, mc)?;
-    if codec == Some(super::Exlr8Codec::Pmul1xF16K1p5) {
-        ensure!(
-            exlr8_manifest.is_none(),
-            "EXLR8-v4 routed experts cannot select a v2 manifest"
-        );
-    } else if exlr8_manifest.is_some()
-        && (mc.is_some() || !crate::plan::exlr8::recognizes(snapshot)?)
-    {
-        anyhow::bail!("--exlr8-manifest requires an EXLR8 checkpoint");
-    }
-    Ok((codec, None))
-}
-
 impl CheckpointView {
     pub fn select(snapshot: &Path, mode: CoreView) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, None, super::header_policy::fitq2_forms)
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, super::header_policy::fitq2_forms)
     }
 
     /// The view of an engine that takes `forms`, for tests of what no family has yet.
     #[cfg(any(test, feature = "test-support"))]
     pub fn select_with_forms(snapshot: &Path, forms: fitq2::Forms) -> Result<Self> {
-        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, None, |_| forms)
-    }
-
-    pub fn select_with_manifest(snapshot: &Path, mode: CoreView, exlr8_manifest: Option<&str>) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, exlr8_manifest, super::header_policy::fitq2_forms)
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, |_| forms)
     }
 
     /// Read only the selected view's config metadata (`cuteafd-mc.json` when present, plus the
     /// selected variant's config JSON with its declared metadata digest check), without opening
     /// weight indices, quantize configs, or tensor shards.
     pub fn select_config(snapshot: &Path, mode: CoreView) -> Result<Value> {
-        Ok(Self::select_config_with_codec(snapshot, mode)?.0)
+        let (_, _, _, config) = read_selected_config(snapshot, mode)?;
+        Ok(config)
     }
 
-    /// Return the validated routed codec alongside the same metadata-only view.
-    pub fn select_config_with_codec(snapshot: &Path, mode: CoreView) -> Result<(Value, Option<super::Exlr8Codec>)> {
-        let (mc, _, _, config) = read_selected_config(snapshot, mode)?;
-        if check_native_v4(snapshot, mc.is_some())? {
-            ensure!(mode == CoreView::Original, "CORE_VIEW={mode} is unsupported on native EXLR8 v4 checkpoints; use original");
-            return Ok((config, Some(super::Exlr8Codec::Pmul1xF16K1p5)));
-        }
-        let codec = super::routed::select(&config, mode, mc.as_ref().map(|(manifest, _)| manifest))?;
-        Ok((config, codec))
-    }
-
-    /// Return the validated metadata-only view, routed codec, and (for native EXLR8 v4)
-    /// validated manifest identity, without opening weight indices, quantize configs, or
-    /// tensor shards.
-    pub fn select_config_with_manifest(
-        snapshot: &Path,
-        mode: CoreView,
-        exlr8_manifest: Option<&str>,
-    ) -> Result<SelectedConfig> {
-        let (mc, _, _, config) = read_selected_config(snapshot, mode)?;
-        let (codec, exlr8_v4_manifest) = select_codec_and_manifest(
-            snapshot,
-            mode,
-            mc.as_ref().map(|(manifest, _)| manifest),
-            &config,
-            exlr8_manifest,
-        )?;
-        Ok(SelectedConfig {
-            config,
-            codec,
-            exlr8_v4_manifest,
-        })
-    }
-
-    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, exlr8_manifest: Option<&str>,
+    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str,
         forms: impl Fn(&Value) -> fitq2::Forms) -> Result<Self> {
         let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
-        let (hybrid_codec, exlr8_v4_manifest) = select_codec_and_manifest(
-            snapshot,
-            mode,
-            mc.as_ref().map(|(manifest, _)| manifest),
-            &config,
-            exlr8_manifest,
-        )?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_for_config(snapshot, &config_name, &config))?;
         let native_fitq = fitq2::detected(&config);
         if native_fitq {
-            ensure!(index_name == fitq2::INDEX && hybrid_codec.is_none() && exlr8_v4_manifest.is_none(),
-                "FITQ 2.0 requires its standard safetensors index");
+            ensure!(index_name == fitq2::INDEX, "FITQ 2.0 requires its standard safetensors index");
         }
         let quant_names: Vec<String> = if native_fitq { Vec::new() } else if let Some(variant) = variant { vec![variant.quantize.clone()] }
             else { ["quantize_config.json", "quantization_config.json", "hf_quant_config.json"].into_iter()
@@ -337,11 +222,6 @@ impl CheckpointView {
         if let Some((_, bytes)) = &mc {
             bind(MC_MANIFEST, bytes);
             metadata_files.push(MC_MANIFEST.to_owned());
-        }
-        if let Some(v4) = &exlr8_v4_manifest {
-            bind("exlr8-v4-manifest-name", v4.name.as_bytes());
-            bind("exlr8-v4-manifest-sha256", v4.sha256.as_bytes());
-            metadata_files.push(format!("manifests/exlr8-manifest-{}.json", v4.name));
         }
         let mut quantize_config = None;
         for name in std::iter::once(config_name.as_str()).chain(quant_names.iter().map(String::as_str)) {
@@ -390,7 +270,6 @@ impl CheckpointView {
                 variant.check_metadata(&index_name, &bytes)?;
                 manifest.check_index(variant, &index.weight_map)?;
             }
-            super::routed::check_index(hybrid_codec, &index.weight_map)?;
             bind(&index_name, &bytes);
             metadata_files.push(index_name.clone());
             Some(Arc::new(index.weight_map))
@@ -430,7 +309,7 @@ impl CheckpointView {
         let reply_ref = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
             ReplyRef::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?.map(Arc::new)
         } else { mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new) };
-        Ok(Self { snapshot: snapshot.into(), fitq2, hybrid_codec, exlr8_v4_manifest, pmul1x: Arc::default(), dense_checksums: Arc::default(), mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
+        Ok(Self { snapshot: snapshot.into(), fitq2, mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, metadata_files, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
@@ -486,67 +365,6 @@ impl CheckpointView {
 
     pub fn fitq2(&self) -> Option<&fitq2::Manifest> { self.fitq2.as_deref() }
 
-    pub fn hybrid_codec(&self) -> Option<super::Exlr8Codec> { self.hybrid_codec }
-
-    pub fn is_native_exlr8_v4(&self) -> bool { self.exlr8_v4_manifest.is_some() }
-
-    pub fn exlr8_v4_manifest(&self) -> Option<&crate::plan::exlr8::v4::V4ManifestIdentity> {
-        self.exlr8_v4_manifest.as_ref()
-    }
-
-    pub fn register_dense_block_checksums(
-        &self,
-        logical_name: String,
-        checksums: Arc<crate::plan::exlr8::v4::DenseBlockChecksums>,
-    ) -> Result<()> {
-        let mut map = self
-            .dense_checksums
-            .write()
-            .map_err(|_| anyhow::anyhow!("dense block checksums lock poisoned"))?;
-        if let Some(existing) = map.get(&logical_name) {
-            ensure!(
-                existing.as_ref() == checksums.as_ref(),
-                "native EXLR8 v4 dense checksums for {logical_name} changed after selection"
-            );
-            return Ok(());
-        }
-        map.insert(logical_name, checksums);
-        Ok(())
-    }
-
-    pub fn dense_block_checksums(
-        &self,
-        logical_name: &str,
-    ) -> Result<Option<Arc<crate::plan::exlr8::v4::DenseBlockChecksums>>> {
-        if !self.is_native_exlr8_v4() {
-            return Ok(None);
-        }
-        let map = self
-            .dense_checksums
-            .read()
-            .map_err(|_| anyhow::anyhow!("dense block checksums lock poisoned"))?;
-        Ok(map.get(logical_name).cloned())
-    }
-
-    /// Configuration-only planners may inspect a partial HF snapshot without a weight inventory.
-    pub fn is_legacy_exlr8(&self) -> Result<bool> {
-        if self.hybrid_codec.is_some() || self.mode.compact() { return Ok(false); }
-        crate::plan::exlr8::recognizes(self.snapshot())
-    }
-
-    pub fn pmul1x_catalog(&self) -> Result<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
-        if let Some(catalog) = self.pmul1x.get() { return Ok(catalog); }
-        anyhow::ensure!(self.hybrid_codec == Some(super::Exlr8Codec::Pmul1xF16K1p5),
-            "PMUL1x catalog requires a selected native K1.5 view");
-        let catalog = crate::plan::exlr8::pmul1x::Pmul1xCatalog::open(self)?;
-        let _ = self.pmul1x.set(catalog);
-        Ok(self.pmul1x.get().expect("validated catalog initialized"))
-    }
-
-    pub fn opened_pmul1x(&self) -> Option<&crate::plan::exlr8::pmul1x::Pmul1xCatalog> {
-        self.pmul1x.get()
-    }
-
     pub fn engram_fp8(&self) -> Option<&EngramFp8> { self.engram_fp8.as_deref() }
     /// The snapshot that holds the shards [`Self::engram_fp8`] declares.
     pub fn engram_fp8_snapshot(&self) -> &Path {
@@ -577,25 +395,15 @@ impl CheckpointView {
     pub fn quant_names(&self) -> &[String] { &self.quant_names }
     /// Every snapshot-relative metadata file opened and bound during view selection
     /// (e.g. `cuteafd-mc.json`, `fitq_manifest.json`, `cuteafd.json`, selected config/index/quantize
-    /// files, and native EXLR8 v4 manifests).
+    /// files).
     pub fn metadata_files(&self) -> &[String] { &self.metadata_files }
-    /// Every snapshot-relative file unconditionally opened by [`CheckpointView::select_with_manifest`]
+    /// Every snapshot-relative file unconditionally opened by [`CheckpointView::select`]
     /// and [`super::identity::CheckpointIdentity::from_view`] for any role on this view.
     pub fn open_required_files(&self) -> Vec<String> {
         let mut files = self.metadata_files.clone();
         if let Some(fitq2) = &self.fitq2 {
             // `fitq2::Manifest::read` opens and verifies every shard header in `meta.shards`.
             files.extend(fitq2.shards.iter().cloned());
-        }
-        if self.is_native_exlr8_v4() {
-            files.extend(crate::plan::exlr8::v4::dense_shard_paths());
-            files.extend(crate::plan::exlr8::pmul1x::required_files(
-                crate::plan::exlr8::pmul1x::Pmul1xSourceLayout::NativeExlr8V4,
-            ));
-        } else if self.hybrid_codec == Some(super::Exlr8Codec::Pmul1xF16K1p5) {
-            files.extend(crate::plan::exlr8::pmul1x::required_files(
-                crate::plan::exlr8::pmul1x::Pmul1xSourceLayout::McHybrid,
-            ));
         }
         files.sort();
         files.dedup();
@@ -659,48 +467,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dense_block_checksums_propagates_poisoned_lock_as_error() {
-        let view = CheckpointView {
-            fitq2: None,
-            snapshot: PathBuf::from("/unused"),
-            hybrid_codec: Some(super::super::Exlr8Codec::Pmul1xF16K1p5),
-            exlr8_v4_manifest: Some(crate::plan::exlr8::v4::V4ManifestIdentity {
-                name: "k1p5".into(),
-                sha256: "0".repeat(64),
-                source: "test/source".into(),
-            }),
-            pmul1x: Arc::default(),
-            dense_checksums: Arc::default(),
-            mode: CoreView::Original,
-            original_core_dtype: None,
-            config_name: "config.json".into(),
-            index_name: "model.safetensors.index.json".into(),
-            quant_names: Vec::new(),
-            metadata_files: Vec::new(),
-            fingerprint: String::new(),
-            metadata_digests: BTreeMap::new(),
-            config: Arc::new(Value::Null),
-            quantize_config: None,
-            weight_map: None,
-            fp8_tensors: Arc::default(),
-            engram_fp8: None,
-            exl3_codebook: None,
-            reply_ref: None,
-            companion: None,
-            replaced: Arc::default(),
-            shard_errors: BTreeMap::new(), classification_headers: Arc::default(),
-        };
-        let lock = view.dense_checksums.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = lock.write().unwrap();
-            panic!("intentional lock poison");
-        })
-        .join();
-        let err = view.dense_block_checksums("language_model.model.embed_tokens.weight").unwrap_err();
-        assert!(err.to_string().contains("dense block checksums lock poisoned"), "{err:#}");
-    }
-
-    #[test]
     fn legacy_fitq_is_refused_in_top_and_nested_configs() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut cfg = crate::plan::testing::kimi_k3_config();
@@ -713,145 +479,6 @@ mod tests {
                 let error = read_selected_config(dir.path(), CoreView::Original).err().unwrap();
                 assert!(error.to_string().contains("standalone FITQ 2.0"), "{error:#}");
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn select_rejects_conflicting_mc_and_native_exlr8_v4() -> Result<()> {
-        use crate::plan::{
-            exlr8::v4,
-            testing::{t, write_mc_snapshot},
-        };
-        let dir = tempfile::tempdir()?;
-        let mut cfg = crate::plan::testing::kimi_k3_config();
-        cfg["architectures"] = serde_json::json!(["KimiK31ForConditionalGeneration"]);
-        let full_attn = cfg["text_config"]["linear_attn_config"]["full_attn_layers"].clone();
-        cfg["text_config"]["dsa_config"] = serde_json::json!({
-            "dsa_layers": full_attn,
-            "index_num_heads": 32,
-            "index_head_dim": 128,
-            "index_topk": 2048,
-            "index_rope_dim": 0,
-            "index_k_norm_type": "layernorm",
-            "index_topk_freq": 1,
-            "index_skip_topk_offset": 1,
-        });
-        write_mc_snapshot(
-            dir.path(),
-            &cfg,
-            &[t("lm_head.weight", "BF16", &[128, 128])],
-            &BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]),
-        );
-        let experts = dir.path().join("experts");
-        std::fs::create_dir_all(&experts)?;
-        let header = serde_json::to_vec(&serde_json::json!({
-            "__metadata__": {
-                "format": v4::FORMAT,
-                "scheme": v4::SCHEME,
-                "model": v4::MODEL,
-            }
-        }))?;
-        let mut bytes = Vec::with_capacity(8 + header.len());
-        bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&header);
-        std::fs::write(experts.join("exlr8-layer-001.index.safetensors"), bytes)?;
-
-        for mode in [CoreView::Original, CoreView::K8Compact] {
-            for manifest in [None, Some("k1p5")] {
-                let err = CheckpointView::select_config_with_manifest(dir.path(), mode, manifest)
-                    .unwrap_err();
-                assert!(
-                    err.to_string().contains("cannot combine cuteafd-mc.json with native EXLR8 v4"),
-                    "mode={mode} manifest={manifest:?}: {err:#}"
-                );
-                let err = CheckpointView::select_with_manifest(dir.path(), mode, manifest)
-                    .unwrap_err();
-                assert!(
-                    err.to_string().contains("cannot combine cuteafd-mc.json with native EXLR8 v4"),
-                    "select_with_manifest mode={mode} manifest={manifest:?}: {err:#}"
-                );
-            }
-            let err = CheckpointView::select_config_with_codec(dir.path(), mode).unwrap_err();
-            assert!(
-                err.to_string().contains("cannot combine cuteafd-mc.json with native EXLR8 v4"),
-                "select_config_with_codec mode={mode}: {err:#}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn select_rejects_exlr8_manifest_on_plain_non_exlr8_checkpoint() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        std::fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_vec(&crate::plan::testing::kimi_k3_config())?,
-        )?;
-        let err = CheckpointView::select_config_with_manifest(
-            dir.path(),
-            CoreView::Original,
-            Some("k1p5"),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("--exlr8-manifest requires an EXLR8 checkpoint"),
-            "select_config_with_manifest: {err:#}"
-        );
-        let err = CheckpointView::select_with_manifest(
-            dir.path(),
-            CoreView::Original,
-            Some("k1p5"),
-        )
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("--exlr8-manifest requires an EXLR8 checkpoint"),
-            "select_with_manifest: {err:#}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn select_fails_closed_on_corrupt_experts_index_alongside_mc() -> Result<()> {
-        use crate::plan::{
-            checkpoint::CheckpointFormat,
-            testing::{t, write_mc_snapshot},
-        };
-        let dir = tempfile::tempdir()?;
-        let cfg = crate::plan::testing::kimi_k3_config();
-        write_mc_snapshot(
-            dir.path(),
-            &cfg,
-            &[t("lm_head.weight", "BF16", &[128, 128])],
-            &BTreeMap::from([("lm_head.weight".into(), vec![128, 128])]),
-        );
-        let experts = dir.path().join("experts");
-        std::fs::create_dir_all(&experts)?;
-        // Truncated/corrupt safetensors header must propagate fail-closed from v4::recognizes.
-        std::fs::write(
-            experts.join("exlr8-layer-001.index.safetensors"),
-            b"corrupt",
-        )?;
-
-        assert!(CheckpointFormat::detect(dir.path()).is_err());
-        for mode in [CoreView::Original, CoreView::K8Compact] {
-            for manifest in [None, Some("k1p5")] {
-                assert!(
-                    CheckpointView::select_config_with_manifest(dir.path(), mode, manifest)
-                        .is_err(),
-                    "select_config_with_manifest must fail closed for mode={mode} manifest={manifest:?}"
-                );
-                assert!(
-                    CheckpointView::select_with_manifest(dir.path(), mode, manifest).is_err(),
-                    "select_with_manifest must fail closed for mode={mode} manifest={manifest:?}"
-                );
-            }
-            assert!(
-                CheckpointView::select_config_with_codec(dir.path(), mode).is_err(),
-                "select_config_with_codec must fail closed for mode={mode}"
-            );
         }
         Ok(())
     }

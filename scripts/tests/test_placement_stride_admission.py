@@ -105,7 +105,6 @@ def test_publish_scheduler_orders_catalog_and_bounds_workers(tmp_path, monkeypat
     monkeypatch.setattr(publisher, "source_hashes", lambda *args: {})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
-    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
     original_load = publisher.compare.load_file
     def load(name, path):
         if name == "placement_filesystem":
@@ -310,7 +309,6 @@ elif args[0] != "run":
         assert len(calls) == 2 and calls[0][:2] == ["image", "inspect"]
         argv = calls[1]
         docker_env = dict(arg.split("=", 1) for opt, arg in zip(argv, argv[1:]) if opt == "-e")
-        assert docker_env["MKL_DOMAIN_NUM_THREADS"] == "MKL_DOMAIN_VML=1"  # #1249
         assert docker_env["TORCH_ALLOW_TF32_CUBLAS_OVERRIDE"] == "0"
         assert argv[argv.index("--pids-limit") + 1] == "8192"  # #1250
         source = docker_env["CUTEAFD_SPARKINFER_SOURCE_DIR"]
@@ -400,7 +398,6 @@ def test_w2_work_stealing_drains_fast_chunks_while_slow_chunk_runs(tmp_path, mon
     monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
-    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
     monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
     monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: None)
 
@@ -484,7 +481,6 @@ def test_publish_failure_drains_sibling_and_never_seals(tmp_path, monkeypatch, f
     monkeypatch.setattr(publisher,"source_hashes",lambda *_:{})
     monkeypatch.setattr(publisher,"require_job_specs",lambda: None)
     monkeypatch.setattr(publisher,"export_jobs",lambda: jobs)
-    monkeypatch.setattr(publisher,"pmul_inputs",lambda:{})
     monkeypatch.setattr(publisher.compare,"load_file",lambda *args: SimpleNamespace(check_path=lambda _:None))
     monkeypatch.setattr(publisher,"publish_compiled",lambda *args, **kwargs: pytest.fail("failed publication sealed"))
     pidfile = tmp_path/"pid"
@@ -578,7 +574,6 @@ def test_batch_failure_across_more_than_two_batches_blocks_seal_and_retains_reco
     monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
-    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
     monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
     monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: pytest.fail("failed publication sealed"))
     if workers == 1:
@@ -845,7 +840,6 @@ def test_publish_two_phase_separates_expanded_program_shards_from_heavy_jobs(
     monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
-    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
     monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
     monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: None)
 
@@ -967,7 +961,6 @@ def test_publish_expanded_program_phase_failure_cancels_siblings_and_skips_heavy
     monkeypatch.setattr(publisher, "source_hashes", lambda *_: {})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
-    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
     monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))
     monkeypatch.setattr(publisher, "publish_compiled", lambda *args, **kwargs: pytest.fail("failed publication sealed"))
 
@@ -1022,7 +1015,6 @@ def test_cache_keys_and_outputs_identical_across_program_worker_counts(tmp_path,
         "engine_sources_sha256": {}, "selection_sources_sha256": {}})
     monkeypatch.setattr(publisher, "require_job_specs", lambda: None)
     monkeypatch.setattr(publisher, "export_jobs", lambda: jobs)
-    monkeypatch.setattr(publisher, "pmul_inputs", lambda: {})
     monkeypatch.setattr(publisher, "verified_generic", lambda directory, *args: (
         json.loads((directory / "dsv4_programs.json").read_text()), "receipt-sha"))
     monkeypatch.setattr(publisher.compare, "load_file", lambda *args: SimpleNamespace(check_path=lambda _: None))

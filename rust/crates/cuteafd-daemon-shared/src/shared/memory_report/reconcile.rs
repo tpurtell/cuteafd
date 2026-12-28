@@ -2992,11 +2992,11 @@ mod tests {
         assert_eq!(non_aligned.workspace_bytes, 6_000);
         assert_eq!(non_aligned.other_bytes, 0);
 
-        // Pre-rounded PMUL arena (#386): carveout_pad_bytes is 0 -> zero double charge.
-        let pmul = spark_owners(&make_report(79_974_891_520, 5_000, 0));
-        assert_eq!(pmul.weights_bytes, 79_974_891_520);
-        assert_eq!(pmul.workspace_bytes, 6_000);
-        assert_eq!(pmul.other_bytes, 0);
+        // Pre-rounded 2 MiB-aligned arena: carveout_pad_bytes is 0 -> zero double charge.
+        let aligned = spark_owners(&make_report(79_974_891_520, 5_000, 0));
+        assert_eq!(aligned.weights_bytes, 79_974_891_520);
+        assert_eq!(aligned.workspace_bytes, 6_000);
+        assert_eq!(aligned.other_bytes, 0);
     }
 
     #[test]

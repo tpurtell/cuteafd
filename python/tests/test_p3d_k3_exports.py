@@ -115,7 +115,6 @@ def modules(monkeypatch):
 
     module = load("export_b12x_p3d_k3")
     load("export_b12x_dense_trellis_k6_aot")
-    load("export_b12x_exlr8_dense_aot")
     exporter = load("export_b12x_dsv4_aot")
     return module, exporter, c, formats
 

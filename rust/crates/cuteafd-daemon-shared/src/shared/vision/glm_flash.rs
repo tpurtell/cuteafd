@@ -399,7 +399,6 @@ mod tests {
     }
     #[test]
     fn header_plan_fuses_gate_up_and_does_not_open_text_shards() {
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let end = write_tower(dir.path(), &config(), &GLM_FLASH);
         let spec = TowerSpec::from_snapshot(dir.path(), 4096).unwrap();
@@ -428,31 +427,6 @@ mod tests {
             assert_eq!(spec.native.blocks[i].gate_up, gate.destination as u64);
         }
         assert!(spec.native.weight_bytes > end);
-        let hf_index = std::fs::read(dir.path().join("model.safetensors.index.json")).unwrap();
-        // Native EXLR8 keeps the same tower under dense/, without an HF index.
-        std::fs::remove_file(dir.path().join("model.safetensors.index.json")).unwrap();
-        std::fs::create_dir(dir.path().join("dense")).unwrap();
-        std::fs::create_dir(dir.path().join("experts")).unwrap();
-        std::fs::rename(dir.path().join("vision.safetensors"),
-            dir.path().join("dense/vision-bf16.safetensors")).unwrap();
-        let index = serde_json::to_vec(&serde_json::json!({"__metadata__": {
-            "format":"exlr8-v2", "scheme":"exlr8-e4m3-v2"
-        }})).unwrap();
-        let mut file = File::create(dir.path().join("experts/exlr8-layer-000.index.safetensors")).unwrap();
-        file.write_all(&(index.len() as u64).to_le_bytes()).unwrap();
-        file.write_all(&index).unwrap();
-        let native = TowerSpec::from_snapshot(dir.path(), 4096).unwrap();
-        assert_eq!(native.reads.len(), 347);
-        assert_eq!(native.native.weight_bytes, spec.native.weight_bytes);
-        assert_eq!(native.reads.iter().map(|r| r.metadata.byte_length).sum::<u64>(), 1_127_254_016);
-        assert!(native.reads.iter().all(|read|
-            read.path == dir.path().join("dense/vision-bf16.safetensors")));
-        super::super::push::tests::assert_vision_plan(dir.path(), &native);
-        // Restore the HF fixture before testing the selected compact bundle.
-        std::fs::rename(dir.path().join("dense/vision-bf16.safetensors"),
-            dir.path().join("vision.safetensors")).unwrap();
-        std::fs::remove_file(dir.path().join("experts/exlr8-layer-000.index.safetensors")).unwrap();
-        std::fs::write(dir.path().join("model.safetensors.index.json"), hf_index).unwrap();
         use cuteafd_loader_placement::{plan::checkpoint::CoreView, plan::checkpoint::CheckpointView};
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         std::fs::write(dir.path().join("config.json"), b"invalid unselected config").unwrap();

@@ -36,10 +36,6 @@ pub enum Layer<'a> {
         region: usize,
         residency: &'a V41Exl3Residency,
     },
-    Exlr8 {
-        region: usize,
-        residency: &'a cuteafd_loader_placement::plan::exlr8::residency::Residency,
-    },
     Fp8 {
         widen: Vec<Range<usize>>,
         scalars: Vec<Range<usize>>,
@@ -163,7 +159,6 @@ pub fn initialize<'a>(
                             .ergo(arena, *region, residency)?;
                     }
                 },
-                Layer::Exlr8 { region, residency } => exlr8(arena, *region, residency)?,
                 Layer::Fp8 { widen, scalars, scalar_convention, inputs, expand } => {
                     for range in scalars {
                         ensure!(range.len() % 4 == 0, "partial NVFP4 scalar");
@@ -538,66 +533,6 @@ pub fn exl3(
                 "EXL3 generated descriptor exceeds plane"
             );
             device
-                .library
-                .copy_h2d(sub(owner, offset, image.len())?, &image)?;
-        }
-        Ok(())
-    })
-}
-
-pub fn exlr8(
-    arena: &DeliveredArena<'_>,
-    layer: usize,
-    residency: &cuteafd_loader_placement::plan::exlr8::residency::Residency,
-) -> Result<()> {
-    let owner = arena.region(layer)?;
-    arena.device().run(|| {
-        for &offset in &residency.signs_offsets {
-            let mut signs = vec![0; residency.hidden];
-            arena
-                .device()
-                .library
-                .copy_d2h_quiescent(&mut signs, sub(owner, offset, residency.hidden)?)?;
-            ensure!(
-                signs.iter().all(|v| matches!(v, 1 | 255)),
-                "EXLR8 sign vector contains a value other than +/-1"
-            );
-        }
-        Ok(())
-    })?;
-    let (pointers, bits) = residency.descriptors(owner.ptr as u64)?;
-    ensure!(
-        residency.resident_bytes <= owner.bytes,
-        "EXLR8 layout exceeds layer"
-    );
-    let mut uploads = vec![
-        (
-            residency.pointers_offset,
-            pointers
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        ),
-        (
-            residency.bits_offset,
-            bits.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ),
-    ];
-    if residency.set == cuteafd_loader_placement::plan::exlr8::residency::ExpertSet::Routed {
-        let (counts, units, _) = residency.compact_descriptors()?;
-        uploads.push((
-            residency.compact_offsets[0],
-            counts.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-        uploads.push((
-            residency.compact_offsets[1],
-            units.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-    }
-    arena.device().run(|| {
-        for (offset, image) in uploads {
-            arena
-                .device()
                 .library
                 .copy_h2d(sub(owner, offset, image.len())?, &image)?;
         }

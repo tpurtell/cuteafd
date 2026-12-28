@@ -4688,7 +4688,7 @@ def test_parity_source_coverage():
     def watched(path):
         return any(path == p or (p.endswith('/') and path.startswith(p)) for p in gate.parity.PATHS)
 
-    for path in (*assembly.PMUL_MODULES, recipes.JOBS, 'rust/Cargo.lock', 'scripts/build/export-placement-inputs.py',
+    for path in (*assembly.ASSEMBLY_HELPERS, recipes.JOBS, 'rust/Cargo.lock', 'scripts/build/export-placement-inputs.py',
                  'python/tools/aot/export_b12x_dense_trellis_k6_aot.py', gate.parity.MANIFEST):
         assert watched(path)
     for module in (*queries._implementation(), 'recipes.py', 'identity.py', 'normalizer.py', 'records.py'):

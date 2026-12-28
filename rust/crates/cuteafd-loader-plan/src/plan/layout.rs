@@ -85,10 +85,6 @@ pub struct LayoutOptions {
     pub prefill_reserve_rows: Option<u64>,
     /// Family-resolved decode views; unrelated to prefill wave depth.
     pub decode_lanes: u8,
-    /// Native EXLR8 trellis prefill activations: A8 also charges every prefill lane's MX8 records.
-    pub exlr8_prefill_activations: cuteafd_loader_placement::plan::exlr8::PrefillActivations,
-    /// Preserve explicit selection separately from the family's automatic rule.
-    pub exlr8_prefill_pin: Option<cuteafd_loader_placement::plan::exlr8::PrefillActivations>,
     /// Resolved per-lane verify-row budget (`DECODE_ROWS` / `--decode-rows`, default 64).
     pub decode_rows: u32,
     /// Loaded projection/head formats; defaults match the launcher.
@@ -437,8 +433,6 @@ impl Default for LayoutOptions {
             prefill_waves: 1,
             prefill_reserve_rows: None,
             decode_lanes: 1,
-            exlr8_prefill_activations: Default::default(),
-            exlr8_prefill_pin: None,
             decode_rows: super::decode_rows::DEFAULT_DECODE_ROWS,
             glmf_representation: Default::default(),
             kda_state: Default::default(),
@@ -723,12 +717,6 @@ pub fn planned_spark_executions_for_world(family: &str, backend: super::spark_ex
             u64::from(decode_rows.unwrap_or(options.decode_rows))) as u32;
         (unit.max(u64::from(rows)), Some(rows))
     } else { (unit, decode_rows) };
-    if backend == super::spark_executions::SparkBackend::Pmul1xF16K1p5 {
-        anyhow::ensure!(family == "kimi_k3", "PMUL1x Spark execution requires Kimi");
-        anyhow::ensure!(options.decode_lanes == 1, "Kimi PMUL1x Spark execution requires one decode lane");
-        return spark_slots::pmul_executions(options.prefill_waves, unit,
-            u64::from(decode_rows.unwrap_or(options.decode_rows)));
-    }
     let decode_rows = decode_rows.map(|rows| backend.decode_handoff_rows(rows));
     super::spark_executions::admit_family_lanes(family, &backend.exports_for_world(world, nvfp4, decode_rows.unwrap_or(options.decode_rows))?, decode_rows, unit, options.prefill_waves,
         options.decode_lanes)
@@ -838,13 +826,9 @@ mod selected_spark_io_tests {
     }
 
     #[test]
-    fn planned_spark_executions_bounds_glm5_flash_exlr8_decode_to_64_rows() {
+    fn planned_spark_executions_preserves_glm5_flash_128_decode_rows() {
         use crate::plan::spark_executions::SparkBackend;
         let options = LayoutOptions { decode_rows: 128, ..Default::default() };
-        let exlr8 = planned_spark_executions("glm5_flash", SparkBackend::Exlr8, None, &options).unwrap();
-        assert_eq!(exlr8.decode, [cuteafd_core::DecodeExecution { capacity: 64, compiled_capacity: 64 }]);
-        let explicit = planned_spark_executions("glm5_flash", SparkBackend::Exlr8, Some(128), &options).unwrap();
-        assert_eq!(explicit.decode, [cuteafd_core::DecodeExecution { capacity: 64, compiled_capacity: 64 }]);
         let fp8 = planned_spark_executions("glm5_flash", SparkBackend::Fp8, None, &options).unwrap();
         assert_eq!(fp8.decode, [cuteafd_core::DecodeExecution { capacity: 128, compiled_capacity: 128 }]);
         let exl3 = planned_spark_executions(

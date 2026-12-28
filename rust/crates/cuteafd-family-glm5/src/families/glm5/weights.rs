@@ -48,11 +48,7 @@ pub struct GlmLayer<'a> {
     /// Set only after this rank's attention operands have loaded successfully.
     attention_resident: bool,
     operands: HashMap<&'static str, DeviceAllocation<'a>>,
-    /// The EXLR8 checkpoint's own dense operands (`requests::key`), when
-    /// the layer runs natively; empty on the official path.
-    pub native: HashMap<String, DeviceAllocation<'a>>,
-    pub native_projections: HashMap<&'static str, cuteafd_loader_placement::plan::exlr8::dense::requests::NativeProjection>,
-    /// Standard HF K6 payload/vector owners, separate from EXLR8 encodings.
+    /// Standard HF K6/K8 payload/vector owners.
     pub core: std::collections::BTreeMap<&'static str, CoreWeights<'a>>,
     pub attention_native: std::collections::BTreeMap<&'static str, crate::shared::memory::device::DeviceOwner<'a, crate::shared::native_attention::NativeAttentionWeights<'a>>>,
 }
@@ -105,18 +101,9 @@ fn trellis_ranges(payload: CuteafdDeviceBuffer, suh: CuteafdDeviceBuffer, svh: C
     [suh, payload, svh].map(|b| (b.ptr.cast_const(), b.bytes)).to_vec()
 }
 
-fn native_projection_ranges(name: &str, range: impl Fn(&str) -> Option<crate::shared::l2_prefetch::Range>)
-    -> Vec<crate::shared::l2_prefetch::Range> {
-    // Input transform, payload, output transform; scaled native formats keep
-    // their payload/scale order. Only this rank's resident components enter.
-    ["suh", "trellis", "svh", "q4", "s4", "fp8", "e8m0", "scale", "bf16", "fp32"]
-        .into_iter().filter_map(|component| range(&cuteafd_loader_placement::plan::exlr8::dense::requests::key(name, component))).collect()
-}
-
 impl GlmLayer<'_> {
     pub fn allocation_receipts(&self, inventory: &mut crate::shared::memory::receipts::Inventory<'_>, prefix: &str) -> Result<()> {
         for (name, owner) in &self.operands { owner.inventory(inventory, &format!("{prefix}.operand.{name}"))?; }
-        for (name, owner) in &self.native { owner.inventory(inventory, &format!("{prefix}.native.{name}"))?; }
         for (name, weights) in &self.core {
             for (component, owner) in [("payload", &weights.payload), ("suh", &weights.suh), ("svh", &weights.svh)] {
                 owner.inventory(inventory, &format!("{prefix}.core.{name}.{component}"))?;
@@ -131,7 +118,6 @@ impl GlmLayer<'_> {
 
     pub fn allocation_buffers(&self) -> Vec<(String, CuteafdDeviceBuffer)> {
         let mut out = self.operands.iter().map(|(name, owner)| (format!("operand.{name}"), owner.buffer))
-            .chain(self.native.iter().map(|(name, owner)| (format!("native.{name}"), owner.buffer)))
             .collect::<Vec<_>>();
         for (name, weights) in &self.core {
             for (component, owner) in [("payload", &weights.payload), ("suh", &weights.suh), ("svh", &weights.svh)] {
@@ -159,8 +145,7 @@ impl GlmLayer<'_> {
     }
 
     pub fn decode_read_order(&self) -> Vec<crate::shared::l2_prefetch::Range> {
-        decode_ranges(|name| self.range(name).or_else(|| self.native.get(name)
-            .map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes))), |name| {
+        decode_ranges(|name| self.range(name), |name| {
             if let Some(w) = self.core.get(name) {
                 return trellis_ranges(w.payload.buffer, w.suh.buffer, w.svh.buffer);
             }
@@ -168,8 +153,7 @@ impl GlmLayer<'_> {
                 return std::iter::once(&weight.values).chain(weight.scales.as_ref())
                     .map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes)).collect();
             }
-            native_projection_ranges(name, |key| self.native.get(key)
-                .map(|a| (a.buffer.ptr.cast_const(), a.buffer.bytes)))
+            Vec::new()
         })
     }
 
@@ -179,18 +163,10 @@ impl GlmLayer<'_> {
 
     /// Device bytes of the layer's operands.
     pub fn bytes(&self) -> usize {
-        self.operands.values().chain(self.native.values()).map(|a| a.buffer.bytes).sum::<usize>()
+        self.operands.values().map(|a| a.buffer.bytes).sum::<usize>()
             + self.core.values().map(|w| w.payload.buffer.bytes + w.suh.buffer.bytes + w.svh.buffer.bytes).sum::<usize>()
             + self.attention_native.values().map(|w| w.values.buffer.bytes + w.scales.as_ref().map_or(0, |s| s.buffer.bytes)).sum::<usize>()
     }
-
-    /// A native operand's device buffer.
-    pub fn native(&self, key: &str) -> Result<CuteafdDeviceBuffer> {
-        Ok(self.native.get(key).with_context(|| format!("layer has no native operand {key}"))?.buffer)
-    }
-
-    /// Whether the layer runs the checkpoint's native dense operands.
-    pub fn is_native(&self) -> bool { !self.native.is_empty() }
 }
 
 #[cfg(test)]
@@ -202,7 +178,7 @@ impl<'a> GlmLayer<'a> {
         Ok(Self { dense: true, full_indexer: true, mlp_numerics: cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
             split: true, attention_split: true, attention_owner: None, attention_resident: true,
             operands: names.into_iter().map(|name| Ok((name, operand()?))).collect::<Result<_>>()?,
-            native: HashMap::new(), native_projections: HashMap::new(), core: Default::default(), attention_native: Default::default() })
+            core: Default::default(), attention_native: Default::default() })
     }
 }
 
@@ -227,12 +203,9 @@ impl RopeAlpha<'_> {
     }
 }
 
-/// The vocabulary head rank 0 owns: the checkpoint's BF16 head (the shared
-/// tensor-core route), or an EXLR8 checkpoint's row-FP8 head (its own program).
+/// The vocabulary head rank 0 owns: BF16, K6/K8 trellis core, or block FP8.
 pub enum GlmHead<'a> {
     Bf16(DeviceAllocation<'a>),
-    /// Shared with the token embedding (one rank-0 owner of both tables).
-    RowFp8(std::rc::Rc<crate::shared::token_io::native::NativeVocabulary<'a>>),
     K6(CoreWeights<'a>),
     BlockFp8(crate::shared::memory::device::DeviceOwner<'a, crate::shared::native_attention::NativeAttentionWeights<'a>>),
 }
@@ -240,7 +213,7 @@ pub enum GlmHead<'a> {
 impl<'a> GlmHead<'a> {
     /// Device bytes of the head only; TokenEmbedding charges the embedding table.
     pub fn bytes(&self) -> usize {
-        match self { Self::Bf16(head) => head.buffer.bytes, Self::RowFp8(owner) => owner.head.residency().bytes,
+        match self { Self::Bf16(head) => head.buffer.bytes,
             Self::K6(head) => head.payload.buffer.bytes + head.suh.buffer.bytes + head.svh.buffer.bytes,
             Self::BlockFp8(head) => head.values.buffer.bytes + head.scales.as_ref().map_or(0,|s|s.buffer.bytes) }
     }
@@ -249,8 +222,6 @@ impl<'a> GlmHead<'a> {
     pub fn ranges(&self) -> Vec<crate::shared::l2_prefetch::Range> {
         match self {
             Self::Bf16(head) => vec![(head.buffer.ptr.cast_const(), head.buffer.bytes)],
-            Self::RowFp8(owner) => [owner.head.payload(), owner.head.scales()]
-                .map(|b| (b.ptr.cast_const(), b.bytes)).to_vec(),
             Self::K6(head) => trellis_ranges(head.payload.buffer, head.suh.buffer, head.svh.buffer),
             Self::BlockFp8(head) => std::iter::once(&head.values).chain(head.scales.iter())
                 .map(|owner|(owner.buffer.ptr.cast_const(),owner.buffer.bytes)).collect(),
@@ -260,7 +231,6 @@ impl<'a> GlmHead<'a> {
     /// The BF16 head, for diagnostics that read it directly.
     pub fn bf16(&self) -> Result<&DeviceAllocation<'a>> {
         match self { Self::Bf16(head) => Ok(head),
-            Self::RowFp8(_) => anyhow::bail!("this diagnostic reads a BF16 head; the EXLR8 checkpoint's head is row-FP8"),
             Self::K6(_) | Self::BlockFp8(_) => anyhow::bail!("this diagnostic requires a BF16 target head") }
     }
 
@@ -269,10 +239,6 @@ impl<'a> GlmHead<'a> {
         use crate::shared::speculation::dflash::TargetHead;
         Ok(match self {
             Self::Bf16(head) => TargetHead::Bf16(head),
-            // SAFETY (inside): the drafter passes its live normed rows and logits on its stream.
-            Self::RowFp8(owner) => TargetHead::Launch(Box::new(move |x, logits, rows, stream| unsafe {
-                owner.head_logits(x, logits, rows, stream)
-            })),
             Self::K6(_) | Self::BlockFp8(_) => anyhow::bail!("native target head needs the drafter's admitted projection scratch"),
         })
     }
@@ -347,25 +313,13 @@ impl<'a> GlmLoader<'a> {
     /// Replicate only admitted local routers into the peer's target arena.
     pub fn peer_routers(&self, cfg: &GlmDsaConfig, layers: &mut [GlmLayer<'a>], range: std::ops::Range<usize>) -> Result<()> {
         let peer = *self.peers.first().context("TP2 router replica needs peer")?;
-        let native = (self.catalog.format() == cuteafd_loader_placement::plan::checkpoint::CheckpointFormat::Exlr8)
-            .then(|| cuteafd_loader_placement::plan::exlr8::dense::DenseRecord::inventory(self.catalog.snapshot())).transpose()?;
         for index in range {
             for (operand, name) in peer_router_names(cfg, index) {
                 let allocation = crate::shared::peer_split::on_device(self.library, peer.device, || {
                     let _scope = cuteafd_ffi::memory_ledger::scope("experts/TP2 router replica");
                     let scoped = self.scoped(format!("layer.{index}.operand."));
-                    if let Some(records) = &native {
-                        let record = records.iter().find(|record| record.tensor == name)
-                            .with_context(|| format!("EXLR8 local router missing {name}"))?;
-                        ensure!(record.components.len() == 1, "EXLR8 router must be one native tensor");
-                        let load = crate::shared::experts::rtx::dense::DenseLoad::mount(self.library);
-                        crate::shared::experts::exlr8::dense_weights::landed_with(self.library, &load,
-                            &name, &record.components[0], cuteafd_loader_placement::plan::exlr8::dense::DenseTransform::Identity,
-                            peer.stream, |_, bytes| scoped.allocate_owner(operand, bytes))
-                    } else {
-                        let (land, bytes) = landing::concat(self.catalog, &[name.clone()])?;
-                        scoped.landed(operand, &land, bytes)
-                    }
+                    let (land, bytes) = landing::concat(self.catalog, &[name.clone()])?;
+                    scoped.landed(operand, &land, bytes)
                 })?;
                 layers[index].operands.insert(operand, allocation);
             }
@@ -897,24 +851,22 @@ impl<'a> GlmLoader<'a> {
     }
 
     fn layer(&self, dense: &DenseLoad<'a>, cfg: &GlmDsaConfig, layer: usize,
-        checkpoint: &cuteafd_loader_placement::plan::Checkpoint, core: &CoreInventory, owner: Option<u8>,
-        native_shared: bool) -> Result<Vec<GlmLayer<'a>>> {
+        checkpoint: &cuteafd_loader_placement::plan::Checkpoint, core: &CoreInventory, owner: Option<u8>)
+        -> Result<Vec<GlmLayer<'a>>> {
         use routes::{Operation, layer_routes};
         let scoped = self.scoped(format!("layer.{layer}.operand."));
         let ranks = self.ranks();
         let is_dense = layer < cfg.first_moe_layer;
         let gate = cfg.stem(layer, Op::Gate).context("FFN gate")?;
-        let mlp_numerics = if native_shared && !is_dense {
-            cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision
-        } else { checkpoint.module_numerics(&gate)? };
+        let mlp_numerics = checkpoint.module_numerics(&gate)?;
         let mut layers = (0..ranks).map(|rank| GlmLayer {
             dense: is_dense, full_indexer: cfg.indexers[layer] == GlmIndexer::Full, mlp_numerics,
             split: ranks > 1, attention_split: ranks > 1 && owner.is_none(), attention_owner: owner,
             attention_resident: owner.is_none_or(|owner| usize::from(owner) == rank),
-            operands: HashMap::new(), native: HashMap::new(), native_projections: HashMap::new(), core: Default::default(),
+            operands: HashMap::new(), core: Default::default(),
             attention_native: Default::default(),
         }).collect::<Vec<_>>();
-        layer_routes(self.catalog, cfg, layer, checkpoint, core, ranks, owner, native_shared, bf16_programs(), |route| {
+        layer_routes(self.catalog, cfg, layer, checkpoint, core, ranks, owner, bf16_programs(), |route| {
             let mut loaded = Vec::<(usize, &'static str, DeviceAllocation<'a>)>::new();
             if let Operation::Core(layout) = route.operation {
                 let rank = route.ranks[0];
@@ -1068,7 +1020,7 @@ impl<'a> GlmLoader<'a> {
     /// weights (its layer shares, the norm and head) and with a head split the
     /// other rank's layer shares.
     #[allow(clippy::type_complexity)]
-    pub fn model(&self, cfg: &GlmDsaConfig, layers: usize, owners: Option<&[u8]>, native_shared: bool,
+    pub fn model(&self, cfg: &GlmDsaConfig, layers: usize, owners: Option<&[u8]>,
         mount_receipt: cuteafd_loader_placement::shared::dense_read::MountLoad)
         -> Result<(GlmWeights<'a>, Vec<Vec<GlmLayer<'a>>>)> {
         ensure!(self.arenas.is_some(), "GLM target model requires admitted coordinator arenas");
@@ -1107,7 +1059,7 @@ impl<'a> GlmLoader<'a> {
         dense.admit_mount(mount_receipt)?;
         let mut shares: Vec<Vec<GlmLayer<'a>>> = (0..self.ranks()).map(|_| Vec::new()).collect();
         for layer in 0..layers.min(cfg.layers) {
-            for (share, part) in shares.iter_mut().zip(self.layer(&dense, cfg, layer, &checkpoint, &core, owners.map(|o| o[layer]), native_shared)?) {
+            for (share, part) in shares.iter_mut().zip(self.layer(&dense, cfg, layer, &checkpoint, &core, owners.map(|o| o[layer]))?) {
                 share.push(part);
             }
         }
@@ -1166,93 +1118,6 @@ impl<'a> GlmLoader<'a> {
         dense.release();
         crate::shared::memory::staging::release_staging();
         split.log("glm5 dense");
-        Ok((weights, shares.collect()))
-    }
-
-    fn native_layer_owner(cfg: &GlmDsaConfig, layer: usize, name: &str) -> Result<String> {
-        let prefix = format!("layers.{layer}.");
-        let name = name.strip_prefix(&prefix).context("native GLM allocation layer differs")?;
-        let key = if name.starts_with("w_") {
-            format!("operand.{name}")
-        } else if name == cuteafd_loader_placement::plan::exlr8::dense::requests::key("router", "bf16") {
-            "operand.gate".into()
-        } else if let Some((key, _)) = cfg.plain_owners(layer).into_iter().find(|(_, tensor)| tensor == name) {
-            format!("operand.{key}")
-        } else {
-            ensure!(name.starts_with("n."), "unknown native GLM allocation {name}");
-            format!("native.{name}")
-        };
-        Ok(format!("layer.{layer}.{key}"))
-    }
-
-    /// An EXLR8 checkpoint's own dense operands (no official snapshot):
-    /// `records[rank]` for each head-split rank, filled through `load` (mount
-    /// now, or recorded for the push group), the final norm on rank 0 and the
-    /// row-FP8 `vocabulary` owner (shared with the token embedding) as the head.
-    /// Routed experts and the shared expert stay on their native owners.
-    #[allow(clippy::type_complexity)]
-    pub fn native_model(&self, cfg: &GlmDsaConfig, layers: usize,
-        records: &[cuteafd_loader_placement::plan::exlr8::dense::requests::NativeDenseRecords], owners: Option<&[u8]>, load: &crate::shared::experts::rtx::dense::DenseLoad<'a>,
-        vocabulary: std::rc::Rc<crate::shared::token_io::native::NativeVocabulary<'a>>)
-        -> Result<(GlmWeights<'a>, Vec<Vec<GlmLayer<'a>>>)> {
-        ensure!(self.arenas.is_some(), "native GLM target model requires admitted coordinator arenas");
-        let ranks = self.ranks();
-        ensure!(records.len() == ranks && cfg.heads % ranks == 0, "native GLM records per coordinator rank");
-        ensure!(owners.is_none_or(|owners| ranks == 2 && owners.len() == layers
-            && owners.iter().all(|&owner| usize::from(owner) < ranks)), "native GLM attention owners");
-        let split = crate::shared::memory::load_timing::Split::start();
-        let mut shares: Vec<Vec<GlmLayer<'a>>> = (0..ranks).map(|_| Vec::new()).collect();
-        for layer in 0..layers.min(cfg.layers) {
-            for (rank, share) in shares.iter_mut().enumerate() {
-                let layer_records = records[rank].layers.get(layer).context("native layer records")?;
-                let owner = owners.map(|owners| owners[layer]);
-                let attention_resident = owner.is_none_or(|owner| usize::from(owner) == rank);
-                ensure!(layer_records.kv_b.is_some() == attention_resident, "native GLM attention record ownership");
-                let part = self.on_rank(rank, |stream| -> Result<GlmLayer<'a>> {
-                    let _memory_format = cuteafd_ffi::memory_ledger::format("native");
-                    let mut native = crate::shared::experts::exlr8::dense_weights::load_layer_packed_with(
-                        self.library, load, layer_records, &[], stream, |name, bytes| {
-                            self.allocate_owner(&Self::native_layer_owner(cfg, layer, name)?, bytes)
-                        })?;
-                    let p = format!("model.layers.{layer}");
-                    let mut operands: HashMap<&'static str, DeviceAllocation<'a>> = HashMap::new();
-                    for (key, name) in [("w_uk_fp8", "w_uk_fp8"), ("w_uk_scale", "w_uk_scale"), ("w_uv_fp8", "w_uv_fp8"),
-                        ("w_uv_scale", "w_uv_scale")] {
-                        if attention_resident {
-                            operands.insert(key, native.remove(name).context("native kv_b owner")?);
-                        }
-                    }
-                    for (key, tensor) in cfg.plain_owners(layer) {
-                        if let Some(allocation) = native.remove(&tensor) { operands.insert(key, allocation); }
-                    }
-                    // The router (BF16 record) on rank 0, as on the official path.
-                    if let Some(gate) = native.remove(&cuteafd_loader_placement::plan::exlr8::dense::requests::key("router", "bf16")) {
-                        operands.insert("gate", gate);
-                    }
-                    let dense = layer < cfg.first_moe_layer;
-                    ensure!(operands.contains_key("input_norm") && operands.contains_key("post_norm")
-                        && (dense || rank != 0 || (operands.contains_key("gate") && operands.contains_key("gate.bias"))),
-                        "{p}: native layer operands incomplete on rank {rank}");
-                    Ok(GlmLayer { dense, full_indexer: cfg.indexers[layer] == GlmIndexer::Full,
-                        mlp_numerics: cuteafd_loader_placement::plan::checkpoint::ModuleNumerics::CheckpointPrecision,
-                        split: ranks > 1, attention_split: ranks > 1 && owner.is_none(), attention_owner: owner,
-                        attention_resident, operands, native,
-                        native_projections: layer_records.projections.iter().map(|(&stem, (p, _))| (stem, p.clone())).collect(),
-                        core: Default::default(), attention_native: Default::default() })
-                })?;
-                share.push(part);
-            }
-        }
-        let norm = self.on_rank(0, |stream| {
-            crate::shared::experts::exlr8::dense_weights::landed_with(self.library, load,
-                cfg.final_norm(), &records[0].norm,
-                cuteafd_loader_placement::plan::exlr8::dense::DenseTransform::Identity, stream,
-                |_, bytes| self.allocate_owner("norm", bytes))
-        })?;
-        let mut shares = shares.into_iter();
-        let weights = GlmWeights { layers: shares.next().context("rank 0")?, norm, head: GlmHead::RowFp8(vocabulary),
-            rope_alpha: None };
-        split.log("glm5 native dense");
         Ok((weights, shares.collect()))
     }
 }

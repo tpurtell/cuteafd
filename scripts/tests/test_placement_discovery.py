@@ -13,7 +13,6 @@ from scripts.tests.test_placement_groups import generic_job, pair
 
 ROOT = Path(__file__).resolve().parents[2]
 B19 = "ea4934d9671e8fb1b22f49f8bfc56db1735b8c37"
-CONTRACT = "b12x/integration/cuteafd/pmul_contract.py"
 ENTRY = ["engine", "recipes/job.py", "recipe", []]
 SEARCH = [["engine", "local"], ["fork", "lib"]]
 RECIPE = b"""
@@ -254,7 +253,7 @@ def test_orchestration_cannot_authorize_worker_closure():
 
 def test_reviewed_seed_compiler_lock():
     lock = identity.parse((ROOT / "scripts/build/placement-toolchain.lock.json").read_bytes())
-    assert toolchain.host_identity(ROOT, lock, "development") == "5267e5559201fe4613ab6ab9608cc702"
+    assert toolchain.host_identity(ROOT, lock, "development") == "0107ec988f540de5a702817a5320737d"
 
 
 def test_batch19_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch):
@@ -301,9 +300,6 @@ def test_batch19_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch
         assert publication["engine_commit"] == B19
         section = "all" if directory == archive else "v4"
         assert selection.hashes(trees["engine"])[section] == publication["selection_sources_sha256"]
-        if section == "all" and os.getenv("CUTEAFD_PMUL_AOT_ROOT") and os.getenv("CUTEAFD_PMUL_SPARK_PROGRAMS"):
-            assert selection.pmul(Path(os.environ["CUTEAFD_PMUL_AOT_ROOT"]),
-                                  Path(os.environ["CUTEAFD_PMUL_SPARK_PROGRAMS"])) == publication["pmul_aot_inputs"]
         commands = identity.parse(trees["engine"].files[recipes.JOBS].data)[section]
         for (job_name, _, _), context in zip(commands, publication["exports"], strict=True):
             if job_name in ("programs", "131072", "1048576"):
@@ -331,18 +327,6 @@ def test_batch19_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch
         name = sources.FORK + "/" + path if repo == "fork" else path
         assert trees[repo].files[path].sha256 == reads[name]
         assert trees[repo].files[path].xxh128 == value[-1]
-    entry = ["fork", CONTRACT, "program_inventory", ["coordinator"]]
-    inventory, declaration = discovery.run(trees, tmp_path, entry, [])
-    assert declaration["queries"] == [["env", "CUTEAFD_BUILD_KIND"], ["file", "fork", CONTRACT]]
-    assert discovery.run(trees, tmp_path, entry, [], expected=declaration) == (inventory, declaration)
-    pmul = [p["name"] for p in identity.parse((archive / "share/PROGRAMS.json").read_bytes())["programs"]
-            if p["name"].startswith("kimi_pmul1x_k1p5_")]
-    actual = []
-    for role, schedule in inventory:
-        args = ["fork", CONTRACT, "programs", [role, schedule]]
-        names, _ = discovery.run(trees, tmp_path, args, [], expected={**declaration, "entry": args})
-        actual.extend(names)
-    assert actual == pmul
     # The LFM3 catalog is absent from historical kernel reads. A catalog-only
     # edit must still invalidate discovery while identical kernel reads stay reusable.
     lfm3 = "python/tools/aot/lfm3_programs.py"
@@ -352,7 +336,7 @@ def test_batch19_git_evidence_and_clean_contract_discovery(tmp_path, monkeypatch
     trees["engine"].files[lfm3] = sources.File("100644", trees["engine"].files[lfm3].data + b"\n")
     assert queries.evaluate(trees, recipe)[0] != catalog_before
     assert queries.evaluate(trees, files)[0] == before
-    print(f"B19 contexts={contexts} labels={labels} reads={len(reads)} PMUL={len(actual)} toolchain={toolchain_id}")
+    print(f"B19 contexts={contexts} labels={labels} reads={len(reads)} toolchain={toolchain_id}")
 
 
 def test_group_dispatch_uses_local_recipe_and_source_results(pair, tmp_path):
@@ -485,5 +469,3 @@ def test_selection_uses_config_bytes_and_retirement_membership():
     del files[selection.MEMORY]
     with pytest.raises(ValueError, match="selection source"):
         selection.hashes(sources.Tree(files))
-    with pytest.raises(ValueError, match="both PMUL paths"):
-        selection.pmul(ROOT, None)

@@ -459,8 +459,7 @@ mod worker_tests {
     fn typed_owner_selects_completion_for_every_spark_backend() {
         let local = include_str!("../service/local.rs");
         assert!(local.contains("extent.staging_rows as usize, extent.owner)?"));
-        for source in [include_str!("../execution.rs"), include_str!("../exl3/worker.rs"),
-            include_str!("../service/exlr8.rs")] {
+        for source in [include_str!("../execution.rs"), include_str!("../exl3/worker.rs")] {
             assert!(source.contains("PendingUnits::for_owner(self.library, units, owner)?"));
         }
         // FP8 weight groups on one owner stream share its pace clock.
@@ -527,9 +526,9 @@ mod worker_tests {
     }
 
     #[test]
-    fn worker_spans_emit_the_same_jsonl_contract_for_exlr8_and_existing_formats() -> anyhow::Result<()> {
+    fn worker_spans_emit_the_same_jsonl_contract_for_all_formats() -> anyhow::Result<()> {
         let mut output = Vec::new();
-        for format in ["native", "exl3", "fp8_moe", "exlr8"] {
+        for format in ["native", "exl3", "fp8_moe"] {
             super::WorkerSample { event: "expert_compute", host: "worker", rank: 2,
                 request_id: 17, layer: 3, rows: 65, executor_id: 23, format,
                 completed_unix_ns: 29, compute_us: 31.5, previous_request_id: Some(16),
@@ -539,8 +538,8 @@ mod worker_tests {
         assert!(text.ends_with('\n'));
         let records = text.lines().map(serde_json::from_str::<serde_json::Value>)
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        assert_eq!(records.len(), 4);
-        for (record, format) in records.iter().zip(["native", "exl3", "fp8_moe", "exlr8"]) {
+        assert_eq!(records.len(), 3);
+        for (record, format) in records.iter().zip(["native", "exl3", "fp8_moe"]) {
             assert_eq!(record, &serde_json::json!({"event": "expert_compute", "host": "worker",
                 "rank": 2, "request_id": 17, "layer": 3, "rows": 65, "executor_id": 23,
                 "format": format, "completed_unix_ns": 29, "compute_us": 31.5,

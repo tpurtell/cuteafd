@@ -3,8 +3,7 @@
 
 mod engram;
 mod fitq2;
-pub use fitq2::Fitq2RoutedSigns;
-mod pmul1x;
+pub use fitq2::{Fitq2RoutedSigns, SignWrite};
 pub use engram::{
     ENGRAM_LOCAL_READ_CHUNK_ROWS, ENGRAM_MAX_LOAD_THREADS, ENGRAM_PAIRED_BLOCK_ROWS,
     EngramHostPushPlan, EngramInterleaveStats, EngramLayerSource, EngramLoadRoute,
@@ -15,7 +14,6 @@ pub use engram::{
     load_rank_engram_from_opened_shards, open_and_validate_rank_engram_shards,
     select_engram_load_route, select_engram_load_route_with,
 };
-pub use pmul1x::{PmulSources, pmul_coverage_bytes, pmul_rank_push_peaks};
 
 #[cfg(test)]
 mod native_tests;
@@ -62,7 +60,7 @@ pub mod test_helpers {
 
 use nest_push::plan::{Dim, Entry, Pattern, Plan, Steps, Totals};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     ffi::OsString,
     ops::Range,
     path::{Component, Path, PathBuf},
@@ -263,7 +261,7 @@ impl Builder {
         Ok(())
     }
 
-    /// Whole tensor, contiguous TP rows, EXLR8 unit component, or replicated
+    /// Whole tensor, contiguous TP rows, or replicated
     /// rotation/scalar. Large images are represented by a count, not run lists.
     pub fn contiguous(
         &mut self,
@@ -827,166 +825,6 @@ impl Builder {
                         ..scale
                     },
                 )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Match the resident EXLR8 image, including its deduplicated block planes.
-    /// Affine destination groups become one indexed pattern, not one entry per
-    /// selected unit; irregular alignment boundaries start a new group.
-    pub fn exlr8(
-        &mut self,
-        snapshot: &Path,
-        residency: &crate::plan::exlr8::residency::Residency,
-        destination: Destination,
-    ) -> Result<()> {
-        if residency.resident_bytes as u64 > destination.bytes {
-            return Err(invalid("EXLR8 residency outside destination"));
-        }
-        let index_path = snapshot.join(format!(
-            "experts/exlr8-layer-{:03}.index.safetensors",
-            residency.layer
-        ));
-        let headers = cuteafd_loader_io::read_safetensors_metadata(&index_path)?;
-        for (slot, name) in ["signs.in", "signs.out"].iter().enumerate() {
-            let tensor = headers
-                .iter()
-                .find(|t| t.name == *name)
-                .ok_or_else(|| invalid("EXLR8 signs absent"))?;
-            if tensor.byte_length != residency.hidden as u64 {
-                return Err(invalid("EXLR8 sign extent mismatch"));
-            }
-            self.contiguous(
-                &Source {
-                    path: index_path.clone(),
-                    offset: tensor.byte_offset,
-                    bytes: tensor.byte_length,
-                },
-                0,
-                tensor.byte_length,
-                Destination {
-                    offset: add(destination.offset, residency.signs_offsets[slot] as u64)?,
-                    bytes: tensor.byte_length,
-                    ..destination
-                },
-            )?;
-        }
-        type Key = (PathBuf, usize, usize, i32, usize, usize);
-        let mut groups: BTreeMap<Key, Vec<(u64, u64)>> = BTreeMap::new();
-        let mut writers = BTreeMap::new();
-        for unit in &residency.loads {
-            for (component, source) in unit.source.iter().enumerate() {
-                let offset = unit.destination[component] as u64;
-                if add(offset, source.bytes as u64)? > destination.bytes {
-                    return Err(invalid("EXLR8 component outside destination"));
-                }
-                let identity = (source.path.clone(), source.offset, source.bytes);
-                if let Some(previous) = writers.insert(offset, identity.clone()) {
-                    if component != 2 || previous != identity {
-                        return Err(invalid("conflicting EXLR8 component writers"));
-                    }
-                    continue;
-                }
-                groups
-                    .entry((
-                        source.path.clone(),
-                        source.bytes,
-                        unit.projection,
-                        unit.format.bits,
-                        unit.expert,
-                        component,
-                    ))
-                    .or_default()
-                    .push((source.offset, offset));
-            }
-        }
-        for ((path, bytes, _, _, _, _), mut points) in groups {
-            points.sort_unstable();
-            let mut start = 0;
-            while start < points.len() {
-                let mut end = start + 1;
-                let stride = points
-                    .get(end)
-                    .and_then(|p| p.1.checked_sub(points[start].1));
-                // Plan::check validates bounding extents, so a sparse affine
-                // group cannot span another component's writer.
-                let adjacent = |a: u64, b: u64| {
-                    writers
-                        .range((std::ops::Bound::Excluded(a), std::ops::Bound::Excluded(b)))
-                        .next()
-                        .is_none()
-                };
-                if let Some(stride) = stride
-                    .filter(|s| *s >= bytes as u64 && adjacent(points[start].1, points[end].1))
-                {
-                    end += 1;
-                    while end < points.len()
-                        && points[end].1.checked_sub(points[end - 1].1) == Some(stride)
-                        && adjacent(points[end - 1].1, points[end].1)
-                    {
-                        end += 1;
-                    }
-                }
-                let selected = &points[start..end];
-                let first = selected[0];
-                let last = selected[selected.len() - 1];
-                let source = Source {
-                    path: path.clone(),
-                    offset: first.0,
-                    bytes: add(
-                        last.0
-                            .checked_sub(first.0)
-                            .ok_or_else(|| invalid("EXLR8 sources out of order"))?,
-                        bytes as u64,
-                    )?,
-                };
-                let target = Destination {
-                    offset: add(destination.offset, first.1)?,
-                    bytes: add(
-                        last.1
-                            .checked_sub(first.1)
-                            .ok_or_else(|| invalid("EXLR8 destinations out of order"))?,
-                        bytes as u64,
-                    )?,
-                    ..destination
-                };
-                if selected.len() == 1 {
-                    self.contiguous(&source, 0, bytes as u64, target)?;
-                } else {
-                    fn gcd(mut a: u64, mut b: u64) -> u64 {
-                        while b != 0 {
-                            (a, b) = (b, a % b);
-                        }
-                        a
-                    }
-                    let source_stride = selected.windows(2).fold(0, |s, w| gcd(s, w[1].0 - w[0].0));
-                    if source_stride < bytes as u64 {
-                        return Err(invalid("overlapping EXLR8 unit sources"));
-                    }
-                    let indices = selected
-                        .iter()
-                        .map(|p| {
-                            u32::try_from((p.0 - first.0) / source_stride)
-                                .map_err(|_| invalid("EXLR8 source index exceeds u32"))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    self.entry(
-                        &source,
-                        target,
-                        Pattern {
-                            run: u32::try_from(bytes)
-                                .map_err(|_| invalid("EXLR8 unit exceeds u32"))?,
-                            dims: vec![Dim {
-                                steps: Steps::Indices(indices),
-                                src_stride: source_stride,
-                                dst_stride: stride.expect("multi-point affine group"),
-                            }],
-                        },
-                        0,
-                    )?;
-                }
-                start = end;
             }
         }
         Ok(())

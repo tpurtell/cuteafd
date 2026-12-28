@@ -11,7 +11,7 @@ WIP = (ROOT / "wip.sh").read_text()
 HELPERS = WIP[WIP.index("# The seed Spark's lock:"):WIP.index("\n\ndocker info")]
 READ = WIP[WIP.index("wip_read_seed_artifact() {"):WIP.index("# Fetch the verified SM121")]
 REMOVE = WIP[WIP.index("remove_wip_containers() {"):WIP.index("# Refuse root-owned trees before removing containers")]
-DISTRIBUTE = WIP[WIP.index("wip_distribute_locks() {"):WIP.index("# Read the sealed worker's PROGRAMS.json")]
+DISTRIBUTE = WIP[WIP.index("wip_distribute_locks() {"):WIP.index("wip_build_selected_roles() {")]
 
 
 @pytest.fixture

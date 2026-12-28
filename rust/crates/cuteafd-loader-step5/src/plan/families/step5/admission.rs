@@ -396,8 +396,7 @@ pub fn spark_owners(catalog: &cuteafd_loader_placement::OfficialV41Catalog, inpu
             if working.spark_layers.is_empty() { return Ok(SparkRankOwners::default()); }
             let resident_bytes = cuteafd_loader_placement::serving_capacity::PackedWeightRegions::new(
                 resident[rank][count..].iter().copied())?.bytes as u64;
-            if count == 0 && catalog.fp8().is_some()
-                && catalog.exlr8_codec() != Some(cuteafd_loader_placement::plan::checkpoint::Exlr8Codec::Pmul1xF16K1p5) {
+            if count == 0 && catalog.fp8().is_some() {
                 suffix_groups[rank] = Some(cuteafd_loader_plan::plan::layout::spark_slots::native_catalog_suffix_groups(
                     catalog, "step5", &working, rank)?);
             }

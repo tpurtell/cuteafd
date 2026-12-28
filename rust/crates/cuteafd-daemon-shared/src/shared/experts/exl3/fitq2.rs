@@ -297,13 +297,42 @@ pub fn residency_for_fitq2_layer(
             .context("FITQ 2.0 down expert count overflow")?;
     }
 
+    let expected_resident = if let Some(selected) = &plan.resident_experts {
+        ensure!(
+            plan.abi == Fitq2RoutedAbi::Slots && !plan.spark,
+            "{}: partial-residency FITQ 2.0 layer requires coordinator slot ABI",
+            plan.layer_prefix
+        );
+        ensure!(
+            !selected.is_empty()
+                && selected.len() < plan.experts
+                && selected.len() <= cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER
+                && selected.windows(2).all(|w| w[0] < w[1])
+                && selected.iter().all(|&e| e < plan.experts),
+            "{}: invalid partial-residency FITQ 2.0 resident_experts",
+            plan.layer_prefix
+        );
+        for (idx, tier) in plan.tiers.iter().enumerate() {
+            ensure!(
+                tier.gate_count < 512 && tier.up_count < 512 && tier.down_count < 512,
+                "{}: partial-residency FITQ 2.0 tier {idx} counts [{}, {}, {}] exceed v1 <512 bound",
+                plan.layer_prefix,
+                tier.gate_count,
+                tier.up_count,
+                tier.down_count
+            );
+        }
+        selected.len()
+    } else {
+        plan.experts
+    };
     let has_gate_suh = plan.arena_regions.iter().any(|(name, _)| name == "gate_suh");
     if plan.gated {
         ensure!(
-            has_gate_suh && total_gate == plan.experts,
+            has_gate_suh && total_gate == expected_resident,
             "{}: gated FITQ 2.0 routed layer requires gate_suh and {} gate experts (got {total_gate})",
             plan.layer_prefix,
-            plan.experts
+            expected_resident
         );
     } else {
         ensure!(
@@ -313,10 +342,9 @@ pub fn residency_for_fitq2_layer(
         );
     }
     ensure!(
-        total_up == plan.experts && total_down == plan.experts,
-        "{}: FITQ 2.0 routed tier counts (up={total_up}, down={total_down}) differ from experts {}",
-        plan.layer_prefix,
-        plan.experts
+        total_up == expected_resident && total_down == expected_resident,
+        "{}: FITQ 2.0 routed tier counts (up={total_up}, down={total_down}) differ from expected resident experts {expected_resident}",
+        plan.layer_prefix
     );
 
     // The legacy path strides descriptors and rotations by E x T; the slot ABI by E, with every
@@ -380,6 +408,8 @@ pub fn residency_for_fitq2_layer(
         ling_slice: None,
         ergo_spark_grouped: false,
         fitq2_abi: plan.abi,
+        partial_residency: plan.is_partial_residency(),
+        resident_bitset: plan.is_partial_residency().then(|| plan.resident_bitset()),
         intermediate_start: plan.intermediate_start,
         experts: plan.experts,
         intermediate: plan.local_intermediate,

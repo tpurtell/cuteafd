@@ -3,11 +3,6 @@
   "revision": "e140ae55fbd5acb5d892763f44d3fe253e28573d",
   "source_tree_sha256": "498343112807ae6be25909040e272c5fc605e74faa152d2b244fce44a1ca91a3",
   "toolchain_xxh128": "203c1aaab3c4013cff29cf4d3ae94f7e",
-  "pmul": {
-    "sm120": "d00565c38c9a5deb4826b5e111ca32cb97fc9b9e6c64fa51ddbabf64550891e1",
-    "sm121": "78e50d0ba8f3b779fb6f8fdb26a8a5eb1c335f2d237d3d8a3e772a19ed7d69e0",
-    "worker_union": "146ca26cbb8c9468ab7b90b8dae51a41790026bc93d2d18ddeb6cb5f8fd252d7"
-  },
   "rebuilds": 0,
   "changed_reads": 0,
   "batches": [
@@ -17,10 +12,10 @@
       "v4": "0bf64748c35ec0f6525f6fa48a3d0e61805dfed070ddf106a4769b0fb7fcb389",
       "dense_recipe_sha256": "6aab3c5d114860e02e4931d8fa4f5d431ffa3cb2118a10c85276fa1b66e687ae",
       "selection": "718d4d88afa3b8f01a76d34ef17e88bf",
-      "views": 461,
-      "payload_bytes": 23744715,
-      "labels": 9215,
-      "generic_labels": 6877
+      "views": 460,
+      "payload_bytes": 23396551,
+      "labels": 9067,
+      "generic_labels": 6729
     },
     {
       "batch": 110,
@@ -28,10 +23,10 @@
       "all": "0a64f72fcf3f554e0438e3cb9d22e9b9d60620b5b5eae9c6bd17c2fe239aa5fc",
       "dense_recipe_sha256": "6aab3c5d114860e02e4931d8fa4f5d431ffa3cb2118a10c85276fa1b66e687ae",
       "selection": "45797b65dbebaa5d180218aa3edff500",
-      "views": 461,
-      "payload_bytes": 23744715,
-      "labels": 9215,
-      "generic_labels": 6877
+      "views": 460,
+      "payload_bytes": 23396551,
+      "labels": 9067,
+      "generic_labels": 6729
     }
   ]
 }

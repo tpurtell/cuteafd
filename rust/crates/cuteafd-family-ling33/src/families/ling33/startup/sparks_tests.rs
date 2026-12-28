@@ -253,7 +253,7 @@ fn accept(listener: &TcpListener) -> Result<TcpStream> {
 fn requested(listener: &TcpListener, rank: usize, world: usize, own: &CheckpointView) -> Result<(TcpStream, WorkerSelection)> {
     let mut stream = accept(listener)?;
     let selection = receive_worker_selection(&stream, rank, GUARD)?;
-    let identity = WorkerIdentity::from_view_programs(own, routed::GEOMETRY, SparkWorld::canonical(world)?, None, None)?;
+    let identity = WorkerIdentity::from_view(own, routed::GEOMETRY, SparkWorld::canonical(world)?)?;
     if let Err(error) = selection.validate_for(&identity) {
         reject_worker_selection(&mut stream, &error)?;
         return Err(error);

@@ -18,12 +18,12 @@ pub fn native_segment_layout(spec: &ProgramSpec, geometry: ExpertGeometry, width
 }
 
 /// Plane/table/descriptor bytes do not depend on backend; scratch is the
-/// maximum native width arena, or the one EXLR8 manifest-sized arena.
+/// maximum native width arena.
 pub fn staging(extent: OwnerExtent, geometry: ExpertGeometry) -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
     staging_for_input(extent, geometry, geometry.hidden * 33 / 32)
 }
 
-/// Spark native/EXLR8 staging has one wire contract. Validate the actual
+/// Spark native staging has one wire contract. Validate the actual
 /// installed input stride before allocating, rather than undercharging BF16.
 pub fn staging_for_input(extent: OwnerExtent, geometry: ExpertGeometry, row_bytes: u32)
     -> Result<cuteafd_core::spark_executions::WaveStagingLayout> {
@@ -84,6 +84,26 @@ pub fn qwen4_moe_merged_io_bytes(extent: OwnerExtent, geometry: ExpertGeometry) 
         .context("Qwen4 MoE merged wave I/O overflow")
 }
 
+fn program_spec(programs: &serde_json::Value, name: &str) -> Result<ProgramSpec> {
+    let entries = programs["programs"].as_array().context("PROGRAMS.json programs must be an array")?;
+    let matches = entries.iter().filter(|entry| entry["name"] == name).collect::<Vec<_>>();
+    ensure!(matches.len() == 1, "PROGRAMS.json requires one {name}");
+    let entry = matches[0];
+    let pointers = entry["pointers"].as_array().context("program pointers missing")?.iter()
+        .map(|p| p["name"].as_str().map(String::from).context("program pointer name invalid")).collect::<Result<_>>()?;
+    let scalars = entry["scalars"].as_array().context("program scalars missing")?.iter()
+        .map(|s| match s["type"].as_str() {
+            Some("int32") => Ok(b'i'), Some("float32") => Ok(b'f'),
+            _ => anyhow::bail!("program scalar dtype invalid"),
+        }).collect::<Result<_>>()?;
+    let scratch = entry["scratch_bytes_at_capacity"].as_object().context("program scratch missing")?.iter()
+        .map(|(name, bytes)| Ok((name.clone(), bytes.as_u64().context("program scratch invalid")?)))
+        .collect::<Result<_>>()?;
+    Ok(ProgramSpec { name: name.into(), pointers, scalar_kinds: scalars, scratch,
+        capacity_rows: u32::try_from(entry["capacity_rows"].as_u64().context("program capacity missing")?)?,
+        geometry: entry["geometry"].clone() })
+}
+
 pub fn native_scratch(programs: &serde_json::Value, extent: OwnerExtent, geometry: ExpertGeometry,
     widths: impl IntoIterator<Item = usize>) -> Result<u64> {
     if extent.segment_rows().is_none() { return Ok(0); }
@@ -93,19 +113,9 @@ pub fn native_scratch(programs: &serde_json::Value, extent: OwnerExtent, geometr
         ensure!(programs["programs"].as_array().is_some_and(|entries|
             entries.iter().filter(|entry| entry["name"] == name).count() == 1),
             "missing {name} in PROGRAMS.json; republish placement inputs");
-        let spec = crate::plan::exlr8::workspace::program_spec(programs, &name)?;
+        let spec = program_spec(programs, &name)?;
         Ok(maximum.max(native_segment_layout(&spec, geometry, width)?.1))
     })
-}
-
-pub fn exlr8_scratch(programs: &serde_json::Value, extent: OwnerExtent, geometry: ExpertGeometry,
-    unit_limit: usize, activations: crate::plan::exlr8::PrefillActivations) -> Result<u64> {
-    let Some(rows) = extent.segment_rows().filter(|_| extent.staging_rows > 64) else { return Ok(0); };
-    let family = cuteafd_ffi::exlr8::KernelFamily::from_geometry(geometry.hidden as usize,
-        geometry.intermediate as usize / 128, geometry.topk as usize, geometry.experts as usize)?;
-    let layout = crate::plan::exlr8::execution_workspace_from_manifest(programs, family, rows as usize,
-        crate::plan::exlr8::ExecutionVariant::Segments, unit_limit, activations)?;
-    Ok(layout.bytes.try_into()?)
 }
 
 #[cfg(test)]
@@ -201,44 +211,4 @@ mod tests {
             geometry, [448,512])?, 0);
         Ok(())
     }
-}
-
-/// All retained EXLR8 execution owners, including the old K1 arenas. Spark
-/// dispatch is SM121: compact decode plus grouped decode at its unit threshold.
-pub fn exlr8_owner_bytes(programs: &serde_json::Value, extent: OwnerExtent, geometry: ExpertGeometry,
-    units: usize, activations: crate::plan::exlr8::PrefillActivations) -> Result<cuteafd_core::OwnerBytes> {
-    exlr8_owner_from_specs(|name| crate::plan::exlr8::workspace::program_spec(programs, name),
-        extent, geometry, units, activations)
-}
-
-pub fn exlr8_owner_from_specs(mut spec: impl FnMut(&str) -> Result<ProgramSpec>, extent: OwnerExtent,
-    geometry: ExpertGeometry, units: usize, activations: crate::plan::exlr8::PrefillActivations)
-    -> Result<cuteafd_core::OwnerBytes> {
-    use crate::plan::exlr8::{execution_workspace, residency::ExpertSet, ExecutionVariant, PrefillActivations};
-    let family = cuteafd_ffi::exlr8::KernelFamily::from_geometry(geometry.hidden as usize,
-        geometry.intermediate as usize / 128, geometry.topk as usize, geometry.experts as usize)?;
-    let mut arena = |variant: ExecutionVariant, rows: usize, activations| -> Result<u64> {
-        Ok(execution_workspace(&spec(variant.program(family, activations))?, rows,
-            ExpertSet::Routed, variant, units, activations)?.bytes as u64)
-    };
-    let decode_rows = extent.capacity.min(64) as usize;
-    let mut scratch = arena(ExecutionVariant::DecodeCompact, decode_rows, PrefillActivations::A16)?;
-    if decode_rows >= if units <= 3 { 16 } else { 8 } {
-        scratch += arena(ExecutionVariant::DecodeGrouped, decode_rows, PrefillActivations::A16)?;
-    }
-    if extent.capacity > 64 { scratch += arena(ExecutionVariant::Prefill, extent.capacity as usize, activations)?; }
-    if let Some(rows) = extent.segment_rows().filter(|_| extent.staging_rows > 64) {
-        scratch += arena(ExecutionVariant::Segments, rows as usize, activations)?;
-    }
-    let stage = staging(extent, geometry)?;
-    Ok(cuteafd_core::OwnerBytes { scratch, io: stage.plane_bytes + stage.table_bytes,
-        pinned_staging: u64::from(extent.staging_rows) * u64::from(geometry.topk) * 8 + stage.pinned_per_unit })
-}
-
-pub fn exlr8_worker_bytes(programs: &serde_json::Value, executions: &cuteafd_core::SparkExecutions,
-    geometry: ExpertGeometry, units: usize, activations: crate::plan::exlr8::PrefillActivations) -> Result<u64> {
-    let owners = executions.workspace_bytes(|extent| exlr8_owner_bytes(programs, extent, geometry, units, activations))?
-        .context("EXLR8 worker owner overflow")?;
-    owners.total().and_then(|bytes| bytes.checked_add(u64::from(executions.capacity()) * u64::from(geometry.hidden) * 33 / 32))
-        .context("EXLR8 worker fallback staging overflow")
 }

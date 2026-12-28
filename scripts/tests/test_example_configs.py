@@ -46,6 +46,7 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
+                 *(f"ling33-fitq2-{bits}bpw-{size}.config" for bits in (2, 4) for size in ("min", "max")),
                  "glm54-fitq2-k3-min.config", "glm54-fitq2-k4-max.config", "glm54-fitq2-k4-1rtx-4spark.config",
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",

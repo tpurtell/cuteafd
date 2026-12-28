@@ -263,7 +263,7 @@ impl FamilyModel for Model {
             return Err(unsupported("has no bundled native MTP layer (uses external dSpark)"));
         }
         if gpus == 2 && !matches!(options.attention_placement, None | Some(AttentionPlacement::Layers)) {
-            return Err(unsupported("alternates whole MLA layers on two cards (ATTENTION_PLACEMENT=layers)"));
+            return Err(unsupported("keeps every MLA layer whole on one of two cards (ATTENTION_PLACEMENT=layers)"));
         }
         let kda_state = KdaState::from_storage(options.kda_state)
             .map_err(|_| unsupported("requires KDA_STATE=f32 or bf16"))?;

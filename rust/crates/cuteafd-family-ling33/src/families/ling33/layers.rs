@@ -4,11 +4,11 @@
 //!
 //! On two GPUs both run the same list, each on its own stream. A KDA layer and every MLP are split: each GPU has half of
 //! the heads with their state and half of the MLP, and only halves of outputs are exchanged. An MLA layer is whole on
-//! the GPU that owns its records, by turns ([`Schedule::owner`]); the other one skips its launches and gets the output.
+//! the GPU that owns its records, as [`MlaOwners`] says; the other one skips its launches and gets the output.
 use crate::shared::bms_kernels::WRITER_POINTERS;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::{MlaKvLayout, KV_BMS_MLA_CHANNELS};
-use cuteafd_loader_ling33::families::ling33::{cache::PAGE_ROWS, Ling33Attention, Ling33Config};
+use cuteafd_loader_ling33::families::ling33::{cache::{MlaOwners, PAGE_ROWS}, Ling33Attention, Ling33Config};
 use std::{collections::BTreeSet, ops::Range};
 
 /// A weight matrix that a row plane is multiplied with, in whatever form the package stores it.
@@ -367,6 +367,7 @@ fn program(kernel: Kernel, pointers: &[(&'static str, Buf)], scalars: &[Value]) 
 struct Builder<'c> {
     cfg: &'c Ling33Config,
     gpus: usize,
+    owners: MlaOwners,
     kv: MlaKvLayout,
     ops: Vec<Op>,
     only: Vec<Option<usize>>,
@@ -418,7 +419,7 @@ impl Builder<'_> {
     fn mla(&mut self, layer: usize, n: usize) {
         let weight = |w: fn(usize) -> Weight| Buf::Weight(w(layer));
         let rope = [("positions", Buf::Positions3d), ("inv_freq", Buf::Weight(Weight::InvFreq))];
-        let owner = (self.gpus == 2).then_some(n % 2);
+        let owner = (self.gpus == 2).then_some(self.owners.card(n, self.gpus));
         self.on = owner;
         self.project(layer, Matrix::QA, Buf::Input, Buf::QA);
         self.project(layer, Matrix::KvA, Buf::Input, Buf::KvA);
@@ -428,7 +429,7 @@ impl Builder<'_> {
         if let (true, Op::Program { pointers, scalars, .. }) = (self.kv.is_bms(), &mut writer) {
             pointers.extend(WRITER_POINTERS.iter().copied().zip([Buf::OpenRows(n), Buf::OpenSlots, Buf::LaunchRows]));
             // A request slot has the open pages of all MLA layers of this GPU.
-            let layers = (0..self.cfg.mla_layers().len()).filter(|other| other % self.gpus == n % self.gpus).count();
+            let layers = (0..self.cfg.mla_layers().len()).filter(|&other| self.owners.card(other, self.gpus) == self.owners.card(n, self.gpus)).count();
             scalars.splice(1..1, [Value::OpenStride((layers * PAGE_ROWS * KV_BMS_MLA_CHANNELS) as i64), Value::LaunchStride]);
         }
         self.push(writer);
@@ -474,13 +475,13 @@ impl Builder<'_> {
 
 impl Schedule {
     /// The list that each of `gpus` GPUs runs. `taps`: the boundaries whose hidden states a drafter reads, as numbers
-    /// of layers. Without BMS records.
-    pub fn new(cfg: &Ling33Config, gpus: usize, taps: &[usize]) -> Self { Self::over(cfg, gpus, taps, MlaKvLayout::Fp8) }
+    /// of layers. Without BMS records, and with the MLA layers by turns.
+    pub fn new(cfg: &Ling33Config, gpus: usize, taps: &[usize]) -> Self { Self::over(cfg, gpus, MlaOwners::ByTurns, taps, MlaKvLayout::Fp8) }
 
-    /// As [`Self::new`], for the records `kv`: with BMS pages the list also writes the rows of open pages, and seals.
-    pub fn over(cfg: &Ling33Config, gpus: usize, taps: &[usize], kv: MlaKvLayout) -> Self {
+    /// As [`Self::new`], for the `owners` of the MLA layers and the records `kv`: with BMS pages the list also writes the rows of open pages, and seals.
+    pub fn over(cfg: &Ling33Config, gpus: usize, owners: MlaOwners, taps: &[usize], kv: MlaKvLayout) -> Self {
         assert!(matches!(gpus, 1 | 2), "Ling-3.3 runs on one or two GPUs");
-        let mut b = Builder { cfg, gpus, kv, ops: Vec::new(), only: Vec::new(), on: None };
+        let mut b = Builder { cfg, gpus, owners, kv, ops: Vec::new(), only: Vec::new(), on: None };
         b.push(Op::Embed);
         if gpus == 2 { b.push(Op::Share); }
         let entry = 0..b.ops.len();
@@ -534,9 +535,6 @@ impl Schedule {
 
     /// Whether GPU `gpu` runs launch `at`.
     pub fn runs_on(&self, at: usize, gpu: usize) -> bool { self.only[at].is_none_or(|only| only == gpu) }
-
-    /// The GPU that has the records, the index keys and the open blocks of the `n`-th MLA layer, of `gpus`.
-    pub fn owner(n: usize, gpus: usize) -> usize { n % gpus }
 
     /// The weights that are read after the experts of `layer`, up to the next ones, in order: what a prefetch may load
     /// while those experts run.

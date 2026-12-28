@@ -1205,7 +1205,7 @@ def git_provenance(repo_root: Path = REPO_ROOT) -> tuple[str, bool]:
             ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=30,
             check=True,
         ).stdout.strip()
         dirty = bool(
@@ -1213,7 +1213,7 @@ def git_provenance(repo_root: Path = REPO_ROOT) -> tuple[str, bool]:
                 ["git", "-C", str(repo_root), "status", "--porcelain"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=30,
                 check=True,
             ).stdout.strip()
         )

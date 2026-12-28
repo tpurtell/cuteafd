@@ -298,7 +298,7 @@ fn checked_plan(root: &Path, catalog: &OfficialV41Catalog,
         "native push offer world differs from admission");
     let mut plans = Vec::new();
     for (rank, (offer, assignment)) in offers[..sparks].iter().zip(assignments).enumerate() {
-        let slices = offer.placement.iter().map(|p| p.slice.legacy().cloned().context("native push requires a native slice")).collect::<Result<Vec<_>>>()?;
+        let slices = offer.placement.iter().map(|p| p.slice.clone()).collect::<Vec<_>>();
         let plan = RankPlan::new(catalog, &slices, sparks, rank, usize::try_from(assignment.resident_bytes)?)?;
         super::push_exl3::validate_offer(offer, rank, assignment, &plan.placement, plan.logical_bytes())?;
         plans.push(plan);

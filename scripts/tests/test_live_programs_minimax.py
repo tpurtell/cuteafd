@@ -19,7 +19,7 @@ def minimax(monkeypatch):
     module = _Compilers("b12x.integration.cuteafd.dense_mxfp8")
     monkeypatch.setitem(sys.modules, module.__name__, module)
     monkeypatch.setitem(sys.modules, "_pinned_sparkinfer", types.SimpleNamespace(REVISION="test"))
-    import export_b12x_exlr8_dense_aot as dense
+    import export_b12x_dsv4_aot as dense
     import live_programs.minimax as live
     return dense, live
 

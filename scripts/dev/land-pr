@@ -9,12 +9,12 @@ PR mode (GitHub API merge):
 Local-branch mode (best-effort GitHub PR + direct local push to origin/dev):
   scripts/dev/land-pr --branch BRANCH [--sha SHA] [--pr-title TITLE] [--pr-body BODY] [--no-pr]
       [--resume-promotion | --stage-placement-only]
-      [--placement-plan FILE --plan-xxh128 HEX --receipt-xxh128 HEX --discovery-sha256 HEX --pmul-root DIR --pmul-worker FILE]
+      [--placement-plan FILE --plan-xxh128 HEX --receipt-xxh128 HEX --discovery-sha256 HEX]
       [--publication DIR --inputs-sha256 HEX] [--v4-publication DIR --v4-inputs-sha256 HEX]
       [--host maxq ...] [--dry-run]
 
-Grouped activation requires a clean branch checkout on raptor, a pinned production
-plan at a canonical path (no symlinks) beside placement-offline/ and discovery/, and both PMUL role packets plus the worker union.
+Grouped activation requires a clean branch checkout on raptor and a pinned production
+plan at a canonical path (no symlinks) beside placement-offline/ and discovery/.
 Use --stage-placement-only with these pins to verify and stage a paired release for
 cpu-gate --placement-release without a push or activation. Land with the same pins.
 A confirmed push is followed by prepare, commit and ready barriers on raptor and
@@ -90,7 +90,7 @@ import github_pr_proof as pr_proof  # noqa: E402
 import placement_parity_receipt as parity  # noqa: E402
 REPOSITORY = 'tpurtell/cuteafd'
 BASE = 'dev'
-GROUPED_OPTIONS = ("placement_plan", "plan_xxh128", "receipt_xxh128", "discovery_sha256", "pmul_root", "pmul_worker")
+GROUPED_OPTIONS = ("placement_plan", "plan_xxh128", "receipt_xxh128", "discovery_sha256")
 BUILDS = cuteafd_paths.builds_root(REPO)
 STORES = {'all': 'placement-inputs', 'v4': 'v4-placement-inputs'}
 SHA = re.compile(r'[0-9a-f]{40}\Z')
@@ -1255,7 +1255,7 @@ def parse_args(argv=None):
                 or args.publication or args.v4_publication or args.host != ['maxq'] or args.remote_builds
                 or not HEX.fullmatch(args.discovery_sha256)
                 or not all(re.fullmatch('[0-9a-f]{32}', token) for token in (args.plan_xxh128, args.receipt_xxh128))):
-            parser.error('grouped placement requires branch mode, both XXH3-128 pins and both PMUL paths on raptor/maxq')
+            parser.error('grouped placement requires branch mode and both XXH3-128 pins on raptor/maxq')
     for given, digest, flag in ((args.publication, args.inputs_sha256, '--inputs-sha256'),
                                 (args.v4_publication, args.v4_inputs_sha256, '--v4-inputs-sha256')):
         if bool(given) != bool(digest):

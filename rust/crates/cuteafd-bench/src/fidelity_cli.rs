@@ -663,11 +663,10 @@ fn local_quant_matches_reference(
             reference.checkpoint
         );
         let has_quant_config = config.get("quantization_config").is_some_and(|v| !v.is_null())
-            || text_config.get("quantization_config").is_some_and(|v| !v.is_null())
-            || path.join("manifests").is_dir();
+            || text_config.get("quantization_config").is_some_and(|v| !v.is_null());
         ensure!(
             has_quant_config,
-            "local quant snapshot lacks quantization_config / EXLR8 manifests"
+            "local quant snapshot lacks quantization_config"
         );
         return Ok(true);
     }
@@ -1032,9 +1031,6 @@ pub fn run_with(args: &RunArgs, model: &str, model_record: &Value,
             "decode" => "decode-shaped",
             _ => bail!("unsupported reported scoring path: {actual_path}"),
         };
-        ensure!(crate::fidelity_precision::selected_manifest(&response["server"]["settings"])?
-            == crate::fidelity_precision::selected_manifest(&model_record["settings"])?,
-            "active EXLR8 manifest changed since discovery");
         if i == 0 {
             engine = this_engine; settings = response["server"].clone(); shape = this_shape.into();
         } else {

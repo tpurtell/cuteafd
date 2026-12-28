@@ -17,7 +17,7 @@ Appends:
    - ``attention_swa_decode_kv_*`` (``ring_rows=2112`` and ``_r2176``)
    - ``swa_commit_kv_*`` (``ring_rows=2112`` and ``_r2176``)
 2. When ``dense_trellis_k6`` with ``glimmer`` is in the export, the Muse-Glimmer
-   FITQ2-K6 dense exact A16 ``*_live`` decode twins (``trellis_glimmer_*_fitq_q4k6_live``,
+   FITQ2 dense exact A16 ``*_live`` decode twins (``trellis_glimmer_*_fitq_q4k6_live``,
    FITQ2-order ``trellis_input_k*_bf16_fitq2_live``, and ``trellis_output_n*_{bf16,f32}_live``).
 
 Never twinned here: prefill attention (``attention_full_prefill``,
@@ -83,8 +83,10 @@ def glimmer_live_twins(work) -> list:
 
 
 def glimmer_dense_selector():
-    """Selector for ``_shared.append_live_twins`` covering Muse-Glimmer FITQ2-K6 dense decode."""
-    from export_b12x_dense_trellis_k6_aot import GLIMMER_SHAPES, output_dtype
+    """Selector for ``_shared.append_live_twins`` covering Muse-Glimmer FITQ2 dense decode."""
+    from export_b12x_dense_trellis_k6_aot import FITQ_EXTRA_CODES, GLIMMER_SHAPES, output_dtype
+
+    books = {"fitq_q4k6", *(book for book, _ in FITQ_EXTRA_CODES.values())}
 
     geometries = frozenset((k, n, side) for _, k, n, side in GLIMMER_SHAPES)
     inputs = frozenset(k for _, k, _, _ in GLIMMER_SHAPES)
@@ -97,7 +99,7 @@ def glimmer_dense_selector():
         if op == "trellis_linear":
             return (
                 suffix.startswith("trellis_glimmer_")
-                and params.get("codebook") == "fitq_q4k6"
+                and params.get("codebook") in books
                 and (params["input_features"], params["output_features"], params.get("sharded_side", 1))
                 in geometries
             )

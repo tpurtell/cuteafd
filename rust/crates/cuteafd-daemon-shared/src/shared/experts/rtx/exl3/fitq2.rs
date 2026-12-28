@@ -168,6 +168,28 @@ pub struct RtxRoutedPreflight {
     pub layer_ids: Vec<usize>,
 }
 
+/// The checked experts of one card.
+#[derive(Debug, Clone)]
+pub struct CardExperts {
+    pub layers: Vec<(usize, RoutedLayerStaging)>,
+    pub check: RtxRoutedPreflight,
+}
+
+impl CardExperts {
+    /// Compare the bound scratch and output requests with the family's placement plan.
+    pub fn check_workspace(&self, rank: usize, planned: [usize; 2]) -> Result<()> {
+        ensure!(self.check.workspace.requests == planned,
+            "card {rank} binds a workspace of {:?} bytes, and the plan counted {planned:?}", self.check.workspace.requests);
+        Ok(())
+    }
+
+    /// Recheck the actual staged layer order before mounting or adopting pushed weights.
+    pub fn verify_mount(&self, rank: usize, rows: usize, programs: RoutedPrograms) -> Result<()> {
+        let ids: Vec<_> = self.layers.iter().map(|(layer, _)| *layer).collect();
+        self.check.verify_mount(rank, rows, programs, &ids)
+    }
+}
+
 impl RtxRoutedPreflight {
     /// The directory of a deployment with one package.
     pub fn package(&self) -> Result<&Path> {

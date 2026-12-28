@@ -102,7 +102,7 @@ pub fn admit_sparks(view: &CheckpointView, bank: &Fp8Bank, working: &SparkWorkin
         Ok(owners)
     }).collect::<Result<Vec<SparkWorkspaceBytes>>>()?;
     let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(view, cuteafd_loader_ling33::FAMILIES)?;
-    SparkAdmission::plan_view(view, GEOMETRY, Some(&catalog), working, world, model, None)
+    SparkAdmission::plan_view(view, GEOMETRY, Some(&catalog), working, world, model)
         .and_then(|admission| admission.with_execution_owner_bounds(owners)).context("Ling-3.3's FP8 experts on Sparks")
 }
 

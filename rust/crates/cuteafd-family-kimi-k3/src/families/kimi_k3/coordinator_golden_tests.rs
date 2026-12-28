@@ -151,7 +151,7 @@ pub(in crate::families::kimi_k3) fn baseline_layer<'a>(device: Device<'a>, layou
         Ok((name, crate::shared::native_attention::NativeAttentionWeights {
             layout: layout.native[name].clone(), values, scales: None }))
     })).collect::<Result<_>>()?;
-    Ok(LayerWeights { operands, attention: packed.attention, core, native, shared_k2: None })
+    Ok(LayerWeights { operands, attention: packed.attention, core, native })
 }
 
 /// Every golden operand through the independent host packer, on its own GPU.

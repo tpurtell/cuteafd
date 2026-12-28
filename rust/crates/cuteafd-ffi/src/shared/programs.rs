@@ -405,7 +405,6 @@ pub struct Programs<'a> {
     // An unused candidate may coexist with the shipping records. Surface a
     // malformed candidate only when its spec is selected for binding/loading.
     record_abi_errors: HashMap<String, String>,
-    pmul1x: Option<std::result::Result<super::pmul1x::RolePrograms, String>>,
     capacities: ProgramCapacities,
     families: serde_json::Value,
     /// Set by a launch's one [`Programs::with_mla_record`], FP8 included, in the family core tracks.
@@ -515,20 +514,10 @@ impl NativeLibrary {
                 programs.insert(name, ProgramEntry { owner: Arc::clone(owner), index, spec });
             }
         }
-        Ok(Programs { library: self, _owners: owners, programs, native_entries, card_specs: HashMap::new(), record_abi_errors: HashMap::new(), pmul1x: None,
+        Ok(Programs { library: self, _owners: owners, programs, native_entries, card_specs: HashMap::new(), record_abi_errors: HashMap::new(),
             capacities: ProgramCapacities::default(), families: serde_json::Value::Null,
             mla_record: None, precision_selected: false, fresh: true, attached: false, launched: false })
     }
-}
-
-fn validate_pmul1x_selection(role: super::pmul1x::Role, selected: &HashSet<&str>) -> Result<()> {
-    use super::pmul1x::{PREFIX, Schedule};
-    let includes = |schedule: Schedule| schedule.names(role).iter().all(|name| selected.contains(name.as_str()));
-    let count = selected.iter().filter(|name| name.starts_with(PREFIX)).count();
-    ensure!(includes(Schedule::Decode) && includes(Schedule::Prefill)
-        && (count == 4 || (count == 6 && includes(Schedule::Segments))),
-        "PMUL1x selection requires the role's decode and prefill pairs and an optional complete segments pair");
-    Ok(())
 }
 
 impl<'a> Programs<'a> {
@@ -566,13 +555,6 @@ impl<'a> Programs<'a> {
         ensure!(self.programs.len() == self.native_entries as usize,
             "the native table lists {} programs under only {} names", self.native_entries, self.programs.len());
         let keep: HashSet<&str> = selected.iter().map(String::as_str).collect();
-        if keep.iter().any(|name| name.starts_with(super::pmul1x::PREFIX)) {
-            // The transport seal covers every native object in the role, including
-            // schedules this lane will never load. Qualify it before pruning either table.
-            let role = self.qualify_pmul1x(&manifest)?;
-            validate_pmul1x_selection(role.role(), &keep)?;
-            self.pmul1x = Some(Ok(role));
-        }
         let entries = manifest["programs"].as_array_mut().context("manifest has no programs")?;
         ensure!(entries.len() == self.programs.len(), "manifest lists {} programs, the library {}",
             entries.len(), self.programs.len());
@@ -636,9 +618,6 @@ impl<'a> Programs<'a> {
     fn attach(mut self, mut manifest: serde_json::Value, sms: Option<usize>) -> Result<Self> {
         self.can_attach()?;
         self.fresh = false;
-        if self.pmul1x.is_none() && self.programs.keys().any(|name| name.starts_with(super::pmul1x::PREFIX)) {
-            self.pmul1x = Some(self.qualify_pmul1x(&manifest).map_err(|e| format!("{e:#}")));
-        }
         if manifest["programs"].as_array().is_some_and(|programs| programs.iter().any(|p| p.get("card_plans").is_some())) {
             let sms = match sms { Some(sms) => sms, None => self.library.sm_count()? };
             cuteafd_core::coordinator_programs::select_card_plans(&mut manifest,
@@ -709,20 +688,16 @@ impl<'a> Programs<'a> {
                 && (name.contains("_absorb_fp8_") || name.contains("_values_fp8_")) {
                 ensure!(entry["op"] == "attention_stage", "{name}: expected attention_stage");
                 super::glm_stage::validate_entry(spec, entry)?;
-            } else if name.starts_with("exlr8_dense_") {
+            } else if name.starts_with("exlr8_dense_mxfp8_") || name.starts_with("exlr8_dense_quant_") {
                 // A zero-waste `*_live` twin (#321) validates as its exact form; its
                 // binding re-checks it against the exact program (`validate_live_twin`).
                 let exact = live_twin_exact_form(spec, entry)?;
                 let (spec, entry) = exact.as_ref().map_or((&*spec, entry), |(spec, entry)| (spec, entry));
-                // Companions (transforms, unpack, prefill GEMM, glue) by their op; the
-                // ABI-v1 linears and the embedding gather by name.
                 if super::native_dense_glue::op_of(entry)?.is_some() {
                     super::native_dense_glue::validate_entry(spec, entry)?;
                 } else {
                     super::native_dense::validate_entry(spec, entry)?;
                 }
-            } else if name.starts_with("exlr8_") {
-                validate_exlr8_entry(spec, entry)?;
             } else if entry["op"] == "index_cache_gather" {
                 super::index_cache::validate_entry(spec, entry)?;
             } else if let Some(validator) = crate::minimax_m3::entry_validator(name) {
@@ -956,31 +931,7 @@ impl<'a> Programs<'a> {
         Ok((loaded, skipped))
     }
 
-    fn qualify_pmul1x(&self, manifest: &serde_json::Value) -> Result<super::pmul1x::RolePrograms> {
-        let role = super::pmul1x::RolePrograms::for_architecture(manifest)?;
-        for name in role.names() {
-            let spec = &self.programs.get(&name).with_context(|| format!("{name}: export absent from native table"))?.spec;
-            let (pointers, scalars) = if name.ends_with("_group") { (7, 2) } else { (12, 4) };
-            ensure!(spec.pointers.len() == pointers && spec.scalar_kinds.len() == scalars
-                && spec.scalar_kinds.iter().all(|k| *k == b'i'),
-                "{name}: native table differs from frozen PMUL1x operand ABI");
-        }
-        Ok(role)
-    }
-
-    fn checked_pmul1x(&self) -> Result<&super::pmul1x::RolePrograms> {
-        self.pmul1x.as_ref().context("PMUL1x requires the source-bound role manifest and native table")?
-            .as_ref().map_err(|error| anyhow::anyhow!("{error}"))
-    }
-
-    pub fn pmul1x_role(&self, role: super::pmul1x::Role) -> Result<&super::pmul1x::RolePrograms> {
-        let programs = self.checked_pmul1x()?;
-        ensure!(programs.role() == role, "PMUL1x native inventory belongs to a different role");
-        Ok(programs)
-    }
-
     fn require_record_abi(&self, name: &str) -> Result<()> {
-        if name.starts_with(super::pmul1x::PREFIX) { self.checked_pmul1x()?; }
         if let Some(error) = self.record_abi_errors.get(name) { bail!("{error}"); }
         Ok(())
     }
@@ -1208,29 +1159,6 @@ fn validate_glm_stage_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Re
         ensure!(entry["op"] == "attention_stage", "{}: expected GLM attention stage operation", spec.name);
         super::glm_stage::validate_entry(spec, entry)?;
     }
-    Ok(())
-}
-
-fn validate_exlr8_entry(spec: &ProgramSpec, entry: &serde_json::Value) -> Result<()> {
-    super::exlr8::validate_entry(spec, entry)?;
-    let (_, kind) = super::exlr8::KernelFamily::of(spec)?;
-    validate_exlr8_scalars(kind, entry)
-}
-
-fn validate_exlr8_scalars(kind: super::exlr8::KernelKind, entry: &serde_json::Value) -> Result<()> {
-    use super::exlr8::KernelKind::*;
-    let expected: &[(&str, &str)] = match kind.arithmetic_kind() {
-        GroupedA16 | GroupedA8 | GroupedDecode => &[
-            ("rows", "int32"), ("cta_limit", "int32"), ("unit_limit", "int32"), ("l2_bytes", "int32"),
-        ],
-        Routed | Shared | Group | SharedGroup | GroupedGroup | ReplyFp8 | ReplyNvfp4 => &[("rows", "int32"), ("cta_limit", "int32")],
-        Decode => &[("rows", "int32"), ("groups", "int32"), ("cta_limit", "int32")],
-        _ => unreachable!("reply arithmetic kinds normalize to their BF16 sibling"),
-    };
-    let scalars = entry["scalars"].as_array().context("EXLR8 scalar ABI missing")?;
-    ensure!(scalars.len() == expected.len() && scalars.iter().zip(expected).all(
-        |(s, (n, t))| s["name"].as_str() == Some(*n) && s["type"].as_str() == Some(*t)),
-        "EXLR8 scalar names or types disagree with ABI");
     Ok(())
 }
 
@@ -1477,146 +1405,53 @@ mod tests {
         wrong_width["name"] = json!("glm_stage_swiglu_i6144_live");
         assert!(try_attach(wrong_width).is_err(), "glm_stage_swiglu_i6144_live must fail closed");
 
-        // Non-SwigluSplit `*_live` companion rejected directly by `native_dense_glue::validate_entry`
-        // (while `exlr8_dense_*_live` entries in `Programs::attach` validate via `live_twin_exact_form`
-        // for #321 MXFP8 live twins and must still declare trailing `live_rows_ptr`).
+        // `*_live` companion rejected directly by `native_dense_glue::validate_entry`
+        // (while `exlr8_dense_quant_*_live` entries in `Programs::attach` validate via
+        // `live_twin_exact_form` for #321 MXFP8 live twins and must still declare trailing `live_rows_ptr`).
         let bad_companion = json!({
-            "name": "exlr8_dense_f32_narrow_pack_n576_p2624_live",
-            "op": "f32_narrow_pack",
+            "name": "exlr8_dense_quant_k6144_bf16_a8_live",
+            "op": "dense_mxfp8_quant",
             "capacity_rows": 4096,
-            "geometry": {"width": 576, "pitch": 2624, "live_rows": true},
+            "geometry": {"input_features": 6144, "input_dtype": "bf16", "rotation_count": 1, "max_rows": 4096, "abi_version": 2, "live_rows": true},
             "pointers": [
-                {"name": "input", "dtype": "float32", "shape": "[rows,576]", "role": "in"},
-                {"name": "output", "dtype": "bfloat16", "shape": "[rows,2624]", "role": "out"},
+                {"name": "rotated_inputs", "dtype": "int64", "shape": "[1]", "role": "in"},
+                {"name": "records", "dtype": "uint8", "shape": "[record_bytes]", "role": "out"},
                 {"name": "live_rows_ptr", "dtype": "int32", "shape": "[1]", "role": "in"},
             ],
-            "scalars": [{"name": "rows", "type": "int32"}, {"name": "c0", "type": "int32"}],
+            "scalars": [{"name": "rows", "type": "int32"}, {"name": "rotation_id", "type": "int32"}, {"name": "cta_limit", "type": "int32"}],
             "scratch_bytes_at_capacity": {},
         });
         let bad_spec = ProgramSpec {
             name: bad_companion["name"].as_str().unwrap().to_owned(),
-            pointers: vec!["input".into(), "output".into(), "live_rows_ptr".into()],
-            scalar_kinds: b"ii".to_vec(),
+            pointers: vec!["rotated_inputs".into(), "records".into(), "live_rows_ptr".into()],
+            scalar_kinds: b"iii".to_vec(),
             scratch: std::collections::HashMap::new(),
             capacity_rows: 4096,
             geometry: bad_companion["geometry"].clone(),
         };
         assert!(
             crate::native_dense_glue::validate_entry(&bad_spec, &bad_companion).is_err(),
-            "non-SwigluSplit companion _live must fail closed in native_dense_glue::validate_entry"
+            "companion _live must fail closed in native_dense_glue::validate_entry"
         );
         let mut missing_live_ptr = bad_companion.clone();
         missing_live_ptr["pointers"].as_array_mut().unwrap().pop();
         assert!(
             try_attach(missing_live_ptr).is_err(),
-            "malformed exlr8_dense_*_live missing live_rows_ptr must fail closed in Programs::attach"
+            "malformed exlr8_dense_quant_*_live missing live_rows_ptr must fail closed in Programs::attach"
         );
         Ok(())
     }
 
     #[test]
-    fn manifest_loader_accepts_all_nine_reply_exports_for_both_exlr8_families() {
-        use super::super::exlr8::KernelFamily;
-        let original: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/exlr8_grouped_programs_sm121.json")).unwrap();
-        let mut entries = Vec::new();
-        for family in [KernelFamily::Glm, KernelFamily::GlmFlash] {
-            let prefix = if family == KernelFamily::Glm { "exlr8" } else { "exlr8_glmf" };
-            let hidden = family.geometry().hidden;
-            let mut base = original["programs"].as_array().unwrap().clone();
-            if family == KernelFamily::GlmFlash {
-                for entry in &mut base {
-                    entry["name"] = entry["name"].as_str().unwrap().replacen("exlr8_", "exlr8_glmf_", 1).into();
-                    entry["geometry"]["hidden"] = hidden.into();
-                    entry["geometry"]["fc1_splits"] = 4.into();
-                    entry["geometry"]["swiglu_limit"] = 10.0.into();
-                    for pointer in entry["pointers"].as_array_mut().unwrap() {
-                        pointer["shape"] = pointer["shape"].as_str().unwrap()
-                            .replace("6144", "4096").replace(",6,", ",4,").into();
-                    }
-                    for name in ["fc1", "fc2"] {
-                        entry["scratch_bytes_at_capacity"][name] =
-                            (entry["scratch_bytes_at_capacity"][name].as_u64().unwrap() / 3 * 2).into();
-                    }
-                }
-            }
-            let mut core = base.iter().find(|e| e["name"].as_str().unwrap().ends_with("_grouped64")).unwrap().clone();
-            core["name"] = format!("{prefix}_a16_serving_core").into();
-            for key in ["group_rows", "fc2_partials"] { core["geometry"].as_object_mut().unwrap().remove(key); }
-            core["geometry"]["core_only"] = true.into();
-            core["geometry"]["serving_variant"] = "k1_k23_coalesced".into();
-            core["pointers"].as_array_mut().unwrap().truncate(13);
-            core["scalars"].as_array_mut().unwrap().truncate(2);
-            entries.push(core);
-            for format in [1, 2] {
-                let stride = if format == 1 { hidden * 33 / 32 } else { hidden * 9 / 16 };
-                entries.push(serde_json::json!({"name":format!("{prefix}_reply_{format}"),
-                    "capacity_rows":64,"scratch_bytes_at_capacity":{},
-                    "geometry":{"hidden":hidden,"top_k":8,"format":format,"row_bytes":stride,
-                        "variant":"k1_k23_coalesced"},
-                    "pointers":[
-                        {"name":"route_group_lane","dtype":"int32","shape":"[rows,8]","role":"in"},
-                        {"name":"route_weights","dtype":"float32","shape":"[rows,8]","role":"in"},
-                        {"name":"fc2","dtype":"float32","shape":"[fc2_scratch]","role":"in"},
-                        {"name":"signs_out","dtype":"int8","shape":format!("[{hidden}]"),"role":"in"},
-                        {"name":"output","dtype":"uint8","shape":format!("[rows,{stride}]"),"role":"out"},
-                        {"name":"group_count","dtype":"int32","shape":"[1]","role":"in"}],
-                    "scalars":[{"name":"rows","type":"int32"},{"name":"cta_limit","type":"int32"}]}));
-                for entry in &base {
-                    let mut reply = entry.clone();
-                    reply["name"] = format!("{}_reply{format}", entry["name"].as_str().unwrap()).into();
-                    reply["geometry"]["reply_format"] = format.into();
-                    reply["pointers"][11]["dtype"] = "uint8".into();
-                    reply["pointers"][11]["shape"] = format!("[rows,{stride}]").into();
-                    entries.push(reply);
-                }
-            }
-        }
-        assert_eq!(entries.len(), 18);
-        let parent = std::path::PathBuf::from(std::env::var_os("TMPDIR").expect("test TMPDIR"));
-        let directory = tempfile::tempdir_in(parent).unwrap();
-        let root = directory.path();
-        let manifest = root.join("PROGRAMS.json");
-        let native_source = root.join("mock_native.c");
-        let shared = root.join("mock.so");
-        let kernels_source = root.join("mock_kernels.c");
-        let kernels = root.join("libcuteafd_kernels.so");
-        let names = entries.iter().map(|e| format!("\"{}\"", e["name"].as_str().unwrap())).collect::<Vec<_>>().join(",");
-        let pointers = entries.iter().map(|e| e["pointers"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
-        let scalars = entries.iter().map(|e| e["scalars"].as_array().unwrap().len().to_string()).collect::<Vec<_>>().join(",");
-        std::fs::write(&native_source, r#"
-int cuteafd_rdma_rc_endpoint_try_poll(void) { return 0; }
-int cuteafd_set_expert_hidden(unsigned hidden) { (void)hidden; return 0; }
-"#).unwrap();
-        std::fs::write(&kernels_source, format!(r#"
-#include <stdint.h>
-#include <string.h>
-struct Info {{ char name[128]; uint32_t pointers, scalars; char kinds[16]; }};
-static const char *names[] = {{{names}}};
-static const unsigned pointers[] = {{{pointers}}}, scalars[] = {{{scalars}}};
-uint32_t cuteafd_kernels_program_count(void) {{ return 18; }}
-int32_t cuteafd_kernels_program_info(uint32_t i, struct Info *p) {{
-  if (i >= 18) return 1;
-  memset(p, 0, sizeof(*p)); strcpy(p->name, names[i]);
-  p->pointers = pointers[i]; p->scalars = scalars[i]; memset(p->kinds, 'i', scalars[i]); return 0;
-}}
-int32_t cuteafd_kernels_program_load(uint32_t i) {{ (void)i; return 0; }}
-int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_t *s, void *stream) {{
-  (void)i; (void)p; (void)s; (void)stream; return 0;
-}}
-"#)).unwrap();
-        for (src, out) in [(&native_source, &shared), (&kernels_source, &kernels)] {
-            let output = std::process::Command::new("cc").args(["-shared", "-fPIC"])
-                .arg(src).arg("-o").arg(out).output().unwrap();
-            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        }
-        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries})).unwrap()).unwrap();
-        // SAFETY: this test compiles the library above; its table functions only
-        // read static CPU data and no CUDA entry point is invoked.
-        let library = unsafe { NativeLibrary::load(&shared).unwrap() };
-        let loaded = library.programs().unwrap().with_manifest(&manifest).unwrap();
-        assert_eq!(loaded.names().count(), 18);
+    fn reply_export_admission_requires_installed_export_when_requested() {
         let missing = "expert_reply_native_h4096_1";
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/glm_stage_programs_sm120.json"
+        )).unwrap();
+        let base_entries = manifest["programs"].as_array().unwrap();
+        let mock_missing = RecordMock::new(base_entries);
+        let library = mock_missing.library();
+        let loaded = library.programs().unwrap().with_manifest(&mock_missing.manifest).unwrap();
         assert!(!loaded.contains(missing));
         assert!(admit_reply_export(Default::default(), cuteafd_core::SparkReplyFormat::Fp8,
             missing, loaded.contains(missing)).is_ok());
@@ -1630,11 +1465,31 @@ int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_
             assert!(error.to_string().contains("release builds include"));
         }
 
-        drop(loaded);
-        for entry in &mut entries { entry["geometry"]["reply_format"] = 99.into(); }
-        std::fs::write(&manifest, serde_json::to_vec(&serde_json::json!({"programs":entries})).unwrap()).unwrap();
-        assert!(library.programs().unwrap().with_manifest(&manifest).is_err());
-        drop(library);
+        let mut with_reply = base_entries.clone();
+        with_reply.push(serde_json::json!({
+            "name": missing,
+            "op": "expert_reply",
+            "capacity_rows": 64,
+            "geometry": {"hidden": 4096, "reply_format": 1},
+            "pointers": [
+                {"name": "input", "dtype": "bfloat16", "shape": "[M, 4096]", "role": "in"},
+                {"name": "output", "dtype": "uint8", "shape": "[M, 4096]", "role": "out"}
+            ],
+            "scalars": [{"name": "rows", "type": "int32"}],
+            "scratch_bytes_at_capacity": {}
+        }));
+        let mock_present = RecordMock::new(&with_reply);
+        let library = mock_present.library();
+        let loaded = library.programs().unwrap().with_manifest(&mock_present.manifest).unwrap();
+        assert!(loaded.contains(missing));
+        for formats in [
+            Default::default(),
+            cuteafd_core::spark_reply::SparkReplyFormats { prefill: Some(cuteafd_core::SparkReplyFormat::Fp8), decode: None },
+            cuteafd_core::spark_reply::SparkReplyFormats { prefill: None, decode: Some(cuteafd_core::SparkReplyFormat::Fp8) },
+        ] {
+            assert!(admit_reply_export(formats, cuteafd_core::SparkReplyFormat::Fp8,
+                missing, loaded.contains(missing)).is_ok());
+        }
     }
 
     /// A compiled stand-in for the split native + kernel DSOs. The kernel DSO remembers the last index loaded and launched.
@@ -2141,34 +1996,6 @@ void mock_fail(int status) {{ fail = status; }}
     }
 
     #[test]
-    fn pmul1x_active_lane_selects_whole_schedule_pairs() {
-        use crate::pmul1x::{Role, Schedule};
-        for role in [Role::Rtx, Role::Spark] {
-            let [decode, prefill, segments] = Schedule::ALL.map(|s| s.names(role));
-            let other = Schedule::Segments.names(if role == Role::Rtx { Role::Spark } else { Role::Rtx });
-            let core = HashSet::from([decode[0].as_str(), decode[1].as_str(),
-                prefill[0].as_str(), prefill[1].as_str(), "kimi_k3_attention"]);
-            assert!(validate_pmul1x_selection(role, &core).is_ok());
-            let mut all = core.clone();
-            all.extend(segments.iter().map(String::as_str));
-            assert!(validate_pmul1x_selection(role, &all).is_ok());
-            for name in decode.iter().chain(prefill.iter()).chain(segments.iter()) {
-                let mut missing = all.clone();
-                missing.remove(name.as_str());
-                assert!(validate_pmul1x_selection(role, &missing).is_err(), "{name}");
-            }
-            let mut no_prefill = all.clone();
-            for name in &prefill { no_prefill.remove(name.as_str()); }
-            assert!(validate_pmul1x_selection(role, &no_prefill).is_err());
-            let mut mixed = core.clone();
-            mixed.extend(other.iter().map(String::as_str));
-            assert!(validate_pmul1x_selection(role, &mixed).is_err());
-            all.insert("kimi_pmul1x_k1p5_unknown");
-            assert!(validate_pmul1x_selection(role, &all).is_err());
-        }
-    }
-
-    #[test]
     fn selected_union_attach_keeps_native_indices_and_refuses_inactive_lookup() {
         let path = cuteafd_core::paths::placement_inputs_manifest().expect("published placement inputs path");
         let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -2343,7 +2170,7 @@ void mock_fail(int status) {{ fail = status; }}
                         other_failures.push(format!("{case}, direct and launch programs differ"));
                     }
                     // The set's other fields. Only `launched` differs, by design; the two maps are compared above.
-                    let Programs { library: own, _owners: owners, programs: _, native_entries, card_specs: _, record_abi_errors, pmul1x, capacities, families,
+                    let Programs { library: own, _owners: owners, programs: _, native_entries, card_specs: _, record_abi_errors, capacities, families,
                         mla_record, precision_selected, fresh, attached, launched } = &new;
                     assert!(std::ptr::eq(*own, &library) && std::ptr::eq(old.library, &library), "{case}");
                     assert_eq!(owners.len(), 1, "{case}");
@@ -2355,7 +2182,6 @@ void mock_fail(int status) {{ fail = status; }}
                     );
                     assert_eq!((*native_entries, old.native_entries), (5, 5), "{case}");
                     assert_eq!((*attached, old.attached), (true, true), "{case}");
-                    assert_eq!(pmul1x, &old.pmul1x, "{case}");
                     assert_eq!(record_abi_errors, &old.record_abi_errors, "{case}");
                     assert!(record_abi_errors.is_empty(), "{case}");
                     assert_eq!((capacities, families), (&old.capacities, &old.families), "{case}");
@@ -3490,101 +3316,6 @@ int32_t cuteafd_kernels_program_launch(uint32_t i, void *const *p, const uint64_
                     spec.geometry["attention_plan_scratch"][0]["scratch"].as_u64().unwrap());
                 let programs = programs.with_attention_plan(plan, |key| key == name).unwrap();
                 assert_eq!(programs.card_specs[name].clone().map(|spec| spec.scratch["scratch"]), expected);
-            }
-        }
-    }
-
-    #[test]
-    fn exported_exlr8_grouped_manifest_requires_runtime_l2_scalar() {
-        // Unmodified grouped entries from the SM121 p0 WIP export that exposed the seal failure.
-        let manifest: serde_json::Value = serde_json::from_str(include_str!(
-            "../../tests/fixtures/exlr8_grouped_programs_sm121.json"
-        )).unwrap();
-        let entries = manifest["programs"].as_array().unwrap();
-        assert_eq!(entries.len(), 3);
-        use super::super::exlr8::KernelFamily;
-        for family in [KernelFamily::Glm, KernelFamily::GlmFlash] {
-            for exported in entries {
-                let mut entry = exported.clone();
-                if family == KernelFamily::GlmFlash {
-                    entry["name"] = entry["name"].as_str().unwrap().replacen("exlr8_", "exlr8_glmf_", 1).into();
-                    entry["geometry"]["hidden"] = 4096.into();
-                    entry["geometry"]["fc1_splits"] = 4.into();
-                    entry["geometry"]["swiglu_limit"] = 10.0.into();
-                    for pointer in entry["pointers"].as_array_mut().unwrap() {
-                        pointer["shape"] = pointer["shape"].as_str().unwrap()
-                            .replace("6144", "4096").replace(",6,", ",4,").into();
-                    }
-                    for name in ["fc1", "fc2"] {
-                        entry["scratch_bytes_at_capacity"][name] =
-                            (entry["scratch_bytes_at_capacity"][name].as_u64().unwrap() / 3 * 2).into();
-                    }
-                }
-                let spec = ProgramSpec {
-                    name: entry["name"].as_str().unwrap().to_owned(),
-                    pointers: entry["pointers"].as_array().unwrap().iter()
-                        .map(|p| p["name"].as_str().unwrap().to_owned()).collect(),
-                    scalar_kinds: b"iiii".to_vec(),
-                    scratch: entry["scratch_bytes_at_capacity"].as_object().unwrap().iter()
-                        .map(|(name, bytes)| (name.clone(), bytes.as_u64().unwrap())).collect(),
-                    capacity_rows: entry["capacity_rows"].as_u64().unwrap().try_into().unwrap(),
-                    geometry: entry["geometry"].clone(),
-                };
-                validate_exlr8_entry(&spec, &entry).unwrap();
-                for defect in ["missing", "renamed", "wrong_type", "reordered", "extra"] {
-                    let mut broken = entry.clone();
-                    let scalars = broken["scalars"].as_array_mut().unwrap();
-                    match defect {
-                        "missing" => { scalars.pop(); }
-                        "renamed" => scalars[3]["name"] = "l2_size".into(),
-                        "wrong_type" => scalars[3]["type"] = "int64".into(),
-                        "reordered" => scalars.swap(2, 3),
-                        "extra" => scalars.push(serde_json::json!({"name": "extra", "type": "int32"})),
-                        _ => unreachable!(),
-                    }
-                    let error = validate_exlr8_entry(&spec, &broken).unwrap_err();
-                    assert!(error.to_string().contains("EXLR8 scalar names or types disagree with ABI"),
-                        "{} {defect}: {error}", spec.name);
-                }
-            }
-    }
-    }
-
-    #[test]
-    fn exlr8_scalar_layouts_follow_typed_kind_for_both_families() {
-        use super::super::exlr8::{KernelFamily, KernelKind::*};
-        for family in [KernelFamily::Glm, KernelFamily::GlmFlash] {
-            for (kind, expected) in [
-                (Decode, vec!["rows", "groups", "cta_limit"]),
-                (Routed, vec!["rows", "cta_limit"]),
-                (Shared, vec!["rows", "cta_limit"]),
-                (Group, vec!["rows", "cta_limit"]),
-                (SharedGroup, vec!["rows", "cta_limit"]),
-                (GroupedGroup, vec!["rows", "cta_limit"]),
-                (GroupedA16, vec!["rows", "cta_limit", "unit_limit", "l2_bytes"]),
-                (GroupedA8, vec!["rows", "cta_limit", "unit_limit", "l2_bytes"]),
-                (GroupedDecode, vec!["rows", "cta_limit", "unit_limit", "l2_bytes"]),
-            ] {
-                let spec = ProgramSpec { name: family.program(kind).into(), pointers: Vec::new(),
-                    scalar_kinds: vec![b'i'; expected.len()], scratch: Default::default(),
-                    capacity_rows: 64, geometry: serde_json::json!({}) };
-                let (_, resolved) = KernelFamily::of(&spec).unwrap();
-                let entry = serde_json::json!({"scalars": expected.iter().map(|name|
-                    serde_json::json!({"name": name, "type": "int32"})).collect::<Vec<_>>()});
-                validate_exlr8_scalars(resolved, &entry).unwrap();
-                for defect in ["missing", "renamed", "wrong_type", "reordered", "extra"] {
-                    let mut broken = entry.clone();
-                    let scalars = broken["scalars"].as_array_mut().unwrap();
-                    match defect {
-                        "missing" => { scalars.pop(); }
-                        "renamed" => scalars[0]["name"] = "unknown".into(),
-                        "wrong_type" => scalars[0]["type"] = "int64".into(),
-                        "reordered" => scalars.swap(0, 1),
-                        "extra" => scalars.push(serde_json::json!({"name":"extra", "type":"int32"})),
-                        _ => unreachable!(),
-                    }
-                    assert!(validate_exlr8_scalars(resolved, &broken).is_err(), "{} {defect}", spec.name);
-                }
             }
         }
     }

@@ -33,7 +33,7 @@ PACKAGES = len(JOBS["all"]) - 1 + len(JOBS["v4"]) - len(catalog.CONTEXTS)
 # Historical parity projects the reviewed pre-Ergo job inventory into the checkout.
 PROGRAM_ARGS = JOBS["all"][0][2]
 PROGRAM_GEOMETRIES = PROGRAM_ARGS[PROGRAM_ARGS.index("--geometry") + 1].split(",")
-GENERIC_GROUPS = 39 if "ergo_attention" in PROGRAM_GEOMETRIES else 38
+GENERIC_GROUPS = 38 if "ergo_attention" in PROGRAM_GEOMETRIES else 37
 GROUPS = GENERIC_GROUPS + PACKAGES
 
 
@@ -72,13 +72,13 @@ def test_ling33_routed_placement_matches_slot_packages():
 def test_dense_union_and_package_owners():
     dense, families = _dense()
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
-    assert dsv4.dense_family_scopes(",".join(families), None)[0] == tuple(families)
+    assert dsv4.dense_family_scopes(",".join(families)) == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 16 and len(dense.shapes_for(families)) == 387
+    assert len(families) == 16 and len(dense.shapes_for(families)) == 390
     assert len(recipe["static_row_policies"]) == 20
     assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
     assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 129
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 130
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
@@ -297,9 +297,33 @@ def test_archive_dense_rejects_changed_recipe():
         _archive_dense(header, pin)
 
 
+RETIRED_EXLR8_FAMILIES = frozenset({
+    "exlr8", "exlr8_glmf", "exlr8_dense", "kimi_pmul1x_k2_shared", "kimi_pmul1x_k1p5",
+})
+
+
+def _strip_retired_generic(generic):
+    retired_labels = {
+        label for program in generic["programs"]
+        if program["family"] in RETIRED_EXLR8_FAMILIES
+        for label, _ in normalizer._labels(program)
+    }
+    filtered = dict(
+        generic,
+        families={k: v for k, v in generic["families"].items() if k not in RETIRED_EXLR8_FAMILIES},
+        family_capacities={
+            k: v for k, v in generic.get("family_capacities", {}).items()
+            if k not in RETIRED_EXLR8_FAMILIES
+        },
+        programs=[p for p in generic["programs"] if p["family"] not in RETIRED_EXLR8_FAMILIES],
+    )
+    return filtered, retired_labels
+
+
 def _measurements(archives, layout, reference, jobs=JOBS):
     for kind, (root, metadata) in archives.items():
         observed = set()
+        retired_records = set()
         for job, context in zip(jobs[kind], metadata["exports"], strict=True):
             name, exporter, args = job
             assert [context["exporter"], context["args"]] == [exporter, args]
@@ -311,10 +335,11 @@ def _measurements(archives, layout, reference, jobs=JOBS):
                 generic = identity.parse((root / path).read_bytes())
                 dense = None
                 if kind == "all":
-                    assert len([p for p in generic["programs"] if p["family"] == "kimi_pmul1x_k2_shared"]) == 24
-                    assert all(p["family"] == "kimi_pmul1x_k1p5" for p in generic["programs"][-6:])
-                    del generic["programs"][-6:]
-                    dense = _archive_dense(generic, reference)
+                    generic, retired_labels = _strip_retired_generic(generic)
+                    retired_records.update(name + "/" + label for label in retired_labels)
+                    raw = {k: v for k, v in raw.items() if k not in retired_labels}
+                    if reference is not None:
+                        dense = _archive_dense(generic, reference)
                 layout[scope], fragments = normalizer.split(scope, generic, LOCK["revision"],
                                                          LOCK["source_tree_sha256"], dense)
                 for part, data in fragments.items():
@@ -330,7 +355,7 @@ def _measurements(archives, layout, reference, jobs=JOBS):
                 yield group, catalog.package_owner(job), context, raw, normalizer.package_fragments(
                     files, LOCK["revision"], LOCK["source_tree_sha256"])
         assert {job + "/" + label for job, label in observed} == {
-            k for k in metadata["program_records"] if not k.startswith("pmul/")}
+            k for k in metadata["program_records"] if not k.startswith("pmul/") and k not in retired_records}
 
 
 def _command(scope, jobs=JOBS):
@@ -466,7 +491,10 @@ def test_v41_retained_artifacts(tmp_path, batch, digest):
 def _check_reader_snapshot(reference, archives, selection, groups, snapshot):
     """Report Rust reader inputs after verifying every file against pinned archive metadata."""
     expected = {kind + "/" + path: digest for kind, (_, meta) in archives.items()
-                for path, digest in meta["files"].items() if not path.startswith(".workers/")}
+                for path, digest in meta["files"].items()
+                if not path.startswith(".workers/") and path != "share/PROGRAMS.spark.json"}
+    filtered, _ = _strip_retired_generic(identity.parse((archives["all"][0] / "share/PROGRAMS.json").read_bytes()))
+    expected["all/share/PROGRAMS.json"] = hashlib.sha256(normalizer.payload(filtered)).hexdigest()
     assert {k: hashlib.sha256(v).hexdigest() for k, v in snapshot.files.items()} == expected
     views = {kind: hashlib.sha256(identity.canonical(
         {k: v for k, v in expected.items() if k.startswith(kind + "/")})).hexdigest() for kind in archives}
@@ -559,13 +587,12 @@ def test_retained_pair_reuse(tmp_path):
     replica.parent.mkdir()
     tmp_path = tmp_path / "placement-offline"
     tmp_path.mkdir()
-    publisher = _module("group_pmul", "scripts/build/export-placement-inputs.py")
     receipts = {}
     for prefix, reference in (("", BASELINE), (f"B{CANDIDATE['batch']}_", CANDIDATE)):
         hashes = reference["all"], reference["v4"]
         paths = [os.getenv("CUTEAFD_GROUP_TEST_" + prefix + k) for k in ("ALL", "V4")]
         if not all(paths):
-            pytest.skip("requires both verified archive pairs and PMUL evidence")
+            pytest.skip("requires both verified archive pairs")
         archives = {k: (Path(p), _archive(Path(p), digest))
                     for k, p, digest in zip(("all", "v4"), paths, hashes, strict=True)}
         layout = {"packages": []}
@@ -609,9 +636,8 @@ def test_retained_pair_reuse(tmp_path):
         assert calls == [missing.identity()] and resumed == groups
         selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
                                     identity.key("selection", {k: m["selection_sources_sha256"]
-                                                               for k, (_, m) in archives.items()}), publisher.pmul_inputs())
-        packets = (Path(os.environ["CUTEAFD_PMUL_AOT_ROOT"]), Path(os.environ["CUTEAFD_PMUL_SPARK_PROGRAMS"]))
-        snapshot = store.publish(tmp_path, selection, resumed, packets=packets)
+                                                               for k, (_, m) in archives.items()}))
+        snapshot = store.publish(tmp_path, selection, resumed)
         verified = store.read(tmp_path, selection, groups, snapshot.receipt_xxh128)
         copy, report = store.replicate(tmp_path, replica, selection, groups, verified.receipt_xxh128)
         assert report == dict(groups_copied=GROUPS, set_copied=True)
@@ -622,8 +648,7 @@ def test_retained_pair_reuse(tmp_path):
 def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     paths = [os.getenv("CUTEAFD_GROUP_TEST_" + kind) for kind in ("ALL", "V4")]
     if not all(paths):
-        pytest.skip("requires the verified baseline pair and native PMUL evidence")
-    publisher = _module("group_pmul", "scripts/build/export-placement-inputs.py")
+        pytest.skip("requires the verified baseline pair")
     a, v = map(Path, paths)
     # When supplied by the independent CPU discovery pass, compute every generic
     # recipe before opening any historical compiler outputs.
@@ -667,7 +692,6 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
         "all": (a, _archive(a, BASELINE["all"])),
         "v4": (v, _archive(v, BASELINE["v4"])),
     }
-    assert publisher.pmul_inputs() == archives["all"][1]["pmul_aot_inputs"]
     tmp_path = tmp_path / "placement-offline"
     tmp_path.mkdir()
     layout, groups, labels = {"packages": []}, [], 0
@@ -705,11 +729,10 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     assert {g.job.owner for g in groups} == expected_owners
     selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout,
                                 identity.key("selection", {k: m["selection_sources_sha256"]
-                                                           for k, (_, m) in archives.items()}), publisher.pmul_inputs())
+                                                           for k, (_, m) in archives.items()}))
     start = time.monotonic()
-    packets = (Path(os.environ["CUTEAFD_PMUL_AOT_ROOT"]), Path(os.environ["CUTEAFD_PMUL_SPARK_PROGRAMS"]))
     args = _offline_command(tmp_path, selection, groups)
-    report = _offline("assemble", args, "--pmul-root", packets[0], "--pmul-worker", packets[1])
+    report = _offline("assemble", args)
     snapshot = store.read(tmp_path, selection, groups, report["receipt_xxh128"])
     assert report["receipt_bytes"] == snapshot.receipt_bytes
     assert report["groups"] == GROUPS and report["views"] == BASELINE["views"] and report["recorded"]
@@ -741,14 +764,6 @@ def test_baseline_both_views_without_workers(tmp_path, monkeypatch):
     def forbidden(*_):
         pytest.fail("unexpected worker or assembly on an exact hit")
     assert [store.produce(tmp_path, g.job, forbidden) for g in groups] == groups
-    # Change only the authenticated worker bytes. The sealed generic jobs are sufficient.
-    replacement = tmp_path / "worker.json"
-    replacement.write_bytes(packets[1].read_bytes() + b"\n")
-    worker_id = hashlib.sha256(replacement.read_bytes()).hexdigest()
-    changed = replace(selection, pmul_aot_inputs={**selection.pmul_aot_inputs, "worker_union": worker_id})
-    other = store.publish(tmp_path, changed, groups, packets=(packets[0], replacement))
-    assert other.directory != snapshot.directory
-    assert other.files == {**snapshot.files, "all/share/PROGRAMS.spark.json": replacement.read_bytes()}
     monkeypatch.setattr(assembly, "assemble", forbidden)
     assert store.publish(tmp_path, selection, groups).files == snapshot.files
 
@@ -795,7 +810,7 @@ def pair(generic_job, tmp_path):
         worker = dict(context, exporter=exporter, args=list(args))
         parts = {"catalog.json": data}
         workers[_evidence_request(name, "v4", worker, raw, parts)] = (worker, raw, parts)
-    selection = store.Selection(lock["revision"], lock["source_tree_sha256"], layout, identity.key("selection", []), {})
+    selection = store.Selection(lock["revision"], lock["source_tree_sha256"], layout, identity.key("selection", []))
     return selection, workers
 
 
@@ -1065,12 +1080,12 @@ def test_package_refuses_wrong_inventory_before_sealing(tmp_path, pair, fault):
 
 def _checkout(checkout):
     shutil.copytree(ROOT / store.MODULES, checkout / store.MODULES)
-    for name in assembly.PMUL_MODULES:
+    for name in assembly.ASSEMBLY_HELPERS:
         (checkout / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, checkout / name)
 
 
-@pytest.mark.parametrize("source", [*assembly.PMUL_MODULES, store.MODULES / "assembly.py", store.MODULES / "catalog.py"])
+@pytest.mark.parametrize("source", [*assembly.ASSEMBLY_HELPERS, store.MODULES / "assembly.py", store.MODULES / "catalog.py"])
 def test_implementation_keys_cover_serializer_and_assembler(tmp_path, pair, monkeypatch, source):
     selection, workers = pair
     groups = _produce(tmp_path, workers)
@@ -1234,15 +1249,6 @@ def test_every_program_a_dense_policy_names_is_in_the_catalog():
         split(mul1_names, {key: value for key, value in dense_mul1.items() if key != "mul1_programs"}, dense_mul1)
 
 
-def test_pmul_lock_is_selected_by_checkout(tmp_path, pair):
-    selection, _ = pair
-    lock_file = tmp_path / "third_party/sparkinfer.lock.json"
-    lock_file.parent.mkdir()
-    lock_file.write_bytes(identity.canonical({**LOCK, "revision": "0" * 40}))
-    with pytest.raises(ValueError, match="selected fork"):
-        assembly._pmul({}, selection, (), tmp_path)
-
-
 def test_request_precedes_worker_outputs(tmp_path, request):
     # Input from the paired worklist, before instantiating even the recorder fixture.
     labels = ["paired_sm170", "paired_sm188"]
@@ -1288,22 +1294,6 @@ def test_measured_changes_signal_same_key_divergence(tmp_path, pair):
         store.produce(tmp_path, job, workers.__getitem__, verify=True)
 
 
-def test_pmul_import_closure_rejects_unlisted_transitive_module(tmp_path):
-    _checkout(tmp_path)
-    with assembly._load_pmul(tmp_path) as importer:
-        assert importer
-    helper = tmp_path / "scripts/build/package-pmul-programs.py"
-    (helper.parent / "unexpected.py").write_text("value = 1\n")
-    with helper.open("a") as source:
-        # A transient import that never registers itself in sys.modules.
-        source.write("""
-spec = importlib.util.spec_from_file_location("unexpected", Path(__file__).with_name("unexpected.py"))
-spec.loader.exec_module(importlib.util.module_from_spec(spec))
-""")
-    with pytest.raises(ValueError, match="unexpected.py"), assembly._load_pmul(tmp_path):
-        pass
-
-
 @pytest.mark.parametrize("attr", ["ZLIB_RUNTIME_VERSION", "ZLIBNG_VERSION", "COMPRESSION_LEVEL"])
 def test_encoder_changes_job_but_does_not_prevent_sealed_reads(tmp_path, pair, monkeypatch, attr):
     _, workers = pair
@@ -1343,7 +1333,6 @@ def test_pending_identity_durable_before_views(tmp_path, monkeypatch, pair):
             assert [p.name for p in directory.rglob("*") if p.is_file()] == ["SET.json"]
             marker = identity.parse((directory / "SET.json").read_bytes())
             assert marker["revision"] == selection.revision
-            assert marker["pmul_aot_inputs"] == selection.pmul_aot_inputs
             seen.append(marker["set_xxh128"])
 
     monkeypatch.setattr(store, "_sync", inspect)
@@ -1367,24 +1356,6 @@ def test_command_changes_key_and_stale_worker_cannot_seal(tmp_path, pair, change
     with pytest.raises(ValueError, match="worker recipe differs"):
         store.produce(tmp_path, job, lambda _: (context, raw, parts))
     assert not list(tmp_path.rglob("GROUP.json"))
-
-
-def test_unlisted_pmul_helper_loaded_only_during_union(tmp_path, pair):
-    selection, _ = pair
-    _checkout(tmp_path)
-    (tmp_path / "third_party").mkdir()
-    (tmp_path / "third_party/sparkinfer.lock.json").write_bytes(identity.canonical(LOCK))
-    (tmp_path / "scripts/build/late.py").write_text("value = 1\n")
-    with (tmp_path / assembly.PMUL_IMPORTER).open("a") as source:
-        source.write("""
-def placement_union(*args):
-    load_module(ROOT / "scripts/build/late.py")
-    return {}, b"", {}
-""")
-    with assembly._load_pmul(tmp_path):
-        pass
-    with pytest.raises(ValueError, match="late.py"):
-        assembly._pmul({}, selection, (tmp_path, tmp_path), tmp_path)
 
 
 def test_group_header_and_inventory_golden_bytes(tmp_path, monkeypatch):
@@ -1413,7 +1384,6 @@ def test_offline_commands_fail_closed(tmp_path, pair):
     root.mkdir()
     groups = _produce(root, workers)
     args = _offline_command(root, selection, groups)
-    _offline("assemble", args, "--pmul-root", tmp_path, error="both PMUL paths")
     _offline("assemble", [*args[:-1], "f" * 32], error="set key mismatch")
     _offline("assemble", args[1:], error="expected fields")
     assert not (root / "placement-sets").exists()
@@ -1423,7 +1393,7 @@ def test_offline_commands_fail_closed(tmp_path, pair):
     seed = subprocess.run([ROOT / "scripts/dev/placement-seed", *args[1:],
                            "--head", "0" * 40, "--destination", target, "--journal", target,
                            "--policy", target, "--policy-sha256", "0" * 64, "--attempt", "0" * 32,
-                           "--pmul-root", target, "--pmul-worker", target, "--receipt-xxh128", "0" * 32,
+                           "--receipt-xxh128", "0" * 32,
                            "--declarations-xxh128", "0" * 32, "--receipts-xxh128", "0" * 32, target],
                           capture_output=True, text=True, timeout=30)
     assert seed.returncode == 2 and "expected fields" in seed.stderr and not target.exists()
@@ -1509,7 +1479,7 @@ def _check_discovery_reuse(offline, trees, declare, reuse, package_worker, monke
             candidate.receipts_xxh128 = identity.xxh128(receipts.read_bytes())
             candidate.reused_receipts = None
             assert offline.run(candidate)["reusable"] == mixed
-            pins_args = dict(receipts_xxh128=candidate.receipts_xxh128, plan=plan, pmul_root=None, pmul_worker=None,
+            pins_args = dict(receipts_xxh128=candidate.receipts_xxh128, plan=plan,
                              declarations_xxh128=candidate.declarations_xxh128)
             planned = offline.run(Namespace(action="plan", declarations=declarations, receipts=receipts, **pins_args))
             args = Namespace(action="assemble", stage=reuse.stage, recorded=False,
@@ -1623,7 +1593,7 @@ def test_offline_discovery_and_drift(tmp_path, pair, monkeypatch, capsys):
     plan = tmp_path / "plan.json"
     receipts = tmp_path / "receipts.json"
     planning = Namespace(action="plan", declarations=reviewed, declarations_xxh128=generated["declarations_xxh128"],
-                         plan=plan, pmul_root=None, pmul_worker=None, receipts=receipts, receipts_xxh128="f" * 32)
+                         plan=plan, receipts=receipts, receipts_xxh128="f" * 32)
     receipts.write_bytes(b"{}")
     with pytest.raises(ValueError, match="receipt map digest mismatch"):
         offline.run(planning)
@@ -1682,7 +1652,7 @@ def test_offline_discovery_and_drift(tmp_path, pair, monkeypatch, capsys):
         offline.run(planning)
     selection = replace(selection, selection_xxh128=selectors.digest(trees["engine"]))
     assert planned["set_xxh128"] == identity.key("set", selection.inputs(groups))
-    args = Namespace(action="assemble", stage=tmp_path, plan=plan, recorded=False, pmul_root=None, pmul_worker=None,
+    args = Namespace(action="assemble", stage=tmp_path, plan=plan, recorded=False,
                      set_xxh128=identity.key("set", selection.inputs(groups)),
                      declarations_xxh128=planned["declarations_xxh128"], receipts_xxh128=planned["receipts_xxh128"])
     envelope = identity.parse(plan.read_bytes())
@@ -2096,7 +2066,7 @@ def test_nano_header_and_capacity_stay_with_nemochonk_programs(monkeypatch):
                     programs=[dict(name=d.name, family=d.family, op=d.op, labels=[d.name]) for d in plan])
     layout, fragments = normalizer.split("all", manifest, LOCK["revision"], LOCK["source_tree_sha256"])
     assert list(fragments) == ["all/programs/nemochonk"]
-    selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout, identity.key("selection", []), {})
+    selection = store.Selection(LOCK["revision"], LOCK["source_tree_sha256"], layout, identity.key("selection", []))
     rebuilt = assembly.join("all", layout, {k: {"catalog.json": v} for k, v in fragments.items()}, selection)
     assert normalizer.payload(rebuilt) == normalizer.payload(manifest)
 

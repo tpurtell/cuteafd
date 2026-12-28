@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_io::formats::exl3_storage::{
     tier_tag, Exl3Codebook, FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q3K2P5_Q2K3P5_TIERS,
-    FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6,
+    FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q4K6, FITQ_DENSE_WIDTHS,
 };
 use cuteafd_loader_placement::{
     families::deepseek_v41::v41_exl3::read_deepseek_v4_exl3_manifest_view_sparse,
@@ -162,6 +162,7 @@ pub(super) struct Model {
     /// How this package stores the MTP envelope `mtp_linear` (legacy BF16 or quantized core).
     mtp_linear: Option<core::MtpLinear>,
     core_mode: CoreNumericsMode,
+    fitq_core_markers: BTreeMap<String, usize>,
     routed_is_exl3: bool,
     mtp_routed_is_exl3: bool,
     exl3_codebook: Option<Exl3Codebook>,
@@ -591,6 +592,7 @@ impl Model {
                 mtp: catalog.has_mtp,
                 mtp_linear,
                 core_mode: catalog.core_mode,
+                fitq_core_markers: catalog.core_projections.into_iter().map(|(stem, p)| (stem, p.bits)).collect(),
                 routed_is_exl3: true,
                 mtp_routed_is_exl3: catalog.mtp_routed_is_fitq2,
                 exl3_codebook: Some(Exl3Codebook::FitqF32),
@@ -753,6 +755,7 @@ impl Model {
             mtp,
             mtp_linear,
             core_mode,
+            fitq_core_markers: BTreeMap::new(),
             routed_is_exl3,
             mtp_routed_is_exl3,
             exl3_codebook,
@@ -860,10 +863,12 @@ impl FamilyModel for Model {
             let base_stem = stem.strip_suffix(".weight").unwrap_or(stem);
             let compact_trellis = self.core_mode.is_trellis()
                 && core::on_keep_list(&self.cfg, base_stem, self.mtp_linear);
-            let exl3_core_bits_ok = exl3.is_some_and(|(bits, _)| {
-                self.core_mode
-                    .trellis_width()
-                    .is_some_and(|want| bits == usize::from(want))
+            let exl3_core_bits_ok = exl3.is_some_and(|(bits, book)| match self.core_mode {
+                CoreNumericsMode::Exl3Compact { bits: want } => bits == usize::from(want),
+                CoreNumericsMode::Fitq2Native { .. } => {
+                    book == Exl3Codebook::FitqF32 && self.fitq_core_markers.get(base_stem) == Some(&bits)
+                }
+                _ => false,
             });
             match entry.storage {
                 Storage::CoreLinear => {
@@ -1050,7 +1055,7 @@ impl Family for NemoChonk {
         ranks: usize,
         _attention: cuteafd_loader_placement::placement::AttentionPlacement,
     ) -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
-        use crate::families::nemochonk::core::{compact_core_shape_and_split, expected, COMPACT_CORE_WIDTHS};
+        use crate::families::nemochonk::core::{compact_core_shape_and_split, expected};
         use cuteafd_loader_placement::formats::fitq2::dense_slices;
         let config = view.config()?;
         let cfg = NemoChonkConfig::from_params(&config)?;
@@ -1059,8 +1064,8 @@ impl Family for NemoChonk {
             let _ = reply_ref::validate_reply_ref(&cfg, rr)?;
         }
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
-        let _ = fitq2::core_code_marker(&cfg, manifest)?;
-        dense_slices(view, ranks, &expected(&cfg, None), COMPACT_CORE_WIDTHS, |stem| {
+        let _ = fitq2::core_mode(&cfg, manifest)?;
+        dense_slices(view, ranks, &expected(&cfg, None), FITQ_DENSE_WIDTHS, |stem| {
             compact_core_shape_and_split(&cfg, stem, ranks).map(|(_, split)| split)
         })
         .map(Some)
@@ -1085,7 +1090,7 @@ impl Family for NemoChonk {
 
         let exact = plan_exact_staging(ctx.view)?;
         let expected_trunk = core::expected(&cfg, None);
-        let dense = plan_dense_staging(ctx.view, &expected_trunk, core::COMPACT_CORE_WIDTHS, 0, ctx.rtx_gpus, |stem| {
+        let dense = plan_dense_staging(ctx.view, &expected_trunk, FITQ_DENSE_WIDTHS, 0, ctx.rtx_gpus, |stem| {
             core::compact_core_shape_and_split(&cfg, stem, ctx.rtx_gpus).map(|(_, split)| split)
         })?;
         let sparks = ctx.options.placement.spark_ranks();

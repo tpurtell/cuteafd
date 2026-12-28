@@ -77,7 +77,7 @@ fn k31_raw_and_streamed_scoring_match_ordinary_c16() -> Result<()> {
         .map_err(|_| anyhow::anyhow!("paired proof needs an isolated process"))?;
     let mut args = serving_args()?;
     args.prefix.resolve_entries(16);
-    let view = args.attention.select_with_manifest(&args.snapshot, args.exlr8_manifest.as_deref())?;
+    let view = args.attention.select(&args.snapshot)?;
     args.attention.validate_view(&view)?;
     let checkpoint = cuteafd_loader_plan::plan::files::open_coordinator_view_with_families(cuteafd_loader_kimi_k3::FAMILIES, &view, false, false)?;
     let cfg = KimiK3Config::from_hf(&checkpoint.config)?;

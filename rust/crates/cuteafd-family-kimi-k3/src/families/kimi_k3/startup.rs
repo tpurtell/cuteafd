@@ -145,7 +145,7 @@ impl Role {
         Ok(None)
     }
 
-    fn validate(self, cfg: &KimiK3Config, peers: usize, draft: bool) -> Result<()> {
+    fn validate(self, peers: usize, draft: bool) -> Result<()> {
         if self.skip_routed_experts() {
             ensure!(peers == 0 && !draft, "Kimi --skip-routed-experts golden requires zero Spark peers and no drafter");
         } else {
@@ -236,7 +236,6 @@ pub fn preflight(
     manifest: &Path,
     native_lib: &Path,
 ) -> Result<()> {
-    if checked_pmul(checkpoint, manifest)?.is_some() { return Ok(()); }
     let codebook = cuteafd_loader_kimi_k3::plan::families::kimi::routed_exl3_codebook(checkpoint)?;
     let exl3_root = native_lib.parent().unwrap_or(Path::new(".")).join("exl3");
     cuteafd_loader_kimi_k3::families::kimi_k3::validate_selected_expert_inventory(
@@ -244,25 +243,6 @@ pub fn preflight(
         &exl3_root,
         codebook,
     )
-}
-
-/// Ordinary serve/golden and direct startup must both fail before any GPU owner
-/// or Spark link can acquire a legacy package for a native K1.5 checkpoint.
-struct PmulPrograms {
-    rtx: cuteafd_ffi::pmul1x::RolePrograms,
-    spark: cuteafd_ffi::pmul1x::RolePrograms,
-}
-
-fn checked_pmul(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, manifest: &Path)
-    -> Result<Option<PmulPrograms>> {
-    use cuteafd_ffi::pmul1x::Role;
-    use cuteafd_loader_kimi_k3::families::kimi_k3::pmul;
-    use cuteafd_loader_placement::plan::checkpoint::Exlr8Codec;
-    let Some(view) = checkpoint.view.as_ref().filter(|view|
-        view.hybrid_codec() == Some(Exlr8Codec::Pmul1xF16K1p5)) else { return Ok(None); };
-    cuteafd_loader_kimi_k3::plan::families::kimi::pmul_source(view, cuteafd_core::spark_reply::requested())?;
-    Ok(Some(PmulPrograms { rtx: pmul::programs(manifest, Role::Rtx)?,
-        spark: pmul::programs(manifest, Role::Spark)? }))
 }
 
 /// Starts from a table its caller opened itself, for tests: its manifest is checked here. Serve
@@ -341,19 +321,14 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     bms: Option<&cuteafd_loader_kimi_k3::families::kimi_k3::records::KimiBmsCandidateRole>) -> Result<Loaded<'a>> {
     ensure!(options.cache_format.is_bms() == bms.is_some(), "Kimi BMS requires a verified private role");
     ensure!(matches!(RANKS, 1 | 2), "Kimi startup requires one or two physical devices");
-    let pmul = if options.role.skip_routed_experts() { None } else { checked_pmul(checkpoint, options.manifest)? };
-    if let Some(role) = &pmul {
-        ensure!(programs.pmul1x_role(cuteafd_ffi::pmul1x::Role::Rtx)?.seal() == role.rtx.seal(),
-            "Kimi PMUL1x native program table differs from the selected coordinator union");
-    }
     // `preflight` read the manifest itself; the expert package must match the checked contents.
-    if let Some(checked) = checked.filter(|_| !options.role.skip_routed_experts() && pmul.is_none()) {
+    if let Some(checked) = checked.filter(|_| !options.role.skip_routed_experts()) {
         let codebook = cuteafd_loader_kimi_k3::plan::families::kimi::routed_exl3_codebook(checkpoint)?;
         cuteafd_loader_kimi_k3::families::kimi_k3::validate_selected_expert_inventory_in(checked.manifest(),
             &options.native_lib.parent().unwrap_or(Path::new(".")).join("exl3"), codebook)?;
     }
 
-    options.role.validate(full, options.peers.len(), options.draft.is_some())?;
+    options.role.validate(options.peers.len(), options.draft.is_some())?;
     let skip_routed_experts = options.role.skip_routed_experts();
     let mut memory = memory_phases(library, &options.devices)?;
     memory.sample("context-before-family-modules")?;
@@ -448,7 +423,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
     // The per-Spark cap (`SPARK_MEMORY_CAP`), else Kimi's estimated complete ceiling.
     let spark_budget_bytes = cuteafd_core::memory_policy::MemoryPolicy::current()
         .spark_cap_bytes(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes().into_iter().max().unwrap_or(0));
-    let (spark_budget, rtx, pmul_host) = if skip_routed_experts { (None, None, Vec::new()) } else {
+    let (spark_budget, rtx) = if skip_routed_experts { (None, None) } else {
     let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(checkpoint.view.as_ref()
         .context("Kimi startup requires the immutable selected checkpoint view")?, cuteafd_loader_kimi_k3::FAMILIES)?;
     let routed = cfg.dense.iter().filter(|dense| !**dense).count();
@@ -459,23 +434,12 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         spark_ranks, prefill_lanes: 1 };
     let endpoints = [cuteafd_core::SparkEndpoint { ring_depth: None, capacity: u32::try_from(unit)?,
         ingress: cuteafd_core::SparkIngress::Fp8K32, partial_reply_bytes: None }];
-    let mut spark_budget = if let Some(roles) = &pmul {
-        cuteafd_loader_kimi_k3::families::kimi_k3::pmul::spark_budget(&catalog, &roles.spark, &working, &endpoints,
-            model, spark_budget_bytes, unit as u64, options.waves as u64, decode_rows as u64)?
-    } else {
-        cuteafd_loader_placement::placement::SparkBudgetInventory::exl3(&catalog, &working, &endpoints, model,
-            spark_budget_bytes, cuteafd_loader_kimi_k3::families::kimi_k3::spark::reserve_bytes_for_rows(
-                spark_ranks, options.waves as u64, unit as u64, decode_rows as u64)?)?
-    };
+    let mut spark_budget = cuteafd_loader_placement::placement::SparkBudgetInventory::exl3(
+        &catalog, &working, &endpoints, model, spark_budget_bytes,
+        cuteafd_loader_kimi_k3::families::kimi_k3::spark::reserve_bytes_for_rows(
+            spark_ranks, options.waves as u64, unit as u64, decode_rows as u64)?)?;
     spark_budget.rank_budgets = cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&options.peers.iter().map(ToString::to_string).collect::<Vec<_>>())?;
-    let rtx = if onboard.layers(routed) == Some(0) { None } else if pmul.is_some() {
-        use cuteafd_loader_kimi_k3::families::kimi_k3::pmul;
-        let layout = cuteafd_loader_placement::plan::exlr8::residency::pmul1x::PmulRankData::layout(1, RANKS, 0)?;
-        let buffers = pmul::RtxBuffers::new(layout.unit_limit(), unit, decode_rows)?;
-        Some(admission::RtxInventory { pmul: Some(buffers), package: options.manifest.into(),
-            costs: pmul::rtx_costs(&catalog, cfg.layers, RANKS)?,
-            workspace: buffers.bytes()?, layers: onboard })
-    } else {
+    let rtx = if onboard.layers(routed) == Some(0) { None } else {
         let exl3 = catalog.exl3().context("Kimi TP2 experts require EXL3 checkpoint")?;
         let package = crate::shared::experts::exl3::aot_layout_directory_for(
             options.native_lib, exl3.decoder_tiers(), exl3.codebook(), &format!("rtx-tp{RANKS}"));
@@ -483,11 +447,9 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         inventory.layers = onboard;
         Some(inventory)
     };
-    let host = if pmul.is_some() { cuteafd_loader_kimi_k3::families::kimi_k3::pmul::coordinator_host(&catalog, RANKS, &working.spark_layers)? }
-        else { Vec::new() };
-    (Some(spark_budget), rtx, host)
+    (Some(spark_budget), rtx)
     };
-    let expert_modules = devices.iter().map(|&device| rtx.as_ref().filter(|_| pmul.is_none()).map(|inventory| {
+    let expert_modules = devices.iter().map(|&device| rtx.as_ref().map(|inventory| {
         use crate::shared::experts::rtx::{exl3::Exl3Tp2, RtxSelectionPolicy};
         if RANKS == 1 { Exl3Tp2::preload_whole_modules(device, &inventory.package, unit,
             ExpertGeometry::KIMI_K3, RtxSelectionPolicy::CanonicalDecode) }
@@ -612,21 +574,6 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
             "kimik3", "exl3", &selected)?;
         fixed.push(cuteafd_loader_kimi_k3::families::kimi_k3::allocation::code_demand(rank, pending, RANKS)?);
     }
-    // Price pending core code against the core-only sample above. The actual
-    // per-device free memory after binding PMUL is the baseline for weights.
-    let mut pmul_modules = Vec::new();
-    let inventory = if pmul.is_some() && rtx.is_some() {
-        use cuteafd_ffi::pmul1x::{KernelPair, Role, Schedule};
-        let sample = RuntimeInventory::measure(library, &options.devices, InventoryPhase::ExpertModulesPreWeight, |_| {
-            pmul_modules.push([
-                KernelPair::bind(programs, Role::Rtx, Schedule::Decode)?,
-                KernelPair::bind(programs, Role::Rtx, Schedule::Prefill)?,
-            ]);
-            Ok(())
-        })?;
-        memory.sample("modules-pmul-rtx-experts")?;
-        sample
-    } else { inventory };
     let gpus = inventory.gpus.iter().map(|sample| {
         GpuBudget { capacity_bytes: sample.total_bytes, reserve_bytes: cuteafd_loader_placement::placement::reserve::gpu("kimi_k3"),
             baseline: cuteafd_loader_placement::placement::Baseline::Measured { free_bytes: sample.free_bytes } }
@@ -648,7 +595,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         state_slots: options.slots, prefix_marks: options.marks, rows, lanes: 1, waves: options.waves,
         unit_rows: options.prefill_rows, lane_layouts, fixed,
         startup: reserve_demands, pool_bounded: vec![], rtx,
-        pmul_host, spark_budget, draft: draft_layout.clone(), verify_rows, prefix: options.prefix };
+        spark_budget, draft: draft_layout.clone(), verify_rows, prefix: options.prefix };
     #[cfg(test)]
     let serve_plan = if options.prove_serve_admission {
         ensure!(!Role::Serve.skip_routed_experts() && !inputs.skip_routed_experts
@@ -770,7 +717,7 @@ fn load_formats<'a, const RANKS: usize>(library: &'a Arc<cuteafd_ffi::NativeLibr
         }
     }
     let engine = Engine::load_admitted(library, streams, lane_streams, draft, draft_records, admitted, options.expert_usage_reader.clone(), checkpoint, native, context_programs, peer, hops,
-        options.peers.clone(), cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), ..Default::default() }, expert_modules, pmul.map(|roles| roles.spark), &mut memory)?
+        options.peers.clone(), cuteafd_transport::TcpTransportConfig { timing: cuteafd_transport::protocol_v2_timing_from_env(), ..Default::default() }, expert_modules, &mut memory)?
         .with_served_context(options.max_context)?;
     let decode_buckets_active = resolve_context_live_buckets(
         effective_bucket_mode,
@@ -1171,14 +1118,14 @@ mod tests {
             "index_num_heads":32,"index_head_dim":128,"index_topk":2048,
             "index_rope_dim":0,"index_k_norm_type":"layernorm","index_topk_freq":1,"index_skip_topk_offset":1});
         for raw in [k3, k31] {
-            let cfg = KimiK3Config::from_hf(&raw)?;
+            let _ = KimiK3Config::from_hf(&raw)?;
             let skipped = Role::Golden { skip_routed_experts: true };
-            skipped.validate(&cfg, 0, false)?;
-            assert!(skipped.validate(&cfg, 1, false).is_err());
-            assert!(skipped.validate(&cfg, 0, true).is_err());
-            assert!(Role::Serve.validate(&cfg, 0, false).is_err());
-            assert!(Role::Golden { skip_routed_experts: false }.validate(&cfg, 0, false).is_err());
-            Role::Serve.validate(&cfg, 6, false)?;
+            skipped.validate(0, false)?;
+            assert!(skipped.validate(1, false).is_err());
+            assert!(skipped.validate(0, true).is_err());
+            assert!(Role::Serve.validate(0, false).is_err());
+            assert!(Role::Golden { skip_routed_experts: false }.validate(0, false).is_err());
+            Role::Serve.validate(6, false)?;
         }
         Ok(())
     }
@@ -1407,7 +1354,7 @@ mod tests {
             startup: cuteafd_loader_kimi_k3::families::kimi_k3::allocation::graph_reserve_demands(KimiCoreFormat::Bf16, 1, true)?,
             pool_bounded: vec![],
             rtx: None,
-            pmul_host: Vec::new(), spark_budget: None,
+            spark_budget: None,
             draft: None,
             verify_rows: 5,
             prefix: None,

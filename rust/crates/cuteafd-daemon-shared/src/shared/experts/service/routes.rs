@@ -89,7 +89,7 @@ mod tests {
     #[test]
     fn spark_workers_never_deinterleave_routes_with_strided_mapped_copies() {
         for source in [include_str!("../execution.rs"), include_str!("../exl3/worker.rs"),
-            include_str!("../fp8/worker.rs"), include_str!("exlr8.rs")] {
+            include_str!("../fp8/worker.rs")] {
             assert!(!source.contains("routes_view") && !source.contains("mapped.routes"));
             assert!(!source.contains("copy_d2d_2d_async"));
         }

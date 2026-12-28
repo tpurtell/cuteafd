@@ -1715,6 +1715,24 @@ pub fn copy_parallel(dst: &mut [u8], src: &[u8]) {
 /// (decode) requests keep their own copy.
 const EGRESS_MIN_BYTES: usize = 1 << 20;
 
+/// Sizes per-slot wave staging arenas for [`SparkLink::bootstrap`].
+/// Default `masked_routes == false` stays bit-identical to unmasked v10 links;
+/// `masked_routes == true` reserves the 16-byte-aligned cold-route mask region (#1520 §5.4).
+pub(crate) fn bootstrap_staging_bytes(
+    request: &cuteafd_transport::SparkSessionShape,
+    masked_routes: bool,
+) -> Result<usize> {
+    let rows = request.row_count as usize;
+    let topk = usize::try_from(request.route_count / request.row_count.max(1))?.max(1);
+    let row_bytes = request.hidden_payload_bytes as usize / (request.row_count as usize).max(1);
+    let layout = if masked_routes {
+        crate::shared::experts::staging::RouteStaging::with_masks(rows, topk, row_bytes)?
+    } else {
+        crate::shared::experts::staging::RouteStaging::new(rows, topk, row_bytes)?
+    };
+    Ok(layout.bytes)
+}
+
 fn registered_egress_bytes(request: &cuteafd_transport::SparkSessionShape) -> Result<usize> {
     let mut geometry = cuteafd_core::expert_geometry();
     geometry.hidden = request.hidden_dim;
@@ -1765,6 +1783,9 @@ pub struct SparkLink<'a> {
     transport: Option<SparkExperts>,
     /// Widest wave staging each slot needs (bytes), sized at bootstrap.
     staging_bytes: usize,
+    /// Whether bootstrap reserves per-row `u32` cold-route mask bytes in each staging slot
+    /// (`RouteStaging::with_masks`, #1520 §5.4). Default `false` keeps v10 links bit-identical.
+    masked_routes: bool,
     /// The bootstrap request without its (all-zero) hidden payload, and that
     /// payload's length: a reset re-opens the sessions with it before the
     /// exchange restarts, as bootstrap does.
@@ -1938,7 +1959,23 @@ impl<'a> SparkLink<'a> {
         let world = transport.world();
         Ok(Self { prefill, intake: std::rc::Rc::new(intake), egress_bytes: 0, egress_enabled: enable_egress,
             terminal_library: None, terminal_released: false, exchange: None, transport: Some(transport),
-            staging_bytes: 0, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+            staging_bytes: 0, masked_routes: false, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+    }
+
+    /// Opt in to masked decode route staging (`RouteStaging::with_masks`, #1520 §5.4)
+    /// before [`Self::bootstrap`]. Default links stay unmasked and bit-identical to v10.
+    pub fn enable_masked_routes(&mut self) -> Result<()> {
+        ensure!(
+            self.exchange.is_none() && self.bootstrap.is_none(),
+            "masked routes must be enabled before Spark bootstrap"
+        );
+        self.masked_routes = true;
+        Ok(())
+    }
+
+    /// Whether this link reserves cold-route mask staging bytes at bootstrap.
+    pub fn masked_routes(&self) -> bool {
+        self.masked_routes
     }
 
     /// The transport while no exchange runs (setup and teardown only).
@@ -1992,9 +2029,7 @@ impl<'a> SparkLink<'a> {
     /// start-up warm-up sends): it sizes every rank's registered rings and
     /// each slot's wave staging.
     pub fn bootstrap(&mut self, request: &cuteafd_transport::SparkSessionShape) -> Result<()> {
-        let staging = crate::shared::experts::staging::RouteStaging::new(request.row_count as usize,
-            usize::try_from(request.route_count / request.row_count.max(1))?.max(1),
-            request.hidden_payload_bytes as usize / (request.row_count as usize).max(1))?.bytes;
+        let staging = bootstrap_staging_bytes(request, self.masked_routes)?;
         if let Some(admitted) = &self.admitted {
             Self::validate_admitted_bootstrap(admitted, request, staging, self.egress_enabled)?;
         }
@@ -2046,7 +2081,7 @@ impl<'a> SparkLink<'a> {
         let geometry = crate::shared::spark_waves::Intake { prefill: self.prefill, ranks: intake.ranks(), row_bytes: intake.row_bytes(),
             ranges: intake.ranges(), geometry: intake.geometry(),
             landing: if intake.mode == IntakeMode::Gpu { landing } else { 0 }, placed: intake.placed(),
-            next_slot: intake.dispatch_slot() };
+            next_slot: intake.dispatch_slot(), masked_routes: self.masked_routes };
         // Read-only worker metadata, kept so callers need not reach the transport.
         let grouping = transport.installed_grouping().unwrap_or_default();
         let storage = match intake.exchange_storage(&geometry) {
@@ -3302,6 +3337,142 @@ mod tests {
                     let slot = geometry.compact_wire_bytes(rows, bf16).unwrap().0;
                     assert!(staging <= slot, "{geometry:?} {rows} rows bf16={bf16}: {staging} > {slot}");
                 }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn masked_bootstrap_staging_matches_admission_and_rejects_unmasked_standalone() -> Result<()> {
+        use cuteafd_core::{ExpertGeometry as G, SparkEndpoint, SparkIngress, SparkRings};
+        use cuteafd_loader_placement::placement::{
+            planner::Lifetime, PreparedSparkLink, SparkEndpointOwners, SparkIntakeCandidates,
+            SparkWaveStaging,
+        };
+        use cuteafd_transport::{
+            ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
+            ExpertV2Dtype, ExpertV2SourceKind, SparkSessionShape,
+        };
+
+        let base_geometry = G::GLM5;
+        let hidden = base_geometry.hidden as usize;
+        let dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+        let row_bytes = dtype.row_bytes(hidden)?;
+        let rings = SparkRings {
+            max_frame_bytes: 128 << 20,
+            depth: 8,
+            slot_bytes: 8 << 20,
+            alignment: 4096,
+        };
+
+        for topk in [7usize, 8] {
+            let mut geometry = base_geometry;
+            geometry.topk = topk as u32;
+            for rows in [1u32, 2, 3, 4, 8, 63, 64] {
+                let request = ExpertProtocolV2Request::new(
+                    1,
+                    1,
+                    0,
+                    geometry.hidden,
+                    dtype,
+                    (0..rows)
+                        .map(|row| ExpertProtocolV2RowDescriptor {
+                            row_id: u64::from(row),
+                            source_kind: ExpertV2SourceKind::Decode,
+                            source_request_id: 1,
+                            token_position: u64::from(row),
+                            route_offset: row * geometry.topk,
+                            route_count: geometry.topk,
+                        })
+                        .collect(),
+                    (0..rows)
+                        .flat_map(|row| {
+                            (0..geometry.topk).map(move |expert| ExpertProtocolV2RouteEntry {
+                                row_index: row,
+                                expert_id: expert,
+                                gate_weight: 0.0,
+                            })
+                        })
+                        .collect(),
+                    vec![0; rows as usize * row_bytes],
+                )?;
+                let shape = SparkSessionShape::from_request(&request)?;
+                let unmasked_staging = bootstrap_staging_bytes(&shape, false)?;
+                let masked_staging = bootstrap_staging_bytes(&shape, true)?;
+                let expected_masked =
+                    crate::shared::experts::staging::RouteStaging::with_masks(rows as usize, topk, row_bytes)?;
+                assert_eq!(
+                    unmasked_staging,
+                    crate::shared::experts::staging::RouteStaging::new(rows as usize, topk, row_bytes)?.bytes
+                );
+                assert_eq!(masked_staging, expected_masked.bytes);
+                assert_eq!(expected_masked.route_meta_bytes() % 16, 0);
+                assert!(masked_staging > unmasked_staging);
+
+                let endpoint = SparkEndpoint {
+                    ring_depth: None,
+                    capacity: rows,
+                    ingress: SparkIngress::Fp8K32,
+                    partial_reply_bytes: None,
+                };
+                let owners = SparkEndpointOwners {
+                    ranks: 4,
+                    geometry,
+                    endpoint,
+                    rings,
+                };
+                // Standalone (unregistered) staging: unmasked admission stays bit-identical and
+                // rejects masked bootstrap sizing, while `endpoint_with_masks` admits it exactly.
+                let unmasked_link = PreparedSparkLink::endpoint(
+                    "test.decode",
+                    0,
+                    owners.clone(),
+                    1,
+                    false,
+                    false,
+                    SparkIntakeCandidates::Probed,
+                    Default::default(),
+                    Lifetime::TARGET,
+                )?;
+                let masked_link = PreparedSparkLink::endpoint_with_masks(
+                    "test.decode",
+                    0,
+                    owners.clone(),
+                    1,
+                    false,
+                    false,
+                    SparkIntakeCandidates::Probed,
+                    Default::default(),
+                    Lifetime::TARGET,
+                )?;
+                SparkLink::validate_admitted_bootstrap(&unmasked_link, &shape, unmasked_staging, false)?;
+                assert!(
+                    SparkLink::validate_admitted_bootstrap(&unmasked_link, &shape, masked_staging, false).is_err(),
+                    "unmasked standalone slot_bytes must reject masked staging for rows={rows}, topk={topk}"
+                );
+                SparkLink::validate_admitted_bootstrap(&masked_link, &shape, masked_staging, false)?;
+                assert_eq!(
+                    unmasked_link.geometry().waves.staging,
+                    SparkWaveStaging::Standalone { slot_bytes: unmasked_staging.max(256) as u64 }
+                );
+                assert_eq!(
+                    masked_link.geometry().waves.staging,
+                    SparkWaveStaging::Standalone { slot_bytes: masked_staging.max(256) as u64 }
+                );
+
+                // Registered egress: `endpoint_with_masks` accepts full-capacity masked staging cleanly.
+                let reg_masked_link = PreparedSparkLink::endpoint_with_masks(
+                    "test.decode.reg",
+                    0,
+                    owners,
+                    1,
+                    false,
+                    true,
+                    SparkIntakeCandidates::Probed,
+                    Default::default(),
+                    Lifetime::TARGET,
+                )?;
+                SparkLink::validate_admitted_bootstrap(&reg_masked_link, &shape, masked_staging, true)?;
             }
         }
         Ok(())

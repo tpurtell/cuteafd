@@ -4,7 +4,7 @@ mod spark;
 use crate::plan::families::glm5_flash::fitq2::{
     DenseRank, EMBEDDING, routed_layers, routed_programs,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use cuteafd_loader_io::formats::fitq2::Kind;
 use cuteafd_loader_plan::plan::encoder::EncoderPlacement;
 use cuteafd_loader_placement::{
@@ -566,10 +566,7 @@ fn admit_target<'a>(
         process.target_arenas.is_empty()
             && process.alternate_target_arenas.is_empty()
             && process.alternate_resident.is_none()
-            && process.shared_arenas.is_empty()
-            && process.native_load.is_none()
             && process.mount_load.is_none()
-            && process.retained_expert_metadata.is_empty()
             && process.push_required == push.is_some(),
         "conflicting GLM Flash target owners"
     );
@@ -618,7 +615,7 @@ fn admit_target<'a>(
     };
     // Preserve typed geometry errors before checking the worker inventory.
     ensure!(
-        (spark.is_empty() == (input.spark_ranks == 0)) && process.spark_candidates.is_empty(),
+        spark.is_empty() == (input.spark_ranks == 0) && process.spark_candidates.is_empty(),
         "conflicting Spark inventory"
     );
     let mut routed = Routed::new(view, &mut input, rtx, push)?;
@@ -1675,4 +1672,312 @@ mod tests {
         }
         Ok(())
     }
+
+    /// #1520 Step 2: opt-in GLM-5-Flash bottom-up static startup fill & partial FITQ 2.0 staging.
+    #[test]
+    fn glm5_flash_opt_in_static_startup_fill_fills_bottom_up_and_charges_p0_workspace() -> Result<()> {
+        use cuteafd_core::expert_cache::{
+            ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2_writer_fixture::materialize_fitq2_writer_3code,
+            plan::checkpoint::CoreView,
+        };
+
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let routed_ids = vec![0usize, 1, 2];
+        let exec_ws = 1u64 << 20;
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 4 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 4096,
+            exec_workspace_bytes: exec_ws,
+            decode_lanes: 1,
+            split_work_bytes: 4096,
+        };
+        let (plan, staged) = plan_static_startup_fill(
+            &view,
+            &routed_ids,
+            0,
+            &budget,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(plan.fill_order, vec![0, 1, 2]);
+        assert!(plan.ledger.charges_exec_workspace);
+        assert_eq!(plan.ledger.exec_workspace_bytes, exec_ws);
+        assert_eq!(plan.ledger.other_bytes, 0);
+        assert!(!staged.is_empty());
+        for (_, layer) in &staged {
+            layer.verify_accounting()?;
+        }
+
+        // Default `Off` leaves every remote layer empty and charges zero workspace/cache bytes!
+        let (off_plan, off_staged) = plan_static_startup_fill(
+            &view,
+            &routed_ids,
+            0,
+            &StartupFillBudget {
+                boundary: ExpertSwapBoundary::Off,
+                ..budget
+            },
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert!(off_staged.is_empty());
+        assert_eq!(off_plan.ledger.total_card_bytes, 0);
+        assert!(!off_plan.ledger.charges_exec_workspace);
+        Ok(())
+    }
+
+    #[test]
+    fn glm5_flash_static_startup_fill_resolves_long_form_layer_prefixes() -> Result<()> {
+        use cuteafd_core::expert_cache::{
+            ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2_writer_fixture::materialize_fitq2_writer_3code,
+            plan::checkpoint::CoreView,
+        };
+
+        let dir = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(dir.path())?;
+
+        // Rewrite `model.layers.` -> `model.language_model.layers.` in metadata and shard headers.
+        let rewrite = |s: &str| s.replace("model.layers.", "model.language_model.layers.");
+        for name in ["model.safetensors.index.json", "cuteafd.json"] {
+            let path = dir.path().join(name);
+            let text = std::fs::read_to_string(&path)?;
+            std::fs::write(&path, rewrite(&text))?;
+        }
+        let manifest_path = dir.path().join("fitq_manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_str(&rewrite(&std::fs::read_to_string(&manifest_path)?))?;
+        if let Some(shards) = manifest["meta"]["shards"].as_array_mut() {
+            for shard in shards {
+                let file = shard["file"].as_str().unwrap().to_owned();
+                let shard_path = dir.path().join(&file);
+                let raw = std::fs::read(&shard_path)?;
+                let old_hlen = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+                let old_header = std::str::from_utf8(&raw[8..8 + old_hlen])?;
+                let mut header_val: serde_json::Value =
+                    serde_json::from_str(&rewrite(old_header.trim_end_matches(' ')))?;
+                let payload = &raw[8 + old_hlen..];
+                let serialize_header = |val: &serde_json::Value| -> Result<String> {
+                    let obj = val.as_object().context("FITQ shard header is not an object")?;
+                    let mut entries: Vec<(&String, &serde_json::Value)> = obj.iter().collect();
+                    entries.sort_by_key(|(k, v)| {
+                        if k.as_str() == "__metadata__" {
+                            (0u8, 0u64)
+                        } else {
+                            (1u8, v["data_offsets"][0].as_u64().unwrap_or(0))
+                        }
+                    });
+                    let mut out = String::from("{");
+                    for (idx, (k, v)) in entries.into_iter().enumerate() {
+                        if idx > 0 {
+                            out.push(',');
+                        }
+                        out.push_str(&serde_json::to_string(k)?);
+                        out.push(':');
+                        out.push_str(&serde_json::to_string(v)?);
+                    }
+                    out.push('}');
+                    Ok(out)
+                };
+                let (new_data_offset, new_total, json) = if let Some(pad_entry) = header_val
+                    .get("__fitq_shard_pad")
+                    .cloned()
+                {
+                    let pad_start = pad_entry["data_offsets"][0].as_u64().unwrap() as usize;
+                    let mut data_off = (8 + serialize_header(&header_val)?.len()).next_multiple_of(256);
+                    let mut attempts = 0usize;
+                    loop {
+                        attempts += 1;
+                        ensure!(attempts <= 16, "FITQ shard padding fixpoint did not converge");
+                        let total = (data_off + pad_start).next_multiple_of(16384);
+                        let new_pad_len = total - data_off - pad_start;
+                        let obj = header_val.as_object_mut().unwrap();
+                        if new_pad_len == 0 {
+                            obj.remove("__fitq_shard_pad");
+                        } else {
+                            let mut entry = pad_entry.clone();
+                            entry["data_offsets"] =
+                                serde_json::json!([pad_start as u64, (pad_start + new_pad_len) as u64]);
+                            entry["shape"] = serde_json::json!([new_pad_len as u64]);
+                            obj.insert("__fitq_shard_pad".into(), entry);
+                        }
+                        let s = serialize_header(&header_val)?;
+                        let next_off = (8 + s.len()).next_multiple_of(256);
+                        if next_off == data_off {
+                            break (data_off, total, s);
+                        }
+                        data_off = next_off;
+                    }
+                } else {
+                    let s = serialize_header(&header_val)?;
+                    let data_off = (8 + s.len()).next_multiple_of(256);
+                    let total = (data_off + payload.len()).next_multiple_of(16384);
+                    (data_off, total, s)
+                };
+                let new_hlen = new_data_offset - 8;
+                let mut rebuilt = Vec::with_capacity(new_total);
+                rebuilt.extend_from_slice(&(new_hlen as u64).to_le_bytes());
+                rebuilt.extend_from_slice(json.as_bytes());
+                rebuilt.resize(new_data_offset, b' ');
+                let copy_len = payload.len().min(new_total - new_data_offset);
+                rebuilt.extend_from_slice(&payload[..copy_len]);
+                rebuilt.resize(new_total, 0);
+                std::fs::write(&shard_path, &rebuilt)?;
+                shard["data_offset"] = serde_json::json!(new_data_offset as u64);
+                shard["bytes"] = serde_json::json!(new_total as u64);
+            }
+        }
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest)?)?;
+
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: 4 << 20,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 1 << 20,
+            decode_lanes: 1,
+            split_work_bytes: 4096,
+        };
+        let (plan, staged) = plan_static_startup_fill(
+            &view,
+            &[0, 1, 2],
+            0,
+            &budget,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(plan.fill_order, vec![0, 1, 2]);
+        assert!(!staged.is_empty());
+        let staged_bytes: u64 = staged.iter().map(|(_, p)| p.arena_bytes).sum();
+        assert!(
+            staged_bytes <= plan.ledger.cache_arena_bytes + plan.ledger.rotations_bytes,
+            "staged_bytes ({staged_bytes}) exceeded ledger charge"
+        );
+        for (_, layer) in &staged {
+            assert!(
+                layer.layer_prefix.starts_with("model.language_model.layers."),
+                "expected long-form prefix, got {}",
+                layer.layer_prefix
+            );
+            layer.verify_accounting()?;
+        }
+
+        // Requesting a layer absent under both long-form and short-form prefixes fails explicitly.
+        let missing_err = plan_static_startup_fill(
+            &view,
+            &[99],
+            0,
+            &budget,
+            1,
+            0,
+            false,
+            ExpertTileOrder::InputMajor,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            missing_err.contains("has no expert records for layer 99"),
+            "unexpected error: {missing_err}"
+        );
+        Ok(())
+    }
+}
+
+/// Library-only `#1520` Step 2a deterministic static startup fill helper for GLM-5-Flash.
+///
+/// `EXPERT_SWAP_BOUNDARY` is not yet parsed or wired into serving/CLI (waits for Gate 0 + serving
+/// hookup). Keeps the first `pinned_layers` routed layers whole-pinned in `P` and fills remaining
+/// routed layers bottom-up inside `budget.cache_bytes`, charging `budget.exec_workspace_bytes`
+/// cleanly whenever `P == 0 && S > 0`. When `budget.boundary == ExpertSwapBoundary::Off`, returns
+/// an empty staged list and zero cache charge (leaving v10 default admission 100% untouched).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_static_startup_fill(
+    view: &CheckpointView,
+    routed_layer_ids: &[usize],
+    pinned_layers: usize,
+    budget: &cuteafd_core::expert_cache::StartupFillBudget,
+    world: usize,
+    rank: usize,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<(
+    cuteafd_core::expert_cache::StartupFillPlan,
+    Vec<(usize, cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging)>,
+)> {
+    use cuteafd_core::expert_cache::{PRIORITY_TIER_STANDARD, plan_deterministic_startup_fill};
+    use cuteafd_loader_placement::{
+        formats::fitq2::plan_fitq2_static_startup_fill,
+        placement::expert_cache::fitq2_startup_layer_specs,
+    };
+
+    ensure!(
+        pinned_layers <= routed_layer_ids.len(),
+        "GLM-5-Flash static startup fill pinned_layers {pinned_layers} > routed layers {}",
+        routed_layer_ids.len()
+    );
+    let mut sorted_ids = routed_layer_ids.to_vec();
+    sorted_ids.sort_unstable();
+    sorted_ids.dedup();
+    ensure!(
+        sorted_ids.len() == routed_layer_ids.len(),
+        "GLM-5-Flash static startup fill routed_layer_ids must be distinct"
+    );
+
+    let mut long_layers = std::collections::BTreeSet::new();
+    let mut short_layers = std::collections::BTreeSet::new();
+    let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
+    for name in manifest.records.keys() {
+        for (head, set) in [
+            ("model.language_model.layers.", &mut long_layers),
+            ("model.layers.", &mut short_layers),
+        ] {
+            if let Some((id_str, tail)) = name.strip_prefix(head).and_then(|rest| rest.split_once('.')) {
+                if tail.starts_with("mlp.experts.") {
+                    if let Ok(id) = id_str.parse::<usize>() {
+                        set.insert(id);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut layer_specs_input = Vec::with_capacity(sorted_ids.len());
+    for (idx, &layer_id) in sorted_ids.iter().enumerate() {
+        let prefix = if long_layers.contains(&layer_id) {
+            format!("model.language_model.layers.{layer_id}.mlp")
+        } else if short_layers.contains(&layer_id) {
+            format!("model.layers.{layer_id}.mlp")
+        } else {
+            bail!(
+                "GLM-5-Flash FITQ 2.0 manifest has no expert records for layer {layer_id} under either \
+                 `model.language_model.layers.{layer_id}.mlp.experts.` or `model.layers.{layer_id}.mlp.experts.`"
+            );
+        };
+        layer_specs_input.push((layer_id, prefix, PRIORITY_TIER_STANDARD, idx < pinned_layers));
+    }
+    let specs = fitq2_startup_layer_specs(view, &layer_specs_input, world, rank)?;
+    let plan = plan_deterministic_startup_fill(&specs, budget)?;
+    let prefixes: BTreeMap<usize, String> = layer_specs_input
+        .into_iter()
+        .map(|(id, prefix, _, _)| (id, prefix))
+        .collect();
+    let staged =
+        plan_fitq2_static_startup_fill(view, &plan, &prefixes, world, rank, a8, tile_order)?;
+    Ok((plan, staged))
 }

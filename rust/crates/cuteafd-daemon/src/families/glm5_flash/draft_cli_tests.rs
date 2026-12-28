@@ -1,5 +1,5 @@
 use clap::Parser;
-use crate::families::glm5_flash::{EngineArgs, head, native, resolve_prefill};
+use crate::families::glm5_flash::{EngineArgs, head, normalize_head, resolve_prefill, resolved_settings};
 
 #[derive(Parser)]
 struct Parse {
@@ -23,12 +23,12 @@ fn parse(extra: &[&str]) -> EngineArgs {
             let cli = crate::cli::Cli::try_parse_from(["cuteafd", "plan", "/checkpoint", "--layout", "--rtx", &ranks.to_string()]).unwrap();
             let crate::cli::Commands::Plan(plan) = cli.command else { panic!("plan") };
             let mut serve = if ranks == 2 { parse(&["--split-device", "1"]) } else { parse(&[]) };
-            native::normalize_head(&mut serve, native);
+            normalize_head(&mut serve, native);
             assert_eq!(plan.head_format.resolve(native, ranks), expected);
             assert_eq!(serve.head_format, expected);
             let mut context = cuteafd_bench::context::ServerContext::default();
             context.require_resolved("fp8-head");
-            for (name, value) in native::resolved_settings(&serve) { context.resolve(name, &value); }
+            for (name, value) in resolved_settings(&serve) { context.resolve(name, &value); }
             let settings = context.report_settings();
             let reported = settings.iter().find(|setting| setting.name == "fp8-head").unwrap();
             assert_eq!(reported.source, "resolved");

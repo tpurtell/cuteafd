@@ -550,7 +550,6 @@ fn expert_admission(args: &GoldenArgs, view: &cuteafd_loader_placement::plan::ch
         super::serve::spark_model(&exports,
             SparkEndpoint { ring_depth: None, capacity: u32::try_from(unit)?, ingress: format.ingress(), partial_reply_bytes: None },
             u64::from(args.prefill_waves), 1, config.max_frame_bytes)?,
-        None,
     )?;
     Ok((admission, world, config, format))
 }

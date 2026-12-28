@@ -9,14 +9,6 @@ pub fn read_expert_catalog_view_with_families(
     view: &CheckpointView,
     families: &[&'static dyn Family],
 ) -> Result<OfficialV41Catalog> {
-    if view.hybrid_codec().is_some() {
-        for family in families {
-            if let Some(res) = family.read_hybrid_expert_catalog(view) {
-                return res;
-            }
-        }
-        anyhow::bail!("no registered family supports hybrid codec catalog");
-    }
     let (checkpoint, validation) = Checkpoint::open_view_with_header_validation(view)?;
     expert_catalog_from_checkpoint_with_families(&checkpoint, &validation, families)
 }
@@ -138,9 +130,7 @@ pub fn select_catalog_draft_with_family(
     family: &dyn Family,
     ownership: DraftOwnership,
 ) -> Result<()> {
-    if catalog.ensure_exlr8_draft_allowed(ownership.uses_checkpoint())? {
-        return Ok(());
-    }
+    catalog.clear_exl3_arena_cache();
     if ownership.uses_checkpoint() {
         return Ok(());
     }
@@ -154,9 +144,7 @@ pub fn select_catalog_draft_with_inventory(
     family: &dyn Family,
     ownership: DraftOwnership,
 ) -> Result<()> {
-    if catalog.ensure_exlr8_draft_allowed(ownership.uses_checkpoint())? {
-        return Ok(());
-    }
+    catalog.clear_exl3_arena_cache();
     if ownership.uses_checkpoint() {
         return Ok(());
     }

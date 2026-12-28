@@ -64,17 +64,22 @@ fn each_gpu_runs_its_part_of_the_list_on_its_own_memory() -> Result<()> {
 /// GPU that has it, and for a matrix shared by its inputs each one's half.
 #[test]
 fn the_gpus_exchange_rows_in_the_order_of_the_list() -> Result<()> {
-    [&[][..], &[2]].into_iter().try_for_each(|sparks| on_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, false)))
+    for sparks in [&[][..], &[2]] {
+        on_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, false, &[0, 1]))?;
+        on_cards_drafting(Setup { sparks, ..TWO }, Extra { owners: MlaOwners::MostOnFirst, ..Extra::default() }, |rig| check_exchange(rig, false, &[0, 1, 0, 0]))?;
+    }
+    Ok(())
 }
 
 /// The halves of FP8 matrices go over in FP32, from where the launch has left them. The experts' parts stay in BF16, and for a layer on
 /// the Sparks GPU 1 sends its shared expert as it is.
 #[test]
 fn halves_of_fp8_matrices_go_over_in_fp32() -> Result<()> {
-    [&[][..], &[2]].into_iter().try_for_each(|sparks| on_official_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, true)))
+    [&[][..], &[2]].into_iter().try_for_each(|sparks| on_official_cards(Setup { sparks, ..TWO }, |rig| check_exchange(rig, true, &[0, 1])))
 }
 
-fn check_exchange(mut rig: Rig<'_>, fp8: bool) -> Result<()> {
+/// `wanted`: the GPU that hands over the output of each MLA layer.
+fn check_exchange(mut rig: Rig<'_>, fp8: bool, wanted: &[usize]) -> Result<()> {
     let (fixture, library) = rig.fixture();
     let mut request = rig.request(0, 600)?;
     rig.backend.engine.drain()?;
@@ -114,9 +119,9 @@ fn check_exchange(mut rig: Rig<'_>, fp8: bool) -> Result<()> {
         assert_eq!(home(&rig, op.dst)?, Some(1 - sender), "{op:?}");
         if let Some(to) = to { assert_eq!(op.dst, *to); }
     }
-    // Both hand over, as the MLA layers alternate. Halves are those of matrices and of the experts' sums.
+    // The owners hand over. Halves are those of matrices and of the experts' sums.
     let hands = list.ops.iter().filter_map(|op| match op { Op::Hand { owner } => Some(*owner), _ => None }).collect::<Vec<_>>();
-    assert_eq!(hands, [0, 1]);
+    assert_eq!(hands, wanted);
     let joins = |matrix: bool| list.ops.iter().filter(|op| matches!(op, Op::Join { join, .. } if matches!(join, Join::Matrix { .. }) == matrix)).count();
     assert!(joins(true) > 0 && joins(false) > 0);
     assert_eq!(expected.len(), 1 + hands.len() + 2 * (joins(true) + joins(false)));
@@ -188,10 +193,17 @@ fn every_fp8_matrix_runs_its_program_on_its_weights_and_scales() -> Result<()> {
 /// The weights on each GPU are those of its own card: its half of what the two share, and the MLA layers it has.
 #[test]
 fn each_gpu_holds_the_weights_of_its_own_card() -> Result<()> {
-    on_cards(TWO, |rig| {
+    hold_their_weights(MlaOwners::ByTurns, [1, 1])?;
+    hold_their_weights(MlaOwners::MostOnFirst, [3, 1])
+}
+
+/// `layers`: how many MLA layers each GPU has.
+fn hold_their_weights(owners: MlaOwners, layers: [usize; 2]) -> Result<()> {
+    on_cards_drafting(TWO, Extra { owners, ..Extra::default() }, |rig| {
         let mut differ = 0;
         for gpu in 0..2 {
             let (own, other) = (&rig.mounted[gpu], &rig.mounted[1 - gpu]);
+            assert_eq!(own.layout().views().keys().filter(|name| name.ends_with(".w_kc_t")).count(), layers[gpu], "GPU {gpu}");
             let backing = rig.backend.engine.gpus[gpu].weights.backing()?.buffer;
             for (name, region) in own.layout().views() {
                 let mut on_card = vec![0; region.bytes()];
@@ -383,7 +395,7 @@ fn fp8_experts_run_on_the_rows_of_the_norm() -> Result<()> {
         ensure!(set == cuteafd_loader_ling33::families::ling33::routed::GEOMETRY, "geometry {set:?}");
     }
     for gpus in [1, 2] {
-        let package = official_of(small(gpus));
+        let package = official_of(small(gpus, [128, 1], MlaOwners::ByTurns));
         let build = tempfile::tempdir()?;
         let modules = fp8::tests::install(build.path(), &package.cfg, gpus)?;
         let bank = Fp8Bank::open(&package.view, package.official.as_ref().context("official")?, &build.path().join("PROGRAMS.json"), gpus, 0, UNIT)?;

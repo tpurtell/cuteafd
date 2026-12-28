@@ -91,7 +91,7 @@ namespaces that export zero-waste *_live decode programs for bucketed decode
 graphs; unset keeps the default (the qualified glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer,ling33)
 and empty exports none.
 CUTEAFD_WIP_FITQ_DENSE_CODES="fq5p5;fq5" adds the dense core programs of these FITQ
-codes (fq0p5..fq1p75, fq2..fq5p5) to a Hy4-flash, GLM Flash, GLM-5.4 or Ling-3.3 coordinator,
+codes (fq0p5..fq1p75, fq2..fq5p5) to a Hy4-flash, GLM Flash, GLM-5.4, Ling-3.3, NemoChonk or Muse-Glimmer coordinator,
 or fq4p5, fq5 and fq5p5 to Qwen4 MoE. Each code must apply to a selected family.
 Unset builds fq6 and plain8 alone.
 --dry-run prints the resolved hosts, role plan and build invocations without
@@ -319,23 +319,6 @@ wip_config_scopes() (
       reason="ernie55_flash target routed EXL3 checkpoints ship MUL1 only" ;;
     "WIP AOT: MiMo V2 ("*") routed EXL3 AOT scopes are not supported")
       reason="MiMo V2 routed EXL3 AOT scopes are not supported" ;;
-    "WIP AOT: EXLR8_MANIFEST must be a published name, not a path"|\
-    "WIP AOT: native EXLR8 v4 Kimi requires CORE_VIEW=original"|\
-    "WIP AOT: native EXLR8 v4 Kimi cannot also carry cuteafd-mc.json"|\
-    "WIP AOT: native EXLR8 v4 Kimi requires EXLR8_MANIFEST=<name>"|\
-    "WIP AOT: EXLR8_MANIFEST requires a native EXLR8 v4 Kimi checkpoint"|\
-    "WIP AOT: Kimi PMUL requires its MC feature and typed EXLR8-v4 config without a v2 manifest"|\
-    "WIP AOT: unsupported required feature in Kimi PMUL MC"|\
-    "WIP AOT: unknown Kimi PMUL core view"|\
-    "WIP AOT: Kimi PMUL MC config digest mismatch"|\
-    "WIP AOT: missing Kimi PMUL routed codec"|\
-    "WIP AOT: invalid Kimi PMUL routed codec declaration")
-      reason="${error##*$'\n'}"
-      reason="${reason#WIP AOT: }" ;;
-    "WIP AOT: missing EXLR8 v4 manifest: "*)
-      reason="missing EXLR8 v4 manifest in checkpoint" ;;
-    "WIP AOT: invalid EXLR8 v4 Kimi manifest: "*)
-      reason="invalid EXLR8 v4 Kimi manifest in checkpoint" ;;
     "WIP AOT: cannot seal coordinator slot for "*)
       reason="cannot seal coordinator slot; check the program manifest and required AOT exports" ;;
     "WIP AOT: cannot seal Spark expert slot for "*)
@@ -351,10 +334,6 @@ wip_scopes="$(wip_config_scopes)" || exit
 
 wip_scope_summary=()
 while IFS='=' read -r key value; do
-  if [[ "$key" == CUTEAFD_WIP_REQUIRES_PMUL ]]; then
-    [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]] || release_die "Kimi EXLR8-v4 K1.5 needs CUTEAFD_PMUL_AOT_ROOT for the native role exports"
-    continue
-  fi
   if [[ "$key" == CUTEAFD_WIP_PROGRAM_FAMILY ]]; then
     wip_program_family="$value"
     continue
@@ -363,8 +342,6 @@ while IFS='=' read -r key value; do
   export "$key"
   wip_scope_summary+=("$key=${!key}")
 done <<<"$wip_scopes"
-[[ "${CUTEAFD_WIP_REQUIRES_PMUL:-}" != 1 || -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]] ||
-  release_die "Kimi EXLR8-v4 K1.5 needs CUTEAFD_PMUL_AOT_ROOT for the native role exports"
 audio_aot="${CUTEAFD_WIP_AUDIO_AOT:-OFF}"
 case "$audio_aot" in ON|OFF) ;; *) release_die "CUTEAFD_WIP_AUDIO_AOT must be ON or OFF, got: $audio_aot" ;; esac
 # Re-read after scope resolution, which derives it for families whose cards need
@@ -372,14 +349,6 @@ case "$audio_aot" in ON|OFF) ;; *) release_die "CUTEAFD_WIP_AUDIO_AOT must be ON
 bf16_families="${CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES:-}"
 [[ -z "$bf16_families" || "$bf16_families" =~ $bf16_family_pattern ]] ||
   release_die "CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES must be a semicolon list of mimo, mimop, mimof, glm, glmf, qwen4 or step5"
-# EXLR8 programs (derived from EXLR8_MANIFEST, or an explicit ON/OFF): passed to both
-# legs only when on, so an OFF build's environment and native key are unchanged.
-case "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" in ON|OFF) ;; *) release_die "CUTEAFD_WIP_EXLR8_AOT must be ON or OFF, got: $CUTEAFD_WIP_EXLR8_AOT" ;; esac
-wip_exlr8_env=()
-if [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == ON ]]; then
-  [[ -n "${CUTEAFD_WIP_EXLR8_FAMILIES:-}" ]] || release_die "EXLR8 enabled without explicit family scope"
-  wip_exlr8_env=(-e CUTEAFD_WIP_EXLR8_AOT=ON -e "CUTEAFD_WIP_EXLR8_FAMILIES=$CUTEAFD_WIP_EXLR8_FAMILIES")
-fi
 case "${CUTEAFD_WIP_NANO_REPLY:-OFF}" in
   OFF) ;;
   ON)
@@ -505,7 +474,7 @@ wip_options_build_key=""
 wip_coordinator_expert_families="${CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES-${CUTEAFD_WIP_EXPERT_FAMILIES:-}}"
 
 wip_print_build_key_inputs() {
-  local rev="$1" cfg_path="$2" host_isa="$3" pmul_rtx="${4:-}" pmul_spark="${5:-}" key local_name
+  local rev="$1" cfg_path="$2" host_isa="$3" key local_name
   # The commit, not only its tree: the slot's BUILD_IDENTITY.json and source
   # revision stamp name it (report footers, console). Gitlinks pin submodules.
   printf 'schema 1\ncommit %s\ntree %s\n' "$rev" "$(git -C "$repo_root" rev-parse 'HEAD^{tree}')"
@@ -538,11 +507,7 @@ wip_print_build_key_inputs() {
     local_name="CUTEAFD_WIP_$key"
     printf '%s=%s\n' "$local_name" "${!local_name:-<default>}"
   done
-  if [[ -n "$pmul_rtx$pmul_spark" ]]; then
-    printf 'PMUL native objects %s %s\n' "$pmul_rtx" "$pmul_spark"
-  fi
   # Keyed only when set away from its default, so every existing slot keeps its build key.
-  [[ "${CUTEAFD_WIP_EXLR8_AOT:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_EXLR8_AOT=%s\nCUTEAFD_WIP_EXLR8_FAMILIES=%s\n' "$CUTEAFD_WIP_EXLR8_AOT" "$CUTEAFD_WIP_EXLR8_FAMILIES"
   [[ -z "${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" ]] || printf 'CUTEAFD_WIP_LING3_SPARK_WORLDS=%s\n' "$CUTEAFD_WIP_LING3_SPARK_WORLDS"
   [[ "${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}" == OFF ]] || printf 'CUTEAFD_WIP_HY4F_LIVE_CORE=%s\n' "$CUTEAFD_WIP_HY4F_LIVE_CORE"
   local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33"
@@ -556,7 +521,7 @@ wip_print_build_key_inputs() {
 }
 
 wip_compute_options_build_key() {
-  local rev="$1" cfg_path="$2" host_isa="" pmul_rtx="" pmul_spark="" sm manifest digest
+  local rev="$1" cfg_path="$2" host_isa=""
   wip_options_build_key=""
   [[ "$rev" != *dirty* && "$rev" != unknown && -z "$from_slot" ]] || return 0
   git -C "$repo_root" rev-parse 'HEAD^{tree}' >/dev/null 2>&1 || return 0
@@ -569,17 +534,7 @@ wip_compute_options_build_key() {
     host_isa="${host_isa//$'\n'/ }"
   fi
   [[ -n "$host_isa" ]] || return 0
-  if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
-    for sm in 120 121; do
-      [[ "$sm:$role" != 120:expert && "$sm:$role" != 121:coordinator ]] || continue
-      manifest="$CUTEAFD_PMUL_AOT_ROOT/sm$sm/manifest.json"
-      [[ -f "$manifest" ]] || continue
-      digest="$(sha256sum <"$manifest")"
-      digest="${digest%% *}"
-      if [[ "$sm" == 120 ]]; then pmul_rtx="$digest"; else pmul_spark="$digest"; fi
-    done
-  fi
-  wip_options_build_key="$(wip_print_build_key_inputs "$rev" "$cfg_path" "$host_isa" "$pmul_rtx" "$pmul_spark" | sha256sum | awk '{print $1}')"
+  wip_options_build_key="$(wip_print_build_key_inputs "$rev" "$cfg_path" "$host_isa" | sha256sum | awk '{print $1}')"
 }
 
 wip_resolve_slot_target() {
@@ -691,7 +646,6 @@ if ((dry_run)); then
   echo "  V4.1 AOT: ${CUTEAFD_WIP_V41_AOT:-OFF}; vision attention AOT: ${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}"
   echo "  Audio AOT: $audio_aot"
   echo "  FP8 BF16-input siblings: ${bf16_families:-<none>}"
-  echo "  EXLR8 AOT: ${CUTEAFD_WIP_EXLR8_AOT:-OFF}"
   echo "  Live-row families: ${CUTEAFD_WIP_LIVE_ROW_FAMILIES-<default glmf,minimax,dsv4,glm,glm54,ml4,step5,mimo,qwen4,qwen4moe,kimik3,ernie55f,lfm3,hy4,hy4f,muse,ergo,inkling2,glimmer,ling33>}"
   cuteafd_build_cache_docker_args "${WIP_ROOT:-$(cuteafd_cache_root)/builds/wip${WIP_INSTANCE:+-$WIP_INSTANCE}}" /wip/home "$wip_toolchain_hash" dry >/dev/null
   echo "  Spark cache plan (host HOME template; states/admission and uid rechecked on each Spark, no SSH):"
@@ -2058,46 +2012,6 @@ for feature in $wip_cargo_features; do
   [[ "$feature" == jemalloc || "$feature" =~ ^dev-[a-z0-9-]+$ ]] || release_die "CUTEAFD_WIP_CARGO_FEATURES: expected jemalloc or dev-* features ($feature)"
 done
 wip_cargo_features="$(echo $wip_cargo_features)"
-# A previously exported Spark union is an optional coordinator packaging input.
-# The instance lock protects this private, container-visible copy.
-wip_pmul_rtx=""
-wip_pmul_spark=""
-if [[ -n "${CUTEAFD_PMUL_AOT_ROOT:-}" ]]; then
-  for sm in 120 121; do
-    [[ "$sm:$role" != 120:expert && "$sm:$role" != 121:coordinator ]] || continue
-    pmul_export="$CUTEAFD_PMUL_AOT_ROOT/sm$sm"
-    digest="$(sha256sum <"$pmul_export/manifest.json")"
-    digest="${digest%% *}"
-    if [[ "$sm" == 120 ]]; then
-      machine=x86_64
-      wip_pmul_rtx="$digest"
-    else
-      machine=aarch64
-      wip_pmul_spark="$digest"
-    fi
-    python3 "$repo_root/scripts/build/import-pmul-aot.py" --export-dir "$pmul_export" --sm "$sm" --host "$machine" \
-      --stage "$state_dir/pmul-native/$digest"
-    printf '%s  %s\n' "$digest" "$state_dir/pmul-native/$digest/manifest.json" | sha256sum -c -
-  done
-fi
-wip_pmul_union=""
-wip_pmul_digest=""
-wip_pmul_source="${CUTEAFD_PMUL_SPARK_PROGRAMS:-}"
-if [[ "$role" == coordinator && -n "$wip_pmul_rtx" && -z "$wip_pmul_source" && -f "$state_dir/output/expert/PROGRAMS.json" ]] &&
-  grep -q kimi_pmul1x_k1p5_ "$state_dir/output/expert/PROGRAMS.json"; then
-  wip_pmul_source="$state_dir/output/expert/PROGRAMS.json"
-fi
-if [[ "$role" != expert && -n "$wip_pmul_source" ]]; then
-  wip_pmul_digest="$(sha256sum <"$wip_pmul_source")"
-  wip_pmul_digest="${wip_pmul_digest%% *}"
-  mkdir -p "$state_dir/pmul-inputs"
-  wip_pmul_union="/wip/pmul-inputs/$wip_pmul_digest.json"
-  cp "$wip_pmul_source" "$state_dir/pmul-inputs/$wip_pmul_digest.tmp"
-  printf '%s  %s\n' "$wip_pmul_digest" "$state_dir/pmul-inputs/$wip_pmul_digest.tmp" | sha256sum -c -
-  mv -f "$state_dir/pmul-inputs/$wip_pmul_digest.tmp" "$state_dir/pmul-inputs/$wip_pmul_digest.json"
-fi
-wip_pair_from_slot=0
-[[ "$role" != both || -n "$from_slot" ]] || wip_pair_from_slot=1
 wip_build_key=""
 wip_coordinator_key=""
 wip_expert_key=""
@@ -2105,15 +2019,12 @@ wip_reuse_mode="${CUTEAFD_WIP_REUSE:-on}"
 case "$wip_reuse_mode" in on|off) ;; *) release_die "CUTEAFD_WIP_REUSE must be on or off" ;; esac
 if [[ "$source_revision" != *dirty* && "$source_revision" != unknown && -z "$from_slot" ]]; then
   wip_build_key="$(
-    wip_print_build_key_inputs "$source_revision" "$staging_dir/cuteafd.config" "$wip_coordinator_host_isa" "$wip_pmul_rtx" "$wip_pmul_spark" |
+    wip_print_build_key_inputs "$source_revision" "$staging_dir/cuteafd.config" "$wip_coordinator_host_isa" |
       sha256sum | awk '{print $1}'
   )"
   # Each role's key adds the dev image that builds it.
   wip_coordinator_key="$(printf '%s coordinator %s\n' "$wip_build_key" \
     "$(docker image inspect -f '{{.Id}}' "$COORDINATOR_DOCKER_DEV")" | sha256sum | awk '{print $1}')"
-  if [[ -n "$wip_pmul_digest" ]]; then
-    wip_coordinator_key="$(printf '%s %s\n' "$wip_coordinator_key" "$wip_pmul_digest" | sha256sum | awk '{print $1}')"
-  fi
   if ((wip_spark_leg && !wip_from_slot_nest_source)); then
     wip_expert_key="$(printf '%s spark-expert %s\n' "$wip_build_key" \
       "${wip_spark_image_ids[$seed_host]}" | sha256sum | awk '{print $1}')"
@@ -2586,9 +2497,6 @@ build_coordinator() {
     fi
   fi
   local -a coordinator_build=(docker exec \
-    -e "CUTEAFD_PMUL_SPARK_PROGRAMS=${wip_pmul_union:-}" \
-    -e "CUTEAFD_PMUL_AOT_DIR=${wip_pmul_rtx:+/wip/pmul-native/$wip_pmul_rtx}" \
-    -e "CUTEAFD_WIP_PAIR_FROM_SLOT=${wip_pair_from_slot:-0}" \
     "${cache_env[@]}" \
     -e CUDA_VISIBLE_DEVICES= -e NVIDIA_VISIBLE_DEVICES=void \
     -e "CUTEAFD_WIP_DEV_IMAGE_ID=$image_id" -e "CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}" -e "CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}" -e "CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}" \
@@ -2632,7 +2540,6 @@ build_coordinator() {
     -e "CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" \
     -e "CUTEAFD_WIP_NEMOCHONK_AOT=${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF}" \
     -e "CUTEAFD_WIP_MUSE_GLIMMER_AOT=${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF}" \
-    ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
     ${wip_live_row_env[@]+"${wip_live_row_env[@]}"} \
     -e "CUTEAFD_WIP_EXPERT_FAMILIES=$wip_coordinator_expert_families" \
     -e "CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}" \
@@ -2712,21 +2619,8 @@ build_coordinator() {
         release_die "coordinator WIP CPU export failed"
     fi
   fi
-  if [[ "${wip_pair_from_slot:-0}" == 1 ]]; then
-    local primary="$state_dir/output/coordinator/PROGRAMS.json"
-    if grep -q kimi_pmul1x_k1p5_ "$primary"; then
-      wip_read_worker_union
-      wip_exec docker exec -e "CUTEAFD_PMUL_SPARK_PROGRAMS=$wip_pmul_union" "$coordinator_container" \
-        python3 /wip/source/scripts/build/package-pmul-programs.py --role coordinator --primary /wip/output/coordinator/PROGRAMS.json
-      (cd "$state_dir/output/coordinator" &&
-        sed -i '/  PROGRAMS\.spark\.json$/d' ARTIFACT_SHA256SUMS &&
-        sha256sum PROGRAMS.spark.json >>ARTIFACT_SHA256SUMS)
-    elif [[ -n "$wip_pmul_union" ]]; then
-      release_die "supplied PMUL Spark union requires a PMUL coordinator"
-    fi
-  fi
   native_store_sync "" "${state_dir:-/nonexistent}" "$(uname -m)" coordinator publish
-  wip_exec docker exec -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_coordinator_key:-}" ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"} \
+  wip_exec docker exec -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_coordinator_key:-}" \
     ${qwen4_spark_finalize_env[@]+"${qwen4_spark_finalize_env[@]}"} \
     -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" \
     -e "CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=$wip_coordinator_expert_families" "$coordinator_container" \
@@ -2744,12 +2638,6 @@ build_expert() (
   wip_require_lan_seed_lease "$seed_host"
   echo "== incrementally building Spark expert slot $slot on $seed_host =="
   sync_seed_source
-  if [[ -n "$wip_pmul_spark" ]]; then
-    local pmul_remote
-    pmul_remote="$(release_remote_cache_path "$seed_host" "builds/$(release_remote_wip_rel)/pmul-native/$wip_pmul_spark")"
-    ssh -o BatchMode=yes "$seed_host" "mkdir -p '$pmul_remote'"
-    rsync -a "$state_dir/pmul-native/$wip_pmul_spark/" "$seed_host:$pmul_remote/"
-  fi
   local image_id image_layers
   image_id="${wip_spark_image_ids[$seed_host]}"
   image_layers="$wip_spark_image_layers"
@@ -2774,7 +2662,7 @@ build_expert() (
   local build_command
   # Only the SM120 coordinator exports BMS. Override any persistent
   # container setting for the SM121 expert, including in a paired build.
-  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUTEAFD_PMUL_AOT_DIR=${wip_pmul_spark:+/wip/pmul-native/$wip_pmul_spark}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${CUTEAFD_WIP_LING3_SPARK_WORLDS:+ -e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'}${wip_exlr8_env[1]:+ -e '${wip_exlr8_env[1]}' -e 'CUTEAFD_WIP_EXLR8_FAMILIES=${CUTEAFD_WIP_EXLR8_FAMILIES}'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
+  build_command="docker exec -i -e 'CUTEAFD_WIP_ERGO_BMS=OFF' -e 'CUTEAFD_WIP_NANO_REPLY=${CUTEAFD_WIP_NANO_REPLY:-OFF}' -e 'CUDA_VISIBLE_DEVICES=' -e 'NVIDIA_VISIBLE_DEVICES=void' -e 'CUTEAFD_WIP_DEV_IMAGE_ID=$image_id' -e 'CUTEAFD_WIP_NATIVE_CACHE=${CUTEAFD_WIP_NATIVE_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_CACHE=${CUTEAFD_WIP_EXPORT_CACHE:-on}' -e 'CUTEAFD_WIP_EXPORT_LINEINFO=${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}' -e 'CUTEAFD_EXPORT_JOBS=${CUTEAFD_EXPORT_JOBS:-}' -e 'CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-}' -e 'RUST_TEST_THREADS=${RUST_TEST_THREADS:-}' -e 'CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-}' -e 'CUTEAFD_BUILD_CACHES=${CUTEAFD_BUILD_CACHES:-on}' -e 'CUTEAFD_SCCACHE_CUDA=$cuda_cache' -e 'CUTEAFD_KACHE=$cache_wrapper' -e 'CUTEAFD_KACHE_MAX_SIZE=$kache_cap' -e 'CUTEAFD_WIP_SPARK_TP_ROLES=$wip_spark_tp_roles' -e 'CUTEAFD_WIP_EXPERT_FAMILIES=${CUTEAFD_WIP_EXPERT_FAMILIES:-}' -e 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}' -e 'CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES=$bf16_families' -e 'CUTEAFD_WIP_EXL3_AOT=${CUTEAFD_WIP_EXL3_AOT:-ON}' -e 'CUTEAFD_WIP_NVFP4_AOT=${CUTEAFD_WIP_NVFP4_AOT:-ON}' -e 'CUTEAFD_WIP_V41_AOT=${CUTEAFD_WIP_V41_AOT:-OFF}' -e 'CUTEAFD_WIP_VISION_ATTENTION_AOT=${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}' -e 'CUTEAFD_WIP_AUDIO_AOT=$audio_aot' -e 'CUTEAFD_WIP_ERGO_AOT=${CUTEAFD_WIP_ERGO_AOT:-OFF}' -e 'CUTEAFD_WIP_QWEN4_MOE_AOT=${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}'${CUTEAFD_WIP_LING3_SPARK_WORLDS:+ -e 'CUTEAFD_WIP_LING3_SPARK_WORLDS=$CUTEAFD_WIP_LING3_SPARK_WORLDS'} '$spark_container' python3 /wip/source/scripts/build/build-process.py --channel --timeout 7200 -- /wip/source/scripts/build/build-wip-artifacts.sh /wip/source expert 121 /wip/build/expert /wip/output/expert"
   wip_pipe --timeout 7260 -- ssh -T -o BatchMode=yes "$seed_host" "$build_command rust" ||
     release_die "Spark WIP Rust phase on $seed_host failed (exit $?)"
   local seed_root
@@ -2799,13 +2687,9 @@ build_expert() (
   wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i "$spark_container" \
     python3 /wip/source/scripts/lib/link_identical_files.py /wip/output/expert/exl3 /wip/output/expert/fp8 ||
     release_die "Spark WIP library linking on $seed_host failed"
-  # ssh joins argv into one remote shell string: quote values such as
-  # CUTEAFD_WIP_EXLR8_FAMILIES=glm;glmf so the remote shell keeps them whole.
-  local exlr8_remote=() qwen4_remote=()
-  local arg
-  for arg in ${wip_exlr8_env[@]+"${wip_exlr8_env[@]}"}; do exlr8_remote+=("$(printf '%q' "$arg")"); done
+  local qwen4_remote=()
   [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" != ON ]] || qwen4_remote=(-e CUTEAFD_WIP_QWEN4_MOE_AOT=ON)
-  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${exlr8_remote[@]+"${exlr8_remote[@]}"} ${qwen4_remote[@]+"${qwen4_remote[@]}"} -e "CUTEAFD_WIP_LING3_SPARK_WORLDS=${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
+  wip_pipe --timeout 330 -- ssh -T -o BatchMode=yes "$seed_host" docker exec -i -e "CUTEAFD_WIP_SLOT_GENERATION=${wip_generation:-}" -e "CUTEAFD_WIP_BUILD_KEY=${wip_expert_key:-}" ${qwen4_remote[@]+"${qwen4_remote[@]}"} -e "CUTEAFD_WIP_LING3_SPARK_WORLDS=${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}" -e "CUTEAFD_WIP_PROGRAM_FAMILY=${wip_program_family:-}" "$spark_container" \
     python3 /wip/source/scripts/build/build-process.py --channel --timeout 300 -- \
     /wip/source/scripts/build/finalize-wip-slot.sh \
     /wip/source spark-expert "$slot" /wip/output/expert \
@@ -3214,24 +3098,6 @@ wip_distribute_sealed_expert() (
   wip_run_distribute_under_locks distribute_expert_slot "$bytes" "WIP Spark distribution"
 )
 
-# Read the sealed worker's PROGRAMS.json directly from the seed's /wip bind
-# mount: wip_build_resource_release and wip_distribute_sealed_expert stop
-# $spark_container after seeding/distribution, so docker exec is unavailable
-# when build_coordinator native or coordinator-reuse validation runs.
-wip_read_worker_union() {
-  local slot_union="slots/$slot/spark-expert/workspace/.cuteafd-wip/PROGRAMS.json" copied="$state_dir/pmul-worker.json"
-  rm -f "$copied" "$copied.tmp"
-  if ! wip_read_seed_artifact "$slot_union" "$copied.tmp" || [[ ! -s "$copied.tmp" ]]; then
-    rm -f "$copied.tmp"
-    release_die "could not read PMUL union from sealed worker $seed_host:$slot_union"
-  fi
-  mv -f "$copied.tmp" "$copied"
-  if [[ -n "$wip_pmul_union" && "$wip_pmul_union" != /wip/pmul-worker.json ]]; then
-    cmp -s "$copied" "$state_dir/${wip_pmul_union#/wip/}" || release_die "supplied PMUL export differs from sealed worker"
-  fi
-  wip_pmul_union=/wip/pmul-worker.json
-}
-
 wip_build_selected_roles() {
   wip_build_coordinator=0
   wip_build_expert=0
@@ -3271,17 +3137,6 @@ wip_build_selected_roles() {
   fi
   echo "WIP build resources released before Spark distribution and coordinator export"
   wip_distribute_sealed_expert
-  if ((wip_reused_coordinator)) && [[ "$role" == both && -z "$from_slot" ]]; then
-    local installed="$state_dir/slots/$slot/coordinator/workspace/.cuteafd-wip/PROGRAMS.spark.json"
-    if [[ -f "$installed" || -n "$wip_pmul_union" ]]; then
-      wip_read_worker_union
-      if ! cmp -s "$installed" "$state_dir/pmul-worker.json"; then
-        wip_reused_coordinator=0
-        wip_build_coordinator=1
-        build_coordinator rust "$staging_dir"
-      fi
-    fi
-  fi
   if ((wip_build_coordinator)); then
     build_coordinator native "$staging_dir"
   elif [[ "${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}" == ON && "${wip_spark_leg:-0}" == 1 ]]; then

@@ -18,7 +18,7 @@ use cuteafd_ffi::{dense_trellis::{A8Stack, TrellisDType, FITQ_A8_DECODE_MAX_ROWS
     native_library_lifetime_fixture::Fixture, projected_kda::StateDtype};
 use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}};
 use cuteafd_loader_ling33::families::ling33::{
-    cache::{KdaState, StateLayout},
+    cache::{KdaState, MlaOwners, StateLayout},
     catalog,
     dense::{DenseCard, DensePrecision},
     programs::{StepPrograms, Twins},
@@ -111,7 +111,7 @@ impl Case {
         out.extend(StepPrograms::resolve(cfg, args.mla_kv_cache, args.kda_state, manifest, &self.sms, decode_rows).err().map(|error| format!("{error:#}")));
         // What `auto` asks for first.
         let precision = DensePrecision { prefill: Policy::Int8, decode: Policy::Int8 };
-        let mut shape = StepShape { gpus, gpu: 0, decode_rows, prefill_rows: prefill.unit_rows.try_into()?, waves: prefill.waves.try_into()?,
+        let mut shape = StepShape { gpus, gpu: 0, owners: MlaOwners::ByTurns, decode_rows, prefill_rows: prefill.unit_rows.try_into()?, waves: prefill.waves.try_into()?,
             context: launch::context(cfg.max_position, args.max_context)?, sequences: args.max_sequences };
         for gpu in 0..gpus {
             shape.gpu = gpu;
@@ -122,7 +122,7 @@ impl Case {
                 out.extend(resolve(std::slice::from_ref(staged)).err().map(|error| format!("GPU {gpu} of {gpus}: {error:#}")));
             }
             let mut seen = BTreeSet::new();
-            for op in Schedule::over(cfg, gpus, &[], args.mla_kv_cache).ops {
+            for op in Schedule::over(cfg, gpus, MlaOwners::ByTurns, &[], args.mla_kv_cache).ops {
                 let Op::ProjectStack { layer, matrices, .. } = op else { continue };
                 let [left, right] = matrices.as_slice() else { continue };
                 let staged = |&which| {
@@ -167,7 +167,7 @@ impl Case {
         };
         let catalog = catalog::Catalog::open(&self.view)?;
         let cfg = &catalog.cfg;
-        let (decode_rows, schedule) = (args.resolved_decode_rows()?, Schedule::over(cfg, gpus, &[], args.mla_kv_cache));
+        let (decode_rows, schedule) = (args.resolved_decode_rows()?, Schedule::over(cfg, gpus, MlaOwners::ByTurns, &[], args.mla_kv_cache));
         let decode = Route::decode(decode_rows)?;
         let quantize = Fp8QuantizeGrid::new(sm as usize, None)?;
         let mut out = Vec::new();
@@ -271,7 +271,7 @@ impl Build {
             for part in ["pointers", "scalars"] { if entry.get(part).is_none() { entry[part] = json!([]); } }
         }
         for (kv, (gpus, gpu)) in [MlaKvLayout::Fp8, MlaKvLayout::I4m, MlaKvLayout::I4mRopeI8].into_iter().flat_map(|kv| [(1, 0), (2, 0), (2, 1)].map(|at| (kv, at))) {
-            let states = StateLayout::new(&cfg, gpus, gpu, kv, KdaState::F32, 16, 0, 64)?;
+            let states = StateLayout::new(&cfg, gpus, MlaOwners::ByTurns, gpu, kv, KdaState::F32, 16, 0, 64)?;
             let rank = Rank { gpus, gpu, kv, state: StateDtype::Float32 };
             for entry in step_programs(&cfg, rank, states.kda.replay_layer_bytes(states.decode_capacity)?)? {
                 match entries.iter_mut().find(|known| known["name"] == entry["name"]) {

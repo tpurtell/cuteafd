@@ -624,8 +624,6 @@ const QUANT_SELECTION_SETTINGS: &[&str] = &[
     "snapshot",
     // MC original dtype is checkpoint identity, not a same-checkpoint precision switch.
     "core-original-dtype",
-    // Which published EXLR8 expert manifest (per-expert bit allocation) the native arm loads.
-    "exlr8-manifest",
 ];
 
 /// Top-level server fields naming the checkpoint, which differ between two checkpoints by
@@ -2181,7 +2179,7 @@ mod tests {
         assert!(error.contains("attention-placement") && error.contains("conflicting values"), "{error}");
     }
 
-    const EXLR8: &str = "kindlingai/glm-5.3-exlr8-k2-k3-k4";
+    const EXL3_K2: &str = "wrldsuksgo2mars/GLM-5.3-EXL3-K2-v1";
     const EXL3: &str = "wrldsuksgo2mars/GLM-5.3-EXL3-K4-v1";
 
     /// A hub snapshot with a model card, as the published quants ship it.
@@ -2194,7 +2192,7 @@ mod tests {
     }
 
     /// One GLM 5.3 arm scored on the pinned EXL3-K4/BF16-root set, as its server reports it.
-    fn glm_arm(model: &str, snapshot: &str, native: bool) -> Run {
+    fn glm_arm(model: &str, snapshot: &str, mc_compact: bool) -> Run {
         let mut r = run(3, 8);
         r.checkpoint = model.into();
         r.dataset = Some(serde_json::json!({"repository": crate::fidelity_dataset::REPOSITORY,
@@ -2205,20 +2203,20 @@ mod tests {
             serde_json::json!({"name": "pool-tokens", "value": "0", "default": "262144", "source": "cli"}),
             serde_json::json!({"name": "attention-placement", "value": "context", "source": "resolved"}),
         ];
-        if native {
-            settings.push(serde_json::json!({"name": "exlr8-manifest", "value": "up1", "source": "cli"}));
+        if mc_compact {
+            settings.push(serde_json::json!({"name": "core-original-dtype", "value": "bf16", "source": "resolved"}));
         }
         r.settings = serde_json::json!({"model": model, "family": "glm5", "snapshot": snapshot,
             "build": {"version": "3.0.1", "commit": "0123abc", "dirty": false}, "settings": settings});
         r
     }
 
-    /// The EXLR8 candidate and the EXL3 K4 baseline, each from its own local card.
-    fn exlr8_exl3_pair(hub: &Path) -> (Run, Run) {
-        let native = card(hub, EXLR8, "a2b599e06c59f2ccb01aaa44e6f182ba21e39f80",
+    /// Two published GLM-5.3 EXL3 quants (K2 candidate and K4 baseline), each from its own local card.
+    fn exl3_quant_pair(hub: &Path) -> (Run, Run) {
+        let candidate = card(hub, EXL3_K2, "a2b599e06c59f2ccb01aaa44e6f182ba21e39f80",
             "base_model: zai-org/GLM-5.3-BF16\nbase_model_relation: quantized");
-        let exl3 = card(hub, EXL3, "47af23347db743b4666d952e2eb48f2b01c3fede", "base_model: zai-org/GLM-5.3");
-        (glm_arm(EXLR8, &native, true), glm_arm(EXL3, &exl3, false))
+        let baseline = card(hub, EXL3, "47af23347db743b4666d952e2eb48f2b01c3fede", "base_model: zai-org/GLM-5.3");
+        (glm_arm(EXL3_K2, &candidate, true), glm_arm(EXL3, &baseline, false))
     }
 
     #[test]
@@ -2226,18 +2224,18 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let hub = tmp.path();
         let cross = Pairing::CrossCheckpoint { hub };
-        let (a, b) = exlr8_exl3_pair(hub);
+        let (a, b) = exl3_quant_pair(hub);
         let c = compare_paired(&a, &b, 0.005, 0.005, 100, 1, cross).unwrap();
         assert!(c.pass && c.cross_checkpoint);
         let checkpoints = c.checkpoints.as_ref().unwrap();
         assert_eq!(checkpoints.reference_root, "zai-org/GLM-5.3-BF16");
-        assert_eq!(checkpoints.candidate, CheckpointIdentity { checkpoint: EXLR8.into(),
+        assert_eq!(checkpoints.candidate, CheckpointIdentity { checkpoint: EXL3_K2.into(),
             revision: "a2b599e06c59f2ccb01aaa44e6f182ba21e39f80".into() });
         assert_eq!(checkpoints.baseline, CheckpointIdentity { checkpoint: EXL3.into(),
             revision: "47af23347db743b4666d952e2eb48f2b01c3fede".into() });
         let saved = serde_json::to_value(&c).unwrap();
         assert_eq!(saved["cross_checkpoint"], true);
-        assert_eq!(saved["checkpoints"]["candidate"]["checkpoint"], EXLR8);
+        assert_eq!(saved["checkpoints"]["candidate"]["checkpoint"], EXL3_K2);
         assert_eq!(saved["checkpoints"]["baseline"]["revision"], "47af23347db743b4666d952e2eb48f2b01c3fede");
         // The same pair as a full decision, on both scoring shapes.
         let (mut a_prefill, mut b_prefill) = (a.clone(), b.clone());
@@ -2247,7 +2245,7 @@ mod tests {
         assert_eq!(full.checkpoints.as_ref(), Some(checkpoints));
         let saved = serde_json::to_value(&full).unwrap();
         assert_eq!(saved["cross_checkpoint"], true);
-        assert_eq!(saved["checkpoints"]["candidate"]["checkpoint"], EXLR8);
+        assert_eq!(saved["checkpoints"]["candidate"]["checkpoint"], EXL3_K2);
         // Precision switches may still differ alongside quant selection.
         let mut precision = a.clone();
         precision.settings["settings"].as_array_mut().unwrap()
@@ -2273,7 +2271,7 @@ mod tests {
     #[test]
     fn without_the_flag_a_cross_quant_pair_is_refused_as_before() {
         let tmp = tempfile::tempdir().unwrap();
-        let (a, b) = exlr8_exl3_pair(tmp.path());
+        let (a, b) = exl3_quant_pair(tmp.path());
         let error = compare(&a, &b, 0.005, 0.005, 100, 1).unwrap_err().to_string();
         assert_eq!(error, "runs use different checkpoints, sets or references");
         let (mut a_prefill, mut b_prefill) = (a.clone(), b.clone());
@@ -2287,7 +2285,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let hub = tmp.path();
         let cross = Pairing::CrossCheckpoint { hub };
-        let (a, b) = exlr8_exl3_pair(hub);
+        let (a, b) = exl3_quant_pair(hub);
         let refused = |a: &Run, b: &Run| compare_paired(a, b, 0.005, 0.005, 100, 1, cross).unwrap_err().to_string();
         // A quant of another root, on the GLM 5.3 set: both resolved roots are named.
         let flash = "org/GLM-5.3-Flash-EXL3";
@@ -2315,7 +2313,7 @@ mod tests {
         for r in [&mut a_set, &mut b_set] { r.dataset = None; }
         assert!(refused(&a_set, &b_set).contains("requires a pinned published dataset"));
         // A setting outside both lists, including one sharing a listed name's prefix.
-        for (name, value) in [("pool-tokens", "32768"), ("attention-placement", "heads"), ("exlr8-manifest-extra", "x")] {
+        for (name, value) in [("pool-tokens", "32768"), ("attention-placement", "heads"), ("core-original-dtype-extra", "x")] {
             changed = a.clone();
             let settings = changed.settings["settings"].as_array_mut().unwrap();
             settings.retain(|s| s["name"] != name);
@@ -2332,7 +2330,7 @@ mod tests {
             revision: String::new(), config: String::new() });
         assert!(refused(&changed, &b).contains("scored against reference root"));
         // A local snapshot outside the hub's snapshots/<revision> layout cannot name its revision.
-        let loose = hub.join("weights/exlr8");
+        let loose = hub.join("weights/quant");
         std::fs::create_dir_all(&loose).unwrap();
         std::fs::write(loose.join("README.md"), "---\nbase_model: zai-org/GLM-5.3-BF16\nbase_model_relation: quantized\n---\n").unwrap();
         changed = a.clone(); changed.settings["snapshot"] = serde_json::json!(loose.to_string_lossy());

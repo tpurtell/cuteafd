@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Score Spark load balance offline from an expert route log (PROFILE=expert-routes).
 
-  scripts/bench/expert-route-balance.py LOG.jsonl [LOG ...] --tp 4,6 [--rule exl3-k4,exlr8-unit]
+  scripts/bench/expert-route-balance.py LOG.jsonl [LOG ...] --tp 4,6 [--rule exl3-k4]
       [--kind decode,mtp_verify] [--weight unique|rows] [--shared] [--json OUT]
   scripts/bench/expert-route-balance.py --synthetic-uniform 8,23,43 --tp 6
 
@@ -11,7 +11,6 @@ of every expert on a rank (#408 design comment):
 
   exl3-k4      Offline fixed EXL3 reference: unit u
                on rank u mod N (every expert puts ceil(16/N) units on rank 0).
-  exlr8-unit   EXLR8: unit u of expert e in layer L on rank (16e + u + L) mod N.
                With --shared the shared expert is e = EXPERTS (256) and is
                routed on every layer-step.
 
@@ -37,14 +36,12 @@ from pathlib import Path
 
 EXPERTS = 256
 UNITS = 16
-RULES = ('exl3-k4', 'exlr8-unit')
+RULES = ('exl3-k4',)
 
 
 def unit_rank(rule: str, expert: int, unit: int, layer: int, tp: int) -> int:
     if rule == 'exl3-k4':
         return unit % tp
-    if rule == 'exlr8-unit':
-        return (UNITS * expert + unit + layer) % tp
     raise ValueError('unknown rule ' + rule)
 
 

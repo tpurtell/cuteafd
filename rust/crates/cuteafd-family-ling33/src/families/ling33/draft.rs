@@ -79,10 +79,11 @@ impl<'a> Drafter<'a> {
     pub fn start(library: &'a NativeLibrary, programs: &'a Programs<'a>, admitted: &Ling33Drafter, engine: &Engine<'a>, host: &Host<'a>,
         land: impl FnOnce(Box<dyn FnOnce() -> Result<Self> + '_>) -> Result<Self>) -> Result<Self> {
         let lead = engine.lead();
-        let target = Target { embedding: lead.weights.embedding()?, bf16_head: matches!(lead.weights.head()?, Loaded::Bf16(_)),
+        let bf16 = bf16_head(engine)?;
+        let target = Target { embedding: lead.weights.embedding()?, bf16_head: bf16.is_some(),
             gpu0: lead.rank_device(), gpu1: engine.gpus.get(1).map(|gpu| gpu.rank_device()) };
         let drafter = land(Box::new(|| Self::load(library, programs, admitted, &target)))?;
-        home::prepare(&drafter.common, lead.stream.device, &target, || target_head(host, engine))?;
+        home::prepare(&drafter.common, lead.stream.device, &target, || target_head(host, engine, &bf16))?;
         Ok(drafter)
     }
 
@@ -209,9 +210,10 @@ impl<'a> Drafter<'a> {
                 position: seq.placement.len, valid_from: seq.seq.valid_from }, block_shift(seq.placement, block)?));
         }
         let mut out = vec![Vec::new(); sequences.len()];
+        let bf16 = bf16_head(engine)?;
         for batch in wanted.chunks(drafter.max_batch_sequences()) {
             let (blocks, shifts): (Vec<_>, Vec<_>) = batch.iter().map(|&(_, seq, shift)| (seq, shift)).unzip();
-            let drafts = drafter.draft_device_rotary(&blocks, &shifts, engine.lead().weights.embedding()?, target_head(host, engine))?;
+            let drafts = drafter.draft_device_rotary(&blocks, &shifts, engine.lead().weights.embedding()?, target_head(host, engine, &bf16))?;
             ensure!(drafts.len() == batch.len(), "{} drafts for {} sequences", drafts.len(), batch.len());
             for (&(n, ..), mut draft) in batch.iter().zip(drafts) {
                 let depth = sequences[n].depth;
@@ -237,8 +239,16 @@ fn block_shift(placement: &Placement, block: usize) -> Result<i64> {
     Ok(shift)
 }
 
-/// The target's head for the drafter's rows.
-fn target_head<'h, 'a>(host: &'h Host<'a>, engine: &'h Engine<'a>) -> TargetHead<'h> {
+/// The target's head if it is stored in BF16.
+fn bf16_head(engine: &Engine<'_>) -> Result<Option<Buffer>> {
+    Ok(match engine.lead().weights.head()? { Loaded::Bf16(weight) => Some(weight), Loaded::Encoded(_) | Loaded::Fp8(_) => None })
+}
+
+/// The target's head for the drafter's rows. One in BF16 goes to the drafter as it is: the drafter's own head program
+/// reads it once for any number of rows, where the target's reads it once for every 8, and proposals need not be the
+/// target's logits to the last bit. An encoded head has only the target's launch.
+fn target_head<'h, 'a>(host: &'h Host<'a>, engine: &'h Engine<'a>, bf16: &'h Option<Buffer>) -> TargetHead<'h> {
+    if let Some(weight) = bf16 { return TargetHead::Bf16Buffer(weight); }
     let device_id = engine.lead().stream.device.id;
     TargetHead::Launch(Box::new(move |input, logits, rows, stream| {
         let buffer = |ptr, bytes| Buffer { ptr, bytes, device_id, flags: 0 };

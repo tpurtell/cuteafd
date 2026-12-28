@@ -868,7 +868,7 @@ mod tests {
                 let state = |s: &Placement| sequence_state(engine, s, |gpu, buffer, out| rig.backend.read(gpu, buffer, out));
                 // 70 rows: the pages 20 and 21 in unit 5, and six open rows in slot 1.
                 let sequence = Placement { slot: 1, pages: vec![5, 2, 9], len: 70, ..Default::default() };
-                let gpu = super::super::layers::Schedule::owner(1, gpus);
+                let gpu = engine.lead().cache.layout.owners.card(1, gpus);
                 let (layer, cache) = (engine.cfg.mla_layers()[1], &engine.gpus[gpu].cache);
                 let (page, record) = (cache.layout.page_bytes, kv.record_bytes_for(512, 64));
                 let (records, open) = (engine.buffer(gpu, 0, Buf::Records(1))?, engine.buffer(gpu, 0, Buf::OpenRows(1))?);

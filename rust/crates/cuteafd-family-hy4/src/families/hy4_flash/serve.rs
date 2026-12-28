@@ -1020,7 +1020,6 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                         &working,
                         admission_peers.len(),
                         model_adm,
-                        None,
                     )?,
                 };
                 if let Some(sessions) = engram_plan.engram_sessions.as_deref() {

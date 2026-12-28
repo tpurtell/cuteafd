@@ -3,7 +3,6 @@
 pub mod config;
 pub mod core;
 pub mod core_admission;
-pub mod exlr8_native;
 pub mod fp8_prefill;
 pub mod resident;
 pub mod weight_layout;
