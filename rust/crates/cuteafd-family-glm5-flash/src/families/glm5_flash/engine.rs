@@ -2807,16 +2807,26 @@ impl<'a> GlmfEngine<'a> {
 
             let mut device_targets = std::collections::BTreeMap::new();
             let mut target_geoms = std::collections::BTreeMap::new();
+            let mut swappable_layer_ids = Vec::new();
             let mut inits = Vec::with_capacity(cache.partial_layer_ids.len());
             for &layer_id in &cache.partial_layer_ids {
+                let staging = partial_stagings[&layer_id];
+                // Complete layers (`resident_experts.is_none()`) stay fixed on `skip_spark = true`
+                // and are excluded from online swapping; only genuinely partial-residency layers
+                // enter `MasterResidentTable` and `WaveRouteObserver`.
+                if staging.resident_experts.is_none() {
+                    continue;
+                }
+                let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
+                if !layout.partial_residency {
+                    continue;
+                }
                 let target = lane
                     .experts
                     .borrow()
                     .fitq2_swap_target(layer_id)?
                     .with_context(|| format!("layer {layer_id} does not expose FITQ 2.0 online swap buffers"))?;
                 target_geoms.insert(layer_id, target.geometry());
-                let staging = partial_stagings[&layer_id];
-                let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
                 let raw_codes = online_cfg
                     .expert_codes
                     .get(&layer_id)
@@ -2835,9 +2845,15 @@ impl<'a> GlmfEngine<'a> {
                     resident_bitset: staging.resident_bitset(),
                     bitset_device_offset: bitset_off,
                 });
+                swappable_layer_ids.push(layer_id);
                 device_targets.insert(layer_id, target);
             }
 
+            if inits.is_empty() {
+                // All cached layers are complete (`skip_spark = true`); run as fixed static residency.
+                self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
+                None
+            } else {
             let master = MasterResidentTable::new(inits, online_cfg.k_stage)?;
             // Upload post-k_stage descriptor_map and resident_bitset once at startup so GPU 0
             // begins in exact SwapEpoch(0) sync before priming and before any CUDA graph capture.
@@ -2958,7 +2974,7 @@ impl<'a> GlmfEngine<'a> {
                 }
             }
             let observer = std::sync::Arc::new(WaveRouteObserver::new(
-                cache.partial_layer_ids.clone(),
+                swappable_layer_ids,
                 self.cfg.experts,
             )?);
             Some(RefCell::new(OnlinePartialRuntime {
@@ -2976,6 +2992,7 @@ impl<'a> GlmfEngine<'a> {
                 delta_scratch: Default::default(),
                 last_log_ns: start_ns,
             }))
+            }
         } else {
             self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
             None

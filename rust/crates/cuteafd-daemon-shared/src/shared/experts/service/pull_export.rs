@@ -242,6 +242,40 @@ impl Ring<'_> {
     }
 }
 
+/// Type-erased marker for owning Spark source weight handles (e.g. `Rc<Vec<Exl3Weights<'a>>>`)
+/// retained by [`Export`] across async D2H export copies.
+pub(crate) trait SourceWeightOwner {}
+impl<T: ?Sized> SourceWeightOwner for T {}
+
+/// Retains Spark source weight owners across async `expert-export` copies. Releases them ONLY
+/// when copy-stream quiescence is proven (`proven_quiescent == true`); otherwise permanently
+/// retains (forgets) every owner so CUDA weight arenas cannot be unmapped while copies may run.
+pub(crate) struct SourceOwnerHold<'a> {
+    owners: Vec<Box<dyn SourceWeightOwner + 'a>>,
+}
+
+impl<'a> SourceOwnerHold<'a> {
+    pub(crate) fn new(owners: Vec<Box<dyn SourceWeightOwner + 'a>>) -> Self {
+        Self { owners }
+    }
+
+    pub(crate) fn finish(mut self, proven_quiescent: bool) -> bool {
+        if proven_quiescent {
+            self.owners.clear();
+            true
+        } else {
+            tracing::error!(
+                owner_count = self.owners.len(),
+                "expert pull: export copy stream drain unproven; permanently retaining Spark source weight owners"
+            );
+            for owner in self.owners.drain(..) {
+                std::mem::forget(owner);
+            }
+            false
+        }
+    }
+}
+
 type Host = SparkRemoteArenaHost<NativeRemoteArenaResponderDriver>;
 pub(super) struct Export<'a> { library: &'a NativeLibrary, host: Arc<Host>, rank: u8, layers: Vec<Layer>, seen: u64, ring: Option<Ring<'a>>,
     /// Since when the ring has had an order or a copy open without a break, and whether that was logged.
@@ -250,10 +284,43 @@ pub(super) struct Export<'a> { library: &'a NativeLibrary, host: Arc<Host>, rank
     full: Option<Instant>,
     /// A ring's teardown failed: its registration and mapping stay for the process, and this
     /// Spark neither exports again nor unpins anything.
-    stuck: bool }
+    stuck: bool,
+    /// Owning handles for exported Spark source weights; forgotten on unproven drain.
+    source_owners: Option<SourceOwnerHold<'a>>,
+}
 impl<'a> Export<'a> {
-    pub(super) fn new(library: &'a NativeLibrary, host: Arc<Host>, rank: u8, layers: Vec<Layer>) -> Self {
-        Self { library, host, rank, layers, seen: 0, ring: None, held: None, full: None, stuck: false }
+    pub(super) fn new(
+        library: &'a NativeLibrary,
+        host: Arc<Host>,
+        rank: u8,
+        layers: Vec<Layer>,
+        source_owners: Vec<Box<dyn SourceWeightOwner + 'a>>,
+    ) -> Self {
+        Self {
+            library,
+            host,
+            rank,
+            layers,
+            seen: 0,
+            ring: None,
+            held: None,
+            full: None,
+            stuck: false,
+            source_owners: Some(SourceOwnerHold::new(source_owners)),
+        }
+    }
+
+    /// Close any open export ring and prove copy-stream quiescence BEFORE Spark source weights
+    /// can be released at worker teardown. Returns `Err` if either this close or an earlier
+    /// runtime failure left the export copy stream unproven (`stuck == true`), so the caller
+    /// (`fatal_drain`) aborts before freeing GPU weight arenas.
+    pub(super) fn drain_for_teardown(&mut self) -> Result<()> {
+        self.close();
+        ensure!(
+            !self.stuck,
+            "Spark expert pull export copy stream failed to drain; source GPU weights cannot be safely released"
+        );
+        Ok(())
     }
 
     /// Whether an order or a copy is open that this side can take further, or the hardware
@@ -430,14 +497,23 @@ impl<'a> Export<'a> {
     }
 }
 impl Drop for Export<'_> {
-    fn drop(&mut self) { self.close(); }
+    fn drop(&mut self) {
+        self.close();
+        if let Some(hold) = self.source_owners.take() {
+            let _ = hold.finish(!self.stuck);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{close_ring, give_up, segments, slice_extents, Layer};
+    use super::{close_ring, give_up, segments, slice_extents, Layer, SourceOwnerHold};
     use cuteafd_ffi::CuteafdDeviceBuffer;
     use std::cell::RefCell;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering::Acquire, Ordering::Release},
+        Arc,
+    };
 
     #[test]
     fn the_cuda_pin_and_the_mapping_outlive_a_drain_that_failed() {
@@ -516,5 +592,37 @@ mod tests {
         assert_eq!(layer.catalog_sizes(), vec![120, 240]);
         assert!(layer.flat_strides().is_none());
         assert_eq!(layer.first_check_slice().map(|(_, o, l)| (o, l)), Some((0, 100)));
+    }
+
+    #[test]
+    fn source_weight_owners_drop_only_on_proven_export_drain_and_stay_retained_when_stuck() {
+        struct TrackedSparkWeight(Arc<AtomicBool>);
+        impl Drop for TrackedSparkWeight {
+            fn drop(&mut self) {
+                self.0.store(true, Release);
+            }
+        }
+
+        // Proven drain (`stuck == false`): Spark source weight owner drops cleanly.
+        let dropped_ok = Arc::new(AtomicBool::new(false));
+        let mut stuck_ok = false;
+        close_ring(Some(()), &mut stuck_ok, |()| true, || {});
+        assert!(!stuck_ok);
+        let hold_ok = SourceOwnerHold::new(vec![Box::new(TrackedSparkWeight(Arc::clone(&dropped_ok)))]);
+        assert!(hold_ok.finish(!stuck_ok));
+        assert!(dropped_ok.load(Acquire), "proven export drain must release Spark source weights");
+
+        // Unproven drain (`stuck == true`, e.g., failed cuda_stream_synchronize): Spark source
+        // weight owner MUST remain permanently retained so CUDA weights cannot be unmapped!
+        let dropped_stuck = Arc::new(AtomicBool::new(false));
+        let mut stuck_err = false;
+        close_ring(Some(()), &mut stuck_err, |()| false, || {});
+        assert!(stuck_err);
+        let hold_err = SourceOwnerHold::new(vec![Box::new(TrackedSparkWeight(Arc::clone(&dropped_stuck)))]);
+        assert!(!hold_err.finish(!stuck_err));
+        assert!(
+            !dropped_stuck.load(Acquire),
+            "unproven export drain MUST permanently retain Spark source weights"
+        );
     }
 }

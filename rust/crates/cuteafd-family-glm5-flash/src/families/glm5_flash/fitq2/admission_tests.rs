@@ -3305,24 +3305,43 @@ fn glmf_fitq2_expert_swap_boundary_on_admission_and_owners() -> Result<()> {
     args.prefill_rows = 256;
     let cfg = cfg.clone().with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
 
-    let make_input = |boundary: ExpertSwapBoundary| -> Result<(GlmfInputs<'_>, ProcessOwners)> {
-        let mut input = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
-        input.spark_ranks = world;
-        input.prefill_lanes = 1;
-        input.prefill_rows = 256;
-        input.decode_rows = args.program_decode_rows() as u64;
-        input.onboard = Onboard::Layers(0);
-        input.requested_pool = Some(262_144);
-        input.speculation = false;
-        input.drafter_bytes = 0;
-        input.drafter_weights.0 = 0;
-        input.expert_workspace = 0;
-        input.tp2_workspace = [0; 2];
-        input.expert_swap_boundary = boundary;
-        input.expert_static_budget_bytes = Some(128 << 20);
-        let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![spark_cap; world]);
-        Ok((input, process))
-    };
+    let make_input_with_budget =
+        |boundary: ExpertSwapBoundary, budget: Option<u64>| -> Result<(GlmfInputs<'_>, ProcessOwners)> {
+            let mut input = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
+            input.spark_ranks = world;
+            input.prefill_lanes = 1;
+            input.prefill_rows = 256;
+            input.decode_rows = args.program_decode_rows() as u64;
+            input.onboard = Onboard::Layers(0);
+            input.requested_pool = Some(262_144);
+            input.speculation = false;
+            input.drafter_bytes = 0;
+            input.drafter_weights.0 = 0;
+            input.expert_workspace = 0;
+            input.tp2_workspace = [0; 2];
+            input.expert_swap_boundary = boundary;
+            input.expert_static_budget_bytes = budget;
+            let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![spark_cap; world]);
+            Ok((input, process))
+        };
+    // Probe one layer's total bytes from the all-complete `static` solve so we can deterministically
+    // exercise ALL THREE `EXPERT_SWAP_BOUNDARY=on` regimes:
+    //   1) all-partial (every remote layer `< E`, online active across all layers),
+    //   2) mixed (complete + partial: complete layers excluded from online swap & `MasterResidentTable`),
+    //   3) all-complete (all remote layers `== E`, `cache.online == None`, zero phantom owners).
+    let mut static_probe_args = kit.launch(world, &["--exl3-prefill", "exact", "--expert-swap-boundary", "static"]);
+    static_probe_args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    static_probe_args.prefill_rows = 256;
+    let (probe_in, probe_proc) = make_input_with_budget(ExpertSwapBoundary::Static, None)?;
+    let (probe_admitted, _) = runtime::prepare_tp2(&static_probe_args, view, probe_in, 188, probe_proc)?;
+    let probe_cache = probe_admitted.static_expert_cache.as_ref().unwrap();
+    let full_arena_bytes = probe_cache.arena_layout.bytes() as u64;
+    assert!(
+        probe_cache.rtx_layers.iter().all(|(_, s)| s.resident_experts.is_none()),
+        "uncapped PRO card budget must fill synthetic DecodeKit layers completely"
+    );
+    let partial_budget = (128u64 << 20).min((full_arena_bytes / 2).max(1));
+    let make_input = |boundary: ExpertSwapBoundary| make_input_with_budget(boundary, Some(partial_budget));
 
     let mut off_args = kit.launch(world, &["--exl3-prefill", "exact"]);
     off_args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
@@ -3412,6 +3431,110 @@ fn glmf_fitq2_expert_swap_boundary_on_admission_and_owners() -> Result<()> {
         let (prepared_ws, ranks) = super::routed::prepare(&admitted, &[0], &rtx_pkg)?;
         assert_eq!(prepared_ws, admitted.fitq2_workspace.unwrap());
         assert_eq!(ranks.len(), 1);
+    }
+
+    // Review #5319 `[IMPORTANT]`: verify BOTH all-complete AND mixed (complete + partial) starts
+    // under `EXPERT_SWAP_BOUNDARY=on`!
+    //
+    // (A) All-complete start (uncapped budget fills 100% of every remote layer): every layer
+    // normalizes to `resident_experts.is_none()` (`skip_spark = true`), `cache.online` MUST be
+    // `None` (clean fixed static residency), and zero phantom pull/export owners may be charged.
+    let (all_comp_in, all_comp_proc) = make_input_with_budget(ExpertSwapBoundary::On, None)?;
+    let (all_comp_admitted, _) = runtime::prepare_tp2(&args, view, all_comp_in, 188, all_comp_proc)?;
+    assert_eq!(all_comp_admitted.placement.pool_tokens, off_admitted.placement.pool_tokens);
+    let all_comp_cache = all_comp_admitted
+        .static_expert_cache
+        .as_ref()
+        .context("all-complete EXPERT_SWAP_BOUNDARY=on must still populate static_expert_cache")?;
+    assert_eq!(all_comp_cache.plan.boundary, ExpertSwapBoundary::On);
+    assert_eq!(all_comp_cache.plan.ledger.other_bytes, 0);
+    assert!(
+        all_comp_cache.rtx_layers.iter().all(|(_, s)| s.resident_experts.is_none()),
+        "all-complete start must normalize every cached layer to complete (`resident_experts = None`)"
+    );
+    assert!(
+        all_comp_cache.online.is_none(),
+        "all-complete start must cleanly disable online swap machinery (`online = None`)"
+    );
+    let comp_allocs = &all_comp_admitted.solved.facts.allocations;
+    assert!(!comp_allocs.iter().any(|a| a.group == OWNER_PULL_AREA
+        || a.group == OWNER_LANE_META_STAGE
+        || a.group == OWNER_PULL_WORDS
+        || a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT
+        || a.group == OWNER_REMOTE_ARENA_REGISTRATION));
+
+    // (B) Mixed (complete + partial) start: pick a budget strictly between all-partial and
+    // all-complete so at least one layer is complete (`resident_experts = None`) and at least one
+    // layer is genuinely partial (`resident_experts = Some(...)`). Complete layers must stay fixed
+    // on `skip_spark = true` and be excluded from `online.expert_codes` and `MasterResidentTable`!
+    if routed_layers.len() >= 2 {
+        let mut mixed_admitted = None;
+        for step in 1..=16u64 {
+            let trial_budget = full_arena_bytes.saturating_sub(
+                (full_arena_bytes / (routed_layers.len() as u64 * cfg.experts as u64).max(1))
+                    .saturating_mul(step)
+                    .max(step * 4096),
+            );
+            if trial_budget == 0 {
+                break;
+            }
+            let (in_m, proc_m) = make_input_with_budget(ExpertSwapBoundary::On, Some(trial_budget))?;
+            if let Ok((adm, _)) = runtime::prepare_tp2(&args, view, in_m, 188, proc_m) {
+                if let Some(c) = &adm.static_expert_cache {
+                    let complete_n = c.rtx_layers.iter().filter(|(_, s)| s.resident_experts.is_none()).count();
+                    let partial_n = c.rtx_layers.iter().filter(|(_, s)| s.resident_experts.is_some()).count();
+                    if complete_n >= 1 && partial_n >= 1 {
+                        mixed_admitted = Some(adm);
+                        break;
+                    }
+                }
+            }
+        }
+        let mixed_admitted = mixed_admitted.context("failed to construct mixed complete+partial start")?;
+        assert_eq!(mixed_admitted.placement.pool_tokens, off_admitted.placement.pool_tokens);
+        let mixed_cache = mixed_admitted.static_expert_cache.as_ref().unwrap();
+        assert_eq!(mixed_cache.plan.ledger.other_bytes, 0);
+        let mixed_online = mixed_cache
+            .online
+            .as_ref()
+            .context("mixed complete+partial start must retain online swap admission")?;
+        let mut inits = Vec::new();
+        for (layer_id, staging) in &mixed_cache.rtx_layers {
+            if staging.resident_experts.is_none() {
+                assert!(
+                    !mixed_online.expert_codes.contains_key(layer_id),
+                    "complete layer {layer_id} must be excluded from online.expert_codes"
+                );
+            } else {
+                assert!(
+                    mixed_online.expert_codes.contains_key(layer_id),
+                    "partial layer {layer_id} must be present in online.expert_codes"
+                );
+                let layout = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                    cuteafd_loader_placement::V41Exl3Layer::Backbone(*layer_id),
+                    staging,
+                )?;
+                assert!(layout.partial_residency);
+                let expert_codes = mixed_online.expert_codes[layer_id]
+                    .iter()
+                    .map(|&(fc1_marker, fc2_marker)| crate::shared::experts::cache::ExpertCodePair {
+                        fc1_marker,
+                        fc2_marker,
+                    })
+                    .collect();
+                inits.push(crate::shared::experts::cache::MasterLayerInit {
+                    layer_id: *layer_id,
+                    layout,
+                    gated: staging.gated,
+                    expert_codes,
+                    descriptor_map: staging.descriptor_map.clone(),
+                    resident_bitset: staging.resident_bitset(),
+                    bitset_device_offset: 0,
+                });
+            }
+        }
+        let master = crate::shared::experts::cache::MasterResidentTable::new(inits, mixed_online.k_stage)?;
+        assert_eq!(master.layers().count(), mixed_online.expert_codes.len());
     }
 
     // Fail-closed strict `spec == decode` guard: `EXPERT_SWAP_BOUNDARY=on` must refuse
