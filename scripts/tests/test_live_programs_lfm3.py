@@ -43,7 +43,7 @@ def lfm3(monkeypatch):
 
     lfm3_mod = stub("b12x.integration.cuteafd.lfm3", "compile_rms_norm", "compile_post_norm_residual",
                     "compile_post_norm_residual_pre_norm", "compile_embedding", "compile_short_conv",
-                    "compile_qkv_post", "compile_gqa_gated")
+                    "compile_short_conv_spec", "compile_short_conv_commit", "compile_qkv_post", "compile_gqa_gated")
     pointwise = stub("b12x.integration.cuteafd.pointwise", "compile_bf16_projection_aot")
     rope = stub("b12x.integration.cuteafd.rope", "compile_rope_tables_aot")
     gqa_bms_seal = stub("b12x.integration.cuteafd.gqa_bms_seal",
@@ -76,7 +76,12 @@ def _context(geometries, minor):
 def test_lfm3_twins_cover_every_program_a_bucketed_step_launches(lfm3):
     lfm3_programs, live = lfm3
     work = _worklist(lfm3_programs)
-    assert len(work) == 66
+    assert len(work) == 68
+    # The drafter's pair comes last, so no earlier index moves; only the recording convolution runs in a step.
+    assert [(suffix, op) for _, suffix, op, _, _ in work[-2:]] == [
+        ("tp1_conv_spec", "conv_spec"), ("tp1_conv_commit", "conv_commit")]
+    assert work[-2][4]() == ("compile_short_conv_spec", {"channels": 2048, "max_rows": 4096})
+    assert work[-1][4]() == ("compile_short_conv_commit", {"channels": 2048})
     bms_names = {
         f"lfm3_tp{world}_{stem}_{tag}"
         for world in (1, 2)
@@ -85,10 +90,12 @@ def test_lfm3_twins_cover_every_program_a_bucketed_step_launches(lfm3):
     }
     twins = live.lfm3_live_twins(work)
     by_name = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in twins}
-    assert len(by_name) == len(twins) == 49, "deduplicated; every non-BMS program except RoPE tables"
+    assert len(by_name) == len(twins) == 50, "deduplicated; every non-BMS program of a step"
     exact = {f"{family}_{suffix}": (op, params, factory) for family, suffix, op, params, factory in work}
     assert bms_names < set(exact)
-    assert set(by_name) == {f"{name}_live" for name in exact if name not in bms_names} - {"lfm3_rope_tables_live"}
+    assert set(by_name) == {f"{name}_live" for name in exact if name not in bms_names} - {
+        "lfm3_rope_tables_live", "lfm3_tp1_conv_commit_live"}
+    assert "lfm3_tp1_conv_spec_live" in by_name
     assert all(f"{name}_live" not in by_name for name in bms_names), "BMS stays exact-row (zero live twins)"
     for world, vocab in ((1, 128000), (2, 64000)):
         for name in (f"tp{world}_embed", f"tp{world}_conv", f"tp{world}_ffn", f"tp{world}_qkvg_post_full_i8_i4",
@@ -117,9 +124,9 @@ def test_lfm3_twins_are_sm120_only_idempotent_and_scoped_to_the_geometry(lfm3):
     live.append_live_work(work, _context(("lfm3",), 1))
     assert work == before, "LFM3 is an SM120 RTX coordinator only"
     live.append_live_work(work, _context(("flash", "lfm3"), 0))
-    assert work[:len(before)] == before and len(work) == len(before) + 49
+    assert work[:len(before)] == before and len(work) == len(before) + 50
     live.append_live_work(work, _context(("lfm3",), 0))
-    assert len(work) == len(before) + 49, "re-appending adds nothing"
+    assert len(work) == len(before) + 50, "re-appending adds nothing"
     other = [("glmf", "rms_norm", "rms_norm", {"max_rows": 64}, lambda: None)]
     assert not live.lfm3_live_twins(other), "only the LFM3 family"
 
@@ -146,8 +153,8 @@ def test_lfm3_namespace_is_registered_default_and_hashed_for_placement(lfm3):
 
 
 def test_lfm3_seal_accepts_exactly_the_exported_twins(lfm3):
-    """wip_aot_scopes.lfm3_manifest_ok seals the 66 exact programs (50 base + 16 BMS) plus
-    exactly the 49 non-BMS twins this exporter appends: a live-row build seals, a build
+    """wip_aot_scopes.lfm3_manifest_ok seals the 68 exact programs (50 base + 16 BMS + the
+    drafter's two) plus exactly the 50 non-BMS twins this exporter appends: a live-row build seals, a build
     missing or adding any twin (including a spurious BMS live twin) does not."""
     lfm3_programs, live = lfm3
     sys.path.insert(0, str(ROOT / "scripts" / "lib"))
@@ -215,3 +222,9 @@ endif()
             assert manifest_capacities(decode, prefill) == {"decode_rows": 128, "prefill_rows": 4096}
     for decode, prefill in ((64, 64), (32, 4096), (128, 4096)):
         assert manifest_capacities(decode, prefill) == {"decode_rows": decode, "prefill_rows": prefill}
+
+
+def test_lfm3_drafter_matrices_are_those_of_its_checkpoint(lfm3):
+    lfm3_programs, _ = lfm3
+    assert lfm3_programs.draft_bf16_shapes() == (
+        (10240, 2048), (2048, 3072), (2048, 1024), (2048, 2048), (2048, 12288), (6144, 2048))

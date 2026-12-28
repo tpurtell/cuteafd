@@ -1717,9 +1717,10 @@ def _hy4_live_twin_of(exact, twin):
 def lfm3_manifest_ok(manifest):
     """Seal only the fused SM120 LFM3 coordinator program inventory: the 50 base exact-row
     programs plus the 16 private BMS page programs (#413: writer, reader and both seals for
-    `i8:i4m`/`i4m` across TP1/TP2), plus, when the build lists lfm3 in
-    CUTEAFD_LIVE_ROW_FAMILIES (#322), exactly one zero-waste `*_live` twin (params.live_rows)
-    of each non-BMS program except the rope tables (49; BMS stays exact-row with zero twins)."""
+    `i8:i4m`/`i4m` across TP1/TP2) and the drafter's pair on one card (#1531: the recording
+    convolution and its commit), plus, when the build lists lfm3 in CUTEAFD_LIVE_ROW_FAMILIES
+    (#322), exactly one zero-waste `*_live` twin (params.live_rows) of each program a step
+    launches (50: not the rope tables, not the commit; BMS stays exact-row with zero twins)."""
     every = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
     target = [p for p in every if not (p.get('params') or {}).get('live_rows')]
     live = {p.get('name') for p in every if (p.get('params') or {}).get('live_rows')}
@@ -1739,10 +1740,11 @@ def lfm3_manifest_ok(manifest):
     for k, n in ((1024, 2048), (2048, 1544), (2048, 2048), (2048, 3072),
                  (2048, 3088), (2048, 6144), (2048, 64000), (2048, 128000)):
         base_expected.add(f'linear_{k}_{n}')
-    expected = base_expected | bms_expected
+    base_expected.add('tp1_conv_spec')
+    expected = base_expected | bms_expected | {'tp1_conv_commit'}
     meta = manifest.get('families', {}).get('lfm3', {})
     twins = {f'lfm3_{name}_live' for name in base_expected - {'rope_tables'}}
-    return (len(target) == len(expected) == 66
+    return (len(target) == len(expected) == 68
             and {p.get('name') for p in target} == {f'lfm3_{name}' for name in expected}
             and len(every) - len(target) == len(live) and live in (set(), twins)
             and isinstance(meta, dict)

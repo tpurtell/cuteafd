@@ -120,4 +120,17 @@ def programs(decode_rows, prefill_rows):
             width=width,
             outputs=outputs,
         )
+    # For the one card that runs the DFlash2 drafter, after everything else so that no index moves: the convolution
+    # of a step whose rows may be rejected, which records them and leaves the histories, and the commit of the rows
+    # that are kept.
+    add("tp1_conv_spec", "conv_spec", lfm3.compile_short_conv_spec, channels=2048, max_rows=capacity)
+    add("tp1_conv_commit", "conv_commit", lfm3.compile_short_conv_commit, channels=2048)
     return result
+
+
+def draft_bf16_shapes():
+    """The BF16 matrices of LiquidAI/LFM3-1.7B-DFlash2 as (inputs, outputs): five taps of 2,048 into 2,048, 16 query
+    and 4 KV heads of 128, an MLP of 6,144."""
+    hidden, heads, kv_heads, head_dim, mlp, taps = 2048, 16, 4, 128, 6144, 5
+    return ((hidden * taps, hidden), (hidden, (heads + 2 * kv_heads) * head_dim), (hidden, 2 * kv_heads * head_dim),
+            (heads * head_dim, hidden), (hidden, 2 * mlp), (mlp, hidden))
