@@ -45,10 +45,12 @@ use std::collections::BTreeMap;
 /// Ling-3.3-flash decodes on one lane.
 pub const LANES: u64 = 1;
 
-/// What the driver takes on each card after the sample: GLM-5.4's measured figures (#1212) until Ling-3.3 has its own. With
-/// `graphs` one card takes what two do: GLM-5.4's runs with graphs measured 14 to 18 MiB. A start whose cards use more than the
-/// plan is refused.
-fn late_driver_bytes(gpus: usize, graphs: bool) -> u64 { if gpus == 1 && !graphs { 12 << 20 } else { 20 << 20 } }
+/// What the driver takes on each card after the sample: the largest measured value plus the measured spread. A start whose cards
+/// use more than the plan is refused. Measured at Ready in the 137 starts of 26 to 29 December 2026 that can be used (#1396),
+/// as what a card uses beyond every other charge, with one cuBLAS handle counted: 0 to 8 MiB on one card (58 starts without
+/// graphs), -4 to 22 MiB on two (53 without graphs) and 12 to 24 MiB on two with graphs (26). It changes with the layout by that
+/// much, and by 2 MiB between equal starts. One card with `graphs` was not measured and takes what two do.
+fn late_driver_bytes(gpus: usize, graphs: bool) -> u64 { if gpus == 1 && !graphs { 16 << 20 } else { 52 << 20 } }
 
 /// Bundled `qwen3_moe_vit` + `linear_proj` still/video vision tower for the joint solver
 /// (Spark-first under `VISION=auto`, RTX fallback, or Off).

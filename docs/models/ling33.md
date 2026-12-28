@@ -173,15 +173,15 @@ What it costs with every option at its default, planned at commit `e316867da2` w
 
 | Package and layout | Expert layers on the cards, without and with | KV pool in tokens, without and with |
 | --- | --- | --- |
-| 4 bits, 1 RTX + 2 Sparks | 17, 14 | 2,477,312, 2,157,312 |
-| 4 bits, 1 RTX + 4 Sparks | 17, 14 | 2,455,040, 2,134,528 |
-| 4 bits, 2 RTX + 2 Sparks | 39, 35 | 2,566,912, 2,566,912 |
-| 4 bits, 2 RTX + 4 Sparks | 39, 35 | 2,526,720, 2,566,144 |
-| 2 bits, 2 RTX | 68, 68 | 4,643,584, 2,908,928 |
-| 2 bits, 2 RTX + 2 Sparks | 67, 67 | 5,026,560, 2,531,840 |
+| 4 bits, 1 RTX + 2 Sparks | 17, 14 | 2,468,608, 2,148,352 |
+| 4 bits, 1 RTX + 4 Sparks | 17, 14 | 2,446,080, 2,126,080 |
+| 4 bits, 2 RTX + 2 Sparks | 39, 35 | 2,551,040, 2,546,944 |
+| 4 bits, 2 RTX + 4 Sparks | 39, 35 | 2,510,592, 2,546,944 |
+| 2 bits, 2 RTX | 68, 68 | 4,627,712, 2,897,664 |
+| 2 bits, 2 RTX + 2 Sparks | 67, 67 | 5,010,688, 2,511,872 |
 
-A start is refused if a card uses more than its plan has charged. With the drafter the first card uses the 68 MiB that every plan keeps
-for a cuBLAS handle, and what stayed free of the charge was 4 MiB on one RTX and 14 MiB on two. No start has been refused for it.
+A start is refused if a card uses more than its plan has charged. What the driver itself takes was measured in 137 starts from 26 to
+29 December 2026: up to 8 MiB on one RTX and 24 MiB on two. The plan keeps 16 and 52 MiB for it.
 
 Planned with the 2-bit test package on two RTX without Sparks and 16 requests at once (28 December 2026; the published
 2-bit package gives the same with the drafter and 512 tokens less without it):

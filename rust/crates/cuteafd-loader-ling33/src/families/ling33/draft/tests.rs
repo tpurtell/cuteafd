@@ -224,6 +224,34 @@ fn the_example_layouts_have_room_for_the_default_drafter() {
     }
 }
 
+/// The drafter is the default, so a plan that only lacks its memory says how to start without it (#1396). One that doesn't
+/// fit without it either doesn't promise that.
+#[test]
+fn a_plan_that_lacks_only_the_drafters_memory_names_the_way_out() {
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, Family, PlanInput, PlanOptions};
+    static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+    const WAY_OUT: &str = "It fits without the drafter: SPECULATOR=off serves without it.";
+    let (case, host) = (Case::new(false), SimulatedHost::raptor());
+    let input = PlanInput::open_with_families(case.dir.path(), &FAMILIES).unwrap();
+    let refused = |gib: u64, drafts: bool| {
+        let report = input.plan(&PlanOptions { placement: ExpertPlacement::Sparks { ranks: 2 }, vision: MediaMode::Off,
+            layout: Some(LayoutOptions { host_memory: Some(host.host_ram), rtx_bytes: vec![96 << 30], spark_bytes: gib << 30,
+                workspace_manifest: Some(case.programs.clone()), context_tokens: 262_144, concurrency: SLOTS as u64,
+                ling33_drafter_snapshot: drafts.then(|| case.drafter.clone()), ..Default::default() }), ..Default::default() }).unwrap();
+        (!report.fits).then(|| report.hints.iter().map(|hint| format!("{} {}", hint.what, hint.how)).collect::<String>())
+    };
+    let (mut small, mut enough) = (64, 128);
+    assert!(refused(small, false).is_some() && refused(enough, true).is_none());
+    while enough - small > 1 {
+        let gib = (small + enough) / 2;
+        if refused(gib, false).is_some() { small = gib } else { enough = gib }
+    }
+    let said = refused(enough, true).expect("the drafter takes memory of the card");
+    assert!(said.contains("lacks") && said.contains(WAY_OUT), "{enough} GiB: {said}");
+    let said = refused(small, true).unwrap();
+    assert!(said.contains("lacks") && !said.contains("SPECULATOR"), "{small} GiB: {said}");
+}
+
 #[test]
 fn every_ring_format_is_planned_and_the_targets_format_is_not_the_rings() {
     let case = Case::new(false);
