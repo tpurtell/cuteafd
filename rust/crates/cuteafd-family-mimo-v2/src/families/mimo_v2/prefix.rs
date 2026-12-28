@@ -310,7 +310,7 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
     }
 
     /// `placement` goes on at `len` from `mark`, whose rings hold the rows of `span`; without any its drafter starts cold.
-    fn restore_mark(&self, mark: Option<MarkSlot>, span: RingSpan, placement: &mut MimoPlacement, len: usize) -> Result<(), BoxError> {
+    pub(super) fn restore_mark(&self, mark: Option<MarkSlot>, span: RingSpan, placement: &mut MimoPlacement, len: usize) -> Result<(), BoxError> {
         if len.div_ceil(PAGE_ROWS) > placement.pages.len() {
             return Err(format!("restore of {len} rows into {} pages", placement.pages.len()).into());
         }

@@ -2526,6 +2526,7 @@ fn prefill_digest(engine: &engine::MimoEngine<'_>, placement: &mut engine::MimoP
     let (mut argmax, mut last) = (Vec::new(), Vec::new());
     for rows in digest_parts(placement.len, tokens.len(), chunk, engine.bms_pages())? {
         let part = &tokens[rows];
+        let end = placement.len + part.len();
         let mut on_layer = |layer: usize, rows: &[u8]| -> Result<()> {
             if hashers.len() <= layer {
                 hashers.resize_with(layer + 1, Default::default);
@@ -2549,6 +2550,10 @@ fn prefill_digest(engine: &engine::MimoEngine<'_>, placement: &mut engine::MimoP
         } else {
             engine.prefill_forced(placement, part, false, Some(&mut on_layer), None)?
                 .context("the resume check needs every layer")?;
+        }
+        if let (Some(drafter), Some(slot)) = (engine.drafter.as_ref(), placement.context) {
+            let n = part.len().min(dflash::TAP_ROWS);
+            drafter.update(&(0..n).map(|r| dflash::ContextRow { tap_row: r, slot, position: end - n + r }).collect::<Vec<_>>())?;
         }
     }
     Ok(SuffixRun { layers: hashers.iter().map(Hasher::finish).collect(), logits: logit_hash.finish(), argmax, last })
@@ -2656,6 +2661,23 @@ fn resume_mtp_check(engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize,
     Ok(())
 }
 
+/// The DFlash drafter drafts the same after token `at` from the rings of both sequences.
+fn resume_draft_check(engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize, sequences: [&engine::MimoPlacement; 2])
+    -> Result<()> {
+    let Some(drafter) = engine.drafter.as_ref() else { return Ok(()) };
+    let mut seen = Vec::new();
+    for placement in sequences {
+        let slot = placement.context.context("the sequence has no drafter slot")?;
+        let span = drafter.context_span(slot, at).with_context(|| format!("the rings of slot {slot} do not reach row {at}"))?;
+        let mut drafts = drafter.draft(&[dflash::DraftSeq { slot, anchor: tokens[at], position: at, valid_from: span.0 }],
+            &engine.embedding, engine.head())?;
+        seen.push((span, drafts.pop().context("the drafter gave no draft")?.tokens));
+    }
+    ensure!(seen[0] == seen[1], "the drafter differs at {at}: {:?} vs {:?}", seen[0], seen[1]);
+    println!("resume DFlash at {at}: rows {}..{} in both rings, drafts identical {:?}", seen[0].0.0, seen[0].0.1, seen[0].1);
+    Ok(())
+}
+
 fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize)
     -> Result<()> {
     use cuteafd_engine::prefix::{MarkSlot, PrefixFamily};
@@ -2664,20 +2686,29 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
     ensure!(at > 0 && at < n, "--resume-at {at} must lie inside the {n} prefilled tokens");
     let chunk = args.prefill_chunk.unwrap_or(engine.prefill_rows).clamp(1, engine.prefill_rows);
     let embed = &tokens[..n];
-    let family = prefix::MimoPrefix::new(engine, |_| 2, false, false)?;
+    if let Some(drafter) = &engine.drafter {
+        ensure!(drafter.slots >= 2, "--resume-at with a drafter needs two of its slots");
+        drafter.prepare_workspace()?;
+        (0..2).for_each(|slot| drafter.reset_context(slot));
+    }
+    let context = |slot| engine.drafter.as_ref().map(|_| slot);
+    let family = prefix::MimoPrefix::new(engine, |_| 2, false, engine.drafter.is_some())?;
     let mut allocator = engine::Allocator::new(engine.pages, engine.rings);
     // A: prefill [0, P), capture, continue in place.
     let mut a = allocator.admit(n)?;
+    a.context = context(0);
     prefill_digest(engine, &mut a, &embed[..at], chunk, false)?;
     family.drain().map_err(|e| anyhow::anyhow!("{e}"))?;
     let started = Instant::now();
     family.capture(MarkSlot(0), &a, at).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let span = family.capture_meta(&a, at).map_err(|e| anyhow::anyhow!("{e}"))?;
     // B: a second sequence restored from the snapshot (shared full pages, own tail and ring).
     let (mut b, copy) = allocator.fork(&a, at, n)?;
     if let Some(copy) = copy {
         family.copy_rows(copy).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
-    family.restore(Some(MarkSlot(0)), &mut b, at).map_err(|e| anyhow::anyhow!("{e}"))?;
+    b.context = context(1);
+    family.restore_mark(Some(MarkSlot(0)), span, &mut b, at).map_err(|e| anyhow::anyhow!("{e}"))?;
     family.drain().map_err(|e| anyhow::anyhow!("{e}"))?;
     let capture_s = started.elapsed().as_secs_f64();
     // The restored rings (SWA and MTP hidden rows) read back exactly as the captured ones.
@@ -2700,6 +2731,7 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
     };
     let mark_equal = mark(0)? == mark(1)?;
     resume_mtp_check(engine, tokens, at, &a, &b)?;
+    resume_draft_check(engine, tokens, at, [&a, &b])?;
     let straight = prefill_digest(engine, &mut a, &embed[at..], chunk, true)?;
     let restored = prefill_digest(engine, &mut b, &embed[at..], chunk, true)?;
     let first_layer = straight.layers.iter().zip(&restored.layers).position(|(x, y)| x != y);
@@ -2711,6 +2743,7 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
         first_layer.map_or("identical".to_string(), |l| format!("differ from layer {l}")),
         if logits_equal { "identical" } else { "DIFFER" }, if kv_equal { "identical" } else { "DIFFER" },
         if mark_equal { "identical" } else { "DIFFERS" }, family.mark_bytes(), capture_s * 1e3);
+    if n < tokens.len() { resume_draft_check(engine, tokens, n, [&a, &b])?; }
     allocator.release(b);
     allocator.release(a);
     // C: one prefill with no boundary at P (chunking changes may round differently; informational).
