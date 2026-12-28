@@ -1717,7 +1717,7 @@ support draft/MTP comparisons or `--save-logits`.
 | `SERVED_MODEL_ID` | `MODEL_ID` | string | Public id in the API. |
 | `INSTANCE` | unset | `[A-Za-z0-9_.-]` | Namespaces containers and state. |
 | `WIP_INSTANCE`, `WIP_ROOT` | unset | instance / absolute path | `--wip` slot staging. |
-| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed; every launch path accepts it. |
+| `WIP_BUILD_SEED` | `kakapo` | seed | Site build seed. With no explicit setting, `wip.sh` requests one RoCE Spark (`sparks:1`). Set `WIP_SEED_HOST` or `WIP_BUILD_SEED` to `kakapo` or `cassowary` for the LAN build pool with fabric fallback. Use `--seed HOST` to pin the WIP build. |
 
 LAN-only WIP build seeds (kakapo, cassowary) are contacted only after their
 PeerSwarm seed lease is granted; automatic placement uses the grant's actual

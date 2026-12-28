@@ -40,8 +40,13 @@ if "hold" in args:
     record("request "+lock)
     if lock in os.environ.get("DENIED","").split(","): sys.exit(75)
     time.sleep(.04)
+    counted=lock=="sparks:1"
+    if counted: lock=os.environ.get("WINNER","kiwi")
     host=lock
     grant={"ticket_seq":42,"resources":[lock],"host":host}
+    if counted:
+        grant.update(granted_locks=[host],pool_grants={"sparks":[host]})
+        if os.environ.get("BAD_GRANT")=="pool": grant["pool_grants"]["sparks"]=["dodo"]
     if os.environ.get("BAD_GRANT")=="1": grant["host"]="foreign"
     ready=pathlib.Path(args[args.index("--ready-file")+1])
     active.write_text(lock)
@@ -119,6 +124,8 @@ if [[ "$*" == *'.State.Running'* ]]; then
   echo false
 elif [[ "$*" == *'io.cuteafd.wip-cpu-seed'* ]]; then
   echo 1:0
+elif [[ -n "${TEST_FP:-}" && "$*" == *FINGERPRINT* ]]; then
+  echo "$TEST_FP"
 elif [[ "$*" == *'test -d'* || "$*" == *'FINGERPRINT'* ]]; then
   [[ "$host" == "${SOURCE_HOST:-none}" ]]
 elif [[ "$*" == *'cat '* ]]; then
@@ -338,10 +345,10 @@ def test_first_seed_host_access_precedes_all_remote_preparation():
     flow = WIP[WIP.index("wip_build_selected_roles() {"):WIP.index("\nwip_build_selected_roles\n")]
     assert "if ((early_seed == 0)); then" in flow
     assert flow.index("wip_build_resource_release") < flow.index("wip_distribute_sealed_expert")
-    distribution = WIP[WIP.index("wip_distribute_lan_seed() ("):WIP.index("wip_distribute_sealed_expert() (")]
+    distribution = WIP[WIP.index("wip_distribute_leased_seed() ("):WIP.index("wip_distribute_sealed_expert() (")]
     assert "ssh " not in distribution and "wip_lease_exec " in distribution
     assert all(signal in distribution for signal in ("TERM", "INT", "HUP"))
-    child = WIP[WIP.index("wip_distribute_lan_child() ("):WIP.index("wip_distribute_lan_seed() (")]
+    child = WIP[WIP.index("wip_distribute_seed_child() ("):WIP.index("wip_distribute_leased_seed() (")]
     assert "timeout --kill-after=2 30 ssh -o BatchMode=yes -o ConnectTimeout=10" in child
 
 
@@ -869,3 +876,61 @@ wip_clone_created_remote_roots+=(/fake/wip)
         assert not (owner_dir / "target").exists()
         assert not (owner_dir / "target.meta.json").exists()
         assert "skipped remote rollback of kiwi:/fake/wip/slots/target (lease expired/released; deferring remote clone cleanup to leased GC)" in result.stderr
+
+
+@pytest.mark.parametrize("winner,containers,targets", [
+    ("kiwi", "kiwi ostrich rhea", "ostrich rhea"),
+    ("rhea", "ostrich rhea", "ostrich"),
+])
+def test_counted_fabric_seed_frozen_before_setup_and_reacquired_exactly(fixture, winner, containers, targets):
+    result, trace = run(fixture, r'''
+trap wip_build_resource_release EXIT
+WIP_SEED_ADDR=old
+wip_prepare_seed_access
+[[ "$seed_host" == "$WINNER" && "$wip_image_host" == "$WINNER" && -z "${WIP_SEED_ADDR:-}" ]]
+[[ "${wip_container_hosts[*]}" == "$CONTAINERS" && "${wip_target_hosts[*]}" == "$TARGETS" ]]
+ssh "$seed_host" build
+wip_seed_fingerprint="$TEST_FP"
+wip_write_slot_records
+[[ "$(<"$state_dir/slots/$slot/seed-host")" == "$WINNER" ]]
+wip_build_resource_release explicit
+wip_check_expert_readiness() { ssh "$seed_host" check; }
+distribute_expert_slot() { ssh "$seed_host" transfer; }
+wip_distribute_sealed_expert
+wip_read_seed_artifact slots/target/receipt "$state_dir/receipt"
+''', REQUESTED="ostrich", WINNER=winner, CONTAINERS=containers, TARGETS=targets, TEST_FP="a"*64)
+    assert result.returncode == 0, (result.stderr, trace)
+    locks = ",".join(sorted(containers.split()))
+    assert trace[:6] == ["request sparks:1", f"grant {winner}", f"ssh {winner} build",
+                         f"release {winner}", f"request-exec {locks}", f"grant-exec {locks}"]
+    assert f"ssh {winner} transfer" in trace
+    assert trace[-5:-2] == [f"release-exec {locks}", f"request-exec {winner}", f"grant-exec {winner}"]
+    assert trace[-1] == f"release-exec {winner}"
+
+
+@pytest.mark.parametrize("overrides", [{"DENIED": "sparks:1"}, {"BAD_GRANT": "pool"},
+                                       {"BAD_GRANT": "1"}, {"WINNER": "kakapo"}])
+def test_invalid_counted_grant_cannot_start_setup(fixture, overrides):
+    result, trace = run(fixture, 'wip_prepare_seed_access\nssh "$seed_host" setup',
+                        REQUESTED="moa", **overrides)
+    assert result.returncode != 0
+    assert trace[0] == "request sparks:1"
+    assert not any(line.startswith("ssh ") for line in trace)
+    assert not Path(fixture[0]["ACTIVE"]).exists()
+
+
+def test_counted_distribution_rejects_replaced_slot_and_stops_seed(fixture):
+    result, trace = run(fixture, r'''
+trap wip_build_resource_release EXIT
+wip_prepare_seed_access
+wip_seed_fingerprint="$(printf 'a%.0s' {1..64})"
+wip_build_resource_release explicit
+wip_check_expert_readiness() { :; }
+distribute_expert_slot() { ssh "$seed_host" transfer; }
+wip_distribute_sealed_expert
+''', REQUESTED="rhea", WINNER="emu", TEST_FP="b"*64)
+    assert result.returncode != 0
+    assert "sealed Spark slot changed" in result.stderr
+    assert "ssh emu transfer" not in trace
+    assert "docker stop" in trace[-2]
+    assert trace[-1] == "release-exec emu,ostrich,rhea"

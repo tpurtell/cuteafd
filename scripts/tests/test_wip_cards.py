@@ -2383,6 +2383,8 @@ def test_build_arms_qwen4_moe_1spark_repro_18790_and_real_wip_sh_dry_run(monkeyp
         if seed_arg == 'moa':
             assert 'seed host: moa (serving,' in res.stdout
             assert 'Spark targets (0):' in res.stdout
+        elif not with_card_scopes:
+            assert 'seed host: sparks:1 (assigned at grant)' in res.stdout
         else:
             assert 'seed host: kakapo (build-only,' in res.stdout
             assert 'Spark targets (1): moa' in res.stdout
