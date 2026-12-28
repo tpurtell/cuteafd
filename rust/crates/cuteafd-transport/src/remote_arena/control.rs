@@ -918,7 +918,13 @@ impl<D: RemoteArenaResponderDriver> SparkRemoteArenaHost<D> {
     }
 
     /// The worker has stopped using every released expert-export arena: unmaps them.
-    pub fn unpin_expert_export(&self) {
+    ///
+    /// # Safety
+    /// Nothing may read or write a released arena any more, in this process or through a
+    /// device: every CUDA stream that copies into one has been synchronized and every CUDA
+    /// registration of one (`cudaHostRegister`) has been given up. A caller whose teardown
+    /// of either failed must never call this again.
+    pub unsafe fn unpin_expert_export(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(state.expert_export, OwnerSlot::Committed(_)) {
             self.expert_export_pinned.store(false, Ordering::Release);
@@ -4661,13 +4667,15 @@ mod tests {
             .attach_expert_export(&peers, bytes, EngineConfig::default())
             .expect("the ring attaches again");
         assert_eq!(host.expert_export_generation(), 3);
-        host.unpin_expert_export();
+        // SAFETY: the test never registered the arenas with CUDA and reads none after this.
+        unsafe { host.unpin_expert_export() };
         assert!(host.pin_expert_export().is_some(), "only the retired arena went");
         drop(again);
         client
             .release_owner(&peers, RemoteArenaOwner::ExpertExport, "test")
             .expect("second release");
-        host.unpin_expert_export();
+        // SAFETY: as above.
+        unsafe { host.unpin_expert_export() };
         assert_eq!(memory_ledger::current_bytes(memory_ledger::Space::Pinned, -1), pinned_before);
     }
 
