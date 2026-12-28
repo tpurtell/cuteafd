@@ -1,0 +1,114 @@
+"""Bound only kache v3 packs and manifests. Expiry is a recoverable miss."""
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import stat
+import time
+
+
+MOUNT = Path('/mnt/sparknest')
+
+
+def plan(cap_bytes, mount=MOUNT):
+    if type(cap_bytes) is not int or cap_bytes <= 0:
+        raise ValueError('expected a positive integer cap')
+    if not os.path.ismount(mount):
+        raise ValueError(f'SparkNest not mounted at {mount}')
+    root = mount / 'build-cache/kache/artifacts/aarch64/v3'
+    device = mount.stat().st_dev
+
+    def directory(path):
+        info = path.lstat()
+        if info.st_dev != device or not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f'indirect cache directory: {path}')
+
+    current = mount
+    for part in root.relative_to(mount).parts:
+        current /= part
+        directory(current)
+
+    # Group orphaned objects too. Use the newest timestamp in each pair to
+    # protect a recent publication even when its counterpart is much older.
+    entries = {}
+    for kind, suffix in [('manifests', '.json'), ('packs', '.tar.zst')]:
+        folder = root / kind
+        try:
+            directory(folder)
+        except FileNotFoundError:
+            continue
+        for crate in folder.iterdir():
+            directory(crate)
+            for obj in crate.iterdir():
+                key = obj.name.removesuffix(suffix)
+                if key == obj.name or not re.fullmatch('[0-9a-f]{64}', key):
+                    raise ValueError(f'unrecognized kache object: {obj}')
+                info = obj.lstat()
+                if info.st_dev != device or not stat.S_ISREG(info.st_mode):
+                    raise ValueError(f'indirect cache object: {obj}')
+                entry = entries.setdefault((crate.name, key), {'mtime': 0, 'bytes': 0, 'objects': [], 'versions': []})
+                entry['mtime'] = max(entry['mtime'], info.st_mtime)
+                entry['bytes'] += info.st_size
+                entry['versions'].append(_version(info))
+                entry['objects'].append(str(obj.relative_to(root)))
+
+    total = remaining = sum(entry['bytes'] for entry in entries.values())
+    cutoff = time.time() - 86400
+    candidates = []
+    for identity in sorted(entries, key=lambda key: (entries[key]['mtime'], key)):
+        entry = entries[identity]
+        if remaining <= cap_bytes or entry['mtime'] >= cutoff:
+            break
+        candidates.append(entry)
+        remaining -= entry['bytes']
+    return {'root': str(root), 'created': int(time.time()), 'cap_bytes': cap_bytes,
+            'pack_and_manifest_bytes': total, 'projected_bytes': remaining,
+            'protected_excess_bytes': max(0, remaining - cap_bytes), 'candidates': candidates}
+
+
+def _version(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns]
+
+
+def apply_reviewed(review, audit, agent):
+    if not isinstance(review, dict) or type(review.get('created')) is not int:
+        raise ValueError('invalid plan')
+    if not 0 <= time.time() - review['created'] <= 3600:
+        raise ValueError('expired plan')
+    if not any(line.split()[4] == str(MOUNT) and ' - fuse.sparknest ' in line
+               for line in Path('/proc/self/mountinfo').read_text().splitlines()):
+        raise ValueError('expected SparkNest FUSE mount')
+    _apply(review, audit, agent, MOUNT)
+
+
+def _apply(review, audit, agent, mount):
+    # Never use paths from the review. Recompute and require an exact match.
+    current = plan(review.get('cap_bytes'), mount)
+    if dict(current, created=review['created']) != review:
+        raise ValueError('inventory changed, review a fresh plan')
+    with ExitStack() as handles:
+        base = os.open(mount, os.O_DIRECTORY | os.O_NOFOLLOW)
+        handles.callback(os.close, base)
+        device = os.fstat(base).st_dev
+        root = Path(current['root']).relative_to(mount)
+        for entry in current['candidates']:
+            with ExitStack() as pair:
+                objects = []
+                for name, version in zip(entry['objects'], entry['versions'], strict=True):
+                    path = root / name
+                    fd, parents = agent._open_rel_dir_fd(base, path.parent.parts, collect_inodes=True)
+                    pair.callback(os.close, fd)
+                    if any(dev != device for dev, _ in parents) or version[0] != device:
+                        raise ValueError('cache mount changed')
+                    objects.append((fd, path.name, version))
+                def record(event):
+                    agent.append_jsonl_fsync(audit, [dict(entry, event=event, timestamp=time.time())])
+
+                record('gc.delete_intent')
+                # Expire the manifest first. An interrupted pair leaves an orphan pack.
+                for fd, name, version in objects:
+                    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or _version(info) != version:
+                        raise ValueError('cache object changed')
+                    os.unlink(name, dir_fd=fd)
+                record('gc.deleted')
