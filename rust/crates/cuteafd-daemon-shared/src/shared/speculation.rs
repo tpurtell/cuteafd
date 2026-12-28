@@ -65,9 +65,15 @@ mod tests {
         let flash = crate::shared::source_paths::read_family_source("glm5_flash", "dspark.rs");
         assert!(flash.contains("Self::Dspark(_) => cuteafd_core::HeadScore::Probability"));
         assert!(flash.contains("Self::RemoteDflash(d) => d.draft.score_source()"));
-        let selector = include_str!("speculation/dflash.rs");
-        assert!(selector.contains("DraftHeadOps::Selector { .. } => cuteafd_core::HeadScore::CandidateProbability"));
-        assert!(selector.contains("DraftHeadOps::RnnMarkov { .. } | DraftHeadOps::Peer => cuteafd_core::HeadScore::None"));
+        let dflash2 = include_str!("speculation/dflash_dflash2.rs");
+        assert!(dflash2.contains("fn score(&self) -> cuteafd_core::HeadScore { cuteafd_core::HeadScore::CandidateProbability }"));
+        assert!(dflash2.contains("if self.head.is_some() { cuteafd_core::HeadScore::CandidateProbability }"));
+        let ml4 = include_str!("speculation/dflash_ml4.rs");
+        assert!(ml4.contains("fn score(&self) -> cuteafd_core::HeadScore { cuteafd_core::HeadScore::None }"));
+        let ling33 = include_str!("speculation/dflash_ling33.rs");
+        assert!(ling33.contains("fn score(&self) -> cuteafd_core::HeadScore { cuteafd_core::HeadScore::Probability }"));
+        let shared = include_str!("speculation/dflash.rs");
+        assert!(shared.contains("pub fn score_source(&self) -> cuteafd_core::HeadScore { self.steps.score() }"));
     }
 
     #[test]
