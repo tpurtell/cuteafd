@@ -1758,7 +1758,12 @@ mod tests {
                     EngramEncoding::Fp8 => EngramTable::new(wt, st).unwrap(),
                     EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wt, st, 0.25).unwrap(),
                     EngramEncoding::Int8Row => EngramTable::new_int8row(wt, st).unwrap(),
-                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wt, st).unwrap(),
+                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(
+                        wt,
+                        st,
+                        cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_UNIT_BITS,
+                    )
+                    .unwrap(),
                 };
                 sources.push(EngramLayerSource::from_engram_table(&table));
                 tables.push(table);

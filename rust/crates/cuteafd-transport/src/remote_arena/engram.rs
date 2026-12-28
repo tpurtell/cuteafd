@@ -1080,7 +1080,8 @@ mod tests {
     use crate::remote_arena::lifecycle::{resolve_cluster_two_phase, CommittedRemoteArena, StagedRemoteArena};
     use crate::remote_arena::window::parse_drain_marker_wr_id;
     use cuteafd_core::remote_arena::{
-        RemoteArenaOwner, ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES, REMOTE_ARENA_THP_BYTES,
+        RemoteArenaOwner, ENGRAM_FP8_ROW_BYTES, ENGRAM_FQ6_ROW_BYTES, ENGRAM_INT8ROW_ROW_BYTES,
+        ENGRAM_NVFP4_ROW_BYTES, REMOTE_ARENA_THP_BYTES,
     };
     use cuteafd_core::{DType, EngramHistory, ENGRAM_ROWS};
     use cuteafd_ffi::remote_arena::{
@@ -1655,7 +1656,12 @@ Committed_AS:     1000000 kB\n"
                     EngramEncoding::Fp8 => EngramTable::new(wm, sm).unwrap(),
                     EngramEncoding::Nvfp4 => EngramTable::new_nvfp4(wm, sm, 0.25).unwrap(),
                     EngramEncoding::Int8Row => EngramTable::new_int8row(wm, sm).unwrap(),
-                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(wm, sm).unwrap(),
+                    EngramEncoding::PackedRowFq6 => EngramTable::new_packedrow_fq6(
+                        wm,
+                        sm,
+                        cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_UNIT_BITS,
+                    )
+                    .unwrap(),
                 };
                 tables.push(t);
                 files.push(wf);
@@ -1716,8 +1722,8 @@ Committed_AS:     1000000 kB\n"
         let _lifecycle = crate::remote_arena::mock::thp_lifecycle_test_guard();
         assert_eq!(EngramEncoding::Fp8.row_bytes(), ENGRAM_FP8_ROW_BYTES);
         assert_eq!(EngramEncoding::Nvfp4.row_bytes(), ENGRAM_NVFP4_ROW_BYTES);
-        assert_eq!(EngramEncoding::Int8Row.row_bytes(), 258);
-        assert_eq!(EngramEncoding::PackedRowFq6.row_bytes(), 194);
+        assert_eq!(EngramEncoding::Int8Row.row_bytes(), ENGRAM_INT8ROW_ROW_BYTES);
+        assert_eq!(EngramEncoding::PackedRowFq6.row_bytes(), ENGRAM_FQ6_ROW_BYTES);
         for (encoding, strided) in [
             (EngramEncoding::Fp8, false),
             (EngramEncoding::Fp8, true),

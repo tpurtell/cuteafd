@@ -353,8 +353,9 @@ impl EngramTable {
         Self::assemble(weights, Some(scales), EngramEncoding::Int8Row, 1.0)
     }
     /// Build a mapped FITQ 2.0 `packedrow (fq6)` Engram table (`192 B` packed U32 streams mapped
-    /// as opaque U8 + `2 B` F16 scales, `194 B/row`, zero eager scale/table loads).
-    pub fn new_packedrow_fq6(streams: MappedTable, scales: MappedTable) -> Result<Self> {
+    /// as opaque U8 + `2 B` F16 scales, `194 B/row`, zero eager scale/table loads) with the
+    /// validated manifest FP32 `unit_bits` (never silently hardcoded).
+    pub fn new_packedrow_fq6(streams: MappedTable, scales: MappedTable, unit_bits: u32) -> Result<Self> {
         ensure!(
             streams.rows() == scales.rows()
                 && streams.row_bytes() == 192
@@ -363,7 +364,14 @@ impl EngramTable {
                 && scales.format().dtype == cuteafd_core::DType::F16,
             "FITQ 2.0 packedrow (fq6) engram requires paired 192-byte stream rows and 2-byte F16 scales"
         );
-        Self::assemble(streams, Some(scales), EngramEncoding::PackedRowFq6, 1.0)
+        ensure!(
+            unit_bits == cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_UNIT_BITS,
+            "non-canonical FITQ 2.0 packedrow fq6 unit 0x{unit_bits:08x} (expected 0x{:08x})",
+            cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_UNIT_BITS
+        );
+        let unit = f32::from_bits(unit_bits);
+        ensure!(unit.is_finite() && unit > 0.0, "invalid FITQ 2.0 packedrow fq6 unit {unit}");
+        Self::assemble(streams, Some(scales), EngramEncoding::PackedRowFq6, unit)
     }
     /// Map a FITQ 2.0 Engram table (`int8row` or `packedrow (fq6)`, width `256`) directly from a
     /// validated manifest record with zero eager scale/table loads.
@@ -389,8 +397,8 @@ impl EngramTable {
             cuteafd_loader_io::Fitq2MappedTableEncoding::Int8Row { .. } => {
                 Self::new_int8row(data, scales)
             }
-            cuteafd_loader_io::Fitq2MappedTableEncoding::PackedRowFq6 { .. } => {
-                Self::new_packedrow_fq6(data, scales)
+            cuteafd_loader_io::Fitq2MappedTableEncoding::PackedRowFq6 { unit_bits, .. } => {
+                Self::new_packedrow_fq6(data, scales, unit_bits)
             }
         }
     }
@@ -734,6 +742,23 @@ mod tests {
             assert_eq!(table.row_width(), data_w + 2);
             assert!(!table.encoding().scales_in_weight_plane());
             assert_eq!(table.encoding().staging_scale_offset(64), 64 * 24 * 256);
+            match encoding {
+                EngramEncoding::Int8Row => assert_eq!(table.global_scale().to_bits(), 1.0f32.to_bits()),
+                EngramEncoding::PackedRowFq6 => {
+                    assert_eq!(table.global_scale().to_bits(), FITQ2_FQ6_UNIT_BITS);
+                    // Non-canonical unit bits must fail closed on direct construction.
+                    // SAFETY: immutable sparse shard outlives the temporary MappedTables.
+                    let wm = unsafe {
+                        MappedTable::single(&path, data_off, ROWS as u64, RowFormat::of(DType::U8, 192)?)?
+                    };
+                    // SAFETY: immutable sparse shard outlives the temporary MappedTables.
+                    let sm = unsafe {
+                        MappedTable::single(&path, scale_off, ROWS as u64, RowFormat::of(DType::F16, 1)?)?
+                    };
+                    assert!(EngramTable::new_packedrow_fq6(wm, sm, 0x3f80_0000).is_err());
+                }
+                _ => unreachable!(),
+            }
 
             let mut packed = vec![0u8; data_w + 2];
             table.pack_rows(&[HIGH_ROW], &mut packed)?;

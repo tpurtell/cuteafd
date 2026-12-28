@@ -50,6 +50,10 @@ pub const OWNER_V41_ENGRAM_UNCACHED_SCRATCH: &str = "v41/engram-uncached-scratch
 pub const ENGRAM_SPOT_CHECK_ROWS_PER_COLUMN: usize = 1024;
 /// Packed `[weight|scale]` byte width of one V4.1 FP8 Engram row (256 weight + 8 scale).
 pub const ENGRAM_FP8_ROW_BYTES: usize = 264;
+/// Packed `[weight|scale]` byte width of one V4.1 FITQ 2.0 `int8row` Engram row (256 U8 + 2 F16 scale).
+pub const ENGRAM_INT8ROW_ROW_BYTES: usize = 258;
+/// Packed `[weight|scale]` byte width of one V4.1 FITQ 2.0 `packedrow (fq6)` Engram row (192 stream + 2 F16 scale).
+pub const ENGRAM_FQ6_ROW_BYTES: usize = 194;
 /// Packed `[weight|scale]` byte width of one V4.1 NVFP4 Engram row (128 weight + 16 scale).
 pub const ENGRAM_NVFP4_ROW_BYTES: usize = 144;
 /// Row-interleaved byte width of one Hy4 Flash FP8 Engram row (96 E4M3 + 4 F32 scale).
@@ -61,12 +65,14 @@ pub const ENGRAM_QWEN4_FP8_ROW_BYTES: usize = 160;
 /// Single-plane byte width of one Qwen4 Flash Next BF16 PLE row.
 pub const ENGRAM_QWEN4_BF16_ROW_BYTES: usize = 320;
 
-/// Supported Remote Engram / PLE row widths across all enabled families (Item #954).
+/// Supported Remote Engram / PLE row widths across all enabled families (Item #954, #1535).
 pub const SUPPORTED_ENGRAM_ROW_BYTES: &[usize] = &[
     ENGRAM_HY4_FLASH_FP8_ROW_BYTES,
     ENGRAM_QWEN4_MOE_FP8_ROW_BYTES,
     ENGRAM_NVFP4_ROW_BYTES,
     ENGRAM_QWEN4_FP8_ROW_BYTES,
+    ENGRAM_FQ6_ROW_BYTES,
+    ENGRAM_INT8ROW_ROW_BYTES,
     ENGRAM_FP8_ROW_BYTES,
     ENGRAM_QWEN4_BF16_ROW_BYTES,
 ];
@@ -79,6 +85,8 @@ pub const fn is_supported_engram_row_bytes(row_bytes: usize) -> bool {
             | ENGRAM_QWEN4_MOE_FP8_ROW_BYTES
             | ENGRAM_NVFP4_ROW_BYTES
             | ENGRAM_QWEN4_FP8_ROW_BYTES
+            | ENGRAM_FQ6_ROW_BYTES
+            | ENGRAM_INT8ROW_ROW_BYTES
             | ENGRAM_FP8_ROW_BYTES
             | ENGRAM_QWEN4_BF16_ROW_BYTES
     )
@@ -849,7 +857,8 @@ pub struct RemoteRowLocation {
 
 /// Deterministic column-to-Spark rank byte map covering all Engram layers (RFC §4b).
 ///
-/// Supports both FP8 (`264 B/row = 256 weight + 8 scale`) and NVFP4 (`144 B/row = 128 weight + 16 scale`)
+/// Supports FP8 (`264 B/row = 256 weight + 8 scale`), FITQ 2.0 `int8row` (`258 B/row = 256 U8 + 2 F16`),
+/// FITQ 2.0 `packedrow (fq6)` (`194 B/row = 192 stream + 2 F16`), and NVFP4 (`144 B/row = 128 weight + 16 scale`)
 /// packed `[weight|scale]` rows. Columns are assigned greedily by byte length (LPT, tie-broken
 /// deterministically by `(layer, column)`) to the least-loaded Spark rank, and every rank receives
 /// the same 2 MiB THP-aligned [`Self::per_rank_arena_bytes`] grant for two-phase admission.
@@ -865,7 +874,8 @@ pub struct EngramColumnMap {
 
 impl EngramColumnMap {
     /// Builds the official DeepSeek V4.1 column map over layers 1 and 14 (`engram.rs:64-75`)
-    /// for `row_bytes` (`ENGRAM_FP8_ROW_BYTES = 264` or `ENGRAM_NVFP4_ROW_BYTES = 144`).
+    /// for `row_bytes` (`ENGRAM_FP8_ROW_BYTES = 264`, `ENGRAM_INT8ROW_ROW_BYTES = 258`,
+    /// `ENGRAM_FQ6_ROW_BYTES = 194`, or `ENGRAM_NVFP4_ROW_BYTES = 144`).
     pub fn for_v41(row_bytes: usize, num_ranks: usize) -> Result<Self, RemoteArenaContractError> {
         let primes = crate::engram_column_primes();
         let layer_slices: [&[u64]; 2] = [&primes[0][..], &primes[1][..]];
@@ -1683,6 +1693,14 @@ mod tests {
                 (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 264,
             ),
             (
+                ENGRAM_INT8ROW_ROW_BYTES,
+                (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 258,
+            ),
+            (
+                ENGRAM_FQ6_ROW_BYTES,
+                (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 194,
+            ),
+            (
                 ENGRAM_NVFP4_ROW_BYTES,
                 (crate::ENGRAM_ROWS[0] + crate::ENGRAM_ROWS[1]) * 144,
             ),
@@ -1830,7 +1848,12 @@ mod tests {
     #[test]
     fn hostcache_first_spark_admission_grants_both_when_both_fit() {
         let kv_quota = 32u64 << 30; // 32 GiB bounded HostCache auto cap
-        for row_bytes in [ENGRAM_FP8_ROW_BYTES, ENGRAM_NVFP4_ROW_BYTES] {
+        for row_bytes in [
+            ENGRAM_FP8_ROW_BYTES,
+            ENGRAM_INT8ROW_ROW_BYTES,
+            ENGRAM_FQ6_ROW_BYTES,
+            ENGRAM_NVFP4_ROW_BYTES,
+        ] {
             let map = EngramColumnMap::for_v41(row_bytes, 6).unwrap();
             let engram_acc = map.per_rank_accounting(4096).unwrap();
             // 40 GiB leftover per rank easily fits 5.334 GiB KV + 31.502 GiB FP8 (or 17.2 GiB NVFP4) Engram.
@@ -2025,12 +2048,12 @@ mod tests {
 
     #[test]
     fn supported_engram_row_bytes_accepts_all_family_widths_and_rejects_others() {
-        for width in [100usize, 128, 144, 160, 264, 320] {
+        for width in [100usize, 128, 144, 160, 194, 258, 264, 320] {
             assert!(is_supported_engram_row_bytes(width), "width {width} should be supported");
             assert!(SUPPORTED_ENGRAM_ROW_BYTES.contains(&width));
         }
-        assert_eq!(SUPPORTED_ENGRAM_ROW_BYTES.len(), 6);
-        for invalid in [0usize, 1, 64, 96, 99, 101, 127, 129, 143, 145, 159, 161, 256, 263, 265, 319, 321, 512] {
+        assert_eq!(SUPPORTED_ENGRAM_ROW_BYTES.len(), 8);
+        for invalid in [0usize, 1, 64, 96, 99, 101, 127, 129, 143, 145, 159, 161, 193, 195, 256, 257, 259, 263, 265, 319, 321, 512] {
             assert!(!is_supported_engram_row_bytes(invalid), "width {invalid} must be rejected");
         }
     }
