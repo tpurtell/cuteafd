@@ -10,7 +10,10 @@ import time
 MOUNT = Path('/mnt/sparknest')
 
 
-def plan(cap_bytes, mount=MOUNT):
+def plan(cap_bytes, mount=MOUNT, *, created=None):
+    # Replay the reviewed age boundary even if an object has since turned 24h old.
+    if created is None:
+        created = int(time.time())
     if type(cap_bytes) is not int or cap_bytes <= 0:
         raise ValueError('expected a positive integer cap')
     if not os.path.ismount(mount):
@@ -20,8 +23,12 @@ def plan(cap_bytes, mount=MOUNT):
 
     def directory(path):
         info = path.lstat()
-        if info.st_dev != device or not stat.S_ISDIR(info.st_mode):
+        if info.st_dev != device:
+            raise ValueError(f'cache directory crosses mount boundary: {path}')
+        if stat.S_ISLNK(info.st_mode):
             raise ValueError(f'indirect cache directory: {path}')
+        if not stat.S_ISDIR(info.st_mode):
+            raise ValueError(f'expected a cache directory, found non-directory: {path}')
 
     current = mount
     for part in root.relative_to(mount).parts:
@@ -53,7 +60,7 @@ def plan(cap_bytes, mount=MOUNT):
                 entry['objects'].append(str(obj.relative_to(root)))
 
     total = remaining = sum(entry['bytes'] for entry in entries.values())
-    cutoff = time.time() - 86400
+    cutoff = created - 86400
     candidates = []
     for identity in sorted(entries, key=lambda key: (entries[key]['mtime'], key)):
         entry = entries[identity]
@@ -61,7 +68,7 @@ def plan(cap_bytes, mount=MOUNT):
             break
         candidates.append(entry)
         remaining -= entry['bytes']
-    return {'root': str(root), 'created': int(time.time()), 'cap_bytes': cap_bytes,
+    return {'root': str(root), 'created': created, 'cap_bytes': cap_bytes,
             'pack_and_manifest_bytes': total, 'projected_bytes': remaining,
             'protected_excess_bytes': max(0, remaining - cap_bytes), 'candidates': candidates}
 
@@ -70,21 +77,36 @@ def _version(info):
     return [info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_mtime_ns]
 
 
+def _check_fresh(created):
+    now = time.time()
+    if created > now:
+        raise ValueError('plan timestamp is in the future')
+    if created < now - 3600:
+        raise ValueError('expired plan')
+
+
 def apply_reviewed(review, audit, agent):
     if not isinstance(review, dict) or type(review.get('created')) is not int:
         raise ValueError('invalid plan')
-    if not 0 <= time.time() - review['created'] <= 3600:
-        raise ValueError('expired plan')
-    if not any(line.split()[4] == str(MOUNT) and ' - fuse.sparknest ' in line
-               for line in Path('/proc/self/mountinfo').read_text().splitlines()):
+    _check_fresh(review['created'])
+    found = False
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        fields, _, fs = line.partition(' - ')
+        fields = fields.split()
+        if len(fields) < 6 or len(fs.split()) < 3:
+            raise ValueError('unexpected mountinfo format')
+        if fields[4] == str(MOUNT) and fs.split()[0] == 'fuse.sparknest':
+            found = True
+    if not found:
         raise ValueError('expected SparkNest FUSE mount')
     _apply(review, audit, agent, MOUNT)
 
 
 def _apply(review, audit, agent, mount):
     # Never use paths from the review. Recompute and require an exact match.
-    current = plan(review.get('cap_bytes'), mount)
-    if dict(current, created=review['created']) != review:
+    current = plan(review.get('cap_bytes'), mount, created=review['created'])
+    _check_fresh(current['created'])
+    if current != review:
         raise ValueError('inventory changed, review a fresh plan')
     with ExitStack() as handles:
         base = os.open(mount, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -101,6 +123,7 @@ def _apply(review, audit, agent, mount):
                     if any(dev != device for dev, _ in parents) or version[0] != device:
                         raise ValueError('cache mount changed')
                     objects.append((fd, path.name, version))
+
                 def record(event):
                     agent.append_jsonl_fsync(audit, [dict(entry, event=event, timestamp=time.time())])
 
@@ -110,5 +133,6 @@ def _apply(review, audit, agent, mount):
                     info = os.stat(name, dir_fd=fd, follow_symlinks=False)
                     if not stat.S_ISREG(info.st_mode) or _version(info) != version:
                         raise ValueError('cache object changed')
+                    _check_fresh(current['created'])
                     os.unlink(name, dir_fd=fd)
                 record('gc.deleted')

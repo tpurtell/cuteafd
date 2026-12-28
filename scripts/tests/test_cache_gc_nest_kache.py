@@ -88,3 +88,54 @@ def test_expired_and_changed_review(tmp_path, inventory):
     with pytest.raises(ValueError, match='inventory changed'):
         _apply(review, audit, agent, tmp_path)
     assert pack.exists() and not audit.exists()
+
+
+def test_age_boundary_is_frozen(tmp_path, inventory, monkeypatch):
+    from scripts.lib import cache_gc_host_agent as agent
+    from scripts.lib import cache_gc_nest_kache as gc
+
+    now = 200000
+    monkeypatch.setattr(gc.time, 'time', lambda: now)
+    old = inventory('a', now - 86401)
+    protected = inventory('b', now - 86400)
+    review = plan(1, tmp_path)
+    now += 60
+    assert len(plan(1, tmp_path)['candidates']) == 2
+    gc._apply(review, tmp_path / 'audit', agent, tmp_path)
+    assert not old.exists() and protected.exists()
+
+
+def test_expiry_during_audit(tmp_path, inventory, monkeypatch):
+    from scripts.lib import cache_gc_host_agent as agent
+    from scripts.lib import cache_gc_nest_kache as gc
+
+    pack = inventory('a', 1)
+    review = plan(1, tmp_path)
+
+    def slow_audit(path, rows):
+        monkeypatch.setattr(gc.time, 'time', lambda: review['created'] + 3601)
+
+    monkeypatch.setattr(agent, 'append_jsonl_fsync', slow_audit)
+    with pytest.raises(ValueError, match='expired'):
+        gc._apply(review, tmp_path / 'audit', agent, tmp_path)
+    assert pack.exists()
+
+
+def test_future_and_malformed_mountinfo(tmp_path, inventory, monkeypatch):
+    from scripts.lib.cache_gc_nest_kache import apply_reviewed
+
+    pack = inventory('a', 1)
+    review = plan(1, tmp_path)
+    monkeypatch.setattr(Path, 'read_text', lambda path: 'bad line')
+    with pytest.raises(ValueError, match='future'):
+        apply_reviewed(dict(review, created=review['created'] + 600), None, None)
+    with pytest.raises(ValueError, match='unexpected mountinfo format'):
+        apply_reviewed(review, None, None)
+    assert pack.exists()
+
+
+def test_stray_file_identified(tmp_path, inventory):
+    stray = inventory('a', 1).parents[1] / 'stray'
+    stray.touch()
+    with pytest.raises(ValueError, match='non-directory: .*stray'):
+        plan(1, tmp_path)
