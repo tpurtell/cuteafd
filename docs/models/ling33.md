@@ -119,9 +119,25 @@ Planned with the 2-bit test package on two RTX without Sparks and 16 requests at
 
 The experts stay divided evenly between the cards. The pool ends where one card is full, so the second card keeps only the
 MLA layers 15 and 47 with their part of the pool. With 5 and 4 layers the pool would be 1,983,488 tokens, and 8.9 GiB of
-the first card would stay unused. From the code this takes no more time, because the cards run an MLA layer one after the
-other in either case; it has not been measured. A launch with Sparks keeps 5 and 4 with a drafter too: several prefill
-units are in flight there, and what 7 and 2 would cost them has not been measured either. On one RTX without Sparks the 2-bit package doesn't fit, with or without the drafter (59.3 and
+the first card would stay unused.
+
+7 and 2 is slightly slower than 5 and 4. Measured on 28 December 2026 with the 2-bit test package (jobs #39891 and #39981,
+four starts with 7 and 2, three with 5 and 4, medians of the starts):
+
+| | 5 and 4 | 7 and 2 |
+| --- | --- | --- |
+| Prefill of 22,000 tokens | 164.1 µs a token | 166.8 (+1.7%) |
+| Decode, 1 request | 20.36 ms a round | 20.51 (+0.7%) |
+| Decode, 16 requests, runs with 3,994 tokens of answers | 43.8 ms a round (8 runs) | 43.9 (4 runs) |
+| Decode, 16 requests, runs with 3,921 tokens of answers | 47.5 ms a round (1 run) | 47.5 (6 runs) |
+
+A round is one step in which the model checks the drafter's tokens. The texts of 16 requests at once vary between runs of the
+same build, and the shorter set takes fewer but longer rounds, so the two sets are listed apart. Over all runs of 16 the median
+round is 4.8% longer with 7 and 2, because more of those runs gave the shorter set. Where the extra time in prefill comes from
+is not known.
+
+A launch with Sparks keeps 5 and 4 with a drafter too: several prefill units are in flight there, and what 7 and 2 would cost
+them has not been measured. On one RTX without Sparks the 2-bit package doesn't fit, with or without the drafter (59.3 and
 71.6 GiB are missing while it loads).
 
 ## Check of a launch
