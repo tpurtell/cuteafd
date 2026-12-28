@@ -1227,29 +1227,46 @@ def preflight_sm121_deferred(state, arms):
     state['sm121']['probed_seed_hosts'] = probed_hosts
     state['sm121']['local_seals'] = local_seals
     state['sm121']['remote_preflight_deferred'] = bool(deferred_arms)
+    state['sm121']['pre_enqueue_checked'] = True
     return records
 
 
 def preflight_sm121(state, arms):
     records = {name: check_sm121(state, name, arm) for name, arm in arms.items()}
+    has_enqueued = 'slots' in state or bool(state['sm121'].get('pre_enqueue_checked'))
+    if not has_enqueued:
+        return records
     previous = state.get('slots') or {}
     local_seals = state['sm121'].get('local_seals') or {}
     for name, record in records.items():
-        if name in previous and (record['seal_sha256'], record['artifacts'], (record['native_test'] or {}).get('sha256')) != (
-                previous[name]['seal_sha256'], previous[name]['artifacts'], (previous[name]['native_test'] or {}).get('sha256')):
-            raise ValueError(f"arm {name}: sealed Spark leg or --native-test on {state['sm121']['host']} changed since enqueue")
+        prev_record = previous.get(name)
         local_meta = local_seals.get(name)
-        if local_meta:
-            if local_meta.get('nest_fingerprint') and record['seal_sha256'] != local_meta['nest_fingerprint']:
+        if prev_record is None and local_meta is None:
+            raise ValueError(
+                f"arm {name}: missing enqueue-time SM121 seal record for {state['sm121']['host']}"
+            )
+        if prev_record is not None and (record['seal_sha256'], record['artifacts'], (record['native_test'] or {}).get('sha256')) != (
+                prev_record['seal_sha256'], prev_record['artifacts'], (prev_record['native_test'] or {}).get('sha256')):
+            raise ValueError(f"arm {name}: sealed Spark leg or --native-test on {state['sm121']['host']} changed since enqueue")
+        if local_meta is not None:
+            checked_any = False
+            if local_meta.get('nest_fingerprint'):
+                checked_any = True
+                if record['seal_sha256'] != local_meta['nest_fingerprint']:
+                    raise ValueError(
+                        f"arm {name}: sealed Spark leg on {state['sm121']['host']} changed since enqueue "
+                        '(seal_sha256 differs from local spark-nest.json fingerprint)'
+                    )
+            if local_meta.get('coord_source_manifest_sha256'):
+                checked_any = True
+                if record.get('source_manifest_sha256') != local_meta['coord_source_manifest_sha256']:
+                    raise ValueError(
+                        f"arm {name}: sealed Spark leg on {state['sm121']['host']} source manifest differs "
+                        'from local coordinator/META.json'
+                    )
+            if not checked_any:
                 raise ValueError(
-                    f"arm {name}: sealed Spark leg on {state['sm121']['host']} changed since enqueue "
-                    '(seal_sha256 differs from local spark-nest.json fingerprint)'
-                )
-            if (local_meta.get('coord_source_manifest_sha256')
-                    and record.get('source_manifest_sha256') != local_meta['coord_source_manifest_sha256']):
-                raise ValueError(
-                    f"arm {name}: sealed Spark leg on {state['sm121']['host']} source manifest differs "
-                    'from local coordinator/META.json'
+                    f"arm {name}: empty local enqueue-time SM121 seal record for {state['sm121']['host']}"
                 )
     return records
 
@@ -1407,6 +1424,9 @@ def bind_granted_resources(state, arms, grant=None, *, env=None, from_hold=False
         if held:
             state['granted_locks'] = list(held)
             if any(':' in tok for tok in state['locks']):
+                # Provenance-only for an already-held enclosing lease (written to plan.json/summary.md,
+                # never passed to hwlock.hold/release): keep concrete bound hosts per Review #5344
+                # instead of collapsing a partial Spark subset to legacy `sparks` via _pinned_spark_lock.
                 if state.get('sm121'):
                     host = state['sm121']['host']
                     bound = [host, f'{host}-gpu'] if host in hwlock.LAN_SEEDS else [host]
