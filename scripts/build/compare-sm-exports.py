@@ -837,8 +837,8 @@ def _export_exl3(extra, output, compute=None):
     a8_decode = "--fitq-a8-decode" in extra
     # A baseline package that predates the FITQ 2.0 slot packages (#1053) has no selector.
     slot_class = package.fitq_slot_class(codebook, bits) if hasattr(package, "fitq_slot_class") else None
-    if a8_decode and (role != "coordinator" or compact or not package.supports_a8_decode(geometry, role, bits)):
-        raise ValueError("--fitq-a8-decode requires a coordinator FITQ 2.0 slot class with INT8 decode")
+    if a8_decode and (compact or not package.supports_a8_decode(geometry, role, bits)):
+        raise ValueError(f"--fitq-a8-decode requires a FITQ 2.0 slot class with INT8 decode in the {role} role")
     if compact:
         if len(bits) != 2:
             raise ValueError("compact companions require two-tier Spark exports")

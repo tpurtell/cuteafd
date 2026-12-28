@@ -2648,19 +2648,15 @@ HY4F_SLOT_X = "exl3/exl3-hy4f-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5
 
 @pytest.mark.parametrize("role, arch", [("coordinator", (12, 0)), ("spark", (12, 1))])
 def test_hy4_flash_slot_placement_exports_match_the_package_build(monkeypatch, tmp_path, role, arch):
-    """#1187, #1193: 16-bit decode, and 16-bit and INT8 prefill, at every rank width; INT8 decode on RTX only."""
+    """#1187, #1193, #1246: 16-bit and INT8 decode, and 16-bit and INT8 prefill, at every rank width, as the package
+    of either role ships them."""
     extra, package = list(_placement_extra(HY4F_SLOT_X)), _fitq_package()
     assert "--fitq-a8-decode" in extra
-    if role == "spark":
-        with pytest.raises(ValueError, match="--fitq-a8-decode requires"):
-            _recorded_exl3(monkeypatch, package, ["spark" if arg == "coordinator" else arg for arg in extra], tmp_path, arch)
-        extra.remove("--fitq-a8-decode")
     extra[extra.index("--role") + 1] = role
     recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
     programs = {f"m{rows}{suffix}" for rows in (1, 16, 80, 128, 256, 1024, 2048, 2752, 4096)
                 for suffix in ("", "-a8") if not suffix or rows > 128}
-    if role == "coordinator":
-        programs |= {f"m{rows}-a8-decode" for rows in (1, 16, 64)}
+    programs |= {f"m{rows}-a8-decode" for rows in (1, 16, 64)}
     profiles = {}
     for target, construction in recorded:
         width, _, rows, *_, options = json.loads(construction)
@@ -2671,9 +2667,18 @@ def test_hy4_flash_slot_placement_exports_match_the_package_build(monkeypatch, t
     assert all(len(names) == len(programs) and set(names) == programs for names in profiles.values())
     if role == "coordinator":
         assert set(profiles) == {("rtx-tp1", 1536), ("rtx-tp2", 768)}
-        assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
     else:
         assert {1536, 768, 384} <= {width for _, width in profiles}
+    assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
+
+
+def test_a_slot_package_without_int8_decode_in_its_role_refuses_the_flag(monkeypatch, tmp_path):
+    package = _fitq_package()
+    extra = list(_placement_extra(HY4F_SLOT_X))
+    extra[extra.index("--role") + 1] = "spark"
+    monkeypatch.setattr(package, "FITQ_SLOT_A8_DECODE_GEOMETRIES", {"coordinator": ("hy4f",), "spark": ()})
+    with pytest.raises(ValueError, match="--fitq-a8-decode requires .* in the spark role"):
+        _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 1))
 
 
 def test_export_exl3_requires_the_fitq_pin_and_a_known_codebook(tmp_path):
