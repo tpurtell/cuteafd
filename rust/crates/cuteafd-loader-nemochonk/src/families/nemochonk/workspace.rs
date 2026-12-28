@@ -1856,7 +1856,7 @@ mod tests {
     use crate::plan::families::nemochonk::tests::flash_params_json;
 
     /// The buffers of the slot INT8 decode programs (`m{1,16,64}-a8-decode`) of NemoChonk Flash, as SparkInfer
-    /// compiled them: job #40556, SparkInfer snapshot 6d2932d4, whose kernels equal the pinned 28fb22bc. Each row is
+    /// compiled them: job #40556, SparkInfer snapshot 6d2932d4, whose kernels equal SparkInfer 28fb22bc. Each row is
     /// (SMs, rank width, capacity, bytes of rotation_gate, fc1, activated, output, packed_route_indices,
     /// block_expert_ids, packed_route_count, expert_offsets, expert_counts, fc1_scratch, fc2_scratch, workspace).
     /// Classes M and X compiled to the same sizes. 188 SMs are the cards' `rtx-tp1` and `rtx-tp2`, 48 SMs the Spark
@@ -1947,7 +1947,7 @@ mod tests {
 
     /// The buffers of the slot INT8 prefill programs (`m<capacity>-a8`) of NemoChonk Flash and Nano, as SparkInfer
     /// compiled them off the card: `nemo-a8p-compile/result.json` of #1477, SparkInfer snapshot 6d2932d4, whose
-    /// kernels equal the pinned 28fb22bc. 130 programs compiled; classes M and X have the same buffers, which leaves
+    /// kernels equal SparkInfer 28fb22bc. 130 programs compiled; classes M and X have the same buffers, which leaves
     /// these 65 rows. Each is (SMs, hidden, rank width, capacity, bytes of rotation_gate, fc1, activated, fc2, output,
     /// packed_route_indices, block_expert_ids, packed_route_count, expert_offsets, expert_counts, fc1_scratch,
     /// fc2_scratch, workspace). Every buffer is its own allocation except `rotation_up`, which lies in
