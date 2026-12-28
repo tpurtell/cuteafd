@@ -3,7 +3,7 @@
 
 mod engram;
 mod fitq2;
-pub use fitq2::Fitq2RoutedSigns;
+pub use fitq2::{Fitq2RoutedSigns, SignWrite};
 mod pmul1x;
 pub use engram::{
     ENGRAM_LOCAL_READ_CHUNK_ROWS, ENGRAM_MAX_LOAD_THREADS, ENGRAM_PAIRED_BLOCK_ROWS,

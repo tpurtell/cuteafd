@@ -1534,13 +1534,9 @@ int cuteafd_copy_d2h_async(void *dst, struct device_buffer src, size_t bytes, vo
     return 0;
 }
 
-static int fail_h2d_async_after = -1;
-void fixture_fail_h2d_async_after(int successful) { fail_h2d_async_after = successful; }
-
 int cuteafd_copy_h2d_async(struct device_buffer dst, const void *source,
                          size_t bytes, void *stream) {
     (void)stream;
-    if (fail_h2d_async_after >= 0 && fail_h2d_async_after-- == 0) return 1;
     if (bytes > dst.bytes) return 1;
     if (extent_only) return 0;
     if (queued_experts) return enqueue((struct queued_op){ .stream = stream,

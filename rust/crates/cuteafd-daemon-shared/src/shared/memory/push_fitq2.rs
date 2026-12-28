@@ -13,14 +13,14 @@ use cuteafd_loader_io::formats::fitq2::{
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{RoutedLayerStaging, RoutedProjectionSource, rank_arena_layout},
-    push_load::builder::{Builder, Destination, Fitq2RoutedSigns},
+    push_load::builder::{Builder, Destination, Fitq2RoutedSigns, SignWrite},
     serving_capacity::WeightArenaLayout,
 };
 use std::path::Path;
 
 /// Bytes of tiles that one thread reorders at a time, whole tiles only.
 const BLOCK: usize = 256 << 10;
-/// The most pinned bytes of signs that go up in one batch.
+/// The most pinned bytes of signs at a time. They are small, and each takes an entry in the list of its window.
 const SIGNS: usize = 16 << 20;
 
 /// A separately retired RTX set. The coordinator and driver share the
@@ -177,7 +177,7 @@ impl<'a> RoutedPush<'a> {
             bytes: layout.bytes() as u64,
         };
         let signs = Fitq2RoutedSigns::plan(layers, destination)?;
-        let mut pinned = signs.window_bytes(SIGNS);
+        let mut pinned = 0usize;
         for layer in layers {
             routed_initial_words(layer, |name, words| {
                 let bytes = words.len().checked_mul(4).context("descriptor overflow")?;
@@ -208,8 +208,15 @@ impl<'a> RoutedPush<'a> {
             signs,
             pinned,
         };
-        push.pinned = pinned.max(push_finish::window(push.reordered().map(|piece| Ok(piece?.0)))?);
+        push.pinned = pinned.max(push_finish::window(SIGNS, push.signs().map(|piece| Ok(piece?.0)))?)
+            .max(push_finish::window(push_finish::WINDOW, push.reordered().map(|piece| Ok(piece?.0)))?);
         Ok(push)
+    }
+
+    /// The signs in the order of the arena, a record that several matrices share once for each place. They come from the
+    /// host tail, so nothing is read back.
+    fn signs(&self) -> impl Iterator<Item = Result<(Piece, &SignWrite)>> {
+        self.signs.writes().iter().map(|write| Ok((Piece { at: write.at, read: 0, write: write.bytes() }, write)))
     }
 
     /// The tiles that need another word order than the package's, with their marker and their size, in the order of the
@@ -378,14 +385,9 @@ impl<'a> RoutedPush<'a> {
             // zero_padding drains before returning. This includes empty-tier
             // weights and scale guards, even the portion after a Q header.
             step(id, "experts: zero the padding", 0, || arena.zero_padding())?;
-            step(id, "experts: signs", self.signs.packed_bytes(), || {
-                self.signs.initialize(arena.validation(), scratch.bytes_mut(), SIGNS, |writes, data| {
-                    ensure!(data.as_ptr() == window.ptr.cast::<u8>(), "FITQ signs outside pinned scratch");
-                    push_finish::scatter(&stream, window, writes.iter().map(|(dst, range)| {
-                        let at = usize::try_from(dst.offset)?;
-                        Ok((arena.buffer(at..at + range.len())?, range.start))
-                    }))
-                })
+            let tail = arena.validation();
+            step(id, "experts: signs", self.signs.writes().iter().map(SignWrite::bytes).sum(), || {
+                push_finish::rewrite(arena, &stream, &mut scratch, SIGNS, self.signs(), |write, _, out| write.unpack(tail, out))
             })?;
             step(id, "experts: tables", 0, || -> Result<()> {
                 let scratch = scratch.bytes_mut();
@@ -402,7 +404,7 @@ impl<'a> RoutedPush<'a> {
             })?;
             let tiles = self.layers.iter().flat_map(|layer| moved(layer)).map(|p| p.tiles_bytes).sum();
             step(id, "experts: word order of the tiles", tiles, || {
-                push_finish::rewrite(arena, &stream, &mut scratch, self.reordered(), |&(marker, tile), raw, out| {
+                push_finish::rewrite(arena, &stream, &mut scratch, push_finish::WINDOW, self.reordered(), |&(marker, tile), raw, out| {
                     raw.chunks_exact(tile).zip(out.chunks_exact_mut(tile))
                         .try_for_each(|(raw, out)| Ok(stage_tile_words_into(marker, raw, out)?))
                 })
@@ -835,6 +837,11 @@ mod tests {
         ensure!(!planned.collect::<Result<Vec<_>>>()?.is_sorted(), "the projections are in the order of the arena already");
         ensure!(pieces.windows(2).all(|two| two[0].at + two[0].read <= two[1].at), "out of order");
         assert_eq!(pieces.iter().map(|piece| piece.read).sum::<usize>(), bytes);
+        // The signs of a layer fill four regions without a gap, so each is one copy, however many matrices write to it.
+        let signs = push.signs().map(|piece| Ok(piece?.0)).collect::<Result<Vec<_>>>()?;
+        ensure!(signs.windows(2).all(|two| two[0].at + two[0].write <= two[1].at), "signs out of order");
+        let copies = 1 + signs.windows(2).filter(|two| two[0].at + two[0].write != two[1].at).count();
+        ensure!(copies <= 8 && signs.len() >= 3 * copies, "{copies} copies for {} places", signs.len());
         Ok(())
     }
 
@@ -879,16 +886,23 @@ mod tests {
             };
             let full = plan.pinned;
             let want = image(plan.initialize(deliver()?, full)?)?;
+            // The packed records lie in the tail in the order in which the projections first name them.
+            let (mut records, mut end) = (std::collections::HashMap::new(), bytes);
             for p in &layer.projections {
                 for (range, total, part, places) in [
                     (&p.in_sign_range, p.global_shape[1], &p.in_signs_part, &p.in_signs_destinations),
                     (&p.out_sign_range, p.global_shape[0], &p.out_signs_part, &p.out_signs_destinations),
                 ] {
                     ensure!(range.end <= total && part.byte_length > 0 && !places.is_empty(), "bad fixture");
+                    let start = *records.entry((&part.shard, part.byte_offset)).or_insert_with(|| {
+                        end += part.byte_length as usize;
+                        end - part.byte_length as usize
+                    });
+                    let signs = range.clone().flat_map(|i| [0, if source[start + i / 8] >> (i % 8) & 1 == 1 { 0xbc } else { 0x3c }])
+                        .collect::<Vec<u8>>();
                     for (name, offset) in places {
-                        let at = plan.offset(&layer, name, *offset, range.len() * 2)?;
-                        ensure!(want[at..at + range.len() * 2].chunks_exact(2).all(|sign| matches!(sign, [0, 0x3c | 0xbc])),
-                            "signs of {} did not arrive in {name}", p.record_name);
+                        let at = plan.offset(&layer, name, *offset, signs.len())?;
+                        ensure!(want[at..at + signs.len()] == signs, "wrong signs of {} in {name}", p.record_name);
                     }
                 }
             }
@@ -904,9 +918,6 @@ mod tests {
             fixture.fail_h2d_after(&library, i32::try_from(spans.len() - 1)?)?;
             ensure!(plan.initialize(deliver()?, plan.pinned).is_err(), "a failed copy left a ready rank");
             fixture.fail_h2d_after(&library, -1)?;
-            fixture.fail_h2d_async_after(&library, 1)?;
-            ensure!(plan.initialize(deliver()?, plan.pinned).is_err(), "a half-queued batch of signs left a ready rank");
-            fixture.fail_h2d_async_after(&library, -1)?;
         }
         Ok(())
     }
