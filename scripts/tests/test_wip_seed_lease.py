@@ -413,9 +413,9 @@ wip_build_selected_roles
 
 
 def test_seed_hold_passes_max_run_default_override_and_refuses_invalid(fixture):
-    """#1555: wip_build_resource_acquire passes --max-run (default 9000s, configurable via
-    CUTEAFD_WIP_SEED_MAX_RUN_S or CUTEAFD_WIP_BUILD_MAX_RUN_S) and --stop-grace 80, and fails
-    closed on invalid values."""
+    """#1555: wip_build_resource_acquire passes --max-run (default 9000s, independently
+    configurable via CUTEAFD_WIP_SEED_MAX_RUN_S and unaffected by CUTEAFD_WIP_BUILD_MAX_RUN_S)
+    and --stop-grace 80, and fails closed on invalid values."""
     argv_log = fixture[2] / "hold-argv.jsonl"
 
     # 1. Pool mode default -> --max-run 9000 --stop-grace 80
@@ -429,7 +429,7 @@ def test_seed_hold_passes_max_run_default_override_and_refuses_invalid(fixture):
     assert args[args.index("--stop-grace") + 1] == "80"
     assert "--pool" in args
 
-    # 2. Explicit fabric seed (sparks lock) with CUTEAFD_WIP_BUILD_MAX_RUN_S override -> --max-run 3600
+    # 2. Setting CUTEAFD_WIP_BUILD_MAX_RUN_S alone MUST NOT silently shrink the whole-lifecycle seed hold!
     argv_log.unlink()
     result, _ = run(fixture, "wip_build_resource_acquire\nwip_build_resource_release",
                     REQUESTED="ostrich", EXPLICIT="1",
@@ -437,10 +437,10 @@ def test_seed_hold_passes_max_run_default_override_and_refuses_invalid(fixture):
     assert result.returncode == 0, result.stderr
     args = json.loads(argv_log.read_text().splitlines()[0])
     assert args[args.index("--locks") + 1] == "sparks"
-    assert args[args.index("--max-run") + 1] == "3600"
+    assert args[args.index("--max-run") + 1] == "9000"
     assert args[args.index("--stop-grace") + 1] == "80"
 
-    # 2b. Seed-specific CUTEAFD_WIP_SEED_MAX_RUN_S overrides CUTEAFD_WIP_BUILD_MAX_RUN_S for seed hold
+    # 2b. Explicit CUTEAFD_WIP_SEED_MAX_RUN_S overrides the seed hold cleanly
     argv_log.unlink()
     result, _ = run(fixture, "wip_build_resource_acquire\nwip_build_resource_release",
                     REQUESTED="ostrich", EXPLICIT="1",
@@ -463,17 +463,36 @@ def test_seed_hold_passes_max_run_default_override_and_refuses_invalid(fixture):
             assert not trace and not argv_log.exists()
 
 
-def test_seed_hold_max_run_expiry_drains_pipe_channel_inside_subshell_before_release(fixture):
-    """Review #5324 I2+I3: on --max-run expiry inside a live-style stop-grace window,
-    (1) PYHOLD signals build-process.py --pipe without killing its --channel child directly
-        or prematurely killing intermediate bash subshells like build_expert() (...), so
-        the remote --channel finishes draining strictly BEFORE wip_build_resource_release
-        signals the lease holder; and
+@pytest.mark.parametrize("py_flags", ["", "-W ignore -X utf8"])
+def test_seed_hold_max_run_expiry_drains_pipe_channel_inside_subshell_before_release(fixture, py_flags):
+    """Review #5324 I2+I3 + #5326 R2: on --max-run expiry inside a live-style stop-grace window,
+    (1) PYHOLD recognizes build-process.py even with value-taking Python flags (-W ignore, -X utf8)
+        and signals build-process.py --pipe without killing its --channel child directly or
+        prematurely killing intermediate bash subshells like build_expert() (...), so the remote
+        --channel finishes draining strictly BEFORE wip_build_resource_release releases the holder;
     (2) slow remote docker image rm cleanup is deferred until AFTER the holder is released
         (and skips expired LAN seeds), preventing --stop-grace SQLite fencing."""
     events_file = fixture[2] / "events.log"
     marker = fixture[2] / "after-subshell"
+    worker = fixture[2] / "remote-worker.sh"
+    worker.write_text(
+        '#!/usr/bin/env bash\n'
+        'on_term() {\n'
+        '  trap "" TERM\n'
+        '  echo GOT_TERM >>"$EVENTS_FILE"\n'
+        '  /bin/sleep 0.4\n'
+        '  echo DRAINED >>"$EVENTS_FILE"\n'
+        '  exit 0\n'
+        '}\n'
+        'trap on_term TERM\n'
+        'echo STARTED >>"$EVENTS_FILE"\n'
+        '/bin/sleep 30 &\n'
+        'wait "$!"\n',
+        encoding="utf-8",
+    )
+    worker.chmod(0o700)
     bp = ROOT / "scripts/build/build-process.py"
+    py_prefix = f"python3 {py_flags}".strip()
     result, trace = run(fixture, f'''
 trap wip_build_resource_release EXIT
 trap 'exit 143' TERM
@@ -481,14 +500,8 @@ wip_build_resource_acquire
 wip_transport_image=fake-transport-tag
 wip_transport_hosts=(cassowary ostrich)
 build_expert_sim() (
-  python3 "{bp}" --pipe --grace 15 -- \\
-    python3 "{bp}" --channel -- \\
-    bash -c '
-      trap "trap \"\" TERM; echo GOT_TERM >>\"{events_file}\"; /bin/sleep 0.4; echo DRAINED >>\"{events_file}\"; exit 0" TERM
-      echo STARTED >>"{events_file}"
-      /bin/sleep 30 &
-      wait "$!"
-    '
+  {py_prefix} "{bp}" --pipe --grace 15 -- \\
+    python3 "{bp}" --channel -- "{worker}"
 )
 build_expert_sim
 touch "{marker}"
@@ -496,6 +509,7 @@ touch "{marker}"
         EXPIRE_GRACE_AFTER="0.05", EVENTS_FILE=str(events_file))
     assert result.returncode == 124, (result.returncode, result.stdout, result.stderr, trace)
     assert not marker.exists(), "follow-on command executed after --max-run expiry"
+    assert "CUTEAFD_WIP_SEED_MAX_RUN_S" in result.stderr
     events = events_file.read_text(encoding="utf-8").splitlines()
     assert events == [
         "STARTED",
@@ -521,11 +535,11 @@ trap 'exit 143' TERM
 wip_build_resource_acquire
 /bin/sleep 30
 touch "{marker}"
-''', CUTEAFD_WIP_BUILD_MAX_RUN_S="42", EXPIRE_AFTER="0.15", **overrides)
+''', CUTEAFD_WIP_SEED_MAX_RUN_S="42", EXPIRE_AFTER="0.15", **overrides)
     assert result.returncode == 124, (result.returncode, result.stdout, result.stderr, trace)
     assert not marker.exists(), "follow-on command executed after lease --max-run expiry"
     assert f"WIP Spark build lease on {expected_host} overran its 42s --max-run bound" in result.stderr
-    assert "CUTEAFD_WIP_BUILD_MAX_RUN_S" in result.stderr
+    assert "CUTEAFD_WIP_SEED_MAX_RUN_S" in result.stderr
     assert not Path(fixture[0]["ACTIVE"]).exists()
     assert not list(fixture[2].glob("wip-build-resource.*")), "lease temp dir was not cleaned up"
 
@@ -639,7 +653,7 @@ wip_build_resource_acquire 10
 cat "$wip_build_resource_dir/granted"
 wip_build_resource_release explicit
 '''],
-            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_BUILD_MAX_RUN_S": "120"},
+            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_SEED_MAX_RUN_S": "120"},
             capture_output=True, text=True, timeout=15,
         )
         assert bf_res.returncode == 0, (bf_res.stdout, bf_res.stderr)
@@ -652,7 +666,7 @@ wip_build_resource_release explicit
         # 1b. Control: --max-run 900s (> 600s blocker) MUST NOT backfill (strict no-delay guarantee).
         nobf_res = subprocess.run(
             ["bash", "-c", real_prelude + HELPERS + "\nwip_build_resource_acquire 1\n"],
-            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_BUILD_MAX_RUN_S": "900"},
+            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_SEED_MAX_RUN_S": "900"},
             capture_output=True, text=True, timeout=15,
         )
         assert nobf_res.returncode != 0, "900s hold must not backfill ahead of 600s blocker"
@@ -667,7 +681,7 @@ trap 'exit 143' TERM
 wip_build_resource_acquire 10
 /bin/sleep 30
 '''],
-            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_BUILD_MAX_RUN_S": "1"},
+            env={**base_env, "REQUESTED": "moa", "EXPLICIT": "1", "CUTEAFD_WIP_SEED_MAX_RUN_S": "1"},
             capture_output=True, text=True, timeout=15,
         )
         elapsed = time.monotonic() - t0

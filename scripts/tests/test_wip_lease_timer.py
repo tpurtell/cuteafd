@@ -165,7 +165,7 @@ def test_build_max_run_default_override_and_invalid_refusal(tmp_path):
         assert res.returncode == 0, res.stderr
         assert res.stdout.strip() == "7500 9000"
 
-    # Single knob CUTEAFD_WIP_BUILD_MAX_RUN_S overrides both when CUTEAFD_WIP_SEED_MAX_RUN_S is unset
+    # CUTEAFD_WIP_BUILD_MAX_RUN_S is decoupled from the seed hold (never shrinks 9000s seed default)
     res = subprocess.run(
         ["bash", "-c", base],
         env={**minimal_env(), "CUTEAFD_WIP_BUILD_MAX_RUN_S": "3600"},
@@ -173,9 +173,9 @@ def test_build_max_run_default_override_and_invalid_refusal(tmp_path):
         text=True,
     )
     assert res.returncode == 0, res.stderr
-    assert res.stdout.strip() == "3600 3600"
+    assert res.stdout.strip() == "3600 9000"
 
-    # Seed-specific override leaves single-step coordinator default intact (or pairs cleanly with explicit build override)
+    # CUTEAFD_WIP_SEED_MAX_RUN_S is independently configurable without affecting coordinator exec default
     res_seed = subprocess.run(
         ["bash", "-c", base],
         env={**minimal_env(), "CUTEAFD_WIP_SEED_MAX_RUN_S": "10800"},
