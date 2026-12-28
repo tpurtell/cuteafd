@@ -130,10 +130,10 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
         inventory.resident_accounting = Some(launch.accounting(held)?);
     }
     let dense: u64 = inputs.dense.cards.iter().map(|card| card.arena.bytes() as u64).sum();
-    let (experts, widest) = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts);
+    let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts)?;
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
-    report.bytes_by_owner.insert("routed expert weights".into(), experts);
-    report.spark_rank_share = widest as f64 / experts as f64;
+    report.bytes_by_owner.insert("routed expert weights".into(), experts.total);
+    report.spark_rank_share = experts.spark_rank_share();
 
     let mut on_cards = inputs.routed[..held].to_vec();
     on_cards.sort_unstable();
@@ -154,7 +154,7 @@ fn fill(launch: &Launch, inputs: &Glm54Inputs, report: &mut PlanReport, options:
     )?;
     if inputs.sparks > 0 {
         notes.push(format!("Sparks: {} of {} expert layers in {} slices, the largest {:.2} GiB; worlds {:?}",
-            inputs.routed.len() - held, inputs.routed.len(), inputs.sparks, widest as f64 / GIB, routed::SPARK_WORLDS));
+            inputs.routed.len() - held, inputs.routed.len(), inputs.sparks, experts.widest as f64 / GIB, routed::SPARK_WORLDS));
     }
     let pool_tokens = placed.pool_tokens;
     report.solver_placement = Some(placed);

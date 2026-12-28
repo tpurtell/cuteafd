@@ -1,6 +1,6 @@
 //! Memory reporting for FITQ 2.0 families with cumulative routed weight arenas.
 use crate::plan::layout::LayoutOptions;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout};
 use cuteafd_loader_placement::{
     placement::{
@@ -28,26 +28,51 @@ pub fn cards(options: &LayoutOptions, family: &str) -> Result<Cards> {
     })
 }
 
-/// Total routed weight bytes and the largest single Spark's share in bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExpertBytes {
+    pub total: u64,
+    pub widest: u64,
+}
+
+impl ExpertBytes {
+    /// No routed weights means no Spark share, including all-empty plans.
+    pub fn spark_rank_share(&self) -> f64 {
+        if self.total == 0 {
+            0.0
+        } else {
+            self.widest as f64 / self.total as f64
+        }
+    }
+}
+
 /// Card arenas start at one held layer. Spark charges include the zero-held case.
 pub fn expert_bytes(
     held: usize,
     cards: &[Vec<WeightArenaLayout>],
     sparks: &[Vec<SparkCharge>],
-) -> (u64, u64) {
-    let local = match held {
-        0 => 0,
-        n => cards
-            .iter()
-            .map(|arenas| arenas[n - 1].bytes() as u64)
-            .sum(),
-    };
-    let ranks = &sparks[held];
-    let widest = ranks.iter().map(|rank| rank.experts).max().unwrap_or(0);
-    (
-        local + ranks.iter().map(|rank| rank.experts).sum::<u64>(),
-        widest,
-    )
+) -> Result<ExpertBytes> {
+    let ranks = sparks
+        .get(held)
+        .context("held layer count has no Spark charges")?;
+    let mut total = 0u64;
+    if held > 0 {
+        for arenas in cards {
+            let arena = arenas
+                .get(held - 1)
+                .context("held layer count has no card arena")?;
+            total = total
+                .checked_add(arena.bytes() as u64)
+                .context("card expert byte total overflow")?;
+        }
+    }
+    let mut widest = 0;
+    for rank in ranks {
+        total = total
+            .checked_add(rank.experts)
+            .context("routed expert byte total overflow")?;
+        widest = widest.max(rank.experts);
+    }
+    Ok(ExpertBytes { total, widest })
 }
 
 pub fn devices(
@@ -141,9 +166,42 @@ mod tests {
             vec![rank(256), rank(768)],
             vec![],
         ];
-        assert_eq!(expert_bytes(0, &cards, &sparks), (1792, 1024));
-        assert_eq!(expert_bytes(1, &cards, &sparks), (1792, 768));
-        assert_eq!(expert_bytes(2, &cards, &sparks), (1792, 0));
+        assert_eq!(
+            expert_bytes(0, &cards, &sparks)?,
+            ExpertBytes {
+                total: 1792,
+                widest: 1024
+            }
+        );
+        let mixed = expert_bytes(1, &cards, &sparks)?;
+        assert_eq!(
+            mixed,
+            ExpertBytes {
+                total: 1792,
+                widest: 768
+            }
+        );
+        assert_eq!(mixed.spark_rank_share(), 768.0 / 1792.0);
+        assert_eq!(
+            expert_bytes(2, &cards, &sparks)?,
+            ExpertBytes {
+                total: 1792,
+                widest: 0
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn empty_routing_has_zero_share_and_invalid_charges_fail() -> Result<()> {
+        assert_eq!(expert_bytes(0, &[], &[vec![]])?.spark_rank_share(), 0.0);
+        assert!(expert_bytes(1, &[], &[vec![]]).is_err());
+        assert!(expert_bytes(1, &[vec![]], &[vec![], vec![]]).is_err());
+        let rank = |experts| SparkCharge {
+            experts,
+            ..Default::default()
+        };
+        assert!(expert_bytes(0, &[], &[vec![rank(u64::MAX), rank(1)]]).is_err());
         Ok(())
     }
 }

@@ -178,10 +178,10 @@ fn fill(
     }
 
     let dense: u64 = inputs.dense.cards.iter().map(|c| c.arena.bytes() as u64).sum();
-    let (experts, widest) = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts);
+    let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &inputs.spark_experts)?;
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
-    report.bytes_by_owner.insert("routed expert weights".into(), experts);
-    report.spark_rank_share = if experts > 0 { widest as f64 / experts as f64 } else { 0.0 };
+    report.bytes_by_owner.insert("routed expert weights".into(), experts.total);
+    report.spark_rank_share = experts.spark_rank_share();
 
     let mut on_cards = inputs.routed[..held].to_vec();
     on_cards.sort_unstable();
@@ -226,7 +226,7 @@ fn fill(
             inputs.routed.len() - held,
             inputs.routed.len(),
             inputs.sparks,
-            widest as f64 / GIB,
+            experts.widest as f64 / GIB,
             routed::SPARK_WORLDS
         ));
     }
