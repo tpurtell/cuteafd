@@ -768,19 +768,32 @@ fn resume_case(engine: &Qwen4Engine<'_>, family: &Qwen4Prefix<'_, '_>, allocator
         family.drain().map_err(err)?;
         let started = std::time::Instant::now();
         family.capture(MarkSlot(0), &a, at).map_err(err)?;
+        // The record and the bytes of a sequence's rings, if marks keep any.
+        let rings_of = |placement: &Qwen4Placement| -> Result<(RingSpan, Vec<u8>)> {
+            let Some(drafter) = family.rings else { return Ok((None, Vec::new())) };
+            Ok((family.ring_span(placement, at)?, family.copies.read(&drafter.gqa_window_planes(placement.slot as usize)?)?))
+        };
+        // `b` goes on from the mark of the sequence that had the rings `from`.
+        let restore = |mark: MarkSlot, from: (RingSpan, Vec<u8>), b: &mut Qwen4Placement| -> Result<()> {
+            let Some(drafter) = family.rings else { return family.restore_mark(mark, None, b, at) };
+            let slot = b.slot as usize;
+            crate::shared::speculation::dflash::restore_into_zeros(&family.copies, at, crate::shared::speculation::dflash::RING, &from,
+                &drafter.gqa_window_planes(slot)?, || family.restore_mark(mark, from.0, b, at), || drafter.context_span(slot, at))
+        };
         // B: a second sequence restored from the snapshot (shared full units, its own tail and slot).
         let mut b = if cold {
             let mut b = allocator.admit(n + decode)?;
             prefill_digest(engine, &mut b, &embed[..at], chunk, false)?;
             family.capture(MarkSlot(1), &b, at).map_err(err)?;
-            family.restore(Some(MarkSlot(1)), &mut b, at).map_err(err)?;
+            let from = rings_of(&b)?;
+            restore(MarkSlot(1), from, &mut b)?;
             b
         } else {
             let (mut b, copy) = allocator.fork(&a, &embed[..at], n + decode)?;
             if let Some(copy) = copy {
                 family.copy_rows(copy).map_err(err)?;
             }
-            family.restore_mark(MarkSlot(0), family.ring_span(&a, at)?, &mut b, at)?;
+            restore(MarkSlot(0), rings_of(&a)?, &mut b)?;
             b
         };
         family.drain().map_err(err)?;

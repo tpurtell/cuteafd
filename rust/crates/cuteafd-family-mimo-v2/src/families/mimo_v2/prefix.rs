@@ -194,6 +194,20 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
             rings, ring_offsets, identity, copies: copy_readers(engine)? })
     }
 
+    /// For the restore checks: the record and the bytes of the drafter's rings of `placement` at row `at`.
+    pub(super) fn rings_of(&self, placement: &MimoPlacement, at: usize) -> Result<(RingSpan, Vec<u8>)> {
+        let (Some(drafter), Some(context)) = (self.rings, placement.context) else { return Ok((None, Vec::new())) };
+        Ok((drafter.context_span(context, at), self.copies.read(&planes_of(drafter, context)?)?))
+    }
+
+    /// For the restore checks: `restore` puts `context`'s rings of zeros back as they were in `wrote` ([`Self::rings_of`]).
+    pub(super) fn restore_checked(&self, context: Option<usize>, at: usize, wrote: &(RingSpan, Vec<u8>),
+        restore: impl FnOnce() -> Result<()>) -> Result<()> {
+        let (Some(drafter), Some(context)) = (self.rings, context) else { return restore() };
+        crate::shared::speculation::dflash::restore_into_zeros(&self.copies, at, super::dflash::RING, wrote,
+            &planes_of(drafter, context)?, restore, || Ok(drafter.context_span(context, at)))
+    }
+
     /// What the drafter's rings of `placement` hold, for a snapshot of its first `len` rows.
     fn ring_span(&self, placement: &MimoPlacement, len: usize) -> RingSpan {
         self.rings?.context_span(placement.context?, len)
@@ -334,6 +348,10 @@ impl<'e, 'a> MimoPrefix<'e, 'a> {
         placement.len = len;
         Ok(())
     }
+}
+
+fn planes_of(drafter: &MimoDrafter<'_>, context: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
+    Ok(drafter.ring_planes(context)?.into_iter().map(|(_, plane)| plane).collect())
 }
 
 /// The last `min(len, rows)` positions before `len` of ring `ring` as runs whose ring slots do

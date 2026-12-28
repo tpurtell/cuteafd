@@ -1038,7 +1038,18 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
         Mark::Pages(pages) => family.capture_pages(pages, placement, at),
         Mark::Slot(slot) => family.capture(*slot, placement, at),
     }.map_err(err);
-    let restore = |mark: usize, from: RingSpan, placement: &mut GlmfPlacement| family.restore_mark(&marks[mark], from, placement, at);
+    // The record and the bytes of a sequence's rings, if marks keep any.
+    let rings_of = |placement: &GlmfPlacement| -> Result<(RingSpan, Vec<u8>)> {
+        let (Some(drafter), Some(ring)) = (family.rings, placement.ring) else { return Ok((None, Vec::new())) };
+        Ok((family.ring_span(placement, at)?, family.copies.read(&drafter.gqa_window_planes(ring)?)?))
+    };
+    // `b` goes on from the mark of the sequence that had the rings `from`.
+    let restore = |mark: usize, from: (RingSpan, Vec<u8>), b: &mut GlmfPlacement| -> Result<()> {
+        let (Some(drafter), Some(ring)) = (family.rings, b.ring) else { return family.restore_mark(&marks[mark], None, b, at) };
+        crate::shared::speculation::dflash::restore_into_zeros(&family.copies, at, crate::shared::speculation::dflash::RING, &from,
+            &drafter.gqa_window_planes(ring)?, || family.restore_mark(&marks[mark], from.0, b, at),
+            || drafter.context_span(ring, at))
+    };
     // The rings of A and of B, if marks keep any.
     let rings = [0, 1].map(|slot| family.rings.map(|_| slot));
     let admit = |allocator: &mut Allocator, ring: usize| -> Result<GlmfPlacement> {
@@ -1065,7 +1076,7 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
         let mut b = admit(&mut allocator, 1).with_context(|| phase("admitting B"))?;
         prefill_digest(engine, &mut b, &embed[..at], chunk, false).with_context(|| phase("B's cold prefill to P"))?;
         capture(1, &b).with_context(|| phase("capturing B's mark"))?;
-        restore(1, family.ring_span(&b, at)?, &mut b).with_context(|| phase("restoring B from its own mark"))?;
+        restore(1, rings_of(&b)?, &mut b).with_context(|| phase("restoring B from its own mark"))?;
         b
     } else {
         let (mut b, copy) = allocator.fork(&a, at, n + decode).with_context(|| phase("forking B from A"))?;
@@ -1073,7 +1084,7 @@ pub fn resume_check(engine: &GlmfEngine<'_>, tokens: &[u32], at: usize, n: usize
             family.copy_rows(copy).map_err(err).with_context(|| phase("copying B's tail unit"))?;
         }
         b.ring = rings[1];
-        restore(0, family.ring_span(&a, at)?, &mut b).with_context(|| phase("restoring B from A's mark"))?;
+        restore(0, rings_of(&a)?, &mut b).with_context(|| phase("restoring B from A's mark"))?;
         b
     };
     family.drain().map_err(err)?;

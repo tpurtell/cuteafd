@@ -478,6 +478,27 @@ impl RingSpans {
     }
 }
 
+/// For a family's restore check: `restore` puts what a mark at row `at` has into the rings `planes`, which are zeros before.
+/// They then have to be full and those of the request that wrote the mark (`wrote`: its record and its ring bytes, `rows`
+/// of them a ring). `record` is what the drafter says of `planes` afterwards.
+pub fn restore_into_zeros(copies: &crate::shared::prefix::PrefixCopies<'_>, at: usize, rows: usize, wrote: &(RingSpan, Vec<u8>),
+    planes: &[CuteafdDeviceBuffer], restore: impl FnOnce() -> Result<()>, record: impl FnOnce() -> Result<RingSpan>) -> Result<()> {
+    // SAFETY: the planes are a live drafter's, whose streams `copies` is fenced against, and `read` drains the copies.
+    unsafe { copies.zero(planes)? };
+    restore()?;
+    check_restored_rings(at, rows, (wrote.0, &wrote.1), (record()?, &copies.read(planes)?))
+}
+
+/// Empty rings fail on either side, however equal they are.
+fn check_restored_rings(at: usize, rows: usize, wrote: (RingSpan, &[u8]), restored: (RingSpan, &[u8])) -> Result<()> {
+    let full = Some((at.saturating_sub(rows), at));
+    ensure!(wrote.0 == full, "the drafter's rings at row {at} hold {:?} before the restore, not {full:?}", wrote.0);
+    ensure!(restored.0 == full, "the drafter's rings at row {at} hold {:?} after the restore, not {full:?}", restored.0);
+    ensure!(wrote.1.iter().any(|&byte| byte != 0), "the drafter's rings at row {at} are zeros");
+    ensure!(wrote.1 == restored.1, "the drafter's restored rings at row {at} differ from those the mark was made of");
+    Ok(())
+}
+
 // Keep exhaustion downcastable across the family adapter's boxed error boundary.
 fn box_draft_page_error(error: anyhow::Error) -> cuteafd_engine::prefix::BoxError {
     match error.downcast::<cuteafd_engine::prefix::DraftPageError>() {
@@ -4926,6 +4947,18 @@ mod checkpoint_header_tests {
             assert!((1..=150).all(|len| !broken || family.spans.until(0, len).is_none()));
             cache.release(&family, &admitted.placement.pages).unwrap();
             assert_eq!(cache.pool().free(), free, "the failed placement holds nothing");
+        }
+    }
+
+    #[test]
+    fn a_restore_check_fails_on_empty_rings() {
+        let (full, bytes) = (Some((0, 700)), [0u8, 3, 0, 7]);
+        let check = |wrote, restored| check_restored_rings(700, RING, wrote, restored);
+        check((full, &bytes), (full, &bytes)).unwrap();
+        check_restored_rings(3000, RING, (Some((952, 3000)), &bytes), (Some((952, 3000)), &bytes)).unwrap();
+        for (wrote, restored) in [((None, &bytes), (None, &bytes)), ((full, &bytes), (None, &bytes)), ((None, &bytes), (full, &bytes)),
+            ((full, &[0; 4]), (full, &[0; 4])), ((full, &bytes), (full, &[0; 4])), ((Some((690, 700)), &bytes), (Some((690, 700)), &bytes))] {
+            assert!(check((wrote.0, wrote.1.as_slice()), (restored.0, restored.1.as_slice())).is_err(), "{wrote:?} {restored:?}");
         }
     }
 

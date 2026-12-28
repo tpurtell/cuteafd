@@ -54,8 +54,7 @@ fn decode(engine: &engine::MimoEngine<'_>, placement: &mut engine::MimoPlacement
 }
 
 fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<()> {
-    ensure!(engine.ranks() == 2 && engine.weights.layers.len() == engine.cfg.layers,
-        "rank host gate requires every model layer on two RTX GPUs");
+    ensure!(engine.weights.layers.len() == engine.cfg.layers, "rank host gate requires every model layer");
     ensure!(args.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
         "rank host gate requires exact prefix reuse");
     ensure!(engine.rings >= 2 && args.gate_decode_tokens > 0, "gate needs two rings and greedy continuation");
@@ -75,15 +74,28 @@ fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<(
         "host layout must describe both ranks in one aggregate page and mark");
     let devices = family.host_owners().iter().map(|owner| owner.buffer.device_id)
         .collect::<std::collections::BTreeSet<_>>();
-    ensure!(devices.len() == 2, "registered snapshot owners must cover both physical GPUs");
-    let inspector = prefix::MimoPrefix::new(engine, |_| 2, false, false)?;
+    ensure!(devices.len() == engine.ranks(), "registered snapshot owners must cover every GPU of the head split");
+    // With a drafter the marks have to hold its rings, and the request goes on in another of its slots.
+    let drafter = engine.drafter.as_ref();
+    ensure!(drafter.is_none() || args.prefix.keeps_draft(), "--draft needs marks with its rings: --prefix-draft auto or on");
+    if let Some(drafter) = drafter {
+        ensure!(drafter.slots >= 2, "the gate needs two slots of the drafter");
+        drafter.prepare_workspace()?;
+    }
+    let inspector = prefix::MimoPrefix::new(engine, |_| 2, false, drafter.is_some())?;
     let current = engine.library.cuda_get_device()?;
     for (round, &at) in args.gate_prefixes.iter().enumerate() {
         ensure!(at >= engine.cfg.window && at < n, "gate frontier must cover its mark and leave a suffix");
-        let make = |ring, pages| engine::MimoPlacement { ring, pages, context: None, len: 0 };
+        let make = |ring, pages| {
+            let context = drafter.map(|_| ring as usize);
+            if let (Some(drafter), Some(context)) = (drafter, context) { drafter.reset_context(context); }
+            engine::MimoPlacement { ring, pages, context, len: 0 }
+        };
         let mut cold = cache.admit(&family, &[], capacity, false, |pages| make(0, pages))?.placement;
         let prefix = prefill_digest(engine, &mut cold, &tokens[..at], args.gate_chunk, true)?;
         let before_kv = kv_rows(engine, &cold, 0, at)?;
+        let rings = family.rings_of(&cold, at)?;
+        let proposal = resume_drafts(engine, tokens, at, &cold)?;
         inspector.capture(MarkSlot(0), &cold, at).map_err(|e| anyhow::anyhow!("{e}"))?;
         let before_mark = mark(engine, &inspector, MarkSlot(0))?;
         let kind = if round % 2 == 0 { SnapshotKind::Prompt } else { SnapshotKind::Turn };
@@ -118,7 +130,13 @@ fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<(
             Device { library: engine.library, id: buffer.device_id }
                 .run(|| engine.library.cuda_zero_bytes(buffer, buffer.bytes))?;
         }
-        let admitted = cache.admit(&family, &tokens[..at], capacity, true, |pages| make(1, pages))?;
+        let mut admitted = None;
+        family.restore_checked(drafter.map(|_| 1), at, &rings, || {
+            admitted = Some(cache.admit(&family, &tokens[..at], capacity, true, |pages| make(1, pages))?);
+            Ok(())
+        })?;
+        let admitted = admitted.context("no admission")?;
+        ensure!(resume_drafts(engine, tokens, at, &admitted.placement)? == proposal, "the drafter proposes something else after the host restore");
         ensure!(admitted.resume == at && admitted.source.is_some_and(|source| source.host && !source.partial),
             "expected exact host promotion at {at}, got resume {}", admitted.resume);
         let after = admitted.after.context("exact host hit lost its next-token payload")?;
@@ -149,7 +167,8 @@ fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<(
             "page_bytes":layout.page_bytes, "mark_bytes":layout.mark_bytes,
             "mark_rank_bytes":before_mark.iter().map(Vec::len).collect::<Vec<_>>(),
             "prefix_bytes":before_kv.len(), "suffix_layers":suffix.layers, "suffix_logits":suffix.logits,
-            "greedy_tokens":continued.0, "host":after.host, "exact":true}));
+            "greedy_tokens":continued.0, "host":after.host, "draft_rows":rings.0, "draft_ring_bytes":rings.1.len(),
+            "drafts":proposal, "exact":true}));
         cache.release(&family, &restored.pages)?;
         cache.clear(&family)?;
     }
@@ -157,12 +176,11 @@ fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<(
 }
 
 #[test]
-#[ignore = "requires a full MiMo checkpoint, two RTX GPUs and live Spark experts; CUTEAFD_MIMO_HOST_GATE_ARGS is a JSON argv list"]
-fn dual_rank_host_restore_matches_cold_continuation() -> Result<()> {
+#[ignore = "requires a full MiMo checkpoint, its RTX GPUs and live Spark experts; CUTEAFD_MIMO_HOST_GATE_ARGS is a JSON argv list"]
+fn host_restore_matches_cold_continuation() -> Result<()> {
     let argv: Vec<String> = serde_json::from_str(&std::env::var("CUTEAFD_MIMO_HOST_GATE_ARGS")?)?;
     let args = Args::try_parse_from(std::iter::once("mimo-host-gate".to_string()).chain(argv))?;
     ensure!(!args.engine.skip_experts && args.engine.peers.is_some(), "full-model gate needs live Spark experts");
-    ensure!(args.engine.split_device.is_some(), "full-model gate needs a head split");
     ensure!(!args.gate_prefixes.is_empty(), "gate needs at least one frontier");
     let bytes = std::fs::read(&args.gate_tokens)?;
     ensure!(bytes.len() % 4 == 0, "token file must contain complete u32 rows");

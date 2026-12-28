@@ -2661,20 +2661,22 @@ fn resume_mtp_check(engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize,
     Ok(())
 }
 
-/// The DFlash drafter drafts the same after token `at` from the rings of both sequences.
-fn resume_draft_check(engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize, sequences: [&engine::MimoPlacement; 2])
+/// What the DFlash drafter proposes after token `at` of `placement`, from the rows that its rings have.
+fn resume_drafts(engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize, placement: &engine::MimoPlacement) -> Result<Vec<u32>> {
+    let (Some(drafter), Some(slot)) = (engine.drafter.as_ref(), placement.context) else { return Ok(Vec::new()) };
+    let span = drafter.context_span(slot, at).with_context(|| format!("the rings of slot {slot} do not reach row {at}"))?;
+    let mut drafts = drafter.draft(&[dflash::DraftSeq { slot, anchor: tokens[at], position: at, valid_from: span.0 }],
+        &engine.embedding, engine.head())?;
+    Ok(drafts.pop().context("the drafter gave no draft")?.tokens)
+}
+
+fn resume_draft_check(engine: &engine::MimoEngine<'_>, tokens: &[u32], at: usize, a: &engine::MimoPlacement, b: &engine::MimoPlacement)
     -> Result<()> {
-    let Some(drafter) = engine.drafter.as_ref() else { return Ok(()) };
-    let mut seen = Vec::new();
-    for placement in sequences {
-        let slot = placement.context.context("the sequence has no drafter slot")?;
-        let span = drafter.context_span(slot, at).with_context(|| format!("the rings of slot {slot} do not reach row {at}"))?;
-        let mut drafts = drafter.draft(&[dflash::DraftSeq { slot, anchor: tokens[at], position: at, valid_from: span.0 }],
-            &engine.embedding, engine.head())?;
-        seen.push((span, drafts.pop().context("the drafter gave no draft")?.tokens));
-    }
-    ensure!(seen[0] == seen[1], "the drafter differs at {at}: {:?} vs {:?}", seen[0], seen[1]);
-    println!("resume DFlash at {at}: rows {}..{} in both rings, drafts identical {:?}", seen[0].0.0, seen[0].0.1, seen[0].1);
+    if engine.drafter.is_none() { return Ok(()); }
+    let drafts = [a, b].map(|placement| resume_drafts(engine, tokens, at, placement));
+    let [Ok(a), Ok(b)] = &drafts else { anyhow::bail!("no draft at {at}: {drafts:?}") };
+    ensure!(a == b, "the drafter differs at {at}: {a:?} vs {b:?}");
+    println!("resume DFlash at {at}: drafts identical {a:?}");
     Ok(())
 }
 
@@ -2701,14 +2703,15 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
     family.drain().map_err(|e| anyhow::anyhow!("{e}"))?;
     let started = Instant::now();
     family.capture(MarkSlot(0), &a, at).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let span = family.capture_meta(&a, at).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let rings = family.rings_of(&a, at)?;
     // B: a second sequence restored from the snapshot (shared full pages, own tail and ring).
     let (mut b, copy) = allocator.fork(&a, at, n)?;
     if let Some(copy) = copy {
         family.copy_rows(copy).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
     b.context = context(1);
-    family.restore_mark(Some(MarkSlot(0)), span, &mut b, at).map_err(|e| anyhow::anyhow!("{e}"))?;
+    family.restore_checked(b.context, at, &rings,
+        || family.restore_mark(Some(MarkSlot(0)), rings.0, &mut b, at).map_err(|e| anyhow::anyhow!("{e}")))?;
     family.drain().map_err(|e| anyhow::anyhow!("{e}"))?;
     let capture_s = started.elapsed().as_secs_f64();
     // The restored rings (SWA and MTP hidden rows) read back exactly as the captured ones.
@@ -2731,7 +2734,7 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
     };
     let mark_equal = mark(0)? == mark(1)?;
     resume_mtp_check(engine, tokens, at, &a, &b)?;
-    resume_draft_check(engine, tokens, at, [&a, &b])?;
+    resume_draft_check(engine, tokens, at, &a, &b)?;
     let straight = prefill_digest(engine, &mut a, &embed[at..], chunk, true)?;
     let restored = prefill_digest(engine, &mut b, &embed[at..], chunk, true)?;
     let first_layer = straight.layers.iter().zip(&restored.layers).position(|(x, y)| x != y);
@@ -2743,7 +2746,7 @@ fn resume_check(args: &GoldenArgs, engine: &engine::MimoEngine<'_>, tokens: &[u3
         first_layer.map_or("identical".to_string(), |l| format!("differ from layer {l}")),
         if logits_equal { "identical" } else { "DIFFER" }, if kv_equal { "identical" } else { "DIFFER" },
         if mark_equal { "identical" } else { "DIFFERS" }, family.mark_bytes(), capture_s * 1e3);
-    if n < tokens.len() { resume_draft_check(engine, tokens, n, [&a, &b])?; }
+    if n < tokens.len() { resume_draft_check(engine, tokens, n, &a, &b)?; }
     allocator.release(b);
     allocator.release(a);
     // C: one prefill with no boundary at P (chunking changes may round differently; informational).
