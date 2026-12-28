@@ -3,7 +3,7 @@
 //! wrappers, and every byte of the destination arena is compared afterwards.
 //!
 //! CUTEAFD_NATIVE_LIB=/path/libcuteafd_native.so cargo test -p cuteafd-ffi --lib \
-//!   gpu_long_host_to_device_lists_arrive_whole -- --ignored --exact --nocapture
+//!   cuda_runtime::gpu_tests::gpu_long_host_to_device_lists_arrive_whole -- --ignored --exact --nocapture
 use super::*;
 use crate::{memory_ledger, CuteafdDeviceBuffer, CuteafdHostBuffer, NativeLibrary};
 use anyhow::Context;
@@ -33,7 +33,7 @@ impl Rng {
 }
 
 /// Device offsets packed in list order; host offsets packed in list order (`forward`: neighbours
-/// continue on both sides wherever the lengths allow) or in reverse list order (nothing merges).
+/// touch on both sides wherever the lengths allow) or in reverse list order.
 fn packed(lens: &[usize], forward: bool) -> Vec<Entry> {
     let total: usize = lens.iter().sum();
     let (mut dev, mut host) = (0, 0);
@@ -130,7 +130,7 @@ fn gpu_long_host_to_device_lists_arrive_whole() -> Result<()> {
                 } else {
                     let dsts: Vec<*mut c_void> = list.iter().map(|e| arena.ptr.wrapping_byte_add(e.dev)).collect();
                     let srcs: Vec<*const c_void> = list.iter().map(|e| host.ptr.wrapping_byte_add(e.host).cast_const()).collect();
-                    runtime.memcpy_batch_async(CopyKind::HostToDevice, &dsts, &srcs, &sizes, stream)?;
+                    runtime.memcpy_batch_async(CopyKind::HostToDevice, &dsts, &srcs, &sizes, stream, &mut 0)?;
                 }
                 library.cuda_stream_synchronize(stream)?;
             }
@@ -155,7 +155,7 @@ fn gpu_long_host_to_device_lists_arrive_whole() -> Result<()> {
                 let dsts: Vec<*mut c_void> = list.iter().map(|e| host.ptr.wrapping_byte_add(e.host)).collect();
                 let srcs: Vec<*const c_void> = list.iter().map(|e| arena.ptr.wrapping_byte_add(e.dev).cast_const()).collect();
                 let sizes: Vec<usize> = list.iter().map(|e| e.len).collect();
-                runtime.memcpy_batch_async(CopyKind::DeviceToHost, &dsts, &srcs, &sizes, stream)?;
+                runtime.memcpy_batch_async(CopyKind::DeviceToHost, &dsts, &srcs, &sizes, stream, &mut 0)?;
                 library.cuda_stream_synchronize(stream)?;
             }
             let mut expected = vec![FILLER; host_bytes];

@@ -86,36 +86,20 @@ pub enum CopyKind {
     DeviceToDevice = 3,
 }
 
-/// Consecutive copies of a list issued as one: `first` is the index of the run's first copy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CopyRun {
-    pub first: usize,
-    pub bytes: usize,
-}
-
-/// The list as runs, in order: copy `i + 1` joins the run of copy `i` where `continues(i)`
-/// says that it starts where `i` ends on both sides, in the same source and destination.
-pub fn merged_runs(sizes: &[usize], continues: impl Fn(usize) -> bool) -> Vec<CopyRun> {
-    let mut runs: Vec<CopyRun> = Vec::new();
-    for (index, &bytes) in sizes.iter().enumerate() {
-        match runs.last_mut() {
-            Some(run) if continues(index - 1) => run.bytes += bytes,
-            _ => runs.push(CopyRun { first: index, bytes }),
-        }
-    }
-    runs
-}
-
 /// One copy list on one stream: the batch call, or for a host-to-device list of more than
-/// [`HOST_TO_DEVICE_BATCH_MAX_COPIES`] copies one `single` call per merged run, in list order.
-/// The first failing call ends the list: runs before it stay queued (the caller drains its
-/// stream, as after any failed submission), runs after it are not issued.
-pub fn submit_copy_list<E>(kind: CopyKind, sizes: &[usize], continues: impl Fn(usize) -> bool,
-    batch: impl FnOnce() -> Result<(), E>, mut single: impl FnMut(CopyRun) -> Result<(), E>) -> Result<(), E> {
-    if kind != CopyKind::HostToDevice || sizes.len() <= HOST_TO_DEVICE_BATCH_MAX_COPIES {
-        return batch();
+/// [`HOST_TO_DEVICE_BATCH_MAX_COPIES`] copies one `single` call per entry, in list order.
+/// Entries are never joined: two views that touch may belong to different allocations.
+/// The first failing call ends the list: copies before it stay queued (the caller drains its
+/// stream, as after any failed submission), copies after it are not issued.
+/// `queued` grows by one per call that succeeded, also when a later one fails.
+pub fn submit_copy_list<E>(kind: CopyKind, count: usize, queued: &mut u64, batch: impl FnOnce() -> Result<(), E>,
+    mut single: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
+    if kind != CopyKind::HostToDevice || count <= HOST_TO_DEVICE_BATCH_MAX_COPIES {
+        batch()?;
+        *queued += 1;
+        return Ok(());
     }
-    merged_runs(sizes, continues).into_iter().try_for_each(&mut single)
+    (0..count).try_for_each(|entry| single(entry).map(|()| *queued += 1))
 }
 
 /// `cudaError_t` is a C enum; `cudaGetErrorString` maps it to text.
@@ -261,6 +245,8 @@ impl CudaRuntime {
     /// entry: the entries are raw addresses, so this wrapper cannot tell where one host chunk or
     /// device allocation ends, and the cache has already merged what continues inside one.
     /// A failure may leave earlier entries queued; the caller drains the stream.
+    /// `queued` grows by the number of runtime calls that succeeded: one for a batch, one per
+    /// entry otherwise, also when a later entry fails.
     ///
     /// # Safety
     /// The pointers must name valid memory of at least `sizes[i]` bytes on the stream's
@@ -273,6 +259,7 @@ impl CudaRuntime {
         srcs: &[*const c_void],
         sizes: &[usize],
         stream: *mut c_void,
+        queued: &mut u64,
     ) -> Result<()> {
         let count = dsts.len();
         ensure!(
@@ -286,14 +273,14 @@ impl CudaRuntime {
             !stream.is_null(),
             "cudaMemcpyBatchAsync needs a created stream"
         );
-        submit_copy_list(kind, sizes, |_| false,
+        submit_copy_list(kind, count, queued,
             || unsafe { self.batch_call(dsts, srcs, sizes, stream) },
-            |run| {
-                // SAFETY: the caller's contract for entry `run.first`, on its created stream.
-                let status = unsafe { (self.memcpy_async)(dsts[run.first], srcs[run.first], run.bytes, kind as c_int, stream) };
+            |entry| {
+                // SAFETY: the caller's contract for this entry, on its created stream.
+                let status = unsafe { (self.memcpy_async)(dsts[entry], srcs[entry], sizes[entry], kind as c_int, stream) };
                 if status != 0 {
                     bail!("cudaMemcpyAsync (entry {} of {} in place of cudaMemcpyBatchAsync) failed with status {}: {}",
-                        run.first, count, status, self.error_string(status));
+                        entry, count, status, self.error_string(status));
                 }
                 Ok(())
             })
@@ -447,71 +434,58 @@ mod tests {
     #[derive(Default)]
     struct Recorded {
         batches: Vec<usize>,
-        singles: Vec<CopyRun>,
+        singles: Vec<usize>,
     }
 
-    fn submit(kind: CopyKind, sizes: &[usize], continues: impl Fn(usize) -> bool, fail_at: Option<usize>)
-        -> (Recorded, std::result::Result<(), usize>) {
+    fn submit(kind: CopyKind, count: usize, fail_at: Option<usize>) -> (Recorded, std::result::Result<(), usize>) {
         let calls = std::cell::RefCell::new(Recorded::default());
-        let result = submit_copy_list(kind, sizes, continues,
-            || { calls.borrow_mut().batches.push(sizes.len()); Ok(()) },
-            |run| {
-                if fail_at == Some(calls.borrow().singles.len()) { return Err(run.first); }
-                calls.borrow_mut().singles.push(run);
+        let mut queued = 7;
+        let result = submit_copy_list(kind, count, &mut queued,
+            || { calls.borrow_mut().batches.push(count); Ok(()) },
+            |entry| {
+                if fail_at == Some(entry) { return Err(entry); }
+                calls.borrow_mut().singles.push(entry);
                 Ok(())
             });
-        (calls.into_inner(), result)
+        let calls = calls.into_inner();
+        // The count the caller reports as submissions: every call that succeeded, no other.
+        assert_eq!(queued - 7, (calls.batches.len() + calls.singles.len()) as u64);
+        (calls, result)
     }
 
     #[test]
     fn host_to_device_lists_leave_the_batch_call_above_the_limit() {
-        for count in [1, 2, HOST_TO_DEVICE_BATCH_MAX_COPIES] {
-            let (calls, result) = submit(CopyKind::HostToDevice, &vec![8; count], |_| true, None);
+        for count in [0, 1, 2, HOST_TO_DEVICE_BATCH_MAX_COPIES] {
+            let (calls, result) = submit(CopyKind::HostToDevice, count, None);
             assert_eq!((result, calls.batches, calls.singles.len()), (Ok(()), vec![count], 0), "{count} copies");
         }
-        let count = HOST_TO_DEVICE_BATCH_MAX_COPIES + 1;
-        let (calls, result) = submit(CopyKind::HostToDevice, &vec![8; count], |_| false, None);
-        assert_eq!(result, Ok(()));
-        assert!(calls.batches.is_empty());
-        // One copy per entry, in list order, each with its own length.
-        assert_eq!(calls.singles, (0..count).map(|first| CopyRun { first, bytes: 8 }).collect::<Vec<_>>());
+        for count in [HOST_TO_DEVICE_BATCH_MAX_COPIES + 1, 60_000] {
+            let (calls, result) = submit(CopyKind::HostToDevice, count, None);
+            assert_eq!(result, Ok(()));
+            assert!(calls.batches.is_empty());
+            // One copy per entry, in list order.
+            assert!(calls.singles.iter().copied().eq(0..count), "{count} copies");
+        }
     }
 
     #[test]
     fn other_directions_keep_the_batch_call_at_every_count() {
         for kind in [CopyKind::DeviceToHost, CopyKind::DeviceToDevice] {
-            let (calls, result) = submit(kind, &vec![8; 60_000], |_| true, None);
+            let (calls, result) = submit(kind, 60_000, None);
             assert_eq!((result, calls.batches, calls.singles.len()), (Ok(()), vec![60_000], 0), "{kind:?}");
         }
     }
 
     #[test]
-    fn neighbours_merge_only_where_the_caller_says_they_continue() {
-        // 20 copies of different lengths; 3 -> 4 and 4 -> 5 continue, and so does 18 -> 19.
-        let sizes: Vec<usize> = (1..=20).collect();
-        let (calls, result) = submit(CopyKind::HostToDevice, &sizes, |i| matches!(i, 3 | 4 | 18), None);
-        assert_eq!(result, Ok(()));
-        let mut expected: Vec<CopyRun> = (0..3).map(|first| CopyRun { first, bytes: first + 1 }).collect();
-        expected.push(CopyRun { first: 3, bytes: 4 + 5 + 6 });
-        expected.extend((6..18).map(|first| CopyRun { first, bytes: first + 1 }));
-        expected.push(CopyRun { first: 18, bytes: 19 + 20 });
-        assert_eq!(calls.singles, expected);
-        assert_eq!(calls.singles.iter().map(|run| run.bytes).sum::<usize>(), sizes.iter().sum::<usize>());
-        // A list that continues throughout is one copy; an empty list is no call at all above
-        // the limit and one (empty) batch below it, as before.
-        assert_eq!(merged_runs(&[4; 40], |_| true), vec![CopyRun { first: 0, bytes: 160 }]);
-        assert!(merged_runs(&[], |_| true).is_empty());
-    }
-
-    #[test]
     fn a_failing_copy_ends_the_list_and_keeps_what_was_queued() {
-        let sizes = vec![8; 40];
-        let (calls, result) = submit(CopyKind::HostToDevice, &sizes, |_| false, Some(25));
+        let (calls, result) = submit(CopyKind::HostToDevice, 40, Some(25));
         // The 26th copy failed: 25 are queued for the caller's drain, none after it was issued.
         assert_eq!(result, Err(25));
-        assert_eq!(calls.singles.len(), 25);
-        assert_eq!(calls.singles.last(), Some(&CopyRun { first: 24, bytes: 8 }));
+        assert!(calls.singles.iter().copied().eq(0..25));
         assert!(calls.batches.is_empty());
+        let mut queued = 0;
+        let failed: std::result::Result<(), ()> = submit_copy_list(CopyKind::DeviceToHost, 40, &mut queued, || Err(()), |_| Ok(()));
+        assert_eq!((failed, queued), (Err(()), 0), "a failed batch call queued nothing");
     }
 
     #[test]
