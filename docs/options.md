@@ -2108,6 +2108,10 @@ FITQ 2.0 INT8 programs use one activation scale per row and 128 columns. In `fit
 | `int8` | INT8, or the launch is refused. `cuteafd plan`, and so `./run.sh --dry-run`, refuses it for every family and checkpoint without INT8 prefill, with or without Sparks, and for an RTX expert package without the programs. The server refuses the same before it loads any weight. The message names the model. It never falls back to 16 bits. |
 | `exact` | 16 bits, with one exception: beside INT8 decode, routed experts can still run INT8 in short prefill steps ([how a step picks its program](#fitq-int8-decode)). |
 
+Hy4-flash split-K decode programs cover at most 128 rows. Larger `DECODE_ROWS` values are refused for every
+`EXL3_PREFILL` mode. At `DECODE_ROWS=128`, FITQ 2.0 experts still use INT8 under `auto` for prefill steps above
+128 rows when the programs are installed.
+
 To set the dense core and the routed experts apart, give `part:mode` items separated by commas, such as
 `EXL3_PREFILL=core:int8,rtx:exact`. The parts are `core`, `rtx` and `sparks`, and the modes are `auto`, `int8` and
 `exact`. A part not named is `auto`. `rtx` and `sparks` set the one mode of the routed experts, so giving them different

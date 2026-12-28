@@ -211,14 +211,17 @@ fn each_launch_runs_the_programs_of_its_package() -> Result<()> {
             assert_eq!([1, 80, 128, 256].map(|rows| bank.programs.slot_kernel(rows)),
                 [decode, decode, SlotKernel::A16Decode, SlotKernel::A8Prefill]);
         }
-        // Prefill in decode batches of over 128 rows would run decode in INT8.
-        let wide = RoutedRequest { decode_rows: 129, sparks: 2, ..launch(&programs) };
-        for request in [wide, RoutedRequest { rows: 128, sparks: 2, ..launch(&programs) }] {
-            let bank = RoutedBank::open(&package.view, &package.catalog, &request)?;
-            assert_eq!((bank.programs.prefill, bank.spark_prefill, bank.missing_card_a8),
-                (Policy::Exact, Policy::Exact, None));
+        let wide = RoutedRequest { decode_rows: 128, sparks: 2, ..launch(&programs) };
+        let bank = RoutedBank::open(&package.view, &package.catalog, &wide)?;
+        assert_eq!((bank.programs.prefill, bank.spark_prefill), (Policy::Int8, Policy::Int8));
+        // With no prefill capacity above m128, neither rank needs INT8 prefill programs.
+        let short = RoutedBank::open(&package.view, &package.catalog, &RoutedRequest { rows: 128, ..wide })?;
+        assert_eq!((short.programs.prefill, short.spark_prefill, short.missing_card_a8),
+            (Policy::Exact, Policy::Exact, None));
+        for prefill in [Request::Auto, Request::Int8, Request::Exact] {
+            let error = refusal(package, RoutedRequest { prefill, decode_rows: 129, ..wide });
+            assert!(error.contains("DECODE_ROWS=129") && error.contains("split-K") && error.contains("128"), "{error}");
         }
-        assert!(refusal(package, RoutedRequest { prefill: Request::Int8, ..wide }).contains("DECODE_ROWS"));
     }
     Ok(())
 }
@@ -254,8 +257,7 @@ fn experts_decode_in_int8_where_the_installed_programs_have_their_codes() -> Res
         }
         for (sparks, decode_rows) in [(0, 129), (2, 129)] {
             let error = refusal(package, RoutedRequest { sparks, decode_rows, ..int8(&programs) });
-            assert!(error.contains(&format!("DECODE_ROWS is {decode_rows}")) && error.contains("stops at 128 rows")
-                && error.contains("EXL3_DECODE=exact"), "{error}");
+            assert!(error.contains("DECODE_ROWS=129") && error.contains("split-K") && error.contains("128"), "{error}");
         }
         // A build whose class H packages hold class H's own program: as before #1193.
         let layouts = dir.path().join("exl3").join(package_name(routed));
