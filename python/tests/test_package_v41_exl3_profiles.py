@@ -247,7 +247,7 @@ class PackageProfileTests(unittest.TestCase):
             if 'codebook' in options:
                 self.assertEqual(options['codebook'], 'mul1')
                 meta['codebook'] = options['codebook']
-            if (qualify_mul1_a8 or (geometry, role, codebook) == ('glmf', 'coordinator', 'mul1')) and capacity > 128:
+            if (qualify_mul1_a8 or geometry in ('glmf', 'qwen4moe') and (role, codebook) == ('coordinator', 'mul1')) and capacity > 128:
                 rows, hidden = capacity * topk, options['hidden']
                 route_rows = dict(allocation='rotation_gate', shape=[rows, hidden], bytes=rows * hidden * 2,
                                   dtype='torch.float16', zero_on_create=False)
@@ -2143,7 +2143,7 @@ class PackageProfileTests(unittest.TestCase):
                     package.check_codebook(geometry, 'fitq', bits, 'coordinator')
         self.assertEqual([package.even_world('qwen4moe', world) for world in range(1, 5)], [True, True, False, True])
 
-    def test_qwen4moe_coordinator_packages_keep_bf16_input(self):
+    def test_qwen4moe_coordinator_packages_keep_bf16_input_and_a8_siblings(self):
         capacities = (1, 80, 128, 256, 1024, 4096)
         prefill = (256, 1024, 4096)
         for codebook, bits in (('mcg', (4, 5)), ('mul1', (4, 5))):
@@ -2166,7 +2166,11 @@ class PackageProfileTests(unittest.TestCase):
                 self.assertFalse(any('input_format' in json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
                                      for v in manifest['variants']))
                 self.assertEqual({c.args[3] for c in calls if c.kwargs.get('warp_specialized')}, set(prefill))
-                self.assertFalse(any(v.get('activations') == 'a8' for v in manifest['variants']))
+                a8 = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
+                expected = ({f'{p}/m{c}-a8' for p in ('rtx-tp1', 'rtx-tp2') for c in prefill}
+                            if codebook == 'mul1' else set())
+                self.assertEqual(a8, expected)
+                self.assertFalse(any(c.kwargs.get('broadcast_suh') for c in calls))
                 self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
 
     def test_qwen4moe_k23_coordinator_packages_take_ws_prefill(self):
@@ -2185,7 +2189,8 @@ class PackageProfileTests(unittest.TestCase):
                                  {c: package.ws_route_block('qwen4moe', 'coordinator', 512, c) if c in prefill
                                   else 8 for c in capacities})
                 a8 = {v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'}
-                self.assertFalse(a8)
+                self.assertEqual(a8, {f'rtx-tp{tp}/m{c}-a8' for tp in (1, 2) for c in prefill}
+                                 if codebook == 'mul1' else set())
                 self.assertFalse(any(c.kwargs.get(key) for c in calls
                                      for key in ('wire_input', 'compact_weights', 'row_addresses')))
                 self.assertEqual(package.verify(out).get('codebook', 'mcg'), codebook)
@@ -2880,15 +2885,16 @@ class PackageProfileTests(unittest.TestCase):
             (out / 'manifest.json').write_text(json.dumps(manifest))
             package.verify(out)
 
-    def test_glmf_mul1_rtx_ships_fc2_int8_prefill_only(self):
-        with tempfile.TemporaryDirectory() as root:
-            out, manifest, _, _ = self.build_fixture(
-                Path(root), 'coordinator', (3, 4), geometry='glmf', capacities=(1, 128, 256, 1024, 2048, 2752, 4096),
-                codebook='mul1')
-            self.assertNotIn('mul1_a8_qualification', manifest)
-            self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
-                             {f'rtx-tp{tp}/m{c}-a8' for tp in (1, 2) for c in (256, 1024, 2048, 2752, 4096)})
-            package.verify(out)
+    def test_mul1_rtx_ships_fc2_int8_prefill_only(self):
+        for geometry, bits in [('glmf', (3, 4)), ('qwen4moe', (2, 3)), ('qwen4moe', (4, 5))]:
+            with self.subTest(geometry=geometry, bits=bits), tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(
+                    Path(root), 'coordinator', bits, geometry=geometry, capacities=(1, 128, 256, 1024, 2048, 2752, 4096),
+                    codebook='mul1')
+                self.assertNotIn('mul1_a8_qualification', manifest)
+                self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
+                                 {f'rtx-tp{tp}/m{c}-a8' for tp in (1, 2) for c in (256, 1024, 2048, 2752, 4096)})
+                package.verify(out)
 
     def test_routed_mul1_int8_sibling_scope(self):
         # The drafter prefills more than 128 rows at a time and must stay exact (#898).
@@ -2906,7 +2912,7 @@ class PackageProfileTests(unittest.TestCase):
             self.assertFalse(package.mul1_a8_export(*case, role='coordinator'), case)
         tiers = [(low, high) for low in (package.MUL1_K2P5, 2, 3, 4, 5, 6) for high in (3, 4, 5, 6)]
         widths = {spec[1] // ranks for spec in package.GEOMETRIES.values() for ranks in range(1, 9)} | {384, 768, 1152, 2304}
-        for role, expected in [('coordinator', {'v41', 'glmf'}), ('spark', {'v41'})]:
+        for role, expected in [('coordinator', {'v41', 'glmf', 'qwen4moe'}), ('spark', {'v41'})]:
             self.assertEqual({geometry for geometry in package.GEOMETRIES for bits in tiers for width in widths
                               if package.mul1_a8_export(geometry, 'mul1', bits, False, width, 4096, role=role)}, expected)
 

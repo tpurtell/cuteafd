@@ -390,7 +390,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         native_a8 = mul1_a8_export(
             manifest['geometry'], package_codebook, meta['bits'], meta.get('descriptor_rows', 3) != 3,
             meta['intermediate'], meta['capacity'], role=manifest['role'])
-        if native_a8 and manifest['geometry'] == 'glmf' and not qualify:
+        if native_a8 and manifest['geometry'] in MUL1_RTX_A8_WIDTHS and not qualify:
             check_mul1_fc2(meta, directory)
         mul1_a8 = a8 and meta.get('codebook') == 'mul1'
         if (meta.get('a8_form') is not None) != mul1_a8 or (mul1_a8 and (
@@ -1446,11 +1446,14 @@ def check_mul1_fc2(meta: dict, directory: str) -> None:
         raise ValueError(f'EXL3 MUL1 A8 requires a separate FC2 sum: {directory}')
 
 
+MUL1_RTX_A8_WIDTHS = {'glmf': (1024, 2048), 'qwen4moe': (256, 512)}
+
+
 def mul1_a8_export(geometry: str, codebook: str, bits, compact: bool, width: int, capacity: int, *, role: str) -> bool:
-    """Native routed INT8 prefill siblings. GLM Flash is opt-in on RTX only (#912)."""
-    if geometry == 'glmf':
-        return (role == 'coordinator' and codebook == 'mul1' and tuple(bits) == (3, 4)
-                and not compact and width in (1024, 2048) and capacity > 128)
+    """Native routed INT8 prefill siblings. GLM Flash and Qwen4 MoE are opt-in on RTX only (#912)."""
+    if geometry in MUL1_RTX_A8_WIDTHS:
+        return (role == 'coordinator' and codebook == 'mul1' and tuple(bits) in MUL1_A8_NATIVE_PAIRS[geometry]
+                and not compact and width in MUL1_RTX_A8_WIDTHS[geometry] and capacity > 128)
     return (geometry in MUL1_K2P5_GEOMETRIES and mul1_k2p5(codebook, bits) and not compact
             and width in MUL1_K2P5_WS_WIDTHS and capacity > 128)
 

@@ -2693,8 +2693,9 @@ def test_export_exl3_requires_the_fitq_pin_and_a_known_codebook(tmp_path):
         )
 
 
-def test_glmf_mul1_placement_exports_match_the_package_build(monkeypatch, tmp_path):
-    extra, package = _placement_extra("exl3/exl3-glmf-k34-mul1"), _fitq_package()
+@pytest.mark.parametrize("profile", ["glmf-k34", "qwen4moe-k45"])
+def test_mul1_placement_exports_match_the_package_build(monkeypatch, tmp_path, profile):
+    extra, package = _placement_extra(f"exl3/exl3-{profile}-mul1"), _fitq_package()
     recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 0))
     assert sorted(call for _, call in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
     assert {name for name, _ in recorded if name.endswith("-a8")} == {

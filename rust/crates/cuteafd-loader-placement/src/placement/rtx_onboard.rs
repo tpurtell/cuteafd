@@ -183,11 +183,13 @@ pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option
     use crate::plan::fitq_prefill::{Request, AUTO_INT8};
     let codebook = catalog.exl3().context("EXL3 onboarding needs EXL3 expert headers")?.codebook();
     let routed = request.routed();
-    // GLM Flash ships native MUL1 FC2 rows for explicit INT8 trials. DeepSeek's
-    // fidelity result does not qualify this family for automatic selection.
-    if routed == Request::Auto && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
-        && catalog.routed_experts().geometry()?.same_shape(&cuteafd_core::ExpertGeometry::GLM5_FLASH) {
-        return Ok(crate::plan::fitq_prefill::Policy::Exact);
+    // Native MUL1 FC2 rows remain opt-in until each family passes qualification.
+    if routed == Request::Auto && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 {
+        use cuteafd_core::ExpertGeometry;
+        let geometry = catalog.routed_experts().geometry()?;
+        if geometry.same_shape(&ExpertGeometry::GLM5_FLASH) || geometry.same_shape(&ExpertGeometry::QWEN4_MOE) {
+            return Ok(crate::plan::fitq_prefill::Policy::Exact);
+        }
     }
     let ships_a8 = (routed == Request::Int8 || routed == Request::Auto && AUTO_INT8.contains(&codebook))
         && package_ships_a8(&exl3_rank_package(catalog, manifest, tp)?)?;
