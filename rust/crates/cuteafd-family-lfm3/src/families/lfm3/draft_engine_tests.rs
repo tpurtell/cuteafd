@@ -16,8 +16,22 @@ struct Cli {
     prefix: PrefixArgs,
 }
 
+/// Every ring format `DRAFT_KV_CACHE` can name: the plan charges the format that is set and the engine allocates it,
+/// ring by ring, and the formats differ in bytes, so one cannot stand in for another.
 #[test]
 fn the_engine_keeps_the_drafter_the_plan_admitted_owner_by_owner() -> Result<()> {
+    use cuteafd_core::WindowedPlaneKvLayout as Ring;
+    let rings = [Ring::Fp8, Ring::Bf16, Ring::I8].map(|format| Ok((format, planned_and_kept(format)?)))
+        .into_iter().collect::<Result<Vec<_>>>()?;
+    let bytes = |format: Ring| rings.iter().find(|(ring, _)| *ring == format).unwrap().1;
+    assert!(bytes(Ring::Fp8) != bytes(Ring::Bf16) && bytes(Ring::I8) != bytes(Ring::Bf16)
+        && bytes(Ring::I8) != bytes(Ring::Fp8), "{rings:?}");
+    Ok(())
+}
+
+/// Admission, engine, drafter and reconciliation with the drafter's rings stored as `kv_cache`; the bytes of its ten
+/// rings, which are the same in the plan and on the card.
+fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.extent_only(&library)?;
@@ -40,7 +54,7 @@ fn the_engine_keeps_the_drafter_the_plan_admitted_owner_by_owner() -> Result<()>
     let cfg = Config::parse(&checkpoint)?;
     let formats = KvFormats::default();
     let drafter = Drafter::open_at(&cfg, &target, &DraftRequest { snapshot: &snapshot, ranks: 1, context_slots: 4,
-        sequences: 4, fp8: None, kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8.into(), sms: library.sm_count()? })?;
+        sequences: 4, fp8: None, kv_cache, sms: library.sm_count()? })?;
     let mut prefix = Cli::try_parse_from(["lfm3", "--host-cache-bytes", "0", "--prefix-cache-entries", "4"])?.prefix;
     prefix.resolve_entries(4);
     let graphs = [placement::graph_reserve::disabled(0)];
@@ -96,5 +110,12 @@ fn the_engine_keeps_the_drafter_the_plan_admitted_owner_by_owner() -> Result<()>
         .contains("conv-replay"));
     assert!(drift(&|plan| { let mut extra = plan.iter().find(|owner| owner.id == ring).unwrap().clone();
         extra.id = "lfm3.draft.layer.9.k_ring".into(); plan.push(extra); }).contains("layer.9.k_ring"), "admitted and not kept");
-    Ok(())
+    let ring_bytes = |owners: &mut dyn Iterator<Item = &p::Allocation>| owners
+        .filter(|owner| owner.view.is_none() && owner.id.starts_with("lfm3.draft.layer.") && owner.id.ends_with("_ring"))
+        .map(|owner| owner.bytes).collect::<Vec<_>>();
+    let (in_plan, on_card) = (ring_bytes(&mut planned.iter()), ring_bytes(&mut kept.iter().copied()));
+    assert_eq!(in_plan.len(), 10, "K and V rings of five layers");
+    assert_eq!(in_plan.iter().sum::<u64>(), on_card.iter().sum::<u64>());
+    assert_eq!(on_card.len(), 10);
+    Ok(in_plan.iter().sum())
 }

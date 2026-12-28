@@ -75,7 +75,8 @@ family_kv_caches() {
     ling3) echo 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8' ;;
     # The drafter's rings are windowed MLA records (no i4).
     ling33) printf '%s\n' 'MLA_KV_CACHE fp8 bf16 i8 i8:i8 i4 i4:i8 i4m i4m:i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
-    lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' ;;
+    # The rings of the DFlash2 drafter are windowed planes (no i4).
+    lfm3) printf '%s\n' 'GQA_KV_CACHE fp8 bf16 i8 i8:i4 i4 i4m i8:i4m' 'SWA_KV_CACHE fp8 bf16 i8' 'DRAFT_KV_CACHE fp8 bf16 i8' ;;
     nemochonk) printf '%s\n' 'GQA_KV_CACHE fp8 bf16' 'DRAFT_KV_CACHE bf16 fp8' ;;
   esac
 }

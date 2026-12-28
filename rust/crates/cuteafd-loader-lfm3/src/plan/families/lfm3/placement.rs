@@ -92,11 +92,11 @@ pub(super) fn layout(
         drafter: opts.lfm3_drafter_snapshot.is_some(),
     };
     // Two cards are refused here by reason: the drafter reads the whole tied table on its own card. Its rings are
-    // FP8, as `serve-lfm3` keeps them; `DRAFT_KV_CACHE` does not apply to LFM3.
+    // stored as `DRAFT_KV_CACHE` names them and as FP8 when it names nothing, which is `serve-lfm3`'s default too.
     let drafter = opts.lfm3_drafter_snapshot.as_deref().map(|snapshot| {
         crate::families::lfm3::draft::Drafter::open_at(&model.config, &input.checkpoint().snapshot,
             &crate::families::lfm3::draft::DraftRequest { snapshot, ranks, context_slots: slots, sequences: slots,
-                fp8: opts.lfm3_draft_fp8, kv_cache: cuteafd_core::GqaPlaneKvLayout::Fp8.into(), sms: opts.coordinator_sms(0) as usize })
+                fp8: opts.lfm3_draft_fp8, kv_cache: opts.windowed_draft_kv.unwrap_or(cuteafd_core::WindowedPlaneKvLayout::Fp8), sms: opts.coordinator_sms(0) as usize })
     }).transpose()?;
     let graph_selection = lfm3_graphs::select(&launch, &input.checkpoint().snapshot, &manifest)?;
     let geometry = model

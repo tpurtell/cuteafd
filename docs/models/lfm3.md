@@ -93,7 +93,9 @@ run is judged (#1531); no speed or acceptance figure is published yet.
 - **Prefix cache.** Marks hold no drafter state. After a prefix hit the drafter starts cold at
   the restored frontier and warms up over the following tokens.
 - **Not there.** No token tree, no longer blocks, no drafter on the in-process LFM3 sidecar
-  (`SIDECAR_LFM3`), `DRAFT_KV_CACHE` does not apply (the rings are FP8).
+  (`SIDECAR_LFM3`).
+- **Drafter rings.** `DRAFT_KV_CACHE` stores them as `fp8` (the default), `bf16` or `i8`; the plan
+  charges the format that is set.
 
 Target-only decode on RTX PRO 6000 measures 536.34 / 3,676.88 / 7,428.45 tok/s (1× RTX TP1) and
 672.65 / 4,179.06 / 7,631.67 tok/s (2× RTX TP2 heads) at C1 / C8 / C16 (separate qualification

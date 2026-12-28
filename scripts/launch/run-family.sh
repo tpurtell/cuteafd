@@ -3177,6 +3177,9 @@ release_reject_kv_kinds "$family" "$checkpoint_family"
 [[ "$family" != qwen4_moe ]] || release_kv_cache qwen4_draft_kv DRAFT_KV_CACHE
 # The rings of Ling-3.3's drafter: checked with or without one, sent to the plan and the server only with one.
 [[ "$family" != ling33 ]] || release_kv_cache ling_draft_kv DRAFT_KV_CACHE
+# The rings of LFM3's drafter: checked with or without one; a value that is set goes to the plan and the server
+# with one. Unset, neither is told anything and both keep FP8.
+[[ "$family" != lfm3 ]] || release_kv_cache lfm3_draft_kv DRAFT_KV_CACHE
 # Refuse retired GLM/ML4 keys before handling their values or staging anything.
 if [[ "$family" == glm5 ]]; then
   for key in CHAT_TEMPLATE_FROM EXPERT_INPUT RTX_EXPERT_PEER PREFILL_BATCH_TOKENS; do
@@ -4562,6 +4565,7 @@ if [[ $serve != serve-dsv4 ]]; then
         off) family_args+=(--draft-fp8 false) ;;
         *) release_die "LFM3 SPECULATOR_FP8 must be auto, on or off" ;;
       esac
+      [[ -z "$(get DRAFT_KV_CACHE)" ]] || family_args+=(--draft-kv-cache "$lfm3_draft_kv")
     elif [[ "$(get SPECULATOR_FP8 on)" == off ]]; then
       family_args+=(--draft-fp8 false)
     fi
@@ -4612,6 +4616,9 @@ if [[ "$family" == muse_glimmer ]]; then
 fi
 if [[ "$family" == lfm3 ]]; then
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "LFM3 supports one decode lane"
+  if [[ "$speculator" != dflash2 && -n "$(get DRAFT_KV_CACHE)" ]]; then
+    echo "note: DRAFT_KV_CACHE=$lfm3_draft_kv is ignored with SPECULATOR=off" >&2
+  fi
 fi
 if [[ "$family" == ling3 || "$family" == ling33 ]]; then
   [[ "$attention_placement" != layers || "$head_split" == 1 ]] ||
@@ -4931,6 +4938,7 @@ audio_encoder_hash=""
   fi
   if [[ "$family:$speculator" == muse_spark:dflash2 || "$family:$speculator" == muse_glimmer:dflash2 || "$family:$speculator" == inkling2_mini:dflash2 || "$family:$speculator" == lfm3:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")
+    [[ "$family" != lfm3 || -z "$(get DRAFT_KV_CACHE)" ]] || plan_draft_args+=(--draft-kv-cache "$lfm3_draft_kv")
   fi
   if [[ "$family:$speculator" == qwen4_moe:dflash2 ]]; then
     plan_draft_args+=(--drafter-snapshot "$draft_snapshot")

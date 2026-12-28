@@ -1086,7 +1086,8 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen4_moe" | "qwen3_5" | "minimax_m3" | "nemochonk" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "step5" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "muse_spark" | "muse_glimmer" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
@@ -1376,6 +1377,9 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 resolve_draft_kv_config(args, family, cfg)?;
             }
         }
+        // The rings of LFM3's DFlash2 drafter: `fp8` unless named, `bf16` or `i8` (a windowed ring has no `i4`).
+        "lfm3" => args.kv.windowed_draft = draft_choice.map(str::parse).transpose()
+            .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?,
         "muse_spark" | "muse_glimmer" | "glm54" => {
             args.kv.windowed_draft = draft_choice.map(str::parse).transpose()?;
             if args.kv.windowed_draft != Some(cuteafd_core::WindowedPlaneKvLayout::I8) {
@@ -5289,6 +5293,34 @@ mod tests {
         let coordinator = plan("dflash2", 1, None, &files("coordinator")).unwrap_err();
         assert!(coordinator.contains("LFM3-1.7B-DFlash2"), "{coordinator}");
         plan("dflash2", 1, Some(&drafter), &files("coordinator")).unwrap();
+        // DRAFT_KV_CACHE is the user's: every ring format of a windowed drafter is planned, and one it has not is
+        // refused with the formats it has.
+        for format in ["fp8", "bf16", "i8"] {
+            plan("dflash2", 1, Some(&drafter), &|request| request.requested_draft_kv = Some(format.parse().unwrap()))
+                .unwrap_or_else(|error| panic!("{format}: {error}"));
+        }
+        let i4 = plan("dflash2", 1, Some(&drafter), &|request| request.requested_draft_kv = Some("i4".parse().unwrap()))
+            .unwrap_err();
+        assert!(i4.contains("DRAFT_KV_CACHE") && i4.contains("bf16, fp8, i8"), "{i4}");
+    }
+
+    /// What the plan command hands the LFM3 layout for the drafter's rings: nothing unless `DRAFT_KV_CACHE` or
+    /// `--draft-kv-cache` names a format, so the default stays FP8 at the one place that reads it.
+    #[test]
+    fn lfm3_draft_kv_cache_reaches_the_layout_only_when_named() {
+        use cuteafd_core::WindowedPlaneKvLayout as Ring;
+        assert_eq!(resolved_kv("lfm3", &[]).unwrap().windowed_draft, None);
+        for (value, ring) in [("fp8", Ring::Fp8), ("bf16", Ring::Bf16), ("i8", Ring::I8)] {
+            assert_eq!(resolved_kv("lfm3", &[("DRAFT_KV_CACHE", value)]).unwrap().windowed_draft, Some(ring));
+            let mut request = args(std::path::Path::new("/model"), 0, false);
+            request.requested_draft_kv = Some(value.parse().unwrap());
+            resolve_family_config(&mut request, "lfm3", &Default::default()).unwrap();
+            assert_eq!(options(&request).unwrap().layout.unwrap().windowed_draft_kv, Some(ring));
+        }
+        let mut unnamed = args(std::path::Path::new("/model"), 0, false);
+        resolve_family_config(&mut unnamed, "lfm3", &Default::default()).unwrap();
+        assert_eq!(options(&unnamed).unwrap().layout.unwrap().windowed_draft_kv, None);
+        assert!(format!("{:#}", resolved_kv("lfm3", &[("DRAFT_KV_CACHE", "i4m")]).unwrap_err()).contains("bf16, fp8, i8"));
     }
 
     /// run-family.sh's early record check: the settings-only plan, --speculator off, the
