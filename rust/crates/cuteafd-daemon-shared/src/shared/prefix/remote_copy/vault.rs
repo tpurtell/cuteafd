@@ -384,12 +384,14 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         &mut self,
         nic: &str,
         port: u32,
+        probed_port: u32,
         probes: &[GpuLandingProbe],
     ) {
-        self.owner_landing_verified = self
-            .ranks
-            .iter()
-            .all(|r| r.engine.backend().rdma_port() == Some((nic, port)))
+        self.owner_landing_verified = port == probed_port
+            && self
+                .ranks
+                .iter()
+                .all(|r| r.engine.backend().rdma_port() == Some((nic, port)))
             && self.read_device_ids.iter().all(|&gpu| {
                 probes.iter().any(|p| {
                     p.cuda_device == gpu && p.rdma_device == nic && p.usable() && p.dma_buf
@@ -608,7 +610,7 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
         bank: u32,
         offset: u64,
         range: DeviceRange,
-        producer: Option<i32>,
+        owner: &mut Option<i32>,
     ) -> Result<()> {
         let layout = self.pool.layout;
         let (rank, local) = layout.bank_location(slot, bank)?;
@@ -654,8 +656,8 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
         for &(reg_idx, piece, buf) in self.routed.iter() {
             let reg = self.device_regions[reg_idx];
             ensure!(
-                producer.is_none_or(|gpu| gpu == buf.device_id),
-                "producer GPU differs from source"
+                *owner.get_or_insert(buf.device_id) == buf.device_id,
+                "vault request crosses GPU ownership"
             );
             let local = (buf.ptr as u64)
                 .checked_sub(reg.buffer.ptr as u64)
@@ -718,7 +720,7 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
                 u32::try_from(bank)?,
                 0,
                 range,
-                Some(event.device.id),
+                &mut Some(event.device.id),
             )?;
         }
         self.batch.producers.push(Rc::clone(event));
@@ -738,13 +740,20 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
             "record destination length mismatch"
         );
         self.blocks.clear();
+        let mut owner = None;
         let mut addr = req.dst.addr;
         for &row in req.rows {
             let range = DeviceRange {
                 addr,
                 bytes: usize::try_from(page.record_bytes)?,
             };
-            self.copy(req.slot, req.bank, layout.record_offset(row)?, range, None)?;
+            self.copy(
+                req.slot,
+                req.bank,
+                layout.record_offset(row)?,
+                range,
+                &mut owner,
+            )?;
             addr = addr
                 .checked_add(page.record_bytes)
                 .context("record destination overflow")?;
@@ -771,7 +780,7 @@ impl<'a, B: RemoteArenaBackend> Plan<'_, 'a, B> {
                         addr,
                         bytes: bms.header,
                     },
-                    None,
+                    &mut owner,
                 )?;
                 addr = addr
                     .checked_add(bms.header as u64)
@@ -895,7 +904,7 @@ impl<'a, B: RemoteArenaBackend> KvVaultTransport<'_, 'a, B> {
                     p.dst.bytes as u64 == plan.pool.layout.page().page_bytes,
                     "page destination length mismatch"
                 );
-                plan.copy(p.slot, p.bank, 0, p.dst, None)?;
+                plan.copy(p.slot, p.bank, 0, p.dst, &mut None)?;
             }
             Ok(())
         })
@@ -966,6 +975,9 @@ impl Group {
             }
             let mut op = routed.op;
             let bytes = (op.bytes as usize).min(left).min(max_chunk);
+            if bytes == 0 {
+                break;
+            }
             op.bytes = bytes as u32;
             out.push(op);
             left -= bytes;
@@ -1043,10 +1055,6 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
         let budget = Arc::clone(vault_port(&self.ranks)?);
         let mut progress = false;
         for batch in state.tickets.iter_mut().filter(|b| b.pending()) {
-            ensure!(
-                batch.started.elapsed() < state.limits.timeout,
-                "KV vault transfer deadline expired"
-            );
             let mut i = 0;
             while i < batch.inflight.len() {
                 let pending = &batch.inflight[i];
@@ -1058,6 +1066,10 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                     i += 1;
                 }
             }
+            ensure!(
+                !batch.pending() || batch.started.elapsed() < state.limits.timeout,
+                "KV vault transfer deadline expired"
+            );
             if !batch.producers_ready && batch.ready()? {
                 batch.announce(&budget, &self.read_device_ids);
             }
@@ -1074,7 +1086,7 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
             if !batch.producers_ready || batch.groups.is_empty() {
                 continue;
             }
-            let mut first = None;
+            let mut last_posted = None;
             for (n, group) in batch.groups.iter_mut().enumerate() {
                 if batch.inflight.len() == state.limits.ops_per_ticket {
                     break;
@@ -1082,13 +1094,19 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                 let rank = &mut self.ranks[group.rank].engine;
                 let idle = rank.outstanding_read_bytes() == 0;
                 let opcode = if batch.demand.store() {
-                    // The rank engine paces writes independently of RX caps.
-                    group.prepare_chain(
-                        &batch.ops,
-                        &mut state.chain,
+                    // Leave backpressure in the ticket, ahead of the rank SQ.
+                    // A queued prefix save must not accumulate more vault chains.
+                    if rank.pending_ops_len() != 0 {
+                        continue;
+                    }
+                    let available = rank.config().max_inflight_write_bytes.map_or(
                         MAX_SAVE_CHAIN_BYTES,
-                        usize::MAX,
+                        |cap| {
+                            cap.saturating_sub(rank.in_flight_write_bytes())
+                                .min(MAX_SAVE_CHAIN_BYTES)
+                        },
                     );
+                    group.prepare_chain(&batch.ops, &mut state.chain, available, usize::MAX);
                     RemoteArenaOpcode::Write
                 } else {
                     if (outstanding > 0 && self.active_read_dev_slot != Some(group.dev))
@@ -1134,13 +1152,13 @@ impl<B: RemoteArenaBackend> RemoteArenaCopyEngine<'_, B> {
                     active += usize::from(idle);
                 }
                 group.advance(&mut batch.ops, &state.chain)?;
-                first.get_or_insert(n);
+                last_posted = Some(n);
                 if !posted {
                     state.next_ticket = (i + 1) % count;
                     posted = true;
                 }
             }
-            if let Some(n) = first {
+            if let Some(n) = last_posted {
                 batch.groups.rotate_left(n + 1);
                 batch.groups.retain(|g| g.next < g.end);
             }

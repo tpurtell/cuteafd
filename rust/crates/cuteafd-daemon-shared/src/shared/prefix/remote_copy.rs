@@ -699,8 +699,11 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     /// without it. Without this call nothing changes.
     ///
     /// Refused, with nothing attached, if a Spark rank's engine is on another RDMA device or
-    /// port than the budget's.
+    /// port than the budget's, prefix transfers are queued, or vaults already own the attachment.
     pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<()> {
+        ensure!(self.vaults.is_none(), "cannot replace the port budget after vault reservation");
+        ensure!(self.queued_read_ops_len() == 0 && self.queued_writes.is_empty(),
+            "cannot replace the port budget with queued prefix transfers");
         for rank in &self.ranks {
             rank.engine
                 .port_budget_fits(&budget)
@@ -2937,6 +2940,7 @@ pub mod tests {
         assert!(issued < Duration::from_millis(90), "the save waited {issued:?} for the port");
         assert!(!copy.completed(event)?);
         assert_eq!((0..4).map(|r| copy.rank_engine(r).in_flight_wrs()).sum::<usize>(), 0, "nothing posted behind the miss");
+        assert!(copy.attach_port_budget(PortBudget::new(Limits::IDLE)).is_err());
         // The same thread finishes the miss; the next poll posts the save.
         drop((miss, read));
         assert!(!copy.completed(event)?);

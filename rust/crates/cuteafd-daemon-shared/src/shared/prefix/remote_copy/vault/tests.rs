@@ -86,6 +86,7 @@ fn grouped_bms_seal_fetch_and_ticket_retirement() -> Result<()> {
             (BASE, 4096, 0, true),
             (BASE + 4096, 256 << 10, 0, true),
             (DST, 128 << 10, 0, false),
+            (DST + (128 << 10), 65536, 1, false),
         ],
         Vec::new(),
         None,
@@ -137,6 +138,19 @@ fn grouped_bms_seal_fetch_and_ticket_retirement() -> Result<()> {
         seal(&mut engine, vaults[1], &banks, &ready, 7),
         Err(VaultError::Rejected(_))
     ));
+    // The CPU fixture retains an upload on the recorded event until synchronized.
+    let mut landed = [0u8; 1];
+    let dst = CuteafdDeviceBuffer {
+        ptr: landed.as_mut_ptr().cast(),
+        bytes: 1,
+        device_id: 0,
+        flags: 0,
+    };
+    // SAFETY: the fixture copies one byte from static storage to a live destination
+    // owned by this test and synchronized below before its first use.
+    unsafe {
+        library.copy_h2d_async(dst, &[42], stream.raw)?;
+    }
     ready.record(&stream)?;
     let ticket = seal(&mut engine, vaults[1], &banks, &ready, 7)?;
     // No waiter before the producer event is observed. Once ready, a save
@@ -146,7 +160,16 @@ fn grouped_bms_seal_fetch_and_ticket_retirement() -> Result<()> {
             .waiting
             .is_some()
     };
-    assert!(!waiting(&engine));
+    for _ in 0..2 {
+        engine.vault_transport().drive()?;
+        assert!(!waiting(&engine));
+        assert_eq!(engine.rank_engine(2).in_flight_wrs(), 0);
+    }
+    // SAFETY: the recorded fixture event is still held by ready and the live ticket.
+    unsafe {
+        library.cuda_event_synchronize(ready.event.raw)?;
+    }
+    assert_eq!(landed, [42]);
     // Another write in flight keeps the age exception unavailable even
     // if the test thread is descheduled between these drive calls.
     let save = port.try_write(Class::Prefix, 1).unwrap();
@@ -193,6 +216,14 @@ fn grouped_bms_seal_fetch_and_ticket_retirement() -> Result<()> {
         bytes: 3 * 272,
     });
     let mut tx = engine.vault_transport();
+    let other_gpu = Some(DeviceRange {
+        addr: DST + (128 << 10),
+        bytes: 3 * 272,
+    });
+    assert!(matches!(
+        tx.fetch_records(vaults[1], &[fetch(7, other_gpu)]),
+        Err(VaultError::Rejected(_))
+    ));
     assert!(tx.fetch_records(vaults[1], &[fetch(6, hdr)]).is_err());
     assert!(tx.fetch_records(vaults[1], &[fetch(7, None)]).is_err());
     assert!(tx
@@ -422,7 +453,7 @@ fn one_aged_save_credit_covers_a_bounded_chain_and_preserves_the_suffix() -> Res
     use cuteafd_transport::remote_arena::port_budget::TURN_AFTER;
 
     // Three 1.5 MiB banks cross the 4 MiB allowance in the last WR.
-    // Make the rank engine post just one WR per CQ pass.
+    // The first turn posts two whole banks and a partial third.
     const PAGE: usize = 3 << 19;
     let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
     let library = fixture.load()?;
@@ -437,7 +468,7 @@ fn one_aged_save_credit_covers_a_bounded_chain_and_preserves_the_suffix() -> Res
         6 << 20,
         &[(BASE, 3 * PAGE, 0, false)],
         Vec::new(),
-        Some(PAGE),
+        Some(MAX_SAVE_CHAIN_BYTES),
     )?;
     let port = bind_port(&mut engine)?;
     engine.owner_landing_verified = true;
@@ -474,14 +505,11 @@ fn one_aged_save_credit_covers_a_bounded_chain_and_preserves_the_suffix() -> Res
     std::thread::sleep(TURN_AFTER);
     drop(first);
     engine.vault_transport().drive()?;
-    assert_eq!(engine.rank_engine(0).in_flight_write_bytes(), PAGE);
-    assert_eq!(engine.rank_engine(0).pending_ops_len(), 2);
-    assert!(!port.drain(0));
-    engine.vault_transport().drive()?;
-    assert_eq!(engine.rank_engine(0).in_flight_write_bytes(), PAGE);
-    assert!(!port.drain(0));
-    engine.vault_transport().drive()?;
-    assert_eq!(engine.rank_engine(0).in_flight_write_bytes(), 1 << 20);
+    assert_eq!(
+        engine.rank_engine(0).in_flight_write_bytes(),
+        MAX_SAVE_CHAIN_BYTES
+    );
+    assert_eq!(engine.rank_engine(0).pending_ops_len(), 0);
     assert!(!port.drain(0));
     engine.vault_transport().drive()?;
     assert!(port.drain(0));
@@ -692,5 +720,334 @@ fn vault_miss_and_two_card_prefix_save_share_the_nonblocking_pump() -> Result<()
     let memory = engine.rank_engine(0).backend().remote_arena();
     assert_eq!(&memory[..4096], &[0x52; 4096]);
     assert_eq!(&memory[4096..8192], &[0x59; 4096]);
+    Ok(())
+}
+
+#[test]
+fn landing_requires_matching_port_and_every_owner_and_rejects_split_fetches() -> Result<()> {
+    let (mut engine, _, _) = make_mock_cluster(
+        1,
+        2 << 20,
+        &[(BASE, 65536, 0, false), (BASE + 65536, 65536, 1, false)],
+        Vec::new(),
+        None,
+    )?;
+    let port = bind_port(&mut engine)?;
+    let nic = engine
+        .rank_engine(0)
+        .backend()
+        .rdma_port()
+        .unwrap()
+        .0
+        .to_owned();
+    let probe = |cuda_device| GpuLandingProbe {
+        rdma_device: nic.clone(),
+        cuda_device,
+        dma_buf: true,
+        gpudirect_rdma: true,
+        writes_ordering: 100,
+        can_flush_remote_writes: false,
+        flush_writes_options: 0,
+        same_root_complex: true,
+        rdma_root_bus: String::new(),
+        gpu_root_bus: String::new(),
+        registered: true,
+        gpu_gbps: 0.,
+        host_gbps: 0.,
+        status: String::new(),
+        error: None,
+    };
+    let mut probes = [probe(0), probe(1)];
+    engine.verify_vault_landings(&nic, 1, 2, &probes);
+    assert!(!engine.owner_landing_verified);
+    engine.verify_vault_landings(&nic, 1, 1, &probes[..1]);
+    assert!(!engine.owner_landing_verified);
+    probes[1].writes_ordering = 0;
+    engine.verify_vault_landings(&nic, 1, 1, &probes);
+    assert!(!engine.owner_landing_verified);
+    probes[1] = probe(1);
+    engine.verify_vault_landings(&nic, 1, 1, &probes);
+    let vault = engine.reserve_vaults(&[KvVaultLayout::new(1, 1, plain(), 1)?], LIMITS)?[0];
+    assert!(engine
+        .attach_port_budget(PortBudget::new(Limits::IDLE))
+        .is_err());
+    assert!(Arc::ptr_eq(vault_port(&engine.ranks)?, &port));
+    engine.vaults.as_mut().unwrap().pools[0].sealed[0] = Some(1);
+    let mut tx = engine.vault_transport();
+    let page = |addr| VaultPageFetch {
+        slot: 0,
+        bank: 0,
+        generation: 1,
+        dst: DeviceRange {
+            addr,
+            bytes: plain().page_bytes as usize,
+        },
+    };
+    assert!(matches!(
+        tx.fetch_pages(vault, &[page(BASE + 61440)]),
+        Err(VaultError::Rejected(_))
+    ));
+    for addr in [BASE + 65536 - 328, BASE + 65536 - 656] {
+        let split = VaultRecordFetch {
+            slot: 0,
+            bank: 0,
+            generation: 1,
+            rows: &[0, 1],
+            dst: DeviceRange { addr, bytes: 1312 },
+            header_dst: None,
+        };
+        assert!(matches!(
+            tx.fetch_records(vault, &[split]),
+            Err(VaultError::Rejected(_))
+        ));
+    }
+    let foreign = KvVault {
+        engine: vault.engine + 1,
+        ..vault
+    };
+    assert!(matches!(
+        tx.fetch_pages(foreign, &[page(BASE)]),
+        Err(VaultError::Rejected(_))
+    ));
+    let ticket = tx.fetch_pages(vault, &[page(BASE)])?;
+    assert_eq!(
+        tx.poll_ticket(VaultTicket {
+            engine: foreign.engine,
+            ..ticket
+        }),
+        VaultStatus::Closed
+    );
+    assert_eq!(
+        finish(&mut engine, ticket)?,
+        VaultStatus::CompleteGpuVisible
+    );
+    Ok(())
+}
+
+#[test]
+fn completed_read_wins_deadline_and_zero_chunk_defers_posting() -> Result<()> {
+    let (mut engine, _, failures) =
+        make_mock_cluster(1, 2 << 20, &[(BASE, 65536, 0, false)], Vec::new(), None)?;
+    let port = bind_port(&mut engine)?;
+    engine.owner_landing_verified = true;
+    let vault = engine.reserve_vaults(&[KvVaultLayout::new(1, 1, plain(), 1)?], LIMITS)?[0];
+    engine.vaults.as_mut().unwrap().pools[0].sealed[0] = Some(1);
+    let limits = port.limits();
+    port.set_limits(Limits {
+        chunk_bytes: 0,
+        ..limits
+    });
+    let ticket = engine.vault_transport().fetch_pages(
+        vault,
+        &[VaultPageFetch {
+            slot: 0,
+            generation: 1,
+            bank: 0,
+            dst: DeviceRange {
+                addr: BASE,
+                bytes: plain().page_bytes as usize,
+            },
+        }],
+    )?;
+    engine.vault_transport().drive()?;
+    assert_eq!(engine.rank_engine(0).in_flight_wrs(), 0);
+    port.set_limits(limits);
+    engine.vault_transport().drive()?;
+    assert!(engine.rank_engine(0).backend().cq_len() > 0);
+    engine.vaults.as_mut().unwrap().tickets[ticket.index].started = Instant::now() - LIMITS.timeout;
+    engine.vault_transport().drive()?;
+    assert_eq!(
+        engine.vault_transport().poll_ticket(ticket),
+        VaultStatus::CompleteGpuVisible
+    );
+    assert!(failures.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn stalled_seal_and_queued_prefix_write_allow_same_rank_miss() -> Result<()> {
+    let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let mut ready = ProducerReady::new(device)?;
+    ready.record(&stream)?;
+    let (mut engine, shared, _) = make_mock_cluster(
+        1,
+        4 << 20,
+        &[(BASE, 65536, 0, false), (DST, 65536, 0, false)],
+        Vec::new(),
+        Some(4096),
+    )?;
+    bind_port(&mut engine)?;
+    engine.owner_landing_verified = true;
+    let vault = engine.reserve_vaults(&[KvVaultLayout::new(3, 1, plain(), 1)?], LIMITS)?[0];
+    engine.vaults.as_mut().unwrap().pools[0].sealed[0] = Some(1);
+    let chunk = engine.allocate_chunk(4096)?;
+    engine.set_port_pressure(Arc::new(SharedPortPressure::new(
+        SharedPortState::SharedActive,
+    )));
+    let backend = engine.rank_engine_mut(0).backend_mut();
+    backend.auto_execute_on_post = false;
+    backend.remote_arena_mut()[2 << 20..(2 << 20) + 656].fill(0x39);
+    let save = seal(
+        &mut engine,
+        vault,
+        &[DeviceRange {
+            addr: BASE,
+            bytes: plain().page_bytes as usize,
+        }],
+        &ready,
+        1,
+    )?;
+    engine.vault_transport().drive()?;
+    engine.vault_transport().drive()?;
+    assert_eq!(engine.rank_engine(0).in_flight_write_bytes(), 4096);
+    assert_eq!(engine.rank_engine(0).pending_ops_len(), 0);
+    engine.d2h(
+        Stream::Store,
+        DeviceRange {
+            addr: DST + 4096,
+            bytes: 4096,
+        },
+        HostRange {
+            chunk: chunk.id,
+            offset: 0,
+            bytes: 4096,
+        },
+    )?;
+    assert_eq!(engine.rank_engine(0).pending_ops_len(), 1);
+    let miss = engine.vault_transport().fetch_records(
+        vault,
+        &[VaultRecordFetch {
+            slot: 0,
+            bank: 0,
+            generation: 1,
+            rows: &[0],
+            dst: DeviceRange {
+                addr: DST,
+                bytes: 656,
+            },
+            header_dst: None,
+        }],
+    )?;
+    engine.rank_engine_mut(0).backend_mut().auto_execute_on_post = true;
+    engine.vault_transport().drive()?;
+    assert_eq!(engine.rank_engine(0).in_flight_read_bytes(), 656);
+    engine.vault_transport().drive()?;
+    assert_eq!(
+        engine.vault_transport().poll_ticket(miss),
+        VaultStatus::CompleteGpuVisible
+    );
+    assert_eq!(shared.read(1, 0, 656), vec![0x39; 656]);
+    assert_eq!(engine.rank_engine(0).pending_ops_len(), 1);
+    engine
+        .rank_engine_mut(0)
+        .backend_mut()
+        .complete_qp(0, false);
+    assert_eq!(finish(&mut engine, save)?, VaultStatus::Sealed);
+    Ok(())
+}
+
+#[test]
+fn pending_seal_drop_and_timeout_require_write_drain_proof() -> Result<()> {
+    let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let mut ready = ProducerReady::new(device)?;
+    ready.record(&stream)?;
+    for (timeout, unproven) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut engine, _, failures) =
+            make_mock_cluster(1, 2 << 20, &[(BASE, 65536, 0, false)], Vec::new(), None)?;
+        let port = bind_port(&mut engine)?;
+        engine.owner_landing_verified = true;
+        let vault = engine.reserve_vaults(&[KvVaultLayout::new(3, 1, plain(), 1)?], LIMITS)?[0];
+        let backend = engine.rank_engine_mut(0).backend_mut();
+        backend.auto_execute_on_post = false;
+        if unproven {
+            backend.push_fault(MockFault::FailDrainQp { qp_idx: 0 });
+        }
+        let ticket = seal(
+            &mut engine,
+            vault,
+            &[DeviceRange {
+                addr: BASE,
+                bytes: plain().page_bytes as usize,
+            }],
+            &ready,
+            1,
+        )?;
+        engine.vault_transport().drive()?;
+        assert!(engine.rank_engine(0).in_flight_write_bytes() > 0);
+        if timeout {
+            engine.vaults.as_mut().unwrap().tickets[ticket.index].started =
+                Instant::now() - LIMITS.timeout;
+            let mut tx = engine.vault_transport();
+            assert!(
+                matches!(tx.drive(),Err(VaultError::Transport{quiescent,reason}) if quiescent!=unproven && reason.contains("deadline"))
+            );
+            assert!(
+                matches!(tx.poll_ticket(ticket),VaultStatus::Failed{quiescent,..} if quiescent!=unproven)
+            );
+            assert_eq!(engine.vaults.as_ref().unwrap().pools[0].sealed[2], None);
+        }
+        drop(engine);
+        assert!(!failures.lock().unwrap().is_empty());
+        assert_eq!(port.drain(0), !unproven);
+    }
+    Ok(())
+}
+
+#[test]
+fn next_read_turn_starts_after_last_partial_grant() -> Result<()> {
+    let (mut engine, _, _) =
+        make_mock_cluster(3, 2 << 20, &[(BASE, 65536, 0, false)], Vec::new(), None)?;
+    let port = bind_port(&mut engine)?;
+    engine.owner_landing_verified = true;
+    let vault = engine.reserve_vaults(&[KvVaultLayout::new(3, 1, plain(), 3)?], LIMITS)?[0];
+    engine.vaults.as_mut().unwrap().pools[0]
+        .sealed
+        .fill(Some(1));
+    let limits = port.limits();
+    port.set_limits(Limits {
+        chunk_bytes: 328,
+        requests: 2,
+        ..limits
+    });
+    let records: Vec<_> = (0..3)
+        .map(|slot| VaultRecordFetch {
+            slot,
+            bank: 0,
+            generation: 1,
+            rows: &[0],
+            dst: DeviceRange {
+                addr: BASE + slot * 656,
+                bytes: 656,
+            },
+            header_dst: None,
+        })
+        .collect();
+    let ticket = engine.vault_transport().fetch_records(vault, &records)?;
+    engine.vault_transport().drive()?;
+    assert_eq!(engine.rank_engine(0).in_flight_read_bytes(), 328);
+    assert_eq!(engine.rank_engine(1).in_flight_read_bytes(), 328);
+    assert_eq!(engine.rank_engine(2).in_flight_read_bytes(), 0);
+    port.set_limits(Limits {
+        requests: 1,
+        ..limits
+    });
+    engine.vault_transport().drive()?;
+    assert_eq!(engine.rank_engine(2).in_flight_read_bytes(), 656);
+    assert_eq!(
+        finish(&mut engine, ticket)?,
+        VaultStatus::CompleteGpuVisible
+    );
     Ok(())
 }

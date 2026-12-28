@@ -621,7 +621,8 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                     continue;
                 }
 
-                let head_opcode = self.pending_ops.front().unwrap().opcode;
+                let mut head_opcode = self.pending_ops.front().unwrap().opcode;
+                let mut chain_start = 0;
                 let max_chain = avail.min(REMOTE_ARENA_MAX_CHAIN);
                 let mut chain_len = 0usize;
                 let mut planned_write_bytes = 0usize;
@@ -652,8 +653,16 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                 }
 
                 if chain_len == 0 {
-                    // Blocked on write-byte budget across all QPs until CQEs retire bytes.
-                    return Ok(total_posted);
+                    // A write-byte limit does not constrain reads. Preserve FIFO within
+                    // each opcode and bypass stalled writes while SQ credits remain.
+                    if self.pending_read_bytes == 0 {
+                        return Ok(total_posted);
+                    }
+                    head_opcode = RemoteArenaOpcode::Read;
+                    chain_start = self.pending_ops.iter().position(|op| op.opcode == head_opcode)
+                        .expect("pending read bytes require a queued read");
+                    chain_len = self.pending_ops.range(chain_start..).take(max_chain)
+                        .take_while(|op| op.opcode == head_opcode).count();
                 }
 
                 let seqs = match self.window.reserve_sequences(chain_len) {
@@ -663,9 +672,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
                 let mut raw_ops = Vec::with_capacity(chain_len);
                 let mut posted_meta = Vec::with_capacity(chain_len);
-                let mut popped = Vec::with_capacity(chain_len);
-                for i in 0..chain_len {
-                    let pending = self.pending_ops.pop_front().unwrap();
+                for (i, pending) in self.pending_ops.drain(chain_start..chain_start + chain_len).enumerate() {
                     if pending.opcode == RemoteArenaOpcode::Read {
                         self.pending_read_bytes = self
                             .pending_read_bytes
@@ -691,7 +698,6 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
                         bytes: pending.op.bytes,
                         signaled,
                     });
-                    popped.push(pending);
                 }
 
                 match self.backend.post(qp_idx, head_opcode, &raw_ops) {
