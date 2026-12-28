@@ -429,17 +429,53 @@ pub struct GqaContext<'a> {
     kv: Dev<'a>,
     slots: Dev<'a>,
     kv_cache: cuteafd_core::WindowedPlaneKvLayout,
-    /// What each slot's rings hold.
+    spans: RingSpans,
+}
+
+/// The rows of its sequence that a slot's rings have an unbroken run of: the first and the end.
+pub type RingSpan = Option<(usize, usize)>;
+
+/// What the rings of each of a drafter's slots hold.
+pub struct RingSpans {
+    /// Rows of one ring.
+    rows: usize,
     spans: RefCell<Vec<RingSpan>>,
 }
 
-/// The rows of its sequence that a slot's rings have an unbroken run of: the first and the end. The rings keep the last
-/// [`RING`] of them.
-pub type RingSpan = Option<(usize, usize)>;
+impl RingSpans {
+    pub fn new(slots: usize, rows: usize) -> Self { Self { rows, spans: RefCell::new(vec![None; slots]) } }
 
-/// `span` after the row at `position` came in. A row that does not follow starts a new run.
-fn extend_span(span: RingSpan, position: usize) -> RingSpan {
-    Some((span.filter(|&(_, end)| end == position).map_or(position, |(first, _)| first), position + 1))
+    /// The part of the run up to row `len`, for a mark there: `None` if the rings have no row before it, or end earlier.
+    pub fn until(&self, slot: usize, len: usize) -> RingSpan {
+        let (first, end) = self.spans.borrow()[slot]?;
+        let first = first.max(end.saturating_sub(self.rows));
+        (first < len && len <= end).then_some((first, len))
+    }
+
+    pub fn set(&self, slot: usize, span: RingSpan) { self.spans.borrow_mut()[slot] = span; }
+
+    /// `rows` (slot and position) are about to be written: what the rings hold then, for [`Self::written`]. A row that does
+    /// not follow starts a new run. If the update fails, nobody knows what the rings of its slots hold.
+    pub fn writing(&self, rows: impl Iterator<Item = (usize, usize)>) -> Vec<RingSpan> {
+        let mut spans = self.spans.borrow().clone();
+        for (slot, position) in rows {
+            let follows = spans[slot].filter(|&(_, end)| end == position);
+            spans[slot] = Some((follows.map_or(position, |(first, _)| first), position + 1));
+            self.set(slot, None);
+        }
+        spans
+    }
+
+    pub fn written(&self, spans: Vec<RingSpan>) { *self.spans.borrow_mut() = spans; }
+
+    /// `slot` goes on from a mark whose rings hold the rows of `span`; `copy` restores it. If that fails, nobody knows
+    /// what the rings hold, so they count as empty until it is done.
+    pub fn restore<E>(&self, slot: usize, span: RingSpan, copy: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        self.set(slot, None);
+        copy()?;
+        self.set(slot, span);
+        Ok(())
+    }
 }
 
 // Keep exhaustion downcastable across the family adapter's boxed error boundary.
@@ -1519,7 +1555,7 @@ impl<'a> DflashDrafter<'a> {
                 kv: zeroed("context.kv", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 slots: zeroed("context.slots", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 kv_cache,
-                spans: RefCell::new(vec![None; slots]),
+                spans: RingSpans::new(slots, RING),
             }),
             mask_row,
             mask_rows: None,
@@ -2095,21 +2131,20 @@ impl<'a> DflashDrafter<'a> {
         ranges
     }
 
-    /// What a slot's rings hold, for a mark of its first `len` rows: `None` if they do not end there.
+    /// What a slot's rings hold, for a mark of its first `len` rows: `None` if they do not reach there.
     pub fn context_span(&self, slot: usize, len: usize) -> Result<RingSpan> {
         ensure!(slot < self.slots, "DFlash context outside admitted slots");
         Ok(match &self.context {
-            DraftContext::Gqa(context) => context.spans.borrow()[slot],
-            DraftContext::Mla(_) => Some(self.mla_frontier(slot)?),
-        }.filter(|&(first, end)| first < end && end == len))
+            DraftContext::Gqa(context) => context.spans.until(slot, len),
+            DraftContext::Mla(_) => Some(self.mla_frontier(slot)?).filter(|&(first, end)| first < end && end == len),
+        })
     }
 
-    /// The rings of `slot` were copied from a mark that had the rows of `span` ([`Self::gqa_window_planes`]).
-    pub fn restore_context(&self, slot: usize, span: (usize, usize)) -> Result<()> {
-        ensure!(slot < self.slots && span.0 < span.1, "DFlash context outside admitted slots");
+    /// `slot` goes on from a mark that `copy` restores, with the rows of `span` in its rings ([`Self::gqa_window_planes`]).
+    pub fn restore_context(&self, slot: usize, span: RingSpan, copy: impl FnOnce() -> Result<()>) -> Result<()> {
+        ensure!(slot < self.slots, "DFlash context outside admitted slots");
         let DraftContext::Gqa(context) = &self.context else { anyhow::bail!("ring planes require GQA context") };
-        context.spans.borrow_mut()[slot] = Some(span);
-        Ok(())
+        context.spans.restore(slot, span, copy)
     }
 
     /// The streams that write and read the rings, each with its card: the drafter's own, and that of the other half.
@@ -2272,12 +2307,7 @@ impl<'a> DflashDrafter<'a> {
             positions[row.tap_row - first] = row.position as i64;
             slots[row.tap_row - first] = (row.slot * RING + row.position % RING) as i32;
         }
-        // A failed update leaves rings of which nobody knows what they hold.
-        let mut spans = context.spans.borrow().clone();
-        for row in rows {
-            spans[row.slot] = extend_span(spans[row.slot], row.position);
-            context.spans.borrow_mut()[row.slot] = None;
-        }
+        let spans = context.spans.writing(rows.iter().map(|row| (row.slot, row.position)));
         let positions = rotary_positions(&positions, first, rows, rotary)?;
         self.put(&self.context_positions, bytes_of(&positions))?;
         self.put(&context.slots, bytes_of(&slots))?;
@@ -2304,7 +2334,7 @@ impl<'a> DflashDrafter<'a> {
                     self.cfg.head_dim, s)?;
             }
         }
-        *context.spans.borrow_mut() = spans;
+        context.spans.written(spans);
         self.timing.end(context_span, s)?;
         Ok(())
     }
@@ -2404,7 +2434,7 @@ impl<'a> DflashDrafter<'a> {
 
     pub fn reset_context(&self, slot: usize, origin: usize) -> Result<()> {
         ensure!(slot < self.slots, "DFlash reset outside admitted slots");
-        if let DraftContext::Gqa(context) = &self.context { context.spans.borrow_mut()[slot] = None; }
+        if let DraftContext::Gqa(context) = &self.context { context.spans.set(slot, None); }
         if let DraftContext::Mla(context) = &self.context {
             // SAFETY: rebind retires the old request before its pooled destinations are released.
             self.drain_mla()?;
@@ -4833,18 +4863,99 @@ mod checkpoint_header_tests {
         }
     }
 
+    /// A family whose marks are nothing but the drafter's rings, and whose copy can fail.
+    struct Marked { spans: RingSpans, broken: std::cell::Cell<bool> }
+
+    #[derive(Debug, Clone)]
+    struct Placed { pages: Vec<u32>, slot: usize, len: usize }
+
+    impl cuteafd_engine::prefix::PrefixFamily<RingSpan> for Marked {
+        type Placement = Placed;
+        fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
+            use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners};
+            FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 16, page_bytes: 64,
+                mark_bytes: 64, draft_bytes: 0, draft_page_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
+                mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform }
+        }
+        fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
+        fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+        fn capture_meta(&self, placement: &Placed, len: usize) -> Result<RingSpan, cuteafd_engine::prefix::BoxError> {
+            Ok(self.spans.until(placement.slot, len))
+        }
+        fn capture(&self, _: cuteafd_engine::prefix::MarkSlot, _: &Placed, _: usize) -> Result<(), cuteafd_engine::prefix::BoxError> { Ok(()) }
+        fn restore_with(&self, _: Option<&cuteafd_engine::prefix::Mark>, saved: Option<&RingSpan>, placement: &mut Placed,
+            plan: &cuteafd_engine::prefix::RestorePlan, _: &cuteafd_engine::prefix::RestoreContext<'_>)
+            -> Result<(), cuteafd_engine::prefix::BoxError> {
+            self.spans.restore(placement.slot, saved.copied().flatten(), || {
+                if self.broken.get() { Err("the copy failed") } else { Ok(()) }
+            })?;
+            placement.len = plan.resume();
+            Ok(())
+        }
+        fn restore(&self, _: Option<cuteafd_engine::prefix::MarkSlot>, _: &mut Placed, _: usize)
+            -> Result<(), cuteafd_engine::prefix::BoxError> { unreachable!("the snapshot has metadata") }
+        fn copy_rows(&self, _: cuteafd_engine::prefix::TailCopy) -> Result<(), cuteafd_engine::prefix::BoxError> { Ok(()) }
+        fn drain(&self) -> Result<(), cuteafd_engine::prefix::BoxError> { Ok(()) }
+        fn page_segments(&self, _: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+        fn mark_segments(&self, _: cuteafd_engine::prefix::MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_an_empty_ring_and_a_cold_request() {
+        use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixFamily, SnapshotKind};
+        let family = Marked { spans: RingSpans::new(1, RING), broken: Default::default() };
+        let config = PrefixConfig { entries: 4, mark_slots: 2, keep_logits: false, min_tokens: 1 };
+        let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, RingSpan> =
+            PrefixCache::new(family.layout(), config, None).unwrap();
+        let feed = |rows: std::ops::Range<usize>| family.spans.written(family.spans.writing(rows.map(|row| (0, row))));
+        let prompt: Vec<u32> = (0..200).collect();
+        let placed = |pages| Placed { pages, slot: 0, len: 0 };
+        let mut first = cache.admit(&family, &prompt[..128], 192, false, placed).unwrap().placement;
+        feed(0..128);
+        first.len = 128;
+        cache.capture(&family, SnapshotKind::Prompt, &prompt[..128], &first, After::default()).unwrap();
+        cache.release(&family, &first.pages).unwrap();
+        for broken in [true, false] {
+            // Another request had the slot in between.
+            feed(0..150);
+            let free = cache.pool().free();
+            family.broken.set(broken);
+            let admitted = cache.admit(&family, &prompt, 256, false, placed).unwrap();
+            let expected = if broken { (0, 0, 1, None) } else { (128, 128, 1, Some((0, 128))) };
+            assert_eq!((admitted.resume, admitted.placement.len, cache.stats().restore_failures, family.spans.until(0, 128)), expected);
+            assert!((1..=150).all(|len| !broken || family.spans.until(0, len).is_none()));
+            cache.release(&family, &admitted.placement.pages).unwrap();
+            assert_eq!(cache.pool().free(), free, "the failed placement holds nothing");
+        }
+    }
+
     #[test]
     fn a_context_span_is_an_unbroken_run_of_rows() {
-        let fed = |span, rows: std::ops::Range<usize>| rows.fold(span, extend_span);
-        // Two chunks and a verify's rows follow each other; a skipped chunk starts a new run.
-        let span = fed(fed(fed(None, 0..4096), 4096..5000), 5000..5003);
-        assert_eq!(span, Some((0, 5003)));
-        assert_eq!(fed(span, 9000..11048), Some((9000, 11048)));
+        let spans = RingSpans::new(2, RING);
+        let feed = |rows: std::ops::Range<usize>| spans.written(spans.writing(rows.map(|position| (1, position))));
+        // Two chunks and a verify's rows follow each other; the ring keeps the last of them.
+        feed(0..1000);
+        feed(1000..1500);
+        feed(1500..1503);
+        assert_eq!(spans.until(1, 1503), Some((0, 1503)));
+        feed(1503..2060);
+        assert_eq!(spans.until(1, 2060), Some((2060 - RING, 2060)));
+        // A mark a few rows back has what is left of its rows; one further on has none.
+        assert_eq!((spans.until(1, 2050), spans.until(1, 2061), spans.until(1, 12)), (Some((12, 2050)), None, None));
+        // A skipped chunk starts a new run, and so do rows that are written again.
+        feed(9000..11048);
+        assert_eq!(spans.until(1, 11048), Some((9000, 11048)));
+        feed(11046..11049);
+        assert_eq!(spans.until(1, 11049), Some((11046, 11049)));
         // A request that goes on cold from row 700, and one that goes on with what its snapshot had.
-        assert_eq!(fed(None, 700..900), Some((700, 900)));
-        assert_eq!(fed(Some((0, 700)), 700..900), Some((0, 900)));
-        // Rows written again: nobody knows what was drafted from them in between.
-        assert_eq!(fed(span, 5001..5004), Some((5001, 5004)));
+        for (saved, first) in [(None, 700), (Some((0, 700)), 0)] {
+            spans.set(1, saved);
+            feed(700..900);
+            assert_eq!(spans.until(1, 900), Some((first, 900)));
+        }
+        // An update that failed.
+        let _ = spans.writing([(1, 900)].into_iter());
+        assert_eq!((spans.until(1, 900), spans.until(0, 900)), (None, None));
     }
 
     #[test]

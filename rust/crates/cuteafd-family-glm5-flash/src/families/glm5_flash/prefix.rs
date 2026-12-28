@@ -333,12 +333,13 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
             placement.units.len());
         self.engine.map_pools(placement)?;
         let ring = placement.ring.filter(|_| self.rings.is_some() && span.is_some());
-        match mark {
-            Mark::Slot(slot) => self.move_mark(*slot, placement.slot, ring, len, false)?,
-            Mark::Pages(pages) => self.move_mark_pages(pages, placement.slot, ring, len, false)?,
-        }
-        if let (Some(drafter), Some(ring)) = (self.rings, placement.ring) {
-            match span { Some(span) => drafter.restore_context(ring, span)?, None => drafter.reset_context(ring, len)? }
+        let copy = || match mark {
+            Mark::Slot(slot) => self.move_mark(*slot, placement.slot, ring, len, false),
+            Mark::Pages(pages) => self.move_mark_pages(pages, placement.slot, ring, len, false),
+        };
+        match (self.rings, placement.ring) {
+            (Some(drafter), Some(ring)) => drafter.restore_context(ring, span, copy)?,
+            _ => copy()?,
         }
         (placement.len, placement.kda_len) = (len, len);
         Ok(())
@@ -1768,7 +1769,7 @@ mod rollback_tests {
     fn a_failed_restore_cannot_leave_a_bound_partial_placement() {
         let source = production();
         let restore = body(source, "fn restore_mark(&self, mark: &Mark");
-        let steps = ["ensure!(len > 0", "self.engine.map_pools(placement)?", "self.move_mark(", "drafter.restore_context("]
+        let steps = ["ensure!(len > 0", "self.engine.map_pools(placement)?", "let copy = ||", "drafter.restore_context(ring, span, copy)?"]
             .map(|step| restore.find(step).unwrap_or_else(|| panic!("{step}")));
         assert!(steps.is_sorted(), "the point is checked before every write, and the drafter's rings count once they are copied");
         for name in ["fn restore(&self, mark: Option<MarkSlot>", "fn restore_pages(&self, pages: &[u32]", "fn restore_with(&self"] {
