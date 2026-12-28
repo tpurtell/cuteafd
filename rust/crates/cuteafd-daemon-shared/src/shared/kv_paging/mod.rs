@@ -21,6 +21,17 @@
 //! - **Real OS/condvar progress driver:** drives `#1519::drive()` and all engines sharing
 //!   `PortBudget` via `Condvar::wait_timeout` (never `wait_policy::Backoff`) under both
 //!   `HostWait::Block` and `HostWait::Spin`.
+//!
+//! ## Scope (`#1521` PR 1–3 Foundation vs Follow-Up Serving Integration)
+//!
+//! PRs 1–3 under `#1521` (`closes_item=false`) land the complete shared foundation: `PrefixCache`
+//! DMA pinning & exclusive victim selection, checked-`u64` RACT net-bundle admission, unified
+//! `BackingVault` (`HostDdr5Vault` + `#1519` `SparkRdmaVault`), atomic `MigrationTx`, Condvar
+//! `ProgressDriver`, `KvTierCoordinator` orchestration, declarative `FamilyPrefixCapabilities`
+//! daemon placement validation, and the full CPU unit gate (`design.md` §7.1). Opted-in live
+//! serving-loop hookup (driving `KvTierCoordinator` from family decode/prefill loops under
+//! explicit `KV_TIER=spark|host_ddr5`) is tracked in the follow-up serving-integration PR under
+//! `#1521`.
 
 pub mod admission;
 pub mod driver;
@@ -46,7 +57,7 @@ pub use driver::{
 pub use manager::{
     ActiveEviction, CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting,
     KvTierConfig, KvTierCoordinator, RestoreAdmission, RestoreState, RestoringConversation,
-    TierFailureReport, VaultSlotBinding, VaultedSnapshot, VaultedUnit,
+    TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding, VaultedSnapshot, VaultedUnit,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,

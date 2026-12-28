@@ -4163,29 +4163,31 @@ fn two_sixty_percent_returning_conversations_admitted_atomically_via_kv_reserve_
 
     // Two vaulted conversations, each needing 6 pages (384 rows = 60% of the 10-page card pool!).
     for id in [1u64, 2] {
-        coord.record_vaulted_snapshot(VaultedSnapshot {
-            snapshot_id: id,
-            kind: SnapshotKind::Turn,
-            last_use: id,
-            tokens: seq_tokens(id as u32 * 1000, 320),
-            tier: BackingTier::SparkRdma,
-            units: (0..5)
-                .map(|u| VaultedUnit {
-                    logical_unit_idx: u,
-                    native_unit_rows: 64,
-                    tier: BackingTier::SparkRdma,
-                    legs: vec![VaultSlotBinding {
-                        vault_id: 0,
-                        owner_rank: 0,
-                        format_tag: 1,
-                        slot: (id as u32 - 1) * 5 + u as u32,
-                        generation: 1,
-                        subpage_rows: 64,
-                    }],
-                })
-                .collect(),
-            pinned_by_restore: false,
-        });
+        coord
+            .record_vaulted_snapshot(VaultedSnapshot {
+                snapshot_id: id,
+                kind: SnapshotKind::Turn,
+                last_use: id,
+                tokens: seq_tokens(id as u32 * 1000, 320),
+                tier: BackingTier::SparkRdma,
+                units: (0..5)
+                    .map(|u| VaultedUnit {
+                        logical_unit_idx: u,
+                        native_unit_rows: 64,
+                        tier: BackingTier::SparkRdma,
+                        legs: vec![VaultSlotBinding {
+                            vault_id: 0,
+                            owner_rank: 0,
+                            format_tag: 1,
+                            slot: (id as u32 - 1) * 5 + u as u32,
+                            generation: 1,
+                            subpage_rows: 64,
+                        }],
+                    })
+                    .collect(),
+                pinned_by_restore: false,
+            })
+            .unwrap();
     }
 
     // Each returning conversation needs 5 prompt pages + 63 output + 1 step row = 384 rows = 6 pages (60% of 10).
@@ -4283,15 +4285,17 @@ fn tier_failure_quiescent_false_permanent_quarantine_vs_quiescent_true_clean_rec
             native_unit_rows: 64,
             ..Default::default()
         });
-        coord.record_vaulted_snapshot(VaultedSnapshot {
-            snapshot_id: 1,
-            kind: SnapshotKind::Prompt,
-            last_use: 1,
-            tokens: seq_tokens(1, 64),
-            tier: BackingTier::SparkRdma,
-            units: Vec::new(),
-            pinned_by_restore: false,
-        });
+        coord
+            .record_vaulted_snapshot(VaultedSnapshot {
+                snapshot_id: 1,
+                kind: SnapshotKind::Prompt,
+                last_use: 1,
+                tokens: seq_tokens(1, 64),
+                tier: BackingTier::SparkRdma,
+                units: Vec::new(),
+                pinned_by_restore: false,
+            })
+            .unwrap();
         coord
             .fences_mut()
             .pin_step(FramePinSet {
@@ -4332,15 +4336,17 @@ fn tier_failure_quiescent_false_permanent_quarantine_vs_quiescent_true_clean_rec
             native_unit_rows: 64,
             ..Default::default()
         });
-        coord.record_vaulted_snapshot(VaultedSnapshot {
-            snapshot_id: 2,
-            kind: SnapshotKind::Turn,
-            last_use: 2,
-            tokens: seq_tokens(2, 64),
-            tier: BackingTier::SparkRdma,
-            units: Vec::new(),
-            pinned_by_restore: false,
-        });
+        coord
+            .record_vaulted_snapshot(VaultedSnapshot {
+                snapshot_id: 2,
+                kind: SnapshotKind::Turn,
+                last_use: 2,
+                tokens: seq_tokens(2, 64),
+                tier: BackingTier::SparkRdma,
+                units: Vec::new(),
+                pinned_by_restore: false,
+            })
+            .unwrap();
         coord
             .fences_mut()
             .pin_step(FramePinSet {
@@ -4562,15 +4568,17 @@ fn nonblocking_restore_lets_active_requests_keep_stepping_uninterrupted() {
         });
     }
 
-    let snap_id = coord.record_vaulted_snapshot(VaultedSnapshot {
-        snapshot_id: 9,
-        kind: SnapshotKind::Turn,
-        last_use: 1,
-        tokens: seq_tokens(1, 192),
-        tier: BackingTier::HostDdr5,
-        units: vaulted_units,
-        pinned_by_restore: false,
-    });
+    let snap_id = coord
+        .record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: 9,
+            kind: SnapshotKind::Turn,
+            last_use: 1,
+            tokens: seq_tokens(1, 192),
+            tier: BackingTier::HostDdr5,
+            units: vaulted_units,
+            pinned_by_restore: false,
+        })
+        .unwrap();
 
     // Inject 2-drive latency on each of the 3 restored units so restore spans multiple decode steps.
     for _ in 0..3 {
@@ -5519,15 +5527,17 @@ fn partial_multi_unit_restore_failure_invalidates_snapshot_and_reclaims_slots_sa
             }],
         });
     }
-    let snap2 = coord2.record_vaulted_snapshot(VaultedSnapshot {
-        snapshot_id: 43,
-        kind: SnapshotKind::Turn,
-        last_use: 1,
-        tokens: seq_tokens(1, 128),
-        tier: BackingTier::HostDdr5,
-        units: units2,
-        pinned_by_restore: false,
-    });
+    let snap2 = coord2
+        .record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: 43,
+            kind: SnapshotKind::Turn,
+            last_use: 1,
+            tokens: seq_tokens(1, 128),
+            tier: BackingTier::HostDdr5,
+            units: units2,
+            pinned_by_restore: false,
+        })
+        .unwrap();
     assert!(matches!(
         coord2
             .admit_returning_restore(
@@ -5701,15 +5711,17 @@ fn restore_uses_explicit_pages_per_unit_stride_with_extra_frontier_pages_no_shif
         });
     }
 
-    let snap_id = coord.record_vaulted_snapshot(VaultedSnapshot {
-        snapshot_id: 70,
-        kind: SnapshotKind::Turn,
-        last_use: 1,
-        tokens: seq_tokens(1, 512),
-        tier: BackingTier::HostDdr5,
-        units,
-        pinned_by_restore: false,
-    });
+    let snap_id = coord
+        .record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: 70,
+            kind: SnapshotKind::Turn,
+            last_use: 1,
+            tokens: seq_tokens(1, 512),
+            tier: BackingTier::HostDdr5,
+            units,
+            pinned_by_restore: false,
+        })
+        .unwrap();
 
     // Reserve with cache_page_rows = 64 -> pages_per_unit = 256 / 64 = 4!
     let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 1024).unwrap(), 64);
@@ -5824,27 +5836,29 @@ fn restore_admission_rejects_duplicate_conversation_id_and_concurrent_snapshot_p
     });
 
     for id in [1u64, 2] {
-        coord.record_vaulted_snapshot(VaultedSnapshot {
-            snapshot_id: id,
-            kind: SnapshotKind::Turn,
-            last_use: id,
-            tokens: seq_tokens(id as u32 * 100, 64),
-            tier: BackingTier::HostDdr5,
-            units: vec![VaultedUnit {
-                logical_unit_idx: 0,
-                native_unit_rows: 64,
+        coord
+            .record_vaulted_snapshot(VaultedSnapshot {
+                snapshot_id: id,
+                kind: SnapshotKind::Turn,
+                last_use: id,
+                tokens: seq_tokens(id as u32 * 100, 64),
                 tier: BackingTier::HostDdr5,
-                legs: vec![VaultSlotBinding {
-                    vault_id: 0,
-                    owner_rank: 0,
-                    format_tag: 1,
-                    slot: id as u32 - 1,
-                    generation: 1,
-                    subpage_rows: 64,
+                units: vec![VaultedUnit {
+                    logical_unit_idx: 0,
+                    native_unit_rows: 64,
+                    tier: BackingTier::HostDdr5,
+                    legs: vec![VaultSlotBinding {
+                        vault_id: 0,
+                        owner_rank: 0,
+                        format_tag: 1,
+                        slot: id as u32 - 1,
+                        generation: 1,
+                        subpage_rows: 64,
+                    }],
                 }],
-            }],
-            pinned_by_restore: false,
-        });
+                pinned_by_restore: false,
+            })
+            .unwrap();
     }
 
     let lease = reserve.lease(64, 64, 1, 512).unwrap();
@@ -7693,4 +7707,541 @@ fn failed_dirty_family_drain_preserves_cleanup_batches_and_reclaims_eviction_sta
         assert_eq!(vault.vault_free_slots(0).unwrap(), 6);
         cache.release(&family, &live_p.pages).unwrap();
     }
+}
+
+/// Review #5354 I1: `KvTierCoordinator::record_vaulted_snapshot` MUST reject duplicate
+/// `snapshot_id`s with a typed error WITHOUT mutating or replacing any existing binding (both
+/// while unpinned AND while pinned by an active multi-unit restore, preventing mixed KV reads and
+/// orphaned vault slots).
+#[test]
+fn record_vaulted_snapshot_rejects_duplicate_id_preserving_pinned_restore_and_slots() -> anyhow::Result<()> {
+    let page = plain_page(64, 64); // 4,096 B
+    let layouts = [KvVaultLayout::new(8, 1, page, 1)?];
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 * 1024]));
+    {
+        let mut mem = dev_mem.lock().unwrap();
+        mem[0..4096].fill(0xAA); // original unit 0
+        mem[4096..8192].fill(0xBB); // original unit 1
+        mem[8192..12288].fill(0xEE); // rogue replacement unit
+    }
+    let mut vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?;
+    let mut fences = FrameFenceTracker::new();
+
+    // Seal 3 distinct slots: slots 0 & 1 belong to original snapshot 77; slot 2 is a rogue unit.
+    let mut sealed_slots = Vec::new();
+    for unit_idx in 0u64..3 {
+        let mut stx = MigrationTx::reserve_store(
+            900 + unit_idx,
+            64,
+            64,
+            vec![(unit_idx as u32, 1)],
+            &[tx::StoreLegSpec {
+                vault_id: 0,
+                owner_rank: 0,
+                format_tag: 1,
+                subpage_rows: 64,
+            }],
+            Vec::new(),
+            &mut vault,
+            &mut fences,
+        )?;
+        stx.submit_store(
+            &[VaultStoreReq {
+                vault_id: 0,
+                slot: stx.legs[0].slot,
+                generation: stx.legs[0].generation,
+                bank_ranges: vec![DeviceRange {
+                    addr: unit_idx * 4096,
+                    bytes: 4096,
+                }],
+                producer_ready_token: 0,
+                device_id: 0,
+            }],
+            &mut vault,
+        )?;
+        stx.poll(&mut vault, &mut fences)?;
+        assert!(stx.is_committed());
+        sealed_slots.push((stx.legs[0].slot, stx.legs[0].generation));
+    }
+
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 1, // 1 unit per step so restore stays pinned mid-flight!
+        max_evict_units_per_step: 4,
+    });
+    let orig_tokens = seq_tokens(100, 128);
+    let orig_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        snapshot_id: 77,
+        kind: SnapshotKind::Turn,
+        last_use: 1,
+        tokens: orig_tokens.clone(),
+        tier: BackingTier::HostDdr5,
+        units: (0..2)
+            .map(|u| VaultedUnit {
+                logical_unit_idx: u,
+                native_unit_rows: 64,
+                tier: BackingTier::HostDdr5,
+                legs: vec![VaultSlotBinding {
+                    vault_id: 0,
+                    owner_rank: 0,
+                    format_tag: 1,
+                    slot: sealed_slots[u].0,
+                    generation: sealed_slots[u].1,
+                    subpage_rows: 64,
+                }],
+            })
+            .collect(),
+        pinned_by_restore: false,
+    })?;
+    assert_eq!(orig_id, 77);
+
+    let rogue = |snap_id: u64| VaultedSnapshot {
+        snapshot_id: snap_id,
+        kind: SnapshotKind::Prompt,
+        last_use: 99,
+        tokens: seq_tokens(999, 128),
+        tier: BackingTier::HostDdr5,
+        units: (0..2)
+            .map(|u| VaultedUnit {
+                logical_unit_idx: u,
+                native_unit_rows: 64,
+                tier: BackingTier::HostDdr5,
+                legs: vec![VaultSlotBinding {
+                    vault_id: 0,
+                    owner_rank: 0,
+                    format_tag: 1,
+                    slot: sealed_slots[2].0,
+                    generation: sealed_slots[2].1,
+                    subpage_rows: 64,
+                }],
+            })
+            .collect(),
+        pinned_by_restore: false,
+    };
+
+    // 1. Duplicate registration while unpinned MUST fail closed without replacing snapshot 77!
+    assert!(matches!(
+        coord.record_vaulted_snapshot(rogue(77)),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert_eq!(coord.vaulted_snapshots()[&77].tokens, orig_tokens);
+    assert_eq!(coord.vaulted_snapshots()[&77].units[0].legs[0].slot, sealed_slots[0].0);
+    assert_eq!(coord.vaulted_snapshots()[&77].units[1].legs[0].slot, sealed_slots[1].0);
+
+    // 2. Admit a 2-unit restore (1 unit/step) -> snapshot 77 is now pinned mid-restore!
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let lease = reserve.lease(128, 64, 1, 512).unwrap();
+    assert!(matches!(
+        coord.admit_returning_restore(
+            &mut reserve,
+            cuteafd_engine::reserve::Room::uniform(8),
+            &[],
+            &lease,
+            None,
+            false,
+            501,
+            77,
+            vec![(4, 1), (5, 1)],
+        )?,
+        RestoreAdmission::Admitted { .. }
+    ));
+
+    // Step 1 restores unit 0 (`0xAA`) into frame 4 (offset 16384); snapshot 77 stays pinned!
+    let mk_fetch = |_u: usize, frames: &[(u32, u64)], legs: &[ComponentLeg]| {
+        vec![VaultFetchReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            dst_ranges: vec![(
+                0,
+                DeviceRange {
+                    addr: u64::from(frames[0].0) * 4096,
+                    bytes: 4096,
+                },
+            )],
+            device_id: 0,
+        }]
+    };
+    assert_eq!(
+        coord.step_restore_nonblocking(501, &mut vault, mk_fetch)?,
+        RestoreState::Restoring
+    );
+    assert!(coord.vaulted_snapshots()[&77].pinned_by_restore);
+
+    // Duplicate registration WHILE PINNED mid-restore MUST fail closed and preserve original slots!
+    assert!(matches!(
+        coord.record_vaulted_snapshot(rogue(77)),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert!(coord.vaulted_snapshots()[&77].pinned_by_restore);
+    assert_eq!(coord.vaulted_snapshots()[&77].tokens, orig_tokens);
+
+    // Step 2 restores original unit 1 (`0xBB`, NEVER rogue `0xEE`!) and releases BOTH original slots!
+    assert_eq!(
+        coord.step_restore_nonblocking(501, &mut vault, mk_fetch)?,
+        RestoreState::Ready
+    );
+    assert!(coord.vaulted_snapshots().is_empty());
+    // 8 total slots - 1 rogue slot still sealed = 7 free slots (both original slots released!).
+    assert_eq!(vault.vault_free_slots(0)?, 7);
+    {
+        let mem = dev_mem.lock().unwrap();
+        assert!(mem[16384..20480].iter().all(|&b| b == 0xAA), "unit 0 must be original 0xAA");
+        assert!(mem[20480..24576].iter().all(|&b| b == 0xBB), "unit 1 must be original 0xBB, never mixed rogue 0xEE");
+    }
+    Ok(())
+}
+
+/// Review #5354 I2: when releasing a multi-leg vaulted snapshot hits a `BackingVault::release_slot`
+/// error on leg 0:
+/// 1. Leg 1 MUST still be released (never skipped by an early `?` return).
+/// 2. Snapshot is detached from restorable lookup so no new restore binds it, while failed leg 0
+///    remains owned inside `unreleased_vault_slots` (not silently orphaned).
+/// 3. Detached restore MUST NOT report `RestoreState::Ready` on the initial or subsequent calls
+///    while unreleased legs remain.
+/// 4. Once the vault release error clears, retry cleanly releases leg 0, empties
+///    `unreleased_vault_slots`, and completes the restore as `RestoreState::Ready`!
+#[test]
+fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retries_cleanly() -> anyhow::Result<()> {
+    struct ReleaseFaultVault {
+        inner: HostDdr5Vault,
+        fail_release_vault_id: u32,
+        remaining_failures: u32,
+    }
+
+    impl BackingVault for ReleaseFaultVault {
+        fn tier(&self) -> BackingTier {
+            self.inner.tier()
+        }
+        fn health(&self) -> &TierHealth {
+            self.inner.health()
+        }
+        fn vault_count(&self) -> usize {
+            self.inner.vault_count()
+        }
+        fn vault_layout(&self, vault_id: u32) -> Result<KvVaultLayout, KvPagingError> {
+            self.inner.vault_layout(vault_id)
+        }
+        fn vault_geometry(&self, vault_id: u32) -> Result<VaultComponentGeometry, KvPagingError> {
+            self.inner.vault_geometry(vault_id)
+        }
+        fn vault_capacity(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+            self.inner.vault_capacity(vault_id)
+        }
+        fn vault_free_slots(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+            self.inner.vault_free_slots(vault_id)
+        }
+        fn destination_address_space(&self, device_id: u32) -> u64 {
+            self.inner.destination_address_space(device_id)
+        }
+        fn reserve_slot(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
+            self.inner.reserve_slot(vault_id)
+        }
+        fn release_slot(
+            &mut self,
+            vault_id: u32,
+            slot: u32,
+            generation: u64,
+        ) -> Result<(), KvPagingError> {
+            if vault_id == self.fail_release_vault_id && self.remaining_failures > 0 {
+                self.remaining_failures -= 1;
+                return Err(KvPagingError::Rejected(format!(
+                    "injected transient release_slot failure on vault {vault_id} slot {slot}"
+                )));
+            }
+            self.inner.release_slot(vault_id, slot, generation)
+        }
+        fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
+            self.inner.submit_seal(req)
+        }
+        fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> {
+            self.inner.submit_fetch(req)
+        }
+        fn drive(&mut self) -> Result<(), KvPagingError> {
+            self.inner.drive()
+        }
+        fn poll_ticket(&mut self, ticket: BackingTicket) -> VaultStatus {
+            self.inner.poll_ticket(ticket)
+        }
+        fn has_pending_work(&self) -> bool {
+            self.inner.has_pending_work()
+        }
+        fn mark_down(&mut self, quiescent: bool, reason: String) {
+            self.inner.mark_down(quiescent, reason);
+        }
+    }
+
+    let page = plain_page(64, 64); // 4,096 B
+    let layouts = [
+        KvVaultLayout::new(4, 1, page, 1)?, // vault 0 (leg 0 — will fail release twice!)
+        KvVaultLayout::new(4, 1, page, 1)?, // vault 1 (leg 1 — MUST still be released!)
+    ];
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 64 * 1024]));
+    {
+        let mut mem = dev_mem.lock().unwrap();
+        mem[0..4096].fill(0x5A);
+        mem[4096..8192].fill(0xA5);
+    }
+    let mut vault = ReleaseFaultVault {
+        inner: HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?,
+        fail_release_vault_id: 0,
+        remaining_failures: 0,
+    };
+    let mut fences = FrameFenceTracker::new();
+
+    // Seal a 2-leg native unit across vault 0 and vault 1.
+    let store_specs = [
+        tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+        tx::StoreLegSpec { vault_id: 1, owner_rank: 0, format_tag: 2, subpage_rows: 64 },
+    ];
+    let mut stx = MigrationTx::reserve_store(
+        950,
+        64,
+        64,
+        vec![(0, 1)],
+        &store_specs,
+        Vec::new(),
+        &mut vault,
+        &mut fences,
+    )?;
+    stx.submit_store(
+        &[
+            VaultStoreReq {
+                vault_id: 0,
+                slot: stx.legs[0].slot,
+                generation: stx.legs[0].generation,
+                bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+            VaultStoreReq {
+                vault_id: 1,
+                slot: stx.legs[1].slot,
+                generation: stx.legs[1].generation,
+                bank_ranges: vec![DeviceRange { addr: 4096, bytes: 4096 }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+        ],
+        &mut vault,
+    )?;
+    stx.poll(&mut vault, &mut fences)?;
+    assert!(stx.is_committed());
+    assert_eq!(vault.vault_free_slots(0)?, 3);
+    assert_eq!(vault.vault_free_slots(1)?, 3);
+
+    let mut coord = KvTierCoordinator::new(KvTierConfig {
+        mode: KvTierMode::HostDdr5,
+        native_unit_rows: 64,
+        max_restore_units_per_step: 4,
+        max_evict_units_per_step: 4,
+    });
+    let snap_id = coord.record_vaulted_snapshot(VaultedSnapshot {
+        snapshot_id: 88,
+        kind: SnapshotKind::Turn,
+        last_use: 1,
+        tokens: seq_tokens(200, 64),
+        tier: BackingTier::HostDdr5,
+        units: vec![VaultedUnit {
+            logical_unit_idx: 0,
+            native_unit_rows: 64,
+            tier: BackingTier::HostDdr5,
+            legs: stx
+                .legs
+                .iter()
+                .map(|l| VaultSlotBinding {
+                    vault_id: l.vault_id,
+                    owner_rank: l.owner_rank,
+                    format_tag: l.format_tag,
+                    slot: l.slot,
+                    generation: l.generation,
+                    subpage_rows: l.subpage_rows,
+                })
+                .collect(),
+        }],
+        pinned_by_restore: false,
+    })?;
+
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+    let lease = reserve.lease(64, 64, 1, 512).unwrap();
+    assert!(matches!(
+        coord.admit_returning_restore(
+            &mut reserve,
+            cuteafd_engine::reserve::Room::uniform(8),
+            &[],
+            &lease,
+            None,
+            false,
+            601,
+            snap_id,
+            vec![(2, 1)],
+        )?,
+        RestoreAdmission::Admitted { .. }
+    ));
+
+    // Arm 2 consecutive release_slot failures on leg 0 (vault 0)!
+    vault.remaining_failures = 2;
+    let mk_fetch = |_u: usize, _frames: &[(u32, u64)], legs: &[ComponentLeg]| {
+        vec![
+            VaultFetchReq {
+                vault_id: legs[0].vault_id,
+                slot: legs[0].slot,
+                generation: legs[0].generation,
+                dst_ranges: vec![(0, DeviceRange { addr: 16384, bytes: 4096 })],
+                device_id: 0,
+            },
+            VaultFetchReq {
+                vault_id: legs[1].vault_id,
+                slot: legs[1].slot,
+                generation: legs[1].generation,
+                dst_ranges: vec![(0, DeviceRange { addr: 20480, bytes: 4096 })],
+                device_id: 0,
+            },
+        ]
+    };
+
+    // 1. First step: fetch succeeds on both legs, leg 0 release fails, leg 1 MUST STILL BE RELEASED!
+    assert!(matches!(
+        coord.step_restore_nonblocking(601, &mut vault, mk_fetch),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert!(
+        coord.vaulted_snapshots().is_empty(),
+        "snapshot must be detached from restorable lookup once completion starts"
+    );
+    assert_eq!(
+        vault.vault_free_slots(1)?,
+        4,
+        "leg 1 MUST still be released even when leg 0 fails"
+    );
+    assert_eq!(
+        vault.vault_free_slots(0)?,
+        3,
+        "failed leg 0 remains held on vault 0 until retry"
+    );
+    assert_eq!(
+        coord.unreleased_vault_slots(),
+        &[UnreleasedVaultSlot {
+            tier: BackingTier::HostDdr5,
+            snapshot_id: Some(snap_id),
+            conversation_id: Some(601),
+            vault_id: 0,
+            slot: stx.legs[0].slot,
+            generation: stx.legs[0].generation,
+        }]
+    );
+    assert_eq!(
+        coord.restoring_conversations()[&601].state,
+        RestoreState::Restoring,
+        "conversation must NOT transition to Ready while unreleased slots remain"
+    );
+    assert_eq!(coord.accounting().restores_completed, 0);
+    assert_eq!(coord.accounting().vault_copies_deleted_after_restore, 0);
+
+    // Duplicate registration of detached snapshot_id 88 while its leg is unreleased MUST fail!
+    assert!(matches!(
+        coord.record_vaulted_snapshot(VaultedSnapshot {
+            snapshot_id: snap_id,
+            kind: SnapshotKind::Turn,
+            last_use: 2,
+            tokens: seq_tokens(300, 64),
+            tier: BackingTier::HostDdr5,
+            units: Vec::new(),
+            pinned_by_restore: false,
+        }),
+        Err(KvPagingError::Rejected(_))
+    ));
+
+    // 2. Second step while 2nd failure is still armed: MUST NOT falsely report Ready!
+    assert!(matches!(
+        coord.step_restore_nonblocking(601, &mut vault, mk_fetch),
+        Err(KvPagingError::Rejected(_))
+    ));
+    assert_eq!(coord.unreleased_vault_slot_count(), 1);
+    assert_eq!(
+        coord.restoring_conversations()[&601].state,
+        RestoreState::Restoring
+    );
+    assert_eq!(vault.remaining_failures, 0);
+
+    // 3. Fault cleared -> retry releases leg 0 cleanly, empties tracker, and completes as Ready!
+    assert_eq!(
+        coord.step_restore_nonblocking(601, &mut vault, mk_fetch)?,
+        RestoreState::Ready
+    );
+    assert_eq!(coord.unreleased_vault_slot_count(), 0);
+    assert_eq!(vault.vault_free_slots(0)?, 4);
+    assert_eq!(vault.vault_free_slots(1)?, 4);
+    assert_eq!(coord.accounting().restores_completed, 1);
+    assert_eq!(coord.accounting().vault_copies_deleted_after_restore, 1);
+
+    // Also verify explicit `retry_unreleased_vault_slots` works on a detached LRU-drop failure!
+    let mut stx2 = MigrationTx::reserve_store(
+        951,
+        64,
+        64,
+        vec![(0, 1)],
+        &store_specs,
+        Vec::new(),
+        &mut vault,
+        &mut fences,
+    )?;
+    stx2.submit_store(
+        &[
+            VaultStoreReq {
+                vault_id: 0,
+                slot: stx2.legs[0].slot,
+                generation: stx2.legs[0].generation,
+                bank_ranges: vec![DeviceRange { addr: 0, bytes: 4096 }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+            VaultStoreReq {
+                vault_id: 1,
+                slot: stx2.legs[1].slot,
+                generation: stx2.legs[1].generation,
+                bank_ranges: vec![DeviceRange { addr: 4096, bytes: 4096 }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+        ],
+        &mut vault,
+    )?;
+    stx2.poll(&mut vault, &mut fences)?;
+    assert!(stx2.is_committed());
+    let snap2 = coord.record_vaulted_snapshot(VaultedSnapshot {
+        snapshot_id: 89,
+        kind: SnapshotKind::Prompt,
+        last_use: 1,
+        tokens: seq_tokens(400, 64),
+        tier: BackingTier::HostDdr5,
+        units: vec![VaultedUnit {
+            logical_unit_idx: 0,
+            native_unit_rows: 64,
+            tier: BackingTier::HostDdr5,
+            legs: stx2
+                .legs
+                .iter()
+                .map(|l| VaultSlotBinding {
+                    vault_id: l.vault_id,
+                    owner_rank: l.owner_rank,
+                    format_tag: l.format_tag,
+                    slot: l.slot,
+                    generation: l.generation,
+                    subpage_rows: l.subpage_rows,
+                })
+                .collect(),
+        }],
+        pinned_by_restore: false,
+    })?;
+    vault.remaining_failures = 1;
+    assert_eq!(coord.drop_lru_vault_snapshot(&mut vault)?, Some(snap2));
+    assert_eq!(vault.vault_free_slots(1)?, 4, "sibling leg 1 released during LRU drop");
+    assert_eq!(vault.vault_free_slots(0)?, 3, "failed leg 0 retained during LRU drop");
+    assert_eq!(coord.unreleased_vault_slot_count(), 1);
+    assert_eq!(coord.retry_unreleased_vault_slots(&mut vault)?, 1);
+    assert_eq!(coord.unreleased_vault_slot_count(), 0);
+    assert_eq!(vault.vault_free_slots(0)?, 4);
+    Ok(())
 }
