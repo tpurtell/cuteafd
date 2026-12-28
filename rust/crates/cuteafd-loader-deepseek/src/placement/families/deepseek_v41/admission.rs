@@ -1622,6 +1622,7 @@ impl HostFacts {
         Self::prepare_with_spark_plan(
             config,
             headers,
+            None,
             prefill,
             V41SparkLinks { active: true, decode_lanes, decode_rows: cuteafd_core::V41_VERIFY_ROWS as u32, bf16: false },
             gpus,
@@ -1881,6 +1882,7 @@ impl HostFacts {
     pub fn prepare_with_spark_plan(
         config: &serde_json::Value,
         headers: &[&cuteafd_loader_io::SafetensorsTensorMetadata],
+        fitq2_manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
         prefill: PrefillShape,
         links: V41SparkLinks,
         gpus: usize,
@@ -1905,7 +1907,7 @@ impl HostFacts {
         Self::prepare_with_spark_plan_and_preflight(
             config,
             headers,
-            None,
+            fitq2_manifest,
             prefill,
             links,
             gpus,
@@ -4869,6 +4871,7 @@ mod measured_adoption_tests {
                 let facts = HostFacts::prepare_with_spark_plan(
                     &config,
                     &header_refs,
+                    None,
                     prefill,
                     SINGLE_DECODE,
                     1,
@@ -4924,6 +4927,7 @@ mod measured_adoption_tests {
         let spark_auto = HostFacts::prepare_with_spark_plan(
             &config,
             &header_refs,
+            None,
             prefill,
             SINGLE_DECODE,
             1,
@@ -4965,6 +4969,7 @@ mod measured_adoption_tests {
         let spark_err = HostFacts::prepare_with_spark_plan(
             &config,
             &header_refs,
+            None,
             prefill,
             SINGLE_DECODE,
             1,
@@ -4998,6 +5003,7 @@ mod measured_adoption_tests {
         let preloaded = HostFacts::prepare_with_spark_plan(
             &config,
             &header_refs,
+            None,
             prefill,
             SINGLE_DECODE,
             1,
@@ -5033,6 +5039,7 @@ mod measured_adoption_tests {
             HostFacts::prepare_with_spark_plan(
                 &config,
                 &header_refs,
+                None,
                 prefill,
                 SINGLE_DECODE,
                 1,
@@ -5482,7 +5489,7 @@ mod measured_adoption_tests {
         // 1. Explicit ENGRAM_PLACEMENT=spark with any nonzero MAPPED_SCALE_PRELOAD_GIB refuses with typed error.
         for cap in [1u64, 6u64 << 30, 189u64 << 30] {
             let err = HostFacts::prepare_with_spark_plan(
-                &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+                &config, &non_strided_refs, None, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
                 256 << 20, host_512g, cap, None, HostCachePlacementMode::Auto,
                 EngramPlacementMode::Spark, false, Some(&leftovers), Some(&commit), None,
             )
@@ -5496,14 +5503,14 @@ mod measured_adoption_tests {
 
         // 2. Local non-strided checkpoint honors scale-only (6 GiB) and full-table (200 GiB) preload.
         let local_scales = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, None, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
         assert!(local_scales.mapped.preloaded_bytes > 0);
         assert!(!local_scales.mapped.tables_preloaded());
         let local_full = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, None, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
@@ -5511,14 +5518,14 @@ mod measured_adoption_tests {
 
         // 3. Local strided checkpoint (#16840 contract): scale-only cap stays 0; >= 189 GiB preloads full tables.
         let strided_scales = HostFacts::prepare_with_spark_plan(
-            &config, &strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &strided_refs, None, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
         assert_eq!(strided_scales.mapped.preloaded_bytes, 0);
         assert!(!strided_scales.mapped.tables_preloaded());
         let strided_full = HostFacts::prepare_with_spark_plan(
-            &config, &strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &strided_refs, None, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Local, false, Some(&leftovers), None, None,
         )?;
@@ -5528,7 +5535,7 @@ mod measured_adoption_tests {
         // 4. ENGRAM_PLACEMENT=auto selecting Spark offload (when tables are un-preloaded) logs suppression
         //    to preloaded_bytes = 0 instead of refusing, while full-table preload stays Local.
         let auto_spark = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, None, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 6u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
         )?;
@@ -5541,7 +5548,7 @@ mod measured_adoption_tests {
         );
 
         let auto_preloaded = HostFacts::prepare_with_spark_plan(
-            &config, &non_strided_refs, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
+            &config, &non_strided_refs, None, prefill, SINGLE_DECODE, 1, cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES, 6, 262144, 16, false, None, false,
             256 << 20, host_512g, 200u64 << 30, None, HostCachePlacementMode::Auto,
             EngramPlacementMode::Auto, false, Some(&leftovers), Some(&commit), None,
         )?;
@@ -5793,6 +5800,7 @@ mod measured_adoption_tests {
                 HostFacts::prepare_with_spark_plan(
                     cfg,
                     hdrs,
+                    None,
                     prefill,
                     SINGLE_DECODE,
                     gpus,
@@ -6825,6 +6833,7 @@ mod measured_adoption_tests {
             let spark_facts = HostFacts::prepare_with_spark_plan(
                 &config,
                 &header_refs,
+                None,
                 prefill,
                 links,
                 1,
@@ -6922,6 +6931,7 @@ mod measured_adoption_tests {
             let local_facts = HostFacts::prepare_with_spark_plan(
                 &config,
                 &header_refs,
+                None,
                 prefill,
                 links,
                 1,
@@ -7231,6 +7241,48 @@ mod measured_adoption_tests {
             assert_eq!(
                 plan.total_per_rank_accounting.engram_bytes,
                 EngramColumnMap::for_v41(expected_row_bytes, 4)?.per_rank_arena_bytes() as u64,
+                "{label}"
+            );
+            // Public convenience wrapper `prepare_with_spark_plan` also threads the manifest cleanly.
+            let conv_facts = HostFacts::prepare_with_spark_plan(
+                &config,
+                &opaque_headers,
+                Some(&manifest),
+                prefill,
+                links,
+                1,
+                pro_bytes,
+                4,
+                131_072,
+                16,
+                false,
+                None,
+                true,
+                256 << 20,
+                host,
+                0,
+                None,
+                HostCachePlacementMode::Local,
+                EngramPlacementMode::Auto,
+                false,
+                Some(&spark_leftovers),
+                commit.as_ref(),
+                None,
+            )?;
+            assert_eq!(conv_facts.engram_row_bytes, expected_row_bytes, "{label}");
+            assert_eq!(
+                conv_facts.engram_decision.resolved,
+                ResolvedEngramPlacement::Spark,
+                "{label}"
+            );
+            assert_eq!(
+                conv_facts
+                    .spark_remote_arena_plan
+                    .as_ref()
+                    .unwrap()
+                    .total_per_rank_accounting
+                    .other_bytes(),
+                0,
                 "{label}"
             );
             assert!(

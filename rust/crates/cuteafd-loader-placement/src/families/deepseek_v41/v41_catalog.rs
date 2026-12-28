@@ -581,9 +581,13 @@ impl OfficialV41Catalog {
         Ok(bytes)
     }
 
-    /// Bytes of one Engram row as the row cache stores it (weight then scale),
-    /// from the checkpoint's own headers: 264 for FP8, 144 for NVFP4.
+    /// Bytes of one Engram row as the row cache stores it (weight then scale):
+    /// 264 for FP8/StridedPLE, 258 for FITQ 2.0 `int8row`, 194 for FITQ 2.0 `packedrow (fq6)`,
+    /// or 144 for NVFP4.
     pub fn engram_row_bytes(&self) -> Result<usize> {
+        if let Some(manifest) = self.selected_view().and_then(|view| view.fitq2()) {
+            return crate::placement::shared_helpers::engram_row_bytes_from_fitq2_manifest(manifest);
+        }
         let layer = *self.config().text().engram_layer_ids.first().context("checkpoint has no engram layer")?;
         if self.config().strided_engram() { return Ok(264); }
         ["weight", "scale"].iter().try_fold(0, |sum, suffix| {

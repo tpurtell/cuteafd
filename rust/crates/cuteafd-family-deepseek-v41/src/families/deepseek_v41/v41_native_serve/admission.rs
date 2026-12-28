@@ -1227,7 +1227,20 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         }
     };
     let headers = catalog.tensors().iter().map(|tensor| &tensor.metadata).collect::<Vec<_>>();
-    let fitq2_manifest = catalog.selected_view().and_then(|view| view.fitq2());
+    let fallback_view = if catalog.selected_view().is_none()
+        && cuteafd_loader_io::formats::fitq2::detected(&config)
+    {
+        Some(cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
+            &args.snapshot,
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+        )?)
+    } else {
+        None
+    };
+    let fitq2_manifest = catalog
+        .selected_view()
+        .or(fallback_view.as_ref())
+        .and_then(|view| view.fitq2());
     let engram_row_bytes = admission::engram_row_bytes_for_checkpoint(&headers, fitq2_manifest)?;
     let (mut policy_commit, mut spark_engram_unavailable_reason) =
         match spark_engram_commit_selection {
@@ -8021,6 +8034,353 @@ mod admission_tests {
             Ok(())
         })?;
 
+        Ok(())
+    }
+
+    /// OCR #5283 I2 regression: native serving admission must receive the FITQ 2.0 manifest from
+    /// `catalog.selected_view()` (retained by `open_v41_catalog` even for non-EXL3 checkpoints)
+    /// and admit both `int8row` (258 B/row) and `packedrow (fq6)` (194 B/row) checkpoints whose
+    /// physical safetensors part names are opaque (no `.engram.embed.` header names) in both Local
+    /// and Spark modes with exact `other_bytes == 0` accounting.
+    #[test]
+    fn v41_native_serve_admission_admits_fitq2_opaque_engram_manifest_local_and_spark() -> Result<()> {
+        use crate::cli::EngramPlacementArg;
+        use crate::shared::prefix::{HostBudget, HostCachePlacementArg};
+        use cuteafd_core::remote_arena::{
+            EngramColumnMap, ResolvedEngramPlacement, ENGRAM_FQ6_ROW_BYTES,
+            ENGRAM_INT8ROW_ROW_BYTES, OWNER_V41_ENGRAM_ROW_CACHE,
+            OWNER_V41_ENGRAM_UNCACHED_SCRATCH,
+        };
+        use cuteafd_core::ENGRAM_ROWS;
+        use cuteafd_loader_io::formats::fitq2::{
+            Forms, FITQ2_FQ6_UNIT_BITS, INDEX as FITQ2_INDEX, MANIFEST as FITQ2_MANIFEST,
+        };
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::{
+            OfficialV41Catalog, V41Tensor, V41TensorPlacement,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
+        use serde_json::json;
+        use std::io::Write;
+
+        // 1. Non-EXL3 `open_v41_catalog` retains its selected `CheckpointView`.
+        let official_dir = tempfile::tempdir()?;
+        cuteafd_loader::plan::testing::write_v41_snapshot(official_dir.path());
+        let official_catalog =
+            cuteafd_loader_placement::families::deepseek_v41::v41_catalog::open_v41_catalog(
+                official_dir.path(),
+                None,
+            )?;
+        assert!(
+            official_catalog.selected_view().is_some(),
+            "open_v41_catalog must retain selected_view for non-EXL3 checkpoints"
+        );
+        let routed_shape = *official_catalog.routed_experts();
+
+        // 2. Real-scale sparse FITQ 2.0 snapshots with opaque physical part names
+        //    (`opaque_d0`, `opaque_s0`, `opaque_d1`, `opaque_s1` — zero `.engram.embed.` keys).
+        let r0 = ENGRAM_ROWS[0];
+        let r1 = ENGRAM_ROWS[1];
+        let mut base_config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(official_dir.path().join("config.json"))?)?;
+        base_config["quantization_config"] = json!({
+            "quant_method": "fitq",
+            "version": "2.0.1",
+            "manifest": FITQ2_MANIFEST,
+            "tile_order": "input_major",
+        });
+        let rtx_total = usize::try_from(cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES)?;
+        let memory_1rtx = [(80usize << 30, rtx_total)];
+        let host_192g = (192u64 << 30, 140u64 << 30);
+        let spark_policy = cuteafd_core::memory_policy::MemoryPolicy {
+            spark_cap: Some(128u64 << 30),
+            ..Default::default()
+        };
+
+        for (label, is_fq6, field, dtype_str, data_cols, data_w, expected_row_bytes) in [
+            ("opaque_int8row", false, "u8", "U8", 256usize, 256u64, ENGRAM_INT8ROW_ROW_BYTES),
+            ("opaque_fq6", true, "streams", "U32", 48usize, 192u64, ENGRAM_FQ6_ROW_BYTES),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let shard = "model.safetensors";
+            let mut header = json!({
+                "__metadata__": {
+                    "format": "fitq",
+                    "version": "2.0.1",
+                    "tile_order": "input_major",
+                    "manifest": FITQ2_MANIFEST,
+                }
+            });
+            let mut index = serde_json::Map::new();
+            let mut tensors_json = serde_json::Map::new();
+            let mut end: u64 = 0;
+            let mut pads: usize = 0;
+            let mut append_entry = |name: &str, dt: &str, shape: &[u64], byte_len: u64| -> (u64, u64) {
+                let pad = end.next_multiple_of(256) - end;
+                if pad > 0 {
+                    header[format!("__fitq_pad_{pads}")] = json!({
+                        "dtype": "U8",
+                        "shape": [pad],
+                        "data_offsets": [end, end + pad],
+                    });
+                    end += pad;
+                    pads += 1;
+                }
+                let start = end;
+                end += byte_len;
+                header[name] = json!({
+                    "dtype": dt,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                });
+                (start, byte_len)
+            };
+
+            for (idx, (layer, rows)) in [(1i64, r0), (14i64, r1)].into_iter().enumerate() {
+                let d_name = format!("opaque_d{idx}");
+                let s_name = format!("opaque_s{idx}");
+                let _ = append_entry(&d_name, dtype_str, &[rows, data_cols as u64], rows * data_w);
+                let _ = append_entry(&s_name, "F16", &[rows], rows * 2);
+                index.insert(d_name.clone(), json!(shard));
+                index.insert(s_name.clone(), json!(shard));
+                let rec = if is_fq6 {
+                    json!({
+                        "kind": "packedrow",
+                        "role": "table",
+                        "shape": [rows, 256],
+                        "code": "fq6",
+                        "effort": "1x",
+                        "unit": f32::from_bits(FITQ2_FQ6_UNIT_BITS) as f64,
+                        "layer": layer,
+                        "shard": 0,
+                        "parts": { field: d_name, "scale": s_name },
+                    })
+                } else {
+                    json!({
+                        "kind": "int8row",
+                        "role": "table",
+                        "shape": [rows, 256],
+                        "layer": layer,
+                        "shard": 0,
+                        "parts": { field: d_name, "scale": s_name },
+                    })
+                };
+                tensors_json.insert(format!("layers.{layer}.engram.embed.weight"), rec);
+            }
+
+            // Write valid aligned safetensors header into a sparse shard file (zero disk blocks).
+            let mut data_offset = ((serde_json::to_vec(&header)?.len() as u64) + 8).next_multiple_of(256);
+            let (shard_bytes, mut raw_hdr) = loop {
+                let total = (end + data_offset).next_multiple_of(16384);
+                if total > end + data_offset {
+                    let rem = total - end - data_offset;
+                    header["__fitq_shard_pad"] = json!({
+                        "dtype": "U8",
+                        "shape": [rem],
+                        "data_offsets": [end, end + rem],
+                    });
+                } else {
+                    header.as_object_mut().unwrap().remove("__fitq_shard_pad");
+                }
+                let raw = serde_json::to_vec(&header)?;
+                if (raw.len() as u64) + 8 <= data_offset {
+                    break (total, raw);
+                }
+                data_offset += 256;
+            };
+            if data_offset - 8 - (raw_hdr.len() as u64) >= 256 {
+                raw_hdr.pop();
+                raw_hdr.resize((data_offset - 9) as usize, b' ');
+                raw_hdr.push(b'}');
+            }
+            raw_hdr.resize((data_offset - 8) as usize, b' ');
+            let mut shard_file = std::fs::File::create(dir.path().join(shard))?;
+            shard_file.write_all(&(raw_hdr.len() as u64).to_le_bytes())?;
+            shard_file.write_all(&raw_hdr)?;
+            shard_file.set_len(shard_bytes)?;
+
+            let manifest_json = json!({
+                "format": "FITQ",
+                "version": 2,
+                "tile_order": "input_major",
+                "tensors": tensors_json,
+                "meta": {
+                    "snapshot": "2.0.1",
+                    "partial": null,
+                    "names": {
+                        "embedding": "embed.weight",
+                        "head": "head.weight",
+                        "layers": "layers.",
+                        "experts": "ffn.experts",
+                    },
+                    "weights_sha256": "v41-opaque-test",
+                    "shards": [{
+                        "file": shard,
+                        "bytes": shard_bytes,
+                        "data_offset": data_offset,
+                        "sha256": "0".repeat(64),
+                    }],
+                },
+            });
+            std::fs::write(dir.path().join(FITQ2_MANIFEST), serde_json::to_vec(&manifest_json)?)?;
+            std::fs::write(
+                dir.path().join(FITQ2_INDEX),
+                serde_json::to_vec(&json!({ "metadata": {}, "weight_map": index }))?,
+            )?;
+            std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&base_config)?)?;
+
+            let view = CheckpointView::select_with_forms(
+                dir.path(),
+                Forms { mapped_tables: true, ..Forms::default() },
+            )?;
+            let manifest = view.fitq2().expect("validated FITQ 2.0 manifest");
+            let mut opaque_tensors: Vec<V41Tensor> = official_catalog
+                .tensors()
+                .iter()
+                .filter(|t| !t.metadata.name.contains(".engram.embed."))
+                .cloned()
+                .chain(manifest.records.values().flat_map(|rec| {
+                    rec.parts.values().map(|meta| V41Tensor {
+                        shard: rec.shard.clone(),
+                        metadata: meta.clone(),
+                        placement: V41TensorPlacement::HostMappedEngram,
+                    })
+                }))
+                .collect();
+            opaque_tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
+            assert!(
+                opaque_tensors.iter().all(|t| !t.metadata.name.contains(".engram.embed.")),
+                "{label}: test fixture must use opaque physical part names"
+            );
+            let mut catalog =
+                OfficialV41Catalog::from_native_tensors(dir.path(), routed_shape, opaque_tensors);
+            catalog.set_selected_source(view);
+            assert_eq!(catalog.engram_row_bytes()?, expected_row_bytes, "{label}");
+
+            // Local serving admission (0 Sparks) succeeds with manifest-derived row width & accounting.
+            let make_args = |spark_ranks: usize| {
+                let mut a = args(dir.path());
+                a.peers = (1..=spark_ranks)
+                    .map(|i| format!("10.55.0.{i}:19441").parse().unwrap())
+                    .collect();
+                a.rtx_gpus = 1;
+                a.dspark = false;
+                a.prefill_batch_tokens = 2048;
+                a.prefill_waves = 2;
+                a.decode_lanes = Some(1);
+                a.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(64);
+                a.max_context_tokens = 131_072;
+                a.concurrency = 16;
+                a.rtx_expert_layers = if spark_ranks == 0 {
+                    LocalLayers::All
+                } else {
+                    LocalLayers::Count(0)
+                };
+                a.prefix.host_cache_bytes = HostBudget::Bytes(0);
+                a.prefix.host_cache_placement = HostCachePlacementArg::Local;
+                a.engram_placement = if spark_ranks == 0 {
+                    EngramPlacementArg::Local
+                } else {
+                    EngramPlacementArg::Auto
+                };
+                a
+            };
+            let local_args = make_args(0);
+            let admitted_local = resolve_with_owners_for_host_with_catalog_and_preflight(
+                &local_args,
+                &memory_1rtx,
+                no_experts(),
+                Vec::new(),
+                &[0],
+                0,
+                &[],
+                &[],
+                &[],
+                None,
+                &[],
+                host_192g,
+                SparkEngramCommitSelection::Policy,
+                Some(&catalog),
+                |_| Ok(()),
+                |_| Ok(()),
+            )?;
+            assert_eq!(admitted_local.host.engram_row_bytes, expected_row_bytes, "{label}");
+            assert_eq!(
+                admitted_local.host.engram_decision.resolved,
+                ResolvedEngramPlacement::Local,
+                "{label}"
+            );
+            assert_eq!(
+                admitted_local.host.mapped.table_bytes,
+                (r0 + r1) * expected_row_bytes as u64,
+                "{label}"
+            );
+            assert_eq!(admitted_local.host.mapped.scale_bytes, (r0 + r1) * 2, "{label}");
+            assert!(
+                admitted_local
+                    .host
+                    .owners
+                    .iter()
+                    .any(|o| o.group == OWNER_V41_ENGRAM_ROW_CACHE
+                        && o.bytes == admitted_local.host.engram_shape.cache_bytes(expected_row_bytes) as u64),
+                "{label}: expected exact local RowCache host owner"
+            );
+
+            // Spark Auto serving admission (4 Sparks) promotes with exact 258/194 widths & zero other_bytes.
+            spark_policy.scoped(|| -> Result<()> {
+                let spark_args = make_args(4);
+                let admitted_spark = resolve_with_owners_for_host_with_catalog_and_preflight(
+                    &spark_args,
+                    &memory_1rtx,
+                    no_experts(),
+                    Vec::new(),
+                    &[0],
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    host_192g,
+                    SparkEngramCommitSelection::Policy,
+                    Some(&catalog),
+                    |_| Ok(()),
+                    |_| Ok(()),
+                )?;
+                assert_eq!(admitted_spark.host.engram_row_bytes, expected_row_bytes, "{label}");
+                assert_eq!(
+                    admitted_spark.host.engram_decision.resolved,
+                    ResolvedEngramPlacement::Spark,
+                    "{label}"
+                );
+                let plan = admitted_spark
+                    .host
+                    .spark_remote_arena_plan
+                    .as_ref()
+                    .expect("Spark RemoteArena plan");
+                assert!(plan.engram_granted(), "{label}");
+                assert_eq!(plan.total_per_rank_accounting.other_bytes(), 0, "{label}");
+                assert_eq!(
+                    plan.total_per_rank_accounting.engram_bytes,
+                    EngramColumnMap::for_v41(expected_row_bytes, 4)?.per_rank_arena_bytes() as u64,
+                    "{label}"
+                );
+                assert!(
+                    admitted_spark
+                        .host
+                        .owners
+                        .iter()
+                        .any(|o| o.group == OWNER_V41_ENGRAM_UNCACHED_SCRATCH
+                            && o.bytes
+                                == admitted_spark
+                                    .host
+                                    .engram_shape
+                                    .total_uncached_scratch_bytes(expected_row_bytes)
+                                    as u64),
+                    "{label}: expected exact Spark uncached scratch owner"
+                );
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 }
