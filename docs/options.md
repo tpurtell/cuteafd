@@ -35,7 +35,7 @@ for WIP). The default includes `ling33`. Omitting `ling33` from an explicit
 checks require those programs.
 FITQ 2.0 expert packages use the same slot class for `ling33_unclamped` and
 `ling33_clamp10`. Four Sparks use two expert groups with two ranks each.
-The pinned 2 bpw examples select slot class M and the 4 bpw examples select H.
+The pinned 2 bpw examples select slot class M and the 4 bpw examples select X.
 In the tables below, Ling is Ling-3.2 and Ling-3.3 is this model.
 The model page is [Ling-3.3-flash](models/ling33.md).
 
