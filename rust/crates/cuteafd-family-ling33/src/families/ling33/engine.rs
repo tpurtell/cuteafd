@@ -262,7 +262,7 @@ impl<'a> Engine<'a> {
         ensure!(sms.iter().all(|&sm| sm == sms[0]), "Ling-3.3 runs on two GPUs of the same kind, not with {sms:?} SMs");
         let parts = devices.iter().zip(&launch.dense.cards).enumerate().map(|(gpu, (&device, card))| {
             Ok(Part { device, weights: load(gpu, device, card)?, card, step: launch.step_layout(gpu)?,
-                cache: CacheLayout::new(cfg, gpus, gpu, launch.kv_cache, pages, slots)?, states: launch.state_layout(gpu, slots, marks)? })
+                cache: CacheLayout::new(cfg, gpus, shape.owners, gpu, launch.kv_cache, pages, slots)?, states: launch.state_layout(gpu, slots, marks)? })
         }).collect::<Result<_>>()?;
         let plan = Plan { precision: launch.precision, programs: &launch.steps, kda_state: launch.kda_state, decode_rows: shape.decode_rows,
             prefill_rows: shape.prefill_rows, logit_rows: shape.logit_rows(), context: shape.context };
@@ -273,12 +273,14 @@ impl<'a> Engine<'a> {
         let gpus = parts.len();
         ensure!(matches!(gpus, 1 | 2), "Ling-3.3 on {gpus} GPUs");
         let decode_route = Route::decode(plan.decode_rows)?;
-        let list = Schedule::over(&cfg, gpus, taps, parts[0].cache.kv_cache);
+        let list = Schedule::over(&cfg, gpus, parts[0].cache.owners, taps, parts[0].cache.kv_cache);
         let rows = plan.decode_rows.max(plan.prefill_rows);
         let cache = &parts[0].cache;
         let state_rows = (0..parts[0].states.slots).map(|_| Cell::new(0)).collect();
         ensure!(parts.iter().all(|part| (part.cache.history_pages, part.cache.index_history_pages) == (cache.history_pages, cache.index_history_pages)),
             "Ling-3.3's GPUs have different numbers of pages");
+        ensure!(parts.iter().all(|part| (part.cache.owners, part.states.owners) == (cache.owners, cache.owners)),
+            "Ling-3.3's GPUs do not agree on who has which MLA layer");
         // A unit of the prefix cache is four record pages and the index page with its number.
         ensure!(cache.history_pages % UNIT_PAGES == 0 && cache.history_pages / UNIT_PAGES <= cache.index_history_pages,
             "Ling-3.3's {} record pages and {} index pages are no whole units", cache.history_pages, cache.index_history_pages);

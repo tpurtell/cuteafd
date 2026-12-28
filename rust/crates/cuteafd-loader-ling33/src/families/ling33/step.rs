@@ -4,7 +4,7 @@
 //! after such a wait lies in a **wave** arena of its own. Everything else is written and read within one layer and
 //! lies in the **step** arena, which decode and all units share.
 use super::{
-    cache::{index_pages, owned_mla_layers, PAGE_ROWS},
+    cache::{index_pages, owned_mla_layers, MlaOwners, PAGE_ROWS},
     Ling33Config,
 };
 use anyhow::{ensure, Context, Result};
@@ -20,6 +20,8 @@ pub const SPARSE_MLA_TOPK: usize = 2112;
 pub struct StepShape {
     pub gpus: usize,
     pub gpu: usize,
+    /// Which card has which MLA layer.
+    pub owners: MlaOwners,
     /// Most rows of one decode or verify step: `1..=128`.
     pub decode_rows: usize,
     /// Rows of one prefill unit: `1..=4096`.
@@ -164,7 +166,7 @@ impl StepShape {
         let rows = self.most_rows();
         let kda_heads = cfg.heads / self.gpus;
         let kda_w = kda_heads * cfg.kda_head_dim;
-        let owns_mla = !owned_mla_layers(cfg, self.gpu, self.gpus).is_empty();
+        let owns_mla = !owned_mla_layers(cfg, self.gpu, self.gpus, self.owners).is_empty();
         let inter = cfg.dense_intermediate.max(cfg.shared_intermediate) / self.gpus;
 
         let mut out = Vec::new();
@@ -268,6 +270,7 @@ mod tests {
                     let shape = StepShape {
                         gpus,
                         gpu: 0,
+                        owners: MlaOwners::ByTurns,
                         decode_rows: 64,
                         prefill_rows,
                         waves,

@@ -17,8 +17,9 @@ struct Ling33Layer<'a> {
     /// `mlp.gate.weight` and `mlp.gate.expert_bias` (F32).
     router: Dev<'a>,
     router_bias: Dev<'a>,
-    /// The 128 routed experts: gate|up rows of each, and their down matrices.
-    gate_up: Dev<'a>,
+    /// The 128 routed experts: their gate, up and down matrices, expert after expert.
+    gate: Dev<'a>,
+    up: Dev<'a>,
     down: Dev<'a>,
 }
 
@@ -103,7 +104,8 @@ impl<'a> Ling33Steps<'a> {
         self.programs.router(programs::Router { x: n, gate: own.router.buffer, bias: own.router_bias.buffer,
             ids: self.topk_ids.buffer, weights: self.topk_weights.buffer, scratch: w.scratch.buffer }, rows, run)?;
         self.programs.moe(programs::Moe { x: n, ids: self.topk_ids.buffer, weights: self.topk_weights.buffer,
-            gate_up: own.gate_up.buffer, down: own.down.buffer, out: routed, scratch: work.act.buffer }, rows, run)?;
+            gate: own.gate.buffer, up: own.up.buffer, down: own.down.buffer, out: routed, scratch: work.act.buffer },
+            rows, run)?;
         self.programs.shared_ffn(programs::SharedFfn { x: n, gate_up: bf16(&shared.gate_up)?.buffer,
             down: bf16(&shared.down)?.buffer, out: delta, scratch: work.gate_up.buffer }, rows, run)?;
         // Into the next layer's norm, or after the last layer into the final one.
@@ -172,7 +174,8 @@ impl<'a> DraftSteps<'a> for Ling33Steps<'a> {
             ("step.confidence".into(), &self.confidence), ("step.confidence_raw".into(), &self.confidence_raw)];
         for (index, layer) in self.layers.iter().enumerate() {
             for (name, owner) in [("head_gate", &layer.head_gate), ("router", &layer.router),
-                ("router_bias", &layer.router_bias), ("experts.gate_up", &layer.gate_up), ("experts.down", &layer.down)] {
+                ("router_bias", &layer.router_bias), ("experts.gate", &layer.gate), ("experts.up", &layer.up),
+                ("experts.down", &layer.down)] {
                 owners.push((format!("layer.{index}.{name}"), owner));
             }
         }
@@ -267,7 +270,8 @@ impl<'a> DflashDrafter<'a> {
                 head_gate: tensor(&mut owners, &format!("{a}.g_proj.weight"), &[heads, h])?,
                 router: tensor(&mut owners, &format!("{p}.mlp.gate.weight"), &[experts, h])?,
                 router_bias: tensor(&mut owners, &format!("{p}.mlp.gate.expert_bias"), &[experts])?,
-                gate_up: tensor(&mut owners, &format!("{p}.mlp.experts.gate_up"), &[experts, 2 * inter, h])?,
+                gate: tensor(&mut owners, &format!("{p}.mlp.experts.gate"), &[experts, inter, h])?,
+                up: tensor(&mut owners, &format!("{p}.mlp.experts.up"), &[experts, inter, h])?,
                 down: tensor(&mut owners, &format!("{p}.mlp.experts.down"), &[experts, h, inter])?,
             });
         }

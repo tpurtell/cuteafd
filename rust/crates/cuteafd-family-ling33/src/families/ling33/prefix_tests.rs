@@ -1,9 +1,9 @@
 use super::*;
-use crate::families::ling33::{engine::Gpu, layers::Buf, scheduler::{fixture::{on_cards, Rig, Setup, MARKS, SLOTS}, RowPositions}};
+use crate::families::ling33::{engine::Gpu, layers::Buf, scheduler::{fixture::{on_cards, on_cards_drafting, Extra, Rig, Setup, MARKS, SLOTS}, RowPositions}};
 use crate::shared::{prefix::budget::HostBudget, qwen::scheduler::Backend as _};
 use cuteafd_core::{ImageKey, MediaKey, MediaSpan, MlaKvLayout};
 use cuteafd_engine::{media::RequestMedia, prefix::{After, Admitted, SnapshotKind}};
-use cuteafd_loader_ling33::families::ling33::cache::{host_cache_geometry, CacheLayout};
+use cuteafd_loader_ling33::families::ling33::cache::{host_cache_geometry, CacheLayout, KdaLayout, MlaOwners};
 
 /// The settings of a server that sets none.
 pub(in crate::families::ling33) fn served() -> PrefixArgs {
@@ -592,8 +592,8 @@ fn options_owners_and_eviction_follow_the_plan() -> Result<()> {
 /// the recurrent states does not take it. Planted mistake: the precision is no part of what a snapshot says it is.
 #[test]
 fn a_snapshot_comes_back_from_main_memory_and_only_into_the_same_states() -> Result<()> {
-    for gpus in [1, 2] {
-        on_cards(cards(gpus), |rig| {
+    for (gpus, owners) in [(1, MlaOwners::ByTurns), (2, MlaOwners::ByTurns), (2, MlaOwners::MostOnFirst)] {
+        on_cards_drafting(cards(gpus), Extra { owners, ..Extra::default() }, |rig| {
             let args = PrefixArgs { prefix_cache_entries: 8, host_cache_bytes: HostBudget::Bytes(HOST), ..served() };
             let (mut family, mut cache, _) = rig.snapshots(&args, MARKS, HOST)?;
             let tokens = prompt(1200, 7);
@@ -610,15 +610,20 @@ fn a_snapshot_comes_back_from_main_memory_and_only_into_the_same_states() -> Res
                 write(&rig, gpu, buffer, &data).map(|()| data)
             }).collect()).collect::<Result<Vec<Vec<_>>>>()?;
 
-            // An engine whose recurrent states are in BF16 reads none of it.
-            let states = &rig.backend.engine().lead().states.layout;
-            let (same, half) = (family.identity, identity(&rig.backend.engine().cfg, &StateLayout { kda: cuteafd_loader_ling33::families::ling33::cache::KdaLayout {
-                state: KdaState::Bf16, ..states.kda.clone() }, ..states.clone() }, None));
-            assert!(same != half && same == identity(&rig.backend.engine().cfg, states, None));
-            family.identity = half;
-            let cold = admit(&rig, &family, &mut cache, &tokens, 1)?;
-            assert_eq!((cold.resume, cache.stats().host_promotions), (0, 0));
-            cache.release(&family, &cold.placement.pages)?;
+            // An engine whose recurrent states are in BF16 reads none of it, and neither does one that has the MLA layers
+            // on other cards.
+            let (cfg, states) = (&rig.backend.engine().cfg, &rig.backend.engine().lead().states.layout);
+            let same = family.identity;
+            assert_eq!(same, identity(cfg, states, None));
+            let mut others = vec![StateLayout { kda: KdaLayout { state: KdaState::Bf16, ..states.kda }, ..states.clone() }];
+            if owners != MlaOwners::ByTurns { others.push(StateLayout { owners: MlaOwners::ByTurns, ..states.clone() }); }
+            for other in others {
+                family.identity = identity(cfg, &other, None);
+                assert_ne!(same, family.identity);
+                let cold = admit(&rig, &family, &mut cache, &tokens, 1)?;
+                assert_eq!((cold.resume, cache.stats().host_promotions), (0, 0));
+                cache.release(&family, &cold.placement.pages)?;
+            }
             family.identity = same;
 
             let second = admit(&rig, &family, &mut cache, &tokens, 1)?;
@@ -631,6 +636,23 @@ fn a_snapshot_comes_back_from_main_memory_and_only_into_the_same_states() -> Res
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+/// Snapshots of a launch without a drafter keep the name they always had. One that has the MLA layers on other cards is
+/// named by the owner of each, so any later division of them is another name too.
+#[test]
+fn a_snapshot_names_the_owners_of_the_mla_layers_unless_they_take_turns() -> Result<()> {
+    use cuteafd_loader_ling33::families::ling33::testing::official_config;
+    let cfg = Ling33Config::from_hf(&official_config())?;
+    let named = |gpus, owners| -> Result<PrefixIdentity> {
+        Ok(identity(&cfg, &StateLayout::new(&cfg, gpus, owners, 0, MlaKvLayout::Fp8, KdaState::F32, 4, 0, 64)?, None))
+    };
+    let plain = "ling33_csa_kda_f32_v1/kv=mla-fp8-v1[512+64]/draft=cold/tp=";
+    assert_eq!(named(1, MlaOwners::ByTurns)?.to_string(), format!("{plain}whole"));
+    assert_eq!(named(2, MlaOwners::ByTurns)?.to_string(), format!("{plain}layers2"));
+    assert_eq!(named(2, MlaOwners::MostOnFirst)?, named(2, MlaOwners::ByTurns)?.with_geometry(&[0, 1, 0, 0, 0, 1, 0, 0, 0]));
+    assert_ne!(named(2, MlaOwners::MostOnFirst)?, named(2, MlaOwners::ByTurns)?);
     Ok(())
 }
 

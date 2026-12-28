@@ -44,7 +44,7 @@ pub struct EngineArgs {
     pub manifest: PathBuf,
     #[arg(long, default_value_t = 0)]
     pub device: i32,
-    /// The second RTX card. The cards then share the KDA heads and the MLPs, and take the MLA layers by turns.
+    /// The second RTX card. The cards then share the KDA heads and the MLPs, and each MLA layer is whole on one of them.
     #[arg(long)]
     pub split_device: Option<i32>,
     /// `auto` is `layers` on two cards, the only placement there.

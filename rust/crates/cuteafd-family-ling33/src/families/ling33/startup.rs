@@ -81,7 +81,7 @@ pub fn open(args: &EngineArgs, view: &CheckpointView, sms: &[u32]) -> Result<(La
     args.exl3_decode.check_checkpoint(&args.snapshot, ID, codebook)?;
     let (_, sparks) = args.onboard(catalog.cfg.routed_layers().len());
     let prefill = args.prefill(sparks)?;
-    let request = LaunchRequest { purpose: Purpose::Serve, programs: &args.manifest, sms, sparks, decode_rows: args.resolved_decode_rows()?,
+    let request = LaunchRequest { purpose: Purpose::Serve, programs: &args.manifest, sms, sparks, drafts: args.draft.is_some(), decode_rows: args.resolved_decode_rows()?,
         prefill_rows: prefill.unit_rows.try_into()?, waves: prefill.waves.try_into()?,
         context: launch::context(catalog.cfg.max_position, args.max_context)?, sequences: args.max_sequences,
         kv_cache: args.mla_kv_cache, kda_state: args.kda_state, prefill: args.exl3_prefill, decode: args.exl3_decode };

@@ -363,8 +363,8 @@ impl<'a, M, X> Backend<'a, M, X> {
     /// server's list has no taps without a drafter, and the launches of the list stay as they are.
     pub(super) fn tap_every_layer(&mut self, taps: Box<dyn Taps + 'a>) {
         let engine = &mut self.engine;
-        let kv = engine.lead().cache.layout.kv_cache;
-        engine.list = Schedule::over(&engine.cfg, engine.gpus.len(), &(1..=engine.cfg.layers).collect::<Vec<_>>(), kv);
+        let (kv, owners) = (engine.lead().cache.layout.kv_cache, engine.lead().cache.layout.owners);
+        engine.list = Schedule::over(&engine.cfg, engine.gpus.len(), owners, &(1..=engine.cfg.layers).collect::<Vec<_>>(), kv);
         self.host.borrow_mut().taps = Some(taps);
     }
 

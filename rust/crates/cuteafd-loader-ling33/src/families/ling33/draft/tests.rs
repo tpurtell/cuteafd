@@ -2,7 +2,7 @@
 use super::*;
 use crate::families::ling33::{
     admission::{self, DraftFacts},
-    cache::KdaState,
+    cache::{owned_mla_layers, CacheLayout, KdaState, MlaOwners, StateLayout},
     catalog::Catalog,
     launch::{Launch, LaunchRequest},
     placement::{Admitted, Ling33Inputs},
@@ -76,7 +76,7 @@ impl Case {
         let view = CheckpointView::select(self.dir.path(), CoreView::Original)?;
         let sms = vec![188u32; gpus];
         let launch = Launch::open(&view, Arc::new(Catalog::open(&view)?), &LaunchRequest { purpose: Purpose::Plan,
-            programs: &self.programs, sms: &sms, sparks, kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
+            programs: &self.programs, sms: &sms, sparks, drafts: draft.is_some(), kv_cache: MlaKvLayout::Fp8, kda_state: KdaState::F32,
             decode_rows: 64, prefill_rows: 4096, waves: 1, context: 262_144, sequences: SLOTS,
             prefill: fitq_prefill::Request::Auto, decode: fitq_decode::Request::AUTO })?;
         let host = SimulatedHost::raptor();
@@ -210,6 +210,58 @@ fn every_ring_format_is_planned_and_the_targets_format_is_not_the_rings() {
     for format in [MlaKvLayout::I4m, MlaKvLayout::I8RopeI8, MlaKvLayout::I4] {
         assert!(case.inputs(1, 4, Some(format)).is_err(), "{format:?}");
     }
+}
+
+/// Only a drafter on the second of two cards without Sparks changes who has which MLA layer. The plan's states, cache,
+/// weights and modes are then all those of the seven layers on the first card and the two on the second.
+#[test]
+fn the_drafter_leaves_its_card_two_of_the_nine_mla_layers_without_sparks() -> anyhow::Result<()> {
+    let turns = [vec![7, 23, 39, 55, 71], vec![15, 31, 47, 63]];
+    let most = [vec![7, 23, 31, 39, 55, 63, 71], vec![15, 47]];
+    let case = Case::new(true);
+    let mut pools = Vec::new();
+    for (gpus, sparks, draft) in [(2usize, 0usize, None), (2, 0, Some(MlaKvLayout::Fp8)), (2, 4, None), (2, 4, Some(MlaKvLayout::Fp8)),
+        (1, 4, None), (1, 4, Some(MlaKvLayout::Fp8))] {
+        let what = format!("{gpus} card(s), {sparks} Sparks, drafter {}", draft.is_some());
+        let (launch, mut inputs) = case.inputs(gpus, sparks, draft)?;
+        let owners = if (gpus, sparks, draft.is_some()) == (2, 0, true) { MlaOwners::MostOnFirst } else { MlaOwners::ByTurns };
+        assert_eq!((launch.shape.owners, inputs.shape.owners), (owners, owners), "{what}");
+        let cfg = &inputs.cfg;
+        for gpu in 0..gpus {
+            let layers = match (gpus, owners) {
+                (1, _) => cfg.mla_layers(),
+                (_, MlaOwners::ByTurns) => turns[gpu].clone(),
+                (_, MlaOwners::MostOnFirst) => most[gpu].clone(),
+            };
+            assert_eq!(owned_mla_layers(cfg, gpu, gpus, owners), layers, "{what}");
+            assert_eq!((&inputs.cache(gpu, 64)?.owned_layers, &inputs.states[gpu].owned_mla_layers), (&layers, &layers), "{what}");
+            // What the engine lays out for this launch.
+            assert_eq!(inputs.cache(gpu, 64)?, CacheLayout::new(cfg, gpus, launch.shape.owners, gpu, launch.kv_cache, 64, SLOTS)?);
+            let live = StateLayout { marks: inputs.states[gpu].marks, ..launch.state_layout(gpu, SLOTS, 0)? };
+            assert_eq!(inputs.states[gpu], live, "{what}");
+            let modes = crate::families::ling33::placement::layer_modes(cfg, gpus, owners);
+            for layer in cfg.mla_layers() {
+                let name = format!("model.layers.{layer}.attention.w_kc_t");
+                assert_eq!(launch.dense.cards[gpu].arena.view(&name).is_some(), layers.contains(&layer), "{what}: {name} on card {gpu}");
+                if gpus == 2 {
+                    let here = matches!(modes[layer], cuteafd_loader_placement::placement::LayerMode::Whole { gpu: g, .. } if usize::from(g) == gpu);
+                    assert_eq!(here, layers.contains(&layer), "{what}: layer {layer}");
+                }
+            }
+        }
+        if (gpus, sparks) == (2, 0) {
+            let admitted = admission::admit(&launch, &inputs, Default::default(), Default::default())?;
+            pools.push(admitted.solved.pool_tokens);
+        }
+        // Owners that are not the launch's are refused, whichever way round.
+        if gpus == 2 {
+            inputs.shape.owners = if owners == MlaOwners::ByTurns { MlaOwners::MostOnFirst } else { MlaOwners::ByTurns };
+            let error = admission::admit(&launch, &inputs, Default::default(), Default::default()).err().expect("other owners than the launch's");
+            assert!(format!("{error:#}").contains("the MLA layers are not on the cards"), "{what}: {error:#}");
+        }
+    }
+    eprintln!("2 cards, no Sparks, 2 bpw: pool {pools:?} tokens without and with the drafter");
+    Ok(())
 }
 
 #[test]

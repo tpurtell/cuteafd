@@ -342,7 +342,8 @@ fn drafting(gpus: usize, rings: &str, cards: &[&str]) -> Result<()> {
 /// with one: the count that the reserve of a real start is read against (`card/LIMITS.txt` of #1396). The bytes of a
 /// graph are a card's to measure. Every section with a launch that is told of rows that may be rejected has a second
 /// graph, and only a launch that drafts makes those: on one card they nearly double the launches that graphs hold. The
-/// drafter's three taps end no section that was not ended before, and take two launches out of the graphs of a card.
+/// drafter's three taps end no section that was not ended before, and take two launches out of the graphs of a card. On
+/// two cards it also gives the first one two more of the MLA layers, and their graphs with them.
 #[test]
 fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
     use crate::families::ling33::graphs::{census, sections};
@@ -352,7 +353,7 @@ fn the_graphs_of_the_official_launch_are_counted() -> Result<()> {
     let path = dir.path().display().to_string();
     // Graphs and their launches for rows that are final, then those more for rows that may be rejected.
     for (gpus, drafter, expected) in [(1, false, vec![(77, 1095, 68, 996)]), (1, true, vec![(77, 1093, 68, 994)]),
-        (2, false, vec![(145, 1051, 68, 539), (143, 1040, 67, 532)]), (2, true, vec![(145, 1049, 68, 537), (143, 1038, 67, 530)])] {
+        (2, false, vec![(145, 1051, 68, 539), (143, 1040, 67, 532)]), (2, true, vec![(149, 1071, 70, 551), (139, 1016, 65, 516)])] {
         let mut flags = vec!["--max-sequences", "4", "--max-context-tokens", "131072"];
         if drafter { flags.extend(["--draft", &path]); }
         started(mounted()?, gpus, &flags, |_, runtime, _| {

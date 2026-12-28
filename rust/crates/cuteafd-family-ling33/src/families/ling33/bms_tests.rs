@@ -86,7 +86,7 @@ impl<'r, 'a> Memory<'r, 'a> {
 
     /// The GPU that has the `n`-th MLA layer, and the address of its records.
     fn bank(&self, n: usize) -> Result<(usize, usize)> {
-        let gpu = Schedule::owner(n, self.rig.gpus());
+        let gpu = self.rig.owner(n);
         Ok((gpu, self.rig.address_on(gpu, 0, Buf::Records(n))?))
     }
 
@@ -514,7 +514,7 @@ fn a_mark_has_the_open_rows_and_zeros_behind_them() -> Result<()> {
             kept.drain()?;
             let segments = kept.mark_segments(cuteafd_engine::prefix::MarkSlot(2))?;
             for n in 0..2 {
-                let (gpu, layout) = (Schedule::owner(n, gpus), &rig.backend.engine.gpus[Schedule::owner(n, gpus)].states.layout);
+                let (gpu, layout) = (rig.owner(n), &rig.backend.engine.gpus[rig.owner(n)].states.layout);
                 let (rows, local) = (layout.mark_parts(2).bms_rows, rig.backend.engine.gpus[gpu].cache.layout.local_bank(n).context("no bank")?);
                 let first = segments[gpu].addr as usize + (rows.start - layout.mark(2).start) + local * PAGE_ROWS * ROW;
                 let wanted = memory.texts[1][64..73].iter().flat_map(|&text| row(n, text)).chain(std::iter::repeat_n(0, 55 * ROW)).collect::<Vec<_>>();

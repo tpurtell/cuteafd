@@ -108,22 +108,24 @@ impl<'a> RemoteDflash<'a> {
 
     fn launch_head_at(&self, head: &TargetHead<'_>, hidden: *const c_void, logits: *mut c_void,
         rows: usize, serving: bool, stream: *mut c_void) -> Result<()> {
-        self.target.device.run(|| match head {
-            TargetHead::Bf16(weight) if serving => {
-                self.draft.cfg.require_bf16_head_supported()?;
+        self.target.device.run(|| {
+            // The target's BF16 head, by its owner or as a view of the target's weights on this card.
+            let weight = match head {
+                TargetHead::Bf16(weight) => weight.buffer.ptr,
+                TargetHead::Bf16Buffer(buffer) => borrowed_head(buffer, self.target.device.id, self.draft.cfg.vocab, self.draft.cfg.hidden)?,
+                TargetHead::Launch(launch) => return launch(hidden, logits.cast(), rows, stream),
+            };
+            self.draft.cfg.require_bf16_head_supported()?;
+            let program = self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?;
+            if serving {
                 // SAFETY: target-owned weight and admitted scratch stay live on this stream.
-                unsafe { crate::shared::draft::launch_bf16_head(self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?,
-                    hidden.cast(), weight.buffer.ptr.cast(), logits.cast(), rows, stream) }
-            }
-            TargetHead::Bf16(weight) => {
-                self.draft.cfg.require_bf16_head_supported()?;
+                unsafe { crate::shared::draft::launch_bf16_head(program, hidden.cast(), weight.cast(), logits.cast(), rows, stream) }
+            } else {
                 // SAFETY: target head and admitted operands share the target stream.
-                unsafe { crate::shared::speculation::dflash::launch_draft_head(self.draft.device.library,
-                    self.target.head.as_ref().ok_or_else(|| anyhow::anyhow!("BF16 bridge head was not prepared before serving"))?, hidden, weight.buffer.ptr.cast_const(), logits.cast(), rows,
-                    self.draft.cfg.hidden, self.draft.cfg.vocab, stream, self.draft.draft_head_mode()) }
+                unsafe { crate::shared::speculation::dflash::launch_draft_head(self.draft.device.library, program, hidden,
+                    weight.cast_const(), logits.cast(), rows, self.draft.cfg.hidden, self.draft.cfg.vocab, stream,
+                    self.draft.draft_head_mode()) }
             }
-            TargetHead::Bf16Buffer(_) => anyhow::bail!("GLM Flash remote adapter requires its retained target head owner"),
-            TargetHead::Launch(launch) => launch(hidden, logits.cast(), rows, stream),
         })
     }
 
@@ -297,8 +299,27 @@ impl Drop for RemoteDflash<'_> {
     }
 }
 
+/// The weight of a head borrowed from the target: it must be the whole BF16 `[vocab, hidden]` on the card that launches it.
+fn borrowed_head(buffer: &CuteafdDeviceBuffer, device: i32, vocab: usize, hidden: usize) -> Result<*mut c_void> {
+    ensure!(buffer.device_id == device && !buffer.ptr.is_null() && buffer.bytes == vocab * hidden * 2,
+        "the bridge's head is borrowed from device {} with {} bytes, not from the target's card with [{vocab}, {hidden}] in BF16",
+        buffer.device_id, buffer.bytes);
+    Ok(buffer.ptr)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_borrowed_head_is_the_whole_bf16_matrix_on_the_targets_card() {
+        let (vocab, hidden) = (157_184, 4096);
+        let head = CuteafdDeviceBuffer { ptr: 64 as *mut c_void, bytes: vocab * hidden * 2, device_id: 0, flags: 0 };
+        assert_eq!(borrowed_head(&head, 0, vocab, hidden).unwrap(), head.ptr);
+        for wrong in [CuteafdDeviceBuffer { device_id: 1, ..head }, CuteafdDeviceBuffer { bytes: 384 * 512 * 2, ..head },
+            CuteafdDeviceBuffer { ptr: std::ptr::null_mut(), ..head }] {
+            assert!(borrowed_head(&wrong, 0, vocab, hidden).unwrap_err().to_string().contains("[157184, 4096] in BF16"));
+        }
+    }
+
     use super::*;
     use crate::shared::draft::remote::{HIDDEN, INPUT};
     use crate::shared::memory::device::Stream;

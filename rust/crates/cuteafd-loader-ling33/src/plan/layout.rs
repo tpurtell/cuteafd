@@ -87,7 +87,7 @@ fn with_sparks(
         LING33.check_attention(report.requested_attention, gpus, gpus == 2 && options.head_split)?;
     ensure!(
         gpus == 1 || report.attention_placement == LING33.attention,
-        "Ling-3.3-flash on two cards alternates whole MLA layers (ATTENTION_PLACEMENT=layers); \
+        "Ling-3.3-flash on two cards keeps every MLA layer whole on one card (ATTENTION_PLACEMENT=layers); \
          it has no programs for {}",
         report.attention_placement
     );
@@ -112,6 +112,7 @@ fn with_sparks(
             programs: &programs,
             sms: &sms,
             sparks,
+            drafts: options.ling33_drafter_snapshot.is_some(),
             decode_rows: report.decode_rows as usize,
             prefill_rows: prefill.unit_rows as usize,
             waves: prefill.waves as usize,
