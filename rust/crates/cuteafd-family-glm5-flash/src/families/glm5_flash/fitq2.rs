@@ -273,7 +273,7 @@ fn solve_split<'a>(
     } else {
         let package = rtx_package.context("missing RTX package")?;
         let (requests, int8_codes) = rtx_requests(view, &input, package, policy)?;
-        let decode_rtx = if input.expert_swap_boundary.is_static() {
+        let decode_rtx = if input.expert_swap_boundary.is_enabled() {
             let decode_rows = usize::try_from(input.decode_rows)?;
             let (d_requests, d_int8_codes) =
                 rtx_requests_for_rows(view, &input, package, policy, decode_rows)?;

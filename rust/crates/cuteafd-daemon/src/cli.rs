@@ -7,11 +7,8 @@ pub(crate) use crate::shared::cli::*;
 fn parse_plan_expert_swap_boundary(
     text: &str,
 ) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
-    let mode: cuteafd_core::expert_cache::ExpertSwapBoundary = text
-        .parse()
-        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())?;
-    mode.validate_step2().map_err(|err| err.to_string())?;
-    Ok(mode)
+    text.parse()
+        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())
 }
 
 pub(crate) fn resolve_tp2_dflash(command: &mut Commands, matches: &clap::ArgMatches) -> anyhow::Result<()> {

@@ -197,7 +197,7 @@ impl InstalledExperts {
 pub fn needs_rtx(input: &crate::placement::families::glm5_flash::GlmfInputs<'_>) -> bool {
     input.spark_ranks == 0
         || input.onboard != cuteafd_loader_placement::placement::Onboard::Layers(0)
-        || input.expert_swap_boundary.is_static()
+        || input.expert_swap_boundary.is_enabled()
 }
 
 /// Where a launch with Sparks may put its expert layers.
@@ -370,8 +370,9 @@ pub fn admit(
         options.fitq_prefill, options.fitq_decode.opt_in())?;
     if let Split::Cards(why) = split {
         ensure!(
-            !input.expert_swap_boundary.is_static(),
-            "GLM Flash EXPERT_SWAP_BOUNDARY=static requires Spark workers"
+            !input.expert_swap_boundary.is_enabled(),
+            "GLM Flash EXPERT_SWAP_BOUNDARY={} requires Spark workers",
+            input.expert_swap_boundary
         );
         input.spark_ranks = 0;
         let rtx = rtx(view, &input, &package, policy, true)?;
@@ -383,7 +384,7 @@ pub fn admit(
         return match why { Some(why) => admitted.context(why), None => admitted };
     }
     let rtx = rtx(view, &input, &package, policy, needs_rtx)?;
-    let decode_rtx = if input.expert_swap_boundary.is_static() {
+    let decode_rtx = if input.expert_swap_boundary.is_enabled() {
         Some(rtx_for_rows(view, &input, &package, policy, input.decode_rows, true)?)
     } else {
         None

@@ -1786,6 +1786,8 @@ pub struct SparkLink<'a> {
     /// Whether bootstrap reserves per-row `u32` cold-route mask bytes in each staging slot
     /// (`RouteStaging::with_masks`, #1520 §5.4). Default `false` keeps v10 links bit-identical.
     masked_routes: bool,
+    /// Optional `#1520` Step 3 lock-free route observer attached before bootstrap (`None` in `off`/`static`).
+    route_observer: Option<std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>>,
     /// The bootstrap request without its (all-zero) hidden payload, and that
     /// payload's length: a reset re-opens the sessions with it before the
     /// exchange restarts, as bootstrap does.
@@ -1959,7 +1961,20 @@ impl<'a> SparkLink<'a> {
         let world = transport.world();
         Ok(Self { prefill, intake: std::rc::Rc::new(intake), egress_bytes: 0, egress_enabled: enable_egress,
             terminal_library: None, terminal_released: false, exchange: None, transport: Some(transport),
-            staging_bytes: 0, masked_routes: false, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+            staging_bytes: 0, masked_routes: false, route_observer: None, bootstrap: None, timing, world, world_size: ranks, capacity, admitted: None })
+    }
+
+    /// Attach a lock-free `#1520` Step 3 [`WaveRouteObserver`] before [`Self::bootstrap`].
+    pub fn set_route_observer(
+        &mut self,
+        observer: std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>,
+    ) -> Result<()> {
+        ensure!(
+            self.exchange.is_none() && self.bootstrap.is_none(),
+            "route observer must be set before Spark bootstrap"
+        );
+        self.route_observer = Some(observer);
+        Ok(())
     }
 
     /// Opt in to masked decode route staging (`RouteStaging::with_masks`, #1520 §5.4)
@@ -2120,8 +2135,16 @@ impl<'a> SparkLink<'a> {
             })();
             if let Err(error) = check { self.transport = Some(transport); return Err(error); }
         }
-        self.exchange = Some(crate::shared::spark_waves::Waves::start(intake.library, geometry, transport, grouping,
-            arenas, self.timing, storage)?);
+        self.exchange = Some(crate::shared::spark_waves::Waves::start_with_observer(
+            intake.library,
+            geometry,
+            transport,
+            grouping,
+            arenas,
+            self.timing,
+            storage,
+            self.route_observer.clone(),
+        )?);
         Ok(())
     }
 

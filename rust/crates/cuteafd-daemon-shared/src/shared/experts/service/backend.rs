@@ -40,14 +40,35 @@ impl<'a> Weights<'a> {
         Ok(vec![])
     }
 
-    /// Expert pull (#1518): per resident layer its id, its experts and where they lie. Empty
-    /// for every storage but the full format's flat planes; the others come with #1520.
+    /// Expert pull (#1518 / #1520 Step 3): per resident layer its id, its experts and where they
+    /// lie. Exports native full flat-plane weights AND FITQ 2.0 `Slots` + `InputMajor` EXL3 layers.
     pub(super) fn export_layers(&self) -> Vec<super::pull_export::Layer> {
         match self {
-            Self::Full(weights) => weights.iter().filter_map(|weight| {
-                let (experts, planes) = weight.export_planes()?;
-                Some(super::pull_export::Layer { id: weight.layer.layer() as u32, experts, planes })
-            }).collect(),
+            Self::Full(weights) => weights
+                .iter()
+                .filter_map(|weight| {
+                    let (experts, planes) = weight.export_planes()?;
+                    Some(super::pull_export::Layer::flat(
+                        weight.layer.layer() as u32,
+                        experts,
+                        planes,
+                    ))
+                })
+                .collect(),
+            Self::Exl3(weights) => weights
+                .iter()
+                .filter_map(|weight| match crate::shared::experts::cache::spark_export_layer_for_exl3(weight) {
+                    Ok(layer) => layer,
+                    Err(error) => {
+                        tracing::warn!(
+                            layer = ?weight.layout.layer,
+                            %error,
+                            "expert pull: skipping FITQ 2.0 Spark layer export"
+                        );
+                        None
+                    }
+                })
+                .collect(),
             _ => Vec::new(),
         }
     }

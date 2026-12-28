@@ -1492,7 +1492,7 @@ fn ring_backend(ring: Ring, slots: usize) -> (Native<Ring>, Vec<u8>, Vec<u8>) {
     let row_bytes = ring.row_bytes;
     (Native { transport: ring, reply_formats: cuteafd_core::spark_reply::SparkReplyFormats::default(), reply_payloads: vec![0; slots],
         prefill_rows: 0, compressed_prefill_rows: 0, mixed_decode_rows: 0, timing: false, arenas: Vec::new(), unstaged_rows: bytes::Bytes::new(), words, pulls: pulls_at, slots, ranks, row_bytes, landing: 0,
-        placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new() },
+        placed: true, receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(), retained: VecDeque::new(), route_observer: None },
         control, pulls)
 }
 
@@ -2456,6 +2456,7 @@ fn guarded_ring_backend(ring: GuardedRing, slots: usize) -> (Native<GuardedRing>
             placed: true,
             receiving: (0..ranks).map(|_| (0, Vec::new(), Vec::new())).collect(),
             retained: VecDeque::new(),
+            route_observer: None,
         },
         control,
         pulls,
@@ -2945,6 +2946,7 @@ fn send_from_multi_slot_offsets_guards_each_slot_and_stages_slice_on_fallback() 
             unstaged_rows: bytes::Bytes::from(vec![0u8; if sends_device { max_layout.bytes } else { 0 }]),
             words, pulls: Pulls { base: 0 }, slots, ranks: 1, row_bytes: reply_row, landing: 1,
             placed: true, receiving: vec![(0, Vec::new(), Vec::new())], retained: VecDeque::new(),
+            route_observer: None,
         };
         let (jobs, inbox) = mpsc::channel();
         let worker = std::thread::Builder::new().name("test-send-from".into()).spawn(move || {

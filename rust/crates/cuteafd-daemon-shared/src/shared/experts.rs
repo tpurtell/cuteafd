@@ -3,6 +3,7 @@
 //! the expertd-native service, the exact FP8 expert packages and the TP2 RTX
 //! expert halves (`rtx`).
 
+pub mod cache;
 pub mod execution;
 pub mod reply;
 pub mod ergo_operators;
