@@ -716,14 +716,15 @@ pub fn vision_scratch_requests() -> Vec<u64> {
         4*1024*1024]
 }
 
-/// The six `(K, N, is_aligner)` geometries of the 130 native `#1405` `fq6` vision matrices in V4.1.
-pub const V41_VISION_FQ6_GEOMETRIES: [(usize, usize, bool); 6] = [
-    (1024, 3072, false), // vision.blocks.*.attn.wqkv
-    (1024, 1024, false), // vision.blocks.*.attn.wo
-    (1024, 5632, false), // vision.blocks.*.mlp.w1
-    (2816, 1024, false), // vision.blocks.*.mlp.w2
-    (9216, 5120, true),  // aligner.w1
-    (5120, 5120, true),  // aligner.w2
+/// The six `(K, N, is_aligner, has_bias)` geometries of the 130 native `#1405` `fq6` vision
+/// matrices in V4.1, shared between admission scratch sizing, package gating, and `VisionRuntime`.
+pub const V41_VISION_FQ6_GEOMETRIES: [(usize, usize, bool, bool); 6] = [
+    (1024, 3072, false, true),  // vision.blocks.*.attn.wqkv
+    (1024, 1024, false, true),  // vision.blocks.*.attn.wo
+    (1024, 5632, false, false), // vision.blocks.*.mlp.w1
+    (2816, 1024, false, false), // vision.blocks.*.mlp.w2
+    (9216, 5120, true, true),   // aligner.w1
+    (5120, 5120, true, true),   // aligner.w2
 ];
 
 /// Exact shared `#1405` `fq6` vision kernel scratch bytes for `capacity` patches (`9216` default):
@@ -734,7 +735,7 @@ pub fn vision_fq6_scratch_bytes(capacity: usize, a8: bool) -> anyhow::Result<u64
     ensure!(capacity > 0, "vision fq6 scratch capacity must be positive");
     let aligner_rows = capacity.div_ceil(9);
     let mut max_bytes = 0usize;
-    for &(k, n, aligner) in &V41_VISION_FQ6_GEOMETRIES {
+    for &(k, n, aligner, _) in &V41_VISION_FQ6_GEOMETRIES {
         let rows = if aligner { aligner_rows } else { capacity };
         let bytes = cuteafd_loader_io::formats::fitq2::fq6_vision_scratch_bytes(rows, k, n, a8)?;
         max_bytes = max_bytes.max(bytes);

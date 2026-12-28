@@ -72,6 +72,61 @@ pub fn fitq2_owner_scratch_requests(
     Ok(requests)
 }
 
+/// Refuse a `PROGRAMS.json` package that lacks any of the six native `#1405` `fq6` vision AOT
+/// programs (`fitq2_fq6_vision_k{K}_n{N}_r128_a8_{bias|nobias}`) required when V4.1 FITQ 2.0
+/// vision is enabled. One error names every missing geometry.
+pub fn require_fitq2_vision_programs(package: &Value, capacity: usize) -> Result<()> {
+    use cuteafd_ffi::fitq2_vision::{program_name, Fitq2Fq6VisionSpec};
+    ensure!(capacity > 0, "V4.1 FITQ 2.0 vision capacity must be positive");
+    let entries = package["programs"]
+        .as_array()
+        .context("PROGRAMS.json is missing its programs array")?;
+    let aligner_rows = capacity.div_ceil(9);
+    let mut missing = Vec::new();
+    for &(k, n, aligner, has_bias) in &super::resident::V41_VISION_FQ6_GEOMETRIES {
+        let min_rows = if aligner { aligner_rows } else { capacity };
+        let want = Fitq2Fq6VisionSpec {
+            k,
+            n,
+            rot_in: 128,
+            min_rows,
+            precision: "a8",
+            has_bias,
+        };
+        let canonical = program_name(want);
+        let found = entries.iter().any(|entry| {
+            let g = &entry["geometry"];
+            let name_match = entry["name"].as_str() == Some(canonical.as_str());
+            let geom_match = g["kind"].as_str() == Some("fq6")
+                && g["rot_in"].as_u64() == Some(128)
+                && g["rot_out"].as_u64() == Some(1)
+                && g["input_features"].as_u64() == Some(k as u64)
+                && g["output_features"].as_u64() == Some(n as u64)
+                && g["precision"].as_str() == Some("a8")
+                && g["output_dtype"].as_str() == Some("bf16")
+                && g["has_bias"].as_bool() == Some(has_bias)
+                && g.get("live_rows").is_none_or(|v| v == false);
+            let abi_ok = g["abi_version"].as_u64().is_none_or(|v| v == 1);
+            let cap_ok = entry["capacity_rows"]
+                .as_u64()
+                .is_some_and(|cap| cap >= min_rows as u64);
+            (name_match || geom_match) && abi_ok && cap_ok
+        });
+        if !found {
+            missing.push(format!(
+                "{canonical} (K={k}, N={n}, rot_in=128, precision=a8, has_bias={has_bias}, min_rows={min_rows})"
+            ));
+        }
+    }
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "the PROGRAMS.json package lacks native #1405 FITQ 2.0 fq6 vision programs: {}",
+            missing.join(", ")
+        );
+    }
+    Ok(())
+}
+
 const BLAS: u64 = 4 << 20;
 const VOCAB: u64 = 129280;
 

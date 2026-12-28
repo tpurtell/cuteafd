@@ -189,6 +189,50 @@ pub struct Fitq2Fq6VisionProgram<'a> {
     ctas: i32,
 }
 
+fn resolve_fallback_name<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    mut lookup: impl FnMut(&'a str) -> Result<&'a ProgramSpec>,
+    want: Fitq2Fq6VisionSpec,
+    canonical: &str,
+) -> Result<String> {
+    let mut matches = Vec::new();
+    let mut first_err: Option<(String, anyhow::Error)> = None;
+    for name in names {
+        match lookup(name) {
+            Ok(spec) if spec_matches_geometry(spec, want) => {
+                matches.push(name.to_owned());
+            }
+            Ok(_) => {}
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some((name.to_owned(), err));
+                }
+            }
+        }
+    }
+    matches.sort_unstable();
+    match matches.as_slice() {
+        [] => {
+            let detail = first_err
+                .map(|(n, err)| format!("; first manifest lookup error on {n}: {err:#}"))
+                .unwrap_or_default();
+            bail!(
+                "missing native #1405 FITQ 2.0 fq6 vision AOT program {canonical} \
+                 (K={}, N={}, rot_in={}, precision={}, has_bias={}, min_rows={}) in PROGRAMS.json; \
+                 rebuild/export native fq6 vision programs before serving FITQ 2.0 vision{detail}",
+                want.k,
+                want.n,
+                want.rot_in,
+                want.precision,
+                want.has_bias,
+                want.min_rows
+            );
+        }
+        [only] => Ok(only.clone()),
+        many => bail!("ambiguous native #1405 FITQ 2.0 fq6 vision programs for {want:?}: {many:?}"),
+    }
+}
+
 impl<'a> Fitq2Fq6VisionProgram<'a> {
     /// Resolve and validate the native `#1405` `fq6` vision program matching `want` from `programs`.
     /// Fails closed if absent, ambiguous, or ABI-mismatched.
@@ -197,32 +241,7 @@ impl<'a> Fitq2Fq6VisionProgram<'a> {
         let chosen_name = if programs.spec_optional(&canonical)?.is_some() {
             canonical
         } else {
-            let mut matches = Vec::new();
-            for name in programs.names() {
-                if let Ok(spec) = programs.spec(name) {
-                    if spec_matches_geometry(spec, want) {
-                        matches.push(name.to_owned());
-                    }
-                }
-            }
-            matches.sort_unstable();
-            match matches.as_slice() {
-                [] => bail!(
-                    "missing native #1405 FITQ 2.0 fq6 vision AOT program {canonical} \
-                     (K={}, N={}, rot_in={}, precision={}, has_bias={}, min_rows={}) in PROGRAMS.json; \
-                     rebuild/export native fq6 vision programs before serving FITQ 2.0 vision",
-                    want.k,
-                    want.n,
-                    want.rot_in,
-                    want.precision,
-                    want.has_bias,
-                    want.min_rows
-                ),
-                [only] => only.clone(),
-                many => bail!(
-                    "ambiguous native #1405 FITQ 2.0 fq6 vision programs for {want:?}: {many:?}"
-                ),
-            }
+            resolve_fallback_name(programs.names(), |name| programs.spec(name), want, &canonical)?
         };
         let spec = programs.spec(&chosen_name)?;
         let (max_rows, scratch_bytes) = validate_spec(spec, want)?;
@@ -423,6 +442,56 @@ mod tests {
                 assert!(validate_spec(&good, taller).is_err());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fallback_scan_surfaces_first_spec_lookup_error_when_missing() -> Result<()> {
+        let want = Fitq2Fq6VisionSpec {
+            k: 1024,
+            n: 3072,
+            rot_in: 128,
+            min_rows: 9216,
+            precision: "a8",
+            has_bias: true,
+        };
+        let canonical = program_name(want);
+        let unrelated = mock_spec(
+            Fitq2Fq6VisionSpec {
+                k: 5120,
+                n: 5120,
+                ..want
+            },
+            1024,
+        );
+        let err = resolve_fallback_name(
+            ["broken_vision_alias", "unrelated_program"],
+            |name| match name {
+                "broken_vision_alias" => {
+                    Err(anyhow::anyhow!("unsupported SM count 120 in record ABI"))
+                }
+                _ => Ok(&unrelated),
+            },
+            want,
+            &canonical,
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("broken_vision_alias"), "{msg}");
+        assert!(msg.contains("unsupported SM count 120 in record ABI"), "{msg}");
+
+        // When a unique valid match exists, an unrelated program's lookup error is ignored.
+        let matching = mock_spec(want, 9216);
+        let chosen = resolve_fallback_name(
+            ["broken_unrelated", "valid_vision_alias"],
+            |name| match name {
+                "broken_unrelated" => Err(anyhow::anyhow!("unrelated record error")),
+                _ => Ok(&matching),
+            },
+            want,
+            &canonical,
+        )?;
+        assert_eq!(chosen, "valid_vision_alias");
         Ok(())
     }
 }

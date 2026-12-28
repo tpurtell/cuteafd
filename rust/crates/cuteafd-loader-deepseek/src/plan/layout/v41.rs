@@ -231,8 +231,14 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let mut reserves = Vec::new();
     if exl3 || fitq2_core {
         let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
-        programs.require_trellis_programs(&serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing {}", manifest.display()))?)?;
+        let package: serde_json::Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", manifest.display()))?;
+        programs.require_trellis_programs(&package)?;
+        if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty())
+            && report.vision != cuteafd_loader_plan::plan::MediaMode::Off
+        {
+            v41::owners::require_fitq2_vision_programs(&package, 9216)?;
+        }
     }
     let mut cards = Vec::with_capacity(ranks);
     for (gpu, &total) in options.rtx_bytes.iter().enumerate() {

@@ -105,22 +105,29 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
         Ok(())
     }
     pub fn device_bytes(
-        library: &NativeLibrary,
-        map: CachePlacement,
+        weights: &PlacedEngramWeights<'_>,
         capacity: usize,
     ) -> Result<[usize; 2]> {
-        Self::device_bytes_windowed(library, map, capacity, capacity)
+        Self::device_bytes_windowed(weights, capacity, capacity)
     }
     /// Upload row planes span the whole reserve once per GPU hosting a gate;
     /// the gates' guarded scratch is shared at the widest unit, not k times.
-    pub fn device_bytes_windowed(library: &NativeLibrary, map: CachePlacement,
-        reserve: usize, unit: usize) -> Result<[usize; 2]> {
+    /// Each gate is sized for its actual loaded backend (`Fp8` or FITQ 2.0 `Trellis`).
+    pub fn device_bytes_windowed(
+        weights: &PlacedEngramWeights<'_>,
+        reserve: usize,
+        unit: usize,
+    ) -> Result<[usize; 2]> {
+        use crate::families::deepseek_v41::v41_core_matrix::Step;
         ensure!(unit <= reserve, "Engram unit exceeds reserve");
-        let gate = EngramGate::device_bytes(library, unit)?;
         let upload = EngramDeviceRows::device_bytes(reserve)?;
         let mut bytes = [0usize; 2];
-        for layer in [1, 14] {
-            let gpu = map.attention(layer)?;
+        for weight in &weights.weights {
+            let gpu = weight.device.id as usize;
+            ensure!(gpu < bytes.len(), "placed Engram GPU index {gpu} out of range");
+            let gate = weight
+                .device
+                .run(|| EngramGate::device_bytes_for(weight, unit, Step::Decode))?;
             if bytes[gpu] == 0 {
                 bytes[gpu] = upload;
             }
@@ -138,24 +145,17 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
         use crate::families::deepseek_v41::v41_core_matrix::Step;
         let library = weights.weights[0].device.library;
         let upload_bytes = EngramDeviceRows::device_bytes(capacity)?;
-        let mut gate_bytes = [0usize; 2];
-        let mut required = [0usize; 2];
-        for (idx, weight) in weights.weights.iter().enumerate() {
-            let gpu = weight.device.id as usize;
-            gate_bytes[idx] = weight.device.run(|| {
-                EngramGate::device_bytes_for(weight, capacity, Step::Decode)
-            })?;
-            if required[gpu] == 0 {
-                required[gpu] = upload_bytes;
-            }
-            required[gpu] = required[gpu]
-                .checked_add(gate_bytes[idx])
-                .context("placed Engram workspace overflow")?;
-        }
+        let required = Self::device_bytes(weights, capacity)?;
         ensure!(
             required.into_iter().zip(budgets).all(|(n, b)| n <= b),
             "Engram workspace exceeds a GPU budget"
         );
+        let mut gate_bytes = [0usize; 2];
+        for (idx, weight) in weights.weights.iter().enumerate() {
+            gate_bytes[idx] = weight.device.run(|| {
+                EngramGate::device_bytes_for(weight, capacity, Step::Decode)
+            })?;
+        }
         let gates = weights
             .weights
             .iter()
@@ -295,6 +295,56 @@ impl<'w, 'a> PlacedEngram<'w, 'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitq2_placed_engram_budgets_match_gate_trellis_scratch_same_and_split_gpu() -> Result<()> {
+        use crate::families::deepseek_v41::v41_core_matrix::Step;
+        use cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6;
+
+        let (_dir, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+        let lib = fixture.load()?;
+        for bits in [FITQ_Q4K6, 8usize] {
+            let same_weights = PlacedEngramWeights {
+                weights: [
+                    Device { library: &lib, id: 0 }
+                        .own(|| Ok(EngramLayerWeights::mock_fitq2_for_budget_test(&lib, 0, bits)))?,
+                    Device { library: &lib, id: 0 }
+                        .own(|| Ok(EngramLayerWeights::mock_fitq2_for_budget_test(&lib, 1, bits)))?,
+                ],
+            };
+            let split_weights = PlacedEngramWeights {
+                weights: [
+                    Device { library: &lib, id: 0 }
+                        .own(|| Ok(EngramLayerWeights::mock_fitq2_for_budget_test(&lib, 0, bits)))?,
+                    Device { library: &lib, id: 1 }
+                        .own(|| Ok(EngramLayerWeights::mock_fitq2_for_budget_test(&lib, 1, bits)))?,
+                ],
+            };
+            for capacity in [16usize, 64, 128] {
+                let gate = EngramGate::device_bytes_for(&same_weights.weights[0], capacity, Step::Decode)?;
+                let upload = EngramDeviceRows::device_bytes(capacity)?;
+                let same = PlacedEngram::device_bytes(&same_weights, capacity)?;
+                let split = PlacedEngram::device_bytes(&split_weights, capacity)?;
+                assert_eq!(same, [upload + 2 * gate, 0], "bits={bits} cap={capacity}");
+                assert_eq!(split, [upload + gate, upload + gate], "bits={bits} cap={capacity}");
+                assert_eq!(
+                    PlacedEngram::device_bytes_windowed(&same_weights, capacity * 2, capacity)?,
+                    [EngramDeviceRows::device_bytes(capacity * 2)? + 2 * gate, 0],
+                );
+                // Budget below FITQ 2.0 trellis requirement (e.g. stale FP8-only budget) must fail
+                // closed in `PlacedEngram::new` with the exact budget mismatch diagnostic.
+                let err = format!(
+                    "{:#}",
+                    PlacedEngram::new(&same_weights, capacity, [same[0] - 1, 0])
+                        .err()
+                        .context("expected budget rejection")?
+                );
+                assert!(err.contains("Engram workspace exceeds a GPU budget"), "{err}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires CUTEAFD_NATIVE_LIB, CUTEAFD_SNAPSHOT and two CUDA GPUs"]
     fn placed_engram_budgets_share_uploads_only_within_gpu() -> Result<()> {
@@ -304,13 +354,7 @@ mod tests {
         lib.cuda_set_device(0)?;
         let same = CachePlacement::encoder_decoder();
         let split = CachePlacement::new(std::array::from_fn(|layer| usize::from(layer >= 14)))?;
-        let same_bytes = PlacedEngram::device_bytes(&lib, same, 16)?;
-        let split_bytes = PlacedEngram::device_bytes(&lib, split, 16)?;
-        assert_eq!(same_bytes[1], 0);
-        assert_eq!(
-            split_bytes.iter().sum::<usize>(),
-            same_bytes[0] + EngramDeviceRows::device_bytes(16)?
-        );
+        let mut observed = Vec::new();
         for map in [same, split] {
             let weight_bytes = PlacedEngramWeights::device_bytes(&lib, &catalog, map)?;
             let weights =
@@ -320,7 +364,8 @@ mod tests {
                 resident[w.device.id as usize] += w.resident_bytes();
             }
             assert_eq!(resident, weight_bytes);
-            let bytes = PlacedEngram::device_bytes(&lib, map, 16)?;
+            let bytes = PlacedEngram::device_bytes(&weights, 16)?;
+            observed.push(bytes);
             assert!(PlacedEngram::new(&weights, 16, [bytes[0] - 1, bytes[1]]).is_err());
             let lane = PlacedEngram::new(&weights, 16, bytes)?;
             for (index, layer) in [1, 14].into_iter().enumerate() {
@@ -334,6 +379,12 @@ mod tests {
             assert_eq!(lib.cuda_get_device()?, 0);
             eprintln!("placed Engram weight bytes={weight_bytes:?}; lane C16 bytes={bytes:?}");
         }
+        let [same_bytes, split_bytes] = [observed[0], observed[1]];
+        assert_eq!(same_bytes[1], 0);
+        assert_eq!(
+            split_bytes.iter().sum::<usize>(),
+            same_bytes[0] + EngramDeviceRows::device_bytes(16)?
+        );
         Ok(())
     }
 }

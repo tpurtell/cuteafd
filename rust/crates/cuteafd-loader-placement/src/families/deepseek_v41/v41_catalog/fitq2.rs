@@ -934,25 +934,142 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest"]
+    fn from_v41_catalog_builds_remote_engram_sources_for_fitq2_int8row_and_fq6() -> Result<()> {
+        use crate::push_load::builder::EngramLayerSource;
+        use cuteafd_loader_io::formats::fitq2::{FITQ2_FQ6_MARKER, FITQ2_FQ6_UNIT_BITS};
+
+        let dir = tempfile::tempdir()?;
+        let mut config_json: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../../cuteafd-loader/src/families/deepseek_v41/official-v41-config.json"
+        ))?;
+        config_json["quantization_config"] = serde_json::json!({
+            "quant_method": "fitq",
+            "format_version": 2,
+            "version": "2.0.1",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        });
+        let config = OfficialV41Config::from_fitq2_json(&serde_json::to_vec(&config_json)?)?;
+        let make_rec = |kind: Kind, data_field: &str, data_shape: Vec<usize>, data_bytes: u64, data_dtype: DType| Record {
+            kind,
+            shape: vec![16, 256],
+            shard: "model-00001-of-00001.safetensors".into(),
+            layer: 1,
+            role: "table".into(),
+            parts: BTreeMap::from([
+                (
+                    data_field.into(),
+                    SafetensorsTensorMetadata {
+                        name: format!("x.{data_field}"),
+                        dtype: data_dtype,
+                        shape: data_shape,
+                        byte_offset: 64,
+                        byte_length: data_bytes,
+                    },
+                ),
+                (
+                    "scale".into(),
+                    SafetensorsTensorMetadata {
+                        name: "x.scale".into(),
+                        dtype: DType::F16,
+                        shape: vec![16],
+                        byte_offset: 64 + data_bytes,
+                        byte_length: 32,
+                    },
+                ),
+            ]),
+        };
+
+        for (label, kind, data_field, data_shape, data_bytes, data_dtype, want_w, want_s) in [
+            ("int8row", Kind::Int8Row, "u8", vec![16, 256], 16 * 256, DType::U8, 256usize, 2usize),
+            (
+                "packedrow_fq6",
+                Kind::PackedRow { marker: FITQ2_FQ6_MARKER, unit_bits: FITQ2_FQ6_UNIT_BITS },
+                "streams",
+                vec![16, 48],
+                16 * 192,
+                DType::I32,
+                192usize,
+                2usize,
+            ),
+        ] {
+            let rec1 = make_rec(kind.clone(), data_field, data_shape.clone(), data_bytes, data_dtype.clone());
+            let rec14 = make_rec(kind, data_field, data_shape, data_bytes, data_dtype);
+            let fitq2 = V41Fitq2Catalog {
+                dense: BTreeMap::new(),
+                vision_fq6: BTreeMap::new(),
+                engram_records: BTreeMap::from([
+                    (1, ("layers.1.engram.embed.weight".into(), rec1)),
+                    (14, ("layers.14.engram.embed.weight".into(), rec14)),
+                ]),
+                embed_int8row: false,
+                head_input_rotated: false,
+                embed_host_bytes: 0,
+                head_host_bytes: 0,
+                routed_expert_records: 0,
+                routed_codes: BTreeSet::new(),
+                mtp_records: 0,
+                has_bf16_mtp: false,
+            };
+            let catalog = OfficialV41Catalog {
+                source: CatalogSource::Legacy,
+                reader: Default::default(),
+                exl3_arena_bytes: Default::default(),
+                format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+                experts: v41_routed_shape(&config),
+                config: Some(config.clone()),
+                snapshot: dir.path().to_path_buf(),
+                tensors: Vec::new(),
+                exl3: None,
+                exl3_core: BTreeMap::new(),
+                fitq2: Some(fitq2),
+                nvfp4: None,
+                fp8: None,
+            };
+            let sources = EngramLayerSource::from_v41_catalog(&catalog)?;
+            assert_eq!(sources.len(), 2, "{label}");
+            for source in &sources {
+                assert_eq!(source.row_bytes(), want_w + want_s, "{label}");
+                assert_eq!(source.paired_widths(), Some((want_w, want_s)), "{label}");
+                assert_eq!(source.total_rows()?, 16, "{label}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires both real DeepSeek V4.1 FITQ 2.0 snapshots mounted on /mnt/sparknest or via env vars"]
     fn real_v41_fitq2_snapshots_classify_cleanly_zero_unknown_both_checkpoints() -> Result<()> {
+        use crate::push_load::builder::EngramLayerSource;
+
         let cases = [
             (
                 "2.60bpw (packedrow fq6 Engram)",
+                "CUTEAFD_V41_FITQ2_260_SNAPSHOT",
                 "/mnt/sparknest/hf-home/hub/models--Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw/snapshots/7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1",
                 194usize,
             ),
             (
                 "3.25bpw (int8row Engram)",
+                "CUTEAFD_V41_FITQ2_325_SNAPSHOT",
                 "/mnt/sparknest/hf-home/hub/models--AdrienBrault--DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw/snapshots/4deced772d8aba18858917de3540c6965f528b1a",
                 258usize,
             ),
         ];
 
-        for (label, path, want_engram_row) in cases {
-            let root = Path::new(path);
-            ensure!(root.is_dir(), "{label}: missing snapshot {path}");
-            let catalog = read_official_v41_catalog(root)?;
+        for (label, env_key, default_path, want_engram_row) in cases {
+            let (root, explicit) = match std::env::var_os(env_key) {
+                Some(v) => (std::path::PathBuf::from(v), true),
+                None => (std::path::PathBuf::from(default_path), false),
+            };
+            if !root.is_dir() {
+                if explicit {
+                    bail!("{label}: {env_key} points to missing directory {}", root.display());
+                }
+                eprintln!("SKIP [{label}]: snapshot {} not mounted on this host", root.display());
+                continue;
+            }
+            let catalog = read_official_v41_catalog(&root)?;
             let fitq2 = catalog.fitq2().context("expected FITQ 2.0 catalog")?;
             assert_eq!(fitq2.routed_expert_records, 30_720, "{label}");
             assert_eq!(fitq2.vision_fq6.len(), 130, "{label}");
@@ -987,9 +1104,18 @@ mod tests {
                 assert!(row.iter().any(|&b| b != 0), "{label} layer {layer}: row 0 unexpectedly all-zero");
             }
 
-            // Engram role catalog works without opening routed shards.
-            let engram_cat = read_official_v41_engram_catalog(root)?;
+            // Engram role catalog works without opening routed shards AND feeds Remote Engram
+            // builders (`EngramLayerSource::from_v41_catalog`) identically to the full catalog.
+            let engram_cat = read_official_v41_engram_catalog(&root)?;
             assert_eq!(engram_cat.engram_row_bytes()?, want_engram_row, "{label}");
+            let full_remote = EngramLayerSource::from_v41_catalog(&catalog)?;
+            let role_remote = EngramLayerSource::from_v41_catalog(&engram_cat)?;
+            assert_eq!(full_remote, role_remote, "{label}: full vs engram-role Remote Engram sources mismatch");
+            assert_eq!(full_remote.len(), 2, "{label}");
+            for source in &full_remote {
+                assert_eq!(source.row_bytes(), want_engram_row, "{label}");
+                assert_eq!(source.paired_widths(), Some((want_engram_row - 2, 2)), "{label}");
+            }
 
             // Vision role catalog opens only vision shards and matches full catalog 130/130 + 136/136.
             let vision_names: HashSet<String> = catalog
@@ -1001,20 +1127,21 @@ mod tests {
                 .collect();
             assert_eq!(vision_names.len(), 266, "{label}");
             let vision_cat =
-                read_official_v41_role_catalog(root, "vision", |n| vision_names.contains(n))?;
+                read_official_v41_role_catalog(&root, "vision", |n| vision_names.contains(n))?;
             let vision_fitq2 = vision_cat.fitq2().context("vision role missing fitq2")?;
             assert_eq!(vision_fitq2.vision_fq6, fitq2.vision_fq6, "{label}");
             assert_eq!(vision_cat.tensors().len(), 136, "{label}");
 
             // Routed Spark catalog fails closed until PR 2c.
-            let spark_err = format!("{:#}", read_official_v41_spark_catalog(root, 0, 4).unwrap_err());
+            let spark_err = format!("{:#}", read_official_v41_spark_catalog(&root, 0, 4).unwrap_err());
             assert!(spark_err.contains("PR 2c after #1477"), "{label}: {spark_err}");
             eprintln!(
-                "AUDIT PASS [{label}]: dense={} vision_fq6={} vision_exact=136 routed={} engram_row={}B routed_codes={:?}",
+                "AUDIT PASS [{label}]: dense={} vision_fq6={} vision_exact=136 routed={} engram_row={}B remote_engram_layers={} routed_codes={:?}",
                 fitq2.dense.len(),
                 fitq2.vision_fq6.len(),
                 fitq2.routed_expert_records,
                 want_engram_row,
+                full_remote.len(),
                 fitq2.routed_codes,
             );
         }

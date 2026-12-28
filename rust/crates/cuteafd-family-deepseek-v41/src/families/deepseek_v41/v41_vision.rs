@@ -275,14 +275,9 @@ impl<'a> VisionRuntime<'a> {
             let scratch = DeviceAllocation::new(lib, scratch_bytes, Tag::workspace("v41/vision"))?;
             let aligner_rows = capacity.div_ceil(9);
             let mut bound = BTreeMap::new();
-            for (k, n, aligner, has_bias) in [
-                (1024, 3072, false, true),
-                (1024, 1024, false, true),
-                (1024, 5632, false, false),
-                (2816, 1024, false, false),
-                (9216, 5120, true, true),
-                (5120, 5120, true, true),
-            ] {
+            for &(k, n, aligner, has_bias) in
+                &cuteafd_loader_deepseek::placement::families::deepseek_v41::resident::V41_VISION_FQ6_GEOMETRIES
+            {
                 let min_rows = if aligner { aligner_rows } else { capacity };
                 let prog = Fitq2Fq6VisionProgram::load(
                     programs,
