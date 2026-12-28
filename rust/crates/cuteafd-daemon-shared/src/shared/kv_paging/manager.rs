@@ -400,12 +400,101 @@ impl KvTierCoordinator {
         &self.restoring
     }
 
+    /// Conversation IDs currently in [`RestoreState::Restoring`].
+    pub fn active_restore_ids(&self) -> Vec<u64> {
+        self.restoring
+            .iter()
+            .filter(|(_, c)| c.state == RestoreState::Restoring)
+            .map(|(&id, _)| id)
+            .collect()
+    }
+
+    /// True iff `tier` has at least one unpinned vaulted snapshot eligible for LRU vault drop.
+    pub fn has_droppable_vault_snapshot(&self, tier: BackingTier) -> bool {
+        self.vaulted
+            .values()
+            .any(|s| !s.pinned_by_restore && s.tier == tier)
+    }
+
+    /// Releases every allocated vault slot belonging to a rejected [`VaultedSnapshot`] (for
+    /// example one returned inside [`RecordVaultedSnapshotError`]) back to `vault`.
+    ///
+    /// Attempts EVERY leg across all units (never skipping sibling legs on an early error) and
+    /// retains any failed slot release inside `unreleased_vault_slots` so zero vault capacity is
+    /// ever silently leaked.
+    pub fn release_rejected_snapshot_slots<V: BackingVault + ?Sized>(
+        &mut self,
+        snapshot: &VaultedSnapshot,
+        vault: &mut V,
+    ) -> Result<(), KvPagingError> {
+        if snapshot.tier != vault.tier() {
+            return Err(KvPagingError::InvalidConfig(format!(
+                "release_rejected_snapshot_slots vault tier {:?} does not match snapshot tier {:?}",
+                vault.tier(),
+                snapshot.tier
+            )));
+        }
+        match self.release_snapshot_slots_or_retain(snapshot, None, &BTreeSet::new(), vault) {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     pub fn active_eviction(&self) -> Option<&ActiveEviction> {
         self.active_eviction.as_ref()
     }
 
     pub fn pending_cleanup_count(&self) -> usize {
         self.pending_cleanup.len()
+    }
+
+    /// Number of `pending_cleanup` batches that still hold unreleased GPU `PrefixCache` pages.
+    pub fn pending_cleanup_holding_card_pages_count(&self) -> usize {
+        self.pending_cleanup
+            .iter()
+            .filter(|item| !item.held_cache_pages.is_empty())
+            .count()
+    }
+
+    /// Pre-pins a vaulted snapshot against `drop_lru_vault_snapshot` while making card room for
+    /// its restore (Review #5381 I11/I13). Returns `true` if newly pinned by this call, `false`
+    /// if the snapshot does not exist or is already pinned by another restore.
+    pub fn try_pin_vaulted_snapshot(&mut self, snapshot_id: u64) -> bool {
+        let Some(snap) = self.vaulted.get_mut(&snapshot_id) else {
+            return false;
+        };
+        if snap.pinned_by_restore {
+            return false;
+        }
+        snap.pinned_by_restore = true;
+        true
+    }
+
+    /// Releases a pre-pin previously acquired via [`Self::try_pin_vaulted_snapshot`].
+    pub fn unpin_vaulted_snapshot(&mut self, snapshot_id: u64) {
+        if let Some(snap) = self.vaulted.get_mut(&snapshot_id) {
+            snap.pinned_by_restore = false;
+        }
+    }
+
+    /// Removes a permanently wedged detached [`UnreleasedVaultSlot`] after exhausting bounded
+    /// retries so housekeeping cannot spin indefinitely (Review #5381 I16).
+    pub fn abandon_detached_unreleased_slot(
+        &mut self,
+        tier: BackingTier,
+        vault_id: u32,
+        slot: u32,
+        generation: u64,
+    ) -> bool {
+        let before = self.unreleased_vault_slots.len();
+        self.unreleased_vault_slots.retain(|u| {
+            !(u.conversation_id.is_none()
+                && u.tier == tier
+                && u.vault_id == vault_id
+                && u.slot == slot
+                && u.generation == generation)
+        });
+        self.unreleased_vault_slots.len() != before
     }
 
     /// Vault slot bindings whose [`BackingVault::release_slot`] returned an error and are
@@ -463,6 +552,21 @@ impl KvTierCoordinator {
             .iter()
             .flat_map(|item| item.held_cache_pages.iter().copied())
             .collect()
+    }
+
+    /// Generation-exact `(page, generation)` frames currently held inside `pending_cleanup`.
+    pub fn pending_cleanup_held_frames(&self) -> BTreeSet<(u32, u64)> {
+        self.pending_cleanup
+            .iter()
+            .flat_map(|item| item.held_frames.iter().copied())
+            .collect()
+    }
+
+    /// True if `pending_cleanup` currently holds a cleanup batch for `conversation_id`.
+    pub fn has_pending_cleanup_for_conversation(&self, conversation_id: u64) -> bool {
+        self.pending_cleanup
+            .iter()
+            .any(|item| item.conversation_id == Some(conversation_id))
     }
 
     /// Reaps a completed (`Ready`) or failed (`Failed`) conversation entry from `restoring`.
@@ -669,6 +773,14 @@ impl KvTierCoordinator {
         }
         let (mut report, ready_cache_items) =
             vault.with_vault(cache, |v| self.poll_cleanup_inner(v, true))?;
+        if !report.newly_quarantined_frames.is_empty() {
+            let bad_pages: Vec<u32> = report
+                .newly_quarantined_frames
+                .iter()
+                .map(|&(p, _)| p)
+                .collect();
+            cache.unlink_snapshots_referencing_pages(family, &bad_pages);
+        }
         let mut iter = ready_cache_items.into_iter();
         while let Some(item) = iter.next() {
             match cache.release_dma_pages(family, &item.held_cache_pages) {
@@ -1180,6 +1292,39 @@ impl KvTierCoordinator {
         vault: &mut V,
         keep: Option<EntryId>,
         leg_specs: &[StoreLegSpec],
+        build_store_reqs: impl FnMut(&[u32], &[ComponentLeg]) -> Vec<VaultStoreReq>,
+        max_poll_rounds: usize,
+    ) -> Result<EvictOutcome, KvPagingError>
+    where
+        E: CopyEngine,
+        M: Clone + Default,
+        F: PrefixFamily<M>,
+        V: VaultHandle<E, M>,
+    {
+        self.evict_inactive_snapshot_to_vault_in_bank(
+            cache,
+            family,
+            vault,
+            None,
+            keep,
+            leg_specs,
+            build_store_reqs,
+            max_poll_rounds,
+        )
+    }
+
+    /// Variant of [`Self::evict_inactive_snapshot_to_vault`] that optionally restricts victim
+    /// selection strictly to `bank` (`Some(SnapshotKind::Prompt | Turn)`), used before
+    /// `PrefixCache::capture_media` so pre-capture vaulting evicts from the bank that is full.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evict_inactive_snapshot_to_vault_in_bank<E, M, F, V>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        vault: &mut V,
+        bank: Option<SnapshotKind>,
+        keep: Option<EntryId>,
+        leg_specs: &[StoreLegSpec],
         mut build_store_reqs: impl FnMut(&[u32], &[ComponentLeg]) -> Vec<VaultStoreReq>,
         max_poll_rounds: usize,
     ) -> Result<EvictOutcome, KvPagingError>
@@ -1213,7 +1358,11 @@ impl KvTierCoordinator {
 
         // Initialize incremental `ActiveEviction` if none is currently in progress.
         if self.active_eviction.is_none() {
-            let Some(victim) = cache.freeing_victim_snapshot(keep) else {
+            let victim = match bank {
+                Some(kind) => cache.freeing_victim_snapshot_in_bank(kind, keep),
+                None => cache.freeing_victim_snapshot(keep),
+            };
+            let Some(victim) = victim else {
                 return Ok(EvictOutcome::NoEvictableVictim);
             };
             let complete_units = victim.tokens.len() / native_rows;
@@ -1613,6 +1762,14 @@ impl KvTierCoordinator {
                             unit_frames,
                             active.tier,
                         )?;
+                    }
+                    // Review #5381 B2: on non-quiescent store quarantine, unlink any retained
+                    // snapshot referencing the quarantined frames so no future device prefix hit
+                    // can share quarantined pages into an active request (the retained DMA ref
+                    // still prevents those quarantined frames from returning to `pool.free`).
+                    if let CancelOutcome::Quarantined { ref frames } = outcome {
+                        let bad_pages: Vec<u32> = frames.iter().map(|&(p, _)| p).collect();
+                        cache.unlink_snapshots_referencing_pages(family, &bad_pages);
                     }
                     return Ok(EvictOutcome::RolledBack { outcome, reason });
                 }

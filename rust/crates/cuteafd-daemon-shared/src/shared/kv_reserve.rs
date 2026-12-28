@@ -142,7 +142,80 @@ impl Reserve {
     }
 
     pub fn policy(&self) -> &KvReserve { &self.policy }
+    pub fn policy_mut(&mut self) -> &mut KvReserve { &mut self.policy }
     pub fn stats(&self) -> ReserveStats { self.policy.stats() }
+
+    /// Reap stalled requests whose client has already departed, releasing their pages via `end`
+    /// so subsequent growth estimates and rounds see those freed pages immediately.
+    pub fn reap_closed_stalled<E: CopyEngine, M: Clone + Default, A: Reserving>(
+        cache: &mut PrefixCache<E, M>,
+        stalled: &mut Vec<A>,
+        mut end: impl FnMut(&mut PrefixCache<E, M>, A),
+    ) {
+        let mut index = 0;
+        while index < stalled.len() {
+            if stalled[index].closed() {
+                end(cache, stalled.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+    }
+
+    /// Read-only per-half estimate (`[even_or_uniform, odd]`) of target pages that `active` and
+    /// live (non-closed) `stalled` decoding requests would request in [`Self::round`], used by
+    /// `#1521` KV tiering to vault inactive snapshots before `PrefixCache::extend` drops them.
+    pub fn pending_growth_halves<E: CopyEngine, M: Clone + Default, F: PrefixFamily<M>, A: Reserving<Placement = F::Placement>>(
+        &self,
+        cache: &PrefixCache<E, M>,
+        family: &F,
+        active: &[A],
+        stalled: &[A],
+        holding: &[Holding<'_>],
+    ) -> [usize; 2] {
+        let live_stalled: Vec<&A> = stalled.iter().filter(|a| !a.closed()).collect();
+        if active.is_empty() && live_stalled.is_empty() {
+            return [0, 0];
+        }
+        let decoding_count = active.len() + live_stalled.len();
+        let decoding = active.iter().chain(live_stalled.into_iter()).map(|a| {
+            let pages = family.pages(a.placement());
+            Demand {
+                lease: *a.lease(),
+                held: pages.len(),
+                pages,
+                committed: a.committed(),
+                produced: a.produced(),
+                decoding: true,
+                draft: family.draft_demand(a.placement()),
+            }
+        });
+        let holders = holding.iter().map(|h| Demand {
+            lease: h.lease,
+            held: h.pages.len(),
+            pages: h.pages,
+            committed: h.lease.prompt(),
+            produced: 0,
+            decoding: false,
+            draft: h.draft,
+        });
+        let demands: Vec<Demand<'_>> = decoding.chain(holders).collect();
+        self.policy
+            .pending_top_up_halves(cache.room(family), &demands, decoding_count)
+    }
+
+    /// Total target pages across both halves from [`Self::pending_growth_halves`].
+    pub fn pending_growth_pages<E: CopyEngine, M: Clone + Default, F: PrefixFamily<M>, A: Reserving<Placement = F::Placement>>(
+        &self,
+        cache: &PrefixCache<E, M>,
+        family: &F,
+        active: &[A],
+        stalled: &[A],
+        holding: &[Holding<'_>],
+    ) -> usize {
+        let h = self.pending_growth_halves(cache, family, active, stalled, holding);
+        h[0].saturating_add(h[1])
+    }
 
     /// The `/v1/stats` entry: lifetime counters and the stalled gauge.
     pub fn snapshot(&self, stalled: usize) -> serde_json::Value {
@@ -202,10 +275,7 @@ impl Reserve {
     pub fn round<E: CopyEngine, M: Clone + Default, F: PrefixFamily<M>, A: Reserving<Placement = F::Placement>>(
         &mut self, cache: &mut PrefixCache<E, M>, family: &F, active: &mut Vec<A>, stalled: &mut Vec<A>,
         holding: &[Holding<'_>], mut end: impl FnMut(&mut PrefixCache<E, M>, A)) -> Result<()> {
-        let mut index = 0;
-        while index < stalled.len() {
-            if stalled[index].closed() { end(cache, stalled.remove(index)); } else { index += 1; }
-        }
+        Self::reap_closed_stalled(cache, stalled, &mut end);
         if active.is_empty() && stalled.is_empty() { return Ok(()); }
         let decoding = active.drain(..).map(|a| (a, false)).chain(stalled.drain(..).map(|a| (a, true))).collect();
         let mut glue = Glue { cache, family, decoding, holding, end: &mut end, error: None };
@@ -489,5 +559,28 @@ mod tests {
         let cli = Cli::try_parse_from(["serve", "--kv-reserve-drain-buffer", "8192"])?;
         assert_eq!(cli.reserve.config(1 << 20)?.termination_threshold(), Some(8192));
         Ok(())
+    }
+
+    /// Review #5381 N2: closed stalled requests must NOT add phantom growth to
+    /// `pending_growth_halves`, and `reap_closed_stalled` releases their pages immediately.
+    #[test]
+    fn pending_growth_halves_skips_closed_stalled_requests() {
+        let (family, mut cache, mut reserve) = setup(10, 64, 0, -1);
+        let mut req = admit(&mut reserve, &mut cache, &family, &[], &[], 64, 256).unwrap();
+        // Advance len right to the held boundary so it would need a top-up if alive.
+        req.len = req.placement.pages.len() * ROWS;
+        req.closed = true;
+        let mut stalled = vec![req];
+        assert_eq!(
+            reserve.pending_growth_halves(&cache, &family, &[], &stalled, &[]),
+            [0, 0],
+            "closed stalled request must not produce phantom growth"
+        );
+        let free_before = cache.pool().free();
+        Reserve::reap_closed_stalled(&mut cache, &mut stalled, |cache, r| {
+            cache.release(&family, &r.placement.pages).unwrap();
+        });
+        assert!(stalled.is_empty());
+        assert!(cache.pool().free() > free_before);
     }
 }

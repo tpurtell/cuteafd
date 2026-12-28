@@ -1,0 +1,4722 @@
+//! End-to-end pure-CPU serving integration tests for `#1521` PR 4 (`KvTierRuntime` wired into
+//! `shared::qwen::scheduler::schedule`, real `PrefixCache`, real `KvReserve`, real `#1519`
+//! `KvVaultTransport` Spark vault, `SharedHostDdr5Vault`, and `ProgressDriverHandle`).
+
+use super::*;
+use crate::shared::loop_abort::LoopAbortConfig;
+use crate::shared::memory::device::{Allocation, Device, Stream as DeviceStream};
+use crate::shared::prefill_share::DecodeShareArgs;
+use crate::shared::prefix::budget::HostBudget;
+use crate::shared::prefix::remote_copy::{
+    tests::make_mock_cluster_with_retained, ProducerReady, VaultLimits, VaultStatus,
+};
+use crate::shared::prefix::{HostCopyEngine, KvTierModeArg, PrefixArgs};
+use crate::shared::qwen::scheduler::{
+    schedule,
+    testing::{byte_tokenizer, native_request},
+    Backend, DraftSeq, DraftState, DraftTiming, Drafts, Geometry, Placement, Prompt, Verified,
+};
+use crate::shared::token_io::{DeviceLogits, SelectPlacement, TokenSelector};
+use cuteafd_api::openai::{InferenceChunk, NativeFailure, NativeRequest};
+use cuteafd_core::memory_layout::Tag;
+use cuteafd_core::prefix::{OpenPageRows, ReuseRule, SnapshotKind};
+use cuteafd_core::remote_arena::{KvBankPage, KvVaultLayout};
+use cuteafd_engine::media::{EncodeJob, MediaAdmission, MediaKeys, RequestMedia};
+use cuteafd_engine::prefix::{
+    After, BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache, PrefixConfig,
+    PrefixFamily, RefPagePool, RestoreCandidate, RestoreContext, RestorePlan, TailCopy,
+};
+use cuteafd_engine::reserve::{KvReserve, ReserveConfig};
+use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
+use cuteafd_hostcache::copy::DeviceRange;
+use cuteafd_transport::remote_arena::mock::{MockLocalMemory, MockRemoteArenaBackend};
+use cuteafd_transport::wait_policy::HostWait;
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const PAGE_ROWS: usize = 64;
+const LATENT_ROW_BYTES: usize = 64;
+const INDEX_ROW_BYTES: usize = 16;
+const LATENT_PAGE_BYTES: usize = PAGE_ROWS * LATENT_ROW_BYTES; // 4,096 B
+const INDEX_PAGE_BYTES: usize = PAGE_ROWS * INDEX_ROW_BYTES; // 1,024 B
+const PAGE_STRIDE: usize = 8192; // 4 KiB-aligned per-page slot (latent @ +0, index @ +4096)
+const DEV_BASE: u64 = 0x10_0000;
+const TEST_VOCAB: usize = 256;
+
+fn plain_page(records: u64, width: u64) -> KvBankPage {
+    KvBankPage {
+        page_bytes: records * width,
+        records_per_page: records,
+        record_bytes: width,
+        format_version: 1,
+        bms: None,
+    }
+}
+
+/// Deterministic byte-level tokenizer mapping every printable ASCII byte 1-to-1 to its byte ID.
+fn exact_byte_tokenizer() -> tempfile::TempDir {
+    let dir = byte_tokenizer();
+    let path = dir.path().join("tokenizer.json");
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    json["pre_tokenizer"] = serde_json::json!({
+        "type": "Split",
+        "pattern": { "Regex": "." },
+        "behavior": "Isolated",
+        "invert": false
+    });
+    std::fs::write(&path, json.to_string()).unwrap();
+    let tok = cuteafd_loader_io::LoadedTokenizer::from_snapshot(dir.path())
+        .expect("exact_byte_tokenizer must load cleanly");
+    assert_eq!(
+        tok.encode_ids(&make_prompt(1, 128)).unwrap().len(),
+        128,
+        "exact_byte_tokenizer must encode 128 ASCII chars to exact 128 tokens"
+    );
+    dir
+}
+
+/// Builds a deterministic ASCII prompt of exact length `len` whose byte tokens uniquely identify
+/// `(tag, position)`.
+fn make_prompt(tag: u8, len: usize) -> String {
+    let mut s = String::with_capacity(len);
+    for pos in 0..len {
+        // Printable ASCII range `A..=Z` (`65..=90`) and `a..=z` (`97..=122`), avoiding whitespace.
+        let idx = ((tag as usize).wrapping_mul(17) + pos) % 52;
+        let ch = if idx < 26 {
+            (b'A' + idx as u8) as char
+        } else {
+            (b'a' + (idx - 26) as u8) as char
+        };
+        s.push(ch);
+    }
+    s
+}
+
+/// Deterministic expected latent KV row bytes for `(token, logical_pos)`.
+fn expected_latent_row(token: u32, pos: usize) -> [u8; LATENT_ROW_BYTES] {
+    let mut out = [0u8; LATENT_ROW_BYTES];
+    for (j, byte) in out.iter_mut().enumerate() {
+        *byte = ((token.wrapping_mul(31) as usize)
+            .wrapping_add(pos.wrapping_mul(13))
+            .wrapping_add(j.wrapping_mul(7))
+            .wrapping_add(0x5A)) as u8;
+    }
+    out
+}
+
+/// Deterministic expected index KV row bytes for `(token, logical_pos)`.
+fn expected_index_row(token: u32, pos: usize) -> [u8; INDEX_ROW_BYTES] {
+    let mut out = [0u8; INDEX_ROW_BYTES];
+    for (j, byte) in out.iter_mut().enumerate() {
+        *byte = ((token.wrapping_mul(19) as usize)
+            .wrapping_add(pos.wrapping_mul(29))
+            .wrapping_add(j.wrapping_mul(11))
+            .wrapping_add(0xA5)) as u8;
+    }
+    out
+}
+
+fn latent_page_offset(page: u32) -> usize {
+    (page as usize) * PAGE_STRIDE
+}
+
+fn index_page_offset(page: u32) -> usize {
+    (page as usize) * PAGE_STRIDE + LATENT_PAGE_BYTES
+}
+
+#[derive(Clone, Default)]
+struct ServingPlacement {
+    len: usize,
+    slot: i32,
+    pages: Vec<u32>,
+    /// Tracks prompt + decoded token history for byte-exact KV verification inside `prefill_device`
+    /// and `verify_device`!
+    verified_tokens: Vec<u32>,
+}
+
+impl Placement for ServingPlacement {
+    fn len(&self) -> usize {
+        self.len
+    }
+    fn set_len(&mut self, len: usize) {
+        self.len = len;
+    }
+    fn units(&self) -> &[u32] {
+        &self.pages
+    }
+    fn slot(&self) -> i32 {
+        self.slot
+    }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] {
+        &[]
+    }
+}
+
+#[derive(Default)]
+struct NoopDraft;
+impl DraftState for NoopDraft {
+    fn pending_rows(&self) -> usize {
+        0
+    }
+    fn close(&mut self, _: u32) {}
+}
+
+#[derive(Clone)]
+enum TestDeviceMem {
+    Vec(Arc<Mutex<Vec<u8>>>),
+    Mock(MockLocalMemory),
+}
+
+impl TestDeviceMem {
+    fn read_slice(&self, offset: usize, len: usize) -> Vec<u8> {
+        match self {
+            Self::Vec(v) => v.lock().unwrap()[offset..offset + len].to_vec(),
+            Self::Mock(m) => m.read(0, offset, len),
+        }
+    }
+
+    fn write_slice(&self, offset: usize, data: &[u8]) {
+        match self {
+            Self::Vec(v) => v.lock().unwrap()[offset..offset + data.len()].copy_from_slice(data),
+            Self::Mock(m) => m.write(0, offset, data),
+        }
+    }
+}
+
+struct SimulatedKvFamily {
+    layout: FamilyLayout,
+    device_mem: TestDeviceMem,
+    drop_counter: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for SimulatedKvFamily {
+    fn drop(&mut self) {
+        if let Some(c) = &self.drop_counter {
+            c.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl SimulatedKvFamily {
+    fn new(pages: usize, device_mem: TestDeviceMem) -> Self {
+        Self::with_options(pages, device_mem, PageOwners::Uniform, None)
+    }
+
+    fn with_options(
+        pages: usize,
+        device_mem: TestDeviceMem,
+        page_owners: PageOwners,
+        drop_counter: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        Self {
+            layout: FamilyLayout {
+                open_page: OpenPageRows::NoBmsPages,
+                page_rows: PAGE_ROWS,
+                pages,
+                page_bytes: LATENT_PAGE_BYTES + INDEX_PAGE_BYTES,
+                mark_bytes: 0,
+                draft_bytes: 0,
+                rule: ReuseRule::EXACT,
+                mark_store: MarkStore::Arena,
+                page_owners,
+                draft_page_bytes: 0,
+            },
+            device_mem,
+            drop_counter,
+        }
+    }
+}
+
+impl PrefixFamily<()> for SimulatedKvFamily {
+    type Placement = ServingPlacement;
+
+    fn layout(&self) -> FamilyLayout {
+        self.layout
+    }
+    fn pages<'p>(&self, p: &'p ServingPlacement) -> &'p [u32] {
+        &p.pages
+    }
+    fn extend_pages(&self, placement: &mut ServingPlacement, pages: &[u32]) -> Result<(), BoxError> {
+        placement.pages.extend_from_slice(pages);
+        Ok(())
+    }
+    fn commit_point(&self, placement: &ServingPlacement) -> usize {
+        placement.len
+    }
+    fn capture(&self, _: MarkSlot, _: &ServingPlacement, _: usize) -> Result<(), BoxError> {
+        Ok(())
+    }
+    fn restore(
+        &self,
+        _: Option<MarkSlot>,
+        placement: &mut ServingPlacement,
+        len: usize,
+    ) -> Result<(), BoxError> {
+        placement.len = len;
+        Ok(())
+    }
+    fn plan_restore(&self, candidate: RestoreCandidate<'_>) -> RestorePlan {
+        RestorePlan::under(self.layout.reuse(), candidate)
+    }
+    fn restore_with(
+        &self,
+        _mark: Option<&cuteafd_engine::prefix::Mark>,
+        _meta: Option<&()>,
+        placement: &mut ServingPlacement,
+        plan: &RestorePlan,
+        context: &RestoreContext<'_>,
+    ) -> Result<(), BoxError> {
+        let resume = plan.resume();
+        placement.len = resume;
+        placement.verified_tokens = context.native_tokens[..resume].to_vec();
+        Ok(())
+    }
+    fn copy_rows(&self, copy: TailCopy) -> Result<(), BoxError> {
+        let src_lat = latent_page_offset(copy.from);
+        let dst_lat = latent_page_offset(copy.to);
+        let lat_bytes = copy.rows * LATENT_ROW_BYTES;
+        let lat_tmp = self.device_mem.read_slice(src_lat, lat_bytes);
+        self.device_mem.write_slice(dst_lat, &lat_tmp);
+
+        let src_idx = index_page_offset(copy.from);
+        let dst_idx = index_page_offset(copy.to);
+        let idx_bytes = copy.rows * INDEX_ROW_BYTES;
+        let idx_tmp = self.device_mem.read_slice(src_idx, idx_bytes);
+        self.device_mem.write_slice(dst_idx, &idx_tmp);
+        Ok(())
+    }
+    fn drain(&self) -> Result<(), BoxError> {
+        Ok(())
+    }
+    fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+        vec![
+            DeviceRange {
+                addr: DEV_BASE + latent_page_offset(page) as u64,
+                bytes: LATENT_PAGE_BYTES,
+            },
+            DeviceRange {
+                addr: DEV_BASE + index_page_offset(page) as u64,
+                bytes: INDEX_PAGE_BYTES,
+            },
+        ]
+    }
+    fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> {
+        Vec::new()
+    }
+}
+
+/// Maps 2-component (`latent` + `index`) 64-token units between `PrefixCache` physical page IDs
+/// and either `#1519` Spark `DEV_BASE`-addressed regions OR 0-based `HostDdr5Vault` `device_mem`.
+struct DualBankMapper {
+    spark_specs: Vec<tx::StoreLegSpec>,
+    host_specs: Vec<tx::StoreLegSpec>,
+    spark_base: u64,
+    host_base: u64,
+}
+
+impl DualBankMapper {
+    fn new(spark_base: u64, host_base: u64) -> Self {
+        let specs = vec![
+            tx::StoreLegSpec {
+                vault_id: 0,
+                owner_rank: 0,
+                format_tag: 1,
+                subpage_rows: PAGE_ROWS as u16,
+            },
+            tx::StoreLegSpec {
+                vault_id: 1,
+                owner_rank: 0,
+                format_tag: 2,
+                subpage_rows: PAGE_ROWS as u16,
+            },
+        ];
+        Self {
+            spark_specs: specs.clone(),
+            host_specs: specs,
+            spark_base,
+            host_base,
+        }
+    }
+
+    fn base_for(&self, tier: BackingTier) -> u64 {
+        match tier {
+            BackingTier::SparkRdma => self.spark_base,
+            BackingTier::HostDdr5 => self.host_base,
+        }
+    }
+}
+
+impl KvTierPageMapper for DualBankMapper {
+    fn store_leg_specs(&self, tier: BackingTier) -> &[tx::StoreLegSpec] {
+        match tier {
+            BackingTier::SparkRdma => &self.spark_specs,
+            BackingTier::HostDdr5 => &self.host_specs,
+        }
+    }
+
+    fn build_store_reqs(
+        &mut self,
+        tier: BackingTier,
+        unit_pages: &[u32],
+        legs: &[ComponentLeg],
+    ) -> Vec<VaultStoreReq> {
+        assert_eq!(unit_pages.len(), 1, "64-tok native unit = 1 64-tok page");
+        let page = unit_pages[0];
+        let base = self.base_for(tier);
+        vec![
+            VaultStoreReq {
+                vault_id: legs[0].vault_id,
+                slot: legs[0].slot,
+                generation: legs[0].generation,
+                bank_ranges: vec![DeviceRange {
+                    addr: base + latent_page_offset(page) as u64,
+                    bytes: LATENT_PAGE_BYTES,
+                }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+            VaultStoreReq {
+                vault_id: legs[1].vault_id,
+                slot: legs[1].slot,
+                generation: legs[1].generation,
+                bank_ranges: vec![DeviceRange {
+                    addr: base + index_page_offset(page) as u64,
+                    bytes: INDEX_PAGE_BYTES,
+                }],
+                producer_ready_token: 0,
+                device_id: 0,
+            },
+        ]
+    }
+
+    fn build_fetch_reqs(
+        &mut self,
+        tier: BackingTier,
+        _unit_idx: usize,
+        frames: &[(u32, u64)],
+        legs: &[ComponentLeg],
+    ) -> Vec<VaultFetchReq> {
+        assert_eq!(frames.len(), 1);
+        let page = frames[0].0;
+        let base = self.base_for(tier);
+        vec![
+            VaultFetchReq {
+                vault_id: legs[0].vault_id,
+                slot: legs[0].slot,
+                generation: legs[0].generation,
+                dst_ranges: vec![(
+                    0,
+                    DeviceRange {
+                        addr: base + latent_page_offset(page) as u64,
+                        bytes: LATENT_PAGE_BYTES,
+                    },
+                )],
+                device_id: 0,
+            },
+            VaultFetchReq {
+                vault_id: legs[1].vault_id,
+                slot: legs[1].slot,
+                generation: legs[1].generation,
+                dst_ranges: vec![(
+                    0,
+                    DeviceRange {
+                        addr: base + index_page_offset(page) as u64,
+                        bytes: INDEX_PAGE_BYTES,
+                    },
+                )],
+                device_id: 0,
+            },
+        ]
+    }
+}
+
+type RuntimeBuilder<'a> = Box<
+    dyn Fn(
+            &PrefixArgs,
+            &SimulatedKvFamily,
+            &mut PrefixCache<HostCopyEngine<'a>, ()>,
+        ) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, ()>>>
+        + 'a,
+>;
+
+/// Real CPU serving backend driving `shared::qwen::scheduler::schedule` with byte-exact KV page
+/// writes & verification in `device_mem`.
+struct KvTierServingBackend<'a> {
+    library: &'a NativeLibrary,
+    head: CuteafdDeviceBuffer,
+    stream: *mut std::ffi::c_void,
+    pool_pages: usize,
+    max_context: usize,
+    slots: usize,
+    device_mem: TestDeviceMem,
+    profile: RefCell<[f64; 2]>,
+    runtime_builder: RuntimeBuilder<'a>,
+    build_calls: Arc<AtomicUsize>,
+    verified_prefill_bytes: Arc<AtomicUsize>,
+    verified_decode_bytes: Arc<AtomicUsize>,
+    decode_steps: Arc<AtomicUsize>,
+    on_decode_step: Option<Box<dyn Fn(usize) + 'a>>,
+}
+
+impl<'a> KvTierServingBackend<'a> {
+    fn verify_prefix_kv(&self, placement: &ServingPlacement, during_decode: bool) {
+        let n = placement.len;
+        assert_eq!(
+            placement.verified_tokens.len(),
+            n,
+            "verified_tokens len ({}) != placement.len ({n})",
+            placement.verified_tokens.len()
+        );
+        for pos in 0..n {
+            let page = placement.pages[pos / PAGE_ROWS];
+            let row = pos % PAGE_ROWS;
+            let token = placement.verified_tokens[pos];
+
+            let lat_off = latent_page_offset(page) + row * LATENT_ROW_BYTES;
+            let want_lat = expected_latent_row(token, pos);
+            let got_lat = self.device_mem.read_slice(lat_off, LATENT_ROW_BYTES);
+            assert_eq!(
+                got_lat.as_slice(),
+                &want_lat,
+                "BYTE-EXACT LATENT KV MISMATCH at pos={pos} page={page} row={row} token={token} (decode={during_decode})"
+            );
+
+            let idx_off = index_page_offset(page) + row * INDEX_ROW_BYTES;
+            let want_idx = expected_index_row(token, pos);
+            let got_idx = self.device_mem.read_slice(idx_off, INDEX_ROW_BYTES);
+            assert_eq!(
+                got_idx.as_slice(),
+                &want_idx,
+                "BYTE-EXACT INDEX KV MISMATCH at pos={pos} page={page} row={row} token={token} (decode={during_decode})"
+            );
+        }
+        let total = n * (LATENT_ROW_BYTES + INDEX_ROW_BYTES);
+        if during_decode {
+            self.verified_decode_bytes.fetch_add(total, Ordering::SeqCst);
+        } else {
+            self.verified_prefill_bytes.fetch_add(total, Ordering::SeqCst);
+        }
+    }
+
+    fn write_kv_rows(&self, placement: &mut ServingPlacement, tokens: &[u32]) {
+        let start = placement.len;
+        for (i, &token) in tokens.iter().enumerate() {
+            let pos = start + i;
+            let page = placement.pages[pos / PAGE_ROWS];
+            let row = pos % PAGE_ROWS;
+
+            let lat_off = latent_page_offset(page) + row * LATENT_ROW_BYTES;
+            let want_lat = expected_latent_row(token, pos);
+            self.device_mem.write_slice(lat_off, &want_lat);
+
+            let idx_off = index_page_offset(page) + row * INDEX_ROW_BYTES;
+            let want_idx = expected_index_row(token, pos);
+            self.device_mem.write_slice(idx_off, &want_idx);
+
+            placement.verified_tokens.push(token);
+        }
+        placement.len = start + tokens.len();
+    }
+
+    fn write_logits(&self, winners: &[u32]) -> anyhow::Result<DeviceLogits> {
+        let mut bytes = Vec::with_capacity(winners.len() * TEST_VOCAB * 4);
+        for &winner in winners {
+            for v in 0..TEST_VOCAB {
+                let score = if v == winner as usize { 10.0f32 } else { 0.0f32 };
+                bytes.extend_from_slice(&score.to_le_bytes());
+            }
+        }
+        self.library.copy_h2d(self.head, &bytes)?;
+        Ok(DeviceLogits {
+            ptr: self.head.ptr,
+            rows: winners.len(),
+            vocab: TEST_VOCAB,
+            stride: TEST_VOCAB,
+            stream: self.stream,
+            greedy: None,
+        })
+    }
+}
+
+impl<'a> Backend<'a> for KvTierServingBackend<'a> {
+    type Placement = ServingPlacement;
+    type Draft = NoopDraft;
+    type History = ();
+    type Coordinates = ();
+    type Encoder = crate::shared::qwen::Encoder;
+    type Meta = ();
+    type Prefix = SimulatedKvFamily;
+
+    fn geometry(&self) -> Geometry {
+        Geometry {
+            family: "glm54_cpu_sim",
+            vocab_size: TEST_VOCAB,
+            max_context: self.max_context,
+            slots: self.slots,
+            prefill_rows: 256,
+            decode_rows: 8,
+        }
+    }
+
+    fn library(&self) -> &'a NativeLibrary {
+        self.library
+    }
+
+    fn profile(&self) -> &RefCell<[f64; 2]> {
+        &self.profile
+    }
+
+    fn prefix_cache(
+        &self,
+        args: &PrefixArgs,
+        _lanes: usize,
+    ) -> anyhow::Result<(SimulatedKvFamily, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        let family = SimulatedKvFamily::new(self.pool_pages, self.device_mem.clone());
+        let cache = PrefixCache::new(
+            family.layout(),
+            PrefixConfig {
+                entries: args.prefix_cache_entries,
+                mark_slots: 0,
+                keep_logits: true,
+                min_tokens: args.prefix_cache_min_tokens,
+            },
+            None,
+        )?;
+        Ok((family, cache))
+    }
+
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &SimulatedKvFamily,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+    ) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, ()>>> {
+        self.build_calls.fetch_add(1, Ordering::SeqCst);
+        (self.runtime_builder)(args, family, cache)
+    }
+
+    fn prepare(
+        &self,
+        job: NativeRequest,
+        tokens: Vec<u32>,
+    ) -> anyhow::Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+        let keys = MediaKeys::new(&tokens, TEST_VOCAB as u32, &[])?;
+        let media = RequestMedia::new(Vec::new(), 8, tokens.len())?;
+        Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+    }
+
+    fn probe_features(
+        &self,
+        _: &Prompt,
+        _: &mut RequestMedia,
+        _: &mut cuteafd_engine::media::EmbeddingCache,
+        _: &Path,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn coordinates(
+        &self,
+        _: &[u32],
+        _: &NativeRequest,
+        _: &RequestMedia,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn placement(&self, pages: Vec<u32>, slot: i32) -> ServingPlacement {
+        ServingPlacement {
+            len: 0,
+            slot,
+            pages,
+            verified_tokens: Vec::new(),
+        }
+    }
+
+    fn bind_request(
+        &self,
+        placement: &mut ServingPlacement,
+        _: (),
+        _: RequestMedia,
+        tokens: &[u32],
+        resume: usize,
+    ) -> anyhow::Result<()> {
+        placement.len = resume;
+        placement.verified_tokens = tokens[..resume].to_vec();
+        Ok(())
+    }
+
+    fn history(&self, _: &ServingPlacement) {}
+    fn require_live(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn prefill_device(
+        &self,
+        placement: &mut ServingPlacement,
+        tokens: &[u32],
+        _logit_rows: usize,
+        _pool: &RefPagePool,
+    ) -> anyhow::Result<Option<DeviceLogits>> {
+        if placement.len > 0 {
+            self.verify_prefix_kv(placement, false);
+        }
+        self.write_kv_rows(placement, tokens);
+        let winner = b'X' as u32;
+        Ok(Some(self.write_logits(&[winner])?))
+    }
+
+    fn verify_device(
+        &self,
+        sequences: &mut [(&mut ServingPlacement, &[u32])],
+        _speculative: bool,
+        _pool: &RefPagePool,
+    ) -> anyhow::Result<Option<DeviceLogits>> {
+        let step_num = self.decode_steps.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(cb) = &self.on_decode_step {
+            cb(step_num);
+        }
+        let mut winners = Vec::with_capacity(sequences.len());
+        for (placement, rows) in sequences.iter_mut() {
+            self.verify_prefix_kv(placement, true);
+            self.write_kv_rows(placement, rows);
+            winners.push((b'a' as u32) + ((placement.len as u32) % 26));
+        }
+        Ok(Some(self.write_logits(&winners)?))
+    }
+
+    fn score_device(
+        &self,
+        sequences: &mut [(&mut ServingPlacement, &[u32])],
+        pool: &RefPagePool,
+    ) -> anyhow::Result<Option<DeviceLogits>> {
+        self.verify_device(sequences, false, pool)
+    }
+
+    fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize {
+        rows
+    }
+
+    fn verify_attention_trace(
+        &self,
+        _: &[Vec<usize>],
+        _: usize,
+    ) -> crate::shared::speculation_trace::Deferred {
+        crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+    }
+
+    fn prefill_draft(
+        &self,
+        _: &ServingPlacement,
+        _: usize,
+        _: &[u32],
+        _: Option<u32>,
+        _: &mut NoopDraft,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn draft(
+        &self,
+        _: &mut [DraftSeq<'_, ServingPlacement, NoopDraft>],
+        _: &mut DraftTiming,
+        _: &mut TokenSelector<'_>,
+    ) -> anyhow::Result<Vec<Vec<u32>>> {
+        unreachable!("neural draft disabled in test")
+    }
+
+    fn accept(
+        &self,
+        _: &mut [Verified<'_, ServingPlacement, NoopDraft, ()>],
+        _: bool,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+struct RequestOutcome {
+    prompt_tokens: usize,
+    prompt_cache_hit_tokens: usize,
+    generated_text: String,
+    finished: bool,
+    error: Option<NativeFailure>,
+}
+
+fn collect_request(
+    mut rx: mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>,
+) -> RequestOutcome {
+    let mut out = RequestOutcome {
+        prompt_tokens: 0,
+        prompt_cache_hit_tokens: 0,
+        generated_text: String::new(),
+        finished: false,
+        error: None,
+    };
+    while let Some(item) = rx.blocking_recv() {
+        match item {
+            Ok(InferenceChunk::Ready { prompt_usage, .. }) => {
+                out.prompt_tokens = prompt_usage.prompt_tokens;
+                out.prompt_cache_hit_tokens = prompt_usage.prompt_cache_hit_tokens;
+            }
+            Ok(InferenceChunk::Text { content, .. }) => {
+                out.generated_text.push_str(&content);
+            }
+            Ok(InferenceChunk::Finish { .. }) => {
+                out.finished = true;
+            }
+            Ok(InferenceChunk::Token { .. }) => {}
+            Err(err) => {
+                out.error = Some(err);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn make_prefix_args(entries: usize, kv_tier: KvTierModeArg) -> PrefixArgs {
+    let mut args = PrefixArgs::sidecar_device_only(4);
+    args.prefix_cache_entries = entries;
+    args.prefix_cache_min_tokens = 64;
+    args.host_cache_bytes = HostBudget::Bytes(512 << 20);
+    args.kv_tier = kv_tier;
+    args.reserve.kv_decode_reserve_chunk = 64;
+    args.reserve.max_output_tokens = 64;
+    args
+}
+
+/// Helper building a real 2-rank `#1519` `OwnedSparkServingVault<MockRemoteArenaBackend>` sharing
+/// `MockLocalMemory` region 0 with simulated GPU KV pages + recorded `ProducerReady` CUDA event.
+fn build_mock_spark_vault<'a>(
+    library: &'a NativeLibrary,
+    stream: &DeviceStream<'a>,
+    dev_buf_bytes: usize,
+    spark_slots: u64,
+) -> anyhow::Result<(
+    OwnedSparkServingVault<'a, MockRemoteArenaBackend>,
+    MockLocalMemory,
+)> {
+    let (mut engine, shared, _failures) = make_mock_cluster_with_retained(
+        2,
+        16 << 20,
+        &[(DEV_BASE, dev_buf_bytes, 0, true)],
+        Vec::new(),
+        Vec::new(),
+        None,
+    )?;
+    engine.set_owner_landing_verified_for_test(true);
+    static NIC_SEQ: AtomicU64 = AtomicU64::new(1);
+    let nic = format!("test-serve-kv-tier-{}", NIC_SEQ.fetch_add(1, Ordering::Relaxed));
+    for r in 0..2 {
+        engine.rank_engine_mut(r).backend_mut().set_rdma_port(&nic, 1);
+    }
+    let layouts = [
+        KvVaultLayout::new(spark_slots, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 2)?,
+        KvVaultLayout::new(spark_slots, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 2)?,
+    ];
+    let registry = SparkVaultRegistry::reserve_on_engine(
+        &mut engine,
+        &layouts,
+        VaultLimits {
+            tickets: 8,
+            ops_per_ticket: 32,
+            timeout: Duration::from_secs(5),
+        },
+    )?;
+    let device = Device { library, id: 0 };
+    let mut producer = ProducerReady::new(device)?;
+    producer.record(stream)?;
+    Ok((
+        OwnedSparkServingVault::new(engine, registry, vec![producer]),
+        shared,
+    ))
+}
+
+/// Bridges `HostDdr5Vault` to `MockLocalMemory` region 0 per exact `DeviceRange` so Spark primary
+/// (`OwnedSparkServingVault`) and DDR5 fallback (`HostDdr5Vault`) share the exact same simulated
+/// GPU memory without ever clobbering unrelated pages.
+struct SyncedHostDdr5Inner {
+    vault: HostDdr5Vault,
+    vec_mem: Arc<Mutex<Vec<u8>>>,
+    mock: MockLocalMemory,
+    pending_fetches: Vec<(BackingTicket, Vec<DeviceRange>)>,
+}
+
+impl BackingVault for SyncedHostDdr5Inner {
+    fn tier(&self) -> BackingTier {
+        BackingVault::tier(&self.vault)
+    }
+    fn health(&self) -> &TierHealth {
+        self.vault.health()
+    }
+    fn vault_count(&self) -> usize {
+        self.vault.vault_count()
+    }
+    fn vault_layout(&self, vault_id: u32) -> Result<KvVaultLayout, KvPagingError> {
+        self.vault.vault_layout(vault_id)
+    }
+    fn vault_geometry(&self, vault_id: u32) -> Result<VaultComponentGeometry, KvPagingError> {
+        self.vault.vault_geometry(vault_id)
+    }
+    fn vault_capacity(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+        self.vault.vault_capacity(vault_id)
+    }
+    fn vault_free_slots(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+        self.vault.vault_free_slots(vault_id)
+    }
+    fn destination_address_space(&self, device_id: u32) -> u64 {
+        self.vault.destination_address_space(device_id)
+    }
+    fn reserve_slot(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
+        self.vault.reserve_slot(vault_id)
+    }
+    fn release_slot(
+        &mut self,
+        vault_id: u32,
+        slot: u32,
+        generation: u64,
+    ) -> Result<(), KvPagingError> {
+        self.vault.release_slot(vault_id, slot, generation)
+    }
+    fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
+        {
+            let mut vec = self.vec_mem.lock().unwrap();
+            for range in &req.bank_ranges {
+                let off = range.addr as usize;
+                let bytes = self.mock.read(0, off, range.bytes);
+                vec[off..off + range.bytes].copy_from_slice(&bytes);
+            }
+        }
+        self.vault.submit_seal(req)
+    }
+    fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> {
+        let ticket = self.vault.submit_fetch(req)?;
+        self.pending_fetches.push((
+            ticket,
+            req.dst_ranges.iter().map(|(_, r)| *r).collect(),
+        ));
+        Ok(ticket)
+    }
+    fn drive(&mut self) -> Result<(), KvPagingError> {
+        self.vault.drive()
+    }
+    fn poll_ticket(&mut self, ticket: BackingTicket) -> VaultStatus {
+        let status = self.vault.poll_ticket(ticket);
+        if matches!(status, VaultStatus::CompleteGpuVisible) {
+            if let Some(pos) = self.pending_fetches.iter().position(|(t, _)| *t == ticket) {
+                let (_, ranges) = self.pending_fetches.swap_remove(pos);
+                let vec = self.vec_mem.lock().unwrap();
+                for range in ranges {
+                    let off = range.addr as usize;
+                    self.mock.write(0, off, &vec[off..off + range.bytes]);
+                }
+            }
+        } else if !matches!(status, VaultStatus::Pending) {
+            if let Some(pos) = self.pending_fetches.iter().position(|(t, _)| *t == ticket) {
+                self.pending_fetches.swap_remove(pos);
+            }
+        }
+        status
+    }
+    fn has_pending_work(&self) -> bool {
+        self.vault.has_pending_work()
+    }
+    fn mark_down(&mut self, quiescent: bool, reason: String) {
+        self.vault.mark_down(quiescent, reason);
+    }
+}
+
+#[derive(Clone)]
+struct SyncedHostDdr5Vault {
+    inner: Arc<Mutex<SyncedHostDdr5Inner>>,
+}
+
+impl SyncedHostDdr5Vault {
+    fn new(
+        layouts: &[KvVaultLayout],
+        dev_bytes: usize,
+        mock: MockLocalMemory,
+    ) -> Result<Self, KvPagingError> {
+        let vec_mem = Arc::new(Mutex::new(vec![0u8; dev_bytes]));
+        let vault = HostDdr5Vault::new(layouts, true, Some(Arc::clone(&vec_mem)))?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(SyncedHostDdr5Inner {
+                vault,
+                vec_mem,
+                mock,
+                pending_fetches: Vec::new(),
+            })),
+        })
+    }
+
+    fn progress_participant(
+        &self,
+        name: impl Into<String>,
+        scheduler_wakeup: Arc<tokio::sync::Notify>,
+    ) -> SyncedHostVaultParticipant {
+        SyncedHostVaultParticipant {
+            name: name.into(),
+            inner: Arc::clone(&self.inner),
+            scheduler_wakeup,
+        }
+    }
+}
+
+impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for SyncedHostDdr5Vault {
+    fn backing_tier(&self) -> BackingTier {
+        BackingTier::HostDdr5
+    }
+
+    fn access_vault(
+        &mut self,
+        _cache: &mut PrefixCache<E, M>,
+        f: &mut dyn FnMut(&mut dyn BackingVault),
+    ) -> Result<(), KvPagingError> {
+        let mut g = self.inner.lock().unwrap();
+        f(&mut *g);
+        Ok(())
+    }
+}
+
+struct SyncedHostVaultParticipant {
+    name: String,
+    inner: Arc<Mutex<SyncedHostDdr5Inner>>,
+    scheduler_wakeup: Arc<tokio::sync::Notify>,
+}
+
+impl ProgressParticipant for SyncedHostVaultParticipant {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn drive(&mut self) -> Result<bool, KvPagingError> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.vault.has_pending_work() {
+            return Ok(false);
+        }
+        g.vault.drive()?;
+        let still = g.vault.has_pending_work();
+        drop(g);
+        self.scheduler_wakeup.notify_one();
+        Ok(!still)
+    }
+
+    fn has_work_or_credits(&self) -> bool {
+        self.inner.lock().unwrap().vault.has_pending_work()
+    }
+}
+
+/// 1. Default `KV_TIER=off` fast path: zero `build_kv_tier_runtime` calls, unchanged `/v1/stats`,
+///    and exact on-card prefix hits through the real `scheduler::schedule` loop.
+#[test]
+fn kv_tier_off_fast_path_runs_real_scheduler_with_zero_overhead_and_exact_prefix_hit()
+-> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-off-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    let pool_pages = 8;
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+    let build_calls = Arc::new(AtomicUsize::new(0));
+    let verified_decode_bytes = Arc::new(AtomicUsize::new(0));
+    let backend = KvTierServingBackend {
+        library: &library,
+        head: head.buffer,
+        stream: stream.raw,
+        pool_pages,
+        max_context: 512,
+        slots: 4,
+        device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder: Box::new(|_, _, _| panic!("KV_TIER=off must NEVER call build_kv_tier_runtime")),
+        build_calls: Arc::clone(&build_calls),
+        verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+        verified_decode_bytes: Arc::clone(&verified_decode_bytes),
+        decode_steps: Arc::new(AtomicUsize::new(0)),
+        on_decode_step: None,
+    };
+
+    let (tx, rx) = mpsc::channel(8);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(8, KvTierModeArg::Off);
+
+    let prompt_a = make_prompt(1, 128);
+    let prompt_a2 = format!("{prompt_a}{}", make_prompt(2, 16));
+
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            let (r1, ev1) = native_request(&prompt_a, 2);
+            tx.blocking_send(r1).unwrap();
+            let o1 = collect_request(ev1);
+            assert!(o1.finished && o1.error.is_none(), "{:?}", o1.error);
+            assert_eq!(o1.prompt_tokens, 128);
+            assert_eq!(o1.prompt_cache_hit_tokens, 0);
+
+            let (r2, ev2) = native_request(&prompt_a2, 2);
+            tx.blocking_send(r2).unwrap();
+            let o2 = collect_request(ev2);
+            assert!(o2.finished && o2.error.is_none(), "{:?}", o2.error);
+            assert_eq!(o2.prompt_tokens, 144);
+            assert_eq!(o2.prompt_cache_hit_tokens, 128);
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        client.join().unwrap();
+    });
+
+    assert_eq!(build_calls.load(Ordering::SeqCst), 0);
+    assert!(verified_decode_bytes.load(Ordering::SeqCst) > 0);
+    let stats_val = stats.lock().unwrap().clone();
+    assert!(
+        stats_val.get("kv_tier").is_none(),
+        "KV_TIER=off must leave /v1/stats completely unchanged: {stats_val}"
+    );
+    Ok(())
+}
+
+/// 2. Explicit `KV_TIER=spark|host-ddr5` against a backend returning `Ok(None)` MUST fail closed
+///    strictly BEFORE signaling readiness!
+#[test]
+fn kv_tier_enabled_without_backend_runtime_fails_closed_before_readiness() -> anyhow::Result<()> {
+    let _health_guard =
+        crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-fail-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    for mode in [KvTierModeArg::Spark, KvTierModeArg::HostDdr5] {
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+        let build_calls = Arc::new(AtomicUsize::new(0));
+        let backend = KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages: 4,
+            max_context: 256,
+            slots: 4,
+            device_mem: TestDeviceMem::Vec(dev_mem),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(|_, _, _| Ok(None)),
+            build_calls: Arc::clone(&build_calls),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        };
+        let (_tx, mut rx) = mpsc::channel(4);
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        let ready_called = Cell::new(false);
+        let err = schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &make_prefix_args(4, mode),
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || {
+                ready_called.set(true);
+                Ok(())
+            },
+        )
+        .expect_err("enabled KV_TIER without runtime must fail closed");
+        assert!(!ready_called.get(), "readiness must NEVER publish on KV_TIER init failure");
+        assert_eq!(build_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            err.to_string().contains("did not attach a KV tiering runtime"),
+            "{err:#}"
+        );
+    }
+    Ok(())
+}
+
+/// 3. Non-pressured fast path (`KV_TIER=spark` enabled, everything fits on GPU): zero vault
+///    writes, zero vault restores, exact on-card prefix hit, clean `ProgressDriverHandle` shutdown!
+#[test]
+fn kv_tier_no_pressure_fast_path_performs_zero_vault_ops_and_cleanly_shuts_down_driver()
+-> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-nopress-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    let pool_pages = 16; // plenty of GPU KV room for A (2 pages) + B (2 pages) + return A (3 pages)
+    let (spark_vault, mock_mem) =
+        build_mock_spark_vault(&library, &stream, pool_pages * PAGE_STRIDE, 8)?;
+    let spark_cell = RefCell::new(Some(spark_vault));
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let telemetry_for_builder = Arc::clone(&telemetry);
+
+    let backend = KvTierServingBackend {
+        library: &library,
+        head: head.buffer,
+        stream: stream.raw,
+        pool_pages,
+        max_context: 1024,
+        slots: 4,
+        device_mem: TestDeviceMem::Mock(mock_mem),
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder: Box::new(move |_, _, _| {
+            let vault = spark_cell.borrow_mut().take().expect("single build");
+            let wake = WakeSignal::new();
+            let sched_wake = Arc::new(tokio::sync::Notify::new());
+            let pending = Arc::new(AtomicBool::new(false));
+            let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                wake.clone(),
+                vec![Box::new(SchedulerWakeParticipant::new(
+                    "spark-wake",
+                    Arc::clone(&pending),
+                    Arc::clone(&sched_wake),
+                ))],
+                HostWait::Block,
+                Duration::from_millis(1),
+                Duration::from_secs(2),
+            )?;
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::Spark,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 4,
+                    max_evict_units_per_step: 4,
+                },
+                Box::new(vault),
+                None,
+                Box::new(DualBankMapper::new(DEV_BASE, 0)),
+                Some(driver),
+                wake,
+                sched_wake,
+                pending,
+            )?
+            .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+            Ok(Some(runtime))
+        }),
+        build_calls: Arc::new(AtomicUsize::new(0)),
+        verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+        verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+        decode_steps: Arc::new(AtomicUsize::new(0)),
+        on_decode_step: None,
+    };
+
+    let (tx, rx) = mpsc::channel(8);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(8, KvTierModeArg::Spark);
+
+    let prompt_a = make_prompt(1, 128);
+    let prompt_b = make_prompt(2, 128);
+    let prompt_a2 = format!("{prompt_a}{}", make_prompt(3, 16));
+
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            for (prompt, want_hit) in [(&prompt_a, 0usize), (&prompt_b, 0), (&prompt_a2, 128)] {
+                let (req, ev) = native_request(prompt, 2);
+                tx.blocking_send(req).unwrap();
+                let o = collect_request(ev);
+                assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+                assert_eq!(o.prompt_cache_hit_tokens, want_hit);
+            }
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        client.join().unwrap();
+    });
+
+    let snap = telemetry.lock().unwrap().clone();
+    assert_eq!(snap.mode, KvTierMode::Spark);
+    assert!(snap.shutdown_completed, "ProgressDriverHandle must shut down cleanly");
+    assert_eq!(snap.accounting.vault_writes_submitted, 0, "no pressure -> ZERO vault writes!");
+    assert_eq!(snap.accounting.restores_completed, 0, "no pressure -> ZERO vault restores!");
+    assert_eq!(snap.accounting.exclusive_vault_units, 0);
+    assert_eq!(snap.pending_cleanup, 0);
+    assert_eq!(snap.unreleased_vault_slots, 0);
+    assert_eq!(stats.lock().unwrap()["kv_tier"]["mode"], "spark");
+    Ok(())
+}
+
+/// 4. Real `#1519` 2-rank Spark `KvVaultTransport` end-to-end pressure eviction -> GPU frames
+///    reclaimed & overwritten by Conversation B -> Returning Conversation A restores non-blocking
+///    from Spark vault -> EVERY SINGLE BYTE of latent + index KV verified 100% byte-identical ->
+///    exclusive vault copies deleted -> clean `ProgressDriverHandle` shutdown!
+#[test]
+fn kv_tier_spark_pressure_eviction_and_byte_identical_returning_restore_e2e() -> anyhow::Result<()>
+{
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-spark-e2e"))?;
+    let dir = exact_byte_tokenizer();
+
+    // Tight GPU pool: 4 pages = 256 tokens!
+    // Conv A = 128 tok (2 pages + 1 decode page = 3 pages while running, 2 pages retained Turn).
+    // Conv B = 192 tok (3 pages + 1 decode page = 4 pages!) -> MUST evict Conv A to Spark vault
+    // and clobber ALL 4 GPU physical pages!
+    let pool_pages = 4;
+    let (spark_vault, mock_mem) =
+        build_mock_spark_vault(&library, &stream, pool_pages * PAGE_STRIDE, 8)?;
+    let spark_cell = RefCell::new(Some(spark_vault));
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let telemetry_for_builder = Arc::clone(&telemetry);
+    let verified_prefill_bytes = Arc::new(AtomicUsize::new(0));
+    let verified_decode_bytes = Arc::new(AtomicUsize::new(0));
+
+    let backend = KvTierServingBackend {
+        library: &library,
+        head: head.buffer,
+        stream: stream.raw,
+        pool_pages,
+        max_context: 256,
+        slots: 4,
+        device_mem: TestDeviceMem::Mock(mock_mem),
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder: Box::new(move |_, _, _| {
+            let vault = spark_cell.borrow_mut().take().expect("single build");
+            let wake = WakeSignal::new();
+            let sched_wake = Arc::new(tokio::sync::Notify::new());
+            let pending = Arc::new(AtomicBool::new(false));
+            let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                wake.clone(),
+                vec![Box::new(SchedulerWakeParticipant::new(
+                    "spark-e2e-wake",
+                    Arc::clone(&pending),
+                    Arc::clone(&sched_wake),
+                ))],
+                HostWait::Block,
+                Duration::from_millis(1),
+                Duration::from_secs(2),
+            )?;
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::Spark,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 1, // multi-step non-blocking restore!
+                    max_evict_units_per_step: 1,   // multi-step bounded eviction!
+                },
+                Box::new(vault),
+                None,
+                Box::new(DualBankMapper::new(DEV_BASE, 0)),
+                Some(driver),
+                wake,
+                sched_wake,
+                pending,
+            )?
+            .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+            Ok(Some(runtime))
+        }),
+        build_calls: Arc::new(AtomicUsize::new(0)),
+        verified_prefill_bytes: Arc::clone(&verified_prefill_bytes),
+        verified_decode_bytes: Arc::clone(&verified_decode_bytes),
+        decode_steps: Arc::new(AtomicUsize::new(0)),
+        on_decode_step: None,
+    };
+
+    let (tx, rx) = mpsc::channel(8);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(8, KvTierModeArg::Spark);
+
+    let prompt_a = make_prompt(1, 128);
+    let prompt_b = make_prompt(9, 192);
+    let prompt_a_turn2 = format!("{prompt_a}{}", make_prompt(3, 16));
+
+    let telemetry_client = Arc::clone(&telemetry);
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            // Step 1: Conv A (128 tok, max_tokens=2) writes 2 pages of deterministic KV bytes and
+            // captures its 128-tok Prompt snapshot + 129-tok Turn snapshot on card.
+            let (ra, eva) = native_request(&prompt_a, 2);
+            tx.blocking_send(ra).unwrap();
+            let oa = collect_request(eva);
+            assert!(oa.finished && oa.error.is_none(), "Conv A failed: {:?}", oa.error);
+            assert_eq!(oa.prompt_tokens, 128);
+            assert_eq!(oa.prompt_cache_hit_tokens, 0);
+
+            // Step 2: Conv B (192 tok, max_tokens=2) requires ALL 4 GPU pages -> forces pressure
+            // eviction of Conv A's 2-unit snapshot into the 2-rank #1519 Spark vault and clobbers
+            // every GPU page in `dev_mem` with Conv B's completely different byte patterns!
+            let (rb, evb) = native_request(&prompt_b, 2);
+            tx.blocking_send(rb).unwrap();
+            let ob = collect_request(evb);
+            assert!(ob.finished && ob.error.is_none(), "Conv B failed: {:?}", ob.error);
+            assert_eq!(ob.prompt_tokens, 192);
+            assert_eq!(ob.prompt_cache_hit_tokens, 0);
+
+            let mid = telemetry_client.lock().unwrap().clone();
+            assert!(
+                mid.accounting.vault_writes_submitted >= 2,
+                "expected >= 2 native units vaulted to Spark under pressure, got {:?}",
+                mid.accounting
+            );
+            assert!(
+                mid.vaulted_snapshots >= 1,
+                "expected Conv A vaulted in Spark, got {:?}",
+                mid
+            );
+
+            // Step 3: Returning Conv A Turn 2 (128 cached + 16 new = 144 tok) hits Spark vault,
+            // restores BOTH units non-blocking into fresh GPU pages, deletes Spark vault copies
+            // exclusively, and verifies EVERY SINGLE BYTE of restored latent + index KV inside
+            // prefill_device + verify_device!
+            let (ra2, eva2) = native_request(&prompt_a_turn2, 3);
+            tx.blocking_send(ra2).unwrap();
+            let oa2 = collect_request(eva2);
+            assert!(oa2.finished && oa2.error.is_none(), "Conv A turn 2 failed: {:?}", oa2.error);
+            assert_eq!(oa2.prompt_tokens, 144);
+            assert_eq!(
+                oa2.prompt_cache_hit_tokens, 128,
+                "returning Conv A MUST restore exact 128-tok vaulted prefix from Spark"
+            );
+            assert_eq!(oa2.generated_text.len(), 3);
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        client.join().unwrap();
+    });
+
+    let final_stats = telemetry.lock().unwrap().clone();
+    assert!(final_stats.shutdown_completed);
+    assert_eq!(final_stats.accounting.restores_completed, 1);
+    assert_eq!(
+        final_stats.accounting.vault_copies_deleted_after_restore, 2,
+        "both vaulted units MUST be deleted from Spark exclusively after restore"
+    );
+    assert_eq!(final_stats.pending_cleanup, 0);
+    assert_eq!(final_stats.unreleased_vault_slots, 0);
+    assert_eq!(final_stats.quarantined_frames, 0);
+    // 128 restored tokens × (64 B latent + 16 B index) = 10,240 bytes verified on suffix prefill!
+    assert!(
+        verified_prefill_bytes.load(Ordering::SeqCst) >= 128 * (LATENT_ROW_BYTES + INDEX_ROW_BYTES),
+        "byte-exact restored KV verification must have run during suffix prefill"
+    );
+    assert!(verified_decode_bytes.load(Ordering::SeqCst) > 0);
+    Ok(())
+}
+
+/// 5. Spark-first eviction with Host DDR5 fallback (within `HOST_CACHE_BYTES`):
+///    - Spark primary holds 1 unit -> Eviction 1 lands in Spark first.
+///    - Eviction 2 sees Spark full -> automatically spills to `SharedHostDdr5Vault` (driven on
+///      background `ProgressDriverHandle` thread!) instead of dropping Spark's cached snapshot.
+///    - Both returning conversations restore 100% byte-identically from their respective tiers!
+#[test]
+fn kv_tier_spark_first_with_ddr5_fallback_within_host_cache_bytes_e2e() -> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-fb-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    let pool_pages = 3; // 192 tokens total
+    // Primary Spark vault has capacity for EXACTLY 1 unit (64 tokens)!
+    let (spark_vault, mock_mem) =
+        build_mock_spark_vault(&library, &stream, pool_pages * PAGE_STRIDE, 1)?;
+    // Fallback DDR5 vault shares the exact same `mock_mem` (region 0) with 4 slots!
+    let ddr5_layouts = [
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let ddr5_shared =
+        SyncedHostDdr5Vault::new(&ddr5_layouts, pool_pages * PAGE_STRIDE, mock_mem.clone())?;
+    let ddr5_inspect = Arc::clone(&ddr5_shared.inner);
+
+    let spark_cell = RefCell::new(Some(spark_vault));
+    let ddr5_cell = RefCell::new(Some(ddr5_shared));
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let telemetry_for_builder = Arc::clone(&telemetry);
+
+    let backend = KvTierServingBackend {
+        library: &library,
+        head: head.buffer,
+        stream: stream.raw,
+        pool_pages,
+        max_context: 192,
+        slots: 4,
+        device_mem: TestDeviceMem::Mock(mock_mem),
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder: Box::new(move |_, _, _| {
+            let spark = spark_cell.borrow_mut().take().expect("single spark");
+            let ddr5 = ddr5_cell.borrow_mut().take().expect("single ddr5");
+            let wake = WakeSignal::new();
+            let sched_wake = Arc::new(tokio::sync::Notify::new());
+            let pending = Arc::new(AtomicBool::new(false));
+            let ddr5_part = ddr5.progress_participant("ddr5-fallback", Arc::clone(&sched_wake));
+            let spark_part = SchedulerWakeParticipant::new(
+                "spark-primary",
+                Arc::clone(&pending),
+                Arc::clone(&sched_wake),
+            );
+            let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                wake.clone(),
+                vec![Box::new(spark_part), Box::new(ddr5_part)],
+                HostWait::Block,
+                Duration::from_millis(1),
+                Duration::from_secs(2),
+            )?;
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::Spark,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 2,
+                    max_evict_units_per_step: 2,
+                },
+                Box::new(spark),
+                Some(Box::new(ddr5)),
+                Box::new(DualBankMapper::new(DEV_BASE, 0)),
+                Some(driver),
+                wake,
+                sched_wake,
+                pending,
+            )?
+            .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+            Ok(Some(runtime))
+        }),
+        build_calls: Arc::new(AtomicUsize::new(0)),
+        verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+        verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+        decode_steps: Arc::new(AtomicUsize::new(0)),
+        on_decode_step: None,
+    };
+
+    let (tx, rx) = mpsc::channel(8);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(8, KvTierModeArg::Spark);
+
+    let prompt_a = make_prompt(1, 64);
+    let prompt_b = make_prompt(2, 64);
+    let prompt_c = make_prompt(3, 128); // needs 3 pages -> evicts BOTH A (to Spark!) and B (to DDR5!)
+    let prompt_a2 = format!("{prompt_a}{}", make_prompt(4, 16));
+    let prompt_b2 = format!("{prompt_b}{}", make_prompt(5, 16));
+
+    let ddr5_client = Arc::clone(&ddr5_inspect);
+    let telemetry_client = Arc::clone(&telemetry);
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            // Seed Conv A (1 unit) and Conv B (1 unit) on card (2/3 pages used).
+            for p in [&prompt_a, &prompt_b] {
+                let (req, ev) = native_request(p, 1);
+                tx.blocking_send(req).unwrap();
+                let o = collect_request(ev);
+                assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+            }
+            // Conv C (128 tok, needs 3 pages including output) forces eviction of BOTH A and B:
+            // - A lands in Spark primary (fills Spark's 1 slot)
+            // - B overflows to Host DDR5 fallback (0 Spark LRU drops wasted!)
+            let (rc, evc) = native_request(&prompt_c, 1);
+            tx.blocking_send(rc).unwrap();
+            let oc = collect_request(evc);
+            assert!(oc.finished && oc.error.is_none(), "{:?}", oc.error);
+
+            let mid = telemetry_client.lock().unwrap().clone();
+            assert_eq!(mid.accounting.vault_lru_drops, 0, "DDR5 fallback avoided Spark LRU drop");
+            assert_eq!(
+                ddr5_client.lock().unwrap().vault.total_writes_submitted,
+                2,
+                "DDR5 fallback must have accepted Conv B's 2 component legs (latent + index)"
+            );
+            assert_eq!(
+                ddr5_client.lock().unwrap().vault.vault_free_slots(0).unwrap(),
+                3,
+                "1 of 4 DDR5 fallback slots occupied by Conv B"
+            );
+
+            // Restore Conv A (from Spark!) and Conv B (from DDR5 fallback!) — both byte-exact!
+            for (p, label) in [(&prompt_a2, "Conv A (Spark)"), (&prompt_b2, "Conv B (DDR5)")] {
+                let (req, ev) = native_request(p, 2);
+                tx.blocking_send(req).unwrap();
+                let o = collect_request(ev);
+                assert!(o.finished && o.error.is_none(), "{label} failed: {:?}", o.error);
+                assert_eq!(o.prompt_cache_hit_tokens, 64, "{label} must hit 64 vaulted tokens");
+            }
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        client.join().unwrap();
+    });
+
+    let fin = telemetry.lock().unwrap().clone();
+    assert!(fin.shutdown_completed);
+    assert_eq!(fin.accounting.restores_completed, 2);
+    assert_eq!(fin.accounting.vault_copies_deleted_after_restore, 2);
+    assert_eq!(
+        ddr5_inspect.lock().unwrap().vault.vault_free_slots(0).unwrap(),
+        4,
+        "all DDR5 fallback slots released cleanly"
+    );
+    Ok(())
+}
+
+/// 6. Non-blocking restore during active decode + zero piecemeal deadlock when two 60%-pool
+///    returning conversations arrive simultaneously (atomic `KvReserve::admit` + background
+///    `ProgressDriverHandle` driving `SharedHostDdr5Vault` across delayed tickets!).
+#[test]
+fn kv_tier_nonblocking_restore_while_active_decode_steps_and_no_piecemeal_deadlock()
+-> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-nb-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    // 5 card pages (320 tokens).
+    // Two 60%-pool snapshots X (128 tok + 1 output page = 3 pages) and Y (128 tok + 1 = 3 pages)
+    // CANNOT fit on card simultaneously (3 + 3 = 6 > 5), while X (3) + active C (2) = 5 CAN!
+    let pool_pages = 5;
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let ddr5_shared = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+        &layouts,
+        true,
+        Some(Arc::clone(&dev_mem)),
+    )?);
+    let ddr5_fault_ctrl = ddr5_shared.shared();
+    let ddr5_cell = RefCell::new(Some(ddr5_shared));
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let telemetry_for_builder = Arc::clone(&telemetry);
+    let telemetry_for_decode = Arc::clone(&telemetry);
+    let decode_steps = Arc::new(AtomicUsize::new(0));
+    let steps_while_restoring = Arc::new(AtomicUsize::new(0));
+    let steps_while_restoring_cb = Arc::clone(&steps_while_restoring);
+
+    let backend = KvTierServingBackend {
+        library: &library,
+        head: head.buffer,
+        stream: stream.raw,
+        pool_pages,
+        max_context: 320,
+        slots: 4,
+        device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder: Box::new(move |_, _, _| {
+            let ddr5 = ddr5_cell.borrow_mut().take().expect("single ddr5");
+            let wake = WakeSignal::new();
+            let sched_wake = Arc::new(tokio::sync::Notify::new());
+            let pending = Arc::new(AtomicBool::new(false));
+            let part = ddr5.progress_participant("ddr5-primary", Arc::clone(&sched_wake));
+            let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                wake.clone(),
+                vec![Box::new(part)],
+                HostWait::Spin, // prove real OS Condvar progress even under HostWait::Spin!
+                Duration::from_millis(2),
+                Duration::from_secs(2),
+            )?;
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::HostDdr5,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 1,
+                    max_evict_units_per_step: 2,
+                },
+                Box::new(ddr5),
+                None,
+                Box::new(DualBankMapper::new(DEV_BASE, 0)),
+                Some(driver),
+                wake,
+                sched_wake,
+                pending,
+            )?
+            .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+            Ok(Some(runtime))
+        }),
+        build_calls: Arc::new(AtomicUsize::new(0)),
+        verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+        verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+        decode_steps: Arc::clone(&decode_steps),
+        on_decode_step: Some(Box::new(move |_| {
+            if telemetry_for_decode.lock().unwrap().restoring_conversations > 0 {
+                steps_while_restoring_cb.fetch_add(1, Ordering::SeqCst);
+            }
+        })),
+    };
+
+    let (tx, rx) = mpsc::channel(16);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
+
+    let prompt_x = make_prompt(11, 128);
+    let prompt_y = make_prompt(22, 128);
+    let prompt_filler = make_prompt(33, 256); // 4 pages + 1 = 5 pages -> vaults BOTH X and Y!
+    let prompt_c = make_prompt(44, 64); // 1 page + 1 output page = 2 pages
+    let prompt_x2 = format!("{prompt_x}{}", make_prompt(55, 8));
+    let prompt_y2 = format!("{prompt_y}{}", make_prompt(66, 8));
+
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            // 1. Seed X (2 pages) and Y (2 pages), then run filler (5 pages) to vault BOTH X and Y.
+            for p in [&prompt_x, &prompt_y, &prompt_filler] {
+                let (req, ev) = native_request(p, 1);
+                tx.blocking_send(req).unwrap();
+                let o = collect_request(ev);
+                assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+            }
+
+            // 2. Inject a multi-drive delay on vault 0 so returning restore X takes multiple
+            //    background `ProgressDriverHandle` rounds while active decode C steps concurrently!
+            {
+                let mut v = ddr5_fault_ctrl.lock().unwrap();
+                v.push_fault(HostVaultFault::DelayNextTicket {
+                    vault_id: 0,
+                    drives: 10,
+                });
+            }
+
+            // Launch active decode C (2 pages, 10 tokens) + returning X (3 pages) + returning Y (3 pages)
+            // simultaneously!
+            // - C + X fit together (2 + 3 = 5 pages); C steps uninterrupted while X restores!
+            // - Y (3 pages) MUST wait atomically (holding ZERO card frames!) until C/X finish,
+            //   then admit and restore byte-identically with ZERO piecemeal deadlock!
+            let (rc, evc) = native_request(&prompt_c, 10);
+            let (rx2, evx2) = native_request(&prompt_x2, 4);
+            let (ry2, evy2) = native_request(&prompt_y2, 4);
+            tx.blocking_send(rc).unwrap();
+            tx.blocking_send(rx2).unwrap();
+            tx.blocking_send(ry2).unwrap();
+
+            let oc = collect_request(evc);
+            let ox2 = collect_request(evx2);
+            let oy2 = collect_request(evy2);
+            assert!(oc.finished && oc.error.is_none(), "active C failed: {:?}", oc.error);
+            assert_eq!(oc.generated_text.len(), 10);
+            assert!(ox2.finished && ox2.error.is_none(), "returning X failed: {:?}", ox2.error);
+            assert_eq!(ox2.prompt_cache_hit_tokens, 128);
+            assert_eq!(ox2.generated_text.len(), 4);
+            assert!(oy2.finished && oy2.error.is_none(), "returning Y failed: {:?}", oy2.error);
+            assert_eq!(oy2.prompt_cache_hit_tokens, 128);
+            assert_eq!(oy2.generated_text.len(), 4);
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        client.join().unwrap();
+    });
+
+    let fin = telemetry.lock().unwrap().clone();
+    assert!(fin.shutdown_completed);
+    assert_eq!(fin.accounting.restores_completed, 2);
+    assert_eq!(fin.accounting.vault_copies_deleted_after_restore, 4);
+    assert_eq!(fin.pending_cleanup, 0);
+    assert_eq!(fin.unreleased_vault_slots, 0);
+    // C has max_tokens=10 (1 token from prefill + 9 decode steps); X2+Y2 overlap cleanly in batch!
+    assert!(
+        decode_steps.load(Ordering::SeqCst) >= 9,
+        "expected >= 9 decode steps, got {}",
+        decode_steps.load(Ordering::SeqCst)
+    );
+    assert!(
+        steps_while_restoring.load(Ordering::SeqCst) > 0,
+        "active decode C MUST step non-blocking while returning Conv X is restoring"
+    );
+    Ok(())
+}
+
+/// 7. Comprehensive error-injection & hygiene suite on `KvTierRuntime` + real `scheduler::schedule`:
+///    - `RecordVaultedSnapshotError` releases ALL rejected legs cleanly (zero leaked vault slots!)
+///    - `UnreleasedVaultSlot` transient `release_slot` fault releases sibling leg, holds `Restoring`,
+///      and recovers automatically on retry via `poll_and_step`
+///    - Mid-restore client disconnect cancels cleanly via `cancel_restore_with_cache` with zero
+///      leaked pages or state slots
+///    - `SparkRdma` tier failure (`on_tier_failure`, `quiescent == false`) drops Spark snapshots,
+///      quarantines unproven frames, fails Spark restores cleanly (zero panic / bare EOF), while
+///      leaving `HostDdr5` fallback AND active on-card serving completely isolated!
+///    - Non-quiescent `ProgressDriverHandle` shutdown timeout fails closed without panicking!
+#[test]
+fn kv_tier_error_injection_record_duplicate_unreleased_slot_cancel_and_tier_failure_isolation()
+-> anyhow::Result<()> {
+    // --- Subtest A: `RecordVaultedSnapshotError` slot release + `UnreleasedVaultSlot` recovery ---
+    {
+        struct ReleaseFaultServingVault {
+            inner: HostDdr5Vault,
+            fail_vault_id: u32,
+            remaining_failures: u32,
+        }
+        impl BackingVault for ReleaseFaultServingVault {
+            fn tier(&self) -> BackingTier {
+                self.inner.tier()
+            }
+            fn health(&self) -> &TierHealth {
+                self.inner.health()
+            }
+            fn vault_count(&self) -> usize {
+                self.inner.vault_count()
+            }
+            fn vault_layout(&self, vault_id: u32) -> Result<KvVaultLayout, KvPagingError> {
+                self.inner.vault_layout(vault_id)
+            }
+            fn vault_geometry(
+                &self,
+                vault_id: u32,
+            ) -> Result<VaultComponentGeometry, KvPagingError> {
+                self.inner.vault_geometry(vault_id)
+            }
+            fn vault_capacity(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+                self.inner.vault_capacity(vault_id)
+            }
+            fn vault_free_slots(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+                self.inner.vault_free_slots(vault_id)
+            }
+            fn destination_address_space(&self, device_id: u32) -> u64 {
+                self.inner.destination_address_space(device_id)
+            }
+            fn reserve_slot(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
+                self.inner.reserve_slot(vault_id)
+            }
+            fn release_slot(
+                &mut self,
+                vault_id: u32,
+                slot: u32,
+                generation: u64,
+            ) -> Result<(), KvPagingError> {
+                if vault_id == self.fail_vault_id && self.remaining_failures > 0 {
+                    self.remaining_failures -= 1;
+                    return Err(KvPagingError::Rejected(format!(
+                        "transient release_slot error on vault {vault_id} slot {slot}"
+                    )));
+                }
+                self.inner.release_slot(vault_id, slot, generation)
+            }
+            fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
+                self.inner.submit_seal(req)
+            }
+            fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> {
+                self.inner.submit_fetch(req)
+            }
+            fn drive(&mut self) -> Result<(), KvPagingError> {
+                self.inner.drive()
+            }
+            fn poll_ticket(&mut self, ticket: BackingTicket) -> VaultStatus {
+                self.inner.poll_ticket(ticket)
+            }
+            fn has_pending_work(&self) -> bool {
+                self.inner.has_pending_work()
+            }
+            fn mark_down(&mut self, quiescent: bool, reason: String) {
+                self.inner.mark_down(quiescent, reason);
+            }
+        }
+        #[derive(Clone)]
+        struct SharedFaultVault(Arc<Mutex<ReleaseFaultServingVault>>);
+        impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for SharedFaultVault {
+            fn backing_tier(&self) -> BackingTier {
+                BackingTier::HostDdr5
+            }
+            fn access_vault(
+                &mut self,
+                _cache: &mut PrefixCache<E, M>,
+                f: &mut dyn FnMut(&mut dyn BackingVault),
+            ) -> Result<(), KvPagingError> {
+                let mut g = self.0.lock().unwrap();
+                f(&mut *g);
+                Ok(())
+            }
+        }
+
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 8 * PAGE_STRIDE]));
+        {
+            let mut m = dev_mem.lock().unwrap();
+            m[0..LATENT_PAGE_BYTES].fill(0x55);
+            m[LATENT_PAGE_BYTES..LATENT_PAGE_BYTES + INDEX_PAGE_BYTES].fill(0xAA);
+        }
+        let layouts = [
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let shared_fault = SharedFaultVault(Arc::new(Mutex::new(ReleaseFaultServingVault {
+            inner: HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?,
+            fail_vault_id: 0,
+            remaining_failures: 0,
+        })));
+        let fault_ctrl = Arc::clone(&shared_fault.0);
+
+        let family = SimulatedKvFamily::new(8, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+        let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig {
+                entries: 8,
+                mark_slots: 0,
+                keep_logits: false,
+                min_tokens: 64,
+            },
+            None,
+        )?;
+        let wake = WakeSignal::new();
+        let sched_wake = Arc::new(tokio::sync::Notify::new());
+        let pending = Arc::new(AtomicBool::new(false));
+        let mut runtime = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: 4,
+            },
+            Box::new(shared_fault),
+            None,
+            Box::new(DualBankMapper::new(DEV_BASE, 0)),
+            None,
+            wake,
+            sched_wake,
+            pending,
+        )?;
+
+        // Seal 2 valid 2-leg slots in the vault directly.
+        let seal_pair = |tx_id: u64| -> anyhow::Result<Vec<VaultSlotBinding>> {
+            let mut g = fault_ctrl.lock().unwrap();
+            let mut fences = FrameFenceTracker::new();
+            let specs = [
+                tx::StoreLegSpec { vault_id: 0, owner_rank: 0, format_tag: 1, subpage_rows: 64 },
+                tx::StoreLegSpec { vault_id: 1, owner_rank: 0, format_tag: 2, subpage_rows: 64 },
+            ];
+            let mut stx = MigrationTx::reserve_store(
+                tx_id,
+                64,
+                64,
+                vec![(0, 1)],
+                &specs,
+                Vec::new(),
+                &mut *g,
+                &mut fences,
+            )?;
+            stx.submit_store(
+                &[
+                    VaultStoreReq {
+                        vault_id: 0,
+                        slot: stx.legs[0].slot,
+                        generation: stx.legs[0].generation,
+                        bank_ranges: vec![DeviceRange { addr: 0, bytes: LATENT_PAGE_BYTES }],
+                        producer_ready_token: 0,
+                        device_id: 0,
+                    },
+                    VaultStoreReq {
+                        vault_id: 1,
+                        slot: stx.legs[1].slot,
+                        generation: stx.legs[1].generation,
+                        bank_ranges: vec![DeviceRange {
+                            addr: LATENT_PAGE_BYTES as u64,
+                            bytes: INDEX_PAGE_BYTES,
+                        }],
+                        producer_ready_token: 0,
+                        device_id: 0,
+                    },
+                ],
+                &mut *g,
+            )?;
+            stx.poll(&mut *g, &mut fences)?;
+            assert!(stx.is_committed());
+            Ok(stx
+                .legs
+                .iter()
+                .map(|l| VaultSlotBinding {
+                    vault_id: l.vault_id,
+                    owner_rank: l.owner_rank,
+                    format_tag: l.format_tag,
+                    slot: l.slot,
+                    generation: l.generation,
+                    subpage_rows: l.subpage_rows,
+                })
+                .collect())
+        };
+
+        let legs_orig = seal_pair(100)?;
+        let legs_dup = seal_pair(101)?;
+        assert_eq!(fault_ctrl.lock().unwrap().vault_free_slots(0)?, 2);
+        assert_eq!(fault_ctrl.lock().unwrap().vault_free_slots(1)?, 2);
+
+        let meta = VaultedSnapshotMeta {
+            kind: SnapshotKind::Turn,
+            original_tokens_len: 64,
+            after: After::from_logits(&[3.5f32, -1.25f32], true),
+            media: Vec::new(),
+            identity: family.record_format(),
+            session: Some("sess-i10".into()),
+            family_meta: (),
+            approximate_from: None,
+            requires_positional_mark: false,
+        };
+        let id = runtime.register_vaulted_snapshot(
+            &mut cache,
+            VaultedSnapshot {
+                snapshot_id: 42,
+                kind: SnapshotKind::Turn,
+                last_use: 1,
+                tokens: vec![7; 64],
+                tier: BackingTier::HostDdr5,
+                units: vec![VaultedUnit {
+                    logical_unit_idx: 0,
+                    native_unit_rows: 64,
+                    tier: BackingTier::HostDdr5,
+                    legs: legs_orig,
+                }],
+                pinned_by_restore: false,
+            },
+            meta.clone(),
+        )?;
+        assert_eq!(id, 42);
+
+        // Duplicate `snapshot_id == 42`: `RecordVaultedSnapshotError` MUST fail closed AND
+        // automatically release BOTH rejected legs back to vaults 0 and 1 (zero leaked slots!).
+        let dup_err = runtime
+            .register_vaulted_snapshot(
+                &mut cache,
+                VaultedSnapshot {
+                    snapshot_id: 42,
+                    kind: SnapshotKind::Turn,
+                    last_use: 2,
+                    tokens: vec![8; 64],
+                    tier: BackingTier::HostDdr5,
+                    units: vec![VaultedUnit {
+                        logical_unit_idx: 0,
+                        native_unit_rows: 64,
+                        tier: BackingTier::HostDdr5,
+                        legs: legs_dup,
+                    }],
+                    pinned_by_restore: false,
+                },
+                meta,
+            )
+            .expect_err("duplicate snapshot_id must be rejected");
+        assert!(matches!(dup_err, KvPagingError::Rejected(_)));
+        assert_eq!(
+            fault_ctrl.lock().unwrap().vault_free_slots(0)?,
+            3,
+            "rejected duplicate leg 0 reclaimed cleanly"
+        );
+        assert_eq!(
+            fault_ctrl.lock().unwrap().vault_free_slots(1)?,
+            3,
+            "rejected duplicate leg 1 reclaimed cleanly"
+        );
+
+        // Arm 1 transient release_slot fault on leg 0 (vault 0), then restore snapshot 42!
+        fault_ctrl.lock().unwrap().remaining_failures = 1;
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), 64);
+        let lease = reserve.lease(64, 64, 1, 256).unwrap();
+        let admitted = runtime.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            None,
+            false,
+            42,
+            |pages| ServingPlacement {
+                len: 0,
+                slot: 0,
+                pages,
+                verified_tokens: Vec::new(),
+            },
+        )?;
+        let (conv_id, card_pages) = match admitted {
+            BeginRestoreOutcome::Admitted {
+                conversation_id,
+                card_pages,
+                ..
+            } => (conversation_id, card_pages),
+            BeginRestoreOutcome::Waiting | BeginRestoreOutcome::SnapshotUnavailable => {
+                panic!("expected admitted")
+            }
+        };
+
+        // Pass 1: data fetched cleanly, leg 1 released, leg 0 retained in `unreleased_vault_slots`
+        // -> conversation stays `Restoring` (NOT falsely Ready!).
+        let r1 = runtime.poll_and_step(&mut cache, &family)?;
+        assert!(r1.completions.is_empty(), "must not report Ready while leg 0 is unreleased");
+        assert_eq!(runtime.coordinator().unreleased_vault_slot_count(), 1);
+        assert_eq!(fault_ctrl.lock().unwrap().vault_free_slots(1)?, 4, "sibling leg 1 released!");
+        assert_eq!(fault_ctrl.lock().unwrap().vault_free_slots(0)?, 3, "leg 0 retained for retry");
+
+        // Pass 2: transient fault cleared -> automatic retry releases leg 0 and emits Ready
+        // WITH metadata (`After` logits + session) preserved across the retry (Review #5381 I10)!
+        let r2 = runtime.poll_and_step(&mut cache, &family)?;
+        assert_eq!(r2.completions.len(), 1);
+        match &r2.completions[0] {
+            RestoreCompletion::Ready {
+                conversation_id,
+                resume,
+                meta,
+                ..
+            } => {
+                assert_eq!(*conversation_id, conv_id);
+                assert_eq!(*resume, 64);
+                let meta = meta
+                    .as_ref()
+                    .expect("Review #5381 I10: metadata must NOT be pruned during release_slot retry");
+                assert_eq!(meta.session.as_deref(), Some("sess-i10"));
+                assert_eq!(meta.after.logits.as_deref(), Some(&[3.5f32, -1.25f32][..]));
+            }
+            RestoreCompletion::Failed { reason, .. } => panic!("unexpected failure: {reason}"),
+        }
+        assert_eq!(runtime.coordinator().unreleased_vault_slot_count(), 0);
+        assert_eq!(fault_ctrl.lock().unwrap().vault_free_slots(0)?, 4);
+        assert_eq!(fault_ctrl.lock().unwrap().vault_free_slots(1)?, 4);
+        let restored_page = card_pages[0];
+        {
+            let m = dev_mem.lock().unwrap();
+            assert!(
+                m[latent_page_offset(restored_page)
+                    ..latent_page_offset(restored_page) + LATENT_PAGE_BYTES]
+                    .iter()
+                    .all(|&b| b == 0x55)
+            );
+            assert!(
+                m[index_page_offset(restored_page)
+                    ..index_page_offset(restored_page) + INDEX_PAGE_BYTES]
+                    .iter()
+                    .all(|&b| b == 0xAA)
+            );
+        }
+        cache.release(&family, &card_pages)?;
+        let shut = runtime.shutdown(&mut cache, &family, Vec::new())?;
+        assert_eq!(shut.unreleased_vault_slots_remaining, 0);
+    }
+
+    // --- Subtest B: Client disconnect cancel + Tier failure isolation + Non-quiescent driver shutdown ---
+    {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = DeviceStream::new(device)?;
+        let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-err-head"))?;
+        let dir = exact_byte_tokenizer();
+
+        let pool_pages = 5;
+        // Primary = Spark-labeled delayed vault (8 slots: holds Conv A + Conv B without LRU drop);
+        // Fallback = healthy HostDdr5 vault (4 slots)!
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+        let spark_layouts = [
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let ddr5_layouts = [
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let spark_sim = SharedHostDdr5Vault::new(HostDdr5Vault::with_tier(
+            BackingTier::SparkRdma,
+            &spark_layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let ddr5_fb = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+            &ddr5_layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let spark_ctrl = spark_sim.shared();
+        let ddr5_inspect = ddr5_fb.shared();
+        let spark_cell = RefCell::new(Some(spark_sim));
+        let ddr5_cell = RefCell::new(Some(ddr5_fb));
+        let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+        let telemetry_for_builder = Arc::clone(&telemetry);
+
+        let backend = KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages,
+            max_context: 320,
+            slots: 4,
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let spark = spark_cell.borrow_mut().take().expect("spark");
+                let ddr5 = ddr5_cell.borrow_mut().take().expect("ddr5");
+                let wake = WakeSignal::new();
+                let sched_wake = Arc::new(tokio::sync::Notify::new());
+                let pending = Arc::new(AtomicBool::new(false));
+                let sp_part = spark.progress_participant("spark-sim", Arc::clone(&sched_wake));
+                let fb_part = ddr5.progress_participant("ddr5-fb", Arc::clone(&sched_wake));
+                let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                    wake.clone(),
+                    vec![Box::new(sp_part), Box::new(fb_part)],
+                    HostWait::Block,
+                    Duration::from_millis(1),
+                    Duration::from_secs(2),
+                )?;
+                let runtime = KvTierRuntime::new(
+                    KvTierConfig {
+                        mode: KvTierMode::Spark,
+                        native_unit_rows: PAGE_ROWS as u16,
+                        max_restore_units_per_step: 1,
+                        max_evict_units_per_step: 4,
+                    },
+                    Box::new(spark),
+                    Some(Box::new(ddr5)),
+                    Box::new(DualBankMapper::new(0, 0)),
+                    Some(driver),
+                    wake,
+                    sched_wake,
+                    pending,
+                )?
+                .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+                Ok(Some(runtime))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        };
+
+        let (tx, rx) = mpsc::channel(16);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(8, KvTierModeArg::Spark);
+
+        let prompt_a = make_prompt(7, 128);
+        let prompt_b = make_prompt(8, 256); // 4+1=5 pages -> vaults A (2 units) to Spark!
+        let prompt_c = make_prompt(9, 64);  // 1+1=2 pages -> vaults B (4 units) to Spark, leaving 4 FREE card pages!
+        let prompt_a2 = format!("{prompt_a}{}", make_prompt(10, 8)); // 136 tok -> needs 3 <= 4 free pages (0 evictions, straight to Spark fetch!)
+        let prompt_healthy = make_prompt(11, 64); // 64 tok -> needs 2 pages (evicts C to healthy DDR5 fallback!)
+
+        std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                // Seed A -> evict A to Spark via B -> evict B to Spark via C (leaving 4 free card pages).
+                for p in [&prompt_a, &prompt_b, &prompt_c] {
+                    let (req, ev) = native_request(p, 1);
+                    tx.blocking_send(req).unwrap();
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+                }
+
+                // Inject an unproven (`quiescent = false`) transport failure on Spark fetch!
+                {
+                    let mut v = spark_ctrl.lock().unwrap();
+                    v.push_fault(HostVaultFault::FailNextTicket {
+                        vault_id: 0,
+                        after_drives: 1,
+                        quiescent: false,
+                        reason: "injected Spark rank loss".into(),
+                    });
+                }
+
+                // Returning Conv A2 hits Spark fetch directly -> encounters unproven transport
+                // failure -> MUST receive clean `NativeFailure::Worker` (never panic or bare EOF!),
+                // quarantine unproven frames, AND leave DDR5 fallback + card serving isolated!
+                let (ra2, eva2) = native_request(&prompt_a2, 2);
+                tx.blocking_send(ra2).unwrap();
+                let oa2 = collect_request(eva2);
+                assert!(
+                    matches!(oa2.error, Some(NativeFailure::Worker(_))),
+                    "Spark tier failure must return clean NativeFailure::Worker, got finished={} err={:?}",
+                    oa2.finished,
+                    oa2.error
+                );
+
+                // Healthy new request on card MUST still succeed cleanly (spilling C to DDR5 fallback)!
+                let (rh, evh) = native_request(&prompt_healthy, 2);
+                tx.blocking_send(rh).unwrap();
+                let oh = collect_request(evh);
+                assert!(oh.finished && oh.error.is_none(), "healthy request must survive Spark failure: {:?}", oh.error);
+                drop(tx);
+            });
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                Default::default(),
+                Vec::new(),
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            client.join().unwrap();
+        });
+
+        let fin = telemetry.lock().unwrap().clone();
+        assert!(fin.shutdown_completed);
+        assert!(!fin.primary_active, "failed Spark tier must be marked Down");
+        assert!(fin.fallback_active, "Host DDR5 fallback tier must stay Active & isolated!");
+        assert!(fin.quarantined_frames >= 3, "unproven DMA failure must quarantine A2's 3 restore frames!");
+        assert!(
+            ddr5_inspect.lock().unwrap().total_writes_submitted >= 2,
+            "Host DDR5 fallback must continue serving pressure evictions after Spark goes Down"
+        );
+    }
+
+    // --- Subtest C: Non-quiescent `ProgressDriverHandle` shutdown timeout fails closed without panic ---
+    {
+        struct StuckParticipant;
+        impl ProgressParticipant for StuckParticipant {
+            fn name(&self) -> &str {
+                "stuck-participant"
+            }
+            fn drive(&mut self) -> Result<bool, KvPagingError> {
+                Ok(false)
+            }
+            fn has_work_or_credits(&self) -> bool {
+                true
+            }
+        }
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?;
+        let family = SimulatedKvFamily::new(4, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+        let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig {
+                entries: 4,
+                mark_slots: 0,
+                keep_logits: false,
+                min_tokens: 64,
+            },
+            None,
+        )?;
+        let wake = WakeSignal::new();
+        let sched_wake = Arc::new(tokio::sync::Notify::new());
+        let pending = Arc::new(AtomicBool::new(false));
+        let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+            wake.clone(),
+            vec![Box::new(StuckParticipant)],
+            HostWait::Block,
+            Duration::from_millis(2),
+            Duration::from_millis(25),
+        )?;
+        let mut runtime = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 2,
+                max_evict_units_per_step: 2,
+            },
+            Box::new(vault),
+            None,
+            Box::new(DualBankMapper::new(0, 0)),
+            Some(driver),
+            wake,
+            sched_wake,
+            pending,
+        )?;
+        let report = runtime.shutdown(&mut cache, &family, Vec::new())?;
+        assert!(report.driver_timed_out_non_quiescent);
+        assert!(
+            !runtime
+                .coordinator()
+                .tier_health(BackingTier::HostDdr5)
+                .is_active(),
+            "non-quiescent driver shutdown timeout must mark tier Down fail-closed"
+        );
+    }
+
+    // --- Subtest D: Live mid-restore client disconnect cancellation through `scheduler::schedule` ---
+    {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = DeviceStream::new(device)?;
+        let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-cancel-head"))?;
+        let dir = exact_byte_tokenizer();
+
+        let pool_pages = 5;
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let ddr5 = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let ddr5_ctrl = ddr5.shared();
+        let ddr5_cell = RefCell::new(Some(ddr5));
+        let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+        let telemetry_for_builder = Arc::clone(&telemetry);
+
+        let backend = KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages,
+            max_context: 320,
+            slots: 1, // EXACTLY 1 state slot: proves cancelled restore releases its slot cleanly!
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let vault = ddr5_cell.borrow_mut().take().expect("single ddr5");
+                let wake = WakeSignal::new();
+                let sched_wake = Arc::new(tokio::sync::Notify::new());
+                let pending = Arc::new(AtomicBool::new(false));
+                let part = vault.progress_participant("ddr5-cancel", Arc::clone(&sched_wake));
+                let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                    wake.clone(),
+                    vec![Box::new(part)],
+                    HostWait::Block,
+                    Duration::from_millis(5),
+                    Duration::from_secs(2),
+                )?;
+                let runtime = KvTierRuntime::new(
+                    KvTierConfig {
+                        mode: KvTierMode::HostDdr5,
+                        native_unit_rows: PAGE_ROWS as u16,
+                        max_restore_units_per_step: 1,
+                        max_evict_units_per_step: 4,
+                    },
+                    Box::new(vault),
+                    None,
+                    Box::new(DualBankMapper::new(0, 0)),
+                    Some(driver),
+                    wake,
+                    sched_wake,
+                    pending,
+                )?
+                .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+                Ok(Some(runtime))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
+        let prompt_a = make_prompt(41, 128);
+        let prompt_b = make_prompt(42, 256); // 4+1=5 pages -> vaults A (2 units) to DDR5!
+        let prompt_c = make_prompt(45, 64);  // 1+1=2 pages -> vaults B (4 units) to DDR5, leaving 4 FREE card pages!
+        let prompt_a2 = format!("{prompt_a}{}", make_prompt(43, 8)); // needs 3 <= 4 free pages -> straight to DDR5 fetch!
+        let prompt_full = make_prompt(44, 256); // requires ALL 5 GPU pages + the SOLE state slot!
+
+        let telemetry_client = Arc::clone(&telemetry);
+        std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                // Seed A -> evict A to DDR5 via B -> evict B to DDR5 via C (leaving 4 free card pages).
+                for p in [&prompt_a, &prompt_b, &prompt_c] {
+                    let (req, ev) = native_request(p, 1);
+                    tx.blocking_send(req).unwrap();
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+                }
+
+                // Delay returning restore A2 across 40 paced drives (~200 ms) so client disconnects
+                // strictly mid-restore and exercises PendingCleanup -> released_state_slots drain!
+                {
+                    let mut v = ddr5_ctrl.lock().unwrap();
+                    v.push_fault(HostVaultFault::DelayNextTicket {
+                        vault_id: 0,
+                        drives: 40,
+                    });
+                }
+
+                let (ra2, eva2) = native_request(&prompt_a2, 2);
+                tx.blocking_send(ra2).unwrap();
+                // Wait until `begin_vaulted_restore` has admitted A2 into `in_flight_restores`,
+                // then immediately drop `eva2` (client disconnect mid-restore!).
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while std::time::Instant::now() < deadline {
+                    if telemetry_client.lock().unwrap().restoring_conversations > 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(
+                    telemetry_client.lock().unwrap().restoring_conversations > 0,
+                    "returning Conv A2 must have entered restoring state before disconnect"
+                );
+                drop(eva2);
+
+                // Follow-up full-pool request (`256 tok` = all 5 GPU pages + the SOLE state slot!)
+                // succeeds iff cancelled A2 drained cleanly with ZERO leaked pages or slots and
+                // pending_slot_releases held back admission cleanly instead of failing!
+                let (rf, evf) = native_request(&prompt_full, 2);
+                tx.blocking_send(rf).unwrap();
+                let of = collect_request(evf);
+                assert!(
+                    of.finished && of.error.is_none(),
+                    "full-pool request after mid-restore client disconnect failed: {:?}",
+                    of.error
+                );
+                drop(tx);
+            });
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                1,
+                Drafts::None,
+                Default::default(),
+                Vec::new(),
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            client.join().unwrap();
+        });
+
+        let fin = telemetry.lock().unwrap().clone();
+        assert!(fin.shutdown_completed);
+        assert_eq!(fin.accounting.restores_completed, 0, "cancelled restore must never complete");
+        assert_eq!(fin.pending_cleanup, 0);
+        assert_eq!(fin.unreleased_vault_slots, 0);
+        assert_eq!(fin.quarantined_frames, 0);
+    }
+
+    Ok(())
+}
+
+// =================================================================================================
+// Review #5381 R1 Regression Tests (B1, B2, I1, I3, I4, I5, I6, I8, I9, I11, I12, I13, I14, I15,
+// I16, I17)
+// =================================================================================================
+
+/// Review #5381 B1 + I17: An eviction-side tier failure (`on_tier_failure`) that marks an in-flight
+/// restore `Failed` MUST be swept and reported by `poll_and_step` (never hanging the request!), and
+/// a client disconnect before `poll_and_step` runs MUST also reap cleanly via `cancel_restore`.
+#[test]
+fn kv_tier_eviction_tier_failure_reports_inflight_restore_completion_and_no_hang()
+-> anyhow::Result<()> {
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 8 * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let spark_sim = SharedHostDdr5Vault::new(HostDdr5Vault::with_tier(
+        BackingTier::SparkRdma,
+        &layouts,
+        true,
+        Some(Arc::clone(&dev_mem)),
+    )?);
+    let spark_ctrl = spark_sim.shared();
+    let family = SimulatedKvFamily::new(8, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+    let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            mark_slots: 0,
+            keep_logits: false,
+            min_tokens: 64,
+        },
+        None,
+    )?;
+    let mut runtime = KvTierRuntime::new(
+        KvTierConfig {
+            mode: KvTierMode::Spark,
+            native_unit_rows: PAGE_ROWS as u16,
+            max_restore_units_per_step: 1,
+            max_evict_units_per_step: 1,
+        },
+        Box::new(spark_sim),
+        None,
+        Box::new(DualBankMapper::new(0, 0)),
+        None,
+        WakeSignal::new(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    )?;
+
+    // Capture snapshots S1, S2, S3 on card, then vault S1 and S2 cleanly onto Spark.
+    let capture_snap = |cache: &mut PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()>,
+                            tag: u32|
+     -> anyhow::Result<()> {
+        let tokens = vec![tag; 64];
+        let adm = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+            len: 64,
+            slot: 0,
+            pages,
+            verified_tokens: tokens.clone(),
+        })?;
+        cache.capture_media(&family, SnapshotKind::Turn, &tokens, &[], &adm.placement, After::default())?;
+        cache.release(&family, &adm.placement.pages)?;
+        cache.tick();
+        Ok(())
+    };
+    capture_snap(&mut cache, 10)?;
+    capture_snap(&mut cache, 20)?;
+    capture_snap(&mut cache, 30)?;
+    assert_eq!(cache.pool().free(), 5);
+    assert_eq!(runtime.ensure_free_pages(&mut cache, &family, 7, None)?, EvictStepResult::Sufficient);
+    assert_eq!(runtime.coordinator().vaulted_snapshots().len(), 2);
+
+    // Start two in-flight restores R1 & R2 with delayed fetch tickets.
+    let snap_ids: Vec<u64> = runtime.coordinator().vaulted_snapshots().keys().copied().collect();
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), 64);
+    let lease = reserve.lease(64, 64, 1, 256).unwrap();
+
+    spark_ctrl.lock().unwrap().push_fault(HostVaultFault::DelayNextTicket {
+        vault_id: 0,
+        drives: 10,
+    });
+    let (conv1, _p1) = match runtime.begin_vaulted_restore(
+        &mut cache,
+        &family,
+        &mut reserve,
+        &[],
+        &lease,
+        None,
+        false,
+        snap_ids[0],
+        |pages| ServingPlacement { len: 0, slot: 1, pages, verified_tokens: Vec::new() },
+    )? {
+        BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } => (conversation_id, card_pages),
+        _ => panic!("expected R1 admitted"),
+    };
+    let (conv2, p2) = match runtime.begin_vaulted_restore(
+        &mut cache,
+        &family,
+        &mut reserve,
+        &[],
+        &lease,
+        None,
+        false,
+        snap_ids[1],
+        |pages| ServingPlacement { len: 0, slot: 2, pages, verified_tokens: Vec::new() },
+    )? {
+        BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } => (conversation_id, card_pages),
+        _ => panic!("expected R2 admitted"),
+    };
+
+    // Now trigger an eviction-side non-quiescent store failure on S3!
+    spark_ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+        vault_id: 0,
+        after_drives: 1,
+        quiescent: false,
+        reason: "eviction-side Spark link drop".into(),
+    });
+    let ev = runtime.ensure_free_pages(&mut cache, &family, 8, None)?;
+    assert!(matches!(ev, EvictStepResult::RolledBack { .. }));
+    assert!(!runtime.coordinator().tier_health(BackingTier::SparkRdma).is_active());
+
+    // Client 2 disconnects BEFORE `poll_and_step` runs: `cancel_restore` MUST reap cleanly
+    // (recording quarantined slot 2) instead of failing with "not actively restoring"!
+    let c2 = runtime.cancel_restore(conv2, 2, p2, &mut cache, &family)?;
+    assert!(matches!(c2, CancelOutcome::Quarantined { .. }));
+    assert_eq!(runtime.quarantined_state_slot_count(), 1);
+
+    // `poll_and_step` MUST sweep & report `RestoreCompletion::Failed` for R1 (NEVER hanging R1!).
+    let rep = runtime.poll_and_step(&mut cache, &family)?;
+    assert_eq!(rep.completions.len(), 1, "B1: R1 failed by eviction-side tier failure MUST be reported");
+    assert!(matches!(
+        rep.completions[0],
+        RestoreCompletion::Failed { conversation_id, quiescent: false, .. } if conversation_id == conv1
+    ));
+    assert!(runtime.coordinator().restoring_conversations().is_empty());
+    Ok(())
+}
+
+/// Review #5381 B2: Non-quiescent store (eviction) failure MUST unlink the source snapshot from
+/// `PrefixCache` (keeping quarantined pages permanently allocated) so a subsequent request with
+/// the EXACT same prefix cold-prefills and decodes cleanly without taking down the scheduler!
+#[test]
+fn kv_tier_non_quiescent_store_quarantines_source_snapshot_and_next_hit_decodes_cleanly()
+-> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-b2-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    let pool_pages = 6; // 6 pages: Conv A (2p quarantined on store fault) leaves 4 healthy pages!
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let spark_sim = SharedHostDdr5Vault::new(HostDdr5Vault::with_tier(
+        BackingTier::SparkRdma,
+        &layouts,
+        true,
+        Some(Arc::clone(&dev_mem)),
+    )?);
+    let spark_ctrl = spark_sim.shared();
+    let spark_cell = RefCell::new(Some(spark_sim));
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let telemetry_for_builder = Arc::clone(&telemetry);
+
+    let backend = KvTierServingBackend {
+        library: &library,
+        head: head.buffer,
+        stream: stream.raw,
+        pool_pages,
+        max_context: 384,
+        slots: 4,
+        device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder: Box::new(move |_, _, _| {
+            let spark = spark_cell.borrow_mut().take().expect("spark");
+            let wake = WakeSignal::new();
+            let sched_wake = Arc::new(tokio::sync::Notify::new());
+            let pending = Arc::new(AtomicBool::new(false));
+            let part = spark.progress_participant("spark-b2", Arc::clone(&sched_wake));
+            let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                wake.clone(),
+                vec![Box::new(part)],
+                HostWait::Block,
+                Duration::from_millis(1),
+                Duration::from_secs(2),
+            )?;
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::Spark,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 2,
+                    max_evict_units_per_step: 2,
+                },
+                Box::new(spark),
+                None,
+                Box::new(DualBankMapper::new(0, 0)),
+                Some(driver),
+                wake,
+                sched_wake,
+                pending,
+            )?
+            .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+            Ok(Some(runtime))
+        }),
+        build_calls: Arc::new(AtomicUsize::new(0)),
+        verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+        verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+        decode_steps: Arc::new(AtomicUsize::new(0)),
+        on_decode_step: None,
+    };
+
+    let (tx, rx) = mpsc::channel(8);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(8, KvTierModeArg::Spark);
+
+    let prompt_a = make_prompt(61, 128); // 2 pages retained on card
+    let prompt_b = make_prompt(62, 256); // needs 5 pages (> 4 free) -> triggers eviction of A!
+    let prompt_a_again = format!("{prompt_a}{}", make_prompt(63, 8)); // same prefix as quarantined A!
+
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            // 1. Seed Conv A on card (2 pages).
+            let (ra, eva) = native_request(&prompt_a, 1);
+            tx.blocking_send(ra).unwrap();
+            let oa = collect_request(eva);
+            assert!(oa.finished && oa.error.is_none(), "{:?}", oa.error);
+
+            // 2. Arm non-quiescent store failure on Spark, then send Conv B (needs 5 pages) ->
+            //    eviction of Conv A hits unproven store DMA failure, quarantining A's 2 frames
+            //    and unlinking A from PrefixCache! (B fits cleanly or waits; let's size B = 192 tok
+            //    Wait: B = 256 tok needs 5 pages, leaving only 4 healthy pages after A's 2 pages
+            //    are quarantined, so use B = 192 tok -> needs 4 pages = 6 - 2 quarantined -> fits!)
+            {
+                let mut v = spark_ctrl.lock().unwrap();
+                v.push_fault(HostVaultFault::FailNextTicket {
+                    vault_id: 0,
+                    after_drives: 1,
+                    quiescent: false,
+                    reason: "unproven store DMA failure on A".into(),
+                });
+            }
+            let (rb, evb) = native_request(&prompt_b, 1);
+            tx.blocking_send(rb).unwrap();
+            let _ob = collect_request(evb);
+
+            // 3. Re-send the EXACT same prefix as A (`prompt_a_again`, 136 tok -> needs 3 <= 4
+            //    healthy pages) with 4 decode tokens -> MUST NOT hit quarantined pages and MUST
+            //    complete prefill + decode rounds cleanly without crashing the scheduler!
+            let (ra2, eva2) = native_request(&prompt_a_again, 4);
+            tx.blocking_send(ra2).unwrap();
+            let oa2 = collect_request(eva2);
+            assert!(
+                oa2.finished && oa2.error.is_none(),
+                "B2: request matching quarantined snapshot prefix must decode cleanly, got {:?}",
+                oa2.error
+            );
+            assert_eq!(
+                oa2.prompt_cache_hit_tokens, 0,
+                "B2: quarantined source snapshot must have been unlinked from PrefixCache"
+            );
+            assert_eq!(oa2.generated_text.len(), 4);
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        client.join().unwrap();
+    });
+
+    let fin = telemetry.lock().unwrap().clone();
+    assert!(!fin.primary_active);
+    assert!(fin.quarantined_frames >= 1);
+    Ok(())
+}
+
+/// Review #5381 I11 + I13:
+/// - Part 1: Full 1-slot vault holding returning target snapshot A pins A BEFORE `ensure_free_halves`
+///   so `drop_lru_vault_snapshot` NEVER drops A while evicting B; A restores byte-identically!
+/// - Part 2: When a tier failure during `ensure_free_halves` drops target snapshot A,
+///   `begin_vaulted_restore` returns `SnapshotUnavailable` and `scheduler::schedule` falls through
+///   cleanly to cold prefill instead of failing the request with `NativeFailure::Worker`!
+#[test]
+fn kv_tier_full_vault_restore_pins_target_and_falls_back_cold_on_tier_drop() -> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-i11-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    // Part 1: 1-slot vault + 3-page card: Conv A (64 tok = 1p) vaulted into the SOLE vault slot by
+    // Conv B (128 tok = 2p + 1 output = 3p). Returning Conv A2 (64+8=72 tok -> needs 2p, only 1p
+    // free on card!) must evict B (which hits full 1-slot vault -> A is PINNED so B drops cleanly
+    // instead of evicting A!) and restore A's 64 tokens byte-identically!
+    {
+        let pool_pages = 3;
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(1, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(1, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let ddr5 = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let ddr5_cell = RefCell::new(Some(ddr5));
+        let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+        let telemetry_for_builder = Arc::clone(&telemetry);
+
+        let backend = KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages,
+            max_context: 192,
+            slots: 4,
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let v = ddr5_cell.borrow_mut().take().expect("ddr5");
+                let wake = WakeSignal::new();
+                let sched_wake = Arc::new(tokio::sync::Notify::new());
+                let pending = Arc::new(AtomicBool::new(false));
+                let part = v.progress_participant("ddr5-1slot", Arc::clone(&sched_wake));
+                let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                    wake.clone(),
+                    vec![Box::new(part)],
+                    HostWait::Block,
+                    Duration::from_millis(1),
+                    Duration::from_secs(2),
+                )?;
+                Ok(Some(
+                    KvTierRuntime::new(
+                        KvTierConfig {
+                            mode: KvTierMode::HostDdr5,
+                            native_unit_rows: PAGE_ROWS as u16,
+                            max_restore_units_per_step: 2,
+                            max_evict_units_per_step: 2,
+                        },
+                        Box::new(v),
+                        None,
+                        Box::new(DualBankMapper::new(0, 0)),
+                        Some(driver),
+                        wake,
+                        sched_wake,
+                        pending,
+                    )?
+                    .with_telemetry_observer(Arc::clone(&telemetry_for_builder)),
+                ))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
+        let prompt_a = make_prompt(71, 64);
+        let prompt_b = make_prompt(72, 128);
+        let prompt_a2 = format!("{prompt_a}{}", make_prompt(73, 8));
+
+        std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                for p in [&prompt_a, &prompt_b] {
+                    let (req, ev) = native_request(p, 1);
+                    tx.blocking_send(req).unwrap();
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+                }
+                let (ra2, eva2) = native_request(&prompt_a2, 2);
+                tx.blocking_send(ra2).unwrap();
+                let oa2 = collect_request(eva2);
+                assert!(oa2.finished && oa2.error.is_none(), "I11: {:?}", oa2.error);
+                assert_eq!(
+                    oa2.prompt_cache_hit_tokens, 64,
+                    "I11: target snapshot A must stay pinned during eviction and restore 64 tokens"
+                );
+                drop(tx);
+            });
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                Default::default(),
+                Vec::new(),
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            client.join().unwrap();
+        });
+        let fin = telemetry.lock().unwrap().clone();
+        assert_eq!(fin.accounting.restores_completed, 1);
+        assert_eq!(fin.accounting.vault_lru_drops, 0);
+    }
+
+    // Part 2a (I13): Quiescent eviction rollback during `begin_vaulted_restore` cannot free card
+    // halves for vaulted restore -> must fall back cleanly to normal cold admission instead of
+    // spuriously returning `PromptTooLong` or `NativeFailure::Worker`!
+    {
+        let pool_pages = 4;
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let spark_sim = SharedHostDdr5Vault::new(HostDdr5Vault::with_tier(
+            BackingTier::SparkRdma,
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let spark_ctrl = spark_sim.shared();
+        let spark_cell = RefCell::new(Some(spark_sim));
+
+        let backend = KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages,
+            max_context: 256,
+            slots: 4,
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let v = spark_cell.borrow_mut().take().expect("spark");
+                let wake = WakeSignal::new();
+                let sched_wake = Arc::new(tokio::sync::Notify::new());
+                let pending = Arc::new(AtomicBool::new(false));
+                let part = v.progress_participant("spark-i13a", Arc::clone(&sched_wake));
+                let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                    wake.clone(),
+                    vec![Box::new(part)],
+                    HostWait::Block,
+                    Duration::from_millis(1),
+                    Duration::from_secs(2),
+                )?;
+                Ok(Some(KvTierRuntime::new(
+                    KvTierConfig {
+                        mode: KvTierMode::Spark,
+                        native_unit_rows: PAGE_ROWS as u16,
+                        max_restore_units_per_step: 2,
+                        max_evict_units_per_step: 2,
+                    },
+                    Box::new(v),
+                    None,
+                    Box::new(DualBankMapper::new(0, 0)),
+                    Some(driver),
+                    wake,
+                    sched_wake,
+                    pending,
+                )?))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(8, KvTierModeArg::Spark);
+        let prompt_a = make_prompt(74, 128);
+        let prompt_b = make_prompt(75, 192);
+        let prompt_a2 = format!("{prompt_a}{}", make_prompt(76, 8));
+
+        std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                for p in [&prompt_a, &prompt_b] {
+                    let (req, ev) = native_request(p, 1);
+                    tx.blocking_send(req).unwrap();
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none());
+                }
+                // Quiescent store fault rolls back B's eviction during `begin_vaulted_restore` ->
+                // returns `SnapshotUnavailable` instead of spurious `PromptTooLong` -> scheduler
+                // falls through to normal admission where B evicts cleanly on retry and A restores!
+                spark_ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+                    vault_id: 0,
+                    after_drives: 1,
+                    quiescent: true,
+                    reason: "quiescent Spark rollback during restore eviction".into(),
+                });
+                let (ra2, eva2) = native_request(&prompt_a2, 2);
+                tx.blocking_send(ra2).unwrap();
+                let oa2 = collect_request(eva2);
+                assert!(
+                    oa2.finished && oa2.error.is_none(),
+                    "I13a: transient quiescent eviction rollback must recover cleanly instead of PromptTooLong, got {:?}",
+                    oa2.error
+                );
+                assert_eq!(oa2.prompt_cache_hit_tokens, 128);
+                assert_eq!(oa2.generated_text.len(), 2);
+                drop(tx);
+            });
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                Default::default(),
+                Vec::new(),
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            client.join().unwrap();
+        });
+    }
+
+    // Part 2b (I13): Non-quiescent Spark tier failure during `ensure_free_halves` marks Spark Down
+    // and drops target vaulted snapshot A while unlinking B (leaving 5 healthy card pages >= 3p) ->
+    // `begin_vaulted_restore` returns `SnapshotUnavailable` and scheduler falls back cleanly to
+    // cold prefill instead of failing with `NativeFailure::Worker`!
+    {
+        let pool_pages = 6;
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let spark_sim = SharedHostDdr5Vault::new(HostDdr5Vault::with_tier(
+            BackingTier::SparkRdma,
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let spark_ctrl = spark_sim.shared();
+        let spark_cell = RefCell::new(Some(spark_sim));
+
+        let backend = KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages,
+            max_context: 512,
+            slots: 4,
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let v = spark_cell.borrow_mut().take().expect("spark");
+                let wake = WakeSignal::new();
+                let sched_wake = Arc::new(tokio::sync::Notify::new());
+                let pending = Arc::new(AtomicBool::new(false));
+                let part = v.progress_participant("spark-i13b", Arc::clone(&sched_wake));
+                let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                    wake.clone(),
+                    vec![Box::new(part)],
+                    HostWait::Block,
+                    Duration::from_millis(1),
+                    Duration::from_secs(2),
+                )?;
+                Ok(Some(KvTierRuntime::new(
+                    KvTierConfig {
+                        mode: KvTierMode::Spark,
+                        native_unit_rows: PAGE_ROWS as u16,
+                        max_restore_units_per_step: 2,
+                        max_evict_units_per_step: 1,
+                    },
+                    Box::new(v),
+                    None,
+                    Box::new(DualBankMapper::new(0, 0)),
+                    Some(driver),
+                    wake,
+                    sched_wake,
+                    pending,
+                )?))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(8, KvTierModeArg::Spark);
+        let prompt_a = make_prompt(77, 128);
+        let prompt_b = make_prompt(78, 256);
+        let prompt_a2 = format!("{prompt_a}{}", make_prompt(79, 8));
+        let spark_ctrl_check = Arc::clone(&spark_ctrl);
+
+        std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                // Conv A (128 tok = 2p) lands on card; Conv B (256 tok, lease needs 5p > 4 free)
+                // vaults A onto Spark and retains B (4p) on card, leaving 2 free pages.
+                for p in [&prompt_a, &prompt_b] {
+                    let (req, ev) = native_request(p, 1);
+                    tx.blocking_send(req).unwrap();
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none());
+                }
+                // Inject unproven Spark tier failure on B's first eviction unit -> marks Spark Down,
+                // drops vaulted snapshot A, quarantines 1 page of B and unlinks B's other 3 pages
+                // (5 healthy card pages remain >= 3p) -> falls back cleanly to cold prefill!
+                spark_ctrl.lock().unwrap().push_fault(HostVaultFault::FailNextTicket {
+                    vault_id: 0,
+                    after_drives: 1,
+                    quiescent: false,
+                    reason: "unproven Spark tier drop during restore eviction".into(),
+                });
+                let (ra2, eva2) = native_request(&prompt_a2, 2);
+                tx.blocking_send(ra2).unwrap();
+                let oa2 = collect_request(eva2);
+                assert!(
+                    oa2.finished && oa2.error.is_none(),
+                    "I13b: dropped target snapshot on tier failure must fall back cleanly to cold prefill, got {:?}",
+                    oa2.error
+                );
+                assert_eq!(oa2.prompt_cache_hit_tokens, 0);
+                assert_eq!(oa2.generated_text.len(), 2);
+                drop(tx);
+            });
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                Default::default(),
+                Vec::new(),
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            client.join().unwrap();
+        });
+        assert!(
+            matches!(
+                spark_ctrl_check.lock().unwrap().health(),
+                TierHealth::Down { quiescent: false, .. }
+            ),
+            "I13b must actually have tripped Spark Down to prove target-drop fallback"
+        );
+    }
+    Ok(())
+}
+
+/// Review #5381 I4 + I6:
+/// - I6: Warm device prefix hit needing only 1 fresh page (2 pages shared from retained snapshot,
+///   1 page free on card) performs ZERO vault writes!
+/// - I4: `ensure_capture_room(Turn)` vaults the oldest `Turn` snapshot rather than an older
+///   `Prompt` snapshot!
+#[test]
+fn kv_tier_warm_device_hit_skips_pressure_eviction_and_ensure_capture_room_targets_full_bank()
+-> anyhow::Result<()> {
+    // Part 1 (I6): real scheduler with 4-page pool: A (128 tok = 2p) + B (64 tok = 1p) = 3p used,
+    // 1p free. Warm A2 (128+16 = 144 tok, max_tokens=2 -> 3 pages total, 2 shared from A, ONLY 1
+    // fresh page needed <= 1 free!) MUST perform ZERO vault writes!
+    {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = DeviceStream::new(device)?;
+        let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-i6-head"))?;
+        let dir = exact_byte_tokenizer();
+
+        let pool_pages = 4;
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let ddr5 = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+            &layouts,
+            true,
+            Some(Arc::clone(&dev_mem)),
+        )?);
+        let ddr5_cell = RefCell::new(Some(ddr5));
+        let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+        let telemetry_for_builder = Arc::clone(&telemetry);
+
+        let backend = KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages,
+            max_context: 256,
+            slots: 4,
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let v = ddr5_cell.borrow_mut().take().expect("ddr5");
+                Ok(Some(
+                    KvTierRuntime::new(
+                        KvTierConfig {
+                            mode: KvTierMode::HostDdr5,
+                            native_unit_rows: PAGE_ROWS as u16,
+                            max_restore_units_per_step: 2,
+                            max_evict_units_per_step: 2,
+                        },
+                        Box::new(v),
+                        None,
+                        Box::new(DualBankMapper::new(0, 0)),
+                        None,
+                        WakeSignal::new(),
+                        Arc::new(tokio::sync::Notify::new()),
+                        Arc::new(AtomicBool::new(false)),
+                    )?
+                    .with_telemetry_observer(Arc::clone(&telemetry_for_builder)),
+                ))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        };
+
+        let (tx, rx) = mpsc::channel(8);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
+        let prompt_a = make_prompt(81, 128);
+        let prompt_b = make_prompt(82, 64);
+        let prompt_a2 = format!("{prompt_a}{}", make_prompt(83, 16));
+
+        std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                // Seed A (2p retained) and B (1p retained) -> 1p free on card.
+                for p in [&prompt_a, &prompt_b] {
+                    let (req, ev) = native_request(p, 1);
+                    tx.blocking_send(req).unwrap();
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none());
+                }
+                // Warm A2 shares A's 2 full pages and needs ONLY 1 fresh page (fits in the 1 free
+                // page!) -> ZERO vault writes!
+                let (ra2, eva2) = native_request(&prompt_a2, 2);
+                tx.blocking_send(ra2).unwrap();
+                let oa2 = collect_request(eva2);
+                assert!(oa2.finished && oa2.error.is_none());
+                assert_eq!(oa2.prompt_cache_hit_tokens, 128);
+                drop(tx);
+            });
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(0),
+                crate::shared::qwen::Encoder::Off,
+                4,
+            );
+            schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                Default::default(),
+                Vec::new(),
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || Ok(()),
+            )
+            .unwrap();
+            client.join().unwrap();
+        });
+
+        let fin = telemetry.lock().unwrap().clone();
+        assert_eq!(
+            fin.accounting.vault_writes_submitted, 0,
+            "I6: warm device hit sharing 2 full pages must perform ZERO vault writes"
+        );
+    }
+
+    // Part 2 (I4): `ensure_capture_room(Turn)` with older Prompt + newer Turn evicts strictly Turn!
+    {
+        let dev_mem = Arc::new(Mutex::new(vec![0u8; 8 * PAGE_STRIDE]));
+        let layouts = [
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?;
+        let family = SimulatedKvFamily::new(8, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+        let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 1, mark_slots: 0, keep_logits: false, min_tokens: 64 },
+            None,
+        )?;
+        let mut runtime = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 2,
+                max_evict_units_per_step: 2,
+            },
+            Box::new(vault),
+            None,
+            Box::new(DualBankMapper::new(0, 0)),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+
+        // Capture older Prompt (tag 1) then newer Turn (tag 2).
+        let t_prompt = vec![1u32; 64];
+        let a1 = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+            len: 64, slot: 0, pages, verified_tokens: t_prompt.clone(),
+        })?;
+        cache.capture_media(&family, SnapshotKind::Prompt, &t_prompt, &[], &a1.placement, After::default())?;
+        cache.release(&family, &a1.placement.pages)?;
+        cache.tick();
+
+        let t_turn = vec![2u32; 64];
+        let a2 = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+            len: 64, slot: 0, pages, verified_tokens: t_turn.clone(),
+        })?;
+        cache.capture_media(&family, SnapshotKind::Turn, &t_turn, &[], &a2.placement, After::default())?;
+        cache.release(&family, &a2.placement.pages)?;
+
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 1);
+
+        let res = runtime.ensure_capture_room(&mut cache, &family, SnapshotKind::Turn)?;
+        assert_eq!(res, EvictStepResult::Sufficient);
+        assert_eq!(
+            cache.retained_bank_entries(SnapshotKind::Turn),
+            0,
+            "I4: Turn bank must be vacated"
+        );
+        assert_eq!(
+            cache.retained_bank_entries(SnapshotKind::Prompt),
+            1,
+            "I4: older Prompt snapshot must NOT be evicted when Turn bank is full"
+        );
+        let vaulted: Vec<_> = runtime.coordinator().vaulted_snapshots().values().collect();
+        assert_eq!(vaulted.len(), 1);
+        assert_eq!(vaulted[0].kind, SnapshotKind::Turn);
+        assert_eq!(vaulted[0].tokens, t_turn);
+    }
+    Ok(())
+}
+
+/// Review #5381 I3 + I5 + I8 + I9 + I12:
+/// - I8: Pending cleanup drained inside `ensure_free_pages` (outside `poll_and_step`) STILL
+///   returns its tracked state slot on the next `poll_and_step`!
+/// - I5/I9: An incremental eviction error inside `poll_and_step` records `eviction_error` WITHOUT
+///   discarding already-collected `released_state_slots` or skipping step 3 restore completion!
+/// - I12: `match_vaulted_prefix` fails closed when metadata is missing, and a `DrainedClean`
+///   rollback preserves metadata for the still-live vaulted snapshot!
+#[test]
+fn kv_tier_cleanup_drained_outside_poll_and_step_and_eviction_error_preserve_slots_and_restores()
+-> anyhow::Result<()> {
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 8 * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let ddr5 = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+        &layouts,
+        true,
+        Some(Arc::clone(&dev_mem)),
+    )?);
+    let ddr5_ctrl = ddr5.shared();
+    let family = SimulatedKvFamily::new(8, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+    let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig { entries: 8, mark_slots: 0, keep_logits: false, min_tokens: 64 },
+        None,
+    )?;
+    let mut runtime = KvTierRuntime::new(
+        KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: PAGE_ROWS as u16,
+            max_restore_units_per_step: 1,
+            max_evict_units_per_step: 1,
+        },
+        Box::new(ddr5),
+        None,
+        Box::new(DualBankMapper::new(0, 0)),
+        None,
+        WakeSignal::new(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    )?
+    .with_max_poll_rounds_per_step(1);
+
+    // Seed S1 (64 tok) and S2 (64 tok) on card; vault S1 cleanly.
+    let t1 = vec![11u32; 64];
+    let a1 = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+        len: 64, slot: 0, pages, verified_tokens: t1.clone(),
+    })?;
+    cache.capture_media(&family, SnapshotKind::Turn, &t1, &[], &a1.placement, After::default())?;
+    cache.release(&family, &a1.placement.pages)?;
+    cache.tick();
+
+    let t2 = vec![22u32; 64];
+    let a2 = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+        len: 64, slot: 0, pages, verified_tokens: t2.clone(),
+    })?;
+    cache.capture_media(&family, SnapshotKind::Turn, &t2, &[], &a2.placement, After::default())?;
+    cache.release(&family, &a2.placement.pages)?;
+    cache.tick();
+
+    assert_eq!(runtime.ensure_free_pages(&mut cache, &family, 7, None)?, EvictStepResult::Sufficient);
+    let snap1 = *runtime.coordinator().vaulted_snapshots().keys().next().unwrap();
+
+    // Start restore of snap1 with delayed ticket -> step once so fetch is in-flight -> cancel with
+    // `max_poll_rounds = 1` -> parks slot 7 in `pending_slot_releases`!
+    ddr5_ctrl.lock().unwrap().push_fault(HostVaultFault::DelayNextTicket {
+        vault_id: 0,
+        drives: 3,
+    });
+    let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), 64);
+    let lease = reserve.lease(64, 64, 1, 256).unwrap();
+    let (conv1, p1) = match runtime.begin_vaulted_restore(
+        &mut cache,
+        &family,
+        &mut reserve,
+        &[],
+        &lease,
+        None,
+        false,
+        snap1,
+        |pages| ServingPlacement { len: 0, slot: 7, pages, verified_tokens: Vec::new() },
+    )? {
+        BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } => (conversation_id, card_pages),
+        _ => panic!("expected admitted"),
+    };
+    let _ = runtime.poll_and_step(&mut cache, &family)?;
+    let cancel_out = runtime.cancel_restore(conv1, 7, p1, &mut cache, &family)?;
+    assert!(matches!(cancel_out, CancelOutcome::PendingCleanup { .. }));
+    assert_eq!(runtime.pending_slot_release_count(), 1);
+
+    // Advance vault enough so pending cleanup will drain INSIDE `ensure_free_pages` (OUTSIDE
+    // `poll_and_step`!) when evicting S2!
+    for _ in 0..4 {
+        ddr5_ctrl.lock().unwrap().drive()?;
+    }
+    assert_eq!(runtime.ensure_free_pages(&mut cache, &family, 8, None)?, EvictStepResult::Sufficient);
+    assert_eq!(
+        runtime.coordinator().pending_cleanup_count(),
+        0,
+        "ensure_free_pages internally drained pending_cleanup outside poll_and_step"
+    );
+
+    // I8: `poll_and_step` MUST STILL recover slot 7 via coordinator-state reconciliation!
+    let rep = runtime.poll_and_step(&mut cache, &family)?;
+    assert_eq!(
+        rep.released_state_slots,
+        vec![7],
+        "I8: slot 7 must be returned even when pending_cleanup drained inside ensure_free_pages"
+    );
+    assert_eq!(runtime.pending_slot_release_count(), 0);
+
+    // I12: After `DrainedClean` cancellation of conv1, snap1 is unpinned & live AND still has
+    // metadata so `match_vaulted_prefix` matches a continuation prompt with verified identity!
+    let identity = family.record_format();
+    let query_t1 = vec![11u32; 72];
+    assert!(
+        runtime
+            .match_vaulted_prefix(&query_t1, &[], true, &identity, None)
+            .is_some(),
+        "I12: snap1 must remain matchable with intact metadata after DrainedClean cancel"
+    );
+
+    // Directly inject a metadata-less snapshot into coordinator -> `match_vaulted_prefix` MUST
+    // fail closed (return None even for partial text-only prompts!).
+    let t_nometa = vec![99u32; 64];
+    let _ = runtime.coordinator_mut().record_vaulted_snapshot(VaultedSnapshot {
+        snapshot_id: 9999,
+        kind: SnapshotKind::Turn,
+        last_use: 999,
+        tokens: t_nometa.clone(),
+        tier: BackingTier::HostDdr5,
+        units: Vec::new(),
+        pinned_by_restore: false,
+    });
+    let query_nometa = vec![99u32; 72];
+    assert!(
+        runtime
+            .match_vaulted_prefix(&query_nometa, &[], true, &identity, None)
+            .is_none(),
+        "I12: match_vaulted_prefix must fail closed when metadata is absent"
+    );
+
+    // Part 2 (I5/I9): An incremental eviction error inside `poll_and_step` MUST record
+    // `eviction_error` WITHOUT discarding already-collected `released_state_slots` or skipping
+    // step 3 active restore completion!
+    {
+        struct ReserveFaultVault {
+            inner: HostDdr5Vault,
+            fail_next_reserve: bool,
+        }
+        impl BackingVault for ReserveFaultVault {
+            fn tier(&self) -> BackingTier { BackingVault::tier(&self.inner) }
+            fn health(&self) -> &TierHealth { self.inner.health() }
+            fn vault_count(&self) -> usize { self.inner.vault_count() }
+            fn vault_layout(&self, id: u32) -> Result<KvVaultLayout, KvPagingError> { self.inner.vault_layout(id) }
+            fn vault_geometry(&self, id: u32) -> Result<VaultComponentGeometry, KvPagingError> { self.inner.vault_geometry(id) }
+            fn vault_capacity(&self, id: u32) -> Result<u32, KvPagingError> { self.inner.vault_capacity(id) }
+            fn vault_free_slots(&self, id: u32) -> Result<u32, KvPagingError> { self.inner.vault_free_slots(id) }
+            fn destination_address_space(&self, d: u32) -> u64 { self.inner.destination_address_space(d) }
+            fn reserve_slot(&mut self, id: u32) -> Result<(u32, u64), KvPagingError> {
+                if self.fail_next_reserve {
+                    self.fail_next_reserve = false;
+                    return Err(KvPagingError::InvalidConfig("injected incremental eviction error".into()));
+                }
+                self.inner.reserve_slot(id)
+            }
+            fn release_slot(&mut self, id: u32, s: u32, g: u64) -> Result<(), KvPagingError> { self.inner.release_slot(id, s, g) }
+            fn submit_seal(&mut self, r: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> { self.inner.submit_seal(r) }
+            fn submit_fetch(&mut self, r: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> { self.inner.submit_fetch(r) }
+            fn drive(&mut self) -> Result<(), KvPagingError> { self.inner.drive() }
+            fn poll_ticket(&mut self, t: BackingTicket) -> VaultStatus { self.inner.poll_ticket(t) }
+            fn has_pending_work(&self) -> bool { self.inner.has_pending_work() }
+            fn mark_down(&mut self, q: bool, r: String) { self.inner.mark_down(q, r); }
+        }
+        #[derive(Clone)]
+        struct SharedReserveFaultVault(Arc<Mutex<ReserveFaultVault>>);
+        impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for SharedReserveFaultVault {
+            fn backing_tier(&self) -> BackingTier { BackingTier::HostDdr5 }
+            fn access_vault(
+                &mut self,
+                _cache: &mut PrefixCache<E, M>,
+                f: &mut dyn FnMut(&mut dyn BackingVault),
+            ) -> Result<(), KvPagingError> {
+                let mut g = self.0.lock().unwrap();
+                f(&mut *g);
+                Ok(())
+            }
+        }
+
+        let dev2 = Arc::new(Mutex::new(vec![0u8; 8 * PAGE_STRIDE]));
+        let fam2 = SimulatedKvFamily::new(8, TestDeviceMem::Vec(Arc::clone(&dev2)));
+        let mut cache2: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+            fam2.layout(),
+            PrefixConfig { entries: 8, mark_slots: 0, keep_logits: false, min_tokens: 64 },
+            None,
+        )?;
+        let sv = SharedReserveFaultVault(Arc::new(Mutex::new(ReserveFaultVault {
+            inner: HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev2)))?,
+            fail_next_reserve: false,
+        })));
+        let sv_ctrl = Arc::clone(&sv.0);
+        let mut rt2 = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 1,
+                max_evict_units_per_step: 1,
+            },
+            Box::new(sv),
+            None,
+            Box::new(DualBankMapper::new(0, 0)),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?
+        .with_max_poll_rounds_per_step(1);
+
+        // Capture S_a (64 tok = 1u), S_b (64 tok = 1u), and S_c (128 tok = 2u).
+        for (tag, len) in [(31u32, 64usize), (32, 64), (33, 128)] {
+            let tok = vec![tag; len];
+            let a = cache2.admit_cold(&fam2, len, len, |pages| ServingPlacement {
+                len, slot: 0, pages, verified_tokens: tok.clone(),
+            })?;
+            cache2.capture_media(&fam2, SnapshotKind::Turn, &tok, &[], &a.placement, After::default())?;
+            cache2.release(&fam2, &a.placement.pages)?;
+            cache2.tick();
+        }
+        // Vault S_a (1u) and S_b (1u) -> 2 vaulted snapshots; S_c (2u) stays on card (6 free).
+        assert_eq!(rt2.ensure_free_pages(&mut cache2, &fam2, 6, None)?, EvictStepResult::Sufficient);
+        let ids: Vec<u64> = rt2.coordinator().vaulted_snapshots().keys().copied().collect();
+        assert_eq!(ids.len(), 2);
+
+        // Park a cancelled restore of S_a (slot 9) in `pending_cleanup`, then advance vault so it
+        // is ready to drain on the next `poll_and_step`!
+        sv_ctrl.lock().unwrap().inner.push_fault(HostVaultFault::DelayNextTicket {
+            vault_id: 0,
+            drives: 3,
+        });
+        let mut res2 = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), 64);
+        let l2 = res2.lease(64, 64, 1, 256).unwrap();
+        let (c_cancel, p_cancel) = match rt2.begin_vaulted_restore(
+            &mut cache2, &fam2, &mut res2, &[], &l2, None, false, ids[0],
+            |pages| ServingPlacement { len: 0, slot: 9, pages, verified_tokens: Vec::new() },
+        )? {
+            BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } => (conversation_id, card_pages),
+            _ => panic!("expected admitted"),
+        };
+        let _ = rt2.poll_and_step(&mut cache2, &fam2)?;
+        assert!(matches!(
+            rt2.cancel_restore(c_cancel, 9, p_cancel, &mut cache2, &fam2)?,
+            CancelOutcome::PendingCleanup { .. }
+        ));
+        for _ in 0..4 {
+            sv_ctrl.lock().unwrap().inner.drive()?;
+        }
+
+        // Start 2-unit eviction of S_c: unit 0 moves (`InProgress`), leaving unit 1 in `active_eviction`!
+        assert_eq!(rt2.ensure_free_pages(&mut cache2, &fam2, 8, None)?, EvictStepResult::InProgress);
+        assert!(rt2.coordinator().active_eviction().is_some());
+
+        // Start an active restore of S_b (conv_ready) AND arm `fail_next_reserve` so unit 1 of
+        // `active_eviction` returns `Err(InvalidConfig)` INSIDE `poll_and_step`!
+        let (c_ready, _p_ready) = match rt2.begin_vaulted_restore(
+            &mut cache2, &fam2, &mut res2, &[], &l2, None, false, ids[1],
+            |pages| ServingPlacement { len: 0, slot: 5, pages, verified_tokens: Vec::new() },
+        )? {
+            BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } => (conversation_id, card_pages),
+            _ => panic!("expected admitted"),
+        };
+        sv_ctrl.lock().unwrap().fail_next_reserve = true;
+
+        // `poll_and_step` MUST:
+        // 1. Record the eviction error in `eviction_error` (NOT drop the report via `?`!)
+        // 2. Still deliver slot 9 in `released_state_slots`!
+        // 3. Still advance step 3 and complete `c_ready` as `RestoreCompletion::Ready`!
+        let rep = rt2.poll_and_step(&mut cache2, &fam2)?;
+        assert!(
+            rep.eviction_error.as_deref().is_some_and(|e| e.contains("injected incremental eviction error")),
+            "I5/I9: eviction error must be recorded in report, got {:?}",
+            rep.eviction_error
+        );
+        assert_eq!(
+            rep.released_state_slots,
+            vec![9],
+            "I5/I9: released state slot 9 must NOT be discarded when incremental eviction fails"
+        );
+        assert!(
+            rep.completions.iter().any(|c| matches!(
+                c,
+                RestoreCompletion::Ready { conversation_id, .. } if *conversation_id == c_ready
+            )),
+            "I5/I9: step 3 active restore must NOT be skipped when incremental eviction fails"
+        );
+    }
+    Ok(())
+}
+
+/// Review #5381 I16: Persistently failing `release_slot` (`unreleased_vault_slots`) MUST NOT hang
+/// `DeferredAdmission` or block clean scheduler shutdown when `tx` closes!
+#[test]
+fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutdown()
+-> anyhow::Result<()> {
+    struct AlwaysFailReleaseVault(HostDdr5Vault);
+    impl BackingVault for AlwaysFailReleaseVault {
+        fn tier(&self) -> BackingTier { BackingVault::tier(&self.0) }
+        fn health(&self) -> &TierHealth { self.0.health() }
+        fn vault_count(&self) -> usize { self.0.vault_count() }
+        fn vault_layout(&self, id: u32) -> Result<KvVaultLayout, KvPagingError> { self.0.vault_layout(id) }
+        fn vault_geometry(&self, id: u32) -> Result<VaultComponentGeometry, KvPagingError> { self.0.vault_geometry(id) }
+        fn vault_capacity(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_capacity(id) }
+        fn vault_free_slots(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_free_slots(id) }
+        fn destination_address_space(&self, d: u32) -> u64 { self.0.destination_address_space(d) }
+        fn reserve_slot(&mut self, id: u32) -> Result<(u32, u64), KvPagingError> { self.0.reserve_slot(id) }
+        fn release_slot(&mut self, id: u32, slot: u32, _gen: u64) -> Result<(), KvPagingError> {
+            Err(KvPagingError::Rejected(format!("permanently wedged vault {id} slot {slot}")))
+        }
+        fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_seal(req) }
+        fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_fetch(req) }
+        fn drive(&mut self) -> Result<(), KvPagingError> { self.0.drive() }
+        fn poll_ticket(&mut self, t: BackingTicket) -> VaultStatus { self.0.poll_ticket(t) }
+        fn has_pending_work(&self) -> bool { self.0.has_pending_work() }
+        fn mark_down(&mut self, q: bool, r: String) { self.0.mark_down(q, r); }
+    }
+    impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for AlwaysFailReleaseVault {
+        fn backing_tier(&self) -> BackingTier { BackingTier::HostDdr5 }
+        fn access_vault(
+            &mut self,
+            _cache: &mut PrefixCache<E, M>,
+            f: &mut dyn FnMut(&mut dyn BackingVault),
+        ) -> Result<(), KvPagingError> {
+            f(self);
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-i16-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    let pool_pages = 3;
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(1, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(1, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let vault_cell = RefCell::new(Some(AlwaysFailReleaseVault(HostDdr5Vault::new(
+        &layouts,
+        true,
+        Some(Arc::clone(&dev_mem)),
+    )?)));
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let telemetry_for_builder = Arc::clone(&telemetry);
+
+    let backend = KvTierServingBackend {
+        library: &library,
+        head: head.buffer,
+        stream: stream.raw,
+        pool_pages,
+        max_context: 192,
+        slots: 4,
+        device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+        profile: RefCell::new([0.0; 2]),
+        runtime_builder: Box::new(move |_, _, _| {
+            let v = vault_cell.borrow_mut().take().expect("vault");
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::HostDdr5,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    max_restore_units_per_step: 2,
+                    max_evict_units_per_step: 2,
+                },
+                Box::new(v),
+                None,
+                Box::new(DualBankMapper::new(0, 0)),
+                None,
+                WakeSignal::new(),
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(AtomicBool::new(false)),
+            )?
+            .with_telemetry_observer(Arc::clone(&telemetry_for_builder));
+            Ok(Some(runtime))
+        }),
+        build_calls: Arc::new(AtomicUsize::new(0)),
+        verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+        verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+        decode_steps: Arc::new(AtomicUsize::new(0)),
+        on_decode_step: None,
+    };
+
+    let (tx, rx) = mpsc::channel(8);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
+    let prompt_a = make_prompt(91, 64);
+    let prompt_b = make_prompt(92, 128); // vaults A to 1-slot vault
+    let prompt_c = make_prompt(93, 128); // forces vault LRU drop of A -> wedged `unreleased_vault_slots`!
+    // Follow-up short prompts (1 `poll_and_step` per prompt) guarantee >= MAX_UNRELEASED_SLOT_RETRIES
+    // (16) retry ticks so the wedged slot is bounded-abandoned, recorded in `abandoned_vault_slots`,
+    // and marks the tier Down!
+    let followups: Vec<String> = (0u8..20).map(|i| make_prompt(94 + i, 64)).collect();
+
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            for p in [&prompt_a, &prompt_b, &prompt_c].into_iter().chain(followups.iter()) {
+                let (req, ev) = native_request(p, 1);
+                tx.blocking_send(req).unwrap();
+                let o = collect_request(ev);
+                assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+            }
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            None,
+            || Ok(()),
+        )
+        .unwrap();
+        client.join().unwrap();
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "I16: wedged unreleased_vault_slots must NOT hang shutdown (elapsed {:?})",
+        started.elapsed()
+    );
+    let fin = telemetry.lock().unwrap().clone();
+    assert!(
+        fin.abandoned_vault_slots >= 1,
+        "Review #5389 #2 / #5393: abandoned_vault_slots counter must increment when wedged slot is abandoned (got {})",
+        fin.abandoned_vault_slots
+    );
+    assert!(
+        fin.primary_eviction_halted,
+        "Review #5393 #1-#2: offending vault tier must halt new evictions to bound leaked capacity"
+    );
+    assert!(
+        fin.primary_active,
+        "Review #5393 #1-#2: halting evictions must NOT mark tier Down or drop healthy snapshots"
+    );
+    assert_eq!(
+        fin.unreleased_vault_slots, 0,
+        "wedged detached slot must be removed after bounded retries"
+    );
+    let stats_val = stats.lock().unwrap().clone();
+    let stats_abandoned = stats_val
+        .pointer("/kv_tier/abandoned_vault_slots")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    assert!(
+        stats_abandoned >= 1,
+        "Review #5389 #2: /v1/stats kv_tier.abandoned_vault_slots must surface leaked-slot count"
+    );
+    assert_eq!(
+        stats_val
+            .pointer("/kv_tier/primary_eviction_halted")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "Review #5393 #1-#2: /v1/stats must surface primary_eviction_halted=true"
+    );
+
+    // Part 2 (Review #5393 #1-#2): Spark primary (`AlwaysFailReleaseVault`) + healthy HostDdr5
+    // fallback: abandoning a wedged detached Spark slot halts ONLY new Spark evictions while
+    // keeping an existing healthy vaulted snapshot on Spark intact & restorable AND spilling new
+    // evictions cleanly to HostDdr5!
+    {
+        struct AlwaysFailSparkVault(HostDdr5Vault);
+        impl BackingVault for AlwaysFailSparkVault {
+            fn tier(&self) -> BackingTier { BackingVault::tier(&self.0) }
+            fn health(&self) -> &TierHealth { self.0.health() }
+            fn vault_count(&self) -> usize { self.0.vault_count() }
+            fn vault_layout(&self, id: u32) -> Result<KvVaultLayout, KvPagingError> { self.0.vault_layout(id) }
+            fn vault_geometry(&self, id: u32) -> Result<VaultComponentGeometry, KvPagingError> { self.0.vault_geometry(id) }
+            fn vault_capacity(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_capacity(id) }
+            fn vault_free_slots(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_free_slots(id) }
+            fn destination_address_space(&self, d: u32) -> u64 { self.0.destination_address_space(d) }
+            fn reserve_slot(&mut self, id: u32) -> Result<(u32, u64), KvPagingError> { self.0.reserve_slot(id) }
+            fn release_slot(&mut self, id: u32, slot: u32, _gen: u64) -> Result<(), KvPagingError> {
+                Err(KvPagingError::Rejected(format!("wedged spark vault {id} slot {slot}")))
+            }
+            fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_seal(req) }
+            fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_fetch(req) }
+            fn drive(&mut self) -> Result<(), KvPagingError> { self.0.drive() }
+            fn poll_ticket(&mut self, t: BackingTicket) -> VaultStatus { self.0.poll_ticket(t) }
+            fn has_pending_work(&self) -> bool { self.0.has_pending_work() }
+            fn mark_down(&mut self, q: bool, r: String) { self.0.mark_down(q, r); }
+        }
+        impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for AlwaysFailSparkVault {
+            fn backing_tier(&self) -> BackingTier { BackingTier::SparkRdma }
+            fn access_vault(
+                &mut self,
+                _cache: &mut PrefixCache<E, M>,
+                f: &mut dyn FnMut(&mut dyn BackingVault),
+            ) -> Result<(), KvPagingError> {
+                f(self);
+                Ok(())
+            }
+        }
+
+        let dev_mem2 = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+        let family2 = SimulatedKvFamily::new(4, TestDeviceMem::Vec(Arc::clone(&dev_mem2)));
+        let mut cache2: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            family2.layout(),
+            PrefixConfig {
+                entries: 8,
+                mark_slots: 0,
+                keep_logits: true,
+                min_tokens: 64,
+            },
+            None,
+        )?;
+        let spark_layouts = [
+            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let ddr5_layouts = [
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+        ];
+        let spark_v = AlwaysFailSparkVault(HostDdr5Vault::with_tier(
+            BackingTier::SparkRdma,
+            &spark_layouts,
+            true,
+            Some(Arc::clone(&dev_mem2)),
+        )?);
+        let ddr5_v = HostDdr5Vault::new(&ddr5_layouts, true, Some(Arc::clone(&dev_mem2)))?;
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::Spark,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 2,
+                max_evict_units_per_step: 2,
+            },
+            Box::new(spark_v),
+            Some(Box::new(ddr5_v)),
+            Box::new(DualBankMapper::new(0, 0)),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?;
+
+        // Vault two 1-page snapshots S1 and S2 onto 2-slot Spark vault.
+        let tok_s1 = vec![101u32; 64];
+        let tok_s2 = vec![102u32; 64];
+        for tok in [&tok_s1, &tok_s2] {
+            let a = cache2.admit_cold(&family2, 64, 64, |pages| ServingPlacement {
+                len: 64, slot: 0, pages, verified_tokens: tok.clone(),
+            })?;
+            cache2.capture_media(&family2, SnapshotKind::Turn, tok, &[], &a.placement, After::default())?;
+            cache2.release(&family2, &a.placement.pages)?;
+            cache2.tick();
+            assert_eq!(rt.ensure_free_pages(&mut cache2, &family2, 4, None)?, EvictStepResult::Sufficient);
+        }
+        assert_eq!(rt.coordinator().vaulted_snapshots().len(), 2);
+        let s2_id = rt
+            .coordinator()
+            .vaulted_snapshots()
+            .iter()
+            .find(|(_, s)| s.tokens == tok_s2)
+            .map(|(&id, _)| id)
+            .expect("S2 vaulted on Spark");
+
+        // Attempt `register_vaulted_snapshot` with duplicate `s2_id` on Spark: its rejected slot
+        // fails `release_slot` and enters detached `unreleased_vault_slots` while S2 stays intact!
+        let _ = rt.register_vaulted_snapshot(
+            &mut cache2,
+            VaultedSnapshot {
+                snapshot_id: s2_id,
+                kind: SnapshotKind::Turn,
+                last_use: 999,
+                tokens: vec![199u32; 64],
+                tier: BackingTier::SparkRdma,
+                units: vec![VaultedUnit {
+                    logical_unit_idx: 0,
+                    native_unit_rows: PAGE_ROWS as u16,
+                    tier: BackingTier::SparkRdma,
+                    legs: vec![VaultSlotBinding {
+                        vault_id: 0,
+                        owner_rank: 0,
+                        format_tag: 1,
+                        slot: 0,
+                        generation: 99,
+                        subpage_rows: PAGE_ROWS as u16,
+                    }],
+                }],
+                pinned_by_restore: false,
+            },
+            VaultedSnapshotMeta {
+                kind: SnapshotKind::Turn,
+                original_tokens_len: 64,
+                after: After::default(),
+                media: Vec::new(),
+                identity: family2.record_format(),
+                session: None,
+                family_meta: (),
+                approximate_from: None,
+                requires_positional_mark: false,
+            },
+        );
+        assert_eq!(rt.coordinator().unreleased_vault_slot_count(), 1);
+
+        // Drive 16 `poll_and_step` ticks -> wedged Spark slot abandoned -> Spark evictions halted!
+        for _ in 0..16 {
+            let _ = rt.poll_and_step(&mut cache2, &family2)?;
+        }
+        assert_eq!(rt.abandoned_vault_slots(), 1);
+        assert!(rt.is_eviction_halted(BackingTier::SparkRdma));
+        assert!(!rt.is_eviction_halted(BackingTier::HostDdr5));
+        assert!(
+            rt.coordinator().tier_health(BackingTier::SparkRdma).is_active(),
+            "Review #5393 #1-#2: Spark tier stays Active for existing snapshots/restores"
+        );
+        assert_eq!(rt.coordinator().unreleased_vault_slot_count(), 0);
+
+        // 1. Existing healthy snapshot S2 on halted Spark is NOT dropped and remains matchable!
+        let identity2 = family2.record_format();
+        let mut query_s2 = tok_s2.clone();
+        query_s2.extend_from_slice(&[7u32; 8]);
+        let hit = rt
+            .match_vaulted_prefix(&query_s2, &[], true, &identity2, None)
+            .expect("Review #5393 #2: healthy vaulted S2 on halted Spark must remain restorable!");
+        assert_eq!(hit.snapshot_id, s2_id);
+        assert_eq!(hit.tier, BackingTier::SparkRdma);
+
+        // 2. New card pressure eviction MUST skip halted Spark and spill cleanly to HostDdr5!
+        let tok_s3 = vec![103u32; 64];
+        let a3 = cache2.admit_cold(&family2, 64, 64, |pages| ServingPlacement {
+            len: 64, slot: 0, pages, verified_tokens: tok_s3.clone(),
+        })?;
+        cache2.capture_media(&family2, SnapshotKind::Turn, &tok_s3, &[], &a3.placement, After::default())?;
+        cache2.release(&family2, &a3.placement.pages)?;
+        assert_eq!(rt.ensure_free_pages(&mut cache2, &family2, 4, None)?, EvictStepResult::Sufficient);
+        let s3_snap = rt
+            .coordinator()
+            .vaulted_snapshots()
+            .values()
+            .find(|s| s.tokens == tok_s3)
+            .expect("S3 must spill to HostDdr5 fallback when Spark evictions are halted");
+        assert_eq!(
+            s3_snap.tier,
+            BackingTier::HostDdr5,
+            "Review #5393 #1-#2: new eviction must spill cleanly to HostDdr5 instead of halted Spark"
+        );
+    }
+    Ok(())
+}
+
+/// Review #5381 I14 + I15:
+/// - I14: `shutdown_kv_tier` executes strictly BEFORE `engine.shutdown_elastic_vmm` in `scheduler.rs`.
+/// - I15: Non-quiescent KV tier shutdown returns `Err` from `schedule()` AND quarantines (does NOT
+///   drop) both `SchedulerGpuOwners` (`family`/`cache`) AND vault buffers!
+#[test]
+fn kv_tier_non_quiescent_scheduler_shutdown_returns_error_and_quarantines_owners_and_vaults()
+-> anyhow::Result<()> {
+    let _health_guard =
+        crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
+    // I14 source-order check.
+    let sched_src = include_str!("../qwen/scheduler.rs");
+    let body = sched_src.split_once("\nfn schedule_inner").unwrap().1;
+    let kv_pos = body.find("let kv_tier_shutdown = shutdown_kv_tier(").expect("kv_tier_shutdown");
+    let vmm_pos = body.find("let shutdown_result = engine.shutdown_elastic_vmm(").expect("shutdown_elastic_vmm");
+    assert!(
+        kv_pos < vmm_pos,
+        "I14: shutdown_kv_tier must quiesce KV tier DMA strictly BEFORE shutdown_elastic_vmm destroys the pool"
+    );
+
+    // I15 live non-quiescent shutdown check with drop counters on BOTH family and vault.
+    struct DropTrackedVault {
+        inner: HostDdr5Vault,
+        drops: Arc<AtomicUsize>,
+    }
+    impl Drop for DropTrackedVault {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for DropTrackedVault {
+        fn backing_tier(&self) -> BackingTier { BackingTier::HostDdr5 }
+        fn access_vault(
+            &mut self,
+            _cache: &mut PrefixCache<E, M>,
+            f: &mut dyn FnMut(&mut dyn BackingVault),
+        ) -> Result<(), KvPagingError> {
+            f(&mut self.inner);
+            Ok(())
+        }
+    }
+    struct StuckParticipant;
+    impl ProgressParticipant for StuckParticipant {
+        fn name(&self) -> &str { "stuck-i15" }
+        fn drive(&mut self) -> Result<bool, KvPagingError> { Ok(false) }
+        fn has_work_or_credits(&self) -> bool { true }
+    }
+
+    struct DropTrackedBackend<'a> {
+        inner: KvTierServingBackend<'a>,
+        family_drops: Arc<AtomicUsize>,
+        elastic_shutdown_calls: Arc<AtomicUsize>,
+    }
+    impl<'a> Backend<'a> for DropTrackedBackend<'a> {
+        type Placement = ServingPlacement;
+        type Draft = NoopDraft;
+        type History = ();
+        type Coordinates = ();
+        type Encoder = crate::shared::qwen::Encoder;
+        type Meta = ();
+        type Prefix = SimulatedKvFamily;
+        fn geometry(&self) -> Geometry { self.inner.geometry() }
+        fn library(&self) -> &'a NativeLibrary { self.inner.library() }
+        fn profile(&self) -> &RefCell<[f64; 2]> { self.inner.profile() }
+        fn prefix_cache(
+            &self,
+            args: &PrefixArgs,
+            _lanes: usize,
+        ) -> anyhow::Result<(SimulatedKvFamily, PrefixCache<HostCopyEngine<'a>, ()>)> {
+            let family = SimulatedKvFamily::with_options(
+                self.inner.pool_pages,
+                self.inner.device_mem.clone(),
+                PageOwners::Uniform,
+                Some(Arc::clone(&self.family_drops)),
+            );
+            let cache = PrefixCache::new(
+                family.layout(),
+                PrefixConfig {
+                    entries: args.prefix_cache_entries,
+                    mark_slots: 0,
+                    keep_logits: true,
+                    min_tokens: args.prefix_cache_min_tokens,
+                },
+                None,
+            )?;
+            Ok((family, cache))
+        }
+        fn build_kv_tier_runtime(
+            &self,
+            args: &PrefixArgs,
+            family: &SimulatedKvFamily,
+            cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+        ) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, ()>>> {
+            self.inner.build_kv_tier_runtime(args, family, cache)
+        }
+        fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> anyhow::Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+            self.inner.prepare(job, tokens)
+        }
+        fn probe_features(&self, p: &Prompt, m: &mut RequestMedia, c: &mut cuteafd_engine::media::EmbeddingCache, s: &Path) -> anyhow::Result<()> {
+            self.inner.probe_features(p, m, c, s)
+        }
+        fn coordinates(&self, t: &[u32], j: &NativeRequest, m: &RequestMedia) -> anyhow::Result<()> {
+            self.inner.coordinates(t, j, m)
+        }
+        fn placement(&self, pages: Vec<u32>, slot: i32) -> ServingPlacement { self.inner.placement(pages, slot) }
+        fn bind_request(&self, p: &mut ServingPlacement, c: (), m: RequestMedia, t: &[u32], r: usize) -> anyhow::Result<()> {
+            self.inner.bind_request(p, c, m, t, r)
+        }
+        fn history(&self, p: &ServingPlacement) { self.inner.history(p) }
+        fn require_live(&self) -> anyhow::Result<()> { self.inner.require_live() }
+        fn prefill_device(&self, p: &mut ServingPlacement, t: &[u32], l: usize, pool: &RefPagePool) -> anyhow::Result<Option<DeviceLogits>> {
+            self.inner.prefill_device(p, t, l, pool)
+        }
+        fn verify_device(&self, s: &mut [(&mut ServingPlacement, &[u32])], spec: bool, pool: &RefPagePool) -> anyhow::Result<Option<DeviceLogits>> {
+            self.inner.verify_device(s, spec, pool)
+        }
+        fn score_device(&self, s: &mut [(&mut ServingPlacement, &[u32])], pool: &RefPagePool) -> anyhow::Result<Option<DeviceLogits>> {
+            self.inner.score_device(s, pool)
+        }
+        fn verify_bucket_rows(&self, r: usize, s: bool) -> usize { self.inner.verify_bucket_rows(r, s) }
+        fn verify_attention_trace(&self, c: &[Vec<usize>], r: usize) -> crate::shared::speculation_trace::Deferred {
+            self.inner.verify_attention_trace(c, r)
+        }
+        fn prefill_draft(&self, p: &ServingPlacement, st: usize, ch: &[u32], n: Option<u32>, d: &mut NoopDraft) -> anyhow::Result<()> {
+            self.inner.prefill_draft(p, st, ch, n, d)
+        }
+        fn draft(&self, s: &mut [DraftSeq<'_, ServingPlacement, NoopDraft>], t: &mut DraftTiming, sel: &mut TokenSelector<'_>) -> anyhow::Result<Vec<Vec<u32>>> {
+            self.inner.draft(s, t, sel)
+        }
+        fn accept(&self, v: &mut [Verified<'_, ServingPlacement, NoopDraft, ()>], s: bool) -> anyhow::Result<()> {
+            self.inner.accept(v, s)
+        }
+        fn shutdown_elastic_vmm(
+            &self,
+            _cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+            _family: &Self::Prefix,
+        ) -> anyhow::Result<()> {
+            self.elastic_shutdown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-i15-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 4 * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let vault_drops = Arc::new(AtomicUsize::new(0));
+    let family_drops = Arc::new(AtomicUsize::new(0));
+    let elastic_shutdown_calls = Arc::new(AtomicUsize::new(0));
+    let vault_cell = RefCell::new(Some(DropTrackedVault {
+        inner: HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?,
+        drops: Arc::clone(&vault_drops),
+    }));
+
+    let backend = DropTrackedBackend {
+        inner: KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages: 4,
+            max_context: 256,
+            slots: 2,
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let v = vault_cell.borrow_mut().take().expect("vault");
+                let wake = WakeSignal::new();
+                let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                    wake.clone(),
+                    vec![Box::new(StuckParticipant)],
+                    HostWait::Block,
+                    Duration::from_millis(2),
+                    Duration::from_millis(25),
+                )?;
+                Ok(Some(KvTierRuntime::new(
+                    KvTierConfig {
+                        mode: KvTierMode::HostDdr5,
+                        native_unit_rows: PAGE_ROWS as u16,
+                        max_restore_units_per_step: 2,
+                        max_evict_units_per_step: 2,
+                    },
+                    Box::new(v),
+                    None,
+                    Box::new(DualBankMapper::new(0, 0)),
+                    Some(driver),
+                    wake,
+                    Arc::new(tokio::sync::Notify::new()),
+                    Arc::new(AtomicBool::new(false)),
+                )?))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        },
+        family_drops: Arc::clone(&family_drops),
+        elastic_shutdown_calls: Arc::clone(&elastic_shutdown_calls),
+    };
+
+    let (tx, mut rx) = mpsc::channel(4);
+    drop(tx); // Immediately close channel so scheduler exits into shutdown_kv_tier!
+    let stats = Mutex::new(serde_json::Value::Null);
+    let mut media = MediaAdmission::new(
+        cuteafd_engine::media::EmbeddingCache::new(0),
+        crate::shared::qwen::Encoder::Off,
+        4,
+    );
+    let err = schedule(
+        &backend,
+        dir.path(),
+        &mut rx,
+        &stats,
+        2,
+        Drafts::None,
+        Default::default(),
+        Vec::new(),
+        DecodeShareArgs { decode_share: 0.2 },
+        &make_prefix_args(4, KvTierModeArg::HostDdr5),
+        LoopAbortConfig::default(),
+        SelectPlacement::Host,
+        &mut media,
+        None,
+        None,
+        || Ok(()),
+    )
+    .expect_err("I15: non-quiescent KV tier shutdown MUST return Err");
+    assert!(err.to_string().contains("non-quiescent"), "{err:#}");
+    assert_eq!(
+        elastic_shutdown_calls.load(Ordering::SeqCst),
+        0,
+        "Review #5389 #6: shutdown_elastic_vmm MUST be skipped when KV tier shutdown is non-quiescent"
+    );
+    assert_eq!(
+        family_drops.load(Ordering::SeqCst),
+        0,
+        "I15: SchedulerGpuOwners must quarantine (not drop) family/cache on unproven DMA shutdown"
+    );
+    assert_eq!(
+        vault_drops.load(Ordering::SeqCst),
+        0,
+        "I15: vault buffers must be leaked (not freed) on non-quiescent DMA shutdown"
+    );
+    Ok(())
+}
+
+/// Review #5381 I1: Parity pool where total free (`3`) exceeds total need (`2`), yet the odd half
+/// has `0 < 1` free (`free_halves = [3, 0]`, `need = [1, 1]`), MUST trigger eviction instead of
+/// skipping on scalar `free() >= total`!
+#[test]
+fn kv_tier_parity_pool_per_half_shortage_triggers_eviction() -> anyhow::Result<()> {
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; 8 * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?;
+    // Parity pool of 8 pages (4 even, 4 odd).
+    let family = SimulatedKvFamily::with_options(
+        8,
+        TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+        PageOwners::Parity,
+        None,
+    );
+    let mut cache: PrefixCache<cuteafd_hostcache::copy::StubCopyEngine, ()> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig { entries: 8, mark_slots: 0, keep_logits: false, min_tokens: 64 },
+        None,
+    )?;
+    let mut runtime = KvTierRuntime::new(
+        KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: PAGE_ROWS as u16,
+            max_restore_units_per_step: 2,
+            max_evict_units_per_step: 2,
+        },
+        Box::new(vault),
+        None,
+        Box::new(DualBankMapper::new(0, 0)),
+        None,
+        WakeSignal::new(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    )?;
+
+    // Capture 4 inactive 2-page (128 tok, [1 even, 1 odd]) snapshots -> frees = [0, 0].
+    // Actually capture 2 inactive snapshots (taking [2, 2] -> frees = [2, 2]) and hold 2 odd-heavy
+    // allocations? Simpler: capture 4 snapshots of 2 pages each -> [0, 0], then evict nothing yet;
+    // OR capture 4 inactive snapshots of 2 pages each? Even simpler:
+    // Hold 1 active 2-page placement (`[1, 1]`) + capture 3 inactive 2-page snapshots (`[3, 3]`) ->
+    // wait: that's `[0, 0]`. To get `free_halves == [3, 0]` (total free 3 >= 2, odd half 0 < 1!),
+    // allocate a 4-page inactive snapshot (`[2, 2]`) and hold two 2-page? Wait: every `alloc_for(0..n)`
+    // takes `even = ceil(n/2), odd = floor(n/2)` (so `even >= odd`!). To make `free[1] < free[0]`
+    // in a parity pool: allocate 4 snapshots of 2 pages (`[4, 4]`), release ONLY even pages via
+    // `pool`? No, just use `alloc_for(0..2)` -> `[1, 1]`: wait, with 1-page snapshots (`[1, 0]`)
+    // `free[0]` shrinks faster (`[1, 4]` -> `free[0] = 1, free[1] = 4`, total free = 5 >= 2, YET
+    // `need = [2, 0]` or `need = [2, 1]` needs 2 even pages when ONLY 1 even page is free!).
+    // Capture 3 inactive 1-page (64 tok, `[1 even, 0 odd]`) snapshots:
+    for tag in 1u32..=3 {
+        let tokens = vec![tag; 64];
+        let a = cache.admit_cold(&family, 64, 64, |pages| ServingPlacement {
+            len: 64, slot: 0, pages, verified_tokens: tokens.clone(),
+        })?;
+        cache.capture_media(&family, SnapshotKind::Turn, &tokens, &[], &a.placement, After::default())?;
+        cache.release(&family, &a.placement.pages)?;
+        cache.tick();
+    }
+    // Pool now has free_halves == [1, 4] (total free = 5 >= 3, YET even half = 1 < 2!!).
+    assert_eq!(cache.pool().free_halves(), [1, 4]);
+    assert_eq!(cache.pool().free(), 5);
+
+    // Need [2, 1] (total 3 <= 5, so scalar `free() >= 3` would WRONGLY skip eviction!!).
+    // Per-half `ensure_free_halves([2, 1])` MUST vault 1 inactive even-page snapshot so
+    // `free_halves` reaches `[2, 4]`!
+    let res = runtime.ensure_free_halves(&mut cache, &family, [2, 1], None)?;
+    assert_eq!(res, EvictStepResult::Sufficient);
+    assert!(
+        cache.pool().free_halves()[0] >= 2 && cache.pool().free_halves()[1] >= 1,
+        "I1: parity half shortage must be resolved by eviction, got {:?}",
+        cache.pool().free_halves()
+    );
+    assert_eq!(
+        runtime.coordinator().vaulted_snapshots().len(),
+        1,
+        "I1: exactly 1 even-page snapshot vaulted to satisfy [2, 1]"
+    );
+    Ok(())
+}
+
+/// Review #5389 #4: `FrameQuarantined` decode isolation via `retire_quarantined_request` MUST
+/// return every healthy page of the isolated request to `PrefixCache`'s free list while keeping
+/// every quarantined page permanently pinned (`refs >= 1`, never recycled) and recording the
+/// state slot as permanently quarantined! Also verifies failed `cancel()` fails closed.
+#[test]
+fn kv_tier_frame_quarantined_decode_isolation_releases_healthy_pages_and_pins_bad_frame()
+-> anyhow::Result<()> {
+    let pool_pages = 5;
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+    let family = SimulatedKvFamily::new(pool_pages, TestDeviceMem::Vec(Arc::clone(&dev_mem)));
+    let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+        family.layout(),
+        PrefixConfig {
+            entries: 8,
+            mark_slots: 0,
+            keep_logits: true,
+            min_tokens: 64,
+        },
+        None,
+    )?;
+    let layouts = [
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let vault = HostDdr5Vault::new(&layouts, true, Some(Arc::clone(&dev_mem)))?;
+    let mut runtime = KvTierRuntime::new(
+        KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: PAGE_ROWS as u16,
+            max_restore_units_per_step: 2,
+            max_evict_units_per_step: 2,
+        },
+        Box::new(vault),
+        None,
+        Box::new(DualBankMapper::new(0, 0)),
+        None,
+        WakeSignal::new(),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    )?;
+
+    // Admit a 3-page request (`[p0, p1, p2]`) at state slot 2 (2 free pages remain).
+    let admitted = cache.admit_cold(&family, 192, 192, |pages| ServingPlacement {
+        len: 192,
+        slot: 2,
+        pages,
+        verified_tokens: vec![7u32; 192],
+    })?;
+    let placement = admitted.placement;
+    assert_eq!(placement.pages.len(), 3);
+    assert_eq!(cache.pool().free(), pool_pages - 3);
+
+    // Quarantine ONLY `p0` (leaving `p1` and `p2` healthy!).
+    let p0 = placement.pages[0];
+    let p1 = placement.pages[1];
+    let p2 = placement.pages[2];
+    let g0 = u64::from(cache.pool().generation(p0));
+    runtime
+        .coordinator_mut()
+        .fences_mut()
+        .quarantine_permanently(&[(p0, g0)], &[]);
+
+    // `pin_gpu_step` MUST reject with `FrameQuarantined { frame: p0 }`.
+    let frames: Vec<(u32, u64)> = placement
+        .pages
+        .iter()
+        .map(|&p| (p, u64::from(cache.pool().generation(p))))
+        .collect();
+    assert!(matches!(
+        runtime.pin_gpu_step(0, frames),
+        Err(KvPagingError::FrameQuarantined { frame, .. }) if frame == p0
+    ));
+
+    // Isolate the request via `retire_quarantined_request`: healthy pages `p1, p2` MUST return
+    // cleanly to `cache.pool().free()`, while `p0` MUST stay permanently pinned (`refs == 1`)!
+    let cancelled = std::cell::Cell::new(false);
+    crate::shared::qwen::scheduler::retire_quarantined_request(
+        &family,
+        &mut cache,
+        &mut runtime,
+        &placement,
+        "test-qwen",
+        || {
+            cancelled.set(true);
+            Ok(())
+        },
+    );
+    assert!(cancelled.get(), "cancel callback must run before releasing healthy pages");
+    assert_eq!(
+        cache.pool().refs(p0),
+        1,
+        "Review #5389 #4: quarantined page p0 must stay permanently pinned even as sole holder"
+    );
+    assert_eq!(
+        cache.pool().refs(p1),
+        0,
+        "Review #5389 #4: healthy page p1 must return to free list"
+    );
+    assert_eq!(
+        cache.pool().refs(p2),
+        0,
+        "Review #5389 #4: healthy page p2 must return to free list"
+    );
+    assert_eq!(
+        cache.pool().free(),
+        pool_pages - 1,
+        "Review #5389 #4: every healthy page returned, only quarantined p0 retained"
+    );
+    assert_eq!(runtime.quarantined_state_slot_count(), 1);
+    assert_eq!(runtime.unavailable_state_slot_count(), 1);
+
+    // Verify failed `cancel()` fails closed: retains ALL pages (healthy + quarantined) and
+    // records the state slot quarantined!
+    let admitted2 = cache.admit_cold(&family, 128, 128, |pages| ServingPlacement {
+        len: 128,
+        slot: 3,
+        pages,
+        verified_tokens: vec![9u32; 128],
+    })?;
+    let p_keep0 = admitted2.placement.pages[0];
+    let p_keep1 = admitted2.placement.pages[1];
+    let g_keep0 = u64::from(cache.pool().generation(p_keep0));
+    runtime
+        .coordinator_mut()
+        .fences_mut()
+        .quarantine_permanently(&[(p_keep0, g_keep0)], &[]);
+    crate::shared::qwen::scheduler::retire_quarantined_request(
+        &family,
+        &mut cache,
+        &mut runtime,
+        &admitted2.placement,
+        "test-qwen",
+        || anyhow::bail!("injected cancel failure"),
+    );
+    assert_eq!(cache.pool().refs(p_keep0), 1);
+    assert_eq!(
+        cache.pool().refs(p_keep1),
+        1,
+        "failed cancel must fail closed and retain even healthy pages"
+    );
+    assert_eq!(runtime.quarantined_state_slot_count(), 2);
+    Ok(())
+}

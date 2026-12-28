@@ -22,25 +22,28 @@
 //!   `PortBudget` via `Condvar::wait_timeout` (never `wait_policy::Backoff`) under both
 //!   `HostWait::Block` and `HostWait::Spin`.
 //!
-//! ## Scope (`#1521` PR 1–3 Foundation vs Follow-Up Serving Integration)
+//! ## Scope (`#1521` PRs 1–4 — Landing 1 Foundation + Opted-In Shared Serving Hookup)
 //!
-//! PRs 1–3 under `#1521` (`closes_item=false`) land the complete shared foundation: `PrefixCache`
-//! DMA pinning & exclusive victim selection, checked-`u64` RACT net-bundle admission, unified
-//! `BackingVault` (`HostDdr5Vault` + `#1519` `SparkRdmaVault`), atomic `MigrationTx`, Condvar
-//! `ProgressDriver`, `KvTierCoordinator` orchestration, declarative `FamilyPrefixCapabilities`
-//! daemon placement validation, and the full CPU unit gate (`design.md` §7.1). Opted-in live
-//! serving-loop hookup (driving `KvTierCoordinator` from family decode/prefill loops under
-//! explicit `KV_TIER=spark|host_ddr5`) is tracked in the follow-up serving-integration PR under
-//! `#1521`.
+//! PRs 1–3 under `#1521` landed the shared foundation (`PrefixCache` DMA pinning & exclusive
+//! victim selection, checked-`u64` RACT net-bundle admission, unified `BackingVault` over
+//! `HostDdr5Vault` + `#1519` `SparkRdmaVault`, atomic `MigrationTx`, Condvar `ProgressDriver`,
+//! `KvTierCoordinator` orchestration, and declarative `FamilyPrefixCapabilities`).
+//! PR 4 (`serve.rs`, `shared::qwen::scheduler`, `PrefixArgs`, `main.rs`) wires `KvTierRuntime`
+//! into the opted-in shared serving loop (`KV_TIER=spark|host_ddr5`, default `off` with zero
+//! overhead) with clean `ProgressDriverHandle` shutdown, Spark-first + DDR5 fallback eviction,
+//! non-blocking returning restores, and end-to-end pure-CPU serving integration tests.
 
 pub mod admission;
 pub mod driver;
 pub mod manager;
+pub mod serve;
 pub mod tx;
 pub mod vault;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod serve_tests;
 
 pub use admission::{
     build_unqualified_work_warning, compute_spark_per_rank_leftover,
@@ -59,6 +62,12 @@ pub use manager::{
     KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError, RestoreAdmission, RestoreState,
     RestoringConversation, TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding,
     VaultedSnapshot, VaultedUnit,
+};
+pub use serve::{
+    BeginRestoreOutcome, EvictStepResult, KvTierPageMapper, KvTierRuntime, KvTierServingStats,
+    OwnedSparkServingVault, RestoreCompletion, SchedulerWakeParticipant, ServingVault,
+    SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport, SparkPrefixServingVault,
+    StepProgressReport, VaultedPrefixMatch, VaultedSnapshotMeta,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,

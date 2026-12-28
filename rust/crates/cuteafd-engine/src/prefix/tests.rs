@@ -3394,3 +3394,256 @@ fn freeing_victim_snapshot_includes_exclusive_mark_pages_and_excludes_shared_mar
     pc.clear(&fake).unwrap();
     assert_eq!(pc.pool().free(), pc.pool().capacity());
 }
+
+/// Review #5381 I2, I4, I7, B2:
+/// - `peek_device_hit_entry` respects `compatible` filter & `PrefixIdentity` and matches admission.
+/// - `snapshot_entry_meta` sets `requires_positional_mark = true` for mark families even after
+///   `drop_marks_for_test` reaps `entry.mark`.
+/// - `freeing_victim_snapshot_in_bank` selects strictly within the requested bank.
+/// - `unlink_snapshots_referencing_pages` removes entries referencing quarantined pages while
+///   keeping those pages permanently non-free.
+#[test]
+fn peek_compatible_identity_requires_mark_after_drop_bank_victim_and_unlink_quarantined() {
+    let fake = Fake::new(32, 4, 8);
+    let mut pc = cache(&fake, 8, 0);
+
+    // 1. Capture shallower (8 tok, Prompt) and deeper (12 tok, Turn) on the same prefix.
+    let shallow = seq(700, 2 * ROWS);
+    let deep = seq(700, 3 * ROWS);
+    let query = seq(700, 4 * ROWS);
+
+    let mut p1 = pc
+        .admit(&fake, &shallow, shallow.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l1 = fake.forward(&mut p1, &shallow).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Prompt, &shallow, &p1, After::from_logits(&l1, false))
+        .unwrap());
+    pc.release(&fake, &p1.pages).unwrap();
+
+    pc.tick();
+    let mut p2 = pc
+        .admit(&fake, &deep, deep.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l2 = fake.forward(&mut p2, &deep).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Turn, &deep, &p2, After::from_logits(&l2, false))
+        .unwrap());
+    pc.release(&fake, &p2.pages).unwrap();
+
+    // I2: Without filter, peek picks the deeper 12-tok Turn snapshot.
+    let id_ref = fake.record_format();
+    let (deep_id, deep_resume) = pc
+        .peek_device_hit_entry(&query, &[], true, None, Some(&id_ref))
+        .expect("unfiltered peek hits deep");
+    assert_eq!(deep_resume, 3 * ROWS);
+
+    // With a compatibility filter rejecting frontier == 12, peek MUST pick the shallower 8-tok
+    // compatible ancestor — matching `admit_native_compatible`!
+    let only_shallow = |_: &(), frontier: usize| frontier <= 2 * ROWS;
+    let (shallow_id, shallow_resume) = pc
+        .peek_device_hit_entry(&query, &[], true, Some(&only_shallow), Some(&id_ref))
+        .expect("filtered peek must fall back to shallower compatible ancestor");
+    assert_eq!(shallow_resume, 2 * ROWS);
+    assert_ne!(shallow_id, deep_id);
+
+    // Mismatched PrefixIdentity MUST return None!
+    let foreign_id = cuteafd_core::PrefixIdentity::new("foreign_schema", fake.record_format().kv);
+    assert!(
+        pc.peek_device_hit_entry(&query, &[], true, None, Some(&foreign_id))
+            .is_none(),
+        "mismatched PrefixIdentity must not peek a hit"
+    );
+
+    // Verify admission picks the exact same shallow resume under the filter.
+    let admitted = pc
+        .admit_native_compatible(
+            &fake,
+            &query,
+            &query,
+            &[],
+            query.len(),
+            true,
+            Some(&only_shallow),
+            |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 },
+        )
+        .unwrap();
+    assert_eq!(admitted.resume, shallow_resume);
+    pc.release(&fake, &admitted.placement.pages).unwrap();
+
+    // I4: Prompt is older than Turn, yet `freeing_victim_snapshot_in_bank(Turn)` MUST pick Turn!
+    let turn_victim = pc.freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None).unwrap();
+    assert_eq!(turn_victim.id, deep_id);
+    assert_eq!(turn_victim.kind, SnapshotKind::Turn);
+    let prompt_victim = pc.freeing_victim_snapshot_in_bank(SnapshotKind::Prompt, None).unwrap();
+    assert_eq!(prompt_victim.id, shallow_id);
+    assert_eq!(prompt_victim.kind, SnapshotKind::Prompt);
+
+    // I7: Mark family with dropped marks (`drop_marks_for_test`) MUST still report
+    // `requires_positional_mark == true`!
+    assert!(pc.snapshot_entry_meta(deep_id).unwrap().requires_positional_mark);
+    assert!(pc.drop_marks_for_test(&fake) >= 2);
+    assert!(
+        pc.snapshot_entry_meta(deep_id).unwrap().requires_positional_mark,
+        "dropped mark on mark-bearing family must still set requires_positional_mark=true"
+    );
+
+    // B2: `unlink_snapshots_referencing_pages` removes all entries holding quarantined page while
+    // keeping that page permanently allocated (refs >= 1, not in free).
+    let quarantined_page = turn_victim.pages[0];
+    let unlinked = pc.unlink_snapshots_referencing_pages(&fake, &[quarantined_page]);
+    assert_eq!(unlinked, 2, "both shallow and deep shared page 0 and must be unlinked");
+    assert_eq!(pc.retained_entry_count(), 0);
+    assert!(
+        pc.pool().refs(quarantined_page) >= 1,
+        "quarantined page must NOT return to pool free list"
+    );
+    assert!(
+        pc.peek_device_hit_entry(&query, &[], true, None, Some(&id_ref))
+            .is_none(),
+        "unlinked quarantined snapshots must never match future lookups"
+    );
+}
+
+/// Review #5389 #1 + #5:
+/// - #1: `freeing_victim_snapshot_in_bank` skips a bank entry whose pages are ALL pinned by live
+///   requests in favor of a freeable (newer) entry in the same bank, and returns `None` if every
+///   entry in the target bank is fully pinned.
+/// - #5: `unlink_snapshots_referencing_pages` with a mixed (healthy + quarantined) `Mark::Pages`
+///   set releases all healthy KV pages AND all healthy mark pages back to the pool free list while
+///   keeping ONLY the quarantined mark page permanently allocated (`refs >= 1`).
+#[test]
+fn bank_victim_skips_pinned_entry_and_unlink_releases_healthy_mark_pages() {
+    // Part 1 (Review #5389 #1): pinned older Turn is skipped in favor of freeable newer Turn.
+    {
+        let fake = Fake::new(32, 4, 8);
+        let mut pc = cache(&fake, 8, 0);
+
+        let turn_a = seq(800, 2 * ROWS);
+        let mut pa = pc
+            .admit(&fake, &turn_a, turn_a.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let la = fake.forward(&mut pa, &turn_a).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Turn, &turn_a, &pa, After::from_logits(&la, false))
+            .unwrap());
+        // Keep `pa` pinned (do NOT release `pa.pages` yet!) so older Turn A has ZERO freeable pages.
+
+        pc.tick();
+        let turn_b = seq(900, 2 * ROWS);
+        let mut pb = pc
+            .admit(&fake, &turn_b, turn_b.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let lb = fake.forward(&mut pb, &turn_b).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Turn, &turn_b, &pb, After::from_logits(&lb, false))
+            .unwrap());
+        // Release `pb` so newer Turn B's pages are freeable snapshot-only pages!
+        pc.release(&fake, &pb.pages).unwrap();
+
+        let chosen = pc
+            .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+            .expect("must select freeable newer Turn B when older Turn A is pinned");
+        assert_eq!(
+            chosen.tokens, turn_b,
+            "Review #5389 #1: bank victim must skip pinned older Turn A and pick freeable Turn B"
+        );
+        assert!(
+            !chosen.snapshot_only_pages.is_empty(),
+            "chosen bank victim must actually free pages"
+        );
+
+        // If Turn B is ALSO pinned, no entry in Turn bank is freeable -> must return None!
+        pc.retain_pages_for_dma(&chosen.pages).unwrap();
+        assert!(
+            pc.freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+                .is_none(),
+            "Review #5389 #1: must return None when every entry in target bank is pinned"
+        );
+        pc.release_dma_pages(&fake, &chosen.pages).unwrap();
+        pc.release(&fake, &pa.pages).unwrap();
+        pc.clear(&fake).unwrap();
+    }
+
+    // Part 2 (Review #5389 #5): mixed healthy + quarantined `Mark::Pages` set releases EVERY
+    // healthy KV page and EVERY healthy mark page back to `pool().free()`, retaining ONLY the
+    // quarantined mark page!
+    {
+        let fake = Fake::pooled(32, 4);
+        let mut pc = cache(&fake, 8, 0);
+        assert!(MARK_PAGES >= 2, "test requires >= 2 mark pages to exercise mixed quarantine");
+
+        let tokens = seq(950, 2 * ROWS);
+        let mut p = pc
+            .admit(&fake, &tokens, tokens.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let logits = fake.forward(&mut p, &tokens).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Prompt, &tokens, &p, After::from_logits(&logits, false))
+            .unwrap());
+        pc.release(&fake, &p.pages).unwrap();
+
+        let victim = pc.freeing_victim_snapshot(None).unwrap();
+        let kv_pages = victim.pages.clone();
+        let mark_pages = victim.sole_owner_pages[kv_pages.len()..].to_vec();
+        assert_eq!(mark_pages.len(), MARK_PAGES);
+
+        let bad_mark = mark_pages[0];
+        let healthy_marks = &mark_pages[1..];
+        assert!(!healthy_marks.is_empty());
+
+        let unlinked = pc.unlink_snapshots_referencing_pages(&fake, &[bad_mark]);
+        assert_eq!(unlinked, 1);
+        assert_eq!(pc.retained_entry_count(), 0);
+        assert_eq!(
+            pc.pool().refs(bad_mark),
+            1,
+            "quarantined mark page must stay permanently referenced"
+        );
+        for &kp in &kv_pages {
+            assert_eq!(pc.pool().refs(kp), 0, "healthy KV page {kp} must return to free list");
+        }
+        for &hm in healthy_marks {
+            assert_eq!(
+                pc.pool().refs(hm),
+                0,
+                "Review #5389 #5: healthy mark page {hm} must return to free list instead of leaking"
+            );
+        }
+        assert_eq!(
+            pc.pool().free(),
+            pc.pool().capacity() - 1,
+            "Review #5389 #5: ONLY the single quarantined mark page may stay allocated"
+        );
+    }
+}
