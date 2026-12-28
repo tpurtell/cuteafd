@@ -1,16 +1,14 @@
 //! Coordinator core delivery. Bind committed arena views without reopening the checkpoint.
 use super::*;
 use crate::shared::{
-    memory::{
-        push_fitq2::RtxSet,
-        push_fitq2_dense::{self, DenseContract, Initializer, Selection, Slice},
-        weight_arena::ReadyArena,
-    },
-    placement::SparkAdmission,
+    experts::rtx::push::fitq2_group::{Fitq2Group, Selector},
+    memory::push_fitq2_dense::{DenseContract, Initializer, Selection, Slice},
 };
+#[cfg(test)]
+use crate::shared::memory::push_fitq2_dense;
+use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
 use cuteafd_loader_glm54::families::glm54::launch::Launch;
 use cuteafd_loader_placement::formats::fitq2::DenseProjectionStaging;
-use std::net::SocketAddr;
 
 fn select(
     catalog: &Catalog,
@@ -118,11 +116,6 @@ fn split<const N: usize>(stem: &str) -> Option<CoreSplit> {
         .map(|split| if N == 1 { CoreSplit::Whole } else { split })
 }
 
-pub struct Delivered<'d> {
-    pub weights: Weights<'d>,
-    pub routed: Vec<ReadyArena<'d>>,
-}
-
 pub struct Group<'a, const N: usize> {
     launch: &'a Launch,
     expected: BTreeMap<String, Vec<usize>>,
@@ -141,6 +134,16 @@ impl<'a, const N: usize> Group<'a, N> {
             .map(|(name, t)| (name.clone(), t.shape.clone()))
             .collect();
         Ok(Self { launch, expected })
+    }
+}
+
+impl<const N: usize> Fitq2Group<N> for Group<'_, N> {
+    type Weights<'d> = Weights<'d>;
+
+    fn view(&self) -> &CheckpointView { &self.launch.view }
+
+    fn layout(&self, rank: usize) -> &WeightArenaLayout {
+        &self.launch.dense.cards[rank].arena
     }
 
     fn selection(
@@ -163,14 +166,7 @@ impl<'a, const N: usize> Group<'a, N> {
         select(&launch.catalog, view, card, rank, N, launch.shape.context)
     }
 
-    fn contract<'c>(
-        &'c self,
-        selection: &'c dyn Fn(
-            &CheckpointView,
-            usize,
-            &[DenseProjectionStaging],
-        ) -> Result<BTreeMap<String, Selection>>,
-    ) -> DenseContract<'c> {
+    fn contract<'c>(&'c self, selection: &'c Selector<'c>) -> DenseContract<'c> {
         DenseContract {
             expected: &self.expected,
             widths: catalog::CORE_WIDTHS,
@@ -179,72 +175,11 @@ impl<'a, const N: usize> Group<'a, N> {
         }
     }
 
-    fn layouts(&self) -> [cuteafd_loader_placement::serving_capacity::WeightArenaLayout; N] {
-        std::array::from_fn(|rank| self.launch.dense.cards[rank].arena.clone())
-    }
-
-    pub fn demand(&self) -> Result<[push_fitq2_dense::DenseHostDemand; N]> {
-        push_fitq2_dense::host_demand(
-            &self.launch.view,
-            &self.layouts(),
-            Some(
-                &self.contract(&|view, rank, projections| self.selection(view, rank, projections)),
-            ),
-        )
-    }
-
-    pub fn deliver<'d>(
-        self,
-        admission: SparkAdmission,
-        peers: &[SocketAddr],
-        devices: [Device<'d>; N],
-        admitted_host: [usize; N],
-        sets: Vec<[RtxSet; N]>,
-    ) -> Result<Vec<Delivered<'d>>> {
-        let count = sets.len();
-        let delivered = admission.load_fitq2_core_routed(
-            peers,
-            devices,
-            self.layouts(),
-            Some(self.contract(&|view, rank, projections| self.selection(view, rank, projections))),
-            None,
-            admitted_host,
-            sets,
-            self.launch.bank.tile_order,
-        )?;
-        ensure!(delivered.len() == N, "GLM-5.4 group rank count changed");
-        let adopt = |rank: usize,
-                     owners: crate::shared::memory::push_fitq2_exact::CoordinatorWeights<'d>|
-         -> Result<_> {
-            let card = &self.launch.dense.cards[rank];
-            ensure!(
-                owners.exact.is_none()
-                    && owners.routed.len() == count
-                    && owners.core.layout() == &card.arena
-                    && owners.core.allocation().device.id == devices[rank].id,
-                "GLM-5.4 delivered owners differ from admission"
-            );
-            // Each view retains the shared backing after the arena handle drops.
-            let exact = card
-                .arena
-                .views()
-                .iter()
-                .map(|(name, extent)| Ok((name.clone(), owners.core.view(name, extent.bytes())?)))
-                .collect::<Result<_>>()?;
-            let catalog = &self.launch.catalog;
-            let weights = Weights::bind(catalog, card, rank, exact, |table| {
-                TokenEmbedding::pushed_bf16(catalog.cfg.vocab_size, catalog.cfg.hidden, table)
-            })?;
-            Ok(Delivered {
-                weights,
-                routed: owners.routed,
-            })
-        };
-        delivered
-            .into_iter()
-            .enumerate()
-            .map(|(rank, owners)| adopt(rank, owners))
-            .collect()
+    fn bind<'d>(&self, rank: usize, views: BTreeMap<String, Allocation<'d>>) -> Result<Weights<'d>> {
+        let catalog = &self.launch.catalog;
+        Weights::bind(catalog, &self.launch.dense.cards[rank], rank, views, |table| {
+            TokenEmbedding::pushed_bf16(catalog.cfg.vocab_size, catalog.cfg.hidden, table)
+        })
     }
 }
 

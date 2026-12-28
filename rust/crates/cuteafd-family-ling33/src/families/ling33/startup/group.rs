@@ -3,6 +3,7 @@
 //!
 //! The dSpark drafter is another snapshot, with a route of its own (#1396). A vision tower on a card lands in a group of
 //! its own before the engine's weights, so the plan charges the larger of the two groups ([`admit_transfer`]).
+use crate::shared::experts::rtx::push::fitq2_group::Fitq2Group;
 use crate::families::ling33::weights_push::{Delivered, Group, Peers};
 use crate::shared::{
     experts::rtx::{dense::HostStaging, push::{alone_host_bytes, ring_bytes, PushPolicy}},

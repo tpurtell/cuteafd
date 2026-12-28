@@ -4,6 +4,7 @@
 //! Spark rank. Publication follows the whole-group commit.
 #[cfg(any(test, feature = "test-support"))]
 pub mod tests;
+pub mod fitq2_group;
 mod policy;
 mod sets;
 use sets::{SetLayout, Sets};
