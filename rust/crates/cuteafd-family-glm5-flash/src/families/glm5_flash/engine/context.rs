@@ -125,10 +125,11 @@ impl<'a> GlmfContextSplit<'a> {
                 let partial = resolve_pair(DECODE_ROWS)?;
                 let partial_wide = (engine.decode_rows > DECODE_ROWS)
                     .then(|| resolve_pair(WIDE_DECODE_ROWS)).transpose()?;
-                let mut allocations = list.iter()
-                    .map(|&(_, bytes)| engine.alloc(bytes as usize, Tag::workspace("glmf/context")))
-                    .collect::<Result<Vec<_>>>()?.into_iter();
-                let mut next = || allocations.next().context("context workspace list");
+                let mut allocations = list.iter();
+                let mut next = || {
+                    let &(_, bytes) = allocations.next().context("context workspace list")?;
+                    engine.alloc(bytes as usize, Tag::workspace("glmf/context"))
+                };
                 let (candidates, local, own, peer, topk_scratch, partial_scratch, gather) =
                     (next()?, next()?, next()?, next()?, next()?, next()?, next()?);
                 let commit = (0..lanes).map(|_| next()).collect::<Result<Vec<_>>>()?;
@@ -144,8 +145,8 @@ impl<'a> GlmfContextSplit<'a> {
                 let unit = UNIT_ROWS * cfg.record_bytes() + POOL_PAGE_BYTES;
                 let staging = [engine.alloc(staging_units * unit, Tag::staging("glmf/context-staging"))?,
                     engine.alloc(staging_units * unit, Tag::staging("glmf/context-staging"))?];
-                // The sink operand is never read (no sink): a 256-byte floor allocation, uncharged.
-                let sink = engine.alloc(0, Tag::workspace("glmf/context"))?;
+                let sink = next()?;
+                ensure!(allocations.next().is_none(), "unused context workspace allocation");
                 Ok((ContextRank { candidates, local, own, peer, topk_scratch, partial_scratch, gather, commit, identity,
                     staging },
                     sink, partial, partial_wide))
