@@ -1,11 +1,12 @@
 //! Encoded target and routed experts share a group. Plain operands follow in the
-//! same target arena. Temporary matrices are pushed singly to reuse decode scratch.
+//! same target arena. The matrices that the cards decode arrive in one more group for all cards, and are decoded one
+//! after the other to reuse the decode scratch.
 use super::experts::CardExperts;
 use crate::shared::{
     experts::rtx::exl3::{Exl3Tp2, Exl3Tp2Weights},
     memory::{
         device::Device, weight_arena::DeviceWeightArena,
-        push_fitq2::{RoutedPush, RtxSet}, push_fitq2_dense::{EncodedRank, load_encoded},
+        push_fitq2::{RoutedPush, RtxSet}, push_fitq2_dense::{EncodedRank, load_encoded, load_encoded_at},
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -14,7 +15,7 @@ use cuteafd_loader_hy4::families::hy4_flash::{
     weight_layout::CoordinatorWeights,
 };
 use cuteafd_loader_placement::{
-    formats::fitq2::{dense_staging_arena_layout, DenseProjectionStaging, RoutedLayerStaging},
+    formats::fitq2::{DenseProjectionStaging, RoutedLayerStaging},
     plan::checkpoint::CheckpointView,
     serving_capacity::WeightArenaLayout,
 };
@@ -34,15 +35,38 @@ fn target<'a>(view: &CheckpointView, dense: &'a DensePrograms, target: &'a Coord
     Ok(EncodedRank { layout: &target.arena, projections: &dense.cards[rank].staging.native, rows })
 }
 
-pub(super) fn transient<'a>(layout: &'a WeightArenaLayout, source: &'a DenseProjectionStaging) -> EncodedRank<'a> {
-    EncodedRank { layout, projections: std::slice::from_ref(source), rows: Default::default() }
+/// The matrices that one card decodes, and the arena their records arrive in.
+type CardRecords = (WeightArenaLayout, Vec<DenseProjectionStaging>);
+
+/// The matrices every card decodes. `None`: the package stores them all in plain numbers.
+fn decoded_records(dense: &DensePrograms) -> Result<Option<Vec<CardRecords>>> {
+    let cards = dense.cards.iter().map(|card| card.pushed_records()).collect::<Result<Vec<_>>>()?;
+    if cards.iter().all(Option::is_none) { return Ok(None); }
+    cards.into_iter().collect::<Option<_>>().context("only one of the cards decodes matrices").map(Some)
+}
+
+fn records_rank((layout, sources): &CardRecords) -> EncodedRank<'_> {
+    EncodedRank { layout, projections: sources, rows: Default::default() }
+}
+
+/// Push the records of all matrices the cards decode, in one group. The arenas come by card, none if there is no such
+/// matrix.
+pub(super) fn decoded<'d>(devices: &[Device<'d>], view: &CheckpointView, dense: &DensePrograms, socket: Option<String>)
+    -> Result<Arenas<'d>> {
+    ensure!(devices.len() == dense.cards.len(), "FITQ card count");
+    let Some(cards) = decoded_records(dense)? else { return Ok(Vec::new()) };
+    let owners = match (devices, cards.as_slice()) {
+        (&[a], [one]) => load_encoded_at(view, [a], [records_rank(one)], vec![], socket)?,
+        (&[a, b], [one, two]) => load_encoded_at(view, [a, b], [one, two].map(records_rank), vec![], socket)?,
+        _ => anyhow::bail!("Hy4-flash requires one or two cards"),
+    };
+    Ok(owners.into_iter().map(|owner| owner.core).collect())
 }
 
 fn price(view: &CheckpointView, dense: &DensePrograms, targets: &[CoordinatorWeights],
     layers: &[Vec<&RoutedLayerStaging>]) -> Result<u64> {
     ensure!(dense.cards.len() == targets.len() && (layers.is_empty() || layers.len() == targets.len()), "Hy4 receiver ranks");
     let mut group = 0usize;
-    let mut scratch = 0usize;
     for (rank, weights) in targets.iter().enumerate() {
         ensure!(rank == weights.rank, "Hy4 card order changed");
         let demand = target(view, dense, weights)?.demand(view)?;
@@ -53,14 +77,16 @@ fn price(view: &CheckpointView, dense: &DensePrograms, targets: &[CoordinatorWei
         for bytes in [demand.coordinator_pinned_peak(pinned)?, demand.staging.table_bytes, tail, coverage] {
             group = group.checked_add(bytes).context("FITQ card load overflow")?;
         }
-        for matrix in &dense.cards[rank].staging.decoded {
-            let layout = dense_staging_arena_layout("hy4_flash/decoded", std::slice::from_ref(&matrix.source))?;
-            let temp = transient(&layout, &matrix.source).demand(view)?;
-            scratch = scratch.max(temp.coordinator_pinned_peak(0)?.checked_add(temp.staging.table_bytes)
-                .context("FITQ transient load overflow")?);
+    }
+    // The second group starts once the first has committed and freed its buffers.
+    let mut second = 0usize;
+    for card in decoded_records(dense)?.unwrap_or_default() {
+        let demand = records_rank(&card).demand(view)?;
+        for bytes in [demand.coordinator_pinned_peak(0)?, demand.staging.table_bytes] {
+            second = second.checked_add(bytes).context("FITQ decoded load overflow")?;
         }
     }
-    Ok(group.max(scratch) as u64)
+    Ok(group.max(second) as u64)
 }
 
 pub fn register_push_pricer() {
