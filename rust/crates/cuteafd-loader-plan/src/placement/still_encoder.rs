@@ -216,13 +216,20 @@ mod tests {
     #[test]
     fn both_families_use_shared_spark_first_and_rtx_fallback_with_one_arena() {
         use crate::{plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget};
-        for kind in [StillTowerKind::Kimi,StillTowerKind::MiniMax,StillTowerKind::Inkling2,StillTowerKind::Step5] {
+        for kind in [StillTowerKind::Kimi,StillTowerKind::Hy4Flash,StillTowerKind::MiniMax,StillTowerKind::Inkling2,StillTowerKind::Step5] {
             for spark_free in [u64::MAX,0] {
                 let hardware=EncoderHardware {v41:false,gpus:vec![EncoderGpuBudget {free_bytes:u64::MAX,kv_target_bytes:0}],
                     sparks:vec![EncoderSparkBudget {rank:0,host:"fixture".into(),idle:false,expert_bytes:0,free_bytes:spark_free}]};
                 let plan=StillEncoder::new(inventory(kind),MediaMode::Auto,1,&hardware,0).unwrap();
                 assert_eq!(plan.candidates[0].kind,if spark_free>0 {EncoderKind::Spark {rank:0}} else {EncoderKind::Rtx {gpu:0}});
                 let mut components=Vec::new();let mut variables=Vec::new();plan.extend(&mut variables,&mut components,16).unwrap();
+                // Native generic towers (including Kimi and Hy4-flash) have
+                // zero blas_workspace and never borrow the media handle.
+                assert!(!components.iter().any(|c| match &c.kind {
+                    ComponentKind::Allowance(a) | ComponentKind::PhysicalAllowance(a) => a.source.starts_with(serving::CUBLAS_HANDLE_OWNER),
+                    ComponentKind::Allocation { template, .. } => serving::is_blas_occupancy(template),
+                    _ => false,
+                }), "{kind:?}");
                 for option in 0..plan.candidates.len() {
                     let roots=components.iter().filter_map(|c| match &c.kind {ComponentKind::Allocation {template,..}
                         if template.id.ends_with(&format!("candidate{option}.copy0"))=>Some(template),_=>None}).collect::<Vec<_>>();

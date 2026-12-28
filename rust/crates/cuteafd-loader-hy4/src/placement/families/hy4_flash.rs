@@ -175,6 +175,7 @@ pub struct Hy4Inputs {
     pub targets: Vec<CoordinatorWeights>,
     /// Whether the installed SM120 manifest exports fused MUL1 decode for the target `lm_head`.
     pub fused_mul1_head: bool,
+    pub bf16_target_head: serving::BlasHead,
     /// Private qualification only, independent of head and draft.
     pub target_prefill: Option<crate::families::hy4_common::prefill::TargetPrefill>,
     /// By card, for a FITQ 2.0 package only.
@@ -686,6 +687,14 @@ impl Hy4Inputs {
             }
         }
         if target.has_bf16_head() {
+            // DFly2 calls the shared target head. The generic Hy4 tower
+            // has no BLAS workspace (vision_runtime.cu).
+            out.extend(serving::blas_components("sm_120", &[serving::BlasOwners {
+                name: "Hy4-flash vocabulary".into(), process: "coordinator".into(),
+                thread: "hy4_flash/blas/serve".into(), location, lifetime: Lifetime::TARGET,
+                gemm: self.bf16_target_head.gemm(), lt: self.bf16_target_head.lt(),
+                activation: Activation::always(),
+            }], maximum, PhaseOrder::TARGET_THEN_DRAFT)?);
             out.extend(buffer(
                 format!("hy4_flash.head.{gpu}.workspace"),
                 location,

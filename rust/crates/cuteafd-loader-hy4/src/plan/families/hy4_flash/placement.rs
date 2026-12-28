@@ -534,6 +534,7 @@ fn layout_for_experts(
         (None, None) => unreachable!("a checkpoint is a FITQ 2.0 package or has an expert catalog"),
     };
     let facts_req = FactsRequest {
+        bf16_target_head: opts.bf16_target_head,
         checkpoint: input.checkpoint(),
         experts,
         cfg,

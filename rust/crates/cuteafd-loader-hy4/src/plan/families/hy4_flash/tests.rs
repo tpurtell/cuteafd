@@ -708,6 +708,7 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
 
     let gather = |coordinator, available| admission::gather(&FactsRequest {
+        bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
         checkpoint,
         experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog),
         cfg: &model.cfg,
@@ -758,6 +759,17 @@ fn check_hy4_flash_planned_and_measured_admission_agree(
     );
     let p = planned_inputs.admit(req.clone())?;
     let m = measured_inputs.admit(req.clone())?;
+    assert_eq!(planned_inputs.code, [code - arch.cublas_bytes]);
+    assert_eq!(measured_inputs.code, planned_inputs.code);
+    for head in [cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
+        cuteafd_loader_placement::placement::planner::serving::BlasHead::Gemm] {
+        let mut variant = planned_inputs.clone();
+        variant.bf16_target_head = head;
+        let plan = variant.admit(req.clone())?.solved;
+        let count = plan.facts.allowances.iter().filter(|a| a.source.starts_with("cuBLAS handles:")
+            && a.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, plan.facts.phase_order)).count();
+        assert_eq!(count, usize::from(head.gemm() && variant.targets[0].has_bf16_head()));
+    }
     assert_eq!(planned_inputs.engram_mapped, model.engram_mapped);
     assert_eq!(measured_inputs.engram_mapped, model.engram_mapped);
     let quota = planned_inputs.host_prefix.quota_bytes;
@@ -799,6 +811,7 @@ fn check_hy4_flash_admission_refuses_invalid_rtx_expert_layers(
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
 
     let inputs = admission::gather(&FactsRequest {
+        bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
         checkpoint,
         experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog),
         cfg: &model.cfg,
@@ -972,6 +985,7 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
         for attention in [AttentionPlacement::Context, AttentionPlacement::Heads] {
         let run_arm = |tp2_dflash: bool| -> anyhow::Result<(hy4_place::Hy4Inputs, hy4_place::AdmittedHy4)> {
             let inputs = admission::gather(&FactsRequest {
+                bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
                 checkpoint: &checkpoint,
                 experts: admission::Experts::Exl3(&catalog),
                 cfg: &model.cfg,
@@ -1304,6 +1318,7 @@ fn check_hy4_flash_integer_plans_need_both_records_installed_programs(
         KvFormats { dsa: I4RopeI8, swa: I8RopeI8 },
     ] {
         let err = crate::families::hy4_flash::admission::gather(&crate::families::hy4_flash::admission::FactsRequest {
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             checkpoint,
             experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog),
             cfg: &model.cfg,
@@ -1518,6 +1533,7 @@ fn check_hy4_flash_pre_weight_sample_admits_forecast_plan(
     let prefill = PrefillShape { rows: 2048, waves: 3 };
     for (gpus, attention) in [(1usize, AttentionPlacement::Heads), (2, AttentionPlacement::Context)] {
         let planned = admission::gather(&FactsRequest {
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             checkpoint, experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog), cfg: &model.cfg, model_core: &model.core,
             kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, manifest_path: Some(manifest),
             coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; gpus] },
@@ -1612,6 +1628,7 @@ fn check_hy4_flash_bms_plans_charge_open_page_staging(
     let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
     let prefill = PrefillShape { rows: 2048, waves: 3 };
     let gather = |kv_format, swa_format, attention| admission::gather(&FactsRequest {
+        bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
         checkpoint, experts: crate::families::hy4_flash::admission::Experts::Exl3(catalog), cfg: &model.cfg, model_core: &model.core,
         kv_format, swa_format, dfly2: false, tp2_dflash: false, manifest_path: Some(&manifest),
         coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30; 2] }, attention,

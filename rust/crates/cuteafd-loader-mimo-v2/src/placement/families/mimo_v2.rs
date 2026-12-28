@@ -219,7 +219,7 @@ mod tests {
         admission::ProductionInput {
             startup_probe_bytes: 64 << 20,
             expert_usage: false,
-            blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, draft_head: false,
+            blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::Native, draft_head: false, media_ranks: vec![],
             cfg, layers: 4, kv: MimoKvFormats::default(), mtp_stages: 0, context,
             pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(context, Some(context), spark.pool_unit_rows)).unwrap(),
             prefill: cuteafd_loader_placement::placement::planner::PrefillShape { rows: 4096, waves: 3 },
@@ -700,6 +700,37 @@ mod tests {
         facts.expert_usage = true;
         facts.experts.fill(None);
         assert!(facts.prepare().unwrap().recipe.expert_usage.is_none());
+    }
+
+    #[test]
+    fn blas_media_worker_shares_initialization_and_precedes_the_live_sample() {
+        use cuteafd_loader_placement::placement::planner::{Location, Phase, Operation, serving};
+        for media in [0, 1] {
+            for sampled in [false, true] {
+                let (cfg, spark, no_spark) = fixture(2, 4096);
+                let mut facts = input(&cfg, &spark, &no_spark, 2, 4096);
+                facts.blas_head = serving::BlasHead::TensorLt;
+                facts.draft_head = true;
+                facts.media_ranks = vec![media];
+                if sampled {
+                    facts.budgets[media as usize].baseline = cuteafd_loader_placement::placement::planner::Baseline::Sampled {
+                        free: 95 << 30, phase: Phase::Load, source: "post-media sample".into(),
+                    };
+                }
+                let prepared = facts.prepare().unwrap();
+                let request = admission::production_request(4096, Some(4096), Onboard::Layers(0),
+                    prepared.recipe.prefill, Operation::Serving, ResidentWeights(u64::MAX), Default::default());
+                let solved = prepared.admit(request).unwrap().solved;
+                for rank in [0, 1] {
+                    let ready = solved.facts.allowances.iter().filter(|a| a.location == Location::coordinator(rank)
+                        && a.lifetime.contains(Phase::Ready, solved.facts.phase_order));
+                    assert_eq!(ready.clone().filter(|a| a.source.starts_with(serving::CUBLAS_HANDLE_OWNER)).count(),
+                        usize::from(rank == 0) + usize::from(rank == media && !sampled));
+                    assert_eq!(ready.filter(|a| a.source.starts_with(serving::BLAS_INITIALIZATION_OWNER)).count(),
+                        usize::from(if rank == media { !sampled } else { rank == 0 }));
+                }
+            }
+        }
     }
 
     #[test]

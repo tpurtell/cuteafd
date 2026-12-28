@@ -621,6 +621,7 @@ fn a_measured_start_admits_the_plan() -> Result<()> {
         let launch = Launch::open(&checkpoint, catalog.clone(), &LaunchRequest { programs: &installed().programs, gpus, attention,
             sparks, rows: DenseRows { prefill: 4096, decode: 64 }, prefill: Request::Auto, decode: Default::default(), buckets: Default::default(), prefill_reply: replies.prefill(false) })?;
         let facts = |launch, coordinator| admission::gather(&FactsRequest {
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             checkpoint: &checkpoint, experts: Experts::Fitq2(launch), cfg: &model.cfg, model_core: &model.core,
             kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, dfly2: true, tp2_dflash: gpus == 2,
             manifest_path: Some(&installed().programs), coordinator, attention, spark_ranks: sparks,
@@ -716,6 +717,7 @@ fn a_spark_needs_room_to_load() -> Result<()> {
         prefill: Request::Auto, decode: Default::default(), buckets: Default::default(), prefill_reply: replies.prefill(false) })?;
     let prefill = PrefillShape { rows: 4096, waves: 1 };
     let mut inputs = admission::gather(&FactsRequest {
+        bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
         checkpoint: &checkpoint, experts: Experts::Fitq2(&launch), cfg: &model.cfg, model_core: &model.core,
         kv_format: MlaKvLayout::Fp8, swa_format: MlaKvLayout::Fp8, dfly2: true, tp2_dflash: false,
         manifest_path: Some(&installed().programs), coordinator: Coordinator::Planned { rtx_bytes: vec![SimulatedHost::raptor().gpu_bytes] },
