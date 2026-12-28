@@ -658,6 +658,9 @@ pub(crate) struct PlanArgs {
     /// full GPU prefix snapshots).
     #[arg(long, default_value_t = 2048)]
     pub(crate) prefix_cache_mark_mib: u64,
+    /// Whether prefix marks hold the DFlash2 drafter's context for --layout (matches serving).
+    #[arg(long, value_name = "auto|on|off", default_value_t)]
+    pub(crate) prefix_draft: cuteafd_core::prefix::PrefixDraft,
     /// Experimental MiMo warm DFlash prefix context marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
     #[arg(long)]
     pub(crate) mimo_prefix_draft: bool,

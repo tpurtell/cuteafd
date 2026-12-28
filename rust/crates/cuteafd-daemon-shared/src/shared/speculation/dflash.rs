@@ -429,6 +429,17 @@ pub struct GqaContext<'a> {
     kv: Dev<'a>,
     slots: Dev<'a>,
     kv_cache: cuteafd_core::WindowedPlaneKvLayout,
+    /// What each slot's rings hold.
+    spans: RefCell<Vec<RingSpan>>,
+}
+
+/// The rows of its sequence that a slot's rings have an unbroken run of: the first and the end. The rings keep the last
+/// [`RING`] of them.
+pub type RingSpan = Option<(usize, usize)>;
+
+/// `span` after the row at `position` came in. A row that does not follow starts a new run.
+fn extend_span(span: RingSpan, position: usize) -> RingSpan {
+    Some((span.filter(|&(_, end)| end == position).map_or(position, |(first, _)| first), position + 1))
 }
 
 // Keep exhaustion downcastable across the family adapter's boxed error boundary.
@@ -1508,6 +1519,7 @@ impl<'a> DflashDrafter<'a> {
                 kv: zeroed("context.kv", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 slots: zeroed("context.slots", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 kv_cache,
+                spans: RefCell::new(vec![None; slots]),
             }),
             mask_row,
             mask_rows: None,
@@ -2083,11 +2095,37 @@ impl<'a> DflashDrafter<'a> {
         ranges
     }
 
-    /// Complete rank-local GQA ring planes for one sequence, in layer/K/V order.
+    /// What a slot's rings hold, for a mark of its first `len` rows: `None` if they do not end there.
+    pub fn context_span(&self, slot: usize, len: usize) -> Result<RingSpan> {
+        ensure!(slot < self.slots, "DFlash context outside admitted slots");
+        Ok(match &self.context {
+            DraftContext::Gqa(context) => context.spans.borrow()[slot],
+            DraftContext::Mla(_) => Some(self.mla_frontier(slot)?),
+        }.filter(|&(first, end)| first < end && end == len))
+    }
+
+    /// The rings of `slot` were copied from a mark that had the rows of `span` ([`Self::gqa_window_planes`]).
+    pub fn restore_context(&self, slot: usize, span: (usize, usize)) -> Result<()> {
+        ensure!(slot < self.slots && span.0 < span.1, "DFlash context outside admitted slots");
+        let DraftContext::Gqa(context) = &self.context else { anyhow::bail!("ring planes require GQA context") };
+        context.spans.borrow_mut()[slot] = Some(span);
+        Ok(())
+    }
+
+    /// The streams that write and read the rings, each with its card: the drafter's own, and that of the other half.
+    pub fn context_readers(&self) -> Result<Vec<crate::shared::prefix::Reader>> {
+        let own = crate::shared::prefix::Reader { device: self.taps.buffer.device_id, stream: self.stream };
+        let mut readers = vec![own];
+        if let Some(split) = &self.head_split { readers.extend(split.peer.context_readers()?); }
+        Ok(readers)
+    }
+
+    /// The ring planes of one sequence, in layer/K/V order: this card's, then those of the other half of a split
+    /// drafter. Each says which card it is on.
     pub fn gqa_window_planes(&self, slot: usize) -> Result<Vec<CuteafdDeviceBuffer>> {
-        ensure!(slot < self.slots && self.head_split.is_none(), "GQA window mark requires one admitted rank");
+        ensure!(slot < self.slots, "DFlash context outside admitted slots");
         let DraftContext::Gqa(gqa) = &self.context else { anyhow::bail!("GQA window planes require GQA context"); };
-        let bytes = RING * gqa.kv_cache.plane_record_bytes(self.cfg.kv_heads, self.cfg.head_dim);
+        let bytes = cuteafd_loader_plan::draft_physical::ring_plane_bytes(gqa.kv_cache, self.cfg.kv_heads, self.cfg.head_dim);
         let mut planes = Vec::new();
         for layer in &self.layers {
             let layer = layer.attention.gqa()?;
@@ -2095,6 +2133,7 @@ impl<'a> DflashDrafter<'a> {
                 planes.push(draft_view(plane.buffer, slot * bytes, bytes)?);
             }
         }
+        if let Some(split) = &self.head_split { planes.extend(split.peer.gqa_window_planes(slot)?); }
         Ok(planes)
     }
 
@@ -2233,6 +2272,12 @@ impl<'a> DflashDrafter<'a> {
             positions[row.tap_row - first] = row.position as i64;
             slots[row.tap_row - first] = (row.slot * RING + row.position % RING) as i32;
         }
+        // A failed update leaves rings of which nobody knows what they hold.
+        let mut spans = context.spans.borrow().clone();
+        for row in rows {
+            spans[row.slot] = extend_span(spans[row.slot], row.position);
+            context.spans.borrow_mut()[row.slot] = None;
+        }
         let positions = rotary_positions(&positions, first, rows, rotary)?;
         self.put(&self.context_positions, bytes_of(&positions))?;
         self.put(&context.slots, bytes_of(&slots))?;
@@ -2259,6 +2304,7 @@ impl<'a> DflashDrafter<'a> {
                     self.cfg.head_dim, s)?;
             }
         }
+        *context.spans.borrow_mut() = spans;
         self.timing.end(context_span, s)?;
         Ok(())
     }
@@ -2358,6 +2404,7 @@ impl<'a> DflashDrafter<'a> {
 
     pub fn reset_context(&self, slot: usize, origin: usize) -> Result<()> {
         ensure!(slot < self.slots, "DFlash reset outside admitted slots");
+        if let DraftContext::Gqa(context) = &self.context { context.spans.borrow_mut()[slot] = None; }
         if let DraftContext::Mla(context) = &self.context {
             // SAFETY: rebind retires the old request before its pooled destinations are released.
             self.drain_mla()?;
@@ -4784,6 +4831,20 @@ mod checkpoint_header_tests {
                 assert_eq!(state.pool.free(), state.pool.capacity());
             }
         }
+    }
+
+    #[test]
+    fn a_context_span_is_an_unbroken_run_of_rows() {
+        let fed = |span, rows: std::ops::Range<usize>| rows.fold(span, extend_span);
+        // Two chunks and a verify's rows follow each other; a skipped chunk starts a new run.
+        let span = fed(fed(fed(None, 0..4096), 4096..5000), 5000..5003);
+        assert_eq!(span, Some((0, 5003)));
+        assert_eq!(fed(span, 9000..11048), Some((9000, 11048)));
+        // A request that goes on cold from row 700, and one that goes on with what its snapshot had.
+        assert_eq!(fed(None, 700..900), Some((700, 900)));
+        assert_eq!(fed(Some((0, 700)), 700..900), Some((0, 900)));
+        // Rows written again: nobody knows what was drafted from them in between.
+        assert_eq!(fed(span, 5001..5004), Some((5001, 5004)));
     }
 
     #[test]

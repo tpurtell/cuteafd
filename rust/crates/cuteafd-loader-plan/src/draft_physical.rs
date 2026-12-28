@@ -12,6 +12,21 @@ use std::path::Path;
 pub const RING: usize = 2048;
 /// Tapped rows one target step keeps (a prefill chunk's tail, or a verify step).
 pub const TAP_ROWS: usize = RING;
+
+/// Bytes of one request's ring in one K or V plane of a layer, of which a card has `kv_heads` heads.
+pub fn ring_plane_bytes(kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>, kv_heads: usize, head_dim: usize) -> usize {
+    RING * kv.into().plane_record_bytes(kv_heads, head_dim)
+}
+
+/// Bytes that the rings of the DFlash2 drafter of `config` take in a prefix mark, on each of the `cards` that it is
+/// split over (its lead card first). None for a drafter whose context no mark keeps.
+pub fn prefix_ring_bytes(config: &serde_json::Value, kv: impl Into<cuteafd_core::WindowedPlaneKvLayout>, cards: usize)
+    -> Result<[u64; 2]> {
+    if crate::draft_representation::is_dspark(config) { return Ok([0; 2]); }
+    let cfg = GlmDflashConfig::from_value(config)?.for_tp(cards)?;
+    let bytes = (2 * cfg.layers * ring_plane_bytes(kv, cfg.kv_heads, cfg.head_dim)) as u64;
+    Ok(if cards == 2 { [bytes; 2] } else { [bytes, 0] })
+}
 #[derive(Debug, Clone, serde::Deserialize)]
 struct RawConfig {
     hidden_size: usize,
@@ -806,6 +821,23 @@ pub use crate::{draft_physical_layout::draft_device_requests, draft_physical_lay
 #[cfg(test)]
 mod arena_tests {
     use super::*;
+
+    #[test]
+    fn a_mark_holds_the_rings_that_the_drafter_allocates_per_request() {
+        // GLM 5.3 Flash's drafter: 5 layers, 8 K/V heads of 128 dims.
+        let config = serde_json::json!({"hidden_size": 2048, "intermediate_size": 6144, "num_hidden_layers": 5,
+            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128, "rms_norm_eps": 1e-6,
+            "sliding_window": 2048, "vocab_size": 1024, "rope_theta": 10000.0, "dflash_config": {"block_size": 8,
+            "conv_group_size": 16, "conv_kernel_size": 2, "mask_token_id": 1, "selector_rank": 256, "selector_top_k": 16,
+            "target_layer_ids": [0, 1]}});
+        for (kv, whole) in [(cuteafd_core::GqaPlaneKvLayout::Fp8, 21_626_880), (cuteafd_core::GqaPlaneKvLayout::Bf16, 41_943_040)] {
+            assert_eq!(prefix_ring_bytes(&config, kv, 1).unwrap(), [whole, 0]);
+            assert_eq!(prefix_ring_bytes(&config, kv, 2).unwrap(), [whole / 2; 2]);
+        }
+        let mut other = config.clone();
+        other["architectures"] = serde_json::json!(["DSparkDraftModel"]);
+        assert_eq!(prefix_ring_bytes(&other, cuteafd_core::GqaPlaneKvLayout::Fp8, 1).unwrap(), [0; 2]);
+    }
 
     #[test]
     fn glm_body_fp8_recipe_and_shared_roles_agree_for_every_operand() -> Result<()> {

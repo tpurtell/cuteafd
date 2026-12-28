@@ -170,6 +170,7 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 mimo_prefix_mark_bytes: args.prefix_cache_mark_mib.checked_mul(1 << 20)
                     .ok_or_else(|| PlanError::InvalidOption { option: "--prefix-cache-mark-mib", reason: "byte budget overflows".into() })?,
                 mimo_prefix_draft: args.mimo_prefix_draft,
+                prefix_draft: args.prefix_draft,
                 mimo_rings: args.mimo_rings,
                 mimo_swa_kv: args.kv.mimo.sliding,
                 mimo_full_kv: args.kv.mimo.full,
@@ -982,6 +983,9 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     }
     if !args.explicit_settings.contains("vision") { if let Some(value) = get("VISION") { args.vision = value.parse().map_err(anyhow::Error::msg)?; } }
     resolve_plan_audio_config(args, cfg)?;
+    if !args.explicit_settings.contains("prefix_draft") {
+        if let Some(value) = get("PREFIX_DRAFT") { args.prefix_draft = value.parse().map_err(|error| anyhow::anyhow!("PREFIX_DRAFT: {error}"))?; }
+    }
     if !args.explicit_settings.contains("host_cache_bytes") {
         if let Some(value) = get("HOST_CACHE_BYTES") { args.host_cache_bytes = value.parse().map_err(anyhow::Error::msg)?; }
     }
@@ -6271,6 +6275,7 @@ mod tests {
             prefix_cache_entries: None,
             prefix_cache_mark_mib: 2048,
             mimo_prefix_draft: false,
+            prefix_draft: Default::default(),
             qwen4_moe_prefix_draft: false,
             mimo_rings: 0,
             expert_input: crate::families::mimo_v2::engine::ExpertInput::Fp8,

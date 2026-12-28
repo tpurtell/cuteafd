@@ -167,6 +167,7 @@ pub struct LayoutOptions {
     pub mimo_prefix_mark_bytes: u64,
     /// Retain warm external MiMo drafter context with prefix marks (candidate opt-in).
     pub mimo_prefix_draft: bool,
+    pub prefix_draft: cuteafd_core::prefix::PrefixDraft,
     /// MiMo target rings (zero derives concurrency).
     pub mimo_rings: u64,
     /// Sliding/native-MTP ring storage, independent of the full-attention pool.
@@ -382,6 +383,11 @@ impl LayoutOptions {
         } else { self.mimo_prefix_entries }
     }
 
+    /// Whether `family`'s prefix marks hold the drafter's context, if it can keep it.
+    pub fn keeps_draft(&self, family: &str) -> bool {
+        self.prefix_entries(family) > 0 && self.prefix_draft.keeps(self.host_cache_bytes != Some(0))
+    }
+
     pub fn glm_draft_sequences(&self) -> u64 {
         self.draft_sequences.unwrap_or(crate::draft_representation::DEFAULT_DRAFT_SEQUENCES as u64)
     }
@@ -480,6 +486,7 @@ impl Default for LayoutOptions {
             mimo_prefix_entries: u64::MAX,
             mimo_prefix_mark_bytes: 2 * GIB,
             mimo_prefix_draft: false,
+            prefix_draft: Default::default(),
             mimo_rings: 0,
             mimo_swa_kv: cuteafd_loader_placement::family_options::MimoKvFormats::default().sliding,
             mimo_full_kv: cuteafd_core::MimoKvLayout::I8.into(),

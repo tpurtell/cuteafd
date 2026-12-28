@@ -503,6 +503,35 @@ pub fn mark_slots_with_host(lanes: u64, entries: u64, slot_bytes: u64, budget_by
     else { mark_slots_for(lanes, entries, slot_bytes, budget_bytes) }
 }
 
+/// Whether prefix marks hold the drafter's context (`--prefix-draft`), so that a request that goes on from a snapshot
+/// drafts with what the drafter had seen. Without it the drafter starts empty at the restored row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrefixDraft {
+    /// With a host tier, where marks cost main memory: on the cards only the staging marks grow.
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+impl PrefixDraft {
+    /// Whether a launch with (`host`) or without a host tier keeps the context.
+    pub const fn keeps(self, host: bool) -> bool {
+        match self { Self::Auto => host, Self::On => true, Self::Off => false }
+    }
+}
+impl std::str::FromStr for PrefixDraft {
+    type Err = String;
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text { "auto" => Ok(Self::Auto), "on" => Ok(Self::On), "off" => Ok(Self::Off),
+            _ => Err(format!("{text:?} is neither auto, on nor off")) }
+    }
+}
+impl std::fmt::Display for PrefixDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self { Self::Auto => "auto", Self::On => "on", Self::Off => "off" })
+    }
+}
+
 /// Where a family's snapshots keep a BMS open page's staged rows (RFC #402 C4, C6). An open
 /// page's rows live in the request's BF16 staging slot until the page seals, not in its pool
 /// page, so a snapshot ending inside an open page is only whole if its positional mark carries
@@ -1355,6 +1384,15 @@ mod staging_tests {
             }
             assert_eq!(mark_slots_for(c, 0, 1024, u64::MAX), 0);
         }
+    }
+    #[test]
+    fn marks_keep_the_drafter_with_a_host_tier_unless_told_otherwise() {
+        for (text, with, without) in [("auto", true, false), ("on", true, true), ("off", false, false)] {
+            let option: PrefixDraft = text.parse().unwrap();
+            assert_eq!((option.keeps(true), option.keeps(false), option.to_string().as_str()), (with, without, text));
+        }
+        assert_eq!(PrefixDraft::default(), PrefixDraft::Auto);
+        assert!("yes".parse::<PrefixDraft>().is_err());
     }
     #[test]
     fn host_working_set_is_constant_and_host_off_is_legacy() {

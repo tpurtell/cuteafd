@@ -23,6 +23,10 @@ pub struct PrefixArgs {
     /// Experimental MiMo DFlash context in positional prefix marks (default off; qualification: https://github.com/tpurtell/cuteafd/issues/41).
     #[arg(long, env = "CUTEAFD_MIMO_PREFIX_DRAFT", default_value_t = false)]
     pub mimo_prefix_draft: bool,
+    /// Whether prefix marks hold the DFlash2 drafter's context, so that a request that goes on from a snapshot drafts
+    /// with it at once. auto: with a host tier. off: the drafter starts empty at the restored row.
+    #[arg(long, env = "CUTEAFD_PREFIX_DRAFT", value_name = "auto|on|off", default_value_t)]
+    pub prefix_draft: cuteafd_core::prefix::PrefixDraft,
     #[arg(skip)]
     pub scoring_host_bytes: u64,
     /// Device snapshots per bank; the host tier is limited only by --host-cache-bytes.
@@ -155,6 +159,7 @@ impl PrefixArgs {
     pub fn sidecar_device_only(lanes: usize) -> Self {
         Self {
             mimo_prefix_draft: false,
+            prefix_draft: cuteafd_core::prefix::PrefixDraft::Off,
             scoring_host_bytes: 0,
             prefix_cache_entries: cuteafd_core::concurrency::prefix_entries(lanes as u64) as usize,
             prefix_cache_mark_mib: 2048,
@@ -170,6 +175,11 @@ impl PrefixArgs {
             prefix_partial: Toggle::Off,
             reserve: crate::shared::kv_reserve::ReserveArgs::default(),
         }
+    }
+
+    /// Whether this launch's marks hold the drafter's context, for a family that can.
+    pub fn keeps_draft(&self) -> bool {
+        self.prefix_cache_entries > 0 && self.prefix_draft.keeps(self.host_cache_bytes.enabled())
     }
 
     pub fn resolve_entries(&mut self, concurrency: usize) {

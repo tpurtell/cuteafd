@@ -118,7 +118,7 @@ impl GlmDflashPhysicalLayout {
         add("mask_row".into(), Location::HOST, h * 2);
         for index in 0..cfg.layers {
             let p = format!("layer.{index}");
-            let ring = capacity.context_slots * RING * kv_cache.plane_record_bytes(cfg.kv_heads, cfg.head_dim);
+            let ring = capacity.context_slots * crate::draft_physical::ring_plane_bytes(kv_cache, cfg.kv_heads, cfg.head_dim);
             for (name, bytes) in [("input_norm", h * 2), ("post_norm", h * 2),
                 ("attn_base", 4 * h * 2), ("mlp_base", 4 * h * 2),
                 ("q_norm", cfg.head_dim * 2), ("k_norm", cfg.head_dim * 2), ("k_ring", ring), ("v_ring", ring)] {
