@@ -727,6 +727,51 @@ fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool
     })
 }
 
+/// [`synthetic_fused_manifest`] with what the one card of a drafter also binds: the recording convolution, its
+/// commit, and the BF16 projections of the published drafter's matrices.
+#[cfg(any(test, feature = "test-support"))]
+pub fn synthetic_drafter_manifest(decode_rows: usize, prefill_rows: usize) -> Value {
+    let mut manifest = synthetic_fused_manifest(decode_rows, prefill_rows);
+    let cap = decode_rows.max(prefill_rows);
+    let ptr = |name: &str, dtype: &str, shape: &str, role: &str| json!({"name": name, "dtype": dtype, "shape": shape, "role": role});
+    let scalar = |name: &str, ty: &str| json!({"name": name, "type": ty});
+    let geometry = json!({"channels": 2048, "taps": 7, "history": "oldest_first", "cache_abi": 1});
+    let programs = manifest["programs"].as_array_mut().expect("programs");
+    programs.push(json!({
+        "name": "lfm3_tp1_conv_spec", "capacity_rows": cap,
+        "pointers": [
+            ptr("proj", "bfloat16", "[rows,3,2048]", "in"), ptr("weight", "bfloat16", "[2048,7]", "in"),
+            ptr("history", "bfloat16", "[slots,7,2048]", "in"), ptr("first", "int32", "[rows]", "in"),
+            ptr("slots", "int32", "[rows]", "in"), ptr("out", "bfloat16", "[rows,2048]", "out"),
+            ptr("replay", "bfloat16", "[rows,2048]", "out"),
+        ],
+        "scalars": [scalar("rows", "int32"), scalar("history_stride", "int64")],
+        "geometry": geometry, "scratch_bytes_at_capacity": {},
+    }));
+    programs.push(json!({
+        "name": "lfm3_tp1_conv_commit", "capacity_rows": cap,
+        "pointers": [
+            ptr("history", "bfloat16", "[slots,7,2048]", "inout"), ptr("replay", "bfloat16", "[rows,2048]", "in"),
+            ptr("tables", "int32", "[3,sequences]", "in"),
+        ],
+        "scalars": [scalar("sequences", "int32"), scalar("history_stride", "int64")],
+        "geometry": geometry, "scratch_bytes_at_capacity": {},
+    }));
+    // Hidden 2,048, five taps, 16 query and 4 KV heads of 128, MLP 6,144; the convolution and selector widths of
+    // the shared executor.
+    for (k, n) in [(10240, 2048), (2048, 3072), (2048, 1024), (2048, 2048), (2048, 12288), (6144, 2048), (2048, 512), (2048, 256)] {
+        programs.push(json!({
+            "name": format!("draft_bf16_k{k}_n{n}"),
+            "pointers": [{"name": "x"}, {"name": "w"}, {"name": "out"}],
+            "scalars": [{"type": "int32"}],
+            "capacity_rows": 2048,
+            "geometry": {"width": k, "outputs": n, "output_dtype": "torch.bfloat16", "reduction": "ordered_k16",
+                "tiles_by_rows": [[16, 1, 4, 16, 64, 6]]},
+        }));
+    }
+    manifest
+}
+
 /// Complete 50-program SM120 fused LFM3 manifest matching sparkinfer @ 94d7f416 + modelopt FFN.
 #[cfg(any(test, feature = "test-support"))]
 pub fn synthetic_fused_manifest(decode_rows: usize, prefill_rows: usize) -> Value {

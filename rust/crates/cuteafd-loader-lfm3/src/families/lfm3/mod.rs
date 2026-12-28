@@ -281,5 +281,8 @@ impl ModelWeights {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod testing;
 #[cfg(test)]
 mod tests;
