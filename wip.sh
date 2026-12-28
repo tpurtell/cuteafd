@@ -36,7 +36,7 @@ bf16_family_pattern='^(mimo|mimop|mimof|glm|glmf|qwen4|step5)(;(mimo|mimop|mimof
 wip_build_max_run_s="${CUTEAFD_WIP_BUILD_MAX_RUN_S:-7500}"
 [[ "$wip_build_max_run_s" =~ ^[1-9][0-9]*$ ]] ||
   release_die "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds, got: $wip_build_max_run_s"
-wip_seed_max_run_s="${CUTEAFD_WIP_SEED_MAX_RUN_S:-${CUTEAFD_WIP_BUILD_MAX_RUN_S:-9000}}"
+wip_seed_max_run_s="${CUTEAFD_WIP_SEED_MAX_RUN_S:-9000}"
 [[ "$wip_seed_max_run_s" =~ ^[1-9][0-9]*$ ]] ||
   release_die "CUTEAFD_WIP_SEED_MAX_RUN_S must be positive integer seconds, got: $wip_seed_max_run_s"
 
@@ -92,8 +92,7 @@ queue before giving up (default 14400 s = 4 h; raise when queueing behind a
 longer cold placement export).
 CUTEAFD_WIP_BUILD_MAX_RUN_S sets the --max-run lease bound in seconds for
 single-step WIP coordinator build leases (default 7500 s, covering the
-7200 s inner build timeout plus headroom; also overrides the Spark seed
-hold when CUTEAFD_WIP_SEED_MAX_RUN_S is unset).
+7200 s inner build timeout plus headroom).
 CUTEAFD_WIP_SEED_MAX_RUN_S sets the --max-run lease bound in seconds for
 the whole-lifecycle Spark seed hold (default 9000 s = 2.5 h, covering
 image/container setup, expert build, and SparkNest staging while enabling
@@ -778,12 +777,35 @@ ROLLBACK
   wip_clone_created_remote_roots=()
 }
 
+wip_cleanup_transport_images() {
+  local after_expiry="${1:-0}" host
+  [[ -n "${wip_transport_image:-}" ]] || return 0
+  for host in "${wip_transport_hosts[@]}"; do
+    # Never contact an ungranted or expired/released LAN seed to clean a tag:
+    # on --max-run expiry the seed lease is released first to stay within
+    # --stop-grace (avoiding SQLite fencing), so any transport alias left on
+    # that LAN seed is intentionally left for GC rather than running unleased SSH.
+    if release_is_lan_seed "$host"; then
+      ((after_expiry == 0)) &&
+        [[ "${wip_granted_seed:-}" == "$host" && -n "${wip_build_resource_pid:-}" ]] &&
+        [[ ! -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] &&
+        kill -0 "$wip_build_resource_pid" 2>/dev/null || continue
+    fi
+    timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker image rm "$wip_transport_image" >/dev/null 2>&1 || true
+  done
+  unset wip_transport_image
+}
+
 wip_build_resource_release() {
   local exit_code=$? mode="${1:-exit}"
   [[ "$mode" == explicit ]] || trap '' TERM
   local holder_expired=0 holder_rc=0 already_reported=0
   if [[ -n "${wip_build_resource_dir:-}" ]]; then
     [[ ! -f "$wip_build_resource_dir/expired" ]] || { holder_expired=1; already_reported=1; }
+  fi
+  if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
+    rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
+    wip_qwen4_spark_receipt_tmp=""
   fi
   # When the lease already overran --max-run, release the holder immediately so
   # peerswarm receives TERM well inside --stop-grace (avoiding SQLite fencing)
@@ -792,24 +814,7 @@ wip_build_resource_release() {
     if [[ "$mode" != explicit ]] && (( exit_code != 0 && ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
       wip_rollback_failed_clone
     fi
-    if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
-      rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
-      wip_qwen4_spark_receipt_tmp=""
-    fi
-    if [[ -n "${wip_transport_image:-}" ]]; then
-      local host
-      for host in "${wip_transport_hosts[@]}"; do
-        # On failure, never contact an ungranted/expired LAN candidate to clean
-        # a tag. An abandoned transport alias is safer than unleased operations.
-        if release_is_lan_seed "$host"; then
-          [[ "${wip_granted_seed:-}" == "$host" && -n "${wip_build_resource_pid:-}" ]] &&
-            [[ ! -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] &&
-            kill -0 "$wip_build_resource_pid" 2>/dev/null || continue
-        fi
-        timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker image rm "$wip_transport_image" >/dev/null 2>&1 || true
-      done
-      unset wip_transport_image
-    fi
+    wip_cleanup_transport_images 0
   fi
   if [[ -n "${wip_build_resource_dir:-}" ]]; then
     rm -f "$wip_build_resource_dir/active"
@@ -830,26 +835,15 @@ wip_build_resource_release() {
     unset wip_build_resource_pid
   fi
   if ((holder_expired && already_reported == 0)); then
-    echo "WIP Spark build lease on ${wip_granted_seed:-${seed_host:-unknown}} overran its ${wip_seed_max_run_s:-${CUTEAFD_WIP_SEED_MAX_RUN_S:-${CUTEAFD_WIP_BUILD_MAX_RUN_S:-9000}}}s --max-run bound (set CUTEAFD_WIP_SEED_MAX_RUN_S or CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it); stopping build" >&2
+    echo "WIP Spark build lease on ${wip_granted_seed:-${seed_host:-unknown}} overran its ${wip_seed_max_run_s:-${CUTEAFD_WIP_SEED_MAX_RUN_S:-9000}}s --max-run bound (set CUTEAFD_WIP_SEED_MAX_RUN_S to raise it); stopping build" >&2
   fi
   [[ -z "${wip_build_resource_dir:-}" ]] || rm -rf "$wip_build_resource_dir"
   unset wip_build_resource_dir wip_granted_seed
   if ((holder_expired)); then
-    if [[ -n "${wip_qwen4_spark_receipt_tmp:-}" ]]; then
-      rm -f "$wip_qwen4_spark_receipt_tmp" "${wip_qwen4_spark_receipt_tmp}.tmp"
-      wip_qwen4_spark_receipt_tmp=""
-    fi
-    if [[ "$mode" != explicit ]] && (( ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
+    if [[ "$mode" != explicit ]] && (( exit_code != 0 && ${wip_clone_created_slot:-0} == 1 && ${wip_build_sealed:-0} == 0 )); then
       wip_rollback_failed_clone
     fi
-    if [[ -n "${wip_transport_image:-}" ]]; then
-      local host
-      for host in "${wip_transport_hosts[@]}"; do
-        release_is_lan_seed "$host" && continue
-        timeout 30 ssh -o BatchMode=yes -o ConnectTimeout=5 "$host" docker image rm "$wip_transport_image" >/dev/null 2>&1 || true
-      done
-      unset wip_transport_image
-    fi
+    wip_cleanup_transport_images 1
     exit 124
   fi
 }
@@ -873,7 +867,7 @@ wip_validate_build_max_run() {
   local build_val="${CUTEAFD_WIP_BUILD_MAX_RUN_S:-7500}"
   [[ "$build_val" =~ ^[1-9][0-9]*$ ]] ||
     release_die "CUTEAFD_WIP_BUILD_MAX_RUN_S must be positive integer seconds, got: $build_val"
-  local seed_val="${CUTEAFD_WIP_SEED_MAX_RUN_S:-${CUTEAFD_WIP_BUILD_MAX_RUN_S:-9000}}"
+  local seed_val="${CUTEAFD_WIP_SEED_MAX_RUN_S:-9000}"
   [[ "$seed_val" =~ ^[1-9][0-9]*$ ]] ||
     release_die "CUTEAFD_WIP_SEED_MAX_RUN_S must be positive integer seconds, got: $seed_val"
   wip_build_max_run_s="$build_val"
@@ -989,10 +983,16 @@ def _is_build_supervisor(pid):
     if head == "build-process.py":
         return True
     if head.startswith("python"):
-        for arg in args[1:]:
-            if arg == "--":
-                break
+        idx = 1
+        while idx < len(args):
+            arg = args[idx]
+            if arg in ("--", "-", "-c", "-m") or arg.startswith(("-c", "-m")):
+                return False
+            if arg in ("-W", "-X", "--check-hash-based-pycs"):
+                idx += 2
+                continue
             if arg.startswith("-"):
+                idx += 1
                 continue
             return os.path.basename(arg) == "build-process.py"
     return False
@@ -1095,7 +1095,7 @@ def _notify_parent(reason_code):
     if reason_code == 124:
         print(
             f"WIP Spark build lease on {host} overran its {max_run_s}s --max-run bound "
-            f"(set CUTEAFD_WIP_SEED_MAX_RUN_S or CUTEAFD_WIP_BUILD_MAX_RUN_S to raise it); stopping build",
+            f"(set CUTEAFD_WIP_SEED_MAX_RUN_S to raise it); stopping build",
             file=sys.stderr,
             flush=True,
         )
