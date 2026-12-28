@@ -9,6 +9,9 @@ fn native_admission_includes_ring_host_and_transform_scratch() {
     let ring = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES;
     let expected = ring + 1000 + 200 + 300 + 50 + 400;
     assert_eq!(load_peak(1000, 200, 300, 50, 400).unwrap(), expected);
+    use super::super::push::live_load_peak;
+    assert!(live_load_peak(0, expected, 1400, expected - 1, 50).is_err());
+    assert_eq!(live_load_peak(0, expected, 1400, expected, 50).unwrap(), expected - 50);
     assert!(load_peak(1000, 200, 300, usize::MAX, 400).is_err());
     assert!(load_peak(usize::MAX, 200, 300, 50, 400).is_err());
     assert!(load_peak(1000, usize::MAX, 300, 50, 400).is_err());

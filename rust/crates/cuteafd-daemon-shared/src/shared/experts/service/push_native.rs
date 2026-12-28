@@ -32,15 +32,16 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "native push source is not a SparkNest shard");
         let expected = ExpectedCoverage::from_plan(&checked, u32::try_from(config.rank)?)?;
+        drop(checked);
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
         let peak = load_peak(plan.layout.bytes(), plan.scratch, plan.host_scratch, expected.heap_bytes(), headroom)?;
-        super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
-        ensure!(plan.layout.bytes().checked_add(plan.scratch).is_some_and(|n| n <= config.device_budget),
-            "native push transform exceeds device budget");
+        let live = super::push::live_load_peak(config.rank, peak, admitted.serve_peak_for(plan.layout.bytes(), headroom)?,
+            config.device_budget, expected.heap_bytes())?;
+        let available = super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, live)?;
         let offer = Offer { rank: config.rank, host: host.into(), arena_bytes: plan.logical_bytes(),
             placement: plan.placement.clone() };
         tracing::info!(rank = config.rank, resident_bytes = resident, transform_bytes = plan.scratch,
-            host_scratch_bytes = plan.host_scratch, load_peak_bytes = peak, "Spark native planes push admitted");
+            available_bytes = available, coverage_bytes = expected.heap_bytes(), host_scratch_bytes = plan.host_scratch, load_peak_bytes = peak, "Spark native planes push admitted");
         Ok(((plan, expected, selections, budgets), offer))
     })? else { return Ok(None); };
     super::push::required_receive(receive(library, plan, expected, &selections, &budgets, config.rank,

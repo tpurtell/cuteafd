@@ -144,15 +144,13 @@ pub(super) fn load<'a>(
     let workspace = usize::try_from(workspace.total().context("Qwen4 MoE owner workspace overflow")?)?;
     let resident = plan.layout.bytes();
     let peak = spark_admission_budget(config, resident, 0, UNIT_STAGING_BYTES, SOURCE_STAGING_BYTES, workspace)?;
-    ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
-        "Qwen4 MoE Spark arena and workspace exceed the device budget: load {} serve {} budget {}",
-        peak.load_peak, peak.serve_peak, config.device_budget);
     let remaining = config.device_budget.checked_sub(resident).context("Qwen4 MoE arena exceeds the device budget")?;
     if let Some(stream) = push {
         if let Some(resident) = load_push(library, sources, config, &plan, linked, &capacities, &peak, stream)? {
             return Ok((backend::Weights::Qwen4Moe(Qwen4MoeWeights { resident, plan, pushed: true }), remaining));
         }
     }
+    super::check_worker_peaks(config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak, config.device_budget)?;
     admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
     tracing::info!(rank = config.rank, world = config.world, layers = plan.layers.len(), resident_bytes = resident,
         workspace_bytes = workspace, program_rows = ?capacities, "Qwen4 MoE Spark rank admitted before mount");
@@ -164,6 +162,12 @@ pub(super) fn load<'a>(
 fn lookup_bytes(plan: &ExpertArena) -> usize {
     // Every rank plan has a nonempty target set and one i16 per global expert.
     std::mem::size_of_val(plan.layers[0].first_unit())
+}
+
+fn push_peak(resident: usize, headroom: usize, coverage: usize, lookup: usize) -> Result<usize> {
+    super::push::load_peak(resident, 0, 0, headroom)?
+        .checked_add(coverage).and_then(|bytes| bytes.checked_add(lookup))
+        .context("Qwen4 MoE Spark receiver peak overflow")
 }
 
 /// Namespace-required push of this rank's arena, planned exactly as the coordinator plans
@@ -183,15 +187,17 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
         ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "Qwen4 MoE push source is not a SparkNest shard");
         let expected = ExpectedCoverage::from_plan(&checked, u32::try_from(config.rank)?)?;
+        drop(checked);
         let headroom = spark_runtime_headroom(config, plan.geometry(), pushed.layout.bytes())?;
         // Delivery validates nothing on the host: the lookups are generated, not received.
-        let peak = super::push::load_peak(pushed.layout.bytes(), 0, 0, headroom)?
-            .checked_add(expected.heap_bytes()).and_then(|bytes| bytes.checked_add(lookup_bytes(&pushed.arena)))
-            .context("Qwen4 MoE Spark receiver peak overflow")?;
-        let available = super::push::admit(library, config.rank, admitted, pushed.layout.bytes(), headroom, peak)?;
+        let lookup = lookup_bytes(&pushed.arena);
+        let peak = push_peak(pushed.layout.bytes(), headroom, expected.heap_bytes(), lookup)?;
+        let live = super::push::live_load_peak(config.rank, peak, admitted.serve_peak_for(pushed.layout.bytes(), headroom)?,
+            config.device_budget, expected.heap_bytes())?;
+        let available = super::push::admit(library, config.rank, admitted, pushed.layout.bytes(), headroom, live)?;
         tracing::info!(rank = config.rank, resident_bytes = pushed.layout.bytes(),
             ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES, headroom_bytes = headroom, load_peak_bytes = peak,
-            available_bytes = available, "Qwen4 MoE Spark push admitted");
+            coverage_bytes = expected.heap_bytes(), lookup_bytes = lookup, available_bytes = available, "Qwen4 MoE Spark push admitted");
         let offer = cuteafd_transport::worker_selection::push::Offer { rank: config.rank, host: host.into(),
             arena_bytes: pushed.layout.logical_bytes() as u64, placement: pushed.placement.clone() };
         Ok(((pushed, expected), offer))
@@ -730,6 +736,17 @@ fn reply_plane(request: &BackboneRequest<'_>, slot: CuteafdDeviceBuffer) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_budget_counts_coverage_once_and_keeps_lookup_in_live_peak() -> Result<()> {
+        use super::super::push::live_load_peak;
+        let peak = push_peak(1000, 400, 50, 200)?;
+        assert_eq!(peak, super::super::push::load_peak(1000, 0, 0, 400)? + 250);
+        assert!(live_load_peak(0, peak, 1400, peak - 1, 50).is_err());
+        assert_eq!(live_load_peak(0, peak, 1400, peak, 50)?, peak - 50);
+        assert!(live_load_peak(0, peak, peak + 1, peak, 50).is_err());
+        Ok(())
+    }
 
     #[test]
     fn owner_workspace_charges_slot_planes_and_route_staging_once() -> Result<()> {

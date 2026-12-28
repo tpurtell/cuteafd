@@ -164,16 +164,18 @@ impl<'a> Fp8MoeTp2<'a> {
         layers:Vec<usize>,max_rows:usize,budgets:[usize;2],pushed:[Vec<Fp8Layer<'a>>;2],
         policy:Option<&cuteafd_loader_plan::plan::fp8_prefill::Policy>) -> Result<[Self;2]> {
         let (coordinator, plans) = Self::plan_pair(devices, tensors, directory, &layers, max_rows)?;
-        let residents = admit_pair([devices[0].id, devices[1].id], &coordinator, &layers, &plans, budgets)?;
         let _scope = cuteafd_ffi::memory_ledger::scope("experts/TP2 FP8 expert layer halves");
+        let (residents, [left_module, right_module]) = admit_pair_then_load_modules(
+            [devices[0].id, devices[1].id], &coordinator, &layers, &plans, budgets,
+            |rank, plan| policy.map(|policy| devices[rank].run(||
+                crate::shared::experts::fp8::Fp8Modules::load(&plan.directory, None, policy))).transpose(),
+        )?;
         let [left, right] = pushed;
-        let bind = |rank: usize, layers, weights| {
-            let modules = policy.map(|policy| devices[rank].run(||
-                crate::shared::experts::fp8::Fp8Modules::load(&plans[rank].directory, None, policy))).transpose()?;
+        let bind = |rank: usize, layers, weights, modules| {
             Self::bind_admitted_rank(devices[rank], &coordinator, &plans[rank], residents[rank], layers,
                 rank, max_rows, budgets[rank], Some(weights), modules)
         };
-        Ok([bind(0, layers.clone(), left)?, bind(1, layers, right)?])
+        Ok([bind(0, layers.clone(), left, left_module)?, bind(1, layers, right, right_module)?])
     }
 
     #[allow(clippy::too_many_arguments)]

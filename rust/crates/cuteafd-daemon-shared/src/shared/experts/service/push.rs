@@ -129,6 +129,12 @@ pub(super) fn load_peak(resident: usize, validation: usize, validation_budget: u
         .context("Spark push load peak overflow")
 }
 
+/// Coverage counts against the configured peak, but is already allocated when sampling UMA free bytes.
+pub(super) fn live_load_peak(rank: usize, peak: usize, serve: usize, budget: usize, coverage: usize) -> Result<usize> {
+    super::check_worker_peaks(rank, LoadPath::Push, peak, serve, budget)?;
+    peak.checked_sub(coverage).context("push coverage exceeds load peak")
+}
+
 /// Push-path worker admission, run while planning the offer so a refusal
 /// declines the group before any rank allocates. The serve peak is the
 /// mount path's serving owners over the arena this push lands.
