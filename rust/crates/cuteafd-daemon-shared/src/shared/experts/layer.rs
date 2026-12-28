@@ -539,6 +539,19 @@ pub struct ExpertWeights<'a> {
     raw_scales: RawScales<'a>,
 }
 
+impl ExpertWeights<'_> {
+    /// Expert pull (#1518): the layer's four planes with the bytes one expert takes in each,
+    /// and the number of experts. `None` unless the layer is four flat planes that hold
+    /// exactly the resident bytes, expert after expert.
+    pub fn export_planes(&self) -> Option<(usize, [(cuteafd_ffi::CuteafdDeviceBuffer, usize); 4])> {
+        let planes = self.buffers.each_ref().map(|plane| (plane.buffer, plane.buffer.bytes / self.experts.max(1)));
+        let flat = self.nvfp4.is_none() && self.experts > 0
+            && planes.iter().all(|(buffer, stride)| stride * self.experts == buffer.bytes)
+            && planes.iter().map(|(buffer, _)| buffer.bytes).sum::<usize>() == self.budget.resident_bytes;
+        flat.then_some((self.experts, planes))
+    }
+}
+
 /// A recorded load's raw scale images (one device allocation), freed once its
 /// Done finishes ran, or with the layer. Covariant (no lifetime in a cell).
 pub struct RawScales<'a> {

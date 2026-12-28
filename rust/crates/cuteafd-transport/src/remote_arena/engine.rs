@@ -3,6 +3,7 @@
 
 use crate::remote_arena::error::{BackendPostError, RemoteArenaError};
 use crate::remote_arena::lifecycle::NativeArenaContext;
+use crate::remote_arena::port_budget::PortBudget;
 use crate::remote_arena::window::{
     drain_marker_wr_id, pack_wr_id, CreditWindow, ErrorCqeOutcome, PostedWr, RetiredWr,
     TransferId, OP24_MAX,
@@ -332,6 +333,8 @@ pub struct RemoteArenaEngine<B: RemoteArenaBackend> {
     failed_transfers: HashSet<TransferId>,
     /// Optional per-`(device, port)` byte counter for shared-port foreign-traffic attribution.
     port_traffic: Option<Arc<crate::traffic::RemoteArenaPortCounter>>,
+    /// The port's read budget, if this engine was joined to one (`attach_port_budget`).
+    port_budget: Option<Arc<PortBudget>>,
 }
 
 impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
@@ -364,6 +367,7 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
             transfers: HashMap::new(),
             failed_transfers: HashSet::new(),
             port_traffic,
+            port_budget: None,
         })
     }
 
@@ -422,6 +426,38 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
 
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+
+    /// Replaces where this engine reports a failed QP set. For engines whose loss must not
+    /// end the server (the default sink records a process-terminal failure).
+    pub fn set_failure_sink(&mut self, sink: FailureSink) {
+        self.failure_sink = sink;
+    }
+
+    /// Joins this engine to its port's read budget (`PortBudget::for_port`). Callers take a
+    /// credit per read and pass it to `submit` as the transfer's hold, so it returns at the
+    /// completion or a proven drain; a drain that proves nothing closes the port.
+    /// Refused, with nothing changed, if the budget is for another RDMA device or port than
+    /// this engine's (`port_budget_fits`).
+    pub fn attach_port_budget(&mut self, budget: Arc<PortBudget>) -> Result<(), RemoteArenaError> {
+        self.port_budget_fits(&budget)?;
+        self.port_budget = Some(budget);
+        Ok(())
+    }
+
+    /// Whether `budget` may account for this engine: not if both know their RDMA device and
+    /// port and these differ. A budget made with `PortBudget::new` and a backend that does
+    /// not know its port are not checked.
+    pub fn port_budget_fits(&self, budget: &PortBudget) -> Result<(), RemoteArenaError> {
+        match (self.backend.rdma_port(), budget.port()) {
+            (Some(mine), Some(its)) if mine != its => Err(RemoteArenaError::InvalidArgument(format!(
+                "the port budget of {}:{} does not account for an engine on {}:{}", its.0, its.1, mine.0, mine.1))),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
+        self.port_budget.as_ref()
     }
 
     pub fn in_flight_wrs(&self) -> usize {
@@ -937,6 +973,11 @@ impl<B: RemoteArenaBackend> RemoteArenaEngine<B> {
         // every marker flushed, zero residual WRs, and QP set destroyed). Otherwise retain holds
         // via `mem::forget` rather than recycling buffers while the HCA may still DMA.
         let quiescent = drain_notes.is_empty();
+        if !quiescent {
+            if let Some(budget) = &self.port_budget {
+                budget.unproven();
+            }
+        }
         let full_reason = if quiescent {
             reason
         } else {
