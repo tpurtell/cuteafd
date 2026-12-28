@@ -27,7 +27,7 @@ use cuteafd_loader_ling33::families::ling33::{
     testing, Ling33Config,
 };
 use cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER;
-use cuteafd_loader_placement::{formats::fitq2::{DenseProjectionStaging, Fitq2SlotsRecord}, placement::AttentionPlacement, plan::checkpoint::CoreView,
+use cuteafd_loader_placement::{formats::fitq2::{DenseProjectionStaging, Fitq2SlotsRecord}, placement::AttentionPlacement, plan::{checkpoint::CoreView, fitq_prefill::Policy},
     serving_capacity::decode_graph_buckets::effective_zero_waste_row_buckets};
 use serde_json::{json, Value};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, sync::{atomic::{AtomicUsize, Ordering}, OnceLock}};
