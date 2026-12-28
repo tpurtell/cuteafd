@@ -14,6 +14,11 @@ use std::{
 
 type Shapes = BTreeSet<(usize, usize)>;
 
+fn read(path: &str) -> Result<serde_json::Value> {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    Ok(serde_json::from_slice(&std::fs::read(crates.join(path))?)?)
+}
+
 #[test]
 fn bf16_exports_cover_draft_bindings() -> Result<()> {
     let output = Command::new("python3")
@@ -52,10 +57,6 @@ print(json.dumps([a.draft_geometries(), tables]))
         }
     };
 
-    let read = |path: &str| -> Result<serde_json::Value> {
-        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        Ok(serde_json::from_slice(&std::fs::read(crates.join(path))?)?)
-    };
     let glm = GlmDflashConfig::from_value(&read("cuteafd-loader-glm54/tests/425aa615-glm53-dflash2-config.json")?)?;
     check("shared", "glm", glm.bf16_projection_shapes(Bf16Only));
     check("glm2", "glm-tp2", glm.for_tp(2)?.bf16_projection_shapes(Bf16Only));
@@ -152,6 +153,45 @@ print(json.dumps([a.draft_geometries(), tables]))
             };
             check("shared", &name, shapes);
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn glm_drafter_package_geometry() -> Result<()> {
+    use super::{flash_bf16_projection_shapes, validate_projection_programs, GlmDraftCapacity, TAP_ROWS};
+    use serde_json::json;
+
+    let glm53 = GlmDflashConfig::from_value(&read("cuteafd-loader-glm54/tests/425aa615-glm53-dflash2-config.json")?)?;
+    let glm54 = GlmDflashConfig::from_value(&read("cuteafd-loader-glm54/tests/428b7939-dflash2-config.json")?)?;
+    let flash = read("cuteafd-loader/src/formats/block_dspark/fixtures/redhat-glmf-dspark-config.json")?;
+    let fp8 = GlmDraftRepresentation::from_fp8_option(None);
+    let capacity = GlmDraftCapacity::new(20, 8, 8)?;
+    for (shapes, default_shapes, missing) in [
+        (glm53.for_tp(2)?.bf16_projection_shapes(Bf16Only), glm53.for_tp(2)?.bf16_projection_shapes(fp8), (6144, 5120)),
+        (glm54.bf16_projection_shapes(Bf16Only), glm54.bf16_projection_shapes(fp8), (6144, 7680)),
+        (flash_bf16_projection_shapes(&flash, Bf16Only, false)?, flash_bf16_projection_shapes(&flash, fp8, false)?, (24576, 4096)),
+    ] {
+        validate_projection_programs(&json!({"programs":[]}), &default_shapes, capacity, 64)?;
+        let entries = shapes.iter().copied().collect::<Shapes>().into_iter().map(|(k, n)| json!({
+            "name":format!("draft_bf16_k{k}_n{n}"), "capacity_rows":TAP_ROWS,
+            "pointers":[{"name":"x"},{"name":"w"},{"name":"out"}], "scalars":[{"type":"int32"}],
+            "scratch_bytes_at_capacity":{}, "geometry":{"width":k,"outputs":n,"output_dtype":"torch.bfloat16",
+                "reduction":"ordered_k16","tiles_by_rows":[[16,1,4,16,64,6]]}
+        })).collect::<Vec<_>>();
+        let mut manifest = json!({"programs":entries});
+        validate_projection_programs(&manifest, &shapes, capacity, 64)?;
+        let name = format!("draft_bf16_k{}_n{}", missing.0, missing.1);
+        let check = |manifest: &serde_json::Value| {
+            let error = validate_projection_programs(manifest, &shapes, capacity, 64).unwrap_err();
+            assert!(error.to_string().contains(&name), "{error:#}");
+        };
+        let entries = manifest["programs"].as_array_mut().unwrap();
+        let index = entries.iter().position(|p| p["name"] == name).unwrap();
+        entries[index]["capacity_rows"] = json!(TAP_ROWS - 1);
+        check(&manifest);
+        manifest["programs"].as_array_mut().unwrap().remove(index);
+        check(&manifest);
     }
     Ok(())
 }

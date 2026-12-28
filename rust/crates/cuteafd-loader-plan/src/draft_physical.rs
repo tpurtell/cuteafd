@@ -90,6 +90,28 @@ pub struct GlmDflashConfig {
     pub causal: bool,
 }
 
+/// Validate the BF16 programs bound by a GLM drafter at its largest launch.
+pub fn validate_projection_programs(manifest: &serde_json::Value, shapes: &[(usize, usize)],
+    capacity: GlmDraftCapacity, decode_rows: usize) -> Result<()> {
+    let rows = TAP_ROWS.max(capacity.block_rows).max(decode_rows);
+    for &(k, n) in shapes {
+        cuteafd_ffi::draft_projection::validate_package_geometry(manifest, k, n, rows)
+            .with_context(|| format!("drafter requires draft_bf16_k{k}_n{n} for {rows} rows"))?;
+    }
+    Ok(())
+}
+
+/// Flash uses a whole block dSpark or a whole/head-split GQA DFlash2.
+pub fn flash_bf16_projection_shapes(config: &serde_json::Value, representation: GlmDraftRepresentation,
+    tp2: bool) -> Result<Vec<(usize, usize)>> {
+    if crate::draft_representation::is_dspark(config) {
+        let cfg = crate::formats::block_dspark::BlockDsparkConfig::from_json(config)?;
+        Ok(cfg.linked_projections(representation.into()).into_iter().map(|(_, k, n)| (k, n)).collect())
+    } else {
+        Ok(GlmDflashConfig::from_value(config)?.for_tp(if tp2 { 2 } else { 1 })?.bf16_projection_shapes(representation))
+    }
+}
+
 impl GlmDflashConfig {
     /// GQA heads, retained KV and MLP neurons are independent rank-local owners.
     pub fn for_tp(&self, ranks: usize) -> Result<Self> {

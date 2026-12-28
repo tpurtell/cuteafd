@@ -24,6 +24,14 @@ fn refusal(report: &PlanReport) -> String {
 }
 
 #[test]
+fn glm_drafter_package_geometry() {
+    // This fixture exports the target core only. Its two-card plan keeps the drafter whole.
+    assert!(plan(2, 2, |_| {}).solver_placement.is_some());
+    let error = refusal(&plan(2, 2, |options| options.layout.as_mut().unwrap().glm5_draft_bf16 = true));
+    assert!(error.contains("drafter requires draft_bf16_"), "{error}");
+}
+
+#[test]
 fn a_plan_reports_every_device_and_the_host() {
     // One card and two Sparks take the package with 3-bit experts, at the default settings.
     for (code, gpus, sparks) in [("fq4", 1, 4), ("fq4", 2, 2), ("fq3", 1, 2)] {

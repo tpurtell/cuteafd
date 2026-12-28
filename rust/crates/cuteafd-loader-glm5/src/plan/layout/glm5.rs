@@ -487,7 +487,7 @@ fn figure_recommendation(admitted: &crate::placement::families::glm5::admission:
 
 fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &GlmDsaConfig,
     context: u64, attention: cuteafd_loader_placement::placement::AttentionPlacement, gpus: usize, maximum_pages: u64,
-    decode_rows: u64, storage: LocalStorage)
+    decode_rows: u64, storage: LocalStorage, manifest: Option<&serde_json::Value>)
     -> anyhow::Result<(crate::placement::families::glm5::admission::DraftFacts,
         Vec<cuteafd_loader_placement::placement::planner::Component>, u64)> {
     use cuteafd_loader_placement::placement::planner::*;
@@ -528,6 +528,11 @@ fn production_serving(options: &LayoutOptions, checkpoint: &Checkpoint, cfg: &Gl
         let representation = if options.glm5_draft_bf16 { GlmDraftRepresentation::Bf16Only }
             else { GlmDraftRepresentation::Fp8Only };
         let capacity = GlmDraftCapacity::new(slots, sequences, draft.block)?;
+        if let Some(manifest) = manifest {
+            let local = draft.for_tp(if options.tp2_dflash { 2 } else { 1 })?;
+            cuteafd_loader_plan::draft_physical::validate_projection_programs(manifest,
+                &local.bf16_projection_shapes(representation), capacity, usize::try_from(decode_rows)?)?;
+        }
         if options.tp2_dflash {
             anyhow::ensure!(gpus == 2 && options.drafter_bytes == 0,
                 "TP2 DFlash requires two coordinator GPUs and checkpoint-derived physical owners");
@@ -656,7 +661,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     let target = TargetFacts::checkpoint(checkpoint, cfg.layers, gpus, owners.as_deref(), true, &embeddings, core, physical.storage)?;
     let source = local.as_ref().map(|local| LocalPhysicalSource::read(&cfg, &catalog, local, &physical)).transpose()?;
     let (draft, additional, prefix_quota) = production_serving(options, checkpoint, &cfg,
-        context, attention, gpus, maximum_pages, decode_rows, physical.storage)?;
+        context, attention, gpus, maximum_pages, decode_rows, physical.storage, manifest)?;
     use cuteafd_loader_plan::{plan::encoder::EncoderRequest, plan::encoder::EncoderHardware, plan::encoder::EncoderGpuBudget, plan::encoder::EncoderSparkBudget, plan::encoder::EncoderKind};
     let towers = towers(report, checkpoint);
     let (weights, encoder_scratch) = match towers.vision {
@@ -1048,7 +1053,7 @@ mod tests {
         let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap();
         off.host_memory = Some(crate::plan::testing::SimulatedHost::raptor().host_ram);
         let mark_owner = |options: &LayoutOptions, attention, gpus| {
-            let (draft, _, _) = production_serving(options, &checkpoint, &cfg, 1 << 20, attention, gpus, 32768, 64, LocalStorage::Mount).unwrap();
+            let (draft, _, _) = production_serving(options, &checkpoint, &cfg, 1 << 20, attention, gpus, 32768, 64, LocalStorage::Mount, None).unwrap();
             draft.owners().iter().filter(|owner| owner.id == "glm.draft.window_marks")
                 .map(|owner| owner.bytes).sum::<u64>()
         };
@@ -1089,7 +1094,7 @@ mod tests {
         let marks = |record| {
             let cfg = GlmDsaConfig::from_hf(&checkpoint.config).unwrap().with_kv_cache(record);
             let (_, owners, _) = production_serving(&options, &checkpoint, &cfg, 1 << 20,
-                cuteafd_loader_placement::placement::AttentionPlacement::Heads, 1, 32768, 64, LocalStorage::Mount).unwrap();
+                cuteafd_loader_placement::placement::AttentionPlacement::Heads, 1, 32768, 64, LocalStorage::Mount, None).unwrap();
             owners.iter().filter_map(|owner| match &owner.kind {
                 cuteafd_loader_placement::placement::planner::ComponentKind::Allocation { template, .. }
                     if template.id == "glm.prefix.bms_marks" => Some(template.bytes),

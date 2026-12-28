@@ -322,6 +322,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let (config, capacity, _) = draft_config.as_ref().context("resolved Flash drafter config")?;
             let (slots, batch) = (capacity.context_slots, capacity.max_batch_sequences);
             draft_rows = Some(capacity.block_rows);
+            if let Some(manifest) = manifest {
+                use cuteafd_loader_plan::draft_physical::{flash_bf16_projection_shapes, validate_projection_programs};
+                let shapes = flash_bf16_projection_shapes(config, options.glmf_draft_representation, options.tp2_dflash)?;
+                validate_projection_programs(manifest, &shapes, *capacity, usize::try_from(decode_rows)?)?;
+            }
             if options.tp2_dflash {
                 let (_, _, path) = draft_config.as_ref().context("TP2 drafter snapshot")?;
                 draft_tp2 = glmf::drafter_tp2_inventory(path, *capacity, &draft_sms,
