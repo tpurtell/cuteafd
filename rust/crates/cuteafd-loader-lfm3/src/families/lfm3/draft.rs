@@ -171,6 +171,27 @@ mod tests {
         Ok(())
     }
 
+    /// A BF16 start binds one program per matrix shape and stops at the first that the export lacks.
+    #[test]
+    fn the_exporter_makes_every_bf16_program_the_drafter_binds() -> Result<()> {
+        let (target, raw) = target();
+        let dir = snapshot(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        let drafter = Drafter::open(&target, &raw, &request(dir.path(), 1, Some(false)))?;
+        let output = std::process::Command::new("python3")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../python/tools/aot"))
+            .args(["-B", "-c", "import ast, json\n\
+                tree = ast.parse(open('lfm3_programs.py').read())\n\
+                tree.body = [node for node in tree.body if getattr(node, 'name', '') == 'draft_bf16_shapes']\n\
+                exec(compile(tree, 'lfm3_programs.py', 'exec'))\n\
+                print(json.dumps(draft_bf16_shapes()))"])
+            .output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let exported: std::collections::BTreeSet<(usize, usize)> = serde_json::from_slice(&output.stdout)?;
+        let bound = drafter.config.bf16_projection_shapes(drafter.representation).into_iter().collect();
+        assert_eq!(exported, bound);
+        Ok(())
+    }
+
     #[test]
     fn two_cards_and_foreign_drafters_are_refused_by_reason() {
         let (target, raw) = target();

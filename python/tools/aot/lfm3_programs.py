@@ -130,7 +130,7 @@ def programs(decode_rows, prefill_rows):
 
 def draft_bf16_shapes():
     """The BF16 matrices of LiquidAI/LFM3-1.7B-DFlash2 as (inputs, outputs): five taps of 2,048 into 2,048, 16 query
-    and 4 KV heads of 128, an MLP of 6,144."""
-    hidden, heads, kv_heads, head_dim, mlp, taps = 2048, 16, 4, 128, 6144, 5
+    and 4 KV heads of 128, an MLP of 6,144, convolution kernels for groups of 16, and a selector of rank 256."""
+    hidden, heads, kv_heads, head_dim, mlp, taps, group, rank = 2048, 16, 4, 128, 6144, 5, 16, 256
     return ((hidden * taps, hidden), (hidden, (heads + 2 * kv_heads) * head_dim), (hidden, 2 * kv_heads * head_dim),
-            (heads * head_dim, hidden), (hidden, 2 * mlp), (mlp, hidden))
+            (heads * head_dim, hidden), (hidden, 2 * mlp), (mlp, hidden), (hidden, 4 * hidden // group), (hidden, rank))

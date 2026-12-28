@@ -4307,8 +4307,8 @@ def build_worklist(args, props):
         work.append(("draft_bf16", "k30720_n6144", "bf16_projection", {"max_rows": 2048},
                      lambda: compile_draft_bf16_projection(30720, 6144)))
     if "lfm3" in geometries:
-        # The LFM3 drafter's BF16 matrices that this export has no program for yet: all six when LFM3 is exported
-        # without a family of the shared list, two beside one.
+        # The LFM3 drafter's BF16 matrices that this export has no program for yet: all eight when LFM3 is exported
+        # without a family of the shared list, three beside one.
         import lfm3_programs
         existing = {suffix for family, suffix, *_ in work if family == "draft_bf16"}
         work += [("draft_bf16", f"k{k}_n{n}", "bf16_projection", {"max_rows": 4096},

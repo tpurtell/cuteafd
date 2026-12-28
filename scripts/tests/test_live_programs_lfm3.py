@@ -2,6 +2,7 @@
 listed from the real LFM3 coordinator worklist without SparkInfer or a GPU."""
 from __future__ import annotations
 
+import importlib.util
 import json
 from pathlib import Path
 import sys
@@ -225,6 +226,32 @@ endif()
 
 
 def test_lfm3_drafter_matrices_are_those_of_its_checkpoint(lfm3):
+    # The loader's own list is compared with this one in cuteafd-loader-lfm3 (draft.rs).
     lfm3_programs, _ = lfm3
     assert lfm3_programs.draft_bf16_shapes() == (
-        (10240, 2048), (2048, 3072), (2048, 1024), (2048, 2048), (2048, 12288), (6144, 2048))
+        (10240, 2048), (2048, 3072), (2048, 1024), (2048, 2048), (2048, 12288), (6144, 2048), (2048, 512), (2048, 256))
+
+
+def test_every_lfm3_export_has_the_drafters_bf16_matrices(lfm3, monkeypatch):
+    """What a start with SPECULATOR_FP8=off binds, in an export of LFM3 alone."""
+    lfm3_programs, _ = lfm3
+    torch = ModuleType("torch")
+    torch.bfloat16, torch.float32, torch.uint32, torch.uint8 = "bf16", "f32", "u32", "u8"
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    package = sys.modules["b12x.integration.cuteafd"]
+    for name in ("FLASH", "GLM53", "GLM53_FLASH", "MIMO_V2_FLASH", "MIMO_V26_FLASH", "MIMO_V26_PRO", "PRO", "QWEN35_9B",
+                 "QWEN38_27B", "QWEN38_FLASH_NEXT"):
+        monkeypatch.setattr(package, name, SimpleNamespace(name=name.lower()), raising=False)
+    spec = importlib.util.spec_from_file_location("export_b12x_dsv4_aot_lfm3", AOT / "export_b12x_dsv4_aot.py")
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+    wanted = {f"k{k}_n{n}" for k, n in lfm3_programs.draft_bf16_shapes()}
+    args = exporter.parse_args(["--output-dir", "/nonexistent", "--geometry", "lfm3", "--decode-rows", "64",
+                                "--prefill-rows", "4096"])
+    _, work = exporter.build_worklist(args, SimpleNamespace(major=12, minor=0, multi_processor_count=188))
+    rows = [(suffix, params["max_rows"]) for family, suffix, _, params, _ in work if family == "draft_bf16"]
+    # The drafter reads 2,048 context rows at a time.
+    assert sorted(rows) == sorted((suffix, 4096) for suffix in wanted)
+    # Beside a family that brings the shared list, the same line adds only what that list lacks.
+    shared = {suffix for _, suffix, *_ in exporter.shared_draft_bf16_work()}
+    assert wanted - shared == {"k10240_n2048", "k2048_n1024", "k2048_n3072"}
