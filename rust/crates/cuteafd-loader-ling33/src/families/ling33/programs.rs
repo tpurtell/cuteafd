@@ -12,35 +12,11 @@ use cuteafd_core::{coordinator_programs::select_card_plans, MlaKvLayout};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Live-row twin suffix for decode/verify programs bound inside CUDA graph buckets.
-pub const LIVE: &str = "_live";
+pub(super) use cuteafd_loader_placement::plan::fitq_programs::lists;
+pub use cuteafd_loader_placement::plan::fitq_programs::{Purpose, Twins, LIVE};
 
 /// Row capacity of every Ling-3.3-flash prefill program.
 pub const PREFILL_CAPACITY: usize = 4096;
-
-/// What a launch is opened for. Only a plan may synthesize [`LIVE`] twins when a planning manifest
-/// omits them; a server always requires every live twin explicitly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Purpose {
-    Plan,
-    Serve,
-}
-
-/// Where the [`LIVE`] programs of a launch come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Twins {
-    /// Every required live twin must be present in `PROGRAMS.json`.
-    Listed,
-    /// Planning fallback when the manifest lists no live twins at all: each live twin mirrors its plain twin.
-    Planned,
-}
-
-/// Whether `manifest` contains any program whose name matches `select`.
-pub(super) fn lists(manifest: &Value, select: impl Fn(&str) -> bool) -> bool {
-    manifest["programs"]
-        .as_array()
-        .is_some_and(|all| all.iter().any(|p| p["name"].as_str().is_some_and(&select)))
-}
 
 /// Canonical T2 `mla_kv_cache_tag` for an [`MlaKvLayout`] (`b12x/attention/_shared/kv_int_quant.py:461`).
 pub const fn kv_cache_tag(kv: MlaKvLayout) -> &'static str {

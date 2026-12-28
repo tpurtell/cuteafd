@@ -14,7 +14,7 @@
 use super::{
     cache::{mla_owner, MlaOwners},
     catalog::{self, core_split, scale_name, Catalog, Format, Operand, Role, Stored, Tensor, FP8_BLOCK},
-    programs::{lists, Twins},
+    programs::Twins,
     step::StepShape,
     Ling33Attention,
 };
@@ -31,13 +31,10 @@ use cuteafd_ffi::native_attention::{
     validate_static_prefill_package_geometry as validate_fp8_prefill,
 };
 use cuteafd_ffi::live_program_name;
-use cuteafd_loader_io::formats::{
-    dense_trellis::TrellisSide,
-    exl3_storage::{core_width, Exl3Codebook},
-};
+use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_placement::formats::fitq2::{
-    dense_codes_hint, exact_batch_peak_transient_bytes, DenseProjectionStaging, ExactTensorStaging,
-    EXACT_STREAM_CHUNK_BYTES,
+    dense_codes_hint, exact_batch_peak_transient_bytes, DenseProgramKey, DenseProjectionStaging,
+    ExactTensorStaging, EXACT_STREAM_CHUNK_BYTES,
 };
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
 use cuteafd_loader_placement::placement::AttentionPlacement;
@@ -185,7 +182,7 @@ impl Fp8Matrix {
         let ([n, k], output) = (self.shape(), self.output());
         let (prefill, wide) = validate_fp8_prefill(programs, k, n, shape.most_rows(), output)?;
         let (decode, narrow) = validate_fp8_decode(programs, k, n, shape.decode_rows, output)?;
-        Ok((vec![prefill, live_twin(programs, &decode, twins)?, decode], wide.max(narrow)))
+        Ok((vec![prefill, twins.live_twin(programs, &decode)?, decode], wide.max(narrow)))
     }
 }
 
@@ -300,21 +297,6 @@ fn dense_tensors(catalog: &Catalog) -> impl Iterator<Item = (&String, &Tensor)> 
         .filter(|(_, tensor)| !matches!(tensor.role, Role::Expert { .. } | Role::Vision))
 }
 
-/// Program lookup key: `(K, N, sharded_side, core_width, codebook_native_name)`.
-type Key = (usize, usize, usize, usize, &'static str);
-
-fn key(staging: &DenseProjectionStaging) -> Key {
-    let (marker, [n, k]) = (staging.marker as usize, staging.local_shape);
-    let side = if staging.side == TrellisSide::Input { 2 } else { 1 };
-    (k, n, side, core_width(marker), Exl3Codebook::FitqF32.native_name(marker))
-}
-
-fn live_twin(programs: &Value, name: &str, twins: Twins) -> Result<String> {
-    let live = live_program_name(name);
-    ensure!(twins == Twins::Planned || lists(programs, |n| n == live), "no program {live}");
-    Ok(live)
-}
-
 #[derive(Debug, Clone)]
 enum LayerResolveErr {
     NoInt8(String),
@@ -325,7 +307,7 @@ enum LayerResolveErr {
 /// `65..=128` rows run as two 64-row striped INT8 decode launches; NEVER requires `m128` INT8 decode).
 fn layer_programs(
     programs: &Value,
-    key: Key,
+    key: DenseProgramKey,
     shape: &StepShape,
     precision: DensePrecision,
     twins: Twins,
@@ -396,7 +378,7 @@ fn layer_programs(
         }
     };
     if let Some(decode) = &decode {
-        names.push(live_twin(programs, &names[2], twins).map_err(|e| LayerResolveErr::NoInt8(format!("{e:#}")))?);
+        names.push(twins.live_twin(programs, &names[2]).map_err(|e| LayerResolveErr::NoInt8(format!("{e:#}")))?);
         let live_names = match twins {
             Twins::Listed => validate_package_a8_decode_live_striped(
                 programs,
@@ -442,7 +424,7 @@ fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<A8StackKey, Vec
             {
                 continue;
             }
-            let (k, n, _, width, book) = key(first);
+            let (k, n, _, width, book) = first.program_key();
             let stack = A8StackKey::new(k, vec![n, n], width, book)
                 .with_context(|| format!("{stem}: invalid {left}+{right} stack"))?;
             out.entry(stack).or_default().push(stem);
@@ -467,14 +449,14 @@ fn resolve_card_staging_into(
     shape: &StepShape,
     precision: DensePrecision,
     twins: Twins,
-    found: &mut BTreeMap<Key, std::result::Result<ProjectionScratchLayout, LayerResolveErr>>,
+    found: &mut BTreeMap<DenseProgramKey, std::result::Result<ProjectionScratchLayout, LayerResolveErr>>,
     bound: &mut BTreeSet<String>,
     refused_fatal: &mut BTreeMap<String, String>,
     refused_no_int8: &mut BTreeMap<String, String>,
 ) -> Result<CardStagingResolved> {
     let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
     for matrix in staging {
-        let key = key(matrix);
+        let key = matrix.program_key();
         if is_head(&matrix.stem) {
             let rows = shape.logit_rows();
             match validate_package_geometry_bits(
@@ -680,7 +662,7 @@ impl DenseCore {
             validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         }
         let mut out = Self { cards: Vec::new(), programs: BTreeSet::new() };
-        let mut found = BTreeMap::<Key, std::result::Result<ProjectionScratchLayout, LayerResolveErr>>::new();
+        let mut found = BTreeMap::<DenseProgramKey, std::result::Result<ProjectionScratchLayout, LayerResolveErr>>::new();
         let mut refused_fatal = BTreeMap::<String, String>::new();
         let mut refused_no_int8 = BTreeMap::<String, String>::new();
 
@@ -729,7 +711,7 @@ impl DenseCore {
                 shape.most_rows(),
             )
             .map_err(anyhow::Error::from)
-            .and_then(|program| Ok([live_twin(programs, &program, twins)?, program]))
+            .and_then(|program| Ok([twins.live_twin(programs, &program)?, program]))
             {
                 Ok(programs) => bound.extend(programs),
                 Err(error) => {

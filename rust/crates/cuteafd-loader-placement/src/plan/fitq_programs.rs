@@ -1,7 +1,38 @@
-//! Coverage of the INT8 programs required by one launch. Count only unlisted
+//! FITQ launch program selection and INT8 coverage. Count only unlisted
 //! programs as missing. Malformed listings and unreadable files stay errors.
 use super::{fitq_decode, fitq_prefill};
 use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+
+/// Live-row programs read the number of active rows from the device.
+pub const LIVE: &str = "_live";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Plan,
+    Serve,
+}
+
+/// Only planning manifests may omit the entire set of live twins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Twins {
+    Listed,
+    Planned,
+}
+
+pub fn lists(manifest: &Value, select: impl Fn(&str) -> bool) -> bool {
+    manifest["programs"]
+        .as_array()
+        .is_some_and(|all| all.iter().any(|p| p["name"].as_str().is_some_and(&select)))
+}
+
+impl Twins {
+    pub fn live_twin(self, programs: &Value, name: &str) -> Result<String> {
+        let live = cuteafd_ffi::live_program_name(name);
+        anyhow::ensure!(self == Self::Planned || lists(programs, |n| n == live), "no program {live}");
+        Ok(live)
+    }
+}
 
 #[derive(Default)]
 pub struct Int8Programs {
