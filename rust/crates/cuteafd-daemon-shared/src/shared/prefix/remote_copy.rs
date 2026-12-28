@@ -673,6 +673,11 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
         self.port_budget.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_owner_landing_verified_for_test(&mut self, verified: bool) {
+        self.owner_landing_verified = verified;
+    }
+
     pub fn is_terminal(&self) -> bool {
         !matches!(self.terminal, TerminalState::Active)
     }
