@@ -39,7 +39,22 @@ pub const OWNER_LANE_META: &str = "experts/lane-meta";
 pub const OWNER_SPLIT_WORK: &str = "experts/split-work";
 pub const OWNER_EXEC_WORKSPACE: &str = "experts/exec-workspace";
 pub const OWNER_LANE_META_STAGE: &str = "experts/lane-meta-stage";
+pub const OWNER_PULL_AREA: &str = "experts/pull-area";
+pub const OWNER_PULL_WORDS: &str = "experts/pull-words";
 pub const OWNER_SPARK_RESIDENT: &str = "experts/resident";
+
+/// Default per-pool staging slack slots reserved for lossless online step-boundary swaps (`#1520` §2.3).
+pub const DEFAULT_ONLINE_K_STAGE: usize = 2;
+/// Default concurrent `#1518` pull staging slots in the card's registered `experts/pull-area`.
+pub const DEFAULT_PULL_STAGING_SLOTS: usize = 4;
+/// Spark-side `#1518` expert export ring arena size (`pull_ring::ARENA` = 8 MiB).
+pub const EXPERT_EXPORT_RING_ARENA_BYTES: u64 = 8 << 20;
+/// Registered host status words per Spark rank (`pull_link::RANK_WORDS = HEAD_WORDS + 3 = 79`).
+pub const PULL_STATUS_RANK_WORDS: usize = 79;
+/// Alignment granularity (bytes) for each staging slot inside `experts/pull-area`.
+pub const PULL_STAGING_SLOT_ALIGN_BYTES: u64 = 4096;
+/// Non-blocking step-event and host metadata staging ring depth for online step-boundary swaps.
+pub const ONLINE_STEP_EVENT_RING: usize = 8;
 
 /// High-priority tier (looped layers on GLM-5.4, encoder layers on DeepSeek V4.1).
 pub const PRIORITY_TIER_HIGH: u8 = 0;
@@ -71,14 +86,6 @@ impl ExpertSwapBoundary {
 
     pub const fn is_online(self) -> bool {
         matches!(self, Self::On)
-    }
-
-    /// Reject `on` cleanly until Step 3 online swapping lands; `off` and `static` pass.
-    pub fn validate_step2(self) -> Result<Self, ExpertCacheError> {
-        match self {
-            Self::Off | Self::Static => Ok(self),
-            Self::On => Err(ExpertCacheError::OnlineModeNotEnabled),
-        }
     }
 }
 
@@ -115,8 +122,6 @@ pub enum ExpertCacheError {
     Overflow(&'static str),
     #[error("invalid expert cache specification: {0}")]
     Invalid(String),
-    #[error("EXPERT_SWAP_BOUNDARY=on: online swapping is not yet enabled (Step 2b supports off or static)")]
-    OnlineModeNotEnabled,
 }
 
 /// Planar projection kind within a routed expert (`#1520` §2.2).
@@ -306,6 +311,57 @@ pub fn align_up_u64(value: u64, align: u64) -> Option<u64> {
     } else {
         value.checked_add(align - rem)
     }
+}
+
+/// Checked logical byte size for the card's `#1518` expert pull staging area (`experts/pull-area`):
+/// `slots` non-overlapping slots, each 4 KiB-aligned to cover `max_expert_pull_bytes`.
+pub fn online_pull_area_logical_bytes(
+    max_expert_pull_bytes: u64,
+    slots: usize,
+) -> Result<(u64, u64), ExpertCacheError> {
+    if max_expert_pull_bytes == 0 || slots == 0 {
+        return Err(ExpertCacheError::Invalid(
+            "online pull area requires nonzero max_expert_pull_bytes and slots".into(),
+        ));
+    }
+    let slot_stride = align_up_u64(max_expert_pull_bytes, PULL_STAGING_SLOT_ALIGN_BYTES)
+        .ok_or(ExpertCacheError::Overflow("online pull slot stride"))?;
+    let total = slot_stride
+        .checked_mul(slots as u64)
+        .ok_or(ExpertCacheError::Overflow("online pull area logical bytes"))?;
+    Ok((slot_stride, total))
+}
+
+/// Raw physical `cudaMalloc` byte size for `experts/pull-area` matching
+/// `Allocation::dmabuf_exportable` (`align_up(logical_bytes, page_bytes) + page_bytes`).
+pub fn online_pull_area_raw_bytes(
+    logical_bytes: u64,
+    page_bytes: u64,
+) -> Result<u64, ExpertCacheError> {
+    if logical_bytes == 0 || page_bytes == 0 || !page_bytes.is_power_of_two() {
+        return Err(ExpertCacheError::Invalid(format!(
+            "invalid online pull area dma-buf parameters (logical={logical_bytes}, page={page_bytes})"
+        )));
+    }
+    let aligned = align_up_u64(logical_bytes, page_bytes)
+        .ok_or(ExpertCacheError::Overflow("online pull area aligned bytes"))?;
+    aligned
+        .checked_add(page_bytes)
+        .ok_or(ExpertCacheError::Overflow("online pull area raw dma-buf bytes"))
+}
+
+/// Exact pinned host bytes for the `#1518` pull status-word ring (`pull_attach.rs`).
+pub fn online_pull_words_bytes(spark_ranks: usize) -> Result<u64, ExpertCacheError> {
+    if spark_ranks == 0 {
+        return Err(ExpertCacheError::Invalid(
+            "online pull status words require spark_ranks > 0".into(),
+        ));
+    }
+    let raw = (spark_ranks as u64)
+        .checked_mul(PULL_STATUS_RANK_WORDS as u64)
+        .and_then(|v| v.checked_mul(8))
+        .ok_or(ExpertCacheError::Overflow("online pull status words"))?;
+    align_up_u64(raw, 4096).ok_or(ExpertCacheError::Overflow("online pull status words alignment"))
 }
 
 /// Planned residency outcome for one routed layer.
@@ -535,11 +591,10 @@ fn checked_card_total(
 ///
 /// Pure checked-`u64` arithmetic:
 /// - `Off`: returns whole-pinned `P` intact with zero `S` usage (100% bit-identical v10).
-/// - `Static`: keeps whole-pinned `P` immutable, fills remaining remote layers `L - P` in
+/// - `Static` / `On`: keeps whole-pinned `P` immutable, fills remaining remote layers `L - P` in
 ///   `(priority_tier, layer_id)` ascending order under `budget.cache_bytes` and
 ///   `per_layer_local_cap <= 511`, marks `skip_spark_wave = (resident_count == E)` in both
 ///   `P` and `S`, and charges `exec_workspace_bytes` when `P == 0 && S > 0`.
-/// - `On`: rejected fail-closed in Step 2 (waits for Step 1 replay gate).
 pub fn plan_deterministic_startup_fill(
     layers: &[StartupLayerSpec],
     budget: &StartupFillBudget,
@@ -558,10 +613,6 @@ pub fn plan_deterministic_startup_fill(
             )));
         }
         validate_layer_spec(layer)?;
-    }
-
-    if budget.boundary == ExpertSwapBoundary::On {
-        return Err(ExpertCacheError::OnlineModeNotEnabled);
     }
 
     let pinned_layer_count = layers.iter().filter(|l| l.pinned_whole).count();
@@ -833,7 +884,7 @@ pub fn plan_deterministic_startup_fill(
     ledger.verify_reconciled()?;
 
     Ok(StartupFillPlan {
-        boundary: ExpertSwapBoundary::Static,
+        boundary: budget.boundary,
         pinned_layer_count,
         cached_remote_layer_count,
         cached_expert_count,
@@ -844,8 +895,8 @@ pub fn plan_deterministic_startup_fill(
     })
 }
 
-/// Balanced deterministic static startup fill across all `L - P` Spark-backed remote layers
-/// (`#1520` Step 2b): fills remote layers round-robin in `(priority_tier, layer_id)` order so
+/// Balanced deterministic startup fill across all `L - P` Spark-backed remote layers
+/// (`#1520` Step 2b & Step 3): fills remote layers round-robin in `(priority_tier, layer_id)` order so
 /// every remote layer gets an even share of the card budget `S` (matching Gate-0 / `static_even`
 /// parallel RTX+Spark overlap across all remote layers).
 ///
@@ -875,9 +926,6 @@ pub fn plan_balanced_static_startup_fill(
         validate_layer_spec(layer)?;
     }
 
-    if budget.boundary == ExpertSwapBoundary::On {
-        return Err(ExpertCacheError::OnlineModeNotEnabled);
-    }
     if budget.boundary == ExpertSwapBoundary::Off {
         return plan_deterministic_startup_fill(layers, budget);
     }
@@ -1166,7 +1214,7 @@ pub fn plan_balanced_static_startup_fill(
     ledger.verify_reconciled()?;
 
     Ok(StartupFillPlan {
-        boundary: ExpertSwapBoundary::Static,
+        boundary: budget.boundary,
         pinned_layer_count,
         cached_remote_layer_count,
         cached_expert_count,
@@ -1234,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn off_mode_is_bit_identical_to_v10_and_on_mode_fails_closed_in_step2() {
+    fn off_mode_is_bit_identical_to_v10_and_on_mode_plans_startup_fill() {
         let layers = vec![
             uniform_layer(3, PRIORITY_TIER_STANDARD, true, 4, 4, 4, 1024, 512),
             uniform_layer(4, PRIORITY_TIER_STANDARD, false, 4, 4, 4, 1024, 512),
@@ -1263,10 +1311,18 @@ mod tests {
         assert_eq!(off.layer(4).unwrap().resident_count, 0);
 
         budget.boundary = ExpertSwapBoundary::On;
-        assert_eq!(
-            plan_deterministic_startup_fill(&layers, &budget).unwrap_err(),
-            ExpertCacheError::OnlineModeNotEnabled
-        );
+        let on = plan_deterministic_startup_fill(&layers, &budget).unwrap();
+        assert_eq!(on.boundary, ExpertSwapBoundary::On);
+        assert_eq!(on.cached_expert_count, 4);
+        assert_eq!(on.ledger.other_bytes, 0);
+
+        let (stride, logical) = online_pull_area_logical_bytes(10_000, DEFAULT_PULL_STAGING_SLOTS).unwrap();
+        assert_eq!(stride, 12_288);
+        assert_eq!(logical, 12_288 * DEFAULT_PULL_STAGING_SLOTS as u64);
+        assert_eq!(online_pull_area_raw_bytes(logical, 4096).unwrap(), logical + 4096);
+        assert_eq!(online_pull_words_bytes(2).unwrap(), 4096);
+        assert!(online_pull_area_logical_bytes(0, 4).is_err());
+        assert!(online_pull_words_bytes(0).is_err());
     }
 
     #[test]
@@ -1517,12 +1573,14 @@ mod tests {
         bad.insert(3, vec![0, 0, 2, 3, 4, 5, 6, 7]);
         assert!(plan_balanced_static_startup_fill(&layers, &budget, Some(&bad)).is_err());
 
-        // Step 2 rejects `On` cleanly.
-        assert_eq!(
-            ExpertSwapBoundary::On.validate_step2(),
-            Err(ExpertCacheError::OnlineModeNotEnabled)
-        );
-        assert_eq!(ExpertSwapBoundary::Off.validate_step2(), Ok(ExpertSwapBoundary::Off));
-        assert_eq!(ExpertSwapBoundary::Static.validate_step2(), Ok(ExpertSwapBoundary::Static));
+        // Online mode builds the same balanced startup fill with `boundary == On`.
+        let on_budget = StartupFillBudget {
+            boundary: ExpertSwapBoundary::On,
+            ..budget
+        };
+        let on_plan = plan_balanced_static_startup_fill(&layers, &on_budget, None).unwrap();
+        assert_eq!(on_plan.boundary, ExpertSwapBoundary::On);
+        assert_eq!(on_plan.cached_expert_count, blind.cached_expert_count);
+        assert_eq!(on_plan.ledger, blind.ledger);
     }
 }

@@ -1205,14 +1205,10 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
-    if let Err(error) = options.expert_swap_boundary.validate_step2() {
-        let reason = error.to_string();
-        report.refuse_placement(reason.clone(), "Set EXPERT_SWAP_BOUNDARY to off or static.");
-        return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
-    }
-    if options.expert_swap_boundary.is_static() && family != "glm5_flash" {
+    if options.expert_swap_boundary.is_enabled() && family != "glm5_flash" {
         let reason = format!(
-            "{family}: EXPERT_SWAP_BOUNDARY=static is currently supported only for GLM-5.3-Flash FITQ 2.0 single-GPU + Spark launches"
+            "{family}: EXPERT_SWAP_BOUNDARY={} is currently supported only for GLM-5.3-Flash FITQ 2.0 single-GPU + Spark launches",
+            options.expert_swap_boundary
         );
         report.refuse_placement(reason.clone(), "Set EXPERT_SWAP_BOUNDARY=off for this model family.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });

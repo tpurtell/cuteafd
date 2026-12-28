@@ -1286,6 +1286,17 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         // SAFETY: the trait contract retains inputs and our owned output.
         unsafe { self.submit(phase, layer, rows, input, routes, output, stream, abort) }
     }
+    fn fitq2_swap_target(
+        &self,
+        layer: usize,
+    ) -> Result<Option<crate::shared::experts::cache::Fitq2LayerDeviceTarget>> {
+        let index = super::resident_index(&self.layers, layer)?;
+        let weight = &self.weights[index];
+        if weight.fitq2_tile_order().is_none() {
+            return Ok(None);
+        }
+        crate::shared::experts::cache::Fitq2LayerDeviceTarget::from_rtx_weights(weight).map(Some)
+    }
 }
 
 impl Exl3Tp2<'_> {

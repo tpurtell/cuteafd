@@ -485,18 +485,19 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         if fitq.is_none() && !process.push_required {
             process.mount_load = Some(glmf::admission::mount_load(checkpoint, ranks)?);
         }
-        if inputs.expert_swap_boundary.is_static() {
+        if inputs.expert_swap_boundary.is_enabled() {
+            let mode = inputs.expert_swap_boundary;
             anyhow::ensure!(
                 fitq.is_some(),
-                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires a FITQ 2.0 checkpoint"
+                "GLM Flash EXPERT_SWAP_BOUNDARY={mode} requires a FITQ 2.0 checkpoint"
             );
             anyhow::ensure!(
                 ranks == 1,
-                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires 1 coordinator GPU (got {ranks})"
+                "GLM Flash EXPERT_SWAP_BOUNDARY={mode} requires 1 coordinator GPU (got {ranks})"
             );
             anyhow::ensure!(
                 spark_ranks > 0,
-                "GLM Flash EXPERT_SWAP_BOUNDARY=static requires Spark workers"
+                "GLM Flash EXPERT_SWAP_BOUNDARY={mode} requires Spark workers"
             );
         }
         let selected = if let Some((view, _)) = fitq {
@@ -505,8 +506,15 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             glmf::admission::prepare(&inputs, sms as usize, available.is_some(), process)?.admit()?
         };
         if let Some(cache) = &selected.static_expert_cache {
+            let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+                format!(
+                    ", pull_area_bytes={}, k_stage={}",
+                    o.pull_area_raw_bytes, o.k_stage
+                )
+            });
             notes.push(format!(
-                "EXPERT_SWAP_BOUNDARY=static: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}",
+                "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+                cache.plan.boundary,
                 selected.working.rtx_layers.len(),
                 cache.partial_layer_ids.len(),
                 cache.plan.cached_expert_count,

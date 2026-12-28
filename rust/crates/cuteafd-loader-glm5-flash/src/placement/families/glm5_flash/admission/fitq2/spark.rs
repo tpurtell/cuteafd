@@ -10,6 +10,9 @@ pub(super) struct Rank {
     workspace: SparkWorkspaceBytes,
     /// Host memory of the load: the mounted reader's, or the push receiver's.
     staging: u64,
+    /// `#1518` Spark-side export ring arena + registration overhead (nonzero only in `EXPERT_SWAP_BOUNDARY=on`).
+    expert_export_arena: u64,
+    expert_export_reg: u64,
     pushed: bool,
 }
 
@@ -126,6 +129,20 @@ impl Rank {
                 serve,
                 Category::Transport,
                 "Spark endpoint staging",
+            ),
+            (
+                "expert_export",
+                self.expert_export_arena,
+                serve,
+                Category::Experts,
+                cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+            ),
+            (
+                "expert_export_reg",
+                self.expert_export_reg,
+                serve,
+                Category::Transport,
+                cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
             ),
         ] {
             if bytes == 0 {
@@ -274,12 +291,13 @@ fn solve<'a>(
     push: Option<&dyn PushPricing>,
     quote: impl FnOnce(SparkEndpointOwners) -> Result<Vec<SparkWorkspaceBytes>>,
 ) -> Result<Solved<'a>> {
-    input.expert_swap_boundary.validate_step2()?;
-    let static_mode = input.expert_swap_boundary.is_static();
-    if static_mode {
+    let cache_mode = input.expert_swap_boundary.is_enabled();
+    let online_mode = input.expert_swap_boundary.is_online();
+    if cache_mode {
         ensure!(
             input.gpus.len() == 1,
-            "EXPERT_SWAP_BOUNDARY=static Step 2b currently supports 1 coordinator GPU with Sparks (got {} GPUs)",
+            "EXPERT_SWAP_BOUNDARY={} currently supports 1 coordinator GPU with Sparks (got {} GPUs)",
+            input.expert_swap_boundary,
             input.gpus.len()
         );
     }
@@ -300,7 +318,7 @@ fn solve<'a>(
         !working.spark_layers.is_empty(),
         "missing FITQ Spark suffix"
     );
-    process.spark_link_with_masks(&input, false, static_mode)?;
+    process.spark_link_with_masks(&input, false, cache_mode)?;
     let endpoints = process
         .links
         .first()
@@ -314,12 +332,25 @@ fn solve<'a>(
     );
     let caps = process.spark_rank_caps[..world].to_vec();
     let programs = routed_programs(view)?.context("missing FITQ Spark routed layers")?;
-    if static_mode {
+    if cache_mode {
         ensure!(
             programs.abi() == cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots,
-            "EXPERT_SWAP_BOUNDARY=static requires a FITQ 2.0 slot-ABI checkpoint"
+            "EXPERT_SWAP_BOUNDARY={} requires a FITQ 2.0 slot-ABI checkpoint",
+            input.expert_swap_boundary
         );
     }
+    let (spark_export_arena, spark_export_reg) = if online_mode {
+        let arena = cuteafd_core::expert_cache::EXPERT_EXPORT_RING_ARENA_BYTES;
+        let reg = cuteafd_core::remote_arena::registration_overhead_bytes_for_backing(
+            arena,
+            0,
+            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
+        )
+        .map_err(|e| anyhow::anyhow!("Spark expert-export registration overhead: {e}"))?;
+        (arena, reg)
+    } else {
+        (0, 0)
+    };
     let (_, inventory) = routed_slices(view, world, true, rtx.policy.staging_policy().routed())?;
     let n = working.spark_layers.len();
     let mut candidates = BTreeMap::new();
@@ -377,6 +408,8 @@ fn solve<'a>(
                 io,
                 workspace,
                 staging,
+                expert_export_arena: spark_export_arena,
+                expert_export_reg: spark_export_reg,
                 pushed: push.is_some(),
             });
         }
@@ -396,7 +429,7 @@ fn solve<'a>(
         );
     }
     let candidates = Rc::new(candidates);
-    if static_mode {
+    if cache_mode {
         return solve_static_partial(
             view,
             input,
@@ -413,6 +446,8 @@ fn solve<'a>(
             caps,
             first,
             programs,
+            spark_export_arena,
+            spark_export_reg,
         );
     }
     let (admitted, plans) = admit_target(view, input, sms, rtx, process, candidates.clone(), push)?;
@@ -436,6 +471,47 @@ fn solve<'a>(
     Ok(Solved { admitted, plans, candidates, ranks, endpoints, owners, caps })
 }
 
+/// Exact FITQ 2.0 per-expert Spark share size in bytes for one rank (`spark_world` ranks).
+fn fitq2_spark_share_bytes_for_codes(
+    hidden: usize,
+    global_intermediate: usize,
+    spark_world: usize,
+    gated: bool,
+    fc1_marker: u32,
+    fc2_marker: u32,
+) -> Result<u64> {
+    use cuteafd_loader_io::formats::fitq2::fitq2_marker_tile_bytes;
+    ensure!(
+        spark_world > 0 && global_intermediate % spark_world == 0,
+        "FITQ 2.0 intermediate {global_intermediate} does not divide spark_world {spark_world}"
+    );
+    let local_i = global_intermediate / spark_world;
+    let fc1_tbytes = fitq2_marker_tile_bytes(fc1_marker)
+        .with_context(|| format!("unknown FITQ 2.0 FC1 marker {fc1_marker}"))?;
+    let fc2_tbytes = fitq2_marker_tile_bytes(fc2_marker)
+        .with_context(|| format!("unknown FITQ 2.0 FC2 marker {fc2_marker}"))?;
+    let tiles_per_proj = (hidden / 16)
+        .checked_mul(local_i / 16)
+        .context("FITQ 2.0 tiles_per_proj overflow")?;
+    let fc1_tiles = tiles_per_proj
+        .checked_mul(fc1_tbytes)
+        .context("FITQ 2.0 fc1_tiles overflow")?;
+    let fc2_tiles = tiles_per_proj
+        .checked_mul(fc2_tbytes)
+        .context("FITQ 2.0 fc2_tiles overflow")?;
+    let fc1_srow = local_i * 4;
+    let fc2_srow = hidden * 4;
+    let suh_svh = hidden * 2;
+    let kinds_len = if gated { 3usize } else { 2usize };
+    let inter_rot = kinds_len * local_i * 2;
+    let mut total = 0usize;
+    if gated {
+        total += fc1_tiles + fc1_srow + suh_svh;
+    }
+    total += fc1_tiles + fc2_tiles + fc1_srow + fc2_srow + 2 * suh_svh + inter_rot;
+    Ok(total as u64)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_static_partial<'a>(
     view: &'a CheckpointView,
@@ -453,11 +529,17 @@ fn solve_static_partial<'a>(
     caps: Vec<u64>,
     first: usize,
     programs: cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms,
+    spark_export_arena: u64,
+    spark_export_reg: u64,
 ) -> Result<Solved<'a>> {
     use cuteafd_core::expert_cache::{
-        ExpertSwapBoundary, StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER, resident_bitset_words,
+        ExpertSwapBoundary, StartupFillBudget, DEFAULT_ONLINE_K_STAGE, DEFAULT_PULL_STAGING_SLOTS,
+        V1_MAX_LOCAL_SLOTS_PER_LAYER, lane_meta_table_bytes, online_pull_area_logical_bytes,
+        online_pull_area_raw_bytes, online_pull_words_bytes, resident_bitset_words,
     };
 
+    let boundary = input.expert_swap_boundary;
+    let online_mode = boundary.is_online();
     let routed_ids: Vec<usize> = (0..input.layers)
         .filter(|&layer| !input.cfg.dense[layer])
         .collect();
@@ -532,6 +614,8 @@ fn solve_static_partial<'a>(
                                 .saturating_add(r.io.row_indices)
                                 .saturating_add(r.io.mapped_rings)
                                 .saturating_add(r.io.endpoint_staging)
+                                .saturating_add(r.expert_export_arena)
+                                .saturating_add(r.expert_export_reg)
                                 .saturating_add(reserve);
                             need <= caps[idx]
                         })
@@ -544,7 +628,7 @@ fn solve_static_partial<'a>(
     };
     ensure!(
         pinned_p < routed_ids.len(),
-        "EXPERT_SWAP_BOUNDARY=static requires at least one Spark-backed remote layer"
+        "EXPERT_SWAP_BOUNDARY={boundary} requires at least one Spark-backed remote layer"
     );
 
     // When `P == 0`, RTX executes ONLY decode/verify partial layers (prefill stays 100% unmasked on Sparks),
@@ -586,11 +670,77 @@ fn solve_static_partial<'a>(
         .and_then(|v| v.checked_mul(2))
         .context("static split hot_shared overflow")?) as u64)
         .max(256);
+
+    // Precompute exact online `#1518` pull staging + host metadata staging sizes when `boundary == On`.
+    let online_plan_meta = if online_mode {
+        let codes_by_layer = fitq2_layer_codes(view)?;
+        let mut max_expert_pull_bytes = 0u64;
+        for codes in codes_by_layer.values() {
+            for &fc1 in codes {
+                for &fc2 in codes {
+                    let share = fitq2_spark_share_bytes_for_codes(
+                        input.cfg.hidden,
+                        input.cfg.moe_intermediate,
+                        world,
+                        true,
+                        fc1 as u32,
+                        fc2 as u32,
+                    )?;
+                    let total = share
+                        .checked_mul(world as u64)
+                        .context("online expert pull bytes overflow")?;
+                    max_expert_pull_bytes = max_expert_pull_bytes.max(total);
+                }
+            }
+        }
+        ensure!(
+            max_expert_pull_bytes > 0,
+            "EXPERT_SWAP_BOUNDARY=on requires nonzero FITQ 2.0 routed expert pull bytes"
+        );
+        let staging_slots = DEFAULT_PULL_STAGING_SLOTS;
+        let (pull_slot_stride_bytes, pull_area_logical_bytes) =
+            online_pull_area_logical_bytes(max_expert_pull_bytes, staging_slots)?;
+        let pull_area_raw_bytes = online_pull_area_raw_bytes(
+            pull_area_logical_bytes,
+            cuteafd_core::remote_arena::REMOTE_ARENA_DMABUF_ALIGN as u64,
+        )?;
+        let per_layer_meta = lane_meta_table_bytes(input.cfg.experts)
+            .context("online lane_meta_table_bytes overflow")?;
+        let lane_meta_frame_bytes = per_layer_meta
+            .checked_mul(remote_count as u64)
+            .context("online lane_meta_frame_bytes overflow")?
+            .max(256);
+        let lane_meta_stage_bytes = lane_meta_frame_bytes
+            .checked_mul(cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING as u64)
+            .context("online lane_meta_stage_bytes overflow")?;
+        let pull_words_bytes = online_pull_words_bytes(world)?;
+        Some((
+            staging_slots,
+            max_expert_pull_bytes,
+            pull_slot_stride_bytes,
+            pull_area_logical_bytes,
+            pull_area_raw_bytes,
+            lane_meta_stage_bytes,
+            pull_words_bytes,
+        ))
+    } else {
+        None
+    };
+
     let split = StaticSplitOwners {
         bitset_bytes,
         split_rtx_ids_bytes,
         split_cold_masks_bytes,
         split_hot_shared_bytes,
+        online: online_plan_meta.map(
+            |(_, _, _, _, pull_area_raw_bytes, lane_meta_stage_bytes, pull_words_bytes)| {
+                OnlinePullOwners {
+                    pull_area_raw_bytes,
+                    lane_meta_stage_bytes,
+                    pull_words_bytes,
+                }
+            },
+        ),
     };
 
     // Plan whole-pinned prefix `0..pinned_p` once if `pinned_p > 0`.
@@ -718,7 +868,7 @@ fn solve_static_partial<'a>(
                     break;
                 }
                 let fill_budget = StartupFillBudget {
-                    boundary: ExpertSwapBoundary::Static,
+                    boundary,
                     cache_bytes: cache_budget,
                     per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
                     arena_alignment_bytes: 256,
@@ -726,7 +876,7 @@ fn solve_static_partial<'a>(
                     decode_lanes: 1,
                     split_work_bytes: 0,
                 };
-                let (plan, partial_staged) = plan_balanced_static_startup_fill(
+                let (plan, partial_staged, layer_specs) = plan_balanced_startup_fill_with_specs(
                     view,
                     &routed_ids,
                     pinned_p,
@@ -774,16 +924,71 @@ fn solve_static_partial<'a>(
                     }),
                 ) {
                     Ok((mut admitted, plans)) if admitted.placement.pool_tokens == target_pool_tokens => {
+                        let online = online_plan_meta.map(
+                            |(
+                                staging_slots,
+                                max_expert_pull_bytes,
+                                pull_slot_stride_bytes,
+                                pull_area_logical_bytes,
+                                pull_area_raw_bytes,
+                                lane_meta_stage_bytes,
+                                pull_words_bytes,
+                            )| {
+                                use cuteafd_core::expert_cache::PlanarProjectionKind;
+                                let mut expert_codes = BTreeMap::new();
+                                for spec in &layer_specs {
+                                    if partial_layer_ids.binary_search(&spec.layer_id).is_err() {
+                                        continue;
+                                    }
+                                    let codes: Vec<(u32, u32)> = spec
+                                        .experts
+                                        .iter()
+                                        .map(|exp| {
+                                            let fc1 = exp
+                                                .projections
+                                                .iter()
+                                                .find(|p| p.projection == PlanarProjectionKind::Up)
+                                                .map(|p| p.code_marker)
+                                                .unwrap_or(0);
+                                            let fc2 = exp
+                                                .projections
+                                                .iter()
+                                                .find(|p| p.projection == PlanarProjectionKind::Down)
+                                                .map(|p| p.code_marker)
+                                                .unwrap_or(0);
+                                            (fc1, fc2)
+                                        })
+                                        .collect();
+                                    expert_codes.insert(spec.layer_id, codes);
+                                }
+                                OnlineExpertCacheAdmission {
+                                    spark_world: world,
+                                    k_stage: DEFAULT_ONLINE_K_STAGE,
+                                    staging_slots,
+                                    max_expert_pull_bytes,
+                                    pull_slot_stride_bytes,
+                                    pull_area_logical_bytes,
+                                    pull_area_raw_bytes,
+                                    lane_meta_stage_bytes,
+                                    pull_words_bytes,
+                                    spark_export_arena_bytes: spark_export_arena,
+                                    spark_export_reg_bytes: spark_export_reg,
+                                    expert_codes,
+                                }
+                            },
+                        );
                         tracing::info!(
+                            %boundary,
                             pinned_layers = pinned_p,
                             partial_layers = partial_layer_ids.len(),
                             cached_experts = plan.cached_expert_count,
                             arena_bytes = arena_layout.bytes(),
+                            online = online.is_some(),
                             ref_off_onboard_layers,
                             ref_off_arena_bytes,
                             pool_tokens = admitted.placement.pool_tokens,
                             attempt,
-                            "GLM Flash EXPERT_SWAP_BOUNDARY=static admitted unified RTX partial expert arena"
+                            "GLM Flash EXPERT_SWAP_BOUNDARY admitted unified RTX partial expert arena"
                         );
                         admitted.static_expert_cache = Some(StaticExpertCacheAdmission {
                             plan,
@@ -795,6 +1000,7 @@ fn solve_static_partial<'a>(
                             split_rtx_ids_bytes,
                             split_cold_masks_bytes,
                             split_hot_shared_bytes,
+                            online,
                             reference_off_onboard_layers: ref_off_onboard_layers,
                             reference_off_arena_bytes: ref_off_arena_bytes,
                         });

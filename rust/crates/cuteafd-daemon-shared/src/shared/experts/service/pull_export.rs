@@ -30,11 +30,78 @@ const CARD_WAIT: Duration = Duration::from_millis(100);
 /// is opened, to see that CUDA writes the registered mapping.
 const CHECK: usize = 4096;
 
-/// One resident layer: its id, its experts, and its planes with one expert's bytes in each.
-#[derive(Clone, Copy)]
-pub(super) struct Layer { pub id: u32, pub experts: usize, pub planes: [(CuteafdDeviceBuffer, usize); 4] }
+/// Layout of one resident Spark layer exported through the `#1518` ring.
+#[derive(Clone)]
+pub(crate) enum ExportLayout {
+    /// Four uniform flat planes across `experts` experts (native full format).
+    Flat {
+        experts: usize,
+        planes: [(CuteafdDeviceBuffer, usize); 4],
+    },
+    /// Per-expert ordered device extents `(buffer, offset, bytes)` (FITQ 2.0 `Slots` format,
+    /// where different experts may hold different quantization codes and byte sizes).
+    PerExpert {
+        experts: Vec<Vec<(CuteafdDeviceBuffer, usize, usize)>>,
+    },
+}
+
+/// One resident layer: its id and how its resident experts map to device memory.
+#[derive(Clone)]
+pub(crate) struct Layer {
+    pub id: u32,
+    pub layout: ExportLayout,
+}
+
 impl Layer {
-    fn strides(&self) -> [usize; 4] { self.planes.map(|plane| plane.1) }
+    pub(crate) fn flat(id: u32, experts: usize, planes: [(CuteafdDeviceBuffer, usize); 4]) -> Self {
+        Self {
+            id,
+            layout: ExportLayout::Flat { experts, planes },
+        }
+    }
+
+    pub(crate) fn per_expert(
+        id: u32,
+        experts: Vec<Vec<(CuteafdDeviceBuffer, usize, usize)>>,
+    ) -> Self {
+        Self {
+            id,
+            layout: ExportLayout::PerExpert { experts },
+        }
+    }
+
+    fn flat_strides(&self) -> Option<(usize, [usize; 4])> {
+        match &self.layout {
+            ExportLayout::Flat { experts, planes } => Some((*experts, planes.map(|p| p.1))),
+            ExportLayout::PerExpert { .. } => None,
+        }
+    }
+
+    fn catalog_sizes(&self) -> Vec<u32> {
+        match &self.layout {
+            ExportLayout::Flat { experts, planes } => {
+                let bytes = planes.iter().map(|p| p.1).sum::<usize>() as u32;
+                vec![bytes; *experts]
+            }
+            ExportLayout::PerExpert { experts } => experts
+                .iter()
+                .map(|slices| slices.iter().map(|s| s.2).sum::<usize>() as u32)
+                .collect(),
+        }
+    }
+
+    fn first_check_slice(&self) -> Option<(CuteafdDeviceBuffer, usize, usize)> {
+        match &self.layout {
+            ExportLayout::Flat { planes, .. } => {
+                planes.iter().find(|p| p.1 > 0).map(|&(buf, stride)| (buf, 0, stride))
+            }
+            ExportLayout::PerExpert { experts } => experts
+                .iter()
+                .flat_map(|slices| slices.iter())
+                .find(|s| s.2 > 0)
+                .copied(),
+        }
+    }
 }
 
 /// The parts of `bytes` from `from` on, of an expert whose planes hold `strides` bytes each:
@@ -51,6 +118,35 @@ fn segments(strides: [usize; 4], from: usize, bytes: usize) -> Result<Vec<(usize
         start += stride;
     }
     Ok(parts)
+}
+
+/// Slice `[from..from + bytes)` across an arbitrary ordered sequence of `(buffer, offset, len)` extents.
+fn slice_extents<B: Copy>(
+    extents: &[(B, usize, usize)],
+    from: usize,
+    bytes: usize,
+) -> Result<Vec<(B, usize, usize)>> {
+    let total: usize = extents.iter().try_fold(0usize, |acc, &(_, _, len)| {
+        acc.checked_add(len).context("expert export extent length overflow")
+    })?;
+    ensure!(
+        from.checked_add(bytes).is_some_and(|end| end <= total),
+        "a piece [{from}..+{bytes}] past the expert's end ({total})"
+    );
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut at = from;
+    let mut left = bytes;
+    for &(buf, base_off, len) in extents {
+        if left > 0 && at < start + len {
+            let take = left.min(start + len - at);
+            out.push((buf, base_off + (at - start), take));
+            at += take;
+            left -= take;
+        }
+        start += len;
+    }
+    Ok(out)
 }
 
 struct CudaCopier<'a> { library: &'a NativeLibrary, base: *mut u8, layers: Vec<Layer>, stream: *mut c_void, event: *mut c_void }
@@ -71,13 +167,28 @@ impl CudaCopier<'_> {
 impl Copier for CudaCopier<'_> {
     fn copy(&mut self, layer: u32, expert: u32, from: usize, to: usize, bytes: usize) -> Result<()> {
         let layer = self.layers.iter().find(|candidate| candidate.id == layer).context("an order for a layer this Spark does not hold")?;
-        ensure!((expert as usize) < layer.experts && to + bytes <= ring::RING, "an order outside the layer or the ring");
+        ensure!(to + bytes <= ring::RING, "an order outside the ring");
         let mut done = 0;
-        for (plane, at, part) in segments(layer.strides(), from, bytes)? {
-            let (buffer, stride) = layer.planes[plane];
-            // SAFETY: the ring stays registered and mapped until this stream has drained.
-            unsafe { self.queue(buffer, expert as usize * stride + at, self.base.add(to + done), part)? };
-            done += part;
+        match &layer.layout {
+            ExportLayout::Flat { experts, planes } => {
+                ensure!((expert as usize) < *experts, "an order outside the layer");
+                for (plane, at, part) in segments(planes.map(|p| p.1), from, bytes)? {
+                    let (buffer, stride) = planes[plane];
+                    // SAFETY: the ring stays registered and mapped until this stream has drained.
+                    unsafe { self.queue(buffer, expert as usize * stride + at, self.base.add(to + done), part)? };
+                    done += part;
+                }
+            }
+            ExportLayout::PerExpert { experts } => {
+                let extents = experts
+                    .get(expert as usize)
+                    .context("an order for an expert outside the layer")?;
+                for (buffer, at, part) in slice_extents(extents, from, bytes)? {
+                    // SAFETY: the ring stays registered and mapped until this stream has drained.
+                    unsafe { self.queue(buffer, at, self.base.add(to + done), part)? };
+                    done += part;
+                }
+            }
         }
         Ok(())
     }
@@ -184,7 +295,15 @@ impl<'a> Export<'a> {
         // so building it never holds a staged decode up for more than one expert's copy.
         if result.is_ok() && ahead && !matches!(ring.table, Sums::Done) && ring.producer.check_wanted() {
             if matches!(ring.table, Sums::No) {
-                ring.table = Sums::Building(Build::new(self.rank, self.layers.iter().map(|layer| (layer.id, layer.experts, layer.strides())).collect(), check::COVERED));
+                let flat_layers: Vec<_> = self
+                    .layers
+                    .iter()
+                    .filter_map(|layer| {
+                        let (experts, strides) = layer.flat_strides()?;
+                        Some((layer.id, experts, strides))
+                    })
+                    .collect();
+                ring.table = Sums::Building(Build::new(self.rank, flat_layers, check::COVERED));
             }
             let Sums::Building(build) = &mut ring.table else { unreachable!("set above") };
             let (stream, base) = (ring.producer.copier.stream, ring.base);
@@ -218,7 +337,10 @@ impl<'a> Export<'a> {
     fn sum(library: &NativeLibrary, layers: &[Layer], build: &mut Build, stream: *mut c_void) -> Result<bool> {
         build.step(|layer, expert, plane| {
             let layer = layers.iter().find(|candidate| candidate.id == layer).context("a layer outside the layout")?;
-            let (buffer, stride) = layer.planes[plane];
+            let ExportLayout::Flat { planes, .. } = &layer.layout else {
+                anyhow::bail!("checksum table is supported only for flat-plane exports");
+            };
+            let (buffer, stride) = planes[plane];
             ensure!((expert as usize + 1) * stride <= buffer.bytes, "an expert past its plane's end");
             let mut bytes = vec![0u8; stride];
             if stride == 0 { return Ok(bytes); }
@@ -246,8 +368,16 @@ impl<'a> Export<'a> {
         // An error from here on leaves the pin set and no ring. That keeps nothing for good: the
         // arena's release changes the generation, and the next pass's `close` unpins.
         ensure!(bytes == ring::ARENA && base % 4096 == 0, "the expert-export arena is {bytes} B, the ring needs {}", ring::ARENA);
-        let first = self.layers.first().context("the resident experts are not four flat planes per layer (only the full format is exported)")?;
-        let catalog = Catalog::new(self.layers.iter().map(|layer| (layer.id, vec![layer.strides().iter().sum::<usize>() as u32; layer.experts])));
+        let first_check = self
+            .layers
+            .iter()
+            .find_map(Layer::first_check_slice)
+            .context("this Spark holds no exportable resident expert layers (requires native flat or FITQ 2.0 Slots InputMajor weights)")?;
+        let catalog = Catalog::new(
+            self.layers
+                .iter()
+                .map(|layer| (layer.id, layer.catalog_sizes())),
+        );
         let base = base as *mut u8;
         // SAFETY: the host keeps the pinned arena mapped until `unpin_expert_export`, which
         // `close` calls only after the registration is gone.
@@ -259,12 +389,18 @@ impl<'a> Export<'a> {
             streams.1 = self.library.cuda_event_create_ordering()?;
             let copier = CudaCopier { library: self.library, base, layers: self.layers.clone(), stream: streams.0, event: streams.1 };
             // The same bytes into the registered ring and into ordinary memory must agree.
-            let check = CHECK.min(first.planes[0].1);
+            let (check_buf, check_off, check_len) = first_check;
+            let check = CHECK.min(check_len);
             let mut plain = vec![0u8; check];
             // SAFETY: both targets outlive the synchronize; the ring's slots are unnumbered.
             let registered = unsafe {
-                copier.queue(first.planes[0].0, 0, base, check)?;
-                self.library.copy_d2h_async(&mut plain, CuteafdDeviceBuffer { bytes: check, ..first.planes[0].0 }, copier.stream)?;
+                copier.queue(check_buf, check_off, base, check)?;
+                let check_src = CuteafdDeviceBuffer {
+                    ptr: check_buf.ptr.cast::<u8>().add(check_off).cast(),
+                    bytes: check,
+                    ..check_buf
+                };
+                self.library.copy_d2h_async(&mut plain, check_src, copier.stream)?;
                 self.library.cuda_stream_synchronize(copier.stream)?;
                 std::slice::from_raw_parts_mut(base, check)
             };
@@ -299,7 +435,8 @@ impl Drop for Export<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{close_ring, give_up, segments};
+    use super::{close_ring, give_up, segments, slice_extents, Layer};
+    use cuteafd_ffi::CuteafdDeviceBuffer;
     use std::cell::RefCell;
 
     #[test]
@@ -346,5 +483,38 @@ mod tests {
         assert_eq!(segments(strides, 424, 0).unwrap(), []);
         assert!(segments(strides, 420, 5).is_err());
         assert_eq!(segments([0, 8, 0, 4], 2, 9).unwrap(), [(1, 2, 6), (3, 0, 3)]);
+    }
+
+    #[test]
+    fn per_expert_variable_extents_slice_and_catalog_accurately() {
+        let extents = [(0u8, 100usize, 50usize), (1u8, 200, 10), (2u8, 0, 40)];
+        assert_eq!(
+            slice_extents(&extents, 0, 100).unwrap(),
+            [(0, 100, 50), (1, 200, 10), (2, 0, 40)]
+        );
+        assert_eq!(
+            slice_extents(&extents, 45, 20).unwrap(),
+            [(0, 145, 5), (1, 200, 10), (2, 0, 5)]
+        );
+        assert_eq!(slice_extents(&extents, 95, 5).unwrap(), [(2, 35, 5)]);
+        assert_eq!(slice_extents(&extents, 100, 0).unwrap(), []);
+        assert!(slice_extents(&extents, 95, 6).is_err());
+
+        let dummy = CuteafdDeviceBuffer {
+            ptr: std::ptr::null_mut(),
+            bytes: 1024,
+            device_id: 0,
+            flags: 0,
+        };
+        let layer = Layer::per_expert(
+            7,
+            vec![
+                vec![(dummy, 0, 100), (dummy, 100, 20)],
+                vec![(dummy, 0, 200), (dummy, 200, 40)],
+            ],
+        );
+        assert_eq!(layer.catalog_sizes(), vec![120, 240]);
+        assert!(layer.flat_strides().is_none());
+        assert_eq!(layer.first_check_slice().map(|(_, o, l)| (o, l)), Some((0, 100)));
     }
 }

@@ -2915,6 +2915,7 @@ fn glmf_fitq2_expert_swap_boundary_static_admission_and_push_group() -> Result<(
         assert_eq!(ws.rows, args.program_decode_rows());
 
         let cache = admitted.static_expert_cache.as_ref().context("missing StaticExpertCacheAdmission")?;
+        assert!(cache.online.is_none(), "static mode must leave online admission None");
         assert_eq!(cache.partial_layer_ids, routed_layers);
         assert_eq!(cache.rtx_layers.len(), routed_layers.len());
         assert!(cache.plan.cached_expert_count > 0);
@@ -3266,5 +3267,151 @@ fn glmf_fitq2_static_dry_run_propagates_non_capacity_errors_fail_closed() -> Res
         )),
         "expected underlying Refusal::Overflow in chain, got: {err:#}"
     );
+    Ok(())
+}
+
+/// `#1520` Step 3: `EXPERT_SWAP_BOUNDARY=on` end-to-end admission on 1 card + 2 Sparks
+/// (mount & push), verifying exact `other_bytes == 0` named owner accounting across GPU 0
+/// (`pull_area`, `bitsets`, `split_*`), host pinned (`lane_meta_stage`, `pull_words`), and
+/// Spark ranks (`expert_export`, `expert_export_reg`), `routed::prepare` compatibility, and
+/// exact KV pool parity with `off` and `static`.
+#[test]
+fn glmf_fitq2_expert_swap_boundary_on_admission_and_owners() -> Result<()> {
+    use cuteafd_core::expert_cache::{
+        ExpertSwapBoundary, EXPERT_EXPORT_RING_ARENA_BYTES, OWNER_LANE_META_STAGE, OWNER_PULL_AREA,
+        OWNER_PULL_WORDS,
+    };
+    use cuteafd_core::remote_arena::{
+        OWNER_REMOTE_ARENA_EXPERT_EXPORT, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+    use cuteafd_loader_placement::placement::{planner as p, Onboard};
+    if receipt_child("glmf_fitq2_expert_swap_boundary_on_admission_and_owners")? {
+        return Ok(());
+    }
+    cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::GLM5_FLASH)
+        .map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let kit = DecodeKit::on(1)?;
+    kit.publish()?;
+    let view = kit.input.checkpoint().view.as_ref().unwrap();
+    push::mark_namespace(view.snapshot())?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let world = 2usize;
+    let spark_cap = 110u64 << 30;
+    let routed_layers: Vec<usize> = (0..cfg.layers).filter(|&l| !cfg.dense[l]).collect();
+    assert!(!routed_layers.is_empty());
+
+    let mut args = kit.launch(world, &["--exl3-prefill", "exact", "--expert-swap-boundary", "on"]);
+    args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    args.prefill_rows = 256;
+    let cfg = cfg.clone().with_kv_cache(args.mla_kv_cache.glm_flash()?)?;
+
+    let make_input = |boundary: ExpertSwapBoundary| -> Result<(GlmfInputs<'_>, ProcessOwners)> {
+        let mut input = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
+        input.spark_ranks = world;
+        input.prefill_lanes = 1;
+        input.prefill_rows = 256;
+        input.decode_rows = args.program_decode_rows() as u64;
+        input.onboard = Onboard::Layers(0);
+        input.requested_pool = Some(262_144);
+        input.speculation = false;
+        input.drafter_bytes = 0;
+        input.drafter_weights.0 = 0;
+        input.expert_workspace = 0;
+        input.tp2_workspace = [0; 2];
+        input.expert_swap_boundary = boundary;
+        input.expert_static_budget_bytes = Some(128 << 20);
+        let process = ProcessOwners::new(HOST, 8 << 30).with_spark_capacities(vec![spark_cap; world]);
+        Ok((input, process))
+    };
+
+    let mut off_args = kit.launch(world, &["--exl3-prefill", "exact"]);
+    off_args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+    off_args.prefill_rows = 256;
+    let (off_input, off_process) = make_input(ExpertSwapBoundary::Off)?;
+    let (off_admitted, _) = runtime::prepare_tp2(&off_args, view, off_input, 188, off_process)?;
+    assert!(off_admitted.static_expert_cache.is_none());
+
+    for push_required in [false, true] {
+        let (on_input, mut process) = make_input(ExpertSwapBoundary::On)?;
+        process.push_required = push_required;
+        let (admitted, pending) = runtime::prepare_tp2(&args, view, on_input, 188, process)?;
+        assert_eq!(pending.push.is_some(), push_required);
+        assert!(pending.workers.is_some());
+        // Exact KV pool parity with Off!
+        assert_eq!(admitted.placement.pool_tokens, off_admitted.placement.pool_tokens);
+
+        let cache = admitted
+            .static_expert_cache
+            .as_ref()
+            .context("missing StaticExpertCacheAdmission for EXPERT_SWAP_BOUNDARY=on")?;
+        assert_eq!(cache.plan.boundary, ExpertSwapBoundary::On);
+        assert_eq!(cache.plan.ledger.other_bytes, 0);
+        let online = cache
+            .online
+            .as_ref()
+            .context("EXPERT_SWAP_BOUNDARY=on must populate OnlineExpertCacheAdmission")?;
+        assert_eq!(online.spark_world, world);
+        assert!(online.pull_area_raw_bytes > online.pull_area_logical_bytes);
+        assert!(online.lane_meta_stage_bytes > 0);
+        assert!(online.pull_words_bytes >= 4096);
+        assert_eq!(online.spark_export_arena_bytes, EXPERT_EXPORT_RING_ARENA_BYTES);
+        assert!(online.spark_export_reg_bytes > 0);
+        assert_eq!(online.expert_codes.len(), cache.partial_layer_ids.len());
+        for &layer_id in &cache.partial_layer_ids {
+            assert_eq!(online.expert_codes[&layer_id].len(), cfg.experts);
+        }
+
+        // Verify EVERY online owner is explicitly accounted in the solved ledger (`other_bytes == 0`):
+        let allocs = &admitted.solved.facts.allocations;
+        assert!(allocs.iter().any(|a| {
+            a.id == "glmf.expert_cache.0.pull_area"
+                && a.location == p::Location::coordinator(0)
+                && a.group == OWNER_PULL_AREA
+                && a.bytes == online.pull_area_raw_bytes
+        }));
+        assert!(allocs.iter().any(|a| {
+            a.id == "glmf.expert_cache.0.lane_meta_stage"
+                && a.location == p::Location::PINNED
+                && a.group == OWNER_LANE_META_STAGE
+                && a.bytes == online.lane_meta_stage_bytes
+        }));
+        assert!(allocs.iter().any(|a| {
+            a.id == "glmf.expert_cache.0.pull_words"
+                && a.location == p::Location::PINNED
+                && a.group == OWNER_PULL_WORDS
+                && a.bytes == online.pull_words_bytes
+        }));
+        for rank in 0..world {
+            let spark_loc = p::Location {
+                device: p::Device::Spark(rank as u8),
+                domain: p::Domain::Managed,
+            };
+            assert!(allocs.iter().any(|a| {
+                a.id == format!("glmf.fitq2.spark.{rank}.expert_export")
+                    && a.location == spark_loc
+                    && a.group == OWNER_REMOTE_ARENA_EXPERT_EXPORT
+                    && a.bytes == EXPERT_EXPORT_RING_ARENA_BYTES
+            }));
+            assert!(allocs.iter().any(|a| {
+                a.id == format!("glmf.fitq2.spark.{rank}.expert_export_reg")
+                    && a.location == spark_loc
+                    && a.group == OWNER_REMOTE_ARENA_REGISTRATION
+                    && a.bytes == online.spark_export_reg_bytes
+            }));
+        }
+
+        // `routed::prepare` must validate cleanly without mistaking `pull_area` for the weight arena!
+        let rtx_pkg = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::InstalledExperts::find(
+            view,
+            &args.native_lib,
+            1,
+            world,
+            true,
+        )?
+        .rtx;
+        let (prepared_ws, ranks) = super::routed::prepare(&admitted, &[0], &rtx_pkg)?;
+        assert_eq!(prepared_ws, admitted.fitq2_workspace.unwrap());
+        assert_eq!(ranks.len(), 1);
+    }
     Ok(())
 }

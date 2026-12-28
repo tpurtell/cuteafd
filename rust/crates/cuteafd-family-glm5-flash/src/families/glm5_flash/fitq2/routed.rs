@@ -176,7 +176,9 @@ pub(super) fn prepare(
             .collect();
         let ledger = admitted.solved.facts.allocations.iter().filter(|a| {
             a.location == location
-                && (a.category == Category::Experts || a.group == "FITQ RTX workspace")
+                && ((a.category == Category::Experts
+                    && a.group != cuteafd_core::expert_cache::OWNER_PULL_AREA)
+                    || a.group == "FITQ RTX workspace")
         });
         let arena = ledger
             .clone()
@@ -273,7 +275,9 @@ pub(super) fn prepare(
             .collect();
         let ledger = admitted.solved.facts.allocations.iter().filter(|a| {
             a.location == location
-                && (a.category == Category::Experts || a.group == "FITQ RTX workspace")
+                && ((a.category == Category::Experts
+                    && a.group != cuteafd_core::expert_cache::OWNER_PULL_AREA)
+                    || a.group == "FITQ RTX workspace")
         });
         let arena = ledger
             .clone()

@@ -1,0 +1,1411 @@
+//! Pure-CPU unit & integration tests for `#1520` Step 3 online expert cache.
+
+use super::*;
+use crate::shared::experts::pull::{Board, ExpertKey, Failure, PullError, Share, State, Ticket};
+use crate::shared::experts::pull_link::RANK_WORDS;
+use crate::shared::experts::pull_ring;
+use crate::shared::fitq2_staging::{stage_routed_layer, HostArenaSink};
+use anyhow::{bail, Result};
+use cuteafd_core::expert_cache::{
+    build_resident_bitset, EXPERT_EXPORT_RING_ARENA_BYTES, PULL_STATUS_RANK_WORDS,
+};
+use cuteafd_loader_placement::{
+    formats::{
+        fitq2::{
+            plan_partial_routed_layer_staging, plan_routed_layer_staging_abi, ExpertTileOrder,
+            Fitq2RoutedAbi,
+        },
+        fitq2_writer_fixture::materialize_fitq2_writer_3code,
+    },
+    plan::checkpoint::{CheckpointView, CoreView},
+    V41Exl3Layer, V41Exl3ResidentBuffer, V41Exl3Residency,
+};
+use cuteafd_loader_io::Exl3Codebook;
+use cuteafd_transport::ExpertProtocolV2RouteEntry;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+
+const CODE_FQ4: u32 = 4;
+const CODE_FQ6: u32 = 6;
+const TEST_H: usize = 128;
+const TEST_I: usize = 256;
+const TEST_WORLD: usize = 2;
+
+#[test]
+fn core_online_constants_match_1518_transport_constants() {
+    assert_eq!(PULL_STATUS_RANK_WORDS, RANK_WORDS);
+    assert_eq!(EXPERT_EXPORT_RING_ARENA_BYTES, pull_ring::ARENA as u64);
+}
+
+#[test]
+fn wave_route_observer_deduplicates_distinct_experts_and_counts_hot_cold() -> Result<()> {
+    let obs = WaveRouteObserver::new(vec![5, 3], 16)?;
+    assert_eq!(obs.layer_ids(), &[3, 5]);
+    // 2 rows x topk=4 on layer 3: expert 2 appears 3 times across rows -> counts as 1 distinct wave hit!
+    let routes = vec![
+        ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 2, gate_weight: 0.25 },
+        ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 7, gate_weight: 0.25 },
+        ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 2, gate_weight: 0.25 },
+        ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 9, gate_weight: 0.25 },
+        ExpertProtocolV2RouteEntry { row_index: 1, expert_id: 2, gate_weight: 0.5 },
+        ExpertProtocolV2RouteEntry { row_index: 1, expert_id: 11, gate_weight: 0.2 },
+        ExpertProtocolV2RouteEntry { row_index: 1, expert_id: 7, gate_weight: 0.2 },
+        ExpertProtocolV2RouteEntry { row_index: 1, expert_id: 15, gate_weight: 0.1 },
+    ];
+    // row 0: bits 1,3 cold (2 cold, 2 hot); row 1: bits 0,1,2 cold (3 cold, 1 hot) => total 5 cold, 3 hot.
+    let masks = [0b1010u32, 0b0111u32];
+    obs.record_masked_wave(3, 4, &routes, &masks);
+    // Untracked layer ignored safely.
+    obs.record_masked_wave(99, 4, &routes, &masks);
+
+    let mut batch = RouteDeltaBatch::default();
+    obs.drain_deltas(&mut batch);
+    assert_eq!(batch.observed_waves, 1);
+    assert_eq!(batch.hot_routes, 3);
+    assert_eq!(batch.cold_routes, 5);
+    assert_eq!(batch.layers.len(), 1);
+    assert_eq!(batch.layers[0].0, 3);
+    assert_eq!(batch.layers[0].1, 1);
+    assert_eq!(batch.layers[0].2, vec![(2, 1), (7, 1), (9, 1), (11, 1), (15, 1)]);
+
+    // Second drain is empty.
+    obs.drain_deltas(&mut batch);
+    assert_eq!(batch.observed_waves, 0);
+    assert!(batch.layers.is_empty());
+    Ok(())
+}
+
+#[test]
+fn arm3_policy_ewma_hysteresis_hold_budget_mixed_codes_and_deterministic_tie_break() -> Result<()> {
+    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let fq6 = ExpertCodePair { fc1_marker: CODE_FQ6, fc2_marker: CODE_FQ6 };
+    // Layer 3: 6 experts: 0..4 are fq4 (0,1 resident; 2,3 cold), 4..6 are fq6 (4 resident; 5 cold).
+    let spec_l3 = LayerPolicySpec {
+        layer_id: 3,
+        total_experts: 6,
+        expert_codes: vec![fq4, fq4, fq4, fq4, fq6, fq6],
+        initial_resident: vec![0, 1, 4],
+        swappable_codes: [fq4, fq6].into_iter().collect(),
+    };
+    let spec_l4 = LayerPolicySpec {
+        layer_id: 4,
+        total_experts: 4,
+        expert_codes: vec![fq4; 4],
+        initial_resident: vec![0, 1],
+        swappable_codes: [fq4].into_iter().collect(),
+    };
+    let cfg = OnlinePolicyConfig {
+        base_hysteresis: 1.35,
+        min_hold_ns: 2_000_000_000,
+        max_swaps_per_step: 2,
+        ..Default::default()
+    };
+    let mut pol = AdaptivePerLayerPolicy::new(cfg, &[spec_l3, spec_l4], 0)?;
+
+    // Give resident 0,1 score 10.0; cold 2 score 13.0 (ratio 1.30 < 1.35 -> MUST NOT swap!).
+    pol.observe_layer(3, 0, 10, &[(0, 10), (1, 10), (2, 13)]);
+    let none = pol.select_swaps(0, 4, &BTreeSet::new());
+    assert!(none.is_empty(), "ratio 1.30 < 1.35 hysteresis must block swap");
+
+    // Push cold 2 AND cold 3 to 14 (ratio 1.40 > 1.35). Deterministic tie-break must promote
+    // lower expert_id (2) and evict higher resident expert_id (1)!
+    pol.observe_layer(3, 0, 1, &[(2, 1), (3, 14)]);
+    // Also give fq6 cold expert 5 score 5 vs resident 4 score 0 -> must match ONLY fq6 victim 4!
+    pol.observe_layer(3, 0, 1, &[(5, 5)]);
+    // And layer 4 cold 2 score 20 vs resident 0,1 score 0 -> highest gain across layers!
+    pol.observe_layer(4, 0, 1, &[(2, 20)]);
+
+    // Budget capped at max_swaps_per_step = 2: picks L4(2->1, gain 20) and L3 fq6(5->4, gain 5)
+    // ahead of L3 fq4(2->1, gain 4)!
+    let picks = pol.select_swaps(0, 4, &BTreeSet::new());
+    assert_eq!(picks.len(), 2);
+    assert_eq!((picks[0].layer_id, picks[0].promote_expert, picks[0].evict_expert, picks[0].codes), (4, 2, 1, fq4));
+    assert_eq!((picks[1].layer_id, picks[1].promote_expert, picks[1].evict_expert, picks[1].codes), (3, 5, 4, fq6));
+
+    // Commit L4(2 -> evict 1) at t = 1s: expert 2 is now held until t = 3s.
+    pol.commit_swap(4, 2, 1, 1_000_000_000, false);
+    // Give resident 0 huge score so expert 2 is the lowest resident on L4, and make cold 3 huge at t=2s.
+    pol.observe_layer(4, 2_000_000_000, 1, &[(0, 100), (3, 50)]);
+    let during_hold = pol.select_swaps(2_000_000_000, 4, &BTreeSet::new());
+    assert!(
+        !during_hold.iter().any(|d| d.layer_id == 4 && d.evict_expert == 2),
+        "newly promoted expert 2 must be protected during min_hold_ns"
+    );
+    // After hold expires (t = 3.1s), expert 2 becomes evictable cleanly!
+    let after_hold = pol.select_swaps(3_100_000_000, 4, &BTreeSet::new());
+    assert!(after_hold.iter().any(|d| d.layer_id == 4 && d.promote_expert == 3 && d.evict_expert == 2));
+
+    // Verify dual-timescale decay works monotonically.
+    let s_before = pol.expert_score(4, 3).unwrap();
+    pol.observe_layer(4, 13_100_000_000, 0, &[]);
+    let s_after = pol.expert_score(4, 3).unwrap();
+    assert!(s_after > 0.0 && s_after < s_before * 0.5);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic mock #1518 transport + mock GPU repack harness for fault injection
+// ---------------------------------------------------------------------------
+
+fn make_synthetic_layer_init(
+    layer_id: usize,
+    total_experts: usize,
+    initial_resident: &[usize],
+    bitset_device_offset: usize,
+) -> (MasterLayerInit, Fitq2TargetGeometry) {
+    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let cap = initial_resident.len();
+    let mut desc = vec![-1i32; 3 * total_experts];
+    for (local, &eid) in initial_resident.iter().enumerate() {
+        desc[eid] = local as i32;
+        desc[total_experts + eid] = local as i32;
+        desc[2 * total_experts + eid] = local as i32;
+    }
+    let bitset = build_resident_bitset(total_experts, initial_resident).unwrap();
+    let mk_buf = |name: &str, bytes: usize| V41Exl3ResidentBuffer {
+        name: name.into(),
+        bytes,
+        initial_words: Vec::new(),
+    };
+    let layout = V41Exl3Residency {
+        layer: V41Exl3Layer::Backbone(layer_id),
+        world: 1,
+        rank: 0,
+        codebook: Exl3Codebook::FitqF32,
+        ergo_unit_major: false,
+        ling_slice: None,
+        ergo_spark_grouped: false,
+        fitq2_abi: Fitq2RoutedAbi::Slots,
+        partial_residency: true,
+        resident_bitset: Some(bitset.clone()),
+        intermediate_start: 0,
+        experts: total_experts,
+        intermediate: TEST_I,
+        tiers: vec![CODE_FQ4 as usize],
+        projection_counts: vec![[cap, cap, cap]],
+        unit_map: None,
+        buffers: vec![
+            mk_buf("gate_suh", total_experts * TEST_H * 2),
+            mk_buf("up_suh", total_experts * TEST_H * 2),
+            mk_buf("down_svh", total_experts * TEST_H * 2),
+            mk_buf("intermediate_rotations", total_experts * 3 * TEST_I * 2),
+            mk_buf("descriptor_map", 3 * total_experts * 4),
+        ],
+        loads: Vec::new(),
+    };
+    let geom = Fitq2TargetGeometry {
+        layer_id,
+        hidden: TEST_H,
+        global_intermediate: TEST_I,
+        experts: total_experts,
+        gated: true,
+        tile_order: ExpertTileOrder::InputMajor,
+        tiers: vec![CODE_FQ4 as usize],
+        projection_counts: vec![[cap, cap, cap]],
+    };
+    (
+        MasterLayerInit {
+            layer_id,
+            layout,
+            gated: true,
+            expert_codes: vec![fq4; total_experts],
+            descriptor_map: desc,
+            resident_bitset: bitset,
+            bitset_device_offset,
+        },
+        geom,
+    )
+}
+
+struct MockPullTicket {
+    ticket: Ticket,
+    key: ExpertKey,
+    offset: u64,
+    state: State,
+    cancel_calls: usize,
+    close_calls: usize,
+}
+
+struct MockPullInner {
+    board: Board,
+    serial: u64,
+    down: bool,
+    share_bytes: u32,
+    tickets: Vec<MockPullTicket>,
+    /// Tracks active non-ended `(offset, ticket)` to panic immediately on ANY slot-range reuse!
+    live_ranges: BTreeMap<u64, Ticket>,
+    request_log: Vec<(ExpertKey, u64)>,
+}
+
+struct MockPullClient {
+    inner: RefCell<MockPullInner>,
+}
+
+impl MockPullClient {
+    fn new(share_bytes: u32) -> Self {
+        Self {
+            inner: RefCell::new(MockPullInner {
+                board: Board::default(),
+                serial: 0,
+                down: false,
+                share_bytes,
+                tickets: Vec::new(),
+                live_ranges: BTreeMap::new(),
+                request_log: Vec::new(),
+            }),
+        }
+    }
+
+    fn set_state(&self, ticket: Ticket, state: State) {
+        let mut inner = self.inner.borrow_mut();
+        let mut remove_offset = None;
+        if let Some(t) = inner.tickets.iter_mut().find(|t| t.ticket == ticket) {
+            t.state = state;
+            if state.ended() {
+                remove_offset = Some(t.offset);
+            }
+        }
+        if let Some(off) = remove_offset {
+            inner.live_ranges.remove(&off);
+        }
+    }
+
+    fn set_down(&self, down: bool) {
+        self.inner.borrow_mut().down = down;
+    }
+
+    fn last_ticket(&self) -> Ticket {
+        self.inner.borrow().tickets.last().unwrap().ticket
+    }
+
+    fn close_calls(&self, ticket: Ticket) -> usize {
+        self.inner
+            .borrow()
+            .tickets
+            .iter()
+            .find(|t| t.ticket == ticket)
+            .map_or(0, |t| t.close_calls)
+    }
+
+    fn cancel_calls(&self, ticket: Ticket) -> usize {
+        self.inner
+            .borrow()
+            .tickets
+            .iter()
+            .find(|t| t.ticket == ticket)
+            .map_or(0, |t| t.cancel_calls)
+    }
+
+    fn request_count(&self) -> usize {
+        self.inner.borrow().request_log.len()
+    }
+}
+
+impl ExpertPullClient for MockPullClient {
+    fn spark_world(&self) -> usize {
+        TEST_WORLD
+    }
+
+    fn shares(&self, _key: ExpertKey) -> Result<Vec<Share>, PullError> {
+        let inner = self.inner.borrow();
+        Ok((0..TEST_WORLD)
+            .map(|r| Share {
+                rank: r as u8,
+                bytes: inner.share_bytes,
+            })
+            .collect())
+    }
+
+    fn request(&self, key: ExpertKey, offset: u64) -> Result<Ticket, PullError> {
+        let mut inner = self.inner.borrow_mut();
+        if inner.down {
+            return Err(PullError::Down);
+        }
+        // Fail loudly if caller EVER tries to reuse a slot range whose prior ticket is not ended!
+        if inner.live_ranges.contains_key(&offset) {
+            panic!("SAFETY VIOLATION: reused staging offset {offset} while prior ticket still live/Cancelling!");
+        }
+        inner.serial += 1;
+        let serial = inner.serial;
+        let ticket = inner.board.open(serial).ok_or(PullError::Full)?;
+        inner.live_ranges.insert(offset, ticket);
+        inner.request_log.push((key, offset));
+        inner.tickets.push(MockPullTicket {
+            ticket,
+            key,
+            offset,
+            state: State::Queued,
+            cancel_calls: 0,
+            close_calls: 0,
+        });
+        Ok(ticket)
+    }
+
+    fn state(&self, ticket: Ticket) -> State {
+        self.inner
+            .borrow()
+            .tickets
+            .iter()
+            .find(|t| t.ticket == ticket)
+            .map_or(State::Closed, |t| t.state)
+    }
+
+    fn cancel(&self, ticket: Ticket) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(t) = inner.tickets.iter_mut().find(|t| t.ticket == ticket) {
+            t.cancel_calls += 1;
+            if !t.state.ended() {
+                t.state = State::Cancelling;
+            }
+        }
+    }
+
+    fn close(&self, ticket: Ticket) {
+        let mut inner = self.inner.borrow_mut();
+        if let Some(t) = inner.tickets.iter_mut().find(|t| t.ticket == ticket) {
+            assert!(
+                t.state.ended(),
+                "SAFETY VIOLATION: close() called on non-ended ticket in state {:?}",
+                t.state
+            );
+            t.close_calls += 1;
+            t.state = State::Closed;
+            inner.board.close(ticket);
+        }
+    }
+}
+
+struct MockRepack {
+    next_fence: u64,
+    ready: BTreeMap<u64, Result<bool>>,
+    drain_ok: bool,
+    fail_start: Option<bool>, // Some(true) = PostEnqueue, Some(false) = PreEnqueue
+    started: Vec<(usize, u64, usize, usize)>,
+}
+
+impl MockRepack {
+    fn new() -> Self {
+        Self {
+            next_fence: 1,
+            ready: BTreeMap::new(),
+            drain_ok: true,
+            fail_start: None,
+            started: Vec::new(),
+        }
+    }
+
+    fn set_ready(&mut self, fence: u64, val: Result<bool>) {
+        self.ready.insert(fence, val);
+    }
+}
+
+impl RepackExecutor for MockRepack {
+    fn start_repack(
+        &mut self,
+        slot: usize,
+        slot_offset: u64,
+        plan: &Fitq2RepackPlan,
+    ) -> std::result::Result<u64, RepackStartError> {
+        if let Some(post) = self.fail_start.take() {
+            return if post {
+                Err(RepackStartError::PostEnqueue(anyhow::anyhow!("injected post-enqueue event_record error")))
+            } else {
+                Err(RepackStartError::PreEnqueue(anyhow::anyhow!("injected pre-enqueue error")))
+            };
+        }
+        let fence = self.next_fence;
+        self.next_fence += 1;
+        self.ready.insert(fence, Ok(false));
+        self.started.push((slot, slot_offset, plan.layer_id, plan.expert_id));
+        Ok(fence)
+    }
+
+    fn poll_repack(&mut self, fence_id: u64) -> Result<bool> {
+        match self.ready.get(&fence_id) {
+            Some(Ok(val)) => Ok(*val),
+            Some(Err(e)) => bail!("{e}"),
+            None => bail!("unknown fence {fence_id}"),
+        }
+    }
+
+    fn drain_repack_fallback(&mut self, _fence_id: u64) -> Result<()> {
+        if self.drain_ok {
+            Ok(())
+        } else {
+            bail!("injected repack drain failure")
+        }
+    }
+}
+
+fn make_coordinator(
+    k_stage: usize,
+    staging_slots: usize,
+) -> Result<OnlineSwapCoordinator<MockPullClient, MockRepack>> {
+    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let share_bytes = fitq2_spark_share_bytes(TEST_H, TEST_I, TEST_WORLD, true, fq4)? as u32;
+    let total_pull = (share_bytes as u64) * (TEST_WORLD as u64);
+    let (slot_stride, _) =
+        cuteafd_core::expert_cache::online_pull_area_logical_bytes(total_pull, staging_slots)?;
+
+    let (init3, geom3) = make_synthetic_layer_init(3, 8, &[0, 1, 2, 3], 0);
+    let (init4, geom4) = make_synthetic_layer_init(4, 8, &[0, 1, 2, 3], 8);
+    let master = MasterResidentTable::new(vec![init3, init4], k_stage)?;
+    let mut targets = BTreeMap::new();
+    targets.insert(3, geom3);
+    targets.insert(4, geom4);
+
+    let cfg = OnlinePolicyConfig {
+        base_hysteresis: 1.35,
+        min_hold_ns: 0,
+        retry_cooldown_ns: 5_000_000_000,
+        max_in_flight: staging_slots,
+        max_swaps_per_step: staging_slots,
+        ..Default::default()
+    };
+    let pull = MockPullClient::new(share_bytes);
+    OnlineSwapCoordinator::new(
+        cfg,
+        master,
+        targets,
+        2,
+        staging_slots,
+        slot_stride,
+        TEST_WORLD,
+        Some(pull),
+        MockRepack::new(),
+        0,
+    )
+}
+
+#[test]
+fn seam_rule_failed_link_keeps_transport_alive_and_allows_retry_after_cooldown() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    // Initial k_stage=2 unmapped experts 2 & 3 on layers 3 & 4 -> [0, 1] resident, 2 free slots each!
+    assert_eq!(coord.master().layer(3).unwrap().resident_experts(), vec![0, 1]);
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 2);
+
+    // Hot signal for cold expert 5 on layer 3 and cold expert 6 on layer 4.
+    let deltas = RouteDeltaBatch {
+        layers: vec![(3, 5, vec![(5, 10)]), (4, 5, vec![(6, 8)])],
+        hot_routes: 0,
+        cold_routes: 18,
+        observed_waves: 10,
+    };
+    let s1 = coord.tick(1_000, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s1.swaps_requested, 2);
+    assert!(!coord.is_transport_down());
+
+    // Grab the two open tickets: fail L3 expert 5 with `Failed(Link)`, complete L4 expert 6!
+    let (t_l3, t_l4) = {
+        let s0 = coord.staging().state(0).unwrap().clone();
+        let s1 = coord.staging().state(1).unwrap().clone();
+        match (s0, s1) {
+            (
+                StagingSlotState::Pulling { ticket: t0, layer_id: 3, .. },
+                StagingSlotState::Pulling { ticket: t1, layer_id: 4, .. },
+            ) => (t0, t1),
+            other => panic!("unexpected states {other:?}"),
+        }
+    };
+    coord.pull_client().unwrap().set_state(t_l3, State::Failed(Failure::Link));
+    coord.pull_client().unwrap().set_state(t_l4, State::Complete);
+
+    // Tick at t=1s:
+    // - L3 Failed(Link) MUST NOT mark transport down, closes ticket ONCE, frees slot 0, puts expert 5 on cooldown!
+    // - L4 Complete closes ticket ONCE BEFORE repack starts, enters Repacking!
+    let _ = coord.tick(1_000_000_000, None, |_| Ok(true))?;
+    assert!(!coord.is_transport_down(), "Failed(Link) MUST NOT mark transport down!");
+    assert_eq!(coord.telemetry().pull_failed_link, 1);
+    assert_eq!(coord.pull_client().unwrap().close_calls(t_l3), 1);
+    assert_eq!(coord.pull_client().unwrap().close_calls(t_l4), 1);
+    assert_eq!(coord.master().layer(3).unwrap().is_resident(5), false);
+    assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Repacking { .. })));
+
+    // Complete L4 repack -> commits cleanly!
+    coord.repack_mut().set_ready(1, Ok(true));
+    let s3 = coord.tick(2_000_000_000, None, |_| Ok(true))?;
+    assert_eq!(s3.swaps_committed, 1);
+    assert!(coord.master().layer(4).unwrap().is_resident(6));
+    // L3 expert 5 is still in cooldown at t=2s (cooldown until 6s), so not re-requested yet.
+    assert_eq!(coord.telemetry().swaps_requested, 2);
+
+    // After cooldown expires (t=7s), expert 5 retries cleanly and succeeds!
+    let retry_deltas = RouteDeltaBatch {
+        layers: vec![(3, 5, vec![(5, 10)])],
+        hot_routes: 0,
+        cold_routes: 10,
+        observed_waves: 5,
+    };
+    let s4 = coord.tick(7_000_000_000, Some(&retry_deltas), |_| Ok(true))?;
+    assert_eq!(s4.swaps_requested, 1);
+    let t_retry = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t_retry, State::Complete);
+    let _ = coord.tick(7_100_000_000, None, |_| Ok(true))?;
+    coord.repack_mut().set_ready(2, Ok(true));
+    let s5 = coord.tick(7_200_000_000, None, |_| Ok(true))?;
+    assert_eq!(s5.swaps_committed, 1);
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    Ok(())
+}
+
+#[test]
+fn seam_rule_cancelling_blocks_slot_reuse_and_permanent_cancelling_quarantines_forever() -> Result<()> {
+    let mut coord = make_coordinator(2, 3)?;
+    coord.set_cancelling_quarantine_ns(5_500_000_000);
+
+    // Request L3 expert 5 into slot 0.
+    let d1 = RouteDeltaBatch {
+        layers: vec![(3, 1, vec![(5, 10)])],
+        ..Default::default()
+    };
+    coord.tick(1_000_000, Some(&d1), |_| Ok(true))?;
+    let t0 = coord.pull_client().unwrap().last_ticket();
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Pulling { .. })));
+
+    // Cancel slot 0 -> transitions to Cancelling; ticket stays State::Cancelling (non-ended!).
+    coord.cancel_slot(0, 1_000_000)?;
+    assert_eq!(coord.pull_client().unwrap().cancel_calls(t0), 1);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
+
+    // Trigger another swap on L4 while slot 0 is STILL Cancelling:
+    // MUST pick slot 1, NEVER slot 0 (MockPullClient also panics on any offset reuse!).
+    let d2 = RouteDeltaBatch {
+        layers: vec![(4, 1, vec![(6, 10)])],
+        ..Default::default()
+    };
+    coord.tick(2_000_000_000, Some(&d2), |_| Ok(true))?;
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Cancelling { .. })));
+    assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Pulling { .. })));
+    let t1 = coord.pull_client().unwrap().last_ticket();
+
+    // Also test transient Cancelling resolving cleanly on slot 1:
+    coord.cancel_slot(1, 2_000_000_000)?;
+    assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Cancelling { .. })));
+    coord.pull_client().unwrap().set_state(t1, State::Cancelled);
+    coord.tick(2_500_000_000, None, |_| Ok(true))?;
+    // Ticket t1 reached terminal Cancelled, was closed ONCE, and slot 1 cleanly became reusable
+    // (immediately accepting a fresh ticket t1_reused != t1 while slot 0 remains untouched in Cancelling!).
+    assert_eq!(coord.pull_client().unwrap().close_calls(t1), 1);
+    assert_eq!(coord.telemetry().cancelling_resolved, 1);
+    let t1_reused = match coord.staging().state(1) {
+        Some(StagingSlotState::Pulling { ticket, .. }) => *ticket,
+        other => panic!("expected fresh Pulling ticket on freed slot 1, got {other:?}"),
+    };
+    assert_ne!(t1_reused, t1);
+    // Cancel t1_reused and finish it cleanly so slot 1 is Free before the quarantine test below.
+    coord.pull_client().unwrap().set_state(t1_reused, State::Failed(Failure::Link));
+    coord.tick(2_600_000_000, None, |_| Ok(true))?;
+    assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Free)));
+
+    // Meanwhile slot 0 stays Cancelling past the 5.5s unproven-drain timeout -> PERMANENT QUARANTINE!
+    let q = coord.tick(6_000_000_000, None, |_| Ok(true))?;
+    assert_eq!(q.slots_quarantined, 1);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
+    assert_eq!(coord.staging().quarantined_count(), 1);
+    assert_eq!(coord.pull_client().unwrap().close_calls(t0), 0, "never close unproven Cancelling ticket");
+
+    // Remaining slots (1, 2) continue serving promotions cleanly with slot 0 permanently quarantined!
+    let d3 = RouteDeltaBatch {
+        layers: vec![(3, 1, vec![(7, 20)])],
+        ..Default::default()
+    };
+    let s = coord.tick(6_100_000_000, Some(&d3), |_| Ok(true))?;
+    assert_eq!(s.swaps_requested, 1);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
+    assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Pulling { .. })));
+    Ok(())
+}
+
+#[test]
+fn seam_rule_transport_down_falls_back_cleanly_to_static_residency() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    let before = coord.master().layer(3).unwrap().resident_experts();
+    coord.pull_client().unwrap().set_down(true);
+
+    let d = RouteDeltaBatch {
+        layers: vec![(3, 1, vec![(5, 50)])],
+        ..Default::default()
+    };
+    let s1 = coord.tick(1_000_000, Some(&d), |_| Ok(true))?;
+    assert!(s1.transport_down);
+    assert_eq!(s1.swaps_requested, 0);
+    assert_eq!(coord.telemetry().transport_down_events, 1);
+    assert_eq!(coord.master().layer(3).unwrap().resident_experts(), before);
+    // Destination bundle was cleanly released (no leak!).
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 2);
+
+    // Subsequent ticks issue zero transport requests and keep static residency intact.
+    let reqs_before = coord.pull_client().unwrap().request_count();
+    let s2 = coord.tick(2_000_000, Some(&d), |_| Ok(true))?;
+    assert!(s2.transport_down);
+    assert_eq!(coord.pull_client().unwrap().request_count(), reqs_before);
+    Ok(())
+}
+
+#[test]
+fn aborting_repack_and_failed_event_drain_quarantines_slot_and_dest_bundle() -> Result<()> {
+    let mut coord = make_coordinator(2, 2)?;
+    let free_before = coord.master().layer(3).unwrap().fc1_free[0].len();
+    assert_eq!(free_before, 2);
+
+    // 1. Complete pull -> enters Repacking (close() called once before enqueue).
+    let d = RouteDeltaBatch { layers: vec![(3, 1, vec![(5, 10)])], ..Default::default() };
+    coord.tick(1_000, Some(&d), |_| Ok(true))?;
+    let t0 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t0, State::Complete);
+    coord.tick(2_000, None, |_| Ok(true))?;
+    assert_eq!(coord.pull_client().unwrap().close_calls(t0), 1);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Repacking { .. })));
+
+    // 2. Abort during Repacking -> enters AbortingRepack (holds slot 0 AND dst_bundle!).
+    coord.cancel_slot(0, 3_000)?;
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::AbortingRepack { .. })));
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), free_before - 1);
+
+    // 3. Inject BOTH event_query error AND stream drain failure -> permanent quarantine of slot 0
+    //    AND dst_bundle (dst_bundle must NOT return to fc1_free!).
+    coord.repack_mut().set_ready(1, Err(anyhow::anyhow!("cudaEventQuery failed")));
+    coord.repack_mut().drain_ok = false;
+    let s = coord.tick(4_000, None, |_| Ok(true))?;
+    assert_eq!(s.slots_quarantined, 1);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Quarantined { .. })));
+    assert_eq!(
+        coord.master().layer(3).unwrap().fc1_free[0].len(),
+        free_before - 1,
+        "dst_bundle with unproven GPU copy completion MUST stay quarantined!"
+    );
+
+    // 4. Also test PostEnqueue error on start_repack -> quarantines slot 1 + its dst_bundle!
+    coord.repack_mut().fail_start = Some(true);
+    let d2 = RouteDeltaBatch { layers: vec![(3, 1, vec![(6, 20)])], ..Default::default() };
+    coord.tick(10_000, Some(&d2), |_| Ok(true))?;
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    let s2 = coord.tick(20_000, None, |_| Ok(true))?;
+    assert_eq!(s2.slots_quarantined, 1);
+    assert!(matches!(coord.staging().state(1), Some(StagingSlotState::Quarantined { .. })));
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 0);
+    Ok(())
+}
+
+#[test]
+fn epoch_retirement_idle_lanes_dont_block_and_slow_step_blocks_until_fence_completes() -> Result<()> {
+    // k_stage = 1 free slot on layer 3 (residents [0, 1, 2], free slot = 3).
+    let mut coord = make_coordinator(1, 4)?;
+    assert_eq!(coord.master().layer(3).unwrap().resident_experts(), vec![0, 1, 2]);
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 1);
+
+    // Lane 0 enters at epoch 0 and submits GPU step fence 100 (NOT yet complete!).
+    // Lane 1 stays idle (`None`) — MUST NOT block retirement later!
+    let (ep0, changed0) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(ep0, SwapEpoch(0));
+    assert!(changed0.is_empty());
+    coord.end_lane_step(0, ep0, 100)?;
+    assert_eq!(coord.epochs().lane_epoch(0), None);
+    assert_eq!(coord.epochs().lane_epoch(1), None);
+    assert_eq!(coord.epochs().min_active_epoch(), Some(SwapEpoch(0)));
+
+    // Swap #1 on layer 3: promote 4, evict 2 (using the 1 free slot).
+    let d1 = RouteDeltaBatch { layers: vec![(3, 1, vec![(4, 10)])], ..Default::default() };
+    coord.tick(1_000, Some(&d1), |_| Ok(false))?;
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    coord.tick(2_000, None, |_| Ok(false))?;
+    coord.repack_mut().set_ready(1, Ok(true));
+    let s1 = coord.tick(3_000, None, |_| Ok(false))?;
+    assert_eq!(s1.swaps_committed, 1);
+    assert_eq!(s1.epoch, SwapEpoch(1));
+    // Step fence 100 (epoch 0) is STILL running -> evicted slot MUST be retiring, 0 free slots!
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 0);
+    assert_eq!(coord.master().retiring_count(), 1);
+    assert!(coord.policy().is_retiring(3, 2).unwrap());
+
+    // While fence 100 is still open, swap #2 on layer 3 MUST stall (`k_stage_stalls`), NOT overwrite!
+    let d2 = RouteDeltaBatch { layers: vec![(3, 1, vec![(5, 20)])], ..Default::default() };
+    let s_stall = coord.tick(4_000, Some(&d2), |_| Ok(false))?;
+    assert_eq!(s_stall.swaps_requested, 0);
+    assert!(coord.telemetry().k_stage_stalls >= 1);
+
+    // Fence 100 completes! Retired bundle reclaims immediately (idle lane 1 = None does NOT block!)
+    // and swap #2 starts right away!
+    let s2 = coord.tick(5_000, None, |fid| Ok(fid == 100))?;
+    assert_eq!(s2.steps_retired, 1);
+    assert_eq!(s2.bundles_reclaimed, 1);
+    assert_eq!(s2.swaps_requested, 1);
+    assert!(!coord.policy().is_retiring(3, 2).unwrap());
+
+    // Complete swap #2 (epoch 2) with zero active steps -> reclaims immediately (`> K_stage` swaps!).
+    let t2 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t2, State::Complete);
+    coord.tick(6_000, None, |_| Ok(true))?;
+    coord.repack_mut().set_ready(2, Ok(true));
+    let s3 = coord.tick(7_000, None, |_| Ok(true))?;
+    assert_eq!(s3.swaps_committed, 1);
+    assert_eq!(s3.epoch, SwapEpoch(2));
+    assert_eq!(coord.master().retiring_count(), 0);
+    assert_eq!(coord.master().layer(3).unwrap().fc1_free[0].len(), 1);
+
+    // Slow lane 1 (still synced at epoch 0) re-enters at epoch 2: complete-layer sync reports
+    // layer 3 changed, delivering the final consistent table with zero ghost/revived slots!
+    let (ep_lane1, changed_lane1) = coord.begin_lane_step(1, SwapEpoch(0))?;
+    assert_eq!(ep_lane1, SwapEpoch(2));
+    assert_eq!(changed_lane1, vec![3]);
+    let l3 = coord.master().layer(3).unwrap();
+    l3.validate()?;
+    assert!(l3.is_resident(4) && l3.is_resident(5));
+    assert!(!l3.is_resident(2) && !l3.is_resident(1));
+    Ok(())
+}
+
+/// End-to-end byte-for-byte identity test of FITQ 2.0 `TP-Spark -> TP-RTX` export + `#1518`
+/// share assembly + `Fitq2RepackPlan::execute_cpu` against `stage_routed_layer(..., HostArenaSink)`
+/// on the real multi-code 3-tier fixture (`materialize_fitq2_writer_3code`), for both TP2 and TP4 Sparks!
+#[test]
+fn fitq2_spark_export_and_repack_matches_rtx_tp1_staged_arena_byte_for_byte() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    materialize_fitq2_writer_3code(dir.path())?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+    // Test both mixed 3-code layer 0 (fq1p25 + fq1p75 + fq2, expert 3 even has mixed FC1/FC2!)
+    // and uniform layer 2 across Spark TP1 and TP2 (`materialize_fitq2_writer_3code` has I=256,
+    // so TP2 yields local_I=128 matching FITQ 2.0's 128-element slice rule).
+    for spark_world in [1usize, 2usize] {
+        for (layer_id, prefix) in [(0usize, "model.layers.0.mlp"), (2usize, "model.layers.2.mlp")] {
+            // 1. Stage ground-truth full RTX TP1 layer directly from checkpoint (Slots ABI).
+            let rtx_full_plan = plan_routed_layer_staging_abi(
+                &view,
+                prefix,
+                1,
+                0,
+                1,
+                0,
+                false,
+                false,
+                ExpertTileOrder::InputMajor,
+                Fitq2RoutedAbi::Slots,
+            )?;
+            let mut rtx_full_sink = HostArenaSink::new(
+                cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                    format!("rtx-full-l{layer_id}"),
+                    rtx_full_plan.arena_regions.clone(),
+                )?,
+            );
+            stage_routed_layer(view.snapshot(), &rtx_full_plan, &mut rtx_full_sink)?;
+            let rtx_full_residency =
+                crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                    V41Exl3Layer::Backbone(layer_id),
+                    &rtx_full_plan,
+                )?;
+
+            // 2. Stage every Spark rank `0..spark_world` from checkpoint (Slots ABI) and build its export spec.
+            let mut spark_sinks = Vec::with_capacity(spark_world);
+            let mut spark_specs = Vec::with_capacity(spark_world);
+            for rank in 0..spark_world {
+                let sp_plan = plan_routed_layer_staging_abi(
+                    &view,
+                    prefix,
+                    spark_world,
+                    rank,
+                    1,
+                    0,
+                    true,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    Fitq2RoutedAbi::Slots,
+                )?;
+                let mut sink = HostArenaSink::new(
+                    cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                        format!("spark-r{rank}-l{layer_id}"),
+                        sp_plan.arena_regions.clone(),
+                    )?,
+                );
+                stage_routed_layer(view.snapshot(), &sp_plan, &mut sink)?;
+                let sp_residency = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                    V41Exl3Layer::Backbone(layer_id),
+                    &sp_plan,
+                )?;
+                let spec = build_fitq2_spark_export_spec(&sp_residency, ExpertTileOrder::InputMajor)?;
+                spark_sinks.push(sink);
+                spark_specs.push(spec);
+            }
+
+            // 3. Create a freshly zeroed RTX destination arena with identical region sizes + Q-tier headers
+            //    (simulating empty/reused target slots before repacking EVERY expert from Sparks!).
+            let mut dst_buffers: BTreeMap<String, Vec<u8>> = rtx_full_plan
+                .arena_regions
+                .iter()
+                .map(|(name, bytes)| (name.clone(), vec![0u8; *bytes]))
+                .collect();
+            // Copy immutable Q-tier row-scale headers + metadata tables that live once at startup.
+            for spec_buf in &rtx_full_residency.buffers {
+                if !spec_buf.initial_words.is_empty() {
+                    let dst = dst_buffers.get_mut(&spec_buf.name).unwrap();
+                    for (chunk, &w) in dst.chunks_exact_mut(4).zip(&spec_buf.initial_words) {
+                        chunk.copy_from_slice(&w.to_le_bytes());
+                    }
+                }
+            }
+
+            let target_geom = Fitq2TargetGeometry {
+                layer_id,
+                hidden: rtx_full_plan.hidden,
+                global_intermediate: rtx_full_plan.global_intermediate,
+                experts: rtx_full_plan.experts,
+                gated: rtx_full_plan.gated,
+                tile_order: rtx_full_plan.tile_order,
+                tiers: rtx_full_residency.tiers.clone(),
+                projection_counts: rtx_full_residency.projection_counts.clone(),
+            };
+            let e = rtx_full_plan.experts;
+            let desc_bits = if e <= 512 { 9u32 } else { 10u32 };
+            let local_mask = (1i32 << desc_bits) - 1;
+
+            // 4. For EVERY expert `0..E`, assemble concatenated Spark shares (exact `#1518` order)
+            //    and run `Fitq2RepackPlan::execute_cpu` into the exact ground-truth `(tier, local)`!
+            for eid in 0..e {
+                let mut pull_slot = Vec::new();
+                let mut share_lens = Vec::with_capacity(spark_world);
+                for rank in 0..spark_world {
+                    let exp_spec = &spark_specs[rank].experts[eid];
+                    share_lens.push(exp_spec.total_bytes);
+                    let start_len = pull_slot.len();
+                    for ext in &exp_spec.extents {
+                        let src_buf = spark_sinks[rank].view_bytes(&ext.buffer_name)?;
+                        pull_slot.extend_from_slice(&src_buf[ext.offset..ext.offset + ext.bytes]);
+                    }
+                    assert_eq!(pull_slot.len() - start_len, exp_spec.total_bytes);
+                }
+
+                let up_word = rtx_full_plan.descriptor_map[e + eid];
+                let down_word = rtx_full_plan.descriptor_map[2 * e + eid];
+                let dst_bundle = SlotBundle {
+                    fc1_tier: (up_word >> desc_bits) as usize,
+                    fc1_local: (up_word & local_mask) as usize,
+                    fc2_tier: (down_word >> desc_bits) as usize,
+                    fc2_local: (down_word & local_mask) as usize,
+                };
+                let codes = ExpertCodePair {
+                    fc1_marker: spark_specs[0].experts[eid].fc1_marker,
+                    fc2_marker: spark_specs[0].experts[eid].fc2_marker,
+                };
+                let plan = Fitq2RepackPlan::build(
+                    &target_geom,
+                    spark_world,
+                    eid,
+                    codes,
+                    dst_bundle,
+                    &share_lens,
+                )?;
+                plan.execute_cpu(&pull_slot, &mut dst_buffers)?;
+            }
+
+            // 5. Verify EVERY SINGLE ARENA BUFFER is 100% BIT-EXACT against RTX TP1 ground truth!
+            for (name, _) in &rtx_full_plan.arena_regions {
+                assert_eq!(
+                    dst_buffers[name].as_slice(),
+                    rtx_full_sink.view_bytes(name)?,
+                    "TP{spark_world} Spark -> TP1 RTX repack mismatch on layer {layer_id} buffer {name}"
+                );
+            }
+
+            // 6. Also test partial-residency RTX startup + swapping cold expert into an evicted slot!
+            if layer_id == 2 && rtx_full_plan.experts >= 4 {
+                let partial_plan = plan_partial_routed_layer_staging(
+                    &view,
+                    prefix,
+                    1,
+                    0,
+                    false,
+                    false,
+                    ExpertTileOrder::InputMajor,
+                    &[0, 1],
+                )?;
+                let mut partial_sink = HostArenaSink::new(
+                    cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                        format!("partial-l{layer_id}"),
+                        partial_plan.arena_regions.clone(),
+                    )?,
+                );
+                stage_routed_layer(view.snapshot(), &partial_plan, &mut partial_sink)?;
+                // Verify cold expert 3's rotation rows start ZERO in partial_sink before promotion!
+                let h = partial_plan.hidden;
+                assert!(partial_sink.view_bytes("up_suh")?[3 * h * 2..4 * h * 2].iter().all(|&b| b == 0));
+
+                // Promote cold expert 3 into local slot 1 (evicting expert 1) and verify its rotation
+                // rows AND slot 1's tiles/srow now match ground-truth expert 3 byte-for-byte!
+                let mut partial_bufs: BTreeMap<String, Vec<u8>> = partial_plan
+                    .arena_regions
+                    .iter()
+                    .map(|(n, _)| Ok((n.clone(), partial_sink.view_bytes(n)?.to_vec())))
+                    .collect::<Result<_>>()?;
+                let partial_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                    V41Exl3Layer::Backbone(layer_id),
+                    &partial_plan,
+                )?;
+                let partial_geom = Fitq2TargetGeometry {
+                    layer_id,
+                    hidden: partial_plan.hidden,
+                    global_intermediate: partial_plan.global_intermediate,
+                    experts: partial_plan.experts,
+                    gated: partial_plan.gated,
+                    tile_order: partial_plan.tile_order,
+                    tiers: partial_res.tiers.clone(),
+                    projection_counts: partial_res.projection_counts.clone(),
+                };
+                let mut pull_slot = Vec::new();
+                let mut share_lens = Vec::new();
+                for rank in 0..spark_world {
+                    let exp_spec = &spark_specs[rank].experts[3];
+                    share_lens.push(exp_spec.total_bytes);
+                    for ext in &exp_spec.extents {
+                        let src_buf = spark_sinks[rank].view_bytes(&ext.buffer_name)?;
+                        pull_slot.extend_from_slice(&src_buf[ext.offset..ext.offset + ext.bytes]);
+                    }
+                }
+                let plan = Fitq2RepackPlan::build(
+                    &partial_geom,
+                    spark_world,
+                    3,
+                    ExpertCodePair {
+                        fc1_marker: spark_specs[0].experts[3].fc1_marker,
+                        fc2_marker: spark_specs[0].experts[3].fc2_marker,
+                    },
+                    SlotBundle { fc1_tier: 0, fc1_local: 1, fc2_tier: 0, fc2_local: 1 },
+                    &share_lens,
+                )?;
+                plan.execute_cpu(&pull_slot, &mut partial_bufs)?;
+
+                // Rotation rows of promoted expert 3 now match ground truth byte-for-byte!
+                for rot in ["gate_suh", "up_suh", "down_svh"] {
+                    assert_eq!(
+                        &partial_bufs[rot][3 * h * 2..4 * h * 2],
+                        &rtx_full_sink.view_bytes(rot)?[3 * h * 2..4 * h * 2],
+                        "promoted cold expert 3 rotation {rot} mismatch"
+                    );
+                }
+                let inter_stride = 3 * partial_plan.global_intermediate * 2;
+                assert_eq!(
+                    &partial_bufs["intermediate_rotations"][3 * inter_stride..4 * inter_stride],
+                    &rtx_full_sink.view_bytes("intermediate_rotations")?[3 * inter_stride..4 * inter_stride],
+                    "promoted cold expert 3 intermediate_rotations mismatch"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Full vertical-slice end-to-end CPU integration test driving the REAL `#1518`
+/// `pull_ring::Producer` + `PullTransport` background thread + `PullTransportClient` +
+/// `WaveRouteObserver` + `OnlineSwapCoordinator` + `Fitq2RepackPlan::execute_cpu` on a real
+/// 2-Spark FITQ 2.0 checkpoint (`materialize_fitq2_writer_3code`, layer 2, 4 experts, 2 local
+/// slots, `k_stage = 1`) and proving the promoted expert lands 100% byte-for-byte identical to
+/// RTX TP1 ground truth across tiles, row scales, and all rotation tables at `SwapEpoch(1)`.
+#[test]
+fn end_to_end_real_1518_pull_transport_and_producer_commits_byte_exact_swap() -> Result<()> {
+    use crate::shared::experts::pull::{Link, Op, Stamps};
+    use crate::shared::experts::pull_ring::{
+        self as ring,
+        testing::Arena,
+        Catalog, Copier, Producer, BATCH, HEAD_WORDS, ORDERS, PIECE, STATUS,
+    };
+    use crate::shared::experts::pull_transport::{AreaMemory, PullTransport};
+    use std::sync::atomic::Ordering::{Acquire, Release};
+    use std::sync::{Arc, Mutex};
+
+    struct HostRankCopier {
+        base: *mut u8,
+        payloads: BTreeMap<(u32, u32), Vec<u8>>,
+        queued: Vec<(u32, u32, usize, usize, usize)>,
+        marked: usize,
+    }
+    // SAFETY: `base` points into the paired `Arc<Arena>` kept alive inside `InMemoryRingLink`.
+    unsafe impl Send for HostRankCopier {}
+    impl Copier for HostRankCopier {
+        fn copy(&mut self, layer: u32, expert: u32, from: usize, to: usize, bytes: usize) -> Result<()> {
+            anyhow::ensure!(to + bytes <= ring::RING, "copy past ring");
+            self.queued.push((layer, expert, from, to, bytes));
+            Ok(())
+        }
+        fn mark(&mut self) -> Result<()> {
+            self.marked = self.queued.len();
+            Ok(())
+        }
+        fn done(&mut self) -> Result<bool> {
+            for (layer, expert, from, to, bytes) in self.queued.drain(..self.marked) {
+                let src = &self.payloads[&(layer, expert)][from..from + bytes];
+                // SAFETY: bounds checked in `copy` and arena stays alive for `self`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), self.base.add(to), bytes);
+                }
+            }
+            self.marked = 0;
+            Ok(true)
+        }
+    }
+
+    struct InMemoryRingLink {
+        sparks: Vec<(Arc<Arena>, Producer<HostRankCopier>)>,
+        heads: Vec<Vec<u64>>,
+        card_area: Arc<Mutex<Vec<u8>>>,
+    }
+    // SAFETY: each `Producer`'s raw pointer points exclusively into its paired `Arc<Arena>`
+    // owned by the same `InMemoryRingLink` and is only accessed from the `PullTransport` thread.
+    unsafe impl Send for InMemoryRingLink {}
+    impl Link for InMemoryRingLink {
+        fn ranks(&self) -> usize {
+            self.sparks.len()
+        }
+        fn start(&mut self, rank: usize, op: Op, _card: u8) -> Result<bool> {
+            let (arena, producer) = &mut self.sparks[rank];
+            match op {
+                Op::Write { index, words, count } => {
+                    for i in 0..count {
+                        arena.word(ORDERS, index + i).store(words[i], Release);
+                    }
+                    producer.step(BATCH)?;
+                    producer.step(0)?;
+                }
+                Op::Head => {
+                    producer.step(BATCH)?;
+                    producer.step(0)?;
+                    for i in 0..HEAD_WORDS {
+                        self.heads[rank][i] = arena.word(STATUS, i).load(Acquire);
+                    }
+                }
+                Op::Data { slot, bytes, card: _, offset } => {
+                    let src = arena.bytes(slot * PIECE, bytes);
+                    let mut dst = self.card_area.lock().unwrap();
+                    let off = usize::try_from(offset)?;
+                    dst[off..off + bytes].copy_from_slice(&src);
+                }
+            }
+            Ok(true)
+        }
+        fn done(&mut self, _rank: usize) -> Result<bool> {
+            Ok(true)
+        }
+        fn head(&self, rank: usize, index: usize) -> u64 {
+            self.heads[rank][index]
+        }
+        fn fail(&mut self, _reason: &str) -> bool {
+            true
+        }
+    }
+
+    struct HostAreaMemory(usize);
+    impl AreaMemory for HostAreaMemory {
+        fn buffer(&self) -> cuteafd_ffi::CuteafdDeviceBuffer {
+            cuteafd_ffi::CuteafdDeviceBuffer {
+                ptr: std::ptr::null_mut(),
+                bytes: self.0,
+                device_id: 0,
+                flags: 0,
+            }
+        }
+    }
+
+    struct CpuAreaRepack {
+        card_area: Arc<Mutex<Vec<u8>>>,
+        dst_buffers: BTreeMap<String, Vec<u8>>,
+        next_fence: u64,
+    }
+    impl RepackExecutor for CpuAreaRepack {
+        fn start_repack(
+            &mut self,
+            _slot: usize,
+            slot_offset: u64,
+            plan: &Fitq2RepackPlan,
+        ) -> std::result::Result<u64, RepackStartError> {
+            let off = slot_offset as usize;
+            let guard = self.card_area.lock().unwrap();
+            let slice = &guard[off..off + plan.total_pull_bytes];
+            plan.execute_cpu(slice, &mut self.dst_buffers)
+                .map_err(RepackStartError::PreEnqueue)?;
+            let id = self.next_fence;
+            self.next_fence += 1;
+            Ok(id)
+        }
+        fn poll_repack(&mut self, _fence_id: u64) -> Result<bool> {
+            Ok(true)
+        }
+        fn drain_repack_fallback(&mut self, _fence_id: u64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    materialize_fitq2_writer_3code(dir.path())?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let layer_id = 2usize;
+    let prefix = "model.layers.2.mlp";
+    let spark_world = 2usize;
+
+    // 1. Ground-truth full RTX TP1 layer + partial RTX layer (2 local slots: experts 0, 1).
+    let rtx_full_plan = plan_routed_layer_staging_abi(
+        &view, prefix, 1, 0, 1, 0, false, false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots,
+    )?;
+    let mut rtx_full_sink = HostArenaSink::new(
+        cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+            "e2e-rtx-full", rtx_full_plan.arena_regions.clone(),
+        )?,
+    );
+    stage_routed_layer(view.snapshot(), &rtx_full_plan, &mut rtx_full_sink)?;
+
+    let partial_plan = plan_partial_routed_layer_staging(
+        &view, prefix, 1, 0, false, false, ExpertTileOrder::InputMajor, &[0, 1],
+    )?;
+    let mut partial_sink = HostArenaSink::new(
+        cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+            "e2e-rtx-partial", partial_plan.arena_regions.clone(),
+        )?,
+    );
+    stage_routed_layer(view.snapshot(), &partial_plan, &mut partial_sink)?;
+    let partial_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+        V41Exl3Layer::Backbone(layer_id),
+        &partial_plan,
+    )?;
+    let dst_buffers: BTreeMap<String, Vec<u8>> = partial_plan
+        .arena_regions
+        .iter()
+        .map(|(n, _)| Ok((n.clone(), partial_sink.view_bytes(n)?.to_vec())))
+        .collect::<Result<_>>()?;
+
+    // 2. Stage both Spark ranks and build real `#1518` `Producer`s + `Catalog`s.
+    let mut sparks = Vec::with_capacity(spark_world);
+    let mut catalogs = Vec::with_capacity(spark_world);
+    let mut expert_codes = Vec::new();
+    let mut max_pull_bytes = 0usize;
+    for rank in 0..spark_world {
+        let sp_plan = plan_routed_layer_staging_abi(
+            &view, prefix, spark_world, rank, 1, 0, true, false,
+            ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots,
+        )?;
+        let mut sink = HostArenaSink::new(
+            cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                format!("e2e-spark-{rank}"), sp_plan.arena_regions.clone(),
+            )?,
+        );
+        stage_routed_layer(view.snapshot(), &sp_plan, &mut sink)?;
+        let sp_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(layer_id),
+            &sp_plan,
+        )?;
+        let spec = build_fitq2_spark_export_spec(&sp_res, ExpertTileOrder::InputMajor)?;
+        if rank == 0 {
+            expert_codes = spec
+                .experts
+                .iter()
+                .map(|e| ExpertCodePair { fc1_marker: e.fc1_marker, fc2_marker: e.fc2_marker })
+                .collect();
+        }
+        let mut sizes = Vec::with_capacity(spec.experts.len());
+        let mut payloads = BTreeMap::new();
+        for (eid, exp) in spec.experts.iter().enumerate() {
+            let mut bytes = Vec::with_capacity(exp.total_bytes);
+            for ext in &exp.extents {
+                let src = sink.view_bytes(&ext.buffer_name)?;
+                bytes.extend_from_slice(&src[ext.offset..ext.offset + ext.bytes]);
+            }
+            sizes.push(exp.total_bytes as u32);
+            payloads.insert((layer_id as u32, eid as u32), bytes);
+        }
+        max_pull_bytes = max_pull_bytes.max(sizes.iter().copied().max().unwrap_or(0) as usize * spark_world);
+        let catalog = Catalog::new([(layer_id as u32, sizes)]);
+        let arena = Arc::new(Arena::new());
+        arena.word(ORDERS, ring::EPOCH).store(1, Release);
+        let copier = HostRankCopier { base: arena.base(), payloads, queued: Vec::new(), marked: 0 };
+        // SAFETY: `arena` lives alongside `producer` inside `sparks`.
+        let mut producer = unsafe { Producer::new(arena.base(), copier, catalog.clone()) }?;
+        producer.step(0)?;
+        sparks.push((arena, producer));
+        catalogs.push(catalog);
+    }
+
+    let slot_stride = (max_pull_bytes as u64).next_multiple_of(4096);
+    let area_bytes = (slot_stride as usize) * 2;
+    let card_area = Arc::new(Mutex::new(vec![0u8; area_bytes]));
+    let link = InMemoryRingLink {
+        sparks,
+        heads: vec![vec![0; HEAD_WORDS]; spark_world],
+        card_area: Arc::clone(&card_area),
+    };
+    let stamps: &'static Stamps = Box::leak(Box::default());
+    stamps.restart(0);
+    let areas: Vec<Box<dyn AreaMemory>> = vec![Box::new(HostAreaMemory(area_bytes))];
+    let transport = PullTransport::start(link, areas, &catalogs, stamps, |_, _| {})?;
+    let pull_client = PullTransportClient::new(transport, 0, spark_world)?;
+
+    // 3. Build MasterResidentTable (`k_stage = 1` leaves local slot 1 free, expert 0 resident)
+    //    and wire `OnlineSwapCoordinator` with `PullTransportClient` + `CpuAreaRepack`.
+    let target_geom = Fitq2TargetGeometry {
+        layer_id,
+        hidden: partial_plan.hidden,
+        global_intermediate: partial_plan.global_intermediate,
+        experts: partial_plan.experts,
+        gated: partial_plan.gated,
+        tile_order: partial_plan.tile_order,
+        tiers: partial_res.tiers.clone(),
+        projection_counts: partial_res.projection_counts.clone(),
+    };
+    let tier = partial_res.tiers[0];
+    let partial_fc1_count = partial_res.projection_counts[0][1];
+    let master = MasterResidentTable::new(
+        vec![MasterLayerInit {
+            layer_id,
+            layout: partial_res,
+            gated: partial_plan.gated,
+            expert_codes,
+            descriptor_map: partial_plan.descriptor_map.clone(),
+            resident_bitset: partial_plan.resident_bitset(),
+            bitset_device_offset: 0,
+        }],
+        1,
+    )?;
+    assert!(master.layer(layer_id).unwrap().is_resident(0));
+    assert!(!master.layer(layer_id).unwrap().is_resident(1));
+    assert!(!master.layer(layer_id).unwrap().is_resident(3));
+
+    let policy_cfg = OnlinePolicyConfig {
+        base_hysteresis: 1.35,
+        min_hold_ns: 0,
+        max_in_flight: 2,
+        max_swaps_per_step: 2,
+        ..Default::default()
+    };
+    let mut coord = OnlineSwapCoordinator::new(
+        policy_cfg,
+        master,
+        BTreeMap::from([(layer_id, target_geom)]),
+        1,
+        2,
+        slot_stride,
+        spark_world,
+        Some(pull_client),
+        CpuAreaRepack { card_area, dst_buffers, next_fence: 1 },
+        0,
+    )?;
+
+    // 4. Observe hot misses on cold expert 3 via `WaveRouteObserver`, then tick until `#1518`
+    //    PullTransport finishes pulling both Spark shares and coordinator commits SwapEpoch(1)!
+    let observer = WaveRouteObserver::new(vec![layer_id], partial_plan.experts)?;
+    let routes = vec![
+        ExpertProtocolV2RouteEntry { row_index: 0, expert_id: 3, gate_weight: 1.0 },
+    ];
+    for _ in 0..8 {
+        observer.record_masked_wave(layer_id, 1, &routes, &[0b1u32]);
+    }
+    let mut deltas = RouteDeltaBatch::default();
+    observer.drain_deltas(&mut deltas);
+    let summary = coord.tick(10_000_000, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(summary.swaps_requested, 1);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut t_ns = 20_000_000u64;
+    while coord.telemetry().swaps_committed == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for real #1518 PullTransport swap commit: {:?}",
+            coord.telemetry()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        t_ns += 2_000_000;
+        coord.tick(t_ns, None, |_| Ok(true))?;
+    }
+
+    // 5. Verify atomic step-boundary commit + byte-exact repacked weights & rotations!
+    let (epoch, changed) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(epoch, SwapEpoch(1));
+    assert_eq!(changed, vec![layer_id]);
+    let layer_state = coord.master().layer(layer_id).unwrap();
+    layer_state.validate()?;
+    assert!(layer_state.is_resident(3), "cold expert 3 must now be resident");
+    assert!(!layer_state.is_resident(0), "evicted expert 0 must now be cold");
+    let promoted_bundle = layer_state.decode_bundle(3)?.unwrap();
+    assert_eq!(promoted_bundle, SlotBundle { fc1_tier: 0, fc1_local: 1, fc2_tier: 0, fc2_local: 1 });
+
+    // Compare promoted expert 3's rotations AND slot 1's tiles/row-scales against RTX TP1 ground truth!
+    let repacked = &coord.repack().dst_buffers;
+    let h = partial_plan.hidden;
+    for rot in ["gate_suh", "up_suh", "down_svh"] {
+        assert_eq!(
+            &repacked[rot][3 * h * 2..4 * h * 2],
+            &rtx_full_sink.view_bytes(rot)?[3 * h * 2..4 * h * 2],
+            "e2e #1518 promoted expert 3 {rot} mismatch"
+        );
+    }
+    let inter_stride = 3 * partial_plan.global_intermediate * 2;
+    assert_eq!(
+        &repacked["intermediate_rotations"][3 * inter_stride..4 * inter_stride],
+        &rtx_full_sink.view_bytes("intermediate_rotations")?[3 * inter_stride..4 * inter_stride],
+        "e2e #1518 promoted expert 3 intermediate_rotations mismatch"
+    );
+    // Compare expert 3's FC1 (`tier0_w13`, `tier0_w13_srow`) and FC2 (`tier0_w2`, `tier0_w2_srow`)
+    // at `promoted_bundle.fc1_local == 1` against ground-truth expert 3's slot in `rtx_full_sink`!
+    let e = rtx_full_plan.experts;
+    let desc_bits = if e <= 512 { 9u32 } else { 10u32 };
+    let local_mask = (1i32 << desc_bits) - 1;
+    let gt_fc1_local = (rtx_full_plan.descriptor_map[e + 3] & local_mask) as usize;
+    let gt_fc2_local = (rtx_full_plan.descriptor_map[2 * e + 3] & local_mask) as usize;
+    let rtx_full_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+        V41Exl3Layer::Backbone(layer_id),
+        &rtx_full_plan,
+    )?;
+    let full_fc1_count = rtx_full_res.projection_counts[0][1];
+    let tile_bytes = cuteafd_loader_io::formats::fitq2::fitq2_marker_tile_bytes(tier as u32).unwrap();
+    let tiles_per_proj = (partial_plan.hidden / 16) * (partial_plan.global_intermediate / 16);
+    let proj_tile_bytes = tiles_per_proj * tile_bytes;
+
+    // Gate tiles (plane 0 of tier0_w13) & Up tiles (plane 1 of tier0_w13) & Down tiles (tier0_w2):
+    let gt_w13 = rtx_full_sink.view_bytes("tier0_w13")?;
+    let dst_w13 = &repacked["tier0_w13"];
+    // Gate plane:
+    assert_eq!(
+        &dst_w13[promoted_bundle.fc1_local * proj_tile_bytes..(promoted_bundle.fc1_local + 1) * proj_tile_bytes],
+        &gt_w13[gt_fc1_local * proj_tile_bytes..(gt_fc1_local + 1) * proj_tile_bytes],
+        "e2e #1518 promoted expert 3 gate tile payload mismatch"
+    );
+    // Up plane:
+    let dst_up_off = (partial_fc1_count + promoted_bundle.fc1_local) * proj_tile_bytes;
+    let gt_up_off = (full_fc1_count + gt_fc1_local) * proj_tile_bytes;
+    assert_eq!(
+        &dst_w13[dst_up_off..dst_up_off + proj_tile_bytes],
+        &gt_w13[gt_up_off..gt_up_off + proj_tile_bytes],
+        "e2e #1518 promoted expert 3 up tile payload mismatch"
+    );
+    // Down plane:
+    let gt_w2 = rtx_full_sink.view_bytes("tier0_w2")?;
+    let dst_w2 = &repacked["tier0_w2"];
+    assert_eq!(
+        &dst_w2[promoted_bundle.fc2_local * proj_tile_bytes..(promoted_bundle.fc2_local + 1) * proj_tile_bytes],
+        &gt_w2[gt_fc2_local * proj_tile_bytes..(gt_fc2_local + 1) * proj_tile_bytes],
+        "e2e #1518 promoted expert 3 down tile payload mismatch"
+    );
+
+    // Row scales (FP32, prefixed by `fitq_srow_header_bytes(tier)`):
+    let hdr = cuteafd_loader_io::formats::exl3_storage::fitq_srow_header_bytes(tier);
+    let fc1_srow = partial_plan.global_intermediate * 4;
+    let fc2_srow = partial_plan.hidden * 4;
+    let gt_w13_srow = rtx_full_sink.view_bytes("tier0_w13_srow")?;
+    let dst_w13_srow = &repacked["tier0_w13_srow"];
+    assert_eq!(
+        &dst_w13_srow[hdr + promoted_bundle.fc1_local * fc1_srow..hdr + (promoted_bundle.fc1_local + 1) * fc1_srow],
+        &gt_w13_srow[hdr + gt_fc1_local * fc1_srow..hdr + (gt_fc1_local + 1) * fc1_srow],
+        "e2e #1518 promoted expert 3 gate srow mismatch"
+    );
+    let dst_up_srow = hdr + (partial_fc1_count + promoted_bundle.fc1_local) * fc1_srow;
+    let gt_up_srow = hdr + (full_fc1_count + gt_fc1_local) * fc1_srow;
+    assert_eq!(
+        &dst_w13_srow[dst_up_srow..dst_up_srow + fc1_srow],
+        &gt_w13_srow[gt_up_srow..gt_up_srow + fc1_srow],
+        "e2e #1518 promoted expert 3 up srow mismatch"
+    );
+    let gt_w2_srow = rtx_full_sink.view_bytes("tier0_w2_srow")?;
+    let dst_w2_srow = &repacked["tier0_w2_srow"];
+    assert_eq!(
+        &dst_w2_srow[hdr + promoted_bundle.fc2_local * fc2_srow..hdr + (promoted_bundle.fc2_local + 1) * fc2_srow],
+        &gt_w2_srow[hdr + gt_fc2_local * fc2_srow..hdr + (gt_fc2_local + 1) * fc2_srow],
+        "e2e #1518 promoted expert 3 down srow mismatch"
+    );
+    Ok(())
+}
