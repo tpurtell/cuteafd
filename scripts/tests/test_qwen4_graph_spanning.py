@@ -43,8 +43,8 @@ def test_qwen4_peer_operations_stay_outside_replay():
     assert enqueue.index("self.exchange.push(owner, 0") < enqueue.index("self.exchange.wait(peer, 0")
     assert (enqueue.index("self.exchange.wait(peer, 0")
             < enqueue.index("for (rank, input, routes) in [(owner, local_input, local_routes), (peer, peer_input, peer_routes)]")
-            < enqueue.index("expert.enqueue_phase(UsagePhase::Prefill,")
-            < enqueue.index("expert.enqueue(")
+            < enqueue.index("Some(phase) => expert.enqueue_phase(phase,")
+            < enqueue.index("None => expert.enqueue(")
             < enqueue.index("self.exchange.push(peer, 1")
             < enqueue.index("self.exchange.wait(owner, 1"))
 
