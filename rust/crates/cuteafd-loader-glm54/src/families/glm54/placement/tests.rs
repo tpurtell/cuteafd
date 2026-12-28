@@ -924,3 +924,37 @@ fn glm54_static_expert_cache_rejects_unpinned_layers_without_sparks() -> anyhow:
     );
     Ok(())
 }
+
+#[test]
+fn spark_load_excess_only_reduces_load_margin() -> anyhow::Result<()> {
+    let mut inputs = (*CASE.inputs()).clone();
+    let held = admit(&inputs)?.placement.onboard_layers;
+    let request = inputs.request(Onboard::Layers(held), SparkReplyFormats::default());
+    let owners = inputs.spark_experts[held][0].owners;
+    inputs.spark_experts[held][0].load = Ok(owners);
+    let before = inputs.admit(request.clone())?.solved;
+    inputs.spark_experts[held][0].load = Ok(owners + 4096);
+    let after = inputs.admit(request)?.solved;
+    for phase in [Phase::Load, Phase::PostTargetKv, Phase::DraftLoad, Phase::Warmup, Phase::Ready, Phase::Growth] {
+        let extra = if phase == Phase::Load { 4096 } else { 0 };
+        assert_eq!(before.remaining("spark0", phase).unwrap(), after.remaining("spark0", phase).unwrap() + extra);
+    }
+    Ok(())
+}
+
+#[test]
+fn spark_partial_suffix_refusal_names_shard_even_when_shortest_suffix_loads() -> anyhow::Result<()> {
+    let mut inputs = (*CASE.inputs()).clone();
+    let held = admit(&inputs)?.placement.onboard_layers;
+    let last = inputs.routed.len() - 1;
+    assert!(held < last);
+    assert!(inputs.spark_experts[last][0].load.is_ok());
+    for ranks in &mut inputs.spark_experts[..last] {
+        ranks[0].load = Err("unreadable shard on Spark 0".into());
+    }
+    assert!(inputs.admit(inputs.request(Onboard::Layers(held), SparkReplyFormats::default())).is_err());
+    let launch = CASE.launch()?;
+    let refusal = crate::families::glm54::admission::admit(&launch, &inputs, Onboard::Auto, SparkReplyFormats::default()).unwrap_err();
+    assert!(refusal.to_string().contains("unreadable shard on Spark 0"), "{refusal}");
+    Ok(())
+}

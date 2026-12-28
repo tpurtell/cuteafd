@@ -14,7 +14,7 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
     config: &NativeExpertServiceConfig, resident: usize, admitted: &SparkAdmissionBudget,
     stream: &mut TcpStream)
     -> Result<Option<Vec<ExpertWeights<'a>>>> {
-    let Some(((plan, checked, selections, budgets), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((plan, expected, selections, budgets), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let selections = config.resident_layers(catalog.routed_experts().layers)?.into_iter()
             .map(|layer| config.selection(layer)).collect::<Result<Vec<_>>>()?;
         let mut slices = Vec::new();
@@ -31,30 +31,32 @@ pub(super) fn load<'a>(library: &'a NativeLibrary, catalog: &OfficialV41Catalog,
         let checked = plan.checked(catalog, &root, config.world, config.rank)?;
         ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "native push source is not a SparkNest shard");
+        let expected = ExpectedCoverage::from_plan(&checked, u32::try_from(config.rank)?)?;
+        drop(checked);
         let headroom = super::spark_runtime_headroom(config, cuteafd_core::expert_geometry(), plan.layout.bytes())?;
-        let peak = load_peak(plan.layout.bytes(), plan.scratch, plan.host_scratch, headroom)?;
-        super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, peak)?;
-        ensure!(plan.layout.bytes().checked_add(plan.scratch).is_some_and(|n| n <= config.device_budget),
-            "native push transform exceeds device budget");
+        let peak = load_peak(plan.layout.bytes(), plan.scratch, plan.host_scratch, expected.heap_bytes(), headroom)?;
+        let live = super::push::live_load_peak(config.rank, peak, admitted.serve_peak_for(plan.layout.bytes(), headroom)?,
+            config.device_budget, expected.heap_bytes())?;
+        let available = super::push::admit(library, config.rank, admitted, plan.layout.bytes(), headroom, live)?;
         let offer = Offer { rank: config.rank, host: host.into(), arena_bytes: plan.logical_bytes(),
             placement: plan.placement.clone() };
         tracing::info!(rank = config.rank, resident_bytes = resident, transform_bytes = plan.scratch,
-            host_scratch_bytes = plan.host_scratch, load_peak_bytes = peak, "Spark native planes push admitted");
-        Ok(((plan, checked, selections, budgets), offer))
+            available_bytes = available, coverage_bytes = expected.heap_bytes(), host_scratch_bytes = plan.host_scratch, load_peak_bytes = peak, "Spark native planes push admitted");
+        Ok(((plan, expected, selections, budgets), offer))
     })? else { return Ok(None); };
-    super::push::required_receive(receive(library, plan, &checked, &selections, &budgets, config.rank,
+    super::push::required_receive(receive(library, plan, expected, &selections, &budgets, config.rank,
         &PushClient::default(), stream, credentials))
 }
 
 /// The push load transient plus the device transform scratch that coexists
 /// with the delivered arena until initialization finishes.
-fn load_peak(resident: usize, scratch: usize, host: usize, headroom: usize) -> Result<usize> {
+fn load_peak(resident: usize, scratch: usize, host: usize, coverage: usize, headroom: usize) -> Result<usize> {
     super::push::load_peak(resident, host, host, headroom)?
-        .checked_add(scratch).context("native transform peak overflow")
+        .checked_add(scratch).and_then(|bytes| bytes.checked_add(coverage)).context("native receiver peak overflow")
 }
 
 fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
-    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan,
+    expected: ExpectedCoverage,
     selections: &[ExpertLayer], budgets: &[ExpertLoadBudget], rank_id: usize,
     client: &PushClient, stream: &mut TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials)
     -> Result<Option<Vec<ExpertWeights<'a>>>> {
@@ -62,7 +64,6 @@ fn receive<'a>(library: &'a NativeLibrary, plan: RankPlan,
     let device = Device { library, id: library.cuda_get_device()? };
     tracing::info!(group, rank = rank_id, "Spark native planes push rank joining load group");
     let joined = (|| -> Result<_> {
-        let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
         let arena = plan.scales.destination(device, plan.layout.clone(), expected)?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
         let rank = client.join(JoinArgs { group, token, rank: member,

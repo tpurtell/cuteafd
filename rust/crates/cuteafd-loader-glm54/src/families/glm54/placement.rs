@@ -518,6 +518,12 @@ impl Glm54Inputs {
             ] {
                 out.extend(buffer(format!("glm54.spark.{rank}.{name}.{held}"), location, bytes, Lifetime::RESIDENT, category, group, maximum));
             }
+            // The worker retires the reader or push receiver before opening the serving owners.
+            if let Ok(load) = charge.load {
+                out.extend(buffer(format!("glm54.spark.{rank}.load.{held}"), location, load.saturating_sub(charge.owners),
+                    Lifetime { first: Phase::Load, last: Phase::Load }, Category::Staging,
+                    "what loading takes beyond the serving owners", maximum));
+            }
             out.push(Component { activation: Activation::always(), bytes: ByteCurve::fixed(charge.experts, maximum),
                 kind: ComponentKind::DriverPageTables { model: DriverPageTableModel::Sm121Arena, location,
                     lifetime: Lifetime::RESIDENT, backing: format!("glm54.spark.{rank}.experts.{held}") } });
@@ -624,6 +630,7 @@ impl Recipe for Glm54Inputs {
             // When a static expert cache is active, lock `onboard` to `pinned_layer_count` so `Onboard::Auto`
             // cannot silently choose a different `held` that omits the staged cache arena.
             if (held == self.routed.len()) != (self.sparks == 0)
+                || self.spark_experts[held].iter().any(|rank| rank.load.is_err())
                 || active_static_cache.is_some_and(|cache| cache.plan.pinned_layer_count != held)
             {
                 requires.push(Requires { when: Choice { variable: onboard, option: held }, any_of: vec![] });

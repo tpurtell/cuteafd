@@ -181,6 +181,17 @@ pub fn admit(launch: &Launch, inputs: &Glm54Inputs, onboard: Onboard, replies: S
         Ok(admitted) => return Ok(admitted),
         Err(refusal) => refusal,
     };
+    // Preserve the failing shard in diagnostics even when the solver reports an impossible split.
+    let fixed = match onboard {
+        Onboard::Layers(held) => Some(held),
+        Onboard::Auto => inputs.static_expert_cache.as_ref().filter(|cache| cache.plan.has_cached_experts())
+            .map(|cache| cache.plan.pinned_layer_count),
+    };
+    let candidates = inputs.spark_experts.iter().enumerate().rev()
+        .filter(|(held, _)| fixed.is_none_or(|count| count == *held));
+    if let Some(why) = candidates.flat_map(|(_, ranks)| ranks).find_map(|rank| rank.load.as_ref().err()) {
+        anyhow::bail!("GLM-5.4 Sparks cannot load {why}: {refusal}");
+    }
     if !lacks_memory(&refusal) { return Err(refusal.into()); }
     Err(match inputs.shortfall(request) {
         Ok(Some(shortfall)) => {

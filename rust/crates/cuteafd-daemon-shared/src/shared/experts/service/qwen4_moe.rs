@@ -2,6 +2,7 @@
 //! bound to the linked role table by static rank geometry and served over the BF16
 //! combined exchange. The routed inventory replaces the expert catalog.
 use super::*;
+use crate::shared::memory::weight_arena::ExpectedCoverage;
 use crate::shared::experts::execution::timing::{PaceClock, PendingUnits, UnitPace};
 use crate::shared::experts::execution::waves::{Arrival, Bypass, Wave, WaveStaging};
 use crate::shared::experts::qwen4_moe::{ExpertSlot, Registry, ResidentExperts, SlotPlanes};
@@ -143,15 +144,13 @@ pub(super) fn load<'a>(
     let workspace = usize::try_from(workspace.total().context("Qwen4 MoE owner workspace overflow")?)?;
     let resident = plan.layout.bytes();
     let peak = spark_admission_budget(config, resident, 0, UNIT_STAGING_BYTES, SOURCE_STAGING_BYTES, workspace)?;
-    ensure!(peak.load_peak <= config.device_budget && peak.serve_peak <= config.device_budget,
-        "Qwen4 MoE Spark arena and workspace exceed the device budget: load {} serve {} budget {}",
-        peak.load_peak, peak.serve_peak, config.device_budget);
     let remaining = config.device_budget.checked_sub(resident).context("Qwen4 MoE arena exceeds the device budget")?;
     if let Some(stream) = push {
         if let Some(resident) = load_push(library, sources, config, &plan, linked, &capacities, &peak, stream)? {
             return Ok((backend::Weights::Qwen4Moe(Qwen4MoeWeights { resident, plan, pushed: true }), remaining));
         }
     }
+    super::check_worker_peaks(config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak, config.device_budget)?;
     admit_worker_peak(library, config.rank, super::LoadPath::Mount, peak.load_peak, peak.serve_peak)?;
     tracing::info!(rank = config.rank, world = config.world, layers = plan.layers.len(), resident_bytes = resident,
         workspace_bytes = workspace, program_rows = ?capacities, "Qwen4 MoE Spark rank admitted before mount");
@@ -165,6 +164,12 @@ fn lookup_bytes(plan: &ExpertArena) -> usize {
     std::mem::size_of_val(plan.layers[0].first_unit())
 }
 
+fn push_peak(resident: usize, headroom: usize, coverage: usize, lookup: usize) -> Result<usize> {
+    super::push::load_peak(resident, 0, 0, headroom)?
+        .checked_add(coverage).and_then(|bytes| bytes.checked_add(lookup))
+        .context("Qwen4 MoE Spark receiver peak overflow")
+}
+
 /// Namespace-required push of this rank's arena, planned exactly as the coordinator plans
 /// the group (`push_qwen4moe::RankPlan`). `None` when the snapshot is outside a SparkNest
 /// namespace, or when the whole group drained before startup fails.
@@ -176,38 +181,42 @@ fn load_push<'a>(library: &'a NativeLibrary, sources: &ExpertSources, config: &N
     use cuteafd_ffi::push_ring::{DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
     let first = plan.layers.first().context("Qwen4 MoE Spark rank has no layers")?.map().layer;
     let layers = first..first + plan.layers.len();
-    let Some(((pushed, checked), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
+    let Some(((pushed, expected), credentials)) = super::push::plan_offer(&config.snapshot, stream, |root, host| {
         let pushed = RankPlan::new(&sources.inventory().geometry, layers, config.world, config.rank)?;
         let checked = pushed.checked(sources, root, config.world, config.rank)?;
         ensure!(checked.plan.files.iter().all(|file| cuteafd_loader_placement::push_load::is_push_shard(&root.join(file))),
             "Qwen4 MoE push source is not a SparkNest shard");
+        let expected = ExpectedCoverage::from_plan(&checked, u32::try_from(config.rank)?)?;
+        drop(checked);
         let headroom = spark_runtime_headroom(config, plan.geometry(), pushed.layout.bytes())?;
         // Delivery validates nothing on the host: the lookups are generated, not received.
-        let peak = super::push::load_peak(pushed.layout.bytes(), 0, 0, headroom)?;
-        let available = super::push::admit(library, config.rank, admitted, pushed.layout.bytes(), headroom, peak)?;
+        let lookup = lookup_bytes(&pushed.arena);
+        let peak = push_peak(pushed.layout.bytes(), headroom, expected.heap_bytes(), lookup)?;
+        let live = super::push::live_load_peak(config.rank, peak, admitted.serve_peak_for(pushed.layout.bytes(), headroom)?,
+            config.device_budget, expected.heap_bytes())?;
+        let available = super::push::admit(library, config.rank, admitted, pushed.layout.bytes(), headroom, live)?;
         tracing::info!(rank = config.rank, resident_bytes = pushed.layout.bytes(),
             ring_bytes = DEFAULT_SLOTS * DEFAULT_SLOT_BYTES, headroom_bytes = headroom, load_peak_bytes = peak,
-            available_bytes = available, "Qwen4 MoE Spark push admitted");
+            coverage_bytes = expected.heap_bytes(), lookup_bytes = lookup, available_bytes = available, "Qwen4 MoE Spark push admitted");
         let offer = cuteafd_transport::worker_selection::push::Offer { rank: config.rank, host: host.into(),
             arena_bytes: pushed.layout.logical_bytes() as u64, placement: pushed.placement.clone() };
-        Ok(((pushed, checked), offer))
+        Ok(((pushed, expected), offer))
     })? else { return Ok(None) };
-    super::push::required_receive(receive(library, &pushed, &checked, linked, rows, config.rank, stream, credentials))
+    super::push::required_receive(receive(library, &pushed, expected, linked, rows, config.rank, stream, credentials))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn receive<'a>(library: &'a NativeLibrary, plan: &crate::shared::memory::push_qwen4moe::RankPlan,
-    checked: &cuteafd_loader_placement::push_load::builder::CheckedPlan, linked: &'a Programs<'a>, rows: &[usize],
+    expected: ExpectedCoverage, linked: &'a Programs<'a>, rows: &[usize],
     rank_id: usize, stream: &mut std::net::TcpStream, credentials: cuteafd_loader_placement::push_load::Credentials) -> Result<Option<ResidentExperts<'a, 'a>>> {
     let cuteafd_loader_placement::push_load::Credentials { group, token, rank: member } = credentials;
-    use crate::shared::memory::{push_consumer, weight_arena::{ExpectedCoverage, LoadingArena}, HostAllocation};
+    use crate::shared::memory::{push_consumer, weight_arena::LoadingArena, HostAllocation};
     use cuteafd_ffi::push_ring::{RegisteredRing, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES};
     use cuteafd_transport::worker_selection::push;
     use std::os::fd::AsRawFd;
     tracing::info!(group, rank = rank_id, "Qwen4 MoE Spark push rank joining load group");
     let device = Device { library, id: library.cuda_get_device()? };
     let joined = (|| -> Result<_> {
-        let expected = ExpectedCoverage::from_plan(checked, u32::try_from(rank_id)?)?;
         let arena = LoadingArena::new(device, plan.layout.clone(), expected,
             cuteafd_core::memory_layout::ArenaTag::experts("experts/spark-qwen4moe-push"))?;
         let ring = RegisteredRing::new(library, DEFAULT_SLOTS, DEFAULT_SLOT_BYTES, Tag::staging("experts/spark-push-ring"))?;
@@ -727,6 +736,17 @@ fn reply_plane(request: &BackboneRequest<'_>, slot: CuteafdDeviceBuffer) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_budget_counts_coverage_once_and_keeps_lookup_in_live_peak() -> Result<()> {
+        use super::super::push::live_load_peak;
+        let peak = push_peak(1000, 400, 50, 200)?;
+        assert_eq!(peak, super::super::push::load_peak(1000, 0, 0, 400)? + 250);
+        assert!(live_load_peak(0, peak, 1400, peak - 1, 50).is_err());
+        assert_eq!(live_load_peak(0, peak, 1400, peak, 50)?, peak - 50);
+        assert!(live_load_peak(0, peak, peak + 1, peak, 50).is_err());
+        Ok(())
+    }
 
     #[test]
     fn owner_workspace_charges_slot_planes_and_route_staging_once() -> Result<()> {
