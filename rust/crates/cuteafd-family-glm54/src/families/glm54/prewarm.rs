@@ -109,17 +109,18 @@ mod tests {
     }
 
     #[test]
-    fn tp2_four_sparks_warm_both_reference_and_golden_strides() {
+    fn tp2_four_sparks_warm_reference_golden_and_long_context_strides() {
         let layout = Layout { history_pages: 2048, context: 131072, topk: 1, decode_rows: 64 };
         let baseline = plan(&layout, 2, None).unwrap();
         let shapes = plan(&layout, 2, Some((4, 11))).unwrap();
-        // #40164 captured (1, 64) and (64, 128) once per reader without a replay.
-        let measured = [(8, 64), (4, 64), (1, 128), (4, 128), (8, 128), (16, 64), (1, 64), (64, 128)];
+        // #40198 added (32, 64), (64, 64) and (1, 256) to the #40164 traces.
+        let measured = [(8, 64), (4, 64), (1, 128), (16, 64), (32, 64), (64, 128),
+            (4, 128), (64, 64), (1, 256), (1, 64), (8, 128)];
         assert_eq!(shapes, [baseline.as_slice(), &measured].concat());
         assert_eq!(plan(&layout, 2, Some((4, 10))).unwrap(), baseline);
         let short = Layout { context: 128 * PAGE_ROWS, ..layout };
         assert_eq!(plan(&short, 2, Some((4, 11))).unwrap(),
-            [baseline.as_slice(), &[(8, 64), (4, 64), (16, 64), (1, 64)]].concat());
+            [baseline.as_slice(), &[(8, 64), (4, 64), (16, 64), (32, 64), (64, 64), (1, 64)]].concat());
     }
 
     #[test]
