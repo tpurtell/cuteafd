@@ -635,8 +635,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// Set only immediately before a capture; provenance never retains request handles.
     pub fn capture_session(&mut self, session: Option<String>) { self.capture_session = session; }
 
-    /// Count once per decoded answer, excluding disabled caches and first-token
-    /// stops (whose entire committed state is already the prompt).
+    /// Exclude disabled caches and cancellations before the first token.
+    /// The caller skips first-token stops because only the prompt was committed.
     pub fn note_unmarked_turn(&mut self, reason: UnmarkedTurn, generated: usize) {
         if generated > 0 && self.enabled() {
             *self.stats.turns_without_mark.entry(reason).or_default() += 1;
