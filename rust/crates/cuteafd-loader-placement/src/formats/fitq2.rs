@@ -509,7 +509,20 @@ pub struct DenseProjectionStaging {
     pub transient_staging_bytes: usize,
 }
 
+/// (K, N, sharded side, core width, native codebook) for one card.
+pub type DenseProgramKey = (usize, usize, usize, usize, &'static str);
+
 impl DenseProjectionStaging {
+    pub fn program_key(&self) -> DenseProgramKey {
+        let [n, k] = self.local_shape;
+        let marker = self.marker as usize;
+        let side = match self.side {
+            TrellisSide::Output => 1,
+            TrellisSide::Input => 2,
+        };
+        (k, n, side, core_width(marker), Exl3Codebook::FitqF32.native_name(marker))
+    }
+
     pub fn arena_regions(&self) -> Vec<(String, usize)> {
         vec![
             (format!("{}.trellis", self.stem), self.payload_bytes),
@@ -2906,6 +2919,9 @@ mod tests {
                 })
             })?;
             assert_eq!(dense.len(), 3);
+            let key = |suffix: &str| dense.iter().find(|p| p.stem.ends_with(suffix)).unwrap().program_key();
+            assert_eq!(key("q_proj"), (256, 128, 1, 6, "fitq_q4k6"));
+            assert_eq!(key("k_proj"), (128, 128, 2, 8, "fitq_plain8"));
             assert_eq!(
                 dense
                     .iter()

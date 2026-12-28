@@ -9,28 +9,8 @@ use cuteafd_core::coordinator_programs::select_card_plans;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A decode step runs in a row bucket, eagerly or in a graph: its programs take the bucket and read the rows that count from
-/// the card. They are the plain programs' twins.
-pub const LIVE: &str = "_live";
-
-/// What a launch is opened for. Only a plan may do without the [`LIVE`] programs: the lists that placement is planned from
-/// leave them out on purpose. A server binds them, so it always needs them all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Purpose { Plan, Serve }
-
-/// Where the [`LIVE`] programs of a launch come from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Twins {
-    /// Each one is in the list, or the launch is refused.
-    Listed,
-    /// The list has none of them. Each takes the place in the plan that its plain twin has, with the same scratch.
-    Planned,
-}
-
-/// The names in `manifest` that `select` picks.
-pub(super) fn lists(manifest: &Value, select: impl Fn(&str) -> bool) -> bool {
-    manifest["programs"].as_array().is_some_and(|all| all.iter().any(|program| program["name"].as_str().is_some_and(&select)))
-}
+pub(super) use cuteafd_loader_placement::plan::fitq_programs::lists;
+pub use cuteafd_loader_placement::plan::fitq_programs::{Purpose, Twins, LIVE};
 
 /// Row capacity of the prefill programs.
 pub const PREFILL_CAPACITY: usize = 4096;
