@@ -156,7 +156,7 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
                     report.0.push(format!("{} drafter {dspark} {ranks} RTX reserve {reserve} unit {unit} {policy}: {error:#}", quant.name));
                 };
                 let slot = LocalExpertWave::exl3_device_bytes(&one, cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?, prefill)?;
-                let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode)?, prefill)?;
+                let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode, Policy::Exact)?, prefill)?;
                 verify(1, slot * slots + lane * usize::from(lanes));
                 let arena = |rows, unit, step| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, step, prefill);
                 verify(2, arena(reserve, unit, Step::Prefill)? + usize::from(lanes) * arena(decode, decode, Step::Decode)?);
@@ -1749,6 +1749,123 @@ fn v41_workspace_arenas_expose_64k_hot_views_and_exact_ledger_accounting() -> Re
         }
         let after = memory_ledger::snapshot().by_owner(Space::Device, device).get(owner.as_str()).copied().unwrap_or(0);
         assert_eq!(after, 0, "{name} drop must release full backing");
+    }
+    Ok(())
+}
+
+/// Use the normal package generator for prefill and TP2 RTX. With a local export,
+/// exercise the actual RTX and SM121 decode manifests in the same startup checks.
+fn write_mul1_package(root: &std::path::Path, width: u32, spark: bool, exported: Option<&std::path::PathBuf>) -> Result<()> {
+    write_package(root, [25, 3], 384, 6, width)?;
+    for cap in [1, 16, 64, 256] {
+        let name = if cap == 256 { "m256".to_owned() } else { format!("m{cap}-a8-decode") };
+        let dir = root.join(&name);
+        std::fs::create_dir_all(&dir)?;
+        let dest = dir.join("v41_exl3.json");
+        if cap != 256 {
+            if let Some(source) = exported {
+                std::fs::copy(source.join(name).join("v41_exl3.json"), dest)?;
+                continue;
+            }
+        }
+        let template = if cap == 64 { 80 } else { cap };
+        let mut m: Value = serde_json::from_slice(&std::fs::read(root.join(format!("m{template}/v41_exl3.json")))?)?;
+        if cap != 256 {
+            m.as_object_mut().unwrap().remove("route_block");
+            m["capacity"] = cap.into();
+            m["bits"] = json!([2, 25, 3, 4, 5, 6]);
+            m["native_info_version"] = 4.into();
+            m["activations"] = "a8".into();
+            m["a8_decode"] = true.into();
+            m["exl3_slots"] = json!({"abi_version": 1, "slot_count": 4, "slot_class": "mul1",
+                "menu": [2, 25, 3, 4, 5, 6], "tile_order": "input_major", "path": "a8_decode"});
+        }
+        if spark {
+            m["compute"] = json!([12, 1]);
+            m["sms"] = 48.into();
+            m["output_dtype"] = "bf16".into();
+        }
+        std::fs::write(dest, serde_json::to_vec(&m)?)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn v41_mul1_decode_startup_owners_match_placement() -> Result<()> {
+    use crate::shared::experts::exl3::{execution::{Exl3Exports, Exl3Epilogue, Exl3InputFormat}, worker::Exl3Worker};
+    use cuteafd_loader_plan::plan::{PlanInput, decode_rows::DecodeRowsSetting, layout};
+    use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout};
+    let (_directory, fixture) = crate::shared::memory::cpu_stream_fixture()?;
+    let library = fixture.load()?;
+    fixture.configure_device_identity(&library, 188, 12, 0, "fixture")?;
+    let root = library.artifact_root();
+    for (file, value) in [("PROGRAMS.json", json!({"programs": []})), ("V41_FP8_AOT.json", json!({}))] {
+        std::fs::write(root.join(file), serde_json::to_vec(&value)?)?;
+    }
+    let home = tempfile::tempdir()?;
+    let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MIN);
+    let mut args = start_args(V41_EXL3_MIN, &snapshot, &root.join("libcuteafd_native.so"), false)?;
+    let catalog = super::open_catalog(&args)?;
+    assert_eq!(args.rtx_expert_layers, admission::LocalLayers::Count(0));
+    for (request, rows, message) in [("core:int8", 64, "requires MUL1 routed experts"), ("rtx:int8", 128, "stop at 64")] {
+        args.fitq_decode = request.parse().unwrap();
+        args.decode_rows = DecodeRowsSetting::explicit(rows);
+        let err = admission::admit_startup(&library, &catalog, &args, &[]).err().context("accepted invalid decode")?;
+        assert!(format!("{err:#}").contains(message), "{err:#}");
+    }
+    let layouts = std::env::var_os("MUL1_DECODE_LAYOUTS").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
+    let one = exl3_package(root, &catalog, 1)?;
+    let two = exl3_package(root, &catalog, 2)?;
+    write_mul1_package(&one, 2304, false, layouts.first())?;
+    write_mul1_package(&two, 1152, false, None)?;
+    args.fitq_decode = "rtx:int8".parse().unwrap();
+    args.decode_lanes = Some(2);
+    args.rtx_expert_layers = admission::LocalLayers::Count(1);
+    args.fitq_prefill = cuteafd_loader_placement::plan::fitq_prefill::Request::Exact;
+    let unit = 2048;
+    for rows in [17, 64] {
+        args.decode_rows = DecodeRowsSetting::explicit(rows);
+        let _server = server_rows_for_test(rows);
+        let programs = crate::families::deepseek_v41::v41_experts::routed_programs(&args, &catalog)?;
+        assert_eq!(super::decode_expert_capacity(rows, programs.decode)?, rows);
+        let lanes = args.resolved_decode_lanes();
+        let live = cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?;
+        let local = admission::local_workspace(&library, &catalog, &args, live)?;
+        let arena = |count, step| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, count, count, step, programs);
+        let tp2 = arena(unit, Step::Prefill)? + usize::from(lanes) * arena(rows, Step::Decode)?;
+        for (ranks, bytes) in [(1, local), (2, tp2 as u64)] {
+            admission::verify_expert_charges(&catalog, &args.native_lib, 188, ranks, unit, 1, u64::from(unit), rows,
+                lanes, args.fitq_prefill, args.fitq_decode.opt_in(), bytes)?;
+        }
+    }
+    let input = PlanInput::open_with_families(&snapshot, cuteafd_loader_deepseek::FAMILIES)?;
+    let options = layout::LayoutOptions { workspace_manifest: Some(root.join("PROGRAMS.json")), decode_rows: 64,
+        decode_lanes: 2, prefill_unit_rows: Some(256), prefill_waves: 1, fitq_decode: args.fitq_decode,
+        fitq_prefill: args.fitq_prefill, ..Default::default() };
+    let executions = layout::spark_executions(&input, "deepseek_v41", &options, 2)?;
+    assert_eq!(executions.decode[0].compiled_capacity, 64);
+    let served = admission::plan_sparks(&args, &catalog, 1, 256, false, false)?.context("Spark admission")?;
+    let selection = served.selection_for_test();
+    assert_eq!(selection.model().context("worker model")?.executions, executions);
+    assert!(selection.fitq_programs().context("routed programs")?.decode.routed());
+    let working = cuteafd_loader_placement::placement::SparkWorkingSet {
+        rtx_layers: vec![], spark_layers: vec![0], spark_ranks: 2, prefill_lanes: 1 };
+    let exports = Exl3Exports { int8_decode: true, ..Default::default() };
+    for rank in 0..2 {
+        let spark = one.parent().unwrap().join(format!("tp2-rank{rank}"));
+        let price = || -> Result<u64> {
+            let mut device = DeviceLayout { kind: DeviceKind::Spark, index: rank as u32, capacity_bytes: 121 << 30,
+                worker_budget_bytes: 108 << 30, items: vec![], kv_tokens: 0 };
+            layout::spark_slots::charge_installed_executions(&mut device, &input, &working, "deepseek_v41", &executions, &options)?;
+            Ok(device.items.iter().find(|item| item.group == "execution owners").context("execution owners")?.bytes)
+        };
+        assert!(price().is_err(), "cannot fall back to A16 census");
+        write_mul1_package(&spark, 1152, true, layouts.get(rank + 1))?;
+        let runtime = executions.owners().map(|ext| Exl3Worker::plan_for_extent(&spark, ext.capacity, exports,
+            Exl3Epilogue::Sum, Exl3InputFormat::Fp8K32, Some(ext))).collect::<Result<Vec<_>>>()?;
+        assert_eq!(price()?, runtime.iter().sum::<usize>() as u64);
+        std::fs::remove_file(spark.join("m64-a8-decode/v41_exl3.json"))?;
+        assert!(price().is_err(), "must validate installed decode exports");
     }
     Ok(())
 }

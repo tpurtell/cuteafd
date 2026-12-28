@@ -457,7 +457,7 @@ fn shared_native_v41_byte_exact() -> Result<()> {
         };
         // SAFETY: the fixture retains identical inputs through this independent expert wave.
         let reference = runtime.block_on(unsafe {
-            full_wave.execute(diagnostic_layer, rows as u32, 0, make_inputs())
+            full_wave.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, diagnostic_layer, rows as u32, 0, make_inputs())
         })?;
         let expected = host(devices[0], reference, rows * 5120 * 2)?;
         let identical = expected == actual;
@@ -500,7 +500,7 @@ fn shared_native_v41_byte_exact() -> Result<()> {
             for repeat in 0..3 {
                 // SAFETY: retain identical input owners through each production run.
                 let next = runtime.block_on(unsafe {
-                    full_wave.execute(diagnostic_layer, rows as u32, 0, make_inputs())
+                    full_wave.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, diagnostic_layer, rows as u32, 0, make_inputs())
                 })?;
                 let next_bf16 = host(devices[0], next, rows * 5120 * 2)?;
                 let next_values = [

@@ -104,6 +104,7 @@ impl<'a> LocalExpertWave<'a> {
     /// Router/shared outputs remain immutable until completion or failure drainage.
     pub unsafe fn execute(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         routed: &RouterOutput<'_>,
         shared: &SharedOutput<'_>,
     ) -> Result<CuteafdDeviceBuffer> {
@@ -111,13 +112,14 @@ impl<'a> LocalExpertWave<'a> {
         // SAFETY: provenance was checked; the caller retains both family outputs.
         unsafe {
             self.0
-                .execute_buffers(routed.layer, routed.rows, inputs, shared.values)
+                .execute_buffers(phase, routed.layer, routed.rows, inputs, shared.values)
         }
     }
     /// # Safety
     /// Same retained input contract as execute, including cancellation drainage.
     pub async unsafe fn execute_cooperative(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         routed: &RouterOutput<'_>,
         shared: &SharedOutput<'_>,
     ) -> Result<CuteafdDeviceBuffer> {
@@ -125,7 +127,7 @@ impl<'a> LocalExpertWave<'a> {
         // SAFETY: provenance was checked; the caller retains both family outputs.
         unsafe {
             self.0
-                .execute_buffers_cooperative(routed.layer, routed.rows, inputs, shared.values)
+                .execute_buffers_cooperative(phase, routed.layer, routed.rows, inputs, shared.values)
                 .await
         }
     }

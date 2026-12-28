@@ -22,7 +22,7 @@ fn spark_model_for_links(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     // The shared ladder: the unit's covering export, `waves` units buffered,
     // one decode execution per resolved lane at `decode` rows.
     let exports = match programs {
-        Some(programs) if programs.decode.routed() => programs.capacities(cuteafd_core::Exl3RowPolicy::Nearest, 4096)?,
+        Some(programs) if programs.decode.routed() => RoutedPrograms::v41_int8_exports()?,
         _ => SparkBackend::for_catalog(catalog)?.exports_for_world(world, catalog.nvfp4().is_some(), decode)?,
     };
     let executions = admit_family_lanes("deepseek_v41", &exports,
@@ -433,6 +433,11 @@ pub(super) fn admit_startup(
 ) -> Result<Admitted> {
     use super::*;
     validate_owner_modes(args)?;
+    let decode = crate::families::deepseek_v41::v41_experts::launch_decode(args, catalog)?;
+    if decode.int8() {
+        cuteafd_core::unqualified_work::warn_unqualified_work("routed_decode", "deepseek_v41", "mul1-int8",
+            "Opt-in MUL1 INT8 decode and verify await full-model GPU qualification (#1543)");
+    }
     let (_, total) = lib.cuda_memory_info()?;
     let ranks = args.rtx_gpus as usize;
     let capacity = cuteafd_core::coordinator_programs::v41_live_rows(args.prefill_batch_tokens)
@@ -451,7 +456,6 @@ pub(super) fn admit_startup(
     let weights = owners::target_arena_demands(&target_layout);
     let manifest = owners::native_manifest(&args.native_lib, "V41_FP8_AOT.json")?;
     let sms = u32::try_from(lib.sm_count()?)?;
-    crate::families::deepseek_v41::v41_experts::launch_decode(args, catalog)?;
     let launch = crate::families::deepseek_v41::v41_experts::launch_prefill(args, catalog, args.fitq_prefill)?;
     let precision = families::deepseek_v41::dense_precision(launch);
     let programs = owners::NativePrograms::new(&manifest, sms)?
@@ -550,7 +554,7 @@ pub(super) fn admit_startup(
     };
     let workspace = if workspace == 0 { Vec::new() } else {
         verify_expert_charges(catalog, &args.native_lib, sms, ranks, capacity, passes, shape.reserve_rows() as u64,
-            decode_rows, lanes, launch, args.fitq_decode.opt_in(), workspace)?
+            decode_rows, lanes, launch, decode, workspace)?
     };
     // Native geometry queries may initialize modules. Observe that CUDA cost
     // only after every query, still before payloads or retained device owners.
@@ -871,7 +875,7 @@ pub(super) fn local_workspace(
     // One local expert wave per prefill slot at the unit, one per decode lane
     // at decode width.
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
-    let decode_cap = super::decode_expert_capacity(args.resolved_decode_rows())?;
+    let decode_cap = super::decode_expert_capacity(args.resolved_decode_rows(), prefill.decode)?;
     Ok((lane(rows)?.checked_mul(slots).context("local serving lanes overflow")?
         + usize::from(args.resolved_decode_lanes()) * lane(decode_cap)?) as u64)
 }

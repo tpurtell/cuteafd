@@ -263,9 +263,9 @@ impl<'a> Wave<'a> {
     }
     /// # Safety
     /// Inputs stay immutable and retained until the enclosing chain drains.
-    pub async unsafe fn execute(&mut self, layer: usize, rows: u32, values: CuteafdDeviceBuffer,
+    pub async unsafe fn execute(&mut self, phase: cuteafd_ffi::expert_usage::UsagePhase, layer: usize, rows: u32, values: CuteafdDeviceBuffer,
         wire: CuteafdDeviceBuffer, ids: CuteafdDeviceBuffer, routing: CuteafdDeviceBuffer) -> Result<CuteafdDeviceBuffer> {
-        unsafe { self.execution(rows).await?.execute(layer, rows, values, wire, ids, routing).await }
+        unsafe { self.execution(rows).await?.execute(phase, layer, rows, values, wire, ids, routing).await }
     }
 }
 struct Execution<'a> {
@@ -500,6 +500,7 @@ impl<'a> Execution<'a> {
     /// owns a distinct Wave. Returned storage is valid until its next execute.
     pub async unsafe fn execute(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         values: CuteafdDeviceBuffer,
@@ -570,7 +571,7 @@ impl<'a> Execution<'a> {
         let (routed, shared) = tokio::try_join!(
             unsafe {
                 self.routed.execute(
-                    layer,
+                    phase, layer,
                     rows,
                     local,
                     std::array::from_fn(|rank| OwnerInputs {
@@ -811,8 +812,8 @@ mod tests {
             let b = inputs[1].buffers();
             let (x, y) = runtime.block_on(async {
                 tokio::join!(
-                    unsafe { left.execute(0, rows, a[0], a[1], a[2], a[3]) },
-                    unsafe { right.execute(0, rows, b[0], b[1], b[2], b[3]) }
+                    unsafe { left.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows, a[0], a[1], a[2], a[3]) },
+                    unsafe { right.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, rows, b[0], b[1], b[2], b[3]) }
                 )
             });
             let mut actual = [
@@ -842,7 +843,7 @@ mod tests {
                 }
                 let route = runtime.block_on(unsafe {
                     reference_routed.execute(
-                        0,
+                        cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,
                         rows,
                         0,
                         std::array::from_fn(|rank| OwnerInputs {
@@ -948,7 +949,7 @@ mod tests {
         let a = inputs[0].buffers();
         let b = inputs[1].buffers();
         let _entered = runtime.enter();
-        let mut blocked = Box::pin(unsafe { left.execute(0, 16, a[0], a[1], a[2], a[3]) });
+        let mut blocked = Box::pin(unsafe { left.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, 16, a[0], a[1], a[2], a[3]) });
         let _unwind_release = Release(&release);
         let mut context = Context::from_waker(Waker::noop());
         assert!(matches!(blocked.as_mut().poll(&mut context), Poll::Pending));
@@ -980,7 +981,7 @@ mod tests {
                 }
             }
             let started = std::time::Instant::now();
-            let mut other = Box::pin(unsafe { right.execute(0, 16, b[0], b[1], b[2], b[3]) });
+            let mut other = Box::pin(unsafe { right.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, 16, b[0], b[1], b[2], b[3]) });
             let initial = other.as_mut().poll(&mut context);
             eprintln!(
                 "independent lane first poll {:?}, pending={}",
@@ -1004,7 +1005,7 @@ mod tests {
             Ok(())
         })?;
         // Reuse the cancelled lane's same streams, events, and scratch.
-        runtime.block_on(unsafe { left.execute(0, 16, a[0], a[1], a[2], a[3]) })?;
+        runtime.block_on(unsafe { left.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0, 16, a[0], a[1], a[2], a[3]) })?;
         release.store(false, Ordering::Release);
         devices[1].run(|| {
             ensure!(
@@ -1082,18 +1083,18 @@ mod shared_storage_tests {
         let runtime=tokio::runtime::Builder::new_current_thread().build()?;
         let mut private=Wave::new(routed.clone(),shared.clone(),1,16,[None,None])?;
         let a=inputs[0].buffers();
-        let private_a=runtime.block_on(unsafe {private.execute(0,16,a[0],a[1],a[2],a[3])})?;
+        let private_a=runtime.block_on(unsafe {private.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,a[0],a[1],a[2],a[3])})?;
         let mut want_a=vec![0;16*10240];devices[0].run(||lib.copy_d2h_quiescent(&mut want_a,private_a))?;
         let private_rank=private.storage.execution.try_lock().unwrap().routed.rank_output(0);
         let mut want=vec![0;private_rank.bytes];lib.copy_d2h_quiescent(&mut want,private_rank)?;
         let b=inputs[1].buffers();
-        let private_b=runtime.block_on(unsafe {private.execute(0,16,b[0],b[1],b[2],b[3])})?;
+        let private_b=runtime.block_on(unsafe {private.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,b[0],b[1],b[2],b[3])})?;
         let mut want_b=vec![0;16*10240];devices[1].run(||lib.copy_d2h_quiescent(&mut want_b,private_b))?;
         let storage=Storage::new(routed,shared,1,48,16,Step::Prefill,[None,None])?;
         let mut slots=[Wave::on_storage(storage.clone()),Wave::on_storage(storage.clone())];
         for (i,slot) in slots.iter_mut().enumerate() {
             slot.select_window(RowWindow::within(i*16..i*16+16,48)?)?;
-            let b=inputs[i].buffers();runtime.block_on(unsafe {slot.execute(0,16,b[0],b[1],b[2],b[3])})?;
+            let b=inputs[i].buffers();runtime.block_on(unsafe {slot.execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,b[0],b[1],b[2],b[3])})?;
         }
         let rank=storage.execution.try_lock().unwrap().routed.rank_output(0);
         let reader=Stream::new(devices[1])?;let saved=Allocation::new(devices[1],want.len(), crate::shared::memory::TEST)?;
@@ -1102,7 +1103,7 @@ mod shared_storage_tests {
         let chains=[StageChain::on_devices(&lib,&[0,1])?,StageChain::on_devices(&lib,&[0,1])?];
         let gate=devices[1].run(||unsafe {cuteafd_ffi::test_support::CudaStreamGate::new(&lib,reader.raw)})?;
         runtime.block_on(chains[0].handle().scope(async {
-            let b=inputs[0].buffers();unsafe {slots[0].execute(0,16,b[0],b[1],b[2],b[3]).await?;}
+            let b=inputs[0].buffers();unsafe {slots[0].execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,b[0],b[1],b[2],b[3]).await?;}
             devices[1].run(||unsafe {crate::shared::memory::chain::join(&lib,reader.raw)?;
                 reader_copy.launch(saved.buffer,rank,want.len(),reader.raw)?;
                 crate::shared::memory::chain::finish(&lib,reader.raw)})?;
@@ -1110,7 +1111,7 @@ mod shared_storage_tests {
         }))?;
         SKIP_FFN_ACQUIRE.with(|s|s.set(!guarded));
         let queued=runtime.block_on(chains[1].handle().scope(async {
-            let b=inputs[1].buffers();unsafe {slots[1].execute(0,16,b[0],b[1],b[2],b[3]).await?;}anyhow::Ok(())
+            let b=inputs[1].buffers();unsafe {slots[1].execute(cuteafd_ffi::expert_usage::UsagePhase::Decode, 0,16,b[0],b[1],b[2],b[3]).await?;}anyhow::Ok(())
         }));SKIP_FFN_ACQUIRE.with(|s|s.set(false));queued?;
         let deadline=std::time::Instant::now()+std::time::Duration::from_secs(if guarded {2}else {30});let mut done=false;
         while std::time::Instant::now()<deadline {

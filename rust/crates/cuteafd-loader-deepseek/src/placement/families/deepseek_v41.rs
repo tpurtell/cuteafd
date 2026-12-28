@@ -233,6 +233,17 @@ pub fn expert_inventory(
     expert_inventory_with_decode(catalog, programs, rows, gpus, sms, slots, reserve, decode_rows, lanes, prefill, Decode::EXACT)
 }
 
+/// Native and A16 lanes use the coordinator's covering capacity. The INT8 ladder
+/// covers its own live extent and sizes the output planes at that extent.
+pub fn decode_expert_capacity(rows: u32, routed: fitq_decode::Policy) -> anyhow::Result<u32> {
+    if routed == fitq_decode::Policy::Int8 {
+        anyhow::ensure!((1..=fitq_decode::MAX_ROWS).contains(&rows), "invalid V4.1 routed INT8 decode width {rows}");
+        return Ok(rows);
+    }
+    cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= u64::from(rows))
+        .map(|c| c as u32).ok_or_else(|| anyhow::anyhow!("V4.1 local expert decode capacity exceeds 4096 ({rows})"))
+}
+
 /// Only an explicit routed request selects native MUL1 slots. Decode lanes run one launch each.
 pub fn launch_decode(catalog: &cuteafd_loader_placement::OfficialV41Catalog, request: fitq_decode::Request,
     rows: u32, sparks: usize) -> anyhow::Result<Decode> {
@@ -273,8 +284,7 @@ pub fn expert_inventory_with_decode(
             .context("invalid V4.1 prefill rows")?)
     } else { rows };
     let decode_capacity = if gpus == 1 {
-        cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= decode_rows)
-            .context("invalid V4.1 decode expert rows")?
+        u64::from(decode_expert_capacity(u32::try_from(decode_rows)?, decode.routed)?)
     } else { decode_rows };
     let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms, decode_rows, Step::Prefill, prefill, decode)?;
     let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms, decode_rows, Step::Decode, prefill, decode)?;

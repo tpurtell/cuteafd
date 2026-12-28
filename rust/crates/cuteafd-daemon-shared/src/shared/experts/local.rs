@@ -332,6 +332,7 @@ impl<'a> LocalExpertWave<'a> {
     /// completion or failure drainage. The caller checks family provenance.
     pub unsafe fn execute_buffers(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         inputs: [CuteafdDeviceBuffer; 3],
@@ -339,7 +340,7 @@ impl<'a> LocalExpertWave<'a> {
     ) -> Result<CuteafdDeviceBuffer> {
         // SAFETY: the caller retains complete buffers until finish drains them.
         unsafe {
-            self.enqueue_buffers(layer, rows, inputs, shared)?;
+            self.enqueue_buffers(phase, layer, rows, inputs, shared)?;
             crate::shared::memory::chain::finish(self.stream.library, self.stream.raw)?;
         }
         Ok(self.output_rows(rows))
@@ -349,6 +350,7 @@ impl<'a> LocalExpertWave<'a> {
     /// Same retained input contract as execute_buffers; cancellation drains.
     pub async unsafe fn execute_buffers_cooperative(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         inputs: [CuteafdDeviceBuffer; 3],
@@ -356,7 +358,7 @@ impl<'a> LocalExpertWave<'a> {
     ) -> Result<CuteafdDeviceBuffer> {
         // SAFETY: the caller retains complete buffers until finish or cancellation drainage.
         unsafe {
-            self.enqueue_buffers(layer, rows, inputs, shared)?;
+            self.enqueue_buffers(phase, layer, rows, inputs, shared)?;
             crate::shared::memory::chain::finish_cooperative(&self.stream).await?;
         }
         Ok(self.output_rows(rows))
@@ -371,6 +373,7 @@ impl<'a> LocalExpertWave<'a> {
     // Caller checks block provenance and retains input owners through the drain.
     unsafe fn enqueue_buffers(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         inputs: [CuteafdDeviceBuffer; 3],
@@ -411,8 +414,8 @@ impl<'a> LocalExpertWave<'a> {
                     // SAFETY: the caller retains complete inputs; this lane's stream has no peer
                     // exchange to abort, and the rank output is reduced on it before its next use.
                     unsafe {
-                        execution.enqueue(
-                            layer,
+                        execution.enqueue_phase(
+                            phase, layer,
                             rows as usize,
                             ExpertInput::Fp8K32(inputs[0].ptr),
                             Routes { ids: inputs[1].ptr, weights: inputs[2].ptr },

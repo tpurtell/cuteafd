@@ -1808,6 +1808,14 @@ mod tests {
                         "capacity": capacity, "decode_capacity": capacity <= 128, "tile": [64, 128, 64, 128]}))?)?;
                 }
                 let plan = Exl3ReductionPlan::new(&directories)?;
+                if selection == Int8Decode && prefill == Exl3Prefill::A16 && most >= 256 {
+                    for rows in 1..=64 {
+                        let selected = |phase| launch_index(capacities.iter().map(|&c| c as usize), Some(&plan),
+                            selection, prefill, policy, phase, rows).map(|index| capacities[index]);
+                        assert_eq!(selected(UsagePhase::Prefill)?, 256);
+                        assert!(selected(UsagePhase::Decode)? <= 64);
+                    }
+                }
                 let mut launched = std::collections::BTreeSet::new();
                 for (phase, rows) in prime_steps(capacities.iter().map(|&c| c as usize), most) {
                     assert!((1..=most).contains(&rows), "{rows} rows on a lane of {most}");

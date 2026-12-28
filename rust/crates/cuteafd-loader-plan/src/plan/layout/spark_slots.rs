@@ -1,6 +1,7 @@
 //! Conservative installed-package bounds until manifest-backed planning (#776).
 use super::*;
 use anyhow::Context;
+use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
 use cuteafd_loader_placement::formats::fp8_experts::ExpertFormat;
 use cuteafd_loader_placement::placement::SparkWorkingSet;
 use cuteafd_loader_placement::serving_capacity::Exl3Epilogue;
@@ -236,6 +237,13 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent,
     requested: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&std::path::Path>)
     -> anyhow::Result<(cuteafd_core::OwnerBytes, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
+    catalog_owner_bytes_for_decode(catalog, family, working, rank, extent, requested, manifest, Policy::Exact)
+}
+
+fn catalog_owner_bytes_for_decode(catalog: &cuteafd_loader_placement::OfficialV41Catalog, family: &str,
+    working: &SparkWorkingSet, rank: usize, extent: cuteafd_core::OwnerExtent,
+    requested: cuteafd_loader_placement::plan::fitq_prefill::Request, manifest: Option<&std::path::Path>, decode: Policy)
+    -> anyhow::Result<(cuteafd_core::OwnerBytes, cuteafd_loader_placement::plan::fitq_prefill::Policy)> {
     if catalog.fp8().is_some() {
         return Ok((native_catalog_owner_bytes(catalog, family, working, rank, extent)?,
             catalog.routed_prefill(requested, false)?));
@@ -277,6 +285,10 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
     } else { requested };
     let decoder_tiers = exl3.decoder_tiers();
     let layout = recipe.required_layouts.get(rank).context("EXL3 worker rank outside recipe")?;
+    if decode == Policy::Int8 {
+        anyhow::ensure!(family == "deepseek_v41" && codebook == cuteafd_loader_io::Exl3Codebook::Mul1 && !compact,
+            "native routed INT8 decode requires ordinary V4.1 MUL1 expert slices");
+    }
     if let Some(root) = cuteafd_loader_placement::placement::rtx_onboard::exl3_layout_package(catalog, manifest, layout)? {
         let fitq_prefill = if family == "nemochonk" {
             requested.routed_for_spark_tiers(Some(codebook), decoder_tiers, false, false)?
@@ -285,15 +297,18 @@ pub fn catalog_owner_bytes_with(catalog: &cuteafd_loader_placement::OfficialV41C
                 cuteafd_loader_placement::placement::rtx_onboard::package_ships_a8(&root)?)?
         };
         log_spark_prefill(codebook, extent.capacity, requested, fitq_prefill, &root.display());
-        let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(extent.capacity as usize)?;
+        let programs = RoutedPrograms { prefill: fitq_prefill, decode, c6_decode: false };
+        let capacities = programs.capacities(cuteafd_core::Exl3RowPolicy::for_geometry(geometry), extent.capacity as usize)?;
         anyhow::ensure!(capacities.last() == Some(&extent.compiled), "EXL3 retained exports differ from owner extent");
         let manifests = capacities.iter().map(|&cap|
-            cuteafd_loader_placement::placement::rtx_onboard::routed_capacity_manifest(&root, codebook, cap, fitq_prefill)
+            cuteafd_loader_placement::placement::rtx_onboard::routed_capacity_manifest(&root, codebook, cap, programs)
         ).collect::<anyhow::Result<Vec<_>>>()?;
         validate_exl3_owner_manifests(&manifests, geometry, width, compact, Some(codebook),
-            Some(decoder_tiers), &capacities, fitq_prefill)?;
+            Some(decoder_tiers), &capacities, programs)?;
         return Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, working.spark_ranks, compact, extent)?, fitq_prefill));
     }
+    anyhow::ensure!(decode == Policy::Exact,
+        "EXL3_DECODE=rtx:int8 requires installed {layout}/m*-a8-decode manifests, which the 16-bit census cannot price");
     recorded_exl3_owner(rows, family, geometry, width, working.spark_ranks, compact,
         Some(codebook), Some(decoder_tiers), requested, extent)
         .with_context(|| format!("{}: {}/{layout} is not installed, and its Spark slot census row (#776) does not serve",
@@ -415,8 +430,9 @@ fn validate_exl3_owner_manifests(
     codebook: Option<cuteafd_loader_io::Exl3Codebook>,
     tiers: Option<&[usize]>,
     capacities: &[u32],
-    fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Policy,
+    programs: RoutedPrograms,
 ) -> anyhow::Result<()> {
+    let fitq_prefill = programs.prefill;
     anyhow::ensure!(manifests.len() == capacities.len(), "EXL3 retained manifests differ from owner extent");
     anyhow::ensure!(
         manifests.iter().zip(capacities).all(|(m, &cap)| {
@@ -438,11 +454,18 @@ fn validate_exl3_owner_manifests(
             anyhow::ensure!(m["compute"] == serde_json::json!([12, 1]) && m["sms"] == 48 && m["intermediate"] == u64::from(width)
                 && m["output_dtype"] == "bf16" && m.get("input_format").is_none_or(|v| v == "bf16")
                 && (m["descriptor_rows"] == 7) == compact
-                && tiers.is_none_or(|t| m["bits"] == serde_json::json!(t)),
+                && tiers.is_none_or(|t| if programs.a8_decode(cap) {
+                    !compact && m["swiglu_limit"] == 10.0 && t.iter().all(|code|
+                        m["bits"].as_array().is_some_and(|menu| menu.iter().any(|value| value == *code as u64)))
+                } else { m["bits"] == serde_json::json!(t) }),
                 "invalid DeepSeek V4.1 SM121 EXL3 manifest for width{width}/m{cap}");
             if let Some(codebook) = codebook {
                 codebook.check_aot_codebook(m)?;
-                check_activations("DeepSeek V4.1", codebook, m, width, cap, fitq_prefill)?;
+                if programs.a8_decode(cap) {
+                    programs.check_export(cap, m)?;
+                } else {
+                    check_activations("DeepSeek V4.1", codebook, m, width, cap, fitq_prefill)?;
+                }
             }
         }
     } else if geometry.same_shape(&cuteafd_core::ExpertGeometry::QWEN4_MOE)
@@ -623,9 +646,11 @@ fn exl3_owner_bytes_from_manifests(
     compact: bool,
     extent: cuteafd_core::OwnerExtent,
 ) -> anyhow::Result<cuteafd_core::OwnerBytes> {
-    let tiers = manifests.iter().filter_map(|m| m["bits"].as_array()).flatten().filter_map(serde_json::Value::as_u64)
+    // Native decode's bits are the entire supported menu. Only the paired prefill
+    // tiers determine whether the package carries merged-wave segment kernels.
+    let tiers = manifests.iter().filter(|m| m["exl3_slots"].is_null()).filter_map(|m| m["bits"].as_array()).flatten().filter_map(serde_json::Value::as_u64)
         .map(|bits| bits as usize).collect::<Vec<_>>();
-    let segment_width = (exl3_tiers_have_segments(&tiers)
+    let segment_width = (!tiers.is_empty() && exl3_tiers_have_segments(&tiers)
         && exl3_has_segments(geometry, width, compact.then_some(world), world))
         .then_some(width);
     let decoded_rows = manifests.first().is_some_and(|m| m["codebook"] == "fitq");
@@ -662,7 +687,7 @@ pub fn recorded_exl3_owner(rows: &[serde_json::Value], family: &str,
     // Recorded rows describe scratch. Installed kernels additionally pass the ABI
     // check in routed_capacity_manifest before owner validation.
     validate_exl3_owner_manifests(&manifests, geometry, width, compact,
-        codebook, tiers, &capacities, fitq_prefill)?;
+        codebook, tiers, &capacities, fitq_prefill.into())?;
     Ok((exl3_owner_bytes_from_manifests(&manifests, geometry, width, world, compact, extent)?, fitq_prefill))
 }
 
@@ -1200,9 +1225,19 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     }
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
     if !native {
-        charge_executions_beside(device, input, working, family, executions,
-            options.fitq_prefill.for_decode_rows(options.decode_rows)?,
-            options.workspace_manifest.as_deref())?;
+        let prefill = options.fitq_prefill.for_decode_rows(options.decode_rows)?;
+        let manifest = options.workspace_manifest.as_deref();
+        let decode = options.fitq_decode.opt_in().routed;
+        if family == "deepseek_v41" && decode == Policy::Int8 {
+            let rank = device.index as usize;
+            if !working.selected_ranks().contains(&rank) { return Ok(()); }
+            charge_package_owners(device, executions, |extent| {
+                catalog_owner_bytes_for_decode(catalog, family, working, rank, extent, prefill, manifest, decode)
+                    .map(|(bytes, _)| bytes)
+            })?;
+        } else {
+            charge_executions_beside(device, input, working, family, executions, prefill, manifest)?;
+        }
         if installed_exl3 {
             charge_exl3_mount(device, catalog, working, "EXL3 mount staging above serve")?;
         }

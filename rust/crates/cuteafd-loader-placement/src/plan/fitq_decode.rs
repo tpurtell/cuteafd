@@ -276,6 +276,12 @@ impl From<Policy> for RoutedPrograms {
     fn from(prefill: Policy) -> Self { Self { prefill, decode: Policy::Exact, c6_decode: false } }
 }
 impl RoutedPrograms {
+    /// The V4.1 Spark owner ladder. A8 and A16 prefill use the same capacities.
+    pub fn v41_int8_exports() -> Result<Vec<u32>> {
+        Self { prefill: Policy::Exact, decode: Policy::Int8, c6_decode: false }
+            .capacities(cuteafd_core::Exl3RowPolicy::Nearest, 4096)
+    }
+
     /// What the Sparks run beside cards that run these. C6 has programs for the cards only.
     pub fn for_sparks(self) -> Self { Self { c6_decode: false, ..self } }
 
