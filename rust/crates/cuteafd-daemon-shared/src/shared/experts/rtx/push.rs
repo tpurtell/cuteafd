@@ -765,7 +765,7 @@ impl CoordinatorPush {
         Self::prepare_alone_group(view.snapshot(), catalog, gpus, experts, None, Some(view.clone()))
     }
 
-    fn prepare_alone_group(snapshot: &std::path::Path, catalog: Option<&OfficialV41Catalog>, gpus: usize,
+    pub(crate) fn prepare_alone_group(snapshot: &std::path::Path, catalog: Option<&OfficialV41Catalog>, gpus: usize,
         experts: Option<CoordinatorExperts>, socket: Option<String>,
         view: Option<cuteafd_loader_placement::plan::checkpoint::CheckpointView>) -> Result<Self> {
         let needs_catalog = experts.as_ref().is_some_and(CoordinatorExperts::needs_catalog);

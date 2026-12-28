@@ -169,7 +169,20 @@ fn a_package_in_sparknest_is_pushed_to_the_sparks() -> Result<()> {
                 assert_eq!(loading[rank], takes, "{at}, Spark {rank}");
             }
             let memory = serde_json::to_value(report.memory_layout.as_ref().context("no layout")?)?;
-            let kept = (onboard, ledger.served_context_tokens, held_by(Phase::Ready), memory);
+            // The matrices that the cards decode: a pushed package brings the records of all of them at once. The KV pool, a
+            // part of the memory layout, stays the same.
+            let cards: Vec<_> = (0..gpus).map(|gpu| ledger.phases.iter()
+                .find(|row| row.budget == format!("rtx{gpu}") && row.phase == Phase::Load).unwrap().owned).collect();
+            let decoding = launch.card_decode_bytes()?;
+            for (gpu, card) in launch.dense.cards.iter().enumerate() {
+                let records: usize = card.staging.decoded.iter().map(|matrix| matrix.source.payload_bytes
+                    + matrix.source.input_signs_bytes + matrix.source.output_signs_bytes).sum();
+                assert_eq!(card.staging.decoded.len(), 62);
+                assert!(if pushed { decoding[gpu] as usize >= records + card.decode_bytes } else { decoding[gpu] as usize == card.load_bytes },
+                    "{at}, card {gpu}");
+            }
+            let cards: Vec<_> = cards.iter().zip(&decoding).map(|(all, load)| all - load).collect();
+            let kept = (onboard, cards, ledger.served_context_tokens, held_by(Phase::Ready), memory);
             let base: Vec<_> = held_by(Phase::Load).iter().zip(&loading).map(|(all, load)| all - load).collect();
             if !pushed { mounted.push((base.clone(), kept.clone())); }
             assert_eq!((base, kept), mounted[n], "{at}: only the loading may differ");

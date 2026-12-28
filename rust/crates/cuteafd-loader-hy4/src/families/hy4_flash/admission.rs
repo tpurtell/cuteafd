@@ -428,10 +428,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             (
                 launch.card_backings().map_err(refused)?,
                 fitq2_spark_charges(launch, &routed, shape, request.decode_rows, capacity_rows).map_err(refused)?,
-                Some(launch.dense.cards.iter().map(|card| hy4_flash::Fitq2Card {
-                    scratch: card.scratch.clone(),
-                    load_bytes: card.load_bytes as u64,
-                }).collect()),
+                Some(launch.dense.cards.iter().zip(launch.card_decode_bytes().map_err(refused)?).map(|(card, load_bytes)|
+                    hy4_flash::Fitq2Card { scratch: card.scratch.clone(), load_bytes }).collect()),
             )
         }
     };
