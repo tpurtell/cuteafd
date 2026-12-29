@@ -8421,7 +8421,7 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
         }]
     };
 
-    // Case 1: `ReuseRule::EXACT` — Prompt is NOT superseded; Turn drops cleanly while Prompt stays!
+    // Case 1: `ReuseRule::EXACT` — retain the Prompt and vault only the private Turn suffix.
     {
         let mut family = CpuTestFamily::new(64, 8);
         family.layout.rule = cuteafd_core::prefix::ReuseRule::EXACT;
@@ -8453,6 +8453,9 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
         cache.release(&family, &p.pages).unwrap();
 
         // Evict strictly from Turn bank: under ReuseRule::EXACT, Prompt MUST NOT be dropped!
+        let anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+        let turn_id = cache.oldest_entry_in_bank(SnapshotKind::Turn, None).unwrap();
+        assert_eq!((cache.pool().free(), cache.pool().refs(p.pages[0])), (6, 2));
         let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
             &family,
@@ -8463,7 +8466,24 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
             mk_store,
             8,
         )?;
-        assert!(matches!(ev, EvictOutcome::DroppedCleanly { .. }));
+        let EvictOutcome::MovedToVault {
+            snapshot_id, evicted_entry, units_moved: 1, vault_lru_dropped: 0,
+        } = ev else {
+            panic!("expected one private Turn unit to move, got {ev:?}");
+        };
+        assert_eq!(evicted_entry, turn_id);
+        let snap = &coord.vaulted_snapshots()[&snapshot_id];
+        assert_eq!(snap.kind, SnapshotKind::Turn);
+        assert_eq!(snap.tokens, turn);
+        assert_eq!(snap.shared_prefix, Some((anchor, 1)));
+        assert_eq!(snap.units.len(), 1);
+        assert_eq!(snap.units[0].logical_unit_idx, 1);
+        assert_eq!(vault.total_writes_submitted, 1);
+        assert_eq!(coord.accounting().card_clean_drops, 0);
+        assert_eq!(cache.pool().free(), 7);
+        assert_eq!(cache.pool().refs(p.pages[0]), 1);
+        assert_eq!(cache.pool().refs(p.pages[1]), 0);
+        assert_eq!(cache.oldest_entry_in_bank(SnapshotKind::Prompt, None), Some(anchor));
         assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
         assert_eq!(
             cache.retained_bank_entries(SnapshotKind::Prompt),
@@ -8473,6 +8493,13 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
         let mut branch = prompt.clone();
         branch.push(999);
         assert_eq!(cache.peek(&branch, false), 64);
+        let fork = cache.admit(&family, &branch, 128, false, |pages| CpuPlacement { pages }).unwrap();
+        assert_eq!(fork.resume, 64);
+        assert_eq!(fork.placement.pages[0], p.pages[0]);
+        cache.release(&family, &fork.placement.pages).unwrap();
+        assert_eq!(coord.drop_lru_vault_snapshot(&mut vault)?, Some(snapshot_id));
+        assert_eq!(vault.vault_free_slots(0)?, 8);
+        assert_eq!(cache.peek(&branch, false), 64, "dropping the Turn cannot retire its Prompt");
     }
 
     // Case 2: `ReuseRule::paged(64)` — full vault (0 free slots) fails Turn store: Prompt MUST NOT
