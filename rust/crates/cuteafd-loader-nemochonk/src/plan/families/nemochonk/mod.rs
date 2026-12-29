@@ -1131,9 +1131,9 @@ impl Family for NemoChonk {
                 fits: false,
                 hints: vec![Hint {
                     what: format!(
-                        "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported (scoped to PR 4 / #1615)"
+                        "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported (scoped to #1615)"
                     ),
-                    how: "Serve locally on 2x RTX (0 Sparks) until PR 4 (#1615) adds ragged Spark mount and SparkNest push.".into(),
+                    how: "Serve locally on 2x RTX (0 Sparks) until #1615 adds ragged Spark mount and SparkNest push.".into(),
                 }],
                 deployment: base_deployment(default_mtp),
             }));
@@ -1304,7 +1304,7 @@ impl Family for NemoChonk {
                 fits: false,
                 hints: vec![Hint {
                     what: "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported (pending #1616)".into(),
-                    how: "Pass --vision off (or --vision auto) to serve text-only in PR 1.".into(),
+                    how: "Pass --vision off (or --vision auto) to serve text-only until #1616 adds FITQ 2.0 vision execution.".into(),
                 }],
                 deployment: base_deployment(planned_mtp),
             }));

@@ -1011,7 +1011,7 @@ impl Fitq2SparkSource {
         for (entry, _) in cuteafd_core::ExpertPackage::held(packages, selected_layers) {
             ensure!(
                 !entry.ragged,
-                "{} Spark rank {} does not yet support ragged FITQ 2.0 expert packages (pending PR 4 / #1615)",
+                "{} Spark rank {} does not yet support ragged FITQ 2.0 expert packages (pending #1615)",
                 self.family,
                 config.rank
             );

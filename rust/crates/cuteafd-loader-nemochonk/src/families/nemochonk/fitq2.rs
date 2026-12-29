@@ -3999,7 +3999,7 @@ pub fn verify_fitq2_program_bank_with_partial(
     if req.sparks > 0 && req.onboard_layers < moe_layers {
         ensure!(
             !catalog.is_ragged,
-            "NemoChonk FITQ 2.0 ragged Spark offload is not yet supported (scoped to PR 4 / #1615); \
+            "NemoChonk FITQ 2.0 ragged Spark offload is not yet supported (scoped to #1615); \
              serve locally on 2x RTX (0 Sparks)"
         );
         let h128_blocks = cfg.moe.expert_hidden_dim / FITQ2_ROTATION_WIDTH;

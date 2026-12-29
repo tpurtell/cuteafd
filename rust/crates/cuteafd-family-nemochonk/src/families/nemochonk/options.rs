@@ -687,7 +687,7 @@ fn resolve_inner(
     {
         return Err(OptionError::RaggedSparkUnsupported(format!(
             "NemoChonk FITQ 2.0 ragged Spark offload ({spark_ranks} Sparks) is not yet supported \
-             (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)"
+             (scoped to #1615); serve locally on 2x RTX (0 Sparks)"
         )));
     }
     let maximum = cfg.max_position_embeddings;

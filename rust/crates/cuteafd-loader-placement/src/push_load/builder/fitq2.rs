@@ -60,7 +60,7 @@ impl<'a> Fitq2RoutedSigns<'a> {
         for layer in layers {
             ensure!(
                 !layer.is_ragged(),
-                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until PR 4 / #1615)",
+                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until #1615)",
                 layer.layer_prefix
             );
             let mut coverage = HashMap::<&str, Vec<Range<usize>>>::new();
@@ -68,7 +68,7 @@ impl<'a> Fitq2RoutedSigns<'a> {
             for p in &layer.projections {
                 ensure!(
                     !p.has_trailing_zero_fill(),
-                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until PR 4)",
+                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until #1615)",
                     p.record_name
                 );
                 for (part, total, selected, bytes, targets) in [
@@ -299,13 +299,13 @@ impl Builder {
         for layer in layers {
             ensure!(
                 !layer.is_ragged(),
-                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until PR 4 / #1615)",
+                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until #1615)",
                 layer.layer_prefix
             );
             for p in &layer.projections {
                 ensure!(
                     !p.has_trailing_zero_fill(),
-                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until PR 4)",
+                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until #1615)",
                     p.record_name
                 );
             }

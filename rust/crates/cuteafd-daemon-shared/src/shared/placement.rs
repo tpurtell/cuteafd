@@ -751,7 +751,7 @@ impl SparkAdmission {
         ensure!(!active.is_empty(), "FITQ 2.0 Spark rank {rank} has no active expert packages");
         ensure!(
             active.iter().all(|entry| !entry.ragged),
-            "FITQ 2.0 Spark rank {rank} does not yet support ragged expert packages (pending PR 4 / #1615)"
+            "FITQ 2.0 Spark rank {rank} does not yet support ragged expert packages (pending #1615)"
         );
         let lead = active[0].geometry;
 

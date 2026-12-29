@@ -473,6 +473,7 @@ pub fn splits_head_with(
 }
 
 /// Whether the vocabulary head runs as one half per card ([`share_for_mode`]).
+#[cfg(test)]
 pub fn splits_head(cfg: &NemoChonkConfig, ranks: usize, mode: CoreNumericsMode) -> bool {
     splits_head_with(cfg, ranks, mode, true)
 }
@@ -1202,7 +1203,7 @@ pub fn routed_layers_fitq2(
     };
     ensure!(
         world == 0 || !catalog.is_ragged,
-        "NemoChonk FITQ 2.0 ragged Spark offload ({world} Sparks) is not yet supported (scoped to PR 4 / #1615); \
+        "NemoChonk FITQ 2.0 ragged Spark offload ({world} Sparks) is not yet supported (scoped to #1615); \
          serve locally on 2x RTX (0 Sparks)"
     );
     let rtx_tp2_plans = if gpus == 2 {

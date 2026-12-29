@@ -440,7 +440,7 @@ pub(super) fn verify_warm_rows(slots: usize, capacity: usize, mtp: usize) -> Vec
         .collect()
 }
 
-/// The head pass over both cards when `halves` are mounted ([`splits_head`]).
+/// The head pass over both cards when `halves` are mounted ([`splits_head_with`]).
 fn split_head<'r, 'a>(
     halves: Option<&'r HalfHeads<'a>>,
     ranks: &'r [Rank<'a>],

@@ -404,7 +404,7 @@ fn check_spark_routed_divisibility(
                 } else if n_e < routed_tp {
                     first_infeasible.get_or_insert_with(|| {
                         format!(
-                            "{name}: ragged expert {expert} has only {n_e} block(s) across routed_tp={routed_tp} for {sparks} Sparks (zero-block rank slice unsupported in PR 1)"
+                            "{name}: ragged expert {expert} has only {n_e} block(s) across routed_tp={routed_tp} for {sparks} Sparks (zero-block rank slice unsupported; see #1615)"
                         )
                     });
                 }

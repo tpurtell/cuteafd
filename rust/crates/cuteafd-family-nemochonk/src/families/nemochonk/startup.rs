@@ -1130,7 +1130,7 @@ pub(super) fn with_runtime<T>(
         ensure!(
             peers.is_empty() || !fitq2_cat.has_ragged_trunk_layers(),
             "NemoChonk FITQ 2.0 ragged Spark offload ({} Sparks) is not yet supported \
-             (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)",
+             (scoped to #1615); serve locally on 2x RTX (0 Sparks)",
             peers.len()
         );
         Some(plan_fitq2_routed_startup_packages(

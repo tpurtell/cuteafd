@@ -1839,30 +1839,86 @@ fn ragged_format_3b_section1_validation_positive_and_negative() -> Result<()> {
     assert!(no_opt_err.contains("unsupported required_features"), "{no_opt_err}");
 
     // 2. Negative header / bidirectional / bounds / alignment checks.
-    let header_cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
-        ("feature flag without summary", Box::new(|root| { root["meta"].as_object_mut().unwrap().remove(RAGGED_FEATURE); })),
-        ("summary without feature flag", Box::new(|root| { root["meta"]["required_features"] = json!([]); })),
-        ("duplicate feature flag", Box::new(|root| { root["meta"]["required_features"] = json!([RAGGED_FEATURE, RAGGED_FEATURE]); })),
-        ("block != 128", Box::new(|root| { root["meta"][RAGGED_FEATURE]["block"] = json!(64); })),
-        ("align_blocks == 0", Box::new(|root| { root["meta"][RAGGED_FEATURE]["align_blocks"] = json!(0); })),
-        ("n_e not multiple of align_blocks", Box::new(|root| { root["meta"][RAGGED_FEATURE]["align_blocks"] = json!(2); })),
-        ("n_e == 0", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([0, 4]); })),
-        ("n_e > full_blocks", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([5, 4]); })),
-        ("full_blocks > 4095", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["full_blocks"] = json!(4096); })),
-        ("listed layer has no shrunk expert", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([4, 4]); })),
-        ("blocks len mismatch", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([3]); })),
-        ("padded zero layer key 05", Box::new(|root| {
-            let v = root["meta"][RAGGED_FEATURE]["layers"].as_object_mut().unwrap().remove("5").unwrap();
-            root["meta"][RAGGED_FEATURE]["layers"]["05"] = v;
-        })),
-        ("summary disagrees with down K / gate_up N", Box::new(|root| {
-            root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([2, 4]);
-        })),
-        ("summary references missing layer", Box::new(|root| {
-            root["meta"][RAGGED_FEATURE]["layers"]["99"] = json!({"full_blocks": 4, "blocks": [2, 4]});
-        })),
+    let header_cases: Vec<(&str, &str, Box<dyn Fn(&mut Value)>)> = vec![
+        (
+            "feature flag without summary",
+            "is missing",
+            Box::new(|root| { root["meta"].as_object_mut().unwrap().remove(RAGGED_FEATURE); }),
+        ),
+        (
+            "summary without feature flag",
+            "without \"ragged_expert_intermediate\" in required_features",
+            Box::new(|root| { root["meta"]["required_features"] = json!([]); }),
+        ),
+        (
+            "duplicate feature flag",
+            "duplicate entry",
+            Box::new(|root| { root["meta"]["required_features"] = json!([RAGGED_FEATURE, RAGGED_FEATURE]); }),
+        ),
+        (
+            "block != 128",
+            "block must be 128",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["block"] = json!(64); }),
+        ),
+        (
+            "align_blocks == 0",
+            "align_blocks must be >= 1",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["align_blocks"] = json!(0); }),
+        ),
+        (
+            "n_e not multiple of align_blocks",
+            "not a multiple of align_blocks=2",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["align_blocks"] = json!(2); }),
+        ),
+        (
+            "n_e == 0",
+            "outside 1..=min(full_blocks=4, 4095)",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([0, 4]); }),
+        ),
+        (
+            "n_e > full_blocks",
+            "outside 1..=min(full_blocks=4, 4095)",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([5, 4]); }),
+        ),
+        (
+            "full_blocks > 4095",
+            "full_blocks=4096 outside 1..=4095",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["full_blocks"] = json!(4096); }),
+        ),
+        (
+            "listed layer has no shrunk expert",
+            "has no expert narrower than full_blocks=4",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([4, 4]); }),
+        ),
+        (
+            "blocks len mismatch",
+            "expected contiguous experts 0..1, found 2",
+            Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([3]); }),
+        ),
+        (
+            "padded zero layer key 05",
+            "must be canonical",
+            Box::new(|root| {
+                let v = root["meta"][RAGGED_FEATURE]["layers"].as_object_mut().unwrap().remove("5").unwrap();
+                root["meta"][RAGGED_FEATURE]["layers"]["05"] = v;
+            }),
+        ),
+        (
+            "summary disagrees with down K / gate_up N",
+            "differs from summary 128*n_e=256",
+            Box::new(|root| {
+                root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([2, 4]);
+            }),
+        ),
+        (
+            "summary references missing layer",
+            "has no routed expert records in manifest",
+            Box::new(|root| {
+                root["meta"][RAGGED_FEATURE]["layers"]["99"] = json!({"full_blocks": 4, "blocks": [2, 4]});
+            }),
+        ),
     ];
-    for (label, mutate) in header_cases {
+    for (label, expected_err, mutate) in header_cases {
         let mut root: Value = serde_json::from_slice(&fs::read(ok_dir.path().join(MANIFEST))?)?;
         mutate(&mut root);
         let res = Manifest::read(
@@ -1872,7 +1928,14 @@ fn ragged_format_3b_section1_validation_positive_and_negative() -> Result<()> {
             &fs::read(ok_dir.path().join(INDEX))?,
             None,
         );
-        assert!(res.is_err(), "expected refusal for case: {label}");
+        let err = format!(
+            "{:#}",
+            res.expect_err(&format!("expected refusal for case: {label}"))
+        );
+        assert!(
+            err.contains(expected_err),
+            "case {label:?}: expected error containing {expected_err:?}, got: {err}"
+        );
     }
 
     // 3. Shared down.sign_in across two experts of a ragged layer must fail closed.

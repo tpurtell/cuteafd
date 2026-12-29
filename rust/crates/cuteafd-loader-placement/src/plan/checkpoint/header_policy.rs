@@ -69,6 +69,36 @@ pub fn is_nemochonk_hf_config(config: &Value) -> bool {
     model_type(config) == Some("nemochonk") || has_arch(config, "NemoChonkForCausalLM")
 }
 
+fn json_values_agree(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(na), Value::Number(nb)) => {
+            if let (Some(ua), Some(ub)) = (na.as_u64(), nb.as_u64()) {
+                return ua == ub;
+            }
+            if let (Some(ia), Some(ib)) = (na.as_i64(), nb.as_i64()) {
+                return ia == ib;
+            }
+            match (na.as_f64(), nb.as_f64()) {
+                (Some(fa), Some(fb)) if fa.is_finite() && fb.is_finite() => {
+                    let scale = fa.abs().max(fb.abs()).max(1.0);
+                    (fa - fb).abs() <= 1e-6 * scale
+                }
+                _ => false,
+            }
+        }
+        (Value::Array(aa), Value::Array(ab)) => {
+            aa.len() == ab.len() && aa.iter().zip(ab.iter()).all(|(x, y)| json_values_agree(x, y))
+        }
+        (Value::Object(oa), Value::Object(ob)) => {
+            oa.len() == ob.len()
+                && oa
+                    .iter()
+                    .all(|(k, va)| ob.get(k).is_some_and(|vb| json_values_agree(va, vb)))
+        }
+        _ => a == b,
+    }
+}
+
 /// Verify that every shared geometry key present in `config` (`config.json`) agrees with
 /// `params` (`params.json`), failing closed with the exact contradicting key name on any mismatch.
 pub fn cross_check_nemochonk_config_and_params(config: &Value, params: &Value) -> Result<()> {
@@ -169,6 +199,7 @@ pub fn cross_check_nemochonk_config_and_params(config: &Value, params: &Value) -
     check_u64("expert_hidden_size", "/moe/expert_latent_dim", None)?;
     check_f64("routed_scaling_factor", "/moe/routed_scale", 1e-6)?;
     check_u64("num_nextn_predict_layers", "/mtp/n_layers", Some(0))?;
+    check_f64("rope_theta", "/rope_theta", 1e-6)?;
 
     if let Some(act_val) = config.get("hidden_act").filter(|v| !v.is_null()) {
         let act = act_val
@@ -214,19 +245,25 @@ pub fn cross_check_nemochonk_config_and_params(config: &Value, params: &Value) -
         );
     }
 
-    // If `config.json` also carries Mistral-schema top-level geometry keys, ensure they match `params.json`.
-    for key in ["dim", "n_layers", "hidden_dim", "n_heads", "n_kv_heads"] {
-        check_u64(key, &format!("/{key}"), None)?;
-    }
-    if let Some(pat) = config.get("hybrid_layer_pattern").and_then(Value::as_str) {
-        let expected = params
-            .get("hybrid_layer_pattern")
-            .and_then(Value::as_str)
-            .context("params.json lacks hybrid_layer_pattern")?;
-        ensure!(
-            pat == expected,
-            "config.json contradicts params.json on key \"hybrid_layer_pattern\": config.json has {pat:?}, params.json has {expected:?}"
-        );
+    // Cross-check EVERY non-null top-level key in `config.json` that also appears in `params.json`
+    // (including Mistral-schema keys like `dim`, `n_layers`, `rope_theta`, `nope`, `yarn`, etc.)
+    // so no contradicting key outside the HF-alias table is silently dropped during merge.
+    let config_obj = config
+        .as_object()
+        .context("NemoChonk config.json root must be a JSON object")?;
+    let params_obj = params
+        .as_object()
+        .context("NemoChonk params.json root must be a JSON object")?;
+    for (key, cfg_val) in config_obj {
+        if cfg_val.is_null() {
+            continue;
+        }
+        if let Some(params_val) = params_obj.get(key) {
+            ensure!(
+                json_values_agree(cfg_val, params_val),
+                "config.json contradicts params.json on key {key:?}: config.json has {cfg_val}, params.json has {params_val}"
+            );
+        }
     }
     Ok(())
 }
@@ -1150,6 +1187,9 @@ mod tests {
             "vocab_size": 1024,
             "tied_embeddings": false,
             "max_position_embeddings": 32768,
+            "rope_theta": 10000.0,
+            "nope": "nope",
+            "yarn": null,
             "hybrid_layer_pattern": "M-*E",
             "ffn_type": "squared_relu",
             "squared_relu_tanh_clamp_scale": 16.0,
@@ -1233,7 +1273,11 @@ mod tests {
         assert_eq!(merged["quantization_config"]["quant_method"], "fitq");
         assert_eq!(merged["dim"], 512);
 
-        // 2. Every shared geometry contradiction fails closed naming the exact key.
+        // 2. Every shared geometry contradiction fails closed naming the exact key,
+        //    including keys outside the HF-alias table (e.g. `rope_theta`, `nope`, `yarn`).
+        let mut ok_with_rope_int = base_hf_cfg.clone();
+        ok_with_rope_int["rope_theta"] = json!(10000);
+        cross_check_nemochonk_config_and_params(&ok_with_rope_int, &base_params).unwrap();
         for (key, bad_val) in [
             ("hidden_size", json!(4096)),
             ("num_hidden_layers", json!(92)),
@@ -1251,6 +1295,9 @@ mod tests {
             ("num_residual_streams", json!(2)),
             ("num_experts", json!(512)),
             ("num_experts_per_tok", json!(10)),
+            ("rope_theta", json!(123)),
+            ("nope", json!("rope")),
+            ("yarn", json!({"factor": 4})),
             ("sublayer_types", json!(["linear_attention", "feed_forward", "linear_attention", "merged_experts"])),
         ] {
             let mut bad = base_hf_cfg.clone();

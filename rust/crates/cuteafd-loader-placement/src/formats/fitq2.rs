@@ -1399,7 +1399,6 @@ pub fn plan_fitq2_static_startup_fill(
     Ok(staged)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Classified FC1 projection source(s) for one FITQ 2.0 routed MoE expert.
 pub(crate) enum RoutedFc1Source<'a> {
     Split {
@@ -1518,6 +1517,7 @@ pub(crate) fn classify_routed_fc1<'a>(
     Ok(fc1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn plan_routed_layer_staging_inner(
     view: &CheckpointView,
     layer_prefix: &str,
@@ -1652,7 +1652,7 @@ fn plan_routed_layer_staging_inner(
         ensure!(
             !spark,
             "{layer_prefix}: ragged FITQ 2.0 Spark offload (<{RAGGED_FILLED_THRESHOLD_PCT}% kept width) \
-             is not yet enabled (pending PR 4 / #1615); serve on RTX or keep Spark offload for non-ragged packages"
+             is not yet enabled (pending #1615); serve on RTX or keep Spark offload for non-ragged packages"
         );
         ensure!(
             !is_partial,
@@ -3052,8 +3052,9 @@ pub fn routed_record_halves(
             }
         }
         None => {
-            // Fixture-only fallback when no companion down record is present in a minimal test.
-            if family_gated == Some(false) { 1 } else { 2 }
+            bail!(
+                "{layer}.experts.{expert}.{projection}: missing companion down projection (down / down_proj / w2)"
+            );
         }
     };
     if let Some(gated) = family_gated {
@@ -3067,7 +3068,8 @@ pub fn routed_record_halves(
 }
 
 /// Resident per-rank [`MatrixBytes`] of one routed FITQ 2.0 record (`ZeroFilledFull` on ragged
-/// layers in PR 1), shared by `routed_slices` (`formats/fitq2.rs`) and EP pricing (`plan/fitq2.rs`).
+/// layers at >=95% fill), shared by `routed_slices` (`formats/fitq2.rs`) and EP pricing (`plan/fitq2.rs`).
+#[allow(clippy::too_many_arguments)]
 pub fn local_routed_slice(
     manifest: &Manifest,
     layer: &str,
@@ -3439,30 +3441,67 @@ mod tests {
 
     #[test]
     fn fused_fc1_slices_each_half_and_expands_shared_input_per_slot() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
         let dir = tempfile::tempdir()?;
         let d = dir.path();
-        let mut root = cuteafd_loader_io::formats::fitq2::fixture::generate_fused(d);
-        rename(
-            &mut root,
-            "model.layers.0.q_proj.weight",
-            "model.layers.0.mlp.experts.0.gate_up.weight",
+        let linears = vec![
+            FixtureLinearSpec {
+                record_name: "model.layers.0.mlp.experts.0.gate_up.weight".into(),
+                layer: 0,
+                role: "proj".into(),
+                shape: [512, 256],
+                code: "fq6".into(),
+                sign_in: "L0.in".into(),
+                shard: 0,
+            },
+            FixtureLinearSpec {
+                record_name: "model.layers.0.mlp.experts.0.down.weight".into(),
+                layer: 0,
+                role: "proj".into(),
+                shape: [256, 256],
+                code: "fq6".into(),
+                sign_in: "L0.e0.d".into(),
+                shard: 0,
+            },
+        ];
+        generate_custom_checkpoint(
+            d,
+            1,
+            1,
+            Some(Some(128)),
+            &[("L0.in", 256, 0, 0), ("L0.e0.d", 256, 0, 0)],
+            &linears,
+            &[("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)],
         );
-        fs::write(d.join(MANIFEST), serde_json::to_vec(&root)?)?;
         let view = CheckpointView::select(d, CoreView::Original)?;
-        let (storage, slices) = routed_slices(&view, 2, false, false)?;
+        let manifest = view.fitq2().context("missing FITQ manifest")?;
         let layer = "model.layers.0.mlp";
-        assert_eq!(storage[layer].signs, 32 + 64);
+        let gate_up_rec = &manifest.records["model.layers.0.mlp.experts.0.gate_up.weight"];
+        let gate_up_slice =
+            local_routed_slice(manifest, layer, "0", "gate_up", gate_up_rec, 2, None, None)?;
         assert_eq!(
-            slices[layer],
+            gate_up_slice,
             MatrixBytes {
                 tiles: 2 * 128 * 256 * 6 / 8,
                 row_scales: 2 * 128 * 4,
                 input_signs: 2 * 256 * 2,
-                output_signs: 2 * 128 * 2
+                output_signs: 2 * 128 * 2,
+            }
+        );
+        let (storage, slices) = routed_slices(&view, 2, false, false)?;
+        assert_eq!(storage[layer].signs, (32 + 64) + (32 + 32));
+        assert_eq!(
+            slices[layer],
+            MatrixBytes {
+                tiles: 2 * 128 * 256 * 6 / 8 + 256 * 128 * 6 / 8,
+                row_scales: 2 * 128 * 4 + 256 * 4,
+                input_signs: 2 * 256 * 2 + 128 * 2,
+                output_signs: 2 * 128 * 2 + 256 * 2,
             }
         );
         // Four equal slices of the fused rows would fit H128, but each
         // independently sliced half would only have 64 rows.
+        assert!(local_routed_slice(manifest, layer, "0", "gate_up", gate_up_rec, 4, None, None).is_err());
         assert!(routed_slices(&view, 4, true, false).is_err());
         Ok(())
     }
@@ -3927,6 +3966,53 @@ mod tests {
         let error = format!("{:#}", plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)
             .unwrap_err());
         assert!(error.contains("experts.2") && error.contains("down"), "{error}");
+        Ok(())
+    }
+
+    /// Claude `#53738` (1): `routed_record_halves` must fail closed when a `gate_up` /
+    /// `gate_up_proj` record lacks its companion `down` / `down_proj` / `w2` record.
+    #[test]
+    fn routed_record_halves_refuses_missing_companion_down_projection() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
+        let broken = tempfile::tempdir()?;
+        let linears = vec![FixtureLinearSpec {
+            record_name: "model.layers.0.mlp.experts.0.gate_up_proj.weight".into(),
+            layer: 0,
+            role: "proj".into(),
+            shape: [256, 256],
+            code: "fq4".into(),
+            sign_in: "L0.in".into(),
+            shard: 0,
+        }];
+        generate_custom_checkpoint(
+            broken.path(),
+            1,
+            1,
+            Some(Some(128)),
+            &[("L0.in", 256, 0, 0)],
+            &linears,
+            &[("model.norm.weight", "BF16", vec![256], -1i64, "norm", 0usize)],
+        );
+        let view = CheckpointView::select(broken.path(), CoreView::Original)?;
+        let manifest = view.fitq2().context("missing FITQ manifest")?;
+        for family_gated in [None, Some(false), Some(true)] {
+            let err = format!(
+                "{:#}",
+                routed_record_halves(
+                    manifest,
+                    "model.layers.0.mlp",
+                    "0",
+                    "gate_up_proj",
+                    &[256, 256],
+                    family_gated,
+                )
+                .unwrap_err()
+            );
+            assert!(
+                err.contains("missing companion down projection"),
+                "family_gated={family_gated:?}: expected missing companion down error, got: {err}"
+            );
+        }
         Ok(())
     }
 }
