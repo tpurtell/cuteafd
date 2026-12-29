@@ -590,15 +590,22 @@ pub fn compact_core_plan_for_rank(
                 } else {
                     body_rows
                 };
-                let mut layout = ProjectionScratchLayout::for_exact_core(
-                    k,
-                    n,
-                    rows,
-                    fused.is_some(),
-                    book,
-                    width,
-                )?;
-                if dense_a8_decode && !is_head {
+                let prefill_bytes = if resolved.dense_a8_prefill && !is_head && !is_mtp {
+                    let name = policy.a8_program.as_ref()
+                        .with_context(|| format!("missing NemoChonk dense INT8 prefill for {stem}. Rebuild with dense A8 programs or set EXL3_PREFILL=core:exact"))?;
+                    let spec = programs.spec(name)?;
+                    ensure!(
+                        spec.geometry.get("fitq_abi").and_then(serde_json::Value::as_u64) == Some(1),
+                        "NemoChonk dense INT8 prefill {name} requires geometry.fitq_abi=1 for {stem}"
+                    );
+                    let bytes = cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(workspace::A8_PREFILL_ROWS, k)?;
+                    ensure!(spec.capacity_rows as usize == workspace::A8_PREFILL_ROWS
+                        && spec.scratch.get("scratch") == Some(&(bytes as u64)),
+                        "invalid dense INT8 prefill capacity or scratch for {stem}");
+                    names.insert(name.clone());
+                    Some(bytes)
+                } else { None };
+                let decode_bytes = if dense_a8_decode && !is_head {
                     let a8d = policy.a8_decode.as_ref().with_context(|| {
                         format!(
                             "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense INT8 decode policy for {stem} \
@@ -655,8 +662,19 @@ pub fn compact_core_plan_for_rank(
                          differs from formula {expected_a8_scratch} B",
                         a8d.input
                     );
-                    layout = layout.with_a8_decode(a8_scratch)?;
-                }
+                    Some(a8_scratch)
+                } else { None };
+                let layout = if let Some(bytes) = prefill_bytes {
+                    workspace::dense_prefill_layout(
+                        k, n, decode_rows, rows, fused.is_some(), book, width, bytes, decode_bytes,
+                    )?
+                } else {
+                    let exact = ProjectionScratchLayout::for_exact_core(k, n, rows, fused.is_some(), book, width)?;
+                    match decode_bytes {
+                        Some(bytes) => exact.with_a8_decode(bytes)?,
+                        None => exact,
+                    }
+                };
                 let slot = if is_mtp {
                     &mut mtp
                 } else if is_head {
@@ -814,6 +832,7 @@ impl<'a> TrellisPrograms<'a> {
         body_rows: usize,
         head_rows: usize,
         a8_decode: bool,
+        a8_prefill: bool,
     ) -> Result<Self> {
         let head_idx = weights.head_trellis_index();
         let mut body = BTreeMap::new();
@@ -851,23 +870,26 @@ impl<'a> TrellisPrograms<'a> {
                         body_rows,
                         TrellisDType::Bf16,
                     )?;
-                    let mut next = ProjectionLayout::new(&proj.program, body_rows)?;
-                    if a8_decode {
+                    let decode_bytes = if a8_decode {
                         proj.bind_a8_decode(programs)?;
-                        let a8_scratch = proj
-                            .program
-                            .a8_decode_scratch_bytes()
-                            .context("bound FITQ A8 decode projection missing scratch")?;
-                        let extended = ProjectionScratchLayout {
-                            extents: next.extents,
-                            rows: next.rows,
-                        }
-                        .with_a8_decode(a8_scratch)?;
-                        next = ProjectionLayout {
-                            extents: extended.extents,
-                            rows: extended.rows,
-                        };
-                    }
+                        Some(proj.program.a8_decode_scratch_bytes()
+                            .context("bound FITQ A8 decode projection missing scratch")?)
+                    } else { None };
+                    let next = if a8_prefill {
+                        proj.program.bind_a8(programs)?;
+                        let bytes = proj.program.a8_scratch_bytes().context("missing dense INT8 prefill scratch")?;
+                        let layout = workspace::dense_prefill_layout(
+                            k.0, k.1, head_rows, body_rows, proj.program.has_fused(), k.3, k.4, bytes, decode_bytes,
+                        )?;
+                        ProjectionLayout { extents: layout.extents, rows: layout.rows }
+                    } else {
+                        let exact = ProjectionLayout::new(&proj.program, body_rows)?;
+                        if let Some(bytes) = decode_bytes {
+                            let layout = ProjectionScratchLayout { extents: exact.extents, rows: exact.rows }
+                                .with_a8_decode(bytes)?;
+                            ProjectionLayout { extents: layout.extents, rows: layout.rows }
+                        } else { exact }
+                    };
                     match &mut body_layout {
                         Some(acc) => acc.merge(&next)?,
                         None => body_layout = Some(next),
@@ -1245,6 +1267,10 @@ impl<'a> TrellisPrograms<'a> {
             .body_scratch
             .as_ref()
             .context("dense trellis body scratch not allocated")?;
+        // Fused H128 owns ingress on each projection, including short prefill tails.
+        if !decode && proj.has_a8() {
+            return proj.local_a8(rows, input, w, scratch, out, stream);
+        }
         if self.a8_decode && decode {
             return proj.local_a8_decode_from_live(
                 rows,
@@ -1283,6 +1309,9 @@ impl<'a> TrellisPrograms<'a> {
             .body_scratch
             .as_ref()
             .context("dense trellis body scratch not allocated")?;
+        if !decode && proj.has_a8() {
+            return proj.core_a8_into(rows, input, w, scratch, out_f32, stream);
+        }
         if self.a8_decode && decode {
             return proj.core_a8_decode_into_live(rows, input, w, scratch, out_f32, None, stream);
         }
@@ -2385,7 +2414,7 @@ pub(super) mod tests {
             } else {
                 vec!["nemochonk", "--host-cache-bytes", "0", "--device", "0"]
             };
-            let args = Cli::try_parse_from(cli_args)?.args;
+            let args = Cli::try_parse_from(cli_args.into_iter().chain(["--exl3-prefill", "exact"]))?.args;
             let resolved = options::resolve_for_checkpoint_view(
                 &args,
                 &cfg,
@@ -2687,6 +2716,8 @@ pub(super) mod tests {
             "nemochonk",
             "--host-cache-bytes",
             "0",
+            "--exl3-prefill",
+            "exact",
             "--device",
             "0",
             "--split-device",
@@ -2878,6 +2909,9 @@ pub(super) mod tests {
                 "native_input": native_input,
                 "output_program": output_program,
             });
+            if !is_head {
+                push_entry(cuteafd_loader_nemochonk::plan::families::nemochonk::tests::dense_prefill_entry(&mut policy));
+            }
             let splits = k.div_ceil(1024);
             push_entry(json!({
                 "name": format!("dense_trellis_k6_{native_input}"),
@@ -3555,7 +3589,7 @@ pub(super) mod tests {
                         assert!(names.iter().any(|n| n.ends_with("_fitq_q3k4p5_a8_decode")));
                     }
                     let scratch = scratch.expect("dense a8_decode scratch");
-                    let expected = workspace::trellis_scratch_bytes_for_decode(
+                    let expected = workspace::trellis_scratch_bytes(
                         &cfg,
                         &compact,
                         rank,
@@ -3563,7 +3597,9 @@ pub(super) mod tests {
                         trunk_rows,
                         decode_rows,
                         true,
+                        resolved.dense_a8_prefill,
                     )?;
+                    assert!(names.iter().any(|n| n.ends_with("_a8")));
                     assert_eq!(
                         scratch, expected,
                         "{label} r{rank} d={decode_rows} u={unit_rows}: planner vs runtime scratch mismatch"
@@ -3599,6 +3635,33 @@ pub(super) mod tests {
                     0,
                     &fitq2_backend,
                 )?;
+
+                // Dense A8 ingress must use the same FITQ row-scale ABI as the native program.
+                let mut bad_abi = manifest.clone();
+                for entry in bad_abi["programs"].as_array_mut().unwrap() {
+                    if entry["name"].as_str().unwrap().ends_with("_a8") {
+                        entry["geometry"]["fitq_abi"] = serde_json::json!(0);
+                    }
+                }
+                let bad_bank = library.programs()?.with_manifest_value(bad_abi)?;
+                let err = compact_core_plan_for_rank(&bad_bank, &cfg, &checkpoint, &resolved, 0, true).unwrap_err();
+                assert!(err.to_string().contains("fitq_abi"), "{err:#}");
+
+                // An exact-only prefill bank remains usable with an explicit core override.
+                let mut no_prefill = manifest.clone();
+                for policy in no_prefill["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+                    policy.as_object_mut().unwrap().remove("a8_program");
+                }
+                let exact_bank = library.programs()?.with_manifest_value(no_prefill)?;
+                let err = compact_core_plan_for_rank(&exact_bank, &cfg, &checkpoint, &resolved, 0, true).unwrap_err();
+                assert!(err.to_string().contains("INT8 prefill"), "{err:#}");
+                let mut exact_args = args;
+                exact_args.fitq_prefill = fitq_prefill::Request::Exact;
+                let exact = options::resolve_for_checkpoint_view(
+                    &exact_args, &cfg, &view, true, 0, &fitq2_backend,
+                )?;
+                let (names, _) = compact_core_plan_for_rank(&exact_bank, &cfg, &checkpoint, &exact, 0, true)?;
+                assert!(!names.iter().any(|name| name.ends_with("_a8")));
 
                 // 1. Missing a8_decode_stacks fails closed.
                 let mut no_stacks = manifest.clone();
@@ -3745,14 +3808,13 @@ pub(super) mod tests {
             let prog_name = |idx: u32| entries[idx as usize]["name"].as_str().unwrap().to_owned();
 
             let trellis =
-                TrellisPrograms::bind_trunk(0, device, &programs, &cfg, &rw, 128, 128, true)?;
+                TrellisPrograms::bind_trunk(0, device, &programs, &cfg, &rw, 128, 128, true, true)?;
             assert!(trellis.has_a8_decode());
             assert!(trellis.has_gdp_stack());
 
             // Exact byte-for-byte scratch parity between mounted runtime arena and offline formula!
-            let expected = workspace::trellis_scratch_bytes_for_decode(
-                &cfg, &compact, 0, ranks, 128, 128, true,
-            )?;
+            let expected = workspace::trellis_scratch_bytes(
+                &cfg, &compact, 0, ranks, 128, 128, true, true)?;
             assert_eq!(
                 trellis.body_scratch_bytes() as u64,
                 expected.body,
@@ -3892,6 +3954,16 @@ pub(super) mod tests {
             assert!(prog_name(launches[0].index).ends_with("_a8_decode"));
             assert!(prog_name(launches[1].index).contains("trellis_output_"));
 
+            // Same row count and matrix as decode. Prefill must run fused ingress even on a tail.
+            fixture.record_program_launches(&library)?;
+            trellis.launch_body_from(
+                wk_w, 32, in_buf, InputStep::Rotate, k_out_buf, false, std::ptr::null_mut(),
+            )?;
+            let launches = fixture.program_launches(&library)?;
+            assert_eq!(launches.len(), 2);
+            assert!(prog_name(launches[0].index).ends_with("_a8"));
+            assert!(prog_name(launches[1].index).contains("trellis_output_"));
+
             // Mutate `wk`'s resident `suh` (leaving GDP signs identical!) and re-bind:
             // `can_reuse_input` MUST reject `(wq, wk)` and `(wk, wv)` while still accepting `(wq, wv)`.
             let mut orig_wk_suh = vec![0u8; wk_w.suh.buffer.bytes];
@@ -3900,7 +3972,7 @@ pub(super) mod tests {
             flipped_wk_suh[0] ^= 0xff;
             library.copy_h2d(wk_w.suh.buffer, &flipped_wk_suh)?;
             let mismatched_trellis =
-                TrellisPrograms::bind_trunk(0, device, &programs, &cfg, &rw, 128, 128, true)?;
+                TrellisPrograms::bind_trunk(0, device, &programs, &cfg, &rw, 128, 128, true, false)?;
             assert!(
                 !mismatched_trellis.can_reuse_input(wq_w, wk_w, 32, true),
                 "TP{ranks}: Reuse must be rejected when prev/cur input signs differ (wq -> wk)"
@@ -3937,6 +4009,14 @@ pub(super) mod tests {
                 let in_wo_buf = view(in_wo.buffer, 0, 128 * wo_w.shape[1] * 2)?;
                 let f32_out_buf = view(f32_out.buffer, 0, 128 * wo_w.shape[0] * 4)?;
                 let bf16_out_buf = view(bf16_out.buffer, 0, 128 * wo_w.shape[0] * 2)?;
+                fixture.record_program_launches(&library)?;
+                trellis.launch_body_core_f32(
+                    wo_w, 32, in_wo_buf, f32_out_buf, false, std::ptr::null_mut(),
+                )?;
+                let launches = fixture.program_launches(&library)?;
+                assert_eq!(launches.len(), 1);
+                assert!(prog_name(launches[0].index).ends_with("_a8"));
+                assert_eq!(launches[0].ptrs[4], f32_out_buf.ptr as usize);
                 for (rows, want_core) in [(32usize, 2usize), (96, 4)] {
                     fixture.record_program_launches(&library)?;
                     trellis.launch_body_core_f32(
@@ -3966,9 +4046,8 @@ pub(super) mod tests {
                     TrellisPrograms::bind_mtp(device, &programs, &mtp_rw, 64, true)?;
                 assert!(mtp_trellis.has_a8_decode());
                 assert!(!mtp_trellis.has_gdp_stack());
-                let mtp_expected = workspace::trellis_scratch_bytes_for_decode(
-                    &cfg, &compact, 0, 1, 128, 64, true,
-                )?;
+                let mtp_expected = workspace::trellis_scratch_bytes(
+                    &cfg, &compact, 0, 1, 128, 64, true, false)?;
                 assert_eq!(mtp_trellis.body_scratch_bytes() as u64, mtp_expected.mtp);
 
                 // 5. Runtime suh mismatch across GDP (wq, wk, wv, wo_gate) fails closed in bind_trunk!
@@ -3977,7 +4056,7 @@ pub(super) mod tests {
                 bad_suh[0] ^= 0xff;
                 library.copy_h2d(matrices[3].suh.buffer, &bad_suh)?;
                 let err = TrellisPrograms::bind_trunk(
-                    0, device, &programs, &cfg, &rw, 128, 128, true,
+                    0, device, &programs, &cfg, &rw, 128, 128, true, false,
                 )
                 .err()
                 .expect("divergent resident GDP suh must fail closed in bind_trunk");

@@ -59,8 +59,12 @@ The routed experts of a FITQ 2.0 checkpoint prefill in INT8 under `EXL3_PREFILL=
 Sparks, when the build has the INT8 prefill programs (`m<capacity>-a8`, for prefill steps above 128 rows) and the
 package has 128-wide activation blocks. Otherwise `auto` prefills at 16 bits; a build with only some of the programs
 is refused. `EXL3_PREFILL=exact` prefills at 16 bits and `EXL3_PREFILL=rtx:int8` asks for INT8 or refuses the launch.
-An INT8 launch does not load the 16-bit prefill programs. The dense core and the MTP drafter prefill at 16 bits, and
-`core:int8` is refused. The planner counts the smaller INT8 workspace (see
+An INT8 launch does not load the 16-bit prefill programs. On native FITQ 2.0 checkpoints with `a8_block_size` omitted or 128,
+RTX attention and dense feed-forward projections, including `shared_experts.w1` and `shared_experts.w2`,
+default to INT8 even on short prefill steps. Missing dense `a8_program` entries stop an `auto` launch.
+Rebuild with dense A8 programs or set `EXL3_PREFILL=core:exact`. The output head
+stays at 16 bits and the MTP drafter uses decode programs. Use `core:int8,rtx:exact` to isolate dense INT8.
+The planner sizes 16-bit scratch for decode and verification only when dense prefill runs in INT8 (see
 [FITQ INT8 prefill](../options.md#fitq-int8-prefill)). The INT8 prefill programs have not run NemoChonk's experts on
 hardware yet, so a launch that uses them warns until one run on the cards and one on Sparks have passed. With routed
 INT8 decode and `PREFILL_ROWS=64`, every prefill step runs the INT8 decode programs.

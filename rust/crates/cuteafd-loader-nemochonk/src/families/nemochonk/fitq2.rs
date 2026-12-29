@@ -2815,11 +2815,12 @@ impl Fitq2Catalog {
 
     /// Resolve `EXL3_PREFILL` before sizing, for the planner and a directly started server, after
     /// [`Self::resolve_decode`]. The request this returns is the one every later check takes: its routed part names
-    /// INT8 or 16 bits, on the cards and on Sparks alike, and its dense core 16 bits (NemoChonk has no INT8 one).
+    /// INT8 or 16 bits, on the cards and on Sparks alike, and its dense core independently selects INT8
+    /// for compatible activation blocks unless explicitly set to 16 bits.
     /// `auto` runs INT8 where the installed bank holds the `m<capacity>-a8` programs of this launch (`rows`: the
     /// most rows one expert batch has): in the cards' layout, and in the Sparks' when this build holds them. A
     /// separate SM121 build checks the sealed mode on each worker. A layout with only some of the programs is
-    /// refused. Without an installed bank `auto` stays at 16 bits and an explicit `int8` is taken as asked.
+    /// refused. Without an installed bank routed `auto` stays at 16 bits and an explicit `int8` is taken as asked.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_prefill(
         &self,
@@ -2859,7 +2860,8 @@ impl Fitq2Catalog {
             }
             _ => asked(request)?,
         };
-        Ok(Request::of(Mode::Exact, if policy == Policy::Int8 { Mode::Int8 } else { Mode::Exact }))
+        let mode = |p| if p == Policy::Int8 { Mode::Int8 } else { Mode::Exact };
+        Ok(Request::of(mode(request.fitq_core()), mode(policy)))
     }
 
     fn check_dense_decode_bank(
@@ -3015,6 +3017,11 @@ pub fn verify_fitq2_program_bank_with_partial(
     }
 
     let required_dense = dense_geometries(cfg, catalog, req.rtx_gpus, req.mtp)?;
+    let prefill = crate::placement::families::nemochonk::dense_a8_prefill(
+        req.fitq_prefill, Some(catalog.a8_block),
+    );
+    // The bundled MTP only drafts. It can own geometries absent from the target.
+    let trunk = prefill.then(|| dense_geometries(cfg, catalog, req.rtx_gpus, false)).transpose()?;
     let mut verified_dense_programs = BTreeSet::<String>::new();
     for &(k, n, side, width, book, is_head) in &required_dense {
         let mut matches = row_policies.iter().filter(|row| {
@@ -3083,6 +3090,12 @@ pub fn verify_fitq2_program_bank_with_partial(
                  expected ABI 1 (FP32 s_row), refusing pre-C5/C6 MC-FITQ program bank"
             );
             verified_dense_programs.insert(fused_name);
+        }
+        if !is_head && trunk.as_ref().is_some_and(|set| set.contains(&(k, n, side, width, book, false))) {
+            let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(
+                &manifest, k, n, side, width, book, super::workspace::A8_PREFILL_ROWS,
+            )?.with_context(|| format!("missing NemoChonk dense INT8 prefill K{k} N{n} {book}. Rebuild with dense A8 programs or set EXL3_PREFILL=core:exact"))?;
+            verified_dense_programs.extend(bundle.programs);
         }
         if decode.core == fitq_decode::Policy::Int8 && !is_head {
             let bundle = validate_package_a8_decode_striped(
