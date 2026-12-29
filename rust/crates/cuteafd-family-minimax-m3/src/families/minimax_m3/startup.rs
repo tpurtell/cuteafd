@@ -82,7 +82,7 @@ fn validate(options: &Options<'_>, cfg: &MiniMaxM3Config) -> Result<()> {
     if kv_tier.is_enabled() {
         ensure!(
             options.kv_layout.bms().is_none(),
-            "KV_TIER={} is not supported for MiniMax BMS open-page launches; vaulted mark payloads are not yet implemented (#1521)",
+            "KV_TIER={} is not supported for MiniMax BMS open-page launches; family mark-vault KV-tier wiring is not yet implemented for minimax_m3 BMS (#1521)",
             kv_tier.label()
         );
         ensure!(

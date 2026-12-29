@@ -32,6 +32,10 @@ use super::manager::{
     CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting, KvTierConfig,
     KvTierCoordinator, RestoreAdmission, RestoreState, TierFailureReport, VaultedSnapshot,
 };
+use super::marks::{
+    partition_host_budget_with_marks, MarkPayloadHandle, MarkSideVault, MarkVaultStats,
+    OwnedCudaMarkSideVault, RcCudaMarkSideVault, SharedCudaMarkSideVault, MARK_VAULT_ID,
+};
 use super::tx::{BackingTicket, ComponentLeg, ConsumerEventId, FramePinSet, StoreLegSpec};
 use super::vault::{
     validate_fetch_request, validate_seal_request, BackingVault, HostDdr5Vault,
@@ -50,8 +54,8 @@ use cuteafd_core::remote_arena::{KvBankPage, KvVaultLayout};
 use cuteafd_core::PrefixIdentity;
 use cuteafd_engine::media::MediaSpan;
 use cuteafd_engine::prefix::{
-    validate_family_kv_tier_spec, After, EntryId, PageOwners, PrefixCache, PrefixFamily,
-    SnapshotEntryMeta,
+    validate_family_kv_tier_spec, After, EntryId, Mark, MarkSlot, PageOwners, PrefixCache,
+    PrefixFamily, RestoreContext, RestorePlan, SnapshotEntryMeta,
 };
 use cuteafd_engine::reserve::{Demand, DraftDemand, KvReserve, Lease};
 use cuteafd_ffi::NativeLibrary;
@@ -59,7 +63,9 @@ use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{NativeRemoteArenaBackend, RemoteArenaBackend};
 use cuteafd_transport::wait_policy::HostWait;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -403,6 +409,10 @@ pub trait KvTierPageMapper {
 pub struct VaultedSnapshotMeta<M = ()> {
     pub kind: SnapshotKind,
     pub original_tokens_len: usize,
+    /// Exact vaulted token frontier length (equals `original_tokens_len` for mark-bearing exact
+    /// snapshots, or `floor(original_tokens_len / native_unit_rows) * native_unit_rows` for
+    /// mark-free whole-unit snapshots). Preserved across detached unreleased-slot retries.
+    pub vaulted_tokens_len: Option<usize>,
     pub after: After,
     pub media: Vec<MediaSpan>,
     pub identity: PrefixIdentity,
@@ -419,6 +429,7 @@ impl<M> From<SnapshotEntryMeta<M>> for VaultedSnapshotMeta<M> {
         Self {
             kind: entry.kind,
             original_tokens_len: entry.tokens_len,
+            vaulted_tokens_len: None,
             after: entry.after,
             media: entry.media,
             identity: entry.identity,
@@ -540,6 +551,7 @@ pub struct KvTierServingStats {
     pub quarantined_frames: usize,
     pub quarantined_buffers: usize,
     pub accounting: ExclusiveAccounting,
+    pub marks: Option<MarkVaultStats>,
     pub shutdown_completed: bool,
 }
 
@@ -548,18 +560,54 @@ pub struct KvTierServingStats {
 /// housekeeping cannot spin forever (Review #5381 I16).
 const MAX_UNRELEASED_SLOT_RETRIES: u32 = 16;
 
+/// Maximum accumulated non-progressing/rolled-back eviction ticks (without completing a victim
+/// eviction or freeing a GPU `MarkArena` staging slot) before falling back to
+/// `PrefixCache::take_staging_mark_slot` (prevents livelock if an async backing vault repeatedly
+/// rolls back — including after partial multi-unit progress — without going `Down`).
+pub(super) const MAX_MARK_SLOT_EVICT_STALLS: u32 = 8;
+
+/// Completed mark-bearing vaulted restore parked across `poll_and_step` ticks while bounded
+/// per-tick eviction (`<= max_evict_units_per_step` units/tick) frees a GPU `MarkArena` staging
+/// slot (Review #5446 `[IMPORTANT]`).
+struct PendingReadyMarkRestore<M> {
+    snapshot_id: u64,
+    tier: BackingTier,
+    resume: usize,
+    meta: Option<VaultedSnapshotMeta<M>>,
+    mark_handle: MarkPayloadHandle,
+}
+
 /// Complete opted-in `#1521` Landing 1 serving runtime owned by the shared scheduler loop.
 pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Default = ()> {
     coordinator: KvTierCoordinator,
     primary: Box<dyn ServingVault<E, M> + 'a>,
     fallback: Option<Box<dyn ServingVault<E, M> + 'a>>,
+    mark_vault: Option<Box<dyn MarkSideVault<E, M> + 'a>>,
     mapper: Box<dyn KvTierPageMapper + 'a>,
     driver: Option<ProgressDriverHandle>,
     wake: WakeSignal,
     scheduler_wakeup: Arc<tokio::sync::Notify>,
     pending_work: Arc<AtomicBool>,
     meta: BTreeMap<u64, VaultedSnapshotMeta<M>>,
-    active_eviction_meta: Option<VaultedSnapshotMeta<M>>,
+    active_eviction_meta: Option<(EntryId, VaultedSnapshotMeta<M>)>,
+    /// Host positional-mark handles linked 1:1 to live vaulted `snapshot_id`s.
+    vaulted_marks: BTreeMap<u64, MarkPayloadHandle>,
+    /// Host positional-mark handle captured for the currently in-flight `ActiveEviction`.
+    active_eviction_mark: Option<(EntryId, MarkSlot, MarkPayloadHandle)>,
+    /// Completed mark-bearing restores deferred across `poll_and_step` ticks while `MarkArena` is
+    /// full and bounded eviction (`<= max_evict_units_per_step` units/tick) frees a GPU staging
+    /// `MarkSlot` (keyed by `conversation_id`). Released atomically on promotion, cancel, or
+    /// shutdown.
+    pending_ready_mark_restores: BTreeMap<u64, PendingReadyMarkRestore<M>>,
+    /// Accumulated non-progressing/rolled-back eviction ticks while `pending_ready_mark_restores`
+    /// is non-empty and `mark_arena_free() == 0` (bounded by [`MAX_MARK_SLOT_EVICT_STALLS`]).
+    /// Resets only on completed eviction (`Progressed`) or queue drain; advancing multi-unit
+    /// `InProgress` ticks are neutral so healthy evictions are never penalized while rollbacks
+    /// accumulate across restarts (Review #5453).
+    mark_slot_evict_stalls: u32,
+    /// Host positional-mark handle handed from `poll_and_step` (`Ready`) to `apply_ready_restore`
+    /// (keyed by `conversation_id`). Released atomically on apply, cancel, disconnect, or shutdown.
+    ready_restore_marks: BTreeMap<u64, MarkPayloadHandle>,
     /// State slots whose restore cancellation is parked in `pending_cleanup`, paired with their
     /// exact `(page, generation)` frames so reconciliation checks coordinator state directly
     /// (immune to one-shot `poll_cleanup` consumption by evictions or tier failures!).
@@ -636,6 +684,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             coordinator: KvTierCoordinator::new(config),
             primary,
             fallback,
+            mark_vault: None,
             mapper,
             driver,
             wake,
@@ -643,6 +692,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             pending_work,
             meta: BTreeMap::new(),
             active_eviction_meta: None,
+            vaulted_marks: BTreeMap::new(),
+            active_eviction_mark: None,
+            pending_ready_mark_restores: BTreeMap::new(),
+            mark_slot_evict_stalls: 0,
+            ready_restore_marks: BTreeMap::new(),
             pending_slot_releases: BTreeMap::new(),
             quarantined_state_slots: BTreeSet::new(),
             unreleased_slot_retries: BTreeMap::new(),
@@ -654,6 +708,18 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             telemetry: None,
             shutdown_done: false,
         })
+    }
+
+    /// Attaches a bounded host [`MarkSideVault`] storing vaulted positional marks (and any BMS
+    /// open-page rows carried inside them) strictly within `HOST_CACHE_BYTES`.
+    pub fn with_mark_vault(mut self, mark_vault: Box<dyn MarkSideVault<E, M> + 'a>) -> Self {
+        self.mark_vault = Some(mark_vault);
+        self.publish_telemetry();
+        self
+    }
+
+    pub fn mark_vault_stats(&self) -> Option<MarkVaultStats> {
+        self.mark_vault.as_ref().map(|v| v.stats())
     }
 
     pub fn with_max_poll_rounds_per_step(mut self, rounds: usize) -> Self {
@@ -698,11 +764,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     /// True ONLY for work that holds live GPU card pages or can unblock a waiting admission
-    /// (active restores, active eviction, or cleanup batches holding card pages). Excludes
-    /// detached `unreleased_vault_slots` so wedged vault slot release retries can never hang
+    /// (active restores, ready mark-bearing restores waiting for a GPU staging `MarkSlot`, active
+    /// eviction, or cleanup batches holding card pages). Excludes detached
+    /// `unreleased_vault_slots` so wedged vault slot release retries can never hang
     /// `DeferredAdmission` or block clean scheduler shutdown (Review #5381 I16).
     pub fn has_blocking_work(&self) -> bool {
         !self.coordinator.active_restore_ids().is_empty()
+            || !self.pending_ready_mark_restores.is_empty()
             || self.coordinator.active_eviction().is_some()
             || self.coordinator.pending_cleanup_holding_card_pages_count() > 0
             || self
@@ -710,6 +778,43 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 .restoring_conversations()
                 .values()
                 .any(|c| matches!(c.state, RestoreState::Failed { .. }))
+    }
+
+    /// Number of completed mark-bearing restores currently waiting across ticks for bounded
+    /// per-tick eviction to free a GPU `MarkArena` staging slot.
+    pub fn pending_ready_mark_restore_count(&self) -> usize {
+        self.pending_ready_mark_restores.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_slot_evict_stalls(&self) -> u32 {
+        self.mark_slot_evict_stalls
+    }
+
+    fn has_active_mark_bearing_restore(&self, cache: &PrefixCache<E, M>) -> bool {
+        self.coordinator
+            .restoring_conversations()
+            .values()
+            .any(|c| {
+                c.state == RestoreState::Restoring
+                    && (cache.layout().mark_bytes > 0
+                        || self
+                            .meta
+                            .get(&c.snapshot_id)
+                            .is_some_and(|m| m.requires_positional_mark))
+            })
+    }
+
+    fn needs_staging_mark_room(&self, cache: &PrefixCache<E, M>) -> bool {
+        cache.layout().mark_bytes > 0
+            && cache.mark_arena_slots() > 0
+            && cache.mark_arena_free() == 0
+            && self
+                .mark_vault
+                .as_ref()
+                .is_some_and(|mv| mv.health().is_active())
+            && (!self.pending_ready_mark_restores.is_empty()
+                || self.has_active_mark_bearing_restore(cache))
     }
 
     /// Number of scheduler state slots currently held in `pending_cleanup` awaiting proven DMA
@@ -771,20 +876,21 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             fallback_eviction_halted: fallback_tier
                 .is_some_and(|t| self.eviction_halted_tiers.contains(&t)),
             vaulted_snapshots: self.coordinator.vaulted_snapshots().len(),
-            restoring_conversations: self.coordinator.active_restore_ids().len(),
+            restoring_conversations: self.coordinator.active_restore_ids().len()
+                + self.pending_ready_mark_restores.len(),
             pending_cleanup: self.coordinator.pending_cleanup_count(),
             unreleased_vault_slots: self.coordinator.unreleased_vault_slot_count(),
             abandoned_vault_slots: self.abandoned_vault_slots,
             quarantined_frames: self.coordinator.fences().quarantined_frame_count(),
             quarantined_buffers: self.coordinator.fences().quarantined_buffer_count(),
             accounting: self.coordinator.accounting(),
+            marks: self.mark_vault.as_ref().map(|v| v.stats()),
             shutdown_completed: self.shutdown_done,
         }
     }
 
-    /// Records allocation receipts owned directly by the primary and optional fallback vaults
-    /// (e.g., `OwnedCudaPrefixHostVault` pinned fallback chunks in `spark-ddr5`) into startup
-    /// memory reconciliation (`other_bytes == 0`).
+    /// Records allocation receipts owned directly by the primary, optional fallback, and optional
+    /// mark side-payload vaults into startup memory reconciliation (`other_bytes == 0`).
     pub fn allocation_receipts(
         &self,
         inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
@@ -795,6 +901,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         if let Some(fb) = &self.fallback {
             fb.allocation_receipts(inventory, &format!("{name}.fallback"))?;
         }
+        if let Some(marks) = &self.mark_vault {
+            marks.allocation_receipts(inventory, &format!("{name}.marks"))?;
+        }
         Ok(())
     }
 
@@ -803,7 +912,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     /// instance and resets if the runtime is rebuilt.
     pub fn stats_json(&self) -> serde_json::Value {
         let snap = self.stats_snapshot();
-        serde_json::json!({
+        let mut out = serde_json::json!({
             "mode": snap.mode.label(),
             "primary_tier": snap.primary_tier.map(BackingTier::label),
             "primary_active": snap.primary_active,
@@ -831,7 +940,27 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 "vault_copies_deleted_after_restore": snap.accounting.vault_copies_deleted_after_restore,
             },
             "shutdown_completed": snap.shutdown_completed,
-        })
+        });
+        if let Some(marks) = snap.marks {
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert(
+                    "marks".to_string(),
+                    serde_json::json!({
+                        "mark_bytes": marks.mark_bytes,
+                        "budget_bytes": marks.budget_bytes,
+                        "capacity_slots": marks.capacity_slots,
+                        "used_slots": marks.used_slots,
+                        "used_bytes": marks.used_bytes,
+                        "quarantined_slots": marks.quarantined_slots,
+                        "captures": marks.captures,
+                        "restores": marks.restores,
+                        "releases": marks.releases,
+                        "budget_rejections": marks.budget_rejections,
+                    }),
+                );
+            }
+        }
+        out
     }
 
     fn publish_telemetry(&self) {
@@ -863,6 +992,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.pending_work.store(pending, Ordering::Release);
         if pending {
             self.wake.notify();
+            // When a bounded incremental eviction paused solely on `max_evict_units_per_step`,
+            // wake an otherwise idle scheduler immediately for the next bounded chunk while still
+            // letting busy schedulers interleave active decode steps between chunks.
+            if self.coordinator.active_eviction().is_some() {
+                self.scheduler_wakeup.notify_one();
+            }
         }
     }
 
@@ -876,11 +1011,48 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.publish_telemetry();
     }
 
+    fn release_active_eviction_mark(&mut self) {
+        if let Some((_, _, handle)) = self.active_eviction_mark.take() {
+            if let Some(mv) = &mut self.mark_vault {
+                let _ = mv.release_mark(handle);
+            }
+        }
+    }
+
+    fn drop_one_lru_mark_bearing_snapshot(&mut self, cache: &mut PrefixCache<E, M>) -> bool {
+        let victim = self
+            .coordinator
+            .vaulted_snapshots()
+            .iter()
+            .filter(|(id, s)| !s.pinned_by_restore && self.vaulted_marks.contains_key(id))
+            .min_by_key(|(&id, s)| (s.last_use, s.kind == SnapshotKind::Turn, id))
+            .map(|(&id, s)| (id, s.tier));
+        let Some((victim_id, tier)) = victim else {
+            return false;
+        };
+        let dropped = self
+            .with_tier_vault(cache, tier, |coord, vault| {
+                coord.drop_lru_vault_snapshot_matching(vault, |s| s.snapshot_id == victim_id)
+            })
+            .ok()
+            .flatten();
+        if let Some(id) = dropped {
+            if let Some(handle) = self.vaulted_marks.remove(&id) {
+                if let Some(mv) = &mut self.mark_vault {
+                    let _ = mv.release_mark(handle);
+                }
+            }
+            self.meta.remove(&id);
+            return true;
+        }
+        false
+    }
+
     fn prune_stale_meta(&mut self) {
-        // Review #5381 I10: retain metadata for BOTH live vaulted snapshots AND snapshots
-        // referenced by in-flight restoring conversations (e.g. during transient `release_slot`
-        // retry after `complete_restore_and_release_vault_slots` detached the snapshot from
-        // `vaulted`).
+        // Review #5381 I10: retain metadata and vaulted mark handles for BOTH live vaulted
+        // snapshots AND snapshots referenced by in-flight restoring conversations (e.g. during
+        // transient `release_slot` retry after `complete_restore_and_release_vault_slots`
+        // detached the snapshot from `vaulted`).
         let live: BTreeSet<u64> = self
             .coordinator
             .vaulted_snapshots()
@@ -894,6 +1066,22 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             )
             .collect();
         self.meta.retain(|id, _| live.contains(id));
+        let stale_marks: Vec<u64> = self
+            .vaulted_marks
+            .keys()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect();
+        for id in stale_marks {
+            if let Some(handle) = self.vaulted_marks.remove(&id) {
+                if let Some(mv) = &mut self.mark_vault {
+                    let _ = mv.release_mark(handle);
+                }
+            }
+        }
+        if self.coordinator.active_eviction().is_none() {
+            self.release_active_eviction_mark();
+        }
     }
 
     /// Reconciles `pending_slot_releases` directly against coordinator state (`pending_cleanup`
@@ -1052,10 +1240,14 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         &mut self,
         cache: &mut PrefixCache<E, M>,
         snapshot: VaultedSnapshot,
-        meta: VaultedSnapshotMeta<M>,
+        mut meta: VaultedSnapshotMeta<M>,
     ) -> Result<u64, KvPagingError> {
+        let vaulted_len = snapshot.tokens.len();
         match self.coordinator.record_vaulted_snapshot(snapshot) {
             Ok(id) => {
+                if meta.vaulted_tokens_len.is_none() {
+                    meta.vaulted_tokens_len = Some(vaulted_len);
+                }
                 self.meta.insert(id, meta);
                 self.refresh_accounting(cache);
                 Ok(id)
@@ -1171,27 +1363,35 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.ensure_free_halves(cache, family, need_halves, keep)
     }
 
-    /// Vaults one inactive snapshot strictly from the `kind` bank (`Prompt` or `Turn`) BEFORE
-    /// `PrefixCache::capture_media` would silently drop the oldest entry in that bank due to
-    /// `retained_bank_entries(kind) >= max_entries`. No-op returning `EvictStepResult::Sufficient`
-    /// when the bank has room (`zero overhead` when everything fits!).
+    /// Vaults one inactive snapshot BEFORE `PrefixCache::capture_media` would silently drop the
+    /// oldest entry due to `retained_bank_entries(kind) >= max_entries` OR due to a full device
+    /// `MarkArena` (`mark_arena_free() == 0` on mark-bearing families). No-op returning
+    /// `EvictStepResult::Sufficient` when both the bank and device mark arena have room!
     pub fn ensure_capture_room<F: PrefixFamily<M>>(
         &mut self,
         cache: &mut PrefixCache<E, M>,
         family: &F,
         kind: SnapshotKind,
     ) -> Result<EvictStepResult, KvPagingError> {
-        if cache.max_entries() == 0 || cache.retained_bank_entries(kind) < cache.max_entries() {
+        let bank_full =
+            cache.max_entries() > 0 && cache.retained_bank_entries(kind) >= cache.max_entries();
+        let mark_arena_full = cache.layout().mark_bytes > 0
+            && cache.mark_arena_slots() > 0
+            && cache.mark_arena_free() == 0;
+        if !bank_full && !mark_arena_full {
             return Ok(EvictStepResult::Sufficient);
         }
         // If an incremental eviction is already in progress for another bank, let it continue
-        // rather than colliding; otherwise strictly target the full `kind` bank (Review #5381 I4).
-        let res = match self.evict_one_inactive_step_in_bank(cache, family, Some(kind), None)? {
-            SingleEvictProgress::Progressed => EvictStepResult::Sufficient,
-            SingleEvictProgress::InProgress => EvictStepResult::InProgress,
-            SingleEvictProgress::NoVictim => EvictStepResult::NoEvictableVictim,
-            SingleEvictProgress::RolledBack(reason) => EvictStepResult::RolledBack { reason },
-        };
+        // rather than colliding; otherwise strictly target the full `kind` bank (Review #5381 I4),
+        // or any bank when freeing a shared device `MarkArena` slot.
+        let target_bank = bank_full.then_some(kind);
+        let res =
+            match self.evict_one_inactive_step_in_bank(cache, family, target_bank, None)? {
+                SingleEvictProgress::Progressed => EvictStepResult::Sufficient,
+                SingleEvictProgress::InProgress => EvictStepResult::InProgress,
+                SingleEvictProgress::NoVictim => EvictStepResult::NoEvictableVictim,
+                SingleEvictProgress::RolledBack(reason) => EvictStepResult::RolledBack { reason },
+            };
         self.sync_pending_flag(cache);
         self.refresh_accounting(cache);
         Ok(res)
@@ -1204,7 +1404,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         bank: Option<SnapshotKind>,
         keep: Option<EntryId>,
     ) -> Result<SingleEvictProgress, KvPagingError> {
+        let has_marks = cache.layout().mark_bytes > 0;
         let Some(target_tier) = self.choose_eviction_tier(cache) else {
+            self.release_active_eviction_mark();
             // Every backing tier is Down: drop the inactive card snapshot cleanly so GPU serving
             // never jams and running requests are never touched.
             let victim = match bank {
@@ -1220,7 +1422,35 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             return Ok(SingleEvictProgress::Progressed);
         };
 
+        // Drain any family-side copy streams before sealing pages OR capturing positional marks so
+        // producer GPU writes are strictly complete prior to `#1519` RDMA_WRITE / CUDA D2H copies.
+        family
+            .drain()
+            .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+
+        let mut selected_victim: Option<(EntryId, Option<MarkSlot>)> = None;
         if self.coordinator.active_eviction().is_none() {
+            self.release_active_eviction_mark();
+            self.active_eviction_meta = None;
+            // Drain any parked cleanup on `target_tier` BEFORE picking the eviction victim so
+            // newly released DMA refs participate in ONE unified victim selection (Review #5437 #7).
+            {
+                let coord = &mut self.coordinator;
+                let vault_box: &mut dyn ServingVault<E, M> =
+                    if self.primary.backing_tier() == target_tier {
+                        &mut *self.primary
+                    } else {
+                        self.fallback
+                            .as_deref_mut()
+                            .expect("selected fallback tier must exist")
+                    };
+                let mut handle = DynVaultHandle(vault_box);
+                let _ = coord.poll_cleanup(cache, family, &mut handle)?;
+            }
+            if !self.coordinator.tier_health(target_tier).is_active() {
+                self.prune_stale_meta();
+                return Ok(SingleEvictProgress::Progressed);
+            }
             let victim = match bank {
                 Some(kind) => cache.freeing_victim_snapshot_in_bank(kind, keep),
                 None => cache.freeing_victim_snapshot(keep),
@@ -1228,16 +1458,100 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             let Some(victim) = victim else {
                 return Ok(SingleEvictProgress::NoVictim);
             };
+            let mark_slot = if has_marks {
+                cache.snapshot_entry_mark_slot(victim.id)
+            } else {
+                None
+            };
+            selected_victim = Some((victim.id, mark_slot));
             self.active_eviction_meta = cache
                 .snapshot_entry_meta(victim.id)
-                .map(VaultedSnapshotMeta::from);
-        }
+                .map(|m| (victim.id, VaultedSnapshotMeta::from(m)));
 
-        // Drain any family-side copy streams before sealing pages so producer GPU writes are
-        // strictly complete prior to `#1519` RDMA_WRITE / CUDA D2H copies.
-        family
-            .drain()
-            .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+            if has_marks {
+                let page_rows = cache.layout().page_rows.max(1);
+                let native_rows = usize::from(self.coordinator.config().native_unit_rows).max(1);
+                let pages_per_unit = (native_rows / page_rows).max(1);
+                let complete_units = victim.tokens.len().div_ceil(native_rows);
+                let total_unit_pages = complete_units.saturating_mul(pages_per_unit);
+                let sole_owned: BTreeSet<u32> = victim.sole_owner_pages.iter().copied().collect();
+                let all_pages_sole_owned = complete_units > 0
+                    && victim
+                        .pages
+                        .get(..total_unit_pages)
+                        .is_some_and(|slice| slice.iter().all(|p| sole_owned.contains(p)));
+                if all_pages_sole_owned {
+                    let Some(slot) = mark_slot else {
+                        // No live GPU mark slot: let manager drop cleanly on card.
+                        self.active_eviction_meta = None;
+                        cache
+                            .evict_snapshot(family, victim.id)
+                            .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+                        self.coordinator.record_card_clean_drop();
+                        return Ok(SingleEvictProgress::Progressed);
+                    };
+                    if !self
+                        .mark_vault
+                        .as_ref()
+                        .is_some_and(|mv| mv.health().is_active())
+                    {
+                        // Fail-closed: cannot vault a mark-bearing snapshot when MarkSideVault is
+                        // missing or Down — drop inactive card snapshot cleanly so serving never jams.
+                        self.active_eviction_meta = None;
+                        cache
+                            .evict_snapshot(family, victim.id)
+                            .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+                        self.coordinator.record_card_clean_drop();
+                        self.prune_stale_meta();
+                        return Ok(SingleEvictProgress::Progressed);
+                    }
+                    let segments = family.mark_segments(slot);
+                    loop {
+                        let cap_res = self
+                            .mark_vault
+                            .as_mut()
+                            .expect("mark_vault checked Some")
+                            .capture_mark(cache, &segments);
+                        match cap_res {
+                            Ok(handle) => {
+                                self.active_eviction_mark = Some((victim.id, slot, handle));
+                                break;
+                            }
+                            Err(KvPagingError::VaultFull { vault_id })
+                                if vault_id == MARK_VAULT_ID =>
+                            {
+                                if self.drop_one_lru_mark_bearing_snapshot(cache) {
+                                    continue;
+                                }
+                                // All vaulted mark-bearing snapshots are pinned by active restores:
+                                // drop inactive card snapshot cleanly so GPU serving never jams.
+                                self.active_eviction_meta = None;
+                                cache
+                                    .evict_snapshot(family, victim.id)
+                                    .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+                                self.coordinator.record_card_clean_drop();
+                                self.prune_stale_meta();
+                                return Ok(SingleEvictProgress::Progressed);
+                            }
+                            Err(KvPagingError::TierDown { .. })
+                            | Err(KvPagingError::Transport { .. }) => {
+                                self.active_eviction_meta = None;
+                                cache
+                                    .evict_snapshot(family, victim.id)
+                                    .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+                                self.coordinator.record_card_clean_drop();
+                                self.prune_stale_meta();
+                                return Ok(SingleEvictProgress::Progressed);
+                            }
+                            Err(err) => {
+                                self.active_eviction_meta = None;
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let leg_specs: Vec<StoreLegSpec> = self.mapper.store_leg_specs(target_tier).to_vec();
         let max_poll_rounds = self.max_poll_rounds_per_step;
@@ -1251,12 +1565,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 .expect("selected fallback tier must exist")
         };
         let mut handle = DynVaultHandle(vault_box);
-        let outcome = coord.evict_inactive_snapshot_to_vault_in_bank(
+        let outcome = coord.evict_selected_snapshot_to_vault_in_bank(
             cache,
             family,
             &mut handle,
             bank,
             keep,
+            selected_victim,
             &leg_specs,
             |unit_pages, legs| mapper.build_store_reqs(target_tier, unit_pages, legs),
             max_poll_rounds,
@@ -1265,14 +1580,54 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         match outcome {
             Ok(EvictOutcome::Disabled) | Ok(EvictOutcome::NoEvictableVictim) => {
                 self.active_eviction_meta = None;
+                self.release_active_eviction_mark();
                 Ok(SingleEvictProgress::NoVictim)
             }
             Ok(EvictOutcome::InProgress { .. }) => {
                 self.wake.notify();
                 Ok(SingleEvictProgress::InProgress)
             }
-            Ok(EvictOutcome::MovedToVault { snapshot_id, .. }) => {
-                if let Some(mut meta) = self.active_eviction_meta.take() {
+            Ok(EvictOutcome::MovedToVault {
+                snapshot_id,
+                evicted_entry,
+                ..
+            }) => {
+                let meta_entry = self.active_eviction_meta.take();
+                let mark_entry = self.active_eviction_mark.take();
+                let meta_ok = meta_entry
+                    .as_ref()
+                    .is_none_or(|(entry_id, _)| *entry_id == evicted_entry);
+                let mark_ok = if has_marks {
+                    matches!(mark_entry, Some((entry_id, _, _)) if entry_id == evicted_entry)
+                } else {
+                    true
+                };
+                if !meta_ok || !mark_ok {
+                    // Fail closed: never bind a mark or metadata from one snapshot to another
+                    // snapshot's vaulted KV (Review #5437 #7)!
+                    if let Some((_, _, mark_handle)) = mark_entry {
+                        if let Some(mv) = &mut self.mark_vault {
+                            let _ = mv.release_mark(mark_handle);
+                        }
+                    }
+                    let _ = self.with_tier_vault(cache, target_tier, |coord, vault| {
+                        coord.drop_lru_vault_snapshot_matching(vault, |s| {
+                            s.snapshot_id == snapshot_id
+                        })
+                    });
+                    self.prune_stale_meta();
+                    return Ok(SingleEvictProgress::RolledBack(
+                        "evicted snapshot entry mismatch with captured mark/metadata".into(),
+                    ));
+                }
+                if let Some((_, _, mark_handle)) = mark_entry {
+                    if has_marks {
+                        self.vaulted_marks.insert(snapshot_id, mark_handle);
+                    } else if let Some(mv) = &mut self.mark_vault {
+                        let _ = mv.release_mark(mark_handle);
+                    }
+                }
+                if let Some((_, mut meta)) = meta_entry {
                     // Only retain whole-prompt `After` logits when the vaulted snapshot was NOT
                     // truncated to shorter complete native units (prevents stale-frontier logits!).
                     let vaulted_len = self
@@ -1280,6 +1635,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         .vaulted_snapshots()
                         .get(&snapshot_id)
                         .map_or(0, |s| s.tokens.len());
+                    meta.vaulted_tokens_len = Some(vaulted_len);
                     if meta.original_tokens_len != vaulted_len {
                         meta.after = After::default();
                     }
@@ -1290,11 +1646,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             }
             Ok(EvictOutcome::DroppedCleanly { .. }) => {
                 self.active_eviction_meta = None;
+                self.release_active_eviction_mark();
                 self.prune_stale_meta();
                 Ok(SingleEvictProgress::Progressed)
             }
             Ok(EvictOutcome::RolledBack { outcome, reason }) => {
                 self.active_eviction_meta = None;
+                self.release_active_eviction_mark();
                 if let CancelOutcome::Quarantined { frames } = outcome {
                     let _ = self.handle_tier_failure(
                         cache,
@@ -1339,12 +1697,14 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 reason,
             }) => {
                 self.active_eviction_meta = None;
+                self.release_active_eviction_mark();
                 let _ = self.handle_tier_failure(cache, family, tier, quiescent, &reason, &[], &[]);
                 // Retry next loop iteration on fallback tier (or clean card drop if none).
                 Ok(SingleEvictProgress::Progressed)
             }
             Err(KvPagingError::Transport { quiescent, reason }) => {
                 self.active_eviction_meta = None;
+                self.release_active_eviction_mark();
                 let _ = self.handle_tier_failure(
                     cache,
                     family,
@@ -1358,6 +1718,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             }
             Err(err) => {
                 self.active_eviction_meta = None;
+                self.release_active_eviction_mark();
                 Err(err)
             }
         }
@@ -1398,11 +1759,17 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             if &meta.identity != identity {
                 continue;
             }
-            // Review #5381 I7 / Review #5389 #3: `requires_positional_mark` is populated from
-            // `layout.mark_bytes > 0` at snapshot capture time (even if the device mark slot was
-            // later dropped/reaped), so mark-bearing snapshots fail closed until vaulted mark
-            // payloads are implemented, without unnecessarily rejecting mark-less snapshots.
-            if meta.requires_positional_mark {
+            // Review #5381 I7 / Review #5389 #3 / PR 7 / Review #5437 #2: mark-bearing snapshots
+            // require BOTH an attached ACTIVE `MarkSideVault` AND a live vaulted mark handle for
+            // `snapshot_id` (skipping mark-bearing hits cleanly once the mark vault is Down so
+            // requests fall back to cold prefill instead of fetching KV only to fail at apply).
+            if meta.requires_positional_mark
+                && (!self
+                    .mark_vault
+                    .as_ref()
+                    .is_some_and(|mv| mv.health().is_active())
+                    || !self.vaulted_marks.contains_key(&snapshot_id))
+            {
                 continue;
             }
             if exact_whole_prompt && !meta.after.serves(sampled) {
@@ -1475,6 +1842,21 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             let _ = reserve.admit(pre_room, active_demands, lease, draft, stalled);
             return Ok(BeginRestoreOutcome::Waiting);
         };
+
+        // Review #5437 #2: if the mark side-vault went `Down` between match and admission, skip
+        // starting a useless KV fetch so the caller falls back cleanly to cold prefill.
+        if self
+            .meta
+            .get(&snapshot_id)
+            .is_some_and(|m| m.requires_positional_mark)
+            && (!self
+                .mark_vault
+                .as_ref()
+                .is_some_and(|mv| mv.health().is_active())
+                || !self.vaulted_marks.contains_key(&snapshot_id))
+        {
+            return Ok(BeginRestoreOutcome::SnapshotUnavailable);
+        }
 
         // Review #5381 I11/I13: pre-pin `snapshot_id` BEFORE calling `ensure_free_halves` so a
         // full vault can NEVER LRU-drop the very snapshot we are making card room to restore!
@@ -1601,6 +1983,15 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         cache: &mut PrefixCache<E, M>,
         family: &F,
     ) -> Result<CancelOutcome, KvPagingError> {
+        self.discard_ready_restore_mark(conversation_id);
+        if let Some(pending) = self.pending_ready_mark_restores.remove(&conversation_id) {
+            if let Some(mv) = &mut self.mark_vault {
+                let _ = mv.release_mark(pending.mark_handle);
+            }
+            if self.pending_ready_mark_restores.is_empty() {
+                self.mark_slot_evict_stalls = 0;
+            }
+        }
         let tracked_frames: Vec<(u32, u64)> = card_pages
             .iter()
             .map(|&p| (p, u64::from(cache.pool().generation(p))))
@@ -1614,12 +2005,19 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
 
         let tier = match conv_info {
             None => {
-                // Already reaped/failed; release pages only if not quarantined.
+                // Already reaped/failed, or finished KV fetch and parked waiting for a GPU
+                // staging `MarkSlot`; release pages only if not quarantined.
                 if self.coordinator.fences().all_recyclable(&tracked_frames) {
                     let _ = cache.release(family, &card_pages);
+                    self.prune_stale_meta();
+                    self.sync_pending_flag(cache);
+                    self.refresh_accounting(cache);
                     return Ok(CancelOutcome::DrainedClean);
                 }
                 self.record_quarantined_state_slot(slot);
+                self.prune_stale_meta();
+                self.sync_pending_flag(cache);
+                self.refresh_accounting(cache);
                 return Ok(CancelOutcome::Quarantined {
                     frames: tracked_frames,
                 });
@@ -1710,10 +2108,14 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
 
     /// Executes one non-blocking progression pass across:
     /// 1. Pending cleanup & bounded `UnreleasedVaultSlot` retries on primary + fallback vaults
-    /// 2. Any in-progress incremental multi-unit eviction (never dropping already-released slots!)
+    /// 2. At most ONE bounded incremental eviction step (`<= max_evict_units_per_step` units) —
+    ///    continuing any in-progress `ActiveEviction` OR proactively freeing a GPU `MarkArena`
+    ///    staging slot when a mark-bearing restore is in-flight/pending and `mark_arena_free() == 0`
     /// 3. All active returning-conversation restores (`max_restore_units_per_step` per conversation)
-    /// 4. Reconciliation of `pending_slot_releases` and sweep of any `Failed` restores (from
-    ///    eviction/cleanup/restore tier failures) so zero requests hang and zero slots leak!
+    /// 4. Promotion of completed mark-bearing restores once a GPU staging `MarkSlot` is available
+    ///    (or fallback when no inactive evictable GPU snapshot exists), reconciliation of
+    ///    `pending_slot_releases`, and sweep of any `Failed` restores so zero requests hang and
+    ///    zero slots leak!
     ///
     /// Never blocks active decode steps on the card!
     pub fn poll_and_step<F: PrefixFamily<M>>(
@@ -1832,15 +2234,33 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
         report.cleanup.remaining = self.coordinator.pending_cleanup_count();
 
-        // 2. Advance any in-progress incremental multi-unit eviction by one bounded step.
-        // Review #5381 I5/I9: NEVER `?` out here — log and record any eviction error so already
-        // released state slots and step 3 active restores are NEVER lost on this tick!
-        if self.coordinator.active_eviction().is_some() {
-            if let Err(err) = self.evict_one_inactive_step_in_bank(cache, family, None, None) {
-                tracing::warn!(error = %err, "kv_tier incremental eviction step failed");
-                report.eviction_error = Some(err.to_string());
+        // 2. Advance at most ONE bounded incremental eviction step (`<= max_evict_units_per_step`
+        //    units) per tick — either continuing an in-progress `ActiveEviction` OR proactively
+        //    vaulting an inactive LRU GPU snapshot to free a GPU `MarkArena` staging slot for an
+        //    in-flight / pending-ready mark-bearing restore (Review #5446 [IMPORTANT]).
+        //    Review #5381 I5/I9: NEVER `?` out here — log and record any eviction error so already
+        //    released state slots and step 3 active restores are NEVER lost on this tick!
+        let mut mark_evict_outcome: Option<Result<SingleEvictProgress, ()>> = None;
+        let active_evict_before = self
+            .coordinator
+            .active_eviction()
+            .map(|a| (a.entry_id, a.next_unit_idx));
+        if self.coordinator.active_eviction().is_some() || self.needs_staging_mark_room(cache) {
+            match self.evict_one_inactive_step_in_bank(cache, family, None, None) {
+                Ok(progress) => {
+                    mark_evict_outcome = Some(Ok(progress));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "kv_tier incremental eviction step failed");
+                    report.eviction_error = Some(err.to_string());
+                    mark_evict_outcome = Some(Err(()));
+                }
             }
         }
+        let active_evict_after = self
+            .coordinator
+            .active_eviction()
+            .map(|a| (a.entry_id, a.next_unit_idx));
 
         // Sweep any restores failed by cleanup/eviction tier failures BEFORE step 3.
         self.drain_failed_restores(&mut report.completions);
@@ -1861,8 +2281,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         .or_else(|| {
                             // Snapshot may already be detached during unreleased-slot retry!
                             self.meta.get(&c.snapshot_id).map(|m| {
-                                let unit = usize::from(self.coordinator.config().native_unit_rows);
-                                (m.original_tokens_len / unit) * unit
+                                m.vaulted_tokens_len.unwrap_or_else(|| {
+                                    let unit =
+                                        usize::from(self.coordinator.config().native_unit_rows);
+                                    (m.original_tokens_len / unit) * unit
+                                })
                             })
                         })
                         .unwrap_or_else(|| {
@@ -1909,13 +2332,51 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 Ok(RestoreState::Ready) => {
                     let _ = self.coordinator.finish_restore(conv_id);
                     let meta = self.meta.remove(&snapshot_id);
-                    report.completions.push(RestoreCompletion::Ready {
-                        conversation_id: conv_id,
-                        snapshot_id,
-                        tier,
-                        resume: resume_len,
-                        meta,
-                    });
+                    let needs_mark = meta
+                        .as_ref()
+                        .is_some_and(|m| m.requires_positional_mark)
+                        || cache.layout().mark_bytes > 0;
+                    if needs_mark {
+                        if let Some(handle) = self.vaulted_marks.remove(&snapshot_id) {
+                            // Park until Step 4 confirms a GPU `MarkArena` staging slot is free
+                            // (or bounded eviction exhausted evictable victims), so full-arena
+                            // mark-bearing restores never block active decode steps!
+                            self.pending_ready_mark_restores.insert(
+                                conv_id,
+                                PendingReadyMarkRestore {
+                                    snapshot_id,
+                                    tier,
+                                    resume: resume_len,
+                                    meta,
+                                    mark_handle: handle,
+                                },
+                            );
+                        } else {
+                            // Fail-closed: never publish Ready without its vaulted positional mark!
+                            report.completions.push(RestoreCompletion::Failed {
+                                conversation_id: conv_id,
+                                snapshot_id,
+                                tier,
+                                quiescent: true,
+                                reason: format!(
+                                    "vaulted snapshot {snapshot_id} missing positional mark side-payload at restore completion"
+                                ),
+                            });
+                        }
+                    } else {
+                        if let Some(stale) = self.vaulted_marks.remove(&snapshot_id) {
+                            if let Some(mv) = &mut self.mark_vault {
+                                let _ = mv.release_mark(stale);
+                            }
+                        }
+                        report.completions.push(RestoreCompletion::Ready {
+                            conversation_id: conv_id,
+                            snapshot_id,
+                            tier,
+                            resume: resume_len,
+                            meta,
+                        });
+                    }
                 }
                 Ok(RestoreState::Failed { quiescent, reason }) => {
                     if !quiescent {
@@ -2008,7 +2469,104 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             }
         }
 
-        // Final sweep & state-slot reconciliation (catches anything drained/failed in steps 1-3!).
+        // 4. Promote completed mark-bearing restores parked in `pending_ready_mark_restores` once
+        //    a GPU `MarkArena` staging slot is free (or fall back when no inactive evictable GPU
+        //    snapshot exists so `apply_ready_restore` can use `take_staging_mark_slot`).
+        if self.pending_ready_mark_restores.is_empty() {
+            self.mark_slot_evict_stalls = 0;
+        } else {
+            let mark_vault_fault: Option<String> = match self.mark_vault.as_ref() {
+                None => Some(
+                    "mark-bearing vaulted restore requires an attached MarkSideVault".into(),
+                ),
+                Some(mv) => match mv.health() {
+                    TierHealth::Active => None,
+                    TierHealth::Down { reason, .. } => Some(format!(
+                        "mark side-vault is down before staging restore: {reason}"
+                    )),
+                },
+            };
+            if let Some(reason) = mark_vault_fault {
+                self.mark_slot_evict_stalls = 0;
+                let parked = std::mem::take(&mut self.pending_ready_mark_restores);
+                for (conv_id, pending) in parked {
+                    if let Some(mv) = &mut self.mark_vault {
+                        let _ = mv.release_mark(pending.mark_handle);
+                    }
+                    report.completions.push(RestoreCompletion::Failed {
+                        conversation_id: conv_id,
+                        snapshot_id: pending.snapshot_id,
+                        tier: pending.tier,
+                        quiescent: true,
+                        reason: reason.clone(),
+                    });
+                }
+            } else if cache.mark_arena_slots() == 0 || cache.mark_arena_free() > 0 {
+                self.mark_slot_evict_stalls = 0;
+                let parked = std::mem::take(&mut self.pending_ready_mark_restores);
+                for (conv_id, pending) in parked {
+                    self.ready_restore_marks.insert(conv_id, pending.mark_handle);
+                    report.completions.push(RestoreCompletion::Ready {
+                        conversation_id: conv_id,
+                        snapshot_id: pending.snapshot_id,
+                        tier: pending.tier,
+                        resume: pending.resume,
+                        meta: pending.meta,
+                    });
+                }
+            } else {
+                // 3-state stall accounting (Review #5450 + Review #5453):
+                // - `Progressed` (completed victim eviction or tier failover): reset stalls to 0.
+                // - `InProgress` with a genuine forward unit step (`active_evict_after !=
+                //   active_evict_before`): neutral (neither reset nor increment) so long healthy
+                //   multi-unit evictions are never penalized while repeated rollbacks after
+                //   partial progress accumulate monotonically across restarts.
+                // - Everything else (`RolledBack`, non-advancing `InProgress`, `NoVictim`, error,
+                //   or idle while still waiting): increment stalls so breakout fires
+                //   deterministically at `MAX_MARK_SLOT_EVICT_STALLS`.
+                // Draining a rolled-back store in `report.cleanup.drained_clean` is NOT progress
+                // (if cleanup had freed a slot, `mark_arena_free() > 0` above already promoted).
+                match mark_evict_outcome {
+                    Some(Ok(SingleEvictProgress::Progressed)) => {
+                        self.mark_slot_evict_stalls = 0;
+                    }
+                    Some(Ok(SingleEvictProgress::InProgress))
+                        if active_evict_after.is_some()
+                            && active_evict_after != active_evict_before => {}
+                    _ => {
+                        self.mark_slot_evict_stalls =
+                            self.mark_slot_evict_stalls.saturating_add(1);
+                    }
+                }
+
+                let no_evictable_victim = self.coordinator.active_eviction().is_none()
+                    && self.coordinator.pending_cleanup_holding_card_pages_count() == 0
+                    && (matches!(
+                        mark_evict_outcome,
+                        Some(Ok(SingleEvictProgress::NoVictim))
+                    ) || cache.freeing_victim_snapshot(None).is_none());
+                let eviction_errored = self.coordinator.active_eviction().is_none()
+                    && matches!(mark_evict_outcome, Some(Err(())));
+                let eviction_stalled = self.mark_slot_evict_stalls >= MAX_MARK_SLOT_EVICT_STALLS;
+
+                if no_evictable_victim || eviction_errored || eviction_stalled {
+                    self.mark_slot_evict_stalls = 0;
+                    let parked = std::mem::take(&mut self.pending_ready_mark_restores);
+                    for (conv_id, pending) in parked {
+                        self.ready_restore_marks.insert(conv_id, pending.mark_handle);
+                        report.completions.push(RestoreCompletion::Ready {
+                            conversation_id: conv_id,
+                            snapshot_id: pending.snapshot_id,
+                            tier: pending.tier,
+                            resume: pending.resume,
+                            meta: pending.meta,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Final sweep & state-slot reconciliation (catches anything drained/failed in steps 1-4!).
         self.drain_failed_restores(&mut report.completions);
         report
             .released_state_slots
@@ -2018,6 +2576,175 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.sync_pending_flag(cache);
         self.refresh_accounting(cache);
         Ok(report)
+    }
+
+    /// Releases any ready-restore positional mark payload held for `conversation_id` when the
+    /// scheduler discards a completed restore before calling [`Self::apply_ready_restore`] (e.g.
+    /// client disconnect or media reconcile defer). Zero leak!
+    pub fn discard_ready_restore_mark(&mut self, conversation_id: u64) {
+        if let Some(handle) = self.ready_restore_marks.remove(&conversation_id) {
+            if let Some(mv) = &mut self.mark_vault {
+                let _ = mv.release_mark(handle);
+            }
+            self.publish_telemetry();
+        }
+    }
+
+    /// Applies the family-level restore for a completed vaulted KV restore (`conversation_id`),
+    /// staging and restoring the exact vaulted positional mark (and any BMS open-page rows carried
+    /// by that mark) into GPU memory BEFORE invoking [`PrefixFamily::restore_with`].
+    ///
+    /// Bounded per-tick eviction inside [`Self::poll_and_step`] (`<= max_evict_units_per_step`
+    /// units/tick) proactively frees a GPU `MarkArena` staging slot by vaulting an inactive LRU
+    /// GPU snapshot before emitting [`RestoreCompletion::Ready`] (preserving the displaced
+    /// snapshot in the vault without stalling active decode steps or holding a sidecar GPU turn;
+    /// Review #5437 #1 + Review #5446). Only falls back to `take_staging_mark_slot` (and
+    /// `record_card_clean_drop`) when no inactive evictable GPU snapshot exists to free a slot.
+    /// Fails closed on any missing mark, `Down` mark vault, staging shortage, H2D copy error, or
+    /// GPU restore/drain failure — never publishing a half-restored prefix! Quarantines a GPU
+    /// staging `MarkSlot` ONLY on non-quiescent [`KvPagingError::Transport`] H2D DMA failure
+    /// (never on [`KvPagingError::TierDown`], which fails before any copy is submitted; Review
+    /// #5437 #2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_ready_restore<F: PrefixFamily<M>>(
+        &mut self,
+        conversation_id: u64,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        placement: &mut F::Placement,
+        meta: Option<&VaultedSnapshotMeta<M>>,
+        plan: &RestorePlan,
+        ctx: &RestoreContext,
+    ) -> Result<(), KvPagingError> {
+        let mark_handle = self.ready_restore_marks.remove(&conversation_id);
+        let needs_mark = meta.is_some_and(|m| m.requires_positional_mark)
+            || cache.layout().mark_bytes > 0;
+        let family_meta = meta.map(|m| &m.family_meta);
+        if !needs_mark {
+            if let Some(stale) = mark_handle {
+                if let Some(mv) = &mut self.mark_vault {
+                    let _ = mv.release_mark(stale);
+                }
+            }
+            family
+                .restore_with(None, family_meta, placement, plan, ctx)
+                .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+            self.publish_telemetry();
+            return Ok(());
+        }
+
+        let Some(handle) = mark_handle else {
+            return Err(KvPagingError::Rejected(format!(
+                "vaulted restore {conversation_id} missing positional mark side-payload"
+            )));
+        };
+        let Some(mv_ref) = self.mark_vault.as_ref() else {
+            return Err(KvPagingError::InvalidConfig(
+                "mark-bearing vaulted restore requires an attached MarkSideVault".into(),
+            ));
+        };
+        if let TierHealth::Down { quiescent, reason } = mv_ref.health() {
+            let err = KvPagingError::TierDown {
+                tier: BackingTier::HostDdr5,
+                quiescent: *quiescent,
+                reason: reason.clone(),
+            };
+            if let Some(mv) = self.mark_vault.as_mut() {
+                let _ = mv.release_mark(handle);
+            }
+            self.publish_telemetry();
+            return Err(err);
+        }
+
+        // Last-resort staging slot acquisition protects any in-progress `active_eviction` entry
+        // from being clobbered mid-spill (Review #5437 #1) and never runs unbounded eviction here.
+        let keep_evicting = self.coordinator.active_eviction().map(|a| a.entry_id);
+        let dropped_on_card = cache.mark_arena_free() == 0;
+        let staging_slot = match cache.take_staging_mark_slot(family, keep_evicting) {
+            Ok(Some(slot)) => {
+                if dropped_on_card {
+                    self.coordinator.record_card_clean_drop();
+                }
+                slot
+            }
+            Ok(None) => {
+                if let Some(mv) = self.mark_vault.as_mut() {
+                    let _ = mv.release_mark(handle);
+                }
+                self.publish_telemetry();
+                return Err(KvPagingError::Rejected(
+                    "no GPU staging mark slot available in MarkArena for vaulted restore".into(),
+                ));
+            }
+            Err(err) => {
+                if let Some(mv) = self.mark_vault.as_mut() {
+                    let _ = mv.release_mark(handle);
+                }
+                self.publish_telemetry();
+                return Err(KvPagingError::Prefix(err.to_string()));
+            }
+        };
+
+        let segments = family.mark_segments(staging_slot);
+        let restore_mark_res = self
+            .mark_vault
+            .as_mut()
+            .expect("mark_vault checked Some")
+            .restore_mark(cache, handle, &segments);
+        if let Err(err) = restore_mark_res {
+            // `TierDown` is returned before any copy is submitted, so only a non-quiescent
+            // `Transport` failure leaves DMA unproven on this staging slot (Review #5437 #2).
+            let quiescent = !matches!(
+                err,
+                KvPagingError::Transport {
+                    quiescent: false,
+                    ..
+                }
+            );
+            if quiescent {
+                if let Some(mv) = self.mark_vault.as_mut() {
+                    let _ = mv.release_mark(handle);
+                }
+                if cache.release_staging_mark_slot(family, staging_slot).is_err() {
+                    cache.quarantine_staging_mark_slot(staging_slot);
+                }
+            } else {
+                // Non-quiescent H2D DMA failure: quarantine BOTH the GPU staging slot and the
+                // host mark slot so neither side can be overwritten/reused while DMA is unproven.
+                cache.quarantine_staging_mark_slot(staging_slot);
+            }
+            self.refresh_accounting(cache);
+            return Err(err);
+        }
+
+        let restore_res = family.restore_with(
+            Some(&Mark::Slot(staging_slot)),
+            family_meta,
+            placement,
+            plan,
+            ctx,
+        );
+        if let Some(mv) = self.mark_vault.as_mut() {
+            let _ = mv.release_mark(handle);
+        }
+        match restore_res {
+            Ok(()) => {
+                if let Err(drain_err) = cache.release_staging_mark_slot(family, staging_slot) {
+                    cache.quarantine_staging_mark_slot(staging_slot);
+                    self.refresh_accounting(cache);
+                    return Err(KvPagingError::Prefix(drain_err.to_string()));
+                }
+                self.refresh_accounting(cache);
+                Ok(())
+            }
+            Err(err) => {
+                if cache.release_staging_mark_slot(family, staging_slot).is_err() {
+                    cache.quarantine_staging_mark_slot(staging_slot);
+                }
+                self.refresh_accounting(cache);
+                Err(KvPagingError::Prefix(err.to_string()))
+            }
+        }
     }
 
     /// Pins every `(page, generation)` frame referenced by a launched GPU step in
@@ -2149,10 +2876,24 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             });
         }
         self.active_eviction_meta = None;
+        self.release_active_eviction_mark();
 
         // 2. Cancel every remaining in-flight restore safely through dual-fence cancel.
         for (conv_id, card_pages) in remaining_restores {
             let _ = self.cancel_restore(conv_id, -1, card_pages, cache, family);
+        }
+        let pending_ready_marks: Vec<MarkPayloadHandle> =
+            std::mem::take(&mut self.pending_ready_mark_restores)
+                .into_values()
+                .map(|p| p.mark_handle)
+                .collect();
+        self.mark_slot_evict_stalls = 0;
+        let ready_marks: Vec<MarkPayloadHandle> =
+            std::mem::take(&mut self.ready_restore_marks).into_values().collect();
+        if let Some(mv) = &mut self.mark_vault {
+            for handle in pending_ready_marks.into_iter().chain(ready_marks) {
+                let _ = mv.release_mark(handle);
+            }
         }
 
         // 3. Clear wake pending flag and cleanly drain + join ProgressDriverHandle!
@@ -2228,6 +2969,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             });
         }
 
+        let remaining_marks: Vec<MarkPayloadHandle> =
+            std::mem::take(&mut self.vaulted_marks).into_values().collect();
+        if let Some(mv) = &mut self.mark_vault {
+            for handle in remaining_marks {
+                let _ = mv.release_mark(handle);
+            }
+        }
         self.meta.clear();
         self.pending_slot_releases.clear();
         self.shutdown_done = true;
@@ -2356,27 +3104,17 @@ impl PrefixFamilyPageMapper {
     ) -> Result<Self, KvPagingError> {
         let parity = family.layout().page_owners == PageOwners::Parity;
         if parity {
-            // Resolve even/odd template ranges against their parity half without needing external
-            // engine regions (preserving exact backward compatibility for single/parity host tests).
-            let even_addrs: BTreeSet<(u64, usize)> = family
-                .page_segments(0)
-                .into_iter()
-                .map(|r| (r.addr, r.bytes))
-                .collect();
-            let odd_addrs: BTreeSet<(u64, usize)> = if family.layout().pages >= 2 {
-                family
-                    .page_segments(1)
-                    .into_iter()
-                    .map(|r| (r.addr, r.bytes))
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
+            // Collect segment keys across EVERY odd physical page so parity pools with >= 4 pages
+            // resolve every odd page to GPU 1 and every even page to GPU 0 (Review #5437 Nit #3).
+            let mut odd_addrs: BTreeSet<(u64, usize)> = BTreeSet::new();
+            for page in (1..family.layout().pages).step_by(2) {
+                for r in family.page_segments(page as u32) {
+                    odd_addrs.insert((r.addr, r.bytes));
+                }
+            }
             Self::from_family_with_devices(family, |range| {
                 let key = (range.addr, range.bytes);
-                if even_addrs.contains(&key) {
-                    Ok(0)
-                } else if odd_addrs.contains(&key) {
+                if odd_addrs.contains(&key) {
                     Ok(1)
                 } else {
                     Ok(0)
@@ -2874,9 +3612,10 @@ pub struct CudaPrefixHostVault {
 }
 
 impl CudaPrefixHostVault {
-    /// Preallocates pinned host chunks strictly within `quota_bytes` through `cuda` and publishes
-    /// measured page-table overhead via `cuda.chunks_reserved`.
-    pub fn new(
+    /// Preallocates pinned host chunks strictly within `quota_bytes` through `cuda` WITHOUT
+    /// calling `cuda.chunks_reserved` yet (so callers combining KV + mark chunks on one
+    /// `CudaCopyEngine` call `chunks_reserved` once with the combined chunk count).
+    pub(crate) fn new_unreserved(
         cuda: &mut CudaCopyEngine<'_>,
         components: &[(u32, KvBankPage)],
         page_bytes: usize,
@@ -2955,14 +3694,6 @@ impl CudaPrefixHostVault {
                 }
             }
         }
-        if let Err(err) = cuda.chunks_reserved(chunks.len()) {
-            for chunk in chunks.drain(..) {
-                let _ = cuda.release_chunk(chunk);
-            }
-            return Err(KvPagingError::InvalidConfig(format!(
-                "failed to publish pinned KV tier mapping cost: {err:#}"
-            )));
-        }
 
         Ok(Self {
             state: CudaPrefixHostVaultState {
@@ -2976,6 +3707,30 @@ impl CudaPrefixHostVault {
                 tickets: BTreeMap::new(),
             },
         })
+    }
+
+    /// Preallocates pinned host chunks strictly within `quota_bytes` through `cuda` and publishes
+    /// measured page-table overhead via `cuda.chunks_reserved`.
+    pub fn new(
+        cuda: &mut CudaCopyEngine<'_>,
+        components: &[(u32, KvBankPage)],
+        page_bytes: usize,
+        quota_bytes: u64,
+    ) -> Result<Self, KvPagingError> {
+        let mut vault = Self::new_unreserved(cuda, components, page_bytes, quota_bytes)?;
+        if let Err(err) = cuda.chunks_reserved(vault.chunk_count()) {
+            vault.release_chunks_on(cuda);
+            return Err(KvPagingError::InvalidConfig(format!(
+                "failed to publish pinned KV tier mapping cost: {err:#}"
+            )));
+        }
+        Ok(vault)
+    }
+
+    pub(crate) fn release_chunks_on(&mut self, cuda: &mut CudaCopyEngine<'_>) {
+        for chunk in self.state.chunks.drain(..) {
+            let _ = cuda.release_chunk(chunk);
+        }
     }
 
     pub fn total_pinned_bytes(&self) -> u64 {
@@ -3440,6 +4195,82 @@ impl<E: CopyEngine, M> ServingVault<E, M> for OwnedCudaPrefixHostVault<'_> {
     }
 }
 
+/// Pinned-DDR5 [`ServingVault`] sharing one `Rc<RefCell<CudaCopyEngine<'a>>>` with
+/// `RcCudaMarkSideVault` under `KV_TIER=spark-ddr5` on mark-bearing families so fallback KV pages
+/// and vaulted positional marks share ONE `CudaCopyEngine`, ONE stream pair/GPU, ONE
+/// `chunks_reserved` call, and ONE `allocation_receipts` accounting pass (`other_bytes == 0`).
+pub(crate) struct RcCudaPrefixHostVault<'a> {
+    cuda: Rc<RefCell<CudaCopyEngine<'a>>>,
+    state: CudaPrefixHostVaultState,
+}
+
+impl<'a> RcCudaPrefixHostVault<'a> {
+    pub(crate) fn new_unreserved(
+        cuda: Rc<RefCell<CudaCopyEngine<'a>>>,
+        components: &[(u32, KvBankPage)],
+        page_bytes: usize,
+        quota_bytes: u64,
+    ) -> Result<Self, KvPagingError> {
+        let inner = CudaPrefixHostVault::new_unreserved(
+            &mut cuda.borrow_mut(),
+            components,
+            page_bytes,
+            quota_bytes,
+        )?;
+        Ok(Self {
+            cuda,
+            state: inner.state,
+        })
+    }
+
+    pub(crate) fn chunk_count(&self) -> usize {
+        self.state.chunks.len()
+    }
+
+    pub(crate) fn total_pinned_bytes(&self) -> u64 {
+        self.state.total_pinned_bytes
+    }
+}
+
+impl Drop for RcCudaPrefixHostVault<'_> {
+    fn drop(&mut self) {
+        let mut cuda = self.cuda.borrow_mut();
+        let _ = cuda.synchronize(Stream::Store);
+        let _ = cuda.synchronize(Stream::Restore);
+        for chunk in self.state.chunks.drain(..) {
+            let _ = cuda.release_chunk(chunk);
+        }
+    }
+}
+
+impl<E: CopyEngine, M> ServingVault<E, M> for RcCudaPrefixHostVault<'_> {
+    fn backing_tier(&self) -> BackingTier {
+        BackingTier::HostDdr5
+    }
+
+    fn access_vault(
+        &mut self,
+        _cache: &mut PrefixCache<E, M>,
+        f: &mut dyn FnMut(&mut dyn BackingVault),
+    ) -> Result<(), KvPagingError> {
+        let mut cuda = self.cuda.borrow_mut();
+        let mut session = CudaVaultSession {
+            cuda: &mut cuda,
+            state: &mut self.state,
+        };
+        f(&mut session);
+        Ok(())
+    }
+
+    fn allocation_receipts(
+        &self,
+        inventory: &mut crate::shared::memory::receipts::Inventory<'_>,
+        name: &str,
+    ) -> anyhow::Result<()> {
+        self.cuda.borrow().allocation_receipts(inventory, name)
+    }
+}
+
 /// Derives bounded `#1519` [`VaultLimits`] from a mapper's component list and concurrent-unit
 /// budget so every component leg fits inside preallocated vault ticket/op descriptors without
 /// runtime reallocation.
@@ -3491,9 +4322,18 @@ fn build_recorded_producers<'a>(
 pub struct SparkKvTierFactoryConfig<'a> {
     pub library: &'a NativeLibrary,
     /// Optional Host DDR5 fallback `(CudaCopyEngine, admitted_quota_bytes)`:
-    /// - Required (`Some` with `quota_bytes > 0`) when `KV_TIER=spark-ddr5`.
+    /// - Required (`Some` with `quota_bytes > 0`) when `KV_TIER=spark-ddr5` (and for mark-bearing
+    ///   families, must also register GPU mark arena owners so DDR5 fallback KV and vaulted
+    ///   positional marks share one `CudaCopyEngine` + `HOST_CACHE_BYTES` budget).
     /// - Must be `None` when `KV_TIER=spark` (fail closed so no extra DDR5 is silently pinned).
     pub fallback_ddr5: Option<(CudaCopyEngine<'a>, u64)>,
+    /// Optional Host DDR5 positional-mark side-payload engine `(CudaCopyEngine, admitted_quota_bytes)`:
+    /// - Required (`Some` with `quota_bytes > 0`) when `KV_TIER=spark` on mark-bearing families
+    ///   (`layout.mark_bytes > 0`); registers ONLY GPU mark arena owners (KV pages stay strictly
+    ///   on Spark `#1519` vaults).
+    /// - Must be `None` on mark-free families and under `KV_TIER=spark-ddr5` (which shares
+    ///   `fallback_ddr5`).
+    pub mark_host_ddr5: Option<(CudaCopyEngine<'a>, u64)>,
     /// Reserved vault slots per component subtracted before net-bundle capacity (default 0).
     pub reserved_vault_slots: u64,
     /// Minimum required net logical tokens (`KV_MIN_TOKENS`; 0 requires `>= 1` complete vault unit).
@@ -3595,6 +4435,7 @@ where
     let cfg = spark_cfg.unwrap_or_else(|| SparkKvTierFactoryConfig {
         library,
         fallback_ddr5: None,
+        mark_host_ddr5: None,
         reserved_vault_slots: 0,
         kv_min_tokens: 0,
         vault_limits: None,
@@ -3689,6 +4530,27 @@ where
                     "KV_TIER=spark for family '{}' does not accept a Host DDR5 fallback engine (use --kv-tier spark-ddr5)",
                     spec.family
                 );
+            } else {
+                anyhow::ensure!(
+                    cfg.mark_host_ddr5.is_none(),
+                    "KV_TIER=spark_ddr5 for family '{}' shares fallback_ddr5 for both DDR5 KV fallback and positional marks; do not supply a separate mark_host_ddr5 engine",
+                    spec.family
+                );
+            }
+            if layout.mark_bytes == 0 {
+                anyhow::ensure!(
+                    cfg.mark_host_ddr5.is_none(),
+                    "KV_TIER={} for mark-free family '{}' does not accept a mark_host_ddr5 engine",
+                    mode.label(),
+                    spec.family
+                );
+            } else {
+                anyhow::ensure!(
+                    cache.mark_arena_slots() > 0,
+                    "KV_TIER={} for mark-bearing family '{}' requires at least one GPU MarkArena staging slot (check --prefix-cache-mark-mib; #1521)",
+                    mode.label(),
+                    spec.family
+                );
             }
             let fallback_ddr5 = if mode == KvTierMode::SparkDdr5 {
                 let (fb_cuda, fb_quota) = cfg.fallback_ddr5.take().ok_or_else(|| {
@@ -3706,7 +4568,24 @@ where
             } else {
                 None
             };
+            let spark_mark_host = if mode == KvTierMode::Spark && layout.mark_bytes > 0 {
+                let (mark_cuda, mark_quota) = cfg.mark_host_ddr5.take().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "KV_TIER=spark for mark-bearing family '{}' requires a registered mark_host_ddr5 CudaCopyEngine and positive HOST_CACHE_BYTES (#1521)",
+                        spec.family
+                    )
+                })?;
+                anyhow::ensure!(
+                    mark_quota > 0,
+                    "KV_TIER=spark for mark-bearing family '{}' requires positive HOST_CACHE_BYTES for vaulted positional marks (got 0; #1521)",
+                    spec.family
+                );
+                Some((mark_cuda, mark_quota))
+            } else {
+                None
+            };
 
+            let cache_max_entries = cache.max_entries();
             let remote = cache
                 .host_engine_mut()
                 .and_then(HostCopyEngine::as_remote_mut)
@@ -3795,17 +4674,76 @@ where
                 .collect::<anyhow::Result<_>>()?;
 
             let producers = build_recorded_producers(cfg.library, mapper.device_ids())?;
-            let fallback: Option<Box<dyn ServingVault<HostCopyEngine<'a>, M> + 'a>> =
-                if let Some((fb_cuda, fb_quota)) = fallback_ddr5 {
-                    for page in boundary_check_pages(layout.pages) {
-                        let segs = family.page_segments(page);
-                        fb_cuda.check_registered(&segs).map_err(|e| {
+            let (fallback, mark_vault): (
+                Option<Box<dyn ServingVault<HostCopyEngine<'a>, M> + 'a>>,
+                Option<Box<dyn MarkSideVault<HostCopyEngine<'a>, M> + 'a>>,
+            ) = if let Some((fb_cuda, fb_quota)) = fallback_ddr5 {
+                for page in boundary_check_pages(layout.pages) {
+                    let segs = family.page_segments(page);
+                    fb_cuda.check_registered(&segs).map_err(|e| {
+                        anyhow::anyhow!(
+                            "KV_TIER=spark_ddr5 for family '{}' page {page} is not registered in fallback CudaCopyEngine: {e:#}",
+                            spec.family
+                        )
+                    })?;
+                }
+                if layout.mark_bytes > 0 {
+                    let mark_segs = family.mark_segments(MarkSlot(0));
+                    fb_cuda.check_registered(&mark_segs).map_err(|e| {
+                        anyhow::anyhow!(
+                            "KV_TIER=spark_ddr5 for mark-bearing family '{}' GPU mark arena is not registered in fallback CudaCopyEngine: {e:#}",
+                            spec.family
+                        )
+                    })?;
+                    let desired_marks = (cache_max_entries as u64).saturating_mul(2).max(2);
+                    let (kv_quota, mark_quota) = partition_host_budget_with_marks(
+                        fb_quota,
+                        page_bytes,
+                        layout.mark_bytes,
+                        desired_marks,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "family '{}' SparkDdr5 HOST_CACHE_BYTES budget partition failed: {e}",
+                            spec.family
+                        )
+                    })?;
+                    let shared_cuda = Rc::new(RefCell::new(fb_cuda));
+                    let fb_vault = RcCudaPrefixHostVault::new_unreserved(
+                        Rc::clone(&shared_cuda),
+                        &components,
+                        page_bytes,
+                        kv_quota,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "family '{}' SparkDdr5 fallback HostDdr5 KV vault init failed: {e}",
+                            spec.family
+                        )
+                    })?;
+                    let mv = RcCudaMarkSideVault::new_unreserved(
+                        Rc::clone(&shared_cuda),
+                        layout.mark_bytes,
+                        mark_quota,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "family '{}' SparkDdr5 positional mark side-vault init failed: {e}",
+                            spec.family
+                        )
+                    })?;
+                    let total_chunks = fb_vault.chunk_count() + mv.chunk_count();
+                    shared_cuda
+                        .borrow_mut()
+                        .chunks_reserved(total_chunks)
+                        .map_err(|e| {
                             anyhow::anyhow!(
-                                "KV_TIER=spark_ddr5 for family '{}' page {page} is not registered in fallback CudaCopyEngine: {e:#}",
+                                "family '{}' SparkDdr5 failed to publish pinned mapping cost: {e:#}",
                                 spec.family
                             )
                         })?;
-                    }
+                    (Some(Box::new(fb_vault)), Some(Box::new(mv)))
+                } else {
                     let fb_vault =
                         OwnedCudaPrefixHostVault::new(fb_cuda, &components, page_bytes, fb_quota)
                             .map_err(|e| {
@@ -3814,10 +4752,27 @@ where
                                     spec.family
                                 )
                             })?;
-                    Some(Box::new(fb_vault))
-                } else {
-                    None
-                };
+                    (Some(Box::new(fb_vault)), None)
+                }
+            } else if let Some((mark_cuda, mark_quota)) = spark_mark_host {
+                let mark_segs = family.mark_segments(MarkSlot(0));
+                mark_cuda.check_registered(&mark_segs).map_err(|e| {
+                    anyhow::anyhow!(
+                        "KV_TIER=spark for mark-bearing family '{}' GPU mark arena is not registered in mark_host_ddr5 CudaCopyEngine: {e:#}",
+                        spec.family
+                    )
+                })?;
+                let mv = OwnedCudaMarkSideVault::new(mark_cuda, layout.mark_bytes, mark_quota)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "family '{}' Spark positional mark side-vault init failed: {e}",
+                            spec.family
+                        )
+                    })?;
+                (None, Some(Box::new(mv)))
+            } else {
+                (None, None)
+            };
 
             let limits = cfg
                 .vault_limits
@@ -3859,7 +4814,7 @@ where
                 )
             })?;
 
-            let runtime = KvTierRuntime::new(
+            let mut runtime = KvTierRuntime::new(
                 KvTierConfig {
                     mode,
                     native_unit_rows,
@@ -3880,6 +4835,9 @@ where
                     spec.family
                 )
             })?;
+            if let Some(mv) = mark_vault {
+                runtime = runtime.with_mark_vault(mv);
+            }
 
             if !hardware_verified {
                 kv_tier_unqualified_warning(
@@ -3898,6 +4856,8 @@ where
                 "KV_TIER=host-ddr5 is not supported for family '{}' (#1521)",
                 spec.family
             );
+            let cache_mark_arena_slots = cache.mark_arena_slots();
+            let cache_max_entries = cache.max_entries();
             let cuda = cache
                 .host_engine_mut()
                 .and_then(HostCopyEngine::as_cuda_mut)
@@ -3934,11 +4894,77 @@ where
                     )
                 })?;
             }
-            let vault = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota_bytes)
-                .map_err(|e| anyhow::anyhow!("family '{}' HostDdr5 KV vault init failed: {e}", spec.family))?;
+            let (vault, mark_vault): (
+                CudaPrefixHostVault,
+                Option<Box<dyn MarkSideVault<HostCopyEngine<'a>, M> + 'a>>,
+            ) = if layout.mark_bytes > 0 {
+                anyhow::ensure!(
+                    cache_mark_arena_slots > 0,
+                    "KV_TIER=host-ddr5 for mark-bearing family '{}' requires at least one GPU MarkArena staging slot (check --prefix-cache-mark-mib; #1521)",
+                    spec.family
+                );
+                let mark_segs = family.mark_segments(MarkSlot(0));
+                cuda.check_registered(&mark_segs).map_err(|e| {
+                    anyhow::anyhow!(
+                        "KV_TIER=host-ddr5 for mark-bearing family '{}' GPU mark arena is not registered in CudaCopyEngine: {e:#}",
+                        spec.family
+                    )
+                })?;
+                let desired_marks = (cache_max_entries as u64).saturating_mul(2).max(2);
+                let (kv_quota, mark_quota) = partition_host_budget_with_marks(
+                    quota_bytes,
+                    page_bytes,
+                    layout.mark_bytes,
+                    desired_marks,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "family '{}' HostDdr5 HOST_CACHE_BYTES budget partition failed: {e}",
+                        spec.family
+                    )
+                })?;
+                let mut vault =
+                    CudaPrefixHostVault::new_unreserved(cuda, &components, page_bytes, kv_quota)
+                        .map_err(|e| {
+                            anyhow::anyhow!(
+                                "family '{}' HostDdr5 KV vault init failed: {e}",
+                                spec.family
+                            )
+                        })?;
+                let mut mv =
+                    match SharedCudaMarkSideVault::new_unreserved(cuda, layout.mark_bytes, mark_quota)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            vault.release_chunks_on(cuda);
+                            anyhow::bail!(
+                                "family '{}' HostDdr5 positional mark side-vault init failed: {e}",
+                                spec.family
+                            );
+                        }
+                    };
+                if let Err(e) = cuda.chunks_reserved(vault.chunk_count() + mv.chunk_count()) {
+                    mv.release_chunks_on(cuda);
+                    vault.release_chunks_on(cuda);
+                    anyhow::bail!(
+                        "family '{}' HostDdr5 failed to publish pinned mapping cost: {e:#}",
+                        spec.family
+                    );
+                }
+                (vault, Some(Box::new(mv)))
+            } else {
+                let vault = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota_bytes)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "family '{}' HostDdr5 KV vault init failed: {e}",
+                            spec.family
+                        )
+                    })?;
+                (vault, None)
+            };
             cuda.mark_vault_attached()?;
 
-            let runtime = KvTierRuntime::new(
+            let mut runtime = KvTierRuntime::new(
                 KvTierConfig {
                     mode: KvTierMode::HostDdr5,
                     native_unit_rows,
@@ -3954,6 +4980,9 @@ where
                 Arc::new(AtomicBool::new(false)),
             )
             .map_err(|e| anyhow::anyhow!("family '{}' KvTierRuntime init failed: {e}", spec.family))?;
+            if let Some(mv) = mark_vault {
+                runtime = runtime.with_mark_vault(mv);
+            }
 
             if !hardware_verified {
                 kv_tier_unqualified_warning(

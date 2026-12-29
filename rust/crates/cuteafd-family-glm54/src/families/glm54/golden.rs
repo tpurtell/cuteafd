@@ -213,8 +213,24 @@ pub(super) fn check(backend: &Backend<'_, Glm54Images>, prefix: PrefixArgs, runs
 
 pub async fn run_golden(args: GoldenArgs) -> Result<()> { tokio::task::spawn_blocking(move || run(args)).await? }
 
+/// Validates `glm54-golden` CLI flags before probing devices or loading weights.
+///
+/// Golden runs exercise exact Device/Host prefix-cache identity across multiple `prefix_cache()`
+/// mounts without attaching a `KvTierRuntime`, so any enabled `KV_TIER` mode fails closed up
+/// front (Review #5437 #4).
+fn check_golden_args(args: &mut GoldenArgs) -> Result<()> {
+    let kv_tier = args.engine.prefix.kv_tier.into_mode();
+    ensure!(
+        !kv_tier.is_enabled(),
+        "glm54-golden does not support KV_TIER={} (--kv-tier {}); golden identity checks do not attach KvTierRuntime (use --kv-tier off)",
+        kv_tier.label(),
+        kv_tier.label()
+    );
+    args.engine.check()
+}
+
 fn run(mut args: GoldenArgs) -> Result<()> {
-    args.engine.check()?;
+    check_golden_args(&mut args)?;
     let (baseline, tokens) = (args.run.baseline()?, args.run.tokens()?);
     let mut report = Report::new("glm54-golden");
     let finished = with_runtime(&args.engine, |Runtime { planned, backend, check_usage, .. }| {
@@ -272,5 +288,19 @@ mod tests {
             let error = planned(flags, tokens, Sizes { context, ..SIZES }).expect_err(message);
             assert!(format!("{error:#}").contains(message), "{error:#}");
         }
+    }
+
+    #[test]
+    fn glm54_golden_rejects_kv_tier_before_loading() {
+        let base = ["glm54-golden", "--snapshot", "/s", "--native-lib", "/n.so", "--peers", "192.0.2.1:19441,192.0.2.2:19441"];
+        for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+            let mut parsed = Line::try_parse_from(base.iter().chain(["--kv-tier", mode].iter())).unwrap();
+            let err = check_golden_args(&mut parsed.args)
+                .expect_err(&format!("glm54-golden --kv-tier {mode} must fail closed up front"));
+            let msg = format!("{err:#}");
+            assert!(msg.contains("glm54-golden") && msg.contains("--kv-tier off"), "{mode}: {msg}");
+        }
+        let mut off = Line::try_parse_from(base.iter().chain(["--kv-tier", "off"].iter())).unwrap();
+        assert!(check_golden_args(&mut off.args).is_ok());
     }
 }

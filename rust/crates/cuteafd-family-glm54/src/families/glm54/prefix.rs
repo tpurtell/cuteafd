@@ -138,20 +138,82 @@ impl<'a> Prefix<'a> {
 
     /// The prefix cache over these, with the part in main memory that `args` ask for. It has to go before this does.
     pub fn cache(&self, args: &PrefixArgs, context: usize, lanes: usize) -> Result<PrefixCache<HostCopyEngine<'a>, ()>> {
+        self.cache_with_spark(args, context, lanes, None).map(|(cache, _)| cache)
+    }
+
+    /// Builds `PrefixCache` for `KV_TIER=off`, `host-ddr5`, `spark`, or `spark-ddr5`, returning
+    /// `(cache, reported_host_or_spark_bytes)`.
+    pub fn cache_with_spark(
+        &self,
+        args: &PrefixArgs,
+        context: usize,
+        lanes: usize,
+        spark_spec: Option<crate::shared::prefix::SparkKvTierSpec>,
+    ) -> Result<(PrefixCache<HostCopyEngine<'a>, ()>, u64)> {
         let (layout, library) = (self.layout(), self.readers[0].device.library);
-        let host = args.resolve_host_config(layout, context, lanes)?
-            .map(|config| HostCopyEngine::registered_owned(library, self.owners()).map(|copy| (config, copy))).transpose()?;
-        let config = PrefixConfig { entries: args.prefix_cache_entries, mark_slots: self.slots, keep_logits: true, min_tokens: args.prefix_cache_min_tokens };
-        Ok(PrefixCache::new(layout, config, host)?)
+        let kv_tier_mode = args.kv_tier.into_mode();
+        let (host, reported_bytes) = if kv_tier_mode.uses_spark() {
+            let spark_spec = spark_spec.context(
+                "GLM-5.4 KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers",
+            )?;
+            let cluster_bytes = spark_spec
+                .per_rank_arena_bytes
+                .saturating_mul(spark_spec.peers.len()) as u64;
+            // SAFETY: `self.kv_owners()` holds strong `Rc<Allocation>` references to the 4 KiB
+            // dma-buf exportable KV record + indexer key allocations retained through drop/quarantine.
+            let engine = unsafe {
+                crate::shared::prefix::HostTier::build(
+                    cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+                    library,
+                    &[],
+                    self.kv_owners(),
+                    vec![],
+                    Some(spark_spec),
+                )?
+            };
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 0;
+            let prepared =
+                HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+            (prepared, cluster_bytes)
+        } else {
+            let host = args
+                .resolve_host_config(layout, context, lanes)?
+                .map(|config| {
+                    HostCopyEngine::registered_owned(library, self.owners())
+                        .map(|copy| (config, copy))
+                })
+                .transpose()?;
+            let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+            let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+            (host, host_bytes)
+        };
+        let config = PrefixConfig {
+            entries: args.prefix_cache_entries,
+            mark_slots: self.slots,
+            keep_logits: true,
+            min_tokens: args.prefix_cache_min_tokens,
+        };
+        Ok((PrefixCache::new(layout, config, host)?, reported_bytes))
     }
 
     /// The stream of each GPU's copies, which a test can hold up.
     #[cfg(test)]
     pub(super) fn copy_streams(&self) -> Result<Vec<*mut std::ffi::c_void>> { (0..self.caches.len()).map(|gpu| self.copies.ordered(gpu, Ok)).collect() }
 
-    /// What the host tier copies from and to.
+    /// What the host tier copies from and to (KV + index caches and positional mark arenas).
     pub fn owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.caches.iter().flat_map(|cache| cache.owners()).chain(self.marks.iter().cloned()).collect()
+    }
+
+    /// KV + indexer page allocations only (4 KiB dma-buf exportable under `KV_TIER=spark|spark-ddr5`).
+    pub fn kv_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.caches.iter().flat_map(|cache| cache.owners()).collect()
+    }
+
+    /// Positional mark arena allocations only (registered into `mark_host_ddr5` under `KV_TIER=spark`).
+    pub fn mark_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.marks.clone()
     }
 
     /// The snapshots. The caches are the engine's.
@@ -254,15 +316,25 @@ impl PrefixFamily for Prefix<'_> {
     fn record_format(&self) -> PrefixIdentity { self.identity }
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
         let layout = self.layout();
-        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
-            "glm54",
-            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-            true,
-            layout.mark_bytes > 0,
-            layout.page_owners == PageOwners::Parity,
-            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "glm54 carries positional second-cycle looped-window marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
-        )
+        if layout.mark_bytes > 0 && layout.draft_bytes == 0 && layout.draft_page_bytes == 0 {
+            cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+                "glm54",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                PAGE_ROWS as u16,
+                layout.page_owners == PageOwners::Parity,
+                false,
+            )
+        } else {
+            cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "glm54",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                true,
+                layout.mark_bytes > 0,
+                layout.page_owners == PageOwners::Parity,
+                layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+                "glm54 KV tiering requires positional marks with zero draft prefix state (#1521)",
+            )
+        }
     }
     fn capture_reach(&self) -> usize { 0 }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
@@ -458,5 +530,109 @@ mod tests {
             let found = window_rows(&layout, &pool, 0, 230, bms).unwrap();
             assert_eq!(found.iter().map(|part| part.2).collect::<Vec<_>>(), [64, 64, 38].into_iter().flat_map(|rows| [rows * record, page_bytes - 64 * record]).collect::<Vec<_>>());
         }
+    }
+
+    /// `#1521` PR 7: verifies GLM-5.4 `Prefix::kv_tier_spec()`, `Prefix::layout()`,
+    /// `Cache::new_with_dmabuf`, and `PrefixFamilyPageMapper::component_specs()` 1:1 parity with
+    /// `spark_kv_components_for_layout` across BOTH 1-GPU (`Uniform`) and 2-GPU (`Parity`
+    /// ContextSplit), and BOTH non-BMS (`Fp8`) and real BMS (`I4m`, `OpenPageRows::CarriedByMark`).
+    #[test]
+    fn glm54_kv_tier_spec_dmabuf_and_mapper_component_parity() -> Result<()> {
+        use crate::shared::bms_mla::open_pages::OpenPages;
+        use crate::shared::kv_paging::PrefixFamilyPageMapper;
+        use crate::shared::memory::device::{Device, Stream};
+        use cuteafd_core::prefix::OpenPageRows;
+        use cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
+        use cuteafd_core::MlaKvLayout;
+        use cuteafd_engine::prefix::validate_family_kv_tier_spec;
+        use cuteafd_loader_glm54::families::glm54::placement::spark_kv_components_for_layout;
+        use cuteafd_loader_placement::placement::bms::BmsCharges;
+        use cuteafd_loader_placement::placement::planner::SM120_ALLOCATION_GRANULARITY_BYTES;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for gpu in 0..2 {
+            fixture.configure_memory(&library, gpu, 2 << 30)?;
+        }
+        let base_cfg = GlmLoopConfig::from_hf(&testing::config())?;
+
+        for (gpus, kv) in [
+            (1usize, MlaKvLayout::Fp8),
+            (1usize, MlaKvLayout::I4m),
+            (2usize, MlaKvLayout::Fp8),
+            (2usize, MlaKvLayout::I4m),
+        ] {
+            let cfg = base_cfg.clone().with_kv_cache(kv);
+            let cache_layout = CacheLayout::new(&cfg, gpus, 3, 2, 64)?;
+            let mut pairs = Vec::with_capacity(gpus);
+            let mut gpu_ranges: Vec<(i32, u64, u64)> = Vec::new();
+            for gpu in 0..gpus {
+                let device = Device { library: &library, id: gpu as i32 };
+                let mut cache = Cache::new_with_dmabuf(device, cache_layout.clone(), true)?;
+                if kv.is_bms() {
+                    let bms_layers = MarkLayout::new(&cfg, gpus)
+                        .open_rows
+                        .expect("BMS mark layout must include open_rows")
+                        .layers;
+                    let charges = BmsCharges::new(bms_layers as u64, 2, 64, 64)
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    cache.open = Some(OpenPages::allocate(device, "glm54", charges.staging)?);
+                }
+                // Verify exact dma-buf backing size matches Glm54Inputs::pool_owners!
+                let want_rec = (cache_layout.bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES)
+                    .next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
+                let want_idx = (cache_layout.index_bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES)
+                    .next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
+                let kv_owners = cache.owners();
+                assert_eq!(kv_owners[0].raw_buffer().bytes, want_rec);
+                assert_eq!(kv_owners[1].raw_buffer().bytes, want_idx);
+                assert_eq!(cache.records().ptr as usize % 4096, 0);
+                assert_eq!(cache.keys().ptr as usize % 4096, 0);
+                gpu_ranges.push((gpu as i32, cache.records().ptr as u64, cache.records().bytes as u64));
+                gpu_ranges.push((gpu as i32, cache.keys().ptr as u64, cache.keys().bytes as u64));
+                let stream = Rc::new(Stream::new(device)?);
+                pairs.push((cache, stream));
+            }
+            let window = Rc::new(RefCell::new(WindowPool::new(
+                WindowPages::new(&cfg, gpus),
+                2,
+                cache_layout.window_ids().start,
+                cache_layout.window_pages,
+            )?));
+            let prefix = Prefix::new(&cfg, pairs, window, 2)?;
+            let spec = prefix.kv_tier_spec();
+            let fam_layout = prefix.layout();
+            assert_eq!(
+                fam_layout.open_page,
+                if kv.is_bms() {
+                    OpenPageRows::CarriedByMark
+                } else {
+                    OpenPageRows::NoBmsPages
+                },
+                "gpus={gpus} kv={kv:?} live Prefix::layout().open_page"
+            );
+            validate_family_kv_tier_spec(&spec, fam_layout)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            assert!(spec.has_positional_marks);
+            assert_eq!(spec.parity_pool, gpus == 2);
+            assert_eq!(prefix.kv_owners().len(), 2 * gpus);
+            assert_eq!(prefix.mark_owners().len(), gpus);
+
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(&prefix, |r| {
+                gpu_ranges
+                    .iter()
+                    .find(|&&(_, base, len)| r.addr >= base && r.addr + r.bytes as u64 <= base + len)
+                    .map(|&(dev, _, _)| dev)
+                    .ok_or_else(|| crate::shared::kv_paging::KvPagingError::Rejected("unmapped".into()))
+            })?;
+            let planned = spark_kv_components_for_layout(&cache_layout)?;
+            assert_eq!(
+                mapper.component_specs(),
+                planned,
+                "gpus={gpus} kv={kv:?}: live mapper must match Glm54Inputs::spark_kv_components 1:1"
+            );
+            assert_eq!(mapper.device_ids().len(), gpus);
+        }
+        Ok(())
     }
 }

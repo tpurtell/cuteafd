@@ -8110,6 +8110,46 @@ def test_glm54_rejects_explicit_l2_prefetch_before_deployment(tmp_path, value):
     assert not plan and not serve and "cuteafd expertd-native" not in result.stderr
 
 
+@pytest.mark.parametrize("tier", ["spark", "spark-ddr5"])
+def test_glm54_kv_tier_spark_dispatches_with_config_or_inferred_sparks_and_refuses_zero(tmp_path, tier):
+    """Review #5437 [IMPORTANT #8]: generic family launcher checks resolved `ranks` (not unbound `$SPARK_COUNT`)."""
+    # 1. Explicit `SPARK_COUNT=2` in config (NOT exported in env!) succeeds and forwards `--kv-tier`.
+    result, serve, plan = _glm54_launch(
+        tmp_path / f"cfg-{tier}",
+        f"RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\nKV_TIER={tier}\n",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(plan, "--kv-tier") == tier
+    assert _kv_flag(serve, "--kv-tier") == tier
+
+    # 2. Inferred Spark count from `SPARK_<n>_HOST` (no `SPARK_COUNT` anywhere) also succeeds!
+    result, serve, plan = _glm54_launch(
+        tmp_path / f"inferred-{tier}",
+        f"RTX_GPUS=1\nVISION=off\nKV_TIER={tier}\n",
+    )
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(plan, "--kv-tier") == tier
+    assert _kv_flag(serve, "--kv-tier") == tier
+
+    # 3. Zero Sparks (`SPARK_COUNT=0`) fails closed before plan/serve.
+    result, serve, plan = _glm54_launch(
+        tmp_path / f"zero-{tier}",
+        f"RTX_GPUS=1\nSPARK_COUNT=0\nVISION=off\nKV_TIER={tier}\n",
+    )
+    assert result.returncode != 0, result.stderr
+    assert f"KV_TIER={tier} requires at least one Spark peer" in result.stderr, result.stderr
+    assert not serve
+
+    # 4. `EXPERT_BACKEND=local` forces `ranks=0` and fails closed even if `SPARK_COUNT` is absent!
+    result, serve, plan = _glm54_launch(
+        tmp_path / f"local-{tier}",
+        f"RTX_GPUS=1\nEXPERT_BACKEND=local\nVISION=off\nKV_TIER={tier}\n",
+    )
+    assert result.returncode != 0, result.stderr
+    assert f"KV_TIER={tier} requires at least one Spark peer" in result.stderr, result.stderr
+    assert not serve
+
+
 def test_dry_run_card_memory_sample_forwarding_host_label_and_planning_default(tmp_path):
     sample = tmp_path / "earlier-start.log"
     sample.write_text("runtime inventory device=0 family=\"glm54\" total_bytes=101973491712 free_bytes=101292703744 phase=PreWeight\n")

@@ -303,7 +303,7 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
             layout.mark_bytes > 0,
             layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "inkling2 carries positional SWA/conv sequence marks (and optional pooled draft pages / draft marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("inkling2"),
         )
     }
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {

@@ -171,6 +171,18 @@ impl EngineArgs {
         ensure!(self.token_io.embed_placement == EmbedPlacement::Gpu,
             "GLM-5.4 keeps its embedding on the first card; use --embedding-placement gpu");
         prefix::check_partial(&self.prefix)?;
+        self.prefix.check_kv_tier(
+            crate::shared::prefix::FamilyPrefixCapabilities::for_family(ID),
+            ID,
+            "GLM-5.4",
+        )?;
+        if self.prefix.kv_tier.into_mode().uses_spark() {
+            ensure!(
+                !self.peers.is_empty(),
+                "GLM-5.4 KV_TIER={} requires connected Spark peers (--peers ...; #1521)",
+                self.prefix.kv_tier.into_mode().label()
+            );
+        }
         self.resolved_decode_rows()?;
         self.prefix.resolve_entries(self.max_sequences);
         Ok(())

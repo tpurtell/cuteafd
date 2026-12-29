@@ -26,7 +26,17 @@ pub struct OpenPages<'a> {
     rows: Rc<Allocation<'a>>,
 }
 
-impl OpenPages<'_> {
+impl<'a> OpenPages<'a> {
+    /// Allocates an open-page BF16 staging buffer for `staging` on `device` without binding live
+    /// seal programs (also used by `CardPages::new` and CPU fixture tests).
+    pub fn allocate(device: Device<'a>, family: &'static str, staging: BmsStaging) -> Result<Self> {
+        Ok(Self {
+            family,
+            staging,
+            rows: Rc::new(allocate(device, BmsOwner::OpenPages, staging.bytes()?)?),
+        })
+    }
+
     /// Of `bank` in the first slot, up to the end: the programs step from slot to slot.
     pub fn bank(&self, bank: usize) -> Result<Buffer> {
         let offset = self.staging.offset(0, bank).with_context(|| format!("{} has no open page of bank {bank}", self.family))?;
@@ -118,7 +128,18 @@ impl<'a> CardPages<'a> {
         let charges = BmsCharges::new(count as u64, sequences as u64, decode_rows as u64, unit_rows as u64).map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let owned = charges.owners().map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let bytes = |name| owned.iter().find(|(owner, _)| *owner == name).map(|&(_, bytes)| bytes).with_context(|| format!("no size for {name}"));
-        let open = OpenPages { family, staging: charges.staging, rows: Rc::new(allocate(device, BmsOwner::OpenPages, bytes(KV_BMS_STAGING_OWNER)?)?) };
+        let planned_staging = bytes(KV_BMS_STAGING_OWNER)?;
+        let staging_bytes = charges.staging.bytes()?;
+        ensure!(
+            staging_bytes == planned_staging,
+            "{family}'s open pages staging is {staging_bytes} bytes, plan charged {planned_staging} for {KV_BMS_STAGING_OWNER}",
+        );
+        let open = OpenPages::allocate(device, family, charges.staging)?;
+        ensure!(
+            u64::try_from(open.rows.buffer.bytes)? == planned_staging,
+            "{family}'s open pages allocated {} bytes, plan charged {planned_staging} for {KV_BMS_STAGING_OWNER}",
+            open.rows.buffer.bytes,
+        );
         let launch_rows = allocate(device, BmsOwner::LaunchRows, bytes(KV_BMS_LAUNCH_ROWS_OWNER)?)?;
         let (mut sealers, mut lists, mut first) = (Vec::new(), Vec::new(), 0);
         for (name, banks) in banks {

@@ -2801,3 +2801,163 @@ fn minimax_kv_tier_off_spark_and_spark_ddr5_admission_and_zero_other_bytes() -> 
     assert!(!zero_ddr5.placement_supported || !zero_ddr5.fits);
     Ok(())
 }
+
+/// Review #5437 `[NIT #6]`: verifies exact `(group_banks, page_bytes)` component specs emitted by
+/// `MiniMaxInputs::spark_kv_components()` for 1-GPU, 2-GPU Heads, and 2-GPU Layers across BOTH
+/// symmetric (`Fp8`) and asymmetric K/V (`i8:i4`) layouts.
+#[test]
+fn minimax_spark_kv_components_exact_geometry_across_1gpu_heads_layers_and_i8_i4() -> Result<()> {
+    use crate::families::minimax_m3::execution::MsaCache;
+    use crate::placement::families::minimax_m3::layer_owners;
+    use cuteafd_core::GqaPlaneIntKvLayout;
+    use cuteafd_ffi::minimax_m3::KvLayout;
+    use cuteafd_loader_placement::placement::AttentionPlacement;
+
+    let release_cfg = MiniMaxM3Config::from_hf(&serde_json::from_str(include_str!(
+        "../../../../../cuteafd-loader/src/families/minimax_m3/fixtures/config.json"
+    ))?)?;
+    let fp8 = KvLayout::Fp8;
+    let i8_i4 = KvLayout::Integer(GqaPlaneIntKvLayout::I8I4);
+    let planes_for = |kv_heads: u32, kv_layout: KvLayout| -> Vec<u64> {
+        if kv_heads == 4 {
+            MsaCache::with_layout(1, 1, 16, 4096, kv_layout)
+                .unwrap()
+                .page_planes()
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect()
+        } else {
+            let heads_layout =
+                crate::families::minimax_m3::execution::HeadsLayout::new(&release_cfg, 0, 2752)
+                    .unwrap();
+            MsaCache::for_heads_with_layout(&heads_layout, 1, 16, 4096, kv_layout)
+                .unwrap()
+                .page_planes()
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect()
+        }
+    };
+
+    // Confirm `i8:i4` actually produces 3 distinct plane sizes (K != V != idx)!
+    let i8_i4_full = planes_for(4, i8_i4);
+    assert_eq!(i8_i4_full.len(), 3);
+    assert_ne!(i8_i4_full[0], i8_i4_full[1], "i8:i4 K and V plane sizes must differ");
+    assert_ne!(i8_i4_full[1], i8_i4_full[2], "i8:i4 V and idx plane sizes must differ");
+    assert_ne!(i8_i4_full[0], i8_i4_full[2], "i8:i4 K and idx plane sizes must differ");
+
+    // 1. 1-GPU (whole layers, 4 KV heads on GPU 0)
+    let mut one_gpu = recipe_inputs(1, 4);
+    one_gpu.cfg = release_cfg.clone();
+    one_gpu.owners = layer_owners(one_gpu.cfg.layers, 1);
+    let layers = one_gpu.cfg.layers as u32;
+    let fp8_full = planes_for(4, fp8);
+    // FP8 has K == V, so K and V coalesce into `2 * layers` banks + `layers` idx banks!
+    assert_eq!(fp8_full[0], fp8_full[1]);
+    one_gpu.kv_layout = fp8;
+    let one_fp8: Vec<(u32, u64)> = one_gpu
+        .spark_kv_components()?
+        .into_iter()
+        .map(|(b, p)| (b, p.page_bytes))
+        .collect();
+    assert_eq!(one_fp8, vec![(2 * layers, fp8_full[0]), (layers, fp8_full[2])]);
+
+    one_gpu.kv_layout = i8_i4;
+    let one_i8i4: Vec<(u32, u64)> = one_gpu
+        .spark_kv_components()?
+        .into_iter()
+        .map(|(b, p)| (b, p.page_bytes))
+        .collect();
+    assert_eq!(
+        one_i8i4,
+        vec![
+            (layers, i8_i4_full[0]),
+            (layers, i8_i4_full[1]),
+            (layers, i8_i4_full[2]),
+        ]
+    );
+
+    // 2. 2-GPU Layers (contiguous whole-layer split across GPU 0 and GPU 1)
+    let mut two_layers = recipe_inputs(2, 4);
+    two_layers.cfg = release_cfg.clone();
+    two_layers.attention = AttentionPlacement::Layers;
+    two_layers.owners = layer_owners(two_layers.cfg.layers, 2);
+    let g0 = two_layers.owners.iter().filter(|&&o| o == 0).count() as u32;
+    let g1 = two_layers.owners.iter().filter(|&&o| o == 1).count() as u32;
+    assert_eq!(g0 + g1, layers);
+    two_layers.kv_layout = fp8;
+    let layers_fp8: Vec<(u32, u64)> = two_layers
+        .spark_kv_components()?
+        .into_iter()
+        .map(|(b, p)| (b, p.page_bytes))
+        .collect();
+    assert_eq!(
+        layers_fp8,
+        vec![
+            (2 * g0, fp8_full[0]),
+            (g0, fp8_full[2]),
+            (2 * g1, fp8_full[0]),
+            (g1, fp8_full[2]),
+        ]
+    );
+
+    two_layers.kv_layout = i8_i4;
+    let layers_i8i4: Vec<(u32, u64)> = two_layers
+        .spark_kv_components()?
+        .into_iter()
+        .map(|(b, p)| (b, p.page_bytes))
+        .collect();
+    assert_eq!(
+        layers_i8i4,
+        vec![
+            (g0, i8_i4_full[0]),
+            (g0, i8_i4_full[1]),
+            (g0, i8_i4_full[2]),
+            (g1, i8_i4_full[0]),
+            (g1, i8_i4_full[1]),
+            (g1, i8_i4_full[2]),
+        ]
+    );
+
+    // 3. 2-GPU Heads (2 KV heads per rank on all layers for BOTH GPU 0 and GPU 1)
+    let mut two_heads = recipe_inputs(2, 4);
+    two_heads.cfg = release_cfg.clone();
+    two_heads.attention = AttentionPlacement::Heads;
+    two_heads.owners.clear();
+    let fp8_half = planes_for(2, fp8);
+    let i8_i4_half = planes_for(2, i8_i4);
+    two_heads.kv_layout = fp8;
+    let heads_fp8: Vec<(u32, u64)> = two_heads
+        .spark_kv_components()?
+        .into_iter()
+        .map(|(b, p)| (b, p.page_bytes))
+        .collect();
+    assert_eq!(
+        heads_fp8,
+        vec![
+            (2 * layers, fp8_half[0]),
+            (layers, fp8_half[2]),
+            (2 * layers, fp8_half[0]),
+            (layers, fp8_half[2]),
+        ]
+    );
+
+    two_heads.kv_layout = i8_i4;
+    let heads_i8i4: Vec<(u32, u64)> = two_heads
+        .spark_kv_components()?
+        .into_iter()
+        .map(|(b, p)| (b, p.page_bytes))
+        .collect();
+    assert_eq!(
+        heads_i8i4,
+        vec![
+            (layers, i8_i4_half[0]),
+            (layers, i8_i4_half[1]),
+            (layers, i8_i4_half[2]),
+            (layers, i8_i4_half[0]),
+            (layers, i8_i4_half[1]),
+            (layers, i8_i4_half[2]),
+        ]
+    );
+    Ok(())
+}

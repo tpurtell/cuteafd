@@ -113,19 +113,27 @@ fn all_23_families_declare_explicit_kv_tier_spec_and_match_catalog() {
             "{family}"
         );
         assert_eq!(caps.supports_kv_tier_spark, desc.supports_kv_tier_spark, "{family}");
+        assert_eq!(caps.requires_host_mark_budget, desc.requires_host_mark_budget, "{family}");
 
-        // Supported families must wire `HostCopyEngine::prepare_for_kv_tier` in backend.rs and
-        // declare their exact supported tier in PrefixFamily::kv_tier_spec.
+        // Supported families must wire `HostCopyEngine::prepare_for_kv_tier` + Spark factory in their
+        // backend/prefix modules and declare their exact supported tier in PrefixFamily::kv_tier_spec.
         if desc.supports_kv_tier_spark {
-            let backend_src = source_paths::read_family_source(family, "backend.rs");
+            let runtime_file = if family == "nemochonk" { "scheduler.rs" } else { "backend.rs" };
+            let runtime_src = source_paths::read_family_source(family, runtime_file);
+            let combined_src = format!("{src}\n{runtime_src}");
             assert!(
-                backend_src.contains("HostCopyEngine::prepare_for_kv_tier")
-                    && backend_src.contains("build_shared_kv_tier_runtime_with_spark"),
-                "Spark KV-tier family {family}/backend.rs must wire prepare_for_kv_tier + build_shared_kv_tier_runtime_with_spark"
+                combined_src.contains("HostCopyEngine::prepare_for_kv_tier")
+                    && runtime_src.contains("build_shared_kv_tier_runtime_with_spark"),
+                "Spark KV-tier family {family} ({rel} / {runtime_file}) must wire prepare_for_kv_tier + build_shared_kv_tier_runtime_with_spark"
             );
+            let expected_ctor = if desc.requires_host_mark_budget {
+                "supported_with_marks_spark_and_host_ddr5("
+            } else {
+                "supported_spark_and_host_ddr5("
+            };
             assert!(
-                src.contains("supported_spark_and_host_ddr5("),
-                "Spark KV-tier family {family}/{rel} must return FamilyKvTierSpec::supported_spark_and_host_ddr5 on mark-free configs"
+                src.contains(expected_ctor),
+                "Spark KV-tier family {family}/{rel} must return FamilyKvTierSpec::{expected_ctor}"
             );
         } else if desc.supports_kv_tier_host_ddr5 {
             let backend_src = source_paths::read_family_source(family, "backend.rs");
@@ -134,13 +142,16 @@ fn all_23_families_declare_explicit_kv_tier_spec_and_match_catalog() {
                 "supported family {family}/backend.rs must call HostCopyEngine::prepare_for_kv_tier"
             );
             assert!(
-                src.contains("supported_host_ddr5("),
-                "supported family {family}/{rel} must return FamilyKvTierSpec::supported_host_ddr5 on mark-free configs"
+                src.contains("supported_host_ddr5(") || src.contains("supported_with_marks_host_ddr5("),
+                "supported family {family}/{rel} must return FamilyKvTierSpec::supported_*host_ddr5"
             );
         } else {
             assert!(
-                !src.contains("supported_host_ddr5(") && !src.contains("supported_spark_and_host_ddr5("),
-                "unsupported family {family}/{rel} must NEVER claim supported_host_ddr5 or supported_spark_and_host_ddr5"
+                !src.contains("supported_host_ddr5(")
+                    && !src.contains("supported_spark_and_host_ddr5(")
+                    && !src.contains("supported_with_marks_host_ddr5(")
+                    && !src.contains("supported_with_marks_spark_and_host_ddr5("),
+                "unsupported family {family}/{rel} must NEVER claim KV tier support"
             );
         }
     }
@@ -180,7 +191,9 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         ("ernie55_flash", 256, 4096, PageOwners::Parity, 2048, 0, OpenPageRows::NoBmsPages, false),
         ("glm5", 64, 0, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, false),
         ("glm5_flash", 256, 4096, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, false),
-        ("glm54", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, false),
+        ("glm54", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("glm54", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("glm54", 64, 4096, PageOwners::Parity, 0, 0, OpenPageRows::CarriedByMark, true),
         ("hy4", 64, 0, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
         ("hy4", 64, 0, PageOwners::Parity, 0, 0, OpenPageRows::NoBmsPages, true),
         ("hy4", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, false),
@@ -196,6 +209,8 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         ("minimax_m3", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, false),
         ("muse_glimmer", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
         ("muse_spark", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
+        ("nemochonk", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, true),
+        ("nemochonk", 64, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::CarriedByMark, true),
         ("nemochonk", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("qwen3_5", 64, 4096, PageOwners::Uniform, 0, 1024, OpenPageRows::NoBmsPages, false),
         ("qwen4", 256, 4096, PageOwners::Uniform, 0, 0, OpenPageRows::NoBmsPages, false),
@@ -221,7 +236,25 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
         let parity = page_owners == PageOwners::Parity;
         let has_draft = draft_bytes > 0 || draft_page_bytes > 0;
         let spec = if expect_supported {
-            if desc.supports_kv_tier_spark {
+            if mark_bytes > 0 {
+                if desc.supports_kv_tier_spark {
+                    FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+                        desc.family,
+                        desc.page_kind,
+                        page_rows as u16,
+                        parity,
+                        false,
+                    )
+                } else {
+                    FamilyKvTierSpec::supported_with_marks_host_ddr5(
+                        desc.family,
+                        desc.page_kind,
+                        page_rows as u16,
+                        parity,
+                        false,
+                    )
+                }
+            } else if desc.supports_kv_tier_spark {
                 FamilyKvTierSpec::supported_spark_and_host_ddr5(
                     desc.family,
                     desc.page_kind,
@@ -328,6 +361,40 @@ fn all_23_family_specs_validate_against_real_layouts_and_enforce_fail_closed_con
     let mut draft_layout = base_layout;
     draft_layout.draft_page_bytes = 512;
     assert!(validate_family_kv_tier_spec(&ok_spec, draft_layout).is_err());
+
+    // Mark-bearing `Supported` specs: accept `MarkStore::Arena` + `NoBmsPages` / `CarriedByMark`,
+    // and fail closed on `NotCarried`, `MarkStore::Pool`, `mark_bytes == 0`, and draft state.
+    let mark_spec = FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+        "glm54",
+        KvTierPageKind::MlaHybridWithMarks,
+        64,
+        true,
+        false,
+    );
+    let mut mark_layout = base_layout;
+    mark_layout.mark_bytes = 4096;
+    mark_layout.page_owners = PageOwners::Parity;
+    assert!(validate_family_kv_tier_spec(&mark_spec, mark_layout).is_ok());
+
+    let mut carried_layout = mark_layout;
+    carried_layout.open_page = OpenPageRows::CarriedByMark;
+    assert!(validate_family_kv_tier_spec(&mark_spec, carried_layout).is_ok());
+
+    let mut not_carried_layout = mark_layout;
+    not_carried_layout.open_page = OpenPageRows::NotCarried;
+    assert!(validate_family_kv_tier_spec(&mark_spec, not_carried_layout).is_err());
+
+    let mut pool_mark_layout = mark_layout;
+    pool_mark_layout.mark_store = MarkStore::Pool { pages: 1, reserved: 1 };
+    assert!(validate_family_kv_tier_spec(&mark_spec, pool_mark_layout).is_err());
+
+    let mut zero_mark_layout = mark_layout;
+    zero_mark_layout.mark_bytes = 0;
+    assert!(validate_family_kv_tier_spec(&mark_spec, zero_mark_layout).is_err());
+
+    let mut mark_draft_layout = mark_layout;
+    mark_draft_layout.draft_page_bytes = 512;
+    assert!(validate_family_kv_tier_spec(&mark_spec, mark_draft_layout).is_err());
 
     Ok(())
 }

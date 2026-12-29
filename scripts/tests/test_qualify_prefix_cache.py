@@ -197,7 +197,8 @@ def test_every_pooled_draft_family_overrides_live_binding_quarantine():
     from daemon_sources import all_family_dirs, daemon_src_roots
     root = Path(__file__).resolve().parents[2]
     pooled = set()
-    # A pooled drafter's family layout names nonzero full-context draft pages.
+    # A pooled drafter's family layout names nonzero full-context draft pages (match struct init
+    # `draft_page_bytes: ...` or assignment `draft_page_bytes = ...`, never equality `== 0`).
     pooled_layout = re.compile(r"draft_page_bytes(?::(?!\s*0\s*[,}])|\s*=(?!=)\s*(?!0\s*;))")
     for fam_dir in all_family_dirs(root):
         for source in fam_dir.rglob("*.rs"):

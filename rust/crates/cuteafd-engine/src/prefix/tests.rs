@@ -3652,3 +3652,92 @@ fn bank_victim_skips_pinned_entry_and_unlink_releases_healthy_mark_pages() {
         );
     }
 }
+
+/// `#1521` PR 7: verifies `PrefixCache` arena staging mark slot helpers (`snapshot_entry_mark_slot`,
+/// `mark_arena_free`, `take_staging_mark_slot` including LRU eviction on a full arena,
+/// `release_staging_mark_slot`, `quarantine_staging_mark_slot`) and `validate_family_kv_tier_spec`
+/// for mark-bearing + `OpenPageRows::CarriedByMark` layouts.
+#[test]
+fn staging_mark_slot_lifecycle_and_mark_bearing_kv_tier_spec_contract() {
+    use super::family::validate_family_kv_tier_spec;
+    use cuteafd_core::prefix::{FamilyKvTierSpec, KvTierPageKind};
+
+    let fake = Fake::new(32, 4, 2);
+    let mut pc = cache(&fake, 8, 0);
+    assert_eq!(pc.mark_arena_slots(), 2);
+    assert_eq!(pc.mark_arena_free(), 2);
+
+    let p1_tokens = seq(100, 2 * ROWS);
+    let (_, _, p1) = serve(&mut pc, &fake, 0, &p1_tokens, &[], 16);
+    pc.release(&fake, &p1.pages).unwrap();
+    let p2_tokens = seq(200, 2 * ROWS);
+    let (_, _, p2) = serve(&mut pc, &fake, 1, &p2_tokens, &[], 16);
+    pc.release(&fake, &p2.pages).unwrap();
+    assert_eq!(pc.mark_arena_free(), 0, "both arena mark slots held by retained snapshots");
+
+    let victim = pc.freeing_victim_snapshot(None).expect("victim exists");
+    assert!(
+        pc.snapshot_entry_mark_slot(victim.id).is_some(),
+        "retained mark-bearing snapshot must expose its live MarkSlot"
+    );
+    assert_eq!(
+        pc.evictable_snapshot_by_id(victim.id).map(|s| s.id),
+        Some(victim.id),
+        "evictable_snapshot_by_id returns exact selected victim"
+    );
+
+    // Protecting `keep = Some(victim.id)` prevents `take_staging_mark_slot` from clobbering an
+    // active eviction entry, evicting the other entry instead (Review #5437 #1).
+    let slot = pc
+        .take_staging_mark_slot(&fake, Some(victim.id))
+        .unwrap()
+        .expect("staging slot acquired while protecting keep entry");
+    assert!(
+        pc.snapshot_entry_mark_slot(victim.id).is_some(),
+        "protected `keep` entry and its MarkSlot must stay intact"
+    );
+    assert_eq!(pc.mark_arena_free(), 0);
+    pc.release_staging_mark_slot(&fake, slot).unwrap();
+    assert_eq!(pc.mark_arena_free(), 1, "released staging slot returns to MarkArena");
+
+    // Quarantining a staging slot permanently removes it from MarkArena reuse.
+    let bad_slot = pc.take_staging_mark_slot(&fake, Some(victim.id)).unwrap().expect("staging slot");
+    assert_eq!(pc.mark_arena_free(), 0);
+    let q_before = pc.stats().quarantined;
+    pc.quarantine_staging_mark_slot(bad_slot);
+    assert_eq!(pc.stats().quarantined, q_before + 1);
+    assert_eq!(pc.mark_arena_free(), 0, "quarantined staging slot never returns to free list");
+    // With only `victim.id` left and protected by `keep`, `take_staging_mark_slot` refuses to drop it.
+    assert_eq!(pc.take_staging_mark_slot(&fake, Some(victim.id)).unwrap(), None);
+    assert!(pc.snapshot_entry_mark_slot(victim.id).is_some());
+
+    // `validate_family_kv_tier_spec` contract for mark-bearing specs (`glm54` / `nemochonk`).
+    let mut layout = fake.layout();
+    layout.page_rows = 64;
+    let spec = FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+        "glm54",
+        KvTierPageKind::MlaHybridWithMarks,
+        64,
+        false,
+        false,
+    );
+    assert!(validate_family_kv_tier_spec(&spec, layout).is_ok());
+    layout.open_page = OpenPageRows::CarriedByMark;
+    assert!(validate_family_kv_tier_spec(&spec, layout).is_ok());
+
+    let mut not_carried = layout;
+    not_carried.open_page = OpenPageRows::NotCarried;
+    assert!(validate_family_kv_tier_spec(&spec, not_carried).is_err());
+
+    let mut pool_marks = layout;
+    pool_marks.mark_store = MarkStore::Pool { pages: 1, reserved: 1 };
+    assert!(validate_family_kv_tier_spec(&spec, pool_marks).is_err());
+
+    let mut no_marks = layout;
+    no_marks.mark_bytes = 0;
+    assert!(validate_family_kv_tier_spec(&spec, no_marks).is_err());
+
+    let mut with_draft = layout;
+    with_draft.draft_page_bytes = 1024;
+    assert!(validate_family_kv_tier_spec(&spec, with_draft).is_err());
+}

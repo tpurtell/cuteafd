@@ -2492,6 +2492,7 @@ mod tests {
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
+            dmabuf_kv: false,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),

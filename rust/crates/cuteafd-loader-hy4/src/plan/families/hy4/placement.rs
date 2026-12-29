@@ -121,7 +121,7 @@ pub(super) fn layout(
     if kv_tier.is_enabled() && kv_format.is_bms() {
         report.refuse_placement(
             format!(
-                "KV_TIER={} is not supported for Hy4 BMS open-page launches (MLA_KV_CACHE={kv_format}); vaulted mark payloads are not yet implemented (#1521)",
+                "KV_TIER={} is not supported for Hy4 BMS open-page launches (MLA_KV_CACHE={kv_format}); family mark-vault KV-tier wiring is not yet implemented for hy4 BMS (#1521)",
                 kv_tier.label()
             ),
             "Use MLA_KV_CACHE=fp8/bf16/i8/i4 (non-BMS), or set KV_TIER=off.",

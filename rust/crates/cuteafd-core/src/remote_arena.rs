@@ -1475,8 +1475,10 @@ pub fn plan_spark_kv_tier_vaults(
         let mut layouts = Vec::with_capacity(components.len());
         let mut per_rank_sum = 0u64;
         for &(group_banks, page) in components {
-            let Ok(layout) = KvVaultLayout::new(units, group_banks, page, ranks) else {
-                return Ok(None);
+            let layout = match KvVaultLayout::new(units, group_banks, page, ranks) {
+                Ok(layout) => layout,
+                Err(RemoteArenaContractError::Overflow) => return Ok(None),
+                Err(err) => return Err(err),
             };
             let Some(next) = per_rank_sum.checked_add(layout.per_rank_reservation_bytes()) else {
                 return Ok(None);
@@ -2334,5 +2336,22 @@ mod tests {
             &[(0, comps[0].1)],
         )
         .is_err());
+
+        // Invalid `KvBankPage` geometry (e.g. mismatched page_bytes vs records_per_page * record_bytes)
+        // must propagate `InvalidBankPage` rather than disguising itself as insufficient Spark RAM
+        // (Review #5437 Nit #1).
+        let bad_page = KvBankPage {
+            page_bytes: 37_376 + 1,
+            records_per_page: 64,
+            record_bytes: 584,
+            format_version: 1,
+            bms: None,
+        };
+        let bad_err = plan_spark_kv_tier_vaults(&leftovers, None, 4096, 64, &[(78, bad_page)])
+            .expect_err("invalid KvBankPage must propagate InvalidBankPage");
+        assert!(
+            matches!(bad_err, RemoteArenaContractError::InvalidBankPage { .. }),
+            "expected InvalidBankPage, got {bad_err:?}"
+        );
     }
 }

@@ -277,10 +277,30 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         let context = format!("family {family}");
         prefix.check_spark_placement(caps, &context)?;
         prefix.check_kv_tier(caps, family, &context)?;
+        if prefix.kv_tier.into_mode().is_enabled() {
+            if matches!(command, Commands::Glm54Golden(_) | Commands::NemoChonkGolden(_)) {
+                anyhow::bail!(
+                    "KV_TIER={} is not supported for golden identity commands on {context}; \
+                     golden runs do not attach KvTierRuntime (use --kv-tier off) (#1521)",
+                    prefix.kv_tier.into_mode().label()
+                );
+            }
+            if let Commands::ServeNemoChonk(args) = command {
+                if args.engine.mtp.is_some_and(|n| n > 0) {
+                    anyhow::bail!(
+                        "KV_TIER={} for {context} does not yet support native MTP pooled draft \
+                         pages; pass --mtp 0 (or use --kv-tier off) (#1521)",
+                        prefix.kv_tier.into_mode().label()
+                    );
+                }
+            }
+        }
         if prefix.kv_tier.into_mode().uses_spark() {
             let spark_peers = match command {
                 Commands::ServeHy4(args) => Some(args.peers.len()),
                 Commands::ServeMinimax(args) => Some(args.peers.len()),
+                Commands::ServeGlm54(args) => Some(args.engine.peers.len()),
+                Commands::ServeNemoChonk(args) => Some(args.peers.len()),
                 _ => None,
             };
             if let Some(0) = spark_peers {
@@ -941,6 +961,9 @@ mod media_defaults_tests {
                     "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
                     "--kv-tier", mode,
                 ];
+                if expected_family == "nemochonk" {
+                    spark_argv.extend(["--host-cache-bytes", "auto"]);
+                }
                 spark_argv.extend_from_slice(&extra);
                 let spark_cmd = super::cli::Cli::try_parse_from(spark_argv)?.command;
                 if desc.supports_kv_tier_spark {
@@ -951,15 +974,18 @@ mod media_defaults_tests {
                         format!("{no_peer_err:#}").contains("Spark peer"),
                         "{sub} --kv-tier {mode}: {no_peer_err:#}"
                     );
-                    // With Spark peers, succeeds (with positive HOST_CACHE_BYTES for spark-ddr5).
+                    // With Spark peers, succeeds (with positive HOST_CACHE_BYTES for spark-ddr5 / mark-bearing).
                     let mut with_peers_argv = vec![
                         "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
                         "--kv-tier", mode, "--peers", "10.55.0.1:19441",
                     ];
+                    if expected_family == "nemochonk" {
+                        with_peers_argv.extend(["--host-cache-bytes", "auto"]);
+                    }
                     with_peers_argv.extend_from_slice(&extra);
                     let with_peers_cmd = super::cli::Cli::try_parse_from(with_peers_argv)?.command;
                     super::validate_command_host_cache_placement(&with_peers_cmd)?;
-                    if mode != "spark" {
+                    if mode != "spark" || desc.requires_host_mark_budget {
                         let mut zero_argv = vec![
                             "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
                             "--kv-tier", mode, "--peers", "10.55.0.1:19441",
@@ -971,7 +997,7 @@ mod media_defaults_tests {
                             .expect_err(&format!("{sub} --kv-tier {mode} --host-cache-bytes 0 must fail closed"));
                         assert!(format!("{zero_err:#}").contains("HOST_CACHE_BYTES"), "{zero_err:#}");
                     } else {
-                        // Pure `--kv-tier spark` accepts `--host-cache-bytes 0`!
+                        // Mark-free pure `--kv-tier spark` accepts `--host-cache-bytes 0`!
                         let mut zero_argv = vec![
                             "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
                             "--kv-tier", "spark", "--peers", "10.55.0.1:19441",
@@ -1001,6 +1027,9 @@ mod media_defaults_tests {
                     "cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
                     "--kv-tier", mode,
                 ];
+                if expected_family == "nemochonk" {
+                    argv.extend(["--host-cache-bytes", "auto"]);
+                }
                 argv.extend_from_slice(&extra);
                 let cmd = super::cli::Cli::try_parse_from(argv)?.command;
                 if desc.supports_kv_tier_host_ddr5 {
@@ -1025,6 +1054,71 @@ mod media_defaults_tests {
                     );
                 }
             }
+        }
+        // `serve-nemochonk` defaults `--host-cache-bytes 0`, so omitting it fails closed under
+        // enabled KV_TIER; passing `--host-cache-bytes auto` + `--mtp 3` fails closed on MTP,
+        // while `--host-cache-bytes auto --mtp 0` succeeds cleanly.
+        for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+            let mut default_host_argv = vec![
+                "cuteafd", "serve-nemochonk", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", mode,
+            ];
+            if mode != "host-ddr5" {
+                default_host_argv.extend(["--peers", "10.55.0.1:19441"]);
+            }
+            let default_host_cmd = super::cli::Cli::try_parse_from(default_host_argv)?.command;
+            let default_host_err = super::validate_command_host_cache_placement(&default_host_cmd)
+                .expect_err("serve-nemochonk default HOST_CACHE_BYTES=0 must fail closed under enabled KV_TIER");
+            assert!(format!("{default_host_err:#}").contains("HOST_CACHE_BYTES"), "{default_host_err:#}");
+
+            let mut argv = vec![
+                "cuteafd", "serve-nemochonk", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", mode, "--host-cache-bytes", "auto", "--mtp", "3",
+            ];
+            if mode != "host-ddr5" {
+                argv.extend(["--peers", "10.55.0.1:19441"]);
+            }
+            let bad = super::cli::Cli::try_parse_from(argv)?.command;
+            let err = super::validate_command_host_cache_placement(&bad)
+                .expect_err("serve-nemochonk --mtp 3 with enabled KV_TIER must fail closed");
+            assert!(format!("{err:#}").contains("#1521") && format!("{err:#}").contains("MTP"), "{err:#}");
+
+            let mut ok_argv = vec![
+                "cuteafd", "serve-nemochonk", "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", mode, "--host-cache-bytes", "auto", "--mtp", "0",
+            ];
+            if mode != "host-ddr5" {
+                ok_argv.extend(["--peers", "10.55.0.1:19441"]);
+            }
+            let ok_cmd = super::cli::Cli::try_parse_from(ok_argv)?.command;
+            super::validate_command_host_cache_placement(&ok_cmd)?;
+        }
+
+        // Review #5437 [IMPORTANT #4]: golden commands must reject enabled `--kv-tier` up front
+        // before probing devices or loading weights (they do not attach `KvTierRuntime`).
+        for (golden_sub, extra) in [
+            ("glm54-golden", vec!["--peers", "10.55.0.1:19441"]),
+            ("nemochonk-golden", vec!["--peers", "10.55.0.1:19441", "--host-cache-bytes", "auto", "--mtp", "0"]),
+        ] {
+            for mode in ["spark", "spark-ddr5", "host-ddr5"] {
+                let mut argv = vec![
+                    "cuteafd", golden_sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                    "--kv-tier", mode,
+                ];
+                argv.extend_from_slice(&extra);
+                let cmd = super::cli::Cli::try_parse_from(argv)?.command;
+                let err = super::validate_command_host_cache_placement(&cmd)
+                    .expect_err(&format!("{golden_sub} --kv-tier {mode} must fail closed up front"));
+                let msg = format!("{err:#}");
+                assert!(msg.contains("golden") && msg.contains("--kv-tier off"), "{golden_sub} {mode}: {msg}");
+            }
+            let mut off_argv = vec![
+                "cuteafd", golden_sub, "--snapshot", "/model", "--native-lib", "/native.so",
+                "--kv-tier", "off",
+            ];
+            off_argv.extend_from_slice(&extra);
+            let off_cmd = super::cli::Cli::try_parse_from(off_argv)?.command;
+            super::validate_command_host_cache_placement(&off_cmd)?;
         }
         Ok(())
     }

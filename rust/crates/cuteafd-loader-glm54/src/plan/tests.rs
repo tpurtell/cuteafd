@@ -297,6 +297,7 @@ fn same_sample_through_server_inputs_and_dry_run_gives_same_budgets_and_pool() {
             prefix_entries: dry_layout.prefix_entries("glm54"), prefix_mark_budget: dry_layout.mimo_prefix_mark_bytes,
             prefix_slots: None, replies: Default::default(), decode_graphs: false, expert_usage: true,
             resident_weight_limit: Some(ResidentWeights(PlanOptions::default().coordinator_budget_bytes)),
+            kv_tier: Default::default(),
         }).unwrap();
         let server = admit(&launch, &server_inputs, onboard, Default::default()).unwrap();
 

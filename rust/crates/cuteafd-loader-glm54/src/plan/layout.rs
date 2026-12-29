@@ -127,6 +127,7 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         decode_graphs: options.decode_graphs,
         expert_usage: options.expert_usage,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
+        kv_tier: options.kv_tier,
     })?;
     if let Some(draft) = &inputs.draft {
         let drafter = &draft.drafter;
@@ -217,7 +218,7 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
             ),
         );
     }
-    let devices = fitq_layout::devices(
+    let mut devices = fitq_layout::devices(
         ID,
         &placed,
         &admitted.solved,
@@ -226,6 +227,33 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         |gpu| inputs.dense.cards[gpu].arena.bytes(),
         &mut notes,
     )?;
+    if options.kv_tier.uses_spark() {
+        let components = inputs.spark_kv_components()?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            inputs.sparks,
+            crate::families::glm54::window::PAGE_ROWS as u16,
+            &components,
+            options.target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "GLM-5.4 KV_TIER={} Spark vault admission refused",
+                options.kv_tier.label()
+            )
+        })?;
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        notes.push(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            options.kv_tier.label(),
+            spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
+            spark_kv_plan.cluster_arena_bytes as f64 / GIB,
+            spark_kv_plan.complete_vault_tokens,
+            spark_kv_plan.complete_native_units,
+            spark_kv_plan.per_rank_registration_bytes,
+            inputs.host_prefix.quota_bytes as f64 / GIB,
+        ));
+    }
     if inputs.sparks > 0 {
         notes.push(format!("Sparks: {} of {} expert layers in {} slices, the largest {:.2} GiB; worlds {:?}",
             inputs.routed.len() - held, inputs.routed.len(), inputs.sparks, experts.widest as f64 / GIB, routed::SPARK_WORLDS));

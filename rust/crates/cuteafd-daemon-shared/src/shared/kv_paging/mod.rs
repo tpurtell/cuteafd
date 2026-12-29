@@ -36,6 +36,7 @@
 pub mod admission;
 pub mod driver;
 pub mod manager;
+pub mod marks;
 pub mod serve;
 pub mod tx;
 pub mod vault;
@@ -62,6 +63,11 @@ pub use manager::{
     KvTierConfig, KvTierCoordinator, RecordVaultedSnapshotError, RestoreAdmission, RestoreState,
     RestoringConversation, TierFailureReport, UnreleasedVaultSlot, VaultSlotBinding,
     VaultedSnapshot, VaultedUnit,
+};
+pub use marks::{
+    partition_host_budget_with_marks, InMemoryMarkSideVault, MarkPayloadHandle, MarkSideVault,
+    MarkVaultFault, MarkVaultStats, OwnedCudaMarkSideVault, SharedCudaMarkSideVault,
+    MARK_VAULT_ID,
 };
 pub use serve::{
     build_shared_kv_tier_runtime, build_shared_kv_tier_runtime_for_library,

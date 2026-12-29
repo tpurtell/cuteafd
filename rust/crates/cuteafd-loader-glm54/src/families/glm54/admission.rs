@@ -46,6 +46,8 @@ pub struct FactsRequest<'a> {
     pub decode_graphs: bool,
     pub expert_usage: bool,
     pub resident_weight_limit: Option<ResidentWeights>,
+    /// Opt-in `#1521` exclusive whole-page KV tiering mode (`Off` by default: 0 delta).
+    pub kv_tier: cuteafd_core::prefix::KvTierPlanMode,
 }
 
 /// The decode graphs of one card. **Not measured on GLM-5.4:** GLM-5.3's measured graphs of exact rows, scaled from its
@@ -80,6 +82,21 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let pool = cuteafd_loader_placement::placement::prepare_pool(pool_facts.clone()).context("the KV pool of GLM-5.4")?;
 
     let mark = MarkLayout::new(cfg, gpus).bytes()? as u64;
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            request.prefix_entries > 0,
+            "GLM-5.4 KV_TIER={} requires --prefix-cache-entries > 0 (#1521)",
+            request.kv_tier.label()
+        );
+        if request.kv_tier.uses_spark() {
+            ensure!(
+                launch.bank.sparks > 0 && !request.sparks.is_empty(),
+                "GLM-5.4 KV_TIER={} requires connected Spark ranks (got {} Sparks; #1521)",
+                request.kv_tier.label(),
+                request.sparks.len()
+            );
+        }
+    }
     let host_cache = request.host_cache_bytes != Some(0) && request.prefix_entries > 0;
     // The host keeps the pages and snapshots of both cards.
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: page_rows, page_bytes: page * gpus as u64,
@@ -89,11 +106,29 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         geometry.resolve(request.host_cache_bytes, context.maximum, shape.sequences as u64, host_total, geometry.chunk_bytes())
             .context("the host prefix cache of GLM-5.4 does not fit its quota")?
     };
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            quota > 0,
+            "GLM-5.4 KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled); pass --host-cache-bytes auto|<size> (#1521)",
+            request.kv_tier.label()
+        );
+    }
+    // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots hold live device marks until
+    // KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead of shrinking
+    // to 2 HostStore staging slots.
+    let host_stages_marks = quota > 0 && !request.kv_tier.is_enabled();
     let mark_slots = match request.prefix_entries {
         0 => 0,
         entries => request.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.sequences as u64,
-            entries, mark, request.prefix_mark_budget, quota > 0)),
+            entries, mark, request.prefix_mark_budget, host_stages_marks)),
     };
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            mark_slots > 0,
+            "GLM-5.4 KV_TIER={} requires at least 1 device mark slot (got 0; check --prefix-entries / --prefix-slots; #1521)",
+            request.kv_tier.label()
+        );
+    }
 
     let (budgets, code) = budgets_and_code("glm54", "GLM-5.4", &request.cards,
         &request.sparks, request.host, &vec![launch.program_set(); gpus]);
@@ -138,6 +173,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         resident_weight_limit: request.resident_weight_limit,
         static_expert_cache: None,
         partial_expert_cache: None,
+        dmabuf_kv: request.kv_tier.uses_spark(),
     })
 }
 

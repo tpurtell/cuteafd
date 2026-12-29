@@ -112,6 +112,9 @@ pub struct FamilyPrefixCapabilities {
     /// Whether this family wires `#1521` exclusive Spark `#1519` RDMA vault serving
     /// (`KV_TIER=spark` and `KV_TIER=spark-ddr5`, distinct from `HOST_CACHE_PLACEMENT=spark`).
     pub supports_kv_tier_spark: bool,
+    /// Whether this family carries positional marks requiring a positive `HOST_CACHE_BYTES`
+    /// allowance even under pure `KV_TIER=spark` (vaulted positional-mark side-payloads).
+    pub requires_host_mark_budget: bool,
 }
 
 impl FamilyPrefixCapabilities {
@@ -120,6 +123,7 @@ impl FamilyPrefixCapabilities {
         supports_spark_kv_vault: false,
         supports_kv_tier_serving: false,
         supports_kv_tier_spark: false,
+        requires_host_mark_budget: false,
     };
 
     /// Family declaring Spark `remote-arena/kv` prefix tier support (V4.1: active KV tiering off).
@@ -127,6 +131,7 @@ impl FamilyPrefixCapabilities {
         supports_spark_kv_vault: true,
         supports_kv_tier_serving: false,
         supports_kv_tier_spark: false,
+        requires_host_mark_budget: true,
     };
 
     /// Family wiring `#1521` exclusive KV tiering over Host DDR5 (`KV_TIER=host-ddr5`/`ddr5`).
@@ -134,6 +139,7 @@ impl FamilyPrefixCapabilities {
         supports_spark_kv_vault: false,
         supports_kv_tier_serving: true,
         supports_kv_tier_spark: false,
+        requires_host_mark_budget: false,
     };
 
     /// Family wiring `#1521` exclusive KV tiering over Spark `#1519` vaults (`KV_TIER=spark` /
@@ -143,6 +149,16 @@ impl FamilyPrefixCapabilities {
         supports_spark_kv_vault: false,
         supports_kv_tier_serving: true,
         supports_kv_tier_spark: true,
+        requires_host_mark_budget: false,
+    };
+
+    /// Mark-bearing family wiring `#1521` exclusive KV tiering over Spark `#1519` vaults and
+    /// Host DDR5 with vaulted positional marks bounded strictly within `HOST_CACHE_BYTES`.
+    pub const KV_TIER_SPARK_WITH_MARKS: Self = Self {
+        supports_spark_kv_vault: false,
+        supports_kv_tier_serving: true,
+        supports_kv_tier_spark: true,
+        requires_host_mark_budget: true,
     };
 
     /// Declarative capability lookup derived from the exhaustive 23-family
@@ -156,6 +172,7 @@ impl FamilyPrefixCapabilities {
             supports_spark_kv_vault: desc.supports_spark_kv_vault,
             supports_kv_tier_serving: desc.supports_kv_tier_host_ddr5 || desc.supports_kv_tier_spark,
             supports_kv_tier_spark: desc.supports_kv_tier_spark,
+            requires_host_mark_budget: desc.requires_host_mark_budget,
         }
     }
 }
@@ -440,6 +457,14 @@ impl PrefixArgs {
                      KV vault support ({context} does not declare supports_kv_tier_serving + \
                      supports_kv_tier_spark; use --kv-tier off{family_hint})"
                 );
+                if capabilities.requires_host_mark_budget {
+                    anyhow::ensure!(
+                        self.host_cache_bytes.enabled(),
+                        "KV_TIER=spark (--kv-tier spark) on mark-bearing {context} requires a \
+                         positive HOST_CACHE_BYTES allowance to retain vaulted positional marks \
+                         (got --host-cache-bytes 0; pass --host-cache-bytes auto or a byte size; #1521)"
+                    );
+                }
                 Ok(())
             }
             crate::shared::kv_paging::KvTierMode::SparkDdr5 => {
@@ -580,6 +605,7 @@ impl PrefixArgs {
                 supports_spark_kv_vault: allow_spark,
                 supports_kv_tier_serving: false,
                 supports_kv_tier_spark: false,
+                requires_host_mark_budget: false,
             },
         )
     }
@@ -1131,11 +1157,24 @@ mod tests {
                 "{spark_fam} must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
             );
         }
-        for local_fam in ["glm54", "glm5", "glm5_flash", "ling33", "nemochonk", "qwen4", "unknown"] {
+        for marks_fam in ["glm54", "nemochonk"] {
             assert_eq!(
-                FamilyPrefixCapabilities::for_family(local_fam),
-                FamilyPrefixCapabilities::LOCAL_ONLY,
-                "{local_fam}"
+                FamilyPrefixCapabilities::for_family(marks_fam),
+                FamilyPrefixCapabilities::KV_TIER_SPARK_WITH_MARKS,
+                "{marks_fam}"
+            );
+            assert!(
+                !FamilyPrefixCapabilities::for_family(marks_fam).supports_spark_kv_vault,
+                "{marks_fam} must keep HOST_CACHE_PLACEMENT=spark V4.1-only"
+            );
+        }
+        for local_fam in ["glm5", "glm5_flash", "ling33", "qwen4", "unknown"] {
+            let caps = FamilyPrefixCapabilities::for_family(local_fam);
+            assert!(
+                !caps.supports_spark_kv_vault
+                    && !caps.supports_kv_tier_serving
+                    && !caps.supports_kv_tier_spark,
+                "{local_fam}: {caps:?}"
             );
         }
     }

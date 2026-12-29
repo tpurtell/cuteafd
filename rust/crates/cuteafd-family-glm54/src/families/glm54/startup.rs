@@ -95,7 +95,8 @@ impl Planned {
             host_cache_bytes: args.host_cache_bytes(), prefix_entries: args.prefix.prefix_cache_entries as u64,
             prefix_mark_budget: args.mark_budget()?, prefix_slots: None, replies, decode_graphs: args.decode_graphs,
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
-            resident_weight_limit: Some(budget::resident_weight_limit()) })?;
+            resident_weight_limit: Some(budget::resident_weight_limit()),
+            kv_tier: args.prefix.kv_tier.into_plan_mode() })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
         let swap = admission::ExpertSwapOptions {
             boundary: args.expert_swap_boundary,
@@ -146,7 +147,7 @@ impl Planned {
 
     /// The engine as planned, on `devices`. Loads the dense weights.
     pub fn engine<'a>(&self, programs: &'a cuteafd_ffi::programs::Programs<'a>, devices: &[Device<'a>]) -> Result<Engine<'a>> {
-        Engine::open(programs, devices, &self.launch, self.pages()?, self.taps())
+        Engine::open_with_dmabuf(programs, devices, &self.launch, self.pages()?, self.taps(), self.inputs.dmabuf_kv)
     }
 
     /// The counters of the routes, if the plan has room for them. Card 0 routes for both.
@@ -369,6 +370,28 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     if let Some(dump) = selections { engine.attach_selection_dump(dump)?; }
     let window = engine.window_pool(sizes.slots)?;
     let mut backend = Backend::new(engine, host, window, images, sizes, Memory { plan: solved.clone(), devices: ids.clone() }, args.prefill_packing);
+    if args.prefix.kv_tier.into_mode().uses_spark() {
+        let components = planned.inputs.spark_kv_components()?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            solved,
+            args.peers.len(),
+            cuteafd_loader_glm54::families::glm54::window::PAGE_ROWS as u16,
+            &components,
+            None,
+        )?;
+        backend = backend.with_spark_kv_tier(
+            crate::shared::prefix::SparkKvTierSpec {
+                library: Arc::clone(&library),
+                peers: args.peers.clone(),
+                per_rank_arena_bytes: usize::try_from(spark_kv_plan.per_rank_arena_bytes)?,
+                gpu_ids: ids.clone(),
+                shared_ctx: None,
+                timeout: std::time::Duration::from_secs(30),
+            },
+            format!("{}xRTX+{}xSpark", ids.len(), args.peers.len()),
+            planned.inputs.host_prefix.quota_bytes,
+        );
+    }
     if args.decode_graphs {
         backend.record_graphs(&planned.inputs.graph_reserve, Some((planned.launch.bank.sparks, planned.admitted.placement.onboard_layers)))?;
     }

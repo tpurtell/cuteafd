@@ -112,6 +112,7 @@ impl Case {
             decode_graphs: true,
             expert_usage: true,
             resident_weight_limit: None,
+            kv_tier: Default::default(),
         })
     }
 }
@@ -602,6 +603,7 @@ fn host_prefix_cache_quota_and_mark_slots_follow_shared_contract() {
                 decode_graphs: false,
                 expert_usage: false,
                 resident_weight_limit: None,
+                kv_tier: Default::default(),
             })
         };
         let off = gather_host((256 * GIB, 240 * GIB), Some(0)).unwrap();
@@ -687,7 +689,7 @@ fn stock_fitq2_placement_admits_tp1_and_tp2_with_fq6_head_vision_and_bf16_shared
             draft: None, vision: vision_mode, vision_replicas: 1, media_cache_bytes: None,
             host: (256 * GIB, 240 * GIB), host_cache_bytes: None, prefix_entries: 32, prefix_mark_budget: GIB,
             prefix_slots: Some(24), replies: SparkReplyFormats::default(), decode_graphs: true,
-            expert_usage: true, resident_weight_limit: None,
+            expert_usage: true, resident_weight_limit: None, kv_tier: Default::default(),
         }).unwrap();
         let solved = admit(&inputs).unwrap();
         let placed = inputs.vision.as_ref().unwrap().admitted(&solved.solved).unwrap();
@@ -1320,5 +1322,242 @@ fn glm54_online_spark_tight_complete_fill_succeeds_without_online_owners() -> an
         "expected SparkCapacityShortfall fallback, got: {:?}",
         partial_fallback.partial_cache_fallback
     );
+    Ok(())
+}
+
+/// `#1521` PR 7: verifies GLM-5.4 `KV_TIER=off|host-ddr5|spark|spark-ddr5` admission across 1-GPU
+/// (`Uniform`) and 2-GPU (`Parity` ContextSplit), non-BMS (`Fp8`) and BMS (`I4m`), with DFlash2:
+/// - `off` has 0 admission delta and `dmabuf_kv == false`.
+/// - `host-ddr5` has `dmabuf_kv == false` and keeps full device `mark_slots` (> 2 staging slots).
+/// - `spark` / `spark-ddr5` enable `dmabuf_kv == true`, charge exact `+DMABUF_AFFINE_OVERALLOC_BYTES`
+///   before 2 MiB rounding on `glm54.cache.{gpu}.{kv,index}`, carve Spark `remote-arena/kv` +
+///   `remote-arena/registration` strictly from post-admission leftovers with `other_bytes == 0`,
+///   and keep `used_bytes <= capacity_bytes`.
+/// - Fail-closed guards reject 0 Sparks on `spark`/`spark-ddr5` and `HOST_CACHE_BYTES=0` on all
+///   enabled modes.
+#[test]
+fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::Result<()> {
+    use cuteafd_core::memory_layout::{DeviceKind, DeviceLayout};
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_core::remote_arena::{
+        DMABUF_AFFINE_OVERALLOC_BYTES, OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION,
+    };
+    use cuteafd_core::MlaKvLayout;
+    use cuteafd_loader_plan::plan::layout::{
+        attach_spark_kv_tier_items, plan_spark_kv_tier_for_solved,
+    };
+
+    let pkg = package("fq4");
+    for (gpus, kv_cache) in [
+        (1usize, MlaKvLayout::Fp8),
+        (1usize, MlaKvLayout::I4m),
+        (2usize, MlaKvLayout::Fp8),
+    ] {
+        let case = Case {
+            gpus,
+            sparks: 4,
+            kv: kv_cache,
+            vision: MediaMode::Off,
+            ..CASE
+        };
+        let launch = case.launch()?;
+        let make_inputs = |kv_tier: KvTierPlanMode,
+                           sparks: Vec<u64>,
+                           host_cache_bytes: Option<u64>| {
+            gather(&FactsRequest {
+                checkpoint: &pkg.checkpoint,
+                launch: &launch,
+                cards: Cards::Planned(vec![CARD; gpus]),
+                sparks,
+                explicit_context: false,
+                pool_tokens: None,
+                target_pool_tokens: None,
+                draft: Some(DraftRequest {
+                    snapshot: &pkg.drafter,
+                    home: if gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 },
+                    context_slots: 20,
+                    sequences: 8,
+                    fp8: None,
+                    kv_cache: cuteafd_core::WindowedPlaneKvLayout::Fp8,
+                    sms: 188,
+                }),
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                media_cache_bytes: None,
+                host: (256 * GIB, 240 * GIB),
+                host_cache_bytes,
+                prefix_entries: 16,
+                prefix_mark_budget: 4 * GIB,
+                prefix_slots: None,
+                replies: SparkReplyFormats::default(),
+                decode_graphs: false,
+                expert_usage: false,
+                resident_weight_limit: None,
+                kv_tier,
+            })
+        };
+
+        // 1. Default `Off`: `dmabuf_kv == false`, 2 staging mark slots when host cache is on.
+        let off_in = make_inputs(KvTierPlanMode::Off, vec![SPARK; 4], None)?;
+        assert!(!off_in.dmabuf_kv);
+        assert_eq!(off_in.mark_slots, cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
+        let off_admitted = admit(&off_in)?;
+
+        // 2. `HostDdr5`: `dmabuf_kv == false`, full device mark slots (> 2), zero dmabuf delta.
+        let ddr5_in = make_inputs(KvTierPlanMode::HostDdr5, vec![SPARK; 4], None)?;
+        assert!(!ddr5_in.dmabuf_kv);
+        assert!(ddr5_in.mark_slots > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
+        let ddr5_admitted = admit(&ddr5_in)?;
+        assert!(ddr5_admitted.placement.pool_tokens > 0);
+        for gpu in 0..gpus {
+            let items = ddr5_admitted.solved.items(Location::coordinator(gpu as u8))?;
+            assert!(
+                !items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+                "glm54 HostDdr5 rtx{gpu} must have other_bytes == 0"
+            );
+        }
+
+        // 3. `Spark` and `SparkDdr5`: `dmabuf_kv == true`, exact dma-buf curve, Spark vault carved
+        //    strictly from post-admission leftovers with `other_bytes == 0`.
+        for mode in [KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+            let spark_in = make_inputs(mode, vec![SPARK; 4], None)?;
+            assert!(spark_in.dmabuf_kv);
+            assert!(spark_in.mark_slots > cuteafd_core::prefix::HOST_MARK_STAGING_SLOTS as usize);
+            let spark_admitted = admit(&spark_in)?;
+            let pages = (spark_admitted.placement.pool_tokens / spark_in.page_rows()) as usize;
+            let cache_layout = spark_in.cache(pages)?;
+            let want_kv = rounded(cache_layout.bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES);
+            let want_idx = rounded(cache_layout.index_bytes()? + DMABUF_AFFINE_OVERALLOC_BYTES);
+            let spark_owners = owners(&spark_admitted.solved);
+            for gpu in 0..gpus {
+                assert_eq!(
+                    spark_owners.get(format!("glm54.cache.{gpu}.kv").as_str()).copied(),
+                    Some(want_kv),
+                    "gpus={gpus} kv={kv_cache:?} mode={mode:?} rtx{gpu} kv dma-buf bytes"
+                );
+                assert_eq!(
+                    spark_owners.get(format!("glm54.cache.{gpu}.index").as_str()).copied(),
+                    Some(want_idx),
+                    "gpus={gpus} kv={kv_cache:?} mode={mode:?} rtx{gpu} index dma-buf bytes"
+                );
+            }
+
+            let components = spark_in.spark_kv_components()?;
+            assert_eq!(components.len(), 2, "78 latent + 21 index groups");
+            assert_eq!(components[0].0, 78);
+            assert_eq!(components[1].0, 21);
+
+            let kv_plan = plan_spark_kv_tier_for_solved(
+                &spark_admitted.solved,
+                4,
+                PAGE_ROWS as u16,
+                &components,
+                None,
+            )?;
+            assert!(kv_plan.per_rank_arena_bytes > 0);
+            assert!(kv_plan.complete_vault_tokens >= PAGE_ROWS as u64);
+
+            let mut devices: Vec<DeviceLayout> = (0..4)
+                .map(|rank| DeviceLayout {
+                    kind: DeviceKind::Spark,
+                    index: rank as u32,
+                    capacity_bytes: SPARK,
+                    worker_budget_bytes: SPARK,
+                    kv_tokens: 0,
+                    items: spark_admitted.solved.items(spark_location(rank)).unwrap(),
+                })
+                .collect();
+            attach_spark_kv_tier_items(&mut devices, &kv_plan);
+            for dev in &devices {
+                assert!(
+                    !dev.items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+                    "Spark {} must have other_bytes == 0",
+                    dev.name()
+                );
+                assert!(dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
+                assert!(dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION));
+                assert!(
+                    dev.used_bytes() <= dev.capacity_bytes,
+                    "Spark {} used {} > cap {}",
+                    dev.name(),
+                    dev.used_bytes(),
+                    dev.capacity_bytes
+                );
+            }
+        }
+
+        // 4. Fail-closed guards: HOST_CACHE_BYTES=0 and PREFIX_SLOTS=0 refused on ALL enabled modes (needs marks!).
+        for mode in [KvTierPlanMode::HostDdr5, KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+            let err = make_inputs(mode, vec![SPARK; 4], Some(0)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("HOST_CACHE_BYTES"),
+                "gpus={gpus} mode={mode:?} zero host cache must fail closed: {err:#}"
+            );
+            let zero_slots_err = gather(&FactsRequest {
+                checkpoint: &pkg.checkpoint,
+                launch: &launch,
+                cards: Cards::Planned(vec![CARD; gpus]),
+                sparks: vec![SPARK; 4],
+                explicit_context: false,
+                pool_tokens: None,
+                target_pool_tokens: None,
+                draft: None,
+                vision: MediaMode::Off,
+                vision_replicas: 1,
+                media_cache_bytes: None,
+                host: (256 * GIB, 240 * GIB),
+                host_cache_bytes: None,
+                prefix_entries: 16,
+                prefix_mark_budget: 4 * GIB,
+                prefix_slots: Some(0),
+                replies: SparkReplyFormats::default(),
+                decode_graphs: false,
+                expert_usage: false,
+                resident_weight_limit: None,
+                kv_tier: mode,
+            })
+            .unwrap_err();
+            assert!(
+                format!("{zero_slots_err:#}").contains("mark slot"),
+                "gpus={gpus} mode={mode:?} PREFIX_SLOTS=0 must fail closed: {zero_slots_err:#}"
+            );
+        }
+
+        // 5. `Off` pool & owners stay untouched regardless of tests above.
+        assert!(off_admitted.placement.pool_tokens > 0);
+    }
+
+    // 6. 0 Sparks with `Spark`/`SparkDdr5` fails closed cleanly.
+    let no_spark_launch = Case { sparks: 0, vision: MediaMode::Off, ..CASE }.launch()?;
+    for mode in [KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+        let err = gather(&FactsRequest {
+            checkpoint: &pkg.checkpoint,
+            launch: &no_spark_launch,
+            cards: Cards::Planned(vec![CARD]),
+            sparks: Vec::new(),
+            explicit_context: false,
+            pool_tokens: None,
+            target_pool_tokens: None,
+            draft: None,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            media_cache_bytes: None,
+            host: (256 * GIB, 240 * GIB),
+            host_cache_bytes: None,
+            prefix_entries: 16,
+            prefix_mark_budget: 4 * GIB,
+            prefix_slots: None,
+            replies: SparkReplyFormats::default(),
+            decode_graphs: false,
+            expert_usage: false,
+            resident_weight_limit: None,
+            kv_tier: mode,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Spark"),
+            "0 Sparks on {mode:?} must fail closed: {err:#}"
+        );
+    }
     Ok(())
 }

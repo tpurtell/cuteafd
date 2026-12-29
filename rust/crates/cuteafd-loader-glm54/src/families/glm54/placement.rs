@@ -31,6 +31,52 @@ use cuteafd_loader_plan::{placement::{draft::remote_dflash_bridge_owners, still_
 /// GLM-5.4 decodes on one lane.
 pub const LANES: u64 = 1;
 
+/// Exact Spark `#1519` KV-tiering component bank groups (`(banks_in_group, KvBankPage)`) for a
+/// GLM-5.4 [`CacheLayout`], matching `PrefixFamilyPageMapper::from_family_with_devices` 1:1 on both
+/// 1-GPU (`Uniform`) and 2-GPU (`Parity` ContextSplit) layouts (`78` latent history banks + `21`
+/// indexer banks), both non-BMS and BMS (`I4m`, `I4mRopeI8`).
+pub fn spark_kv_components_for_layout(
+    layout: &CacheLayout,
+) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
+    let rows = PAGE_ROWS as u64;
+    anyhow::ensure!(
+        layout.page_bytes > 0 && layout.page_bytes % PAGE_ROWS == 0,
+        "invalid GLM-5.4 KV bank page bytes ({}) for {PAGE_ROWS} rows",
+        layout.page_bytes
+    );
+    anyhow::ensure!(
+        layout.index_page_bytes > 0 && layout.index_page_bytes % PAGE_ROWS == 0,
+        "invalid GLM-5.4 indexer bank page bytes ({}) for {PAGE_ROWS} rows",
+        layout.index_page_bytes
+    );
+    let kv_page = cuteafd_core::remote_arena::KvBankPage {
+        page_bytes: layout.page_bytes as u64,
+        records_per_page: rows,
+        record_bytes: (layout.page_bytes / PAGE_ROWS) as u64,
+        format_version: 1,
+        bms: None,
+    };
+    let idx_page = cuteafd_core::remote_arena::KvBankPage {
+        page_bytes: layout.index_page_bytes as u64,
+        records_per_page: rows,
+        record_bytes: (layout.index_page_bytes / PAGE_ROWS) as u64,
+        format_version: 1,
+        bms: None,
+    };
+    let kv_banks = u32::try_from(layout.banks)?;
+    let idx_banks = u32::try_from(layout.index_banks)?;
+    if kv_page == idx_page {
+        Ok(vec![(
+            kv_banks
+                .checked_add(idx_banks)
+                .context("GLM-5.4 bank count overflow")?,
+            kv_page,
+        )])
+    } else {
+        Ok(vec![(kv_banks, kv_page), (idx_banks, idx_page)])
+    }
+}
+
 /// The drafter and what loading it takes.
 #[derive(Debug, Clone)]
 pub struct Draft {
@@ -192,6 +238,9 @@ pub struct Glm54Inputs {
     pub static_expert_cache: Option<cuteafd_loader_placement::placement::expert_cache::StaticExpertCacheCharge>,
     /// Opt-in `#1567` unified partial/online expert cache contract (`None` by default when `EXPERT_SWAP_BOUNDARY=off`).
     pub partial_expert_cache: Option<PartialCacheContract>,
+    /// True when `KV_TIER=spark|spark-ddr5` requires 4 KiB dma-buf exportable KV/index allocations
+    /// (`DMABUF_AFFINE_OVERALLOC_BYTES` per KV/index backing, `other_bytes == 0`; `false` when `off|host-ddr5`).
+    pub dmabuf_kv: bool,
 }
 
 /// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
@@ -302,6 +351,13 @@ impl Glm54Inputs {
     /// The cache of each card for a pool of `pages`.
     pub fn cache(&self, pages: usize) -> anyhow::Result<CacheLayout> {
         CacheLayout::new(&self.cfg, self.gpus(), pages, self.shape.sequences, self.shape.most_rows())
+    }
+
+    /// Exact Spark `#1519` KV-tiering component bank groups (`(banks_in_group, KvBankPage)`)
+    /// matching `PrefixFamilyPageMapper::from_family_with_devices` 1:1 on both 1-GPU (`Uniform`)
+    /// and 2-GPU (`Parity` ContextSplit) layouts (`78` latent history banks + `21` indexer banks).
+    pub fn spark_kv_components(&self) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
+        spark_kv_components_for_layout(&self.cache(1)?)
     }
 
     fn hop_spec(&self) -> HopSpec {
@@ -515,12 +571,17 @@ impl Glm54Inputs {
     fn pool_owners(&self, gpu: usize, maximum: u64) -> Result<Vec<Component>, Refusal> {
         let one = self.cache(1).map_err(refusal)?;
         let bytes = |bytes: anyhow::Result<usize>| bytes.map(|bytes| bytes as u64).map_err(refusal);
+        let dmabuf_pad = if self.dmabuf_kv {
+            cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64
+        } else {
+            0
+        };
         Ok([("kv", bytes(one.bytes())?, one.page_stride(), "latent records: 78 histories and 28 windows"),
             ("index", bytes(one.index_bytes())?, one.index_page_stride(), "indexer keys: 21 histories")]
             .into_iter().map(|(name, first, page, group)| Component::allocation(
-                Allocation::buffer(format!("glm54.cache.{gpu}.{name}"), Location::coordinator(gpu as u8), first, Lifetime::TARGET,
+                Allocation::buffer(format!("glm54.cache.{gpu}.{name}"), Location::coordinator(gpu as u8), first + dmabuf_pad, Lifetime::TARGET,
                     Category::Kv, group),
-                ByteCurve::linear_rounded(first, page as u64, maximum, SM120_ALLOCATION_GRANULARITY_BYTES), false, maximum))
+                ByteCurve::linear_rounded(first + dmabuf_pad, page as u64, maximum, SM120_ALLOCATION_GRANULARITY_BYTES), false, maximum))
             .collect())
     }
 

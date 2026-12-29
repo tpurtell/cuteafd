@@ -441,7 +441,7 @@ impl cuteafd_engine::prefix::PrefixFamily for MiniPrefix<'_> {
             layout.mark_bytes > 0,
             layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "inkling2_mini carries positional SWA-1024 and short-conv marks (and optional pooled draft pages / draft marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("inkling2_mini"),
         )
     }
 

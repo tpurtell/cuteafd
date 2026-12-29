@@ -148,7 +148,7 @@ impl<T> PrefixFamily<Frontier> for Step5Prefix<'_, '_, T> {
             self.layout.mark_bytes > 0,
             self.layout.page_owners == PageOwners::Parity,
             self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
-            "step5 carries positional SWA window marks and Frontier metadata (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("step5"),
         )
     }
     fn record_format(&self) -> cuteafd_core::PrefixIdentity { self.identity }

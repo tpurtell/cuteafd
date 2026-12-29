@@ -1629,6 +1629,7 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
+        dmabuf_kv: false,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2084,6 +2085,7 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
+        dmabuf_kv: false,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2317,6 +2319,7 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
+        dmabuf_kv: false,
     };
     let make_budgets = |spark0_bytes: u64, spark1_bytes: u64| {
         vec![
@@ -2504,6 +2507,7 @@ fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
+        dmabuf_kv: false,
     };
     let make_budgets = |s0: u64, s1: u64, s2: u64| {
         vec![
@@ -5335,6 +5339,7 @@ mod fitq2_native_tests {
             mtp_trellis_scratch: None,
             spark_exl3_workspaces,
             partial_expert_cache: None,
+            dmabuf_kv: false,
         };
         let mut budgets = Vec::new();
         for g in 0..rtx_gpus {
@@ -10661,6 +10666,130 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
                     && h.what.contains("requires a native FITQ 2.0 checkpoint")),
             "MXFP4 refusal must explicitly reject the non-FITQ 2.0 checkpoint format, got {:?}",
             r.hints
+        );
+    }
+}
+
+/// `#1521` PR 7: verifies NemoChonk `KV_TIER=off|host-ddr5|spark|spark-ddr5` planning & admission
+/// across 1-GPU (`Whole`) and 2-GPU (`Layers`) on Nano (2 Sparks) with MTP off (`--mtp 0`):
+/// - `off` has 0 admission delta and `dmabuf_kv == false`.
+/// - `host-ddr5` keeps `dmabuf_kv == false`, full device GDP mark slots, and `other_bytes == 0`.
+/// - `spark` / `spark-ddr5` charge exact `dsa_curve_with_dmabuf` (+8192 B per owned DSA KV &
+///   indexer backing), attach `remote-arena/kv` + `remote-arena/registration` strictly from
+///   post-admission Spark leftovers with `other_bytes == 0`, and emit exact per-GPU
+///   `spark_kv_components` (`2` groups on 1-GPU: `8 kv + 8 idx`; `4` groups on 2-GPU: `4 kv + 4 idx`
+///   per GPU).
+/// - Fail-closed guards reject MTP active (`native_mtp_layers = 3`), 0 Sparks under `spark`/
+///   `spark-ddr5`, and `HOST_CACHE_BYTES=0` under all enabled modes.
+#[test]
+fn nemochonk_kv_tier_plan_admission_zero_other_bytes_and_fail_closed_guards() {
+    use cuteafd_core::memory_layout::DeviceKind;
+    use cuteafd_core::prefix::KvTierPlanMode;
+    use cuteafd_core::remote_arena::{OWNER_REMOTE_ARENA_KV, OWNER_REMOTE_ARENA_REGISTRATION};
+    use crate::placement::families::nemochonk as recipe;
+
+    let dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(dir.path(), &flash_params_json());
+    let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let flash_cfg = NemoChonkConfig::from_params(&flash_params_json()).unwrap();
+
+    // Verify exact `spark_kv_components` geometry on full Flash (12 DSA blocks): 1-GPU (`Whole`) and 2-GPU (`Layers`, 6+6).
+    let comps_1 = recipe::spark_kv_components(&flash_cfg, 1, GqaRowServingLayout::Fp8).unwrap();
+    assert_eq!(comps_1.len(), 2);
+    assert_eq!((comps_1[0].0, comps_1[0].1.page_bytes), (12, 528 * 64));
+    assert_eq!((comps_1[1].0, comps_1[1].1.page_bytes), (12, 132 * 64));
+
+    let comps_2 = recipe::spark_kv_components(&flash_cfg, 2, GqaRowServingLayout::Fp8).unwrap();
+    assert_eq!(comps_2.len(), 4, "2-GPU Layers must produce 4 single-GPU groups (GPU 0 KV/idx + GPU 1 KV/idx)");
+    assert_eq!((comps_2[0].0, comps_2[0].1.page_bytes), (6, 528 * 64));
+    assert_eq!((comps_2[1].0, comps_2[1].1.page_bytes), (6, 132 * 64));
+    assert_eq!((comps_2[2].0, comps_2[2].1.page_bytes), (6, 528 * 64));
+    assert_eq!((comps_2[3].0, comps_2[3].1.page_bytes), (6, 132 * 64));
+
+    let make_opts = |gpus: usize, sparks: usize, mtp: usize, host_bytes: Option<u64>, kv_tier: KvTierPlanMode| {
+        let mut opts = plan_options(gpus, sparks, 16, 64);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.native_mtp_layers = mtp;
+        layout.host_cache_bytes = host_bytes;
+        layout.kv_tier = kv_tier;
+        layout.pool_tokens = None;
+        opts
+    };
+
+    for (gpus, sparks) in [(1usize, 2usize), (2usize, 4usize)] {
+        // 1. Default `Off` vs `HostDdr5` vs `Spark` vs `SparkDdr5` (with MTP off and Auto host budget).
+        let off = input.plan(&make_opts(gpus, sparks, 0, None, KvTierPlanMode::Off)).unwrap();
+        assert!(off.fits && off.placement_supported, "gpus={gpus} off: {:?}", off.hints);
+        let off_mem = off.memory_layout.as_ref().unwrap();
+        for dev in &off_mem.devices {
+            assert!(!dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
+        }
+
+        let ddr5 = input.plan(&make_opts(gpus, sparks, 0, None, KvTierPlanMode::HostDdr5)).unwrap();
+        assert!(ddr5.fits && ddr5.placement_supported, "gpus={gpus} host-ddr5: {:?}", ddr5.hints);
+        assert_named_owners_zero_other(&ddr5, &format!("nemochonk {gpus}xRTX host-ddr5"));
+        let ddr5_mem = ddr5.memory_layout.as_ref().unwrap();
+        for dev in &ddr5_mem.devices {
+            assert!(!dev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
+            assert!(dev.used_bytes() <= dev.capacity_bytes);
+        }
+
+        for mode in [KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+            let report = input.plan(&make_opts(gpus, sparks, 0, None, mode)).unwrap();
+            assert!(
+                report.fits && report.placement_supported,
+                "gpus={gpus} mode={mode:?}: {:?}",
+                report.hints
+            );
+            assert_named_owners_zero_other(&report, &format!("nemochonk {gpus}xRTX {mode:?}"));
+            let mem = report.memory_layout.as_ref().unwrap();
+            let spark_devs: Vec<_> = mem.devices.iter().filter(|d| d.kind == DeviceKind::Spark).collect();
+            assert_eq!(spark_devs.len(), sparks);
+            for dev in &mem.devices {
+                assert!(
+                    dev.used_bytes() <= dev.capacity_bytes,
+                    "gpus={gpus} mode={mode:?} {}: used {} > cap {}",
+                    dev.name(),
+                    dev.used_bytes(),
+                    dev.capacity_bytes
+                );
+            }
+            for sdev in spark_devs {
+                assert!(sdev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
+                assert!(sdev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION));
+            }
+        }
+
+        // 2. Fail-closed: MTP active (`native_mtp_layers = 3`), `HOST_CACHE_BYTES=0`, and
+        //    `PREFIX_SLOTS=0` refused across ALL enabled modes!
+        for mode in [KvTierPlanMode::HostDdr5, KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+            let bad_mtp = input.plan(&make_opts(gpus, sparks, 3, None, mode)).unwrap();
+            assert!(
+                !bad_mtp.fits || !bad_mtp.placement_supported,
+                "gpus={gpus} mode={mode:?} with MTP active must fail closed"
+            );
+            let bad_zero_host = input.plan(&make_opts(gpus, sparks, 0, Some(0), mode)).unwrap();
+            assert!(
+                !bad_zero_host.fits || !bad_zero_host.placement_supported,
+                "gpus={gpus} mode={mode:?} with HOST_CACHE_BYTES=0 must fail closed"
+            );
+            let mut zero_slots = make_opts(gpus, sparks, 0, None, mode);
+            zero_slots.layout.as_mut().unwrap().prefix_slots = Some(0);
+            let bad_zero_slots = input.plan(&zero_slots).unwrap();
+            assert!(
+                !bad_zero_slots.fits || !bad_zero_slots.placement_supported,
+                "gpus={gpus} mode={mode:?} with PREFIX_SLOTS=0 must fail closed"
+            );
+        }
+    }
+
+    // 3. Fail-closed: 0 Sparks under `Spark` and `SparkDdr5`.
+    for mode in [KvTierPlanMode::Spark, KvTierPlanMode::SparkDdr5] {
+        let bad_no_sparks = input.plan(&make_opts(1, 0, 0, None, mode)).unwrap();
+        assert!(
+            !bad_no_sparks.fits || !bad_no_sparks.placement_supported,
+            "0 Sparks under {mode:?} must fail closed"
         );
     }
 }

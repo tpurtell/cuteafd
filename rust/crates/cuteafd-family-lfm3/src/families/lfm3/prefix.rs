@@ -222,7 +222,7 @@ impl PrefixFamily for Prefix<'_> {
             layout.mark_bytes > 0,
             layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "lfm3 carries positional short-conv recurrent marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+            cuteafd_engine::prefix::family_kv_tier_summary_reason("lfm3"),
         )
     }
     fn pages<'p>(&self, p: &'p Placement) -> &'p [u32] {
