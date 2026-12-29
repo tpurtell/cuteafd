@@ -6,10 +6,10 @@ use cuteafd_loader_glm5_flash::{
 };
 use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
 use cuteafd_loader_placement::{
-    placement::{Baseline, inventory, planner::Location},
+    placement::{Baseline, OnboardSetting, inventory, planner::Location},
     plan::{checkpoint::CoreView, fitq_prefill::Policy},
 };
-use cuteafd_loader_plan::plan::{MediaMode, layout::LayoutOptions};
+use cuteafd_loader_plan::plan::{ExpertPlacement, MediaMode, PlanOptions, layout::LayoutOptions};
 use serde_json::json;
 use std::path::Path;
 
