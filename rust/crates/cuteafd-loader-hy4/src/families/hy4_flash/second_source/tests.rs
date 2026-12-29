@@ -427,7 +427,7 @@ fn compared_rows_are_read_across_the_parts() {
 
 /// Real rows: a Hy4-flash package takes Hy4-flash's FP8 tables, and Hy4.1-flash's own rows do not fit them.
 #[test]
-#[ignore = "reads downloaded checkpoints under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "manual archive check, install retired Hy4-flash checkpoints (EXL3-K4-MC, FITQ2-4bpw, tencent/Hy4-flash) under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn real_tables_fit_their_own_model_only() {
     let hub = Path::new(&std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap()).join("hub");
     let snapshot = |model: &str| std::fs::read_dir(hub.join(model).join("snapshots")).unwrap().next().unwrap().unwrap().path();

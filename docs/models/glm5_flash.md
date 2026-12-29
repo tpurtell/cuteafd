@@ -104,7 +104,7 @@ cards and leaves the Sparks idle, because the KV pool there is already above 2,0
 Sparks help when that pool is too small, for many long contexts: set `RTX_EXPERT_LAYERS` to fewer layers.
 With `RTX_EXPERT_LAYERS=0` the cards run no expert, so a named `EXL3_DECODE=int8` needs only the Sparks' expert programs beside the core's.
 One RTX needs Sparks, because the experts alone take 150 GB; `auto` then puts as many layers on the card as fit.
-Plans for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests, the DFlash2 drafter and the vision tower:
+Historical plans for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` (retired from local storage, #1621; engine FITQ 2.0 support remains) with 16 requests, the DFlash2 drafter and the vision tower:
 
 | Layout | Expert layers on the cards | Memory per Spark | KV pool, tokens | Prefill waves | Started on hardware |
 | --- | --- | --- | --- | --- | --- |
@@ -150,7 +150,7 @@ with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). 
 runtime, `EXL3_DECODE=auto` decodes the dense core and the experts in INT8. If the build has none of a part's INT8
 programs, or they lack one of the experts' codes, that part runs at 16 bits and the log says why. A build with only
 some of a part's programs is refused. `exact` keeps 16-bit decode, and `core:exact,rtx:int8` keeps it for the core.
-Measured on two RTX PRO 6000 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter):
+Measured on two RTX PRO 6000 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, retired from local storage #1621, no drafter):
 
 | INT8 against 16 bits | Generated positions | KL | First choice | Decode step |
 | --- | --- | --- | --- | --- |

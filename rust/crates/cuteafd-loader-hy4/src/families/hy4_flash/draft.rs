@@ -693,7 +693,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs both vendor checkpoints under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+    #[ignore = "manual archive check, install retired tencent/Hy4-flash@d88c9dfd alongside tencent/Hy4.1-flash under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
     fn both_real_checkpoints_have_the_drafter_we_read() {
         use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
         let hub = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap()).join("hub");

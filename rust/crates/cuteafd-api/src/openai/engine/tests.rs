@@ -1877,7 +1877,7 @@ async fn unrequested_thinking_comes_back_with_the_next_request(stream: bool) {
 async fn the_next_prompt_repeats_the_tokens_hy4_wrote() {
     let hub = std::path::PathBuf::from(std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")
         .expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME is required")).join("hub");
-    let snapshot = hub.join("models--tencent--Hy4-flash/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959");
+    let snapshot = hub.join("models--tencent--Hy4.1-flash/snapshots/0db369642c550cab91645d0c4a6bc1739da2ac0c");
     let profile = structured_profiles().into_iter().find(|profile| profile.id == "test-hy4").unwrap();
     let (app, worker) = serve(profile, Some(snapshot.clone()), vec![], false);
     let mut request = json!({"model":"test-hy4","messages":[{"role":"user","content":"Hi"}],"max_tokens":64,

@@ -40,10 +40,6 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
-                 "hy4-flash-exl3-k4-mc-min.config", "hy4-flash-exl3-k4-mc-max.config",
-                 "hy4-flash-exl3-k4-mc-k8-max.config", "hy4-flash-exl3-k4-mc-k6-max.config",
-                 "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
-                 "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
                  *(f"ling33-fitq2-{bits}bpw-{size}.config" for bits in (2, 4) for size in ("min", "max")),
                  "glm54-fitq2-2bpw-min.config",
@@ -552,6 +548,10 @@ DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
     "qwen4-35b-a3b-fitqp-k4-mc-2rtx-4spark.config",
     "kimi-k31-exlr8-k1p5-max.config",
     "kimi-k31-mc-exlr8-k1p5-min.config", "kimi-k31-mc-exlr8-k1p5-max.config",
+    "hy4-flash-exl3-k4-mc-min.config", "hy4-flash-exl3-k4-mc-max.config",
+    "hy4-flash-exl3-k4-mc-k8-max.config", "hy4-flash-exl3-k4-mc-k6-max.config",
+    "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
+    "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
 }
 
 
@@ -729,9 +729,10 @@ def test_v6_smoke_matrix_retires_the_5090_column() -> None:
         cards.add(identity)
     # The GLM 5.3 EXLR8 1x and GLM Flash EXLR8 2x cards (#637), the four V4.1
     # 1017 / StridedPLE cards (Decision #306), the two Mistral Large 4 cards
-    # (#1370), and the two GLM Flash MCG K4 cards (#1618) left with their deleted checkpoints.
-    assert len(names) == len(smoke["entries"]) == 27
-    # The approved v6 families and their columns (V4.1 moved to 1214 post-v7).
+    # (#1370), the two GLM Flash MCG K4 cards (#1618), and the two Hy4-flash EXL3
+    # cards (#1621) left with their deleted checkpoints.
+    assert len(names) == len(smoke["entries"]) == 25
+    # The approved v6 families and their columns (V4.1 moved to 1214 post-v7; Hy4-flash EXL3 retired #1621).
     assert {(family, column) for family, _, column in cards} >= {
         ("kimi_k3", "1rtx"), ("kimi_k3", "2rtx"),
         ("glm5_flash", "1rtx"), ("glm5_flash", "2rtx"),
@@ -741,7 +742,6 @@ def test_v6_smoke_matrix_retires_the_5090_column() -> None:
         ("step5", "1rtx"), ("step5", "2rtx"),
         ("minimax_m3", "1rtx"), ("minimax_m3", "2rtx"),
         ("inkling2", "1rtx"), ("inkling2", "2rtx"),
-        ("hy4_flash", "1rtx"), ("hy4_flash", "2rtx"),
     }
     assert not names.intersection(entry["name"] for entry in smoke["retired"])
 
@@ -801,9 +801,10 @@ V7_RETIREMENTS = {
 HY4_MC = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC"
 HY4_FULL_MC = "wrldsuksgo2mars/Hy4-EXL3-K4-MC"
 GLMF_MUL1 = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1"
-V7_MC = MC_CHECKPOINTS | {HY4_MC, HY4_FULL_MC, GLMF_MUL1}
-# TJ 2026-11-28: the v7 compact comparison set keeps only these checkpoints (MCG K4 retired in #1618).
-V7_COMPARED = {GLMF_MUL1, HY4_MC, HY4_FULL_MC}
+V7_MC = MC_CHECKPOINTS | {HY4_FULL_MC, GLMF_MUL1}
+# TJ 2026-11-28: the v7 compact comparison set keeps only these checkpoints
+# (GLM Flash MCG K4 retired #1618; Hy4-flash EXL3 retired #1621).
+V7_COMPARED = {GLMF_MUL1, HY4_FULL_MC}
 ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
 ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
@@ -813,7 +814,12 @@ GLMF_FITQP = "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"
 V41_FLASH_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 V41_FLASH_1214_EXL3_MIN = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
 V41_FLASH_1214_EXL3_MAX = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000"
-HY4_FLASH_RETIRED = {p.stem for p in (ROOT / "examples/configs").glob("hy4-flash-exl3-k4-mc-*.config")}
+HY4_FLASH_RETIRED = {
+    "hy4-flash-exl3-k4-mc-min", "hy4-flash-exl3-k4-mc-max",
+    "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-k6-max",
+    "hy4-flash-exl3-k4-mc-fp8-max", "hy4-flash-exl3-k4-mc-1rtx-1spark",
+    "hy4-flash-exl3-k4-mc-1rtx-4spark",
+}
 V9_RETIREMENTS = {
     *HY4_FLASH_RETIRED,
     "kimi-k3-max",
@@ -904,7 +910,7 @@ def test_v7_release_cards_match_live_and_retired_inventory():
              else _effective(e, v6)["MODEL_ID"],
              len(e["gpus"]), len(e["sparks"]))
             for e in v6["entries"] if e["name"] not in V7_RETIREMENTS | {"kimi-k3-max"}}
-    assert cards == kept | {("hy4_flash", HY4_MC, 1, n) for n in (1, 4)} | {
+    assert cards == kept | {
         ("inkling2_mini", "thinkingmachines/Inkling-2-Mini", 1, 0),
         ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1", 1, 2),
         ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1", 2, 0),
@@ -1466,15 +1472,29 @@ def test_new_publications_preserve_pinned_recipe_layouts(name: str) -> None:
     values = keys(path)
     if name.startswith("glm53-flash-exl3-k4-mc-mul1-"):
         # The MCG K4 recipes these were cut from left with their checkpoint (#1618),
-        # so the inherited layout is pinned here instead.
-        expected = dict(values)
+        # so the full inherited layout is pinned explicitly here instead of self-comparing.
         minimum = name.endswith("-min.config")
-        assert values["RTX_GPUS"] == ("1" if minimum else "2")
-        assert values["SPARK_COUNT"] == ("2" if minimum else "0")
-        assert values["EXPERT_BACKEND"] == ("spark" if minimum else "local")
-        assert values["POOL_TOKENS"] == "auto" and values["SPECULATOR"] == "dflash2"
-        assert values["SPECULATOR_MODEL_ID"] == "incoai/GLM-5.3-Flash-DFlash2"
-        assert values["VISION"] == "auto" and values["AUDIO"] == "auto"
+        promoted = keys(ROOT / "cuteafd.config")
+        expected = {
+            "SPECULATOR": "dflash2",
+            "SPECULATOR_MODEL_ID": "incoai/GLM-5.3-Flash-DFlash2",
+            "POOL_TOKENS": "auto",
+            "EXPERT_BACKEND": "spark" if minimum else "local",
+            "VISION": "auto",
+            "AUDIO": "auto",
+            "RTX_GPUS": "1" if minimum else "2",
+            "COORDINATOR_GPUS": "0" if minimum else "0,1",
+            "SPARK_COUNT": "2" if minimum else "0",
+            "COORDINATOR_DOCKER_INFERENCE": promoted["COORDINATOR_DOCKER_INFERENCE"],
+            "SPARK_EXPERT_DOCKER_INFERENCE": promoted["SPARK_EXPERT_DOCKER_INFERENCE"],
+        }
+        if minimum:
+            expected.update(
+                SPARK_0_HOST="REPLACE-ME-spark-0",
+                SPARK_1_HOST="REPLACE-ME-spark-1",
+                SPARK_0_LANE_A="192.0.2.1",
+                SPARK_1_LANE_A="192.0.2.2",
+            )
     elif name.startswith("glm53-flash-exl3-k325-mc-"):
         expected = keys(EXAMPLES / name.replace("k325-mc-", "k4-mc-mul1-"))
     else:
@@ -1528,6 +1548,34 @@ def test_retired_ml4_release_scope_derives_offline_without_snapshot(tmp_path: Pa
     assert "ml4:exl3-k45" in env["CUTEAFD_RELEASE_EXPERT_FAMILIES"].split(";")
     counts = set(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"].split(";"))
     assert counts == {"ml4=5", "ml4=6"}
+
+
+def test_retired_hy4_flash_release_scope_derives_offline_without_snapshot(tmp_path: Path) -> None:
+    """#1621: retiring Hy4-flash EXL3 configs keeps release-scope derivation working offline without the checkpoint."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("hy4f_release_scope", ROOT / "scripts/build/release-scope.py")
+    rs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rs)
+    env, entries = rs.derive(
+        ROOT,
+        ROOT / "scripts/bench/release-smoke-v7.json",
+        scope="hy4_flash",
+        environ={"HF_HOME": str(tmp_path), "HF_HUB_OFFLINE": "1", "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "ns")},
+    )
+    names = [e["name"] for e in entries]
+    for expected in (
+        "hy4-flash-exl3-export-min",
+        "hy4-flash-exl3-export-max",
+        "hy4-flash-exl3-export-1rtx-1spark",
+        "hy4-flash-exl3-export-1rtx-4spark",
+    ):
+        assert expected in names
+    assert env["CUTEAFD_RELEASE_HY4F_AOT"] == "ON"
+    experts = set(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"].split(";"))
+    assert "hy4f:exl3-k45-mul1" in experts
+    counts = set(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"].split(";"))
+    assert {"hy4f=1", "hy4f=4", "hy4f:fitq=1", "hy4f:fitq=2", "hy4f:fitq=4"} <= counts
 
 
 @pytest.mark.parametrize("profile,rtx,sparks", [("min", "1", "2"), ("max", "2", "0")])
