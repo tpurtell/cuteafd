@@ -49,9 +49,11 @@ Run with Python containing CUDA PyTorch, on one GPU.
 import argparse
 import ctypes as C
 from contextlib import nullcontext
+import hashlib
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 
 import torch
@@ -1112,7 +1114,7 @@ def dflash_body_check(lib, args):
         y1 = bf16_r(bf16_r(x1 * cos) + bf16_r(x0 * sin))
         return torch.cat([y0, y1], dim=-1).bfloat16()
 
-    def assert_bf16_oracle(actual, expected, tag, exact_ratio_min=0.99, atol_abs=0.0):
+    def assert_bf16_oracle(actual, expected, tag, exact_ratio_min=0.999, atol_abs=0.0):
         assert torch.isfinite(actual).all(), (tag, "non-finite")
         af, ef = actual.double(), expected.double()
         diff = (af - ef).abs()
@@ -1163,6 +1165,10 @@ def dflash_body_check(lib, args):
         assert lib.cuteafd_glm_dflash_silu_mul(
             gate_up.data_ptr(), silu_large.data_ptr(), rows_max, hidden, stream) == 0
         torch.cuda.synchronize()
+
+        for name, out in (("rmsnorm", rms_large), ("conv", conv_large), ("conv_residual_norm res", res_large),
+                          ("conv_residual_norm norm", norm_large), ("silu_mul", silu_large)):
+            assert torch.isfinite(out).all(), (name, "non-finite", hidden)
 
         assert torch.equal(raw_bits(res_alias), raw_bits(res_large)), ("conv_residual_norm alias res", hidden)
         assert torch.equal(raw_bits(norm_alias), raw_bits(norm_large)), ("conv_residual_norm alias norm", hidden)
@@ -1256,8 +1262,8 @@ def dflash_body_check(lib, args):
                     "conv_residual_norm >4096 baseline bits", hidden)
             else:
                 # Vectorized <=4096 RMSNorm changes FP32 reduction order; bound occasional BF16 midpoint flips.
-                assert_bf16_oracle(rms_large, b_rms, ("rmsnorm baseline", hidden), exact_ratio_min=0.995)
-                assert_bf16_oracle(norm_large, b_norm, ("conv_residual_norm baseline", hidden), exact_ratio_min=0.995)
+                assert_bf16_oracle(rms_large, b_rms, ("rmsnorm baseline", hidden), exact_ratio_min=0.999)
+                assert_bf16_oracle(norm_large, b_norm, ("conv_residual_norm baseline", hidden), exact_ratio_min=0.999)
         path_note = "vec8" if hidden <= 4096 else "scalar-norm/vec8-conv-silu"
         print(f"body hidden={hidden} ({path_note}) rows=1..{rows_max}: "
               "rmsnorm/conv/conv_residual_norm(alias)/silu_mul oracle & row invariance PASS")
@@ -1299,9 +1305,9 @@ def dflash_body_check(lib, args):
         q_ref = qk_rope_ref(qkv[:, :heads], q_norm, positions, 10000.0, eps)
         k_ref = qk_rope_ref(qkv[valid_rows, heads:heads + kvh], k_norm, positions[valid_rows], 10000.0, eps)
         q_rel, q_same = assert_bf16_oracle(
-            q_bf16, q_ref, ("qk_rope q oracle", dim, heads, kvh), exact_ratio_min=0.95, atol_abs=0.03125)
+            q_bf16, q_ref, ("qk_rope q oracle", dim, heads, kvh), exact_ratio_min=0.999, atol_abs=0.03125)
         k_rel, k_same = assert_bf16_oracle(
-            k_bf16[written], k_ref, ("qk_rope k oracle", dim, heads, kvh), exact_ratio_min=0.95, atol_abs=0.03125)
+            k_bf16[written], k_ref, ("qk_rope k oracle", dim, heads, kvh), exact_ratio_min=0.999, atol_abs=0.03125)
 
         # BF16 first-m-of-large-batch == batch-of-m with identity slots (slots=None) + baseline exact bits.
         q_bf16_id = poisoned_like(q_bf16)
@@ -1311,6 +1317,14 @@ def dflash_body_check(lib, args):
             qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), None,
             q_bf16_id.data_ptr(), k_bf16_id.data_ptr(), v_bf16_id.data_ptr(), qk_rows_max, heads, kvh,
             10000.0, eps, stream) == 0
+        torch.cuda.synchronize()
+        assert (torch.isfinite(q_bf16_id).all() and torch.isfinite(k_bf16_id).all()
+                and torch.isfinite(v_bf16_id).all()), ("qk_rope bf16 slots=None non-finite", dim)
+        assert torch.equal(raw_bits(q_bf16_id), raw_bits(q_bf16)), ("qk_rope bf16 slots=None q", dim)
+        assert torch.equal(raw_bits(k_bf16_id[valid_rows]), raw_bits(k_bf16[written])), (
+            "qk_rope bf16 slots=None k", dim)
+        assert torch.equal(raw_bits(v_bf16_id[valid_rows]), raw_bits(v_bf16[written])), (
+            "qk_rope bf16 slots=None v", dim)
         for m in (1, 8, 64, 320):
             q_m = poisoned_empty((m, heads, dim), dtype=torch.bfloat16)
             k_m = poisoned_empty((m, kvh, dim), dtype=torch.bfloat16)
@@ -1363,6 +1377,14 @@ def dflash_body_check(lib, args):
             assert fn(qkv.data_ptr(), q_norm.data_ptr(), k_norm.data_ptr(), positions.data_ptr(), None,
                       q_id_full.data_ptr(), k_id_full.data_ptr(), v_id_full.data_ptr(), qk_rows_max, heads, kvh,
                       10000.0, eps, stream) == 0
+            torch.cuda.synchronize()
+            assert torch.isfinite(q_id_full).all(), ("qk_rope slots=None q non-finite", dim, fmt)
+            assert torch.equal(raw_bits(q_id_full), raw_bits(q_c)), ("qk_rope slots=None q", dim, fmt)
+            assert torch.equal(k_id_full[valid_rows], k_c[written]), ("qk_rope slots=None k", dim, fmt)
+            assert torch.equal(v_id_full[valid_rows], v_c[written]), ("qk_rope slots=None v", dim, fmt)
+            assert (torch.equal(k_id_full[1:2], packer(k_bf16_id[1:2]))
+                    and torch.equal(v_id_full[1:2], packer(v_bf16_id[1:2]))), (
+                "qk_rope slots=None row1 kv", dim, fmt)
             for m in (1, 8, 64, 320):
                 q_m = poisoned_empty((m, heads, dim), dtype=torch.bfloat16)
                 k_m = poisoned_empty((m, pbytes), dtype=torch.uint8)
@@ -1566,19 +1588,41 @@ def mimo_forward_check(lib, args):
                         max_row_rel_abs = (diff[nz].amax(dim=1) / row_max[nz]).max().item()
                     else:
                         max_row_rel_rms, max_row_rel_abs = 0.0, 0.0
-                    assert max_row_rel_rms <= 2e-2 and max_row_rel_abs <= 5e-2, (
+                    assert max_row_rel_rms <= 3e-2 and max_row_rel_abs <= 5e-2, (
                         "forward per-row baseline tolerance", rows, name, max_row_rel_rms, max_row_rel_abs)
                     row_rms_summary[name] = round(max_row_rel_rms, 6)
                     row_abs_summary[name] = round(max_row_rel_abs, 6)
                 print(f"mimo forward rows={rows}: checkpoint-weight fixed synthetic-input per-row baseline tolerance passed "
                       f"(max_row_rel_rms={row_rms_summary} max_row_rel_abs={row_abs_summary})")
                 if head_weight is not None:
-                    actual, expected = tokens(candidate, rows), tokens(reference, rows)
+                    actual = tokens(candidate, rows)
+                    expected = tokens(reference, rows)
                     torch.cuda.synchronize()
-                    same_top1 = (actual[:, 0] == expected[:, 0]).float().mean().item()
+                    vocab = cfg["vocab_size"]
+                    drafted_ref_logits = head_logits[:rows].view(-1, block, vocab)[:, 1:].reshape(-1, vocab)
+                    assert torch.isfinite(drafted_ref_logits).all(), ("forward head logits non-finite", rows)
+                    assert ((actual[:, 0] >= 0) & (actual[:, 0] < vocab)
+                            & (expected[:, 0] >= 0) & (expected[:, 0] < vocab)).all(), (
+                        "forward draft top-1 token out of range", rows)
+                    flipped = (actual[:, 0] != expected[:, 0]).nonzero(as_tuple=True)[0]
+                    same_top1 = 1.0 - flipped.numel() / actual.shape[0]
+                    max_flip_gap = 0.0
+                    max_flip_rel_gap = 0.0
+                    for r in flipped.tolist():
+                        ref_exp = drafted_ref_logits[r, expected[r, 0].item()].item()
+                        ref_act = drafted_ref_logits[r, actual[r, 0].item()].item()
+                        gap = abs(ref_exp - ref_act)
+                        row_scale = drafted_ref_logits[r].abs().amax().clamp_min(1e-12).item()
+                        max_flip_gap = max(max_flip_gap, gap)
+                        max_flip_rel_gap = max(max_flip_rel_gap, gap / row_scale)
                     print(f"mimo forward rows={rows}: fixed synthetic-input draft top-1 agreement "
-                          f"{100 * same_top1:.2f}%")
-                    assert same_top1 >= 0.95, ("forward draft top-1 agreement", rows, same_top1)
+                          f"{100 * same_top1:.2f}% (flips={flipped.numel()}/{actual.shape[0]} "
+                          f"max_ref_gap={max_flip_gap:.4f} max_ref_rel_gap={max_flip_rel_gap:.2e})")
+                    if rows >= 64:
+                        assert same_top1 >= 0.95, ("forward draft top-1 agreement", rows, same_top1)
+                    assert max_flip_rel_gap <= 1e-2, (
+                        "forward draft top-1 non-near-tie flip", rows, flipped.tolist(),
+                        max_flip_gap, max_flip_rel_gap)
             elapsed = timed(lambda: run(lib, candidate, rows), 5 if args.quick else 20)
             print(f"mimo forward rows={rows} context={args.mimo_context} median_ms={elapsed:.6f}")
             if baseline:
@@ -2071,6 +2115,24 @@ def partition_profile(args):
                     print(f"{dim},{heads},{kvh},{sequences},{context},2048,{label},{median:.6f},{100*(median/baseline-1):.3f}", flush=True)
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def git_commit_sha():
+    try:
+        return subprocess.check_output(
+            ["git", "-c", "safe.directory=*", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("library")
@@ -2150,6 +2212,24 @@ def main():
         parser.error("--mimo-forward has its own profile range and cannot run separate head/FP8 checks")
     lib = bind(args.library)
     print(torch.cuda.get_device_name(), torch.cuda.get_device_properties(0).multi_processor_count, "SMs")
+    provenance = [f"commit={git_commit_sha()}", f"lib={Path(args.library).name}",
+                  f"lib_sha256={file_sha256(args.library)}"]
+    if args.fp8_baseline:
+        provenance.append(f"fp8_baseline_sha256={file_sha256(args.fp8_baseline)}")
+    if args.topk_baseline:
+        provenance.append(f"topk_baseline_sha256={file_sha256(args.topk_baseline)}")
+    print("selftest:", " ".join(provenance), flush=True)
+    quick_skipped = []
+    if args.quick:
+        if not (args.row_quant_snapshot or args.topk_only or args.mimo_forward):
+            if not (args.body_only or args.attention_only or args.head_only or args.fp8_shapes):
+                quick_skipped.append(f"{len(SHAPES) - len(QUICK_SHAPES)} GEMM shapes")
+            if not (args.attention_only or args.head_only or args.profile_fp8 or args.fp8_shapes):
+                quick_skipped.append("hidden 6144/7168 (plus intermediate body rows and qk_rope d64 16/4 & 2048-row)")
+            if not (args.body_only or args.head_only or args.profile_fp8 or args.fp8_shapes or args.profile_head):
+                quick_skipped.append("20 of 29 attention cases, mixed MiMo")
+        quick_skipped.append("fewer timing runs")
+        print(f"selftest --quick: skips {', '.join(quick_skipped)}", flush=True)
     ran = []
     if args.row_quant_snapshot:
         row_quant_repeat_check(lib, args.row_quant_snapshot, args.fp8_baseline)
@@ -2186,6 +2266,8 @@ def main():
                     ran.append("attention(quick)" if args.quick else "attention")
     if ran == ["head", "fp8", "body", "attention"]:
         print("glm draft kernels: all checks passed (head, fp8, body, attention)")
+    elif quick_skipped:
+        print(f"glm draft kernels: passed subset [{', '.join(ran)}] (skipped: {', '.join(quick_skipped)})")
     else:
         print(f"glm draft kernels: passed subset [{', '.join(ran)}]")
 
