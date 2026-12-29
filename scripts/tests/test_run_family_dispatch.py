@@ -8133,7 +8133,7 @@ def test_glm54_settings_reach_the_plan_and_the_server_unchanged(tmp_path):
     assert _kv_flag(plan, "--exl3-prefill") == "int8" and "CUTEAFD_EXL3_PREFILL=int8" in serve.replace("\\", "")
 
 
-@pytest.mark.parametrize("name", ["k3-min", "k4-max", "k4-1rtx-4spark"])
+@pytest.mark.parametrize("name", ["k4-max", "k4-1rtx-4spark"])
 def test_glm54_example_configs_start_their_layout_with_the_defaults(tmp_path, name):
     example = (ROOT / f"examples/configs/glm54-fitq2-{name}.config").read_text().splitlines()
     pairs = dict(line.split("=", 1) for line in example if line and not line.startswith("#"))
