@@ -595,7 +595,19 @@ impl Catalog {
 
     pub(super) fn from_manifest(cfg: Ling33Config, manifest: &Manifest) -> Result<Self> {
         let tensors = fitq::tensors(FAMILY, manifest, expected(&cfg), |name, record, forms| {
-            fitq::stored(FAMILY, name, record, forms)
+            let stored = fitq::stored(FAMILY, name, record, forms)?;
+            if let Stored::NativeVisionFq6 { rot_in } = stored {
+                let expected_rot =
+                    cuteafd_loader_placement::media::ling::expected_native_fq6_rot_in(name)
+                        .with_context(|| {
+                            format!("{name}: not an eligible {FAMILY} native fq6 vision GEMM")
+                        })?;
+                ensure!(
+                    rot_in == expected_rot,
+                    "{name}: {FAMILY} native fq6 vision expects rot_in={expected_rot}, found rot_in={rot_in}"
+                );
+            }
+            Ok(stored)
         })?;
         Ok(Self { cfg, format: Format::Fitq2, tensors, parts: BTreeMap::new() })
     }

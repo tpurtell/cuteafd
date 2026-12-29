@@ -581,6 +581,27 @@ prefill groups. Decode, verification, audits and single-group capturable
 followers keep the existing selector. The coordinator preloads the kernels
 on each device during admission. Serving fidelity and speed remain unqualified.
 
+Ling-3.3-flash (`ling33`) and GLM-5.4 (`glm54`) FITQ 2.0 deployments can opt
+into native packed GPU execution for `kv_a_proj_with_mqa` (`plain8`, `rot_in=128`,
+`rot_out=64`) and 2D vision GEMMs (`fq6`, `rot_out=1`, `rot_in=16` on Ling-3.3
+`linear_fc2` and `rot_in=128` on all other Ling-3.3 and GLM-5.4 vision GEMMs;
+Ling-3.3 `pos_embed.weight` remains decoded BF16) with `--fitq2-native-non128`
+or `FITQ2_NATIVE_NON128=true` (default `off` / `false`). This eliminates
+load-time `Bf16Rows` decompression and persistent BF16 weight caches (saving
+~551 MiB resident VRAM on Ling-3.3 and >1,000 MiB on GLM-5.4 in exchange for
+shared native scratch). Both CMake AOT options default `OFF` and must be
+enabled in the build: `-DCUTEAFD_ENABLE_FITQ2_NON128_AOT=ON` (exports the
+`plain8 rot_out=64` `kv_a` programs for `ling33`/`glm54` and V4.1 `fq6` vision
+programs) and `-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON` (exports the `fq6` vision
+programs for `ling33`/`glm54`, requiring `CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON`);
+missing programs fail closed at startup before allocation. Invocation is
+**daemon-only** on `cuteafd` (`cuteafd plan`, `cuteafd serve-ling33`,
+`cuteafd serve-glm54`, and any Spark `cuteafd expert-daemon` process hosting the
+vision encoder) because `scripts/launch/run-family.sh` does not forward
+`FITQ2_NATIVE_NON128` as a `.config` key. Live SM120 (RTX PRO 6000 / RTX 5090)
+and SM121 (Spark) GPU verification (serving fidelity, throughput, and vision
+parity) remains outstanding; the path stays opt-in and unqualified on hardware.
+
 | Lever | Families | Enable | Effect | Cost |
 | --- | --- | --- | --- | --- |
 | `ATTENTION_PLACEMENT` | ERNIE | `ATTENTION_PLACEMENT=context` on two RTX GPUs (default `layers`) | Splits each MLA-DSA layer’s KV and indexer pages across both GPUs by parity. | Requires peer access for global token selection and the attention partial merge. |
@@ -1092,13 +1113,14 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `PREFILL_PACKING` | `unrestricted` | Short prompts can share one prefill unit on one or two RTX cards. On two cards their histories must fit each card’s staging space. `exact` prefills one request at a time. |
 | `PREFIX_POINT_BOUNDARIES` | `auto`: the start of the first user message and one message boundary | `auto`, `0`, `1`, `2`, see [Attention and KV](#attention-and-kv) |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
+| `--fitq2-native-non128` (`FITQ2_NATIVE_NON128`) | `false` (`off`) | Daemon-only opt-in for native packed `kv_a` (`plain8 rot_out=64`) and `fq6` vision GEMMs (`run-family.sh` does not forward it); requires `-DCUTEAFD_ENABLE_FITQ2_NON128_AOT=ON` and `-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON`; live SM120/SM121 GPU verification outstanding ([Optional performance levers](#optional-performance-levers)) |
 | `SPARK_DECODE_REPLY_FORMAT` | BF16 | `bf16`, `fp8`, `nvfp4`; the last two with release builds only, not measured |
 
 The experts have no 16-bit programs, so a setting that asks for them in 16 bits is refused.
 Omit `L2_PREFETCH` for GLM-5.4. The launcher rejects any nonempty value, including `off`, before deployment.
 
 `VISION=auto` serves the package's tower from the card or the Spark that leaves more KV tokens. Images take 16 to 8,000
-tokens, and video is refused.
+tokens, and video is refused. For FITQ 2.0 native packed `kv_a` and vision execution (`--fitq2-native-non128` / `FITQ2_NATIVE_NON128`, daemon-only, default `off`, pending live SM120/SM121 GPU verification), see [Optional performance levers](#optional-performance-levers).
 
 ### Ling-3.3-flash Serving
 
@@ -1140,6 +1162,7 @@ The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-
 | `--draft-kv-cache` (`DRAFT_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
 | `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled vision tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Audio is unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
+| `--fitq2-native-non128` (`FITQ2_NATIVE_NON128`) | `false` (`off`) | Daemon-only opt-in for native packed `kv_a` (`plain8 rot_out=64`) and `fq6` vision GEMMs (`run-family.sh` does not forward it); requires `-DCUTEAFD_ENABLE_FITQ2_NON128_AOT=ON` and `-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON`; live SM120/SM121 GPU verification outstanding ([Optional performance levers](#optional-performance-levers)) |
 
 With a loaded tower, `/v1/chat/completions` accepts one `video_url` part per request, without still images.
 Provide a self-contained MP4 or WebM clip under the image fetch policy. The server needs FFmpeg and FFprobe.

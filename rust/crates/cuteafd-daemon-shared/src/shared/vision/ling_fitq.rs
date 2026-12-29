@@ -2,7 +2,7 @@
 //! names the matrices eligible for BF16 loading. A reconstruction guard may
 //! leave any of those matrices exact, including the position embedding.
 use super::{DType, SafetensorsTensorMetadata, TensorRead};
-use crate::shared::experts::rtx::dense::{Job, Operand, Records, Rect, STEP_BYTES, Step};
+use crate::shared::experts::rtx::dense::{Job, Records, Rect, STEP_BYTES, Step};
 use anyhow::{Context, Result, ensure};
 use cuteafd_ffi::CuteafdDeviceBuffer;
 use cuteafd_loader_io::formats::fitq2::{
@@ -23,10 +23,7 @@ type Catalog = BTreeMap<String, (PathBuf, SafetensorsTensorMetadata)>;
 
 #[derive(Clone, Debug)]
 struct NativeFq6Entry {
-    rows: usize,
     cols: usize,
-    #[allow(dead_code)]
-    rot_in: usize,
     tiles_bytes: usize,
     suh_offset: usize,
     region_bytes: usize,
@@ -86,8 +83,17 @@ impl Sources {
         max_extent: usize,
         owns: impl Fn(&str) -> bool,
         allow_decoded: impl Fn(&str) -> bool,
+        expected_native_rot_in: impl Fn(&str) -> Option<usize>,
     ) -> Result<(Self, Catalog)> {
-        Self::with_row_limit_for(root, m, DECODE_ROWS, max_extent, owns, allow_decoded)
+        Self::with_row_limit_for(
+            root,
+            m,
+            DECODE_ROWS,
+            max_extent,
+            owns,
+            allow_decoded,
+            expected_native_rot_in,
+        )
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -107,7 +113,15 @@ impl Sources {
     }
 
     fn with_row_limit(root: &Path, m: &Manifest, max_rows: usize) -> Result<(Self, Catalog)> {
-        Self::with_row_limit_for(root, m, max_rows, 4608, is_vision_tensor, is_vision_tensor)
+        Self::with_row_limit_for(
+            root,
+            m,
+            max_rows,
+            4608,
+            is_vision_tensor,
+            is_vision_tensor,
+            cuteafd_loader_placement::media::ling::expected_native_fq6_rot_in,
+        )
     }
 
     fn with_row_limit_for(
@@ -117,6 +131,7 @@ impl Sources {
         max_extent: usize,
         owns: impl Fn(&str) -> bool,
         allow_decoded: impl Fn(&str) -> bool,
+        expected_native_rot_in: impl Fn(&str) -> Option<usize>,
     ) -> Result<(Self, Catalog)> {
         let mut records = BTreeMap::new();
         let mut windows = BTreeMap::new();
@@ -137,9 +152,16 @@ impl Sources {
                 continue;
             }
             if let Kind::NativeVisionFq6 { marker, rot_in, sign_in } = &record.kind {
+                let expected_rot = expected_native_rot_in(name).with_context(|| {
+                    format!("{name}: not an eligible native fq6 vision GEMM")
+                })?;
                 ensure!(
                     allow_decoded(name) && *marker == FITQ2_FQ6_MARKER,
                     "{name}: invalid native fq6 vision policy"
+                );
+                ensure!(
+                    *rot_in == expected_rot,
+                    "{name}: native fq6 vision rotation mismatch (expected rot_in={expected_rot}, got rot_in={rot_in})"
                 );
                 let [rows, cols]: [usize; 2] = record.shape.as_slice().try_into()?;
                 validate_fq6_vision_geometry(cols, rows, *rot_in)?;
@@ -160,6 +182,11 @@ impl Sources {
                 let region_bytes = fq6_vision_region_bytes(cols, rows)?;
                 let signs_rect = part(root, signs, "bits", 4 * cols.div_ceil(32))?;
                 let scales_rect = part(root, record, "s_row", 4 * rows)?;
+                ensure!(
+                    scales_rect.bytes() <= STEP_BYTES,
+                    "{name}: vision s_row ({} B) exceeds STEP_BYTES ({STEP_BYTES} B)",
+                    scales_rect.bytes()
+                );
                 let tiles_base = part(root, record, "streams", tiles_bytes)?;
                 let chunk_cap = (STEP_BYTES / FITQ2_FQ6_TILE_BYTES) * FITQ2_FQ6_TILE_BYTES;
                 ensure!(chunk_cap > 0, "{name}: STEP_BYTES smaller than one fq6 tile");
@@ -183,9 +210,7 @@ impl Sources {
                 native_fq6.insert(
                     name.clone(),
                     NativeFq6Entry {
-                        rows,
                         cols,
-                        rot_in: *rot_in,
                         tiles_bytes,
                         suh_offset,
                         region_bytes,
@@ -390,11 +415,18 @@ impl Sources {
             .native_fq6
             .values()
             .flat_map(|e| e.tile_chunks.iter().map(|(r, _)| std::slice::from_ref(r)));
+        let native_scales = self
+            .native_fq6
+            .values()
+            .map(|e| std::slice::from_ref(&e.scales_rect));
         let native_signs = self
             .native_fq6
             .values()
             .map(|e| std::slice::from_ref(&e.signs_rect));
-        decoded.chain(native_tiles).chain(native_signs)
+        decoded
+            .chain(native_tiles)
+            .chain(native_scales)
+            .chain(native_signs)
     }
     pub(super) fn rects(&self) -> impl Iterator<Item = Rect> + '_ {
         let decoded = self
@@ -406,8 +438,12 @@ impl Sources {
             .native_fq6
             .values()
             .flat_map(|e| e.tile_chunks.iter().map(|(r, _)| r.clone()));
+        let native_scales = self.native_fq6.values().map(|e| e.scales_rect.clone());
         let native_signs = self.native_fq6.values().map(|e| e.signs_rect.clone());
-        decoded.chain(native_tiles).chain(native_signs)
+        decoded
+            .chain(native_tiles)
+            .chain(native_scales)
+            .chain(native_signs)
     }
     pub(super) fn append(
         &self,
@@ -443,20 +479,36 @@ impl Sources {
                 });
             }
             let scale_len = entry.scales_rect.bytes();
-            records.operands.push(Operand {
+            let mut scale_jobs = vec![Job::Fitq2FiniteF32Scales {
+                dst: buf(entry.tiles_bytes, scale_len),
+            }];
+            let payload_end = entry.tiles_bytes + scale_len;
+            if entry.suh_offset > payload_end {
+                scale_jobs.push(Job::Zero {
+                    dst: buf(payload_end, entry.suh_offset - payload_end),
+                });
+            }
+            records.steps.push(Step {
                 device,
-                buffer: buf(entry.tiles_bytes, scale_len),
-                lands: vec![(entry.scales_rect.clone(), 0)],
-                bytes: scale_len,
+                rects: vec![entry.scales_rect.clone()],
+                jobs: scale_jobs,
             });
+            let suh_len = entry.cols * 2;
+            let mut sign_jobs = vec![Job::Fitq2SignsF16 {
+                range: 0..entry.cols,
+                total: entry.cols,
+                dst: buf(entry.suh_offset, suh_len),
+            }];
+            let suh_end = entry.suh_offset + suh_len;
+            if entry.region_bytes > suh_end {
+                sign_jobs.push(Job::Zero {
+                    dst: buf(suh_end, entry.region_bytes - suh_end),
+                });
+            }
             records.steps.push(Step {
                 device,
                 rects: vec![entry.signs_rect.clone()],
-                jobs: vec![Job::Fitq2SignsF16 {
-                    range: 0..entry.cols,
-                    total: entry.cols,
-                    dst: buf(entry.suh_offset, entry.cols * 2),
-                }],
+                jobs: sign_jobs,
             });
             return Ok(true);
         }
@@ -791,7 +843,6 @@ mod tests {
         use cuteafd_loader_ling33::families::ling33::testing::{
             official_config, write_stock_package,
         };
-        use std::os::unix::fs::FileExt;
 
         // 1. Full stock Ling-3.3 FITQ 2.0 package: 110 native fq6 GEMMs (including rot_in=16 linear_fc2),
         //    pos_embed stays BF16, 110-bit mask set in merger_extra[0..2], geometry_reserved == 3.
@@ -823,22 +874,32 @@ mod tests {
         );
 
         // 2. Real byte-for-byte mount vs SparkNest push parity on Ling-3.3 `rot_in=16` linear_fc2
-        //    (`[1152, 4304]`) AND `rot_in=128` qkv (`[3456, 1152]`).
+        //    (`[1152, 4304]`, 96 B trailing gap), `rot_in=128` linear_fc1 (`[4304, 1152]`, 192 B
+        //    s_row->suh gap), AND `rot_in=128` qkv (`[3456, 1152]`).
         let mini = tempfile::tempdir()?;
         const FC2: &str = "model.visual.blocks.0.mlp.linear_fc2.weight";
+        const FC1: &str = "model.visual.blocks.0.mlp.linear_fc1.weight";
         const QKV_NAME: &str = "model.visual.blocks.0.attn.qkv.weight";
         let (fc2_r, fc2_c) = (1152usize, 4304usize);
+        let (fc1_r, fc1_c) = (4304usize, 1152usize);
         let (qkv_r, qkv_c) = (3456usize, 1152usize);
         let (fc2_srec, fc2_sparts) = signs_record(fc2_c, 16, 31);
         let (qkv_srec, qkv_sparts) = signs_record(qkv_c, 128, 37);
         let (mut fc2_rec, fc2_parts) = linear_record("fq6", [fc2_r, fc2_c], [16, 1], "VIS.in.fc2", 41);
+        let (mut fc1_rec, fc1_parts) = linear_record("fq6", [fc1_r, fc1_c], [128, 1], "VIS.in.qkv", 42);
         let (mut qkv_rec, qkv_parts) = linear_record("fq6", [qkv_r, qkv_c], [128, 1], "VIS.in.qkv", 43);
         fc2_rec["role"] = serde_json::json!("vision");
+        fc1_rec["role"] = serde_json::json!("vision");
         qkv_rec["role"] = serde_json::json!("vision");
         let fc2_raw = (
             fc2_parts.iter().find(|p| p.0 == "streams").unwrap().3.clone(),
             fc2_parts.iter().find(|p| p.0 == "s_row").unwrap().3.clone(),
             fc2_sparts[0].3.clone(),
+        );
+        let fc1_raw = (
+            fc1_parts.iter().find(|p| p.0 == "streams").unwrap().3.clone(),
+            fc1_parts.iter().find(|p| p.0 == "s_row").unwrap().3.clone(),
+            qkv_sparts[0].3.clone(),
         );
         let qkv_raw = (
             qkv_parts.iter().find(|p| p.0 == "streams").unwrap().3.clone(),
@@ -852,6 +913,7 @@ mod tests {
                 ("VIS.in.fc2", -1, (fc2_srec, fc2_sparts)),
                 ("VIS.in.qkv", -1, (qkv_srec, qkv_sparts)),
                 (FC2, -1, (fc2_rec, fc2_parts)),
+                (FC1, -1, (fc1_rec, fc1_parts)),
                 (QKV_NAME, -1, (qkv_rec, qkv_parts)),
             ],
             |_| {},
@@ -868,6 +930,7 @@ mod tests {
         let mut reads = Vec::new();
         for (name, rows, cols, (streams, s_row, sign_bits)) in [
             (QKV_NAME, qkv_r, qkv_c, qkv_raw),
+            (FC1, fc1_r, fc1_c, fc1_raw),
             (FC2, fc2_r, fc2_c, fc2_raw),
         ] {
             let (path, meta) = catalog.get(name).unwrap().clone();
@@ -887,7 +950,10 @@ mod tests {
         )?;
         spec.ling_fitq = Some(Arc::new(source));
 
-        let mut mounted = vec![0xaa; expected.len()];
+        // Initialize BOTH mount and push destinations with a nonzero sentinel (0xA5)
+        // so byte-for-byte parity proves every payload byte and 256-byte alignment gap
+        // (including linear_fc2's 128 B s_row->suh gap and 96 B trailing gap) is written.
+        let mut mounted = vec![0xA5u8; expected.len()];
         spec.stream_weights(256 * 1024, |offset, bytes| {
             let start = offset as usize;
             mounted[start..start + bytes.len()].copy_from_slice(bytes);
@@ -895,40 +961,222 @@ mod tests {
         })?;
         assert_eq!(mounted, expected, "mounted Ling-3.3 rot_in=16/128 native fq6 differs from reference");
 
-        let address = 4096usize;
-        let records = Contribution::prepare(0, Some((&spec, address)), None, None, None)?.records();
-        let mut pushed = vec![0u8; expected.len()];
-        let read_rect = |rect: &Rect| -> Result<Vec<u8>> {
-            let f = std::fs::File::open(&rect.path)?;
-            let mut bytes = vec![0; rect.bytes()];
-            for (r, dst) in rect.rows.clone().zip(bytes.chunks_exact_mut(rect.cols.len())) {
-                f.read_exact_at(dst, rect.base + (r * rect.row_bytes + rect.cols.start) as u64)?;
-            }
-            Ok(bytes)
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1usize << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+        let alloc = crate::shared::memory::DeviceAllocation::new(
+            &library,
+            expected.len(),
+            crate::shared::memory::TEST,
+        )?;
+        library.copy_h2d(alloc.buffer, &vec![0xA5u8; expected.len()])?;
+        let records = Contribution::prepare(
+            0,
+            Some((&spec, alloc.buffer.ptr as usize)),
+            None,
+            None,
+            None,
+        )?
+        .records();
+        let layout = RankLayout::new(records.operands, records.steps, 0)?.with_media(&records.media)?;
+        assert_eq!(spec.push_host_staging()?, layout.host_staging);
+        crate::shared::experts::rtx::dense::testing::replay(device, layout, mini.path(), 1, 0)?;
+        let mut pushed = vec![0x5Au8; expected.len()];
+        library.copy_d2h_quiescent(&mut pushed, alloc.buffer)?;
+        assert_eq!(pushed, expected, "pushed Ling-3.3 rot_in=16/128 native fq6 differs from reference");
+        assert_eq!(pushed, mounted, "pushed Ling-3.3 rot_in=16/128 native fq6 differs from mounted bytes");
+        // Confirm both alignment padding gap types were genuinely exercised and cleared from 0xA5 -> 0x00:
+        // linear_fc1 has a 192 B s_row->suh gap, and linear_fc2 has a 96 B trailing suh->region gap.
+        let fc1_tiles = fq6_vision_tiles_bytes(fc1_c, fc1_r)?;
+        let fc1_suh = fq6_vision_suh_offset(fc1_c, fc1_r)?;
+        assert_eq!(fc1_suh - (fc1_tiles + fc1_r * 4), 192);
+        let fc2_suh = fq6_vision_suh_offset(fc2_c, fc2_r)?;
+        let fc2_reg = fq6_vision_region_bytes(fc2_c, fc2_r)?;
+        assert_eq!(fc2_reg - (fc2_suh + fc2_c * 2), 96);
+        Ok(())
+    }
+
+    #[test]
+    fn native_fq6_ling33_rejects_qkv_rot16_mismatch_and_retains_fc2_rot16() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        use cuteafd_loader_io::formats::fitq2::{Forms, Manifest, INDEX, MANIFEST};
+        use cuteafd_loader_ling33::families::ling33::testing::official_config;
+
+        const QKV_NAME: &str = "model.visual.blocks.0.attn.qkv.weight";
+        const FC2_NAME: &str = "model.visual.blocks.0.mlp.linear_fc2.weight";
+
+        // 1. Positive control: stock linear_fc2 [1152, 4304] with consistent block-16 signs succeeds.
+        let ok_dir = tempfile::tempdir()?;
+        let (fc2_srec, fc2_sparts) = signs_record(4304, 16, 31);
+        let (mut fc2_rec, fc2_parts) = linear_record("fq6", [1152, 4304], [16, 1], "VIS.in.fc2", 41);
+        fc2_rec["role"] = serde_json::json!("vision");
+        write_package(
+            ok_dir.path(),
+            official_config(),
+            vec![
+                ("VIS.in.fc2", -1, (fc2_srec, fc2_sparts)),
+                (FC2_NAME, -1, (fc2_rec, fc2_parts)),
+            ],
+            |_| {},
+        );
+        let ok_manifest = Manifest::read(
+            ok_dir.path(),
+            Forms { native_fq6_vision: true, ..Default::default() },
+            &std::fs::read(ok_dir.path().join(MANIFEST))?,
+            &std::fs::read(ok_dir.path().join(INDEX))?,
+            None,
+        )?;
+        let (ok_src, _) = Sources::from_manifest(ok_dir.path(), &ok_manifest)?;
+        assert!(ok_src.is_native_fq6(FC2_NAME));
+
+        // 2. Negative control: QKV [3456, 1152] with consistent block-16 signs (`rot_in=16`) is
+        //    format-valid for Manifest::read, but MUST fail closed at runtime before staging
+        //    and before arena sizing because vision_qwen.cuh dispatches r128 for QKV.
+        let bad_dir = tempfile::tempdir()?;
+        let (qkv_srec, qkv_sparts) = signs_record(1152, 16, 37);
+        let (mut qkv_rec, qkv_parts) = linear_record("fq6", [3456, 1152], [16, 1], "VIS.in.qkv16", 43);
+        qkv_rec["role"] = serde_json::json!("vision");
+        write_package(
+            bad_dir.path(),
+            official_config(),
+            vec![
+                ("VIS.in.qkv16", -1, (qkv_srec, qkv_sparts)),
+                (QKV_NAME, -1, (qkv_rec, qkv_parts)),
+            ],
+            |_| {},
+        );
+        let bad_manifest = Manifest::read(
+            bad_dir.path(),
+            Forms { native_fq6_vision: true, ..Default::default() },
+            &std::fs::read(bad_dir.path().join(MANIFEST))?,
+            &std::fs::read(bad_dir.path().join(INDEX))?,
+            None,
+        )?;
+        let err = Sources::from_manifest(bad_dir.path(), &bad_manifest)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(QKV_NAME) && err.contains("rot_in=128") && err.contains("rot_in=16"),
+            "expected QKV rot_in=128 vs 16 mismatch error, got: {err}"
+        );
+        let arena_err = cuteafd_loader_placement::media::ling::vision_arena_and_scratch_from_manifest(
+            Some(&bad_manifest),
+            4096,
+            "ling33.vision.weights",
+            "ling33.vision.scratch",
+            "Ling-3.3 vision merged",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            arena_err.contains(QKV_NAME) && arena_err.contains("rot_in=128") && arena_err.contains("rot_in=16"),
+            "expected arena sizing QKV rot_in mismatch error, got: {arena_err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_fq6_ling33_rejects_nonfinite_s_row_on_mount_and_push() -> Result<()> {
+        use crate::shared::vision::{ReadTransform, TowerSpec};
+        use cuteafd_ffi::vision::VisionSpec;
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        use cuteafd_loader_io::formats::fitq2::{
+            fq6_vision_region_bytes, Forms, Manifest, INDEX, MANIFEST,
         };
-        for op in &records.operands {
-            let start = op.buffer.ptr as usize - address;
-            pushed[start..start + op.bytes].copy_from_slice(&read_rect(&op.lands[0].0)?);
+        use cuteafd_loader_ling33::families::ling33::testing::official_config;
+
+        const QKV_NAME: &str = "model.visual.blocks.0.attn.qkv.weight";
+        let (rows, cols) = (3456usize, 1152usize);
+        let region = fq6_vision_region_bytes(cols, rows)?;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1usize << 30)?;
+        fixture.immediate_copies(&library)?;
+        fixture.quiet_events(&library, true)?;
+        let device = crate::shared::memory::device::Device { library: &library, id: 0 };
+
+        for (label, bad_scale) in [
+            ("NaN", f32::NAN),
+            ("+Inf", f32::INFINITY),
+            ("-Inf", f32::NEG_INFINITY),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let (srec, sparts) = signs_record(cols, 128, 37);
+            let (mut qkv_rec, mut qkv_parts) =
+                linear_record("fq6", [rows, cols], [128, 1], "VIS.in.qkv", 43);
+            qkv_rec["role"] = serde_json::json!("vision");
+            let s_row_part = qkv_parts.iter_mut().find(|p| p.0 == "s_row").unwrap();
+            s_row_part.3[28..32].copy_from_slice(&bad_scale.to_le_bytes());
+            write_package(
+                dir.path(),
+                official_config(),
+                vec![
+                    ("VIS.in.qkv", -1, (srec, sparts)),
+                    (QKV_NAME, -1, (qkv_rec, qkv_parts)),
+                ],
+                |_| {},
+            );
+            let manifest = Manifest::read(
+                dir.path(),
+                Forms { native_fq6_vision: true, ..Default::default() },
+                &std::fs::read(dir.path().join(MANIFEST))?,
+                &std::fs::read(dir.path().join(INDEX))?,
+                None,
+            )?;
+            let (source, catalog) = Sources::from_manifest(dir.path(), &manifest)?;
+            let (path, meta) = catalog.get(QKV_NAME).unwrap().clone();
+            let mut spec = TowerSpec::from_parts(
+                VisionSpec { weight_bytes: region as u64, ..Default::default() },
+                vec![TensorRead { path, metadata: meta, destination: 0, transform: ReadTransform::Direct }],
+            )?;
+            spec.ling_fitq = Some(Arc::new(source));
+
+            // Mount path must reject non-finite s_row.
+            let mount_err = spec
+                .stream_weights(256 * 1024, |_, _| Ok(()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                mount_err.contains("non-finite"),
+                "mount must reject {label} vision s_row, got: {mount_err}"
+            );
+
+            // Push path must reject non-finite s_row identically via Job::Fitq2FiniteF32Scales.
+            let alloc = crate::shared::memory::DeviceAllocation::new(
+                &library,
+                region,
+                crate::shared::memory::TEST,
+            )?;
+            let records = Contribution::prepare(
+                0,
+                Some((&spec, alloc.buffer.ptr as usize)),
+                None,
+                None,
+                None,
+            )?
+            .records();
+            let layout = RankLayout::new(records.operands, records.steps, 0)?
+                .with_media(&records.media)?;
+            let push_err = format!(
+                "{:#}",
+                crate::shared::experts::rtx::dense::testing::replay(
+                    device,
+                    layout,
+                    dir.path(),
+                    1,
+                    0,
+                )
+                .unwrap_err()
+            );
+            assert!(
+                push_err.contains("non-finite"),
+                "push must reject {label} vision s_row, got: {push_err}"
+            );
         }
-        for step in &records.steps {
-            let parts = step.rects.iter().map(read_rect).collect::<Result<Vec<_>>>()?.concat();
-            match &step.jobs[..] {
-                [Job::Fitq2VisionFq6Tiles { dst }] => {
-                    let mut staged = vec![0u8; parts.len()];
-                    stage_fq6_tiles_into(&parts, &mut staged)?;
-                    let start = dst.ptr as usize - address;
-                    pushed[start..start + staged.len()].copy_from_slice(&staged);
-                }
-                [Job::Fitq2SignsF16 { total, range, dst }] => {
-                    let mut unpacked = vec![0u8; range.len() * 2];
-                    unpack_signs_f16_range_into(&parts, *total, range.clone(), &mut unpacked)?;
-                    let start = dst.ptr as usize - address;
-                    pushed[start..start + unpacked.len()].copy_from_slice(&unpacked);
-                }
-                other => anyhow::bail!("unexpected native fq6 push job count={}", other.len()),
-            }
-        }
-        assert_eq!(pushed, expected, "pushed Ling-3.3 rot_in=16/128 native fq6 differs from mounted bytes");
         Ok(())
     }
 }

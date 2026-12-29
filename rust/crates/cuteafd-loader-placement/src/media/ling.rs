@@ -111,6 +111,27 @@ pub fn tower_scratch_with_fitq2(
     )
 }
 
+/// Expected exported `#1405` `fq6` input rotation block width for a Ling-3.3 vision GEMM
+/// matching `native/shared/cuda/vision_qwen.cuh`: `16` only for `mlp.linear_fc2.weight`
+/// (`K=4304`), `128` for all other 83 eligible vision GEMMs (`qkv`, `proj`, `linear_fc1`,
+/// `linear_proj.{0,2}`), and `None` for non-GEMM vision tensors (`patch_embed`, `pos_embed`, etc.).
+pub fn expected_native_fq6_rot_in(name: &str) -> Option<usize> {
+    if name == "linear_proj.0.weight" || name == "linear_proj.2.weight" {
+        return Some(128);
+    }
+    let rest = name.strip_prefix("model.visual.blocks.")?;
+    let (block, leaf) = rest.split_once('.')?;
+    let i: usize = block.parse().ok()?;
+    if i >= 27 {
+        return None;
+    }
+    match leaf {
+        "attn.qkv.weight" | "attn.proj.weight" | "mlp.linear_fc1.weight" => Some(128),
+        "mlp.linear_fc2.weight" => Some(16),
+        _ => None,
+    }
+}
+
 /// Exact Ling-3.3 vision weight and scratch arenas from an optional FITQ 2.0 manifest.
 /// When any vision GEMM is [`Kind::NativeVisionFq6`], that matrix occupies its packed
 /// `fq6_vision_region_bytes(k, n)` instead of dense BF16, and the shared `fitq2_scratch`
@@ -124,16 +145,40 @@ pub fn vision_arena_and_scratch_from_manifest(
 ) -> Result<(WeightArenaLayout, WeightArenaLayout)> {
     use anyhow::Context as _;
     use cuteafd_loader_io::formats::fitq2::{
-        fq6_vision_region_bytes, ling33_vision_fq6_scratch_bytes, Kind,
+        FITQ2_FQ6_MARKER, Kind, fq6_vision_region_bytes, ling33_vision_fq6_scratch_bytes,
+        validate_fq6_vision_geometry,
     };
     let mut regions = Vec::with_capacity(334);
     let mut has_native_fq6 = false;
     for (name, shape) in expected_tensors() {
-        let bytes = if let Some(rec) = manifest.and_then(|m| m.records.get(&name)) {
-            if matches!(rec.kind, Kind::NativeVisionFq6 { .. }) {
+        let bytes = if let Some((m, rec)) =
+            manifest.and_then(|m| m.records.get(&name).map(|rec| (m, rec)))
+        {
+            if let Kind::NativeVisionFq6 {
+                marker,
+                rot_in,
+                sign_in,
+            } = &rec.kind
+            {
+                let expected_rot = expected_native_fq6_rot_in(&name).with_context(|| {
+                    format!("{name}: not an eligible Ling-3.3 native fq6 vision GEMM")
+                })?;
+                ensure!(
+                    *marker == FITQ2_FQ6_MARKER && *rot_in == expected_rot,
+                    "{name}: Ling-3.3 native fq6 vision expects marker={FITQ2_FQ6_MARKER} rot_in={expected_rot}, found marker={marker} rot_in={rot_in}"
+                );
                 let &[rows, cols] = shape.as_slice() else {
                     anyhow::bail!("{name}: native fq6 vision tensor must be 2D");
                 };
+                validate_fq6_vision_geometry(cols, rows, *rot_in)?;
+                let signs = m
+                    .records
+                    .get(sign_in)
+                    .with_context(|| format!("{name}: missing vision signs {sign_in}"))?;
+                ensure!(
+                    signs.kind == Kind::Signs && signs.shape == [cols],
+                    "{name}: invalid vision input signs {sign_in}"
+                );
                 has_native_fq6 = true;
                 fq6_vision_region_bytes(cols, rows)?
             } else {

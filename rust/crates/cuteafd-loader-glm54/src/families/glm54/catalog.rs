@@ -262,6 +262,12 @@ pub(super) fn stored(name: &str, record: &Record, forms: Forms) -> Result<Stored
         ensure!(fitq_dense_code(code),
             "{name}: no {FAMILY} decoder handles {kind} in {}", code_name(code as u32));
     }
+    if let Stored::NativeVisionFq6 { rot_in } = stored {
+        ensure!(
+            rot_in == 128,
+            "{name}: {FAMILY} native fq6 vision expects rot_in=128, found rot_in={rot_in}"
+        );
+    }
     Ok(stored)
 }
 

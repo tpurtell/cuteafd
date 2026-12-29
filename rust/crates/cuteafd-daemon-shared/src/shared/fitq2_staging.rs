@@ -1777,6 +1777,59 @@ mod tests {
         unpack_signs_f16_into(&raw_out_bits, n, &mut expected_svh)?;
         assert_eq!(suh, expected_suh.as_slice());
         assert_eq!(svh, expected_svh.as_slice());
+
+        // Non-finite s_row (NaN, +Inf, -Inf) must fail closed on mount staging.
+        for (label, bad_scale) in [
+            ("NaN", f32::NAN),
+            ("+Inf", f32::INFINITY),
+            ("-Inf", f32::NEG_INFINITY),
+        ] {
+            let bad_dir = tempfile::tempdir()?;
+            let (s_rec, s_parts) = signs_record(k, 128, 17);
+            let (mut l_rec, mut l_parts) = linear_record("plain8", [n, k], [128, 64], sign_in, 99);
+            l_rec["role"] = serde_json::json!("core");
+            let s_row_part = l_parts.iter_mut().find(|p| p.0 == "s_row").unwrap();
+            s_row_part.3[12..16].copy_from_slice(&bad_scale.to_le_bytes());
+            let bad_cfg = serde_json::json!({
+                "model_type": "glm_loop",
+                "quantization_config": {
+                    "quant_method": "fitq",
+                    "version": "2.0.1",
+                    "tile_order": "input_major",
+                    "manifest": "fitq_manifest.json",
+                },
+                "text_config": {"num_hidden_layers": 2},
+            });
+            write_package(
+                bad_dir.path(),
+                bad_cfg,
+                vec![
+                    (sign_in, 0, (s_rec, s_parts)),
+                    (tensor_name, 0, (l_rec, l_parts)),
+                ],
+                |m| {
+                    m["meta"]["names"] = serde_json::json!({
+                        "embedding": "model.language_model.embed_tokens.weight",
+                        "head": "lm_head.weight",
+                        "layers": "model.language_model.layers",
+                        "experts": "mlp.experts",
+                    });
+                },
+            );
+            let bad_view =
+                CheckpointView::select_with_native_non128(bad_dir.path(), CoreView::Original, true)?;
+            let bad_planned = plan_plain8_rot64_staging(&bad_view, |_| true)?;
+            let bad_layout =
+                WeightArenaLayout::new("test/plain8_rot64_bad", bad_planned[0].arena_regions())?;
+            let mut bad_sink = HostArenaSink::new(bad_layout);
+            let err = stage_plain8_rot64(bad_dir.path(), &bad_planned, &mut bad_sink)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("non-finite"),
+                "stage_plain8_rot64 must reject {label} s_row, got: {err}"
+            );
+        }
         Ok(())
     }
 }

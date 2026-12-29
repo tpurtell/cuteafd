@@ -3048,5 +3048,37 @@ mod tests {
         let fp8_view = CheckpointView::select_with_native_non128(fp8_dir.path(), CoreView::Original, true).unwrap();
         let fp8_cat = Catalog::open(&fp8_view).unwrap();
         assert!(!fp8_cat.has_native_non128());
+
+        // 6. Rotation mismatch on native fq6 vision GEMM: QKV with rot_in=16 fails closed in Catalog
+        //    and vision arena sizing, while stock linear_fc2 with rot_in=16 succeeds above.
+        let mut bad_manifest = native_view.fitq2().unwrap().clone();
+        let qkv_name = "model.visual.blocks.0.attn.qkv.weight";
+        let sign_in = match &bad_manifest.records[qkv_name].kind {
+            Kind::NativeVisionFq6 { sign_in, .. } => sign_in.clone(),
+            other => panic!("expected NativeVisionFq6 for {qkv_name}, got {other:?}"),
+        };
+        bad_manifest.records.get_mut(qkv_name).unwrap().kind = Kind::NativeVisionFq6 {
+            marker: cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_MARKER,
+            rot_in: 16,
+            sign_in,
+        };
+        let cat_err = Catalog::from_manifest(cfg, &bad_manifest).unwrap_err().to_string();
+        assert!(
+            cat_err.contains(qkv_name) && cat_err.contains("rot_in=128") && cat_err.contains("rot_in=16"),
+            "Catalog must reject QKV rot_in=16 mismatch, got: {cat_err}"
+        );
+        let vis_err = cuteafd_loader_placement::media::ling::vision_arena_and_scratch_from_manifest(
+            Some(&bad_manifest),
+            4096,
+            "ling33.vision.weights",
+            "ling33.vision.scratch",
+            "Ling-3.3 vision merged",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            vis_err.contains(qkv_name) && vis_err.contains("rot_in=128") && vis_err.contains("rot_in=16"),
+            "vision arena sizing must reject QKV rot_in=16 mismatch, got: {vis_err}"
+        );
     }
 }

@@ -432,4 +432,24 @@ fn native_non128_glm54_reconciles_admission_saves_vram_and_fails_closed() {
         (vis_saved_mib - 748.0).abs() < 5.0,
         "GLM-5.4 vision fq6 arena savings should be ~748 MiB, got {vis_saved_mib:.2} MiB"
     );
+
+    // 6. Rotation mismatch on GLM-5.4 native fq6 vision GEMM: QKV with rot_in=16 fails closed.
+    let mut bad_manifest = native_view.fitq2().unwrap().clone();
+    let qkv_name = "model.visual.blocks.0.attn.qkv.weight";
+    let sign_in = match &bad_manifest.records[qkv_name].kind {
+        Kind::NativeVisionFq6 { sign_in, .. } => sign_in.clone(),
+        other => panic!("expected NativeVisionFq6 for {qkv_name}, got {other:?}"),
+    };
+    bad_manifest.records.get_mut(qkv_name).unwrap().kind = Kind::NativeVisionFq6 {
+        marker: cuteafd_loader_io::formats::fitq2::FITQ2_FQ6_MARKER,
+        rot_in: 16,
+        sign_in,
+    };
+    let cat_err = crate::families::glm54::catalog::Catalog::from_manifest(full, &bad_manifest)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        cat_err.contains(qkv_name) && cat_err.contains("rot_in=128") && cat_err.contains("rot_in=16"),
+        "GLM-5.4 Catalog must reject QKV rot_in=16 mismatch, got: {cat_err}"
+    );
 }
