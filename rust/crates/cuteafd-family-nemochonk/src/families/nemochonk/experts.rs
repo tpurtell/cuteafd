@@ -1905,6 +1905,10 @@ impl<'a> RoutedExperts<'a> {
         preloaded: Option<Vec<Exl3Modules<'a>>>,
     ) -> Result<TrunkExperts<'a>> {
         ensure!(
+            !catalog.is_ragged,
+            "NemoChonk FITQ 2.0 partial expert cache is not supported on ragged checkpoints (use EXPERT_SWAP_BOUNDARY=off)"
+        );
+        ensure!(
             !cache.rtx_layers.is_empty(),
             "NemoChonk FITQ 2.0 partial expert cache requires at least one RTX layer"
         );
@@ -4086,6 +4090,73 @@ mod tests {
         );
         assert_eq!(fixture.events()?.matches('D').count(), final_allocs);
         assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+        Ok(())
+    }
+
+    /// Verify BOTH real local SparkNest ragged NemoChonk-Flash `3.4bpw` packages end-to-end
+    /// through `residency_for_fitq2_layer` (which invokes `routed_initial_words` AND PR 2's
+    /// `validate_ragged_map`) across all 36 trunk MoE layers on BOTH TP2 ranks + `mtp.0`.
+    #[test]
+    fn real_sparknest_ragged_nemochonk_3p4bpw_residency_and_validate_ragged_map() -> Result<()> {
+        use crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer;
+        use cuteafd_loader_placement::V41Exl3Layer;
+        use cuteafd_loader_nemochonk::families::nemochonk::{
+            NemoChonkConfig,
+            fitq2::{Fitq2Catalog, plan_mtp_routed_staging, plan_trunk_routed_staging},
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::ExpertTileOrder,
+            plan::checkpoint::{CheckpointView, CoreView},
+        };
+
+        let packages = [
+            (
+                "3.4bpw-no-zeros",
+                "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
+            ),
+            (
+                "3.4bpw-empirically-alive",
+                "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
+            ),
+        ];
+
+        for (label, raw_path) in packages {
+            let path = Path::new(raw_path);
+            if !path.join("fitq_manifest.json").is_file() {
+                eprintln!("skipping {label}: SparkNest snapshot not mounted at {raw_path}");
+                continue;
+            }
+            let cfg = NemoChonkConfig::read(path)?;
+            let view = CheckpointView::select(path, CoreView::Original)?;
+            let cat = Fitq2Catalog::open(&cfg, &view, 2)?;
+
+            for rank in [0usize, 1] {
+                let plans = plan_trunk_routed_staging(&cfg, &cat, &view, 2, rank, false, ExpertTileOrder::InputMajor)?;
+                assert_eq!(plans.len(), 36);
+                let mut ragged_with_map = 0usize;
+                let mut filled_without_map = 0usize;
+                for (&sub, plan) in &plans {
+                    let residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(sub), plan)?;
+                    let rmap_buf = residency.buffers.iter().find(|b| b.name == "ragged_map");
+                    if plan.is_ragged() {
+                        let buf = rmap_buf.expect("ragged layer residency must upload ragged_map");
+                        assert_eq!(buf.initial_words, *plan.ragged_map.as_ref().unwrap());
+                        assert_eq!(buf.bytes, buf.initial_words.len() * 4);
+                        ragged_with_map += 1;
+                    } else {
+                        assert!(rmap_buf.is_none(), "filled layer {sub} must not upload ragged_map");
+                        filled_without_map += 1;
+                    }
+                }
+                assert_eq!((filled_without_map, ragged_with_map), (21, 15), "{label} rank={rank}");
+            }
+
+            let mtp_plan = plan_mtp_routed_staging(&cat, &view, ExpertTileOrder::InputMajor)?
+                .context("missing MTP routed staging plan")?;
+            assert!(!mtp_plan.is_ragged(), "{label}: mtp.0 must stay ZeroFilledFull");
+            let mtp_res = residency_for_fitq2_layer(V41Exl3Layer::Dspark(0), &mtp_plan)?;
+            assert!(mtp_res.buffers.iter().all(|b| b.name != "ragged_map"));
+        }
         Ok(())
     }
 }

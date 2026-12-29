@@ -1889,3 +1889,53 @@ fn ragged_format_3b_section1_validation_positive_and_negative() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn ragged_layer_threshold_95pct_boundary_and_zero_block_rank_shard() -> Result<()> {
+    assert_eq!(RAGGED_FILLED_THRESHOLD_PCT, 95);
+
+    // Exact 1000-block denominator: 949 (<95%) -> Ragged, 950 (==95%) -> ZeroFilledFull, 951 -> ZeroFilledFull.
+    let make_summary = |full_blocks: usize, blocks: Vec<usize>| RaggedLayerSummary {
+        full_blocks,
+        blocks,
+    };
+    let below = make_summary(100, vec![49, 100, 100, 100, 100, 100, 100, 100, 100, 100]);
+    let exact = make_summary(100, vec![50, 100, 100, 100, 100, 100, 100, 100, 100, 100]);
+    let above = make_summary(100, vec![51, 100, 100, 100, 100, 100, 100, 100, 100, 100]);
+    assert_eq!((below.kept_blocks(), below.total_blocks()), (949, 1000));
+    assert_eq!(below.dispatch_mode(), RaggedLayerMode::Ragged);
+    assert!(below.uses_ragged_storage());
+    assert_eq!((exact.kept_blocks(), exact.total_blocks()), (950, 1000));
+    assert_eq!(exact.dispatch_mode(), RaggedLayerMode::ZeroFilledFull);
+    assert!(!exact.uses_ragged_storage());
+    assert_eq!((above.kept_blocks(), above.total_blocks()), (951, 1000));
+    assert_eq!(above.dispatch_mode(), RaggedLayerMode::ZeroFilledFull);
+    assert!(!above.uses_ragged_storage());
+
+    // Real NemoChonk-Flash denominator (128 experts * 56 full_blocks = 7168):
+    // 6809 / 7168 = 94.9916% -> Ragged; 6810 / 7168 = 95.0056% -> ZeroFilledFull.
+    let mut b_below = vec![56usize; 128];
+    let mut to_cut = 7168 - 6809;
+    for b in &mut b_below {
+        let d = to_cut.min(40);
+        *b -= d;
+        to_cut -= d;
+    }
+    let mut b_above = b_below.clone();
+    b_above[0] += 1;
+    assert_eq!(make_summary(56, b_below).dispatch_mode(), RaggedLayerMode::Ragged);
+    assert_eq!(make_summary(56, b_above).dispatch_mode(), RaggedLayerMode::ZeroFilledFull);
+
+    // Zero-block rank shard (`n_e = 1, world = 2`): alternating rank takes the single block,
+    // the sibling rank gets `count_blocks == 0`.
+    let e0_r0 = RaggedExpertShard::for_expert(1, 0, 2, 0)?;
+    let e0_r1 = RaggedExpertShard::for_expert(1, 0, 2, 1)?;
+    assert_eq!((e0_r0.start_blocks, e0_r0.count_blocks), (0, 1));
+    assert_eq!((e0_r1.start_blocks, e0_r1.count_blocks), (1, 0));
+    let e1_r0 = RaggedExpertShard::for_expert(1, 1, 2, 0)?;
+    let e1_r1 = RaggedExpertShard::for_expert(1, 1, 2, 1)?;
+    assert_eq!((e1_r0.start_blocks, e1_r0.count_blocks), (0, 0));
+    assert_eq!((e1_r1.start_blocks, e1_r1.count_blocks), (0, 1));
+
+    Ok(())
+}

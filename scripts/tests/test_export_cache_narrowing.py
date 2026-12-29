@@ -674,6 +674,11 @@ def test_wip_native_key_narrowing_and_scope_bundle_soundness(tmp_path):
     assert default == _eval_wip_native_key(src, "expert", {**spark, "CUTEAFD_WIP_FITQ_A8_DECODE": "qwen4moe"})
     assert default != _eval_wip_native_key(src, "expert", {**spark, "CUTEAFD_WIP_FITQ_A8_DECODE": ""})
 
+    nc_coord = {"CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES": "nemochonk_flash:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"}
+    nc_base = _eval_wip_native_key(src, "coordinator", nc_coord)
+    assert nc_base == _eval_wip_native_key(src, "coordinator", {**nc_coord, "CUTEAFD_WIP_FITQ_RAGGED": ""})
+    assert nc_base != _eval_wip_native_key(src, "coordinator", {**nc_coord, "CUTEAFD_WIP_FITQ_RAGGED": "nemochonk_flash"})
+
     key_small_1 = _eval_wip_native_key(src, "coordinator", small_env)
     key_full_1 = _eval_wip_native_key(src, "coordinator", full_env)
     assert key_small_1 != key_full_1

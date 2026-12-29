@@ -1298,7 +1298,7 @@ mod tests {
                 ..Default::default()
             };
             let mut none_report = crate::plan::empty_report(&input, &options)?;
-            inspect(&mut none_report, view, &options)?;
+            inspect(&mut none_report, view, &options, None)?;
             let none_inv = none_report.fitq2.as_ref().unwrap();
             assert_eq!((none_inv.routed_ep, none_inv.routed_tp), (expected_ep, expected_tp));
 
@@ -1382,7 +1382,7 @@ mod tests {
             let options = make_options(sparks);
 
             let mut report = crate::plan::empty_report(&input, &options)?;
-            let inspect_err = inspect(&mut report, view, &options)
+            let inspect_err = inspect(&mut report, view, &options, None)
                 .expect_err("too few experts for EP must fail inspect");
             let inspect_msg = format!("{inspect_err:#}");
             assert!(

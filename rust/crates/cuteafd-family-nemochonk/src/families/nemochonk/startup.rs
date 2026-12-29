@@ -1334,37 +1334,19 @@ pub(super) fn with_runtime<T>(
             }
             if let Some(rows) = preload_plan.trunk_exl3_rows {
                 let pkg = trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package");
-                if let (Some(entries), Some((tile_order, _))) =
-                    (trunk_fitq2_entries.as_deref(), trunk_fitq2_plan.as_ref())
+                if let Some((entries, tile_order)) = trunk_fitq2_entries
+                    .as_deref()
+                    .filter(|e| e.len() > 1 || e.iter().any(|p| p.ragged))
+                    .zip(trunk_fitq2_plan.as_ref().map(|(o, _)| *o))
                 {
-                    if entries.len() > 1 || entries.iter().any(|e| e.ragged) {
-                        preloaded_trunk_exl3[rank] = Some(preload_fitq2_packages_modules(
-                            devices[rank],
-                            entries,
-                            ranks,
-                            rows,
-                            routed_programs(&resolved),
-                            *tile_order,
-                        )?);
-                    } else if ranks == 1 && rank == 0 {
-                        preloaded_trunk_exl3[0] = Some(Exl3Tp2::preload_whole_modules_with_prefill(
-                            devices[0],
-                            pkg,
-                            rows,
-                            geom,
-                            rtx_selection,
-                            trunk_prefill,
-                        )?);
-                    } else if ranks == 2 {
-                        preloaded_trunk_exl3[rank] = Some(Exl3Tp2::preload_tp2_modules_with_prefill(
-                            devices[rank],
-                            pkg,
-                            rows,
-                            geom,
-                            rtx_selection,
-                            trunk_prefill,
-                        )?);
-                    }
+                    preloaded_trunk_exl3[rank] = Some(preload_fitq2_packages_modules(
+                        devices[rank],
+                        entries,
+                        ranks,
+                        rows,
+                        routed_programs(&resolved),
+                        tile_order,
+                    )?);
                 } else if ranks == 1 && rank == 0 {
                     preloaded_trunk_exl3[0] = Some(Exl3Tp2::preload_whole_modules_with_prefill(
                         devices[0],
@@ -1398,45 +1380,35 @@ pub(super) fn with_runtime<T>(
                     0,
                 )?);
             }
-            if rank == head {
-                if let Some(rows) = preload_plan.mtp_exl3_rows {
-                    let pkg = mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package");
-                    if let (Some(fitq2_cat), Some((tile_order, _))) =
-                        (fitq2_catalog.as_ref(), mtp_fitq2_plan.as_ref())
-                    {
-                        if fitq2_cat.mtp_is_ragged {
-                            let mtp_entry = cuteafd_core::ExpertPackage {
-                                geometry: geom,
-                                package: pkg.to_path_buf(),
-                                layers: vec![cfg.n_layers],
-                                ragged: true,
-                            };
-                            preloaded_mtp_exl3 = Some(preload_fitq2_packages_modules(
-                                devices[head],
-                                &[mtp_entry],
-                                1,
-                                rows,
-                                routed_programs(&resolved),
-                                *tile_order,
-                            )?);
-                        } else {
-                            preloaded_mtp_exl3 = Some(Exl3Tp2::preload_whole_modules(
-                                devices[head],
-                                pkg,
-                                rows,
-                                geom,
-                                rtx_selection,
-                            )?);
-                        }
-                    } else {
-                        preloaded_mtp_exl3 = Some(Exl3Tp2::preload_whole_modules(
-                            devices[head],
-                            pkg,
-                            rows,
-                            geom,
-                            rtx_selection,
-                        )?);
-                    }
+            if let Some(rows) = (rank == head).then_some(preload_plan.mtp_exl3_rows).flatten() {
+                let pkg = mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package");
+                if let Some(tile_order) = fitq2_catalog
+                    .as_ref()
+                    .filter(|c| c.mtp_is_ragged)
+                    .and_then(|_| mtp_fitq2_plan.as_ref().map(|(o, _)| *o))
+                {
+                    let mtp_entry = cuteafd_core::ExpertPackage {
+                        geometry: geom,
+                        package: pkg.to_path_buf(),
+                        layers: vec![cfg.n_layers],
+                        ragged: true,
+                    };
+                    preloaded_mtp_exl3 = Some(preload_fitq2_packages_modules(
+                        devices[head],
+                        &[mtp_entry],
+                        1,
+                        rows,
+                        routed_programs(&resolved),
+                        tile_order,
+                    )?);
+                } else {
+                    preloaded_mtp_exl3 = Some(Exl3Tp2::preload_whole_modules(
+                        devices[head],
+                        pkg,
+                        rows,
+                        geom,
+                        rtx_selection,
+                    )?);
                 }
             }
             Ok(())
@@ -5932,10 +5904,11 @@ mod tests {
                 assert!(refused.contains("is not an int8 decode program"), "{label}: {refused}");
             }
         }
-        // No other selection is written into the startup: the preload and partial-cache select take the resolved one.
+        // No other selection is written into the startup: the preloads, partial-cache select, and
+        // multi-package select take the resolved one.
         let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
         assert_eq!(startup.matches("RtxSelectionPolicy::").count(), 0);
-        assert_eq!(startup.matches("                        rtx_selection,\n").count(), 4);
+        assert_eq!(startup.matches("                        rtx_selection,\n").count(), 5);
         Ok(())
     }
 
@@ -6047,10 +6020,10 @@ mod tests {
                 assert!(plan(&exact).is_err() && gate(&exact).is_err(), "{label}: 16 bits without its prefill programs");
             }
         }
-        // The trunk's two preloads take the resolved prefill; the drafter's binds decode programs only.
+        // The trunk's two preloads and multi-package select take the resolved prefill; the drafter's binds decode programs only.
         let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
         assert_eq!(startup.matches("_with_prefill(").count(), 2);
-        assert_eq!(startup.matches("                        trunk_prefill,\n").count(), 2);
+        assert_eq!(startup.matches("                        trunk_prefill,\n").count(), 3);
         Ok(())
     }
 

@@ -402,12 +402,6 @@ fn resolve_inner(
             }
             usize::from(depth)
         }
-        None if args.expert_swap_boundary.is_online() => {
-            if has_mtp && cfg.mtp.is_some() {
-                eprintln!("note: EXPERT_SWAP_BOUNDARY=on disables automatic MTP drafting");
-            }
-            0
-        }
         None if mtp_has_quantized_pair_proj => {
             if has_mtp && cfg.mtp.is_some() {
                 eprintln!(
@@ -624,14 +618,6 @@ fn resolve_inner(
     };
     let has_vision = vision != MediaMode::Off;
     let spark_replies = cuteafd_core::spark_reply::requested();
-    if spark_ranks > 0
-        && fitq2_manifest.is_some_and(|m| m.ragged.as_ref().is_some_and(|r| r.has_ragged_layers()))
-    {
-        return Err(OptionError::RaggedSparkUnsupported(format!(
-            "NemoChonk FITQ 2.0 ragged Spark offload ({spark_ranks} Sparks) is not yet supported \
-             (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)"
-        )));
-    }
     if spark_ranks > 0 {
         recipe::check_spark_reply_backend(cfg, routed, spark_replies)?;
     }
@@ -695,6 +681,14 @@ fn resolve_inner(
             "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
                 .into(),
         ));
+    }
+    if spark_ranks > 0
+        && fitq2_manifest.is_some_and(|m| m.ragged.as_ref().is_some_and(|r| r.has_ragged_layers()))
+    {
+        return Err(OptionError::RaggedSparkUnsupported(format!(
+            "NemoChonk FITQ 2.0 ragged Spark offload ({spark_ranks} Sparks) is not yet supported \
+             (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)"
+        )));
     }
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
@@ -1670,5 +1664,20 @@ pub(super) mod tests {
                 "expected ExpertSwapBoundary ragged refusal for {mode}, got {err:?}"
             );
         }
+
+        // 5. `spark_ranks > 0` fails closed on ragged checkpoints with <95% trunk layers (PR 4 #1615).
+        let spark_err = resolve_for_checkpoint_view(
+            &parse(&["--host-cache-bytes", "0", "--mtp", "0", "--vision", "off"]),
+            &cfg,
+            &view,
+            true,
+            2,
+            &routed,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(spark_err, OptionError::RaggedSparkUnsupported(ref m) if m.contains("#1615")),
+            "expected RaggedSparkUnsupported citing #1615, got {spark_err:?}"
+        );
     }
 }
