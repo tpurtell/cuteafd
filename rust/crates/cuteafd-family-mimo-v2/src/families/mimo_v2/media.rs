@@ -211,6 +211,22 @@ impl ReadyVision {
 
 pub(super) use crate::shared::qwen::scheduler::Prompt;
 pub(super) use crate::shared::qwen::Encoder;
+
+/// Map media admission/encoding failures to MiMo's sanitized client responses,
+/// keeping raw encoder internals in server logs only.
+pub(super) fn failure(error: cuteafd_engine::media::MediaError) -> cuteafd_api::openai::NativeFailure {
+    match error {
+        cuteafd_engine::media::MediaError::CacheFull { .. }
+        | cuteafd_engine::media::MediaError::QueueFull => {
+            cuteafd_api::openai::NativeFailure::Unavailable(error.to_string())
+        }
+        cuteafd_engine::media::MediaError::Encoder(reason) => {
+            tracing::warn!(%reason, "MiMo media encoder failed");
+            cuteafd_api::openai::NativeFailure::Unavailable("vision encoder unavailable".into())
+        }
+        error => cuteafd_api::openai::NativeFailure::BadRequest(error.to_string()),
+    }
+}
 pub(super) fn prepare(job: NativeRequest, tokens: Vec<u32>, config: &serde_json::Value,
     vocabulary: usize, hidden: usize, max_context: usize) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
     anyhow::ensure!(job.audio.is_empty() || !job.probe.as_ref().is_some_and(|p| !p.spec.media.is_empty()),
@@ -577,6 +593,49 @@ mod tests {
         assert!(RemoteVision::from_args(&args).is_err());
         let mut args = make(complete); args.vision = MediaMode::Rtx(None);
         assert!(RemoteVision::from_args(&args).is_err());
+    }
+    #[test]
+    fn encoder_failure_sanitizes_client_facing_message_across_direct_and_admission_paths() {
+        use cuteafd_api::openai::NativeFailure;
+        use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaError, MediaPoll, MediaWaiter};
+        assert!(matches!(
+            failure(MediaError::Encoder("socket died".into())),
+            NativeFailure::Unavailable(message) if message == "vision encoder unavailable"
+        ));
+        assert!(matches!(
+            failure(MediaError::Encoder("encode timed out".into())),
+            NativeFailure::Unavailable(message) if message == "vision encoder unavailable"
+        ));
+        assert!(matches!(
+            failure(MediaError::QueueFull),
+            NativeFailure::Unavailable(message) if !message.is_empty()
+        ));
+        assert!(matches!(
+            failure(MediaError::CacheFull { needed: 64, free: 0, capacity: 128 }),
+            NativeFailure::Unavailable(message) if message.contains("64") && message.contains("128")
+        ));
+        assert!(matches!(
+            failure(MediaError::Features),
+            NativeFailure::BadRequest(message) if !message.is_empty()
+        ));
+        // End-to-end admission failure through MediaPoll::Failed keeps raw encoder details
+        // out of the client response.
+        let (prompt, media, jobs) = prepare(request(vec![image()]), vec![1, 4, 5, 6, 2], &config(), 32, 2, 16).unwrap();
+        let waiter = MediaWaiter::new(prompt, media, jobs, 0).unwrap();
+        let mut admission = MediaAdmission::new(EmbeddingCache::new(64), Encoder::Off, 1);
+        let err = match admission.enqueue(waiter) {
+            Err((_, err)) => err,
+            Ok(()) => match admission.poll(|_| false) {
+                MediaPoll::Failed(_, err) => err,
+                MediaPoll::Ready(_) => panic!("expected failed admission, got Ready"),
+                MediaPoll::Pending => panic!("expected failed admission, got Pending"),
+                MediaPoll::Empty => panic!("expected failed admission, got Empty"),
+            },
+        };
+        assert!(matches!(
+            failure(err),
+            NativeFailure::Unavailable(message) if message == "vision encoder unavailable"
+        ));
     }
     fn request(images: Vec<Arc<PreparedImage>>) -> NativeRequest {
         NativeRequest { ignore_eos: false, min_tokens: 0, prefill_timing: None, image_groups: Vec::new(), prefix_cache_source: Default::default(), finish_detail: Default::default(), literal_spans: Vec::new(), prompt: String::new(), constraint: None, images: Vec::new(), media: images, audio: Vec::new(),

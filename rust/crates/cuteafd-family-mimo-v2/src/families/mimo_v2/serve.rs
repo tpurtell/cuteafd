@@ -318,7 +318,7 @@ fn serve_worker(
             } else {
                 scheduler::Drafts::None
             };
-            let backend = MimoBackend::new(engine, &opened, host_config, prefix.mimo_prefix_draft);
+            let backend = MimoBackend::new(engine, &opened.checkpoint.config, host_config, prefix.mimo_prefix_draft);
             crate::shared::qwen::scheduler::schedule(
                 &backend,
                 &args.snapshot,
