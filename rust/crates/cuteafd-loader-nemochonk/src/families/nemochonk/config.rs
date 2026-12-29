@@ -494,9 +494,8 @@ fn parse_vision(obj: &Value) -> Result<VisionConfig> {
 
 impl NemoChonkConfig {
     pub fn read(snapshot: &Path) -> Result<Self> {
-        let name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
-        let value: Value = cuteafd_loader_io::read_json_file(&snapshot.join(name))
-            .with_context(|| format!("reading NemoChonk {name}"))?;
+        let value = cuteafd_loader_placement::plan::checkpoint::read_plain_config(snapshot)
+            .with_context(|| format!("reading NemoChonk config from {}", snapshot.display()))?;
         Self::from_params(&value)
     }
 

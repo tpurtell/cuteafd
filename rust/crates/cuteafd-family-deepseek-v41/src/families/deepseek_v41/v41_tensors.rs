@@ -1018,6 +1018,9 @@ mod host_embedding_tests {
             a8: cuteafd_loader_io::formats::fitq2::A8Block::Default,
             weights_sha256: String::new(),
             addendum: None,
+            names_layers: String::new(),
+            names_experts: String::new(),
+            ragged: None,
             records: BTreeMap::from([(
                 "embed.weight".into(),
                 Record {

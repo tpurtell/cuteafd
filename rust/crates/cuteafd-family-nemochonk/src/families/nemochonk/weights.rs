@@ -24,8 +24,8 @@ use crate::shared::{
     dense_trellis::{CoreWeightLayout as SharedTrellisLayout, CoreWeights},
     experts::rtx::dense::{DenseLoad, Job, Operand, Rect, Step, STEP_BYTES},
     fitq2_staging::{
-        stage_dense_projections, stage_dense_projections_to_device_arena, stage_exact_tensors,
-        Fitq2ArenaSink, Fitq2SourceReader, StagingStats,
+        stage_bf16_rows, stage_dense_projections, stage_dense_projections_to_device_arena,
+        stage_exact_tensors, Fitq2ArenaSink, Fitq2SourceReader, StagingStats,
     },
     fp8_linear::Fp8Scales,
     memory::{
@@ -39,7 +39,11 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::{memory_layout::ArenaTag, DType};
 use cuteafd_ffi::CuteafdDeviceBuffer as Buffer;
 use cuteafd_loader_io::{
-    formats::{dense_trellis::TrellisSide, exl3_storage::Exl3Codebook},
+    formats::{
+        dense_trellis::TrellisSide,
+        exl3_storage::Exl3Codebook,
+        fitq2::{Bf16Rows, Manifest},
+    },
     SafetensorsTensorMetadata,
 };
 use cuteafd_loader_nemochonk::families::nemochonk::{
@@ -181,7 +185,7 @@ pub struct MoeCoreWeights {
     pub router_biases: Buffer,
     pub down_proj: Buffer,
     pub latent_norm: Buffer,
-    pub up_proj: Buffer,
+    pub up_proj: LinearWeight,
     pub shortcut_reader: Option<Buffer>,
     pub shortcut_norm: Option<Buffer>,
     pub shared: ClampedFfnWeights,
@@ -319,6 +323,7 @@ pub struct Fitq2CoreStagingStats {
     pub dense: StagingStats,
     pub exact_peak_transient_bytes: usize,
     pub widened_peak_transient_bytes: usize,
+    pub decoded_peak_transient_bytes: usize,
 }
 
 impl Fitq2CoreStagingStats {
@@ -327,6 +332,7 @@ impl Fitq2CoreStagingStats {
             .peak_transient_bytes
             .max(self.exact_peak_transient_bytes)
             .max(self.widened_peak_transient_bytes)
+            .max(self.decoded_peak_transient_bytes)
     }
 }
 
@@ -342,12 +348,52 @@ pub fn stage_fitq2_core_into_sink(
     stage_embedding: bool,
     sink: &mut dyn Fitq2ArenaSink,
 ) -> Result<Fitq2CoreStagingStats> {
+    stage_fitq2_core_with_manifest_into_sink(
+        snapshot,
+        None,
+        dense_plans,
+        exact_plan,
+        stage_embedding,
+        sink,
+    )
+}
+
+/// Like [`stage_fitq2_core_into_sink`], also supporting load-decoded `Bf16Rows` matrices
+/// (`Kind::Int8Row` embedding and `Kind::InputRotated` head) when `manifest` is supplied.
+pub fn stage_fitq2_core_with_manifest_into_sink(
+    snapshot: &Path,
+    manifest: Option<&Manifest>,
+    dense_plans: &[DenseProjectionStaging],
+    exact_plan: &CoreExactStaging,
+    stage_embedding: bool,
+    sink: &mut dyn Fitq2ArenaSink,
+) -> Result<Fitq2CoreStagingStats> {
     let dense = stage_dense_projections(snapshot, dense_plans, sink)?;
     let mut exact_peak = stage_exact_tensors(snapshot, &exact_plan.verbatim, sink)?;
     if stage_embedding {
         if let Some(embed) = &exact_plan.embedding {
             exact_peak =
                 exact_peak.max(stage_exact_tensors(snapshot, std::slice::from_ref(embed), sink)?);
+        }
+    }
+    let mut decoded_peak = 0usize;
+    let has_decoded = !exact_plan.decoded_verbatim.is_empty()
+        || (stage_embedding && exact_plan.decoded_embedding.is_some());
+    if has_decoded {
+        let manifest = manifest.context(
+            "NemoChonk FITQ 2.0 load-decoded Bf16Rows staging requires a FITQ 2.0 manifest",
+        )?;
+        if stage_embedding {
+            if let Some(embed) = &exact_plan.decoded_embedding {
+                decoded_peak = decoded_peak.max(embed.host_bytes);
+                let rows = Bf16Rows::open(snapshot, manifest, &embed.record_name)?;
+                stage_bf16_rows(&rows, &embed.record_name, sink)?;
+            }
+        }
+        for decoded in &exact_plan.decoded_verbatim {
+            decoded_peak = decoded_peak.max(decoded.host_bytes);
+            let rows = Bf16Rows::open(snapshot, manifest, &decoded.record_name)?;
+            stage_bf16_rows(&rows, &decoded.record_name, sink)?;
         }
     }
 
@@ -443,6 +489,7 @@ pub fn stage_fitq2_core_into_sink(
         dense,
         exact_peak_transient_bytes: exact_peak,
         widened_peak_transient_bytes: widened_peak,
+        decoded_peak_transient_bytes: decoded_peak,
     })
 }
 
@@ -903,42 +950,63 @@ impl<'a> RankWeights<'a> {
 
         let arena = DeviceWeightArena::new(device, layout, tag)?;
         device.run(|| {
-            let (embedding, mut allocations) = match embedding_source {
-                Some(source) => {
-                    let (table, allocs) = TokenEmbedding::load_with(
-                        device.library,
-                        source,
-                        EmbedPlacement::Gpu,
-                        || {
-                            let mut sink = CoreArenaDeviceSink::new(
-                                device,
-                                &arena,
-                                Some("tok_embeddings.weight"),
-                            )?;
-                            stage_fitq2_core_into_sink(
-                                &checkpoint.snapshot,
-                                &dense_plans,
-                                &exact_plan,
-                                false,
-                                &mut sink,
-                            )?;
-                            sink.into_allocations()
-                        },
-                        |_, bytes| arena.view("tok_embeddings.weight", bytes),
-                    )?;
-                    (Some(table), allocs)
-                }
-                None => {
-                    let mut sink = CoreArenaDeviceSink::new(device, &arena, None)?;
-                    stage_fitq2_core_into_sink(
-                        &checkpoint.snapshot,
-                        &dense_plans,
-                        &exact_plan,
-                        false,
-                        &mut sink,
-                    )?;
-                    (None, sink.into_allocations()?)
-                }
+            let (embedding, mut allocations) = if let Some(source) = embedding_source {
+                let (table, allocs) = TokenEmbedding::load_with(
+                    device.library,
+                    source,
+                    EmbedPlacement::Gpu,
+                    || {
+                        let mut sink = CoreArenaDeviceSink::new(
+                            device,
+                            &arena,
+                            Some("tok_embeddings.weight"),
+                        )?;
+                        stage_fitq2_core_with_manifest_into_sink(
+                            &checkpoint.snapshot,
+                            Some(manifest),
+                            &dense_plans,
+                            &exact_plan,
+                            false,
+                            &mut sink,
+                        )?;
+                        sink.into_allocations()
+                    },
+                    |_, bytes| arena.view("tok_embeddings.weight", bytes),
+                )?;
+                (Some(table), allocs)
+            } else if let Some(decoded_embed) = &exact_plan.decoded_embedding {
+                let mut sink = CoreArenaDeviceSink::new(device, &arena, None)?;
+                stage_fitq2_core_with_manifest_into_sink(
+                    &checkpoint.snapshot,
+                    Some(manifest),
+                    &dense_plans,
+                    &exact_plan,
+                    true,
+                    &mut sink,
+                )?;
+                let mut allocs = sink.into_allocations()?;
+                let table = allocs
+                    .remove(&decoded_embed.record_name)
+                    .with_context(|| {
+                        format!(
+                            "{}: missing staged decoded BF16 embedding allocation",
+                            decoded_embed.record_name
+                        )
+                    })?;
+                let rows =
+                    Bf16Rows::open(&checkpoint.snapshot, manifest, &decoded_embed.record_name)?;
+                (Some(TokenEmbedding::resident(rows, table)?), allocs)
+            } else {
+                let mut sink = CoreArenaDeviceSink::new(device, &arena, None)?;
+                stage_fitq2_core_with_manifest_into_sink(
+                    &checkpoint.snapshot,
+                    Some(manifest),
+                    &dense_plans,
+                    &exact_plan,
+                    false,
+                    &mut sink,
+                )?;
+                (None, sink.into_allocations()?)
             };
 
             let mut trellis = Vec::with_capacity(dense_plans.len());
@@ -1507,7 +1575,11 @@ impl<'a> RankWeights<'a> {
             router_biases: self.get(&format!("{p}.router_biases"))?,
             down_proj: self.get(&format!("{p}.routed_expert_down_proj.weight"))?,
             latent_norm: self.get(&format!("{p}.routed_expert_norm.weight"))?,
-            up_proj: self.get(&format!("{p}.routed_expert_up_proj.weight"))?,
+            up_proj: self.linear(
+                &format!("{p}.routed_expert_up_proj"),
+                cfg.moe.expert_latent_dim,
+                cfg.dim,
+            )?,
             shortcut_reader: cfg
                 .moe
                 .shortcut_moe_pos1
@@ -1526,6 +1598,12 @@ impl<'a> RankWeights<'a> {
     }
 
     pub fn mtp_core(&self, cfg: &NemoChonkConfig) -> Result<MtpCoreWeights> {
+        ensure!(
+            !self.trellis_index.contains_key("mtp_layers.0.attention.indexer.wk")
+                && !self.trellis_index.contains_key("mtp_layers.0.routed_expert_down_proj"),
+            "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling \
+             BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
+        );
         let mtp = cfg.mtp.as_ref().context("NemoChonk config lacks mtp")?;
         let d = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
@@ -1556,7 +1634,11 @@ impl<'a> RankWeights<'a> {
                 router_biases: self.get(&format!("{p}.router_biases"))?,
                 down_proj: self.get(&format!("{p}.routed_expert_down_proj.weight"))?,
                 latent_norm: self.get(&format!("{p}.routed_expert_norm.weight"))?,
-                up_proj: self.get(&format!("{p}.routed_expert_up_proj.weight"))?,
+                up_proj: self.linear(
+                &format!("{p}.routed_expert_up_proj"),
+                cfg.moe.expert_latent_dim,
+                cfg.dim,
+            )?,
                 shortcut_reader: None,
                 shortcut_norm: mtp
                     .shortcut_moe
@@ -1583,7 +1665,8 @@ impl<'a> RankWeights<'a> {
         if self.rank == 0 {
             ensure!(self.embedding.is_some(), "NemoChonk rank 0 lacks tok_embeddings");
         }
-        let split = weights::splits_head(cfg, ranks, self.core_mode);
+        let split =
+            weights::splits_head_with(cfg, ranks, self.core_mode, self.head_trellis_index().is_some());
         if split || self.rank == weights::head_rank(ranks) {
             let head = self.head()?;
             ensure!(

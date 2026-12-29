@@ -1839,10 +1839,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         .transpose()?;
     let mut family_config = match &view {
         Some(view) => view.config()?,
-        None => {
-            let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(&snapshot);
-            cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join(config_name))?
-        }
+        None => cuteafd_loader_placement::plan::checkpoint::read_plain_config(&snapshot)?,
     };
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
         || family_config["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Glm5NextForConditionalGeneration"))) {

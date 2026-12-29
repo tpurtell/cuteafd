@@ -5,6 +5,7 @@
 //! family registry, so `CheckpointView` and `Checkpoint` operate identically in
 //! Layer-1 crates, isolated family crates, and `cuteafd-transport`.
 //! Verified 1-for-1 against `plan::family::registry()` in `cuteafd-loader`.
+use anyhow::{bail, ensure, Context, Result};
 use cuteafd_loader_io::formats::fitq2::Forms;
 use serde_json::Value;
 
@@ -32,6 +33,14 @@ pub enum HeaderFamily {
     DeepseekV41,
 }
 
+impl HeaderFamily {
+    /// Whether this family's routed MoE experts are gated (two FC1 halves: `gate` + `up`).
+    /// Ungated `relu^2` / `clamped_relu2` families (`NemoChonk`, `Ergo`) return `false`.
+    pub const fn routed_experts_are_gated(self) -> bool {
+        !matches!(self, Self::NemoChonk | Self::Ergo)
+    }
+}
+
 /// Strictly structural NemoChonk detection from consolidated `params.json` fields:
 /// `hybrid_layer_pattern`, `gdp`, `residual.wide_residual`, and `moe.expert_latent_dim`.
 /// Zero model-name matching and zero variant allowlists.
@@ -51,6 +60,198 @@ pub fn is_nemochonk_config(config: &Value) -> bool {
             .and_then(|m| m.get("expert_latent_dim"))
             .and_then(Value::as_u64)
             .is_some_and(|d| d > 0)
+}
+
+/// Whether a Hugging Face `config.json` declares a NemoChonk checkpoint (`model_type == "nemochonk"`
+/// or `architectures` contains `"NemoChonkForCausalLM"`). FITQ 2.0 NemoChonk packages carry this
+/// HF `config.json` alongside the authoritative Mistral `params.json`.
+pub fn is_nemochonk_hf_config(config: &Value) -> bool {
+    model_type(config) == Some("nemochonk") || has_arch(config, "NemoChonkForCausalLM")
+}
+
+/// Verify that every shared geometry key present in `config` (`config.json`) agrees with
+/// `params` (`params.json`), failing closed with the exact contradicting key name on any mismatch.
+pub fn cross_check_nemochonk_config_and_params(config: &Value, params: &Value) -> Result<()> {
+    ensure!(
+        is_nemochonk_config(params),
+        "companion params.json does not carry NemoChonk structural fields"
+    );
+    let check_u64 = |cfg_key: &str, params_ptr: &str, default: Option<u64>| -> Result<()> {
+        let Some(val) = config.get(cfg_key).filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
+        let actual = val
+            .as_u64()
+            .with_context(|| format!("config.json {cfg_key} must be a non-negative integer, got {val}"))?;
+        let expected = params
+            .pointer(params_ptr)
+            .and_then(Value::as_u64)
+            .or(default)
+            .with_context(|| {
+                format!("config.json specifies {cfg_key}={actual} but params.json lacks {params_ptr}")
+            })?;
+        ensure!(
+            actual == expected,
+            "config.json contradicts params.json on key {cfg_key:?}: config.json has {actual}, params.json ({params_ptr}) has {expected}"
+        );
+        Ok(())
+    };
+    let check_f64 = |cfg_key: &str, params_ptr: &str, tol: f64| -> Result<()> {
+        let Some(val) = config.get(cfg_key).filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
+        let actual = val
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .with_context(|| format!("config.json {cfg_key} must be a finite number, got {val}"))?;
+        let expected = params
+            .pointer(params_ptr)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .with_context(|| {
+                format!("config.json specifies {cfg_key}={actual} but params.json lacks {params_ptr}")
+            })?;
+        ensure!(
+            (actual - expected).abs() <= tol,
+            "config.json contradicts params.json on key {cfg_key:?}: config.json has {actual}, params.json ({params_ptr}) has {expected}"
+        );
+        Ok(())
+    };
+    let check_bool = |cfg_key: &str, params_ptr: &str, default: Option<bool>| -> Result<()> {
+        let Some(val) = config.get(cfg_key).filter(|v| !v.is_null()) else {
+            return Ok(());
+        };
+        let actual = val
+            .as_bool()
+            .with_context(|| format!("config.json {cfg_key} must be a boolean, got {val}"))?;
+        let expected = params
+            .pointer(params_ptr)
+            .and_then(Value::as_bool)
+            .or(default)
+            .with_context(|| {
+                format!("config.json specifies {cfg_key}={actual} but params.json lacks {params_ptr}")
+            })?;
+        ensure!(
+            actual == expected,
+            "config.json contradicts params.json on key {cfg_key:?}: config.json has {actual}, params.json ({params_ptr}) has {expected}"
+        );
+        Ok(())
+    };
+
+    // HF-named geometry keys in `config.json` vs Mistral `params.json`.
+    check_u64("num_hidden_layers", "/n_layers", None)?;
+    check_u64("hidden_size", "/dim", None)?;
+    check_u64("intermediate_size", "/hidden_dim", None)?;
+    check_f64("activation_clamp", "/squared_relu_tanh_clamp_scale", 1e-6)?;
+    check_u64("vocab_size", "/vocab_size", None)?;
+    check_f64("rms_norm_eps", "/norm_eps", 1e-12)?;
+    check_bool("tie_word_embeddings", "/tied_embeddings", Some(false))?;
+    check_u64("max_position_embeddings", "/max_position_embeddings", None)?;
+    check_u64("num_attention_heads", "/n_heads", None)?;
+    check_u64("num_key_value_heads", "/n_kv_heads", None)?;
+    check_u64("head_dim", "/head_dim", None)?;
+    check_u64("index_topk", "/dsa/topk", None)?;
+    check_u64("index_n_heads", "/dsa/n_heads", None)?;
+    check_u64("index_head_dim", "/dsa/head_dim", None)?;
+    check_f64("index_norm_eps", "/dsa/norm_eps", 1e-12)?;
+    check_u64("gdp_heads", "/gdp/n_qk_heads", None)?;
+    check_u64("gdp_heads", "/gdp/n_v_heads", None)?;
+    check_u64("gdp_key_dim", "/gdp/qk_head_dim", None)?;
+    check_u64("gdp_value_dim", "/gdp/v_head_dim", None)?;
+    check_u64("gdp_rank", "/gdp/num_householder", None)?;
+    check_u64("linear_conv_kernel_dim", "/gdp/conv_kernel_size", None)?;
+    check_f64("gdp_decay_lower_bound", "/gdp/decay/lower_bound", 1e-6)?;
+    check_u64("num_residual_streams", "/residual/wide_residual/num_residuals", None)?;
+    check_f64("residual_max_forget", "/residual/wide_residual/retention/max_forget", 1e-6)?;
+    check_u64("num_experts", "/moe/num_experts", None)?;
+    check_u64("num_experts_per_tok", "/moe/num_experts_per_tok", None)?;
+    check_u64("moe_intermediate_size", "/moe/expert_hidden_dim", None)?;
+    check_u64("expert_hidden_size", "/moe/expert_latent_dim", None)?;
+    check_f64("routed_scaling_factor", "/moe/routed_scale", 1e-6)?;
+    check_u64("num_nextn_predict_layers", "/mtp/n_layers", Some(0))?;
+
+    if let Some(act_val) = config.get("hidden_act").filter(|v| !v.is_null()) {
+        let act = act_val
+            .as_str()
+            .with_context(|| format!("config.json hidden_act must be a string, got {act_val}"))?;
+        let ffn_type = params
+            .get("ffn_type")
+            .and_then(Value::as_str)
+            .unwrap_or("squared_relu");
+        ensure!(
+            act == "clamped_relu2" && ffn_type == "squared_relu",
+            "config.json contradicts params.json on key \"hidden_act\": config.json has {act:?}, params.json ffn_type has {ffn_type:?}"
+        );
+    }
+
+    if let Some(sub_val) = config.get("sublayer_types").filter(|v| !v.is_null()) {
+        let arr = sub_val.as_array().with_context(|| {
+            format!("config.json sublayer_types must be an array, got {sub_val}")
+        })?;
+        let mut derived = String::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let kind = item.as_str().with_context(|| {
+                format!("config.json sublayer_types[{idx}] must be a string, got {item}")
+            })?;
+            let ch = match kind {
+                "linear_attention" => 'M',
+                "indexed_attention" => '*',
+                "feed_forward" => '-',
+                "merged_experts" => 'E',
+                other => bail!(
+                    "config.json contradicts params.json on key \"sublayer_types\": unsupported entry {other:?} at index {idx}"
+                ),
+            };
+            derived.push(ch);
+        }
+        let pattern = params
+            .get("hybrid_layer_pattern")
+            .and_then(Value::as_str)
+            .context("params.json lacks hybrid_layer_pattern")?;
+        ensure!(
+            derived == pattern,
+            "config.json contradicts params.json on key \"sublayer_types\": derived pattern {derived:?} differs from params.json hybrid_layer_pattern {pattern:?}"
+        );
+    }
+
+    // If `config.json` also carries Mistral-schema top-level geometry keys, ensure they match `params.json`.
+    for key in ["dim", "n_layers", "hidden_dim", "n_heads", "n_kv_heads"] {
+        check_u64(key, &format!("/{key}"), None)?;
+    }
+    if let Some(pat) = config.get("hybrid_layer_pattern").and_then(Value::as_str) {
+        let expected = params
+            .get("hybrid_layer_pattern")
+            .and_then(Value::as_str)
+            .context("params.json lacks hybrid_layer_pattern")?;
+        ensure!(
+            pat == expected,
+            "config.json contradicts params.json on key \"hybrid_layer_pattern\": config.json has {pat:?}, params.json has {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+/// Cross-check HF `config.json` against authoritative Mistral `params.json` and return a merged
+/// config object combining `params.json`'s complete architecture metadata with `config.json`'s
+/// quantization and HF metadata (`quantization_config`, `model_type`, `architectures`,
+/// `transformers_weights`).
+pub fn merge_nemochonk_config_with_params(config: &Value, params: &Value) -> Result<Value> {
+    cross_check_nemochonk_config_and_params(config, params)?;
+    let mut merged = params.clone();
+    let obj = merged
+        .as_object_mut()
+        .context("NemoChonk params.json root must be a JSON object")?;
+    for key in [
+        "quantization_config",
+        "model_type",
+        "architectures",
+        "transformers_weights",
+    ] {
+        if let Some(val) = config.get(key).filter(|v| !v.is_null()) {
+            obj.insert(key.to_owned(), val.clone());
+        }
+    }
+    Ok(merged)
 }
 
 /// Whether a NemoChonk `params.json` declares OCP MXFP8 E4M3 + UE8M0 (1x32) core
@@ -748,6 +949,15 @@ pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Fo
             native_fq6_vision: true,
             ..Forms::default()
         },
+        // NemoChonk FITQ 2.0 (#1537 / #1612): int8row embedding, input-rotated head (`Bf16Rows`),
+        // native packed `fq6` vision catalog records, and ragged per-expert intermediate widths.
+        Some(HeaderFamily::NemoChonk) => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            native_fq6_vision: true,
+            ragged_experts: true,
+            ..Forms::default()
+        },
         _ => Forms::default(),
     }
 }
@@ -786,7 +996,6 @@ mod tests {
             json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
             json!({"model_type":"muse_glimmer"}),
             json!({"model_type":"hy_v4_vl"}),
-            json!({"hybrid_layer_pattern":"A","gdp":{},"residual":{"wide_residual":{}},"moe":{"expert_latent_dim":128}}),
         ] {
             assert_eq!(fitq2_forms(&config), Forms::default(), "{config}");
             for (form, reason) in FORMS {
@@ -794,6 +1003,17 @@ mod tests {
                 assert!(error.contains(form) && error.contains(reason), "{config} {form}: {error}");
             }
         }
+        let nemochonk = json!({"hybrid_layer_pattern":"A","gdp":{},"residual":{"wide_residual":{}},"moe":{"expert_latent_dim":128}});
+        assert_eq!(
+            fitq2_forms(&nemochonk),
+            Forms {
+                int8row_embedding: true,
+                input_rotated_head: true,
+                native_fq6_vision: true,
+                ragged_experts: true,
+                ..Forms::default()
+            }
+        );
         let glm_flash = json!({"architectures":["Glm5NextForConditionalGeneration"]});
         assert_eq!(fitq2_forms(&glm_flash), Forms { int8row_embedding: true, input_rotated_head: true, ..Forms::default() });
         for (form, reason) in &FORMS[2..] {
@@ -960,5 +1180,228 @@ mod tests {
             glm_native.decoded,
             &["model.language_model.layers.*.self_attn.kv_a_proj_with_mqa.weight"]
         );
+    }
+
+    #[test]
+    fn nemochonk_params_and_hf_config_cross_check_and_companion_binding() {
+        use cuteafd_loader_io::formats::fitq2::{
+            fixture::{linear_record, signs_record, write_package},
+            RAGGED_FEATURE,
+        };
+
+        let base_params = json!({
+            "dim": 512,
+            "n_layers": 4,
+            "head_dim": 64,
+            "hidden_dim": 1024,
+            "n_heads": 8,
+            "n_kv_heads": 1,
+            "norm_eps": 1e-5,
+            "vocab_size": 1024,
+            "tied_embeddings": false,
+            "max_position_embeddings": 32768,
+            "hybrid_layer_pattern": "M-*E",
+            "ffn_type": "squared_relu",
+            "squared_relu_tanh_clamp_scale": 16.0,
+            "gdp": {
+                "n_qk_heads": 4,
+                "n_v_heads": 4,
+                "qk_head_dim": 128,
+                "v_head_dim": 64,
+                "conv_kernel_size": 4,
+                "output_gate": "mamba2",
+                "decay": { "activation": "softplus", "lower_bound": -20.0 },
+                "num_householder": 3
+            },
+            "dsa": {
+                "topk": 128,
+                "n_heads": 4,
+                "head_dim": 128,
+                "norm_eps": 1e-6
+            },
+            "moe": {
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "routed_scale": 3.16,
+                "expert_hidden_dim": 512,
+                "expert_latent_dim": 256
+            },
+            "residual": {
+                "wide_residual": {
+                    "num_residuals": 3,
+                    "retention": { "max_forget": 0.1 }
+                }
+            },
+            "mtp": { "n_layers": 1 }
+        });
+        let base_hf_cfg = json!({
+            "architectures": ["NemoChonkForCausalLM"],
+            "model_type": "nemochonk",
+            "num_hidden_layers": 4,
+            "sublayer_types": ["linear_attention", "feed_forward", "indexed_attention", "merged_experts"],
+            "hidden_size": 512,
+            "intermediate_size": 1024,
+            "hidden_act": "clamped_relu2",
+            "activation_clamp": 16.0,
+            "vocab_size": 1024,
+            "rms_norm_eps": 1e-5,
+            "tie_word_embeddings": false,
+            "max_position_embeddings": 32768,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "head_dim": 64,
+            "index_topk": 128,
+            "index_n_heads": 4,
+            "index_head_dim": 128,
+            "index_norm_eps": 1e-6,
+            "gdp_heads": 4,
+            "gdp_key_dim": 128,
+            "gdp_value_dim": 64,
+            "gdp_rank": 3,
+            "linear_conv_kernel_dim": 4,
+            "gdp_decay_lower_bound": -20.0,
+            "num_residual_streams": 3,
+            "residual_max_forget": 0.1,
+            "num_experts": 2,
+            "num_experts_per_tok": 1,
+            "moe_intermediate_size": 512,
+            "expert_hidden_size": 256,
+            "routed_scaling_factor": 3.16,
+            "num_nextn_predict_layers": 1,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+
+        // 1. Exact matching pair passes cross-check & merges quantization_config cleanly.
+        cross_check_nemochonk_config_and_params(&base_hf_cfg, &base_params).unwrap();
+        let merged = merge_nemochonk_config_with_params(&base_hf_cfg, &base_params).unwrap();
+        assert_eq!(detect_header_family(&merged), Some(HeaderFamily::NemoChonk));
+        assert_eq!(merged["quantization_config"]["quant_method"], "fitq");
+        assert_eq!(merged["dim"], 512);
+
+        // 2. Every shared geometry contradiction fails closed naming the exact key.
+        for (key, bad_val) in [
+            ("hidden_size", json!(4096)),
+            ("num_hidden_layers", json!(92)),
+            ("intermediate_size", json!(2048)),
+            ("moe_intermediate_size", json!(7168)),
+            ("expert_hidden_size", json!(1536)),
+            ("vocab_size", json!(262144)),
+            ("activation_clamp", json!(8.0)),
+            ("num_nextn_predict_layers", json!(2)),
+            ("num_attention_heads", json!(16)),
+            ("num_key_value_heads", json!(2)),
+            ("head_dim", json!(128)),
+            ("gdp_heads", json!(40)),
+            ("gdp_rank", json!(2)),
+            ("num_residual_streams", json!(2)),
+            ("num_experts", json!(512)),
+            ("num_experts_per_tok", json!(10)),
+            ("sublayer_types", json!(["linear_attention", "feed_forward", "linear_attention", "merged_experts"])),
+        ] {
+            let mut bad = base_hf_cfg.clone();
+            bad[key] = bad_val;
+            let err = format!("{:#}", cross_check_nemochonk_config_and_params(&bad, &base_params).unwrap_err());
+            assert!(err.contains(key), "contradiction on {key} must name key in error: {err}");
+        }
+
+        // 3. Companion params.json is bound into CheckpointView metadata_files & fingerprint,
+        //    and HF config.json without companion params.json fails closed.
+        let dir = tempfile::tempdir().unwrap();
+        write_package(
+            dir.path(),
+            base_hf_cfg.clone(),
+            vec![
+                ("L2.in.gu", 2, signs_record(256, 128, 1)),
+                ("L2.in.e0.d", 2, signs_record(384, 128, 2)),
+                ("L2.in.e1.d", 2, signs_record(512, 128, 3)),
+                ("layers.2.experts.0.gate_up", 2, linear_record("fq2p5", [384, 256], [128, 128], "L2.in.gu", 4)),
+                ("layers.2.experts.0.down", 2, linear_record("fq2p5", [256, 384], [128, 128], "L2.in.e0.d", 5)),
+                ("layers.2.experts.1.gate_up", 2, linear_record("fq3p5", [512, 256], [128, 128], "L2.in.gu", 6)),
+                ("layers.2.experts.1.down", 2, linear_record("fq3p5", [256, 512], [128, 128], "L2.in.e1.d", 7)),
+            ],
+            |root| {
+                root["meta"]["names"] = json!({
+                    "embedding": "tok_embeddings.weight",
+                    "head": "output.weight",
+                    "layers": "layers.",
+                    "experts": "experts",
+                });
+                root["meta"]["required_features"] = json!([RAGGED_FEATURE]);
+                root["meta"][RAGGED_FEATURE] = json!({
+                    "block": 128,
+                    "align_blocks": 1,
+                    "layers": { "2": { "full_blocks": 4, "blocks": [3, 4] } }
+                });
+            },
+        );
+        // Without params.json: fails closed naming params.json.
+        let missing_err = format!("{:#}", CheckpointView::select(dir.path(), CoreView::Original).unwrap_err());
+        assert!(missing_err.contains("params.json"), "{missing_err}");
+
+        // With matching params.json: opens ragged FITQ 2.0 package and binds params.json.
+        std::fs::write(dir.path().join("params.json"), serde_json::to_vec(&base_params).unwrap()).unwrap();
+        let view1 = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        assert!(view1.metadata_files().iter().any(|f| f == "params.json"));
+        assert!(view1.metadata_files().iter().any(|f| f == "config.json"));
+        assert!(view1.fitq2().unwrap().ragged.is_some());
+
+        // Changing a non-contradicting field in params.json changes fingerprint.
+        let mut params2 = base_params.clone();
+        params2["rope_theta"] = json!(50000.0);
+        std::fs::write(dir.path().join("params.json"), serde_json::to_vec(&params2).unwrap()).unwrap();
+        let view2 = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        assert_ne!(view1.fingerprint(), view2.fingerprint());
+
+        // Non-NemoChonk family (e.g. qwen4_moe) refuses ragged_expert_intermediate fail-closed.
+        let non_nemo = tempfile::tempdir().unwrap();
+        write_package(
+            non_nemo.path(),
+            json!({
+                "model_type": "qwen4_moe",
+                "num_hidden_layers": 4,
+                "quantization_config": {
+                    "quant_method": "fitq",
+                    "version": "2.0",
+                    "tile_order": "input_major",
+                    "manifest": "fitq_manifest.json"
+                }
+            }),
+            vec![
+                ("L2.in.gu", 2, signs_record(256, 128, 1)),
+                ("L2.in.e0.d", 2, signs_record(384, 128, 2)),
+                ("L2.in.e1.d", 2, signs_record(512, 128, 3)),
+                ("layers.2.experts.0.gate_up", 2, linear_record("fq2p5", [384, 256], [128, 128], "L2.in.gu", 4)),
+                ("layers.2.experts.0.down", 2, linear_record("fq2p5", [256, 384], [128, 128], "L2.in.e0.d", 5)),
+                ("layers.2.experts.1.gate_up", 2, linear_record("fq3p5", [512, 256], [128, 128], "L2.in.gu", 6)),
+                ("layers.2.experts.1.down", 2, linear_record("fq3p5", [256, 512], [128, 128], "L2.in.e1.d", 7)),
+            ],
+            |root| {
+                root["meta"]["names"] = json!({
+                    "embedding": "embed_tokens.weight",
+                    "head": "lm_head.weight",
+                    "layers": "layers.",
+                    "experts": "experts",
+                });
+                root["meta"]["required_features"] = json!([RAGGED_FEATURE]);
+                root["meta"][RAGGED_FEATURE] = json!({
+                    "block": 128,
+                    "align_blocks": 1,
+                    "layers": { "2": { "full_blocks": 4, "blocks": [3, 4] } }
+                });
+            },
+        );
+        let non_nemo_err = format!("{:#}", CheckpointView::select(non_nemo.path(), CoreView::Original).unwrap_err());
+        assert!(non_nemo_err.contains("unsupported required_features"), "{non_nemo_err}");
+
+        // Legacy params.json-only NemoChonk checkpoint still works cleanly.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(legacy_dir.path().join("params.json"), serde_json::to_vec(&base_params).unwrap()).unwrap();
+        let legacy_cfg = crate::plan::checkpoint::read_plain_config(legacy_dir.path()).unwrap();
+        assert_eq!(detect_header_family(&legacy_cfg), Some(HeaderFamily::NemoChonk));
     }
 }

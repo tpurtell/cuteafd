@@ -910,6 +910,7 @@ pub const EVERY_FORM: Forms = Forms {
     mapped_tables: false,
     native_fq6_vision: false,
     native_plain8_rot64: false,
+    ragged_experts: false,
     unused: Some("vit."),
     decoded: &[],
 };

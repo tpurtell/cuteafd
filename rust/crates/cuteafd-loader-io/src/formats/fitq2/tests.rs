@@ -1262,7 +1262,7 @@ const KV_A: &str = "model.layers.7.attention.kv_a_proj_with_mqa.weight";
 const FC2: &str = "model.visual.blocks.3.mlp.linear_fc2.weight";
 /// Named too, but stored as it is: FITQ does that with a matrix whose error is above its limit.
 const EXACT_FC2: &str = "model.visual.blocks.4.mlp.linear_fc2.weight";
-const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, unused: None, decoded: &[
+const NAMED: Forms = Forms { int8row_embedding: false, input_rotated_head: false, mapped_tables: false, native_fq6_vision: false, native_plain8_rot64: false, ragged_experts: false, unused: None, decoded: &[
     "model.layers.*.attention.kv_a_proj_with_mqa.weight", "model.visual.blocks.*.mlp.linear_fc2.weight"] };
 
 /// `kv_a` beside the `q_a` it shares its input signs with, and a vision matrix whose 144 inputs rotate in blocks of 16.
@@ -1691,5 +1691,201 @@ fn read_role_opens_only_selected_shards_and_sign_dependencies() -> Result<()> {
     assert!(role.records.contains_key(VISION_SIGN));
     assert!(!role.records.contains_key(BACKBONE_W));
     assert!(!role.records.contains_key(BACKBONE_SIGN));
+    Ok(())
+}
+
+#[test]
+fn ragged_expert_shard_must1_partition_and_rotation() -> Result<()> {
+    // Exact FORMAT-3b.md §4 examples and partition conservation across TP1/TP2/TP4/TP8.
+    for world in [1usize, 2, 4, 8] {
+        for n_e in [1usize, 2, 3, 5, 7, 13, 14, 15, 56] {
+            for global_e in 0..12usize {
+                let mut cursor = 0usize;
+                let mut counts = Vec::with_capacity(world);
+                for rank in 0..world {
+                    let shard = RaggedExpertShard::for_expert(n_e, global_e, world, rank)?;
+                    assert_eq!(shard.start_blocks, cursor, "world={world} n_e={n_e} e={global_e} r={rank}");
+                    assert_eq!(shard.start_neurons(), shard.start_blocks * 128);
+                    assert_eq!(shard.count_neurons(), shard.count_blocks * 128);
+                    assert_eq!(shard.neuron_range(), shard.start_neurons()..shard.start_neurons() + shard.count_neurons());
+                    cursor += shard.count_blocks;
+                    counts.push(shard.count_blocks);
+                }
+                assert_eq!(cursor, n_e, "partition conservation failed for world={world} n_e={n_e} e={global_e}");
+                let q = n_e / world;
+                let m = n_e % world;
+                for (r, &c) in counts.iter().enumerate() {
+                    let want = q + usize::from((r + world - (global_e % world)) % world < m);
+                    assert_eq!(c, want, "rotation mismatch world={world} n_e={n_e} e={global_e} r={r}");
+                }
+            }
+        }
+    }
+    // Concrete TP2 odd-block rotation check (n_e=13): e=0 -> [7, 6], e=1 -> [6, 7], e=2 -> [7, 6].
+    assert_eq!(RaggedExpertShard::for_expert(13, 0, 2, 0)?, RaggedExpertShard { start_blocks: 0, count_blocks: 7 });
+    assert_eq!(RaggedExpertShard::for_expert(13, 0, 2, 1)?, RaggedExpertShard { start_blocks: 7, count_blocks: 6 });
+    assert_eq!(RaggedExpertShard::for_expert(13, 1, 2, 0)?, RaggedExpertShard { start_blocks: 0, count_blocks: 6 });
+    assert_eq!(RaggedExpertShard::for_expert(13, 1, 2, 1)?, RaggedExpertShard { start_blocks: 6, count_blocks: 7 });
+    // n_e < world produces 0-block ranks at the exact rotated positions.
+    assert_eq!(RaggedExpertShard::for_expert(1, 0, 2, 0)?, RaggedExpertShard { start_blocks: 0, count_blocks: 1 });
+    assert_eq!(RaggedExpertShard::for_expert(1, 0, 2, 1)?, RaggedExpertShard { start_blocks: 1, count_blocks: 0 });
+    assert_eq!(RaggedExpertShard::for_expert(1, 1, 2, 0)?, RaggedExpertShard { start_blocks: 0, count_blocks: 0 });
+    assert_eq!(RaggedExpertShard::for_expert(1, 1, 2, 1)?, RaggedExpertShard { start_blocks: 0, count_blocks: 1 });
+    // Invalid inputs fail closed.
+    assert!(RaggedExpertShard::for_expert(0, 0, 2, 0).is_err());
+    assert!(RaggedExpertShard::for_expert(4, 0, 0, 0).is_err());
+    assert!(RaggedExpertShard::for_expert(4, 0, 2, 2).is_err());
+    Ok(())
+}
+
+#[test]
+fn ragged_format_3b_section1_validation_positive_and_negative() -> Result<()> {
+    let ragged_forms = Forms {
+        ragged_experts: true,
+        ..Forms::default()
+    };
+
+    let build_pkg = |dir: &Path,
+                     l5_blocks: [usize; 2],
+                     mtp_blocks: [usize; 2],
+                     l7_blocks: [usize; 2],
+                     share_l5_down_sign: bool,
+                     mutate_manifest: &dyn Fn(&mut Value)| {
+        let mut records = vec![
+            ("L5.in.gate_up", 5i64, signs_record(256, 128, 1)),
+            ("MTP.in.gate_up", -1, signs_record(256, 128, 2)),
+            ("L7.in.gate_up", 7, signs_record(256, 128, 3)),
+            ("layers.0.norm.weight", 0, (json!({"kind":"exact","dtype":"BF16","shape":[256],"role":"norms"}), vec![PartSpec("data", "BF16", vec![256], vec![0x3fu8; 512])])),
+        ];
+        // Layer 5 (listed ragged, ungated bare gate_up/down)
+        let l5_e0_i = l5_blocks[0] * 128;
+        let l5_e1_i = l5_blocks[1] * 128;
+        records.push(("L5.in.e0.down", 5, signs_record(l5_e0_i, 128, 10)));
+        let e1_down_sign = if share_l5_down_sign {
+            "L5.in.e0.down"
+        } else {
+            records.push(("L5.in.e1.down", 5, signs_record(l5_e1_i, 128, 11)));
+            "L5.in.e1.down"
+        };
+        records.push(("layers.5.experts.0.gate_up", 5, linear_record("fq2p5", [l5_e0_i, 256], [128, 128], "L5.in.gate_up", 12)));
+        records.push(("layers.5.experts.0.down", 5, linear_record("fq2p5", [256, l5_e0_i], [128, 128], "L5.in.e0.down", 13)));
+        records.push(("layers.5.experts.1.gate_up", 5, linear_record("fq3p5", [l5_e1_i, 256], [128, 128], "L5.in.gate_up", 14)));
+        records.push(("layers.5.experts.1.down", 5, linear_record("fq3p5", [256, l5_e1_i], [128, 128], e1_down_sign, 15)));
+        // MTP 0 (listed ragged, layer == -1, summary key "mtp.0")
+        let m0_i = mtp_blocks[0] * 128;
+        let m1_i = mtp_blocks[1] * 128;
+        records.push(("MTP.in.e0.down", -1, signs_record(m0_i, 128, 20)));
+        records.push(("MTP.in.e1.down", -1, signs_record(m1_i, 128, 21)));
+        records.push(("mtp_layers.0.experts.0.gate_up", -1, linear_record("fq6", [m0_i, 256], [128, 128], "MTP.in.gate_up", 22)));
+        records.push(("mtp_layers.0.experts.0.down", -1, linear_record("fq6", [256, m0_i], [128, 128], "MTP.in.e0.down", 23)));
+        records.push(("mtp_layers.0.experts.1.gate_up", -1, linear_record("fq6", [m1_i, 256], [128, 128], "MTP.in.gate_up", 24)));
+        records.push(("mtp_layers.0.experts.1.down", -1, linear_record("fq6", [256, m1_i], [128, 128], "MTP.in.e1.down", 25)));
+        // Layer 7 (unlisted uniform layer)
+        let l7_e0_i = l7_blocks[0] * 128;
+        let l7_e1_i = l7_blocks[1] * 128;
+        records.push(("L7.in.e0.down", 7, signs_record(l7_e0_i, 128, 30)));
+        records.push(("L7.in.e1.down", 7, signs_record(l7_e1_i, 128, 31)));
+        records.push(("layers.7.experts.0.gate_up", 7, linear_record("fq4", [l7_e0_i, 256], [128, 128], "L7.in.gate_up", 32)));
+        records.push(("layers.7.experts.0.down", 7, linear_record("fq4", [256, l7_e0_i], [128, 128], "L7.in.e0.down", 33)));
+        records.push(("layers.7.experts.1.gate_up", 7, linear_record("fq4", [l7_e1_i, 256], [128, 128], "L7.in.gate_up", 34)));
+        records.push(("layers.7.experts.1.down", 7, linear_record("fq4", [256, l7_e1_i], [128, 128], "L7.in.e1.down", 35)));
+
+        write_package(dir, json!({}), records, |root| {
+            root["meta"]["names"] = json!({
+                "embedding": "tok_embeddings.weight",
+                "head": "output.weight",
+                "layers": "layers.",
+                "experts": "experts",
+            });
+            root["meta"]["required_features"] = json!([RAGGED_FEATURE]);
+            root["meta"][RAGGED_FEATURE] = json!({
+                "block": 128,
+                "align_blocks": 1,
+                "layers": {
+                    "5": { "full_blocks": 4, "blocks": [l5_blocks[0], l5_blocks[1]] },
+                    "mtp.0": { "full_blocks": 4, "blocks": [mtp_blocks[0], mtp_blocks[1]] },
+                }
+            });
+            mutate_manifest(root);
+        });
+    };
+
+    // 1. Positive open (full + read_role) and fail-closed on non-opting Forms::default().
+    let ok_dir = tempfile::tempdir()?;
+    build_pkg(ok_dir.path(), [3, 4], [4, 2], [4, 4], false, &|_| {});
+    let manifest = open_package(ok_dir.path(), ragged_forms)?;
+    let rag = manifest.ragged.as_ref().expect("parsed ragged summary");
+    assert_eq!(rag.block, 128);
+    assert_eq!(rag.align_blocks, 1);
+    assert_eq!(manifest.ragged_layer("layers.5").unwrap().blocks, vec![3, 4]);
+    assert_eq!(manifest.ragged_layer("mtp_layers.0").unwrap().blocks, vec![4, 2]);
+    assert_eq!(manifest.ragged_layer("mtp.layers.0").unwrap().blocks, vec![4, 2]);
+    assert!(manifest.ragged_layer("layers.7").is_none());
+
+    // read_role validates full ragged summary even when selecting only non-expert records.
+    let role_only = Manifest::read_role(
+        ok_dir.path(),
+        ragged_forms,
+        &fs::read(ok_dir.path().join(MANIFEST))?,
+        &fs::read(ok_dir.path().join(INDEX))?,
+        None,
+        |name| name == "layers.0.norm.weight",
+    )?;
+    assert_eq!(role_only.records.len(), 1);
+    assert!(role_only.ragged.is_some());
+
+    // Non-opting family (Forms::default() -> ragged_experts=false) refuses by feature name.
+    let no_opt_err = format!("{:#}", open_package(ok_dir.path(), Forms::default()).unwrap_err());
+    assert!(no_opt_err.contains("unsupported required_features"), "{no_opt_err}");
+
+    // 2. Negative header / bidirectional / bounds / alignment checks.
+    let header_cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("feature flag without summary", Box::new(|root| { root["meta"].as_object_mut().unwrap().remove(RAGGED_FEATURE); })),
+        ("summary without feature flag", Box::new(|root| { root["meta"]["required_features"] = json!([]); })),
+        ("duplicate feature flag", Box::new(|root| { root["meta"]["required_features"] = json!([RAGGED_FEATURE, RAGGED_FEATURE]); })),
+        ("block != 128", Box::new(|root| { root["meta"][RAGGED_FEATURE]["block"] = json!(64); })),
+        ("align_blocks == 0", Box::new(|root| { root["meta"][RAGGED_FEATURE]["align_blocks"] = json!(0); })),
+        ("n_e not multiple of align_blocks", Box::new(|root| { root["meta"][RAGGED_FEATURE]["align_blocks"] = json!(2); })),
+        ("n_e == 0", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([0, 4]); })),
+        ("n_e > full_blocks", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([5, 4]); })),
+        ("full_blocks > 4095", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["full_blocks"] = json!(4096); })),
+        ("listed layer has no shrunk expert", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([4, 4]); })),
+        ("blocks len mismatch", Box::new(|root| { root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([3]); })),
+        ("padded zero layer key 05", Box::new(|root| {
+            let v = root["meta"][RAGGED_FEATURE]["layers"].as_object_mut().unwrap().remove("5").unwrap();
+            root["meta"][RAGGED_FEATURE]["layers"]["05"] = v;
+        })),
+        ("summary disagrees with down K / gate_up N", Box::new(|root| {
+            root["meta"][RAGGED_FEATURE]["layers"]["5"]["blocks"] = json!([2, 4]);
+        })),
+        ("summary references missing layer", Box::new(|root| {
+            root["meta"][RAGGED_FEATURE]["layers"]["99"] = json!({"full_blocks": 4, "blocks": [2, 4]});
+        })),
+    ];
+    for (label, mutate) in header_cases {
+        let mut root: Value = serde_json::from_slice(&fs::read(ok_dir.path().join(MANIFEST))?)?;
+        mutate(&mut root);
+        let res = Manifest::read(
+            ok_dir.path(),
+            ragged_forms,
+            &serde_json::to_vec(&root)?,
+            &fs::read(ok_dir.path().join(INDEX))?,
+            None,
+        );
+        assert!(res.is_err(), "expected refusal for case: {label}");
+    }
+
+    // 3. Shared down.sign_in across two experts of a ragged layer must fail closed.
+    let shared_sign_dir = tempfile::tempdir()?;
+    build_pkg(shared_sign_dir.path(), [3, 3], [4, 2], [4, 4], true, &|_| {});
+    let shared_err = format!("{:#}", open_package(shared_sign_dir.path(), ragged_forms).unwrap_err());
+    assert!(shared_err.contains("shares down sign_in"), "{shared_err}");
+
+    // 4. Unlisted layer 7 with non-uniform experts [4, 3] must fail closed.
+    let unlisted_ragged_dir = tempfile::tempdir()?;
+    build_pkg(unlisted_ragged_dir.path(), [3, 4], [4, 2], [4, 3], false, &|_| {});
+    let unlisted_err = format!("{:#}", open_package(unlisted_ragged_dir.path(), ragged_forms).unwrap_err());
+    assert!(unlisted_err.contains("unlisted routed layer"), "{unlisted_err}");
+
     Ok(())
 }

@@ -1168,7 +1168,7 @@ impl Family for NemoChonk {
             spec: Some(build_spec(
                 &cfg,
                 mtp,
-                catalog.has_vision,
+                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
                 catalog.core_mode,
                 true,
                 Some(Exl3Codebook::FitqF32),
@@ -1223,7 +1223,44 @@ impl Family for NemoChonk {
             .options
             .layout
             .as_ref()
-            .map_or(catalog.has_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
+            .map_or(
+                catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj,
+                |l| l.native_mtp_layers > 0 && catalog.has_mtp,
+            );
+        if planned_mtp && catalog.mtp_has_quantized_pair_proj {
+            return Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
+                memory_layout: None,
+                placement_supported: false,
+                fits: false,
+                hints: vec![Hint {
+                    what: "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling BF16 pair kernels (weights_proj/gate) are fused-only today".into(),
+                    how: "Pass --mtp 0 until unfused BF16 pair projections are exported for quantized MTP core.".into(),
+                }],
+                deployment: base_deployment(false),
+            }));
+        }
+        if catalog.vision_is_fitq2_fq6 && !matches!(ctx.options.vision, MediaMode::Off | MediaMode::Auto) {
+            return Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
+                memory_layout: None,
+                placement_supported: false,
+                fits: false,
+                hints: vec![Hint {
+                    what: "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported (pending #1616)".into(),
+                    how: "Pass --vision off (or --vision auto) to serve text-only in PR 1.".into(),
+                }],
+                deployment: base_deployment(planned_mtp),
+            }));
+        }
         let manifest_path = decode_manifest(ctx.options.layout.as_ref());
         let decision = match catalog.resolve_decode(
             &cfg, ctx.input, requested_decode, manifest_path.filter(|path| path.is_file()), ctx.rtx_gpus, sparks,
@@ -1386,7 +1423,7 @@ impl Family for NemoChonk {
             spec: Some(build_spec(
                 &cfg,
                 outcome.mtp,
-                catalog.has_vision,
+                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
                 catalog.core_mode,
                 true,
                 Some(Exl3Codebook::FitqF32),
@@ -1542,17 +1579,18 @@ impl Family for NemoChonk {
             if let Some(rest) = name.strip_prefix("mtp_layers.0.") {
                 if let Some((e_str, member)) = rest.strip_prefix("experts.").and_then(|s| s.split_once('.')) {
                     if let Ok(expert) = e_str.parse::<usize>() {
-                        if let Some((proj, suffix)) = member.split_once('.') {
-                            if matches!(proj, "w1" | "w2")
-                                && (matches!(suffix, "weight" | "weight_scale")
-                                    || weights::is_exl3_member(suffix))
-                            {
-                                return Some(TensorRole::expert(
-                                    Component::SpeculatorExpert,
-                                    spec.layers.len(),
-                                    expert,
-                                ));
-                            }
+                        let valid = matches!(member, "gate_up" | "up" | "down")
+                            || member.split_once('.').is_some_and(|(proj, suffix)| {
+                                (matches!(proj, "w1" | "w2" | "gate_up" | "up" | "down")
+                                    && matches!(suffix, "weight" | "weight_scale"))
+                                    || (matches!(proj, "w1" | "w2") && weights::is_exl3_member(suffix))
+                            });
+                        if valid {
+                            return Some(TensorRole::expert(
+                                Component::SpeculatorExpert,
+                                spec.layers.len(),
+                                expert,
+                            ));
                         }
                     }
                     return None;
@@ -1598,11 +1636,13 @@ impl Family for NemoChonk {
         }
         if let Some((e_str, member)) = tail.strip_prefix("experts.").and_then(|s| s.split_once('.')) {
             let expert: usize = e_str.parse().ok()?;
-            let (proj, suffix) = member.split_once('.')?;
-            return (matches!(proj, "w1" | "w2")
-                && (matches!(suffix, "weight" | "weight_scale")
-                    || weights::is_exl3_member(suffix)))
-            .then(|| TensorRole::expert(Component::RoutedExpert, block_idx, expert));
+            let valid = matches!(member, "gate_up" | "up" | "down")
+                || member.split_once('.').is_some_and(|(proj, suffix)| {
+                    (matches!(proj, "w1" | "w2" | "gate_up" | "up" | "down")
+                        && matches!(suffix, "weight" | "weight_scale"))
+                        || (matches!(proj, "w1" | "w2") && weights::is_exl3_member(suffix))
+                });
+            return valid.then(|| TensorRole::expert(Component::RoutedExpert, block_idx, expert));
         }
         let component = if tail == "ffn_norm.weight" || tail == "shortcut_moe_pre_norm.weight" {
             Component::Norm
@@ -1687,11 +1727,10 @@ impl Family for NemoChonk {
 
     fn has_native_mtp_weights(&self, snapshot: &std::path::Path) -> anyhow::Result<bool> {
         let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
-        let config_path = snapshot.join(config_name);
-        if !config_path.is_file() {
+        if !snapshot.join(config_name).is_file() {
             return Ok(false);
         }
-        let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
+        let config = cuteafd_loader_placement::plan::checkpoint::read_plain_config(snapshot)?;
         if config.get("mtp").is_none_or(serde_json::Value::is_null) {
             return Ok(false);
         }
