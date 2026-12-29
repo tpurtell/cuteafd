@@ -79,26 +79,31 @@ A drafter that is not on the machine stops the launch with its download command.
 | 2 RTX | no drafter, with a note | refused |
 | In-process sidecar (`SIDECAR_LFM3`) | no drafter | not available |
 
-The default suits a few requests at a time. Two measured limits (#1531, 2026-12-28, 1× RTX PRO 6000 at
-425 W, `LFM3-1.7B-NVFP4`, `DECODE_ROWS=64`):
+The default suits low to moderate concurrency. Two measured limits (#1531, 2026-12-28, and #1547/#1542,
+2026-12-29, 1× RTX PRO 6000 at 425 W, `LFM3-1.7B-NVFP4`):
 
-- **Slower at 16 requests.** The default does not depend on the number of requests; a server that is
-  mostly full is faster with `SPECULATOR=off`. 512 tokens a request, default draft policy:
+- **Concurrency & drafter pass cost.** Before `#1547`, a 16-request wave at `DECODE_ROWS=64` was slower
+  with DFlash2 (`6,505` vs `8,031` whole-wave tok/s; 2.3 ms drafter pass, 2.6 ms verify, 5.3 ms step).
+  With `#1547`'s fused GQA DFlash2 kernels (see the `#1542` table below), DFlash2 beats `SPECULATOR=off`
+  at both 8 and 16 requests (`DECODE_ROWS=64` and `128`), and `SPECULATOR=off` is only faster under very
+  high concurrency where drafting saturates (e.g., 64 concurrent requests, where `DECODE_ROWS=64` skips
+  drafting automatically and `SPECULATOR=off` avoids draft overhead altogether). Two metrics are quoted
+  separately below: **whole-wave / wall tok/s** divides total wave output tokens by end-to-end wall time
+  from batch start until the slowest request finishes (including tail drain as requests finish at different
+  times), while **steady tok/s** (and 1-request **decode tok/s**) measures step throughput while all
+  requests in the batch remain active.
 
-  | Requests | Without a drafter | With DFlash2 | Ratio |
-  | --- | --- | --- | --- |
-  | 1 (decode) | 564 tok/s | 1,067 tok/s | 1.89 |
-  | 16 (whole wave) | 8,031 tok/s | 6,505 tok/s | 0.81 |
+  Pre-`#1547` baseline (#1531, `DECODE_ROWS=64`, 512 tokens/request, default draft policy):
 
-  The two columns of the last row are from different runs of the same day (three waves without, four with the
-  drafter). Each wave is 16 answers of 512 tokens. Without a drafter all 16 end together; with it they end between
-  0.6 and 1.3 s, and the later half of the wave runs with fewer than 16. While all 16 are active the
-  drafter's steps make about 8,240 tok/s against about 8,200 without it, so with a queue that refills the slots
-  the two should be close; that was not measured.
-  Such a step takes 5.3 ms: 2.3 ms drafter pass, 2.6 ms verify, 0.35 ms the rest. 64 decode rows leave
-  each request room for about 3 drafts there; 2.6 are drafted and 1.7 accepted, so this is not the drafter's
-  own limit. The pass runs the drafter's FP8 matrices 128 rows at a time. 64 at a time gave the same texts, a pass of
-  2.7 ms and 6,243 tok/s; up to 4 requests both are the same.
+  | Requests (metric) | Without a drafter | With DFlash2 (pre-`#1547`) | Ratio |
+  | --- | ---: | ---: | ---: |
+  | 1 (decode tok/s) | 564 tok/s | 1,067 tok/s | 1.89 |
+  | 16 (whole-wave tok/s) | 8,031 tok/s | 6,505 tok/s | 0.81 |
+
+  The two columns of the 16-request row are from different runs of the same day (three waves without, four
+  with the drafter). Each wave is 16 answers of 512 tokens; without a drafter all 16 end together, whereas
+  with it they finish between 0.6 and 1.3 s so the tail runs below full batch. While all 16 were active the
+  pre-`#1547` drafter averaged ~8,240 steady tok/s vs ~8,200 without it.
 - **Cold drafts after a prefix hit.** In a second turn that resumed at a prefix mark, 2.23 of 15 fixed
   drafts were accepted a round. The reference drafter accepts 6.72 on the same text with the engine's
   2,048 context rows, and 2.18 with only the rows since the hit. This is one dialogue whose answer copies
