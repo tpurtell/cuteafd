@@ -5767,7 +5767,7 @@ mod tests {
                         has_legacy_expert_catalog: false,
                         drafting: true,
                         mtp_is_exl3: true,
-                    })
+                    }, None)
                 };
                 let report = gate(&int8)?;
                 assert!(report.rtx_routed_manifests_verified > 0 && report.mtp_routed_manifests_verified > 0, "{label}");
@@ -6100,10 +6100,12 @@ mod tests {
                     ranking: None,
                 },
                 |rows| {
-                    workspace::rtx_exl3_workspace_parts(
+                    workspace::rtx_exl3_workspace_parts_for_backend(
                         &cfg,
                         cfg.moe.expert_hidden_dim as u64,
                         rows as u64,
+                        &inv.routed_backend,
+                        cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
                     )
                 },
             )?;
@@ -6173,10 +6175,12 @@ mod tests {
                     ranking: None,
                 },
                 |rows| {
-                    workspace::rtx_exl3_workspace_parts(
+                    workspace::rtx_exl3_workspace_parts_for_backend(
                         &cfg,
                         cfg.moe.expert_hidden_dim as u64,
                         rows as u64,
+                        &inv.routed_backend,
+                        cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
                     )
                 },
             )?;

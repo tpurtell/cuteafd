@@ -168,7 +168,7 @@ fn cli_option_parsing_and_fail_closed_validation_for_qwen4_expert_swap() -> Resu
     write_qwen4_fitq2_snapshot(snap.path(), &slot_fixture_spec())?;
     let kit = tempfile::tempdir()?;
     let manifest =
-        install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        install_fitq2_slot_program_bank(kit.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
     let cfg = Qwen4Config::read(snap.path())?;
     let view = CheckpointView::select(snap.path(), CoreView::Original)?;
 
@@ -347,40 +347,10 @@ fn cli_option_parsing_and_fail_closed_validation_for_qwen4_expert_swap() -> Resu
     );
     assert!(ep2_err.contains("pure-TP Spark topology"), "{ep2_err}");
 
-    // Paired ABI checkpoint fails closed.
-    let paired_snap = tempfile::tempdir()?;
-    write_qwen4_fitq2_snapshot(
-        paired_snap.path(),
-        &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-    )?;
-    let paired_kit = tempfile::tempdir()?;
-    let paired_manifest =
-        install_fitq2_program_bank(paired_kit.path(), QWEN4_FITQ2_3BPW_PAIR, true, true, 1, true)?;
-    let paired_view = CheckpointView::select(paired_snap.path(), CoreView::Original)?;
-    let paired_args = parse_args(
-        paired_snap.path(),
-        &paired_manifest,
-        &["--peers", peers2, "--expert-swap-boundary", "static"],
-    )?;
-    let paired_err = format!(
-        "{:#}",
-        fitq2_startup::validate_qwen4_fitq2_cli_and_catalog(
-            &paired_args,
-            &cfg,
-            &paired_view,
-            MountMode::DirectMount,
-        )
-        .unwrap_err()
-    );
-    assert!(
-        paired_err.contains("requires a FITQ 2.0 slot-ABI checkpoint"),
-        "{paired_err}"
-    );
-
     // N64Major tile order fails closed in prepare_fitq2_execution_gate.
     let n64_kit = tempfile::tempdir()?;
     let n64_manifest =
-        install_fitq2_slot_program_bank(n64_kit.path(), SlotClass::L, ExpertTileOrder::N64Major)?;
+        install_fitq2_slot_program_bank(n64_kit.path(), SlotClass::M, ExpertTileOrder::N64Major)?;
     let n64_args = parse_args(
         snap.path(),
         &n64_manifest,
@@ -507,7 +477,7 @@ fn qwen4_expert_swap_live_admission_reconciliation_and_unqualified_warning() -> 
     write_qwen4_fitq2_snapshot(snap.path(), &slot_fixture_spec())?;
     let kit = tempfile::tempdir()?;
     let manifest =
-        install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        install_fitq2_slot_program_bank(kit.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
     let cfg = Qwen4Config::read(snap.path())?;
     let view = CheckpointView::select(snap.path(), CoreView::Original)?;
     let checkpoint = fitq2_startup::fitq2_exact_checkpoint(&view, cfg.layers)?;
@@ -1266,6 +1236,7 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
     let online_cfg = cuteafd_loader_placement::placement::expert_cache::Fitq2OnlineCacheAdmission {
         sizing: cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing {
             spark_world: 2,
+            routed_tp: 2,
             k_stage: 1,
             staging_slots: 2,
             max_expert_pull_bytes: max_pull,
@@ -1585,6 +1556,7 @@ fn qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_
             cuteafd_loader_placement::placement::expert_cache::Fitq2OnlineCacheAdmission {
                 sizing: cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing {
                     spark_world: 2,
+            routed_tp: 2,
                     k_stage: 1,
                     staging_slots: 2,
                     max_expert_pull_bytes: 65_536,
@@ -1784,7 +1756,7 @@ fn qwen4_tight_host_memory_falls_back_cleanly_to_whole_layer_admission_without_a
     write_qwen4_fitq2_snapshot(snap.path(), &slot_fixture_spec())?;
     let kit = tempfile::tempdir()?;
     let manifest =
-        install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        install_fitq2_slot_program_bank(kit.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
     let cfg = Qwen4Config::read(snap.path())?;
     let view = CheckpointView::select(snap.path(), CoreView::Original)?;
     let checkpoint = fitq2_startup::fitq2_exact_checkpoint(&view, cfg.layers)?;

@@ -4463,6 +4463,7 @@ mod tests {
                 let experts = meta.experts;
                 let layout = V41Exl3Residency {
                     layer: V41Exl3Layer::Backbone(0), world: 2304 / meta.intermediate, rank: 0,
+                    ep_groups: 1, ep_rank: 0,
                     codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false,
                     ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
                     resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,

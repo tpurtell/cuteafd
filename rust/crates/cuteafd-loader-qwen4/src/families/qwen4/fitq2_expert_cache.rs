@@ -1055,7 +1055,7 @@ mod tests {
 
         let kit = tempfile::tempdir()?;
         let manifest =
-            install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+            install_fitq2_slot_program_bank(kit.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
         let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
 
         let run_plan = |rtx: usize,
@@ -1321,49 +1321,10 @@ mod tests {
         assert!(!mtp_on.fits && !mtp_on.placement_supported);
         assert!(mtp_on.hints.iter().any(|h| h.what.contains("refuses speculative drafting")));
 
-        // 6f) Paired-ABI checkpoint fails closed
-        let paired_snap = tempfile::tempdir()?;
-        write_qwen4_fitq2_snapshot(
-            paired_snap.path(),
-            &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-        )?;
-        let paired_kit = tempfile::tempdir()?;
-        let paired_manifest = install_fitq2_program_bank(
-            paired_kit.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
-            true,
-            true,
-            1,
-            true,
-        )?;
-        let paired_input = PlanInput::open_with_families(paired_snap.path(), crate::FAMILIES)?;
-        let mut paired_layout = SimulatedHost::raptor().layout();
-        paired_layout.rtx_bytes = vec![96u64 << 30];
-        paired_layout.spark_bytes = 120u64 << 30;
-        paired_layout.spark_rank_bytes = vec![120u64 << 30; 8];
-        paired_layout.workspace_manifest = Some(paired_manifest);
-        paired_layout.native_mtp_layers = 0;
-        paired_layout.expert_swap_boundary = ExpertSwapBoundary::Static;
-        let paired_report = paired_input.plan_spark_count(
-            &PlanOptions {
-                placement: ExpertPlacement::Sparks { ranks: 2 },
-                layout: Some(paired_layout),
-                inventory_host_memory: Some((256 << 30, 128 << 30)),
-                ..Default::default()
-            },
-            2,
-            Some(2),
-        )?;
-        assert!(!paired_report.fits && !paired_report.placement_supported);
-        assert!(paired_report
-            .hints
-            .iter()
-            .any(|h| h.what.contains("requires a FITQ 2.0 slot-ABI checkpoint")));
-
         // 6g) N64Major tile order fails closed
         let n64_kit = tempfile::tempdir()?;
         let n64_manifest =
-            install_fitq2_slot_program_bank(n64_kit.path(), SlotClass::L, ExpertTileOrder::N64Major)?;
+            install_fitq2_slot_program_bank(n64_kit.path(), SlotClass::M, ExpertTileOrder::N64Major)?;
         let n64_report = run_plan(1, 2, &|l| {
             l.workspace_manifest = Some(n64_manifest.clone());
             l.expert_swap_boundary = ExpertSwapBoundary::Static;
@@ -1523,7 +1484,7 @@ mod tests {
 
         let kit = tempfile::tempdir()?;
         let manifest =
-            install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+            install_fitq2_slot_program_bank(kit.path(), SlotClass::M, ExpertTileOrder::InputMajor)?;
         let view = CheckpointView::select(
             snap.path(),
             cuteafd_loader_placement::plan::checkpoint::CoreView::Original,

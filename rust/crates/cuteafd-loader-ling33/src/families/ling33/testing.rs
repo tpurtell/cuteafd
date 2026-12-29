@@ -3041,7 +3041,8 @@ mod tests {
 
             {
                 use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
-                launch.bank.tile_order = ExpertTileOrder::N64Major;
+                let crate::families::ling33::launch::Bank::Fitq(ref mut bank) = launch.bank else { panic!("expected FITQ bank") };
+                bank.tile_order = ExpertTileOrder::N64Major;
                 for (mode, label) in [
                     (ExpertSwapBoundary::Static, "EXPERT_SWAP_BOUNDARY=static"),
                     (ExpertSwapBoundary::On, "EXPERT_SWAP_BOUNDARY=on"),
@@ -3071,7 +3072,8 @@ mod tests {
                     &ExpertSwapOptions::default(),
                 )
                 .is_ok());
-                launch.bank.tile_order = ExpertTileOrder::InputMajor;
+                let crate::families::ling33::launch::Bank::Fitq(ref mut bank) = launch.bank else { panic!("expected FITQ bank") };
+                bank.tile_order = ExpertTileOrder::InputMajor;
             }
 
             if sparks == 4 {

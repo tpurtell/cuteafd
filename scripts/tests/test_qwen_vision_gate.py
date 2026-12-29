@@ -358,7 +358,7 @@ def test_qwen_joint_host_admission_precedes_lazy_allocations_on_every_layout():
         assert admit_at < startup.index("let result = body(&engine);"), layout
         if layout in ("single", "moe", "fitq2_moe"):
             assert admit_at < startup.index("engine.prepare_prefill_units()?"), layout
-    fitq2_host_admit = fitq2_moe.index("fitq2_startup::admit_fitq2_host_memory(")
+    fitq2_host_admit = fitq2_moe.index("fitq2_startup::admit_fitq2_host_memory_with_swap(")
     assert fitq2_host_admit < fitq2_moe.index("fitq2_weights::Qwen4Fitq2CoreArenas::allocate(")
     assert fitq2_host_admit < fitq2_moe.index("self.load_fitq2_hybrid(")
     assert fitq2_host_admit < fitq2_moe.index("ple::PleTable::load_with_options(")

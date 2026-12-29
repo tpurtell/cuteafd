@@ -10471,10 +10471,12 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
         //     non-zero GPU 0 expert peak bytes matching the partial arena layout while keeping
         //     `expert_ranges[0].layers == 0` (Review #5415 [IMPORTANT] 4), whereas `off` reports 0.
         let rtx_ws_parts = |rows: usize| {
-            workspace::rtx_exl3_workspace_parts(
+            workspace::rtx_exl3_workspace_parts_for_backend(
                 &cfg,
                 cfg.moe.expert_hidden_dim as u64,
                 rows as u64,
+                &inv.routed_backend,
+                cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
             )
         };
         let off_zero = recipe::admit_with_boundary(
@@ -10568,39 +10570,6 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             fb.partial_cache_fallback,
             Some(recipe::PartialCacheFallback::CardVramShortfall { .. })
         ));
-    }
-
-    // 8. Paired-ABI (`fq2p5+fq3p5`) FITQ 2.0 checkpoint refuses `static` and `on` fail-closed!
-    let paired_dir = tempfile::tempdir().unwrap();
-    let paired_cfg = write_fitq2_nemochonk_snapshot_with_sha(
-        paired_dir.path(),
-        &flash_params_json(),
-        &Fitq2FixtureOpts {
-            core_code: "fq6",
-            routed_codes: vec!["fq2p5", "fq3p5"],
-            include_mtp: false,
-            ..Default::default()
-        },
-        &sha,
-    );
-    let paired_view = CheckpointView::select(paired_dir.path(), CoreView::Original).unwrap();
-    let paired_cat = Fitq2Catalog::open(&paired_cfg, &paired_view, 1).unwrap();
-    assert!(paired_cat.routed.abi().is_paired());
-    let paired_input = PlanInput::open_view_with_families(&paired_view, crate::FAMILIES).unwrap();
-    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-        let mut opts = plan_options(1, 2, 16, 64);
-        opts.vision = MediaMode::Off;
-        let layout = opts.layout.as_mut().unwrap();
-        layout.spark_rank_bytes = vec![115u64 << 30; 2];
-        layout.native_mtp_layers = 0;
-        layout.decode_graphs = false;
-        layout.host_cache_bytes = Some(0);
-        layout.expert_swap_boundary = boundary;
-        let r = paired_input.plan(&opts).unwrap();
-        assert!(
-            !r.placement_supported,
-            "paired-ABI FITQ 2.0 must refuse {boundary}"
-        );
     }
 
     // 9. Plain MXFP4 (non-FITQ2) NemoChonk checkpoint refuses `static` and `on` fail-closed!

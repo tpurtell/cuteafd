@@ -495,13 +495,13 @@ fn ling33_publish_warnings_check_card_partial_and_sparknest_push_on_2_and_4_spar
 
                 // Verify `experts::check_card_partial` validates BOTH `Unclamped` and `Clamp10` packages
                 // and exact decode-sized workspace against the admitted budget!
-                let _modules = install_card_programs(&planned.launch.bank)?;
+                let _modules = install_card_programs(planned.launch.bank.fitq().unwrap())?;
                 let rtx_budget =
                     crate::shared::memory::budget::available(&planned.admitted.solved, "rtx", 1)?[0];
                 let checked = experts::check_card_partial(
                     &planned.launch.view,
                     &planned.launch.catalog.cfg,
-                    &planned.launch.bank,
+                    planned.launch.bank.fitq().unwrap(),
                     cache,
                     0,
                     rtx_budget,
@@ -645,7 +645,7 @@ fn ling33_official_owners_reconcile_partial_cache_on_4_sparks() -> Result<()> {
 
         let view = CheckpointView::select(build.dir.path(), CoreView::Original)?;
         let (launch, prefill) = startup::open(&args, &view, &[188])?;
-        let _modules = install_card_programs(&launch.bank)?;
+        let _modules = install_card_programs(launch.bank.fitq().unwrap())?;
         let machine = Machine {
             cards: Cards::Planned(vec![96 << 30]),
             sparks: vec![120 << 30; 4],

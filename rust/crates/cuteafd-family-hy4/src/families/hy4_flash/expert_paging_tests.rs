@@ -338,6 +338,7 @@ fn partial_cache_inventory_reconciles_one_to_one_with_admitted_hy4_plan() -> Res
         replies,
         decode_graphs: true,
         decode_graph_buckets: BucketsMode::Off,
+        bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
         expert_usage: false,
         resident_weight_limit: None,
         vision: MediaMode::Off,
@@ -557,6 +558,7 @@ fn hy4_flash_check_card_partial_and_sparknest_push_parity() -> Result<()> {
         replies,
         decode_graphs: true,
         decode_graph_buckets: BucketsMode::Off,
+        bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
         expert_usage: false,
         resident_weight_limit: None,
         vision: MediaMode::Off,
@@ -854,6 +856,7 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
     let online_cfg = cuteafd_loader_placement::placement::expert_cache::Fitq2OnlineCacheAdmission {
         sizing: cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing {
             spark_world: 2,
+            routed_tp: 2,
             k_stage: 1,
             staging_slots: 2,
             max_expert_pull_bytes: max_pull,
@@ -943,6 +946,7 @@ fn online_begin_step_error_terminates_drains_and_blocks_reuse() -> Result<()> {
         replies,
         decode_graphs: true,
         decode_graph_buckets: BucketsMode::Off,
+        bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
         expert_usage: false,
         resident_weight_limit: None,
         vision: MediaMode::Off,

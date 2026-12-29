@@ -176,7 +176,7 @@ fn make_synthetic_layer_init(
         ergo_unit_major: false,
         ling_slice: None,
         ergo_spark_grouped: false,
-        fitq2_abi: Fitq2RoutedAbi::Slots,
+        fitq2_abi: Default::default(),
         partial_residency: true,
         resident_bitset: Some(bitset.clone()),
         intermediate_start: 0,
@@ -1815,6 +1815,9 @@ fn fitq2_ungated_clamped_relu2_spark_export_and_repack_matches_rtx_tp1_byte_for_
             );
         }
     }
+    Ok(())
+}
+
 /// `#1570` EP2 × TP2 (4 Sparks, `ep_rank = rank / 2`, `tp_rank = rank % 2`, as on Ling-3.3-flash
 /// 4bpw 1×RTX + 4 Sparks): proves `build_fitq2_spark_export_spec` emits exact global expert IDs
 /// (`0..E/2` on ranks 0..2, `E/2..E` on ranks 2..4), sparse `Catalog` maps each expert strictly to
