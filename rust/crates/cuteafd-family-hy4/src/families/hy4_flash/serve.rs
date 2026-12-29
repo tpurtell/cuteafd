@@ -1342,11 +1342,20 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
 
             // The bundled ViT owner starts on its admitted device before the target
             // load, so its deferred arena lands in the same dense push group.
+            // Use `Ready::load_view` whenever the tower lives in `view` itself (including native
+            // FITQ 2.0 `fq6` `vit.*`, #1619), and `Ready::load` only for companion `Tower::Source`.
             let vision_placement = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
-            let mut media = crate::shared::vision::still::Ready::load(&worker_args.media, second_source::tower_snapshot(&view)?,
-                &worker_args.native_lib, &library, &device_ids, vision_placement,
-                cuteafd_loader_io::media::ImageFamily::Hy4Flash,
-                inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?;
+            let mut media = if second_source::tower(&view)? == second_source::Tower::Source {
+                crate::shared::vision::still::Ready::load(&worker_args.media, second_source::tower_snapshot(&view)?,
+                    &worker_args.native_lib, &library, &device_ids, vision_placement,
+                    cuteafd_loader_io::media::ImageFamily::Hy4Flash,
+                    inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?
+            } else {
+                crate::shared::vision::still::Ready::load_view(&worker_args.media, &view,
+                    &worker_args.native_lib, &library, &device_ids, vision_placement,
+                    cuteafd_loader_io::media::ImageFamily::Hy4Flash,
+                    inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?
+            };
             let mut media_push = std::mem::take(&mut media.push);
             if let Some(tower) = tower_pushed_alone(&view)?.filter(|_| !media_push.is_empty()) {
                 crate::shared::experts::rtx::push::load_alone_with_media(tower, &devices, std::mem::take(&mut media_push), || Ok(()))?;
@@ -1778,6 +1787,45 @@ mod tests {
             }
             super::charge_tower_push(None, &view, 2, 0)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_fq6_hy4_flash_view_matches_still_tower_admission_and_uses_load_view() -> anyhow::Result<()> {
+        use cuteafd_loader_hy4::families::hy4_flash::second_source::{
+            self,
+            test_fixture::{package, unrounded, Vit},
+        };
+        use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+
+        let dir = tempfile::tempdir()?;
+        package(dir.path(), Vit::NativeFq6);
+        unrounded(dir.path());
+        let view = second_source::with_source(
+            CheckpointView::select(dir.path(), CoreView::Original)?,
+            None,
+            cuteafd_loader_plan::plan::MediaMode::Auto,
+        )?;
+        assert_eq!(second_source::tower(&view)?, second_source::Tower::Checkpoint);
+
+        let rows = cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS;
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let inv = StillTowerInventory::from_checkpoint(&checkpoint, rows)?;
+        let spec_view = crate::shared::vision::TowerSpec::from_view(&view, rows)?;
+        let spec_snap = crate::shared::vision::TowerSpec::from_snapshot(dir.path(), rows)?;
+        assert!(spec_view.has_native_fq6());
+        assert_eq!(spec_view.native.weight_bytes, inv.arena.bytes() as u64);
+        assert_eq!(spec_snap.native.weight_bytes, inv.arena.bytes() as u64);
+        assert_eq!(inv.decoded_host_bytes, 0);
+        assert_eq!(spec_view.decoded_host_bytes(false), 0);
+        assert_eq!(
+            spec_view.encoder_id("rev-1619", 121),
+            spec_snap.encoder_id("rev-1619", 121)
+        );
+        // Source-order check: serve.rs routes Checkpoint towers through Ready::load_view.
+        let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(source.contains("Ready::load_view(&worker_args.media, &view"));
         Ok(())
     }
 

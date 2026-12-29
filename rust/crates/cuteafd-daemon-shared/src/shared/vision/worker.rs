@@ -82,7 +82,13 @@ fn start_view(
     let spec = TowerSpec::from_view(view, config.max_tokens)?;
     let sm = architecture(&library)?;
     let id = spec.encoder_id(&config.revision, sm);
-    let ledger = NativeVision::required(&library, &spec.native)?;
+    let ledger = NativeVision::required(&library, &spec.native).with_context(|| {
+        if spec.has_native_fq6() {
+            "native FITQ 2.0 fq6 vision requires a build with CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON (or pass VISION=off)"
+        } else {
+            "vision tower native validation failed"
+        }
+    })?;
     ensure!(
         ledger.total_bytes() <= budget,
         "vision tower admission needs {} bytes, budget {budget}",
@@ -156,7 +162,15 @@ pub fn start_encoders(
     let vision_bytes = vision
         .map(|config| -> Result<_> {
             let spec = TowerSpec::from_view(view, config.max_tokens)?;
-            Ok(NativeVision::required(&library, &spec.native)?.total_bytes())
+            NativeVision::required(&library, &spec.native)
+                .with_context(|| {
+                    if spec.has_native_fq6() {
+                        "native FITQ 2.0 fq6 vision requires a build with CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON (or pass VISION=off)"
+                    } else {
+                        "vision tower native validation failed"
+                    }
+                })
+                .map(|ledger| ledger.total_bytes())
         })
         .transpose()?
         .unwrap_or(0);

@@ -2744,3 +2744,96 @@ fn hy4_flash_kv_tier_admission_spark_and_engram_coexistence_contracts() -> anyho
     assert!(rep_ddr5.fits && rep_ddr5.placement_supported, "{:?}", rep_ddr5.hints);
     Ok(())
 }
+
+/// #1619: Hy4.1-flash FITQ 2.0 package (`engram_fp8_embedding=false`, `--vision fq6`, ~0.42 GB)
+/// admits `VISION=auto` natively on both RTX (0 Sparks) and Spark (with Sparks) with `other_bytes == 0`
+/// and zero BF16 decoded host staging.
+#[test]
+fn hy41_flash_fitq2_native_fq6_vision_admits_rtx_and_spark_with_zero_other_bytes() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::{fitq2::fixture, records::KvFormats, second_source};
+    use cuteafd_core::{memory_layout::DeviceKind, remote_arena::EngramPlacementMode, MlaKvLayout};
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::plan::{
+        encoder::EncoderKind,
+        layout::LayoutOptions,
+        MediaMode,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let installed = fixture::install(dir.path(), |_| None);
+    // Turn the installed FITQ 2.0 package into Hy4.1-flash (`engram_fp8_embedding = false`):
+    // no companion checkpoint needed, BF16 Engram tables mmap'd, native fq6 vit.* stays in checkpoint.
+    let pkg = dir.path().join("package");
+    let cfg_path = pkg.join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg_path)?)?;
+    cfg["text_config"]["engram_fp8_embedding"] = serde_json::json!(false);
+    std::fs::write(&cfg_path, cfg.to_string())?;
+    let alone = CheckpointView::select(&pkg, CoreView::Original)?;
+    let view = second_source::with_source(alone, None, MediaMode::Auto)?;
+    assert!(view.companion().is_none());
+    assert_eq!(second_source::tower(&view)?, second_source::Tower::Checkpoint);
+
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES)?;
+    let inv = cuteafd_loader_placement::media::still_tower::StillTowerInventory::from_checkpoint(
+        input.checkpoint(),
+        cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS,
+    )?;
+    assert_eq!(inv.decoded_host_bytes, 0);
+    let expected_arena = inv.arena.bytes() as u64;
+    assert!(
+        expected_arena > 410_000_000 && expected_arena < 435_000_000,
+        "expected ~0.42 GB packed fq6 vision arena, got {expected_arena}"
+    );
+
+    let plan_for = |gpus: usize, sparks: usize, onboard: Option<OnboardSetting>| -> anyhow::Result<cuteafd_loader_plan::plan::PlanReport> {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![96u64 << 30; gpus];
+        layout.spark_bytes = 120u64 << 30;
+        layout.host_memory = Some((512 << 30, 400 << 30));
+        layout.workspace_manifest = Some(installed.programs.clone());
+        layout.hy4_flash_kv = KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 };
+        layout.hy4_dfly2 = false;
+        layout.onboard = onboard;
+        layout.engram_placement = EngramPlacementMode::Local;
+        layout.pool_tokens = Some(512 * 1024);
+        Ok(input.plan(&PlanOptions {
+            coordinator_budget_bytes: 96u64 << 30,
+            placement: if sparks == 0 { ExpertPlacement::Local } else { ExpertPlacement::from_spark_ranks(sparks) },
+            draft_ownership: Some(DraftOwnership::None),
+            vision: MediaMode::Auto,
+            layout: Some(layout),
+            ..Default::default()
+        })?)
+    };
+
+    // 1. 2x RTX (0 Sparks): VISION=auto places native fq6 vision on an RTX card with exact packed arena and other_bytes == 0.
+    let rtx_rep = plan_for(2, 0, None)?;
+    assert!(rtx_rep.fits && rtx_rep.placement_supported, "{:?}", rtx_rep.hints);
+    let rtx_enc = rtx_rep.encoder.as_ref().expect("RTX encoder placement");
+    assert!(matches!(rtx_enc.kind, EncoderKind::Rtx { .. }), "expected RTX encoder, got {:?}", rtx_enc.kind);
+    assert_eq!(rtx_enc.weights, expected_arena);
+    assert_eq!(rtx_enc.scratch, inv.scratch);
+    let rtx_mem = rtx_rep.memory_layout.as_ref().unwrap();
+    for dev in &rtx_mem.devices {
+        assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")), "device {} has other_bytes", dev.name());
+    }
+    let rtx_host = rtx_rep.host_ledger.as_ref().unwrap();
+    assert!(rtx_host.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+    assert!(rtx_host.items.iter().all(|i| i.group != "vision Bf16Rows host decode"));
+
+    // 2. 1x RTX + 2 Sparks: VISION=auto prefers Spark 0 with exact packed arena (~0.42 GB) and other_bytes == 0.
+    let spark_rep = plan_for(1, 2, Some(OnboardSetting::Layers(0)))?;
+    assert!(spark_rep.fits && spark_rep.placement_supported, "{:?}", spark_rep.hints);
+    let spark_enc = spark_rep.encoder.as_ref().expect("Spark encoder placement");
+    assert_eq!(spark_enc.kind, EncoderKind::Spark { rank: 0 });
+    assert_eq!(spark_enc.weights, expected_arena);
+    assert_eq!(spark_enc.scratch, inv.scratch);
+    let spark_mem = spark_rep.memory_layout.as_ref().unwrap();
+    for dev in &spark_mem.devices {
+        assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")), "device {} has other_bytes", dev.name());
+        assert!(dev.items.iter().all(|i| i.group != "vision Bf16Rows host decode"), "device {} charged BF16 decode", dev.name());
+    }
+    let spark0 = spark_mem.devices.iter().find(|d| d.kind == DeviceKind::Spark && d.index == 0).unwrap();
+    assert!(spark0.items.iter().any(|i| i.bytes == expected_arena));
+    Ok(())
+}

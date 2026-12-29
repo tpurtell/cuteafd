@@ -305,6 +305,11 @@ impl TowerSpec {
         match cfg["model_type"].as_str() {
             Some("glm5_next") => Self::glm_flash_view(view, max_tokens),
             Some("glm_loop") => Self::glm54_view(view, max_tokens),
+            Some("hy_v4_flash") => Self::hy4_flash_view(
+                view,
+                max_tokens.min(cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS),
+            )
+            .map_err(|error| VisionError::Unsupported(error.to_string())),
             _ => Self::from_snapshot(view.snapshot(), max_tokens),
         }
     }
@@ -342,6 +347,17 @@ impl TowerSpec {
             kind => Err(VisionError::Unsupported(format!("tower model_type {kind:?}; add a tower exporter/kernel"))),
         }
     }
+    /// Whether this tower spec dispatches native packed FITQ 2.0 `fq6` vision GEMMs
+    /// (requires a build with `CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON`).
+    pub fn has_native_fq6(&self) -> bool {
+        use cuteafd_loader_io::media::ImageFamily;
+        match self.image_family() {
+            ImageFamily::LingStill | ImageFamily::Glm54 => (self.native.geometry_reserved & 2) != 0,
+            ImageFamily::Hy4Flash => (self.native.geometry_reserved & 1) != 0,
+            _ => false,
+        }
+    }
+
     /// Marker rows this tower writes after each merged row (Mistral's span: 1).
     pub fn row_markers(&self) -> u32 {
         u32::from(self.native.reserved == mistral::RESERVED
@@ -528,7 +544,16 @@ impl TowerSpec {
             cuteafd_loader_io::media::ImageFamily::Step5 => "step5",
             cuteafd_loader_io::media::ImageFamily::Kimi => "kimi_k3",
             cuteafd_loader_io::media::ImageFamily::MiniMax => "minimax_m3",
-            cuteafd_loader_io::media::ImageFamily::Hy4Flash => "hy4_flash",
+            cuteafd_loader_io::media::ImageFamily::Hy4Flash => {
+                if self.native.geometry_reserved & 1 != 0 {
+                    headers.insert("fitq2_native_fq6".into(), serde_json::json!([
+                        self.native.merger_extra[1],
+                        self.native.merger_extra[2],
+                        self.native.merger_extra[3],
+                    ]));
+                }
+                "hy4_flash"
+            }
             cuteafd_loader_io::media::ImageFamily::Hy4 => "hy4",
         };
         let numerics = if self.image_family() == cuteafd_loader_io::media::ImageFamily::Muse {

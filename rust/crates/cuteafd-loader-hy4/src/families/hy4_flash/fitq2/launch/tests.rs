@@ -513,11 +513,23 @@ fn activation_blocks_that_rule_out_int8_decode_are_respected() -> Result<()> {
     Ok(())
 }
 
-/// Without a tower in the second checkpoint `VISION=auto` serves text, and asking for images is refused.
+/// Without a runnable tower in the package or the second checkpoint `VISION=auto` serves text,
+/// and asking for images is refused.
 #[test]
 fn a_missing_vision_tower_leaves_text() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let view = package_with_source(dir.path(), codes, false);
+    // Create a package whose vision tower uses an unsupported rotation (rot_in=16 on q_proj) and
+    // whose companion checkpoint supplies no replacement tower.
+    let _ = package_with_source(dir.path(), codes, false);
+    let pkg = dir.path().join("package");
+    let source = dir.path().join("source");
+    let mpath = pkg.join("fitq_manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&mpath)?)?;
+    manifest["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["rot_in"] = serde_json::json!(16);
+    manifest["tensors"]["in.vit.layers.0.self_attn.q_proj.weight"]["block"] = serde_json::json!(16);
+    std::fs::write(&mpath, manifest.to_string())?;
+    let alone = CheckpointView::select(&pkg, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+    let view = crate::families::hy4_flash::second_source::with_source(alone, Some(&source), MediaMode::Auto)?;
     let report = plan(&view, [1, 0], |_, _| {})?;
     assert!(report.fits && report.executable(), "{:?}", report.hints);
     let vision = |report: &PlanReport| report.memory_layout.as_ref().unwrap().devices[0].items.iter()

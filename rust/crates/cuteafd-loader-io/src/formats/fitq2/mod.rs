@@ -29,8 +29,8 @@ pub mod vision_fq6;
 pub use vision_fq6::{
     fq6_vision_payload_bytes, fq6_vision_program_name, fq6_vision_program_name_with_dtype,
     fq6_vision_region_bytes, fq6_vision_scratch_bytes, fq6_vision_suh_bytes, fq6_vision_suh_offset,
-    fq6_vision_tiles_bytes, glm54_vision_fq6_scratch_bytes, ling33_vision_fq6_scratch_bytes,
-    stage_fq6_vision_payload_into, validate_fq6_vision_geometry,
+    fq6_vision_tiles_bytes, glm54_vision_fq6_scratch_bytes, hy4_flash_vision_fq6_scratch_bytes,
+    ling33_vision_fq6_scratch_bytes, stage_fq6_vision_payload_into, validate_fq6_vision_geometry,
 };
 pub use transform::{
     check_n64_major_geometry, check_plain8_geometry, fitq2_code_tile_bytes, fitq2_low_code_marker,
@@ -223,7 +223,8 @@ fn is_native_vision_candidate(name: &str, record: &Value, head: &str) -> bool {
         && (record["role"] == "vision"
             || name.starts_with("model.visual.")
             || name.starts_with("linear_proj.")
-            || name.starts_with("visual."))
+            || name.starts_with("visual.")
+            || name.starts_with("vit."))
 }
 
 impl<'a> Package<'a> {

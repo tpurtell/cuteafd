@@ -183,6 +183,21 @@ impl TowerExtension {
         {
             return Err(fail());
         }
+        const HY4_FITQ2_FQ6: u32 = 1;
+        let hy4_fq6 = hy4 && base.head_dim == 72 && (base.geometry_reserved & HY4_FITQ2_FQ6) != 0;
+        if (!hy4_fq6 && base.geometry_reserved != 0)
+            || (hy4_fq6
+                && (base.geometry_reserved != HY4_FITQ2_FQ6
+                    || base.depth != 27
+                    || base.hidden != 1152
+                    || base.intermediate != 4304
+                    || base.heads != 16
+                    || base.output_width != 3072
+                    || (base.merger_extra[3] >> 34) != 0
+                    || (base.merger_extra[1] | base.merger_extra[2] | base.merger_extra[3]) == 0))
+        {
+            return Err(fail());
+        }
         if self.version != 1
             || self.size != std::mem::size_of::<Self>() as u32
             || base.perception.is_some()

@@ -1,15 +1,15 @@
 //! Where a Hy4-flash FITQ 2.0 package has its FP8 Engram tables from.
 //!
 //! A model trained on BF16 rows (`engram_fp8_embedding` false) reads the package's own BF16 tables and takes no
-//! second checkpoint. For one trained on FP8 rows the engine runs FP8 Engram tables and an unencoded vision tower
-//! only, but a FITQ 2.0 package has its tables in BF16. One that also stores them in FP8 (`engram_fp8` in its
-//! `cuteafd.json`) needs nothing else. For any other, which may have its tower encoded too, both come from the
-//! checkpoint `ENGRAM_MODEL_ID` and `ENGRAM_MODEL_REVISION` name, by default our EXL3 package. [`with_source`] checks
-//! that checkpoint and puts its shards into the view, with the small `lookup_table`s that belong to the tables.
-//! Another model of the family can have tables of the same size with the same hashes, so both must name the same
-//! original checkpoint, and the first FP8 rows must be the package's own BF16 rows, encoded.
-//! What they stand in for leaves the view, so nothing reads or charges its data (the FITQ 2.0 reader still checks
-//! every shard header).
+//! second checkpoint. For one trained on FP8 rows the engine runs FP8 Engram tables only, while a FITQ 2.0 package
+//! has its tables in BF16. One that also stores them in FP8 (`engram_fp8` in its `cuteafd.json`) needs nothing else.
+//! For any other, the FP8 Engram tables—and, if the package's vision tower is neither plain BF16 nor native packed
+//! FITQ 2.0 `fq6`, an unencoded vision tower—come from the checkpoint `ENGRAM_MODEL_ID` and `ENGRAM_MODEL_REVISION`
+//! name, by default our EXL3 package. [`with_source`] checks that checkpoint and puts its shards into the view, with
+//! the small `lookup_table`s that belong to the tables. Another model of the family can have tables of the same size
+//! with the same hashes, so both must name the same original checkpoint, and the first FP8 rows must be the
+//! package's own BF16 rows, encoded. What they stand in for leaves the view, so nothing reads or charges its data
+//! (the FITQ 2.0 reader still checks every shard header).
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::launch_settings::{HY4_FLASH_ENGRAM, HY4_FLASH_ENGRAM_REVISION};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::fitq2::{Kind, Record};
+use cuteafd_loader_io::formats::fitq2::{FITQ2_FQ6_MARKER, Kind, Record};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_io::SafetensorsTensorMetadata;
 use cuteafd_loader_placement::plan::checkpoint::companion::{source_label, without_engram_source};
@@ -85,12 +85,30 @@ pub fn tower(view: &CheckpointView) -> Result<Tower> {
         return Ok(Tower::Source);
     }
     let Some(manifest) = view.fitq2() else { return Ok(Tower::Checkpoint) };
-    if !is_hy4_flash(view)? || !view.config()?["vision_config"].is_object() { return Ok(Tower::Checkpoint); }
-    let mut own = manifest.records.iter().filter(|(name, _)| VisionContract::is_tensor(name)).peekable();
-    // The tower loader finds tensors by name, so an unencoded one also has to be stored under its own.
-    let plain = |(name, record): (&String, &Record)| record.kind == Kind::Exact
-        && record.parts.values().all(|part| &part.name == name);
-    Ok(if own.peek().is_some() && own.all(plain) { Tower::Checkpoint } else { Tower::Missing })
+    let config = view.config()?;
+    if !is_hy4_flash(view)? || !config["vision_config"].is_object() { return Ok(Tower::Checkpoint); }
+    let expected = VisionContract::from_config(&config)?.tensor_shapes();
+    let own: Vec<_> = manifest.records.iter()
+        .filter(|(name, record)| VisionContract::is_tensor(name) && record.kind != Kind::Signs)
+        .collect();
+    if own.len() != expected.len() {
+        return Ok(Tower::Missing);
+    }
+    let runnable = |(name, record): (&String, &Record)| match &record.kind {
+        // Plain BF16 tensor (either under its own name or FITQ 2.0 manifest `data` part).
+        Kind::Exact => record.parts.contains_key("data"),
+        // Native packed FITQ 2.0 `fq6` vision GEMM (#1619): stays quantized in the single vision arena.
+        Kind::NativeVisionFq6 { marker, rot_in, sign_in } => {
+            *marker == FITQ2_FQ6_MARKER
+                && VisionContract::expected_native_fq6_rot_in(name) == Some(*rot_in)
+                && record.shape.len() == 2
+                && manifest.records.get(sign_in).is_some_and(|signs| {
+                    signs.kind == Kind::Signs && signs.shape == [record.shape[1]]
+                })
+        }
+        _ => false,
+    };
+    Ok(if own.into_iter().all(runnable) { Tower::Checkpoint } else { Tower::Missing })
 }
 
 /// The snapshot whose files hold `view`'s vision tower.

@@ -92,9 +92,38 @@ fn check_references(value: &Value, quant_names: &[String], index: &str) -> Resul
 /// `manifest` without the records `replaced` names and those nothing reads (the input signs of encoded matrices
 /// that leave), and the stored parts of both: name -> shard.
 fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) -> (fitq2::Manifest, BTreeMap<String, String>) {
+    fn sign_of(kind: &fitq2::Kind) -> Option<&str> {
+        match kind {
+            fitq2::Kind::Linear { sign_in, .. }
+            | fitq2::Kind::InputRotated { sign_in, .. }
+            | fitq2::Kind::Decoded { sign_in, .. }
+            | fitq2::Kind::NativeVisionFq6 { sign_in, .. }
+            | fitq2::Kind::Plain8Rot64 { sign_in }
+                if !sign_in.is_empty() =>
+            {
+                Some(sign_in.as_str())
+            }
+            _ => None,
+        }
+    }
+    let mut dropped_signs = std::collections::BTreeSet::new();
+    let mut kept_signs = std::collections::BTreeSet::new();
+    for (name, record) in &manifest.records {
+        if let Some(sign) = sign_of(&record.kind) {
+            if replaced(name) || record.kind == fitq2::Kind::Unused {
+                dropped_signs.insert(sign);
+            } else {
+                kept_signs.insert(sign);
+            }
+        }
+    }
+    dropped_signs.retain(|sign| !kept_signs.contains(sign));
     let (mut records, mut parts) = (BTreeMap::new(), BTreeMap::new());
     for (name, record) in &manifest.records {
-        if replaced(name) || record.kind == fitq2::Kind::Unused {
+        if replaced(name)
+            || record.kind == fitq2::Kind::Unused
+            || (record.kind == fitq2::Kind::Signs && dropped_signs.contains(name.as_str()))
+        {
             parts.extend(record.parts.values().map(|part| (part.name.clone(), record.shard.clone())));
         } else {
             records.insert(name.clone(), fitq2::Record { kind: record.kind.clone(), shape: record.shape.clone(),

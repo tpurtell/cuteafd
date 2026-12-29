@@ -90,6 +90,10 @@ int launch(Attention* owner,Program& program,void* const* pointers,const uint64_
 }
 }
 
+extern "C" int32_t cuteafd_vision_attention_has_entry(int32_t dim,int32_t windowed,const char* pointwise) {
+  if(!pointwise || (windowed!=0 && windowed!=1))return 0;
+  return find(dim,windowed!=0,pointwise) ? 1 : 0;
+}
 extern "C" int32_t cuteafd_vision_attention_create_entry(int32_t dim,int32_t windowed,const char* pointwise,void** out) {
   if(!out)return cudaErrorInvalidValue;
   *out=nullptr;
@@ -177,6 +181,24 @@ extern "C" int32_t cuteafd_vision_fitq2_fq6_launch(void* opaque,const char* name
     auto& program=owner->entry->programs[i];
     if(!std::strcmp(name,program.name)) {
       if(program.pointers!=5 || std::strcmp(program.scalars,"ii"))return cudaErrorInvalidValue;
+      return launch(owner,program,pointers,scalars,stream);
+    }
+  }
+  return cudaErrorInvalidValue;
+}
+extern "C" int32_t cuteafd_vision_fitq2_fq6_bias_launch(void* opaque,const char* name,
+    void* x,void* suh,void* payload,void* bias,void* scratch,void* output,int32_t rows,void* stream) {
+  if(!opaque)return cudaErrorInitializationError;
+  if(!name || !x || !suh || !payload || !bias || !scratch || !output || rows<=0)return cudaErrorInvalidValue;
+  auto* owner=static_cast<Attention*>(opaque);
+  if(owner->sm_count<=0)return cudaErrorInvalidValue;
+  void* pointers[]={x,suh,payload,bias,scratch,output};
+  uint64_t scalars[]={static_cast<uint64_t>(static_cast<uint32_t>(rows)),
+                      static_cast<uint64_t>(static_cast<uint32_t>(owner->sm_count*4))};
+  for(size_t i=1;i<owner->entry->programs.size();++i) {
+    auto& program=owner->entry->programs[i];
+    if(!std::strcmp(name,program.name)) {
+      if(program.pointers!=6 || std::strcmp(program.scalars,"ii"))return cudaErrorInvalidValue;
       return launch(owner,program,pointers,scalars,stream);
     }
   }

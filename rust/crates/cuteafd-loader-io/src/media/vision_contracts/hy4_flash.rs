@@ -97,6 +97,40 @@ impl VisionContract {
 
     pub fn is_tensor(name: &str) -> bool { name.starts_with("vit.") }
 
+    /// Canonical 0..162 bit index for native `#1619` packed `fq6` Hy4-flash vision block GEMMs
+    /// stored in `VisionSpec::merger_extra[1..=3]`. Returns `None` for non-block or non-2D tensors.
+    pub fn native_fq6_bit_index(name: &str) -> Option<usize> {
+        let rest = name.strip_prefix("vit.layers.")?;
+        let (layer_str, leaf) = rest.split_once('.')?;
+        let layer: usize = layer_str.parse().ok()?;
+        if layer >= 27 {
+            return None;
+        }
+        let slot = match leaf {
+            "self_attn.q_proj.weight" => 0,
+            "self_attn.k_proj.weight" => 1,
+            "self_attn.v_proj.weight" => 2,
+            "self_attn.o_proj.weight" => 3,
+            "mlp.dense_h_to_4h.weight" => 4,
+            "mlp.dense_4h_to_h.weight" => 5,
+            _ => return None,
+        };
+        Some(6 * layer + slot)
+    }
+
+    /// Expected `rot_in` for an eligible native `#1619` packed `fq6` Hy4-flash vision GEMM
+    /// (`16` for `dense_4h_to_h.weight` where `K=4304`, `128` for the other 5 per-layer block GEMMs).
+    pub fn expected_native_fq6_rot_in(name: &str) -> Option<usize> {
+        let bit = Self::native_fq6_bit_index(name)?;
+        Some(if bit % 6 == 5 { 16 } else { 128 })
+    }
+
+    /// Whether `name` is one of the 162 Hy4-flash `vit.layers.*` 2D linear weights eligible
+    /// for native `#1619` packed `fq6` execution.
+    pub fn is_native_fq6_matrix(name: &str) -> bool {
+        Self::native_fq6_bit_index(name).is_some()
+    }
+
     /// Header order, also the packed arena order. All tensors stay BF16 resident.
     pub fn tensor_shapes(&self) -> Vec<(String, Vec<usize>)> {
         let (h, i, o, m) = (self.hidden, self.intermediate, self.output, self.merger_hidden);
@@ -135,9 +169,22 @@ impl VisionContract {
     }
 
     /// Validate every `vit.*` header and lay them out 256-byte aligned. The
-    /// separate Q/K/V weights (and biases) must land contiguously; the tightly
-    /// aligned 1152x1152 BF16 matrices make that hold without any repacking.
+    /// separate Q/K/V weights (and biases) must land contiguously; both BF16
+    /// matrices and native `#1619` packed `fq6` regions are 256-byte multiples,
+    /// so Q/K/V stay contiguous without repacking.
     pub fn pack<'a>(&self, tensors: impl Iterator<Item = &'a SafetensorsTensorMetadata>) -> Result<PackedVision> {
+        self.pack_with_native_fq6(tensors, &std::collections::BTreeSet::new())
+    }
+
+    /// Like [`Self::pack`], admitting any subset of the 162 `vit.layers.*` 2D linear
+    /// weights in `native_fq6` as packed `U8` `fq6` regions (`[staged tiles || s_row || pad256 || suh || pad256]`)
+    /// with zero BF16 weight expansion.
+    pub fn pack_with_native_fq6<'a>(
+        &self,
+        tensors: impl Iterator<Item = &'a SafetensorsTensorMetadata>,
+        native_fq6: &std::collections::BTreeSet<String>,
+    ) -> Result<PackedVision> {
+        use crate::formats::fitq2::fq6_vision_region_bytes;
         let mut catalog = BTreeMap::new();
         for tensor in tensors.filter(|t| Self::is_tensor(&t.name)) {
             ensure!(catalog.insert(tensor.name.as_str(), tensor).is_none(), "duplicate Hy4 vision tensor {}", tensor.name);
@@ -149,23 +196,52 @@ impl VisionContract {
             bail!("Hy4 vision needs {} vit.* tensors, found {} (unexpected {extra:?}); add a tower exporter/kernel",
                 expected.len(), catalog.len());
         }
+        for name in native_fq6 {
+            ensure!(
+                Self::is_native_fq6_matrix(name),
+                "{name}: not an eligible Hy4-flash native fq6 vision GEMM"
+            );
+        }
         let mut packed = PackedVision { tensors: Vec::with_capacity(expected.len()), arena_bytes: 0 };
         for (name, shape) in expected {
             let tensor = *catalog.get(name.as_str()).with_context(|| format!("missing Hy4 vision tensor {name}"))?;
-            let bytes = shape.iter().try_fold(2u64, |n, &d| n.checked_mul(d as u64)).context("Hy4 vision extent overflow")?;
-            ensure!(tensor.dtype == DType::Bf16 && tensor.shape == shape && tensor.byte_length == bytes
-                && tensor.byte_offset.checked_add(bytes).is_some(),
-                "{name}: {:?} {:?}; need BF16 {shape:?}; add a tower exporter/kernel", tensor.dtype, tensor.shape);
+            let bytes = if native_fq6.contains(&name) {
+                let &[rows, cols] = shape.as_slice() else {
+                    bail!("{name}: native fq6 vision tensor is not 2D");
+                };
+                let region = fq6_vision_region_bytes(cols, rows)? as u64;
+                ensure!(
+                    tensor.dtype == DType::U8 && tensor.shape == shape && tensor.byte_length == region
+                        && tensor.byte_offset.checked_add(region).is_some(),
+                    "{name}: {:?} {:?} ({} B); need native fq6 U8 {shape:?} ({region} B)",
+                    tensor.dtype, tensor.shape, tensor.byte_length
+                );
+                region
+            } else {
+                let bytes = shape.iter().try_fold(2u64, |n, &d| n.checked_mul(d as u64)).context("Hy4 vision extent overflow")?;
+                ensure!(tensor.dtype == DType::Bf16 && tensor.shape == shape && tensor.byte_length == bytes
+                    && tensor.byte_offset.checked_add(bytes).is_some(),
+                    "{name}: {:?} {:?}; need BF16 {shape:?}; add a tower exporter/kernel", tensor.dtype, tensor.shape);
+                bytes
+            };
             let destination = packed.arena_bytes.checked_add(255).context("Hy4 vision alignment overflow")? / 256 * 256;
             packed.arena_bytes = destination.checked_add(bytes).context("Hy4 vision arena overflow")?;
             packed.tensors.push(PackedTensor { metadata: tensor.clone(), destination });
         }
+        let fq6_qkv_bytes = fq6_vision_region_bytes(self.hidden, self.hidden)? as u64;
         for layer in 0..self.layers {
             for kind in ["weight", "bias"] {
-                let at = |part: &str| packed.offset(&format!("vit.layers.{layer}.self_attn.{part}_proj.{kind}"));
-                let width = if kind == "weight" { (self.hidden * self.hidden * 2) as u64 } else { (self.hidden * 2) as u64 };
+                let name = |part: &str| format!("vit.layers.{layer}.self_attn.{part}_proj.{kind}");
+                let at = |part: &str| packed.offset(&name(part));
+                let width = |part: &str| {
+                    if kind == "weight" {
+                        if native_fq6.contains(&name(part)) { fq6_qkv_bytes } else { (self.hidden * self.hidden * 2) as u64 }
+                    } else {
+                        (self.hidden * 2) as u64
+                    }
+                };
                 let (q, k, v) = (at("q")?, at("k")?, at("v")?);
-                ensure!(k == q + width && v == k + width, "Hy4 layer {layer} Q/K/V {kind}s are not contiguous");
+                ensure!(k == q + width("q") && v == k + width("k"), "Hy4 layer {layer} Q/K/V {kind}s are not contiguous");
             }
         }
         Ok(packed)

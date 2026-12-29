@@ -158,11 +158,13 @@ pub fn write_with(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, edit:
     records.push((format!("{}proj.weight", draft::CONFIDENCE_HEAD), -1, exact("BF16", &[1, cfg.hidden])));
     for (name, shape) in VisionContract::from_config(&config).unwrap().tensor_shapes() {
         let record = match shape[..] {
-            [n, k] if name.starts_with("vit.layers.") => {
+            [n, k] if VisionContract::is_native_fq6_matrix(&name) => {
                 let sign = format!("in.{name}");
-                let block = |size: usize| if size % 128 == 0 { 128 } else { 16 };
-                records.push((sign.clone(), -1, signs(k, block(k))));
-                linear_extents("fq6", [n, k], [block(k), block(n)], &sign)
+                let rot_in = VisionContract::expected_native_fq6_rot_in(&name).unwrap();
+                records.push((sign.clone(), -1, signs(k, rot_in)));
+                let (mut rec, parts) = linear_extents("fq6", [n, k], [rot_in, 1], &sign);
+                rec["role"] = json!("vision");
+                (rec, parts)
             }
             _ => exact("BF16", &shape),
         };

@@ -47,8 +47,9 @@ def perception_names(kind):
     return ["vision_"+name for name in names]
 
 
-# Native #1405 packed fq6 vision linear shapes (K, N, rot_in, max_rows) for
-# Ling-3.3 (vision_qwen.cuh, CHUNK=4096) and GLM-5.4 (vision_glm.cuh, CHUNK=4096 / MERGER=1024).
+# Native #1405/#1619 packed fq6 vision linear shapes (K, N, rot_in, max_rows) for
+# Ling-3.3 (vision_qwen.cuh, CHUNK=4096), GLM-5.4 (vision_glm.cuh, CHUNK=4096 / MERGER=1024),
+# and Hy4-flash (vision_hy4.cuh, CHUNK=4096, fused BF16 bias).
 FITQ2_VISION_SPECS = {
     "ling33": (
         (1152, 3456, 128, 4096),
@@ -67,20 +68,39 @@ FITQ2_VISION_SPECS = {
         (6144, 10240, 128, 1024),
         (10240, 6144, 128, 1024),
     ),
+    "hy4f": (
+        (1152, 1152, 128, 4096),
+        (1152, 4304, 128, 4096),
+        (4304, 1152, 16, 4096),
+    ),
+}
+
+# Per-family (output_dtype, has_bias) contract for native packed fq6 vision GEMMs.
+FITQ2_VISION_OUTPUT_CONFIG = {
+    "ling33": ("f32", False),
+    "glm54": ("f32", False),
+    "hy4f": ("bf16", True),
 }
 
 
+def _fitq2_vision_stem(k, n, rot_in, output_dtype, has_bias):
+    dtype_tag = "_f32" if output_dtype == "f32" else ""
+    bias_tag = "bias" if has_bias else "nobias"
+    return f"fitq2_fq6_vision_k{k}_n{n}_r{rot_in}_a8{dtype_tag}_{bias_tag}"
+
+
 def fitq2_vision_names(family):
-    """CMake and the exporter share one #1405 fq6 vision program inventory per family."""
+    """CMake and the exporter share one #1405/#1619 fq6 vision program inventory per family."""
     if family not in FITQ2_VISION_SPECS:
         raise ValueError(f"unknown fitq2 vision family: {family!r}")
+    output_dtype, has_bias = FITQ2_VISION_OUTPUT_CONFIG[family]
     return [
-        f"vision_fitq2_fq6_vision_k{k}_n{n}_r{rot_in}_a8_f32_nobias"
+        f"vision_{_fitq2_vision_stem(k, n, rot_in, output_dtype, has_bias)}"
         for k, n, rot_in, _ in FITQ2_VISION_SPECS[family]
     ]
 
 
-def _compile_fitq2_fq6_vision(k, n, rot_in, max_rows):
+def _compile_fitq2_fq6_vision(k, n, rot_in, max_rows, output_dtype="f32", has_bias=False):
     from b12x.integration.cuteafd.fitq2_non128 import compile_fitq2_fq6_vision_aot
     return compile_fitq2_fq6_vision_aot(
         input_features=k,
@@ -88,18 +108,19 @@ def _compile_fitq2_fq6_vision(k, n, rot_in, max_rows):
         rot_in=rot_in,
         max_rows=max_rows,
         precision="a8",
-        output_dtype="f32",
-        has_bias=False,
+        output_dtype=output_dtype,
+        has_bias=has_bias,
     )
 
 
 def fitq2_vision_builders(family):
-    """Build native #1405 packed fq6 vision linear AOT thunks for Ling-3.3 or GLM-5.4."""
+    """Build native #1405/#1619 packed fq6 vision linear AOT thunks for Ling-3.3, GLM-5.4, or Hy4-flash."""
     if family not in FITQ2_VISION_SPECS:
         raise ValueError(f"unknown fitq2 vision family: {family!r}")
+    output_dtype, has_bias = FITQ2_VISION_OUTPUT_CONFIG[family]
     result = {
-        f"fitq2_fq6_vision_k{k}_n{n}_r{rot_in}_a8_f32_nobias": functools.partial(
-            _compile_fitq2_fq6_vision, k, n, rot_in, max_rows
+        _fitq2_vision_stem(k, n, rot_in, output_dtype, has_bias): functools.partial(
+            _compile_fitq2_fq6_vision, k, n, rot_in, max_rows, output_dtype, has_bias
         )
         for k, n, rot_in, max_rows in FITQ2_VISION_SPECS[family]
     }
@@ -166,7 +187,7 @@ def main():
     parser.add_argument("--list-perception-programs", action="store_true")
     parser.add_argument("--tower", choices=("kimi","minimax","hy4f","hy4","glm54"))
     parser.add_argument("--list-tower-programs", action="store_true")
-    parser.add_argument("--fitq2-vision", choices=("ling33", "glm54"))
+    parser.add_argument("--fitq2-vision", choices=("ling33", "glm54", "hy4f"))
     parser.add_argument("--list-fitq2-vision-programs", action="store_true")
     parser.add_argument("--head-dim", type=int, default=96)
     parser.add_argument("--hidden", type=int, default=1536)

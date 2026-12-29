@@ -533,21 +533,81 @@ fn with_vision_off_a_broken_tower_of_the_source_stops_nothing() {
     assert!(format!("{:#}", select(MediaMode::Off).unwrap_err()).contains("lacks engram-fp8-layer-21-part-00001.safetensors"));
 }
 
-/// The reader marks the input signs of the encoded tower as unused; they leave with it, unless a kept matrix needs them.
+/// Input signs of a replaced encoded tower leave with it, unless a kept matrix needs them.
 #[test]
 fn input_signs_leave_with_the_encoded_tower_unless_a_kept_matrix_uses_them() {
     use cuteafd_loader_io::formats::fitq2::Kind;
     let other = tempfile::tempdir().unwrap();
     source(other.path(), &tower_shapes());
-    for (vit, marked, left) in [(Vit::Encoded, Kind::Unused, &["model.norm.weight"][..]),
-        (Vit::SharedSigns, Kind::Signs, &["model.layers.0.mlp.down_proj.weight", "model.norm.weight", "vision_signs"][..])] {
+    for (vit, left) in [(Vit::Encoded, &["model.norm.weight"][..]),
+        (Vit::SharedSigns, &["model.layers.0.mlp.down_proj.weight", "model.norm.weight", "vision_signs"][..])] {
         let dir = tempfile::tempdir().unwrap();
         package(dir.path(), vit);
         let alone = select(dir.path());
-        assert_eq!(alone.fitq2().unwrap().records["vision_signs"].kind, marked);
+        assert_eq!(alone.fitq2().unwrap().records["vision_signs"].kind, Kind::Signs);
         let view = with_source(alone, Some(other.path()), MediaMode::Auto).unwrap();
         assert_eq!(view.fitq2().unwrap().records.keys().collect::<Vec<_>>(), left);
         let opened = Checkpoint::open_view(&view).unwrap().tensors.iter().filter(|tensor| tensor.shard == TOWER_SHARD).count();
         assert_eq!(opened, left.len() / 3);
     }
+}
+
+/// #1619: Native packed FITQ 2.0 `fq6` vision tower (`vit.*`) stays in the main checkpoint for both
+/// Hy4.1-flash (BF16 Engram, no companion) and Hy4-flash (with `ENGRAM_MODEL_ID` FP8 tables),
+/// supports `VISION=auto`, `VISION=rtx`, and `VISION=spark`, and prices exact packed ~0.42 GB VRAM
+/// with zero decoded BF16 weight cache.
+#[test]
+fn native_fq6_vision_tower_serves_from_main_checkpoint_on_hy41_and_with_engram_source() {
+    use cuteafd_loader_io::formats::fitq2::{fq6_vision_region_bytes, hy4_flash_vision_fq6_scratch_bytes};
+
+    // 1. Hy4.1-flash (`engram_fp8_embedding = false`, no companion): native fq6 vit.* from main checkpoint.
+    let hy41 = tempfile::tempdir().unwrap();
+    package(hy41.path(), Vit::NativeFq6);
+    unrounded(hy41.path());
+    let alone = select(hy41.path());
+    assert!(!needs_source(&alone).unwrap());
+    let view = with_source(alone, None, MediaMode::Auto).unwrap();
+    assert!(view.companion().is_none() && view.replaced().is_empty());
+    assert_eq!(tower(&view).unwrap(), Tower::Checkpoint);
+    assert_eq!(tower_snapshot(&view).unwrap(), hy41.path());
+    for mode in [MediaMode::Auto, MediaMode::Off, MediaMode::Rtx(None), MediaMode::Spark(None)] {
+        assert_eq!(vision_mode(&view, mode).unwrap(), (mode, None));
+    }
+    let ckpt = Checkpoint::open_view(&view).unwrap();
+    let inv = StillTowerInventory::from_checkpoint(&ckpt, 4096).unwrap();
+    assert_eq!(inv.decoded_host_bytes, 0, "native fq6 vision must keep zero BF16 host decode buffer");
+    // 162 packed fq6 matrices + 279 exact BF16 tensors: ~0.42 GB (~421 MB), ~488 MiB below full BF16 (~934 MB).
+    let expected_fq6: usize = 108 * fq6_vision_region_bytes(1152, 1152).unwrap()
+        + 27 * fq6_vision_region_bytes(1152, 4304).unwrap()
+        + 27 * fq6_vision_region_bytes(4304, 1152).unwrap();
+    assert_eq!(expected_fq6, 309_940_992);
+    assert!(inv.arena.bytes() > 410_000_000 && inv.arena.bytes() < 435_000_000,
+        "unexpected Hy4.1-flash native fq6 vision arena bytes: {}", inv.arena.bytes());
+    let bf16_scratch = cuteafd_loader_placement::media::still_tower::scratch_bytes(
+        cuteafd_loader_placement::media::still_tower::StillTowerKind::Hy4Flash, 4096,
+    ).unwrap();
+    let fq6_scratch = hy4_flash_vision_fq6_scratch_bytes(4096, true).unwrap().next_multiple_of(256) as u64;
+    assert_eq!(inv.scratch, bf16_scratch + fq6_scratch);
+
+    // 2. Hy4-flash (`engram_fp8_embedding = true`, paired with `ENGRAM_MODEL_ID`): companion supplies
+    //    ONLY FP8 Engram tables + lookup tables; native fq6 vit.* stays in main checkpoint so
+    //    VISION=spark and Spark vision budgets remain enabled.
+    let (hy4, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(hy4.path(), Vit::NativeFq6);
+    source(other.path(), &tower_shapes());
+    let view = with_source(select(hy4.path()), Some(other.path()), MediaMode::Auto).unwrap();
+    assert_eq!(tower(&view).unwrap(), Tower::Checkpoint);
+    assert_eq!(tower_snapshot(&view).unwrap(), hy4.path());
+    assert!(!view.companion().unwrap().tensors().keys().any(|name| VisionContract::is_tensor(name)));
+    assert_eq!(vision_mode(&view, MediaMode::Spark(None)).unwrap(), (MediaMode::Spark(None), None));
+    let budget = |id: &str, location| Budget { id: id.into(), locations: vec![location], physical_bytes: 1, logical_bytes: 1,
+        baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false },
+        headroom: cuteafd_loader_placement::placement::reserve::spark() };
+    let budgets = vec![
+        budget("rtx0", Location::coordinator(0)),
+        budget("spark0", Location { device: Device::Spark(0), domain: Domain::Managed }),
+        budget("host", Location::HOST),
+    ];
+    let ids: Vec<_> = vision_budgets(&view, budgets).unwrap().into_iter().map(|b| b.id).collect();
+    assert_eq!(ids, ["rtx0", "spark0", "host"]);
 }

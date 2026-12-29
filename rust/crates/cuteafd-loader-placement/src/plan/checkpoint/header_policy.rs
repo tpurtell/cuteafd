@@ -675,10 +675,14 @@ pub fn fitq2_forms(config: &Value) -> Forms {
 /// when `native_non128` is `true` (keeping Ling-3.3 `pos_embed.weight` as a decoded lookup table).
 pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Forms {
     match detect_header_family(config) {
-        // The vision tower always runs unencoded, from the checkpoint that also has the FP8 Engram tables (#1155).
-        Some(HeaderFamily::Hy4Flash) => {
-            Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), ..Forms::default() }
-        }
+        // Native #1619 packed fq6 vision GEMMs (rot_in in {16, 128}, rot_out=1) run directly
+        // from the single vision arena without a dequantized BF16 cache.
+        Some(HeaderFamily::Hy4Flash) => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            native_fq6_vision: true,
+            ..Forms::default()
+        },
         // Stock fitq v2.0.1 (--head fq6 --vision fq6 --mtp fq6): input-rotated head (rot_out=1),
         // kv_a (rot_out=64, including layer 78 MTP), and all 124 2D vision matrices (rot_out=1).
         // Default keeps Bf16Rows load decoding (#1414); opt-in native_non128 keeps kv_a and all
@@ -759,7 +763,8 @@ mod tests {
     use cuteafd_loader_io::formats::fitq2::{fixture::generate_every_form, Kind};
     use serde_json::json;
 
-    /// Hy4-flash takes every form, and GLM Flash those of the vocabulary. The others refuse each one for its own reason.
+    /// Hy4-flash takes int8row embedding, input-rotated head, and native fq6 vision; GLM Flash takes
+    /// those of the vocabulary. The others refuse each one for its own reason.
     #[test]
     fn fitq2_forms_are_stated_per_family() {
         const FORMS: [(&str, &str); 4] = [
@@ -780,8 +785,15 @@ mod tests {
             CheckpointView::select(dir.path(), CoreView::Original)
         };
         let hy4_flash = json!({"model_type":"hy_v4_flash"});
-        let view = open(&hy4_flash, None).unwrap();
-        assert_eq!(view.fitq2().unwrap().records["model.embed_tokens.weight"].kind, Kind::Int8Row);
+        assert_eq!(
+            fitq2_forms(&hy4_flash),
+            Forms { int8row_embedding: true, input_rotated_head: true, native_fq6_vision: true, ..Forms::default() }
+        );
+        // Hy4-flash accepts native fq6 vision (rot_out=1) and refuses non-128 rot_out>1 vision matrices.
+        for (form, reason) in &FORMS[2..] {
+            let error = format!("{:#}", open(&hy4_flash, Some(form)).err().unwrap());
+            assert!(error.contains(form) && error.contains(reason), "hy4_flash {form}: {error}");
+        }
         for config in [
             json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
             json!({"model_type":"muse_glimmer"}),
@@ -800,14 +812,68 @@ mod tests {
             let error = format!("{:#}", open(&glm_flash, Some(form)).err().unwrap());
             assert!(error.contains(form) && error.contains(reason), "{form}: {error}");
         }
-        // Hy4-flash reads the same records; only the parts of the removed ones then have no owner. Such signs it
-        // takes only with their matrix, so from the whole package above.
-        for (config, forms) in [(&hy4_flash, &FORMS[..3]), (&glm_flash, &FORMS[..2])] {
+        // Hy4-flash and GLM Flash accept the vocabulary forms; removing other records leaves orphan weight_map entries.
+        for (config, forms) in [(&hy4_flash, &FORMS[..2]), (&glm_flash, &FORMS[..2])] {
             for (form, _) in forms {
                 let error = format!("{:#}", open(config, Some(form)).err().unwrap());
                 assert!(error.contains("orphan weight_map entry"), "{form}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn hy4_flash_fitq2_forms_accept_native_fq6_vision_and_refuse_unsupported_kinds() {
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        let cfg = json!({"model_type":"hy_v4_flash"});
+        let dir = tempfile::tempdir().unwrap();
+        let (s128, p128) = signs_record(1152, 128, 1);
+        let (s16, p16) = signs_record(4304, 16, 2);
+        let (mut q, pq) = linear_record("fq6", [1152, 1152], [128, 1], "VISION.in.q", 3);
+        q["role"] = json!("vision");
+        let (mut fc1, pfc1) = linear_record("fq6", [4304, 1152], [128, 1], "VISION.in.q", 4);
+        fc1["role"] = json!("vision");
+        let (mut fc2, pfc2) = linear_record("fq6", [1152, 4304], [16, 1], "VISION.in.fc2", 5);
+        fc2["role"] = json!("vision");
+        write_package(
+            dir.path(),
+            cfg.clone(),
+            vec![
+                ("VISION.in.q", -1, (s128, p128)),
+                ("VISION.in.fc2", -1, (s16, p16)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (q, pq)),
+                ("vit.layers.0.mlp.dense_h_to_4h.weight", -1, (fc1, pfc1)),
+                ("vit.layers.0.mlp.dense_4h_to_h.weight", -1, (fc2, pfc2)),
+            ],
+            |_| {},
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let manifest = view.fitq2().unwrap();
+        assert_eq!(
+            manifest.records["vit.layers.0.self_attn.q_proj.weight"].kind,
+            Kind::NativeVisionFq6 { marker: 1046, rot_in: 128, sign_in: "VISION.in.q".into() }
+        );
+        assert_eq!(
+            manifest.records["vit.layers.0.mlp.dense_4h_to_h.weight"].kind,
+            Kind::NativeVisionFq6 { marker: 1046, rot_in: 16, sign_in: "VISION.in.fc2".into() }
+        );
+        assert_eq!(manifest.records["VISION.in.fc2"].kind, Kind::Signs);
+
+        // Fail closed on unsupported vit.* quantization kind (fq4 rot_out=1).
+        let bad = tempfile::tempdir().unwrap();
+        let (sb, psb) = signs_record(1152, 128, 7);
+        let (mut q4, pq4) = linear_record("fq4", [1152, 1152], [128, 1], "VISION.in.q4", 8);
+        q4["role"] = json!("vision");
+        write_package(
+            bad.path(),
+            cfg,
+            vec![
+                ("VISION.in.q4", -1, (sb, psb)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (q4, pq4)),
+            ],
+            |_| {},
+        );
+        let err = format!("{:#}", CheckpointView::select(bad.path(), CoreView::Original).unwrap_err());
+        assert!(err.contains("native vision requires fq6"), "{err}");
     }
 
     #[test]
