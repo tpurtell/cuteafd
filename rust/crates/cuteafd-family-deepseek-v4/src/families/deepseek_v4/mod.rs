@@ -1211,8 +1211,8 @@ fn golden_run(
     ensure!(metrics.rows == prefill, "V4 golden prefill row coverage differs");
     let mut logits = Vec::new();
     let prefill_elapsed = started.elapsed();
-    println!("prefill host phases: {}", engine.profile.borrow().report());
-    *engine.profile.borrow_mut() = engine::Profile::default();
+    println!("prefill host phases: {}", engine.profile.report());
+    *engine.profile.seconds.borrow_mut() = [0.; 2];
     let decode_started = Instant::now();
     let mut position = prefill;
     let (mut drafted, mut matched, mut draft_steps) = (0usize, vec![0usize; engine.draft_block() + 1], 0usize);
@@ -1247,7 +1247,7 @@ fn golden_run(
     }
     let decode_steps = tokens.len() - prefill;
     if decode_steps > 0 {
-        println!("decode host phases: {}", engine.profile.borrow().report());
+        println!("decode host phases: {}", engine.profile.report());
         println!("decode: {decode_steps} steps in {:.2} s ({:.1} ms/token)", decode_started.elapsed().as_secs_f64(),
             decode_started.elapsed().as_secs_f64() * 1e3 / decode_steps as f64);
     }

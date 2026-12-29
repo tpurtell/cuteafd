@@ -65,6 +65,21 @@ pub struct Placement {
     pub len: usize,
 }
 
+impl crate::shared::qwen::scheduler::Placement for Placement {
+    fn len(&self) -> usize { self.len }
+
+    // Rewinding rejected verify rows keeps the reservation and both page tables.
+    fn set_len(&mut self, len: usize) { self.len = len }
+
+    fn units(&self) -> &[u32] { &self.units }
+
+    fn slot(&self) -> i32 {
+        i32::try_from(self.state).expect("DeepSeek V4 state slot fits the validated decode capacity")
+    }
+
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+}
+
 impl Placement {
     pub fn new(state: usize, units: Vec<u32>) -> Self {
         let pages = units.iter().map(|&u| u as i32).collect();
@@ -147,6 +162,43 @@ impl PoolAllocator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::qwen::scheduler::Placement as _;
+
+    #[test]
+    fn scheduler_placement_keeps_reserved_pages_on_rewind_and_resets_on_reuse() -> Result<()> {
+        let mut pool = PoolAllocator::new(PoolShape::new(2, 4096, 3));
+        let other = pool.admit(1)?;
+        let mut seq = pool.admit(SOURCE_PAGE_TOKENS)?;
+        let slot = seq.slot();
+        assert_ne!(slot, other.slot());
+        assert!(seq.spans().is_empty());
+
+        let first = seq.units()[0];
+        seq.set_len(SOURCE_PAGE_TOKENS);
+        let extra = pool.units.alloc(1).expect("one unit left");
+        seq.extend(&extra);
+        assert_eq!(seq.len(), SOURCE_PAGE_TOKENS);
+        seq.set_len(SOURCE_PAGE_TOKENS + 2);
+        seq.set_len(SOURCE_PAGE_TOKENS - 1);
+        assert_eq!(seq.len(), SOURCE_PAGE_TOKENS - 1);
+        assert_eq!(seq.slot(), slot);
+        assert_eq!(seq.units(), &[first, extra[0]]);
+        assert_eq!(seq.pages, [first as i32, extra[0] as i32]);
+
+        pool.release(seq);
+        let fresh = pool.admit(1)?;
+        assert_eq!(fresh.slot(), slot);
+        assert_eq!(fresh.len(), 0);
+        assert_eq!(fresh.units().len(), 1);
+        assert_eq!(fresh.pages, [fresh.units()[0] as i32]);
+        Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "DeepSeek V4 state slot")]
+    fn scheduler_placement_rejects_slot_overflow() {
+        Placement::new(i32::MAX as usize + 1, vec![]).slot();
+    }
 
     #[test]
     fn a_decode_top_up_extends_units_and_their_program_page_ids_together() {

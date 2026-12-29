@@ -230,9 +230,10 @@ pub trait Backend<'a> {
         pool: &cuteafd_engine::prefix::RefPagePool)
         -> Result<Option<DeviceLogits>>;
     /// Teacher-forced probe scoring and decode-shaped cold prompt replay: a
-    /// non-speculative append that commits every row before returning, eager
-    /// by contract (it never captures or replays a serving graph). Live decode,
-    /// probed or not, always goes through [`Self::verify_device`].
+    /// non-speculative append that commits every row before returning. Some
+    /// backends reuse verify graphs, including GLM Flash for text and V4 for
+    /// a nonempty prefix. A V4 probe outside prewarm may capture on first use.
+    /// Live decode always goes through [`Self::verify_device`].
     fn score_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])],
         pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>>;
     fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize;
@@ -1495,6 +1496,24 @@ fn round_packed<P>(queue: &mut PrefillQueue<P>, limits: Option<crate::shared::pr
                 })
         },
         chunk)
+}
+
+#[cfg(test)]
+#[test]
+fn v4_member_budget_splits_seventeen_short_prompts_at_c64() {
+    use crate::shared::prefill_packing::{Limits, TableBudget};
+    let mut queue = PrefillQueue::new(0.2).unbounded_rounds().shortest_first(|id: &usize| *id + 1);
+    for id in 0..17 { queue.push(id); }
+    let limits = Limits { rows: 8192, chunk_rows: 8192, max_context: 8192, taps: None };
+    let mut groups = Vec::new();
+    let finished = round_packed(&mut queue, Some(limits), Some(TableBudget([16, usize::MAX])),
+        64, false, &Default::default(), |&id| Some((0, id + 1)), |_, _| [1, 0], |members| {
+            groups.push(members.len());
+            members.iter().map(|_| Ok(Chunk::Done)).collect()
+        });
+    assert_eq!(groups, [16, 1]);
+    assert_eq!(finished.len(), 17);
+    assert!(finished.iter().all(|(_, result)| result.is_ok()));
 }
 
 #[cfg(test)]
@@ -3878,7 +3897,7 @@ impl<'a, B: Backend<'a>> LaneCommit for Accept<'_, '_, 'a, B> {
     }
 }
 
-/// An eager append (teacher-forced decode scoring, a decode-shaped cold replay, a golden dump) in its
+/// A scoring append (teacher-forced decode scoring, a decode-shaped cold replay, a golden dump) in its
 /// [`append_pieces`]: each piece commits every row and seals the page it completed before the
 /// next piece stages into the request's one open page. The logits are the last piece's.
 pub fn score_appended<'a, B: Backend<'a>>(engine: &B, placement: &mut B::Placement, chunk: &[u32],
@@ -5776,6 +5795,46 @@ mod probed_decode_tests {
                     (expected.position, &expected.hash, expected.argmax));
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn verified_tail_stops_before_committing_the_last_reserved_row() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
+        let geometry = engine.geometry();
+        let family = Family::default();
+        let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+        let (mut request, _receive) = request(&dir, 0, None);
+        // Four legal verify rows, but the last position is reserved for output.
+        request.capacity = request.placement.len + 4;
+        let mut active = vec![request];
+        let mut policy = Some(Policy::new(DraftLength { draft_length: Some(3), ..Default::default() }, 3,
+            cuteafd_core::HeadScore::None));
+        let lanes = crate::shared::serve::lanes::LaneSet::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            stats: VerifyStats::new(geometry.decode_rows) };
+        let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
+        let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
+            Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
+            &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), false)))?
+            .context("decode round failed")?;
+        assert_eq!(finished, [true]);
+        assert_eq!(engine.rounds.take(), [(4, 4, 0)]);
+        assert_eq!(active[0].placement.len, active[0].capacity - 1);
+        assert_eq!(active[0].generated, 3);
         Ok(())
     }
 

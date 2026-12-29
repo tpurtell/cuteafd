@@ -82,12 +82,8 @@ Current entries:
 
 - **Run a private serve loop.** Decode rounds go through `LaneSet`
   (section 2), and prefill goes through `run_prefill_units` (section 3). Each
-  port adds a source-gate test that pins this; copy the pattern in
-  `decode_runs_as_lane_zero_of_a_shared_lane_set`
-  ([daemon/families/deepseek_v4/serve.rs:1036](../../rust/crates/cuteafd-daemon/src/families/deepseek_v4/serve.rs#L1036)).
-  MiMo's prefill (`prefill_lane_count`, [daemon/families/mimo_v2/engine.rs:136](../../rust/crates/cuteafd-daemon/src/families/mimo_v2/engine.rs#L136))
-  is the one remaining private loop, and its port is open (#744, #671). Do not
-  copy it.
+  port adds a source test that pins this. See
+  [`deepseek_v4_delegates_retirement_to_shared_scheduler`](../../rust/crates/cuteafd-daemon-shared/src/shared/serve.rs).
 - **Own a placement policy.** A family builds a `PlacementRequest` from its
   geometry and calls the shared solver. It does not pick pool sizes, onboard
   counts or wave depths itself.
@@ -104,11 +100,16 @@ Current entries:
   diagnostic or alias. If a feature truly cannot fit the shared structure, name
   it and the reason on #744 instead of forking the path.
 
-Qwen-shaped families (Kimi, Step-5, Qwen4, dense Qwen) go further. They
-implement `Backend` ([daemon/shared/qwen/scheduler.rs:93](../../rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs#L93))
-and use the shared scheduler `schedule()` (`:618`) unchanged: admission,
+DeepSeek V4, GLM Flash, MiMo V2, Kimi, Step-5, Qwen4 and dense Qwen share one scheduler. They
+implement `Backend` ([shared/qwen/scheduler.rs](../../rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs))
+and use the shared scheduler `schedule()` for admission,
 prefix snapshots, drafting, sampling and the console. A new family should start
 there unless its request lifecycle truly differs.
+
+V4 verification writes every row. The scheduler rewinds the placement to the
+accepted position before turn capture. V4 scoring appends require a committed
+prefix and use the bounded verify graph bank. A probe shape outside prewarm
+can capture on first use.
 
 ## 2. Decode: lanes, commit, pacing, readiness
 
@@ -120,11 +121,10 @@ All of this is in [daemon/shared/serve/lanes.rs](../../rust/crates/cuteafd-daemo
   (`:3-8`).
 - **`LaneSet::run_one(lane)`** (`:53`) runs the only lane of a
   `LaneSupport::One` family as lane 0. It uses the same lease, failure stop and
-  pacing as a pair. Every family except V4.1 calls it once per round from its
-  scheduler, for example:
-  - [qwen/scheduler.rs:1039](../../rust/crates/cuteafd-daemon/src/shared/qwen/scheduler.rs#L1039)
-  - [glm5/serve.rs:772](../../rust/crates/cuteafd-daemon/src/families/glm5/serve.rs#L772)
-  - [mimo_v2/serve.rs:934](../../rust/crates/cuteafd-daemon/src/families/mimo_v2/serve.rs#L934)
+  pacing as a pair. Both the
+  [shared scheduler](../../rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs)
+  and [GLM 5.3](../../rust/crates/cuteafd-family-glm5/src/families/glm5/serve.rs)
+  call it once per decode round.
 - **`LaneSet::run(first, second)`** (`:42`) runs two lane loops through
   `join` (`:62`), which uses `join!`, not `try_join!`. A failing lane sets the
   stop flag (`LaneLease::run`, `:113`), and its peer returns at its next
@@ -152,10 +152,9 @@ All of this is in [daemon/shared/serve/lanes.rs](../../rust/crates/cuteafd-daemo
   4. On any failure, `abort_and_drain` runs before storage is revoked, and the
      original error is returned.
 
-  The four implementations show the range: V4 commits by position inside the
-  round, so its commit enqueues nothing; GLM Flash replays KDA kept rows; Qwen
-  accepts; V4.1 is the two-lane case. Look them up with
-  `grep -n 'impl.*LaneCommit for' -r daemon/`.
+  The shared scheduler calls `Backend::accept`. V4 commits by position inside
+  the round, so its hook only updates the dSpark anchor. GLM Flash replays
+  kept KDA rows. GLM 5.3 and V4.1 have their own `LaneCommit` implementations.
 - **Pacing.** `paced` (`:78`) wraps every lane future in a `Backoff`
   ([transport/wait_policy.rs:115](../../rust/crates/cuteafd-transport/src/wait_policy.rs#L115)).
   It works as follows:

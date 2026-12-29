@@ -309,11 +309,11 @@ impl PrefixFamily for Dsv4Prefix<'_, '_> {
         cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
             "deepseek_v4",
             cuteafd_engine::prefix::KvTierPageKind::CompressedMlaHybrid,
-            false,
+            true,
             layout.mark_bytes > 0,
             layout.page_owners == PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "deepseek_v4 uses a custom serving loop outside shared::qwen::scheduler with positional window marks and replicated C128 pages (#1521)",
+            "deepseek_v4 KV tier restore requires window and compressor marks, parity-owned C4 and replicated C128 pages (#1521)",
         )
     }
 
