@@ -1,0 +1,11 @@
+Experimental MAGI-2 AFD Engine (`exp/magi2/`) Licensing
+
+Original Rust, CUDA, and Python engine code created in `exp/magi2/` for CuteAFD is
+licensed under the MIT License (matching CuteAFD's workspace license), SUBJECT TO
+third-party upstream mathematical, prompt-format, and checkpoint attributions
+documented in `exp/magi2/NOTICE`.
+
+Model weights and checkpoints (including `sand-ai/MAGI-2`, `DAGroup-PKU/RBA-MAGI-2-NVFP4`,
+`sand-ai/MAGI-2-TurboVAED`, `Qwen/Qwen3.5-27B-FP8`, `Wan-AI/Wan2.2-TI2V-5B`, and
+`earlab/EAR_VAE`) remain governed by their respective upstream licenses, including the
+SandAI MAGI Community License Agreement where applicable.

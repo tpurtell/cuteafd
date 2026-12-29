@@ -3,6 +3,7 @@
 #include <cuda_fp8.h>
 #include <cute/tensor.hpp>
 #include <float.h>
+#include <math_constants.h>
 
 using u32 = uint32_t;
 using u8 = uint8_t;

@@ -1,0 +1,24 @@
+Third-Party Attributions and Notices for `exp/magi2/`
+
+1. SandAI-org/MAGI-2 (`https://github.com/SandAI-org/MAGI-2`, commit `7d76568cc97cae2c9788b4173a9a31cbf7e2f91c`)
+   - Governs the MAGI-2 DiT architecture contracts reimplemented here:
+     * 4-stream Manifold-Constrained Hyper-Connections (`mHC` / 20-iter Sinkhorn)
+     * Partial 96/128 4-axis multimodal `FourierRope` and `_Clock` / `_coords` sequence builder
+     * 3-modality `GroupedLinear` and `GroupedRMSNorm` layouts
+     * Clamped `swiglu7` (`alpha=1.702`, `limit=7.0`, `offset=1.0`)
+     * Bidirectional 64Q/8KV GQA with attention `sinks` and FP32 output gate (`linear_g`)
+     * Multi-Head MoE routing (`route_scale=5.16`, `top_k=8`, `16` heads × `256` experts)
+     * 16-step shifted Euler flow-matching schedule (`video_shift=7.0`, `audio_shift=3.0`)
+     * Verbatim Chinese `RULES` prompt format and `\n`/prompt BPE boundary preservation
+   - Governed upstream by the SandAI MAGI Community License Agreement / upstream NOTICE.
+
+2. DAGroup-PKU/RBA-MAGI-2-NVFP4 (`https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4`, rev `ddf6826bc5e078ad756cc45f6f259a1f2b8b8ed3`)
+   - Governs the `rba_sm120_nvfp4_v1` 37-shard safetensors checkpoint schema, IEEE RNE `E2M1`
+     low-nibble-first weight packing, `32x4x4` CuTe swizzled `float8_e4m3fn` block-16 scales,
+     and `global_gain=1024.0` dequantization contract.
+
+3. vllm-project/vllm-omni (`https://github.com/vllm-project/vllm-omni`, Apache-2.0)
+   - Reference specification for native masked video/audio editing (`StreamEdit` 1/256 quantized
+     input clock + persistent-state unquantized `x0` blending, causal temporal `amax` mask
+     pooling, `RestoreSource` inner Euclidean feathering / `alpha` matte / exact zero-mask copy,
+     and aspect-bucketed `EditRegion` crop magnification) and `/v1/videos` API semantics.
