@@ -1446,7 +1446,9 @@ fn observe_device_sampled(device: i32,
     sample: impl FnOnce() -> anyhow::Result<(u64, u64, u64, u64, u64)>) -> anyhow::Result<()> {
     let Some(cache) = existing_cache(device) else { return Ok(()) };
     let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-    if cache.needs_boundary() && (!cache.event_completion || cache.lanes[0].completed >= cache.capture_frontier) {
+    cache.refresh_cycles();
+    let (lane, index) = cache.capture_frontier;
+    if cache.needs_boundary() && (!cache.event_completion || cache.lanes[lane].completed >= index) {
         let (free, total, tracked, rounding, unclaimed) = match sample() {
             Ok(sample) => sample,
             Err(error) => {
@@ -1649,11 +1651,19 @@ pub struct EventCycles<'a> {
         [crate::shared::memory::device::Event<'a>; COMPLETION_SLOTS])>,
     devices: Vec<(crate::shared::memory::device::Device<'a>, SharedCache)>,
     slots: CompletionSlots,
+    lane: usize,
     index: u64,
 }
 impl<'a> EventCycles<'a> {
     pub fn new(library: &'a cuteafd_ffi::NativeLibrary,
         streams: &[(i32, *mut std::ffi::c_void)]) -> anyhow::Result<Self> {
+        Self::on_lane(library, streams, 0)
+    }
+
+    /// One serial producer per device and lane, with its own stream proofs.
+    pub(super) fn on_lane(library: &'a cuteafd_ffi::NativeLibrary,
+        streams: &[(i32, *mut std::ffi::c_void)], lane: usize) -> anyhow::Result<Self> {
+        anyhow::ensure!(lane < 2, "invalid graph event lane {lane}");
         use crate::shared::memory::device::{Device, Event};
         let mut owners: Vec<(Device<'a>, *mut std::ffi::c_void, [Event<'a>; COMPLETION_SLOTS])> = Vec::with_capacity(streams.len());
         let mut devices: Vec<(Device<'a>, SharedCache)> = Vec::new();
@@ -1673,8 +1683,8 @@ impl<'a> EventCycles<'a> {
             cache.lock().unwrap_or_else(|p| p.into_inner()).event_completion = true;
         }
         let index = devices.iter().map(|(_, cache)| cache.lock().unwrap_or_else(|p| p.into_inner())
-            .clocks[0].index.load(Ordering::Acquire)).max().unwrap_or(0);
-        Ok(Self { owners, devices, slots: CompletionSlots::default(), index })
+            .clocks[lane].index.load(Ordering::Acquire)).max().unwrap_or(0);
+        Ok(Self { owners, devices, slots: CompletionSlots::default(), lane, index })
     }
 
     pub fn record_drain(&self, elapsed: Duration) {
@@ -1699,10 +1709,11 @@ impl<'a> EventCycles<'a> {
             {
                 let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
                 if let Some(done) = completed {
-                    cache.clocks[0].completed.fetch_max(done, Ordering::Release);
+                    cache.clocks[self.lane].completed.fetch_max(done, Ordering::Release);
                     cache.refresh_cycles();
                 }
-                cache.epochs.event_pending_cycles = self.index.saturating_sub(cache.lanes[0].completed);
+                // A full, externally drained boundary can advance both device clocks.
+                self.index = self.index.max(cache.clocks[self.lane].index.load(Ordering::Acquire));
             }
             if cache.lock().unwrap_or_else(|p| p.into_inner()).needs_boundary() {
                 observe_device(device.library, device.id)?;
@@ -1728,7 +1739,7 @@ impl<'a> EventCycles<'a> {
 
     pub fn abandon(&mut self) {
         for (_, cache) in &self.devices {
-            cache.lock().unwrap_or_else(|p| p.into_inner()).clocks[0].active.store(false, Ordering::Release);
+            cache.lock().unwrap_or_else(|p| p.into_inner()).clocks[self.lane].active.store(false, Ordering::Release);
         }
     }
 
@@ -1736,8 +1747,8 @@ impl<'a> EventCycles<'a> {
         self.index += 1;
         for (_, cache) in &self.devices {
             let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.clocks[0].index.store(self.index, Ordering::Release);
-            cache.clocks[0].active.store(true, Ordering::Release);
+            cache.clocks[self.lane].index.store(self.index, Ordering::Release);
+            cache.clocks[self.lane].active.store(true, Ordering::Release);
             cache.refresh_cycles();
         }
     }
@@ -1745,7 +1756,7 @@ impl<'a> EventCycles<'a> {
     /// # Safety
     /// Every owner stream is live and all this cycle's launches have been queued.
     pub unsafe fn complete(&mut self) -> anyhow::Result<()> {
-        {
+        let result = {
             let slot = self.slots.slot();
             let owners = &self.owners;
             self.slots.record(slot, self.index, || {
@@ -1754,13 +1765,24 @@ impl<'a> EventCycles<'a> {
                     device.run(|| unsafe { device.library.cuda_event_record(events[slot].raw, *stream) })?;
                 }
                 Ok(())
-            })?;
+            })
+        };
+        // A failed or partial record leaves no marker. Never leave the lane active.
+        self.abandon();
+        result
+    }
+
+    /// At startup only, settle every owner's upload and subsequent cycle marker
+    /// before trying the next geometry. Poll credits exactly this lane.
+    pub(super) fn settle_startup(&mut self) -> anyhow::Result<()> {
+        let slot = self.slots.pending.iter().position(|&cycle| cycle == Some(self.index))
+            .ok_or_else(|| anyhow::anyhow!("missing graph startup marker"))?;
+        for (device, _, events) in &self.owners {
+            // SAFETY: this owner recorded its live pool event on its own device.
+            device.run(|| unsafe { device.library.cuda_event_synchronize(events[slot].raw) })?;
         }
-        for (_, cache) in &self.devices {
-            let mut cache = cache.lock().unwrap_or_else(|p| p.into_inner());
-            cache.clocks[0].active.store(false, Ordering::Release);
-            cache.epochs.event_pending_cycles = self.index.saturating_sub(cache.lanes[0].completed);
-        }
+        self.poll()?;
+        anyhow::ensure!(self.slots.pending[slot].is_none(), "graph startup marker incomplete");
         Ok(())
     }
 }
@@ -2093,7 +2115,7 @@ pub struct DeviceCache {
     failed_measurement_credit: u64,
     pending_bytes: u64,
     event_completion: bool,
-    capture_frontier: u64,
+    capture_frontier: (usize, u64),
     next_id: u64,
     next_bank: u64,
     identity_generation: u64,
@@ -2172,7 +2194,7 @@ pub fn seal_cross_device_capture_on_this_thread(sealed: bool) {
 
 impl DeviceCache {
     fn new(device: i32, reserve: u64) -> Self {
-        Self { device, reserve, reserve_policy: None, charged: 0, live_bytes: 0, inventory: Inventory::default(), ranked_hits: Vec::new(), ranked_churn: Vec::new(), ranked_at: Instant::now() - Duration::from_secs(30), level: None, pending_bytes: 0, event_completion: false, capture_frontier: 0, next_id: 0, next_bank: 0, identity_generation: 0, recovery_generation: 0,
+        Self { device, reserve, reserve_policy: None, charged: 0, live_bytes: 0, inventory: Inventory::default(), ranked_hits: Vec::new(), ranked_churn: Vec::new(), ranked_at: Instant::now() - Duration::from_secs(30), level: None, pending_bytes: 0, event_completion: false, capture_frontier: (0, 0), next_id: 0, next_bank: 0, identity_generation: 0, recovery_generation: 0,
             soft: SoftState::new(reserve), margin_clamp_warned: false, measurement_failed: false, failed_measurement_credit: 0, physical_floor: 0, physical_sample: None, physical_floor_warned: false,
             floor_resample_pending: false, floor_resample_used: false,
             recent_target: 0, records: HashMap::new(), identities: HashMap::new(),
@@ -2304,6 +2326,9 @@ impl DeviceCache {
         if index_advanced { self.cycle_demand_nodes = 0; }
         self.epochs.cycles = self.lanes.each_ref().map(|lane| lane.index);
         self.epochs.completed = self.lanes.each_ref().map(|lane| lane.completed);
+        if self.event_completion {
+            self.epochs.event_pending_cycles = self.lanes.iter().map(|lane| lane.index.saturating_sub(lane.completed)).sum();
+        }
         self.credit_completed();
 
     }
@@ -2736,6 +2761,10 @@ impl DeviceCache {
             (r.pinned || r.pending_capture || r.pending_destroy || matches!(r.list, Some(List::Recent | List::Frequent))))
     }
 
+    fn blocked_by_cycle(&self, lane: usize) -> bool {
+        self.event_completion && self.unmeasured && self.capture_frontier != (lane, self.lanes[lane].index)
+    }
+
     /// A source-only capture defers eviction and hard-stop admission until its
     /// exact native topology is known. It reserves no driver arena bytes.
     /// Spanning prewarm records must never donate: after readiness their missing
@@ -2743,6 +2772,8 @@ impl DeviceCache {
     pub(super) fn update_ticket(&mut self, identity: Identity, site: Site,
         estimate: Option<Estimate>, pinned: bool) -> Option<u64> {
         self.refresh_cycles();
+        // Let miss() count the refusal once, before any donor lookup.
+        if self.blocked_by_cycle(self.bank_lane(identity.bank)) { return None }
         // Only one live source may settle this exact key. Otherwise re-keying
         // could forget a resident executable without retiring its pool charge.
         if self.update_requests.values().any(|request| request.identity == identity) { return None }
@@ -3154,8 +3185,7 @@ impl DeviceCache {
         // A physical sample covers the entire outstanding capture batch. Do
         // not mix a newer capture cycle into that batch before its proof.
         let eligible = site.preference != Preference::Eager && estimate > 0 && !sealed && !vampire;
-        let blocked_by_cycle = eligible && self.event_completion && self.unmeasured
-            && self.capture_frontier != self.lanes[lane].index;
+        let blocked_by_cycle = eligible && self.blocked_by_cycle(lane);
         let mut projected_hard_stop = false;
         if eligible && !blocked_by_cycle {
             // No CUDA query or ticket for a planned physical-headroom miss.
@@ -3236,7 +3266,7 @@ impl DeviceCache {
             if projected == 0 || native_reuse { self.reuse_captures.insert(id); }
             self.pending_growth = self.pending_growth.max(projected);
             self.unmeasured = true;
-            if self.event_completion { self.capture_frontier = self.lanes[lane].index; }
+            if self.event_completion { self.capture_frontier = (lane, self.lanes[lane].index); }
             self.pools.live_nodes = next_nodes;
             self.pools.live_execs = next_execs;
             let stats = &mut record.stats;
@@ -4151,6 +4181,40 @@ mod tests {
                 assert!(row(id).get("eager_unmeasured_cycle").is_none());
             }
         }
+    }
+
+    #[test]
+    fn identical_event_indices_on_different_lanes_never_share_a_capture_batch() -> anyhow::Result<()> {
+        let device = -28106;
+        let controller = device_cache_sampled(device, 1000, Basis::Bytes, || Ok((1000, 1000, 0, 0, 0)))?;
+        let draft = Identity { bank: 2, site: "draft", ..key(1) };
+        let target = site(Preference::Capture);
+        {
+            let mut cache = controller.lock().unwrap();
+            cache.event_completion = true;
+            cache.donor_always = true;
+            cache.assign_bank_lane(draft.bank, 1);
+            cache.begin_lane(1);
+            let Miss::Capture(id) = cache.miss(draft, Site { name: "draft", ..target }, None, false) else { panic!("draft") };
+            assert!(cache.completed_capture(id));
+            cache.clocks[1].active.store(false, Ordering::Release);
+            cache.begin_lane(0);
+            assert_eq!(cache.epochs.event_pending_cycles, 2);
+            assert_eq!(cache.update_ticket(key(2), target, None, false), None);
+            assert!(matches!(cache.miss(key(2), target, None, false), Miss::Eager));
+            cache.complete_lane(0);
+            assert_eq!(cache.counters[&Cycle::Decode].eager_unmeasured_cycle, 1);
+        }
+        observe_device_sampled(device, || panic!("sibling cannot settle draft"))?;
+        controller.lock().unwrap().complete_lane(1);
+        observe_device_sampled(device, || Ok((990, 1000, 0, 0, 0)))?;
+        let mut cache = controller.lock().unwrap();
+        assert_eq!(cache.epochs.event_pending_cycles, 0);
+        assert_eq!(cache.charged, 10);
+        cache.begin_lane(0);
+        assert!(matches!(cache.miss(key(2), target, None, false), Miss::Capture(_)));
+        assert_eq!(cache.epochs.cycles, [2, 1]);
+        Ok(())
     }
 
     #[test]
