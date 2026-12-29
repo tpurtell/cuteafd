@@ -181,21 +181,26 @@ engine and 3.19 in the reference (380 rounds).
   as past position 128,000; its follow-ups, and all with `PREFIX_DRAFT=off`, start cold at the restored
   row.
 
-  With the rings, follow-up turns decode about 24 % faster with one request at a time (#1583). Measured
-  2026-12-29 on 1× RTX PRO 6000 (425 W, driver 595.112.13, `LFM3-1.7B-NVFP4`, `FP8` KV and rings,
-  `DECODE_ROWS=64`, default draft policy): ten conversations of three turns, at most 700 tokens an
-  answer, one start with `PREFIX_DRAFT=off` and then one with `on`.
+  In one sequential pair of runs (#1583), we estimate that restoring the rings increased
+  client-observed streaming throughput by **24 %** on follow-up turns with one request at a time.
+  We divided the median on/off throughput ratio for turns 2 and 3 by the first-turn ratio
+  (1.274 / 1.028 ≈ 1.24). Turn 1 had no prefix hit, so it provided a baseline for changes in
+  machine load between runs.
 
-  | Turn | Accepted drafts a round, off → on | Decode tok/s, off → on | Median ratio | Median first token, off → on |
+  On 2026-12-29 we ran ten three-turn conversations (up to 700 tokens per answer) first with
+  `PREFIX_DRAFT=off` and then with `on` on a machine handling other work. Both runs used
+  1× RTX PRO 6000 (425 W, driver 595.112.13), `LFM3-1.7B-NVFP4`, `FP8` KV and rings,
+  `DECODE_ROWS=64` and the default draft policy.
+
+  | Turn | Accepted drafts a round, off → on | Client streaming tok/s, off → on | Median on/off ratio | Median first token, off → on |
   | --- | ---: | ---: | ---: | ---: |
   | 1 (no prefix hit) | 2.03 → 2.03 | 1,044 → 1,085 | 1.03 | 5.6 → 4.9 ms |
   | 2 | 1.62 → 2.67 | 924 → 1,243 | 1.23 | 5.8 → 6.1 ms |
   | 3 | 1.89 → 3.10 | 1,006 → 1,413 | 1.37 | 7.4 → 7.4 ms |
   | 2 and 3 | 1.75 → 2.87 | 963 → 1,322 | 1.27 | 6.4 → 7.3 ms |
 
-  The 24 % are the 1.27 of turns 2 and 3 over the 1.03 of turn 1, where rings play no part: the arms ran
-  one after the other on a machine with other load. All 30 answers are the same with and without the
-  rings. The marks of all 20 follow-ups came from main memory; one mark takes 1,724,416 B without and
+  All 30 answers were identical with and without the rings. All 20 follow-ups restored their
+  marks from main memory. Each mark takes 1,724,416 B without the rings and
   12,537,856 B with the rings. `lfm3-golden --prefix-check-at N --draft DIR` found the restored rings
   equal byte for byte in `fp8` (marks at rows 1,000, 2,048, 5,001 and 12,289), `bf16` and `i8` (5,001),
   and the drafter's next 15 tokens the same. Not measured: several requests at once, and speed with
