@@ -116,9 +116,13 @@ impl Exl3Exports {
     }
 
     /// The refusal of a Spark whose coordinator chose INT8 prefill and whose own build lacks the programs `missing`.
-    /// The coordinator's `auto` cannot see a separately built Spark's package, so the Spark names both ways out.
-    pub fn missing_int8_prefill(missing: &[PathBuf], shipped: &str) -> anyhow::Error {
+    /// Changing precision cannot replace an absent compact kernel.
+    pub fn missing_int8_prefill(missing: &[PathBuf], shipped: &str, ragged: bool) -> anyhow::Error {
         let missing = missing.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join(", ");
+        if ragged {
+            return anyhow::anyhow!("missing Spark INT8 prefill programs {missing}{}",
+                cuteafd_loader_placement::placement::rtx_onboard::RAGGED_EXPORT_HINT);
+        }
         anyhow::anyhow!("the coordinator chose INT8 prefill for the routed experts, but this Spark's EXL3 package \
             does not ship its INT8 prefill programs: {missing} missing{shipped}. The Spark build is older than the \
             coordinator's: rebuild the Spark half at the coordinator's revision, or set EXL3_PREFILL=exact to \
@@ -139,17 +143,18 @@ impl Exl3Exports {
             decode_schedule: Option<String>,
         }
         let directory = self.directory_for(root, capacity, ragged);
-        if self.prefill.a8(capacity) && !directory.join("v41_exl3.json").try_exists()? {
+        if !ragged && self.prefill.a8(capacity) && !directory.join("v41_exl3.json").try_exists()? {
             // Name the tiers the package does ship at this capacity, if its A16 export says.
             let shipped = std::fs::read(Exl3Prefill::A16.directory(root, capacity).join("v41_exl3.json")).ok()
                 .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
                 .and_then(|meta| meta.get("bits").map(|bits| format!(" (its m{capacity} A16 export decodes tiers {bits})")))
                 .unwrap_or_default();
-            return Err(Self::missing_int8_prefill(&[directory.join("v41_exl3.json")], &shipped));
+            return Err(Self::missing_int8_prefill(&[directory.join("v41_exl3.json")], &shipped, ragged));
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
-            if self.programs().a8_decode(capacity) { " (int8 decode needs the a8-decode sibling; build V4.1 MUL1 with CUTEAFD_V41_MUL1_A8_DECODE=ON / --mul1-a8-decode, FITQ with --fitq-a8-decode)" }
+            if ragged { cuteafd_loader_placement::placement::rtx_onboard::RAGGED_EXPORT_HINT }
+            else if self.programs().a8_decode(capacity) { " (int8 decode needs the a8-decode sibling; build V4.1 MUL1 with CUTEAFD_V41_MUL1_A8_DECODE=ON / --mul1-a8-decode, FITQ with --fitq-a8-decode)" }
             else if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" }
             else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;

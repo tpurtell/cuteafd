@@ -13,22 +13,28 @@ use cuteafd_loader_placement::{
 
 #[test]
 #[ignore = "dev-tier: FITQ_NEMOCHONK_SNAPSHOT on SparkNest and CPU lifetime fixture"]
-fn real_nemochonk_ragged_spark_tp2_mount_push() -> Result<()> {
-    // Both ranks of TP2 split before padding. Each side of the group sees
-    // a compact and a nearly full layer. Only real packed rows cross the wire.
-    let package = PushedPackage::open(
-        "FITQ_NEMOCHONK_SNAPSHOT",
-        "nemochonk",
-        ExpertTileOrder::InputMajor,
-    )?;
+fn real_nemochonk_ragged_one_spark_rtx_tp2_mount_push() -> Result<()> {
+    compare_mixed_group("FITQ_NEMOCHONK_SNAPSHOT", true)
+}
+
+#[test]
+#[ignore = "dev-tier: FITQ_NEMOCHONK_DENSE_SNAPSHOT on SparkNest and CPU lifetime fixture"]
+fn real_nemochonk_dense_one_spark_rtx_tp2_mount_push() -> Result<()> {
+    compare_mixed_group("FITQ_NEMOCHONK_DENSE_SNAPSHOT", false)
+}
+
+fn compare_mixed_group(snapshot_key: &str, ragged: bool) -> Result<()> {
+    // The 3.4bpw revisions cover compact and filled layers. Dense 2.75bpw
+    // uses the same Spark and RTX push paths with uniform programs.
+    let package = PushedPackage::open(snapshot_key, "nemochonk", ExpertTileOrder::InputMajor)?;
     let view = &package.view;
     let snapshot = view.snapshot();
     let (_, host) = namespace(snapshot)?;
     let selected = [12, 42];
-    let programs = int8_decode();
+    let programs = RoutedPrograms { prefill: Policy::Int8, ..int8_decode() };
     let config = package.config(1, 0, &selected, programs)?;
     let entries = package.source.packages(&config)?;
-    assert!(cuteafd_core::ExpertPackage::of(&entries, selected[0])?.ragged);
+    assert_eq!(cuteafd_core::ExpertPackage::of(&entries, selected[0])?.ragged, ragged);
     assert!(!cuteafd_core::ExpertPackage::of(&entries, selected[1])?.ragged);
     let (mut offers, assignments) = package.check_group(1, &selected, programs)?;
     let (staged, _) = package
@@ -70,7 +76,7 @@ fn real_nemochonk_ragged_spark_tp2_mount_push() -> Result<()> {
         });
         ranks.push(staged);
     }
-    assert_ne!(offers[1].arena_bytes, offers[2].arena_bytes);
+    assert_eq!(offers[1].arena_bytes != offers[2].arena_bytes, ragged);
     let experts = CoordinatorExperts::Fitq2(sets.into_boxed_slice());
     let (_owner, _streams, coordinator) =
         CoordinatorPush::prepare_view(view, None, 2, Some(experts))?;
@@ -78,14 +84,9 @@ fn real_nemochonk_ragged_spark_tp2_mount_push() -> Result<()> {
     let checked = group.checked(&offers, Some(&coordinator))?;
     for (rank, (staged, image)) in ranks.iter().zip(land(&checked, &package.root)).enumerate() {
         let refs = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-        assert!(refs[0].is_ragged());
-        assert!(
-            !refs[1].is_ragged()
-                && refs[1]
-                    .projections
-                    .iter()
-                    .any(|p| p.has_trailing_zero_fill())
-        );
+        assert_eq!(refs[0].is_ragged(), ragged);
+        assert!(!refs[1].is_ragged());
+        assert_eq!(refs[1].projections.iter().any(|p| p.has_trailing_zero_fill()), ragged);
         assert_eq!(resident_accounting(&[], &[], &refs)?.other_bytes, 0);
         let push = RoutedPush::new(&refs, rank as u32)?;
         let (bytes, tail) = (push.device_bytes(), push.tail_bytes());

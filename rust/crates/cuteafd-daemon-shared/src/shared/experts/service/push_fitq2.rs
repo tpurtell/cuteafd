@@ -473,6 +473,19 @@ fn int8_decode() -> RoutedPrograms {
 }
 
 #[test]
+fn fitq2_nemochonk_spark_push_accepts_worker_offers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    super::fitq2_service_tests::write_nemochonk_nano_fitq2_snapshot(dir.path(), Some(128), "fq3p5")?;
+    super::tests::sparknest_namespace(dir.path())?;
+    let view = CheckpointView::select(dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+    let source = Fitq2SparkSource::open(&view, "nemochonk")?;
+    let package = PushedPackage { root: dir.path().canonicalize()?, view, source, tile_order: ExpertTileOrder::InputMajor };
+    // Each worker runs check_push before its offer can join the coordinator's group.
+    package.check_group(2, &[1, 3], Policy::Exact.into())?;
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires SparkNest Qwen4 FITQ checkpoint and CPU lifetime fixture"]
 fn real_spark_fitq2_delivery() -> Result<()> {
     let package = PushedPackage::qwen4()?;
