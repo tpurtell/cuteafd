@@ -1,0 +1,18 @@
+[package]
+name = "magi2-transport"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+libloading = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+magi2-core = { path = "../magi2-core" }
+cuteafd-core = { path = "../../../../rust/crates/cuteafd-core" }
+cuteafd-loader-io = { path = "../../../../rust/crates/cuteafd-loader-io" }
+cuteafd-loader-placement = { path = "../../../../rust/crates/cuteafd-loader-placement" }
+cuteafd-transport = { path = "../../../../rust/crates/cuteafd-transport" }
+cuteafd-ffi = { path = "../../../../rust/crates/cuteafd-ffi" }
