@@ -174,6 +174,7 @@ impl<'a> Storage<'a> {
     /// One card's shared-expert half (`v41_backbone_shared::tp2::Storage`), known before its weights are.
     pub fn shared_storage_bytes(library: &cuteafd_ffi::NativeLibrary, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
         rows: u32, unit: u32, step: Step) -> Result<usize> {
+        use crate::families::deepseek_v41::v41_core_matrix::CoreSpec;
         use cuteafd_loader_deepseek::serving_capacity::v41_routes::Matrix;
         use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::core_layout;
         let module = |name: &str| catalog.exl3_core().get(&format!("layers.0.ffn.shared_experts.{name}"));
@@ -181,8 +182,13 @@ impl<'a> Storage<'a> {
             return crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::storage_bytes(library, rows, unit);
         };
         // Both up projections run the w1 programs.
-        crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::exl3_storage_bytes(library,
-            &[Matrix::of(&core_layout(up, 0, 2)?)?, Matrix::of(&core_layout(down, 0, 2)?)?], rows, unit, step)
+        let specs = [up, down].into_iter().map(|module| {
+            let layout = core_layout(module, 0, 2)?;
+            if layout.codebook.is_fitq() { Ok(CoreSpec::Fitq2(layout)) }
+            else { Matrix::of(&layout).map(CoreSpec::Mul1) }
+        }).collect::<Result<Vec<_>>>()?;
+        crate::families::deepseek_v41::v41_backbone_shared::tp2::Storage::specs_storage_bytes(
+            library, &specs, rows, unit, step)
     }
     fn storage_bytes_over(library: &cuteafd_ffi::NativeLibrary, rows: u32, unit: u32,
         policy: OwnerPolicy<'_>, shared: usize) -> Result<usize> {

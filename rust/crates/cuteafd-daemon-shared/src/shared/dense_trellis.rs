@@ -449,7 +449,8 @@ impl ProjectionScratch<'_> {
         Ok(())
     }
     fn buffers(&self,input:Buffer,weights:&CoreWeights<'_>)->DenseTrellisBuffers {
-        let get=|name|self.buffers[name];
+        // Decode-only INT8 slots omit the three A16 input-transform operands.
+        let get=|name|self.buffers.get(name).copied().unwrap_or_default();
         DenseTrellisBuffers {input,payload:weights.payload.buffer,suh:weights.suh.buffer,svh:weights.svh.buffer,
             rotated:get("rotated"),pointer_table:get("table"),scales:get("scales"),partial:self.buffers.get("partial").copied().unwrap_or_default(),
             fused:self.buffers.get("fused").or_else(||self.buffers.get("partial")).copied().unwrap_or_default(),

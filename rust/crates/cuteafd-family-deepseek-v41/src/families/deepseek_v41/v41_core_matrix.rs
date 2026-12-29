@@ -23,7 +23,7 @@ pub fn matrix(stem: &str, weights: &CoreWeights<'_>) -> Result<Matrix> {
     Matrix::new(stem, weights.shape, weights.side, weights.bits, weights.codebook)
 }
 
-fn core_weight_layout_of(stem: &str, weights: &CoreWeights<'_>) -> CoreWeightLayout {
+pub(super) fn core_weight_layout_of(stem: &str, weights: &CoreWeights<'_>) -> CoreWeightLayout {
     CoreWeightLayout {
         stem: stem.to_owned(),
         side: weights.side,
@@ -123,8 +123,12 @@ impl<'a> WoAWeights<'a> {
 thread_local! {
     // The dedicated CUDA worker constructs both ranks' owners. Each owner copies
     // this once at construction, so graph replay never reads mutable policy.
+    static FITQ_DECODE: RefCell<owners::FitqDecode> = RefCell::default();
     static DENSE_PREFILL: Cell<v41_routes::Precision> = const { Cell::new(v41_routes::Precision::A16) };
 }
+
+pub(super) fn set_fitq_decode(plan: owners::FitqDecode) { FITQ_DECODE.replace(plan); }
+pub(super) fn fitq_decode() -> owners::FitqDecode { FITQ_DECODE.with_borrow(Clone::clone) }
 
 pub(super) fn set_dense_prefill(precision: v41_routes::Precision) { DENSE_PREFILL.set(precision); }
 pub(super) fn dense_prefill() -> v41_routes::Precision { DENSE_PREFILL.get() }
@@ -195,7 +199,7 @@ impl<'a> CoreScratch<'a> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let (max_rows, step) = fitq2_step_rows(rows);
-            let total: u64 = owners::fitq2_owner_scratch_requests(&layouts, max_rows, step)?
+            let total: u64 = fitq_decode().owner_requests(&layouts, max_rows, step)?
                 .into_iter()
                 .try_fold(0u64, |sum, b| sum.checked_add(b).context("FITQ 2.0 dense scratch bytes overflow"))?;
             return usize::try_from(total).context("FITQ 2.0 dense scratch bytes exceed usize");
@@ -231,7 +235,7 @@ impl<'a> CoreScratch<'a> {
             } else {
                 max_rows
             };
-            let merged = owners::fitq2_merged_scratch_layout(&layouts, max_rows, step)?;
+            let merged = fitq_decode().merged_scratch(&layouts, max_rows, step)?;
             let layout = ProjectionLayout { extents: merged.extents, rows: merged.rows };
             let scratch = layout.allocate_packed_aligned_64k(device, tag)?;
             let wo_a = if layouts.iter().any(|layout| layout.stem.contains(".slice.")) {
@@ -284,6 +288,12 @@ impl<'a> CoreScratch<'a> {
             rows,
             step: Cell::new(None),
         }))
+    }
+    fn a8_bytes(&self, plane: &str) -> Option<usize> {
+        match &self.inner {
+            CoreScratchInner::Fitq2 { scratch, .. } => scratch.buffers.get(plane).map(|b| b.bytes),
+            CoreScratchInner::Mul1 { .. } => None,
+        }
     }
     fn fitq2_projection_rows(&self) -> usize {
         let (max_rows, step) = fitq2_step_rows(self.rows);
@@ -804,7 +814,7 @@ impl<'a> CoreMatrix<'a> {
             ensure!(!stem.contains(".slice."), "{stem}: wo_a slices run together via CoreMatrix::wo_a");
             let f32 = stem == "head";
             let dtype = if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 };
-            let projection = load_projection(shared.device, programs, weights, shared.fitq2_projection_rows(), dtype)?;
+            let projection = load_projection(shared.device, programs, weights, shared.fitq2_projection_rows(), dtype, shared.a8_bytes("a8"), shared.a8_bytes("a8_decode"))?;
             let bank = RefCell::new(BTreeMap::from([(weights.bits, projection)]));
             return Ok(Self {
                 inner: CoreMatrixInner::Fitq2 {
@@ -831,7 +841,7 @@ impl<'a> CoreMatrix<'a> {
         }
         let Some(planes) = matrix.exact_scratch(shared.rows)? else { return Self::bind(programs, matrix, None, shared) };
         let rows = matrix.piece(shared.rows);
-        let projection = load_projection(shared.device, programs, weights, rows, if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 })?;
+        let projection = load_projection(shared.device, programs, weights, rows, if f32 { TrellisDType::F32 } else { TrellisDType::Bf16 }, None, None)?;
         let mut buffers = planes.into_iter().map(|(name, at, bytes)| Ok((name, shared.view(at, bytes)?))).collect::<Result<BTreeMap<_, _>>>()?;
         buffers.insert("table", crate::shared::prefix::view(fixed.buffer, v41_routes::table_offset(sms), 8)?);
         let stated = ProjectionLayout::new(&projection.program, rows)?.extents;
@@ -858,7 +868,7 @@ impl<'a> CoreMatrix<'a> {
                     "FITQ 2.0 wo_a slice geometry/codebook/device mismatch"
                 );
                 if !bank.contains_key(&slice.bits) {
-                    let proj = load_projection(shared.device, programs, slice, max_rows, TrellisDType::Bf16)?;
+                    let proj = load_projection(shared.device, programs, slice, max_rows, TrellisDType::Bf16, shared.a8_bytes("a8"), shared.a8_bytes("a8_decode"))?;
                     bank.insert(slice.bits, proj);
                 }
             }
@@ -893,7 +903,7 @@ impl<'a> CoreMatrix<'a> {
         );
         if !bank.borrow().contains_key(&weights.bits) {
             let dtype = if *f32 { TrellisDType::F32 } else { TrellisDType::Bf16 };
-            let proj = load_projection(self.shared.device, programs, weights, self.shared.fitq2_projection_rows(), dtype)?;
+            let proj = load_projection(self.shared.device, programs, weights, self.shared.fitq2_projection_rows(), dtype, self.shared.a8_bytes("a8"), self.shared.a8_bytes("a8_decode"))?;
             bank.borrow_mut().insert(weights.bits, proj);
         }
         Ok(())
@@ -919,6 +929,7 @@ impl<'a> CoreMatrix<'a> {
                     slice,
                     self.shared.fitq2_projection_rows(),
                     TrellisDType::Bf16,
+                    self.shared.a8_bytes("a8"), self.shared.a8_bytes("a8_decode"),
                 )?;
                 bank.borrow_mut().insert(slice.bits, proj);
             }
@@ -1011,7 +1022,18 @@ impl<'a> CoreMatrix<'a> {
                         v41_routes::DECODE_ROWS,
                         [(input, shape[1] * 2), (output, shape[0] * out_width)],
                         |count, [input, output]| {
-                            if *side == TrellisSide::Input {
+                            if projection.has_a8_decode() {
+                                if *side == TrellisSide::Input {
+                                    // TP2 sums BF16 partials after the rank-local H128 egress.
+                                    let sum = scratch.buffers["accumulator"];
+                                    projection.program.preflight_output_live(count, sum, weights.svh.buffer, output, None)?;
+                                    projection.core_a8_decode_into(count, input, weights, scratch, sum, stream)?;
+                                    projection.program.output(count, sum, weights.svh.buffer, output, stream)?;
+                                    Ok(())
+                                } else {
+                                    projection.local_a8_decode(count, input, weights, scratch, output, stream)
+                                }
+                            } else if *side == TrellisSide::Input {
                                 projection.local_partial(count, input, weights, scratch, output, stream)
                             } else {
                                 projection.local(count, input, weights, scratch, output, stream)
@@ -1019,7 +1041,18 @@ impl<'a> CoreMatrix<'a> {
                         },
                     );
                 }
-                if *side == TrellisSide::Input {
+                if projection.has_a8() {
+                    if *side == TrellisSide::Input {
+                        // As in decode, TP2 exchanges BF16 partials after rank-local egress.
+                        let sum = scratch.buffers["accumulator"];
+                        projection.program.preflight_output_live(rows, sum, weights.svh.buffer, output, None)?;
+                        projection.core_a8_into(rows, input, weights, scratch, sum, stream)?;
+                        projection.program.output(rows, sum, weights.svh.buffer, output, stream)?;
+                        Ok(())
+                    } else {
+                        projection.local_a8(rows, input, weights, scratch, output, stream)
+                    }
+                } else if *side == TrellisSide::Input {
                     projection.local_partial(rows, input, weights, scratch, output, stream)
                 } else {
                     projection.local_prefill(rows, input, weights, scratch, output, stream)
@@ -1095,8 +1128,12 @@ impl<'a> CoreMatrix<'a> {
                                 sin, src_g, 8192, count, 8192, 65536, stream,
                             )?;
                         }
-                        if step == Step::Decode {
+                        if step == Step::Decode && proj.has_a8_decode() {
+                            proj.local_a8_decode(count, sin, slice, scratch, sout, stream)?;
+                        } else if step == Step::Decode {
                             proj.local(count, sin, slice, scratch, sout, stream)?;
+                        } else if proj.has_a8() {
+                            proj.local_a8(count, sin, slice, scratch, sout, stream)?;
                         } else {
                             proj.local_prefill(count, sin, slice, scratch, sout, stream)?;
                         }

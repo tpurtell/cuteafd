@@ -302,7 +302,12 @@ if(CUTEAFD_PROGRAM_ROLE STREQUAL "coordinator" AND CUTEAFD_EXPERT_FAMILIES MATCH
   # DeepSeek V4.1 EXL3 (Mia, #887) runs its K6/K5 backbone and K4/K3 MTP dense
   # MUL1 projections through the shared dense_trellis_k6 program table; official
   # non-EXL3 V4.1 builds omit v41:exl3-k* and keep their PROGRAMS.json unchanged.
-  list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES v41)
+  if(CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-k[^;]*-mul1(;|$)")
+    list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES v41)
+  endif()
+  if(CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-kfq[^;]*-fitq(;|$)")
+    list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES v41_fitq)
+  endif()
   if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
     if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
       set(CUTEAFD_PROGRAM_GEOMETRY "dense_trellis_k6")
@@ -310,6 +315,13 @@ if(CUTEAFD_PROGRAM_ROLE STREQUAL "coordinator" AND CUTEAFD_EXPERT_FAMILIES MATCH
       set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},dense_trellis_k6")
     endif()
   endif()
+endif()
+# The packed vision tower can be placed on a Spark or on the coordinator.
+if(CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-kfq[^;]*-fitq(;|$)")
+  if(NOT CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
+    string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",")
+  endif()
+  string(APPEND CUTEAFD_PROGRAM_GEOMETRY "fitq2_fq6_vision")
 endif()
 if(CUTEAFD_ENABLE_NEMOCHONK_AOT)
   # NemoChonk MC compact core views (k8-compact, k6-compact, fp8-compact, #993):
@@ -482,7 +494,7 @@ if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
   string(REPLACE ";" "," dense_trellis_families "${CUTEAFD_DENSE_TRELLIS_FAMILIES}")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --dense-trellis-families "${dense_trellis_families}")
   set(_fitq_a8_dense_families "")
-  foreach(_f IN ITEMS qwen4moe glimmer glmf hy4f glm54 ling33)
+  foreach(_f IN ITEMS qwen4moe glimmer glmf hy4f glm54 ling33 v41_fitq)
     if("${_f}" IN_LIST CUTEAFD_FITQ_A8_DECODE AND "${_f}" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)
       list(APPEND _fitq_a8_dense_families "${_f}")
     endif()

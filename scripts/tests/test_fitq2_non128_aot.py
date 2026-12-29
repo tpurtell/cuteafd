@@ -92,6 +92,13 @@ def test_fitq2_non128_dsv4_worklist_stems_and_default_off():
         "fitq2_fq6_vision_k5120_n5120_r128_a8_bias",
     ]
 
+    # The explicit V4.1 FITQ geometry and opt-in tail must never emit the same stem twice.
+    geometry = "fitq2_fq6_vision"
+    explicit = [(geometry, *item) for item in dsv4_aot.v41_fitq_vision_programs()]
+    assert [dsv4_aot.program_stem(*item[:3]) for item in explicit] == v41_stems
+    tail = dsv4_aot.fitq2_non128_work(("ling33", "v41", "v41_fitq"), ("dense_trellis_k6", geometry))
+    assert [dsv4_aot.program_stem(*item[:3]) for item in tail] == ling_stems
+
 
 def test_cmake_options_default_off_and_wired():
     cmakelists = (ROOT / "native" / "CMakeLists.txt").read_text(encoding="utf-8")

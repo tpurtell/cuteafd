@@ -54,7 +54,7 @@ impl SparkBackend {
     pub fn for_catalog(catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> anyhow::Result<Self> {
         let geometry = catalog.routed_experts().geometry()?;
         Ok(Self::for_formats(geometry,
-            catalog.fp8().is_some(), catalog.exl3().is_some()))
+            catalog.fp8().is_some(), catalog.exl3().is_some() || catalog.fitq2().is_some()))
     }
 
     pub fn for_formats(geometry: cuteafd_core::ExpertGeometry, fp8: bool, exl3: bool) -> Self {

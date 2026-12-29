@@ -28,7 +28,16 @@ pub fn require_supported(catalog: &OfficialV41Catalog) -> Result<()> {
 /// canonical wire; the registry, not a per-family list, gates native worlds.
 pub fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> Result<()> {
     require_supported(catalog)?;
-    if catalog.exl3().is_none() && catalog.fp8().is_none() {
+    if let Some(slots) = catalog.fitq2() {
+        // V4.1 slots use the worker's EP1 world and fixed H128 cuts. They
+        // have no dependency on the native MXFP4 width-class registry.
+        let tp = world.topology().world_size();
+        ensure!(cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS.contains(&tp),
+            "unsupported FITQ Spark world {tp}");
+        for rank in 0..tp {
+            slots.rank_width(tp, rank, true)?;
+        }
+    } else if catalog.exl3().is_none() && catalog.fp8().is_none() {
         let geometry = catalog.routed_experts().geometry()?;
         let family = geometry.family().unwrap_or("v41");
         let format = if catalog.nvfp4().is_some() { "nvfp4" } else { "mxfp4" };
@@ -42,6 +51,16 @@ pub fn require_wire(world: SparkWorld, catalog: &OfficialV41Catalog) -> Result<(
 pub fn require_world(world: SparkWorld, catalog: &OfficialV41Catalog, layers: &[usize]) -> Result<()> {
     require_wire(world, catalog)?;
     let tp = world.topology().tp() as usize;
+    if catalog.fitq2().is_some() {
+        // The manifest binds fused gate/up, down, and their signs. Validate
+        // the actual hosted layers through the same cached rank plans as
+        // admission, including both widths of an uneven TP world.
+        ensure!(!layers.is_empty(), "Spark admission requires hosted FITQ expert layers");
+        for rank in 0..tp {
+            catalog.fitq2_spark_arena_bytes(layers, tp, rank)?;
+        }
+        return Ok(());
+    }
     if let Some(routed) = LingRoutedCatalog::from_catalog(catalog) {
         routed.spark_banks(tp, layers)?;
         return Ok(());
@@ -626,6 +645,35 @@ pub mod tests {
         index["weight_map"] = map.into();
         std::fs::write(snapshot.join("model.safetensors.index.json"), serde_json::to_vec(&index)?)?;
         std::fs::remove_file(snapshot.join(shard))?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[ignore = "requires both V4.1 FITQ snapshots, headers only"]
+    fn real_v41_fitq2_spark_world_uses_the_hosted_slot_layers() -> Result<()> {
+        use anyhow::Context;
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::{fitq2, read_official_v41_catalog};
+
+        for key in ["CUTEAFD_V41_FITQ2_260_SNAPSHOT", "CUTEAFD_V41_FITQ2_325_SNAPSHOT"] {
+            let snapshot = std::path::PathBuf::from(std::env::var_os(key).context(key)?);
+            let catalog = read_official_v41_catalog(&snapshot)?;
+            let worker = fitq2::open_routed_catalog(fitq2::routed_view(&snapshot)?)?;
+            let hosted = [38, 39];
+            for tp in [1, 2, 4] {
+                let world = SparkWorld::canonical(tp)?;
+                super::require_world(world, &catalog, &hosted)?;
+                super::require_world(world, &worker, &hosted)?;
+                for rank in 0..tp {
+                    assert_eq!(catalog.fitq2_spark_arena_bytes(&hosted, tp, rank)?,
+                        worker.fitq2_spark_arena_bytes(&hosted, tp, rank)?);
+                }
+            }
+            let world = SparkWorld::canonical(4)?;
+            for invalid in [&[][..], &[39, 38], &[39, 39], &[40]] {
+                assert!(super::require_world(world, &catalog, invalid).is_err(), "{invalid:?}");
+            }
+        }
         Ok(())
     }
 

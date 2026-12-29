@@ -788,12 +788,12 @@ mod tests {
                 2,
                 "expected separate suh and svh Fitq2SignsF16 steps"
             );
-            // CoreScratch::device_bytes_for must match owners::fitq2_owner_scratch_requests byte-for-byte.
+            // CoreScratch::device_bytes_for must match owners::FitqDecode::default().owner_requests byte-for-byte.
             let spec = CoreSpec::of("layers.0.test", &weights)?;
             let layout = staged.core_weight_layout();
             let rows = Rows::of(64, Step::Decode, DecodePrograms::Exact);
             let runtime_bytes = CoreScratch::device_bytes_for(&lib, &[spec], rows)?;
-            let plan_bytes: u64 = owners::fitq2_owner_scratch_requests(&[&layout], 64, Step::Decode)?
+            let plan_bytes: u64 = owners::FitqDecode::default().owner_requests(&[&layout], 64, Step::Decode)?
                 .into_iter()
                 .sum();
             assert_eq!(runtime_bytes as u64, plan_bytes);

@@ -125,6 +125,18 @@ impl Request {
     pub fn core(self) -> Self { self.modes().0.into() }
     /// The plain request of the routed experts, on the RTX lanes and the Sparks alike.
     pub fn routed(self) -> Self { self.modes().1.into() }
+    /// Resolve both FITQ parts before checking the activation block and row limits.
+    /// Preserve Parts even for two INT8 selections so MUL1's routed-only shorthand stays local to MUL1.
+    pub fn v41_fitq2_prefill(self) -> Self {
+        let resolve = |mode| if mode == Mode::Exact { Mode::Exact } else { Mode::Int8 };
+        let (core, routed) = self.modes();
+        if self == Self::Exact { self } else { Self::Parts { core: resolve(core), routed: resolve(routed) } }
+    }
+
+    pub fn v41_fitq2_routed(self) -> Policy {
+        if self.routed() == Self::Exact { Policy::Exact } else { Policy::Int8 }
+    }
+
     /// Apply a FITQ 2.0 package's activation contract before choosing dense or routed programs.
     /// An explicit INT8 request on either part cannot be downgraded.
     pub fn for_a8_block(self, block: cuteafd_loader_io::formats::fitq2::A8Block) -> anyhow::Result<Self> {
@@ -236,7 +248,7 @@ impl Request {
     /// until end-to-end speed and generated-row fidelity qualify INT8 (#961). The GB10 kernel
     /// benchmark alone (#935) measured a 1.0435× geometric mean speedup and a 0.9914× minimum.
     /// `int8` is refused on a number of Sparks without an int8 kernel for every slice ([`V41_INT8_SPARKS`]).
-    /// The core part is dropped: V4.1's dense core has no int8 path ([`Self::check_checkpoint`] refuses `core:int8`).
+    /// The core part is dropped: V4.1's MUL1 dense core has no int8 path ([`Self::check_checkpoint`] refuses `core:int8`).
     pub fn for_v41_sparks(self, sparks: usize) -> anyhow::Result<Self> {
         match self.routed() {
             Self::Auto if sparks > 0 => Ok(Self::Exact),
@@ -274,7 +286,7 @@ impl Request {
         check.and_then(|()| match self {
             Self::Parts { core: Mode::Int8, .. } if !dense_int8(family, codebook) => Err(anyhow::anyhow!(
                 "{KEY}={self} needs an int8 dense core, and CuteAFD has one only for the FITQ and MUL1 checkpoints of \
-                 glm5_flash and qwen4_moe and the FITQ checkpoints of muse_glimmer, hy4_flash, glm54, ling33 and nemochonk, not for this {} checkpoint of {family}; \
+                 glm5_flash and qwen4_moe and the FITQ checkpoints of muse_glimmer, hy4_flash, glm54, ling33, nemochonk and deepseek_v41, not for this {} checkpoint of {family}; \
                  leave the core part at auto or set it to exact",
                 codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()))),
             _ => Ok(()),
@@ -288,12 +300,12 @@ fn dense_only_int8(family: &str) -> bool {
 }
 
 /// Whether `family` runs a dense core of a checkpoint in `codebook` with int8 prefill: FITQ's core and MUL1's dense
-/// core of GLM 5.3 Flash and Qwen4 MoE, and FITQ's of Muse-Glimmer (FITQ2-K6), Hy4-flash, GLM-5.4, Ling-3.3-flash and NemoChonk.
+/// core of GLM 5.3 Flash and Qwen4 MoE, and FITQ's of Muse-Glimmer (FITQ2-K6), Hy4-flash, GLM-5.4, Ling-3.3-flash, NemoChonk and DeepSeek V4.1.
 pub fn dense_int8(family: &str, codebook: Option<cuteafd_loader_io::Exl3Codebook>) -> bool {
     use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
     match family {
         "glm5_flash" | "qwen4_moe" => codebook.is_some_and(|book| matches!(book, FitqF32 | Mul1)),
-        "muse_glimmer" | "hy4_flash" | "glm54" | "ling33" | "nemochonk" => codebook.is_some_and(|book| book == FitqF32),
+        "muse_glimmer" | "hy4_flash" | "glm54" | "ling33" | "nemochonk" | "deepseek_v41" => codebook.is_some_and(|book| book == FitqF32),
         _ => false,
     }
 }
@@ -308,9 +320,8 @@ pub const V41_INT8_SPARKS: [usize; 3] = [2, 3, 6];
 fn int8_codebooks(family: &str) -> &'static [cuteafd_loader_io::Exl3Codebook] {
     use cuteafd_loader_io::Exl3Codebook::{FitqF32, Mul1};
     match family {
-        "glm5_flash" | "qwen4_moe" => &[FitqF32, Mul1],
+        "glm5_flash" | "qwen4_moe" | "deepseek_v41" => &[FitqF32, Mul1],
         "glm54" | "ling33" | "hy4_flash" | "nemochonk" => &[FitqF32],
-        "deepseek_v41" => &[Mul1],
         _ => &[],
     }
 }
@@ -593,7 +604,7 @@ mod tests {
         for family in ["glm5_flash", "qwen4_moe", "hy4_flash", "glm54", "ling33", "nemochonk", "deepseek_v41", "kimi_k3"] {
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 let dense = matches!(family, "glm5_flash" | "qwen4_moe") && matches!(codebook, Some(FitqF32 | Mul1))
-                    || matches!(family, "hy4_flash" | "glm54" | "ling33" | "nemochonk") && codebook == Some(FitqF32);
+                    || matches!(family, "hy4_flash" | "glm54" | "ling33" | "nemochonk" | "deepseek_v41") && codebook == Some(FitqF32);
                 assert_eq!(dense_int8(family, codebook), dense, "{family} {codebook:?}");
                 for routed in [M::Auto, M::Exact] {
                     let asked = Request::Parts { core: M::Int8, routed }.check_checkpoint(snapshot, family, codebook);
@@ -633,7 +644,7 @@ mod tests {
             json!({"quant_method": "exl3"}), json!({"quant_method": "fp8"}), json!(null)].map(declared),
             [None, Some(Mul1), Some(Mcg), None, None]);
         for family in ["glm5_flash", "glm54", "ling33", "qwen4_moe", "qwen4", "kimi_k3", "hy4", "inkling2", "deepseek_v41", "lfm3", "unknown"] {
-            let fitq = matches!(family, "glm5_flash" | "glm54" | "ling33" | "qwen4_moe");
+            let fitq = matches!(family, "glm5_flash" | "glm54" | "ling33" | "qwen4_moe" | "deepseek_v41");
             let mul1 = matches!(family, "glm5_flash" | "qwen4_moe" | "deepseek_v41");
             for codebook in [None, Some(FitqF32), Some(Mcg), Some(Mul1)] {
                 for request in [Request::Auto, Request::Exact] { request.check_checkpoint(snapshot, family, codebook).unwrap(); }
@@ -644,6 +655,24 @@ mod tests {
                     && error.contains("leave EXL3_PREFILL at auto or set it to exact"), "{error}");
                 assert_eq!(error.contains(&format!("CuteAFD has none for {family}")), !fitq && !mul1, "{error}");
             }
+        }
+    }
+
+    #[test]
+    fn v41_fitq2_defaults_each_part_to_int8_before_validation() {
+        use cuteafd_loader_io::formats::fitq2::A8Block;
+        for (value, core, routed) in [
+            ("auto", Mode::Int8, Policy::Int8), ("int8", Mode::Int8, Policy::Int8),
+            ("core:exact", Mode::Exact, Policy::Int8), ("sparks:exact", Mode::Int8, Policy::Exact),
+            ("exact", Mode::Exact, Policy::Exact),
+        ] {
+            let request = value.parse::<Request>().unwrap();
+            let resolved = request.v41_fitq2_prefill();
+            assert_eq!(resolved.modes().0, core);
+            assert_eq!(request.v41_fitq2_routed(), routed);
+            assert_eq!(resolved.v41_fitq2_routed(), routed);
+            assert_eq!(resolved.for_a8_block(A8Block::Block(64)).is_ok(), value == "exact");
+            assert_eq!(resolved.for_decode_rows(129).is_ok(), value == "exact");
         }
     }
 

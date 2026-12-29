@@ -203,26 +203,27 @@ pub fn spark_packages_workspace_bound(
     programs: RoutedPrograms,
     manifests: impl Fn(&[u32]) -> Result<Vec<Vec<Value>>>,
 ) -> Result<SparkWorkspaceBytes> {
-    use cuteafd_loader_placement::serving_capacity::{Exl3WorkspaceAlign, Exl3WorkspaceLayout};
     programs.check_spark_executions(executions)?;
-    let row_policy = Exl3RowPolicy::for_geometry(geometry);
-    executions
-        .workspace_bytes(|extent| -> Result<OwnerBytes> {
-            let caps = programs.capacities(row_policy, extent.capacity as usize)?;
-            let packages = manifests(&caps)?;
-            let refs: Vec<&[Value]> = packages.iter().map(Vec::as_slice).collect();
-            let scratch = Exl3WorkspaceLayout::from_packages_with_align(
-                &refs,
-                !geometry.exl3_bf16_input(),
-                Exl3Epilogue::Sum,
-                Exl3WorkspaceAlign::Standard,
-            )
-            .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?
-            .bytes()
-            .map_err(|e| anyhow::anyhow!("Spark offline workspace overflow: {e}"))?;
-            exl3_singleton_owner_bytes(scratch, geometry, extent)
-        })?
+    executions.workspace_bytes(|extent| spark_owner_bytes(geometry, extent, programs, &manifests))?
         .context("FITQ 2.0 Spark offline workspace overflow")
+}
+
+/// Single execution owner for the shared Spark placement and wave ledger.
+pub(crate) fn spark_owner_bytes(
+    geometry: ExpertGeometry, extent: cuteafd_core::OwnerExtent, programs: RoutedPrograms,
+    manifests: impl FnOnce(&[u32]) -> Result<Vec<Vec<Value>>>,
+) -> Result<OwnerBytes> {
+    use cuteafd_loader_placement::serving_capacity::{Exl3WorkspaceAlign, Exl3WorkspaceLayout};
+    let caps = programs.capacities(Exl3RowPolicy::for_geometry(geometry), extent.capacity as usize)?;
+    let packages = manifests(&caps)?;
+    let refs: Vec<&[Value]> = packages.iter().map(Vec::as_slice).collect();
+    let scratch = Exl3WorkspaceLayout::from_packages_with_align(
+        &refs, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum, Exl3WorkspaceAlign::Standard,
+    )
+    .map_err(|e| anyhow::anyhow!("Spark offline workspace layout: {e}"))?
+    .bytes()
+    .map_err(|e| anyhow::anyhow!("Spark offline workspace overflow: {e}"))?;
+    exl3_singleton_owner_bytes(scratch, geometry, extent)
 }
 
 /// One rank's layout of a routed package, and what each of its programs must record.
@@ -267,12 +268,37 @@ impl RoutedLayout {
         Ok(())
     }
 
+    /// Read and validate a complete input-major slot bank for one rank.
+    pub fn input_major_manifests(&self, dir: &Path, capacities: &[u32], programs: RoutedPrograms)
+        -> Result<Vec<Value>> {
+        let mut order = TileOrder::default();
+        let mut manifests = Vec::with_capacity(capacities.len());
+        for &capacity in capacities {
+            let meta = self.check_installed(dir, &programs.export(capacity), capacity,
+                programs.slot_kernel(capacity), &mut order)?;
+            programs.check_export(capacity, &meta)?;
+            manifests.push(meta);
+        }
+        ensure!(order.get() == Some(ExpertTileOrder::InputMajor),
+            "{} requires input-major FITQ slots", dir.display());
+        Ok(manifests)
+    }
+
     /// Check one installed export.
     pub fn check_installed(&self, dir: &Path, export: &str, capacity: u32, kernel: SlotKernel, order: &mut TileOrder)
         -> Result<Value> {
         let path = dir.join(export).join("v41_exl3.json");
-        let raw = fs::read(&path).with_context(|| format!("missing {}{} program key {}",
-            if self.spark { "Spark" } else { "RTX" }, if kernel.a8() { " A8" } else { "" }, path.display()))?;
+        let raw = fs::read(&path).with_context(|| {
+            // Other families may have no exact programs. Only suggest a V4.1 RTX alternative here.
+            let v41 = !self.spark && self.geometry == ExpertGeometry::DEEPSEEK_V41;
+            let hint = match kernel {
+                SlotKernel::A8Decode if v41 => ". Set EXL3_DECODE=exact for 16-bit decode",
+                SlotKernel::A8Prefill if v41 => ". Set EXL3_PREFILL=exact for 16-bit prefill",
+                _ => "",
+            };
+            format!("missing {}{} program key {}{hint}", if self.spark { "Spark" } else { "RTX" },
+                if kernel.a8() { " A8" } else { "" }, path.display())
+        })?;
         let manifest: Value = serde_json::from_slice(&raw).with_context(|| path.display().to_string())?;
         order.record(self.check_manifest(&manifest, &path, capacity, kernel)?, &path)?;
         Ok(manifest)
@@ -554,5 +580,26 @@ mod tests {
             card["physical_sms"] = physical;
             check_export_sms(&card, false).unwrap();
         }
+    }
+
+    #[test]
+    fn v41_fitq2_spark_owners_follow_rank_width_and_keep_the_same_io() -> Result<()> {
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let extent = cuteafd_core::OwnerExtent {
+            owner: cuteafd_core::ExecutionOwner::Prefill,
+            capacity: 1024, compiled: 1024, staging_rows: 1024, buffered_units: 2,
+        };
+        let owner = |width| spark_owner_bytes(geometry, extent, Policy::Exact.into(), |caps| {
+            Ok(vec![caps.iter().map(|&cap| offline_capacity_manifest(
+                geometry, true, width, geometry.experts as usize, cap, false,
+            )).collect()])
+        });
+        let wide = owner(640)?;
+        let narrow = owner(512)?;
+        assert!(wide.scratch > narrow.scratch);
+        assert_eq!(wide.io, narrow.io);
+        assert_eq!(wide.pinned_staging, narrow.pinned_staging);
+        assert_eq!(wide.pinned_staging, 1024 * 6 * 8);
+        Ok(())
     }
 }

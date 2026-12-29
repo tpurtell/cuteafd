@@ -363,6 +363,15 @@ impl ProjectionScratchLayout {
         self.bytes()?;
         Ok(())
     }
+    /// Decode-only slots need the compiled INT8 workspace and F32 egress
+    /// accumulator. There is no A16 rotation table, split-K or fused route.
+    pub fn for_a8_decode(rows: usize, n: usize, bytes: usize) -> Result<Self> {
+        let sum = rows.checked_mul(n).and_then(|v| v.checked_mul(4)).context("INT8 accumulator overflow")?;
+        let layout = Self { rows, extents: BTreeMap::from([("a8_decode", bytes), ("accumulator", sum)]) };
+        layout.bytes()?;
+        Ok(layout)
+    }
+
     /// Add the FITQ A8 decode scratch (`"a8_decode"`): shares the mutually exclusive
     /// `"route arena"` at offset 0 with `"partial"` (and `"fused"` when present).
     pub fn with_a8_decode(mut self, bytes: usize) -> Result<Self> {
@@ -436,13 +445,16 @@ impl ProjectionScratchLayout {
             }
         }
         if !owners.contains_key("partial") {
+            let decode_only = owners.len() == 2
+                && owners.get("a8_decode").is_some_and(|bytes| *bytes > 0 && *bytes % 256 == 0)
+                && owners.get("accumulator").is_some_and(|bytes| *bytes > 0 && *bytes % 4 == 0);
             let static_chain = owners.len() == 4 && ["rotated", "table", "scales", "static accumulator"]
                 .iter().all(|name| owners.get(name).is_some_and(|bytes| *bytes > 0))
                 && owners.get("table") == Some(&8);
             let mul1_fused = owners.len() == 2
                 && owners.get(MUL1_SCRATCH_OWNER).is_some_and(|bytes| *bytes > 0)
                 && owners.get(MUL1_FIXED_OWNER).is_some_and(|bytes| *bytes > 0);
-            ensure!((static_chain || mul1_fused || (owners.len() == 1 && owners.get("fp8").is_some_and(|bytes| *bytes == 256)))
+            ensure!((decode_only || static_chain || mul1_fused || (owners.len() == 1 && owners.get("fp8").is_some_and(|bytes| *bytes == 256)))
                 && (1..=4096).contains(&self.rows), "dense trellis native partial absent");
             return Ok(ProjectionStorageLayout { owners, route_offsets: BTreeMap::new() });
         }

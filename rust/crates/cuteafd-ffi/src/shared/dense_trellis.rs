@@ -121,6 +121,8 @@ pub fn fused_scratch_bytes(rows: usize, input: usize, output: usize) -> Result<u
 pub enum DenseTrellisError {
     #[error("native dense trellis invalid {0}")]
     Invalid(&'static str),
+    #[error("missing native program {0}")]
+    MissingProgram(String),
     #[error("native dense trellis {stage} operand {operand}: {reason}; ptr={address:#x}, bytes={actual}, required={required}, device={device}, expected_device={expected_device}, flags={flags}, alignment=16")]
     Buffer { stage: &'static str, operand: &'static str, reason: &'static str,
         address: usize, actual: usize, required: usize, device: i32, expected_device: i32, flags: u64 },
@@ -1269,7 +1271,7 @@ fn parse_manifest_spec_optional(entries: &[serde_json::Value], name: &str) -> Re
 
 fn parse_manifest_spec(entries: &[serde_json::Value], name: &str) -> Result<ProgramSpec> {
     let mut matches = entries.iter().filter(|p| p["name"].as_str() == Some(name));
-    let entry = matches.next().ok_or(DenseTrellisError::Invalid("missing native program"))?;
+    let entry = matches.next().ok_or_else(|| DenseTrellisError::MissingProgram(name.to_owned()))?;
     if matches.next().is_some() { return Err(DenseTrellisError::Invalid("duplicate native program")); }
     let pointers = entry["pointers"].as_array().ok_or(DenseTrellisError::Invalid("program pointers"))?
         .iter().map(|p| p["name"].as_str().map(str::to_owned)

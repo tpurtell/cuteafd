@@ -259,6 +259,10 @@ impl Family for DeepSeek {
         Some(read_deepseek_v4_expert_catalog(snapshot, checkpoint))
     }
 
+    fn fitq2_family_layout(&self) -> bool { self.id == "deepseek_v41" }
+
+    fn fitq2_uneven_tp(&self) -> bool { self.id == "deepseek_v41" }
+
     fn fitq2_components(
         &self,
         view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
@@ -283,15 +287,6 @@ impl Family for DeepSeek {
             vision: true,
             notes: Vec::new(),
         };
-        let first_routed = manifest
-            .records
-            .keys()
-            .find(|name| name.starts_with("layers.") && name.contains(".ffn.experts."))
-            .map(|name| cuteafd_loader_plan::plan::fitq2::Refused {
-                component: Component::RoutedExpert,
-                tensor: name.as_str(),
-                reason: fitq2::ROUTED_UNSUPPORTED,
-            });
         cuteafd_loader_plan::plan::fitq2::components(
             manifest,
             |name, _| {
@@ -300,7 +295,7 @@ impl Family for DeepSeek {
                     .with_context(|| format!("unclassified DeepSeek V4.1 FITQ 2.0 record {name}"))
             },
             |part| matches!(part, Component::Speculator | Component::SpeculatorExpert),
-            first_routed,
+            [],
         )
     }
 }

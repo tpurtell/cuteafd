@@ -363,6 +363,30 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     if family == "qwen4moe" && matches!(format, "exl3-k23" | "exl3-k23-mul1") {
         return Err(SparkRecipeRefusal::Qwen4MoeK23Spark { package: key.into(), world });
     }
+    // Slot packages use their own class menu and one alias per physical
+    // rank. Even a ragged world has no compact lookups or layer rotation.
+    if family == "v41" && format.ends_with("-fitq") {
+        use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::SlotClass};
+        if !SlotClass::ALL.into_iter().any(|class|
+            Exl3Codebook::FitqF32.package_name(family, class.menu()).replacen("exl3-v41-", "v41:exl3-", 1) == key)
+        {
+            return Err(SparkRecipeRefusal::UnknownPackage(package.into()));
+        }
+        if !TRANSPORT_WORLDS.contains(&world)
+            || intermediate != cuteafd_core::ExpertGeometry::DEEPSEEK_V41.intermediate as usize {
+            return Err(SparkRecipeRefusal::GeometryInvalid { intermediate, world, block: 128 });
+        }
+        let widths = (0..world).map(|rank|
+            crate::formats::fitq2::routed_shard(intermediate, world, rank)
+                .map(|shard| shard.width).map_err(SparkRecipeRefusal::Placement)
+        ).collect::<Result<Vec<_>, _>>()?;
+        return Ok(SparkRecipe {
+            slicing: Slicing::Blocks(128), stored_widths: widths.clone(), widths,
+            rule: cuteafd_core::tp_units::UnitRule::Contiguous,
+            required_layouts: (0..world).map(|rank| format!("tp{world}-rank{rank}")).collect(),
+            native_artifacts: Vec::new(), exported: false,
+        });
+    }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     let nemochonk = matches!(family, "nemochonk_nano" | "nemochonk_flash");
     let fitq = nemochonk && format.starts_with("exl3-k") && format.ends_with("-fitq");
@@ -486,6 +510,29 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
 mod tests {
     use super::*;
     use crate::formats::fp8_experts::Slicing;
+
+    #[test]
+    fn v41_fitq2_slot_recipes_are_contiguous_and_unpadded() {
+        use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::SlotClass};
+        for class in SlotClass::ALL {
+            let key = Exl3Codebook::FitqF32.package_name("v41", class.menu())
+                .replacen("exl3-v41-", "v41:exl3-", 1);
+            assert_eq!(spark_worlds(&key, 2304), TRANSPORT_WORLDS);
+            for world in TRANSPORT_WORLDS {
+                let recipe = spark_recipe(&key, 2304, world).unwrap();
+                assert_eq!(recipe.widths.iter().sum::<usize>(), 2304);
+                assert_eq!(recipe.widths, recipe.stored_widths);
+                assert_eq!(recipe.rule, cuteafd_core::tp_units::UnitRule::Contiguous);
+                assert!(recipe.widths.iter().all(|w| w % 128 == 0));
+                if world == 4 {
+                    assert_eq!(recipe.widths, [640, 640, 512, 512]);
+                    assert_eq!(recipe.required_layouts[2], "tp4-rank2");
+                }
+            }
+            assert!(spark_recipe(&key, 2048, 4).is_err());
+        }
+        assert!(spark_recipe("v41:exl3-k23-fitq", 2304, 4).is_err());
+    }
 
     #[test]
     fn mxfp4_spark_package_eligibility_tracks_declared_contract_and_coverage() {

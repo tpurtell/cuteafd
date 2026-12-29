@@ -1,13 +1,15 @@
 //! DeepSeek V4.1 standalone FITQ 2.0 checkpoint catalog: dense core, Engram tables, and native
 //! `#1405` packed `fq6` vision tower (`#1535` PR 2b).
 //!
-//! Routed MoE FITQ 2.0 experts are validated at manifest/catalog open time and fail closed on
-//! Spark/RTX routed launch until PR 2c (after `#1477`). Bundled MTP (`--dspark`) fails closed
-//! until PR 3.
+//! The routed Spark role opens only expert shards and their input signs.
+//! Target serving and bundled MTP remain separately gated.
 use super::*;
 use crate::{
     formats::{
-        fitq2::{plan_dense_projection, DenseProjectionStaging, PhysicalPart},
+        fitq2::{
+            fitq2_routed_programs, plan_dense_projection, plan_routed_layer_staging,
+            DenseProjectionStaging, ExpertTileOrder, PhysicalPart, RoutedLayerStaging, SlotPrograms,
+        },
         trellis_core::{CoreProjection, CoreSplit},
     },
     plan::checkpoint::{header_policy, CheckpointView},
@@ -37,19 +39,13 @@ const GROUPS: usize = 8;
 const WO_A_SLICE_ROWS: usize = 1024;
 
 pub const ROUTED_UNSUPPORTED: &str =
-    "DeepSeek V4.1 FITQ 2.0 routed MoE experts are not yet wired (PR 2c after #1477); \
-     dense core, Engram tables, and native #1405 fq6 vision are supported";
+    "DeepSeek V4.1 FITQ 2.0 serving remains disabled pending INT8 dispatch (#1563) and runtime verification";
 pub const DSPARK_UNSUPPORTED: &str =
     "--dspark is not yet supported for DeepSeek V4.1 FITQ 2.0 checkpoints (PR 3)";
 
 /// Whether `config` declares a standalone FITQ 2.0 DeepSeek V4.1 checkpoint.
 pub fn is_v41_fitq2(config: &serde_json::Value) -> bool {
     fitq2::detected(config) && header_policy::detect_family_id(config) == Some(FAMILY)
-}
-
-/// Fail-closed seam for Spark routed MoE workers until PR 2c lands.
-pub fn refuse_routed_spark(role: &str) -> Result<OfficialV41Catalog> {
-    bail!("{role}: {ROUTED_UNSUPPORTED}")
 }
 
 /// Native `#1405` packed `fq6` (`rot_in=128, rot_out=1`) vision linear matrix descriptor.
@@ -82,7 +78,7 @@ impl V41Fitq2VisionMatrix {
 }
 
 /// Validated DeepSeek V4.1 FITQ 2.0 metadata attached to [`OfficialV41Catalog`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct V41Fitq2Catalog {
     /// Dense backbone FITQ 2.0 projections (including `layers.{l}.attn.wo_a.slice.{0..7}`,
     /// `layers.{1,14}.engram.wkv`, and packed `layers.{l}.attn.indexer.wk`) by stem.
@@ -104,7 +100,82 @@ pub struct V41Fitq2Catalog {
     pub has_bf16_mtp: bool,
 }
 
+impl OfficialV41Catalog {
+    /// One rank's immutable option-C sources and exact device regions. Both
+    /// the loader and admission use the same H128 split for both projections.
+    pub fn fitq2_routed_layer(
+        &self, layer: usize, world: usize, rank: usize, spark: bool,
+    ) -> Result<RoutedLayerStaging> {
+        let shape = self.routed_experts();
+        ensure!(layer < shape.layers, "invalid V4.1 FITQ layer {layer}");
+        let slots = self.fitq2().context("expected a V4.1 FITQ catalog")?;
+        let width = slots.rank_width(world, rank, spark)?;
+        let plan = plan_routed_layer_staging(
+            self.selected_view().context("missing V4.1 FITQ source view")?,
+            &format!("layers.{layer}.ffn"), world, rank, spark, false, ExpertTileOrder::InputMajor,
+        )?;
+        ensure!(
+            plan.gated && plan.hidden == shape.hidden && plan.experts == shape.experts
+                && plan.global_intermediate == shape.intermediate && plan.local_intermediate == width,
+            "unexpected V4.1 FITQ routed shape for layer {layer}"
+        );
+        Ok(plan)
+    }
+
+    /// One arena across all assigned layers. Carveout backing is charged by
+    /// the caller separately from the logical packed views.
+    pub fn fitq2_spark_arena_bytes(&self, layers: &[usize], world: usize, rank: usize) -> Result<u64> {
+        self.fitq2_arena_bytes(layers, world, rank, true)
+    }
+
+    /// The RTX solver adds layers in prefix order. Only charge alignment
+    /// following a scale header when the next layer actually joins the arena.
+    pub fn fitq2_rtx_layer_cost(&self, layer: usize, world: usize, rank: usize) -> Result<u64> {
+        let Some(previous) = layer.checked_sub(1) else {
+            return self.fitq2_arena_bytes(&[layer], world, rank, false);
+        };
+        let pair = self.fitq2_arena_bytes(&[previous, layer], world, rank, false)?;
+        let first = self.fitq2_arena_bytes(&[previous], world, rank, false)?;
+        pair.checked_sub(first).context("V4.1 FITQ rank arena underflow")
+    }
+
+    fn fitq2_arena_bytes(&self, layers: &[usize], world: usize, rank: usize, spark: bool) -> Result<u64> {
+        use crate::serving_capacity::PackedWeightRegions;
+        ensure!(layers.windows(2).all(|pair| pair[0] < pair[1]), "expected sorted unique expert layers");
+        self.fitq2().context("V4.1 FITQ catalog")?.rank_width(world, rank, spark)?;
+        // RTX and Spark use the same immutable slot regions.
+        // Every layer starts on the same 256-byte boundary as its first
+        // view. Pack the cached layer extents with the arena's own aligner.
+        let mut cache = self.exl3_arena_bytes.lock().expect("catalog arena cache poisoned");
+        let mut sizes = Vec::with_capacity(layers.len());
+        for &layer in layers {
+            let entry = cache.entry((layer, world)).or_default();
+            if entry.arenas.is_empty() { entry.arenas.resize(world, 0); }
+            let bytes = &mut entry.arenas[rank];
+            if *bytes == 0 {
+                *bytes = self.fitq2_routed_layer(layer, world, rank, spark)?.arena_bytes;
+            }
+            sizes.push(usize::try_from(*bytes)?);
+        }
+        Ok(PackedWeightRegions::new(sizes)?.bytes as u64)
+    }
+}
+
 impl V41Fitq2Catalog {
+    pub fn routed_programs(&self) -> Result<SlotPrograms> {
+        ensure!(!self.routed_codes.is_empty(), "V4.1 role catalog has no routed slots");
+        SlotPrograms::for_codes(self.routed_codes.iter().copied(), true)
+    }
+
+    pub fn rank_width(&self, world: usize, rank: usize, spark: bool) -> Result<usize> {
+        self.routed_programs()?;
+        let max_world = if spark { 8 } else { 2 };
+        ensure!((1..=max_world).contains(&world) && rank < world,
+            "invalid V4.1 FITQ rank {rank}/{world} (spark={spark})");
+        let intermediate = cuteafd_core::ExpertGeometry::DEEPSEEK_V41.intermediate as usize;
+        Ok(crate::formats::fitq2::routed_shard(intermediate, world, rank)?.width)
+    }
+
     /// Exact packed Engram row width in bytes (`258` for `int8row`, `194` for `packedrow fq6`).
     pub fn engram_row_bytes(&self) -> Result<usize> {
         ensure!(
@@ -435,6 +506,91 @@ fn register_engram_record(
     Ok(())
 }
 
+/// Validate the same complete fused backbone for the coordinator and the
+/// routed worker. Neither an exact BF16 MTP expert nor a dense layer can
+/// satisfy a missing backbone record.
+fn routed_inventory(manifest: &Manifest, config: &OfficialV41Config) -> Result<(usize, BTreeSet<usize>)> {
+    let text = config.text();
+    // Expected 30,720 routed backbone FITQ 2.0 records (`gate_up` + `down`).
+    let mut expected_routed = BTreeSet::new();
+    for layer in 0..text.num_hidden_layers {
+        for expert in 0..text.n_routed_experts {
+            expected_routed.insert(format!("layers.{layer}.ffn.experts.{expert}.gate_up"));
+            expected_routed.insert(format!("layers.{layer}.ffn.experts.{expert}.down"));
+        }
+    }
+
+    let mut routed_codes = BTreeSet::new();
+    let mut routed_expert_records = 0;
+    for (name, record) in &manifest.records {
+        if is_routed_backbone(name) {
+            ensure!(
+                expected_routed.remove(name),
+                "unexpected FITQ 2.0 routed expert record {name}"
+            );
+            let Kind::Linear { marker, .. } = record.kind else {
+                bail!("{name}: routed expert must be Kind::Linear, got {:?}", record.kind);
+            };
+            let want_shape = if name.ends_with(".gate_up") {
+                [text.moe_intermediate_size * 2, text.hidden_size]
+            } else {
+                [text.hidden_size, text.moe_intermediate_size]
+            };
+            ensure!(
+                record.shape == want_shape,
+                "{name}: routed expert shape mismatch (expected {want_shape:?}, got {:?})",
+                record.shape
+            );
+            ensure!(
+                is_packed_fitq2_marker(marker),
+                "{name}: unsupported routed FITQ 2.0 marker {marker}"
+            );
+            routed_expert_records += 1;
+            routed_codes.insert(marker as usize);
+        }
+    }
+    ensure!(
+        expected_routed.is_empty(),
+        "V4.1 FITQ 2.0 checkpoint lacks {} routed expert records: {}",
+        expected_routed.len(),
+        expected_routed.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
+    );
+    Ok((routed_expert_records, routed_codes))
+}
+
+/// Worker view used by both mount and SparkNest push. Vision and Engram
+/// open their own role views even when co-hosted by this process.
+pub fn routed_view(snapshot: &Path) -> Result<CheckpointView> {
+    CheckpointView::select_fitq2_role(snapshot, is_routed_backbone)
+}
+
+/// Bind a routed view or a coordinator's full view to the same slot menu.
+pub fn open_routed_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
+    let cfg = view.config()?;
+    ensure!(is_v41_fitq2(&cfg), "expected a DeepSeek V4.1 FITQ checkpoint");
+    let config = OfficialV41Config::from_fitq2_json(&serde_json::to_vec(&cfg)?)?;
+    let (routed_expert_records, routed_codes) =
+        routed_inventory(view.fitq2().context("missing routed FITQ manifest")?, &config)?;
+    let slots = V41Fitq2Catalog { routed_expert_records, routed_codes, ..Default::default() };
+    ensure!(fitq2_routed_programs(&view, true)? == slots.routed_programs()?,
+        "V4.1 FITQ routed slot class mismatch");
+    Ok(OfficialV41Catalog {
+        snapshot: view.snapshot().to_owned(),
+        source: CatalogSource::Selected(view),
+        reader: Default::default(),
+        exl3_arena_bytes: Default::default(),
+        format: crate::plan::checkpoint::CheckpointFormat::HfIndexed,
+        experts: v41_routed_shape(&config),
+        config: Some(config),
+        tensors: Vec::new(),
+        exl3: None,
+        exl3_core: Default::default(),
+        fitq2: Some(slots),
+        nvfp4: None,
+        fp8: None,
+    })
+}
+
 /// Open and fully classify a standalone DeepSeek V4.1 FITQ 2.0 checkpoint for the coordinator.
 /// Verifies every record in `fitq_manifest.json` against `official-v41-tensors.json` with 0
 /// unknown, 0 missing, and 0 orphan sign records.
@@ -452,14 +608,7 @@ pub fn open_fitq2_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
         .filter(|(name, _)| !name.ends_with(".scale") && !is_routed_backbone(name))
         .collect();
 
-    // Expected 30,720 routed backbone FITQ 2.0 records (`gate_up` + `down`).
-    let mut expected_routed = BTreeSet::new();
-    for layer in 0..text.num_hidden_layers {
-        for expert in 0..text.n_routed_experts {
-            expected_routed.insert(format!("layers.{layer}.ffn.experts.{expert}.gate_up"));
-            expected_routed.insert(format!("layers.{layer}.ffn.experts.{expert}.down"));
-        }
-    }
+    let (routed_expert_records, routed_codes) = routed_inventory(manifest, &config)?;
 
     // Collect every referenced sign record so orphan signs fail closed.
     let mut referenced_signs = BTreeSet::new();
@@ -486,8 +635,6 @@ pub fn open_fitq2_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
     let mut head_input_rotated = false;
     let mut embed_host_bytes = 0usize;
     let mut head_host_bytes = 0usize;
-    let mut routed_expert_records = 0usize;
-    let mut routed_codes = BTreeSet::new();
     let mut mtp_records = 0usize;
     let mut has_bf16_mtp = false;
 
@@ -504,29 +651,6 @@ pub fn open_fitq2_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
             "unexpected unused FITQ 2.0 record {name}"
         );
         if is_routed_backbone(name) {
-            ensure!(
-                expected_routed.remove(name),
-                "unexpected FITQ 2.0 routed expert record {name}"
-            );
-            let Kind::Linear { marker, .. } = record.kind else {
-                bail!("{name}: routed expert must be Kind::Linear, got {:?}", record.kind);
-            };
-            let want_shape = if name.ends_with(".gate_up") {
-                [text.moe_intermediate_size * 2, text.hidden_size]
-            } else {
-                [text.hidden_size, text.moe_intermediate_size]
-            };
-            ensure!(
-                record.shape == want_shape,
-                "{name}: routed expert shape mismatch (expected {want_shape:?}, got {:?})",
-                record.shape
-            );
-            ensure!(
-                is_packed_fitq2_marker(marker),
-                "{name}: unsupported routed FITQ 2.0 marker {marker}"
-            );
-            routed_expert_records += 1;
-            routed_codes.insert(marker as usize);
             continue;
         }
 
@@ -680,12 +804,6 @@ pub fn open_fitq2_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
     }
 
     ensure!(
-        expected_routed.is_empty(),
-        "V4.1 FITQ 2.0 checkpoint lacks {} routed expert records: {}",
-        expected_routed.len(),
-        expected_routed.iter().take(8).cloned().collect::<Vec<_>>().join(", ")
-    );
-    ensure!(
         expected.is_empty(),
         "V4.1 FITQ 2.0 checkpoint lacks {} official tensors: {}",
         expected.len(),
@@ -710,6 +828,9 @@ pub fn open_fitq2_catalog(view: CheckpointView) -> Result<OfficialV41Catalog> {
         has_bf16_mtp,
     };
     fitq2_catalog.engram_row_bytes()?;
+    // Check the per-layer tier limit before binding the global slot class.
+    ensure!(fitq2_routed_programs(&view, true)? == fitq2_catalog.routed_programs()?,
+        "V4.1 FITQ backbone and catalog slot classes disagree");
 
     tensors.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
     let snapshot = view.snapshot().to_path_buf();
@@ -777,7 +898,7 @@ pub fn open_fitq2_role_catalog(
             continue;
         }
         if is_routed_backbone(name) {
-            bail!("{role}: {ROUTED_UNSUPPORTED}");
+            bail!("{role}: use the routed Spark catalog for FITQ expert records");
         }
         let spec = expected
             .remove(name)
@@ -887,9 +1008,6 @@ mod tests {
 
     #[test]
     fn v41_fitq2_fail_closed_seams_and_engram_widths() -> Result<()> {
-        let spark_err = format!("{:#}", refuse_routed_spark("spark-rank-0").unwrap_err());
-        assert!(spark_err.contains("PR 2c after #1477"), "{spark_err}");
-
         let make_rec = |kind: Kind| Record {
             kind,
             shape: vec![16, 256],
@@ -914,6 +1032,17 @@ mod tests {
             mtp_records: 0,
             has_bf16_mtp: false,
         };
+        assert!(cat.routed_programs().is_err());
+        for class in cuteafd_loader_io::formats::fitq2::slots::SlotClass::ALL {
+            cat.routed_codes = class.menu().iter().copied().collect();
+            assert_eq!(cat.routed_programs()?.class, class);
+            assert_eq!(cat.rank_width(1, 0, false)?, 2304);
+            assert_eq!(cat.rank_width(2, 1, false)?, 1152);
+            assert_eq!(cat.rank_width(4, 1, true)?, 640);
+            assert_eq!(cat.rank_width(4, 2, true)?, 512);
+            assert!(cat.rank_width(4, 0, false).is_err());
+            assert!(cat.rank_width(4, 4, true).is_err());
+        }
         assert_eq!(cat.engram_row_bytes()?, 258);
 
         let fq6 = Kind::PackedRow {
@@ -1074,6 +1203,24 @@ mod tests {
             let catalog = read_official_v41_catalog(&root)?;
             let fitq2 = catalog.fitq2().context("expected FITQ 2.0 catalog")?;
             assert_eq!(fitq2.routed_expert_records, 30_720, "{label}");
+            assert_eq!(fitq2.routed_programs()?.class.name(), if want_engram_row == 194 { "M" } else { "X" });
+            for (rank, width) in [640, 640, 512, 512].into_iter().enumerate() {
+                let plan = catalog.fitq2_routed_layer(0, 4, rank, true)?;
+                assert_eq!(plan.local_intermediate, width);
+                assert_eq!(plan.arena_bytes, catalog.fitq2_spark_arena_bytes(&[0], 4, rank)?);
+                plan.verify_accounting()?;
+            }
+            let arena = catalog.fitq2_spark_arena_bytes(&[0, 1], 4, 2)?;
+            let first = catalog.fitq2_routed_layer(0, 4, 2, true)?;
+            let second = catalog.fitq2_routed_layer(1, 4, 2, true)?;
+            let layout = crate::formats::fitq2::rank_arena_layout(2, "fitq2", &[&first, &second])?;
+            assert_eq!(arena, layout.bytes() as u64);
+            let budget = catalog.storage_budget()?;
+            assert_eq!(budget.spark_rank_bytes[0], budget.per_spark_bytes);
+            assert!(budget.spark_rank_bytes[2] < budget.per_spark_bytes);
+            let whole = catalog.fitq2_routed_layer(0, 1, 0, false)?;
+            let half = catalog.fitq2_routed_layer(0, 2, 1, false)?;
+            assert_eq!(whole.matrix_bytes.tiles, 2 * half.matrix_bytes.tiles);
             assert_eq!(fitq2.vision_fq6.len(), 130, "{label}");
             assert_eq!(fitq2.engram_records.len(), 2, "{label}");
             assert!(fitq2.embed_int8row, "{label}");
@@ -1134,9 +1281,13 @@ mod tests {
             assert_eq!(vision_fitq2.vision_fq6, fitq2.vision_fq6, "{label}");
             assert_eq!(vision_cat.tensors().len(), 136, "{label}");
 
-            // Routed Spark catalog fails closed until PR 2c.
-            let spark_err = format!("{:#}", read_official_v41_spark_catalog(&root, 0, 4).unwrap_err());
-            assert!(spark_err.contains("PR 2c after #1477"), "{label}: {spark_err}");
+            let spark = read_official_v41_spark_catalog(&root, 0, 4)?;
+            let worker = spark.selected_view().unwrap();
+            assert_eq!(worker.fingerprint(), catalog.selected_view().unwrap().fingerprint());
+            assert!(worker.fitq2().unwrap().records.iter().all(|(name, record)|
+                is_routed_backbone(name) || record.kind == Kind::Signs));
+            assert_eq!(spark.fitq2().unwrap().routed_codes, fitq2.routed_codes);
+            assert_eq!(spark.fitq2_spark_arena_bytes(&[0, 1], 4, 2)?, arena);
             eprintln!(
                 "AUDIT PASS [{label}]: dense={} vision_fq6={} vision_exact=136 routed={} engram_row={}B remote_engram_layers={} routed_codes={:?}",
                 fitq2.dense.len(),
