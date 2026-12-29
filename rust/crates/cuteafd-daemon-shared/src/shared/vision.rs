@@ -23,6 +23,7 @@ pub mod local;
 pub mod still;
 pub mod remote;
 pub mod worker;
+pub(crate) mod media_census;
 pub mod audio;
 pub mod pcm_audio;
 pub mod push;
@@ -889,6 +890,8 @@ impl VitRuntime {
                 required.total_bytes()
             )));
         }
+        let probe = media_census::Probe::vision(device);
+        probe.mark("before_vision_prepare", Some(admitted_bytes));
         let mut native = NativeVision::prepare(
             library,
             &spec.native,
@@ -896,6 +899,7 @@ impl VitRuntime {
             admitted_bytes,
             cuteafd_ffi::memory_ledger::MediaTags::new("media/vision"),
         )?;
+        probe.mark("after_vision_prepare", Some(admitted_bytes));
         // Zero-initialize the device arena once so alignment padding matches
         // `vec![0u8; weight_bytes]`, then stream weights in bounded host chunks.
         let _ = native.weight_arena()?;
@@ -903,6 +907,7 @@ impl VitRuntime {
             native.upload_range(offset, bytes).map_err(VisionError::from)
         })?;
         native.commit_weights()?;
+        probe.mark("after_vision_upload", Some(admitted_bytes));
         spec.release_upload_sources();
         Ok(Self { native, spec })
     }
