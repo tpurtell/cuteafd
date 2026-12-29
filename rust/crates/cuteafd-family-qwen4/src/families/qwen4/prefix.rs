@@ -1495,6 +1495,10 @@ mod rollback_tests {
             let h = Qwen4KvHarness::new(&library, &cfg, &owners, heads, kv_format, 4, 3, true)?;
             validate_family_kv_tier_spec(&h.kv_tier_spec(), h.layout())
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
+            // Pure-CPU fixture scope (Review #5496 nit): buffers are allocated on simulated
+            // device 0 and tagged with logical GPU IDs here strictly to verify multi-GPU
+            // `PrefixFamilyPageMapper` grouping against `qwen4_spark_kv_components`; physical
+            // per-device registration and ownership are verified during live GPU qualification.
             let ranges: Vec<(i32, u64, u64)> = h
                 .paged
                 .iter()

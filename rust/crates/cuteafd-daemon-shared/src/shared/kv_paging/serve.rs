@@ -33,8 +33,9 @@ use super::manager::{
     KvTierCoordinator, RestoreAdmission, RestoreState, TierFailureReport, VaultedSnapshot,
 };
 use super::marks::{
-    partition_host_budget_with_marks, MarkPayloadHandle, MarkSideVault, MarkVaultStats,
-    OwnedCudaMarkSideVault, RcCudaMarkSideVault, SharedCudaMarkSideVault, MARK_VAULT_ID,
+    desired_mark_slots_for_host_budget, partition_host_budget_with_marks, size_spark_mark_budget,
+    MarkPayloadHandle, MarkSideVault, MarkVaultStats, OwnedCudaMarkSideVault, RcCudaMarkSideVault,
+    SharedCudaMarkSideVault, MARK_VAULT_ID,
 };
 use super::tx::{BackingTicket, ComponentLeg, ConsumerEventId, FramePinSet, StoreLegSpec};
 use super::vault::{
@@ -1363,38 +1364,151 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.ensure_free_halves(cache, family, need_halves, keep)
     }
 
-    /// Vaults one inactive snapshot BEFORE `PrefixCache::capture_media` would silently drop the
+    /// Vaults inactive snapshot(s) BEFORE `PrefixCache::capture_media` would silently drop the
     /// oldest entry due to `retained_bank_entries(kind) >= max_entries` OR due to a full device
     /// `MarkArena` (`mark_arena_free() == 0` on mark-bearing families). No-op returning
     /// `EvictStepResult::Sufficient` when both the bank and device mark arena have room!
+    ///
+    /// Fix for manual review `#52431` `[IMPORTANT] #2`:
+    /// - Re-checks `bank_full || mark_arena_full` after finishing an eviction (so completing an
+    ///   in-flight eviction from the *other* bank still vacates `kind` before returning).
+    /// - When a multi-unit victim (`> max_evict_units_per_step` units) completes units
+    ///   synchronously with no pending async wire I/O (`active_eviction.inflight_tx.is_none()`),
+    ///   continues stepping inside a bounded loop until the victim finishes instead of stopping
+    ///   after 4 units and causing the caller to skip capturing the finishing turn/prompt!
+    /// - When a vault is genuinely asynchronous (`inflight_tx.is_some()`), returns
+    ///   `EvictStepResult::InProgress` immediately without blocking or spinning.
     pub fn ensure_capture_room<F: PrefixFamily<M>>(
         &mut self,
         cache: &mut PrefixCache<E, M>,
         family: &F,
         kind: SnapshotKind,
     ) -> Result<EvictStepResult, KvPagingError> {
-        let bank_full =
-            cache.max_entries() > 0 && cache.retained_bank_entries(kind) >= cache.max_entries();
-        let mark_arena_full = cache.layout().mark_bytes > 0
-            && cache.mark_arena_slots() > 0
-            && cache.mark_arena_free() == 0;
+        let needs_room = |c: &PrefixCache<E, M>| {
+            let bank_full =
+                c.max_entries() > 0 && c.retained_bank_entries(kind) >= c.max_entries();
+            let mark_arena_full = c.layout().mark_bytes > 0
+                && c.mark_arena_slots() > 0
+                && c.mark_arena_free() == 0;
+            (bank_full, mark_arena_full)
+        };
+        let (mut bank_full, mut mark_arena_full) = needs_room(cache);
         if !bank_full && !mark_arena_full {
             return Ok(EvictStepResult::Sufficient);
         }
-        // If an incremental eviction is already in progress for another bank, let it continue
-        // rather than colliding; otherwise strictly target the full `kind` bank (Review #5381 I4),
-        // or any bank when freeing a shared device `MarkArena` slot.
-        let target_bank = bank_full.then_some(kind);
-        let res =
+
+        let max_iters = cache
+            .layout()
+            .pages
+            .max(1)
+            .saturating_mul(4)
+            .saturating_add(16);
+        let mut final_res = EvictStepResult::InProgress;
+        for _ in 0..max_iters {
+            // Strictly target the full `kind` bank when it is full (Review #5381 I4), or any bank
+            // when freeing a shared device `MarkArena` slot. If an incremental eviction is already
+            // in progress for the other bank, `evict_one_inactive_step_in_bank` finishes it first
+            // and this loop re-checks `needs_room(cache)` before returning.
+            let target_bank = bank_full.then_some(kind);
+            let before = self
+                .coordinator
+                .active_eviction()
+                .map(|a| (a.entry_id, a.next_unit_idx));
             match self.evict_one_inactive_step_in_bank(cache, family, target_bank, None)? {
-                SingleEvictProgress::Progressed => EvictStepResult::Sufficient,
-                SingleEvictProgress::InProgress => EvictStepResult::InProgress,
-                SingleEvictProgress::NoVictim => EvictStepResult::NoEvictableVictim,
-                SingleEvictProgress::RolledBack(reason) => EvictStepResult::RolledBack { reason },
-            };
+                SingleEvictProgress::Progressed => {
+                    let (bf, mf) = needs_room(cache);
+                    bank_full = bf;
+                    mark_arena_full = mf;
+                    if !bank_full && !mark_arena_full {
+                        final_res = EvictStepResult::Sufficient;
+                        break;
+                    }
+                }
+                SingleEvictProgress::InProgress => {
+                    // Continue ONLY if this step completed >= 1 unit synchronously and has NO
+                    // async wire transfer pending (`inflight_tx.is_none()`). Never spin on an
+                    // in-flight async ticket!
+                    let sync_progress = self.coordinator.active_eviction().is_some_and(|a| {
+                        a.inflight_tx.is_none()
+                            && match before {
+                                Some((prev_id, prev_idx)) => {
+                                    a.entry_id != prev_id || a.next_unit_idx > prev_idx
+                                }
+                                None => a.next_unit_idx > 0,
+                            }
+                    });
+                    if sync_progress {
+                        continue;
+                    }
+                    final_res = EvictStepResult::InProgress;
+                    break;
+                }
+                SingleEvictProgress::NoVictim => {
+                    final_res = EvictStepResult::NoEvictableVictim;
+                    break;
+                }
+                SingleEvictProgress::RolledBack(reason) => {
+                    final_res = EvictStepResult::RolledBack { reason };
+                    break;
+                }
+            }
+        }
         self.sync_pending_flag(cache);
         self.refresh_accounting(cache);
-        Ok(res)
+        Ok(final_res)
+    }
+
+    /// Proactive background headroom vaulting (`#52431` `[IMPORTANT] #2`): called once per
+    /// scheduler tick ONLY while active/prefilling non-cold requests are in flight.
+    ///
+    /// - Strictly a zero-overhead no-op (`Ok(false)`) whenever the card banks and mark arena still
+    ///   have free capacity, whenever idle (`!active_prompt_capture && !active_turn_capture`,
+    ///   preserving zero copy-out when everything fits on card), or whenever an `ActiveEviction` is
+    ///   already running.
+    /// - When a bank (`Prompt` for active prefill, `Turn` for active decode) or the shared GPU
+    ///   `MarkArena` is already full while an active request is running, starts ONE bounded
+    ///   incremental eviction step (`<= max_evict_units_per_step` units, paced behind active
+    ///   decode/prefill) so async RDMA/Spark evictions overlap compute and free the slot BEFORE the
+    ///   finishing turn or prefill checkpoint captures!
+    pub fn step_capture_headroom<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        active_prompt_capture: bool,
+        active_turn_capture: bool,
+    ) -> Result<bool, KvPagingError> {
+        if (!active_prompt_capture && !active_turn_capture)
+            || self.coordinator.active_eviction().is_some()
+        {
+            return Ok(false);
+        }
+        let max_entries = cache.max_entries();
+        let prompt_bank_full = active_prompt_capture
+            && max_entries > 0
+            && cache.retained_bank_entries(SnapshotKind::Prompt) >= max_entries;
+        let turn_bank_full = active_turn_capture
+            && max_entries > 0
+            && cache.retained_bank_entries(SnapshotKind::Turn) >= max_entries;
+        let mark_arena_full = cache.layout().mark_bytes > 0
+            && cache.mark_arena_slots() > 0
+            && cache.mark_arena_free() == 0;
+        if !prompt_bank_full && !turn_bank_full && !mark_arena_full {
+            return Ok(false);
+        }
+        let target_bank = if turn_bank_full {
+            Some(SnapshotKind::Turn)
+        } else if prompt_bank_full {
+            Some(SnapshotKind::Prompt)
+        } else {
+            None
+        };
+        let progressed = !matches!(
+            self.evict_one_inactive_step_in_bank(cache, family, target_bank, None)?,
+            SingleEvictProgress::NoVictim
+        );
+        self.sync_pending_flag(cache);
+        self.refresh_accounting(cache);
+        Ok(progressed)
     }
 
     fn evict_one_inactive_step_in_bank<F: PrefixFamily<M>>(
@@ -4596,6 +4710,7 @@ where
             };
 
             let cache_max_entries = cache.max_entries();
+            let cache_min_tokens = cache.min_tokens();
             let remote = cache
                 .host_engine_mut()
                 .and_then(HostCopyEngine::as_remote_mut)
@@ -4683,10 +4798,13 @@ where
                 })
                 .collect::<anyhow::Result<_>>()?;
 
-            let producers = build_recorded_producers(cfg.library, mapper.device_ids())?;
-            let (fallback, mark_vault): (
+            let mapper_device_ids = mapper.device_ids().to_vec();
+            let producers = build_recorded_producers(cfg.library, &mapper_device_ids)?;
+            let (fallback, mark_vault, expected_pinned_bytes, max_host_quota_bytes): (
                 Option<Box<dyn ServingVault<HostCopyEngine<'a>, M> + 'a>>,
                 Option<Box<dyn MarkSideVault<HostCopyEngine<'a>, M> + 'a>>,
+                u64,
+                u64,
             ) = if let Some((fb_cuda, fb_quota)) = fallback_ddr5 {
                 for page in boundary_check_pages(layout.pages) {
                     let segs = family.page_segments(page);
@@ -4705,7 +4823,15 @@ where
                             spec.family
                         )
                     })?;
-                    let desired_marks = (cache_max_entries as u64).saturating_mul(2).max(2);
+                    let desired_marks = desired_mark_slots_for_host_budget(
+                        fb_quota,
+                        admission.net_vault_units,
+                        native_unit_rows,
+                        cache_min_tokens,
+                        page_bytes,
+                        layout.mark_bytes,
+                        cache_max_entries,
+                    );
                     let (kv_quota, mark_quota) = partition_host_budget_with_marks(
                         fb_quota,
                         page_bytes,
@@ -4743,6 +4869,10 @@ where
                         )
                     })?;
                     let total_chunks = fb_vault.chunk_count() + mv.chunk_count();
+                    let expected_pinned = fb_vault
+                        .total_pinned_bytes()
+                        .checked_add(mv.total_pinned_bytes())
+                        .ok_or_else(|| anyhow::anyhow!("SparkDdr5 pinned bytes overflow"))?;
                     shared_cuda
                         .borrow_mut()
                         .chunks_reserved(total_chunks)
@@ -4752,7 +4882,7 @@ where
                                 spec.family
                             )
                         })?;
-                    (Some(Box::new(fb_vault)), Some(Box::new(mv)))
+                    (Some(Box::new(fb_vault)), Some(Box::new(mv)), expected_pinned, fb_quota)
                 } else {
                     let fb_vault =
                         OwnedCudaPrefixHostVault::new(fb_cuda, &components, page_bytes, fb_quota)
@@ -4762,7 +4892,8 @@ where
                                     spec.family
                                 )
                             })?;
-                    (Some(Box::new(fb_vault)), None)
+                    let expected_pinned = fb_vault.total_pinned_bytes();
+                    (Some(Box::new(fb_vault)), None, expected_pinned, fb_quota)
                 }
             } else if let Some((mark_cuda, mark_quota)) = spark_mark_host {
                 let mark_segs = family.mark_segments(MarkSlot(0));
@@ -4772,16 +4903,35 @@ where
                         spec.family
                     )
                 })?;
-                let mv = OwnedCudaMarkSideVault::new(mark_cuda, layout.mark_bytes, mark_quota)
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "family '{}' Spark positional mark side-vault init failed: {e}",
-                            spec.family
-                        )
-                    })?;
-                (None, Some(Box::new(mv)))
+                let effective_mark_quota = size_spark_mark_budget(
+                    mark_quota,
+                    admission.net_vault_units,
+                    native_unit_rows,
+                    cache_min_tokens,
+                    layout.mark_bytes,
+                    cache_max_entries,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "family '{}' Spark positional mark budget sizing failed: {e}",
+                        spec.family
+                    )
+                })?;
+                let mv = OwnedCudaMarkSideVault::new(
+                    mark_cuda,
+                    layout.mark_bytes,
+                    effective_mark_quota,
+                )
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "family '{}' Spark positional mark side-vault init failed: {e}",
+                        spec.family
+                    )
+                })?;
+                let expected_pinned = mv.total_pinned_bytes();
+                (None, Some(Box::new(mv)), expected_pinned, effective_mark_quota)
             } else {
-                (None, None)
+                (None, None, 0, 0)
             };
 
             let limits = cfg
@@ -4848,6 +4998,20 @@ where
             if let Some(mv) = mark_vault {
                 runtime = runtime.with_mark_vault(mv);
             }
+            verify_startup_allocation_receipts(
+                &runtime,
+                cache,
+                &mapper_device_ids,
+                expected_pinned_bytes,
+                max_host_quota_bytes,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "KV_TIER={} for family '{}' startup allocation receipt reconciliation failed: {e:#}",
+                    mode.label(),
+                    spec.family
+                )
+            })?;
 
             if !hardware_verified {
                 kv_tier_unqualified_warning(
@@ -4868,6 +5032,7 @@ where
             );
             let cache_mark_arena_slots = cache.mark_arena_slots();
             let cache_max_entries = cache.max_entries();
+            let cache_min_tokens = cache.min_tokens();
             let cuda = cache
                 .host_engine_mut()
                 .and_then(HostCopyEngine::as_cuda_mut)
@@ -4890,6 +5055,7 @@ where
             .map_err(|e| {
                 anyhow::anyhow!("family '{}' KV tier mapper init failed: {e}", spec.family)
             })?;
+            let mapper_device_ids = mapper.device_ids().to_vec();
             let components = mapper.component_specs();
             let page_bytes = mapper.page_bytes();
 
@@ -4904,9 +5070,10 @@ where
                     )
                 })?;
             }
-            let (vault, mark_vault): (
+            let (vault, mark_vault, expected_pinned_bytes): (
                 CudaPrefixHostVault,
                 Option<Box<dyn MarkSideVault<HostCopyEngine<'a>, M> + 'a>>,
+                u64,
             ) = if layout.mark_bytes > 0 {
                 anyhow::ensure!(
                     cache_mark_arena_slots > 0,
@@ -4920,7 +5087,15 @@ where
                         spec.family
                     )
                 })?;
-                let desired_marks = (cache_max_entries as u64).saturating_mul(2).max(2);
+                let desired_marks = desired_mark_slots_for_host_budget(
+                    quota_bytes,
+                    0,
+                    native_unit_rows,
+                    cache_min_tokens,
+                    page_bytes,
+                    layout.mark_bytes,
+                    cache_max_entries,
+                );
                 let (kv_quota, mark_quota) = partition_host_budget_with_marks(
                     quota_bytes,
                     page_bytes,
@@ -4953,6 +5128,10 @@ where
                             );
                         }
                     };
+                let expected_pinned = vault
+                    .total_pinned_bytes()
+                    .checked_add(mv.total_pinned_bytes())
+                    .ok_or_else(|| anyhow::anyhow!("HostDdr5 pinned bytes overflow"))?;
                 if let Err(e) = cuda.chunks_reserved(vault.chunk_count() + mv.chunk_count()) {
                     mv.release_chunks_on(cuda);
                     vault.release_chunks_on(cuda);
@@ -4961,7 +5140,7 @@ where
                         spec.family
                     );
                 }
-                (vault, Some(Box::new(mv)))
+                (vault, Some(Box::new(mv)), expected_pinned)
             } else {
                 let vault = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota_bytes)
                     .map_err(|e| {
@@ -4970,7 +5149,8 @@ where
                             spec.family
                         )
                     })?;
-                (vault, None)
+                let expected_pinned = vault.total_pinned_bytes();
+                (vault, None, expected_pinned)
             };
             cuda.mark_vault_attached()?;
 
@@ -4993,6 +5173,19 @@ where
             if let Some(mv) = mark_vault {
                 runtime = runtime.with_mark_vault(mv);
             }
+            verify_startup_allocation_receipts(
+                &runtime,
+                cache,
+                &mapper_device_ids,
+                expected_pinned_bytes,
+                quota_bytes,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "KV_TIER=host-ddr5 for family '{}' startup allocation receipt reconciliation failed: {e:#}",
+                    spec.family
+                )
+            })?;
 
             if !hardware_verified {
                 kv_tier_unqualified_warning(
@@ -5006,6 +5199,93 @@ where
             Ok(Some(runtime))
         }
     }
+}
+
+/// Verified startup pinned/host allocation receipt census returned by
+/// [`verify_startup_allocation_receipts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvTierStartupReceiptReport {
+    pub pinned_chunk_bytes: u64,
+    pub pinned_chunk_count: usize,
+    pub host_metadata_bytes: u64,
+}
+
+/// Verifies `plan == runtime` for all KV-tier pinned host allocations (KV vault chunks + vaulted
+/// positional-mark chunks) at startup before readiness (`#52431` `[NIT]`, `other_bytes == 0`):
+/// - Collects real physical receipts via [`KvTierRuntime::allocation_receipts`] AND
+///   `PrefixCache::host_engine().allocation_receipts`.
+/// - Ensures zero duplicate receipt IDs and valid non-zero addresses/sizes across all receipts.
+/// - Enforces exact byte equality `pinned_chunk_bytes == expected_pinned_bytes` AND
+///   `pinned_chunk_bytes <= max_host_quota_bytes`, failing closed on any drift or double-count.
+pub fn verify_startup_allocation_receipts<M: Clone + Default>(
+    runtime: &KvTierRuntime<'_, HostCopyEngine<'_>, M>,
+    cache: &PrefixCache<HostCopyEngine<'_>, M>,
+    device_ids: &[i32],
+    expected_pinned_bytes: u64,
+    max_host_quota_bytes: u64,
+) -> anyhow::Result<KvTierStartupReceiptReport> {
+    use crate::shared::memory::receipts::Inventory;
+    use cuteafd_core::memory_layout::Category;
+    use cuteafd_loader_placement::placement::planner::serving::ServingOwners;
+    use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Location};
+
+    anyhow::ensure!(
+        expected_pinned_bytes <= max_host_quota_bytes,
+        "planned KV-tier pinned bytes ({expected_pinned_bytes} B) exceed admitted host budget ({max_host_quota_bytes} B)"
+    );
+    let mut inventory = Inventory::new(
+        CoordinatorDevices::new(device_ids)?,
+        "kv_tier",
+        ServingOwners::LIFETIME,
+        Category::Prefix,
+        "kv_tier",
+    );
+    runtime.allocation_receipts(&mut inventory, "runtime")?;
+    if let Some(engine) = cache.host_engine() {
+        engine.allocation_receipts(&mut inventory, "host_engine")?;
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    let mut pinned_chunk_bytes = 0u64;
+    let mut pinned_chunk_count = 0usize;
+    let mut host_metadata_bytes = 0u64;
+    for receipt in &inventory.receipts {
+        anyhow::ensure!(
+            seen_ids.insert(receipt.allocation.id.as_str()),
+            "duplicate KV-tier startup receipt '{}'",
+            receipt.allocation.id
+        );
+        anyhow::ensure!(
+            receipt.address != 0 && receipt.allocation.bytes > 0,
+            "invalid KV-tier startup receipt '{}' (addr={}, bytes={})",
+            receipt.allocation.id,
+            receipt.address,
+            receipt.allocation.bytes
+        );
+        if receipt.allocation.location == Location::PINNED {
+            pinned_chunk_bytes = pinned_chunk_bytes
+                .checked_add(receipt.allocation.bytes)
+                .ok_or_else(|| anyhow::anyhow!("KV-tier pinned receipt bytes overflow"))?;
+            pinned_chunk_count += 1;
+        } else if receipt.allocation.location == Location::HOST {
+            host_metadata_bytes = host_metadata_bytes
+                .checked_add(receipt.allocation.bytes)
+                .ok_or_else(|| anyhow::anyhow!("KV-tier host receipt bytes overflow"))?;
+        }
+    }
+    anyhow::ensure!(
+        pinned_chunk_bytes == expected_pinned_bytes,
+        "KV-tier startup pinned receipt bytes ({pinned_chunk_bytes} B across {pinned_chunk_count} chunk(s)) != expected planned pinned bytes ({expected_pinned_bytes} B)"
+    );
+    anyhow::ensure!(
+        pinned_chunk_bytes <= max_host_quota_bytes,
+        "KV-tier startup pinned receipt bytes ({pinned_chunk_bytes} B) exceed admitted host budget ({max_host_quota_bytes} B)"
+    );
+    Ok(KvTierStartupReceiptReport {
+        pinned_chunk_bytes,
+        pinned_chunk_count,
+        host_metadata_bytes,
+    })
 }
 
 /// Generic `#1519` Spark `ServingVault` factory taking an owned [`RemoteArenaCopyEngine`] (for

@@ -1517,8 +1517,23 @@ fn open_draft_point(plan: &PointPlan, chunk: usize, end: usize, enabled: bool) -
 // (cold probe, full cache), the live predictor must consume the held token exactly once.
 fn finish_point<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
     p: &mut Prefill<'_, B::Placement, B::Draft>, neural: bool) -> Result<()> {
     for &(_, point) in p.plan.points.iter().filter(|&&(chunk, _)| chunk == p.chunks && !probe::cold(&p.job.probe)) {
+        let capture_blocked = kv_tier.as_deref_mut().is_some_and(|tier| {
+            match tier.ensure_capture_room(cache, family, SnapshotKind::Prompt) {
+                Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => true,
+                Ok(_) => false,
+                Err(err) => {
+                    tracing::warn!(error = %err, point, "kv_tier ensure_capture_room failed before prompt checkpoint capture");
+                    false
+                }
+            }
+        });
+        if capture_blocked {
+            tracing::debug!(point, "snapshot point skipped while kv_tier eviction is in progress");
+            continue;
+        }
         cache.capture_session(p.ticket.session());
         if let Err(error) = cache.capture_media(family, SnapshotKind::Prompt, &p.keys.tokens()[..point],
             p.keys.spans(), &p.placement, After::default()) {
@@ -1534,8 +1549,17 @@ fn finish_point<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     Ok(())
 }
 
+#[cfg(test)]
 fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
     cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>, selector: &mut TokenSelector<'a>,
+    group: &mut [Prefill<'_, B::Placement, B::Draft>], neural: bool) -> Vec<Result<Chunk>> {
+    prefill_group_with_kv_tier(engine, family, cache, None, selector, group, neural)
+}
+
+fn prefill_group_with_kv_tier<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    mut kv_tier: Option<&mut crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, B::Meta>>,
+    selector: &mut TokenSelector<'a>,
     group: &mut [Prefill<'_, B::Placement, B::Draft>], neural: bool) -> Vec<Result<Chunk>> {
     use crate::shared::prefill_packing::{member_outcomes, row_shares};
     let _step_guard = match engine.enter_step_gate() {
@@ -1617,7 +1641,7 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
             if let Some(units) = units.filter(|_| end == p.tokens.len()) {
                 probe::prefill_units(&p.job.probe, units);
             }
-            finish_point(engine, family, cache, p, neural)?;
+            finish_point(engine, family, cache, kv_tier.as_deref_mut(), p, neural)?;
             Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
         }).collect()
 }
@@ -2443,6 +2467,26 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 &mut admissions,
                 sidecar_turn.as_deref(),
             )?;
+            if let Some(tier) = kv_tier.as_mut() {
+                let min_tok = cache.min_tokens().max(1);
+                let active_prompt_capture = prefills.iter().any(|p| {
+                    !probe::cold(&p.job.probe)
+                        && (!p.plan.points.is_empty()
+                            || (p.resume < p.tokens.len() && p.tokens.len() >= min_tok))
+                });
+                let active_turn_capture = active.iter().any(|a| {
+                    !probe::cold(&a.job.probe)
+                        && a.placement.len().saturating_add(1) >= min_tok
+                });
+                if let Err(err) = tier.step_capture_headroom(
+                    cache,
+                    family,
+                    active_prompt_capture,
+                    active_turn_capture,
+                ) {
+                    tracing::warn!(error = %err, "kv_tier proactive capture headroom eviction failed");
+                }
+            }
         }
         followers.retain(|f| {
             let closed = f.ready.job().job.events.is_closed();
@@ -3115,7 +3159,15 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                                 Err(anyhow::anyhow!("client went away"))
                             }).collect();
                         }
-                        return prefill_group(engine, family, cache, selector, group, neural);
+                        return prefill_group_with_kv_tier(
+                            engine,
+                            family,
+                            cache,
+                            kv_tier.as_mut(),
+                            selector,
+                            group,
+                            neural,
+                        );
                     }
                     group.iter_mut().map(|p| {
                 if p.job.events.is_closed() {
@@ -3201,7 +3253,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 p.commit_chunk(end, outcome)?;
                 probe::prefill_step(&p.job.probe, count);
                 p.ticket.prefill(count, p.chunks, p.plan.chunks.len(), timer);
-                finish_point(engine, family, cache, p, neural)?;
+                finish_point(engine, family, cache, kv_tier.as_mut(), p, neural)?;
                 Ok(if p.done == p.tokens.len() { Chunk::Done } else { Chunk::More })
                     }).collect()
                 });
@@ -3263,10 +3315,14 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
                             Ok(_sidecar) => {
                                 let capture_blocked = kv_tier.as_mut().is_some_and(|tier| {
-                                    matches!(
-                                        tier.ensure_capture_room(cache, family, SnapshotKind::Prompt),
-                                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress)
-                                    )
+                                    match tier.ensure_capture_room(cache, family, SnapshotKind::Prompt) {
+                                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => true,
+                                        Ok(_) => false,
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "kv_tier ensure_capture_room failed before prompt capture");
+                                            false
+                                        }
+                                    }
                                 });
                                 if !capture_blocked {
                                     cache.capture_session(session.clone());
@@ -3507,10 +3563,14 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 let spans = request.placement.spans();
                 let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
                 let capture_blocked = kv_tier.as_mut().is_some_and(|tier| {
-                    matches!(
-                        tier.ensure_capture_room(cache, family, SnapshotKind::Turn),
-                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress)
-                    )
+                    match tier.ensure_capture_room(cache, family, SnapshotKind::Turn) {
+                        Ok(crate::shared::kv_paging::EvictStepResult::InProgress) => true,
+                        Ok(_) => false,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "kv_tier ensure_capture_room failed before turn capture");
+                            false
+                        }
+                    }
                 });
                 if capture_blocked {
                     cache.note_unmarked_turn(UnmarkedTurn::CaptureSkipped, request.generated);

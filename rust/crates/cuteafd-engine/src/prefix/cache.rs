@@ -1626,6 +1626,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.config.entries
     }
 
+    /// Configured minimum token frontier eligible for prefix snapshot retention
+    /// (`PrefixConfig::min_tokens`).
+    pub fn min_tokens(&self) -> usize {
+        self.config.min_tokens
+    }
+
     /// Number of currently retained snapshots in the `kind` bank (`Prompt` or `Turn`).
     pub fn retained_bank_entries(&self, kind: SnapshotKind) -> usize {
         self.retained.bank(kind).entries()
