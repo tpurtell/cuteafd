@@ -920,7 +920,14 @@ mod tests {
             ],
             |_| {},
         );
-        assert!(CheckpointView::select(v41_bad.path(), CoreView::Original).is_err());
+        let v41_err = format!(
+            "{:#}",
+            CheckpointView::select(v41_bad.path(), CoreView::Original).unwrap_err()
+        );
+        assert!(
+            v41_err.contains("FITQ requires rot_in=rot_out=128, found rot_in=128 rot_out=1"),
+            "{v41_err}"
+        );
     }
 
     #[test]
