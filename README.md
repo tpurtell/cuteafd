@@ -65,8 +65,9 @@ Decode and agentic-session workloads are unchanged.
   default; full quality results are on the
   [Ergo page](docs/models/ergo.md#what-has-been-measured).
 - **Qwen4-35B-A3B:** The official FP8 checkpoint runs on one or two RTX
-  GPUs, alone or with Sparks. The [FITQ 2.0 K3-cal-v5 example](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
-  targets one RTX with local experts.
+  GPUs, alone or with Sparks. The FITQ 2.0 K3-cal-v5 examples use local experts on
+  [one RTX](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config) or
+  [two RTX GPUs](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-max.config).
 - **FITQ codebook and INT8 prefill:** FITQ is a third EXL3 codebook next to
   MCG and MUL1 (128-wide input rotations only; the wide-rotation
   `GLM-5.3-Flash-FITQp-K4-MC` and `Qwen4-35B-A3B-FITQp-K4-MC` checkpoints
