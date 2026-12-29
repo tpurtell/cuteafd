@@ -21,9 +21,9 @@ kache_max_size = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kache_max_size)
 
 
-# Enable only after review of a reproducible ARM64 release from immutable
-# fork 1dbb7710c26a6f0db569a2cea0febae89539c998. Never trust --version.
-IMMUTABLE_SHA = ""
+# kache 1dbb7710c26a6f0db569a2cea0febae89539c998, aarch64-unknown-linux-gnu,
+# --release --locked with rustc 1.98.1. Stock 1.0.0 has the same version.
+IMMUTABLE_SHA = "7d70fc6746744d925c189a8db588cfea0fa505910f90c0c182bcb6e38ba37ec4"
 NEST = Path("/mnt/sparknest/build-cache/kache")
 ROCE = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
 
@@ -31,7 +31,7 @@ ROCE = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
 def spark_kache_binary(root: Path, requested: str) -> Path | None:
     host = platform.node().split(".")[0]
     remote = os.environ.get("CUTEAFD_KACHE_REMOTE", str(NEST) if host in ROCE else "")
-    if not remote or not IMMUTABLE_SHA:
+    if not remote:
         return None
     binary = root / "tools/aarch64" / IMMUTABLE_SHA / "kache" if requested == "1" else Path(requested)
     try:
