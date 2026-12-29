@@ -71,6 +71,18 @@ def copy_launcher_shared_inputs(source_root, destination_root):
             copy_input(source, target)
 
 
+def fake_lfm3_sizing(pool=131072, slots=8, rows=4096, dflash2=False, ranks=1):
+    """Launcher stub. Fixed owner samples from #1582, varying only the full KV pool."""
+    size = dict(sms=188, pool_tokens=pool, max_sequences=slots, prefill_rows=rows, dflash2=dflash2,
+                blas_handle_bytes=64 << 20 if dflash2 else 0,
+                blas_init_bytes=246 << 20 if dflash2 else 0,
+                weights_bytes=2_336_345_472 if dflash2 else 1_829_707_264,
+                kv_bytes=926_248_960 + (pool - 131072) * 6336,
+                workspace_bytes=344_790_032 if dflash2 else 314_629_904,
+                graphs_bytes=132_120_576 if dflash2 else 127_926_272)
+    return [size.copy() for _ in range(ranks)]
+
+
 def fake_deployment_memory_layout(rtx, ranks, spark_memory_cap=None):
     """Typed device records shared by process-boundary planner stubs.
 
@@ -188,7 +200,8 @@ def stub_cuda_capacity(common, total_bytes):
     source = common.read_text()
     common.unlink()  # Cached inputs may be hardlinked into other captures.
     common.write_text(source + '\nrelease_cuda_total_bytes() { printf "%s\\n" '
-                      + str(int(total_bytes)) + '; }\n')
+                      + str(int(total_bytes)) + '; }\n'
+                      + 'release_cuda_device_values() { shift; local IFS=,; echo "${*//*/188}"; }\n')
 
 
 def stub_cuda_python(bin_dir, total_bytes):
@@ -200,7 +213,7 @@ def stub_cuda_python(bin_dir, total_bytes):
         'args = sys.argv[1:]\n'
         'source = sys.stdin.read() if args and args[0] == "-" else None\n'
         'if source is not None and "cuDeviceTotalMem_v2" in source:\n'
-        f'    print({int(total_bytes)})\n'
+        f'    print(",".join(["188"] * len(args[2:])) if args[1] == "sms" else {int(total_bytes)})\n'
         'else:\n'
         f'    raise SystemExit(subprocess.run([{sys.executable!r}, *args], input=source, text=True).returncode)\n')
     wrapper.chmod(0o755)

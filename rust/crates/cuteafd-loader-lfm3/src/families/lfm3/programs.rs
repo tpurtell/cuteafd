@@ -648,7 +648,7 @@ pub struct Inventory {
 
 /// Offline selection uses the same pointer, scalar, capacity and scratch checks as the device binder.
 pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<Inventory> {
-    inventory_inner(manifest, world, formats, formats.full.bms_layout().is_some())
+    inventory_inner(manifest, world, formats, formats.full.bms_layout().is_some(), None)
 }
 
 /// CPU-only inventory for the private eager BMS candidate. Unlike the
@@ -656,10 +656,16 @@ pub fn inventory(manifest: &Value, world: usize, formats: KvFormats) -> Result<I
 /// as the forward writer and reader. Callers still have to bind and qualify
 /// these programs on each rank before they may execute.
 pub fn inventory_bms_candidate(manifest: &Value, world: usize, formats: KvFormats) -> Result<Inventory> {
-    inventory_inner(manifest, world, formats, true)
+    inventory_inner(manifest, world, formats, true, None)
 }
 
-fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool) -> Result<Inventory> {
+/// A TP1 sidecar with a drafter records and commits the target convolution
+/// history on decode. These two contracts are independent of prefill capacity.
+pub fn sidecar_inventory(manifest: &Value, formats: KvFormats, draft_rows: Option<usize>) -> Result<Inventory> {
+    inventory_inner(manifest, 1, formats, formats.full.bms_layout().is_some(), draft_rows)
+}
+
+fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool, draft_rows: Option<usize>) -> Result<Inventory> {
     use cuteafd_loader_placement::placement::inventory::ProgramEntry;
     use std::collections::BTreeMap;
     validate_package(manifest)?;
@@ -704,6 +710,17 @@ fn inventory_inner(manifest: &Value, world: usize, formats: KvFormats, bms: bool
         }
     } else {
         RankPrograms::resolve(world, formats, rows, bind)?;
+    }
+    if let Some(decode_rows) = draft_rows {
+        ensure!(decode_rows > 0 && decode_rows <= heads, "LFM3 sidecar decode rows exceed native capacity");
+        SpecPrograms::resolve(|contract| {
+            let entry = entries.get(contract.name.as_str())
+                .with_context(|| format!("missing native program {}", contract.name))?;
+            contract.validate(&entry.spec, decode_rows)?;
+            ensure!(contract.scratch(&entry.spec)? == 0, "{}: takes no scratch", contract.name);
+            selected.insert(contract.name, 0);
+            Ok(())
+        })?;
     }
     let scratch_bytes = selected
         .values()
@@ -1053,6 +1070,23 @@ pub mod tests {
     use super::*;
     use cuteafd_core::{GqaKvFormat, KvPrecision};
     use std::collections::HashSet;
+
+    #[test]
+    fn static_sidecar_requires_both_replay_programs_only_for_drafting() -> Result<()> {
+        for name in ["lfm3_tp1_conv_spec", "lfm3_tp1_conv_commit"] {
+            let mut manifest = synthetic_drafter_manifest(64, 4096);
+            let entry = manifest["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap();
+            entry["capacity_rows"] = json!(64);
+            let price = |m: &Value, rows| sidecar_inventory(m, KvFormats::default(), rows);
+            assert!(price(&manifest, Some(64))?.programs.names.iter().any(|n| n == name));
+            manifest["programs"].as_array_mut().unwrap().iter_mut().find(|p| p["name"] == name).unwrap()["capacity_rows"] = json!(32);
+            assert!(price(&manifest, Some(64)).is_err());
+            manifest["programs"].as_array_mut().unwrap().retain(|p| p["name"] != name);
+            assert!(price(&manifest, Some(64)).is_err());
+            price(&manifest, None)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_recording_convolution_and_its_commit_are_named_apart_from_the_rank_programs() -> Result<()> {

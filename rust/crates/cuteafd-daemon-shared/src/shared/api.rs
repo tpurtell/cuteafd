@@ -25,6 +25,9 @@ pub struct SidecarArgs {
     /// Local snapshot path for the opt-in in-process LFM3 sidecar (`SIDECAR_LFM3`).
     #[arg(long = "sidecar-lfm3-snapshot", env = "CUTEAFD_SIDECAR_LFM3_SNAPSHOT")]
     pub lfm3_snapshot: Option<PathBuf>,
+    /// Local DFlash2 snapshot for the static LFM3 sidecar, independent of the primary drafter.
+    #[arg(long = "sidecar-lfm3-draft", requires = "lfm3_snapshot")]
+    pub lfm3_draft: Option<PathBuf>,
     /// Public model ID advertised for the in-process LFM3 sidecar (defaults to
     /// the HF repo ID derived from `--sidecar-lfm3-snapshot`).
     #[arg(long = "sidecar-lfm3-model-id")]
@@ -195,6 +198,7 @@ impl Default for SidecarArgs {
     fn default() -> Self {
         Self {
             lfm3_snapshot: None,
+            lfm3_draft: None,
             lfm3_model_id: None,
             lfm3_device: None,
             lfm3_pool_tokens: 131_072,
@@ -433,6 +437,12 @@ impl SidecarArgs {
     pub fn validate_cpu(&self, primary_is_lfm3: bool) -> anyhow::Result<()> {
         if self.elastic_vmm_enabled() {
             self.elastic_vmm_config().validate()?;
+        }
+        if let Some(draft) = &self.lfm3_draft {
+            anyhow::ensure!(
+                self.lfm3_enabled() && !draft.as_os_str().is_empty() && !self.elastic_vmm_enabled(),
+                "--sidecar-lfm3-draft requires a snapshot, an enabled LFM3 sidecar and ELASTIC_VMM=off"
+            );
         }
         let mut lfm3_tokens: Option<(String, Vec<String>)> = None;
         let mut asr_tokens: Option<(String, Vec<String>)> = None;
@@ -1760,6 +1770,14 @@ mod tests {
         assert!(valid.validate_cpu(true).is_err(), "lfm3 primary cannot attach lfm3 sidecar");
         let aliases = valid.resolved_aliases("LiquidAI/LFM3-1.7B-NVFP4").unwrap();
         assert_eq!(aliases, vec!["lfm3", "claude-haiku-*", "fast"]);
+
+        let mut drafting = SidecarArgs { lfm3_draft: Some("/fixture/draft".into()), ..valid.clone() };
+        drafting.validate_cpu(false).unwrap();
+        drafting.elastic_vmm = "on".into();
+        assert!(drafting.validate_cpu(false).is_err());
+        drafting.elastic_vmm = "off".into();
+        drafting.lfm3_snapshot = None;
+        assert!(drafting.validate_cpu(false).is_err());
 
         let bad_pool = SidecarArgs { lfm3_pool_tokens: 100, ..valid.clone() };
         assert!(bad_pool.validate_cpu(false).is_err());

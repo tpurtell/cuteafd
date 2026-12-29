@@ -71,10 +71,19 @@ release_resolve_bounded() {
 # CUDA and NVML can enumerate cards differently. UUID is the only join key;
 # querying the driver here creates no context or device allocation.
 release_cuda_total_bytes() {
-  python3 - "$1" <<'PYCAPACITY'
+  release_cuda_device_values bytes "$1"
+}
+
+# Print one value per UUID in the requested logical order.
+release_cuda_device_values() {
+  python3 - "$@" <<'PYCAPACITY'
 import ctypes, sys, uuid
 try:
-    wanted = uuid.UUID(sys.argv[1].removeprefix('GPU-')).bytes
+    field = sys.argv[1]
+    wanted = [uuid.UUID(arg.removeprefix('GPU-')).bytes for arg in sys.argv[2:]]
+    if field not in ('bytes', 'sms') or not wanted:
+        raise ValueError('expected bytes or sms and at least one coordinator UUID')
+    values = {}
     cuda = ctypes.CDLL('libcuda.so.1')
     def checked(name, *args):
         function = getattr(cuda, name)
@@ -90,16 +99,25 @@ try:
         checked('cuDeviceGet', ctypes.byref(device), ctypes.c_int(ordinal))
         identity = (ctypes.c_ubyte * 16)()
         checked('cuDeviceGetUuid_v2', ctypes.byref(identity), device)
-        if bytes(identity) != wanted:
+        key = bytes(identity)
+        if key not in wanted:
             continue
-        total = ctypes.c_size_t()
-        checked('cuDeviceTotalMem_v2', ctypes.byref(total), device)
-        if total.value == 0:
-            raise ValueError('CUDA reported zero device capacity')
-        print(total.value)
-        break
-    else:
-        raise ValueError(f'no CUDA device matches UUID {sys.argv[1]}')
+        if field == 'sms':
+            value = ctypes.c_int()
+            # CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT
+            checked('cuDeviceGetAttribute', ctypes.byref(value), ctypes.c_int(16), device)
+        else:
+            value = ctypes.c_size_t()
+            checked('cuDeviceTotalMem_v2', ctypes.byref(value), device)
+        if value.value <= 0:
+            raise ValueError(f'CUDA reported invalid device {field}')
+        values[key] = value.value
+        if len(values) == len(wanted):
+            break
+    for key, arg in zip(wanted, sys.argv[2:]):
+        if key not in values:
+            raise ValueError(f'no CUDA device matches UUID {arg}')
+    print(','.join(str(values[key]) for key in wanted))
 except (OSError, AttributeError, ValueError) as error:
     sys.exit(f'coordinator CUDA capacity: {error}')
 PYCAPACITY
@@ -1287,7 +1305,7 @@ release_known_key() {
     SPECULATOR|SPECULATOR_MODEL_ID|SPECULATOR_MODEL_REVISION|SPECULATOR_DEPTH|DRAFT_LENGTH|SPECULATOR_FP8|SPECULATION_TRACE|TP2_DFLASH) return 0 ;;
     DRAFT_POLICY) return 0 ;;
     CUDA_MODULE_LOADING) return 0 ;; # V4.1 and GLM Flash coordinator CUDA module loading (LAZY or EAGER).
-    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_DRAFT|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_DEVICE|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS|SIDECAR_ASR|SIDECAR_ASR_REVISION|SIDECAR_ASR_POOL_TOKENS|SIDECAR_ASR_MAX_NEW_TOKENS|SIDECAR_ASR_GPU|SIDECAR_ASR_ALIAS|SIDECAR_TTS|SIDECAR_TTS_REVISION|SIDECAR_TTS_GPU|SIDECAR_TTS_DEFAULT_VOICE|SIDECAR_TTS_ALIAS|ELASTIC_VMM|ELASTIC_VMM_SLAB_MIB|SIDECAR_PREFIX_FLOOR|SIDECAR_STAGE_TIMEOUT_MS|ELASTIC_VMM_MIN_DWELL_MS|ELASTIC_VMM_IDLE_EVICT_MS) return 0 ;;
+    MAPPED_SCALE_PRELOAD_GIB|ENGRAM_WARM|ENGRAM_PLACEMENT|ENGRAM_MODEL_ID|ENGRAM_MODEL_REVISION|PREFIX_CACHE_MARK_MIB|PREFIX_DRAFT|PREFIX_POINT_BOUNDARIES|API_KEY_FILE|ENABLE_BENCH|CONSOLE_ASSETS|USAGE|EXPERT_USAGE|GATEWAY|SIDECAR_DEVICE|SIDECAR_LFM3|SIDECAR_LFM3_REVISION|SIDECAR_LFM3_SPECULATOR|SIDECAR_LFM3_POOL_TOKENS|SIDECAR_LFM3_MAX_CONCURRENT|SIDECAR_LFM3_PREFILL_CHUNK|SIDECAR_LFM3_GPU|SIDECAR_LFM3_ALIAS|SIDECAR_ASR|SIDECAR_ASR_REVISION|SIDECAR_ASR_POOL_TOKENS|SIDECAR_ASR_MAX_NEW_TOKENS|SIDECAR_ASR_GPU|SIDECAR_ASR_ALIAS|SIDECAR_TTS|SIDECAR_TTS_REVISION|SIDECAR_TTS_GPU|SIDECAR_TTS_DEFAULT_VOICE|SIDECAR_TTS_ALIAS|ELASTIC_VMM|ELASTIC_VMM_SLAB_MIB|SIDECAR_PREFIX_FLOOR|SIDECAR_STAGE_TIMEOUT_MS|ELASTIC_VMM_MIN_DWELL_MS|ELASTIC_VMM_IDLE_EVICT_MS) return 0 ;;
     GLM5_FLASH_KDA_FP8|GLM5_FLASH_FP8_HEAD|GLM5_FLASH_KDA_SPLIT|GLM5_FLASH_PREFILL_LANES|GLM5_FLASH_PREFILL_LANE_ROWS|GLM5_FLASH_EXL3_WORKER_PATH|GLM5_FLASH_EXL3_ROUTE_DUMP|GLM5_FLASH_EXL3_ROUTE_DUMP_CALLS|GLM5_FLASH_INDEX_CACHE) return 0 ;;
     MIMO_PREFILL_CHUNK_S|MIMO_SNAPSHOT_WAIT) return 0 ;;
     MIMO_WEIGHT_POLICY|MIMO_FP8_HEAD|MIMO_FP8_O_PROJ|QWEN_FP8_DECODE|QWEN_FP8_HEAD|POOL_TOKENS|PREFIX_PARTIAL|MLA_KV_CACHE|GQA_KV_CACHE|SWA_KV_CACHE|DECODE_GRAPHS|DECODE_GRAPH_BUCKETS|EXPERT_INPUT|DECODE_SHARE|L2_PREFETCH|FP8_SCALES|DRAFT_CONTEXT_WINDOW|DRAFT_CONTEXT_SLOTS|DRAFT_SEQUENCES|DRAFT_KV_CACHE|SERVED_MODEL_ID|COORDINATOR_GPUS|COORDINATOR_SPLIT|INSTANCE|WIP_INSTANCE|WIP_ROOT|FP8_PREFILL|SPARK_INTAKE|CONSOLE_TEXT|THERMAL|EXPERT_BACKEND) return 0 ;;
@@ -1610,7 +1628,9 @@ release_validate_sidecar_device_value() {
 # Caps decimal digit counts BEFORE Bash arithmetic so oversized values such as
 # 18446744073709551680 cannot wrap mod 2^64 into an accepted range.
 release_validate_sidecar_lfm3_values() {
-  local rev="$1" pool_tokens="$2" max_concurrent="$3" prefill_chunk="$4" gpu_sel="$5" aliases="$6"
+  local rev="$1" pool_tokens="$2" max_concurrent="$3" prefill_chunk="$4" gpu_sel="$5" aliases="$6" speculator="${7:-auto}"
+  [[ "$speculator" =~ ^(auto|off|dflash2)$ ]] ||
+    release_die "SIDECAR_LFM3_SPECULATOR must be auto, off or dflash2"
   [[ -z "$rev" || "$rev" =~ ^[0-9a-f]{40,64}$ ]] ||
     release_die "SIDECAR_LFM3_REVISION must be empty or a 40..64 lowercase hex revision"
   [[ -z "$pool_tokens" || ( "$pool_tokens" =~ ^[1-9][0-9]{0,17}$ && $((pool_tokens % 64)) -eq 0 ) ]] ||
@@ -1742,6 +1762,7 @@ release_load_config() {
   SIDECAR_DEVICE=
   SIDECAR_LFM3=
   SIDECAR_LFM3_REVISION=
+  SIDECAR_LFM3_SPECULATOR=
   SIDECAR_LFM3_POOL_TOKENS=
   SIDECAR_LFM3_MAX_CONCURRENT=
   SIDECAR_LFM3_PREFILL_CHUNK=
@@ -2066,7 +2087,7 @@ release_load_config() {
   release_validate_sidecar_lfm3_values \
     "$SIDECAR_LFM3_REVISION" "$SIDECAR_LFM3_POOL_TOKENS" \
     "$SIDECAR_LFM3_MAX_CONCURRENT" "$SIDECAR_LFM3_PREFILL_CHUNK" \
-    "$SIDECAR_LFM3_GPU" "$SIDECAR_LFM3_ALIAS"
+    "$SIDECAR_LFM3_GPU" "$SIDECAR_LFM3_ALIAS" "$SIDECAR_LFM3_SPECULATOR"
   release_validate_sidecar_asr_values \
     "$SIDECAR_ASR_REVISION" "$SIDECAR_ASR_POOL_TOKENS" \
     "$SIDECAR_ASR_MAX_NEW_TOKENS" "$SIDECAR_ASR_GPU" "$SIDECAR_ASR_ALIAS"

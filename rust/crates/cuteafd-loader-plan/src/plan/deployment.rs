@@ -96,9 +96,30 @@ pub struct TtsSizing {
     pub spark: TtsSparkSizing,
 }
 
+/// Retained TP1 owners on one candidate coordinator for the static LFM3 sidecar.
+/// The graph reserve includes growth. Load staging retires before primary admission.
+#[derive(Debug, Clone, Serialize)]
+pub struct Lfm3Sizing {
+    pub sms: u32,
+    pub pool_tokens: u64,
+    pub max_sequences: usize,
+    pub prefill_rows: usize,
+    pub dflash2: bool,
+    /// Per-thread vocabulary handle and shared device initialization still
+    /// missing from the primary plan. Both are sampled at runtime.
+    pub blas_handle_bytes: u64,
+    pub blas_init_bytes: u64,
+    pub weights_bytes: u64,
+    pub kv_bytes: u64,
+    pub workspace_bytes: u64,
+    pub graphs_bytes: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DeploymentSpec<'a> {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lfm3_sizing: Option<Vec<Lfm3Sizing>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asr_sizing: Option<AsrSizing>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +186,25 @@ fn routed_spark_layouts(report: &PlanReport, ranks: usize) -> Result<Vec<String>
 }
 
 impl<'a> DeploymentSpec<'a> {
+    /// Price the DFlash2 vocabulary head once per candidate. Its cuBLAS
+    /// handle belongs to the sidecar thread, initialization is device-wide.
+    pub fn with_lfm3_sizing(mut self, mut sizes: Vec<Lfm3Sizing>) -> Self {
+        use cuteafd_loader_placement::placement::planner::serving::BLAS_INITIALIZATION_OWNER;
+        for (rank, size) in sizes.iter_mut().enumerate() {
+            if let Some(device) = self.memory_layout.devices.iter().find(|d|
+                d.kind == cuteafd_core::memory_layout::DeviceKind::Rtx && d.index as usize == rank)
+            {
+                for owner in &device.items {
+                    if owner.group.starts_with(BLAS_INITIALIZATION_OWNER) {
+                        size.blas_init_bytes = size.blas_init_bytes.saturating_sub(owner.bytes);
+                    }
+                }
+            }
+        }
+        self.lfm3_sizing = Some(sizes);
+        self
+    }
+
     /// Price the requested pool before the launcher chooses an RTX or Spark rank.
     pub fn with_asr_pool(mut self, pool_tokens: Option<u32>) -> Result<Self> {
         if let Some(pool_tokens) = pool_tokens {
@@ -359,7 +399,7 @@ impl<'a> DeploymentSpec<'a> {
                 }
             }
         }
-        Ok(Self { version: 1, asr_sizing: None, tts_sizing: None, family, snapshot: &report.snapshot,
+        Ok(Self { version: 1, lfm3_sizing: None, asr_sizing: None, tts_sizing: None, family, snapshot: &report.snapshot,
             rtx_gpus: options.rtx_gpus, spark_ranks: physical, spark_expert_world: ranks,
             replay_records: report.replay_records, spark_roles,
             prefill_unit_rows: report.prefill_unit_rows.unwrap_or(0),
@@ -624,6 +664,37 @@ mod tests {
         let mut too_many = minimal_report("qwen4_moe", 9);
         too_many.engram_placement = hybrid.engram_placement.clone();
         assert!(DeploymentSpec::from_report(&too_many, &DeploymentOptions { rtx_gpus: 1, ..Default::default() }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lfm3_credits_only_primary_blas_initialization_on_the_same_device() -> Result<()> {
+        use cuteafd_core::memory_layout::{Basis, Category, DeviceKind, DeviceLayout, Item};
+        let mut report = minimal_report("deepseek_v41", 0);
+        let options = DeploymentOptions { rtx_gpus: 2, ..Default::default() };
+        let owner = |name: &str, bytes| Item::new(Category::Runtime, name, "", bytes, Basis::Calibrated);
+        let device = DeviceLayout {
+            kind: DeviceKind::Rtx, index: 1, capacity_bytes: 96 << 30, worker_budget_bytes: 0, kv_tokens: 0,
+            items: vec![owner("BLAS device initialization (cuBLAS/cuBLASLt shared)", 2 << 20),
+                        owner("cuBLAS handles: primary", 64 << 20)],
+        };
+        let price = Lfm3Sizing {
+            sms: 188, pool_tokens: 131072, max_sequences: 8, prefill_rows: 4096, dflash2: true,
+            weights_bytes: 2_336_345_472, kv_bytes: 926_248_960, workspace_bytes: 344_790_032,
+            graphs_bytes: 132_120_576, blas_handle_bytes: 64 << 20, blas_init_bytes: 246 << 20,
+        };
+        report.memory_layout.as_mut().unwrap().devices.push(device);
+        let prices = |report: &PlanReport| -> Result<Vec<Lfm3Sizing>> {
+            Ok(DeploymentSpec::from_report(report, &options)?.with_lfm3_sizing(vec![price.clone(); 2]).lfm3_sizing.unwrap())
+        };
+        let sizes = prices(&report)?;
+        assert_eq!(sizes[0].blas_init_bytes, 246 << 20);
+        assert_eq!(sizes[1].blas_init_bytes, 244 << 20);
+        report.memory_layout.as_mut().unwrap().devices[0].items.push(
+            owner("BLAS device initialization (CUDA_MODULE_LOADING=EAGER)", 244 << 20));
+        let sizes = prices(&report)?;
+        assert_eq!(sizes[1].blas_init_bytes, 0);
+        assert_eq!(sizes[1].blas_handle_bytes, 64 << 20);
         Ok(())
     }
 
