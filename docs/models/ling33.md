@@ -148,7 +148,7 @@ without it.
 
 ## The drafter
 
-`inclusionAI/Ling-3.3-flash-dspark` proposes up to 4 tokens for each request, and the model checks them in its next step.
+`inclusionAI/Ling-3.3-flash-dspark` proposes up to 5 tokens for each request, and the model checks them in its next step.
 It is on by default for every layout and checkpoint of this model, and `SPECULATOR=off` turns it off.
 [options.md](../options.md#the-drafter-of-ling-33-flash) says what it keeps, what it costs and what a snapshot holds of it.
 On two RTX with the 2-bit test package, one pass took 2.4 ms for one request and 8.6 ms for 16 at once (one run, 28 December 2026, #1514).
@@ -167,7 +167,25 @@ in tokens per second:
 
 The cards held 37 instead of 41 expert layers on two RTX and 16 instead of 19 on one. The original checkpoint on 2 RTX and 4 Sparks wrote
 one long answer with 49.9 tokens/s instead of 38.1 ([below](#the-original-checkpoint-on-2-rtx-and-4-sparks)).
-**Not measured:** the 2-bit package, one RTX with 4 Sparks, and more than 16 requests at once.
+
+Measured with the published 2-bit package on two RTX without Sparks on 29 December 2026, commit `d05d777358`, 425 W per card, job #41528:
+every option at its default (INT8, prefix cache, image tower on a card, no decode graphs), `CONCURRENCY=40` for the last row, and one start
+with and one without the drafter for 1 and 16 requests and for 40. Answers of up to 300 tokens without thinking, one run each, while the
+machine was busy with other work. All requests together, in tokens per second:
+
+| Requests at once | Without drafter | With drafter |
+| --- | --- | --- |
+| 1: maths / code / chat | 58.7 / 61.1 / 59.5 | 219.8 / 251.5 / 110.3 |
+| 16 | 541.8 | 569.6 |
+| 40 | 764.0 | 675.8 (-12%) |
+
+At 16 requests the two starts wrote almost the same number of tokens (4,539 without and 4,535 with the drafter), but not the same
+answers, so the difference is only a hint. The 40 requests were one batch of short answers, the same with and without the drafter,
+and faster without it. A queue that stays full was not measured; `SPECULATOR=off` is worth a try there. These answers are shorter than those of the table above and to other questions, so the two
+tables don't compare the packages.
+
+**Not measured:** the 2-bit package with Sparks, one RTX with 4 Sparks, the 4-bit package with more than 16 requests at once, more than 40
+with any package, and a queue that stays full.
 
 What it costs with every option at its default, planned at commit `7e2089c301` with the published packages and `VISION=auto`, not measured:
 

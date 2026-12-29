@@ -1182,7 +1182,7 @@ The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dc
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
 right. A launch that names the older revision is refused.
 
-- It proposes up to 4 tokens for each request. The model checks them in its next step and keeps those it would have
+- It proposes up to 5 tokens for each request. The model checks them in its next step and keeps those it would have
   chosen itself, so an answer is the model's own whether a proposal is right or not.
 - It is whole on one card: the only one, or the second of two. It reads the model after layers 56, 64 and 72.
 - Its routed experts run as one grouped program a layer, which reads each expert that a pass uses once, not once for
