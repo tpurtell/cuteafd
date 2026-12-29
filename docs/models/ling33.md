@@ -588,8 +588,9 @@ compared with another run.
 `EXPERT_SWAP_BOUNDARY=static` (with and without `dSpark`) and `EXPERT_SWAP_BOUNDARY=on` (without `dSpark`) were
 qualified on hardware on 30 December 2026 (#1571) with the published 4-bit package (`1c0a68c9df5c`) and drafter
 (`75169994ab63`) on `1 RTX PRO 6000 + 2 Sparks`, `POOL_TOKENS=2,097,152`, `CONCURRENCY=8`, FP8 MLA KV, FP32 KDA
-state, `DECODE_GRAPHS=auto`, SparkNest push, coordinator commit `af3ea9be6eb4` and Spark commit `c5332314765f`
-(#42040 `off`, #42175 `static` / `on` / `static` + `dSpark`, #42242 matched-budget `static` control):
+state, `DECODE_GRAPHS=auto`, SparkNest push, Spark commit `c5332314765f` (one run per arm: #42040 `off` ran on
+coordinator commit `c5332314765f` with a different 2-Spark pair, while #42175 `static` / `on` / `static` + `dSpark`
+and #42242 matched-budget `static` control ran on coordinator commit `af3ea9be6eb4`):
 
 | Arm | Placement on RTX | Decode graphs (start -> end) | `C1` tok/s | `C4` agg tok/s | `C8` agg tok/s | 17.6K prefill tok/s |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -598,13 +599,15 @@ state, `DECODE_GRAPHS=auto`, SparkNest push, coordinator commit `af3ea9be6eb4` a
 | `on` | 10 pinned + 58 partial (3,412 experts, 60.80 GB) | 945 -> 945 | 33.10 | 87.01 | 117.48 | 3,102.6 |
 | `static` + `dSpark` | 10 pinned + 58 partial (1,802 experts, 47.81 GB) | 1,421 -> 1,421 | 68.52 | 114.57 | 135.41 | — |
 
-- Every arm reconciled with `other_bytes=0` on all 3 devices and 0 steady-state graph captures.
-- `on` improved `C4` by `+16.3%` and `C8` by `+19.8%` over `off`, committing 11,257 RDMA expert swaps with
-  0 link/starved/stalled failures, 0 quarantined slots, and 0 step-boundary stalls (`hit_rate=0.3433`, peak `0.3524`).
+- Each arm is a single run; every arm reconciled with `other_bytes=0` on all 3 devices and 0 steady-state graph captures.
+- Within `#42175` (same coordinator commit and Spark pair), `on` improved `C4` by `+21.1%` (`+21%`) and `C8` by
+  `+22.6%` (`+23%`) over `static`; compared across the two jobs (`#42175` `on` vs `#42040` `off`), `C4` was `+16.3%`
+  and `C8` was `+19.8%`. `on` committed 11,257 RDMA expert swaps with 0 link/starved/stalled failures, 0 quarantined
+  slots, and 0 step-boundary stalls (`hit_rate=0.3433`, peak `0.3524`).
 - Both 17.6K-token prompt needles passed in `off`, `static`, and `on`, and default thinking sanity passed in `on`.
 - Strict `spec == decode` bitwise invariance for `static` + `dSpark` passed on a matched-budget `static` control
   (#42242, identical 1,802 cached experts and `47,806,549,776 B` arena): `4/4` (`C1`) and `8/8` (`C8`) byte-identical
-  (`C4` differed only because HTTP arrival split prefill `1+3` vs packed `4`).
+  (`C4` differed, probably because HTTP arrival split prefill `1+3` vs packed `4`).
 - **Still emits `[UNQUALIFIED_WORK]`:** `EXPERT_SWAP_BOUNDARY=on` with `dSpark` (pending `#1520` Step 4 live GPU
   fixed-snapshot `R_t` verify-vs-serial-decode qualification) and all other Spark counts (`sparks != 2`) or topologies.
 

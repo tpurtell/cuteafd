@@ -49,7 +49,6 @@ Run with Python containing CUDA PyTorch, on one GPU.
 import argparse
 import ctypes as C
 from contextlib import nullcontext
-import hashlib
 import json
 from pathlib import Path
 import struct
@@ -2115,14 +2114,6 @@ def partition_profile(args):
                     print(f"{dim},{heads},{kvh},{sequences},{context},2048,{label},{median:.6f},{100*(median/baseline-1):.3f}", flush=True)
 
 
-def file_sha256(path):
-    digest = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def git_commit_sha():
     try:
         return subprocess.check_output(
@@ -2213,11 +2204,13 @@ def main():
     lib = bind(args.library)
     print(torch.cuda.get_device_name(), torch.cuda.get_device_properties(0).multi_processor_count, "SMs")
     provenance = [f"commit={git_commit_sha()}", f"lib={Path(args.library).name}",
-                  f"lib_sha256={file_sha256(args.library)}"]
+                  f"lib_mtime={int(Path(args.library).stat().st_mtime)}"]
     if args.fp8_baseline:
-        provenance.append(f"fp8_baseline_sha256={file_sha256(args.fp8_baseline)}")
+        provenance.append(f"fp8_baseline={Path(args.fp8_baseline).name}")
+        provenance.append(f"fp8_baseline_mtime={int(Path(args.fp8_baseline).stat().st_mtime)}")
     if args.topk_baseline:
-        provenance.append(f"topk_baseline_sha256={file_sha256(args.topk_baseline)}")
+        provenance.append(f"topk_baseline={Path(args.topk_baseline).name}")
+        provenance.append(f"topk_baseline_mtime={int(Path(args.topk_baseline).stat().st_mtime)}")
     print("selftest:", " ".join(provenance), flush=True)
     quick_skipped = []
     if args.quick:
