@@ -10,200 +10,7 @@
     },
     "fabric": true
   },
-  "entries": [
-    {
-      "name": "glmf-mc-mul1-original-view-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "EXPERT_BACKEND": "local",
-        "SPECULATOR": "dflash2",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
-        "MODEL_REVISION": "1bca67feffab2747e0e489e571185bc06336ee26",
-        "CORE_VIEW": "original",
-        "ADDR": "0.0.0.0:8895"
-      }
-    },
-    {
-      "name": "glmf-mc-mul1-k6-compact-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "EXPERT_BACKEND": "local",
-        "SPECULATOR": "dflash2",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
-        "MODEL_REVISION": "1bca67feffab2747e0e489e571185bc06336ee26",
-        "CORE_VIEW": "k6-compact",
-        "ADDR": "0.0.0.0:8896"
-      }
-    },
-    {
-      "name": "glmf-mc-mul1-fp8-compact-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "EXPERT_BACKEND": "local",
-        "SPECULATOR": "dflash2",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
-        "MODEL_REVISION": "1bca67feffab2747e0e489e571185bc06336ee26",
-        "CORE_VIEW": "fp8-compact",
-        "ADDR": "0.0.0.0:8897"
-      }
-    },
-    {
-      "name": "hy4-mc-original-max",
-      "family": "hy4",
-      "config": "examples/configs/hy4-exl3-k4-mc-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3",
-        "REPLACE-ME-spark-4",
-        "REPLACE-ME-spark-5"
-      ],
-      "set": {
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "6",
-        "MODEL_ID": "wrldsuksgo2mars/Hy4-EXL3-K4-MC",
-        "MODEL_REVISION": "67346c4bdee2d8694606b4b4db9a96442e8667b7",
-        "EXPERT_BACKEND": "spark",
-        "CORE_VIEW": "original",
-        "VISION": "off",
-        "AUDIO": "off",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPARK_4_HOST": "REPLACE-ME-spark-4",
-        "SPARK_4_LANE_A": "192.0.2.5",
-        "SPARK_5_HOST": "REPLACE-ME-spark-5",
-        "SPARK_5_LANE_A": "192.0.2.6",
-        "ADDR": "0.0.0.0:8892",
-        "EXPERT_PORT": "33200"
-      }
-    },
-    {
-      "name": "hy4-mc-k6-compact-max",
-      "family": "hy4",
-      "config": "examples/configs/hy4-exl3-k4-mc-k6-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3",
-        "REPLACE-ME-spark-4",
-        "REPLACE-ME-spark-5"
-      ],
-      "set": {
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "6",
-        "MODEL_ID": "wrldsuksgo2mars/Hy4-EXL3-K4-MC",
-        "MODEL_REVISION": "67346c4bdee2d8694606b4b4db9a96442e8667b7",
-        "EXPERT_BACKEND": "spark",
-        "CORE_VIEW": "k6-compact",
-        "VISION": "off",
-        "AUDIO": "off",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPARK_4_HOST": "REPLACE-ME-spark-4",
-        "SPARK_4_LANE_A": "192.0.2.5",
-        "SPARK_5_HOST": "REPLACE-ME-spark-5",
-        "SPARK_5_LANE_A": "192.0.2.6",
-        "ADDR": "0.0.0.0:8893",
-        "EXPERT_PORT": "33400"
-      }
-    },
-    {
-      "name": "hy4-mc-fp8-compact-max",
-      "family": "hy4",
-      "config": "examples/configs/hy4-exl3-k4-mc-fp8-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [
-        "REPLACE-ME-spark-0",
-        "REPLACE-ME-spark-1",
-        "REPLACE-ME-spark-2",
-        "REPLACE-ME-spark-3",
-        "REPLACE-ME-spark-4",
-        "REPLACE-ME-spark-5"
-      ],
-      "set": {
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "6",
-        "MODEL_ID": "wrldsuksgo2mars/Hy4-EXL3-K4-MC",
-        "MODEL_REVISION": "67346c4bdee2d8694606b4b4db9a96442e8667b7",
-        "EXPERT_BACKEND": "spark",
-        "CORE_VIEW": "fp8-compact",
-        "VISION": "off",
-        "AUDIO": "off",
-        "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:REPLACE-ME-v7-rc",
-        "SPARK_0_HOST": "REPLACE-ME-spark-0",
-        "SPARK_0_LANE_A": "192.0.2.1",
-        "SPARK_1_HOST": "REPLACE-ME-spark-1",
-        "SPARK_1_LANE_A": "192.0.2.2",
-        "SPARK_2_HOST": "REPLACE-ME-spark-2",
-        "SPARK_2_LANE_A": "192.0.2.3",
-        "SPARK_3_HOST": "REPLACE-ME-spark-3",
-        "SPARK_3_LANE_A": "192.0.2.4",
-        "SPARK_4_HOST": "REPLACE-ME-spark-4",
-        "SPARK_4_LANE_A": "192.0.2.5",
-        "SPARK_5_HOST": "REPLACE-ME-spark-5",
-        "SPARK_5_LANE_A": "192.0.2.6",
-        "ADDR": "0.0.0.0:8894",
-        "EXPERT_PORT": "33600"
-      }
-    }
-  ],
+  "entries": [],
   "retired": [
     {
       "name": "glm53-mc-fp8-compact-max",
@@ -330,6 +137,48 @@
       "report": "benchmarks/step5/2026-11-19-smoke-step-5-preview-exl3-k4-mc-2rtx-6spark-step5-mc-original-max",
       "release": "v6.0.0",
       "release_note": "retired from the v7 compact comparison set (TJ 2026-11-28)"
+    },
+    {
+      "name": "glmf-mc-mul1-original-view-max",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
+      "report": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-original-view-max",
+      "release": "v7.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): supplemental MC compact-view comparisons retired; GLM-5.3-Flash moves to FITQ2-4bpw-auto."
+    },
+    {
+      "name": "glmf-mc-mul1-k6-compact-max",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
+      "report": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-compact-max",
+      "release": "v7.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): supplemental MC compact-view comparisons retired; GLM-5.3-Flash moves to FITQ2-4bpw-auto."
+    },
+    {
+      "name": "glmf-mc-mul1-fp8-compact-max",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config",
+      "report": "benchmarks/glm5_flash/2026-11-28-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-fp8-compact-max",
+      "release": "v7.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): supplemental MC compact-view comparisons retired; GLM-5.3-Flash moves to FITQ2-4bpw-auto."
+    },
+    {
+      "name": "hy4-mc-original-max",
+      "config": "examples/configs/hy4-exl3-k4-mc-max.config",
+      "report": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-original-max",
+      "release": "v7.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): supplemental MC compact-view comparisons retired; base Hy4-EXL3-K4-MC main cards remain."
+    },
+    {
+      "name": "hy4-mc-k6-compact-max",
+      "config": "examples/configs/hy4-exl3-k4-mc-k6-max.config",
+      "report": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-k6-compact-max",
+      "release": "v7.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): supplemental MC compact-view comparisons retired; base Hy4-EXL3-K4-MC main cards remain."
+    },
+    {
+      "name": "hy4-mc-fp8-compact-max",
+      "config": "examples/configs/hy4-exl3-k4-mc-fp8-max.config",
+      "report": "benchmarks/hy4/2026-11-28-smoke-hy4-exl3-k4-mc-2rtx-6spark-hy4-mc-fp8-compact-max",
+      "release": "v7.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): supplemental MC compact-view comparisons retired; base Hy4-EXL3-K4-MC main cards remain."
     }
   ]
 }

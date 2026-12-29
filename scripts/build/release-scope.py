@@ -197,12 +197,22 @@ HY4_FLASH_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC', 'cc72179113573d751ed3245e3e58d3640694378d'):
         'hy4f:exl3-k45-mul1',
 }
-# Likewise the FITQ 2.0 packages of Hy4.1-flash and GLM-5.4: their family and the slot package of their experts
-# (python/tools/lib/_fitq_aot.py). Revision None: not published yet, the class is the one the encode plans.
+# Offline release inventories may lack the retired Mia 2.9bpw EXL3 snapshot (#1625)
+# or the kept Mia 2x RTX PRO 6000 EXL3 snapshot. Use only the recorded immutable revisions.
+V41_EXL3_OFFLINE_PACKAGES = {
+    ('Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw', 'deadcf390b3057d7d4b359ba26dc42fb9a071635'):
+        ('v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1', 'v41:exl3-k2p53-mul1'),
+    ('Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000', '49a6c3634382ef9d707419d9491aefce83f7256e'):
+        ('v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1', 'v41:exl3-k2p53-mul1'),
+}
+# Likewise the FITQ 2.0 packages of Hy4.1-flash, GLM 5.3 Flash, and GLM-5.4: their family and the slot package of their experts
+# (python/tools/lib/_fitq_aot.py).
 FITQ2_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto', '85c792a3c4798ea453ea621cba9c46cfd12b8af5'):
+        ('glm5_flash', 'glmf:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw', '7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779'):
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
-    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4', None):    # one code, fq4: it runs the package above
+    ('wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4', '8ab5aa979c8e5c3a5dc2fa8e96fd5f84f189be0f'):
         ('hy4_flash', 'hy4f:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p54q3k4p5q3k5q3k5p5q4k6-fitq'),
     ('wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw', '7ca84673ccba6d65e125d8b5fe0998dc9a3d120e'):
         ('glm54', 'glm:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq'),
@@ -285,6 +295,19 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'hy4f={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'hy4_flash', values, scopes
+        v41_exl3 = V41_EXL3_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
+        if v41_exl3 and wip.checkpoint_snapshot(values) is None:
+            require(values.get('FAMILY', 'deepseek_v41') == 'deepseek_v41', 'conflicting pinned V4.1 EXL3 family')
+            coordinator_experts, spark_experts = v41_exl3
+            scopes = wip.family_scopes([], wip.read_config)
+            scopes['CUTEAFD_WIP_V41_AOT'] = 'ON'
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = coordinator_experts
+            count = int(values.get('SPARK_COUNT', '0'))
+            if count:
+                require(2 <= count <= 8, f'DeepSeek V4.1 EXL3 Spark experts need 2..8 Sparks, not {count}')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'v41:exl3={count}'
+                scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = spark_experts
+            return 'deepseek_v41', values, scopes
         pin = values.get('MODEL_ID'), values.get('MODEL_REVISION')
         family, package = FITQ2_OFFLINE_PACKAGES.get(pin, (None, None))
         if pin in LING33_OFFLINE_SLOTS:
@@ -297,7 +320,7 @@ def entry_scopes(repo, entry, environ=None):
             require(values.get('FAMILY', family) == family, f'{values["MODEL_ID"]} is a {family} package')
             scopes = wip.family_scopes([], wip.read_config)
             scopes[f'CUTEAFD_WIP_{wip.PROGRAM_SWITCHES[family]}_AOT'] = 'ON'
-            if family == 'glm54':  # As config_scopes.
+            if family in ('glm54', 'glm5_flash'):  # As config_scopes.
                 scopes['CUTEAFD_WIP_CONTEXT_SPLIT_AOT'] = 'ON'
             if family == 'ling33' and values.get('VISION', 'auto') != 'off':
                 scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
@@ -315,7 +338,7 @@ def entry_scopes(repo, entry, environ=None):
         # inventories. Only this exact checkpoint can supply a missing config.
         if ((values.get('MODEL_ID'), values.get('MODEL_REVISION')) ==
                 ('mistralai/NemoChonk-Nano-95B-A7B-Preview', '734979ee6f2e51b194a223139ce58b00f7a6dde2')
-                and values.get('RTX_GPUS') == '1' and values.get('SPARK_COUNT') == '0'
+                and values.get('RTX_GPUS') in ('1', '2') and values.get('SPARK_COUNT') == '0'
                 and values.get('EXPERT_BACKEND') == 'local' and values.get('VISION') == 'off'):
             require(values.get('FAMILY', 'nemochonk') == 'nemochonk', 'conflicting pinned Nano family')
             snapshot = wip.checkpoint_snapshot(values)

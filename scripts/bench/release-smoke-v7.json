@@ -81,7 +81,11 @@
     {
       "name": "v41-flash-1214-exl3-export-min",
       "family": "deepseek_v41",
-      "config": "examples/configs/v41-flash-1214-exl3-min.config"
+      "config": "examples/configs/v41-flash-1214-exl3-max.config",
+      "set": {
+        "RTX_GPUS": "1",
+        "SPARK_COUNT": "2"
+      }
     },
     {
       "name": "v41-flash-1214-exl3-export-max",

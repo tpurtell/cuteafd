@@ -8,9 +8,10 @@ The official `Qwen/Qwen4-35B-A3B-FP8` release uses a BF16 core and native FP8
 experts (W8A8). It runs on one or two RTX GPUs, alone or with Sparks that hold
 the routed experts. Without Sparks, DFlash2 drafts by default.
 
-The [FITQ 2.0 K3-cal-v5 example](../../examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
-pins `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5` for qualification on
-one RTX with local experts. Use a build with the FITQ 2.0 programs.
+The examples for [one RTX](../../examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
+and [two RTX GPUs](../../examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-max.config)
+pin `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5` for qualification with
+local experts. Use a build with the FITQ 2.0 programs.
 
 MCG K4 and MCG or MUL1 K2/K3 checkpoints need a `./wip.sh` build with the corresponding expert package.
 

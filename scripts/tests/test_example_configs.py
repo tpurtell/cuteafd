@@ -30,19 +30,22 @@ NEW_PUBLICATIONS = {f"{model}-{size}.config" for model in
                      "glm53-flash-exl3-k325-mc",
                      "glm53-exl3-k4-mc", "step5-exl3-k4-mc", "muse-spark-exl3-k4-mc") for size in ("min", "max")}
 QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano", "flash") for size in ("min", "max")),
+                 "nemochonk-nano-mxfp4-2rtx.config",
+                 "glm53-flash-fitq2-4bpw-auto-min.config", "glm53-flash-fitq2-4bpw-auto-max.config",
                  "lfm3-1.7b-nvfp4-min.config", "lfm3-1.7b-nvfp4-max.config",
                  "ernie55-flash-exl3-k4-mc-min.config", "ernie55-flash-exl3-k4-mc-max.config",
                  "ergo-mxfp4-min.config", "ergo-mxfp4-max.config",
                  "ergo-exl3-k4-mc-min.config", "ergo-exl3-k4-mc-max.config",
                  "qwen4-35b-a3b-fp8-min.config", "qwen4-35b-a3b-fp8-max.config",
                  "qwen4-35b-a3b-fp8-1rtx-1spark.config", "qwen4-35b-a3b-fp8-1rtx-6spark.config",
-                 "qwen4-35b-a3b-fitq2-k3-cal-v5-min.config",
+                 "qwen4-35b-a3b-fitq2-k3-cal-v5-min.config", "qwen4-35b-a3b-fitq2-k3-cal-v5-max.config",
                  "inkling2-mxfp8-min.config", "inkling2-mxfp8-max.config",
                  "inkling2-nvfp4-min.config", "inkling2-exl3-min.config", "inkling2-exl3-max.config",
                  "inkling2-mini-1x-rtx.config", "inkling2-mini-bms-qual.config",
                  *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
+                 "hy4.1-flash-fitq2-k4-min.config",
                  *(f"ling33-fitq2-{bits}bpw-{size}.config" for bits in (2, 4) for size in ("min", "max")),
-                 "glm54-fitq2-2bpw-min.config",
+                 "glm54-fitq2-2bpw-min.config", "glm54-fitq2-2bpw-max.config",
                  "glm54-fitq2-3.25bpw-1rtx-4spark.config",
                  "glm54-fitq2-3.25bpw-max.config",
                  "glm54-fitq2-k4-max.config", "glm54-fitq2-k4-1rtx-4spark.config",
@@ -315,11 +318,12 @@ LOCAL_PLAN = {**SPARK_PLAN, "spark_ranks": 0, "encoder": {"kind": {"kind": "off"
 def test_one_starting_config_per_release_card() -> None:
     names = {p.name for p in starting_configs()}
     expected = {f"{model}-{profile}.config" for model in (
-        "v41-flash-1214", "v41-flash-1214-exl3", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
+        "v41-flash-1214", "deepseek-v4-flash-mxfp4", "deepseek-v4-pro-exl3",
         "glm53-flash-fp8",
         "mimo-v26-flash-mxfp4", "mimo-v26-pro-mxfp4") for profile in ("min", "max")}
+    # Mia 2.9bpw 1x RTX retired for v10 (#1625); 2x RTX PRO 6000 max stays.
     # Qwen fits one RTX: the 2x RTX column is n/a, so only min exists.
-    expected |= {"qwen38-exl3-min.config", "qwen38-nvfp4-min.config"}
+    expected |= {"v41-flash-1214-exl3-max.config", "qwen38-exl3-min.config", "qwen38-nvfp4-min.config"}
     assert names == expected
     for path in starting_configs():
         assert STARTING.match(path.name), path.name
@@ -552,6 +556,9 @@ DELETED_CONFIGS = {f"{model}-{size}.config" for model in (
     "hy4-flash-exl3-k4-mc-k8-max.config", "hy4-flash-exl3-k4-mc-k6-max.config",
     "hy4-flash-exl3-k4-mc-fp8-max.config", "hy4-flash-exl3-k4-mc-1rtx-1spark.config",
     "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
+    "v41-flash-1214-exl3-min.config",
+    "glm53-flash-exl3-k4-mc-mul1-k6-min.config",
+    "glm53-flash-exl3-k4-mc-mul1-k6-max.config",
 }
 
 
@@ -638,6 +645,8 @@ V6 = "scripts/bench/release-smoke-v6.json"
 V6_COMPACT = "scripts/bench/release-smoke-v6-mc-compact.json"
 V7 = "scripts/bench/release-smoke-v7.json"
 V7_COMPACT = "scripts/bench/release-smoke-v7-mc-compact.json"
+V10 = "scripts/bench/release-smoke-v10.json"
+V10_SUPPLEMENTAL = "scripts/bench/release-smoke-v10-supplemental.json"
 
 MC_CHECKPOINTS = {
     "wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC",
@@ -653,7 +662,7 @@ def _effective(entry: dict, matrix: dict) -> dict[str, str]:
     return {**keys(ROOT / entry["config"]), **matrix["defaults"]["set"], **entry["set"]}
 
 
-@pytest.mark.parametrize("matrix_path", [V6, V6_COMPACT, V7, V7_COMPACT])
+@pytest.mark.parametrize("matrix_path", [V6, V6_COMPACT, V7, V7_COMPACT, V10, V10_SUPPLEMENTAL])
 def test_versioned_smoke_entries_use_a_matched_image_pair(matrix_path: str) -> None:
     matrix = json.loads((ROOT / matrix_path).read_text())
     tag = matrix["build"]
@@ -801,24 +810,45 @@ V7_RETIREMENTS = {
 HY4_MC = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC"
 HY4_FULL_MC = "wrldsuksgo2mars/Hy4-EXL3-K4-MC"
 GLMF_MUL1 = "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1"
+GLMF_FITQ2_4BPW_AUTO = "wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto"
 V7_MC = MC_CHECKPOINTS | {HY4_FULL_MC, GLMF_MUL1}
-# TJ 2026-11-28: the v7 compact comparison set keeps only these checkpoints
-# (GLM Flash MCG K4 retired #1618; Hy4-flash EXL3 retired #1621).
-V7_COMPARED = {GLMF_MUL1, HY4_FULL_MC}
+# TJ 2026-12-29 (#1625): all supplemental MC compact-view comparisons are retired for v10.
+V7_COMPARED: set[str] = set()
 ERNIE_MC = "wrldsuksgo2mars/ERNIE-5.5-Flash-Preview-EXL3-K4-MC"
 ERGO_MXFP4 = "Amazon-FMR/Ergo"
 ERGO_MC = "wrldsuksgo2mars/Ergo-EXL3-K4-MC"
 LFM3_NVFP4 = "LiquidAI/LFM3-1.7B-NVFP4"
 QWEN4_MOE_FP8 = "Qwen/Qwen4-35B-A3B-FP8"
+QWEN4_MOE_FITQ2_K3_CAL_V5 = "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5"
 GLMF_FITQP = "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"
 V41_FLASH_1214 = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 V41_FLASH_1214_EXL3_MIN = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw"
 V41_FLASH_1214_EXL3_MAX = "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000"
+V41_FITQ2_260 = "Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw"
+V41_FITQ2_325 = "AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw"
+GLM54_FITQ2_325 = "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw"
+GLM54_FITQ2_2 = "wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw"
+GLM54_FITQ2_K4 = "wrldsuksgo2mars/GLM-5.4-FITQ2-K4"
+LING33_FITQ2_4 = "wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw"
+LING33_FITQ2_2 = "wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw"
+HY41_FITQ2_4 = "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw"
+HY41_FITQ2_K4 = "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4"
+NEMOCHONK_FLASH = "mistralai/NemoChonk-Flash-422B-A24B-Preview"
+NEMOCHONK_NANO = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+NEMOCHONK_FLASH_NO_ZEROS = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros"
+NEMOCHONK_FLASH_ALIVE = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive"
+NEMOCHONK_FLASH_275 = "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw"
+MUSE_GLIMMER_K6 = "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6"
 HY4_FLASH_RETIRED = {
     "hy4-flash-exl3-k4-mc-min", "hy4-flash-exl3-k4-mc-max",
     "hy4-flash-exl3-k4-mc-k8-max", "hy4-flash-exl3-k4-mc-k6-max",
     "hy4-flash-exl3-k4-mc-fp8-max", "hy4-flash-exl3-k4-mc-1rtx-1spark",
     "hy4-flash-exl3-k4-mc-1rtx-4spark",
+}
+V10_RETIREMENTS = {
+    "v41-flash-1214-exl3-min",
+    "glmf-mc-mul1-k6-min", "glmf-mc-mul1-k6-max",
+    "ergo-mxfp4-min", "ergo-mxfp4-max",
 }
 V9_RETIREMENTS = {
     *HY4_FLASH_RETIRED,
@@ -836,19 +866,32 @@ V9_RETIRED_CELLS = {
     ("hy4_flash", HY4_MC),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC"),
+    ("glm5_flash", GLMF_MUL1),
     ("deepseek_v41", "wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE"),
     ("glm5_flash", "wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC"),
     ("qwen4_moe", "wrldsuksgo2mars/Qwen4-35B-A3B-FITQp-K4-MC"),
     ("mistral_large4", "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4"),
+    ("ergo", ERGO_MXFP4),
 }
 # Published or scheduled after v7 from their own card runs; the v7 smoke matrices do not schedule them.
 POST_V7 = {
     ("deepseek_v41", V41_FLASH_1214),
-    ("deepseek_v41", V41_FLASH_1214_EXL3_MIN),
     ("deepseek_v41", V41_FLASH_1214_EXL3_MAX),
+    ("deepseek_v41", V41_FITQ2_260),
+    ("deepseek_v41", V41_FITQ2_325),
+    ("glm5_flash", GLMF_FITQ2_4BPW_AUTO),
+    ("glm54", GLM54_FITQ2_325),
+    ("ling33", LING33_FITQ2_4),
+    ("ling33", LING33_FITQ2_2),
+    ("hy4_flash", HY41_FITQ2_4),
+    ("nemochonk", NEMOCHONK_FLASH),
+    ("nemochonk", NEMOCHONK_NANO),
+    ("nemochonk", NEMOCHONK_FLASH_NO_ZEROS),
     ("ernie55_flash", ERNIE_MC), ("lfm3", LFM3_NVFP4),
-    ("ergo", ERGO_MXFP4), ("ergo", ERGO_MC),
+    ("ergo", ERGO_MC),
     ("qwen4_moe", QWEN4_MOE_FP8),
+    ("qwen4_moe", QWEN4_MOE_FITQ2_K3_CAL_V5),
+    ("muse_glimmer", MUSE_GLIMMER_K6),
 }
 
 
@@ -857,9 +900,9 @@ def test_v7_release_cards_match_live_and_retired_inventory():
     v7 = json.loads((ROOT / V7).read_text())
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert published["retired"][:len(v7["retired"])] == v7["retired"]
-    v9_removed = published["retired"][len(v7["retired"]):]
-    assert {entry["name"] for entry in v9_removed} == V9_RETIREMENTS
-    for entry in v9_removed:
+    post_v7_removed = published["retired"][len(v7["retired"]):]
+    assert {entry["name"] for entry in post_v7_removed} == V9_RETIREMENTS | V10_RETIREMENTS
+    for entry in post_v7_removed:
         assert_archived_config(entry)
         report = json.loads((ROOT / entry["report"] / "report.json").read_text())
         assert report["profile"] == "smoke" and report.get("baseline")
@@ -923,8 +966,8 @@ def test_v7_release_cards_match_live_and_retired_inventory():
                        if (row["family"], row["checkpoint"]) not in POST_V7
                        for g in (1, 2) if row[f"{g}rtx"]["status"] != "na"}
     # #1008: Hy4-flash 1x RTX + 1/4 Sparks supplemental layouts retired from the active published matrix;
-    # historical v7/v9 reports and starting configs remain intact.
-    assert published["supplemental"] == []
+    # #1625 replaces supplemental with the 5 locked v10 comparison cards (Hy4.1 K4 1x, GLM-5.4 2/K4 2x, NemoChonk 2x).
+    assert not any(row["checkpoint"] == HY4_MC for row in published["supplemental"])
     for report in (
         "benchmarks/hy4_flash/2026-12-16-smoke-hy4-flash-exl3-k4-mc-1rtx-1spark-hy4-flash-1rtx-1spark",
         "benchmarks/hy4_flash/2026-12-17-smoke-hy4-flash-exl3-k4-mc-1rtx-4spark-hy4-flash-1rtx-4spark",
@@ -976,7 +1019,8 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
     assert {model for _, model in kept} == V7_COMPARED
     assert {model for _, model in bases} == V7_MC
     assert compared == {(*identity, view) for identity in kept for view in compare}
-    # Retired comparisons keep their last card; none is still scheduled.
+    # Retired comparisons keep their last card; none is still scheduled (#1625 retires all MC compact views).
+    assert compact["entries"] == []
     retired_names = set()
     for entry in compact["retired"]:
         assert set(entry) == {"name", "config", "report", "release", "release_note"}
@@ -987,9 +1031,10 @@ def test_v7_comparisons_change_only_view_and_endpoints_from_the_k8_max():
         assert report["profile"] == "smoke" and report.get("baseline")
         assert_retired_release(entry, report)
         settings = {s["name"]: s.get("value") for s in report["server"]["configuration"]["settings"]}
-        assert entry["name"].split("-mc-")[1].removesuffix("-max") == settings["core-view"]
+        stem = entry["name"].split("-mc-")[1].removesuffix("-max").removeprefix("mul1-").removesuffix("-view")
+        assert stem == settings["core-view"], entry["name"]
         assert keys(ROOT / entry["config"])["MODEL_ID"] not in V7_COMPARED
-    assert len(compact["retired"]) == 18
+    assert len(compact["retired"]) == 24
     # TJ 2026-12-13 (#719): the v7 and ERNIE max studies retired from the published matrix;
     # #1008 retired the v9 Ergo max and Qwen4 MoE MUL1 min studies as well.
     assert all((study["family"], study["checkpoint"]) in POST_V7 for study in published["mc_views"])
@@ -1031,16 +1076,17 @@ def test_ergo_gate_cards_match_the_matrix_rows():
         assert entry["config"] == entries["ergo-mc-k6-compact-max"]["config"]
         assert {k: v for k, v in entry["set"].items() if k not in ("ADDR", "EXPERT_PORT", "CORE_VIEW")} == base
     rows = {row["checkpoint"]: row for row in published["cells"] if row["family"] == "ergo"}
-    assert set(rows) == {ERGO_MXFP4, ERGO_MC}
-    cards = {(ERGO_MXFP4, "1rtx"): ("ergo-mxfp4-min", "ergo-mxfp4-min"),
-             (ERGO_MXFP4, "2rtx"): ("ergo-mxfp4-max", "ergo-mxfp4-max"),
-             (ERGO_MC, "1rtx"): ("ergo-mc-k6-compact-min", "ergo-mc-k6-compact-min"),
+    # #1625 (v10): Ergo MXFP4 cards retired to Retired; EXL3-K4-MC carries Ergo's active cards.
+    assert set(rows) == {ERGO_MC}
+    cards = {(ERGO_MC, "1rtx"): ("ergo-mc-k6-compact-min", "ergo-mc-k6-compact-min"),
              (ERGO_MC, "2rtx"): ("ergo-mc-k6-compact-max", "ergo-mc-k6-compact-max")}
     for (checkpoint, column), (gate_name, published_suffix) in cards.items():
         cell = rows[checkpoint][column]
         assert cell["status"] == "current" and cell["report"].endswith(f"-{column}-6spark-{published_suffix}")
         assert (ROOT / cell["report"] / "report.json").is_file()
         assert len(entries[gate_name]["gpus"]) == int(column[0])
+    retired_names = {entry["name"] for entry in published["retired"]}
+    assert {"ergo-mxfp4-min", "ergo-mxfp4-max"} <= retired_names
     # #1008: Ergo max mc_views study retired from the active published matrix; main K6 cards
     # remain current and the archived v9 view reports stay on disk under benchmarks/ergo/.
     assert not [study for study in published["mc_views"] if study["family"] == "ergo"]
@@ -1578,6 +1624,25 @@ def test_retired_hy4_flash_release_scope_derives_offline_without_snapshot(tmp_pa
     assert {"hy4f=1", "hy4f=4", "hy4f:fitq=1", "hy4f:fitq=2", "hy4f:fitq=4"} <= counts
 
 
+def test_retired_mia_v41_exl3_release_scope_derives_offline_without_snapshot(tmp_path: Path) -> None:
+    """#1625: retiring Mia 2.9bpw config keeps V4.1 EXL3 release-scope derivation working offline without snapshots."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("v41_exl3_release_scope", ROOT / "scripts/build/release-scope.py")
+    rs = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(rs)
+    env, entries = rs.derive(
+        ROOT,
+        ROOT / "scripts/bench/release-smoke-v7.json",
+        scope="v41-flash-1214-exl3-export-min,v41-flash-1214-exl3-export-max",
+        environ={"HF_HOME": str(tmp_path), "HF_HUB_OFFLINE": "1", "CUTEAFD_NAMESPACE_ROOT": str(tmp_path / "ns")},
+    )
+    assert [e["name"] for e in entries] == ["v41-flash-1214-exl3-export-min", "v41-flash-1214-exl3-export-max"]
+    experts = set(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"].split(";"))
+    assert {"v41:exl3-k2p53-mul1", "v41_dspark:exl3-k34-mul1"} <= experts
+    assert set(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"].split(";")) == {"v41:exl3=2"}
+
+
 @pytest.mark.parametrize("profile,rtx,sparks", [("min", "1", "2"), ("max", "2", "0")])
 def test_ernie_configs_keep_measured_graph_auto_fit_defaults(profile, rtx, sparks):
     name = f"ernie55-flash-exl3-k4-mc-{profile}.config"
@@ -1696,10 +1761,11 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
     # The FITQp-K3 cards left with their checkpoint (TJ 2026-12-18).
     matrix = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     rows = [row for row in matrix["cells"] if row["family"] == "qwen4_moe"]
-    assert [row["checkpoint"] for row in rows] == [QWEN4_MOE_FP8]
+    assert [row["checkpoint"] for row in rows] == [QWEN4_MOE_FP8, QWEN4_MOE_FITQ2_K3_CAL_V5]
     for column, suffix in (("1rtx", "1rtx-qwen4-35b-a3b-fp8-min"), ("2rtx", "2rtx-qwen4-35b-a3b-fp8-max")):
         assert rows[0][column]["status"] == "current"
         assert rows[0][column]["report"].startswith("benchmarks/qwen4_moe/") and rows[0][column]["report"].endswith(suffix)
+    assert rows[1]["1rtx"]["status"] == rows[1]["2rtx"]["status"] == "pending"
     assert not [study for study in matrix["mc_views"] if study["family"] == "qwen4_moe"]
     assert "rtx_vs_spark" not in matrix
     readme = (EXAMPLES / "README.md").read_text()
@@ -1735,21 +1801,29 @@ def test_qwen4_moe_v9_matrix_rows_and_fp8_configs() -> None:
                 assert values[f"SPARK_{rank}_LANE_A"] == f"192.0.2.{rank + 1}"
 
 
-@pytest.mark.parametrize("size,rtx", [("min", "1"), ("max", "2"), ("1rtx-1spark", "1")])
-def test_hy41_flash_fitq2_configs_pin_the_published_package(size, rtx) -> None:
-    """#1237: the package is published; release-scope.py knows the same revision."""
-    name = f"hy4.1-flash-fitq2-4bpw-{size}.config"
+@pytest.mark.parametrize("variant,size,rtx,model_id,revision", [
+    ("4bpw", "min", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
+    ("4bpw", "max", "2", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
+    ("4bpw", "1rtx-1spark", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
+    ("k4", "min", "1", "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4", "8ab5aa979c8e5c3a5dc2fa8e96fd5f84f189be0f"),
+])
+def test_hy41_flash_fitq2_configs_pin_the_published_package(variant, size, rtx, model_id, revision) -> None:
+    """#1237 / #1625: the packages are published; release-scope.py knows the same revisions."""
+    name = f"hy4.1-flash-fitq2-{variant}-{size}.config"
     text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
-    revision = "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"
     assert (values["MODEL_ID"], values["MODEL_REVISION"], values["RTX_GPUS"], values["SPARK_COUNT"]) == (
-        "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw", revision, rtx, "1" if size == "1rtx-1spark" else "0")
+        model_id, revision, rtx, "1" if size == "1rtx-1spark" else "0")
     assert values["EXPERT_BACKEND"] == ("spark" if size == "1rtx-1spark" else "local")
     assert f"('{values['MODEL_ID']}', '{revision}')" in (ROOT / "scripts/build/release-scope.py").read_text()
     # It carries its own Engram tables.
     assert not {"FAMILY", "ENGRAM_MODEL_ID", "ENGRAM_PLACEMENT", "EXL3_DECODE"} & values.keys()
-    tested = {"min": "Tested with this layout, text only", "max": "This layout is not tested yet",
-              "1rtx-1spark": "This layout is not tested yet"}
-    assert tested[size] in " ".join(text.replace("#", " ").split())
+    tested = {
+        ("4bpw", "min"): "Tested with this layout, text only",
+        ("4bpw", "max"): "This layout is not tested yet",
+        ("4bpw", "1rtx-1spark"): "This layout is not tested yet",
+        ("k4", "min"): "This layout is not tested yet",
+    }
+    assert tested[(variant, size)] in " ".join(text.replace("#", " ").split())
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
     guide = (ROOT / "docs/models/hy4_flash.md").read_text()
     assert f"examples/configs/{name}" in guide and revision in guide
@@ -1757,7 +1831,7 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(size, rtx) -> None:
 
 
 def test_glm54_configs_pin_the_published_packages() -> None:
-    """#1210: the pins here and in release-scope.py are the same."""
+    """#1210 / #1625: the pins here and in release-scope.py are the same."""
     published = {
         "2bpw": "7ca84673ccba6d65e125d8b5fe0998dc9a3d120e",
         "3.25bpw": "7b071cf34c70d23d9783f1adf40b6d1cd6ce5970",
@@ -1765,6 +1839,7 @@ def test_glm54_configs_pin_the_published_packages() -> None:
     release_scope = (ROOT / "scripts/build/release-scope.py").read_text()
     layouts = {
         "2bpw-min": ("1", "0", 2),
+        "2bpw-max": ("2", "0,1", 4),
         "3.25bpw-1rtx-4spark": ("1", "0", 4),
         "3.25bpw-max": ("2", "0,1", 4),
         "k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
@@ -1795,13 +1870,14 @@ def test_glm54_configs_pin_the_published_packages() -> None:
         assert not [token for token in PRIVATE if token in text], name
 
 
-def test_qwen4_moe_cal_v5_qualification() -> None:
-    name = "qwen4-35b-a3b-fitq2-k3-cal-v5-min.config"
+@pytest.mark.parametrize("profile,count,devices", [("min", "1", "0"), ("max", "2", "0,1")])
+def test_qwen4_moe_cal_v5_qualification(profile, count, devices) -> None:
+    name = f"qwen4-35b-a3b-fitq2-k3-cal-v5-{profile}.config"
     assert name in QUALIFICATION
     assert keys(EXAMPLES / name) == {
         "MODEL_ID": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5",
         "MODEL_REVISION": "20df8664d80b3b835c69abedce838dc501358ecf",
-        "RTX_GPUS": "1", "COORDINATOR_GPUS": "0", "SPARK_COUNT": "0",
+        "RTX_GPUS": count, "COORDINATOR_GPUS": devices, "SPARK_COUNT": "0",
     }
     assert not list(EXAMPLES.glob("qwen4-35b-a3b-*mul1*.config"))
     assert f"({name})" in (EXAMPLES / "README.md").read_text()
@@ -2004,10 +2080,10 @@ def test_glmf_mc_retired_checkpoint_configs_removed_and_history_preserved() -> N
     assert not any(entry["set"].get("MODEL_ID") == old_model for entry in release["entries"])
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
     assert not any(row["checkpoint"] == old_model for row in published["cells"])
-    # TJ 2026-12-13 (#719): GLM Flash MCG K4 and K3.25 MC cards retire for v9; MUL1 carries the family
-    # (wide-rotation FITQp-K4 retired 2026-12-20, #1033; MCG K4 checkpoint/configs retired 2026-12-29, #1618).
+    # TJ 2026-12-29 (#1625): GLM-5.3-Flash moves to FITQ2-4bpw-auto; MUL1 cards move to Retired.
     assert not any(row["checkpoint"] == retired_model for row in published["cells"])
-    assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_MUL1}
+    assert {row["checkpoint"] for row in published["cells"] if row["family"] == "glm5_flash"} == {GLMF_FITQ2_4BPW_AUTO}
+    assert {"glmf-mc-mul1-k6-min", "glmf-mc-mul1-k6-max"} <= {entry["name"] for entry in published["retired"]}
     for size in ("min", "max"):
         retired = next(entry for entry in published["retired"] if entry["name"] == f"glmf-mc-k8-compact-{size}")
         assert_archived_config(retired)
@@ -2113,32 +2189,110 @@ def test_kimi_k31_mc_cards_keep_original_primary_and_k6_supplementary() -> None:
     assert kimi_retired["release"] == "v8.0.0" and (ROOT / kimi_retired["config"]).is_file()
 
 
-def test_v9_matrix_inventory_and_secondary_comparisons() -> None:
+def test_v10_release_cards_and_supplemental_roster() -> None:
+    """#1625: locked v10 release-smoke roster, retirements, and supplemental comparisons."""
     published = json.loads((ROOT / "benchmarks/current-matrix.json").read_text())
-    assert len(published["cells"]) == 21
+    v10 = json.loads((ROOT / V10).read_text())
+    v10_supp = json.loads((ROOT / V10_SUPPLEMENTAL).read_text())
+    v7_compact = json.loads((ROOT / V7_COMPACT).read_text())
+
+    # 30 rows, 52 active main cards; 5 supplemental comparison cards; zero MC compact views.
+    assert len(published["cells"]) == 30
     active_main = sum(
         row[col]["status"] != "na"
         for row in published["cells"] for col in ("1rtx", "2rtx")
     )
-    # 21 rows, 34 active main cards after retiring Kimi K3.1 EXLR8 (#1351), Hy4-flash EXL3 (#1347), and Mistral Large 4 (#1370).
-    # - official kindlingai Kimi K1.5 is 2x RTX only (86.4 GiB BF16+K2 core exceeds 1x RTX);
-    # - Mia DS4.1 EXL3 v3-2.9bpw is 1x RTX simulated 32 GiB min only; 2xRTX-PRO-6000 is 2x RTX max only.
-    assert active_main == 34
-    assert not any(row["family"] == "mistral_large4" for row in published["cells"])
+    assert active_main == 52
+    assert len(v10["entries"]) == 52
+    assert len(v10_supp["entries"]) == 5
+    assert published["mc_views"] == []
+    assert v7_compact["entries"] == []
+    assert "rtx_vs_spark" not in published
+
+    # Retired checkpoints must not appear in active main cells or v10 smoke matrices.
+    retired_models = {
+        V41_FLASH_1214_EXL3_MIN,
+        GLMF_MUL1,
+        "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC",
+        ERGO_MXFP4,
+        HY4_MC,
+        "wrldsuksgo2mars/Mistral-Large-4-EXL3-K4",
+    }
+    for row in published["cells"] + published["supplemental"]:
+        assert row["checkpoint"] not in retired_models, row["checkpoint"]
+        assert "exlr8" not in row["checkpoint"].lower(), row["checkpoint"]
+        assert row["family"] != "mistral_large4"
+    assert not (EXAMPLES / "v41-flash-1214-exl3-min.config").exists()
+    assert v10["retired"] == published["retired"]
+
+    # DeepSeek V4.1: official + Mia 2x RTX only + FITQ2 2.60bpw + FITQ2 3.25bpw.
     assert [row["checkpoint"] for row in published["cells"] if row["family"] == "deepseek_v41"] == [
-        V41_FLASH_1214, V41_FLASH_1214_EXL3_MIN, V41_FLASH_1214_EXL3_MAX,
+        V41_FLASH_1214, V41_FLASH_1214_EXL3_MAX, V41_FITQ2_260, V41_FITQ2_325,
     ]
-    mia_min, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MIN]
-    assert mia_min["1rtx"]["status"] == "current" and mia_min["1rtx"]["report"].endswith("-v41-flash-1214-exl3-min")
-    assert mia_min["2rtx"]["status"] == "na"
     mia_max, = [row for row in published["cells"] if row["checkpoint"] == V41_FLASH_1214_EXL3_MAX]
     assert mia_max["1rtx"]["status"] == "na"
     assert mia_max["2rtx"]["status"] == "current" and mia_max["2rtx"]["report"].endswith("-v41-flash-1214-exl3-max")
-    assert [row["checkpoint"] for row in published["cells"] if row["family"] == "kimi_k3"] == [
-        "wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC"]
-    assert published["mc_views"] == []
-    assert "rtx_vs_spark" not in published
-    assert published["supplemental"] == []
+
+    # Ling-3.3 2bpw is 2x RTX only and MUST use examples/configs/ling33-fitq2-2bpw-min.config (0 Sparks, #53480).
+    ling2_entry = next(e for e in v10["entries"] if e["name"] == "ling33-fitq2-2bpw-max")
+    assert ling2_entry["config"] == "examples/configs/ling33-fitq2-2bpw-min.config"
+    assert ling2_entry["gpus"] == [0, 1] and ling2_entry["sparks"] == []
+    assert ling2_entry["set"]["RTX_GPUS"] == "2" and ling2_entry["set"]["SPARK_COUNT"] == "0"
+    ling2_row, = [row for row in published["cells"] if row["checkpoint"] == LING33_FITQ2_2]
+    assert ling2_row["1rtx"]["status"] == "na" and ling2_row["2rtx"]["status"] == "pending"
+
+    # Exact TJ #53406 supplemental comparisons:
+    # - Hy4.1-flash K4 vs 4bpw: 1x RTX ONLY (NO 2x RTX supplemental)
+    # - GLM-5.4 2bpw & K4 vs 3.25bpw: 2x RTX max ONLY
+    # - NemoChonk-Flash 3.4bpw-empirically-alive & 2.75bpw vs 3.4bpw-no-zeros: 2x RTX ONLY
+    supp_spec = [
+        (r["family"], r["checkpoint"], r["compare_to"], r["spark_ranks"], "1rtx" if "1rtx" in r else "2rtx")
+        for r in published["supplemental"]
+    ]
+    assert supp_spec == [
+        ("hy4_flash", HY41_FITQ2_K4, HY41_FITQ2_4, 0, "1rtx"),
+        ("glm54", GLM54_FITQ2_2, GLM54_FITQ2_325, 4, "2rtx"),
+        ("glm54", GLM54_FITQ2_K4, GLM54_FITQ2_325, 4, "2rtx"),
+        ("nemochonk", NEMOCHONK_FLASH_ALIVE, NEMOCHONK_FLASH_NO_ZEROS, 0, "2rtx"),
+        ("nemochonk", NEMOCHONK_FLASH_275, NEMOCHONK_FLASH_NO_ZEROS, 0, "2rtx"),
+    ]
+    supp_smoke = [
+        (e["family"], e["set"]["MODEL_ID"], len(e["gpus"]), len(e["sparks"]))
+        for e in v10_supp["entries"]
+    ]
+    assert supp_smoke == [
+        ("hy4_flash", HY41_FITQ2_K4, 1, 0),
+        ("glm54", GLM54_FITQ2_2, 2, 4),
+        ("glm54", GLM54_FITQ2_K4, 2, 4),
+        ("nemochonk", NEMOCHONK_FLASH_ALIVE, 2, 0),
+        ("nemochonk", NEMOCHONK_FLASH_275, 2, 0),
+    ]
+
+    # Unique names, ports, valid 40-hex revisions, zero private tokens across v10 main + supplemental.
+    names, addrs, expert_ports = set(), set(), set()
+    for matrix in (v10, v10_supp):
+        for entry in matrix["entries"]:
+            assert entry["name"] not in names, entry["name"]
+            names.add(entry["name"])
+            assert (ROOT / entry["config"]).is_file(), entry["config"]
+            values = _effective(entry, matrix)
+            assert re.fullmatch(r"[a-f0-9]{40}", values["MODEL_REVISION"]), entry["name"]
+            assert len(entry["gpus"]) == int(values["RTX_GPUS"]), entry["name"]
+            assert values["COORDINATOR_GPUS"] == ",".join(map(str, entry["gpus"])), entry["name"]
+            assert len(entry["sparks"]) == int(values["SPARK_COUNT"]), entry["name"]
+            for rank, host in enumerate(entry["sparks"]):
+                assert host == values[f"SPARK_{rank}_HOST"] == f"REPLACE-ME-spark-{rank}", entry["name"]
+                assert values[f"SPARK_{rank}_LANE_A"] == f"192.0.2.{rank + 1}", entry["name"]
+            assert values["ADDR"] not in addrs, entry["name"]
+            addrs.add(values["ADDR"])
+            if entry["sparks"]:
+                assert values["EXPERT_PORT"] not in expert_ports, entry["name"]
+                expert_ports.add(values["EXPERT_PORT"])
+            assert values["MODEL_ID"] not in retired_models, entry["name"]
+            assert "exlr8" not in values["MODEL_ID"].lower(), entry["name"]
+    for rel in (V10, V10_SUPPLEMENTAL, V7_COMPACT, "benchmarks/current-matrix.json"):
+        raw = (ROOT / rel).read_text().lower()
+        assert not [tok for tok in PRIVATE if tok in raw], rel
 
 
 def test_launcher_capture_cache_keys_include_complete_config(launcher_capture):

@@ -15,26 +15,38 @@
     },
     {
       "family": "deepseek_v41",
-      "checkpoint": "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-v3-2-9bpw-1rtx-2spark-v41-flash-1214-exl3-min"
-      },
-      "2rtx": {
-        "status": "na",
-        "reason": "1x RTX 32 GiB min card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 for 2x RTX)"
-      }
-    },
-    {
-      "family": "deepseek_v41",
       "checkpoint": "Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000",
       "1rtx": {
         "status": "na",
-        "reason": "2x RTX PRO 6000 max card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw for 1x RTX)"
+        "reason": "2x RTX PRO 6000 max card only (Mia 2.9bpw 1x RTX retired for v10)"
       },
       "2rtx": {
         "status": "current",
         "report": "benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-2xrtx-pro-6000-2rtx-v41-flash-1214-exl3-max"
+      }
+    },
+    {
+      "family": "deepseek_v41",
+      "checkpoint": "Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1535/#1563/#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1535/#1563/#1625)"
+      }
+    },
+    {
+      "family": "deepseek_v41",
+      "checkpoint": "AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1535/#1563/#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1535/#1563/#1625)"
       }
     },
     {
@@ -75,14 +87,98 @@
     },
     {
       "family": "glm5_flash",
-      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1",
+      "checkpoint": "wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto",
       "1rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k6-min"
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
       },
       "2rtx": {
-        "status": "current",
-        "report": "benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max"
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
+      "family": "glm54",
+      "checkpoint": "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
+      "family": "ling33",
+      "checkpoint": "wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
+      "family": "ling33",
+      "checkpoint": "wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw",
+      "1rtx": {
+        "status": "na",
+        "reason": "2x RTX only (0 Sparks, local experts)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
+      "family": "hy4_flash",
+      "checkpoint": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
+      "family": "nemochonk",
+      "checkpoint": "mistralai/NemoChonk-Flash-422B-A24B-Preview",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
+      "family": "nemochonk",
+      "checkpoint": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
+      "family": "nemochonk",
+      "checkpoint": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1612/#1614/#1629/#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1612/#1614/#1629/#1625)"
       }
     },
     {
@@ -134,6 +230,18 @@
       }
     },
     {
+      "family": "qwen4_moe",
+      "checkpoint": "wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      }
+    },
+    {
       "family": "muse_spark",
       "checkpoint": "wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC",
       "1rtx": {
@@ -143,6 +251,18 @@
       "2rtx": {
         "status": "current",
         "report": "benchmarks/muse_spark/2026-12-16-smoke-muse-spark-open-exl3-k4-mc-2rtx-6spark-muse-mc-k6-compact-max"
+      }
+    },
+    {
+      "family": "muse_glimmer",
+      "checkpoint": "wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6",
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
+      },
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 release card pending (#1625)"
       }
     },
     {
@@ -227,18 +347,6 @@
       "2rtx": {
         "status": "na",
         "reason": "TP1 only (1x RTX, 0 Sparks)"
-      }
-    },
-    {
-      "family": "ergo",
-      "checkpoint": "Amazon-FMR/Ergo",
-      "1rtx": {
-        "status": "current",
-        "report": "benchmarks/ergo/2026-12-16-smoke-ergo-1rtx-6spark-ergo-mxfp4-min"
-      },
-      "2rtx": {
-        "status": "current",
-        "report": "benchmarks/ergo/2026-12-16-smoke-ergo-2rtx-6spark-ergo-mxfp4-max"
       }
     },
     {
@@ -801,7 +909,93 @@
       "report": "benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max",
       "release": "v9.0.0",
       "release_note": "Retired 2026-12-26 (#1370): Mistral Large 4 checkpoints leave local storage (#1343). Engine support remains; starting configs deleted and v9 cards retained as history."
+    },
+    {
+      "name": "v41-flash-1214-exl3-min",
+      "config": "examples/configs/v41-flash-1214-exl3-min.config",
+      "report": "benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-v3-2-9bpw-1rtx-2spark-v41-flash-1214-exl3-min",
+      "release": "v9.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): Mia 2.9bpw 2-Spark min card retires (Mia 2x RTX PRO 6000 max card stays alongside FITQ 2.0 2.60bpw/3.25bpw). Starting config deleted; v9 card retained as history."
+    },
+    {
+      "name": "glmf-mc-mul1-k6-min",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-k6-min.config",
+      "report": "benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k6-min",
+      "release": "v9.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): replaced by wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto. Serving support remains."
+    },
+    {
+      "name": "glmf-mc-mul1-k6-max",
+      "config": "examples/configs/glm53-flash-exl3-k4-mc-mul1-k6-max.config",
+      "report": "benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max",
+      "release": "v9.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): replaced by wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto. Serving support remains."
+    },
+    {
+      "name": "ergo-mxfp4-min",
+      "config": "examples/configs/ergo-mxfp4-min.config",
+      "report": "benchmarks/ergo/2026-12-16-smoke-ergo-1rtx-6spark-ergo-mxfp4-min",
+      "release": "v9.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): wrldsuksgo2mars/Ergo-EXL3-K4-MC carries Ergo's v10 cards. Serving support remains."
+    },
+    {
+      "name": "ergo-mxfp4-max",
+      "config": "examples/configs/ergo-mxfp4-max.config",
+      "report": "benchmarks/ergo/2026-12-16-smoke-ergo-2rtx-6spark-ergo-mxfp4-max",
+      "release": "v9.0.0",
+      "release_note": "Retired from the v10 card set (#1625, TJ): wrldsuksgo2mars/Ergo-EXL3-K4-MC carries Ergo's v10 cards. Serving support remains."
     }
   ],
-  "supplemental": []
+  "supplemental": [
+    {
+      "family": "hy4_flash",
+      "checkpoint": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4",
+      "compare_to": "wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw",
+      "spark_ranks": 0,
+      "1rtx": {
+        "status": "pending",
+        "reason": "v10 1x RTX comparison pending (#1625)"
+      }
+    },
+    {
+      "family": "glm54",
+      "checkpoint": "wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw",
+      "compare_to": "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw",
+      "spark_ranks": 4,
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 2x RTX max comparison pending (#1625)"
+      }
+    },
+    {
+      "family": "glm54",
+      "checkpoint": "wrldsuksgo2mars/GLM-5.4-FITQ2-K4",
+      "compare_to": "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw",
+      "spark_ranks": 4,
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 2x RTX max comparison pending (#1625)"
+      }
+    },
+    {
+      "family": "nemochonk",
+      "checkpoint": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive",
+      "compare_to": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
+      "spark_ranks": 0,
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 2x RTX comparison pending (#1612/#1614/#1629/#1625)"
+      }
+    },
+    {
+      "family": "nemochonk",
+      "checkpoint": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw",
+      "compare_to": "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros",
+      "spark_ranks": 0,
+      "2rtx": {
+        "status": "pending",
+        "reason": "v10 2x RTX comparison pending (#1625)"
+      }
+    }
+  ]
 }

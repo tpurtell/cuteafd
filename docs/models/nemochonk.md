@@ -2,13 +2,14 @@
 
 ## Nano
 
-The [min](../../examples/configs/nemochonk-nano-mxfp4-min.config) and
-[max](../../examples/configs/nemochonk-nano-mxfp4-max.config) recipes pin
+The [min](../../examples/configs/nemochonk-nano-mxfp4-min.config),
+[max](../../examples/configs/nemochonk-nano-mxfp4-max.config), and
+[2 RTX](../../examples/configs/nemochonk-nano-mxfp4-2rtx.config) recipes pin
 `mistralai/NemoChonk-Nano-95B-A7B-Preview` to
-`734979ee6f2e51b194a223139ce58b00f7a6dde2`. Both use one 96 GB RTX PRO
-6000 Blackwell and local MXFP4 experts. Min requests 16 sequences and 64
-decode rows. Max exercises the capacity limit of 64 sequences and 128
-decode rows. These are qualification targets. Release cards are pending.
+`734979ee6f2e51b194a223139ce58b00f7a6dde2`. Min and max use one 96 GB RTX PRO
+6000 Blackwell and local MXFP4 experts (16 sequences / 64 decode rows and 64
+sequences / 128 decode rows respectively); `2rtx` runs two RTX cards with local
+experts for the v10 2× RTX release card. Release cards are pending.
 
 Use the original consolidated snapshot with `params.json`,
 `consolidated.safetensors.index.json`, the indexed shards and `tekken.json`.
@@ -26,6 +27,14 @@ recipes pin `mistralai/NemoChonk-Flash-422B-A24B-Preview` to
 and RoCE addresses for a manual launch. Check that both WIP roles carry
 `fp8-nemochonk_flash` and that the coordinator includes the matching Flash
 SM120 programs. Live qualification and release cards are pending.
+
+For the v10 FITQ 2.0 Flash cards (`wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros`
+main and the `3.4bpw-empirically-alive` and `2.75bpw` 2× RTX comparisons), note
+that both `3.4bpw` packages use `fq4p5`, `fq5`, and `fq5p5` in the dense core.
+Complete release builds derived via `scripts/build/release-scope.py` already
+export all `FITQ_DENSE_CODES` (including `fq4p5;fq5;fq5p5`) when `NEMOCHONK_AOT=ON`;
+targeted WIP builds require `CUTEAFD_WIP_FITQ_DENSE_CODES="fq4p5;fq5;fq5p5"`
+(or `CUTEAFD_FITQ_DENSE_CODES="fq4p5;fq5;fq5p5"`).
 
 ## Shared settings
 

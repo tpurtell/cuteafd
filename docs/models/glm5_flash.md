@@ -59,8 +59,8 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
 - NVIDIA ModelOpt NVFP4 (`nvidia/GLM-5.3-Flash-NVFP4`) — routed experts and
   dense MLPs both run natively in NVFP4.
 
-**Starting configs** (current primary-only recipes, natural minimum and maximum; replace the
-placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
+**Starting configs** (natural minimum and maximum; replace the
+placeholder Spark hosts and addresses): v10 FITQ 2.0 4bpw-auto (`wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto`, rev `85c792a3c4798ea453ea621cba9c46cfd12b8af5`, replacing EXL3-K4-MC-MUL1 in v10 release cards, `#1625`) [min, 1 RTX + 1 Spark](../../examples/configs/glm53-flash-fitq2-4bpw-auto-min.config) · [max, 2 RTX](../../examples/configs/glm53-flash-fitq2-4bpw-auto-max.config); Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC MUL1 (v9 cards retired for v10; serving support remains) [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
 
 ## Core views
 

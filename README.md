@@ -65,8 +65,9 @@ Decode and agentic-session workloads are unchanged.
   default; full quality results are on the
   [Ergo page](docs/models/ergo.md#what-has-been-measured).
 - **Qwen4-35B-A3B:** The official FP8 checkpoint runs on one or two RTX
-  GPUs, alone or with Sparks. The [FITQ 2.0 K3-cal-v5 example](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
-  targets one RTX with local experts.
+  GPUs, alone or with Sparks. The FITQ 2.0 K3-cal-v5 examples use local experts on
+  [one RTX](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config) or
+  [two RTX GPUs](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-max.config).
 - **FITQ codebook and INT8 prefill:** FITQ is a third EXL3 codebook next to
   MCG and MUL1 (128-wide input rotations only; the wide-rotation
   `GLM-5.3-Flash-FITQp-K4-MC` and `Qwen4-35B-A3B-FITQp-K4-MC` checkpoints
@@ -145,14 +146,19 @@ concurrency point is that limit.
 <td width="27%" valign="top"><a href="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-2rtx-6spark-v41-flash-1214-max/card.svg"><img src="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-2rtx-6spark-v41-flash-1214-max/card.svg" alt="deepseek-ai/DeepSeek-V4.1-Flash-1214 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/deepseek_v41.md"><b>DeepSeek V4.1</b></a><br><sub>Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw</sub><br><sub>exl3-k2p5+exl3-k3</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-v3-2-9bpw-1rtx-2spark-v41-flash-1214-exl3-min/card.svg"><img src="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-v3-2-9bpw-1rtx-2spark-v41-flash-1214-exl3-min/card.svg" alt="Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw on 1× RTX PRO 6000 @ gpu-powerd 425 W + 2× DGX Spark · 31.799999999813735 GiB budget"></a><br><sub>1× RTX (31.799999999813735 GiB budget) + 2× Spark</sub></td>
-<td width="27%" valign="top">n/a<br><sub>1x RTX 32 GiB min card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 for 2x RTX)</sub></td>
+<td width="19%" valign="top"><a href="docs/models/deepseek_v41.md"><b>DeepSeek V4.1</b></a><br><sub>Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000</sub><br><sub>exl3-k2p5</sub></td>
+<td width="27%" valign="top">n/a<br><sub>2x RTX PRO 6000 max card only (Mia 2.9bpw 1x RTX retired for v10)</sub></td>
+<td width="27%" valign="top"><a href="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-2xrtx-pro-6000-2rtx-v41-flash-1214-exl3-max/card.svg"><img src="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-2xrtx-pro-6000-2rtx-v41-flash-1214-exl3-max/card.svg" alt="Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (320–525)"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/deepseek_v41.md"><b>DeepSeek V4.1</b></a><br><sub>Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000</sub><br><sub>exl3-k2p5</sub></td>
-<td width="27%" valign="top">n/a<br><sub>2x RTX PRO 6000 max card (use Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw for 1x RTX)</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-2xrtx-pro-6000-2rtx-v41-flash-1214-exl3-max/card.svg"><img src="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-2xrtx-pro-6000-2rtx-v41-flash-1214-exl3-max/card.svg" alt="Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-2xRTX-PRO-6000 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W (320–525)"></a><br><sub>2× RTX</sub></td>
+<td width="19%" valign="top"><a href="docs/models/deepseek_v41.md"><b>DeepSeek V4.1</b></a><br><sub>Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1535/#1563/#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1535/#1563/#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/deepseek_v41.md"><b>DeepSeek V4.1</b></a><br><sub>AdrienBrault/DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1535/#1563/#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1535/#1563/#1625)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/deepseek_v4.md"><b>DeepSeek V4</b></a><br><sub>wrldsuksgo2mars/DeepSeek-V4-Pro-0813-EXL3-K2-calibrated-v1</sub><br><sub>exl3-k2</sub></td>
@@ -170,9 +176,44 @@ concurrency point is that limit.
 <td width="27%" valign="top"><a href="benchmarks/glm5/2026-12-16-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k6-compact-max/card.svg"><img src="benchmarks/glm5/2026-12-16-smoke-glm-5-3-exl3-k4-mc-2rtx-6spark-glm53-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1</sub><br><sub>exl3-k4</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k6-min/card.svg"><img src="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k6-min/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 on 1× RTX PRO 6000 @ gpu-powerd 420 W (320–425) + 2× DGX Spark"></a><br><sub>1× RTX + 2× Spark</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max/card.svg"><img src="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max/card.svg" alt="wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
+<td width="19%" valign="top"><a href="docs/models/glm5_flash.md"><b>GLM 5.3 Flash</b></a><br><sub>wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/ling33.md"><b>Ling-3.3-flash</b></a><br><sub>wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/ling33.md"><b>Ling-3.3-flash</b></a><br><sub>wrldsuksgo2mars/Ling-3.3-flash-FITQ2-2bpw</sub><br><sub></sub></td>
+<td width="27%" valign="top">n/a<br><sub>2x RTX only (0 Sparks, local experts)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/hy4_flash.md"><b>Hy4-flash</b></a><br><sub>wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>mistralai/NemoChonk-Flash-422B-A24B-Preview</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>mistralai/NemoChonk-Nano-95B-A7B-Preview</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1612/#1614/#1629/#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1612/#1614/#1629/#1625)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/mimo_v2.md"><b>MiMo V2</b></a><br><sub>XiaomiMiMo/MiMo-V2.6-Flash-MOPD</sub><br><sub>mxfp4-g32</sub></td>
@@ -195,9 +236,19 @@ concurrency point is that limit.
 <td width="27%" valign="top"><a href="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg"><img src="benchmarks/qwen4_moe/2026-12-16-smoke-qwen4-35b-a3b-fp8-2rtx-qwen4-35b-a3b-fp8-max/card.svg" alt="Qwen/Qwen4-35B-A3B-FP8 on 2× RTX PRO 6000 @ gpu-powerd 425/425 W"></a><br><sub>2× RTX</sub></td>
 </tr>
 <tr>
+<td width="19%" valign="top"><a href="docs/models/qwen4_moe.md"><b>Qwen4 MoE</b></a><br><sub>wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+</tr>
+<tr>
 <td width="19%" valign="top"><a href="docs/models/muse_spark.md"><b>Muse Spark</b></a><br><sub>wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/muse_spark/2026-12-16-smoke-muse-spark-open-exl3-k4-mc-1rtx-4spark-muse-spark-exl3-k4-mc-min/card.svg"><img src="benchmarks/muse_spark/2026-12-16-smoke-muse-spark-open-exl3-k4-mc-1rtx-4spark-muse-spark-exl3-k4-mc-min/card.svg" alt="wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600) + 4× DGX Spark"></a><br><sub>1× RTX + 4× Spark</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/muse_spark/2026-12-16-smoke-muse-spark-open-exl3-k4-mc-2rtx-6spark-muse-mc-k6-compact-max/card.svg"><img src="benchmarks/muse_spark/2026-12-16-smoke-muse-spark-open-exl3-k4-mc-2rtx-6spark-muse-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
+</tr>
+<tr>
+<td width="19%" valign="top"><a href="docs/models/muse_glimmer.md"><b>Muse-Glimmer</b></a><br><sub>wrldsuksgo2mars/Muse-Glimmer-1.5-30B-FITQ2-K6</sub><br><sub></sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
+<td width="27%" valign="top">pending<br><sub>v10 release card pending (#1625)</sub></td>
 </tr>
 <tr>
 <td width="19%" valign="top"><a href="docs/models/step5.md"><b>Step-5</b></a><br><sub>wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC</sub><br><sub>exl3-k4+exl3-k6</sub></td>
@@ -235,15 +286,21 @@ concurrency point is that limit.
 <td width="27%" valign="top">n/a<br><sub>TP1 only (1x RTX, 0 Sparks)</sub></td>
 </tr>
 <tr>
-<td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>Amazon-FMR/Ergo</sub><br><sub>mxfp4-g32</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-16-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg"><img src="benchmarks/ergo/2026-12-16-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg" alt="Amazon-FMR/Ergo on 1× RTX PRO 6000 @ gpu-powerd 440 W (425–600) + 6× DGX Spark"></a><br><sub>1× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0929 over 0.05; confident top-1 95.27% under 96%)</sub></td>
-<td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-16-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg"><img src="benchmarks/ergo/2026-12-16-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg" alt="Amazon-FMR/Ergo on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0866 over 0.05; confident top-1 95.64% under 96%)</sub></td>
-</tr>
-<tr>
 <td width="19%" valign="top"><a href="docs/models/ergo.md"><b>Ergo</b></a><br><sub>wrldsuksgo2mars/Ergo-EXL3-K4-MC</sub><br><sub>exl3-k4</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k6-compact-min/card.svg"><img src="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-1rtx-6spark-ergo-mc-k6-compact-min/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 1× RTX PRO 6000 @ gpu-powerd 435 W (425–600) + 6× DGX Spark"></a><br><sub>1× RTX + 6× Spark</sub><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0506 over 0.05)</sub></td>
 <td width="27%" valign="top"><a href="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg"><img src="benchmarks/ergo/2026-12-16-smoke-ergo-exl3-k4-mc-2rtx-6spark-ergo-mc-k6-compact-max/card.svg" alt="wrldsuksgo2mars/Ergo-EXL3-K4-MC on 2× RTX PRO 6000 @ gpu-powerd 425/425 W + 6× DGX Spark"></a><br><sub>2× RTX + 6× Spark</sub></td>
 </tr>
+</table>
+
+### Supplemental comparisons
+
+<table>
+<tr><th>Model · quant</th><th>Layout</th><th>Card</th></tr>
+<tr><td><a href="docs/models/hy4_flash.md"><b>Hy4-flash</b></a><br><sub>wrldsuksgo2mars/Hy4.1-flash-FITQ2-K4</sub><br><sub>vs wrldsuksgo2mars/Hy4.1-flash-FITQ2-4bpw</sub></td><td>1× RTX</td><td width="27%" valign="top">pending<br><sub>v10 1x RTX comparison pending (#1625)</sub></td></tr>
+<tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX max comparison pending (#1625)</sub></td></tr>
+<tr><td><a href="docs/models/glm54.md"><b>GLM-5.4</b></a><br><sub>wrldsuksgo2mars/GLM-5.4-FITQ2-K4</sub><br><sub>vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw</sub></td><td>2× RTX + 4× Sparks</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX max comparison pending (#1625)</sub></td></tr>
+<tr><td><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive</sub><br><sub>vs wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub></td><td>2× RTX</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX comparison pending (#1612/#1614/#1629/#1625)</sub></td></tr>
+<tr><td><a href="docs/models/nemochonk.md"><b>NemoChonk</b></a><br><sub>wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-2.75bpw</sub><br><sub>vs wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros</sub></td><td>2× RTX</td><td width="27%" valign="top">pending<br><sub>v10 2x RTX comparison pending (#1625)</sub></td></tr>
 </table>
 
 Each card is one launch of the basic profile: tok/s for C1 decode and concurrent decode with thinking off (each stream its own prompt; earlier cards sent one code prompt to every stream, which shares experts and drafts and reads higher), cold exactly-8,192-token prefill, logit fidelity against the family golden reference, prefix-cache restore exactness and lossless speculation. Older releases, other profiles and every report: [benchmarks](benchmarks/README.md).
@@ -332,6 +389,11 @@ Last Release-smoke cards for retired configurations; no new measurements. Versio
 <tr><td>wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC</td><td><a href="examples/configs/hy4-flash-exl3-k4-mc-fp8-max.config">hy4-flash-exl3-k4-mc-fp8-max</a><br><sub>2× RTX</sub></td><td title="build v7.0.0-rc3; commit cecf00ebf0ac650240bf3f20211171f512849cb9; Retired 2026-12-26 (#1347). See Hy4.1-flash for new deployments.">v7.0.0</td><td><a href="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-fp8-compact-max/card.svg"><img width="360" src="benchmarks/hy4_flash/2026-11-28-smoke-hy4-flash-exl3-k4-mc-2rtx-hy4-flash-mc-fp8-compact-max/card.svg" alt="hy4-flash-exl3-k4-mc-fp8-max"></a></td></tr>
 <tr><td>wrldsuksgo2mars/Mistral-Large-4-EXL3-K4</td><td><a href="examples/configs/mistral-large4-exl3-k4-min.config">ml4-exl3-min</a><br><sub>1× RTX + 5× Spark</sub></td><td title="build v9.0.0-rc1; commit 3e7e1b9ec158a97fde1c08b2df60bc522811b1f1; Retired 2026-12-26 (#1370): Mistral Large 4 checkpoints leave local storage (#1343). Engine support remains; starting configs deleted and v9 cards retained as history.">v9.0.0</td><td><a href="benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min/card.svg"><img width="360" src="benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-1rtx-5spark-ml4-exl3-min/card.svg" alt="ml4-exl3-min"></a></td></tr>
 <tr><td>wrldsuksgo2mars/Mistral-Large-4-EXL3-K4</td><td><a href="examples/configs/mistral-large4-exl3-k4-max.config">ml4-exl3-max</a><br><sub>2× RTX + 6× Spark</sub></td><td title="build v9.0.0-rc1; commit 3e7e1b9ec158a97fde1c08b2df60bc522811b1f1; Retired 2026-12-26 (#1370): Mistral Large 4 checkpoints leave local storage (#1343). Engine support remains; starting configs deleted and v9 cards retained as history.">v9.0.0</td><td><a href="benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max/card.svg"><img width="360" src="benchmarks/mistral_large4/2026-12-16-smoke-mistral-large-4-exl3-k4-2rtx-6spark-ml4-exl3-max/card.svg" alt="ml4-exl3-max"></a></td></tr>
+<tr><td>Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw</td><td><a href="examples/configs/v41-flash-1214-exl3-min.config">v41-flash-1214-exl3-min</a><br><sub>1× RTX (31.799999999813735 GiB budget) + 2× Spark</sub></td><td title="build v9.0.0-rc2; commit 4244b62a170191457ad0b1a445f890de8662faa2; Retired from the v10 card set (#1625, TJ): Mia 2.9bpw 2-Spark min card retires (Mia 2x RTX PRO 6000 max card stays alongside FITQ 2.0 2.60bpw/3.25bpw). Starting config deleted; v9 card retained as history.">v9.0.0</td><td><a href="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-v3-2-9bpw-1rtx-2spark-v41-flash-1214-exl3-min/card.svg"><img width="360" src="benchmarks/deepseek_v41/2026-12-17-smoke-deepseek-v4-1-flash-1214-exl3-v3-2-9bpw-1rtx-2spark-v41-flash-1214-exl3-min/card.svg" alt="v41-flash-1214-exl3-min"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1</td><td><a href="examples/configs/glm53-flash-exl3-k4-mc-mul1-k6-min.config">glmf-mc-mul1-k6-min</a><br><sub>1× RTX + 2× Spark</sub></td><td title="build v9.0.0-rc1; commit 3e7e1b9ec158a97fde1c08b2df60bc522811b1f1; Retired from the v10 card set (#1625, TJ): replaced by wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto. Serving support remains.">v9.0.0</td><td><a href="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k6-min/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-1rtx-2spark-glmf-mc-mul1-k6-min/card.svg" alt="glmf-mc-mul1-k6-min"></a></td></tr>
+<tr><td>wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1</td><td><a href="examples/configs/glm53-flash-exl3-k4-mc-mul1-k6-max.config">glmf-mc-mul1-k6-max</a><br><sub>2× RTX</sub></td><td title="build v9.0.0-rc1; commit 3e7e1b9ec158a97fde1c08b2df60bc522811b1f1; Retired from the v10 card set (#1625, TJ): replaced by wrldsuksgo2mars/GLM-5.3-Flash-FITQ2-4bpw-auto. Serving support remains.">v9.0.0</td><td><a href="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max/card.svg"><img width="360" src="benchmarks/glm5_flash/2026-12-16-smoke-glm-5-3-flash-exl3-k4-mc-mul1-2rtx-glmf-mc-mul1-k6-max/card.svg" alt="glmf-mc-mul1-k6-max"></a></td></tr>
+<tr><td>Amazon-FMR/Ergo</td><td><a href="examples/configs/ergo-mxfp4-min.config">ergo-mxfp4-min</a><br><sub>1× RTX + 6× Spark</sub></td><td title="build v9.0.0-rc1; commit 3e7e1b9ec158a97fde1c08b2df60bc522811b1f1; Retired from the v10 card set (#1625, TJ): wrldsuksgo2mars/Ergo-EXL3-K4-MC carries Ergo&#39;s v10 cards. Serving support remains.">v9.0.0</td><td><a href="benchmarks/ergo/2026-12-16-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg"><img width="360" src="benchmarks/ergo/2026-12-16-smoke-ergo-1rtx-6spark-ergo-mxfp4-min/card.svg" alt="ergo-mxfp4-min"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0929 over 0.05; confident top-1 95.27% under 96%)</sub></td></tr>
+<tr><td>Amazon-FMR/Ergo</td><td><a href="examples/configs/ergo-mxfp4-max.config">ergo-mxfp4-max</a><br><sub>2× RTX + 6× Spark</sub></td><td title="build v9.0.0-rc1; commit 3e7e1b9ec158a97fde1c08b2df60bc522811b1f1; Retired from the v10 card set (#1625, TJ): wrldsuksgo2mars/Ergo-EXL3-K4-MC carries Ergo&#39;s v10 cards. Serving support remains.">v9.0.0</td><td><a href="benchmarks/ergo/2026-12-16-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg"><img width="360" src="benchmarks/ergo/2026-12-16-smoke-ergo-2rtx-6spark-ergo-mxfp4-max/card.svg" alt="ergo-mxfp4-max"></a><br><sub>⚠ <b>FAILED</b> failed: Logit fidelity (KL 0.0866 over 0.05; confident top-1 95.64% under 96%)</sub></td></tr>
 </table>
 
 <!-- results:end -->

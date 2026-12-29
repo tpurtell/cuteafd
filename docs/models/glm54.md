@@ -114,6 +114,7 @@ The [3.25bpw package](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-3.25b
 | Package | Layout | Config |
 | --- | --- | --- |
 | GLM-5.4-FITQ2-2bpw | 1 RTX + 2 Sparks | [min](../../examples/configs/glm54-fitq2-2bpw-min.config) |
+| GLM-5.4-FITQ2-2bpw | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-2bpw-max.config) |
 | GLM-5.4-FITQ2-3.25bpw | 1 RTX + 4 Sparks | [1rtx-4spark](../../examples/configs/glm54-fitq2-3.25bpw-1rtx-4spark.config) |
 | GLM-5.4-FITQ2-3.25bpw | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-3.25bpw-max.config) |
 | `GLM-5.4-FITQ2-K4`, experts at 4 bits | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-k4-max.config) |

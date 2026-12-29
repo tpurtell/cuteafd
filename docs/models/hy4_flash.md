@@ -178,9 +178,10 @@ config=examples/configs/hy4.1-flash-fitq2-4bpw-min.config
 
 | Layout | Starting config |
 |---|---|
-| 1 RTX PRO 6000, no Sparks | [Min](../../examples/configs/hy4.1-flash-fitq2-4bpw-min.config) |
-| 2 RTX PRO 6000, no Sparks | [Max](../../examples/configs/hy4.1-flash-fitq2-4bpw-max.config) |
-| 1 RTX PRO 6000 + 1 Spark | [One Spark](../../examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config) |
+| 1 RTX PRO 6000, no Sparks (4bpw) | [Min](../../examples/configs/hy4.1-flash-fitq2-4bpw-min.config) |
+| 2 RTX PRO 6000, no Sparks (4bpw) | [Max](../../examples/configs/hy4.1-flash-fitq2-4bpw-max.config) |
+| 1 RTX PRO 6000 + 1 Spark (4bpw) | [One Spark](../../examples/configs/hy4.1-flash-fitq2-4bpw-1rtx-1spark.config) |
+| 1 RTX PRO 6000, no Sparks (`FITQ2-K4`, rev `8ab5aa979c8e5c3a5dc2fa8e96fd5f84f189be0f`, v10 1× RTX comparison) | [K4 Min](../../examples/configs/hy4.1-flash-fitq2-k4-min.config) |
 
 ## Vision
 
