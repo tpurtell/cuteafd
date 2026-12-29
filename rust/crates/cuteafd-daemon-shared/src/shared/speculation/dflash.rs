@@ -53,6 +53,9 @@ mod allocation;
 pub mod context_split;
 #[path = "dflash_dflash2.rs"]
 mod dflash2;
+#[path = "dflash_graph.rs"]
+mod graph;
+pub use graph::{DraftGraphs, DraftKey, DraftProfile};
 #[path = "dflash_ling33.rs"]
 mod ling33;
 #[path = "dflash_ml4.rs"]
@@ -492,6 +495,7 @@ pub enum DraftContext<'a> {
 }
 
 pub struct GqaContext<'a> {
+    graph_profile: Option<DraftProfile>,
     kv: Dev<'a>,
     slots: Dev<'a>,
     kv_cache: cuteafd_core::WindowedPlaneKvLayout,
@@ -1138,7 +1142,7 @@ fn draft_input_ids(sequences: &[DraftSeq], mask_token: u32, block: usize) -> Vec
 
 /// Where a draft step's input rows come from.
 #[derive(Clone, Copy)]
-enum DraftInput<'r, 'e> {
+pub(crate) enum DraftInput<'r, 'e> {
     /// The anchors' embedding rows (host BF16); the mask rows are the drafter's own copy.
     Rows(&'r [u8]),
     /// Gathered on the device from the target's embedding table by token id.
@@ -2441,6 +2445,12 @@ impl<'a> DflashDrafter<'a> {
             };
             let head: HeadLaunch<'_> = Box::new(head);
             self.draft_from_rank(&sequences, None, DraftInput::Launch(&input), HeadCall::Launch(&head), true, paired)?;
+            // Only slot zero was populated by the context update above. Prime
+            // the split/merge kernel on that full ring before reset and census.
+            if count == 1 && matches!(&self.context, DraftContext::Gqa(ctx) if ctx.graph_profile.is_some()) {
+                let full = [DraftSeq { slot: 0, anchor: self.cfg.mask_token, position: primed, valid_from: 0 }];
+                self.draft_from_rank(&full, None, DraftInput::Launch(&input), HeadCall::Launch(&head), true, paired)?;
+            }
         }
         if self.steps.supports_packed_depths() {
             // Prime packed head compaction, top-k, and candidate-selection CUDA kernels
@@ -2691,6 +2701,15 @@ impl<'a> DflashDrafter<'a> {
         Ok(owner.ptr)
     }
 
+    /// The caller supplies the serving graph owner explicitly. Diagnostic,
+    /// startup and head-split calls never acquire it through a serving flag.
+    pub(crate) fn draft_graphed(&self, sequences: &[DraftSeq], input: DraftInput<'_, '_>, head: TargetHead<'_>,
+        graphs: &DraftGraphs<'a>, stream: &crate::shared::memory::device::Stream<'a>) -> Result<Vec<Draft>> {
+        ensure!(self.head_split.is_none() && matches!(self.context, DraftContext::Gqa(_)), "draft graph requires a whole GQA rank");
+        // A GQA ring admits every block. There are no MLA end-of-context omissions.
+        self.draft_at(sequences, None, None, input, self.head_call(&head)?, true, true, Some((graphs, stream)))
+    }
+
     fn draft_from(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
         head: HeadCall<'_>, serving: bool) -> Result<Vec<Draft>> {
         self.draft_whole(sequences, None, depths, input, head, serving)
@@ -2713,19 +2732,20 @@ impl<'a> DflashDrafter<'a> {
         draft_whole_blocks(sequences, self.cfg.block, end, |sequences, places| {
             let depths = depths.map(|depths| values_at(depths, count, places)).transpose()?;
             let shifts = shifts.map(|shifts| values_at(shifts, count, places)).transpose()?;
-            self.draft_at(sequences, shifts.as_deref(), depths.as_deref(), input, head, serving, true)
+            self.draft_at(sequences, shifts.as_deref(), depths.as_deref(), input, head, serving, true, None)
         })
     }
 
     fn draft_from_rank(&self, sequences: &[DraftSeq], depths: Option<&[usize]>, input: DraftInput<'_, '_>,
         head: HeadCall<'_>, serving: bool, paired: bool) -> Result<Vec<Draft>> {
-        self.draft_at(sequences, None, depths, input, head, serving, paired)
+        self.draft_at(sequences, None, depths, input, head, serving, paired, None)
     }
 
     /// `shifts`: for each sequence, what its block rows' rotary positions are ahead of their places in the sequence.
     #[allow(clippy::too_many_arguments)]
     fn draft_at(&self, sequences: &[DraftSeq], shifts: Option<&[i64]>, depths: Option<&[usize]>, input: DraftInput<'_, '_>,
-        head: HeadCall<'_>, serving: bool, paired: bool) -> Result<Vec<Draft>> {
+        head: HeadCall<'_>, serving: bool, paired: bool,
+        graphs: Option<(&DraftGraphs<'a>, &crate::shared::memory::device::Stream<'a>)>) -> Result<Vec<Draft>> {
         if matches!(head, HeadCall::Bf16(_)) {
             self.cfg.require_bf16_head_supported()?;
         }
@@ -2761,6 +2781,7 @@ impl<'a> DflashDrafter<'a> {
         let rows = s_count * block;
         let mut slot = self.workspace.borrow_mut();
         if slot.as_ref().is_none_or(|w| w.sequences < s_count) {
+            ensure!(graphs.is_none(), "cannot replace captured draft workspace");
             ensure!(matches!(self.context, DraftContext::Gqa(_)), "MLA draft exceeded its admitted workspace");
             *slot = None;
             *slot = Some(self.workspace(self.max_sequences)?);
@@ -2809,8 +2830,8 @@ impl<'a> DflashDrafter<'a> {
             tables[2 * s_count + i] = seq.position as i32;
         }
         shift_block_positions(&mut positions, 0, block, shifts)?;
-        // Eager per-round launch: keep the arena capacity-sized, not this work bound.
-        // A future graph path must read changing lengths on-device instead.
+        // The eager work bound picks the graph bucket. Replays still read
+        // changing per-sequence lengths from the uploaded device table.
         let max_keys = tables[s_count..2 * s_count].iter().copied().max().unwrap() as usize + block;
         self.put(&w.positions, bytes_of(&positions))?;
         if let AttentionWorkspace::Gqa(attention) = &w.attention {
@@ -2863,7 +2884,9 @@ impl<'a> DflashDrafter<'a> {
         let (s, l) = (self.stream, self.library);
         let mut landing_guard = LandingDmaGuard::new(l, s);
         let forward_span = self.timing.begin("forward", None, rows, s)?;
-        if let Some(split) = self.head_split.as_ref().filter(|_| paired) {
+        if let Some((graphs, stream)) = graphs {
+            graphs.run(self, stream, w, s_count, max_keys)?;
+        } else if let Some(split) = self.head_split.as_ref().filter(|_| paired) {
             let tp2_input = match &self.context {
                 DraftContext::Gqa(_) => Tp2Input::Gqa {
                     positions: &positions, tables: &tables, sequences: s_count, max_keys,

@@ -139,15 +139,21 @@ impl<'a, K: Hash + Eq + Copy + Debug> SectionGraphs<'a, K> {
 
     /// Queues `launches`, a section on GPU `n`, as the graph of `key` or, if the cache takes none for it now, as they are.
     pub fn run(&self, n: usize, stream: &Stream<'a>, key: K, mut launches: impl FnMut() -> Result<()>) -> Result<()> {
+        self.run_with_bound(n, stream, key, |_| launches())
+    }
+
+    /// The capture uses the key's upper bound. An eager fallback can keep the
+    /// exact work bound computed from this call's live inputs.
+    pub(crate) fn run_with_bound(&self, n: usize, stream: &Stream<'a>, key: K, mut launches: impl FnMut(bool) -> Result<()>) -> Result<()> {
         let bank = &self.banks[n];
         stream.device.run(|| {
             let found = bank.graphs.borrow_mut().cached_launch(&key).map(|graph| graph.raw);
             let old = found.is_some();
-            let made = found.map_or_else(|| bank.record(self.names, stream, key, &mut launches), |raw| Ok(Some(raw)))?;
+            let made = found.map_or_else(|| bank.record(self.names, stream, key, || launches(true)), |raw| Ok(Some(raw)))?;
             let mut ran = self.ran.get();
             ran[if old { 0 } else if made.is_some() { 1 } else { 2 }] += 1;
             self.ran.set(ran);
-            let Some(raw) = made else { return launches() };
+            let Some(raw) = made else { return launches(false) };
             // SAFETY: as for the recording; the bank or the driver keeps the graph until its launch has passed.
             unsafe { super::launch(stream.device.library, raw, stream.raw, bank.graphs.borrow().launch_tally()) }
         })

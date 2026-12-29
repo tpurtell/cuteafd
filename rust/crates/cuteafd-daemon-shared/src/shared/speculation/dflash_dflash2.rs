@@ -834,6 +834,7 @@ impl<'a> DflashDrafter<'a> {
             fused_norm: zeroed("fused_norm", Tag::drafter_workspace("shared/dflash-context-update"))?,
             context_positions: zeroed("context_positions", Tag::drafter_workspace("shared/dflash-context-update"))?,
             context: DraftContext::Gqa(GqaContext {
+                graph_profile: None,
                 kv: zeroed("context.kv", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 slots: zeroed("context.slots", Tag::drafter_workspace("shared/dflash-context-update"))?,
                 kv_cache,

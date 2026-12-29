@@ -4,8 +4,8 @@
 //! Every GPU-touching call runs on the drafter's own device; metadata reads
 //! deref to the common executor.
 use crate::shared::draft::remote_dflash::RemoteDflash;
-use crate::shared::memory::device::Device;
-use crate::shared::speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftSeq, Rotary, TargetHead};
+use crate::shared::memory::device::{Device, Stream};
+use crate::shared::speculation::dflash::{ContextRow, DflashDrafter, Draft, DraftGraphs, DraftInput, DraftSeq, Rotary, TargetHead};
 use crate::shared::token_io::TokenEmbedding;
 use anyhow::{ensure, Result};
 use cuteafd_ffi::CuteafdDeviceBuffer;
@@ -104,6 +104,19 @@ impl<'a> GlmDrafter<'a> {
         match self {
             Self::Local(d) => d.draft_device(sequences, embedding, head),
             Self::Remote(d) => d.draft_device(sequences, embedding, head),
+        }
+    }
+
+    /// Borrow exactly the stream this rank records and replays on.
+    pub fn graph_stream<'s>(&'s self, lead: &'s Stream<'a>) -> &'s Stream<'a> {
+        match self { Self::Local(_) => lead, Self::Remote(d) => d.graph_stream() }
+    }
+
+    pub fn draft_graphed(&self, sequences: &[DraftSeq], embedding: &TokenEmbedding<'_>, head: TargetHead<'_>,
+        graphs: &DraftGraphs<'a>, lead: &Stream<'a>) -> Result<Vec<Draft>> {
+        match self {
+            Self::Local(d) => d.draft_graphed(sequences, DraftInput::Table(embedding), head, graphs, lead),
+            Self::Remote(d) => d.draft_device_from(sequences, None, embedding, head, true, Some(graphs)),
         }
     }
 

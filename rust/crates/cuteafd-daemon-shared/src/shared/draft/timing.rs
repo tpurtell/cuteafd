@@ -97,6 +97,8 @@ fn dump_round(dumped: &std::collections::BTreeMap<usize, usize>, rows: usize) ->
 
 pub struct DraftTiming<'a>(Option<RefCell<State<'a>>>);
 impl<'a> DraftTiming<'a> {
+    pub(crate) fn is_enabled(&self) -> bool { self.0.is_some() }
+
     pub fn from_env(library: &'a NativeLibrary, family: &'static str) -> Result<Self> {
         if !enabled(std::env::var("CUTEAFD_DRAFT_TIMING").ok().as_deref()) {
             return Ok(Self(None));
