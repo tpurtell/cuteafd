@@ -2113,10 +2113,6 @@ impl<'a> GlmfEngine<'a> {
         ensure!(context_mode.is_none() || (split && index_cache == IndexCache::Compact),
             "context attention runs on a head split with the compact index cache");
         validate_attention_shares(execution, weights.layers.iter().map(|layer| layer.attention_share), 0, if split { 2 } else { 1 })?;
-        ensure!(!split || index_cache == IndexCache::Keys || context_mode.is_some()
-            || weights.layers.iter().filter(|layer| layer.attention == GlmNextAttention::Mla)
-                .all(|layer| !layer.attention_share.split()),
-            "compact index cache needs context placement or whole MLA owners");
         // Under context each GPU's MLA caches hold half the units (an even pool).
         ensure!(context_mode.is_none() || (pages / UNIT_PAGES) % 2 == 0,
             "a context pool has two equal halves, not {} units", pages / UNIT_PAGES);
@@ -3465,11 +3461,6 @@ impl<'a> GlmfEngine<'a> {
             glmf_graphs::peer_value_bytes(self.kda_fp32_partials, core::split_input(self.weights.layers.iter().chain(&layers))),
             self.kda_output_shard, self.decode_rows)?;
         exchange.trace_identity("glmf-target-main");
-        // Compact state belongs only to whole MLA owners, or to both context halves.
-        ensure!(self.index_cache == IndexCache::Keys || self.context_mode.is_some()
-            || layers.iter().chain(&self.weights.layers).filter(|layer| layer.attention == GlmNextAttention::Mla)
-                .all(|layer| !layer.attention_share.split()),
-            "compact index cache needs context placement or whole MLA owners");
         let peer = exchange.on(1, || -> Result<GlmfPeer<'a>> {
             // Its own and the shares' programs.
             self.programs.load_matching(|name| super::glmf_startup_program(name, true, self.decode_rows > DECODE_ROWS))?;
@@ -3716,8 +3707,8 @@ impl<'a> GlmfEngine<'a> {
     }
 
     /// Every KDA layer's recurrent and conv state regions of `slot`, then (compact index cache)
-    /// every MLA layer's index tail (rank 0's under a head split), then over BMS pages the slot's
-    /// open-page staging.
+    /// every resident MLA layer's index tail (replicated on both ranks under heads/context,
+    /// owner-local under layers), then over BMS pages the slot's open-page staging.
     pub fn slot_regions(&self, slot: usize) -> Vec<cuteafd_ffi::CuteafdDeviceBuffer> {
         self.slot_regions_on(0, slot)
     }

@@ -121,10 +121,9 @@ impl ArenaMarks {
 
     /// Slots on the layout an engine serves, from the checkpoint alone, before the engine
     /// exists: either KV admission reserves this count. `index_cache` must be the cache the
-    /// engine builds, not the one requested (a head split keeps the token keys, whose marks are
-    /// smaller than compact ones, so a byte budget can hold one mark more): its marks are then
-    /// the engine's slot regions, and this count is the arena `prefix_cache` allocates. `rings`:
-    /// what a mark holds of the drafter on each card.
+    /// engine builds (`served_index_cache`), so its logical mark size matches the engine's
+    /// slot regions (with replicated compact tails counted once for budget sizing) and this
+    /// count is the arena `prefix_cache` allocates. `rings`: what a mark holds of the drafter on each card.
     pub fn slots_on(self, cfg: &cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextConfig, layers: usize,
         index_cache: IndexCache, kda_state: KdaState, rings: [u64; 2]) -> Result<usize> {
         let Self::Rule(_) = self else { return Ok(self.slots(0)) };
@@ -197,10 +196,12 @@ impl<'e, 'a> GlmfPrefix<'e, 'a> {
                 .collect::<Result<Vec<_>>>()?.into_iter().sum::<usize>();
         let (slots, mark_units) = match marks {
             PrefixMarks::Arena => {
-                // Under context attention both ranks retain the same compact
-                // index tails. Budget them once, but keep both physical arenas
-                // and both host payloads for exact restoration.
-                let replica_tails = if engine.context_kv() && engine.index_cache == IndexCache::Compact {
+                // Under context or replicated heads attention both ranks retain the same compact
+                // index tails. Budget them once, but keep both physical arenas and both host
+                // payloads for exact restoration.
+                let replica_tails = if (engine.context_kv() || engine.replicated_kv())
+                    && engine.index_cache == IndexCache::Compact
+                {
                     paged.iter().filter(|(rank, _)| *rank != 0).count()
                 } else { 0 };
                 let budget_mark = budget_mark_bytes(mark_bytes, replica_tails)?;
@@ -1526,40 +1527,66 @@ mod tests {
         }
     }
 
-    /// The prefix mark arena under a head split with `--index-cache compact`: the engine keeps
-    /// the token keys (`served_index_cache`), so its marks have no index tails and are 17,072 B
-    /// smaller. With a 1,971 MiB budget, at most 5 lanes and at least 6 entries, the budget holds
-    /// 14 of them but only 13 compact marks: the admission counted on the requested cache
-    /// reserved 13 and `prefix_cache` refused its 14 after allocation. Counted on the layout the
-    /// engine serves, both sides are 14, and each GPU reserves its half of every mark.
+    /// The prefix mark arena under a two-GPU head split honors the requested cache (`keys` or
+    /// `compact` via `served_index_cache`): under `keys` marks have no index tails (147,619,840 B),
+    /// while under `compact` both ranks replicate the 11 index tails (+17,072 B each), budgeted
+    /// once via `budget_mark_bytes` (147,636,912 B) while reserving both physical arenas.
+    /// With a 1,971 MiB budget, `keys` fits 14 marks and `compact` fits 13; admission (`slots_on`)
+    /// and runtime (`GlmfPrefix::new`) agree on both counts and on each rank's physical arena size.
     #[test]
-    fn a_head_split_counts_its_mark_arena_on_the_token_keys_it_serves() {
+    fn a_head_split_counts_its_mark_arena_on_the_served_index_cache() {
         use super::super::engine::{IndexCache, KdaState};
         use super::super::served_index_cache;
+        use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention;
         use cuteafd_loader_glm5_flash::serving_capacity::glm_flash_rank_cache_geometry;
         let cfg = glm53_flash();
-        let served = served_index_cache(IndexCache::Compact, true, cuteafd_loader_placement::placement::AttentionPlacement::Heads);
-        assert_eq!((served, served_index_cache(IndexCache::Compact, false, cuteafd_loader_placement::placement::AttentionPlacement::Heads)), (IndexCache::Keys, IndexCache::Compact));
-        let (parts, mark) = engine_mark(&cfg, 2, served, KdaState::F32);
-        let compact = engine_mark(&cfg, 1, IndexCache::Compact, KdaState::F32).1;
-        assert_eq!((parts[0], mark, compact), (73_809_920, 147_619_840, 147_636_912));
+        let mla = cfg.attention.iter().filter(|&&kind| kind == GlmNextAttention::Mla).count();
+        assert_eq!(mla, 11);
+        for requested in [IndexCache::Keys, IndexCache::Compact] {
+            assert_eq!(
+                served_index_cache(requested, true, cuteafd_loader_placement::placement::AttentionPlacement::Heads),
+                requested
+            );
+            assert_eq!(
+                served_index_cache(requested, false, cuteafd_loader_placement::placement::AttentionPlacement::Heads),
+                requested
+            );
+        }
+        let (keys_parts, keys_mark) = engine_mark(&cfg, 2, IndexCache::Keys, KdaState::F32);
+        let (compact_parts, compact_physical) = engine_mark(&cfg, 2, IndexCache::Compact, KdaState::F32);
+        let compact_logical = super::budget_mark_bytes(compact_physical, mla).unwrap();
+        let compact_whole = engine_mark(&cfg, 1, IndexCache::Compact, KdaState::F32).1;
+        assert_eq!((keys_parts[0], keys_mark), (73_809_920, 147_619_840));
+        assert_eq!((compact_parts[0], compact_logical, compact_whole, compact_physical),
+            (73_826_992, 147_636_912, 147_636_912, 147_653_984));
         let budget = 1971u64 << 20;
-        assert!(14 * mark as u64 <= budget && 14 * compact as u64 > budget);
+        assert!(14 * keys_mark as u64 <= budget && 14 * compact_logical as u64 > budget);
         for lanes in 1..=5 {
             for entries in [6, 7, 20, 64] {
                 let arena = super::ArenaMarks::Rule(crate::shared::prefix::MarkRule { lanes, entries,
                     budget_bytes: budget, host: false });
-                let planned = arena.slots_on(&cfg, cfg.layers, served, KdaState::F32, [0; 2]).unwrap();
-                assert_eq!((planned, arena.slots(mark)), (14, 14), "{lanes} lanes, {entries} entries");
-                // The count on the cache requested: one short of the arena allocated.
-                assert_eq!(arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, KdaState::F32, [0; 2]).unwrap(), 13);
-                // Each GPU's planned reserve is its part of every mark: the arena it allocates.
-                let split = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 2, served.into(), 4).unwrap();
-                for (rank, part) in split.ranks.iter().zip(&parts) {
-                    assert_eq!(planned as u64 * rank.retained_mark_bytes, (14 * part) as u64);
+                // Keys: 14 marks admitted and allocated.
+                let planned_keys = arena.slots_on(&cfg, cfg.layers, IndexCache::Keys, KdaState::F32, [0; 2]).unwrap();
+                assert_eq!((planned_keys, arena.slots(keys_mark)), (14, 14), "{lanes} lanes, {entries} entries");
+                let split_keys = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 2, IndexCache::Keys.into(), 4).unwrap();
+                for (rank, part) in split_keys.ranks.iter().zip(&keys_parts) {
+                    assert_eq!(planned_keys as u64 * rank.retained_mark_bytes, (14 * part) as u64);
+                }
+                // Compact under 2-GPU heads: 13 marks admitted and allocated, both physical replicas reserved.
+                let planned_compact = arena.slots_on(&cfg, cfg.layers, IndexCache::Compact, KdaState::F32, [0; 2]).unwrap();
+                assert_eq!((planned_compact, arena.slots(compact_logical)), (13, 13), "{lanes} lanes, {entries} entries");
+                let split_compact = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 2, IndexCache::Compact.into(), 4).unwrap();
+                for (rank, part) in split_compact.ranks.iter().zip(&compact_parts) {
+                    assert_eq!(planned_compact as u64 * rank.retained_mark_bytes, (13 * part) as u64);
                 }
             }
         }
+        // Pool-mark sizing under 2-GPU heads + compact: each rank packs its part (73,826,992 B)
+        // into compact units (1,579,776 B), requiring 47 units/mark vs 25 units/mark under keys.
+        let split_compact = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 2, IndexCache::Compact.into(), 4).unwrap();
+        let split_keys = glm_flash_rank_cache_geometry(&cfg, cfg.layers, 2, IndexCache::Keys.into(), 4).unwrap();
+        assert_eq!(compact_parts[0].div_ceil(split_compact.ranks[0].persistent_unit_bytes as usize), 47);
+        assert_eq!(keys_parts[0].div_ceil(split_keys.ranks[0].persistent_unit_bytes as usize), 25);
     }
 
     /// Either KV admission's arena count (on the checkpoint's geometry of the layout the engine
@@ -1569,15 +1596,19 @@ mod tests {
     #[test]
     fn planned_mark_arena_is_the_runtime_arena_on_every_layout() {
         use super::super::engine::{IndexCache, KdaState};
+        use cuteafd_loader_glm5_flash::families::glm5_flash::GlmNextAttention;
         use cuteafd_loader_glm5_flash::serving_capacity::glm_flash_rank_cache_geometry;
         let cfg = glm53_flash();
+        let mla = cfg.attention.iter().filter(|&&kind| kind == GlmNextAttention::Mla).count();
         let mut binding = 0;
         for split in [false, true] {
             for requested in [IndexCache::Keys, IndexCache::Compact] {
                 let served = super::super::served_index_cache(requested, split, cuteafd_loader_placement::placement::AttentionPlacement::Heads);
                 let ranks = if split { 2 } else { 1 };
                 for state in [KdaState::F32, KdaState::Bf16] {
-                    let (parts, mark) = engine_mark(&cfg, ranks, served, state);
+                    let (parts, physical) = engine_mark(&cfg, ranks, served, state);
+                    let replica_tails = if split && served == IndexCache::Compact { mla } else { 0 };
+                    let budget_mark = super::budget_mark_bytes(physical, replica_tails).unwrap();
                     let geometry = glm_flash_rank_cache_geometry(&cfg, cfg.layers, ranks, served.into(),
                         state.bytes() as u64).unwrap();
                     for mib in [0, 1000, 1971, 2048, 4096] {
@@ -1587,7 +1618,7 @@ mod tests {
                                     let rule = crate::shared::prefix::MarkRule { lanes, entries, budget_bytes: mib << 20, host };
                                     let arena = super::ArenaMarks::Rule(rule);
                                     let planned = arena.slots_on(&cfg, cfg.layers, served, state, [0; 2]).unwrap();
-                                    let allocated = arena.slots(mark);
+                                    let allocated = arena.slots(budget_mark);
                                     assert_eq!(planned, allocated, "split {split}, {requested:?}, {state:?}, {mib} MiB, \
                                         {lanes} lanes, {entries} entries, host {host}");
                                     for (rank, part) in geometry.ranks.iter().zip(&parts) {

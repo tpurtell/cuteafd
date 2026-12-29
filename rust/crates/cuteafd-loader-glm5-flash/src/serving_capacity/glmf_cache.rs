@@ -13,7 +13,8 @@ pub fn glm_flash_cache_geometry(
 /// MLA records remain replicated; recurrent KDA state and replay follow each
 /// coordinator's head partition, as in the GLM Flash engine's Caches. The
 /// compact index cache drops the per-token index keys from the units and adds
-/// each sequence's index tails to its state and marks (one GPU only for now).
+/// each sequence's index tails to its state and marks (replicated on both GPUs
+/// under a head split, matching each rank's replicated MLA pool keys).
 /// The recurrent state takes `state_bytes` per element: 4 (FP32) or 2 (BF16).
 pub fn glm_flash_rank_cache_geometry(
     cfg: &GlmNextConfig,
@@ -26,9 +27,9 @@ pub fn glm_flash_rank_cache_geometry(
 }
 
 /// Logical retained frontier bytes for the device mark-slot budget. KDA heads
-/// partition across ranks; context attention replicates the compact MLA index
-/// tails, whereas layer ownership partitions them. Count each tail once.
-/// Physical cache/mark arena charges still use the placed geometry.
+/// partition across ranks; context and heads attention replicate the compact
+/// MLA index tails, whereas layer ownership partitions them. Count each tail
+/// once. Physical cache/mark arena charges still use the placed geometry.
 pub fn glm_flash_budget_mark_bytes(cfg: &GlmNextConfig, layers: usize, index: GlmfIndexCache,
     state_bytes: u64) -> Result<u64, CacheGeometryError> {
     Ok(glm_flash_rank_cache_geometry(cfg, layers, 1, index, state_bytes)?.ranks[0].retained_mark_bytes)
@@ -159,12 +160,6 @@ pub fn glm_flash_placed_cache_geometry_rows(
         ],
     )?;
     let compact = index == GlmfIndexCache::Compact;
-    if compact && ranks != 1 && attention == AttentionPlacement::Heads {
-        return Err(CacheGeometryError::Unsupported {
-            family: "glm5_flash",
-            what: "compact index cache under a head split",
-        });
-    }
     // Per unit and MLA layer: the latent records, the pool-key page and, unless compact,
     // the per-token index keys; see [`glm_flash_mla_unit_pieces`].
     let per_layer_unit: u64 = glm_flash_mla_unit_pieces(cfg, index, attention).iter()
@@ -346,16 +341,32 @@ mod tests {
                 assert_eq!(geometry.ranks.iter().map(|r| r.persistent_unit_bytes).sum::<u64>(), single.ranks[0].persistent_unit_bytes);
             }
         }
+        let heads_compact = placed(Heads, 0);
+        assert_eq!(heads_compact.placement, KvPlacement::Replicated);
+        assert_eq!(heads_compact.ranks[0], heads_compact.ranks[1]);
+        for rank in &heads_compact.ranks {
+            assert_eq!(rank.persistent_unit_bytes, 11 * unit);
+            assert_eq!(rank.retained_mark_bytes, kda.retained_mark_bytes + 11 * GLMF_INDEX_TAIL_BYTES);
+            assert_eq!(rank.speculative_replay_bytes, kda.speculative_replay_bytes + 11 * 64 * 512);
+            assert_eq!(rank.pool_metadata_unit_bytes, 4);
+            assert_eq!(rank.fixed_state_bytes, 3 * 64 * 4);
+        }
         for (ranks, cache, rows, mode, first) in [(1, GlmfIndexCache::Compact, 64, Context, 0),
             (2, GlmfIndexCache::Keys, 64, Context, 0), (2, GlmfIndexCache::Compact, 256, Context, 0),
-            (2, GlmfIndexCache::Compact, 64, Heads, 0), (2, GlmfIndexCache::Keys, 256, Layers, 0),
+            (2, GlmfIndexCache::Compact, 256, Heads, 0), (2, GlmfIndexCache::Keys, 256, Layers, 0),
             (2, GlmfIndexCache::Compact, 64, Layers, 2)] {
             assert!(glm_flash_placed_cache_geometry_rows(&cfg, 45, ranks, cache, 4, rows, mode, first).is_err());
         }
-        // Track A (#436): 2-GPU Context & Layers also support DECODE_ROWS=128 (scaling replay & commit tables).
+        // Track A (#436): 2-GPU Context, Heads & Layers also support DECODE_ROWS=128 (scaling replay & commit tables).
         let ctx128 = glm_flash_placed_cache_geometry_rows(&cfg, 45, 2, GlmfIndexCache::Compact, 4, 128, Context, 0).unwrap();
         assert_eq!(ctx128.ranks[0].fixed_state_bytes, 3 * 128 * 4);
         assert_eq!(ctx128.ranks[0].speculative_replay_bytes, 2 * context.ranks[0].speculative_replay_bytes);
+        let heads128 = glm_flash_placed_cache_geometry_rows(&cfg, 45, 2, GlmfIndexCache::Compact, 4, 128, Heads, 0).unwrap();
+        assert_eq!(heads128.placement, KvPlacement::Replicated);
+        assert_eq!(heads128.ranks[0], heads128.ranks[1]);
+        assert_eq!(heads128.ranks[0].persistent_unit_bytes, heads_compact.ranks[0].persistent_unit_bytes);
+        assert_eq!(heads128.ranks[0].fixed_state_bytes, 3 * 128 * 4);
+        assert_eq!(heads128.ranks[0].speculative_replay_bytes, 2 * heads_compact.ranks[0].speculative_replay_bytes);
         let layers128 = glm_flash_placed_cache_geometry_rows(&cfg, 45, 2, GlmfIndexCache::Keys, 4, 128, Layers, 0).unwrap();
         assert_eq!(layers128.ranks[0].fixed_state_bytes, 3 * 128 * 4);
         let keys = glm_flash_placed_cache_geometry_rows(&cfg, 45, 2, GlmfIndexCache::Keys, 4, 64, Layers, 1).unwrap();
@@ -375,9 +386,7 @@ mod tests {
         let cfg = GlmNextConfig::from_hf(&config).unwrap();
         for (ranks, bytes) in [(1, 321_421_312u64), (2, 160_710_656)] {
             assert_eq!(glm_flash_kda_replay_bytes(&cfg, 45, ranks).unwrap(), bytes);
-            let caches: &[(GlmfIndexCache, u64)] = if ranks == 1 {
-                &[(GlmfIndexCache::Keys, 0), (GlmfIndexCache::Compact, 11 * 64 * 512)]
-            } else { &[(GlmfIndexCache::Keys, 0)] };
+            let caches: &[(GlmfIndexCache, u64)] = &[(GlmfIndexCache::Keys, 0), (GlmfIndexCache::Compact, 11 * 64 * 512)];
             for &(index, records) in caches {
                 for state_bytes in [4, 2] {
                     let geometry = glm_flash_rank_cache_geometry(&cfg, 45, ranks, index, state_bytes).unwrap();
@@ -414,7 +423,31 @@ mod tests {
         assert_eq!(c.retained_mark_bytes - k.retained_mark_bytes, 11 * 1_552);
         assert_eq!(c.speculative_replay_bytes - k.speculative_replay_bytes, 11 * 64 * 512);
         assert_eq!(c.fixed_state_bytes, k.fixed_state_bytes);
-        assert!(glm_flash_rank_cache_geometry(&cfg, 45, 2, GlmfIndexCache::Compact, 4).is_err());
+        // Two-GPU head split with compact index cache: drops per-token index keys on BOTH ranks
+        // (47.72% KV unit reduction: 3,021,568 -> 1,579,776 B/unit = 11,804 -> 6,172 B/tok) while
+        // replicating the 11 compact index tails and replay records beside each rank's half of KDA.
+        let split_keys = glm_flash_rank_cache_geometry(&cfg, 45, 2, GlmfIndexCache::Keys, 4).unwrap();
+        let split_compact = glm_flash_rank_cache_geometry(&cfg, 45, 2, GlmfIndexCache::Compact, 4).unwrap();
+        assert_eq!(split_compact.placement, KvPlacement::Replicated);
+        assert_eq!(split_compact.ranks[0], split_compact.ranks[1]);
+        let (sk, sc) = (&split_keys.ranks[0], &split_compact.ranks[0]);
+        assert_eq!(sc.persistent_unit_bytes, 1_579_776);
+        assert_eq!(sk.persistent_unit_bytes, 3_021_568);
+        assert_eq!(sk.persistent_unit_bytes - sc.persistent_unit_bytes, 11 * 256 * 512);
+        // 47.72% (~48%) reduction per GPU; at 2M tokens (8,192 units), saves 11.00 GiB/GPU
+        // (23.05 -> 12.05 GiB/GPU total; +17.03 -> +6.03 GiB/GPU over Context, +1.51 GiB/GPU @ 512K).
+        let saved_pct = (sk.persistent_unit_bytes - sc.persistent_unit_bytes) as f64 / sk.persistent_unit_bytes as f64;
+        assert!((0.47..=0.48).contains(&saved_pct), "unexpected compact KV reduction: {saved_pct:.4}");
+        let units_2m = (2u64 << 20) / 256;
+        assert_eq!(sk.persistent_unit_bytes * units_2m - sc.persistent_unit_bytes * units_2m, 11_811_160_064);
+        assert_eq!(sc.active_state_per_sequence_bytes - sk.active_state_per_sequence_bytes, 11 * 1_552);
+        assert_eq!(sc.retained_mark_bytes - sk.retained_mark_bytes, 11 * 1_552);
+        assert_eq!(sc.speculative_replay_bytes - sk.speculative_replay_bytes, 11 * 64 * 512);
+        assert_eq!(sc.fixed_state_bytes, sk.fixed_state_bytes);
+        // Logical mark budget still counts the replicated compact tails once.
+        assert_eq!(glm_flash_budget_mark_bytes(&cfg, 45, GlmfIndexCache::Compact, 4).unwrap(),
+            c.retained_mark_bytes);
+        assert!(glm_flash_rank_cache_geometry(&cfg, 45, 3, GlmfIndexCache::Compact, 4).is_err());
     }
 
     /// `--decode-rows 128`: every KDA layer's replay record (9,453,568 B at 64 rows over 64 heads),

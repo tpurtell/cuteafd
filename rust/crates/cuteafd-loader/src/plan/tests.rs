@@ -4990,11 +4990,11 @@ fn glm5_flash_index_layout_pool_matches_runtime_geometry() {
                         }), attention_placement: Some(AttentionPlacement::Heads), ..sparks(2) };
                         let report = plan(dir.path(), &options).unwrap();
                         // Heads is requested: two GPUs with no programs manifest refuse `context`
-                        // (the default there, #202). Heads keeps the token keys, as the runtime's
-                        // served index cache; shared replay is single-GPU.
+                        // (the default there, #202). Heads honors the requested index cache (`keys`
+                        // or `compact`), matching the runtime's served index cache; shared replay is single-GPU.
                         if gpus == 2 && shared { assert!(!report.placement_supported); continue; }
                         let memory = report.memory_layout.unwrap();
-                        let served_index = if gpus == 2 { GlmfIndexCache::Keys } else { index };
+                        let served_index = index;
                         let geometry = glm_flash_rank_cache_geometry_rows(&cfg, cfg.layers, gpus,
                             served_index, 4, rows).unwrap();
                         let unit = geometry.logical_unit_rows;
