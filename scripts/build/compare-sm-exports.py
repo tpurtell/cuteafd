@@ -502,19 +502,29 @@ def opt_in_jobs(scope="all"):
     result.append(("glm54", "export_b12x_dsv4_aot.py",
                    ["--geometry", "glm54,glm54_tp2", "--decode-rows", "64", "--prefill-rows", "4096",
                     "--max-context", "1048576", "--context-split", "on", "--live-rows", "glm54"]))
-    result.append(("glm54-dense-trellis", "export_b12x_dsv4_aot.py",
-                   ["--geometry", "dense_trellis_k6", "--dense-trellis-families", "glm54",
-                    "--fitq-a8-decode", "--fitq-a8-decode-families", "glm54"]))
+    # A package has the core in every dense code of a release, and its decode graphs run the live twins.
+    dense_codes = ",".join(load_file("comparison_release_scope", ROOT / "scripts/build/release-scope.py").FITQ_DENSE_CODES)
+    for family in ("glm54", "ling33"):
+        result.append((f"{family}-dense-trellis", "export_b12x_dsv4_aot.py",
+                       ["--geometry", "dense_trellis_k6", "--dense-trellis-families", family, "--live-rows", family,
+                        "--fitq-a8-decode", "--fitq-a8-decode-families", family, "--fitq-dense-codes", dense_codes]))
     result.append(("vision-tower-glm54", "export_b12x_vision_aot.py",
                    ["--capability", "120", "--group", "tower", "--tower", "glm54"]))
-    # GLM-5.4's experts have GLM 5.3's shapes: slot class M holds the 3-bit package, X the 4-bit one.
-    slots = load_file("comparison_fitq", ROOT / "python/tools/lib/_fitq_aot.py").FITQ_SLOT_CLASSES
-    for name in ("M", "X"):
-        args = ["--geometry", "glm", "--capacities", EXL3_CAPACITIES,
-                "--bits", ",".join(map(str, slots[name])), "--codebook", "fitq"]
-        result.append((f"exl3-glm54-{name}", "package_exl3_aot.py", args))
-        result.append((f"exl3-glm54-{name}-spark", "package_exl3_aot.py",
-                       [*args, "--role", "spark", "--source-package-layouts"]))
+    result.append(("ling33", "export_b12x_dsv4_aot.py",
+                   ["--geometry", "ling33", "--decode-rows", "64", "--prefill-rows", "4096",
+                    "--max-context", "1048576", "--live-rows", "ling33"]))
+    # GLM-5.4's experts have GLM 5.3's shapes; Ling-3.3's layers have two activation classes, a package each.
+    # Of all three, slot class M holds the smaller checkpoint and X the 4-bit one.
+    registry = load_file("comparison_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
+    for label, geometry in (("glm54", "glm"), *((name, name) for name in registry.LING33_EXPERTS)):
+        for name in ("M", "X"):
+            bits = ",".join(map(str, registry.FITQ_SLOT_CLASSES[name]))
+            args = ["--geometry", geometry, "--bits", bits, "--capacities", EXL3_CAPACITIES,
+                    "--codebook", "fitq", "--fitq-a8-decode"]
+            # No role here: the global --role decides it, and the first one in the list counts.
+            result.append((f"exl3-{label}-{name}", "package_exl3_aot.py", args))
+            result.append((f"exl3-{label}-{name}-spark", "package_exl3_aot.py",
+                           [*args, "--role", "spark", "--source-package-layouts"]))
     return result
 
 
