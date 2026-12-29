@@ -134,6 +134,9 @@ impl EngramLookahead {
         Ok(Self(lookahead::Lookahead::new("engram", tables, usize::from(decode_lanes))?))
     }
 
+    /// Whole tokens fitting both layers' decode shares and one reactor read.
+    pub fn decode_hint_tokens(&self) -> usize { self.0.decode_hint_tokens() }
+
     /// Read a decode round's drafted rows (per layer) into the decode share the
     /// moment the drafter emits them. Never blocks.
     pub fn decode(&self, lane: usize, rows: [Vec<u64>; 2]) { self.0.decode(lane, rows.into()) }

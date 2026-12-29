@@ -71,6 +71,25 @@ impl EngramTokenMap {
         Ok(cuteafd_core::EngramHistory::from_recent(self.pad_id(), position, &compressed)?)
     }
 
+    /// Convert a text-only scheduler hint into owned row IDs for both layers.
+    /// The prefix excludes the anchor. It may already include newly accepted
+    /// tokens that the device transaction has yet to publish.
+    pub fn decode_hint_rows(&self, members: &[(&[u32], &[u32])]) -> Result<[Vec<u64>; 2]> {
+        let mut rows = [Vec::new(), Vec::new()];
+        for &(prefix, tokens) in members {
+            if tokens.is_empty() { continue; }
+            let n = prefix.len();
+            let history = self.history_at(n as u64, &prefix[n.saturating_sub(3)..], None)?;
+            let batch = self.prepare_batch(&history, history.position(), tokens, None, tokens.len())?;
+            for hashes in batch.hashes() {
+                for (layer, ids) in rows.iter_mut().zip(hashes) {
+                    layer.extend_from_slice(ids);
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     pub fn pad_id(&self) -> u32 {
         self.pad_id
     }
@@ -131,9 +150,49 @@ fn compressed_ids(tokenizer: &Tokenizer) -> Result<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn token_map() -> EngramTokenMap {
+        EngramTokenMap { ids: (0..100).map(|id| id / 2).collect(), pad_id: 1 }
+    }
+
+    #[test]
+    fn decode_hint_rows_match_demand_before_accept_and_after_slot_reuse() -> Result<()> {
+        let map = token_map();
+        for n in [0, 1, 2, 3, 257] {
+            let mut prefix: Vec<_> = (0..n).map(|i| i % 100).collect();
+            let mut live = cuteafd_core::EngramHistory::new(map.pad_id())?;
+            let prompt = map.prepare_batch(&live, 0, &prefix, None, prefix.len())?;
+            live.commit(&prompt, prefix.len())?;
+            let proposed = [21, 22, 23, 24];
+            let verify = map.prepare_batch(&live, live.position(), &proposed, None, proposed.len())?;
+            let drafts = map.decode_hint_rows(&[(&prefix, &proposed)])?;
+            assert_eq!(drafts, [verify.prefetch_rows(0)?, verify.prefetch_rows(1)?]);
+
+            // The shared scheduler emits 22 and a correction for 23 before
+            // publishing the two kept inputs. Hash only their new prefix.
+            prefix.extend_from_slice(&proposed[..2]);
+            let next = map.decode_hint_rows(&[(&prefix, &[91]), (&[], &[65])])?;
+            assert_eq!(live.position(), n as u64);
+            live.commit(&verify, 2)?;
+            let corrected = map.prepare_batch(&live, live.position(), &[91], None, 1)?;
+            prefix.clear();
+            let reused = cuteafd_core::EngramHistory::new(map.pad_id())?;
+            let other = map.prepare_batch(&reused, 0, &[65], None, 1)?;
+            for (layer, ids) in next.iter().enumerate() {
+                let mut expected = corrected.prefetch_rows(layer)?;
+                expected.extend(other.prefetch_rows(layer)?);
+                assert_eq!(*ids, expected);
+            }
+        }
+        // Only the last three native IDs are compressed. A bad member in
+        // that window invalidates the entire submission before any I/O.
+        assert!(map.decode_hint_rows(&[(&[u32::MAX, 1, 2, 3], &[4])]).is_ok());
+        assert!(map.decode_hint_rows(&[(&[], &[4]), (&[u32::MAX, 2, 3], &[5])]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn replay_lookback_rebuilds_full_engram_hashes_at_image_boundaries() -> Result<()> {
-        let map = EngramTokenMap { ids: (0..100).map(|id| id / 2).collect(), pad_id: 1 };
+        let map = token_map();
         let tokens: Vec<_> = (0..600).map(|i| (i % 100) as u32).collect();
         for image_start in [101, 102] {
             let mask: Vec<_> = (0..600).map(|i| (image_start..image_start + 184).contains(&i)).collect();

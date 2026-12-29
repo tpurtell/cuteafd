@@ -420,16 +420,16 @@ impl EngramPipeline {
         let compressed = tokens.iter().map(|&token| self.token_map.compress(token, false)).collect::<Result<Vec<_>>>()?;
         Ok(self.lookahead.start_tagged(request_id, history.fork()?, compressed, units))
     }
-    /// Read a decode round's proposed rows (anchor and drafts, per request from
-    /// its committed history) into the row caches as soon as the drafter emits them.
-    pub fn prefetch_drafts(&self, lane: usize, requests: &[(&EngramHistory, &[u32])]) -> Result<()> {
-        let mut rows = [Vec::new(), Vec::new()];
-        for &(history, tokens) in requests {
-            if tokens.is_empty() { continue; }
-            let compressed = tokens.iter().map(|&t| self.token_map.compress(t, false)).collect::<Result<Vec<_>>>()?;
-            let batch = history.prepare(history.position(), &compressed, compressed.len())?;
-            for (layer, rows) in rows.iter_mut().enumerate() { rows.extend(batch.prefetch_rows(layer)?); }
-        }
+    pub fn decode_hint_tokens(&self) -> usize {
+        self.shape.decode_rows().min(self.lookahead.decode_hint_tokens())
+    }
+    /// Submit one complete, bounded hint per lane. Only row IDs cross into
+    /// the worker, so neither release nor slot reuse can affect the read.
+    pub fn prefetch_decode(&self, lane: usize, members: &[(&[u32], &[u32])]) -> Result<()> {
+        ensure!(lane < usize::from(self.shape.decode_lanes()), "invalid Engram hint lane");
+        ensure!(members.iter().map(|(_, tokens)| tokens.len()).sum::<usize>() <= self.decode_hint_tokens(),
+            "Engram decode hint exceeds table capacity");
+        let rows = self.token_map.decode_hint_rows(members)?;
         if !rows[0].is_empty() { self.lookahead.decode(lane, rows); }
         Ok(())
     }

@@ -2598,13 +2598,24 @@ fn start_admission_lookahead(requests: &mut Requests<'_>, lease: CacheLease, pro
     if let Err(error) = result { tracing::warn!(%error, "Engram look-ahead not started; rows load on demand"); }
 }
 
-/// Start the proposal's Engram row reads the moment drafts exist, before
-/// length selection and verify (rows of a trimmed proposal are a subset).
+/// Build the same anchor and shaped-verify hints as the shared scheduler.
+/// Replacing an unstarted anchor batch requires retaining every live anchor.
+fn decode_hints<'t>(active: &'t [Option<Active<'_>>], members: &[usize],
+    inputs: Option<&'t [Vec<u32>]>) -> Vec<(&'t [u32], &'t [u32])> {
+    members.iter().enumerate().filter_map(|(i, &slot)| {
+        let r = active[slot].as_ref()?;
+        if r.finished || r.job.events.is_closed() { return None; }
+        let rows = inputs.map_or_else(|| std::slice::from_ref(&r.anchor), |batch| batch[i].as_slice());
+        crate::shared::qwen::scheduler::decode_hint(&r.tokens, rows)
+    }).collect()
+}
+
 pub(super) fn prefetch_drafts(lane: usize, requests: &Requests<'_>, active: &[Option<Active<'_>>], members: &[usize],
-    inputs: &[Vec<u32>]) {
-    let proposals: Vec<_> = members.iter().zip(inputs)
-        .map(|(&slot, input)| (active[slot].as_ref().unwrap().lease, input.as_slice())).collect();
-    requests.prefetch_drafts(lane, &proposals);
+    lane_rows: usize, inputs: Option<&[Vec<u32>]>) {
+    // An anchor-only round already submitted these rows before drafting.
+    if inputs.is_some_and(|rows| rows.iter().all(|r| r.len() <= 1)) { return; }
+    let hints = decode_hints(active, members, inputs);
+    if !hints.is_empty() { requests.prefetch_decode(lane, lane_rows, &hints); }
 }
 
 fn validate_proposals(active: &[Option<Active<'_>>], members: &[usize], inputs: &[Vec<u32>]) -> Result<()> {
@@ -2775,7 +2786,8 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     }).collect::<Result<Vec<_>>>()?;
     let draft_start = Instant::now();
     // The anchors' rows are known since the last commit: fetch them across the draft phase.
-    prefetch_drafts(lane, requests, active, members, &seeds.iter().map(|seed| vec![seed.1]).collect::<Vec<_>>());
+    let lane_rows = draft.as_deref().map_or(members.len(), DraftRuntime::lane_rows);
+    prefetch_drafts(lane, requests, active, members, lane_rows, None);
     let mut inputs = if let Some(draft) = draft.as_deref_mut() {
         match draft.propose(lane, &seeds) {
             Ok(inputs) => inputs,
@@ -2792,7 +2804,7 @@ fn single_lane_round<'w, 'a>(lib: &'a NativeLibrary, runtime: &tokio::runtime::R
     };
     let proposal = console::Proposal::capture_pre_truncation(&shaped.pre_truncation, console::live());
     // Issue Engram prefetches AFTER grammar truncation so rejected rows never read host tables.
-    prefetch_drafts(lane, requests, active, members, &inputs);
+    prefetch_drafts(lane, requests, active, members, lane_rows, Some(&inputs));
     let draft_us = draft_start.elapsed().as_micros() as u64;
     let prepare_start = Instant::now();
     // Chunk-4a scope: every decode round takes one of three paths decided once
@@ -5600,6 +5612,34 @@ mod loop_abort_tests {
         let indep_prop = indep_src.find("console::Proposal::capture_pre_truncation(&shaped.pre_truncation").unwrap();
         let indep_prefetch = indep_src[indep_shape..].find("super::prefetch_drafts(lane,").unwrap() + indep_shape;
         assert!(indep_shape < indep_prop && indep_prop < indep_prefetch, "independent::lane must truncate before Engram prefetch");
+    }
+
+    #[test]
+    fn decode_hints_follow_grammar_cancellation_and_slot_reuse() {
+        let dir = byte_tokenizer();
+        let (mut a, _rx_a) = active(&dir, 8, shipped());
+        let (mut b, rx_b) = active(&dir, 8, shipped());
+        a.constraint = Some(crate::shared::constraints::State::scripted_for_test(VOCAB, vec![1], vec![65, 66]));
+        a.tokens = vec![7, 8, 9];
+        a.emit(&[65]).unwrap();
+        b.emit(&[68]).unwrap();
+        let mut slots = [Some(a), Some(b)];
+        let members = [1, 0];
+        let mut inputs = [vec![68], vec![65, 66, 70]];
+        let anchors = decode_hints(&slots, &members, None);
+        assert_eq!(anchors, [(&[][..], &[68][..]), (&[7, 8, 9][..], &[65][..])]);
+        shape_inputs_without_draft(&slots, &members, &mut inputs);
+        assert_eq!(inputs[1], [65, 66]);
+        let shaped = decode_hints(&slots, &members, Some(&inputs));
+        assert_eq!(shaped, [anchors[0], (anchors[1].0, &[65, 66][..])]);
+
+        drop(rx_b);
+        assert_eq!(decode_hints(&slots, &members, Some(&inputs)), [shaped[1]]);
+        let (mut c, _rx_c) = active(&dir, 8, shipped());
+        c.emit(&[77, 78]).unwrap();
+        slots[1] = Some(c);
+        slots[0].as_mut().unwrap().finished = true;
+        assert_eq!(decode_hints(&slots, &members, None), [(&[77][..], &[78][..])]);
     }
 
     #[test]
