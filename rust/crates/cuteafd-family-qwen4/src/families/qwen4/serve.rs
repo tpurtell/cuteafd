@@ -617,6 +617,10 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
                 library: self.engine.library,
                 fallback_ddr5,
                 mark_host_ddr5,
+                explicit_host_budget: matches!(
+                    args.host_cache_bytes,
+                    crate::shared::prefix::budget::HostBudget::Bytes(_)
+                ),
                 reserved_vault_slots: 0,
                 kv_min_tokens: 0,
                 vault_limits: None,

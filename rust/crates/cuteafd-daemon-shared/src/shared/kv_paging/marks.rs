@@ -30,22 +30,31 @@ use std::sync::{Arc, Mutex};
 pub const MARK_VAULT_ID: u32 = u32::MAX;
 
 /// Reference average vaulted snapshot length (tokens) used to scale positional mark side-vault
-/// capacity proportionally to the actual KV vault size (`#1521`, manual review `#52431` #3):
-/// - Under `KV_TIER=spark`, avoids pinning the entire `HOST_CACHE_BYTES` (`auto` up to 32 GiB)
-///   for positional marks while holding `spark_vault_units / expected_units_per_snapshot` vaulted
-///   conversations strictly within `HOST_CACHE_BYTES`.
+/// capacity proportionally to the actual KV vault size (`#1521`, manual review `#52431` #3,
+/// OCR `#5561`):
+/// - Under `KV_TIER=spark` with `HOST_CACHE_BYTES=auto`, avoids pinning the entire auto host
+///   quota (up to 32 GiB) for positional marks while giving 2x more slot headroom than `4096`
+///   for shorter conversations (still strictly bounded by `HOST_CACHE_BYTES` and the physical
+///   `min_tokens` snapshot ceiling). Explicit `HOST_CACHE_BYTES=<bytes>` overrides this
+///   reference-length cap under `KV_TIER=spark` up to the physical `min_tokens` ceiling.
 /// - Under `KV_TIER=spark-ddr5` and `KV_TIER=host-ddr5`, scales mark capacity smoothly with the
 ///   real Spark + DDR5 KV capacity instead of capping vaulted conversations at `2 * max_entries`
 ///   (`40` by default).
-pub const DEFAULT_MARK_SIZING_TOKENS: u64 = 4096;
+pub const DEFAULT_MARK_SIZING_TOKENS: u64 = 2048;
 
 /// Sizes the coordinator pinned-DDR5 positional mark side-vault budget under `KV_TIER=spark`
 /// (where KV pages live exclusively on `#1519` Spark vaults and coordinator DDR5 stores ONLY
 /// vaulted positional marks).
 ///
 /// Guarantees:
-/// - Scales proportionally to `spark_vault_units` (`~1` mark per [`DEFAULT_MARK_SIZING_TOKENS`]
-///   of Spark KV capacity, floored at `max(2 * cache_max_entries, 2)`).
+/// - When `explicit_host_budget` is `false` (`HOST_CACHE_BYTES=auto`), scales proportionally to
+///   `spark_vault_units` (`~1` mark per [`DEFAULT_MARK_SIZING_TOKENS`] of Spark KV capacity,
+///   floored at `max(2 * cache_max_entries, 2)`). If workloads hold shorter conversations near
+///   `min_tokens`, the vault can fill before Spark KV does and trigger early mark-vault LRU drops;
+///   the resolved slot count and effective tokens-per-mark ratio are logged at startup.
+/// - When `explicit_host_budget` is `true` (`HOST_CACHE_BYTES=<bytes>`), honors the operator's
+///   explicit host budget with NO [`DEFAULT_MARK_SIZING_TOKENS`] cap, bounded only by
+///   `host_quota_bytes` and the physical `min_tokens` ceiling.
 /// - Never pins more mark slots than the physical upper bound of snapshots that could
 ///   simultaneously fit in `spark_vault_units` (`spark_vault_units / min_units_per_snapshot`).
 /// - Strictly bounded within `host_quota_bytes` (`HOST_CACHE_BYTES`) and an exact multiple of
@@ -59,6 +68,7 @@ pub fn size_spark_mark_budget(
     min_tokens: usize,
     mark_bytes: usize,
     cache_max_entries: usize,
+    explicit_host_budget: bool,
 ) -> Result<u64, KvPagingError> {
     if mark_bytes == 0 || native_unit_rows == 0 || spark_vault_units == 0 {
         return Err(KvPagingError::InvalidConfig(
@@ -75,18 +85,22 @@ pub fn size_spark_mark_budget(
     let unit_rows = u64::from(native_unit_rows);
     let min_tok = (min_tokens as u64).max(unit_rows);
     let min_units_per_snap = min_tok.div_ceil(unit_rows).max(1);
-    let expected_units_per_snap = DEFAULT_MARK_SIZING_TOKENS
-        .max(min_tok)
-        .div_ceil(unit_rows)
-        .max(1);
     let hard_cap_slots = (spark_vault_units / min_units_per_snap).max(1);
-    let scaled_slots = spark_vault_units / expected_units_per_snap;
-    let floor_slots = (cache_max_entries as u64).saturating_mul(2).max(2);
-    let target_slots = scaled_slots
-        .max(floor_slots)
-        .min(hard_cap_slots)
-        .min(max_quota_slots)
-        .max(1);
+    let target_slots = if explicit_host_budget {
+        max_quota_slots.min(hard_cap_slots).max(1)
+    } else {
+        let expected_units_per_snap = DEFAULT_MARK_SIZING_TOKENS
+            .max(min_tok)
+            .div_ceil(unit_rows)
+            .max(1);
+        let scaled_slots = spark_vault_units / expected_units_per_snap;
+        let floor_slots = (cache_max_entries as u64).saturating_mul(2).max(2);
+        scaled_slots
+            .max(floor_slots)
+            .min(hard_cap_slots)
+            .min(max_quota_slots)
+            .max(1)
+    };
     target_slots
         .checked_mul(mark_u64)
         .ok_or(KvPagingError::Overflow("spark_mark_budget_bytes"))
@@ -1118,39 +1132,64 @@ mod mark_budget_sizing_tests {
     const GIB: u64 = 1 << 30;
 
     #[test]
-    fn spark_mark_budget_scales_with_spark_vault_and_does_not_pin_full_auto_host_cache() {
+    fn spark_mark_budget_scales_with_spark_vault_and_honors_explicit_host_cache_bytes() {
         // GLM-5.4 1x4: 240 GiB Spark vault (~70,000 64-tok units), 3 MiB mark, HOST_CACHE_BYTES=auto (32 GiB).
         let mark_bytes = (3 * MIB) as usize;
-        let budget_4spark =
-            size_spark_mark_budget(32 * GIB, 70_000, 64, 512, mark_bytes, 20).unwrap();
-        let expected_4spark_slots = 70_000 / 64; // 1,093
-        assert_eq!(budget_4spark, expected_4spark_slots * mark_bytes as u64);
+        let budget_4spark_auto =
+            size_spark_mark_budget(32 * GIB, 70_000, 64, 512, mark_bytes, 20, false).unwrap();
+        let expected_4spark_auto_slots = 70_000 / 32; // 2,187 (~1 mark / 2048 tok)
+        assert_eq!(budget_4spark_auto, expected_4spark_auto_slots * mark_bytes as u64);
         assert!(
-            budget_4spark < 4 * GIB,
-            "KV_TIER=spark must NOT pin 32 GiB for marks (got {} MiB)",
-            budget_4spark / MIB
+            budget_4spark_auto < 7 * GIB,
+            "KV_TIER=spark auto must NOT pin 32 GiB for marks (got {} MiB)",
+            budget_4spark_auto / MIB
         );
 
-        // GLM-5.4 1x1: 60 GiB Spark vault (~17,500 units), 32 GiB auto host budget -> ~819 MiB (not 32 GiB).
-        let budget_1spark =
-            size_spark_mark_budget(32 * GIB, 17_500, 64, 512, mark_bytes, 20).unwrap();
-        assert_eq!(budget_1spark, (17_500 / 64) * mark_bytes as u64);
-        assert!(budget_1spark < GIB);
+        // Explicit HOST_CACHE_BYTES=8 GiB overrides the auto 2048-tok cap (no premature cap!).
+        let explicit_8g =
+            size_spark_mark_budget(8 * GIB, 70_000, 64, 512, mark_bytes, 20, true).unwrap();
+        let expected_8g_slots = (8 * GIB) / mark_bytes as u64; // 2,730 (> 2,187 auto cap)
+        assert_eq!(explicit_8g, expected_8g_slots * mark_bytes as u64);
+        assert!(explicit_8g > budget_4spark_auto);
+
+        // Explicit HOST_CACHE_BYTES=32 GiB honors full explicit budget up to physical min_tokens=512 ceiling.
+        let explicit_32g =
+            size_spark_mark_budget(32 * GIB, 70_000, 64, 512, mark_bytes, 20, true).unwrap();
+        let hard_cap_slots = 70_000 / (512 / 64); // 8,750
+        assert_eq!(explicit_32g, hard_cap_slots * mark_bytes as u64);
+        assert!(explicit_32g <= 32 * GIB);
+
+        // GLM-5.4 1x1: 60 GiB Spark vault (~17,500 units), 32 GiB auto host budget -> ~1.6 GiB (not 32 GiB).
+        let budget_1spark_auto =
+            size_spark_mark_budget(32 * GIB, 17_500, 64, 512, mark_bytes, 20, false).unwrap();
+        assert_eq!(budget_1spark_auto, (17_500 / 32) * mark_bytes as u64);
+        assert!(budget_1spark_auto < 2 * GIB);
 
         // Explicit tight HOST_CACHE_BYTES=512 MiB strictly clamps mark budget <= 512 MiB.
-        let tight = size_spark_mark_budget(512 * MIB, 70_000, 64, 512, mark_bytes, 20).unwrap();
-        assert_eq!(tight, (512 / 3) * mark_bytes as u64);
-        assert!(tight <= 512 * MIB);
+        let tight_auto =
+            size_spark_mark_budget(512 * MIB, 70_000, 64, 512, mark_bytes, 20, false).unwrap();
+        let tight_explicit =
+            size_spark_mark_budget(512 * MIB, 70_000, 64, 512, mark_bytes, 20, true).unwrap();
+        assert_eq!(tight_auto, (512 / 3) * mark_bytes as u64);
+        assert_eq!(tight_explicit, (512 / 3) * mark_bytes as u64);
+        assert!(tight_explicit <= 512 * MIB);
 
         // Small CPU test vault (4 units, min_tokens=64) never pins more slots than physical ceiling (4).
-        let tiny = size_spark_mark_budget(64 * MIB, 4, 64, 64, 4096, 20).unwrap();
-        assert_eq!(tiny, 4 * 4096);
+        assert_eq!(
+            size_spark_mark_budget(64 * MIB, 4, 64, 64, 4096, 20, false).unwrap(),
+            4 * 4096
+        );
+        assert_eq!(
+            size_spark_mark_budget(64 * MIB, 4, 64, 64, 4096, 20, true).unwrap(),
+            4 * 4096
+        );
 
         // Fail closed when host_quota_bytes < mark_bytes or invalid geometry.
-        assert!(size_spark_mark_budget(mark_bytes as u64 - 1, 70_000, 64, 512, mark_bytes, 20).is_err());
-        assert!(size_spark_mark_budget(32 * GIB, 0, 64, 512, mark_bytes, 20).is_err());
-        assert!(size_spark_mark_budget(32 * GIB, 70_000, 0, 512, mark_bytes, 20).is_err());
-        assert!(size_spark_mark_budget(32 * GIB, 70_000, 64, 512, 0, 20).is_err());
+        assert!(size_spark_mark_budget(mark_bytes as u64 - 1, 70_000, 64, 512, mark_bytes, 20, false).is_err());
+        assert!(size_spark_mark_budget(mark_bytes as u64 - 1, 70_000, 64, 512, mark_bytes, 20, true).is_err());
+        assert!(size_spark_mark_budget(32 * GIB, 0, 64, 512, mark_bytes, 20, false).is_err());
+        assert!(size_spark_mark_budget(32 * GIB, 70_000, 0, 512, mark_bytes, 20, false).is_err());
+        assert!(size_spark_mark_budget(32 * GIB, 70_000, 64, 512, 0, 20, true).is_err());
     }
 
     #[test]

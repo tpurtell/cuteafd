@@ -398,6 +398,10 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             },
             format!("{}xRTX+{}xSpark", ids.len(), args.peers.len()),
             planned.inputs.host_prefix.quota_bytes,
+            matches!(
+                args.prefix.host_cache_bytes,
+                crate::shared::prefix::budget::HostBudget::Bytes(_)
+            ),
         );
     }
     if args.decode_graphs {

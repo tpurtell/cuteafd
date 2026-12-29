@@ -2323,93 +2323,125 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
     }
 
     // 2. Spark-only mode (`KV_TIER=spark`) with large 64 MiB `HOST_CACHE_BYTES` and 8 MiB Spark
-    //    vault: pins ONLY the proportional Spark mark budget via `size_spark_mark_budget` (NOT
-    //    all 64 MiB!) and reconciles exact startup pinned receipts (`other_bytes == 0`)!
+    //    vault: verifies BOTH `auto` (proportional `DEFAULT_MARK_SIZING_TOKENS=2048` cap, NOT
+    //    64 MiB!) AND explicit `HOST_CACHE_BYTES` (no premature 2048/4096-token cap; honors
+    //    explicit budget up to physical `min_tokens` ceiling), with exact startup pinned
+    //    receipt reconciliation (`other_bytes == 0`) in every case!
     {
         let spark_arena_bytes = 4 * REMOTE_ARENA_THP_BYTES; // 8 MiB per rank
         let auto_host_quota = 64u64 << 20;
         let kv_base = kv_aligned_base;
-        let (mut engine, _mem, _failures) = make_mock_cluster_with_retained(
-            2,
-            spark_arena_bytes,
-            &[(kv_base, POOL_PAGES * PAGE_STRIDE, 0, true)],
-            Vec::new(),
-            Vec::new(),
-            None,
-        )?;
-        engine.set_owner_landing_verified_for_test(true);
-        for r in 0..2 {
-            engine
-                .rank_engine_mut(r)
-                .backend_mut()
-                .set_rdma_port("test-pr9-spark-receipts", 1);
-        }
-        let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
-            family.layout(),
-            PrefixConfig {
-                entries: 20,
-                mark_slots: MARK_SLOTS,
-                keep_logits: true,
-                min_tokens: 512,
-            },
-            None,
-        )?;
-        let mut rt = build_spark_kv_tier_runtime_with_engine(
-            KvTierMode::Spark,
-            &library,
-            &family,
-            engine,
-            None,
-            0,
-            0,
-            None,
-            "test_1x2",
-            "fp8",
-        )?
-        .expect("Spark runtime");
-        let spark_units = (rt.stats_snapshot().accounting.exclusive_vault_units as u64).max(
-            (2 * spark_arena_bytes as u64) / (LATENT_PAGE_BYTES + INDEX_PAGE_BYTES) as u64,
-        );
-        let effective_mark_quota = size_spark_mark_budget(
-            auto_host_quota,
-            spark_units,
-            PAGE_ROWS as u16,
-            cache.min_tokens(),
-            MARK_BYTES,
-            cache.max_entries(),
-        )?;
-        let mark_cuda = CudaCopyEngine::registered_owned(&library, vec![Rc::clone(&mark_alloc)])?;
-        let mv = OwnedCudaMarkSideVault::new(mark_cuda, MARK_BYTES, effective_mark_quota)?;
-        let expected_pinned = mv.total_pinned_bytes();
-        rt = rt.with_mark_vault(Box::new(mv));
+        let page_bytes = (LATENT_PAGE_BYTES + INDEX_PAGE_BYTES) as u64;
+        let expected_spark_units = (2 * spark_arena_bytes as u64) / page_bytes;
 
-        let mstats = rt.mark_vault_stats().expect("Spark mark stats");
-        assert!(
-            mstats.budget_bytes < auto_host_quota / 16,
-            "KV_TIER=spark must NOT pin full 64 MiB HOST_CACHE_BYTES for marks (got {} B)",
-            mstats.budget_bytes
-        );
-        let report = verify_startup_allocation_receipts(
-            &rt,
-            &cache,
-            &[0],
-            expected_pinned,
-            effective_mark_quota,
-        )?;
-        assert_eq!(report.pinned_chunk_bytes, expected_pinned);
-        assert!(report.pinned_chunk_count >= 1);
-        assert!(
-            verify_startup_allocation_receipts(
+        for (label, host_quota, explicit, min_tokens) in [
+            ("auto", auto_host_quota, false, 512usize),
+            ("explicit_intermediate", 160 * 1024u64, true, 512usize),
+            ("explicit_full", auto_host_quota, true, 512usize),
+        ] {
+            let (mut engine, _mem, _failures) = make_mock_cluster_with_retained(
+                2,
+                spark_arena_bytes,
+                &[(kv_base, POOL_PAGES * PAGE_STRIDE, 0, true)],
+                Vec::new(),
+                Vec::new(),
+                None,
+            )?;
+            engine.set_owner_landing_verified_for_test(true);
+            for r in 0..2 {
+                engine
+                    .rank_engine_mut(r)
+                    .backend_mut()
+                    .set_rdma_port(&format!("test-pr9-spark-receipts-{label}"), 1);
+            }
+            let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+                family.layout(),
+                PrefixConfig {
+                    entries: 20,
+                    mark_slots: MARK_SLOTS,
+                    keep_logits: true,
+                    min_tokens,
+                },
+                None,
+            )?;
+            let mut rt = build_spark_kv_tier_runtime_with_engine(
+                KvTierMode::Spark,
+                &library,
+                &family,
+                engine,
+                None,
+                0,
+                0,
+                None,
+                "test_1x2",
+                "fp8",
+            )?
+            .expect("Spark runtime");
+            let spark_units = (rt.stats_snapshot().accounting.exclusive_vault_units as u64)
+                .max(expected_spark_units);
+            let effective_mark_quota = size_spark_mark_budget(
+                host_quota,
+                spark_units,
+                PAGE_ROWS as u16,
+                cache.min_tokens(),
+                MARK_BYTES,
+                cache.max_entries(),
+                explicit,
+            )?;
+            let mark_cuda =
+                CudaCopyEngine::registered_owned(&library, vec![Rc::clone(&mark_alloc)])?;
+            let mv = OwnedCudaMarkSideVault::new(mark_cuda, MARK_BYTES, effective_mark_quota)?;
+            let expected_pinned = mv.total_pinned_bytes();
+            rt = rt.with_mark_vault(Box::new(mv));
+
+            let mstats = rt.mark_vault_stats().expect("Spark mark stats");
+            let auto_slots = (spark_units / (DEFAULT_MARK_SIZING_TOKENS / PAGE_ROWS as u64)) as u32;
+            let hard_cap_slots = (spark_units / (min_tokens as u64 / PAGE_ROWS as u64)) as u32;
+            match label {
+                "auto" => {
+                    assert_eq!(mstats.capacity_slots, auto_slots);
+                    assert!(
+                        mstats.budget_bytes < auto_host_quota / 16,
+                        "KV_TIER=spark auto must NOT pin full 64 MiB HOST_CACHE_BYTES for marks (got {} B)",
+                        mstats.budget_bytes
+                    );
+                }
+                "explicit_intermediate" => {
+                    assert_eq!(
+                        mstats.capacity_slots,
+                        (host_quota / MARK_BYTES as u64) as u32
+                    );
+                    assert!(mstats.capacity_slots > auto_slots);
+                    assert!(mstats.capacity_slots < hard_cap_slots);
+                }
+                "explicit_full" => {
+                    assert_eq!(mstats.capacity_slots, hard_cap_slots);
+                    assert!(mstats.capacity_slots > auto_slots);
+                }
+                _ => unreachable!(),
+            }
+            let report = verify_startup_allocation_receipts(
                 &rt,
                 &cache,
                 &[0],
-                expected_pinned + 1,
-                auto_host_quota,
-            )
-            .is_err(),
-            "Spark mark receipt drift must fail closed"
-        );
-        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+                expected_pinned,
+                effective_mark_quota,
+            )?;
+            assert_eq!(report.pinned_chunk_bytes, expected_pinned);
+            assert!(report.pinned_chunk_count >= 1);
+            assert!(
+                verify_startup_allocation_receipts(
+                    &rt,
+                    &cache,
+                    &[0],
+                    expected_pinned + 1,
+                    host_quota,
+                )
+                .is_err(),
+                "Spark mark receipt drift must fail closed ({label})"
+            );
+            let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        }
     }
 
     // 3. SparkDdr5 mode: scales marks past 40 AND startup receipts count the shared

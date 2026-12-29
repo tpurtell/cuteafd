@@ -4458,6 +4458,11 @@ pub struct SparkKvTierFactoryConfig<'a> {
     /// - Must be `None` on mark-free families and under `KV_TIER=spark-ddr5` (which shares
     ///   `fallback_ddr5`).
     pub mark_host_ddr5: Option<(CudaCopyEngine<'a>, u64)>,
+    /// Whether the operator explicitly supplied `HOST_CACHE_BYTES=<bytes>` (`true`) rather than
+    /// leaving it at `HOST_CACHE_BYTES=auto` (`false`). Passed explicitly because some families
+    /// (such as GLM-5.4 and Ling-3.3) materialize `planned.prefix(&args.prefix)` as
+    /// `HostBudget::Bytes(quota_bytes)` even for `auto`.
+    pub explicit_host_budget: bool,
     /// Reserved vault slots per component subtracted before net-bundle capacity (default 0).
     pub reserved_vault_slots: u64,
     /// Minimum required net logical tokens (`KV_MIN_TOKENS`; 0 requires `>= 1` complete vault unit).
@@ -4560,6 +4565,10 @@ where
         library,
         fallback_ddr5: None,
         mark_host_ddr5: None,
+        explicit_host_budget: matches!(
+            args.host_cache_bytes,
+            crate::shared::prefix::budget::HostBudget::Bytes(_)
+        ),
         reserved_vault_slots: 0,
         kv_min_tokens: 0,
         vault_limits: None,
@@ -4882,6 +4891,29 @@ where
                                 spec.family
                             )
                         })?;
+                    let mark_slots = mv.total_pinned_bytes() / (layout.mark_bytes as u64);
+                    let total_kv_units = admission
+                        .net_vault_units
+                        .saturating_add(kv_quota / (page_bytes as u64));
+                    let effective_tokens_per_mark = total_kv_units
+                        .saturating_mul(u64::from(native_unit_rows))
+                        / mark_slots.max(1);
+                    tracing::info!(
+                        family = spec.family,
+                        kv_tier = mode.label(),
+                        sizing_mode = "shared_host_budget",
+                        mark_slots,
+                        mark_bytes = layout.mark_bytes,
+                        mark_budget_bytes = mv.total_pinned_bytes(),
+                        kv_budget_bytes = kv_quota,
+                        host_quota_bytes = fb_quota,
+                        spark_vault_units = admission.net_vault_units,
+                        native_unit_rows,
+                        min_tokens = cache_min_tokens,
+                        default_mark_sizing_tokens = super::marks::DEFAULT_MARK_SIZING_TOKENS,
+                        effective_tokens_per_mark,
+                        "KV_TIER positional mark side-vault sized"
+                    );
                     (Some(Box::new(fb_vault)), Some(Box::new(mv)), expected_pinned, fb_quota)
                 } else {
                     let fb_vault =
@@ -4910,6 +4942,7 @@ where
                     cache_min_tokens,
                     layout.mark_bytes,
                     cache_max_entries,
+                    cfg.explicit_host_budget,
                 )
                 .map_err(|e| {
                     anyhow::anyhow!(
@@ -4929,6 +4962,31 @@ where
                     )
                 })?;
                 let expected_pinned = mv.total_pinned_bytes();
+                let mark_slots = expected_pinned / (layout.mark_bytes as u64);
+                let effective_tokens_per_mark = admission
+                    .net_vault_units
+                    .saturating_mul(u64::from(native_unit_rows))
+                    / mark_slots.max(1);
+                let sizing_mode = if cfg.explicit_host_budget {
+                    "explicit_host_budget"
+                } else {
+                    "auto"
+                };
+                tracing::info!(
+                    family = spec.family,
+                    kv_tier = mode.label(),
+                    sizing_mode,
+                    mark_slots,
+                    mark_bytes = layout.mark_bytes,
+                    mark_budget_bytes = expected_pinned,
+                    host_quota_bytes = mark_quota,
+                    spark_vault_units = admission.net_vault_units,
+                    native_unit_rows,
+                    min_tokens = cache_min_tokens,
+                    default_mark_sizing_tokens = super::marks::DEFAULT_MARK_SIZING_TOKENS,
+                    effective_tokens_per_mark,
+                    "KV_TIER positional mark side-vault sized"
+                );
                 (None, Some(Box::new(mv)), expected_pinned, effective_mark_quota)
             } else {
                 (None, None, 0, 0)
@@ -5140,6 +5198,25 @@ where
                         spec.family
                     );
                 }
+                let mark_slots = mv.total_pinned_bytes() / (layout.mark_bytes as u64);
+                let effective_tokens_per_mark = (kv_quota / (page_bytes as u64))
+                    .saturating_mul(u64::from(native_unit_rows))
+                    / mark_slots.max(1);
+                tracing::info!(
+                    family = spec.family,
+                    kv_tier = KvTierMode::HostDdr5.label(),
+                    sizing_mode = "shared_host_budget",
+                    mark_slots,
+                    mark_bytes = layout.mark_bytes,
+                    mark_budget_bytes = mv.total_pinned_bytes(),
+                    kv_budget_bytes = kv_quota,
+                    host_quota_bytes = quota_bytes,
+                    native_unit_rows,
+                    min_tokens = cache_min_tokens,
+                    default_mark_sizing_tokens = super::marks::DEFAULT_MARK_SIZING_TOKENS,
+                    effective_tokens_per_mark,
+                    "KV_TIER positional mark side-vault sized"
+                );
                 (vault, Some(Box::new(mv)), expected_pinned)
             } else {
                 let vault = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota_bytes)
