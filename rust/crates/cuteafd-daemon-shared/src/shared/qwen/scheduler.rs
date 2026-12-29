@@ -123,6 +123,27 @@ pub trait Backend<'a> {
     fn shared_start_by_default(&self) -> bool { false }
     /// How many of the last message boundaries get a snapshot where `--prefix-point-boundaries` gives no number.
     fn boundaries_by_default(&self) -> usize { 0 }
+    /// Optional checkpoint/view system fingerprint advertised on `InferenceChunk::Ready`.
+    fn system_fingerprint(&self) -> Option<String> { None }
+    /// Optional family-specific fields merged into `/v1/stats` when published.
+    /// `idle` is true only when the scheduler is idle (no active, prefilling,
+    /// stalled, or in-flight KV restore/tier work).
+    fn extend_stats(&self, _stats: &mut serde_json::Value, _idle: bool) {}
+    /// Whether this family implements the idle-server `verify_timing` benchmark probe.
+    fn supports_verify_timing(&self) -> bool { false }
+    /// Runs a `verify_timing` probe on scratch sequences of an idle server without evicting
+    /// retained prefixes. Only called when [`Self::supports_verify_timing`] is true.
+    fn run_verify_timing(
+        &self,
+        _family: &Self::Prefix,
+        _cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+        _selector: &mut TokenSelector<'a>,
+        _free_slots: &mut Vec<i32>,
+        _tokens: &[u32],
+        _timing: &cuteafd_api::openai::probe::verify_timing::VerifyTiming,
+    ) -> Result<cuteafd_api::openai::probe::verify_timing::VerifyTimingRecord> {
+        anyhow::bail!("verify timing is not implemented for {}", self.geometry().family)
+    }
     fn library(&self) -> &'a NativeLibrary;
     fn profile(&self) -> &RefCell<[f64; 2]>;
     /// Observe the scheduler's sole selector before readiness. Families whose
@@ -134,6 +155,18 @@ pub trait Backend<'a> {
     fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia,
         cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &Path) -> Result<()>;
     fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Self::Coordinates>;
+    /// Prepare per-slot backend state (such as allocating and resetting a drafter
+    /// context ring for `PREFIX_DRAFT`) once before prefix admission invokes
+    /// [`Self::placement`] and `PrefixFamily::restore_with`. Because `PrefixCache`
+    /// may call [`Self::placement`] again on a restore-failure fallback to cold
+    /// admission, ring allocation and reset live here rather than inside
+    /// [`Self::placement`]. `neural` is false when neural drafting is disabled
+    /// (including `no_speculation` probes).
+    fn prepare_admit(&self, _slot: i32, _neural: bool) -> Result<()> { Ok(()) }
+    /// Undo [`Self::prepare_admit`] when admission does not take ownership of a
+    /// live placement (e.g., transient KV deferral, vaulted-restore miss, or
+    /// elastic sidecar eviction without [`Self::cancel`]).
+    fn abort_admit(&self, _slot: i32) {}
     fn placement(&self, units: Vec<u32>, slot: i32) -> Self::Placement;
     fn bind_request(&self, placement: &mut Self::Placement, coordinates: Self::Coordinates,
         media: RequestMedia, tokens: &[u32], resume: usize) -> Result<()>;
@@ -174,7 +207,9 @@ pub trait Backend<'a> {
     }
     fn packed_limits(&self) -> Option<crate::shared::prefill_packing::Limits> { None }
     fn packed_table_budget(&self) -> Option<crate::shared::prefill_packing::TableBudget> { None }
-    fn packed_table_entries(&self, _placement: &Self::Placement) -> [usize; 2] { [0; 2] }
+    /// Packed-prefill page-table entries charged when this chunk advances
+    /// `placement` to `end` (`segment.start + segment.rows`).
+    fn packed_table_entries(&self, _placement: &Self::Placement, _end: usize) -> [usize; 2] { [0; 2] }
     fn coordinator_packed_cap(&self) -> Result<Option<usize>> { Ok(None) }
     fn checked_packed_limits(&self) -> Result<Option<crate::shared::prefill_packing::Limits>> {
         let mut limits = self.packed_limits();
@@ -233,6 +268,25 @@ pub trait Backend<'a> {
     fn end_expert_round(&self) {}
     /// Drop any unaccepted replay owned by this request before its storage is released.
     fn cancel(&self, _placement: &Self::Placement) -> Result<()> { Ok(()) }
+    /// Guard host/device consumption of live device outputs queued by a preceding
+    /// engine step (such as `selector.select`, logit readback, or probe row
+    /// recording after `verify_device` / `prefill_device`). Backends whose
+    /// submission guard ends when the step returns (like MiMo's
+    /// `MimoEngine::submit`) override this so a post-step CUDA or selection
+    /// failure terminally aborts, drains compute/link streams, and latches
+    /// quarantine state before `release_failed` can recycle pages or slots.
+    fn guard_step_consumer<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T>
+    where
+        Self: Sized,
+    {
+        body()
+    }
+    /// Map a media admission/encoding error to the client-facing failure.
+    /// Backends that sanitize raw encoder internals override this while keeping
+    /// detailed reasons in server logs.
+    fn media_failure(&self, error: cuteafd_engine::media::MediaError) -> NativeFailure {
+        media_failure(error)
+    }
     /// Page boundaries constrain packing and verify windows even when the backend
     /// seals accepted pages itself, as Inkling does.
     fn bms_pages(&self) -> bool { self.bms_sealer().is_some() }
@@ -863,12 +917,16 @@ struct VerifyBucket {
 struct VerifyStats {
     real: Vec<VerifyBucket>,
     bucket: Vec<VerifyBucket>,
+    output_tokens: u64,
+    drafted_tokens: u64,
+    accepted_drafts: u64,
 }
 
 impl VerifyStats {
     fn new(decode_rows: usize) -> Self {
         Self { real: vec![VerifyBucket::default(); decode_rows + 1],
-            bucket: vec![VerifyBucket::default(); decode_rows + 1] }
+            bucket: vec![VerifyBucket::default(); decode_rows + 1],
+            output_tokens: 0, drafted_tokens: 0, accepted_drafts: 0 }
     }
 
     fn record(&mut self, rows: usize, bucket: usize, spec: bool, ms: f64) {
@@ -890,6 +948,9 @@ impl VerifyStats {
         let rows = self.real.iter().enumerate().filter(|(_, v)| v.steps > 0)
             .map(|(rows, value)| (rows.to_string(), value.steps)).collect::<std::collections::BTreeMap<_, _>>();
         serde_json::json!({"rows": rows, "by_real_rows": timing(&self.real), "by_bucket": timing(&self.bucket),
+            "verification_rounds": self.real.iter().map(|b| b.steps).sum::<u64>(),
+            "output_tokens": self.output_tokens, "drafted_tokens": self.drafted_tokens,
+            "accepted_drafts": self.accepted_drafts,
             "timing_scope": "serving verify plus token selection host wall; existing synchronization boundary; excludes draft and commit; cumulative attempts including errors"})
     }
 }
@@ -979,11 +1040,19 @@ mod verify_tests {
         assert_eq!(json["by_bucket"]["24"]["verify_ms_sum"], 22.5);
         assert_eq!(json["by_bucket"]["24"]["verify_ms_max"], 12.5);
         assert_eq!(json["by_real_rows"]["16"]["speculative_steps"], 0);
+        assert_eq!(json["verification_rounds"], 3);
+        assert_eq!(json["output_tokens"], 0);
+        stats.output_tokens = 9;
+        stats.drafted_tokens = 12;
+        stats.accepted_drafts = 6;
+        let json = stats.snapshot();
+        assert_eq!(json["output_tokens"], 9);
+        assert_eq!(json["drafted_tokens"], 12);
+        assert_eq!(json["accepted_drafts"], 6);
     }
 }
 
 /// Serving statistics for `/v1/stats`.
-#[allow(clippy::too_many_arguments)]
 /// While the scheduler is busy, `/v1/stats` is rebuilt when an admission, retirement or stall
 /// changes its request counts and otherwise at most every [`PUBLISH_INTERVAL`]: building it
 /// (one JSON value with the prefix, media, verify and host-cache stats) cost ~90 us of host
@@ -1005,20 +1074,24 @@ impl PublishGate {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn publish<E: Encoder, M: Clone + Default>(stats: &Mutex<serde_json::Value>, requests: u64, generated: u64, active: usize, prefilling: usize,
     cache: &PrefixCache<HostCopyEngine<'_>, M>, media: &MediaAdmission<Prompt, E>,
     preparer: Option<&cuteafd_api::openai::media::MediaPreparer>, verify: &VerifyStats, reserve: &Reserve, stalled: usize,
-    kv_tier: Option<&crate::shared::kv_paging::KvTierRuntime<'_, HostCopyEngine<'_>, M>>) {
+    kv_tier: Option<&crate::shared::kv_paging::KvTierRuntime<'_, HostCopyEngine<'_>, M>>, idle: bool,
+    extend: impl FnOnce(&mut serde_json::Value, bool)) {
     if active == 0 && prefilling == 0 { cache.refresh_serving_stats(); }
     let prefix_stats = cache.serving_stats();
+    let mut snapshot = serde_json::json!({ "draft_policy": history::snapshot(),"requests": requests, "generated_tokens": generated, "active": active,
+        "prefilling": prefilling, "prefix_cache": prefix_stats, "verify": verify.snapshot(), "kv_reserve": reserve.snapshot(stalled),
+        "media": media.stats(prefix_stats.media_key_collisions, preparer.map_or(0, |p| p.memo_hits()))});
+    crate::shared::host_cache_stats::add_host_cache(&mut snapshot, &prefix_stats, cache.host_config());
+    if let Some(tier) = kv_tier {
+        snapshot["kv_tier"] = tier.stats_json();
+    }
+    extend(&mut snapshot, idle);
     if let Ok(mut stats) = stats.lock() {
-        *stats = serde_json::json!({ "draft_policy": history::snapshot(),"requests": requests, "generated_tokens": generated, "active": active,
-            "prefilling": prefilling, "prefix_cache": prefix_stats, "verify": verify.snapshot(), "kv_reserve": reserve.snapshot(stalled),
-            "media": media.stats(prefix_stats.media_key_collisions, preparer.map_or(0, |p| p.memo_hits()))});
-        crate::shared::host_cache_stats::add_host_cache(&mut stats, &prefix_stats, cache.host_config());
-        if let Some(tier) = kv_tier {
-            stats["kv_tier"] = tier.stats_json();
-        }
+        *stats = snapshot;
     }
     // Sampled once, outside the stats lock, after the first request retires so a
     // settled device is measured rather than a partial decode step. Silent when
@@ -1462,7 +1535,7 @@ fn packed_chunk<P: Placement, D>(p: &Prefill<'_, P, D>) -> Option<(usize, usize)
 fn round_packed<P>(queue: &mut PrefillQueue<P>, limits: Option<crate::shared::prefill_packing::Limits>,
     budget: Option<crate::shared::prefill_packing::TableBudget>, most: usize, bms: bool,
     excluded: &std::cell::Cell<Duration>, shape: impl Fn(&P) -> Option<(usize, usize)>,
-    entries: impl Fn(&P) -> [usize; 2], chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>)
+    entries: impl Fn(&P, usize) -> [usize; 2], chunk: impl FnMut(&mut [P]) -> Vec<Result<Chunk>>)
     -> Vec<(P, Result<()>)> {
     queue.round_packed_excluding(limits.map_or(0, |l| l.rows), most, excluded,
         |p| shape(p).map(|(_, rows)| rows),
@@ -1474,7 +1547,15 @@ fn round_packed<P>(queue: &mut PrefillQueue<P>, limits: Option<crate::shared::pr
             };
             limits.is_some_and(|limits| crate::shared::prefill_packing::plan(&shapes, &limits).is_ok())
                 && (!bms || crate::shared::bms_seal::packable(&shapes))
-                && budget.is_none_or(|budget| budget.fits(group.iter().chain([next]).map(&entries)))
+                && budget.is_none_or(|budget| {
+                    budget.fits(
+                        group
+                            .iter()
+                            .chain([next])
+                            .zip(&shapes)
+                            .map(|(p, &(start, rows))| entries(p, start + rows)),
+                    )
+                })
         },
         chunk)
 }
@@ -1496,7 +1577,7 @@ fn packing_rechecks_a_departure_between_capacity_and_shape_validation() {
                 // While sizing the second member, close either side of the candidate pair.
                 if id == 1 { drop(receiver.take()); }
                 eligible.then_some((0, id + 1))
-            }, |_| [1, 1], |group| {
+            }, |_, _| [1, 1], |group| {
                 seen.push(group.to_vec());
                 group.iter().map(|_| Ok(Chunk::Done)).collect()
             });
@@ -1523,7 +1604,7 @@ fn scheduler_splits_for_metadata_capacity_before_submission() {
     let budget = TableBudget([10, 2]);
     for expected in [&[0, 1][..], &[2], &[3, 4]] {
         let finished = round_packed(&mut queue, Some(limits), Some(budget), 8, false, &Default::default(),
-            |_| Some((128, 1)), |&id| entries[id], |group| {
+            |_| Some((128, 1)), |&id, _| entries[id], |group| {
                 assert_eq!(group, expected);
                 assert!(budget.offsets(group.iter().map(|&id| entries[id])).is_ok());
                 group.iter().map(|_| Ok(Chunk::Done)).collect()
@@ -1532,6 +1613,43 @@ fn scheduler_splits_for_metadata_capacity_before_submission() {
         assert!(finished.iter().all(|(_, result)| result.is_ok()));
     }
     assert!(queue.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn scheduler_passes_current_chunk_end_to_packed_table_entries() {
+    use crate::shared::prefill_packing::{Limits, TableBudget};
+    // Two 100K-token prompts: full prompts exceed the 2,048-column page table together
+    // (1,563 + 1,563 = 3,126 > 2,048), but their early chunks (end = 2,048 -> 32 pages each)
+    // fit together easily and only split once their active chunks reach the late positions.
+    let limits = Limits { rows: 4096, chunk_rows: 2048, max_context: 131_072, taps: None };
+    let budget = TableBudget([2048, 512]);
+    let glmf_entries = |_id: &usize, end: usize| [end.div_ceil(64), end.div_ceil(256)];
+
+    let mut early = PrefillQueue::new(0.2).one_wave_rounds();
+    early.push(0usize);
+    early.push(1usize);
+    let mut early_groups = Vec::new();
+    let finished = round_packed(&mut early, Some(limits), Some(budget), 8, false, &Default::default(),
+        |_| Some((0, 2048)), glmf_entries, |group| {
+            early_groups.push(group.to_vec());
+            group.iter().map(|_| Ok(Chunk::Done)).collect()
+        });
+    assert_eq!(finished.len(), 2);
+    assert_eq!(early_groups, vec![vec![0, 1]]);
+
+    let mut late = PrefillQueue::new(0.2).one_wave_rounds();
+    late.push(0usize);
+    late.push(1usize);
+    let mut late_groups = Vec::new();
+    while !late.is_empty() {
+        round_packed(&mut late, Some(limits), Some(budget), 8, false, &Default::default(),
+            |_| Some((100_000, 64)), glmf_entries, |group| {
+                late_groups.push(group.to_vec());
+                group.iter().map(|_| Ok(Chunk::Done)).collect()
+            });
+    }
+    assert_eq!(late_groups, vec![vec![0], vec![1]]);
 }
 
 /// Unrestricted packing isolates a BMS resume crossing its page end (60..70)
@@ -1555,7 +1673,7 @@ fn packing_respects_bms_page_boundaries_and_unattested_exact_routes() {
         let mut seen = Vec::new();
         while !queue.is_empty() {
             round_packed(&mut queue, Some(limits), None, 8, bms, &Default::default(), |&id| Some(shapes[id]),
-                |_| [1, 1], |group| {
+                |_, _| [1, 1], |group| {
                     seen.push(group.to_vec());
                     if group.len() > 1 {
                         assert!(!bms || crate::shared::bms_seal::packable(&group.iter().map(|&id| shapes[id]).collect::<Vec<_>>()));
@@ -1629,14 +1747,15 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         let mut outputs = Vec::with_capacity(group.len());
         for (p, &end) in group.iter_mut().zip(&ends) {
             let open = open_draft_point(&p.plan, p.chunks, end, effective_neural(neural, &p.job.probe) && engine.open_draft_at_points());
-            let Prefill { job, constraint, tokens, done, placement, seq, first, prompt_row, resume, .. } = p;
+            let Prefill { job, constraint, tokens, done, placement, seq, first, prompt_row, resume, chunks, .. } = p;
             let start = placement.len();
             sequences.push(PrefillSeq { placement, tokens: &tokens[*done..end], start,
                 next: if open { None } else { tokens.get(end).copied() }, draft: seq, neural: effective_neural(neural, &job.probe) });
-            outputs.push((&*job, constraint, first, prompt_row, tokens.len(), end, *resume));
+            outputs.push((&*job, constraint, first, prompt_row, tokens.len(), end, *resume, *chunks));
         }
+        cuteafd_api::openai::first_prefill(outputs.iter().map(|(job, .., chunks)| (job.prefill_timing.as_deref(), *chunks)));
         observe_prefill(|| engine.prefill_packed(&mut sequences, cache.pool(), &mut |i, logits| {
-            let (job, constraint, first, retained, len, end, resume) = &mut outputs[i];
+            let (job, constraint, first, retained, len, end, resume, _) = &mut outputs[i];
             // commit_chunk handles departures only after the entire pass succeeds.
             if job.events.is_closed() { return Ok(Ok(())); }
             if end != len { return Ok(Ok(())); }
@@ -1791,10 +1910,10 @@ impl<'a, P, M> SchedulerGpuOwners<'a, P, M> {
 impl<P, M> Drop for SchedulerGpuOwners<'_, P, M> {
     fn drop(&mut self) {
         let should_quarantine = self.quarantine_unproven_dma
+            || self.library.is_quarantined_after_failed_drain()
             || (self.sidecar
                 && (!self.clean_exit
                     || std::thread::panicking()
-                    || self.library.is_quarantined_after_failed_drain()
                     || crate::shared::api::scoped_engine_health_failed()));
         if should_quarantine {
             self.library.quarantine_module_after_failed_drain();
@@ -2074,7 +2193,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                         });
                         let events = waiter.job.job.events.clone();
                         if let Err((_, error)) = media.enqueue(waiter) {
-                            let _ = events.send(Err(media_failure(error)));
+                            let _ = events.send(Err(engine.media_failure(error)));
                             accepted_events.retire(&events);
                         }
                         continue;
@@ -2148,7 +2267,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 job.prefix_cache_source.set(resume, true);
                 probe::admitted(&job.probe, geometry.family, &tokens, resume);
                 let _ = job.events.send(Ok(InferenceChunk::Ready {
-                    system_fingerprint: None,
+                    system_fingerprint: engine.system_fingerprint(),
                     prompt_usage: PromptUsage {
                         prompt_tokens: tokens.len(),
                         prompt_cache_hit_tokens: resume,
@@ -2328,7 +2447,7 @@ pub fn schedule<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     -> Result<()> {
     let result = schedule_inner(
         engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
-        decode_share, prefix, loop_abort, select, media, preparer, false, gpu_turn, None, initialized,
+        decode_share, prefix, loop_abort, select, media, preparer, false, gpu_turn, None, None, initialized,
     );
     if let Err(error) = &result {
         fail_queued_inputs(error, media, receive);
@@ -2352,7 +2471,28 @@ pub fn schedule_sidecar<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Pa
     -> Result<()> {
     let result = schedule_inner(
         engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
-        decode_share, prefix, loop_abort, select, media, preparer, true, None, sidecar_turn, initialized,
+        decode_share, prefix, loop_abort, select, media, preparer, true, None, sidecar_turn, None, initialized,
+    );
+    if let Err(error) = &result {
+        fail_queued_inputs(error, media, receive);
+    }
+    result
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_with_trace_for_test<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
+    receive: &mut mpsc::Receiver<NativeRequest>, stats: &Mutex<serde_json::Value>, max_sequences: usize,
+    drafts: Drafts, length: crate::shared::draft::length::DraftLength, eos: Vec<u32>, decode_share: DecodeShareArgs, prefix: &PrefixArgs,
+    loop_abort: LoopAbortConfig, select: SelectPlacement,
+    media: &mut MediaAdmission<Prompt, B::Encoder>,
+    preparer: Option<&cuteafd_api::openai::media::MediaPreparer>,
+    trace_path: Option<&std::path::Path>,
+    initialized: impl FnOnce() -> Result<()>)
+    -> Result<()> {
+    let result = schedule_inner(
+        engine, snapshot, receive, stats, max_sequences, drafts, length, eos,
+        decode_share, prefix, loop_abort, select, media, preparer, false, None, None, trace_path, initialized,
     );
     if let Err(error) = &result {
         fail_queued_inputs(error, media, receive);
@@ -2370,6 +2510,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     is_sidecar: bool,
     primary_gpu_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
     sidecar_turn: Option<std::sync::Arc<crate::shared::gpu_turn::GpuTurn>>,
+    trace_path: Option<&std::path::Path>,
     initialized: impl FnOnce() -> Result<()>)
     -> Result<()> {
     let geometry = engine.geometry();
@@ -2436,7 +2577,13 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             engine.configure_draft_scores(traced, scored);
             Some(Policy::new(length, width, engine.draft_head_kind()))
         } else { None };
-        let trace = Trace::open()?;
+        let trace = match trace_path {
+            #[cfg(any(test, feature = "test-support"))]
+            Some(path) => Some(Trace(crate::shared::speculation_trace::Trace::open_path_for_test(path)?)),
+            #[cfg(not(any(test, feature = "test-support")))]
+            Some(_) => unreachable!("trace_path override is test-only"),
+            None => Trace::open()?,
+        };
         let prefills = prefill_queue::<B::Placement, B::Draft>(decode_share)?;
         let reserve = Reserve::new(
             prefix.reserve.config(geometry.max_context)?,
@@ -2452,7 +2599,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
     let mut in_flight_restores: std::collections::BTreeMap<u64, PendingVaultRestore<'_, '_, B>> = std::collections::BTreeMap::new();
     let kv_tier_wakeup = kv_tier.as_ref().map(|t| t.scheduler_wakeup());
     let (mut requests, mut generated_total, mut admissions) = (0u64, 0u64, 0u64);
-    let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+    let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
         stats: VerifyStats::new(geometry.decode_rows) };
     // This family's only decode lane (`LaneSupport::One`), polled on this thread.
     let lanes = LaneSet::default();
@@ -2554,7 +2701,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         None => continue,
                     },
                     MediaPoll::Failed(prompt, error) => {
-                        let _ = prompt.job.events.send(Err(media_failure(error)));
+                        let _ = prompt.job.events.send(Err(engine.media_failure(error)));
                         accepted_events.retire(&prompt.job.events);
                         continue;
                     }
@@ -2563,7 +2710,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         if gate.due(!busy, [requests, generated_total, active.len() as u64, prefills.len() as u64,
                             stalled.len() as u64], Instant::now()) {
                             publish(stats, requests, generated_total, active.len(), prefills.len(), cache, media, preparer, &lane.stats,
-                                &reserve, stalled.len(), kv_tier.as_ref());
+                                &reserve, stalled.len(), kv_tier.as_ref(), !busy, |s, idle| engine.extend_stats(s, idle));
                         }
                         let job = if !busy && media.is_empty() {
                             engine.poll_idle()?;
@@ -2663,6 +2810,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             }
                         };
                         accepted_events.track(&job.events);
+                        if let Some(timing) = &job.prefill_timing {
+                            timing.dequeued();
+                        }
                         if let Err(reason) = engine.prepare_request_for_elastic_sidecar(cache, family) {
                             let _ = job.events.send(Err(NativeFailure::ElasticUnavailable(reason)));
                             accepted_events.retire(&job.events);
@@ -2685,6 +2835,31 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             accepted_events.retire(&job.events);
                             continue;
                         };
+                        if engine.supports_verify_timing() {
+                            if let Some(timing) = probe::verify_timing::admit(&job.probe, busy || !media.is_empty()) {
+                                let probe = job.probe.clone().expect("verify timing is a probe");
+                                let outcome = timing.and_then(|timing| {
+                                    probe::admitted(&job.probe, geometry.family, &tokens, 0);
+                                    engine.run_verify_timing(family, cache, selector, &mut free_slots, &tokens, &timing)
+                                });
+                                match outcome {
+                                    Ok(record) => {
+                                        probe.verify_timing(record);
+                                        let _ = job.events.send(Ok(InferenceChunk::Ready {
+                                            system_fingerprint: engine.system_fingerprint(),
+                                            prompt_usage: PromptUsage { prompt_tokens: probe.record().prompt_ids.len(), prompt_cache_hit_tokens: 0 },
+                                        }));
+                                        let _ = job.events.send(Ok(InferenceChunk::Finish { finish_reason: InferenceFinishReason::Length }));
+                                    }
+                                    Err(error) => {
+                                        probe.fail(format!("verify timing: {error:#}"));
+                                        let _ = job.events.send(Err(NativeFailure::BadRequest(format!("verify timing: {error:#}"))));
+                                    }
+                                }
+                                accepted_events.retire(&job.events);
+                                continue;
+                            }
+                        }
                         let events = job.events.clone();
                         let (prompt, mut request_media, jobs) = match engine.prepare(job, tokens) {
                             Ok(prepared) => prepared,
@@ -2731,7 +2906,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             }
                             Err(waiter) => {
                                 if let Err((_, error)) = media.enqueue(waiter) {
-                                    let _ = events.send(Err(media_failure(error)));
+                                    let _ = events.send(Err(engine.media_failure(error)));
                                     accepted_events.retire(&events);
                                 }
                                 continue;
@@ -2846,6 +3021,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             draft: h.draft,
                         }))
                         .collect();
+                    if let Err(error) = engine.prepare_admit(slot, request_neural) {
+                        drop(active_demands);
+                        drop(holding);
+                        free_slots.push(slot);
+                        return Err(error);
+                    }
                     let outcome = tier.begin_vaulted_restore(
                         cache,
                         family,
@@ -2901,6 +3082,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         }
                         Ok(crate::shared::kv_paging::BeginRestoreOutcome::Waiting) => {
                             drop(holding);
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             let busy_now = busy
                                 || !in_flight_restores.is_empty()
@@ -2921,6 +3103,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         // while making card room) — return slot and fall through cleanly to normal
                         // card/cold admission rather than failing a cold-servable request!
                         Ok(crate::shared::kv_paging::BeginRestoreOutcome::SnapshotUnavailable) => {
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             tracing::info!(
                                 snapshot_id = vhit.snapshot_id,
@@ -2932,6 +3115,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             hot_card_tokens,
                         }) => {
                             drop(holding);
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             let _ = ready.job().job.events.send(Err(NativeFailure::prompt_too_long(
                                 requested_tokens,
@@ -2944,6 +3128,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         Err(err) => {
                             // Non-capacity restore admission failure before anything was emitted:
                             // fall through cleanly to normal card/cold prefill!
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             tracing::warn!(
                                 snapshot_id = vhit.snapshot_id,
@@ -3032,7 +3217,6 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 }
             };
             // Lookup, fork of the retained units and restore of the state mark (byte-exact).
-            let build = |units| engine.placement(units, slot);
             let admission = {
                 let _sidecar = match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
                     Ok(guard) => guard,
@@ -3046,6 +3230,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     accepted_events.retire(&ready.job().job.events);
                     continue;
                 }
+                if let Err(error) = engine.prepare_admit(slot, request_neural) {
+                    free_slots.push(slot);
+                    return Err(error);
+                }
+                let build = |units| engine.placement(units, slot);
                 if cold { cache.admit_cold(family, ready.job().tokens.len(), extent, build) }
                     else if engine.needs_snapshot_filter(request_neural) {
                         cache.admit_native_compatible(family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
@@ -3055,6 +3244,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let admitted = match admission {
                 Ok(admitted) => admitted,
                 Err(error) => {
+                    engine.abort_admit(slot);
                     free_slots.push(slot);
                     match kv_waiter.defer(ready, &error, busy, cache.pool().release_epoch()) {
                         Ok(()) => break,
@@ -3070,7 +3260,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     release(family, cache, &mut free_slots, &admitted.placement, geometry.family, || engine.cancel(&admitted.placement));
                     let events = waiter.job.job.events.clone();
                     if let Err((_, error)) = media.enqueue(waiter) {
-                        let _ = events.send(Err(media_failure(error)));
+                        let _ = events.send(Err(engine.media_failure(error)));
                         accepted_events.retire(&events);
                     }
                     continue;
@@ -3094,20 +3284,28 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 release(family, cache, &mut free_slots, &placement, geometry.family, || engine.cancel(&placement));
                 accepted_events.retire(&job.events);
             }, &job.events) { continue; }
+            if let Some(timing) = &job.prefill_timing {
+                tracing::info!(request_id = %timing.request_id(), tokens = tokens.len(), cached = resume,
+                    receipt_to_admit_us = timing.received().elapsed().as_micros() as u64, "request_admitted");
+            }
             job.prefix_cache_source.set(resume, admitted.source.as_ref().is_some_and(|source| source.host));
             probe::admitted(&job.probe, geometry.family, &tokens, resume);
             let _ = job.events.send(Ok(InferenceChunk::Ready {
-                system_fingerprint: None,
+                system_fingerprint: engine.system_fingerprint(),
                 prompt_usage: PromptUsage { prompt_tokens: tokens.len(), prompt_cache_hit_tokens: resume },
             }));
             if let Some(from) = probe::scoring(&job.probe) {
                 // Teacher-forced scoring: every row's logits, no generation, nothing retained.
+                let mut first_pass = true;
                 let scored = probe::score(engine.library(), &job.probe, &tokens, from, geometry.prefill_rows,
                     engine.scoring_verify_capacity().min(geometry.decode_rows), probe::verify_rows(&job.probe),
                     streamed_scoring, engine.bms_pages(), &mut placement,
                     |placement, chunk, rows, position| {
                         offer()?;
                         let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?;
+                        if std::mem::take(&mut first_pass) {
+                            cuteafd_api::openai::first_prefill(std::iter::once((job.prefill_timing.as_deref(), 0)));
+                        }
                         if streamed_scoring {
                             engine.prefill_scoring(placement, chunk, rows, position, &job.probe, cache.pool())
                         } else {
@@ -3164,7 +3362,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             // One chunk of each waiting prompt (whole prompts with --decode-share 0).
             let limits = engine.checked_packed_limits()?;
             let finished = round_packed(&mut prefills, limits, engine.packed_table_budget(), max_sequences,
-                engine.bms_pages(), turn.prefill_excluded(), packed_chunk, |p| engine.packed_table_entries(&p.placement),
+                engine.bms_pages(), turn.prefill_excluded(), packed_chunk,
+                |p, end| engine.packed_table_entries(&p.placement, end),
                 |group| {
                     if group.len() > 1 {
                         if let Err(error) = offer() {
@@ -3232,37 +3431,42 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     let units = crate::shared::prefill_pipeline::PrefillUnitObserver::begin();
                     // Cold steps end in a prefill, so a decode-shaped step's logits go unused.
                     let logits = if decode { score_appended(engine, &mut p.placement, chunk, cache.pool())? }
-                    else { engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())? };
+                    else {
+                        cuteafd_api::openai::first_prefill(std::iter::once((p.job.prefill_timing.as_deref(), p.chunks)));
+                        engine.prefill_device(&mut p.placement, chunk, 1, cache.pool())?
+                    };
                     let units = (!decode).then(|| units.finish().unwrap_or(1));
                     if end == p.tokens.len() {
                         // The first token, while this prompt's logits are the workspace's.
-                        let mut logits = logits.context("prefill produced no logits")?;
-                        // A decode-shaped cold replay returns all rows; the next
-                        // token and prompt snapshot use only its last logit row.
-                        if logits.rows > 1 {
-                            logits = logits.last_row(engine.library())?;
-                        }
-                        if caching && !probe::cold(&p.job.probe) && p.resume < p.tokens.len() {
-                            p.prompt_row = Some(logits.row_host(engine.library(), 0)?);
-                        }
-                        if let Some(units) = units {
-                            probe::prefill_units(&p.job.probe, units);
-                        }
-                        if probe::wants_first(&p.job.probe) {
-                            probe::device_rows(engine.library(), &p.job.probe, &logits, 0, 1, p.tokens.len())?;
-                        }
-                        let mut batch = SelectBatch::default();
-                        if let Err(error) = batch.push_next_with_stop(
-                            p.job.sampling, p.constraint.as_mut(), p.placement.len() as u64,
-                            geometry.vocab_size, &p.job.stop_token_ids, p.job.stop_policy(),
-                        ) {
-                            return Ok(Err(error));
-                        }
-                        let selected = selector.select(&logits, &batch)?;
-                        p.first = match take(p.constraint.as_mut(), &selected[0]) {
-                            Ok(token) => Some(token),
-                            Err(error) => return Ok(Err(error)),
-                        };
+                        // Propagate every post-prefill consumer error (including constraint
+                        // mask construction and `take`) out of `guard_step_consumer` so
+                        // guarded backends drain or quarantine queued compute work before
+                        // `FailedPass` cleanup calls `release_failed`.
+                        engine.guard_step_consumer(|| {
+                            let mut logits = logits.context("prefill produced no logits")?;
+                            // A decode-shaped cold replay returns all rows; the next
+                            // token and prompt snapshot use only its last logit row.
+                            if logits.rows > 1 {
+                                logits = logits.last_row(engine.library())?;
+                            }
+                            if caching && !probe::cold(&p.job.probe) && p.resume < p.tokens.len() {
+                                p.prompt_row = Some(logits.row_host(engine.library(), 0)?);
+                            }
+                            if let Some(units) = units {
+                                probe::prefill_units(&p.job.probe, units);
+                            }
+                            if probe::wants_first(&p.job.probe) {
+                                probe::device_rows(engine.library(), &p.job.probe, &logits, 0, 1, p.tokens.len())?;
+                            }
+                            let mut batch = SelectBatch::default();
+                            batch.push_next_with_stop(
+                                p.job.sampling, p.constraint.as_mut(), p.placement.len() as u64,
+                                geometry.vocab_size, &p.job.stop_token_ids, p.job.stop_policy(),
+                            )?;
+                            let selected = selector.select(&logits, &batch)?;
+                            p.first = Some(take(p.constraint.as_mut(), &selected[0])?);
+                            Ok(())
+                        })?;
                     }
                     if effective_neural(neural, &p.job.probe) {
                         let open = open_draft_point(&p.plan, p.chunks, end, engine.open_draft_at_points());
@@ -3285,17 +3489,28 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             if sidecar_turn.as_deref().is_some_and(crate::shared::gpu_turn::GpuTurn::is_closed) {
                 anyhow::bail!("paired primary GPU turn closed; sidecar cannot submit CUDA work");
             }
+            let mut terminal_error: Option<anyhow::Error> = None;
             let mut finished = finished.into_iter();
             while let Some((mut p, prefilled)) = finished.next() {
                 let (placement, resume) = (p.placement.clone(), p.resume);
-                if let Err(error) = &prefilled {
+                let failed_step = prefilled.is_err();
+                let prefilled = prefilled.and_then(|()| {
+                    engine.require_live().inspect_err(|_| p.failure = PrefillFailure::FailedPass)
+                });
+                if let Err(error) = prefilled {
                     let _sidecar = if p.failure == PrefillFailure::Cancelled {
                         crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref())?
                     } else {
                         None
                     };
-                    p.retire(family, cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
+                    if p.failure == PrefillFailure::Evicted {
+                        engine.abort_admit(placement.slot());
+                    }
+                    p.retire(family, cache, &mut free_slots, geometry.family, &error, || engine.cancel(&placement));
                     accepted_events.retire(&p.job.events);
+                    if failed_step && terminal_error.is_none() && engine.require_live().is_err() {
+                        terminal_error = Some(error);
+                    }
                     continue;
                 }
                 // A whole-prompt hit selects from its retained logits; a prefill selected already.
@@ -3326,7 +3541,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     let elapsed = p.started.elapsed().as_secs_f64();
                     tracing::info!(tokens = p.tokens.len(), cached = resume, elapsed_ms = (1e3 * elapsed) as u64,
                         busy_ms = (1e3 * p.busy) as u64, tok_s = (p.tokens.len() - resume) as f64 / p.busy,
-                        gpu_wait_ms = (1e3 * p.phases[0]) as u64, experts_ms = (1e3 * p.phases[1]) as u64, "prefill");
+                        gpu_wait_ms = (1e3 * p.phases[0]) as u64, experts_ms = (1e3 * p.phases[1]) as u64,
+                        request_id = p.job.prefill_timing.as_deref().map(|t| tracing::field::display(t.request_id())), "prefill");
                     engine.log_table_stats("prefill");
                 }
                 // The prompt snapshot, taken once the first token is out (it only enqueues copies).
@@ -3405,6 +3621,10 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     return Err(turn_error);
                 }
             }
+            if let Some(error) = terminal_error {
+                return Err(error);
+            }
+            engine.require_live()?;
             prefills.settle(!active.is_empty());
             engine.poll_elastic_vmm(cache, family)?;
             engine.on_active_requests_changed(active.len() + stalled.len() + prefills.len());
@@ -3627,11 +3847,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 sidecar_turn.as_deref(),
             )?;
         }
-        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty();
+        let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty()
+            && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());
         if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],
             Instant::now()) {
             publish(stats, requests, generated_total, active.len(), prefills.len(), cache, media, preparer, &lane.stats,
-                &reserve, stalled.len(), kv_tier.as_ref());
+                &reserve, stalled.len(), kv_tier.as_ref(), idle, |s, idle| engine.extend_stats(s, idle));
         }
         console::gauges(|| console::Gauges::prefix_cache(cache, active.len() + stalled.len(), prefills.len(),
             receive.len() + kv_waiter.len() + followers.len()));
@@ -3693,6 +3914,8 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
 struct DecodeLane {
     /// Verify steps since the last completed request, host seconds in verifies and in family draft steps.
     steps: u64,
+    /// Monotonic count of traced verify rounds across the server lifetime (`SPECULATION_TRACE`).
+    trace_round: u64,
     verify_s: f64,
     timing: DraftTiming,
     stats: VerifyStats,
@@ -3851,7 +4074,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let mut proposals: Vec<Vec<u32>> = match shared.as_mut().filter(|_| neural) {
         None => vec![Vec::new(); active.len()],
         Some(policy) => {
-            // A whole-prompt prefix hit has no draft continuation yet: it drafts after its first step.
+            // A whole-prompt prefix hit drafts at once when its drafter rings were restored; otherwise after its first step.
             let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)|
                 (a.ticket.id(), if a.draft.pending_rows() == 0 { 0 } else { limit })).collect();
             let depths = policy.plan(&requests, geometry.decode_rows);
@@ -3942,6 +4165,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                 cache.note_unmarked_turn(UnmarkedTurn::Evicted, request.generated);
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
                 let _ = request.job.events.send(Err(NativeFailure::ElasticUnavailable(reason.clone())));
+                engine.abort_admit(request.placement.slot());
                 free_slots.push(request.placement.slot());
                 cache.pool_mut_release_evicted(&request.placement.units());
             }
@@ -3960,8 +4184,8 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     // Probed and unprobed rows share this one served (graphed) step: a probe
     // only reads its rows' logits back after the step, on the step's stream.
     let step = engine.verify_device(&mut rows, spec, cache.pool())
-        .and_then(|logits| logits.context("decode needs every layer"))
-        .and_then(|logits| {
+        .and_then(|logits| engine.guard_step_consumer(|| {
+            let logits = logits.context("decode needs every layer")?;
             // Each row draws at the position after it, masked along its sequence's drafts.
             let mut batch = crate::shared::token_io::TracedSelectBatch::new(want_forced_trace);
             for (i, ((a, rows), &start)) in active.iter().zip(&sequences).zip(&starts).enumerate() {
@@ -3976,7 +4200,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                 raw_forced = (0..sequences.len()).map(|i| batch.raw_forced_tokens(i).to_vec()).collect();
             }
             Ok((selector.select(&logits, &batch.batch)?, logits))
-        });
+        }));
     let elapsed = timer.elapsed().as_secs_f64();
     lane.stats.record(tokens.len(), engine.verify_bucket_rows(tokens.len(), spec), spec, 1e3 * elapsed);
     lane.verify_s += elapsed;
@@ -3993,6 +4217,9 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                     tracing::error!(%error, family = geometry.family, slot = request.placement.slot(),
                         "failed step units and state slot quarantined");
                 }
+            }
+            if engine.require_live().is_err() {
+                return Err(error);
             }
             return Ok(None);
         }
@@ -4073,6 +4300,10 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         kept.push(if !finished || request.turn.is_some() { last } else { None });
         finished
     }).collect();
+    lane.stats.output_tokens += active.iter().zip(&before)
+        .map(|(a, &n)| a.history.len().saturating_sub(n) as u64).sum::<u64>();
+    lane.stats.drafted_tokens += outcomes.iter().map(|o| o.proposed as u64).sum::<u64>();
+    lane.stats.accepted_drafts += outcomes.iter().map(|o| o.accepted as u64).sum::<u64>();
     // Boundary 3: each surviving request ended emission at its next correction
     // or bonus token. Read the next cohort while committing and drafting.
     prefetch_anchors(engine, active.iter().zip(&finished)
@@ -4158,23 +4389,36 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             }
         }).collect();
         crate::shared::constraints::emit_round_trace(&trace.0, geometry.family, lease.index(), constrained_requests);
+        lane.trace_round += 1;
         let contexts: Vec<Vec<usize>> = starts.iter().zip(&sequences)
             .map(|(&start, rows)| (1..=rows.len()).map(|offset| start + offset).collect()).collect();
-        trace.cycle(crate::shared::speculation_trace::record! {rows: tokens.len(), seqs: sequences.len(),
+        trace.cycle(crate::shared::speculation_trace::record! {
+            round: lane.trace_round,
+            spec: spec,
+            rows: tokens.len(),
+            seqs: sequences.len(),
             attention: engine.verify_attention_trace(&contexts,
                 engine.verify_bucket_rows(tokens.len(), spec)),
             contexts: contexts,
             ids: active.iter().map(|a| a.id).collect::<Vec<_>>(),
+            request_ids: active.iter().map(|a| a.ticket.id()).collect::<Vec<_>>(),
+            starts: starts.clone(),
             depths: sequences.iter().map(|s| s.len() - 1).collect::<Vec<_>>(),
+            accepted: outcomes.iter().map(|o| o.accepted).collect::<Vec<_>>(),
             kept: kept.iter().map(|k| k.map_or(0, |(n, _)| n)).collect::<Vec<_>>(),
-            verify_ms: 1e3 * elapsed, draft_steps: lane.timing.steps - steps_before,
-            draft_ms: 1e3 * (lane.timing.seconds - draft_s_before), cycle_ms: 1e3 * cycle.elapsed().as_secs_f64(),
+            verify_ms: 1e3 * elapsed,
+            draft_steps: lane.timing.steps - steps_before,
+            draft_ms: 1e3 * (lane.timing.seconds - draft_s_before),
+            cycle_ms: 1e3 * cycle.elapsed().as_secs_f64(),
             neural_tokens: trace_neural,
             copy_windows: trace_copy.as_ref().map(|windows| windows.iter().map(|(start, suffix, tokens)|
                 crate::shared::speculation_trace::record! {start: *start, matched_suffix: *suffix, tokens: tokens.clone()}).collect::<Vec<_>>()),
+            verify_tokens: sequences.clone(),
             committed_tokens: active.iter().zip(&before).map(|(a, &n)| a.history[n..].to_vec()).collect::<Vec<_>>(),
+            finished: finished.clone(),
             neural_lengths: neural_lengths,
-            draft_policy: history::trace_snapshot()});
+            draft_policy: history::trace_snapshot(),
+        });
     }
     Ok(Some(finished))
 }
@@ -6180,7 +6424,7 @@ mod probed_decode_tests {
         drop(disconnected);
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted, mut policy) = (Vec::new(), None, AcceptedEvents::default(), None);
         let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
@@ -6410,7 +6654,7 @@ mod probed_decode_tests {
         let mut finished = Vec::new();
         while !queue.is_empty() {
             for (p, outcome) in round_packed(&mut queue, None, None, 8, false, &Default::default(), packed_chunk,
-                |_| [0; 2], |group| {
+                |_, _| [0; 2], |group| {
                     assert_eq!(group.len(), 1, "no packed limits: every prompt runs alone");
                     let p = &mut group[0];
                     let end = p.plan.chunks[p.chunks];
@@ -6459,7 +6703,7 @@ mod probed_decode_tests {
             cuteafd_core::HeadScore::None));
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         // The live schedule passes true only after reserve.round admits/resumes a member.
@@ -6517,7 +6761,7 @@ mod probed_decode_tests {
             cuteafd_core::HeadScore::None));
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
@@ -6606,7 +6850,7 @@ mod probed_decode_tests {
             let (served, eager) = (engine.served.get(), engine.eager.get());
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut policy, mut free, mut trace, mut accepted) = (None, Vec::new(), None, AcceptedEvents::default());
             for _ in 0..steps {
@@ -6668,7 +6912,7 @@ mod probed_decode_tests {
                 cuteafd_core::HeadScore::None));
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             for _ in 0..100 {
@@ -6728,7 +6972,7 @@ mod probed_decode_tests {
                 cuteafd_core::HeadScore::None));
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             let mut rows: std::collections::BTreeMap<i32, Vec<usize>> = Default::default();
@@ -6800,7 +7044,7 @@ mod probed_decode_tests {
                 cuteafd_core::HeadScore::None));
             let lanes = crate::shared::serve::lanes::LaneSet::default();
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-            let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows) };
             let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
             for _ in 0..200 {
@@ -6986,6 +7230,7 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane {
                 steps: 0,
+                trace_round: 0,
                 verify_s: 0.0,
                 timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows),
@@ -7204,6 +7449,7 @@ mod probed_decode_tests {
             let runtime = tokio::runtime::Builder::new_current_thread().build()?;
             let mut lane = DecodeLane {
                 steps: 0,
+                trace_round: 0,
                 verify_s: 0.0,
                 timing: DraftTiming::default(),
                 stats: VerifyStats::new(geometry.decode_rows),
@@ -7274,6 +7520,8 @@ mod probed_decode_tests {
             // Verify trace file: neural_lengths <= depths (clamped!) AND constrained_round records carry all Phase 0 fields!
             let raw = std::fs::read_to_string(&trace_file)?;
             let mut saw_constrained_round = false;
+            let mut saw_cycle_round = false;
+            let mut expected_round = 0u64;
             let mut saw_reasoning_phase = false;
             let mut saw_answer_phase = false;
             let mut saw_grammar_violation = false;
@@ -7281,6 +7529,18 @@ mod probed_decode_tests {
             for line in raw.lines() {
                 let v: serde_json::Value = serde_json::from_str(line)?;
                 if v.get("neural_lengths").is_some() && v.get("depths").is_some() {
+                    saw_cycle_round = true;
+                    expected_round += 1;
+                    assert_eq!(v["round"].as_u64(), Some(expected_round));
+                    assert!(v["spec"].is_boolean());
+                    let seqs = v["seqs"].as_u64().unwrap() as usize;
+                    for array_field in ["request_ids", "starts", "verify_tokens", "committed_tokens", "neural_tokens", "accepted", "finished"] {
+                        assert_eq!(
+                            v[array_field].as_array().map(Vec::len),
+                            Some(seqs),
+                            "{label}: cycle record field {array_field} length mismatch"
+                        );
+                    }
                     let nl = v["neural_lengths"].as_array().unwrap();
                     let dp = v["depths"].as_array().unwrap();
                     for (n, d) in nl.iter().zip(dp) {
@@ -7318,6 +7578,7 @@ mod probed_decode_tests {
                 }
             }
             assert!(saw_constrained_round, "{label}: expected constrained_round trace records");
+            assert!(saw_cycle_round, "{label}: expected untyped cycle trace records");
             assert!(saw_reasoning_phase && saw_answer_phase, "{label}: expected reasoning -> answer transition");
             assert!(saw_grammar_violation, "{label}: expected GrammarViolation truncation trace");
             assert!(saw_forced_unaccepted, "{label}: expected forced_unaccepted_tokens > 0");
@@ -8685,6 +8946,1687 @@ mod probed_decode_tests {
             bursts, expected_inter_chunk_offers,
             "prefill double-offer regression: sidecar took {bursts} bursts across {expected_inter_chunk_offers} inter-chunk transitions"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_draft_warm_restore_immediate_draft_retained_turn_and_no_speculation() -> Result<()> {
+        use crate::shared::speculation::dflash::{RingSpan, RingSpans, RING};
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        use std::rc::Rc;
+
+        const VOCAB: usize = SIDECAR_VOCAB;
+
+        #[derive(Clone)]
+        struct RingPlaced {
+            len: usize,
+            slot: i32,
+            ring: Option<usize>,
+            pages: Vec<u32>,
+        }
+        impl Placement for RingPlaced {
+            fn len(&self) -> usize { self.len }
+            fn set_len(&mut self, len: usize) { self.len = len; }
+            fn units(&self) -> &[u32] { &self.pages }
+            fn slot(&self) -> i32 { self.slot }
+            fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+        }
+
+        #[derive(Default)]
+        struct RingDraft {
+            ring: Option<usize>,
+            inner: crate::shared::draft::state::DraftState,
+        }
+        impl DraftState for RingDraft {
+            fn pending_rows(&self) -> usize {
+                if self.ring.is_none() { 0 } else { self.inner.pending_rows() }
+            }
+            fn close(&mut self, token: u32) { self.inner.close(token); }
+            fn restored(&mut self, frontier: usize) { self.inner.restored(frontier); }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Prepare(i32, bool, Option<usize>),
+            RestoreMark(Option<usize>, RingSpan, usize),
+            RestoreDraft(i32, usize, Option<usize>, bool),
+            DraftCall(usize, usize, usize),
+            Accept(i32, bool, Option<usize>, Option<usize>),
+            CaptureMeta(Option<usize>, usize, RingSpan),
+            Cancel(i32, Option<usize>),
+        }
+
+        struct RingFamily {
+            spans: Rc<RingSpans>,
+            events: Rc<RefCell<Vec<Ev>>>,
+            fail_restore_once: Rc<Cell<bool>>,
+            fail_bind_once: Rc<Cell<bool>>,
+        }
+        impl PrefixFamily<RingSpan> for RingFamily {
+            type Placement = RingPlaced;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 64,
+                    pages: 16,
+                    page_bytes: 64,
+                    mark_bytes: 64,
+                    draft_bytes: 0,
+                    draft_page_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                }
+            }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only("prefix_draft_fixture", 64, true, false, false)
+            }
+            fn pages<'p>(&self, p: &'p RingPlaced) -> &'p [u32] { &p.pages }
+            fn commit_point(&self, p: &RingPlaced) -> usize { p.len }
+            fn bind(&self, _: &mut RingPlaced) -> Result<(), BoxError> {
+                if self.fail_bind_once.replace(false) {
+                    return Err("injected cold bind failure".into());
+                }
+                Ok(())
+            }
+            fn capture_meta(&self, p: &RingPlaced, len: usize) -> Result<RingSpan, BoxError> {
+                let span = p.ring.and_then(|r| self.spans.until(r, len));
+                self.events.borrow_mut().push(Ev::CaptureMeta(p.ring, len, span));
+                Ok(span)
+            }
+            fn capture(&self, _: MarkSlot, _: &RingPlaced, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore_with(
+                &self,
+                _: Option<&cuteafd_engine::prefix::Mark>,
+                saved: Option<&RingSpan>,
+                placement: &mut RingPlaced,
+                plan: &cuteafd_engine::prefix::RestorePlan,
+                _: &cuteafd_engine::prefix::RestoreContext<'_>,
+            ) -> Result<(), BoxError> {
+                let span = saved.copied().flatten();
+                self.events.borrow_mut().push(Ev::RestoreMark(placement.ring, span, plan.resume()));
+                if let Some(ring) = placement.ring {
+                    self.spans.restore(ring, span, || {
+                        if self.fail_restore_once.replace(false) {
+                            Err("injected restore copy failure")
+                        } else {
+                            Ok(())
+                        }
+                    })?;
+                }
+                placement.len = plan.resume();
+                Ok(())
+            }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut RingPlaced, _: usize) -> Result<(), BoxError> {
+                unreachable!("RingSpan metadata uses restore_with")
+            }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+            fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+        }
+
+        struct RingBackend<'a> {
+            library: &'a NativeLibrary,
+            head: cuteafd_ffi::CuteafdDeviceBuffer,
+            stream: *mut std::ffi::c_void,
+            profile: RefCell<[f64; 2]>,
+            spans: Rc<RingSpans>,
+            free_rings: RefCell<Vec<usize>>,
+            slot_rings: RefCell<Vec<Option<usize>>>,
+            events: Rc<RefCell<Vec<Ev>>>,
+            fail_restore_once: Rc<Cell<bool>>,
+            fail_bind_once: Rc<Cell<bool>>,
+            placement_calls: Cell<usize>,
+            abort_calls: Cell<usize>,
+        }
+        impl<'a> RingBackend<'a> {
+            fn write_logits(&self, rows: usize, token: usize) -> Result<DeviceLogits> {
+                let mut bytes = Vec::with_capacity(rows * VOCAB * 4);
+                for _ in 0..rows {
+                    for v in 0..VOCAB {
+                        let val: f32 = if v == token { 10.0 } else { 0.0 };
+                        bytes.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
+                self.library.copy_h2d(self.head, &bytes)?;
+                Ok(DeviceLogits { ptr: self.head.ptr, rows, vocab: VOCAB, stride: VOCAB, stream: self.stream, greedy: None })
+            }
+        }
+        impl<'a> Backend<'a> for RingBackend<'a> {
+            type Placement = RingPlaced;
+            type Draft = RingDraft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = RingSpan;
+            type Prefix = RingFamily;
+
+            fn geometry(&self) -> Geometry {
+                Geometry { family: "qwen4", vocab_size: VOCAB, max_context: 256, slots: 2, prefill_rows: 64, decode_rows: 8 }
+            }
+            fn library(&self) -> &'a NativeLibrary { self.library }
+            fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(RingFamily, PrefixCache<HostCopyEngine<'a>, RingSpan>)> {
+                let family = RingFamily {
+                    spans: Rc::clone(&self.spans),
+                    events: Rc::clone(&self.events),
+                    fail_restore_once: Rc::clone(&self.fail_restore_once),
+                    fail_bind_once: Rc::clone(&self.fail_bind_once),
+                };
+                let cache = PrefixCache::new(
+                    family.layout(),
+                    PrefixConfig { entries: 8, mark_slots: 4, keep_logits: true, min_tokens: 1 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                let media = RequestMedia::new(Vec::new(), 8, tokens.len())?;
+                Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+            }
+            fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+            fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+            fn prepare_admit(&self, slot: i32, neural: bool) -> Result<()> {
+                let idx = usize::try_from(slot)?;
+                if let Some(stale) = self.slot_rings.borrow_mut()[idx].take() {
+                    self.free_rings.borrow_mut().push(stale);
+                }
+                let ring = if neural { self.free_rings.borrow_mut().pop() } else { None };
+                if let Some(r) = ring {
+                    self.spans.set(r, None);
+                }
+                self.slot_rings.borrow_mut()[idx] = ring;
+                self.events.borrow_mut().push(Ev::Prepare(slot, neural, ring));
+                Ok(())
+            }
+            fn abort_admit(&self, slot: i32) {
+                self.abort_calls.set(self.abort_calls.get() + 1);
+                if let Ok(idx) = usize::try_from(slot) {
+                    if let Some(ring) = self.slot_rings.borrow_mut()[idx].take() {
+                        self.free_rings.borrow_mut().push(ring);
+                    }
+                }
+            }
+            fn placement(&self, pages: Vec<u32>, slot: i32) -> RingPlaced {
+                self.placement_calls.set(self.placement_calls.get() + 1);
+                let ring = usize::try_from(slot).ok().and_then(|i| self.slot_rings.borrow()[i]);
+                RingPlaced { len: 0, slot, ring, pages }
+            }
+            fn bind_request(&self, _: &mut RingPlaced, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
+            fn history(&self, _: &RingPlaced) {}
+            fn restore_draft(&self, p: &RingPlaced, frontier: usize, _: &[u32], draft: &mut RingDraft) -> Result<()> {
+                draft.ring = p.ring;
+                let warm = p.ring.and_then(|r| self.spans.until(r, frontier)).map(|(first, _)| first);
+                if let Some(first) = warm {
+                    draft.inner.valid_from = first;
+                    draft.inner.ready = true;
+                } else {
+                    draft.inner.restored(frontier);
+                }
+                self.events.borrow_mut().push(Ev::RestoreDraft(p.slot, frontier, warm, draft.inner.ready));
+                Ok(())
+            }
+            fn require_live(&self) -> Result<()> { Ok(()) }
+            fn prefill_device(&self, p: &mut RingPlaced, tokens: &[u32], logit_rows: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                p.len += tokens.len();
+                Ok(if logit_rows > 0 { Some(self.write_logits(logit_rows, 1)?) } else { None })
+            }
+            fn verify_device(&self, seqs: &mut [(&mut RingPlaced, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                let mut rows = 0;
+                for (p, t) in seqs.iter_mut() {
+                    p.len += t.len();
+                    rows += t.len();
+                }
+                Ok(Some(self.write_logits(rows, 1)?))
+            }
+            fn score_device(&self, _: &mut [(&mut RingPlaced, &[u32])], _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+            fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+                crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+            }
+            fn prefill_draft(&self, p: &RingPlaced, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut RingDraft) -> Result<()> {
+                if let Some(r) = p.ring {
+                    let staged = self.spans.writing((0..chunk.len()).map(|k| (r, start + k)));
+                    self.spans.written(staged);
+                    let first = self.spans.until(r, p.len).map_or(start, |(f, _)| f);
+                    draft.inner.valid_from = first;
+                    draft.inner.ready = true;
+                    draft.inner.anchor = next;
+                }
+                Ok(())
+            }
+            fn draft(&self, seqs: &mut [DraftSeq<'_, RingPlaced, RingDraft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+                let mut out = vec![Vec::new(); seqs.len()];
+                for (i, s) in seqs.iter().enumerate() {
+                    if s.depth > 0 {
+                        if let Some(r) = s.placement.ring {
+                            self.events.borrow_mut().push(Ev::DraftCall(r, s.seq.inner.valid_from, s.placement.len));
+                            out[i] = vec![1; s.depth];
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn accept(&self, verified: &mut [Verified<'_, RingPlaced, RingDraft, ()>], _: bool) -> Result<()> {
+                for v in verified.iter_mut() {
+                    self.events.borrow_mut().push(Ev::Accept(
+                        v.placement.slot,
+                        v.finished,
+                        v.neural_kept().map(|(k, _)| k),
+                        v.placement.ring,
+                    ));
+                    if let Some((kept, next)) = v.neural_kept() {
+                        if let Some(r) = v.placement.ring {
+                            let staged = self.spans.writing((0..kept).map(|k| (r, v.start + k)));
+                            self.spans.written(staged);
+                            if !v.finished {
+                                if let Some((first, _)) = self.spans.until(r, v.placement.len) {
+                                    v.seq.inner.valid_from = first;
+                                }
+                                v.seq.inner.ready = true;
+                                v.seq.inner.anchor = Some(next);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn cancel(&self, p: &RingPlaced) -> Result<()> {
+                let ring = usize::try_from(p.slot).ok().and_then(|i| self.slot_rings.borrow_mut()[i].take());
+                if let Some(r) = ring {
+                    self.free_rings.borrow_mut().push(r);
+                }
+                self.events.borrow_mut().push(Ev::Cancel(p.slot, ring));
+                Ok(())
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 8 * VOCAB * 4, Tag::workspace("test/prefix-draft-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let spans = Rc::new(RingSpans::new(2, RING));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let fail_restore_once = Rc::new(Cell::new(false));
+        let fail_bind_once = Rc::new(Cell::new(false));
+        let backend = RingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            spans: Rc::clone(&spans),
+            free_rings: RefCell::new(vec![1, 0]),
+            slot_rings: RefCell::new(vec![None; 2]),
+            events: Rc::clone(&events),
+            fail_restore_once: Rc::clone(&fail_restore_once),
+            fail_bind_once: Rc::clone(&fail_bind_once),
+            placement_calls: Cell::new(0),
+            abort_calls: Cell::new(0),
+        };
+
+        let drain_ev = |ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| -> (usize, bool, Option<String>) {
+            let mut hit = 0;
+            let mut done = false;
+            let mut err = None;
+            while let Some(item) = ev.blocking_recv() {
+                match item {
+                    Ok(InferenceChunk::Ready { prompt_usage, .. }) => hit = prompt_usage.prompt_cache_hit_tokens,
+                    Ok(InferenceChunk::Finish { .. }) => { done = true; break; }
+                    Ok(_) => {}
+                    Err(e) => { err = Some(format!("{e:?}")); break; }
+                }
+            }
+            (hit, done, err)
+        };
+
+        // Drive requests sequentially so each snapshot is retained before the next request probes it.
+        let (tx, rx) = mpsc::channel(8);
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+
+        let (r1_hit, r2_hit, r3_hit, r4_hit, r5_hit) = std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                // Req 1: cold 8-token prompt ("abcdefgh"), max_tokens=3 -> retains Prompt(8) and Turn(10).
+                let (mut r1, mut ev1) = make_native_request("abcdefgh", 3);
+                r1.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+                tx.blocking_send(r1).unwrap();
+                let (h1, d1, e1) = drain_ev(&mut ev1);
+                assert!(d1 && e1.is_none(), "req1: {e1:?}");
+
+                // Req 2: exact whole-prompt hit on Prompt(8), max_tokens=3 -> must draft IMMEDIATELY with valid_from=0!
+                let (mut r2, mut ev2) = make_native_request("abcdefgh", 3);
+                r2.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+                tx.blocking_send(r2).unwrap();
+                let (h2, d2, e2) = drain_ev(&mut ev2);
+                assert!(d2 && e2.is_none(), "req2: {e2:?}");
+
+                // Req 3: prefix hit on Req 1's Turn(10) (prompt + 2 generated tokens [1, 1]) + 2 new suffix tokens!
+                let (mut r3, mut ev3) = make_native_request("abcdefghijkl", 3);
+                r3.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9, 1, 1, 10, 11]), ..Default::default() }));
+                tx.blocking_send(r3).unwrap();
+                let (h3, d3, e3) = drain_ev(&mut ev3);
+                assert!(d3 && e3.is_none(), "req3: {e3:?}");
+
+                // Req 4: no_speculation probe on distinct 6-token prompt -> NO ring slot, Prompt(6) saved with RingSpan=None!
+                let (mut r4, mut ev4) = make_native_request("uvwxyz", 2);
+                r4.probe = Some(Probe::new(ProbeSpec {
+                    prompt_ids: Some(vec![20, 21, 22, 23, 24, 25]),
+                    no_speculation: true,
+                    ..Default::default()
+                }));
+                tx.blocking_send(r4).unwrap();
+                let (h4, d4, e4) = drain_ev(&mut ev4);
+                assert!(d4 && e4.is_none(), "req4: {e4:?}");
+
+                // Req 5: drafting request hitting Req 4's ringless Prompt(6) -> restores cold (valid_from=6, ready=false),
+                // runs 1 plain decode step at pos=6, then drafts at pos=7 with valid_from=6!
+                let (mut r5, mut ev5) = make_native_request("uvwxyz", 4);
+                r5.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![20, 21, 22, 23, 24, 25]), ..Default::default() }));
+                tx.blocking_send(r5).unwrap();
+                let (h5, d5, e5) = drain_ev(&mut ev5);
+                assert!(d5 && e5.is_none(), "req5: {e5:?}");
+
+                drop(tx);
+                (h1, h2, h3, h4, h5)
+            });
+
+            let res = schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                2,
+                Drafts::Neural { depth: 2 },
+                DraftLength { draft_length: Some(2), ..Default::default() },
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(2),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+                || Ok(()),
+            );
+            drop(rx);
+            let out = client.join().unwrap();
+            res.unwrap();
+            out
+        });
+        assert_eq!((r1_hit, r2_hit, r3_hit, r4_hit, r5_hit), (0, 8, 10, 0, 6));
+        assert_eq!(backend.free_rings.borrow().len(), 2, "all drafter ring slots must be returned");
+
+        let evs = events.borrow();
+        // Req 1 captured Prompt(8) with Some((0, 8)) AND committed its finished retained turn before Turn(10) with Some((0, 10))!
+        assert!(evs.contains(&Ev::CaptureMeta(Some(0), 8, Some((0, 8)))), "Prompt(8) must capture full ring span: {evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Accept(_, true, Some(_), Some(0)))),
+            "finished retained turn must commit its last rows to the drafter ring: {evs:?}");
+        assert!(evs.contains(&Ev::CaptureMeta(Some(0), 10, Some((0, 10)))), "Turn(10) must capture full ring span: {evs:?}");
+        // Req 2 (whole-prompt hit at 8) restored warm Some((0, 8)) and IMMEDIATELY drafted at position 8 with valid_from=0!
+        assert!(evs.contains(&Ev::RestoreMark(Some(0), Some((0, 8)), 8)), "Req 2 must restore warm ring span: {evs:?}");
+        assert!(evs.contains(&Ev::RestoreDraft(0, 8, Some(0), true)), "Req 2 must be immediately ready on warm whole-prompt hit: {evs:?}");
+        assert!(evs.contains(&Ev::DraftCall(0, 0, 8)), "Req 2 must draft immediately at pos 8 with valid_from=0: {evs:?}");
+        // Req 3 (Turn(10) hit + 2 suffix tokens) restored Some((0, 10)) and drafted at pos 12 with unbroken valid_from=0!
+        assert!(evs.contains(&Ev::RestoreMark(Some(0), Some((0, 10)), 10)), "Req 3 must restore Turn(10) warm ring span: {evs:?}");
+        assert!(evs.contains(&Ev::DraftCall(0, 0, 12)), "Req 3 must extend restored turn context unbroken from 0 to 12: {evs:?}");
+        // Req 4 (no_speculation) allocated NO ring and saved Prompt(6) with RingSpan=None!
+        assert!(evs.contains(&Ev::Prepare(0, false, None)), "no_speculation must not take a drafter ring: {evs:?}");
+        assert!(evs.contains(&Ev::CaptureMeta(None, 6, None)), "no_speculation snapshot must carry RingSpan=None: {evs:?}");
+        // Req 5 (drafting hit on ringless Prompt(6)) restored cold (warm=None, ready=false) and never drafted at pos 6!
+        assert!(evs.contains(&Ev::RestoreMark(Some(0), None, 6)), "Req 5 must see RingSpan=None from ringless snapshot: {evs:?}");
+        assert!(evs.contains(&Ev::RestoreDraft(0, 6, None, false)), "Req 5 must start cold on ringless snapshot: {evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, Ev::DraftCall(_, _, 6))), "cold whole-prompt hit must wait 1 step before drafting: {evs:?}");
+        assert!(evs.contains(&Ev::DraftCall(0, 6, 7)), "after 1 plain step, cold hit drafts from valid_from=6 at pos=7: {evs:?}");
+        drop(evs);
+
+        // Phase B: restore-copy failure -> cold fallback reuses SAME prepared ring without double-pop,
+        // AND failed admission (`bind` error) triggers `abort_admit` so the ring is never leaked!
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let events2 = Rc::new(RefCell::new(Vec::new()));
+        let fail_restore2 = Rc::new(Cell::new(false));
+        let fail_bind2 = Rc::new(Cell::new(false));
+        let backend2 = RingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            spans: Rc::new(RingSpans::new(2, RING)),
+            free_rings: RefCell::new(vec![1, 0]),
+            slot_rings: RefCell::new(vec![None; 2]),
+            events: Rc::clone(&events2),
+            fail_restore_once: Rc::clone(&fail_restore2),
+            fail_bind_once: Rc::clone(&fail_bind2),
+            placement_calls: Cell::new(0),
+            abort_calls: Cell::new(0),
+        };
+        // First trigger a cold bind failure (`fail_bind_once = true`) -> abort_admit must reclaim ring!
+        fail_bind2.set(true);
+        let (mut bad_req, mut bad_ev) = make_native_request("abcdefgh", 1);
+        bad_req.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        // Then seed Prompt(8), then trigger restore failure (`fail_restore_once` armed via a helper backend below).
+        let (mut seed_req, mut seed_ev) = make_native_request("abcdefgh", 1);
+        seed_req.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        tx2.try_send(bad_req)?;
+        tx2.try_send(seed_req)?;
+        drop(tx2);
+        schedule(
+            &backend2,
+            dir.path(),
+            &mut rx2,
+            &stats,
+            2,
+            Drafts::Neural { depth: 2 },
+            DraftLength { draft_length: Some(2), ..Default::default() },
+            vec![],
+            DecodeShareArgs { decode_share: 0.2 },
+            &PrefixArgs::sidecar_device_only(2),
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+            || Ok(()),
+        )?;
+        let (_, bad_done, bad_err) = drain_ev(&mut bad_ev);
+        assert!(!bad_done && bad_err.is_some(), "injected bind failure must fail request");
+        let (seed_hit, seed_done, seed_err) = drain_ev(&mut seed_ev);
+        assert_eq!(seed_hit, 0);
+        assert!(seed_done && seed_err.is_none(), "following request must succeed with reclaimed ring: {seed_err:?}");
+        assert_eq!(backend2.abort_calls.get(), 1, "failed admission must call abort_admit exactly once");
+        assert_eq!(backend2.free_rings.borrow().len(), 2, "abort_admit must return the prepared ring slot");
+
+        // Phase C: restore failure inside `cache.admit_media` falls back to `admit_cold` with the SAME prepared ring
+        // (`placement` called twice for one `prepare_admit`, zero ring leak, empty ring after fallback!).
+        let (tx3, rx3) = mpsc::channel(8);
+        let events3 = Rc::new(RefCell::new(Vec::new()));
+        let fail_restore3 = Rc::new(Cell::new(true));
+        let backend3 = RingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            spans: Rc::new(RingSpans::new(2, RING)),
+            free_rings: RefCell::new(vec![1, 0]),
+            slot_rings: RefCell::new(vec![None; 2]),
+            events: Rc::clone(&events3),
+            fail_restore_once: Rc::clone(&fail_restore3),
+            fail_bind_once: Rc::new(Cell::new(false)),
+            placement_calls: Cell::new(0),
+            abort_calls: Cell::new(0),
+        };
+        // Req A (cold) seeds Prompt(8) (does not hit restore_with, so fail_restore_once stays armed!).
+        // Req B matches Prompt(8), triggers restore_with failure -> falls back to admit_cold!
+        let (mut ra, mut eva) = make_native_request("abcdefgh", 1);
+        ra.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        let (mut rb, mut evb) = make_native_request("abcdefgh", 2);
+        rb.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        std::thread::scope(|scope| {
+            let mut rx3 = rx3;
+            let client = scope.spawn(move || {
+                tx3.blocking_send(ra).unwrap();
+                let (ha, da, ea) = drain_ev(&mut eva);
+                assert!(ha == 0 && da && ea.is_none(), "reqA: {ea:?}");
+                tx3.blocking_send(rb).unwrap();
+                let (hb, db, eb) = drain_ev(&mut evb);
+                drop(tx3);
+                (hb, db, eb)
+            });
+            let res = schedule(
+                &backend3,
+                dir.path(),
+                &mut rx3,
+                &stats,
+                2,
+                Drafts::Neural { depth: 2 },
+                DraftLength { draft_length: Some(2), ..Default::default() },
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(2),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+                || Ok(()),
+            );
+            drop(rx3);
+            let (hb, db, eb) = client.join().unwrap();
+            res.unwrap();
+            assert_eq!(hb, 0, "restore failure must fall back to cold resume=0");
+            assert!(db && eb.is_none(), "cold fallback must complete cleanly: {eb:?}");
+        });
+        // 2 requests -> 2 prepare_admit calls, but 3 placement calls (Req A cold + Req B failed restore + Req B cold fallback)!
+        let prepares = events3.borrow().iter().filter(|e| matches!(e, Ev::Prepare(..))).count();
+        assert_eq!(prepares, 2, "restore fallback must NOT re-call prepare_admit or double-pop a ring");
+        assert_eq!(backend3.placement_calls.get(), 3, "failed restore fallback must invoke placement again with the same prepared ring");
+        assert_eq!(backend3.abort_calls.get(), 0);
+        assert_eq!(backend3.free_rings.borrow().len(), 2, "all rings returned cleanly after restore fallback");
+        // Req B's restore_draft saw cold (frontier=0, warm=None, ready=false) before prefilling fresh!
+        assert!(events3.borrow().contains(&Ev::RestoreDraft(0, 0, None, false)));
+        Ok(())
+    }
+
+    #[test]
+    fn backend_hooks_publish_fingerprint_extended_stats_and_verify_timing() -> Result<()> {
+        use cuteafd_api::openai::probe::verify_timing::{VerifyTiming, VerifyTimingRecord};
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct HookedBackend<'a> {
+            inner: SidecarFixtureBackend<'a>,
+            timing_calls: Arc<AtomicUsize>,
+            idle_stats_seen: Arc<AtomicUsize>,
+        }
+        impl<'a> Backend<'a> for HookedBackend<'a> {
+            type Placement = Placed;
+            type Draft = Draft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = SidecarFixtureFamily<'a>;
+
+            fn geometry(&self) -> Geometry { self.inner.geometry() }
+            fn system_fingerprint(&self) -> Option<String> { Some("glmf-fp-test".to_owned()) }
+            fn extend_stats(&self, stats: &mut serde_json::Value, idle: bool) {
+                stats["draft_ring_misses"] = serde_json::json!(0);
+                if idle {
+                    self.idle_stats_seen.fetch_add(1, Ordering::SeqCst);
+                    stats["memory_ledger"] = serde_json::json!({"first_prefill_boundaries": []});
+                }
+            }
+            fn supports_verify_timing(&self) -> bool { true }
+            fn run_verify_timing(
+                &self,
+                _family: &Self::Prefix,
+                _cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+                _selector: &mut TokenSelector<'a>,
+                _free_slots: &mut Vec<i32>,
+                _tokens: &[u32],
+                _timing: &VerifyTiming,
+            ) -> Result<VerifyTimingRecord> {
+                self.timing_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(VerifyTimingRecord {
+                    family: "glm5_flash".into(),
+                    timing_scope: "test".into(),
+                    samples: Vec::new(),
+                })
+            }
+            fn library(&self) -> &'a NativeLibrary { self.inner.library() }
+            fn profile(&self) -> &RefCell<[f64; 2]> { self.inner.profile() }
+            fn prefix_cache(&self, args: &PrefixArgs, lanes: usize) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
+                self.inner.prefix_cache(args, lanes)
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                self.inner.prepare(job, tokens)
+            }
+            fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &Path) -> Result<()> {
+                self.inner.probe_features(prompt, media, cache, snapshot)
+            }
+            fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<()> {
+                self.inner.coordinates(tokens, job, media)
+            }
+            fn placement(&self, units: Vec<u32>, slot: i32) -> Self::Placement { self.inner.placement(units, slot) }
+            fn bind_request(&self, placement: &mut Self::Placement, coords: (), media: RequestMedia, tokens: &[u32], resume: usize) -> Result<()> {
+                self.inner.bind_request(placement, coords, media, tokens, resume)
+            }
+            fn history(&self, placement: &Self::Placement) { self.inner.history(placement) }
+            fn require_live(&self) -> Result<()> { self.inner.require_live() }
+            fn prefill_device(&self, placement: &mut Self::Placement, tokens: &[u32], logit_rows: usize, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.inner.prefill_device(placement, tokens, logit_rows, pool)
+            }
+            fn verify_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])], speculative: bool, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.inner.verify_device(sequences, speculative, pool)
+            }
+            fn score_device(&self, sequences: &mut [(&mut Self::Placement, &[u32])], pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.inner.score_device(sequences, pool)
+            }
+            fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize { self.inner.verify_bucket_rows(rows, speculative) }
+            fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
+                self.inner.verify_attention_trace(contexts, rows)
+            }
+            fn prefill_draft(&self, placement: &Self::Placement, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut Draft) -> Result<()> {
+                self.inner.prefill_draft(placement, start, chunk, next, draft)
+            }
+            fn draft(&self, sequences: &mut [DraftSeq<'_, Self::Placement, Draft>], timing: &mut DraftTiming, selector: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+                self.inner.draft(sequences, timing, selector)
+            }
+            fn accept(&self, verified: &mut [Verified<'_, Self::Placement, Draft, ()>], speculative: bool) -> Result<()> {
+                self.inner.accept(verified, speculative)
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/hooked-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let timing_calls = Arc::new(AtomicUsize::new(0));
+        let idle_stats_seen = Arc::new(AtomicUsize::new(0));
+        let backend = HookedBackend {
+            inner: SidecarFixtureBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                family_drops: Arc::new(AtomicUsize::new(0)),
+                on_prefill: Box::new(|| Ok(())),
+                on_decode: Box::new(|| Ok(())),
+                on_poll_idle: None,
+                stop_signal: None,
+            },
+            timing_calls: Arc::clone(&timing_calls),
+            idle_stats_seen: Arc::clone(&idle_stats_seen),
+        };
+
+        let (tx, mut rx) = mpsc::channel(4);
+        // Request 1: verify_timing probe on idle server.
+        let timing: VerifyTiming = serde_json::from_value(serde_json::json!({"shapes": ["1x1"], "context": 16}))?;
+        let probe = Probe::new(ProbeSpec { prompt_ids: Some(vec![1; 20]), verify_timing: Some(timing), ..Default::default() });
+        let (mut timing_req, mut timing_ev) = make_native_request("a", 1);
+        timing_req.probe = Some(probe.clone());
+        tx.try_send(timing_req)?;
+        // Request 2: ordinary 3-token generation verifying system_fingerprint + verify stats.
+        let (gen_req, mut gen_ev) = make_native_request("a", 3);
+        tx.try_send(gen_req)?;
+        drop(tx);
+
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            DraftLength::default(),
+            vec![],
+            DecodeShareArgs { decode_share: 0.2 },
+            &PrefixArgs::sidecar_device_only(4),
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+            || Ok(()),
+        )?;
+
+        assert_eq!(timing_calls.load(Ordering::SeqCst), 1);
+        assert!(probe.record().verify_timing.is_some());
+        let mut timing_fp = None;
+        while let Ok(item) = timing_ev.try_recv() {
+            if let InferenceChunk::Ready { system_fingerprint, .. } = item? {
+                timing_fp = system_fingerprint;
+            }
+        }
+        assert_eq!(timing_fp.as_deref(), Some("glmf-fp-test"));
+
+        let mut gen_fp = None;
+        while let Ok(item) = gen_ev.try_recv() {
+            if let InferenceChunk::Ready { system_fingerprint, .. } = item? {
+                gen_fp = system_fingerprint;
+            }
+        }
+        assert_eq!(gen_fp.as_deref(), Some("glmf-fp-test"));
+        assert!(idle_stats_seen.load(Ordering::SeqCst) >= 1);
+        let snap = stats.lock().unwrap().clone();
+        assert_eq!(snap["draft_ring_misses"], 0);
+        assert!(snap["memory_ledger"]["first_prefill_boundaries"].is_array());
+        assert_eq!(snap["verify"]["verification_rounds"], 2);
+        assert_eq!(snap["verify"]["output_tokens"], 2);
+        Ok(())
+    }
+
+    #[test]
+    fn publish_uses_caller_idle_and_runs_extend_stats_outside_stats_mutex() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let copies = crate::shared::prefix::PrefixCopies::new(
+            &library,
+            vec![vec![crate::shared::prefix::Reader { device: 0, stream: stream.raw }]],
+        )?;
+        let family = SidecarFixtureFamily {
+            _copies: copies,
+            drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        let cache = PrefixCache::<HostCopyEngine<'_>>::new(
+            family.layout(),
+            PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+            None,
+        )?;
+        let media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        let verify = VerifyStats::new(4);
+        let reserve = Reserve::new(PrefixArgs::sidecar_device_only(4).reserve.config(256)?, 64);
+        let stats = Mutex::new(serde_json::json!({"sentinel": "previous"}));
+
+        let mut seen_idle = None;
+        let mut reader_saw_previous = false;
+        publish(
+            &stats,
+            0,
+            0,
+            0,
+            0,
+            &cache,
+            &media,
+            None,
+            &verify,
+            &reserve,
+            0,
+            None,
+            false,
+            |snapshot, idle| {
+                seen_idle = Some(idle);
+                let prev = stats
+                    .try_lock()
+                    .expect("stats mutex must not be held while extend_stats runs");
+                reader_saw_previous = prev["sentinel"] == "previous";
+                snapshot["hook_idle"] = serde_json::json!(idle);
+            },
+        );
+        assert_eq!(seen_idle, Some(false));
+        assert!(reader_saw_previous);
+        assert_eq!(stats.lock().unwrap()["hook_idle"], serde_json::json!(false));
+
+        let mut seen_idle_2 = None;
+        let mut reader_saw_busy_snapshot = false;
+        publish(
+            &stats,
+            0,
+            0,
+            0,
+            0,
+            &cache,
+            &media,
+            None,
+            &verify,
+            &reserve,
+            0,
+            None,
+            true,
+            |snapshot, idle| {
+                seen_idle_2 = Some(idle);
+                let prev = stats
+                    .try_lock()
+                    .expect("stats mutex must not be held while extend_stats runs");
+                reader_saw_busy_snapshot = prev["hook_idle"] == serde_json::json!(false);
+                snapshot["hook_idle"] = serde_json::json!(idle);
+            },
+        );
+        assert_eq!(seen_idle_2, Some(true));
+        assert!(reader_saw_busy_snapshot);
+        assert_eq!(stats.lock().unwrap()["hook_idle"], serde_json::json!(true));
+        Ok(())
+    }
+
+    #[test]
+    fn packed_prefill_budget_uses_current_chunk_end_for_long_prompts() -> Result<()> {
+        use crate::shared::prefill_packing::{Limits, MemberOutcome, TableBudget};
+
+        struct ChunkedPackedFamily<'a> {
+            _copies: crate::shared::prefix::PrefixCopies<'a>,
+        }
+        impl PrefixFamily for ChunkedPackedFamily<'_> {
+            type Placement = Placed;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 64,
+                    pages: 32,
+                    page_bytes: 64,
+                    mark_bytes: 0,
+                    draft_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                    draft_page_bytes: 0,
+                }
+            }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_packed_chunk_end", 64, false, false, false)
+            }
+            fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }
+            fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+            fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+            fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+        }
+
+        struct ChunkedPackedBackend<'a> {
+            inner: SidecarFixtureBackend<'a>,
+            packed_passes: RefCell<Vec<Vec<(usize, usize)>>>,
+            singleton_passes: RefCell<Vec<(usize, usize)>>,
+            observed_ends: RefCell<Vec<usize>>,
+        }
+        impl<'a> Backend<'a> for ChunkedPackedBackend<'a> {
+            type Placement = Placed;
+            type Draft = Draft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = ChunkedPackedFamily<'a>;
+
+            fn geometry(&self) -> Geometry {
+                Geometry {
+                    family: "glm5_flash",
+                    vocab_size: SIDECAR_VOCAB,
+                    max_context: 512,
+                    slots: 4,
+                    prefill_rows: 64,
+                    decode_rows: 4,
+                }
+            }
+            fn library(&self) -> &'a NativeLibrary { self.inner.library() }
+            fn profile(&self) -> &RefCell<[f64; 2]> { self.inner.profile() }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize)
+                -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
+                let copies = crate::shared::prefix::PrefixCopies::new(
+                    self.inner.library,
+                    vec![vec![crate::shared::prefix::Reader { device: 0, stream: self.inner.stream }]],
+                )?;
+                let family = ChunkedPackedFamily { _copies: copies };
+                let cache = PrefixCache::<HostCopyEngine<'a>>::new(
+                    family.layout(),
+                    PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                self.inner.prepare(job, tokens)
+            }
+            fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia, cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &Path) -> Result<()> {
+                self.inner.probe_features(prompt, media, cache, snapshot)
+            }
+            fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<()> {
+                self.inner.coordinates(tokens, job, media)
+            }
+            fn placement(&self, units: Vec<u32>, slot: i32) -> Placed { self.inner.placement(units, slot) }
+            fn bind_request(&self, placement: &mut Placed, coords: (), media: RequestMedia, tokens: &[u32], resume: usize) -> Result<()> {
+                self.inner.bind_request(placement, coords, media, tokens, resume)
+            }
+            fn history(&self, placement: &Placed) { self.inner.history(placement) }
+            fn require_live(&self) -> Result<()> { self.inner.require_live() }
+            fn packed_limits(&self) -> Option<Limits> {
+                Some(Limits { rows: 128, chunk_rows: 64, max_context: 512, taps: None })
+            }
+            fn packed_table_budget(&self) -> Option<TableBudget> {
+                Some(TableBudget([6, 0]))
+            }
+            fn packed_table_entries(&self, _placement: &Placed, end: usize) -> [usize; 2] {
+                self.observed_ends.borrow_mut().push(end);
+                [end.div_ceil(64), 0]
+            }
+            fn prefill_packed(
+                &self,
+                sequences: &mut [PrefillSeq<'_, Placed, Draft>],
+                _pool: &cuteafd_engine::prefix::RefPagePool,
+                on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome,
+            ) -> Result<Vec<Result<()>>> {
+                let shapes: Vec<(usize, usize)> = sequences
+                    .iter()
+                    .map(|s| (s.start, s.tokens.len()))
+                    .collect();
+                self.packed_passes.borrow_mut().push(shapes);
+                let mut outcomes = Vec::with_capacity(sequences.len());
+                for (i, s) in sequences.iter_mut().enumerate() {
+                    s.placement.len += s.tokens.len();
+                    let outcome = if s.next.is_none() {
+                        on_logits(i, self.inner.write_logits(1)?)?
+                    } else {
+                        Ok(())
+                    };
+                    outcomes.push(outcome);
+                }
+                Ok(outcomes)
+            }
+            fn prefill_device(&self, placement: &mut Placed, tokens: &[u32], logit_rows: usize, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.singleton_passes.borrow_mut().push((placement.len, tokens.len()));
+                self.inner.prefill_device(placement, tokens, logit_rows, pool)
+            }
+            fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], speculative: bool, pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.inner.verify_device(sequences, speculative, pool)
+            }
+            fn score_device(&self, sequences: &mut [(&mut Placed, &[u32])], pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.inner.score_device(sequences, pool)
+            }
+            fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize { self.inner.verify_bucket_rows(rows, speculative) }
+            fn verify_attention_trace(&self, contexts: &[Vec<usize>], rows: usize) -> crate::shared::speculation_trace::Deferred {
+                self.inner.verify_attention_trace(contexts, rows)
+            }
+            fn prefill_draft(&self, placement: &Placed, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut Draft) -> Result<()> {
+                self.inner.prefill_draft(placement, start, chunk, next, draft)
+            }
+            fn draft(&self, sequences: &mut [DraftSeq<'_, Placed, Draft>], timing: &mut DraftTiming, selector: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+                self.inner.draft(sequences, timing, selector)
+            }
+            fn accept(&self, verified: &mut [Verified<'_, Placed, Draft, ()>], speculative: bool) -> Result<()> {
+                self.inner.accept(verified, speculative)
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * SIDECAR_VOCAB * 4, Tag::workspace("test/packed-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&tok_path)?)?;
+        tok_json["pre_tokenizer"] = serde_json::json!({"type": "Whitespace"});
+        std::fs::write(&tok_path, tok_json.to_string())?;
+
+        let backend = ChunkedPackedBackend {
+            inner: SidecarFixtureBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                family_drops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                on_prefill: Box::new(|| Ok(())),
+                on_decode: Box::new(|| Ok(())),
+                on_poll_idle: None,
+                stop_signal: None,
+            },
+            packed_passes: RefCell::new(Vec::new()),
+            singleton_passes: RefCell::new(Vec::new()),
+            observed_ends: RefCell::new(Vec::new()),
+        };
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let prompt_a = "a ".repeat(256);
+        let prompt_b = "b ".repeat(256);
+        let (req_a, mut ev_a) = make_native_request(&prompt_a, 1);
+        let (req_b, mut ev_b) = make_native_request(&prompt_b, 1);
+        tx.try_send(req_a)?;
+        tx.try_send(req_b)?;
+        drop(tx);
+
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            4,
+            Drafts::None,
+            DraftLength::default(),
+            vec![],
+            DecodeShareArgs { decode_share: 0.2 },
+            &PrefixArgs::sidecar_device_only(4),
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+            || Ok(()),
+        )?;
+
+        for ev in [&mut ev_a, &mut ev_b] {
+            let mut finished = false;
+            while let Ok(item) = ev.try_recv() {
+                if matches!(item?, InferenceChunk::Finish { .. }) {
+                    finished = true;
+                }
+            }
+            assert!(finished, "both long prompts must finish cleanly");
+        }
+        assert_eq!(
+            *backend.packed_passes.borrow(),
+            vec![
+                vec![(0, 64), (0, 64)],
+                vec![(64, 64), (64, 64)],
+                vec![(128, 64), (128, 64)],
+            ],
+            "chunks whose combined chunk-end table entries fit the budget must pack together"
+        );
+        assert_eq!(
+            *backend.singleton_passes.borrow(),
+            vec![(192, 64), (192, 64)],
+            "only the final chunk whose combined end entries exceed the budget should split"
+        );
+        assert!(backend.observed_ends.borrow().contains(&64));
+        assert!(backend.observed_ends.borrow().contains(&128));
+        assert!(backend.observed_ends.borrow().contains(&192));
+        assert!(backend.observed_ends.borrow().contains(&256));
+        Ok(())
+    }
+
+    #[test]
+    fn decode_round_guards_selector_and_terminally_drains_or_quarantines_before_recycling() -> Result<()> {
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        use cuteafd_core::memory_layout::Tag;
+        use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixConfig, ReuseRule, TailCopy};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::cell::Cell;
+
+        const VOCAB: usize = 8;
+
+        #[derive(Clone)]
+        struct Placed { len: usize, slot: i32, pages: Vec<u32> }
+        impl Placement for Placed {
+            fn len(&self) -> usize { self.len }
+            fn set_len(&mut self, len: usize) { self.len = len; }
+            fn units(&self) -> &[u32] { &self.pages }
+            fn slot(&self) -> i32 { self.slot }
+            fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+        }
+
+        #[derive(Default)]
+        struct Draft;
+        impl DraftState for Draft {
+            fn pending_rows(&self) -> usize { 0 }
+            fn close(&mut self, _: u32) {}
+        }
+
+        struct GuardedFamily {
+            events: std::rc::Rc<RefCell<Vec<&'static str>>>,
+            quarantined: std::rc::Rc<Cell<bool>>,
+        }
+        impl PrefixFamily for GuardedFamily {
+            type Placement = Placed;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 64,
+                    pages: 4,
+                    page_bytes: 64,
+                    mark_bytes: 0,
+                    draft_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                    draft_page_bytes: 0,
+                }
+            }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only("guarded_fixture", 64, false, false, false)
+            }
+            fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
+            fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+            fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> {
+                self.events.borrow_mut().push("family_drain");
+                if self.quarantined.get() {
+                    return Err("storage retained after failed compute drain".into());
+                }
+                Ok(())
+            }
+            fn page_segments(&self, _: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+        }
+
+        struct GuardedBackend<'a> {
+            library: &'a NativeLibrary,
+            head: cuteafd_ffi::CuteafdDeviceBuffer,
+            stream: *mut std::ffi::c_void,
+            profile: RefCell<[f64; 2]>,
+            fail_compute_drain: bool,
+            terminal: Cell<bool>,
+            quarantined: std::rc::Rc<Cell<bool>>,
+            events: std::rc::Rc<RefCell<Vec<&'static str>>>,
+        }
+        impl<'a> Backend<'a> for GuardedBackend<'a> {
+            type Placement = Placed;
+            type Draft = Draft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = GuardedFamily;
+            fn geometry(&self) -> Geometry {
+                Geometry { family: "guarded_fixture", vocab_size: VOCAB, max_context: 256, slots: 4, prefill_rows: 64, decode_rows: 4 }
+            }
+            fn library(&self) -> &'a NativeLibrary { self.library }
+            fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(GuardedFamily, PrefixCache<HostCopyEngine<'a>, ()>)> { unreachable!() }
+            fn prepare(&self, _: NativeRequest, _: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> { unreachable!() }
+            fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> Result<()> { unreachable!() }
+            fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+            fn placement(&self, pages: Vec<u32>, slot: i32) -> Placed { Placed { len: 0, slot, pages } }
+            fn bind_request(&self, _: &mut Placed, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
+            fn history(&self, _: &Placed) {}
+            fn require_live(&self) -> Result<()> {
+                anyhow::ensure!(!self.terminal.get(), "terminal after failed guarded consumer");
+                Ok(())
+            }
+            fn prefill_device(&self, _: &mut Placed, _: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.events.borrow_mut().push("verify_device");
+                // Deliberately report 2 rows so a capacity-1 selector fails inside `selector.select`
+                // after `verify_device` has already queued compute work.
+                let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();
+                Ok(Some(DeviceLogits { ptr: self.head.ptr, rows, vocab: VOCAB, stride: VOCAB, stream: self.stream, greedy: None }))
+            }
+            fn score_device(&self, _: &mut [(&mut Placed, &[u32])], _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+            fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+                crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+            }
+            fn prefill_draft(&self, _: &Placed, _: usize, _: &[u32], _: Option<u32>, _: &mut Draft) -> Result<()> { Ok(()) }
+            fn draft(&self, _: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> { unreachable!() }
+            fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+            fn cancel(&self, _: &Placed) -> Result<()> {
+                self.events.borrow_mut().push("cancel");
+                anyhow::ensure!(!self.quarantined.get(), "storage retained after failed compute drain");
+                Ok(())
+            }
+            fn guard_step_consumer<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> where Self: Sized {
+                self.events.borrow_mut().push("guard_enter");
+                let res = body();
+                if res.is_err() {
+                    self.events.borrow_mut().push("compute_drain");
+                    self.terminal.set(true);
+                    if self.fail_compute_drain {
+                        self.quarantined.set(true);
+                    }
+                }
+                res
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/guarded-head"))?;
+        let dir = loop_abort_tests::byte_tokenizer();
+
+        for fail_compute_drain in [false, true] {
+            let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+            let quarantined = std::rc::Rc::new(Cell::new(false));
+            let engine = GuardedBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                fail_compute_drain,
+                terminal: Cell::new(false),
+                quarantined: std::rc::Rc::clone(&quarantined),
+                events: std::rc::Rc::clone(&events),
+            };
+            let geometry = engine.geometry();
+            let family = GuardedFamily {
+                events: std::rc::Rc::clone(&events),
+                quarantined: std::rc::Rc::clone(&quarantined),
+            };
+            let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+                entries: 2, mark_slots: 0, keep_logits: false, min_tokens: 0,
+            }, None)?;
+            // Selector capacity = 1 while active batch has 2 requests -> `selector.select` fails
+            // inside `guard_step_consumer` AFTER `verify_device` succeeded!
+            let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 1)?;
+            let mut active = Vec::new();
+            let mut receivers = Vec::new();
+            let mut owned_pages = Vec::new();
+            for slot in 0..2i32 {
+                let (job, rx) = testing::native_request("", 16);
+                let loop_abort = LoopAbortConfig { run: 0, copies: 8, fast_span: 0, fast_copies: 8 }
+                    .guard(job.finish_detail.clone(), slot as u64 + 1);
+                let lease = cuteafd_engine::reserve::KvReserve::new(
+                    cuteafd_engine::reserve::ReserveConfig::new(16_384, 0, -1, 1_000_000)?, 1,
+                ).lease(0, 16, 1, usize::MAX)?;
+                let placement = cache.admit_cold(&family, 4, 64, |pages| Placed { len: 4, slot, pages })?.placement;
+                owned_pages.push(placement.pages[0]);
+                active.push(Active {
+                    job, history: vec![1; 4], keyed_history: vec![1; 4], constraint: None,
+                    placement, draft: Draft, proposed: 0, accepted: 0, cycles: 0, turn: None,
+                    capacity: 256, lease, next: 1,
+                    output: Output::for_family("qwen4", dir.path())?,
+                    generated: 0, started: Instant::now(), id: slot as u64 + 1,
+                    ticket: console::Ticket::new(slot as u64 + 1, 0, None), loop_abort, looped: false,
+                });
+                receivers.push(rx);
+            }
+            let lanes = crate::shared::serve::lanes::LaneSet::default();
+            let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+            let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(), stats: VerifyStats::new(geometry.decode_rows) };
+            let (mut free, mut trace, mut accepted, mut policy) = (Vec::new(), None, AcceptedEvents::default(), None);
+            let err = runtime.block_on(lanes.run_one(|lease| decode_round(
+                lease, &engine, &geometry, Drafts::None, &mut lane, &mut active, &mut policy,
+                &mut selector, &mut cache, &family, &mut free, &mut trace, &mut accepted,
+                Instant::now(), false,
+            ))).expect_err("terminal guarded selection failure must propagate out of decode_round");
+            assert!(
+                format!("{err:#}").contains("exceed the token selector's"),
+                "unexpected error: {err:#}"
+            );
+            assert!(engine.require_live().is_err(), "backend must be terminal after guarded selection failure");
+            for mut rx in receivers {
+                assert!(matches!(rx.try_recv(), Ok(Err(NativeFailure::Worker(msg))) if msg.contains("exceed the token selector's")));
+            }
+            let trace_events = events.borrow().clone();
+            if !fail_compute_drain {
+                assert_eq!(
+                    trace_events,
+                    ["verify_device", "guard_enter", "compute_drain", "cancel", "family_drain", "cancel", "family_drain"],
+                    "compute drain must precede every cancel/family_drain/page recycle"
+                );
+                assert_eq!(free, [0, 1]);
+                assert_eq!(cache.pool().free(), 4);
+            } else {
+                assert_eq!(
+                    trace_events,
+                    ["verify_device", "guard_enter", "compute_drain", "cancel", "cancel"],
+                    "failed compute drain must abort cancel before family_drain or page recycle"
+                );
+                assert!(free.is_empty(), "slots must stay quarantined on failed compute drain");
+                for page in owned_pages {
+                    assert_eq!(cache.pool().refs(page), 1, "page {page} must stay quarantined");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Review #5499 (R3): post-prefill constraint-building (`push_next_with_stop`)
+    /// and `take` failures (both sampling `NonFinite` and grammar `accept` rejection)
+    /// must escape `guard_step_consumer` so guarded backends drain or quarantine
+    /// queued compute work BEFORE `FailedPass` / `release_failed` touches placement,
+    /// while non-guarded sibling families keep identical recoverable `FailedPass` behavior.
+    #[test]
+    fn single_prefill_guards_constraint_and_take_failures_before_release_failed() -> Result<()> {
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        use cuteafd_core::memory_layout::Tag;
+        use cuteafd_engine::prefix::{BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixConfig, ReuseRule, TailCopy};
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use std::cell::Cell;
+
+        const VOCAB: usize = 256;
+
+        #[derive(Clone, Copy, Debug)]
+        enum FaultKind {
+            ConstraintMask,
+            TakeSamplingNonFinite,
+            TakeGrammarAccept,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum GuardMode {
+            Guarded { fail_compute_drain: bool },
+            Unguarded,
+        }
+
+        #[derive(Clone)]
+        struct Placed { len: usize, slot: i32, pages: Vec<u32> }
+        impl Placement for Placed {
+            fn len(&self) -> usize { self.len }
+            fn set_len(&mut self, len: usize) { self.len = len; }
+            fn units(&self) -> &[u32] { &self.pages }
+            fn slot(&self) -> i32 { self.slot }
+            fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+        }
+
+        #[derive(Default)]
+        struct Draft;
+        impl DraftState for Draft {
+            fn pending_rows(&self) -> usize { 0 }
+            fn close(&mut self, _: u32) {}
+        }
+
+        struct GuardedFamily {
+            events: std::rc::Rc<RefCell<Vec<&'static str>>>,
+            quarantined: std::rc::Rc<Cell<bool>>,
+        }
+        impl PrefixFamily for GuardedFamily {
+            type Placement = Placed;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 64,
+                    pages: 4,
+                    page_bytes: 64,
+                    mark_bytes: 0,
+                    draft_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                    draft_page_bytes: 0,
+                }
+            }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only("guarded_prefill_fixture", 64, false, false, false)
+            }
+            fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
+            fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+            fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> {
+                self.events.borrow_mut().push("family_drain");
+                if self.quarantined.get() {
+                    return Err("storage retained after failed compute drain".into());
+                }
+                Ok(())
+            }
+            fn page_segments(&self, _: u32) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<cuteafd_hostcache::copy::DeviceRange> { Vec::new() }
+        }
+
+        struct PrefillGuardedBackend<'a> {
+            library: &'a NativeLibrary,
+            head: cuteafd_ffi::CuteafdDeviceBuffer,
+            stream: *mut std::ffi::c_void,
+            profile: RefCell<[f64; 2]>,
+            mode: GuardMode,
+            nan_first_prefill: bool,
+            prefill_calls: Cell<usize>,
+            terminal: Cell<bool>,
+            quarantined: std::rc::Rc<Cell<bool>>,
+            events: std::rc::Rc<RefCell<Vec<&'static str>>>,
+            admitted_slots: RefCell<Vec<i32>>,
+            admitted_pages: RefCell<Vec<u32>>,
+            shutdown_pool: RefCell<Option<(usize, Vec<u32>)>>,
+        }
+        impl<'a> Backend<'a> for PrefillGuardedBackend<'a> {
+            type Placement = Placed;
+            type Draft = Draft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = GuardedFamily;
+            fn geometry(&self) -> Geometry {
+                Geometry { family: "qwen4", vocab_size: VOCAB, max_context: 256, slots: 1, prefill_rows: 64, decode_rows: 4 }
+            }
+            fn library(&self) -> &'a NativeLibrary { self.library }
+            fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(GuardedFamily, PrefixCache<HostCopyEngine<'a>, ()>)> {
+                let family = GuardedFamily {
+                    events: std::rc::Rc::clone(&self.events),
+                    quarantined: std::rc::Rc::clone(&self.quarantined),
+                };
+                let cache = PrefixCache::<HostCopyEngine<'a>>::new(
+                    family.layout(),
+                    PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                let media = RequestMedia::new(Vec::new(), 8, tokens.len())?;
+                Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+            }
+            fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+            fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+            fn placement(&self, pages: Vec<u32>, slot: i32) -> Placed {
+                self.admitted_slots.borrow_mut().push(slot);
+                self.admitted_pages.borrow_mut().extend_from_slice(&pages);
+                Placed { len: 0, slot, pages }
+            }
+            fn bind_request(&self, _: &mut Placed, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
+            fn history(&self, _: &Placed) {}
+            fn require_live(&self) -> Result<()> {
+                anyhow::ensure!(!self.terminal.get(), "terminal after failed guarded prefill consumer");
+                Ok(())
+            }
+            fn prefill_device(&self, p: &mut Placed, tokens: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                self.events.borrow_mut().push("prefill_device");
+                let call = self.prefill_calls.get();
+                self.prefill_calls.set(call + 1);
+                p.len += tokens.len();
+                let bytes: Vec<u8> = if self.nan_first_prefill && call == 0 {
+                    (0..VOCAB).flat_map(|_| f32::NAN.to_le_bytes()).collect()
+                } else {
+                    (0..VOCAB).flat_map(|v| (if v == 0 { 10.0f32 } else { 0.0f32 }).to_le_bytes()).collect()
+                };
+                self.library.copy_h2d(self.head, &bytes)?;
+                Ok(Some(DeviceLogits { ptr: self.head.ptr, rows: 1, vocab: VOCAB, stride: VOCAB, stream: self.stream, greedy: None }))
+            }
+            fn verify_device(&self, _: &mut [(&mut Placed, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn score_device(&self, _: &mut [(&mut Placed, &[u32])], _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+            fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+                crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+            }
+            fn prefill_draft(&self, _: &Placed, _: usize, _: &[u32], _: Option<u32>, _: &mut Draft) -> Result<()> { Ok(()) }
+            fn draft(&self, _: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> { unreachable!() }
+            fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+            fn cancel(&self, _: &Placed) -> Result<()> {
+                self.events.borrow_mut().push("cancel");
+                anyhow::ensure!(!self.quarantined.get(), "storage retained after failed compute drain");
+                Ok(())
+            }
+            fn guard_step_consumer<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> where Self: Sized {
+                match self.mode {
+                    GuardMode::Unguarded => body(),
+                    GuardMode::Guarded { fail_compute_drain } => {
+                        self.events.borrow_mut().push("guard_enter");
+                        let res = body();
+                        if res.is_err() {
+                            self.events.borrow_mut().push("compute_drain");
+                            self.terminal.set(true);
+                            if fail_compute_drain {
+                                self.quarantined.set(true);
+                            }
+                        }
+                        res
+                    }
+                }
+            }
+            fn shutdown_elastic_vmm(
+                &self,
+                cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+                _: &GuardedFamily,
+            ) -> Result<()> {
+                let refs = self.admitted_pages.borrow().iter().map(|&p| cache.pool().refs(p)).collect();
+                *self.shutdown_pool.borrow_mut() = Some((cache.pool().free(), refs));
+                Ok(())
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, VOCAB * 4, Tag::workspace("test/guarded-prefill-head"))?;
+        let dir = loop_abort_tests::byte_tokenizer();
+
+        for fault in [
+            FaultKind::ConstraintMask,
+            FaultKind::TakeSamplingNonFinite,
+            FaultKind::TakeGrammarAccept,
+        ] {
+            let expected_msg = match fault {
+                FaultKind::ConstraintMask => "scripted matcher fill_bitmask after stop accepted",
+                FaultKind::TakeSamplingNonFinite => "sampling: NonFinite",
+                FaultKind::TakeGrammarAccept => "emitted token violates request grammar",
+            };
+            for mode in [
+                GuardMode::Guarded { fail_compute_drain: false },
+                GuardMode::Guarded { fail_compute_drain: true },
+                GuardMode::Unguarded,
+            ] {
+                let events = std::rc::Rc::new(RefCell::new(Vec::new()));
+                let quarantined = std::rc::Rc::new(Cell::new(false));
+                let engine = PrefillGuardedBackend {
+                    library: &library,
+                    head: head.buffer,
+                    stream: stream.raw,
+                    profile: RefCell::new([0.0; 2]),
+                    mode,
+                    nan_first_prefill: matches!(fault, FaultKind::TakeSamplingNonFinite),
+                    prefill_calls: Cell::new(0),
+                    terminal: Cell::new(false),
+                    quarantined: std::rc::Rc::clone(&quarantined),
+                    events: std::rc::Rc::clone(&events),
+                    admitted_slots: RefCell::new(Vec::new()),
+                    admitted_pages: RefCell::new(Vec::new()),
+                    shutdown_pool: RefCell::new(None),
+                };
+                let (tx, mut rx) = mpsc::channel(4);
+                let (mut failing_req, mut failing_ev) = testing::native_request("a", 1);
+                match fault {
+                    FaultKind::ConstraintMask => {
+                        failing_req.constraint = Some(cuteafd_api::openai::NativeConstraint("__test_failing_mask__".into()));
+                    }
+                    FaultKind::TakeGrammarAccept => {
+                        failing_req.constraint = Some(cuteafd_api::openai::NativeConstraint("__test_rejecting_accept__".into()));
+                    }
+                    FaultKind::TakeSamplingNonFinite => {}
+                }
+                tx.blocking_send(failing_req)?;
+                let mut sibling_ev = if matches!(mode, GuardMode::Unguarded) {
+                    let (ok_req, ok_ev) = testing::native_request("b", 1);
+                    tx.blocking_send(ok_req)?;
+                    Some(ok_ev)
+                } else {
+                    None
+                };
+                drop(tx);
+
+                let stats = Mutex::new(serde_json::Value::Null);
+                let mut media = MediaAdmission::new(
+                    cuteafd_engine::media::EmbeddingCache::new(0),
+                    crate::shared::qwen::Encoder::Off,
+                    4,
+                );
+                let health = crate::shared::api::EngineHealth::new();
+                let _health_guard = crate::shared::api::scope_engine_health(health);
+                let res = schedule(
+                    &engine,
+                    dir.path(),
+                    &mut rx,
+                    &stats,
+                    1,
+                    Drafts::None,
+                    DraftLength::default(),
+                    vec![],
+                    DecodeShareArgs { decode_share: 0.2 },
+                    &PrefixArgs::sidecar_device_only(1),
+                    LoopAbortConfig::default(),
+                    SelectPlacement::Host,
+                    &mut media,
+                    None,
+                    Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+                    || Ok(()),
+                );
+
+                // The failing request always gets Ready followed by a Worker error containing the root cause.
+                let mut failing_err = None;
+                while let Ok(item) = failing_ev.try_recv() {
+                    if let Err(NativeFailure::Worker(msg)) = item {
+                        failing_err = Some(msg);
+                    }
+                }
+                let failing_err = failing_err.unwrap_or_else(|| panic!("{fault:?}/{mode:?}: missing Worker error"));
+                assert!(failing_err.contains(expected_msg), "{fault:?}/{mode:?}: unexpected client error: {failing_err}");
+
+                let trace_events = events.borrow().clone();
+                let (pool_free, page_refs) = engine.shutdown_pool.borrow().clone().expect("shutdown pool snapshot");
+                match mode {
+                    GuardMode::Guarded { fail_compute_drain: false } => {
+                        let err = res.expect_err("guarded post-prefill failure must propagate terminal error");
+                        assert!(format!("{err:#}").contains(expected_msg), "{fault:?}: unexpected schedule err: {err:#}");
+                        assert!(engine.require_live().is_err(), "{fault:?}: guarded backend must be terminal");
+                        assert_eq!(
+                            trace_events,
+                            ["prefill_device", "guard_enter", "compute_drain", "cancel", "family_drain"],
+                            "{fault:?}: compute drain must precede release_failed cancel/family_drain"
+                        );
+                        assert_eq!(pool_free, 4, "{fault:?}: drained pages must recycle");
+                        assert_eq!(page_refs, [0], "{fault:?}: drained page refcount must drop to 0");
+                    }
+                    GuardMode::Guarded { fail_compute_drain: true } => {
+                        let err = res.expect_err("guarded post-prefill failure must propagate terminal error");
+                        assert!(format!("{err:#}").contains(expected_msg), "{fault:?}: unexpected schedule err: {err:#}");
+                        assert!(engine.require_live().is_err(), "{fault:?}: guarded backend must be terminal");
+                        assert_eq!(
+                            trace_events,
+                            ["prefill_device", "guard_enter", "compute_drain", "cancel"],
+                            "{fault:?}: failed compute drain must abort cancel before family_drain or page recycle"
+                        );
+                        assert_eq!(pool_free, 3, "{fault:?}: failed compute drain must quarantine KV page");
+                        assert_eq!(page_refs, [1], "{fault:?}: quarantined page must stay pinned at refcount 1");
+                    }
+                    GuardMode::Unguarded => {
+                        res.unwrap_or_else(|e| panic!("{fault:?}: unguarded sibling backend must stay live: {e:#}"));
+                        assert!(engine.require_live().is_ok(), "{fault:?}: unguarded backend must remain live");
+                        // With `slots: 1`, request 2 cannot be admitted until request 1's
+                        // `FailedPass` / `release_failed` drains and recycles slot 0.
+                        assert_eq!(
+                            *engine.admitted_slots.borrow(),
+                            [0, 0],
+                            "{fault:?}: unguarded sibling request must reuse slot 0 recycled by release_failed"
+                        );
+                        assert_eq!(
+                            trace_events,
+                            ["prefill_device", "cancel", "family_drain", "prefill_device", "cancel"],
+                            "{fault:?}: unguarded backend must drain failed pass then continue serving"
+                        );
+                        let mut finished_ok = false;
+                        while let Ok(item) = sibling_ev.as_mut().unwrap().try_recv() {
+                            if matches!(item?, InferenceChunk::Finish { .. }) {
+                                finished_ok = true;
+                            }
+                        }
+                        assert!(finished_ok, "{fault:?}: sibling request must finish cleanly after unguarded FailedPass");
+                        assert_eq!(pool_free, 4, "{fault:?}: all pages must be free after clean unguarded exit");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backend_media_failure_hook_allows_sanitization_without_breaking_default_mapper() -> Result<()> {
+        let source = include_str!("scheduler.rs");
+        let body = source.split_once("\npub fn schedule").unwrap().1
+            .split_once("\nfn media_failure").unwrap().0;
+        assert_eq!(body.matches("engine.media_failure(error)").count(), 3);
+        let progress = source.split_once("\nfn progress_kv_tier").unwrap().1
+            .split_once("\nfn shutdown_kv_tier").unwrap().0;
+        assert_eq!(progress.matches("engine.media_failure(error)").count(), 1);
+        assert!(!body.contains("(media_failure(error))"));
+        assert!(!progress.contains("(media_failure(error))"));
         Ok(())
     }
 }

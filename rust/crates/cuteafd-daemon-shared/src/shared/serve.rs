@@ -193,13 +193,15 @@ mod retirement_tests {
     }
 
     #[test]
-    fn glm5_flash_retires_first_token_before_idle_receive() {
-        check_retirement_sites("glm5_flash", &crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs"));
+    fn glm5_flash_delegates_retirement_to_shared_scheduler() {
+        let source = crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs");
+        assert!(source.contains("scheduler::schedule("));
     }
 
     #[test]
-    fn mimo_v2_retires_first_token_before_idle_receive() {
-        check_retirement_sites("mimo_v2", &crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs"));
+    fn mimo_v2_delegates_retirement_to_shared_scheduler() {
+        let source = crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs");
+        assert!(source.contains("shared::qwen::scheduler::schedule("));
     }
 
     #[test]
@@ -228,8 +230,6 @@ mod retirement_tests {
             ("shared/qwen/scheduler.rs", include_str!("qwen/scheduler.rs").to_owned()),
             ("deepseek_v4/serve.rs", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs")),
             ("glm5/serve.rs", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
-            ("glm5_flash/serve.rs", crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs")),
-            ("mimo_v2/serve.rs", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs")),
         ] {
             assert!(source.contains("eos_stop_suppressed("), "{name} missing eos_stop_suppressed");
             assert!(source.contains("loop_abort.push_with_policy("), "{name} missing loop_abort.push_with_policy");

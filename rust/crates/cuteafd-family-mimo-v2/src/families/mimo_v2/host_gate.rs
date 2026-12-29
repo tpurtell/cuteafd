@@ -89,7 +89,7 @@ fn run(args: &Args, engine: &engine::MimoEngine<'_>, tokens: &[u32]) -> Result<(
         let make = |ring, pages| {
             let context = drafter.map(|_| ring as usize);
             if let (Some(drafter), Some(context)) = (drafter, context) { drafter.reset_context(context); }
-            engine::MimoPlacement { ring, pages, context, len: 0 }
+            engine::MimoPlacement { ring, pages, context, len: 0, media: None }
         };
         let mut cold = cache.admit(&family, &[], capacity, false, |pages| make(0, pages))?.placement;
         let prefix = prefill_digest(engine, &mut cold, &tokens[..at], args.gate_chunk, true)?;

@@ -135,10 +135,7 @@ fn run_case(label: &str, captured: bool, lanes: usize, injected: u32, serving: b
         for rank in 0..2 {
             owner_events.push(crate::shared::memory::device::Event::new(Device { library: &library, id: rank })?);
         }
-        let mut owners = super::super::serving_owners::ServingOwners::new(&engine);
-        owners.prefix(family, cache);
-        owners.selector(selector);
-        serving_owners = Some(owners);
+        serving_owners = Some((family, cache, selector));
     }
     let queue = |rank: usize| -> Result<()> {
         for lane in 0..lanes {
@@ -204,14 +201,13 @@ fn run_case(label: &str, captured: bool, lanes: usize, injected: u32, serving: b
             Ok(())
         })?;
     }
-    if let Some(owners) = &mut serving_owners {
+    if let Some((family, cache, _)) = &mut serving_owners {
         use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Stream as CopyStream};
         use cuteafd_hostcache::pool::HostRange;
         for (rank, event) in owner_events.iter_mut().enumerate() {
             event.record(if rank == 0 { &lead } else { &peer })?;
         }
         let events: Vec<_> = owner_events.iter().map(|event| (event.device.id, event.raw)).collect();
-        let (family, cache, _) = owners.parts();
         let buffers = family.host_owners();
         let copy = cache.host_engine_mut().context("fixture host cache missing")?;
         copy.terminal_fixture_wait(&events)?;
@@ -226,17 +222,30 @@ fn run_case(label: &str, captured: bool, lanes: usize, injected: u32, serving: b
     library.terminal_fault_fixture_configure(injected, lead.raw, peer.raw)?;
     if serving { library.terminal_fault_fixture_copy_streams(copy_streams)?; }
     let start = Instant::now();
+    fn retire_owners<'e, 'a>(
+        engine: &'e MimoEngine<'a>,
+        owners: Option<(
+            super::super::prefix::MimoPrefix<'e, 'a>,
+            super::super::scheduler::MimoCache<'a>,
+            crate::shared::token_io::TokenSelector<'a>,
+        )>,
+    ) {
+        if let Some((family, mut cache, selector)) = owners {
+            if super::super::serving_owners::retire_serving_queues(engine, &mut cache, &family).is_err() {
+                std::mem::forget((family, cache, selector));
+            }
+        }
+    }
     let error = if normal {
-        drop(serving_owners.take());
+        retire_owners(&engine, serving_owners.take());
         ensure!(!engine.submission_failed(), "normal serving retirement latched execution failure");
         ensure!(super::super::body_after_shutdown(Ok(()), engine.submission_failed(), || engine.terminal_error()).is_ok(),
             "normal serving retirement became a terminal body error");
         None
     } else {
         let error = engine.submit::<()>(|| {
-            if let Some(owners) = &mut serving_owners {
+            if let Some((_, _, selector)) = &mut serving_owners {
                 use crate::shared::token_io::{DeviceLogits, RowSelect, SelectBatch};
-                let (_, _, selector) = owners.parts();
                 // Target work is genuinely queued; this post-target selection
                 // failure must close the engine before serving may release it.
                 let logits = DeviceLogits { ptr: fixture_head.ptr.cast_const(), rows: 65,
@@ -249,7 +258,7 @@ fn run_case(label: &str, captured: bool, lanes: usize, injected: u32, serving: b
             }
             anyhow::bail!("injected failure after queued peer work")
         }).expect_err("fault submission must fail");
-        drop(serving_owners.take());
+        retire_owners(&engine, serving_owners.take());
         ensure!(engine.submission_failed(), "failed submission did not latch");
         ensure!(super::super::body_after_shutdown(Ok(()), engine.submission_failed(), || engine.terminal_error()).is_err(),
             "caller swallowed terminal execution failure");

@@ -51,9 +51,10 @@ def test_mtp_shared_arena_target_history_and_logits_retire_before_prefill_draft(
             "group.iter_mut().map(|p|")
     chunk, committed = dispatch.split("group.iter_mut().map(|p|", 1)[1].split("p.commit_chunk(end, outcome)?;", 1)
     ordered(chunk, "engine.prefill_device(", "if end == p.tokens.len() {",
+            "engine.guard_step_consumer(|| {",
             "p.prompt_row = Some(logits.row_host(", "probe::device_rows(",
-            "selector.select(&logits, &batch)?", "p.first = match take(",
-            "Ok(token) => Some(token)", "Err(error) => return Ok(Err(error))",
+            "selector.select(&logits, &batch)?",
+            "p.first = Some(take(p.constraint.as_mut(), &selected[0])?);",
             "if effective_neural(neural, &p.job.probe) {", "engine.prefill_draft(")
     assert "p.ticket.prefill(" in committed
 

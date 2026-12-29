@@ -1479,8 +1479,6 @@ mod media_defaults_tests {
             "cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/scheduler.rs",
             "cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs",
             "cuteafd-family-glm5/src/families/glm5/serve.rs",
-            "cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs",
-            "cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs",
             "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
         ];
         let strip_line_comments = |block: &str| -> String {
@@ -1507,7 +1505,6 @@ mod media_defaults_tests {
             // Anchor directly on `crate::shared::api::run_scheduler(||` (never blind
             // `split("\n#[cfg(test)]")`, which truncates files with helper tests above `serve`).
             let is_v41 = rel.contains("deepseek_v41");
-            let is_glmf = rel.contains("glm5_flash");
             assert_eq!(
                 src.matches("crate::shared::api::run_scheduler(||").count(),
                 1,
@@ -1571,30 +1568,6 @@ mod media_defaults_tests {
                     0,
                     "{rel} V4.1 prefill round must not issue outer wrapper offer() calls on top of unit-level offers: {prefill_block}"
                 );
-            } else if is_glmf {
-                assert_eq!(
-                    prefill_block.matches("offer(").count(),
-                    0,
-                    "{rel} prefill round delegates chunk/group offers to prefill_chunk/prefill_group"
-                );
-                let chunk_fn = strip_line_comments(
-                    src.split_once("\nfn prefill_chunk")
-                        .expect("glmf prefill_chunk")
-                        .1
-                        .split_once("\nfn draft_context_end")
-                        .expect("glmf prefill_chunk end")
-                        .0,
-                );
-                assert_eq!(chunk_fn.matches("offer()?").count(), 1, "{rel} prefill_chunk must offer once");
-                let group_fn = strip_line_comments(
-                    src.split_once("\nfn prefill_group")
-                        .expect("glmf prefill_group")
-                        .1
-                        .split_once("\n/// Each member's outcome")
-                        .expect("glmf prefill_group end")
-                        .0,
-                );
-                assert_eq!(group_fn.matches("(cx.offer)()").count(), 1, "{rel} prefill_group must offer once");
             } else {
                 let before_round_call = prefill_block
                     .split("turn.prefill_excluded()")
@@ -1736,6 +1709,8 @@ mod media_defaults_tests {
         let shared_delegates = [
             ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
             ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs", "shared::qwen::scheduler::schedule("),
             ("cuteafd-family-glm54/src/families/glm54/serve.rs", "schedule(&backend,"),
             ("cuteafd-family-ling33/src/families/ling33/serve.rs", "schedule(backend,"),
             ("cuteafd-family-qwen4/src/families/qwen4/serve.rs", "scheduler::schedule("),

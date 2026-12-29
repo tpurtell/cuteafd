@@ -546,6 +546,14 @@ impl<'a> Compiler<'a> {
         Self { library, tokenizer, vocab, stops, compiler: None, grammars: HashMap::new(), order: VecDeque::new() }
     }
     pub fn matcher(&mut self, spec: &NativeConstraint) -> Result<State<'a>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if spec.0 == "__test_failing_mask__" {
+            return Ok(State::failing_mask_for_test(self.vocab, self.stops.clone()));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if spec.0 == "__test_rejecting_accept__" {
+            return Ok(State::rejecting_accept_for_test(self.vocab, self.stops.clone()));
+        }
         if self.compiler.is_none() {
             let stops: Vec<i32> = self.stops.iter().map(|&s| s as i32).collect();
             let tokenizer = grammar_tokenizer_json(&self.tokenizer)?;
@@ -622,6 +630,7 @@ struct ScriptedMatcher {
     /// `accept_token` (even though our vendored XGrammar build clears
     /// `stop_token_is_accepted_` inside `EarleyParser::PopLastStates`).
     stop_accepted: bool,
+    reject_accept: bool,
     history: Vec<usize>,
 }
 
@@ -645,7 +654,7 @@ impl ScriptedMatcher {
     }
 
     fn accept_token(&mut self, token: u32) -> Result<bool> {
-        if self.stop_accepted {
+        if self.stop_accepted || self.reject_accept {
             return Ok(false);
         }
         if self.stops.contains(&token) {
@@ -919,6 +928,7 @@ impl State<'static> {
                 stops: stops.clone(),
                 pos: 0,
                 stop_accepted: false,
+                reject_accept: false,
                 history: Vec::new(),
             }),
             shadow: RefCell::new(None),
@@ -948,6 +958,55 @@ impl State<'static> {
     }
 }
 impl<'a> State<'a> {
+    /// Pure-CPU scripted grammar state whose `mask()` always returns `Err(...)`,
+    /// for testing post-step constraint-building failure handling.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn failing_mask_for_test(vocab: usize, stops: Vec<u32>) -> Self {
+        Self {
+            matcher: Matcher::Scripted(ScriptedMatcher {
+                sequence: Vec::new(),
+                stops: stops.clone(),
+                pos: 0,
+                stop_accepted: true,
+                reject_accept: false,
+                history: Vec::new(),
+            }),
+            shadow: RefCell::new(None),
+            mask: vec![0; vocab.div_ceil(32)],
+            vocab,
+            stops,
+            kind: GrammarKind::JsonSchema,
+            reasoning: ReasoningTracker::default(),
+            terminated: false,
+            shadow_fault: std::cell::Cell::new(ShadowFault::NONE),
+        }
+    }
+
+    /// Pure-CPU scripted grammar state whose `mask()` admits token `0` while
+    /// `accept()` rejects every token, for testing post-selection `take` failure handling.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rejecting_accept_for_test(vocab: usize, stops: Vec<u32>) -> Self {
+        Self {
+            matcher: Matcher::Scripted(ScriptedMatcher {
+                sequence: vec![0],
+                stops: stops.clone(),
+                pos: 0,
+                stop_accepted: false,
+                reject_accept: true,
+                history: Vec::new(),
+            }),
+            shadow: RefCell::new(None),
+            mask: vec![0; vocab.div_ceil(32)],
+            vocab,
+            stops,
+            kind: GrammarKind::JsonSchema,
+            reasoning: ReasoningTracker::default(),
+            terminated: false,
+            shadow_fault: std::cell::Cell::new(ShadowFault::NONE),
+        }
+    }
     /// True once the grammar accepted a stop token: the request is complete.
     pub fn terminated(&self) -> bool {
         self.terminated

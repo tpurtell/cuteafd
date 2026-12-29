@@ -196,10 +196,10 @@ def test_glm_memory_diagnostics_do_not_change_cuda_state():
         assert forbidden not in query
     assert "serde_json::Value::Null" in query
     serving = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs").read_text()
-    idle = serving.split("fn publish(", 1)[1].split("fn schedule(", 1)[0]
-    assert idle.index("if active == 0 && prefilling == 0") < idle.index("current_cuda_memory_snapshot()")
+    idle = serving.split("fn extend_stats(", 1)[1].split("fn supports_verify_timing(", 1)[0]
+    assert idle.index("if idle") < idle.index("current_cuda_memory_snapshot()")
     assert '"first_prefill_boundaries"' in idle
-    assert "first_prefill_sample(&first_prefill_seen" in serving
+    assert "first_prefill_sample(&self.first_prefill_seen" in serving
     assert "media encoder preparation precedes this boundary" in serving
 
 
@@ -264,16 +264,17 @@ def test_glmf_blas_owners_follow_resolved_head_not_checkpoint_dtype():
 
 
 def test_glm_text_cold_replay_uses_serving_decode_not_eager_scoring():
+    scheduler = (ROOT / "rust/crates/cuteafd-daemon-shared/src/shared/qwen/scheduler.rs").read_text()
+    assert "let logits = if decode { score_appended(engine, &mut p.placement, chunk, cache.pool())? }" in scheduler
     source = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs").read_text()
-    assert "let decode = cold_replay_decode(&p.job.probe, p.chunks);" in source
-    replay = source.split("let decode = cold_replay_decode(&p.job.probe, p.chunks);", 1)[1].split(
-        "let logits = if decode {", 1)[1].split("if end == p.tokens.len()", 1)[0]
-    text, media = replay.split("if p.media.spans().is_empty()", 1)[1].split("} else {", 1)
-    assert "engine.verify_device(" in text and "chunk, false)?" in text
+    score = source.split("fn score_device(", 1)[1].split("fn bms_pages(", 1)[0]
+    text, media = score.split("if !has_media {", 1)[1].split("} else {", 1)
+    assert "self.engine.verify_device(" in text and "chunk, false)?" in text
     assert "verify_media_device" not in text
-    assert "engine.verify_media_device(" in media
-    assert "engine.prefill_draft_chunk(" in media
-    assert "Some(&p.media), draft_end)" in media
+    assert "self.engine.verify_media_device(" in media
+    prefill_fn = source.split("fn prefill_device(", 1)[1].split("fn streamed_prefill_scoring(", 1)[0]
+    assert "self.engine.prefill_draft_chunk(" in prefill_fn
+    assert "media.as_ref(), draft_end)" in prefill_fn
     prefill = (ROOT / "rust/crates/cuteafd-family-glm5-flash/src/families/glm5_flash/engine.rs").read_text().split(
         "pub fn prefill_draft_chunk(", 1)[1].split("/// Keep ordered", 1)[0]
     assert "self.prefill_units_draft_end(" in prefill and "false, true, media" in prefill

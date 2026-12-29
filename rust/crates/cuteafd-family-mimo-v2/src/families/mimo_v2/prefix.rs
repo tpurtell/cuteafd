@@ -381,11 +381,11 @@ impl PrefixFamily<RingSpan> for MimoPrefix<'_, '_> {
         cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
             "mimo_v2",
             cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
-            false,
+            true,
             layout.mark_bytes > 0,
             layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "mimo_v2 uses a custom serving loop outside shared::qwen::scheduler with positional SWA ring marks (and optional draft/BMS marks; #1521)",
+            "mimo_v2 carries positional SWA ring marks (and optional draft/BMS marks); vaulted mark payload tiering is not yet implemented (#1521)",
         )
     }
 
@@ -483,6 +483,10 @@ impl PrefixFamily<RingSpan> for MimoPrefix<'_, '_> {
     }
 
     fn drain(&self) -> Result<(), BoxError> {
+        // Never synchronize copy streams that may sit behind an unproven compute drain.
+        if self.engine.retain_queued_storage() {
+            return Err("MiMo engine storage retained after failed compute drain".into());
+        }
         Ok(self.copies.drain()?)
     }
 
@@ -630,8 +634,8 @@ mod rollback_tests {
             .expect("restore installs the ring state");
         assert!(extent < write, "restore must validate before writing state");
         assert!(!source.contains("fn discard("), "MiMo relies on the fresh cold placement");
-        let serve = include_str!("serve.rs");
-        assert!(serve.contains("MimoPlacement { pages, ring, context: slot, len: 0 }"),
+        let scheduler = include_str!("scheduler.rs");
+        assert!(scheduler.contains("MimoPlacement { pages, ring, context, len: 0, media: None }"),
             "the cold admission starts every request at zero rows");
     }
 

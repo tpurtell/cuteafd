@@ -1846,12 +1846,12 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
     FamilyKvTierDescriptor {
         family: "glm5_flash",
         page_kind: KvTierPageKind::MlaHybridWithMarks,
-        uses_shared_scheduler: false,
+        uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
         supports_kv_tier_host_ddr5: false,
         supports_kv_tier_spark: false,
         requires_host_mark_budget: true,
-        summary_reason: "glm5_flash uses a custom serving loop outside shared::qwen::scheduler with KDA positional marks (Arena/Pool) and replicated KV pages (#1521)",
+        summary_reason: "glm5_flash carries KDA positional marks (Arena/Pool) and replicated KV pages; vaulted mark payloads and replicated-page tiering are not yet implemented (#1521)",
     },
     FamilyKvTierDescriptor {
         family: "glm54",
@@ -1936,12 +1936,12 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
     FamilyKvTierDescriptor {
         family: "mimo_v2",
         page_kind: KvTierPageKind::GqaHybridWithMarks,
-        uses_shared_scheduler: false,
+        uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
         supports_kv_tier_host_ddr5: false,
         supports_kv_tier_spark: false,
         requires_host_mark_budget: true,
-        summary_reason: "mimo_v2 uses a custom serving loop outside shared::qwen::scheduler with positional SWA ring marks (and optional draft/BMS marks; #1521)",
+        summary_reason: "mimo_v2 carries positional SWA ring marks (and optional draft/BMS marks); vaulted mark payload tiering is not yet implemented (#1521)",
     },
     FamilyKvTierDescriptor {
         family: "minimax_m3",

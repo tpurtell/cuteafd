@@ -469,10 +469,13 @@ mod tests {
         }
         assert!(include_str!("engine/core.rs").contains("self.bms_writer(index, decode, &mut norm, &mut scalars)?"));
         let serve = include_str!("serve.rs");
-        let seal = serve.find("engine.seal_committed(&active.iter().zip(&starts)").unwrap();
-        let commit = serve.find("lanes::commit(&mut Commit { engine, drafter, spec,").unwrap();
-        let accept = serve.find("request.placement.len = start + j + 1;").unwrap();
-        assert!(accept < seal && seal < commit);
+        let accept_fn = &serve[serve.find("    fn accept(").unwrap()..];
+        let accept_fn = &accept_fn[..accept_fn.find("\n    fn cancel(").unwrap()];
+        let accept = accept_fn.find("v.placement.len = v.start + keep;").unwrap();
+        let seal = accept_fn.find("self.engine.seal_committed(&bms_commits)?").unwrap();
+        let commit = accept_fn.find("self.engine.commit(&commits)?").unwrap();
+        let draft = accept_fn.find("drafter.update(&context)?").unwrap();
+        assert!(accept < seal && seal < commit && commit < draft);
         assert!(engine.contains("super::bms::prefill_cuts(start, t, self.prefill_rows)?"));
         assert!(engine.contains("if self.bms.is_some() { tables.bms_slots = tables.kda_slots.clone(); }"));
     }
