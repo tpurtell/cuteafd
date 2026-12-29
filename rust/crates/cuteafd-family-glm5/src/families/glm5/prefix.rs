@@ -288,6 +288,44 @@ fn layer_geometry(paged: &[PagedBuffers]) -> Vec<u64> {
         [*rank as u64, records.map_or(0, |(_, row_bytes)| row_bytes as u64), u64::from(index.is_some())]).collect()
 }
 
+/// Permanently detaches a placement's drafter ring slot from the shared pool (without
+/// returning it to `free`) and clears `placement.draft_slot`.
+fn quarantine_draft_slot(
+    placement: &mut GlmPlacement,
+    draft_slots: Option<&std::cell::RefCell<super::backend::DraftSlotPool>>,
+) {
+    if let Some(ring) = placement.draft_slot.take() {
+        if let (Some(pool), Ok(state_slot)) = (draft_slots, usize::try_from(placement.state_slot)) {
+            pool.borrow_mut().quarantine(state_slot, ring);
+        }
+    }
+}
+
+/// Production discard step for [`NativePrefix::discard`]: discards the placement's GPU
+/// draft context when bound, quarantining both pooled MLA pages and the ring slot (clearing
+/// `placement.draft_slot` and unbinding `state_slot` without returning to `free`) on error,
+/// or releasing the ring slot back to `draft_slots` on success.
+fn discard_draft_slot(
+    placement: &mut GlmPlacement,
+    draft_slots: Option<&std::cell::RefCell<super::backend::DraftSlotPool>>,
+    discard_context: impl FnOnce(usize) -> Result<()>,
+    quarantine_mla_pages: impl FnOnce(usize),
+) -> Result<(), BoxError> {
+    if let Some(draft_slot) = placement.draft_slot {
+        if let Err(error) = discard_context(draft_slot) {
+            quarantine_mla_pages(draft_slot);
+            quarantine_draft_slot(placement, draft_slots);
+            return Err(error.into());
+        }
+    }
+    if let Some(pool) = draft_slots {
+        if let (Ok(state_slot), Some(ring)) = (usize::try_from(placement.state_slot), placement.draft_slot.take()) {
+            pool.borrow_mut().release(state_slot, ring);
+        }
+    }
+    Ok(())
+}
+
 /// Device-independent prefix state; the native backend retains the engine calls unchanged.
 pub struct Prefix<D> { device: D }
 pub type GlmPrefix<'e, 'a> = Prefix<NativePrefix<'e, 'a>>;
@@ -496,20 +534,23 @@ impl PrefixDevice for NativePrefix<'_, '_> {
         if let Some((drafter, slot)) = self.draft_of(placement) { drafter.quarantine_mla_pages(slot); }
     }
     fn quarantine(&self, placement: &mut GlmPlacement) {
-        if let Some(pool) = &self.draft_slots {
-            if let (Ok(state_slot), Some(ring)) = (usize::try_from(placement.state_slot), placement.draft_slot.take()) {
-                pool.borrow_mut().quarantine(state_slot, ring);
-            }
-        }
+        quarantine_draft_slot(placement, self.draft_slots.as_deref());
     }
     fn discard(&self, placement: &mut GlmPlacement) -> Result<(), BoxError> {
-        if let Some((drafter, draft_slot)) = self.draft_of(placement) { drafter.discard_context(draft_slot)?; }
-        if let Some(pool) = &self.draft_slots {
-            if let (Ok(state_slot), Some(ring)) = (usize::try_from(placement.state_slot), placement.draft_slot.take()) {
-                pool.borrow_mut().release(state_slot, ring);
-            }
-        }
-        Ok(())
+        let drafter = self.draft_of(placement).map(|(drafter, _)| drafter);
+        discard_draft_slot(
+            placement,
+            self.draft_slots.as_deref(),
+            |draft_slot| match drafter {
+                Some(drafter) => drafter.discard_context(draft_slot),
+                None => Ok(()),
+            },
+            |draft_slot| {
+                if let Some(drafter) = drafter {
+                    drafter.quarantine_mla_pages(draft_slot);
+                }
+            },
+        )
     }
 
     // Pooled MLA draft pages: the shared drafter's, as Kimi's prefix family delegates them. No
@@ -1300,6 +1341,222 @@ mod ownership_tests {
         assert!(copy_rows(&[], true, 0, TailCopy { from: 0, to: 1, rows: 1, owner: Some(0) },
             |_, _, _| panic!("cross-owner copy must not submit")).is_err());
     }
+
+    /// Review #5513 (R2 Finding 1): if `drafter.discard_context(draft_slot)` fails inside
+    /// `NativePrefix::discard`, the production helper (`discard_draft_slot`) must quarantine
+    /// pooled MLA pages + the ring slot (never returning it to `free`), clear
+    /// `placement.draft_slot`, and unbind `state_slot`, both on direct `discard` calls and
+    /// when driven through `PrefixCache::admit` rollback.
+    #[test]
+    fn failed_discard_context_quarantines_ring_clears_draft_slot_and_unbinds_state_slot() -> Result<()> {
+        use super::super::backend::DraftSlotPool;
+        use cuteafd_engine::prefix::{After, PrefixCache, PrefixConfig, PrefixError, SnapshotKind};
+        use cuteafd_hostcache::copy::StubCopyEngine;
+        use std::{cell::RefCell, rc::Rc};
+
+        // 1. Direct production `discard_draft_slot` call with failing `discard_context`.
+        let pool = Rc::new(RefCell::new(DraftSlotPool::new(Some(2), 4)));
+        let ring0 = pool.borrow_mut().acquire(2).expect("ring 0 acquired for state_slot 2");
+        let ring1 = pool.borrow_mut().acquire(1).expect("ring 1 acquired for state_slot 1");
+        assert_eq!((ring0, ring1, pool.borrow().free_len()), (0, 1, 0));
+
+        let mut failed = GlmPlacement {
+            pages: vec![0],
+            len: 0,
+            state_slot: 2,
+            draft_slot: Some(ring0),
+            bms_slot: None,
+            media_spans: Vec::new(),
+        };
+        let mut quarantined_mla = Vec::new();
+        let err = discard_draft_slot(
+            &mut failed,
+            Some(pool.as_ref()),
+            |slot| {
+                assert_eq!(slot, ring0);
+                anyhow::bail!("injected discard_context failure")
+            },
+            |slot| quarantined_mla.push(slot),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected discard_context failure"), "{err}");
+        assert_eq!(quarantined_mla, vec![ring0], "pooled MLA pages must be quarantined before taking draft_slot");
+        assert_eq!(failed.draft_slot, None, "failed discard must clear placement.draft_slot");
+        assert_eq!(pool.borrow().bound(2), None, "failed discard must unbind state_slot");
+        assert_eq!(pool.borrow().free_len(), 0, "quarantined ring must not return to free");
+        assert_eq!(pool.borrow().quarantined(), &[ring0]);
+        assert!(!pool.borrow_mut().release(2, ring0), "later release cannot recycle quarantined ring");
+        assert_eq!(pool.borrow_mut().acquire(2), None, "subsequent acquire must not reissue ring 0");
+        assert_eq!(pool.borrow().quarantined(), &[ring0], "unbound state_slot must not double-quarantine");
+
+        // Healthy sibling ring 1 still releases cleanly on successful discard_context.
+        let mut healthy = GlmPlacement {
+            pages: vec![1],
+            len: 0,
+            state_slot: 1,
+            draft_slot: Some(ring1),
+            bms_slot: None,
+            media_spans: Vec::new(),
+        };
+        discard_draft_slot(&mut healthy, Some(pool.as_ref()), |_| Ok(()), |_| panic!("healthy discard must not quarantine"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(healthy.draft_slot, None);
+        assert_eq!(pool.borrow().bound(1), None);
+        assert_eq!(pool.borrow().free_len(), 1);
+        assert_eq!(pool.borrow_mut().acquire(2), Some(ring1), "state_slot 2 acquires healthy ring 1, never ring 0");
+
+        // 2. Full `PrefixCache::admit` rollback when `restore` fails and `discard_context` also fails.
+        struct FailingDiscardDevice {
+            layout: FamilyLayout,
+            draft_slots: Rc<RefCell<DraftSlotPool>>,
+            quarantined_mla: RefCell<Vec<usize>>,
+        }
+        impl PrefixDevice for FailingDiscardDevice {
+            fn layout(&self) -> FamilyLayout { self.layout }
+            fn identity(&self) -> cuteafd_core::PrefixIdentity {
+                cuteafd_core::PrefixIdentity::new("glm5_discard_test_v1", cuteafd_core::KvRecords::mla(cuteafd_core::MlaKvLayout::Fp8))
+            }
+            fn capture(&self, _: MarkSlot, _: &GlmPlacement, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut GlmPlacement, _: usize) -> Result<(), BoxError> {
+                Err("injected restore fault".into())
+            }
+            fn bind(&self, _: &mut GlmPlacement) -> Result<(), BoxError> { Ok(()) }
+            fn quarantine_draft_pages(&self, placement: &GlmPlacement) {
+                if let Some(slot) = placement.draft_slot {
+                    self.quarantined_mla.borrow_mut().push(slot);
+                }
+            }
+            fn quarantine(&self, placement: &mut GlmPlacement) {
+                quarantine_draft_slot(placement, Some(self.draft_slots.as_ref()));
+            }
+            fn discard(&self, placement: &mut GlmPlacement) -> Result<(), BoxError> {
+                discard_draft_slot(
+                    placement,
+                    Some(self.draft_slots.as_ref()),
+                    |_| anyhow::bail!("injected rollback discard_context fault"),
+                    |slot| self.quarantined_mla.borrow_mut().push(slot),
+                )
+            }
+            fn draft_page_bytes(&self) -> usize { 0 }
+            fn admit_draft_pages(&self, _: &mut GlmPlacement, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn draft_pages_valid(&self, _: &cuteafd_engine::prefix::DraftPageAttachment) -> bool { false }
+            fn draft_pages_revocable(&self, _: &cuteafd_engine::prefix::DraftPageAttachment) -> bool { false }
+            fn retain_draft_pages(&self, _: &cuteafd_engine::prefix::DraftPageAttachment) -> Result<(), BoxError> { Ok(()) }
+            fn capture_draft_pages(&self, _: &GlmPlacement, _: usize)
+                -> Result<Option<cuteafd_engine::prefix::DraftPageAttachment>, BoxError> { Ok(None) }
+            fn release_draft_pages(&self, _: &cuteafd_engine::prefix::DraftPageAttachment) -> Result<(), BoxError> { Ok(()) }
+            fn promote_draft_pages(&self, _: &cuteafd_engine::prefix::DraftPageAttachment)
+                -> Result<cuteafd_engine::prefix::DraftPageAttachment, BoxError> { Err("no pooled draft pages".into()) }
+            fn draft_page_segments(&self, _: cuteafd_engine::prefix::DraftPageId) -> Vec<DeviceRange> { Vec::new() }
+            fn restore_draft_pages(&self, _: Option<&cuteafd_engine::prefix::DraftPageAttachment>,
+                _: &mut GlmPlacement, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+            fn page_device(&self, _: u32) -> Option<u8> { None }
+            fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+            fn host_tail(&self) -> Vec<DeviceRange> { Vec::new() }
+        }
+
+        let rollback_pool = Rc::new(RefCell::new(DraftSlotPool::new(Some(2), 4)));
+        let layout = FamilyLayout {
+            open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+            page_rows: PAGE_ROWS,
+            pages: 16,
+            page_bytes: 64,
+            mark_bytes: 0,
+            draft_bytes: 0,
+            rule: ReuseRule::EXACT,
+            mark_store: MarkStore::Arena,
+            page_owners: PageOwners::Uniform,
+            draft_page_bytes: 0,
+        };
+        let family = Prefix {
+            device: FailingDiscardDevice {
+                layout,
+                draft_slots: Rc::clone(&rollback_pool),
+                quarantined_mla: RefCell::new(Vec::new()),
+            },
+        };
+        let mut cache = PrefixCache::<StubCopyEngine>::new(
+            layout,
+            PrefixConfig { entries: 4, mark_slots: 0, keep_logits: true, min_tokens: 1 },
+            None,
+        )?;
+        let prompt: Vec<u32> = (10..80).collect();
+        let mut seed = cache.admit_cold(&family, prompt.len(), 128, |pages| GlmPlacement {
+            pages,
+            len: 0,
+            state_slot: 0,
+            draft_slot: None,
+            bms_slot: None,
+            media_spans: Vec::new(),
+        })?.placement;
+        seed.len = prompt.len();
+        cache.capture(&family, SnapshotKind::Prompt, &prompt, &seed, After::from_logits(&[0.0, 1.0], true))?;
+        cache.release(&family, &seed.pages)?;
+
+        // Restore hit acquires ring 0 for state_slot=3, fails restore, then fails discard_context.
+        let err = cache.admit(&family, &prompt, 128, false, |pages| {
+            let draft_slot = rollback_pool.borrow_mut().acquire(3);
+            GlmPlacement { pages, len: 0, state_slot: 3, draft_slot, bms_slot: None, media_spans: Vec::new() }
+        });
+        assert!(matches!(err, Err(PrefixError::Rollback { .. })), "failed discard_context must return PrefixError::Rollback");
+        assert_eq!(rollback_pool.borrow().bound(3), None, "state_slot 3 must be unbound after failed discard");
+        assert_eq!(rollback_pool.borrow().free_len(), 1, "only untouched ring 1 remains free");
+        assert_eq!(rollback_pool.borrow().quarantined(), &[0], "ring 0 quarantined exactly once");
+        assert_eq!(*family.quarantined_mla.borrow(), vec![0], "MLA pages quarantined exactly once");
+        assert_eq!(rollback_pool.borrow_mut().acquire(3), Some(1), "next acquire on state_slot 3 gets healthy ring 1");
+        Ok(())
+    }
+
+    /// Claude manual review #52619 idempotency guard: calling `discard` (when `discard_context`
+    /// fails) FOLLOWED BY rollback calling `quarantine(placement)` again (or a redundant
+    /// `DraftSlotPool::quarantine` / `release`) must NEVER quarantine or free the ring twice.
+    #[test]
+    fn failed_discard_followed_by_rollback_quarantine_is_idempotent() {
+        use super::super::backend::DraftSlotPool;
+        use std::cell::RefCell;
+
+        let pool = RefCell::new(DraftSlotPool::new(Some(2), 4));
+        let ring0 = pool.borrow_mut().acquire(2).expect("ring 0 acquired for state_slot 2");
+        assert_eq!((ring0, pool.borrow().free_len()), (0, 1));
+
+        let mut placement = GlmPlacement {
+            pages: vec![0],
+            len: 0,
+            state_slot: 2,
+            draft_slot: Some(ring0),
+            bms_slot: None,
+            media_spans: Vec::new(),
+        };
+        let mut mla_quarantines = 0usize;
+        let err = discard_draft_slot(
+            &mut placement,
+            Some(&pool),
+            |_| anyhow::bail!("injected discard_context fault"),
+            |_| mla_quarantines += 1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("injected discard_context fault"), "{err}");
+        assert_eq!(mla_quarantines, 1);
+        assert_eq!(placement.draft_slot, None);
+        assert_eq!(pool.borrow().bound(2), None);
+        assert_eq!(pool.borrow().free_len(), 1, "free_len unchanged (ring 1 still free, ring 0 not returned)");
+        assert_eq!(pool.borrow().quarantined(), &[ring0]);
+
+        // Now simulate PrefixCache::rollback calling family.quarantine(&mut placement) after
+        // family.discard(&mut placement) returned Err, plus direct redundant pool calls.
+        quarantine_draft_slot(&mut placement, Some(&pool));
+        assert!(!pool.borrow_mut().quarantine(2, ring0));
+        assert!(!pool.borrow_mut().release(2, ring0));
+
+        assert_eq!(placement.draft_slot, None);
+        assert_eq!(pool.borrow().bound(2), None);
+        assert_eq!(pool.borrow().quarantined().len(), 1, "ring must be quarantined exactly once");
+        assert_eq!(pool.borrow().quarantined(), &[ring0]);
+        assert_eq!(pool.borrow().free_len(), 1, "free_len must remain unchanged");
+    }
 }
 
 /// #2342: GLM 5.3's drafter/target state is GPU-only, so the rollback contract is
@@ -1340,6 +1597,14 @@ mod rollback_tests {
             "discard_context");
         assert!(discard.contains("discard_context(draft_slot)"),
             "discard drops the partially restored drafter context");
+        assert!(discard.contains("discard_draft_slot("),
+            "NativePrefix::discard delegates to production discard_draft_slot helper");
+        assert!(discard.contains("quarantine_mla_pages(draft_slot)"),
+            "NativePrefix::discard quarantines pooled MLA pages on discard_context error");
+        let quarantine = body_containing(source, "fn quarantine(&self, placement: &mut GlmPlacement) {",
+            "quarantine_draft_slot");
+        assert!(quarantine.contains("quarantine_draft_slot(placement, self.draft_slots.as_deref())"),
+            "NativePrefix::quarantine delegates to production quarantine_draft_slot helper");
         let bind = body_containing(source, "fn bind(&self, placement: &mut GlmPlacement) -> Result<(), BoxError> {", "reset_context");
         assert!(bind.contains("reset_context(draft_slot, 0)"),
             "a cold bind starts the drafter slot empty");

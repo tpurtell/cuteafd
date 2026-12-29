@@ -337,10 +337,14 @@ mod tests {
                 && at(reader) < at("self.seal_bms(index, false)") && at("self.seal_bms(index, false)") < at(after), "{name}");
         }
         let backend = crate::shared::source_paths::read_family_source("glm5", "backend.rs");
+        let helper = backend.split("fn accept_verified(").nth(1).unwrap().split("\n}\n").next().unwrap();
+        let at = |needle: &str| helper.find(needle).unwrap_or_else(|| panic!("glm5/backend.rs accept_verified: {needle}"));
+        assert!(at("seq.placement.len = seq.start + keep") < at("seal_committed(&commits)?")
+            && at("seal_committed(&commits)?") < at("update_drafter(&context)?"));
         let accept = backend.split("fn accept(").nth(1).unwrap().split("\n    fn cancel(").next().unwrap();
-        let at = |needle: &str| accept.find(needle).unwrap_or_else(|| panic!("glm5/backend.rs accept: {needle}"));
-        assert!(at("seq.placement.len = seq.start + keep") < at("self.engine.seal_committed(")
-            && at("self.engine.seal_committed(") < at(".update(&context)"));
+        assert!(accept.contains("accept_verified(")
+            && accept.contains("self.engine.seal_committed(commits)")
+            && accept.contains(".update(context)"));
     }
 
     #[test]

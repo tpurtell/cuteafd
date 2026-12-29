@@ -108,22 +108,33 @@ fn check_writable(placement: &GlmPlacement, rows: usize, max_context: usize, poo
 pub(super) struct DraftSlotPool {
     free: Vec<usize>,
     by_state_slot: Vec<Option<usize>>,
+    quarantined: Vec<usize>,
 }
 
 impl DraftSlotPool {
     pub(super) fn new(drafter_slots: Option<usize>, max_sequences: usize) -> Self {
         let free = drafter_slots.map_or_else(Vec::new, |slots| (0..slots).rev().collect());
-        Self { free, by_state_slot: vec![None; max_sequences] }
+        Self { free, by_state_slot: vec![None; max_sequences], quarantined: Vec::new() }
     }
 
     /// Acquires any idle drafter ring slot for `state_slot` (`None` when no drafter is
-    /// loaded or every ring is currently occupied). If `state_slot` still held a ring
-    /// from an abandoned build without an intervening release, returns it first so rings
-    /// can neither leak nor alias.
+    /// loaded or every ring is currently occupied). If `state_slot` still holds a ring
+    /// from an earlier placement whose draft context was never discarded, quarantines
+    /// that stale ring permanently instead of returning it to `free` so un-discarded
+    /// GPU draft context can never leak into a new request.
     pub(super) fn acquire(&mut self, state_slot: usize) -> Option<usize> {
         let entry = self.by_state_slot.get_mut(state_slot)?;
         if let Some(stale) = entry.take() {
-            self.free.push(stale);
+            // The previous owner's device draft context was never discarded; do not reissue it.
+            if !self.quarantined.contains(&stale) {
+                self.quarantined.push(stale);
+            }
+            tracing::warn!(
+                state_slot,
+                ring = stale,
+                quarantined = self.quarantined.len(),
+                "quarantining stale GLM drafter ring still bound on acquire"
+            );
         }
         let ring = self.free.pop();
         *entry = ring;
@@ -140,12 +151,16 @@ impl DraftSlotPool {
             return false;
         }
         *entry = None;
+        if self.quarantined.contains(&ring) {
+            return false;
+        }
         self.free.push(ring);
         true
     }
 
     /// Permanently detaches `ring` from `state_slot` without returning it to `free`
     /// (used when `discard_context` or rollback drain fails and the GPU ring is quarantined).
+    /// Idempotent across repeated discard + rollback quarantine calls.
     pub(super) fn quarantine(&mut self, state_slot: usize, ring: usize) -> bool {
         let Some(entry) = self.by_state_slot.get_mut(state_slot) else {
             return false;
@@ -154,12 +169,25 @@ impl DraftSlotPool {
             return false;
         }
         *entry = None;
+        if !self.quarantined.contains(&ring) {
+            self.quarantined.push(ring);
+        }
         true
     }
 
     #[cfg(test)]
-    fn free_len(&self) -> usize {
+    pub(super) fn free_len(&self) -> usize {
         self.free.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn quarantined(&self) -> &[usize] {
+        &self.quarantined
+    }
+
+    #[cfg(test)]
+    pub(super) fn bound(&self, state_slot: usize) -> Option<usize> {
+        self.by_state_slot.get(state_slot).copied().flatten()
     }
 }
 
@@ -933,6 +961,7 @@ impl<'e, 't, 'l, 'a> scheduler::Backend<'a> for GlmBackend<'e, 't, 'l, 'a> {
                 .filter(|d| d.mla_windows_only() || d.mla_draft_page_bytes() > 0)
             {
                 if let Err(error) = drafter.discard_context(ring) {
+                    drafter.quarantine_mla_pages(ring);
                     if let Some(slot) = state_slot {
                         self.draft_slots.borrow_mut().quarantine(slot, ring);
                     }
@@ -1042,15 +1071,13 @@ mod tests {
         assert_eq!(pool.acquire(6), Some(0));
         assert_eq!(pool.free_len(), 0);
 
-        // Re-acquiring an already-bound state_slot (e.g. build retry without intervening cancel)
-        // recycles its stale ring without leaking or aliasing.
-        assert_eq!(pool.acquire(6), Some(0));
-        assert_eq!(pool.free_len(), 0);
-
         // Quarantining a failed discard_context detaches the ring permanently without returning it.
         assert!(pool.quarantine(6, 0));
+        assert!(!pool.quarantine(6, 0), "second quarantine must be an idempotent no-op");
         assert!(!pool.release(6, 0), "quarantined ring must never be returned by later release");
         assert_eq!(pool.free_len(), 0);
+        assert_eq!(pool.bound(6), None);
+        assert_eq!(pool.quarantined(), &[0]);
 
         // The healthy ring held by state_slot=5 still releases and can serve state_slot=4.
         assert!(pool.release(5, 1));
@@ -1059,6 +1086,37 @@ mod tests {
         assert!(pool.release(4, 1));
         assert_eq!(pool.free_len(), 1);
         Ok(())
+    }
+
+    #[test]
+    fn acquire_with_stale_bound_ring_quarantines_without_recycling() {
+        // Two rings, 8 scheduler state slots.
+        let mut pool = DraftSlotPool::new(Some(2), 8);
+        assert_eq!(pool.acquire(6), Some(0));
+        assert_eq!(pool.free_len(), 1);
+        assert_eq!(pool.bound(6), Some(0));
+
+        // Re-acquiring state_slot=6 while ring 0 is still bound (e.g. earlier placement was
+        // abandoned without a successful discard_context) must quarantine ring 0 instead of
+        // pushing it to `free`, and issue the remaining healthy ring 1.
+        assert_eq!(pool.acquire(6), Some(1));
+        assert_eq!(pool.quarantined(), &[0]);
+        assert_eq!(pool.free_len(), 0);
+        assert_eq!(pool.bound(6), Some(1));
+        assert!(!pool.release(6, 0), "quarantined stale ring 0 must never be returned to free");
+
+        // Re-acquiring state_slot=6 again when `free` is empty must quarantine ring 1 and
+        // return `None` rather than reissuing either stale ring.
+        assert_eq!(pool.acquire(6), None);
+        assert_eq!(pool.quarantined(), &[0, 1]);
+        assert_eq!(pool.free_len(), 0);
+        assert_eq!(pool.bound(6), None);
+
+        // Neither quarantined ring can be issued to another state slot or released back to `free`.
+        assert_eq!(pool.acquire(0), None);
+        assert!(!pool.release(6, 1));
+        assert_eq!(pool.free_len(), 0);
+        assert_eq!(pool.quarantined(), &[0, 1]);
     }
 
     #[test]
@@ -1322,6 +1380,7 @@ mod tests {
         let placement = backend.split_once("fn placement(").unwrap().1.split_once("fn bind_request(").unwrap().0;
         assert!(placement.contains("self.draft_slots.borrow_mut().acquire(index)"));
         let cancel = backend.split_once("fn cancel(").unwrap().1.split_once("fn bms_pages(").unwrap().0;
+        assert!(cancel.contains("drafter.quarantine_mla_pages(ring)"));
         assert!(cancel.contains("self.draft_slots.borrow_mut().quarantine(slot, ring)"));
         assert!(cancel.contains("self.draft_slots.borrow_mut().release(slot, ring)"));
         // Teacher-forced `score_device` runs eagerly via `without_graphs` and seals BMS commits.
