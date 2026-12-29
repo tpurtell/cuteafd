@@ -3663,8 +3663,8 @@ if [[ "$family" == glm54 && ( -z "$speculator" || "$speculator" == auto ) ]]; th
   speculator=dflash2
   echo "note: GLM-5.4 drafts with DFlash2 (Inferact/GLM-5.4-DFlash2); SPECULATOR=off disables it" >&2
 fi
-# LFM3 drafts only when asked (SPECULATOR=dflash2, one RTX); auto stays off until its card run is judged (#1531).
-if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=off; fi
+# LFM3 resolves auto after the coordinator GPUs are known: its DFlash2 drafter needs one RTX (#1581).
+if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
 # Ling-3.2-flash resolves SPECULATOR=auto after coordinator GPUs are known:
 # 1 RTX defaults to native MTP when layer-N eh_proj weights exist (#516);
 # 2 RTX defaults to off (NextN MTP is single-GPU only; explicit SPECULATOR=mtp refuses).
@@ -3740,7 +3740,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|ling33:dspark|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm54:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|muse_glimmer:dflash2|deepseek_v4:dspark|lfm3:dflash2) ;;
+  *:off|ling33:dspark|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm54:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|muse_glimmer:dflash2|deepseek_v4:dspark|lfm3:auto|lfm3:dflash2) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -3827,7 +3827,18 @@ fi
 generic_gpu_indices=("${RELEASE_COORDINATOR_GPU_INDICES[@]:0:${#coordinator_uuids[@]}}")
 generic_gpu_csv="$(IFS=,; echo "${generic_gpu_indices[*]}")"
 plan_rtx=${#coordinator_uuids[@]}
-if [[ "$family:$speculator" == lfm3:dflash2 ]] && ((plan_rtx != 1)); then
+# The plan resolves auto the same way (auto_without in rust/crates/cuteafd-loader-lfm3/src/families/lfm3/draft.rs).
+if [[ "$family:$speculator" == lfm3:auto ]]; then
+  speculator=off
+  if ((plan_rtx != 1)); then
+    echo "note: LFM3 serves without a drafter: the drafter runs on one RTX" >&2
+  elif [[ "$(get GQA_KV_CACHE)" == *i4m* ]]; then
+    echo "note: LFM3 serves without a drafter: the drafter does not run over BMS KV pages (GQA_KV_CACHE=i4m, i8:i4m)" >&2
+  else
+    speculator=dflash2
+    echo "note: LFM3 drafts with DFlash2 ($(get SPECULATOR_MODEL_ID "$default_drafter")); SPECULATOR=off disables it" >&2
+  fi
+elif [[ "$family:$speculator" == lfm3:dflash2 ]] && ((plan_rtx != 1)); then
   release_die "SPECULATOR=dflash2 serves LFM3 from one RTX: on two, the tied embedding and output head are split by vocabulary rows between the cards, and the drafter reads both whole on its own card. Use one RTX, or SPECULATOR=off on two"
 fi
 

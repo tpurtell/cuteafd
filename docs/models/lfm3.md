@@ -5,8 +5,8 @@
 or two RTX with heads split (TP2), with no Spark role. The checkpoint is a
 hybrid of short causal convolutions and gated GQA attention (full layers plus
 a 256-token sliding window), with ModelOpt NVFP4 W4A4 dense FFNs. There is no
-media tower. `SPECULATOR` is `off` by default; one RTX can draft with the official DFlash2
-drafter ([Speculation](#speculation)).
+media tower. One RTX drafts with the official DFlash2 drafter by default; two RTX serve
+without one ([Speculation](#speculation)).
 
 Complete release builds carry the LFM3 coordinator programs
 (`CUTEAFD_RELEASE_LFM3_AOT=ON`), and `serve-lfm3` serves from the release
@@ -67,13 +67,23 @@ has no fidelity measurement yet.
 
 ## Speculation
 
-LFM3 serves target-only by default (`SPECULATOR=off`, also what `auto` and unset mean).
-`SPECULATOR=dflash2` on one RTX adds LiquidAI's official drafter
-`LiquidAI/LFM3-1.7B-DFlash2` (revision `2e5428869729d8afd7824b06d88c531d06593a92`;
-`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it). It stays opt-in for two
-measured reasons (#1531, 2026-12-28, 1× RTX PRO 6000 at 425 W, `LFM3-1.7B-NVFP4`, `DECODE_ROWS=64`):
+LFM3 drafts by default on one RTX (#1581): `SPECULATOR` unset, `auto` or `dflash2` adds LiquidAI's
+official drafter `LiquidAI/LFM3-1.7B-DFlash2` (revision `2e5428869729d8afd7824b06d88c531d06593a92`;
+`SPECULATOR_MODEL_ID` / `SPECULATOR_MODEL_REVISION` override it). `SPECULATOR=off` serves without it.
+A drafter that is not on the machine stops the launch with its download command.
 
-- **Slower at 16 requests.** 512 tokens a request, default draft policy:
+| Layout | `SPECULATOR` unset or `auto` | `SPECULATOR=dflash2` |
+| --- | --- | --- |
+| 1 RTX | drafts | drafts |
+| 1 RTX with BMS KV pages (`GQA_KV_CACHE=i4m`, `i8:i4m`) | no drafter, with a note | refused |
+| 2 RTX | no drafter, with a note | refused |
+| In-process sidecar (`SIDECAR_LFM3`) | no drafter | not available |
+
+The default suits a few requests at a time. Two measured limits (#1531, 2026-12-28, 1× RTX PRO 6000 at
+425 W, `LFM3-1.7B-NVFP4`, `DECODE_ROWS=64`):
+
+- **Slower at 16 requests.** The default does not depend on the number of requests; a server that is
+  mostly full is faster with `SPECULATOR=off`. 512 tokens a request, default draft policy:
 
   | Requests | Without a drafter | With DFlash2 | Ratio |
   | --- | --- | --- | --- |
@@ -110,8 +120,8 @@ engine and 3.19 in the reference (380 rounds).
   accepted. Attention needs nothing: rejected rows lie past the frontier.
 - **One RTX only.** On two RTX the tied embedding and output head are split by vocabulary rows
   between the cards, and the drafter reads both whole on its own card. `SPECULATOR=dflash2` with
-  two RTX is refused with that reason by the launcher, the planner and `serve-lfm3`; two RTX
-  serve without a drafter. BMS KV pages (`i4m`, `i8:i4m`) are refused with a drafter too.
+  two RTX is refused with that reason by the launcher, the planner and `serve-lfm3`, and so are
+  BMS KV pages (`i4m`, `i8:i4m`) by the planner and `serve-lfm3`.
 - **Past position 128,000.** The drafter was trained for 128,000 positions. Once a whole block
   no longer fits below that, the request goes on target-only to the end of the 262,144 context.
 - **Prefix cache.** Marks hold no drafter state. After a prefix hit the drafter starts cold at
@@ -127,7 +137,7 @@ sweeps, clean thermals).
 
 ### Gate 4
 
-The published cards are target-only and carry the shared **no-speculator Gate 4 exemption**
+The published cards predate the drafter: they are target-only and carry the shared **no-speculator Gate 4 exemption**
 ([shared-engine Gate 4](../architecture/shared-engine.md#6-gates-for-a-new-family)):
 - `cuteafd bench` records baseline `spec_lossless` as `skipped` (`no speculator`)
   and the `spec_lossless_set` panel as `unsupported`
@@ -138,7 +148,7 @@ The published cards are target-only and carry the shared **no-speculator Gate 4 
   delta across 4,465 generated rows) and eager-vs-graphed decode plus exact
   prefix-restore checks (`lfm3-golden --check-decode-graphs --prefix-check-at`).
 
-A card with the drafter needs the lossless check instead of the exemption.
+A card of the one-RTX default has the drafter and needs the lossless check instead of the exemption.
 
 ## Changelog
 

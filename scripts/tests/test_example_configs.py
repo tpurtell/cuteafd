@@ -1598,7 +1598,6 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
         "MODEL_REVISION": "cfe4b5eabe33e828256f760f72c0af600ceff0ad",
         "GQA_KV_CACHE": "fp8",
         "SWA_KV_CACHE": "fp8",
-        "SPECULATOR": "off",
         "VISION": "off",
         "AUDIO": "off",
         "EMBEDDING": "gpu",
@@ -1612,6 +1611,8 @@ def test_lfm3_configs_are_rtx_only_and_exported_by_release_builds(profile, rtx, 
     }
     if placement is not None:
         expected["ATTENTION_PLACEMENT"] = placement
+    if rtx == "2":
+        expected["SPECULATOR"] = "off"  # One RTX follows the default, which drafts (#1581).
     values = keys(path)
     assert values == expected
     assert "SPARK_EXPERT_DOCKER_INFERENCE" not in values

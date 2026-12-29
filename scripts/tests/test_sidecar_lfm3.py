@@ -397,6 +397,11 @@ def test_opt_in_sidecar_forwards_unthrottled_flags_and_optional_chunk(tmp_path: 
     assert argv[argv.index("--sidecar-lfm3-max-sequences") + 1] == "8"
     assert argv[argv.index("--sidecar-lfm3-alias") + 1] == "lfm3,claude-haiku-*"
     assert "--sidecar-lfm3-prefill-rows" not in argv
+    # LFM3 as the primary model drafts by default (#1581); the sidecar does not: no other flag, none of a drafter,
+    # and it starts although no drafter is on the machine.
+    assert [arg for arg in argv if arg.startswith("--sidecar-lfm3")] == [
+        f"--sidecar-lfm3-{name}" for name in ("snapshot", "model-id", "device", "pool-tokens", "max-sequences", "alias")]
+    assert not any("LFM3-1.7B-DFlash2" in arg for arg in argv) and "LFM3-1.7B-DFlash2" not in res_default.stderr
     assert f"{snap}:{snap}:ro" in argv
     assert "CUDA_MODULE_LOADING=EAGER" in argv, argv
 

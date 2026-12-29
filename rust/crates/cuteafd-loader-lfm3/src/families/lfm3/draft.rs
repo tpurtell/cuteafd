@@ -24,6 +24,22 @@ pub const TARGET: &str = "LiquidAI/LFM3-1.7B";
 /// The engine's name for the drafter's weight arena.
 pub const ARENA: &str = "lfm3/draft/0";
 
+/// Most sequences the native DFlash2 draft arena batches in one pass (`draft_workspace_bytes` ceiling).
+/// Serving with `CONCURRENCY > 32` retains all `context_slots` and chunks draft calls into passes of at most
+/// `MAX_BATCH_SEQUENCES` (`backend.rs::draft`).
+pub const MAX_BATCH_SEQUENCES: usize = 32;
+
+/// Native draft batch width for `slots` serving sequences: `slots` up to [`MAX_BATCH_SEQUENCES`], capped at 32.
+pub const fn batch_sequences(slots: usize) -> usize {
+    if slots > MAX_BATCH_SEQUENCES {
+        MAX_BATCH_SEQUENCES
+    } else if slots == 0 {
+        1
+    } else {
+        slots
+    }
+}
+
 /// The record a speculative verify step of `rows` rows keeps of its gated convolution inputs: one BF16 row of the
 /// hidden width per step row and conv layer. Accepting commits a prefix of each sequence's rows into its state.
 pub fn conv_replay_bytes(target: &Config, rows: usize) -> usize {
@@ -45,6 +61,14 @@ pub const NO_BMS: &str = "the LFM3 drafter does not run over BMS KV pages (i4m, 
 pub const ONE_CARD: &str = "the LFM3 drafter runs on one RTX: on two, the tied embedding and output head are split by \
     vocabulary rows between the cards, and the drafter reads both whole on its own card. Two cards serve LFM3 without \
     a drafter (SPECULATOR=off)";
+
+/// Why `SPECULATOR=auto` serves this layout without the drafter; `None` where it drafts. `bms` is a `GQA_KV_CACHE` of
+/// BMS pages. The launcher decides the same way (scripts/launch/run-family.sh).
+pub fn auto_without(ranks: usize, bms: bool) -> Option<&'static str> {
+    if ranks != 1 { Some("the drafter runs on one RTX") }
+    else if bms { Some("the drafter does not run over BMS KV pages (GQA_KV_CACHE=i4m, i8:i4m)") }
+    else { None }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct DraftRequest<'a> {
@@ -302,5 +326,21 @@ mod tests {
         // The anchor at 127,984 fills positions 127,984..128,000, the last block.
         assert_eq!([0, 127_983, 127_984].map(|p| drafts_at(p, 16, 128_000)), [15; 3]);
         assert_eq!([127_985, 127_999, 128_000, 262_143, usize::MAX].map(|p| drafts_at(p, 16, 128_000)), [0; 5]);
+    }
+
+    /// Every slot keeps its rings; one draft pass takes at most 32 sequences, and the server drafts in such passes.
+    #[test]
+    fn more_than_32_slots_draft_in_batches_of_32() -> Result<()> {
+        let (target, raw) = target();
+        let dir = snapshot(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        for (slots, batch) in [(1, 1), (16, 16), (32, 32), (33, 32), (64, 32)] {
+            let drafter = Drafter::open(&target, &raw, &DraftRequest { context_slots: slots, sequences: batch_sequences(slots),
+                ..request(dir.path(), 1, None) })?;
+            assert_eq!((drafter.capacity.context_slots, drafter.capacity.max_batch_sequences), (slots, batch));
+        }
+        let error = Drafter::open(&target, &raw, &DraftRequest { context_slots: 33, sequences: 33, ..request(dir.path(), 1, None) })
+            .err().map(|error| format!("{error:#}")).unwrap_or_default();
+        assert!(error.contains("exceeds native arena limits"), "{error}");
+        Ok(())
     }
 }

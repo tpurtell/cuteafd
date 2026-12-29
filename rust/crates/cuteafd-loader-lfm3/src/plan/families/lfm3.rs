@@ -80,7 +80,7 @@ impl Family for Lfm3 {
         cuteafd_loader_plan::plan::decode_rows::DecodeRowSupport::fixed(
             cuteafd_loader_plan::plan::decode_rows::DEFAULT_DECODE_ROWS,
             0,
-            "LFM3 compiled verify/decode programs cover at most 64 rows (no bundled drafter)",
+            "LFM3 compiled verify/decode programs cover at most 64 rows",
         )
     }
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {

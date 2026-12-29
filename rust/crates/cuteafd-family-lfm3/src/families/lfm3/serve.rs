@@ -122,7 +122,7 @@ impl Args {
             snapshot,
             ranks: self.devices().len(),
             context_slots: self.max_sequences,
-            sequences: self.max_sequences,
+            sequences: cuteafd_loader_lfm3::families::lfm3::draft::batch_sequences(self.max_sequences),
             fp8: self.draft_fp8,
             kv_cache: self.draft_kv_cache,
             sms,
@@ -1793,6 +1793,25 @@ mod tests {
     use clap::Parser;
     use cuteafd_loader_plan::plan::family::RuntimeStatus;
 
+    /// The server opens its drafter for every number of requests it accepts, with the plan's sizes.
+    #[test]
+    fn the_server_admits_its_drafter_at_every_concurrency() -> Result<()> {
+        use cuteafd_loader_lfm3::families::lfm3::{testing, Config};
+        let root = tempfile::tempdir()?;
+        let (target, drafter) = (root.path().join("target"), root.path().join("drafter"));
+        testing::write_target(&target);
+        testing::write_drafter(&drafter, &cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        let cfg = Config::parse(&cuteafd_loader_placement::plan::Checkpoint::open(&target)?)?;
+        for (requests, batch) in [("1", 1), ("16", 16), ("32", 32), ("33", 32), ("64", 32)] {
+            let crate::cli::Commands::ServeLfm3(args) = crate::cli::Cli::try_parse_from(["cuteafd", "serve-lfm3", "--snapshot",
+                target.to_str().unwrap(), "--native-lib", "/native.so", "--draft", drafter.to_str().unwrap(),
+                "--max-sequences", requests])?.command else { anyhow::bail!("serve-lfm3 command was not parsed") };
+            let opened = args.drafter(&cfg, KvFormats::default(), 188).with_context(|| format!("{requests} requests"))?.context("drafter")?;
+            assert_eq!((opened.capacity.context_slots, opened.capacity.max_batch_sequences), (args.max_sequences, batch));
+        }
+        Ok(())
+    }
+
     #[test]
     fn serve_lfm3_defaults_resolve_cpu_settings_and_console_layout() -> Result<()> {
         let argv = [
@@ -2129,6 +2148,13 @@ mod tests {
         assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));
         assert_eq!(decode_rows, 64);
         assert_eq!(max_context, 131_072);
+        // The sidecar has no drafter, whatever `serve-lfm3` does by default (#1581): both of its starts size and
+        // open the target alone.
+        let sidecar = include_str!("serve.rs").split_once("pub struct InProcessSidecarSpec").unwrap().1
+            .split_once("#[cfg(test)]").unwrap().0;
+        assert_eq!(sidecar.matches("lfm3_graphs::Launch {").count(), sidecar.matches("drafter: false,").count());
+        assert!(sidecar.contains("drafter: false,") && sidecar.contains("drafter: None,"));
+        assert!(!sidecar.contains("attach_drafter") && !sidecar.contains("drafter: Some"));
 
         // Optional explicit prefill chunk passes through cleanly.
         let mut custom = spec.clone();

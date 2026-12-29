@@ -95,7 +95,8 @@ pub(super) fn layout(
     // stored as `DRAFT_KV_CACHE` names them and as FP8 when it names nothing, which is `serve-lfm3`'s default too.
     let drafter = opts.lfm3_drafter_snapshot.as_deref().map(|snapshot| {
         crate::families::lfm3::draft::Drafter::open_at(&model.config, &input.checkpoint().snapshot,
-            &crate::families::lfm3::draft::DraftRequest { snapshot, ranks, context_slots: slots, sequences: slots,
+            &crate::families::lfm3::draft::DraftRequest { snapshot, ranks, context_slots: slots,
+                sequences: crate::families::lfm3::draft::batch_sequences(slots),
                 fp8: opts.lfm3_draft_fp8, kv_cache: opts.windowed_draft_kv.unwrap_or(cuteafd_core::WindowedPlaneKvLayout::Fp8), sms: opts.coordinator_sms(0) as usize })
     }).transpose()?;
     let graph_selection = lfm3_graphs::select(&launch, &input.checkpoint().snapshot, &manifest)?;
