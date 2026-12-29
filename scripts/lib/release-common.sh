@@ -1280,6 +1280,7 @@ release_known_key() {
     FAMILY) return 0 ;; # Optional build family when checkpoint metadata is not local.
     EXL3_DECODE) return 0 ;; # FITQ 2.0 decode precision. The planner resolves auto by family and installed programs. Also accepts int8, exact or part:mode items.
     EXL3_PREFILL) return 0 ;; # Int8 prefill of GLM Flash, Qwen4 MoE and V4.1 EXL3 checkpoints: auto (default), int8, exact, or part:mode items (core:int8,rtx:exact).
+    FITQ2_NATIVE_NON128) return 0 ;; # Opt-in #1405 native packed GPU kv_a (plain8 rot_out=64) and fq6 vision GEMMs for Ling-3.3 and GLM-5.4: off (default) or on.
     ERGO_EXPERT_ACTIVATIONS) return 0 ;; # Ergo MXFP4 expert activations: a8 (default) or a4.
     ERGO_EXPERT_INPUT) return 0 ;; # Ergo Spark request rows: fp8 (default) or bf16 (EXL3 only).
     ERGO_SPARK_EXL3) return 0 ;; # Ergo Spark EXL3 backend: grouped (default at TP6 EXL3 MUL1 K45) or rank (opt-out / non-TP6).

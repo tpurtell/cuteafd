@@ -15,6 +15,7 @@ pub struct CheckpointView {
     snapshot: PathBuf,
     fitq2: Option<Arc<fitq2::Manifest>>,
     mode: CoreView,
+    native_non128: bool,
     original_core_dtype: Option<String>,
     config_name: String,
     index_name: String,
@@ -168,7 +169,7 @@ impl CheckpointView {
     /// Select `snapshot` with opt-in `#1405` native packed `plain8` (`rot_out=64`) and `fq6`
     /// vision (`rot_in in {16, 128}, rot_out=1`) forms for Ling-3.3 and GLM-5.4.
     pub fn select_with_native_non128(snapshot: &Path, mode: CoreView, native_non128: bool) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, |config| {
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, native_non128, |config| {
             super::header_policy::fitq2_forms_with_native_non128(config, native_non128)
         }, None)
     }
@@ -182,7 +183,8 @@ impl CheckpointView {
     /// The view of an engine that takes `forms`, for tests of what no family has yet.
     #[cfg(any(test, feature = "test-support"))]
     pub fn select_with_forms(snapshot: &Path, forms: fitq2::Forms) -> Result<Self> {
-        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, |_| forms, None)
+        let native_non128 = forms.native_plain8_rot64 || forms.native_fq6_vision;
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, native_non128, |_| forms, None)
     }
 
     /// Read only the selected view's config metadata (`cuteafd-mc.json` when present, plus the
@@ -193,7 +195,7 @@ impl CheckpointView {
         Ok(config)
     }
 
-    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str,
+    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, native_non128: bool,
         forms: impl Fn(&Value) -> fitq2::Forms, role: Option<&dyn Fn(&str) -> bool>) -> Result<Self> {
         let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
@@ -225,6 +227,7 @@ impl CheckpointView {
         hash.update(b"cuteafd-core-view-v1\0");
         hash.update(mode.name());
         if mode == CoreView::Fp8Compact { hash.update(recipe.as_bytes()); }
+        if native_fitq && native_non128 { hash.update(b"fitq2-native-non128\0"); }
         let mut metadata_digests = BTreeMap::new();
         let mut metadata_files = Vec::new();
         let mut bind = |name: &str, bytes: &[u8]| {
@@ -337,7 +340,7 @@ impl CheckpointView {
         let reply_ref = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
             ReplyRef::from_fitq(extra, addendum_index.context("missing FITQ index")?)?.map(Arc::new)
         } else { mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new) };
-        Ok(Self { snapshot: snapshot.into(), fitq2, mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
+        Ok(Self { snapshot: snapshot.into(), fitq2, mode, native_non128, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, metadata_files, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
@@ -410,6 +413,7 @@ impl CheckpointView {
 
     pub fn snapshot(&self) -> &Path { &self.snapshot }
     pub fn mode(&self) -> CoreView { self.mode }
+    pub fn native_non128(&self) -> bool { self.native_non128 }
     pub fn original_core_dtype(&self) -> Option<&str> { self.original_core_dtype.as_deref() }
     pub fn is_mc(&self) -> bool { self.metadata_digests.contains_key(MC_MANIFEST) }
     /// The core view this checkpoint serves, when it declares views at all (an MC checkpoint

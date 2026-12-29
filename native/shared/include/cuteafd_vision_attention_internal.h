@@ -4,6 +4,8 @@
 extern "C" {
 #endif
 // An entry owns its attention and pointwise modules on the creating device.
+int32_t cuteafd_vision_attention_has_entry(int32_t head_dim, int32_t windowed,
+    const char* pointwise_group);
 int32_t cuteafd_vision_attention_create_entry(int32_t head_dim, int32_t windowed,
     const char* pointwise_group, void** owner);
 // Scalars are encoded as their low 32/64 bits, matching the exported ABI.

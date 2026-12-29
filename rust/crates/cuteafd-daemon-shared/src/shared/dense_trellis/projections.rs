@@ -386,10 +386,20 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
     }
 
     /// Rows up to which a 16-bit prefill gives a row the same bits whatever the rows of its unit: the smallest `exact_row_cap`
-    /// of the encoded matrices' programs, which pick their tiles by the rows of a launch above it. The FP8 programs have the
-    /// same tiles for a whole unit. `None` with INT8 prefill, which rounds by the rows of a launch at every size.
+    /// of the encoded matrices' programs and any `plain8_rot64` decode->prefill switch boundary, which pick their tiles by the
+    /// rows of a launch above it. The FP8 programs have the same tiles for a whole unit. `None` with INT8 prefill, which rounds
+    /// by the rows of a launch at every size.
     pub fn exact_prefill_rows(&self) -> Option<usize> {
-        (!self.prefill.dense()).then(|| self.encoded.values().map(|projection| projection.program.exact_row_cap()).min().unwrap_or(usize::MAX))
+        exact_prefill_row_cap(
+            self.prefill.dense(),
+            self.encoded.values().map(|projection| projection.program.exact_row_cap()),
+            self.plain8_rot64.iter().flat_map(|runner| {
+                runner
+                    .programs
+                    .values()
+                    .map(|shape| shape.decode.max_rows().min(shape.decode.exact_row_cap()))
+            }),
+        )
     }
 
     /// What it has allocated: the `scratch` of the encoded matrices, the `fp8_scratch`,
@@ -615,5 +625,33 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
                 }
             }
         }
+    }
+}
+
+fn exact_prefill_row_cap(
+    prefill_dense: bool,
+    encoded_caps: impl IntoIterator<Item = usize>,
+    plain8_decode_caps: impl IntoIterator<Item = usize>,
+) -> Option<usize> {
+    (!prefill_dense).then(|| {
+        encoded_caps
+            .into_iter()
+            .chain(plain8_decode_caps)
+            .min()
+            .unwrap_or(usize::MAX)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exact_prefill_row_cap;
+
+    #[test]
+    fn exact_prefill_row_cap_includes_plain8_rot64_decode_switch() {
+        assert_eq!(exact_prefill_row_cap(true, [256], [128]), None);
+        assert_eq!(exact_prefill_row_cap(false, [256, 512], [128]), Some(128));
+        assert_eq!(exact_prefill_row_cap(false, [64, 256], [128]), Some(64));
+        assert_eq!(exact_prefill_row_cap(false, [], [128]), Some(128));
+        assert_eq!(exact_prefill_row_cap(false, [], []), Some(usize::MAX));
     }
 }

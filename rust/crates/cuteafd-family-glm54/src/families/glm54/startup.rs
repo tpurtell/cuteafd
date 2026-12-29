@@ -173,6 +173,7 @@ impl Planned {
             kv = %self.launch.catalog.cfg.kv_cache, decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows, prefill_waves = shape.waves,
             decode_graphs = args.decode_graphs, drafts = ?self.drafts(), expert_swap_boundary = %args.expert_swap_boundary,
             partial_layers = self.admitted.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
+            fitq2_native_non128 = self.launch.catalog.has_native_non128(),
             "GLM-5.4 launch");
         if args.expert_swap_boundary.is_enabled() {
             routed::expert_swap_unqualified_warning(args.expert_swap_boundary, self.inputs.sparks).emit();

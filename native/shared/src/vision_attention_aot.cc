@@ -90,6 +90,10 @@ int launch(Attention* owner,Program& program,void* const* pointers,const uint64_
 }
 }
 
+extern "C" int32_t cuteafd_vision_attention_has_entry(int32_t dim,int32_t windowed,const char* pointwise) {
+  if(!pointwise || (windowed!=0 && windowed!=1))return 0;
+  return find(dim,windowed!=0,pointwise) ? 1 : 0;
+}
 extern "C" int32_t cuteafd_vision_attention_create_entry(int32_t dim,int32_t windowed,const char* pointwise,void** out) {
   if(!out)return cudaErrorInvalidValue;
   *out=nullptr;
