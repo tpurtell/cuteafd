@@ -197,6 +197,10 @@ impl PrefixFamily for Split {
     fn layout(&self) -> FamilyLayout {
         Split::layout(self)
     }
+    fn kv_tier_spec(&self) -> FamilyKvTierSpec {
+        let l = Split::layout(self);
+        FamilyKvTierSpec::test_only("test_split", l.page_rows, l.mark_bytes > 0, l.page_owners == PageOwners::Parity, l.draft_bytes > 0 || l.draft_page_bytes > 0)
+    }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] {
         &placement.pages
     }

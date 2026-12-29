@@ -148,6 +148,7 @@ pub struct MediaAdmission<T, C: EncoderClient> {
     capacity: usize,
     max_images: usize,
     temporal_limit: Option<usize>,
+    temporal_job: fn(&EncodeJob) -> bool,
     max_tokens: usize,
     encodes: u64,
     submit_timeout: Duration,
@@ -168,6 +169,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             capacity,
             max_images: 16,
             temporal_limit: None,
+            temporal_job: |job| matches!(job.image_input(), Ok(([2, _, _], _))),
             max_tokens: 32768,
             encodes: 0,
             submit_timeout: Duration::from_secs(60),
@@ -193,6 +195,13 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
     /// requests retain their own (usually smaller) input count limit.
     pub fn set_temporal_limit(&mut self, pairs: usize) {
         self.temporal_limit = Some(pairs);
+    }
+
+    /// Some paired-frame towers consume two RGB planes for a single T=1
+    /// model grid. Keep that wire geometry intact while sharing queue fairness.
+    pub fn set_temporal_layout(&mut self, pairs: usize, is_pair: fn(&EncodeJob) -> bool) {
+        self.set_temporal_limit(pairs);
+        self.temporal_job = is_pair;
     }
 
     pub fn encoder(&self) -> &C {
@@ -263,11 +272,17 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
             .iter()
             .try_fold(0usize, |n, key| n.checked_add(waiter.prepared[key].tokens))
             .ok_or(MediaError::Features)?;
-        let max_images = self.temporal_limit.filter(|_| new.iter().all(|key|
-            matches!(waiter.prepared[key].image_input(), Ok(([2, _, _], _))))).unwrap_or(self.max_images);
-        if new.len() > max_images || tokens > self.max_tokens {
+        let pairs = self.temporal_limit.map_or(0, |_| new.iter()
+            .filter(|key| (self.temporal_job)(&waiter.prepared[key])).count());
+        // Mixed requests must independently fit both limits. Never let a
+        // temporal group lift the ordinary still-image allowance.
+        let (images, max_images) = match self.temporal_limit {
+            Some(limit) if pairs > limit || pairs == new.len() => (pairs, limit),
+            _ => (new.len() - pairs, self.max_images),
+        };
+        if images > max_images || tokens > self.max_tokens {
             return Err(MediaError::EncodeLimit {
-                images: new.len(),
+                images,
                 tokens,
                 max_images,
                 max_tokens: self.max_tokens,
@@ -284,7 +299,7 @@ impl<T, C: EncoderClient> MediaAdmission<T, C> {
                 .cache
                 .reserve(key, waiter.prepared[&key].feature_bytes()?)?;
             let temporal = self.temporal_limit.is_some()
-                && matches!(waiter.prepared[&key].image_input(), Ok(([2, _, _], _)));
+                && (self.temporal_job)(&waiter.prepared[&key]);
             self.flights.insert(key, Flight { temporal, ticket: None, queued_at: Instant::now(), submitted_at: None, _pin: pin });
         }
         // A newcomer goes just ahead of the most recent turn. A stream
@@ -582,6 +597,28 @@ mod tests {
             grid[0] = 2;
         }
         request
+    }
+
+    #[test]
+    fn mixed_temporal_and_still_inputs_have_independent_limits() {
+        // Use the same T=1 grid for both classes, as in the GLM wire format.
+        // Mark the first two fixture keys as temporal inputs.
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(4096), FakeEncoder::default(), 4);
+        queue.set_encode_limits(1, 6);
+        queue.set_temporal_layout(2, |job| job.key.bytes()[0] < 2);
+        assert!(matches!(queue.enqueue(waiter(1, &[0, 2, 3], 0)),
+            Err((_, MediaError::EncodeLimit { images: 2, max_images: 1, .. }))));
+        queue.set_temporal_limit(1);
+        assert!(matches!(queue.enqueue(waiter(2, &[0, 1, 2], 0)),
+            Err((_, MediaError::EncodeLimit { images: 2, max_images: 1, .. }))));
+        queue.set_temporal_limit(2);
+        queue.set_encode_limits(1, 5);
+        assert!(matches!(queue.enqueue(waiter(3, &[0, 1, 2], 0)),
+            Err((_, MediaError::EncodeLimit { tokens: 6, max_tokens: 5, .. }))));
+        assert_eq!(queue.encoder().submitted, 0);
+        queue.set_encode_limits(1, 6);
+        queue.enqueue(waiter(4, &[0, 1, 2], 0)).unwrap();
+        assert_eq!(queue.encoder().submitted, 3);
     }
 
     #[test]

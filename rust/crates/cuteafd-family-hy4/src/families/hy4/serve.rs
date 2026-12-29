@@ -480,6 +480,29 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             && args.peers.iter().collect::<std::collections::BTreeSet<_>>().len() == args.peers.len(),
         "Hy4 supports 0..=8 distinct Spark peer endpoints"
     );
+    let kv_tier = args.prefix.kv_tier.into_mode();
+    if kv_tier.is_enabled() {
+        ensure!(
+            !args.kv_format.is_bms(),
+            "KV_TIER={} is not supported for Hy4 BMS open-page launches (MLA_KV_CACHE={}); vaulted mark payloads are not yet implemented (#1521)",
+            kv_tier.label(),
+            args.kv_format
+        );
+        if kv_tier.uses_spark() {
+            ensure!(
+                !args.peers.is_empty(),
+                "KV_TIER={} on Hy4 requires at least one Spark peer for #1519 Spark KV vaults (got 0 peers; #1521)",
+                kv_tier.label()
+            );
+        }
+        if kv_tier.uses_host_ddr5() {
+            ensure!(
+                args.prefix.host_cache_bytes.enabled(),
+                "KV_TIER={} on Hy4 requires a positive HOST_CACHE_BYTES allowance (got 0; #1521)",
+                kv_tier.label()
+            );
+        }
+    }
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
     args.resolved_decode_rows(gpus)?;
     if gpus == 2 && args.attention_placement == "layers" && args.kv_format.int().is_some() {
@@ -655,10 +678,15 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             } else {
                 cuteafd_loader_placement::serving_capacity::spark_memory::runtime_bytes(&peer_strings)?
             };
+            let kv_tier_mode = worker_args.prefix.kv_tier.into_mode();
             let host = cuteafd_loader_io::formats::mapped_preload::host_memory_before_process()?;
-            let host_cache_bytes = match worker_args.prefix.host_cache_bytes {
-                HostBudget::Auto => None,
-                HostBudget::Bytes(bytes) => Some(bytes),
+            let host_cache_bytes = if kv_tier_mode == crate::shared::kv_paging::KvTierMode::Spark {
+                Some(0)
+            } else {
+                match worker_args.prefix.host_cache_bytes {
+                    HostBudget::Auto => None,
+                    HostBudget::Bytes(bytes) => Some(bytes),
+                }
             };
             let shape = PrefillShape {
                 rows: prefill.unit_rows,
@@ -699,8 +727,18 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 vision_replicas: worker_args.media.vision_replicas,
                 media_cache_bytes: worker_args.media.media_cache_bytes,
             };
-            let inputs = admission::gather(&facts_req)
+            let mut inputs = admission::gather(&facts_req)
                 .map_err(|refused| anyhow::anyhow!("{}: {}", refused.what, refused.how))?;
+            if kv_tier_mode.uses_host_ddr5() {
+                ensure!(
+                    inputs.host_prefix.quota_bytes > 0,
+                    "Hy4 KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota (resolved to 0 B)",
+                    kv_tier_mode.label()
+                );
+            }
+            if kv_tier_mode.uses_spark() {
+                inputs.dmabuf_kv = true;
+            }
             let solve_req = hy4_place::request(
                 inputs.context,
                 worker_args.pool_tokens,
@@ -716,6 +754,20 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 ),
                 Onboard::Auto => anyhow::anyhow!("Hy4 shared admission refused: {error}"),
             })?;
+            let spark_kv_plan = if kv_tier_mode.uses_spark() {
+                let components = inputs
+                    .spark_kv_components()
+                    .map_err(|e| anyhow::anyhow!("Hy4 Spark KV-tier component layout failed: {e}"))?;
+                Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                    &admitted.solved,
+                    worker_args.peers.len(),
+                    cuteafd_loader_hy4::families::hy4_common::PAGE_ROWS as u16,
+                    &components,
+                    None,
+                )?)
+            } else {
+                None
+            };
 
             cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "hy4");
             let graph_layout = graph_reserve::Layout::resolve(
@@ -1146,7 +1198,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 .as_ref()
                 .filter(|d| d.tp == 2)
                 .map_or(0, |d| d.draft_rows());
-            let mut engine = Hy4Engine::new_serving(
+            let mut engine = Hy4Engine::new_serving_with_dmabuf(
                 &devices,
                 &programs,
                 Some(preloaded_programs),
@@ -1169,6 +1221,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 draft_peer_rows,
                 Default::default(),
                 inputs.target_prefill.as_ref(),
+                inputs.dmabuf_kv,
             )?;
             let drafts = if let Some(layout) = inputs.draft.clone() {
                 let config = cuteafd_loader_hy4::families::hy4::Hy4DflyConfig::from_hf(
@@ -1269,7 +1322,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 .value("speculator", if worker_args.dfly2 == Some(true) { "dfly2" } else { "off" })
                 .publish();
 
-            let backend = Hy4Backend::new(
+            let mut backend = Hy4Backend::new(
                 engine,
                 served_context,
                 unit_rows,
@@ -1278,6 +1331,20 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 &worker_args.snapshot,
                 media.preparer.is_some(),
             )?;
+            if let Some(spark_kv_plan) = spark_kv_plan {
+                backend = backend.with_spark_kv_tier(
+                    crate::shared::prefix::SparkKvTierSpec {
+                        library: Arc::clone(&library),
+                        peers: worker_args.peers.clone(),
+                        per_rank_arena_bytes: usize::try_from(spark_kv_plan.per_rank_arena_bytes)?,
+                        gpu_ids: device_ids.clone(),
+                        shared_ctx: None,
+                        timeout: std::time::Duration::from_secs(30),
+                    },
+                    format!("{gpus}xRTX+{}xSpark", worker_args.peers.len()),
+                    host_quota,
+                );
+            }
             let mut image = media.preparer.clone();
             let mut health = media.encoder.health_handle();
             backend.enable_expert_usage();
@@ -1644,6 +1711,7 @@ mod tests {
                 chunk_bytes: 1,
             },
             resident_weight_limit: None,
+            dmabuf_kv: false,
         };
         let req = hy4_place::request(
             inputs.context,
@@ -1853,6 +1921,52 @@ mod tests {
                 addr += 0x1000;
             }
             super::reconcile_runtime_inventory(&fused_admitted.solved, &fused_in, &fw, &fr)?;
+        }
+
+        // KV_TIER=spark|spark-ddr5 (`dmabuf_kv = true`): charges exact +DMABUF_AFFINE_OVERALLOC_BYTES
+        // on `dsa_kv`/`dsa_index` pools, matches Allocation::dmabuf_exportable_exact_raw 4 KiB
+        // alignment, and reconciles 1-to-1 with zero `"other"` bytes!
+        {
+            use cuteafd_core::remote_arena::{DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN};
+            let dmabuf_inputs = Hy4Inputs { dmabuf_kv: true, ..inputs.clone() };
+            let dmabuf_admitted = dmabuf_inputs.admit(req.clone())?;
+            let dmabuf_contract = dmabuf_inputs.prepare(&dmabuf_admitted.solved.request)?;
+            let dmabuf_pages = dmabuf_admitted.solved.pool_tokens.div_ceil(dmabuf_admitted.solved.pool_page_rows);
+            let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            let dev = crate::shared::memory::device::Device { library: &library, id: 0 };
+            let sample = crate::shared::memory::device::Allocation::dmabuf_exportable_exact_raw(
+                dev,
+                37_376,
+                37_376 + DMABUF_AFFINE_OVERALLOC_BYTES,
+                cuteafd_core::memory_layout::Tag::kv("hy4.cache.0.dsa_kv"),
+            )?;
+            assert_eq!(sample.buffer.ptr as usize % REMOTE_ARENA_DMABUF_ALIGN, 0);
+            assert_eq!(sample.buffer.bytes % REMOTE_ARENA_DMABUF_ALIGN, 0);
+            assert_eq!(sample.raw_buffer().bytes, 37_376 + DMABUF_AFFINE_OVERALLOC_BYTES);
+
+            let (mut dw, mut dr) = (Vec::new(), Vec::new());
+            for alloc in dmabuf_admitted.solved.facts.allocations.iter().filter(|a| a.view.is_none()) {
+                if alloc.id.starts_with("hy4/target/gpu") {
+                    dw.push(Receipt { allocation: alloc.clone(), address: addr });
+                } else if super::retained_owner(&alloc.id)
+                    && alloc.lifetime.contains(cuteafd_loader_placement::placement::planner::Phase::Ready, dmabuf_contract.phase_order)
+                {
+                    let curve = dmabuf_contract.components.iter().find_map(|c| match &c.kind {
+                        ComponentKind::Allocation { template, .. } if template.id == alloc.id => Some(&c.bytes),
+                        _ => None,
+                    }).expect("dmabuf contract curve");
+                    let piece = curve.0.iter().find(|p| (p.first..=p.last).contains(&dmabuf_pages)).unwrap();
+                    let mut rec = alloc.clone();
+                    rec.bytes = piece.bytes_at_first + piece.bytes_per_page * (dmabuf_pages - piece.first);
+                    dr.push(Receipt { allocation: rec, address: addr });
+                } else {
+                    continue;
+                }
+                addr += 0x1000;
+            }
+            super::reconcile_runtime_inventory(&dmabuf_admitted.solved, &dmabuf_inputs, &dw, &dr)?;
         }
         Ok(())
     }

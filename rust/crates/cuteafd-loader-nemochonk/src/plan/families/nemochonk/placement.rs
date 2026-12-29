@@ -355,6 +355,11 @@ fn solve(
         "{sparks} Spark ranks exceed the supported slice capacity ({max_sparks}, transport max 8)"
     );
     ensure!(
+        !opts.expert_swap_boundary.is_enabled(),
+        "NemoChonk EXPERT_SWAP_BOUNDARY={} requires a native FITQ 2.0 checkpoint",
+        opts.expert_swap_boundary
+    );
+    ensure!(
         !opts.host_embedding,
         "NemoChonk keeps its BF16 embedding on the coordinator GPU"
     );
@@ -569,6 +574,7 @@ fn solve(
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces,
+        partial_expert_cache: None,
     };
     let (plan, no_onboard, encoder) =
         recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
@@ -816,6 +822,9 @@ pub(super) struct Fitq2SolveOutcome {
     pub mtp: bool,
     pub encoder: Option<EncoderPlacement>,
     pub capability: std::result::Result<(), recipe::ServingRefusal>,
+    /// When `EXPERT_SWAP_BOUNDARY=static|on` admitted partial experts with `onboard_layers == 0`,
+    /// holds `workspace_rows` (`decode_rows`) so the program bank verifies `rtx-tp1` up to that bound.
+    pub partial_rtx_workspace_rows: Option<usize>,
 }
 
 /// Run the shared NemoChonk contract placement solver (`recipe::solve`) for a native FITQ 2.0
@@ -1093,20 +1102,70 @@ pub(super) fn solve_fitq2(
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces,
+        partial_expert_cache: None,
     };
 
-    let (plan, no_onboard, encoder) =
-        recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-    let _exec = recipe::execution(cfg, &inv, &settings, &plan, no_onboard)
-        .map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
-
-    let onboarded = plan
-        .decisions
-        .onboard_layers
-        .iter()
+    let swap = recipe::ExpertSwapOptions {
+        boundary: opts.expert_swap_boundary,
+        ..Default::default()
+    };
+    let RoutedBackend::Exl3 {
+        codebook: routed_codebook,
+        tiers: routed_tiers,
+    } = &inv.routed_backend
+    else {
+        unreachable!("FITQ 2.0 routed backend is always Exl3(FitqF32)")
+    };
+    let rtx_ws_for_rows = |ws_rows: usize| -> Result<workspace::RtxExpertWorkspace> {
+        let rows_u64 = u64::try_from(ws_rows)?;
+        if let Some(ws) = workspace::rtx_exl3_workspace_from_fitq2_if_installed(
+            cfg,
+            *routed_codebook,
+            routed_tiers,
+            gpus,
+            rows_u64,
+            effective_prefill,
+            effective_decode,
+            inv.a8_block,
+            manifest_path,
+        )
+        .ok()
         .flatten()
-        .collect::<std::collections::BTreeSet<_>>()
-        .len();
+        {
+            return Ok(ws);
+        }
+        let prefill_policy = crate::placement::families::nemochonk::check_fitq2_prefill(
+            effective_prefill,
+            &inv.routed_backend,
+            inv.a8_block,
+        )?;
+        let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+            prefill: prefill_policy,
+            decode: effective_decode.routed,
+            c6_decode: false,
+        };
+        workspace::rtx_exl3_workspace_parts_for_backend(
+            cfg,
+            (cfg.moe.expert_hidden_dim / gpus) as u64,
+            rows_u64,
+            &inv.routed_backend,
+            programs,
+        )
+    };
+    let admitted = recipe::admit_with_boundary(
+        cfg,
+        catalog,
+        ctx.view,
+        &inv,
+        settings,
+        budgets,
+        cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+        &swap,
+        rtx_ws_for_rows,
+    )?;
+    let plan = admitted.solved;
+    let encoder = admitted.encoder;
+    let onboarded = admitted.placement.onboard_layers;
 
     let mut devices = Vec::with_capacity(gpus + sparks);
     for gpu in 0..gpus {
@@ -1175,7 +1234,7 @@ pub(super) fn solve_fitq2(
     });
 
     let bpt = cache::total_kv_bytes_per_token(cfg, kv, mtp)?;
-    let notes = vec![
+    let mut notes = vec![
         format!(
             "NemoChonk native FITQ 2.0 (#993/#1061): {gpus} RTX ({}), {sparks} Spark ranks; core={}; \
              pool {} tokens ({bpt} B/tok, GQA_KV_CACHE={}, DRAFT_KV_CACHE={}); C{slots} GDP slots + {marks} device marks \
@@ -1203,6 +1262,43 @@ pub(super) fn solve_fitq2(
             "0 Sparks: all routed FITQ 2.0 expert blocks resident on coordinator RTX GPU(s)".into()
         },
     ];
+    if let Some(cache) = &admitted.partial_expert_cache {
+        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+            format!(
+                ", pull_area_bytes={}, k_stage={}",
+                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
+            )
+        });
+        notes.push(format!(
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            cache.plan.boundary,
+            onboarded,
+            cache.partial_layer_ids.len(),
+            cache.plan.cached_expert_count,
+            cache.arena_layout.bytes(),
+        ));
+    } else if opts.expert_swap_boundary.is_enabled() {
+        let mode = opts.expert_swap_boundary;
+        let note = match &admitted.partial_cache_fallback {
+            Some(recipe::PartialCacheFallback::SparkCapacityShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit online expert export allocations ({detail}); kept whole-layer placement (use EXPERT_SWAP_BOUNDARY=static or add Spark headroom)"
+            ),
+            Some(recipe::PartialCacheFallback::CardVramShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: insufficient card VRAM above the {} token KV pool ({detail}; off onboard_layers={onboarded}); kept whole-layer placement (set POOL_TOKENS below {} to budget card VRAM for partial experts)",
+                plan.pool_tokens, plan.pool_tokens,
+            ),
+            Some(recipe::PartialCacheFallback::HostOrOtherShortfall { detail }) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: host/staging capacity could not fit partial cache staging ({detail}); kept whole-layer placement"
+            ),
+            Some(recipe::PartialCacheFallback::AllLayersOnCards) => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: all {onboarded} routed layers already live on cards; kept whole-layer placement"
+            ),
+            None => format!(
+                "EXPERT_SWAP_BOUNDARY={mode}: fell back to whole-layer placement (off onboard_layers={onboarded})"
+            ),
+        };
+        notes.push(note);
+    }
 
     let cell = ServingCell {
         cfg,
@@ -1225,9 +1321,20 @@ pub(super) fn solve_fitq2(
         rtx_trunk_experts: onboarded > 0,
         spark_experts: sparks > 0 && onboarded < inv.routed.len(),
     };
+    let mut warnings = cell.unmeasured();
+    if opts.expert_swap_boundary.is_enabled() {
+        warnings.push(fitq2::expert_swap_unqualified_warning(
+            opts.expert_swap_boundary,
+            sparks,
+        ));
+    }
+    let partial_rtx_workspace_rows = admitted
+        .partial_expert_cache
+        .as_ref()
+        .map(|c| c.workspace_rows);
     Ok(Fitq2SolveOutcome {
         host_ledger: host_ledger(&plan, total, free, host_headroom, host_prefix)?,
-        warnings: cell.unmeasured(),
+        warnings,
         memory_layout: MemoryLayout {
             devices,
             pool_tokens: plan.pool_tokens,
@@ -1242,5 +1349,6 @@ pub(super) fn solve_fitq2(
         mtp,
         encoder,
         capability,
+        partial_rtx_workspace_rows,
     })
 }

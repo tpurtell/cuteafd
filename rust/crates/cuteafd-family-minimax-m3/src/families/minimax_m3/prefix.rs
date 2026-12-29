@@ -176,6 +176,28 @@ impl<'a> MiniMaxPrefix<'a> {
             .chain(self.0.draft.iter().map(|draft| draft.marks.backing())).collect()
     }
 
+    /// Only the per-layer paged KV/index allocations (`layer.*`) across all ranks, suitable for
+    /// `#1519` GPUDirect dma-buf MR registration under `KV_TIER=spark|spark-ddr5`.
+    pub fn kv_page_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.0.banks.iter().flat_map(|bank| bank.kv_owners()).collect()
+    }
+
+    pub fn kv_layout_label(&self) -> &'static str {
+        use cuteafd_core::{GqaBmsKvLayout, GqaPlaneIntKvLayout};
+        use cuteafd_ffi::minimax_m3::KvLayout;
+        match self.0.banks[0].layout.kv_layout {
+            KvLayout::Fp8 => "fp8",
+            KvLayout::Bf16 => "bf16",
+            KvLayout::Integer(GqaPlaneIntKvLayout::I8) => "i8",
+            KvLayout::Integer(GqaPlaneIntKvLayout::I8I4) => "i8:i4",
+            KvLayout::Integer(GqaPlaneIntKvLayout::I4) => "i4",
+            KvLayout::Bms(GqaBmsKvLayout::I8I4m) => "i8:i4m",
+            KvLayout::Bms(GqaBmsKvLayout::I4m) => "i4m",
+            KvLayout::Bms(GqaBmsKvLayout::I8I4mr) => "i8:i4mr",
+            KvLayout::Bms(GqaBmsKvLayout::I4mr) => "i4mr",
+        }
+    }
+
     pub fn mark_slots(&self) -> usize { self.0.mark_slots }
     pub fn draft(&self) -> Option<&Rc<DraftPrefix<'a>>> { self.0.draft.as_ref() }
 
@@ -232,6 +254,37 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout { self.0.layout }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        use cuteafd_core::prefix::OpenPageRows;
+        use cuteafd_engine::prefix::{FamilyKvTierSpec, KvTierPageKind, PageOwners};
+        let layout = self.0.layout;
+        let parity = layout.page_owners == PageOwners::Parity;
+        if layout.mark_bytes == 0
+            && layout.draft_bytes == 0
+            && layout.draft_page_bytes == 0
+            && layout.open_page == OpenPageRows::NoBmsPages
+            && self.0.draft.is_none()
+            && !self.0.bms
+        {
+            FamilyKvTierSpec::supported_spark_and_host_ddr5(
+                "minimax_m3",
+                KvTierPageKind::StandardPagedKv,
+                PAGE_ROWS as u16,
+                parity,
+                false,
+            )
+        } else {
+            FamilyKvTierSpec::unsupported(
+                "minimax_m3",
+                KvTierPageKind::StandardPagedKv,
+                true,
+                layout.mark_bytes > 0,
+                parity,
+                layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+                "minimax_m3 with dSpark drafter or BMS open-page staging carries positional marks; vaulted mark payloads are not yet implemented (#1521)",
+            )
+        }
+    }
     fn write_frontier(&self, len: usize) -> usize {
         if self.0.bms { cuteafd_core::bms_write_frontier(len) } else { len }
     }

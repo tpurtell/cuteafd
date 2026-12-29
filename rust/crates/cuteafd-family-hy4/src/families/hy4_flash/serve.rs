@@ -28,6 +28,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+fn parse_expert_swap_boundary(
+    text: &str,
+) -> std::result::Result<cuteafd_core::expert_cache::ExpertSwapBoundary, String> {
+    text.parse()
+        .map_err(|err: cuteafd_core::expert_cache::ExpertSwapBoundaryError| err.to_string())
+}
+
 #[derive(Debug, Clone, clap::Args)]
 pub struct ServeArgs {
     /// Bounded rank-local decode/verify CUDA graph replay; false runs decode eagerly and charges no reserve.
@@ -94,6 +101,20 @@ pub struct ServeArgs {
     pub max_context: Option<usize>,
     #[arg(long, default_value = "auto")]
     pub rtx_expert_layers: cuteafd_loader_placement::placement::OnboardSetting,
+    /// Partial-layer expert cache swap boundary (`#1520` / `#1572`): `off` (default, v10 whole-layer
+    /// placement), `static` (balanced static partial startup fill overlapped with masked Spark
+    /// decode waves; prefill stays unmasked on Sparks), or `on` (step-boundary lossless online
+    /// expert swapping over `#1518` pull; non-speculative only until Step 4 residency-independent
+    /// combine preserves strict bitwise `spec == decode` invariance). Unknown values fail closed.
+    #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
+    pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
+    pub expert_static_budget_bytes: Option<u64>,
+    /// Diagnostic test-only JSON map (`{"<layer_id>": [<expert_id>, ...]}`) supplying a per-layer
+    /// expert preference permutation for `EXPERT_SWAP_BOUNDARY=static|on`.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
+    pub expert_static_ranking_json: Option<PathBuf>,
     #[arg(long, default_value_t = 16)]
     pub max_sequences: usize,
     #[arg(long, default_value = "0.0.0.0:8000")]
@@ -169,6 +190,67 @@ impl ServeArgs {
     /// Validate KV records against resolved drafter / `TP2_DFLASH` regime before startup.
     pub fn validate_kv_draft_regime(&self, formats: KvFormats, gpus: usize) -> Result<()> {
         formats.check_tp2_dflash(gpus, self.dfly2 == Some(true), self.tp2_dflash)
+    }
+
+    /// Validate `EXPERT_SWAP_BOUNDARY` and diagnostic overrides fail-closed before any checkpoint or GPU work.
+    pub fn validate_expert_swap_boundary(&self) -> Result<()> {
+        use cuteafd_loader_hy4::families::hy4_flash::fitq2::routed::SPARK_WORLDS;
+        use cuteafd_loader_placement::placement::OnboardSetting;
+
+        if self.expert_swap_boundary.is_enabled() {
+            let mode = self.expert_swap_boundary;
+            ensure!(
+                self.split_device.is_none(),
+                "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} supports 1 coordinator GPU (drop --split-device)"
+            );
+            ensure!(
+                !self.peers.is_empty() && SPARK_WORLDS.contains(&self.peers.len()),
+                "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers ({SPARK_WORLDS:?}), got {}",
+                self.peers.len()
+            );
+            ensure!(
+                !matches!(self.rtx_expert_layers, OnboardSetting::All),
+                "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
+            );
+            if mode.is_online() {
+                ensure!(
+                    self.dfly2 != Some(true),
+                    "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--dfly2) until \
+                     Step 4 residency-independent combine preserves strict bitwise spec == decode \
+                     invariance; drop --dfly2 / pass --dfly2=false or use EXPERT_SWAP_BOUNDARY=static"
+                );
+            }
+        } else {
+            ensure!(
+                self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none(),
+                "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
+            );
+        }
+        Ok(())
+    }
+
+    /// Optional diagnostic per-layer expert preference permutation loaded from JSON when configured.
+    pub fn load_expert_static_ranking(&self) -> Result<Option<BTreeMap<usize, Vec<usize>>>> {
+        let Some(path) = &self.expert_static_ranking_json else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
+        let parsed: BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
+        let mut out = BTreeMap::new();
+        for (k, v) in parsed {
+            let layer_id: usize = k
+                .parse()
+                .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
+            if out.insert(layer_id, v).is_some() {
+                anyhow::bail!(
+                    "duplicate numeric layer id {layer_id} (key {k:?}) in --expert-static-ranking-json {}",
+                    path.display()
+                );
+            }
+        }
+        Ok(Some(out))
     }
 
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
@@ -447,7 +529,7 @@ fn publish_provenance(
 /// [`reconcile_runtime_inventory`] matches one-to-one against the runtime inventory: the
 /// cache, scratch, wave, head and target backings, the BMS writer operands, seal list and
 /// their pinned uploads, and the drafter's non-arena owners.
-fn retained_owner(id: &str) -> bool {
+pub(super) fn retained_owner(id: &str) -> bool {
     id.starts_with("hy4_flash.cache.")
         || id.starts_with("hy4_flash.scratch.")
         || id.starts_with("hy4_flash.wave.")
@@ -459,11 +541,17 @@ fn retained_owner(id: &str) -> bool {
         || id.starts_with("hy4_flash.bms.")
         || id.starts_with("expert-usage.gpu")
         || (id.starts_with("hy4_flash/dfly2/") && !id.starts_with("hy4_flash/dfly2/gpu"))
+        // `#1572` partial/online expert cache owners: `bitsets`, `split_*`, and `lane_meta_stage`
+        // reconcile directly from `PartialExpertCache::inventory`; `pull_area` and `pull_words`
+        // live inside `pull_attach::attach` (verified on attach and omitted on static fallback).
+        || (id.starts_with("hy4_flash.expert_cache.")
+            && !id.ends_with(".pull_area")
+            && !id.ends_with(".pull_words"))
 }
 
 /// Reconcile every retained target weight arena and request/scratch/cache backing
 /// recorded by `Hy4Engine::inventory` against the solved `Hy4Inputs` admission plan.
-fn reconcile_runtime_inventory(
+pub(super) fn reconcile_runtime_inventory(
     plan: &ResolvedPlan,
     inputs: &Hy4Inputs,
     weight_receipts: &[Receipt],
@@ -649,6 +737,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
         "Hy4-flash serving requires GPU embedding and device token selection"
     );
     let validated_engram = super::engram::validate_engram_cli(&args)?;
+    args.validate_expert_swap_boundary()?;
     let gpus = if args.split_device.is_some() { 2 } else { 1 };
     let (formats, resolved_attention, attention_placement) = args.validate_kv_and_placement()?;
     args.resolved_decode_rows(gpus)?;
@@ -667,6 +756,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
         "Hy4-flash --tp2-dflash requires --dfly2 and --split-device"
     );
     args.validate_kv_draft_regime(formats, gpus)?;
+    args.validate_expert_swap_boundary()?;
     let decode_rows = args.resolved_decode_rows(gpus)?;
     validate_serve_manifest(
         formats,
@@ -725,6 +815,13 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             }
 
             let model = cuteafd_loader_hy4::plan::families::hy4_flash::Model::open(&checkpoint)?;
+            if worker_args.expert_swap_boundary.is_enabled() {
+                ensure!(
+                    model.fitq2.is_some(),
+                    "Hy4-flash EXPERT_SWAP_BOUNDARY={} requires a FITQ 2.0 checkpoint (EXL3 / non-FITQ2 checkpoints are unsupported)",
+                    worker_args.expert_swap_boundary
+                );
+            }
             let catalog = model.fitq2.is_none().then(|| cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_view_with_families(
                 &view, cuteafd_loader_hy4::FAMILIES)).transpose()?;
             if model.fitq2.is_none() {
@@ -739,6 +836,14 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     "Hy4-flash RTX_EXPERT_LAYERS={n} exceeds {} routed layers",
                     routed_layers.len()
                 );
+                if worker_args.expert_swap_boundary.is_enabled() {
+                    ensure!(
+                        n < routed_layers.len(),
+                        "Hy4-flash EXPERT_SWAP_BOUNDARY={} requires at least one Spark-backed remote layer (RTX_EXPERT_LAYERS={n} pins all {})",
+                        worker_args.expert_swap_boundary,
+                        routed_layers.len()
+                    );
+                }
             }
 
             // The programs of a FITQ 2.0 package, checked before anything is loaded.
@@ -773,6 +878,11 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 None => None,
             };
             if let Some(why) = &cards_only {
+                ensure!(
+                    !worker_args.expert_swap_boundary.is_enabled(),
+                    "Hy4-flash EXPERT_SWAP_BOUNDARY={} requires Spark expert programs: {why}",
+                    worker_args.expert_swap_boundary
+                );
                 tracing::warn!("{why}");
                 local(&mut worker_args);
                 prefill = worker_args.prefill()?;
@@ -857,6 +967,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
 
             // Shared contract admission: identical `Hy4Inputs::admit` solver as `cuteafd plan --layout`.
             let facts_req = FactsRequest {
+                bf16_target_head: crate::shared::target_head::TargetHead::configured().blas_head(true),
                 checkpoint: &checkpoint,
                 experts,
                 cfg: &cfg,
@@ -908,12 +1019,30 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             );
             let spark_solve_req = solve_req.clone();
             if let Some(why) = inputs.unloadable() { tracing::warn!("{why}"); }
-            let admitted = inputs.admit(solve_req).map_err(|error| match onboard_req {
-                Onboard::Layers(n) => anyhow::anyhow!(
-                    "Hy4-flash RTX_EXPERT_LAYERS={n} refused by shared admission: {error}"
-                ),
-                Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
-            }).map_err(explain_admission)?;
+            let (inputs, admitted) = if worker_args.expert_swap_boundary.is_enabled() {
+                let swap = admission::ExpertSwapOptions {
+                    boundary: worker_args.expert_swap_boundary,
+                    budget_bytes: worker_args.expert_static_budget_bytes,
+                    ranking: worker_args.load_expert_static_ranking()?,
+                };
+                admission::admit_with_boundary(
+                    experts,
+                    inputs,
+                    onboard_req,
+                    worker_args.pool_tokens,
+                    replies,
+                    &swap,
+                )
+                .map_err(explain_admission)?
+            } else {
+                let admitted = inputs.admit(solve_req).map_err(|error| match onboard_req {
+                    Onboard::Layers(n) => anyhow::anyhow!(
+                        "Hy4-flash RTX_EXPERT_LAYERS={n} refused by shared admission: {error}"
+                    ),
+                    Onboard::Auto => anyhow::anyhow!("Hy4-flash shared admission refused: {error}"),
+                }).map_err(explain_admission)?;
+                (inputs, admitted)
+            };
 
             let engram_mode = worker_args.engram_placement.into_mode();
             let engram_needs_sparks = !cfg.engram_layers.is_empty()
@@ -949,16 +1078,11 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             )?;
 
             let (mut inputs, mut admitted, local_backup) = if engram_plan.is_spark() {
-                let upgraded = inputs
-                    .with_spark_engram(true)
-                    .map_err(|refused| anyhow::anyhow!("{refused}"))
-                    .and_then(|spark_inputs| {
-                        let spark_admitted = spark_inputs.admit(spark_solve_req).map_err(|error| {
-                            anyhow::anyhow!(
-                                "Hy4-flash Spark Remote Engram host admission refused: {error}"
-                            )
-                        })?;
-                        Ok((spark_inputs, spark_admitted))
+                let upgraded = admission::re_admit_with_spark_engram(&inputs, &admitted, spark_solve_req)
+                    .map_err(|error| {
+                        anyhow::anyhow!(
+                            "Hy4-flash Spark Remote Engram host admission refused: {error}"
+                        )
                     });
                 match upgraded {
                     Ok((spark_inputs, spark_admitted)) => {
@@ -992,10 +1116,18 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 let Some(launch) = &launch else { return Ok(Vec::new()) };
                 let budgets = (0..gpus).map(|gpu| Ok(usize::try_from(admitted.solved.budgets[gpu].available()?)?))
                     .collect::<Result<Vec<_>>>()?;
-                super::fitq2::experts::check_cards(&launch.view, &launch.catalog, &launch.bank, layers, &device_ids, &budgets)
+                if let Some(cache) = &admitted.partial_expert_cache {
+                    let card = super::fitq2::experts::check_card_partial(
+                        &launch.view, &launch.bank, cache, device_ids[0], budgets[0],
+                    )?;
+                    Ok(vec![card])
+                } else {
+                    super::fitq2::experts::check_cards(&launch.view, &launch.catalog, &launch.bank, layers, &device_ids, &budgets)
+                }
             };
             let mut card_experts = check_cards(&admitted, &onboarded_layers)?;
             let checked_layers = onboarded_layers.len();
+            let checked_partial = admitted.partial_expert_cache.is_some();
 
             // Admit and bootstrap Spark workers for non-onboarded routed layers and/or Spark
             // Remote Engram BEFORE logging final host/device budgets or allocating GPU / THP
@@ -1111,6 +1243,13 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let effective_engram_warm = worker_args.engram_warm && engram_session.is_none();
 
             cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "hy4_flash");
+            if worker_args.expert_swap_boundary.is_enabled() {
+                cuteafd_loader_hy4::families::hy4_flash::fitq2::routed::expert_swap_unqualified_warning(
+                    worker_args.expert_swap_boundary,
+                    worker_args.peers.len(),
+                )
+                .emit();
+            }
             publish_provenance(&worker_args, &pre, &admitted, resolved_attention, decode_rows)?;
             let sampled_free: Vec<u64> = pre.gpus.iter().map(|g| g.free_bytes).collect();
             pre.record("hy4_flash", &sampled_free);
@@ -1118,50 +1257,24 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
 
             let onboard_count = admitted.onboard;
             let onboarded_layers = routed_layers[..onboard_count].to_vec();
-            if onboarded_layers.len() != checked_layers { card_experts = check_cards(&admitted, &onboarded_layers)?; }
-            publish_activations(launch.as_ref(), worker_args.exl3_prefill, onboard_count > 0, onboard_count < routed_layers.len())?;
+            if onboarded_layers.len() != checked_layers
+                || admitted.partial_expert_cache.is_some() != checked_partial
+            {
+                card_experts = check_cards(&admitted, &onboarded_layers)?;
+            }
+            let rtx_experts_active = onboard_count > 0 || admitted.partial_expert_cache.is_some();
+            publish_activations(
+                launch.as_ref(),
+                worker_args.exl3_prefill,
+                rtx_experts_active,
+                onboard_count < routed_layers.len(),
+            )?;
             let pool_tokens = admitted.solved.pool_tokens;
             let chosen_pages = usize::try_from(pool_tokens / admitted.solved.pool_page_rows)?;
             let served_context = usize::try_from(admitted.solved.served_context())?;
             let admitted_context = usize::try_from(inputs.context.maximum)?;
             let mark_slots = inputs.prefix_mark_slots;
             let host_quota = inputs.host_prefix.quota_bytes;
-
-            // Open SparkLink strictly from routed-expert peers (`--peers`) when routed layers
-            // actually live on Sparks (never for table-only `--engram-peers`).
-            let spark_link = if need_spark_experts {
-                use crate::shared::spark_intake::SparkLink;
-                use cuteafd_transport::{
-                    expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
-                    ExpertV2Dtype, SparkSessionShape,
-                };
-                let geometry = inputs
-                    .links
-                    .first()
-                    .context("Hy4 admitted Spark link geometry absent")?
-                    .clone();
-                let mut link = devices[0].run(|| {
-                    SparkLink::prepared(
-                        &library,
-                        SparkWorld::canonical(worker_args.peers.len())?,
-                        &worker_args.peers,
-                        tcp,
-                        geometry,
-                    )
-                })?;
-                link.enable_terminal_ownership(Arc::clone(&library))?;
-                let mut session = SparkSessionShape::new(
-                    u32::try_from(capacity_rows)?,
-                    u32::try_from(cfg.routed_expert_hidden)?,
-                    u32::try_from(cfg.topk)?,
-                    ExpertV2Dtype::Fp8E4m3Ue8m0K32,
-                )?;
-                session.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
-                devices[0].run(|| link.bootstrap(&session))?;
-                Some(link)
-            } else {
-                None
-            };
 
             // The bundled ViT owner starts on its admitted device before the target
             // load, so its deferred arena lands in the same dense push group.
@@ -1185,6 +1298,19 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     inputs.target_mount_load.fitq2_lanes)?;
                 pushed = Some(arenas);
                 experts
+            } else if let (Some(launch), Some(cache)) = (&launch, &admitted.partial_expert_cache) {
+                let checked = card_experts
+                    .into_iter()
+                    .next()
+                    .context("Hy4-flash partial expert cache missing checked GPU 0 experts")?;
+                let lane = super::fitq2::experts::mount_card_partial(
+                    devices[0],
+                    &launch.view,
+                    &launch.bank,
+                    checked,
+                    cache.workspace_rows,
+                )?;
+                vec![Some(lane)]
             } else if onboarded_layers.is_empty() {
                 (0..gpus).map(|_| None).collect()
             } else if let Some(launch) = &launch {
@@ -1224,6 +1350,79 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     )?;
                     vec![Some(w0.execution()?), Some(w1.execution()?)]
                 }
+            };
+
+            let partial_cache = if let Some(cache) = &admitted.partial_expert_cache {
+                ensure!(
+                    cache.online.is_none() || inputs.draft.is_none(),
+                    "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting"
+                );
+                let lane = onboarded
+                    .first()
+                    .and_then(Option::as_ref)
+                    .context("Hy4-flash partial expert cache requires mounted RTX expert lane on GPU 0")?;
+                let weights_owner = lane.immutable_weights();
+                Some(super::partial_cache::PartialExpertCache::new(
+                    &library,
+                    devices[0],
+                    &cfg,
+                    decode_rows,
+                    cache,
+                    &worker_args.peers,
+                    |layer_id| {
+                        use crate::shared::experts::rtx::RtxExpertLayer as _;
+                        lane.fitq2_swap_target(layer_id)
+                    },
+                    vec![Box::new(weights_owner)],
+                )?)
+            } else {
+                None
+            };
+
+            // Open SparkLink strictly from routed-expert peers (`--peers`) when routed layers
+            // actually live on Sparks (never for table-only `--engram-peers`). Attach masked-route
+            // staging and optional `#1520` Step 3 route observer BEFORE bootstrap.
+            let spark_link = if need_spark_experts {
+                use crate::shared::spark_intake::SparkLink;
+                use cuteafd_transport::{
+                    expert::{SparkWorld, EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16},
+                    ExpertV2Dtype, SparkSessionShape,
+                };
+                let geometry = inputs
+                    .links
+                    .first()
+                    .context("Hy4 admitted Spark link geometry absent")?
+                    .clone();
+                let mut link = devices[0].run(|| {
+                    SparkLink::prepared(
+                        &library,
+                        SparkWorld::canonical(worker_args.peers.len())?,
+                        &worker_args.peers,
+                        tcp,
+                        geometry,
+                    )
+                })?;
+                link.enable_terminal_ownership(Arc::clone(&library))?;
+                if partial_cache.is_some() {
+                    link.enable_masked_routes()?;
+                }
+                if let Some(observer) = partial_cache
+                    .as_ref()
+                    .and_then(super::partial_cache::PartialExpertCache::observer)
+                {
+                    link.set_route_observer(observer)?;
+                }
+                let mut session = SparkSessionShape::new(
+                    u32::try_from(capacity_rows)?,
+                    u32::try_from(cfg.routed_expert_hidden)?,
+                    u32::try_from(cfg.topk)?,
+                    ExpertV2Dtype::Fp8E4m3Ue8m0K32,
+                )?;
+                session.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+                devices[0].run(|| link.bootstrap(&session))?;
+                Some(link)
+            } else {
+                None
             };
 
             let draft_peer_rows = inputs
@@ -1280,6 +1479,9 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             } else { scheduler::Drafts::None };
             if let Some(link) = spark_link {
                 engine.attach_spark(link, onboarded_layers.clone());
+            }
+            if let Some(partial) = partial_cache {
+                engine.attach_partial_cache(partial)?;
             }
             engine.configure_l2_prefetch(&worker_args.l2)?;
             engine.configure_expert_usage(inputs.expert_usage.as_ref(), worker_args.expert_usage_reader.clone())?;
@@ -1887,6 +2089,7 @@ mod tests {
             prefix_mark_slots: 16,
             targets: vec![target],
             fused_mul1_head: false,
+            bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             target_prefill: None,
             fitq2: None,
             target_mount_load: Default::default(),
@@ -1928,6 +2131,7 @@ mod tests {
             engram_staging_bytes: 32 << 20,
             engram_scratch_bytes: 0,
             resident_weight_limit: None,
+            partial_expert_cache: None,
         };
         let req = hy4_place::request(
             inputs.context,

@@ -684,6 +684,17 @@ pub fn dmabuf_aligned_export_bytes(
     align_up_usize(logical_bytes, page_bytes)
 }
 
+/// Exact affine over-allocation constant (`2 * REMOTE_ARENA_DMABUF_ALIGN = 8 KiB`) for
+/// page-scaled KV pool allocations that must be 4 KiB dma-buf exportable under
+/// `KV_TIER=spark|spark-ddr5`.
+///
+/// For every positive `logical_bytes` and `page_bytes == 4096`:
+/// `dmabuf_overalloc_bytes(logical_bytes, 4096) <= logical_bytes + 8191 < logical_bytes + 8192`.
+/// Adding a fixed `DMABUF_AFFINE_OVERALLOC_BYTES` keeps linear `ByteCurve` admission and runtime
+/// `Allocation::inventory()` reconciliation exact to the byte (`other_bytes == 0`) across every
+/// page count without perturbing `KV_TIER=off|host-ddr5`.
+pub const DMABUF_AFFINE_OVERALLOC_BYTES: usize = REMOTE_ARENA_DMABUF_ALIGN * 2;
+
 /// Raw device allocation size required so ANY sub-page raw base (e.g. 256 B `cudaMalloc`)
 /// contains a host-page-aligned interior of `align_up(logical_bytes, page_bytes)` (RFC B2).
 pub fn dmabuf_overalloc_bytes(
@@ -1375,6 +1386,169 @@ pub fn plan_spark_kv_arena(
         granted_cluster_bytes,
         per_rank_accounting,
         per_rank_remaining_bytes,
+    })
+}
+
+/// Exact Spark `#1519` KV-tier vault reservation plan derived from post-admission per-rank Spark
+/// leftovers (`remote-arena/kv` + `remote-arena/registration`, `other_bytes == 0`, zero slack
+/// stripes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparkKvTierPlan {
+    pub spark_plan: SparkKvPlan,
+    pub per_rank_arena_bytes: u64,
+    pub per_rank_registration_bytes: u64,
+    pub cluster_arena_bytes: u64,
+    pub component_layouts: Vec<KvVaultLayout>,
+    pub complete_native_units: u64,
+    pub complete_vault_tokens: u64,
+}
+
+/// Plans an exact, zero-slack `#1519` Spark KV-tier vault reservation from per-rank Spark
+/// leftover bytes (after experts, owners, runtime, vision, headroom, and `#1518` export-ring
+/// reserve):
+/// 1. Bounds Spark RAM by `target_vault_units` (when `Some(u)` with `u > 0`) or all available
+///    uniform 2 MiB THP leftover across every rank.
+/// 2. Binary-searches the largest positive complete-unit count `units >= 1` whose component
+///    [`KvVaultLayout`] THP reservations fit inside the uniform per-rank arena grant (after
+///    subtracting exact `remote-arena/registration` overhead).
+/// 3. Re-runs [`plan_spark_kv_arena`] at the exact summed vault reservation bytes so every
+///    reserved 2 MiB stripe on every Spark rank is owned by a vault (`other_bytes == 0`).
+///
+/// Fails closed if `per_rank_leftover_bytes` is empty, `components` is empty, `native_unit_rows`
+/// is 0, or `< 1` complete native unit fits across all component vaults.
+pub fn plan_spark_kv_tier_vaults(
+    per_rank_leftover_bytes: &[u64],
+    target_vault_units: Option<u64>,
+    base_page_bytes: u64,
+    native_unit_rows: u16,
+    components: &[(u32, KvBankPage)],
+) -> Result<SparkKvTierPlan, RemoteArenaContractError> {
+    let ranks = per_rank_leftover_bytes.len();
+    if ranks == 0 {
+        return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
+    }
+    if native_unit_rows == 0 || components.is_empty() {
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: "Spark KV-tier vault planning requires positive native_unit_rows and >= 1 component".into(),
+        });
+    }
+    let mut unit_bytes = 0u64;
+    for &(group_banks, page) in components {
+        if group_banks == 0 || page.page_bytes == 0 || page.records_per_page == 0 || page.record_bytes == 0 {
+            return Err(RemoteArenaContractError::InvalidColumnLayout {
+                detail: "Spark KV-tier component must have positive group_banks and page geometry".into(),
+            });
+        }
+        let comp_bytes = page
+            .page_bytes
+            .checked_mul(u64::from(group_banks))
+            .ok_or(RemoteArenaContractError::Overflow)?;
+        unit_bytes = unit_bytes
+            .checked_add(comp_bytes)
+            .ok_or(RemoteArenaContractError::Overflow)?;
+    }
+
+    // First find the maximum uniform per-rank arena grant that fits inside all Spark ranks'
+    // leftovers (after exact 2 MiB THP registration overhead).
+    let max_plan = plan_spark_kv_arena(per_rank_leftover_bytes, u64::MAX, base_page_bytes)?;
+    let Some(max_grant) = max_plan.per_rank_grant else {
+        let min_leftover = *per_rank_leftover_bytes.iter().min().unwrap_or(&0);
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: format!(
+                "Spark per-rank leftover ({min_leftover} B across {ranks} rank(s)) cannot fit even one 2 MiB remote-arena/kv stripe"
+            ),
+        });
+    };
+    let max_per_rank = max_grant.bytes as u64;
+    let max_cluster = max_per_rank
+        .checked_mul(ranks as u64)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    let mut hi_bound = max_cluster / unit_bytes;
+    if let Some(target) = target_vault_units.filter(|&t| t > 0) {
+        hi_bound = hi_bound.min(target);
+    }
+
+    let fits_units = |units: u64| -> Result<Option<(Vec<KvVaultLayout>, u64)>, RemoteArenaContractError> {
+        if units == 0 {
+            return Ok(None);
+        }
+        let mut layouts = Vec::with_capacity(components.len());
+        let mut per_rank_sum = 0u64;
+        for &(group_banks, page) in components {
+            let Ok(layout) = KvVaultLayout::new(units, group_banks, page, ranks) else {
+                return Ok(None);
+            };
+            let Some(next) = per_rank_sum.checked_add(layout.per_rank_reservation_bytes()) else {
+                return Ok(None);
+            };
+            if next > max_per_rank {
+                return Ok(None);
+            }
+            per_rank_sum = next;
+            layouts.push(layout);
+        }
+        Ok(Some((layouts, per_rank_sum)))
+    };
+
+    let mut best: Option<(u64, Vec<KvVaultLayout>, u64)> = None;
+    if hi_bound >= 1 {
+        let mut lo = 1u64;
+        let mut hi = hi_bound;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if let Some((layouts, per_rank)) = fits_units(mid)? {
+                best = Some((mid, layouts, per_rank));
+                match mid.checked_add(1) {
+                    Some(next) => lo = next,
+                    None => break,
+                }
+            } else {
+                if mid == 1 {
+                    break;
+                }
+                hi = mid - 1;
+            }
+        }
+    }
+
+    let Some((complete_native_units, component_layouts, exact_per_rank)) = best else {
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: format!(
+                "Spark remote-arena/kv max grant ({max_per_rank} B/rank across {ranks} rank(s)) cannot fit even 1 complete {native_unit_rows}-token KV vault unit ({} components, {unit_bytes} B/unit)",
+                components.len()
+            ),
+        });
+    };
+
+    let exact_cluster = exact_per_rank
+        .checked_mul(ranks as u64)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    let spark_plan = plan_spark_kv_arena(per_rank_leftover_bytes, exact_cluster, base_page_bytes)?;
+    let Some(exact_grant) = spark_plan.per_rank_grant else {
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: "exact Spark KV-tier vault reservation unexpectedly yielded zero grant".into(),
+        });
+    };
+    if exact_grant.bytes as u64 != exact_per_rank {
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: format!(
+                "exact Spark KV-tier vault reservation mismatch: granted {} B/rank != required {exact_per_rank} B/rank",
+                exact_grant.bytes
+            ),
+        });
+    }
+    let complete_vault_tokens = complete_native_units
+        .checked_mul(u64::from(native_unit_rows))
+        .ok_or(RemoteArenaContractError::Overflow)?;
+
+    Ok(SparkKvTierPlan {
+        per_rank_arena_bytes: spark_plan.per_rank_accounting.kv_bytes,
+        per_rank_registration_bytes: spark_plan.per_rank_accounting.registration_bytes,
+        cluster_arena_bytes: spark_plan.granted_cluster_bytes,
+        spark_plan,
+        component_layouts,
+        complete_native_units,
+        complete_vault_tokens,
     })
 }
 
@@ -2099,5 +2273,66 @@ mod tests {
         for invalid in [0usize, 1, 64, 96, 99, 101, 127, 129, 143, 145, 159, 161, 193, 195, 256, 257, 259, 263, 265, 319, 321, 512] {
             assert!(!is_supported_engram_row_bytes(invalid), "width {invalid} must be rejected");
         }
+    }
+
+    #[test]
+    fn spark_kv_tier_vault_plan_zero_slack_and_fail_closed() {
+        // 1. DMABUF_AFFINE_OVERALLOC_BYTES strictly dominates dmabuf_overalloc_bytes for all sizes.
+        assert_eq!(DMABUF_AFFINE_OVERALLOC_BYTES, REMOTE_ARENA_DMABUF_ALIGN * 2);
+        for logical in [1usize, 17, 4095, 4096, 4097, 8191, 8192, 37_376, 1_000_000] {
+            let exact = dmabuf_overalloc_bytes(logical, REMOTE_ARENA_DMABUF_ALIGN).unwrap();
+            assert!(
+                exact <= logical + DMABUF_AFFINE_OVERALLOC_BYTES,
+                "logical={logical}: exact={exact} > affine={}",
+                logical + DMABUF_AFFINE_OVERALLOC_BYTES
+            );
+        }
+
+        // 2. Multi-component 4-rank Spark KV-tier vault plan (Hy4 2-GPU Heads shape):
+        //    zero slack stripes, 2 MiB THP aligned, exact `other_bytes == 0`, respects target cap.
+        let comps = [
+            (78u32, KvBankPage { page_bytes: 37_376, records_per_page: 64, record_bytes: 584, format_version: 1, bms: None }),
+            (21u32, KvBankPage { page_bytes: 8_448, records_per_page: 64, record_bytes: 132, format_version: 1, bms: None }),
+            (78u32, KvBankPage { page_bytes: 37_376, records_per_page: 64, record_bytes: 584, format_version: 1, bms: None }),
+            (21u32, KvBankPage { page_bytes: 8_448, records_per_page: 64, record_bytes: 132, format_version: 1, bms: None }),
+        ];
+        let leftovers = [20u64 << 30, 18u64 << 30, 22u64 << 30, 19u64 << 30];
+        let uncapped = plan_spark_kv_tier_vaults(&leftovers, None, 4096, 64, &comps).unwrap();
+        assert_eq!(uncapped.per_rank_arena_bytes % REMOTE_ARENA_THP_BYTES as u64, 0);
+        assert_eq!(uncapped.cluster_arena_bytes, uncapped.per_rank_arena_bytes * 4);
+        assert_eq!(uncapped.spark_plan.per_rank_accounting.other_bytes(), 0);
+        assert_eq!(uncapped.spark_plan.per_rank_accounting.kv_bytes, uncapped.per_rank_arena_bytes);
+        assert_eq!(
+            uncapped.spark_plan.per_rank_accounting.registration_bytes,
+            uncapped.per_rank_registration_bytes
+        );
+        assert!(uncapped.complete_native_units >= 1);
+        assert_eq!(uncapped.complete_vault_tokens, uncapped.complete_native_units * 64);
+        let cost = uncapped.spark_plan.per_rank_accounting.total_bytes();
+        assert!(cost <= 18u64 << 30);
+        for (i, &rem) in uncapped.spark_plan.per_rank_remaining_bytes.iter().enumerate() {
+            assert_eq!(rem, leftovers[i] - cost);
+        }
+
+        // Capping to 256 native units (16,384 tokens) reserves strictly less Spark RAM!
+        let capped = plan_spark_kv_tier_vaults(&leftovers, Some(256), 4096, 64, &comps).unwrap();
+        assert_eq!(capped.complete_native_units, 256);
+        assert_eq!(capped.complete_vault_tokens, 256 * 64);
+        assert!(capped.per_rank_arena_bytes < uncapped.per_rank_arena_bytes);
+        assert_eq!(capped.spark_plan.per_rank_accounting.other_bytes(), 0);
+
+        // 3. Fail-closed rejections: 0 ranks, empty components, 0 page_rows, insufficient leftover.
+        assert!(plan_spark_kv_tier_vaults(&[], None, 4096, 64, &comps).is_err());
+        assert!(plan_spark_kv_tier_vaults(&leftovers, None, 4096, 64, &[]).is_err());
+        assert!(plan_spark_kv_tier_vaults(&leftovers, None, 4096, 0, &comps).is_err());
+        assert!(plan_spark_kv_tier_vaults(&[1u64 << 20; 4], None, 4096, 64, &comps).is_err());
+        assert!(plan_spark_kv_tier_vaults(
+            &leftovers,
+            None,
+            4096,
+            64,
+            &[(0, comps[0].1)],
+        )
+        .is_err());
     }
 }

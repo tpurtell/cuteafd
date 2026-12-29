@@ -784,5 +784,6 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         graph_reserve,
         host_prefix,
         resident_weight_limit: request.resident_weight_limit,
+        dmabuf_kv: false,
     })
 }

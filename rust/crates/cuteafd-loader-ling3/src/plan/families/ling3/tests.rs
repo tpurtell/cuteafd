@@ -424,6 +424,25 @@ fn eager_ready_accounts_for_streams_and_shared_small_requests_without_prefix() {
 }
 
 #[test]
+fn blas_occupancy_follows_the_shared_target_and_nextn_head() {
+    for head in [p::serving::BlasHead::TensorLt, p::serving::BlasHead::Gemm] {
+        for depth in [0, 3] {
+            let mut s = settings(&cfg(), 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
+            s.target_head = head;
+            s.mtp_depth = depth;
+            let plan = solve(2, 2, &s, 110 * GIB).unwrap();
+            for rank in [0, 1] {
+                let ready = plan.facts.allocations.iter().filter(|a| a.location == p::Location::coordinator(rank)
+                    && a.lifetime.contains(p::Phase::Ready, plan.facts.phase_order) && p::serving::is_blas_occupancy(a));
+                assert_eq!(ready.clone().filter(|a| a.group.starts_with(p::serving::CUBLAS_HANDLE_OWNER)).count(),
+                    usize::from(rank == 1 && head.gemm()));
+                assert_eq!(ready.map(|a| a.bytes).sum::<u64>(), u64::from(rank == 1) * ((2 + 64 * u64::from(head.gemm())) << 20));
+            }
+        }
+    }
+}
+
+#[test]
 fn graphs_off_ready_charges_one_shared_table_tail_per_rank() {
     let mut settings = settings(&cfg(), 16, 20, 64, cuteafd_core::MlaKvLayout::Fp8);
     settings.graphs = false;
@@ -1633,6 +1652,11 @@ fn installed_ling3_vision_charges_only_the_selected_rank_and_refuses_one_byte_sh
         let plan = recipe::solve(cfg, &chosen, &request, budgets(2, 6, 110 * GIB)).unwrap();
         let scratch = plan.facts.allocations.iter().find(|a| a.id == "ling3.vision.scratch").unwrap();
         assert_eq!(scratch.location, expected);
+        let handles = plan.facts.allocations.iter().filter(|a| a.group.starts_with(p::serving::CUBLAS_HANDLE_OWNER)
+            && a.lifetime.contains(p::Phase::Ready, plan.facts.phase_order)).map(|a| a.location)
+            .chain(plan.facts.allowances.iter().filter(|a| a.source.starts_with(p::serving::CUBLAS_HANDLE_OWNER)
+                && a.lifetime.contains(p::Phase::Ready, plan.facts.phase_order)).map(|a| a.location));
+        assert_eq!(handles.collect::<Vec<_>>(), [expected]);
     }
 }
 

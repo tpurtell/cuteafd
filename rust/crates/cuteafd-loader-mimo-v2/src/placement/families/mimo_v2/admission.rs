@@ -210,6 +210,8 @@ pub struct ProductionInput<'a> {
     pub mtp_stages: usize,
     pub blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead,
     pub draft_head: bool,
+    /// Coordinator ranks with a local media worker (one thread for both image and audio).
+    pub media_ranks: Vec<u8>,
     pub context: u64,
     pub pool: cuteafd_loader_placement::placement::PoolPolicy,
     pub prefill: PrefillShape,
@@ -303,6 +305,8 @@ pub struct MimoRecipe<'a> {
     pub mtp_stages: usize,
     pub blas_head: cuteafd_loader_placement::placement::planner::serving::BlasHead,
     pub draft_head: bool,
+    /// Coordinator ranks with a local media worker (one thread for both image and audio).
+    pub media_ranks: Vec<u8>,
     pub spark_reply_formats: cuteafd_core::spark_reply::SparkReplyFormats,
     pub resident_weights: Vec<ResidentWeights>,
 }
@@ -443,7 +447,7 @@ impl<'a> ProductionInput<'a> {
                 resident_weights: self.resident_weights, post_kv_additional: self.post_kv_additional,
                 draft_packing: self.draft_packing, host: self.host, kv: self.kv, mtp_stages: self.mtp_stages,
                 spark_reply_formats: self.spark_reply_formats,
-                blas_head: self.blas_head, draft_head: self.draft_head,
+                blas_head: self.blas_head, draft_head: self.draft_head, media_ranks: self.media_ranks,
             },
             budgets: budgets.into_iter().map(|mut budget| {
                 if budget.locations.contains(&Location::HOST) { budget.headroom = self.host.headroom; }
@@ -732,8 +736,26 @@ impl Recipe for MimoRecipe<'_> {
                 });
             }
         }
-        contract.components.extend(cuteafd_loader_placement::placement::planner::serving::blas_components(
-            "sm_120", &blas, maximum, contract.phase_order)?);
+        use cuteafd_loader_placement::placement::planner::{ComponentKind, Activation, serving};
+        // ReadyVision loads before the live free-memory sample. Its GEMM pool
+        // and the shared device initialization are already in that sample.
+        // A forecast includes the tower arenas but neither library owner.
+        let sampled = |location| self.context_owners.iter().any(|c| matches!(&c.kind,
+            ComponentKind::Allowance(a) if a.location == location));
+        for &rank in &self.media_ranks {
+            let location = Location::coordinator(rank);
+            if !sampled(location) {
+                blas.push(serving::BlasOwners {
+                    name: "MiMo image and audio".into(), process: "coordinator".into(),
+                    thread: "mimo/blas/media".into(), location, gemm: true, lt: false,
+                    lifetime: Lifetime::RESIDENT, activation: Activation::always(),
+                });
+            }
+        }
+        let library = serving::blas_components("sm_120", &blas, maximum, contract.phase_order)?;
+        contract.components.extend(library.into_iter().filter(|c| !matches!(&c.kind,
+            ComponentKind::PhysicalAllowance(a) if a.source.starts_with(serving::BLAS_INITIALIZATION_OWNER)
+                && sampled(a.location) && self.media_ranks.iter().any(|&r| a.location == Location::coordinator(r)))));
         // Retained driver stream slabs are a named owner, not a cudaMalloc
         // request, so they receive no allocation-tail charge. Pinned host
         // backings' driver page tables are added by the shared solve

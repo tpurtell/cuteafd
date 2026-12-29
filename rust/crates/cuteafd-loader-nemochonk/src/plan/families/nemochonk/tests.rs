@@ -1628,6 +1628,7 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
+        partial_expert_cache: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2082,6 +2083,7 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
+        partial_expert_cache: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2314,6 +2316,7 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
+        partial_expert_cache: None,
     };
     let make_budgets = |spark0_bytes: u64, spark1_bytes: u64| {
         vec![
@@ -2500,6 +2503,7 @@ fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces: None,
+        partial_expert_cache: None,
     };
     let make_budgets = |s0: u64, s1: u64, s2: u64| {
         vec![
@@ -5302,6 +5306,7 @@ mod fitq2_native_tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces,
+            partial_expert_cache: None,
         };
         let mut budgets = Vec::new();
         for g in 0..rtx_gpus {
@@ -9933,5 +9938,665 @@ fn nemochonk_automatic_pool_with_sampled_card_memory_does_not_double_count() {
         assert!(dev.used_bytes() <= dev.capacity_bytes,
             "nemochonk {}: used {} > cap {}", dev.name(), dev.used_bytes(), dev.capacity_bytes);
         assert!(dev.items.iter().all(|i| i.group != "pre-weight card occupancy"));
+    }
+}
+
+/// `#1574` NemoChonk FITQ 2.0 `EXPERT_SWAP_BOUNDARY=off|static|on` end-to-end admission & plan matrix:
+/// - Default `off` identity (zero behavior change, zero `expert_swap_boundary` `[UNQUALIFIED_WORK]`).
+/// - Ungated `ClampedRelu2` 2-projection (`w1` + `w2`, NO `gate`) exact startup fill sizing on BOTH
+///   NemoChonk-Nano (`latent=768, inter=4096`) and NemoChonk-Flash (`latent=1536, inter=7168`),
+///   proving it does NOT charge gated 3-projection bytes!
+/// - `static` (with MTP) and `on` (with `--mtp 0`) admission on Nano and Flash (`other_bytes == 0`,
+///   unified arena sizing, `[UNQUALIFIED_WORK]` emitted with `#1575`, `P == 0` decode-row workspace).
+/// - Pass-2 capacity-shrink fallback (`budget_bytes` tight enough to trigger Pass-2 shrink) returns
+///   `Ok` falling back cleanly to `pass1` (never blocking startup with a Pass-2 capacity `Err`).
+/// - Fail-closed rejection of every unsupported cell: plain MXFP4 (non-FITQ2), paired-ABI FITQ 2.0,
+///   TP2 (`rtx=2`), 0 Sparks, `on` + active MTP, `on` + `N64Major`, and `RTX_EXPERT_LAYERS` pinning
+///   all routed layers.
+#[test]
+fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_closed_matrix() {
+    use crate::families::nemochonk::{
+        fitq2::{self, Fitq2Catalog, Fitq2ProgramBankRequest},
+        workspace,
+    };
+    use crate::placement::families::nemochonk as recipe;
+    use crate::plan::families::nemochonk::header_inventory_for;
+    use cuteafd_core::expert_cache::{ExpertSwapBoundary, PlanarProjectionKind};
+    use cuteafd_loader_placement::{
+        formats::fitq2::ExpertTileOrder,
+        placement::{expert_cache::OnlinePullPlanSizing, planner as p, OnboardSetting},
+        plan::{
+            checkpoint::{CheckpointView, CoreView},
+            fitq_decode, fitq_prefill,
+        },
+    };
+    use cuteafd_loader_plan::plan::{MediaMode, PlanInput};
+    use sha2::{Digest, Sha256};
+
+    let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let assert_zero_other = |label: &str, report: &cuteafd_loader_plan::plan::PlanReport| {
+        let mem = report
+            .memory_layout
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: missing memory_layout"));
+        for dev in &mem.devices {
+            assert!(
+                dev.items
+                    .iter()
+                    .all(|i| !i.group.is_empty() && !i.group.eq_ignore_ascii_case("other")),
+                "{label}: device {} has unnamed/other item: {:?}",
+                dev.name(),
+                dev.items
+            );
+        }
+    };
+
+    // Build BOTH Nano (latent=768, inter=4096) and Flash (latent=1536, inter=7168) slot-ABI
+    // (`SlotClass::L`: fq1p25/fq1p75/fq2) FITQ 2.0 snapshots and synthetic banks.
+    for (label, params, sparks) in [
+        ("Nano-FITQ2-Slots", nano_params_json(), 2usize),
+        ("Flash-FITQ2-Slots", flash_params_json(), 2usize),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &params,
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+                include_mtp: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 1).unwrap();
+        // `cat.routed` is unconditionally `SlotPrograms` (slot-ABI).
+        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+
+        let bank_dir = tempfile::tempdir().unwrap();
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![sparks],
+                include_mtp: true,
+                routed_layout: Some("option_c_input_major"),
+                ..Default::default()
+            },
+        );
+
+        // 1. Ungated ClampedRelu2 2-projection exact startup fill & online pull sizing:
+        //    every remote layer spec must have `gated == false`, exactly 2 projections (`Up` + `Down`,
+        //    NO `Gate`), exact ungated rotation bytes (2*h*2 + 2*i*2 per expert, NOT 3*h*2 + 3*i*2),
+        //    and strictly smaller per-expert pull bytes than gated 3-projection!
+        let specs = fitq2::startup_fill_specs(&cfg, &view, &std::collections::BTreeSet::new(), 1, 0)
+            .unwrap();
+        assert_eq!(specs.len(), cfg.moe_blocks().len(), "{label}");
+        let h = cfg.moe.expert_latent_dim;
+        let i = cfg.moe.expert_hidden_dim;
+        let e = cfg.moe.num_experts;
+        for spec in &specs {
+            assert!(!spec.gated, "{label} layer {} must be ungated", spec.layer_id);
+            assert_eq!(
+                spec.rotation_bytes,
+                (e * (2 * h * 2 + 2 * i * 2)) as u64,
+                "{label} layer {} rotation bytes must match 2-proj ungated (up_suh + down_svh + 2*I), not gated 3-proj",
+                spec.layer_id
+            );
+            let e0 = &spec.experts[0];
+            assert_eq!(
+                e0.projections.len(),
+                2,
+                "{label} layer {} expert 0 must have exactly 2 projections (no gate)",
+                spec.layer_id
+            );
+            assert!(
+                e0.projections.iter().all(|p| p.projection != PlanarProjectionKind::Gate),
+                "{label} layer {} must never emit Gate projection",
+                spec.layer_id
+            );
+            // Expert 0 uses fq1p25 (tile_bytes = 40):
+            let tile_1 = (h / 16) * (i / 16) * 40;
+            let expected_ungated_slots = (2 * tile_1 + (i * 4 + h * 4)) as u64;
+            let gated_3proj_slots = (3 * tile_1 + (2 * i * 4 + h * 4)) as u64;
+            let actual_e0_slots: u64 = e0.projections.iter().map(|p| p.slot_bytes).sum();
+            assert_eq!(
+                actual_e0_slots, expected_ungated_slots,
+                "{label} layer {} expert 0 slot bytes must match exact 2-proj ungated formula",
+                spec.layer_id
+            );
+            assert!(
+                actual_e0_slots * 3 < gated_3proj_slots * 2 + 65_536,
+                "{label}: ungated {actual_e0_slots} B must NOT charge gated 3-proj {gated_3proj_slots} B",
+            );
+        }
+        let online_ungated =
+            OnlinePullPlanSizing::compute(&view, h, i, e, false, sparks, specs.len()).unwrap();
+        let online_gated =
+            OnlinePullPlanSizing::compute(&view, h, i, e, true, sparks, specs.len()).unwrap();
+        assert!(
+            online_ungated.max_expert_pull_bytes < online_gated.max_expert_pull_bytes,
+            "{label}: ungated pull bytes {} must be < gated {}",
+            online_ungated.max_expert_pull_bytes,
+            online_gated.max_expert_pull_bytes
+        );
+        assert!(
+            online_ungated.pull_area_raw_bytes <= online_gated.pull_area_raw_bytes,
+            "{label}: ungated pull area {} must not exceed gated {}",
+            online_ungated.pull_area_raw_bytes,
+            online_gated.pull_area_raw_bytes
+        );
+
+        let make_opts = |boundary: ExpertSwapBoundary,
+                         rtx: usize,
+                         sp: usize,
+                         mtp: usize,
+                         onboard: OnboardSetting,
+                         pool: Option<u64>,
+                         manifest_path: &std::path::Path| {
+            let mut opts = plan_options(rtx, sp, 16, 64);
+            opts.vision = MediaMode::Off;
+            let layout = opts.layout.as_mut().unwrap();
+            layout.spark_rank_bytes = vec![115u64 << 30; sp];
+            layout.native_mtp_layers = mtp;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.pool_tokens = pool;
+            layout.onboard = Some(onboard);
+            layout.expert_swap_boundary = boundary;
+            layout.workspace_manifest = Some(manifest_path.to_path_buf());
+            opts
+        };
+
+        // 2. Default `off` identity: fits, executable, other_bytes == 0, ZERO expert_swap_boundary warnings!
+        let off_report = input
+            .plan(&make_opts(
+                ExpertSwapBoundary::Off,
+                1,
+                sparks,
+                3,
+                OnboardSetting::Layers(0),
+                Some(262_144),
+                &manifest,
+            ))
+            .unwrap();
+        assert!(
+            off_report.fits && off_report.placement_supported && off_report.executable(),
+            "{label} off: hints={:?}",
+            off_report.hints
+        );
+        assert_zero_other(&format!("{label} off"), &off_report);
+        assert!(
+            !off_report
+                .unqualified_work_warnings
+                .iter()
+                .any(|w| w.area == "expert_swap_boundary"),
+            "{label} off must emit zero expert_swap_boundary [UNQUALIFIED_WORK] warnings"
+        );
+        assert!(
+            !off_report
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .notes
+                .iter()
+                .any(|n| n.contains("EXPERT_SWAP_BOUNDARY")),
+            "{label} off must emit zero EXPERT_SWAP_BOUNDARY notes"
+        );
+
+        // 3. `static` admission (with MTP active & onboard=Layers(0), pool=262_144 so P=0 partial cache runs!):
+        //    succeeds (no fallback!), other_bytes == 0, emits [UNQUALIFIED_WORK] citing #1575, and populates partial cache!
+        let static_report = input
+            .plan(&make_opts(
+                ExpertSwapBoundary::Static,
+                1,
+                sparks,
+                3,
+                OnboardSetting::Layers(0),
+                Some(262_144),
+                &manifest,
+            ))
+            .unwrap();
+        assert!(
+            static_report.fits && static_report.placement_supported && static_report.executable(),
+            "{label} static: hints={:?}",
+            static_report.hints
+        );
+        assert_zero_other(&format!("{label} static"), &static_report);
+        let static_notes = &static_report.memory_layout.as_ref().unwrap().notes;
+        assert!(
+            static_notes
+                .iter()
+                .any(|n| n.contains("EXPERT_SWAP_BOUNDARY=static:") && !n.contains("fell back")),
+            "{label} static must admit partial cache (not fall back): {:?}",
+            static_notes
+        );
+        let static_warn = static_report
+            .unqualified_work_warnings
+            .iter()
+            .find(|w| w.area == "expert_swap_boundary")
+            .unwrap_or_else(|| panic!("{label} static missing [UNQUALIFIED_WORK] warning"));
+        assert_eq!(static_warn.family, "nemochonk");
+        assert!(
+            static_warn.detail.contains("#1575"),
+            "{label} static warning must cite #1575: {}",
+            static_warn.detail
+        );
+        // Verify P == 0 partial cache carries split-work owners on rtx0 (and NO online Spark export owners).
+        let static_rtx0 = static_report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .devices
+            .iter()
+            .find(|d| d.name() == "rtx0")
+            .expect("rtx0");
+        assert!(
+            static_rtx0
+                .items
+                .iter()
+                .any(|i| i.group == cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+            "{label} static rtx0 missing split work owner: {:?}",
+            static_rtx0.items
+        );
+        for rank in 0..sparks {
+            let sp_dev = static_report
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .devices
+                .iter()
+                .find(|d| d.name() == format!("spark{rank}"))
+                .expect("spark dev");
+            assert!(
+                !sp_dev.items.iter().any(|i| i.group
+                    == cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT),
+                "{label} static must NOT charge online Spark export arena"
+            );
+        }
+
+        // 4. `on` admission (with `--mtp 0`, P=0, pool=262_144): succeeds (no fallback!), other_bytes == 0,
+        //    charges online Spark export + registration owners AND emits [UNQUALIFIED_WORK] citing #1575!
+        let on_report = input
+            .plan(&make_opts(
+                ExpertSwapBoundary::On,
+                1,
+                sparks,
+                0,
+                OnboardSetting::Layers(0),
+                Some(262_144),
+                &manifest,
+            ))
+            .unwrap();
+        assert!(
+            on_report.fits && on_report.placement_supported && on_report.executable(),
+            "{label} on: hints={:?}",
+            on_report.hints
+        );
+        assert_zero_other(&format!("{label} on"), &on_report);
+        let on_notes = &on_report.memory_layout.as_ref().unwrap().notes;
+        assert!(
+            on_notes
+                .iter()
+                .any(|n| n.contains("EXPERT_SWAP_BOUNDARY=on:") && !n.contains("fell back")),
+            "{label} on must admit partial+online cache (not fall back): {:?}",
+            on_notes
+        );
+        let on_warn = on_report
+            .unqualified_work_warnings
+            .iter()
+            .find(|w| w.area == "expert_swap_boundary")
+            .unwrap_or_else(|| panic!("{label} on missing [UNQUALIFIED_WORK] warning"));
+        assert_eq!(on_warn.family, "nemochonk");
+        assert!(
+            on_warn.detail.contains("#1575"),
+            "{label} on warning must cite #1575: {}",
+            on_warn.detail
+        );
+        for rank in 0..sparks {
+            let sp_dev = on_report
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .devices
+                .iter()
+                .find(|d| d.name() == format!("spark{rank}"))
+                .expect("spark dev");
+            assert!(
+                sp_dev.items.iter().any(|i| i.group
+                    == cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT),
+                "{label} on spark{rank} missing online export arena owner"
+            );
+        }
+
+        // 4b. Flash with `OnboardSetting::Auto` and auto pool (`pool = None`) admits genuine
+        //     partial cache (`P_min` + partial remote layers, `other_bytes == 0`) with zero fallback!
+        if label.starts_with("Flash") {
+            let auto_static = input
+                .plan(&make_opts(
+                    ExpertSwapBoundary::Static,
+                    1,
+                    sparks,
+                    3,
+                    OnboardSetting::Auto,
+                    None,
+                    &manifest,
+                ))
+                .unwrap();
+            assert!(
+                auto_static.fits && auto_static.placement_supported && auto_static.executable(),
+                "{label} Auto static: hints={:?}",
+                auto_static.hints
+            );
+            assert_zero_other(&format!("{label} Auto static"), &auto_static);
+            let auto_notes = &auto_static.memory_layout.as_ref().unwrap().notes;
+            assert!(
+                auto_notes
+                    .iter()
+                    .any(|n| n.contains("EXPERT_SWAP_BOUNDARY=static:") && !n.contains("fell back")),
+                "{label} Auto static must admit partial cache: {:?}",
+                auto_notes
+            );
+        }
+
+        // 5. `verify_fitq2_program_bank_with_partial`: when P == 0 && S > 0 (`rtx_partial_rows = Some(64)`),
+        //    verifies `rtx-tp1` up to decode_rows (64) even when `onboard_layers == 0`!
+        let bank_req = Fitq2ProgramBankRequest {
+            manifest_path: &manifest,
+            rtx_gpus: 1,
+            sparks,
+            onboard_layers: 0,
+            mtp: false,
+            decode_rows: 64,
+            prefill_rows: 2752,
+            prefill_waves: 3,
+            fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: fitq_decode::Decode::EXACT,
+        };
+        let bank_report =
+            fitq2::verify_fitq2_program_bank_with_partial(&cfg, &cat, &bank_req, Some(64)).unwrap();
+        assert!(
+            bank_report.rtx_routed_manifests_verified > 0,
+            "{label}: P==0 partial bank check must verify rtx-tp1 decode exports"
+        );
+        assert_eq!(bank_report.rtx_tile_order, Some(ExpertTileOrder::InputMajor));
+
+        // 6. Fail-closed refusals on unsupported cells:
+        // 6a. TP2 (rtx=2) refuses both `static` and `on`.
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let r = input
+                .plan(&make_opts(boundary, 2, sparks, 0, OnboardSetting::Auto, None, &manifest))
+                .unwrap();
+            assert!(!r.placement_supported, "{label} TP2 must refuse {boundary}");
+        }
+        // 6b. 0 Sparks refuses both `static` and `on`.
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let r = input
+                .plan(&make_opts(boundary, 1, 0, 0, OnboardSetting::Auto, None, &manifest))
+                .unwrap();
+            assert!(!r.placement_supported, "{label} 0 Sparks must refuse {boundary}");
+        }
+        // 6c. `on` + active MTP (`native_mtp_layers = 3`) refuses fail-closed!
+        let on_mtp = input
+            .plan(&make_opts(
+                ExpertSwapBoundary::On,
+                1,
+                sparks,
+                3,
+                OnboardSetting::Layers(0),
+                Some(262_144),
+                &manifest,
+            ))
+            .unwrap();
+        assert!(
+            !on_mtp.placement_supported,
+            "{label}: EXPERT_SWAP_BOUNDARY=on + MTP must fail closed"
+        );
+        // 6d. `RTX_EXPERT_LAYERS=all` / `Layers(moe_blocks)` refuses both `static` and `on`.
+        for setting in [
+            OnboardSetting::All,
+            OnboardSetting::Layers(cfg.moe_blocks().len()),
+        ] {
+            let r = input
+                .plan(&make_opts(
+                    ExpertSwapBoundary::Static,
+                    1,
+                    sparks,
+                    0,
+                    setting,
+                    Some(262_144),
+                    &manifest,
+                ))
+                .unwrap();
+            assert!(
+                !r.placement_supported,
+                "{label}: {setting:?} pinning all layers must refuse static"
+            );
+        }
+        // 6e. `on` + `N64Major` bank fails closed in `fitq2_executable_plan`!
+        let n64_bank_dir = tempfile::tempdir().unwrap();
+        let n64_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            n64_bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![1],
+                spark_worlds: vec![sparks],
+                include_mtp: false,
+                routed_layout: Some("option_c_n64_major"),
+                ..Default::default()
+            },
+        );
+        let n64_on = input
+            .plan(&make_opts(
+                ExpertSwapBoundary::On,
+                1,
+                sparks,
+                0,
+                OnboardSetting::Layers(0),
+                Some(262_144),
+                &n64_manifest,
+            ))
+            .unwrap();
+        assert!(
+            !n64_on.executable(),
+            "{label}: EXPERT_SWAP_BOUNDARY=on + N64Major must refuse execution: {:?}",
+            n64_on.hints
+        );
+        assert!(
+            n64_on
+                .hints
+                .iter()
+                .any(|h| h.what.contains("InputMajor") || h.what.contains("N64Major")),
+            "{label}: expected InputMajor refusal hint, got {:?}",
+            n64_on.hints
+        );
+
+        // 7. Pass-2 tiny budget fallback: shrinking budget to 1 KiB (smaller than 1 ungated expert)
+        //    must cleanly fall back to pass1 `Ok` with `partial_cache_fallback = Some(CardVramShortfall)`
+        //    and NEVER return `Err`!
+        let inv = header_inventory_for(&cfg, &input, cat.core_mode, false, 1, sparks).unwrap();
+        let settings = recipe::Settings {
+            context: p::Context::resolve(262_144, Some(262_144)),
+            pool: Some(262_144),
+            target: None,
+            slots: 16,
+            marks: 2,
+            decode_rows: 64,
+            device_sampling: true,
+            prefill: p::PrefillShape { rows: 2752, waves: 3 },
+            kv: NemoChonkKvFormats::DEFAULT,
+            onboard: p::Pin::Exact(0),
+            mtp: false,
+            vision: MediaMode::Off,
+            vision_replicas: 1,
+            vision_peer_ranks: None,
+            media_cache_bytes: 0,
+            graphs: false,
+            host_prefix: None,
+            replies: Default::default(),
+            weight_limit: None,
+            peer_diagnostics: false,
+            rtx_expert_workspace: None,
+            mtp_expert_workspace: None,
+            fitq_prefill: fitq_prefill::Request::Auto,
+            fitq_decode: fitq_decode::Decode::EXACT,
+            trellis_scratch: None,
+            head_trellis_scratch: None,
+            mtp_trellis_scratch: None,
+            spark_exl3_workspaces: None,
+            partial_expert_cache: None,
+        };
+        let budgets = vec![
+            recipe::planned_budget(0, PRO_TOTAL_BYTES),
+            recipe::spark_budget(0, 115u64 << 30),
+            recipe::spark_budget(1, 115u64 << 30),
+            p::Budget {
+                id: "host".into(),
+                locations: vec![p::Location::HOST, p::Location::PINNED],
+                physical_bytes: 256u64 << 30,
+                logical_bytes: 256u64 << 30,
+                headroom: 26u64 << 30,
+                baseline: p::Baseline::Sampled {
+                    free: 200u64 << 30,
+                    phase: p::Phase::Load,
+                    source: "test".into(),
+                },
+            },
+        ];
+        // 7a. Partial-only (`onboard_layers == 0`) admission for `static` and `on` must report
+        //     non-zero GPU 0 expert peak bytes matching the partial arena layout while keeping
+        //     `expert_ranges[0].layers == 0` (Review #5415 [IMPORTANT] 4), whereas `off` reports 0.
+        let rtx_ws_parts = |rows: usize| {
+            workspace::rtx_exl3_workspace_parts_for_backend(
+                &cfg,
+                cfg.moe.expert_hidden_dim as u64,
+                rows as u64,
+                &inv.routed_backend,
+                cuteafd_loader_placement::plan::fitq_decode::Policy::Exact.into(),
+            )
+        };
+        let off_zero = recipe::admit_with_boundary(
+            &cfg,
+            &cat,
+            &view,
+            &inv,
+            settings.clone(),
+            budgets.clone(),
+            ExpertTileOrder::InputMajor,
+            &recipe::ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::Off,
+                budget_bytes: None,
+                ranking: None,
+            },
+            rtx_ws_parts,
+        )
+        .unwrap();
+        assert_eq!(off_zero.placement.onboard_layers, 0, "{label} off");
+        assert_eq!(
+            (
+                off_zero.placement.expert_ranges[0].first,
+                off_zero.placement.expert_ranges[0].layers,
+                off_zero.placement.expert_ranges[0].peak_bytes,
+            ),
+            (0, 0, 0),
+            "{label}: off with onboard_layers=0 must report zero peak_bytes"
+        );
+        for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let partial_only = recipe::admit_with_boundary(
+                &cfg,
+                &cat,
+                &view,
+                &inv,
+                settings.clone(),
+                budgets.clone(),
+                ExpertTileOrder::InputMajor,
+                &recipe::ExpertSwapOptions {
+                    boundary,
+                    budget_bytes: None,
+                    ranking: None,
+                },
+                rtx_ws_parts,
+            )
+            .unwrap();
+            let cache = partial_only
+                .partial_expert_cache
+                .as_ref()
+                .unwrap_or_else(|| panic!("{label} {boundary}: expected partial-only cache"));
+            assert_eq!(
+                partial_only.placement.onboard_layers, 0,
+                "{label} {boundary}: expected partial-only onboard_layers == 0"
+            );
+            let range0 = partial_only.placement.expert_ranges[0];
+            assert_eq!(
+                (range0.first, range0.layers),
+                (0, 0),
+                "{label} {boundary}: partial-only placement must keep expert_ranges[0] first=0, layers=0"
+            );
+            assert!(
+                range0.peak_bytes > 0 && range0.peak_bytes == cache.arena_layout.bytes() as u64,
+                "{label} {boundary}: partial-only peak_bytes {} must equal nonempty partial arena {} B",
+                range0.peak_bytes,
+                cache.arena_layout.bytes()
+            );
+        }
+
+        // 7b. Pass-2 tiny budget fallback: shrinking budget to 1 KiB (smaller than 1 ungated expert)
+        //     must cleanly fall back to pass1 `Ok` with `partial_cache_fallback = Some(CardVramShortfall)`
+        //     and NEVER return `Err`!
+        let tiny_swap = recipe::ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::Static,
+            budget_bytes: Some(1024),
+            ranking: None,
+        };
+        let fb = recipe::admit_with_boundary(
+            &cfg,
+            &cat,
+            &view,
+            &inv,
+            settings,
+            budgets,
+            ExpertTileOrder::InputMajor,
+            &tiny_swap,
+            rtx_ws_parts,
+        )
+        .unwrap();
+        assert!(fb.partial_expert_cache.is_none());
+        assert_eq!(fb.placement.expert_ranges[0].peak_bytes, 0);
+        assert!(matches!(
+            fb.partial_cache_fallback,
+            Some(recipe::PartialCacheFallback::CardVramShortfall { .. })
+        ));
+    }
+
+    // 9. Plain MXFP4 (non-FITQ2) NemoChonk checkpoint refuses `static` and `on` fail-closed!
+    let mxfp4_dir = tempfile::tempdir().unwrap();
+    write_consolidated_snapshot(mxfp4_dir.path(), &flash_params_json());
+    let mxfp4_input = PlanInput::open_with_families(mxfp4_dir.path(), crate::FAMILIES).unwrap();
+    for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let mut opts = plan_options(1, 2, 16, 64);
+        opts.vision = MediaMode::Off;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.spark_rank_bytes = vec![115u64 << 30; 2];
+        layout.native_mtp_layers = 0;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.expert_swap_boundary = boundary;
+        let r = mxfp4_input.plan(&opts).unwrap();
+        assert!(
+            !r.placement_supported,
+            "MXFP4 non-FITQ2 NemoChonk must refuse {boundary}"
+        );
+        assert!(
+            r.hints
+                .iter()
+                .any(|h| h.what.contains("EXPERT_SWAP_BOUNDARY")
+                    && h.what.contains("requires a native FITQ 2.0 checkpoint")),
+            "MXFP4 refusal must explicitly reject the non-FITQ 2.0 checkpoint format, got {:?}",
+            r.hints
+        );
     }
 }

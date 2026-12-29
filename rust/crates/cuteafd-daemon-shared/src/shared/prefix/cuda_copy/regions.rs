@@ -42,6 +42,33 @@ impl Regions {
             .with_context(|| format!("device range {:#x}+{} bytes", device.addr, device.bytes))
     }
 
+    /// Returns the unique owning CUDA `device_id` if `device` lies wholly inside registered
+    /// allocations on one GPU; fails closed if unregistered, straddling a gap, or crossing GPUs.
+    pub fn single_device(&self, device: DeviceRange) -> Result<i32> {
+        let mut parts = Vec::new();
+        self.route_indices(
+            HostRange { chunk: 0, offset: 0, bytes: device.bytes },
+            device,
+            &mut parts,
+        )
+        .with_context(|| format!("device range {:#x}+{} bytes", device.addr, device.bytes))?;
+        let first = parts
+            .first()
+            .context("empty device range has no owning GPU")?
+            .2
+            .device_id;
+        for (_, _, buf) in &parts[1..] {
+            ensure!(
+                buf.device_id == first,
+                "device range {:#x}+{} bytes crosses GPU ownership ({first} vs {})",
+                device.addr,
+                device.bytes,
+                buf.device_id
+            );
+        }
+        Ok(first)
+    }
+
     /// Append a complete copy, partitioned by allocation ownership. No CUDA work
     /// is submitted until every copy in the enclosing batch has validated.
     pub fn route(&self, host: HostRange, device: DeviceRange,

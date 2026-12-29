@@ -158,10 +158,21 @@ pub mod serve_admission {
         onboard: cuteafd_loader_placement::placement::Onboard)
         -> Result<(shared::MiniMaxInputs, AdmittedMiniMax)> {
         validate_prefill(facts.prefill)?;
+        prepare_with_dmabuf_kv(facts, samples, onboard, false)
+    }
+
+    pub fn prepare_with_dmabuf_kv(
+        mut facts: FactsRequest<'_>,
+        samples: &[Sample],
+        onboard: cuteafd_loader_placement::placement::Onboard,
+        dmabuf_kv: bool,
+    ) -> Result<(shared::MiniMaxInputs, AdmittedMiniMax)> {
+        validate_prefill(facts.prefill)?;
         facts.coordinator = Coordinator::Measured {
             samples: samples.iter().map(|s| (s.total, s.cap, s.free)).collect(),
             loaded_code: samples.iter().map(|s| s.pending_code).collect() };
         let mut inputs = gather(&facts).map_err(|refused| anyhow::anyhow!("{}; {}", refused.what, refused.how))?;
+        inputs.dmabuf_kv = dmabuf_kv;
         if !facts.spark_rank_bytes.is_empty() {
             cuteafd_loader_placement::serving_capacity::spark_memory::apply_rank_budgets(&mut inputs.budgets, &facts.spark_rank_bytes)?;
         }

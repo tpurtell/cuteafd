@@ -78,6 +78,15 @@ impl PrefixFamily<()> for CpuTestFamily {
     fn layout(&self) -> FamilyLayout {
         self.layout
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::test_only(
+            "test_cpu_kv_paging",
+            self.layout.page_rows,
+            self.layout.mark_bytes > 0,
+            self.layout.page_owners == PageOwners::Parity,
+            self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
+        )
+    }
     fn pages<'a>(&self, placement: &'a Self::Placement) -> &'a [u32] {
         &placement.pages
     }

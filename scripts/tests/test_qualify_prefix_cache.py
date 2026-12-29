@@ -198,7 +198,7 @@ def test_every_pooled_draft_family_overrides_live_binding_quarantine():
     root = Path(__file__).resolve().parents[2]
     pooled = set()
     # A pooled drafter's family layout names nonzero full-context draft pages.
-    pooled_layout = re.compile(r"draft_page_bytes(?::(?!\s*0\s*[,}])|\s*=\s*(?!0\s*;))")
+    pooled_layout = re.compile(r"draft_page_bytes(?::(?!\s*0\s*[,}])|\s*=(?!=)\s*(?!0\s*;))")
     for fam_dir in all_family_dirs(root):
         for source in fam_dir.rglob("*.rs"):
             text = source.read_text()

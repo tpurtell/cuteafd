@@ -169,16 +169,19 @@ The cards held 37 instead of 41 expert layers on two RTX and 16 instead of 19 on
 one long answer with 49.9 tokens/s instead of 38.1 ([below](#the-original-checkpoint-on-2-rtx-and-4-sparks)).
 **Not measured:** the 2-bit package, one RTX with 4 Sparks, and more than 16 requests at once.
 
-What it costs with every option at its default, planned at commit `e316867da2` with the published packages and `VISION=auto`, not measured:
+What it costs with every option at its default, planned at commit `7e2089c301` with the published packages and `VISION=auto`, not measured:
 
 | Package and layout | Expert layers on the cards, without and with | KV pool in tokens, without and with |
 | --- | --- | --- |
-| 4 bits, 1 RTX + 2 Sparks | 17, 14 | 2,468,608, 2,148,352 |
-| 4 bits, 1 RTX + 4 Sparks | 17, 14 | 2,446,080, 2,126,080 |
-| 4 bits, 2 RTX + 2 Sparks | 39, 35 | 2,551,040, 2,546,944 |
-| 4 bits, 2 RTX + 4 Sparks | 39, 35 | 2,510,592, 2,546,944 |
-| 2 bits, 2 RTX | 68, 68 | 4,627,712, 2,897,664 |
-| 2 bits, 2 RTX + 2 Sparks | 67, 67 | 5,010,688, 2,511,872 |
+| 4 bits, 1 RTX + 2 Sparks | 17, 14 | 2,467,840, 2,147,840 |
+| 4 bits, 1 RTX + 4 Sparks | 17, 14 | 2,445,312, 2,125,312 |
+| 4 bits, 2 RTX + 2 Sparks | 39, 35 | 2,540,800, 2,534,144 |
+| 4 bits, 2 RTX + 4 Sparks | 39, 35 | 2,500,352, 2,534,144 |
+| 2 bits, 2 RTX | 68, 68 | 4,617,472, 2,876,416 |
+| 2 bits, 2 RTX + 2 Sparks | 67, 67 | 5,000,448, 2,499,072 |
+
+With the 2-bit package on two RTX without Sparks, the drafter takes the pool from about 4.6 to 2.9 million tokens. `SPECULATOR=off`
+brings it back.
 
 A start is refused if a card uses more than its plan has charged. What the driver itself takes was measured in 137 starts from 26 to
 29 December 2026: up to 8 MiB on one RTX and 24 MiB on two. The plan keeps 16 and 52 MiB for it.

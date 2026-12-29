@@ -1552,6 +1552,28 @@ def test_compiler_cache_setup_retains_cache_configuration(tmp_path):
     assert gate.compiler_cache_receipt(configured, tmp_path / 'target', tmp_path / 'build')['mode'] == 'fallback'
 
 
+@pytest.mark.parametrize("remote", [False, True])
+def test_kache_remote_disables_mutable_predictions(tmp_path, remote):
+    import tomllib
+
+    env, _ = gate.scrub_compiler_cache_env(os.environ)
+    env.update(HOME=str(tmp_path), CUTEAFD_KACHE=shutil.which('true'),
+               CUTEAFD_KACHE_CACHE_DIR=str(tmp_path / 'local'),
+               CUTEAFD_KACHE_REMOTE=str(tmp_path / 'remote') if remote else '',
+               KACHE_INPUT_PREDICTIONS='1')
+    configured = gate.compiler_cache_env(ROOT, tmp_path / 'build', env)
+    cache = tomllib.loads(Path(configured['KACHE_CONFIG']).read_text())['cache']
+    assert configured['KACHE_INPUT_PREDICTIONS'] == ('0' if remote else '1')
+    assert configured['KACHE_CACHE_DIR'] == str(tmp_path / 'local' / gate.platform.machine())
+    if remote:
+        assert cache['input_predictions'] is False
+        assert cache['remote'] == dict(type='filesystem', path=str(tmp_path / 'remote'),
+                                       prefix='artifacts/' + gate.platform.machine())
+    else:
+        assert 'input_predictions' not in cache
+        assert 'remote' not in cache
+
+
 def test_missing_compiler_cache_is_fail_soft(tmp_path, capsys):
     env, _ = gate.scrub_compiler_cache_env(os.environ)
     env['CUTEAFD_KACHE'] = '/nonexistent/kache'

@@ -74,7 +74,7 @@ impl Fixture {
 }
 
 /// What the daemon installs at its start for a plan of a push. Once for all tests.
-pub(super) fn registered() {
+pub(in crate::families::ling33) fn registered() {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(register_push_planner);
 }

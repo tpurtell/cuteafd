@@ -334,6 +334,18 @@ pub trait PrefixDevice {
 impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
     type Placement = GlmPlacement;
     fn layout(&self) -> FamilyLayout{ self.device.layout() }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.device.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "glm5",
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+            false,
+            layout.mark_bytes > 0,
+            layout.page_owners == PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "glm5 uses a custom serving loop outside shared::qwen::scheduler (with optional BMS open-page marks / pooled draft pages); KvTierRuntime hookup is not wired yet (#1521)",
+        )
+    }
     /// A BMS open page is rewritten when it seals, so capture and fork copy it (RFC #402 C6).
     fn write_frontier(&self, len: usize) -> usize {
         if self.device.bms() { cuteafd_core::bms_write_frontier(len) } else { len }

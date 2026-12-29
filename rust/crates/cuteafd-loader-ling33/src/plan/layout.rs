@@ -2,7 +2,7 @@
 //! same facts as the serving engine.
 use super::ID;
 use crate::families::ling33::{
-    admission::{admit_by_route, gather, name_the_way_out, DraftFacts, FactsRequest, TooSmall},
+    admission::{admit_by_route, admit_with_boundary, gather, name_the_way_out, plan_transfer, DraftFacts, ExpertSwapOptions, FactsRequest, TooSmall},
     cache::KdaState,
     catalog::{Catalog, Format},
     launch::{self, Bank, Launch, LaunchRequest},
@@ -97,6 +97,34 @@ fn with_sparks(
         "Ling-3.3-flash keeps its embedding on card 0; use --embedding-placement gpu"
     );
     Bank::check_sparks(catalog.format, sparks)?;
+    if options.expert_swap_boundary.is_enabled() {
+        let mode = options.expert_swap_boundary;
+        ensure!(
+            catalog.format == Format::Fitq2,
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires a FITQ 2.0 checkpoint"
+        );
+        ensure!(
+            gpus == 1,
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires 1 coordinator GPU (got {gpus})"
+        );
+        let routed_count = catalog.cfg.routed_layers().len();
+        if let Onboard::Layers(p) = onboard {
+            ensure!(
+                p < routed_count,
+                "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (RTX_EXPERT_LAYERS={p} pins all {routed_count})"
+            );
+        }
+        ensure!(
+            sparks > 0,
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (1, 2, or 4 Sparks)"
+        );
+        ensure!(
+            !mode.is_online() || options.ling33_drafter_snapshot.is_none(),
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance; \
+             disable the drafter (--no-speculator / --speculator off) or use EXPERT_SWAP_BOUNDARY=static"
+        );
+    }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
     let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;
     let prefill = match resolve_prefill(input, report, options, sparks, limits) {
@@ -169,17 +197,35 @@ fn with_sparks(
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
         draft: options.ling33_drafter_snapshot.as_deref().map(|snapshot| DraftFacts { snapshot, kv_cache: options.ling33_draft_kv, sms: &sms, programs: &programs }),
     })?;
-    fill(&launch, &inputs, report, options, onboard)
+    fill(&launch, inputs, report, options, onboard)
 }
 
 fn fill(
     launch: &Launch,
-    inputs: &Ling33Inputs,
+    inputs: Ling33Inputs,
     report: &mut PlanReport,
     options: &LayoutOptions,
     onboard: Onboard,
 ) -> Result<MemoryLayout> {
-    let admitted = admit_by_route(launch, inputs, onboard, options.spark_reply_formats)?;
+    let (inputs, admitted) = if options.expert_swap_boundary.is_enabled() {
+        let swap = ExpertSwapOptions {
+            boundary: options.expert_swap_boundary,
+            ..Default::default()
+        };
+        let (inputs, admitted) =
+            admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
+        let admitted = plan_transfer(launch, &inputs, admitted)?;
+        report
+            .unqualified_work_warnings
+            .push(routed::expert_swap_unqualified_warning(
+                options.expert_swap_boundary,
+                inputs.sparks,
+            ));
+        (inputs, admitted)
+    } else {
+        let admitted = admit_by_route(launch, &inputs, onboard, options.spark_reply_formats)?;
+        (inputs, admitted)
+    };
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|v| v.admitted(&admitted.solved));
@@ -192,13 +238,24 @@ fn fill(
     )?);
     if let (Some(inventory), Some(bank)) = (&mut report.fitq2, launch.bank.fitq()) {
         inventory.expert_tile_order = Some(bank.tile_order);
-        inventory.resident_accounting = Some(launch.accounting(held)?);
+        inventory.resident_accounting = Some(if let Some(cache) = &admitted.partial_expert_cache {
+            launch.accounting_for(&cache.rtx_layers)?
+        } else {
+            launch.accounting(held)?
+        });
     }
 
     let dense: u64 = inputs.dense.cards.iter().map(|c| c.arena.bytes() as u64).sum();
     let sparks = inputs.spark_experts.iter().map(|ranks| ranks.iter()
         .map(|rank| SparkCharge { experts: rank.experts, owners: rank.owners, runtime: rank.runtime, load: Ok(rank.load) }).collect()).collect::<Vec<_>>();
-    let experts = fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &sparks)?;
+    let experts = routed_expert_bytes(
+        fitq_layout::expert_bytes(held, &inputs.card_experts.arenas, &sparks)?,
+        admitted
+            .partial_expert_cache
+            .as_ref()
+            .map(|cache| cache.arena_layout.bytes() as u64),
+        &inputs.spark_experts[held],
+    )?;
     report.bytes_by_owner.insert("dense weights on the cards".into(), dense);
     report.bytes_by_owner.insert("routed expert weights".into(), experts.total);
     report.spark_rank_share = experts.spark_rank_share();
@@ -226,8 +283,33 @@ fn fill(
             None => "Ling-3.3-flash: official FP8 weights as stored, with 16-bit inputs".into(),
         },
     ];
-    if let Some(note) = untested(launch.catalog.format, inputs, held, report.encoder.as_ref(), options.decode_graphs) {
+    if let Some(note) = untested(launch.catalog.format, &inputs, held, report.encoder.as_ref(), options.decode_graphs) {
         notes.push(note);
+    }
+    if let Some(cache) = &admitted.partial_expert_cache {
+        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+            format!(
+                ", pull_area_bytes={}, k_stage={}",
+                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
+            )
+        });
+        notes.push(format!(
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            cache.plan.boundary,
+            held,
+            cache.partial_layer_ids.len(),
+            cache.plan.cached_expert_count,
+            cache.arena_layout.bytes(),
+        ));
+    } else if options.expert_swap_boundary.is_enabled() {
+        notes.push(
+            cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(
+                options.expert_swap_boundary,
+                admitted.partial_cache_fallback.as_ref(),
+                placed.pool_tokens,
+                held,
+            ),
+        );
     }
     if options.decode_graphs {
         notes.push("Ling-3.3-flash: the memory of decode graphs and what the driver takes with them are not measured yet; the reserve is \
@@ -266,4 +348,71 @@ fn fill(
     let pool_tokens = placed.pool_tokens;
     report.solver_placement = Some(placed);
     Ok(MemoryLayout { devices, pool_tokens, waste: Vec::new(), notes })
+}
+
+fn routed_expert_bytes(
+    mut whole: fitq_layout::ExpertBytes,
+    partial_arena_bytes: Option<u64>,
+    spark_ranks: &[crate::families::ling33::launch::SparkCharge],
+) -> Result<fitq_layout::ExpertBytes> {
+    if let Some(arena_bytes) = partial_arena_bytes {
+        let spark_total = spark_ranks
+            .iter()
+            .try_fold(0u64, |acc, rank| acc.checked_add(rank.experts))
+            .context("routed expert byte total overflow")?;
+        whole.total = arena_bytes
+            .checked_add(spark_total)
+            .context("routed expert byte total overflow")?;
+    }
+    Ok(whole)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::families::ling33::launch::SparkCharge;
+
+    #[test]
+    fn routed_expert_bytes_uses_unified_cache_total_for_spark_rank_share_and_guards_zero() -> Result<()> {
+        let rank = |experts| SparkCharge { experts, ..Default::default() };
+        let sparks = [rank(1000), rank(1000), rank(1000), rank(1000)];
+        let whole = fitq_layout::ExpertBytes { total: 4000, widest: 1000 };
+
+        // Whole-layer placement keeps the original total and share.
+        let off = routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: whole.total, widest: whole.widest },
+            None,
+            &sparks,
+        )?;
+        assert_eq!(off.total, 4000);
+        assert_eq!(off.spark_rank_share(), 1000.0 / 4000.0);
+
+        // Paging adds unified RTX cache arena bytes to total and lowers spark_rank_share accordingly.
+        let paged = routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: whole.total, widest: whole.widest },
+            Some(1000),
+            &sparks,
+        )?;
+        assert_eq!(paged.total, 5000);
+        assert_eq!(paged.spark_rank_share(), 1000.0 / 5000.0);
+        assert!(paged.spark_rank_share() < off.spark_rank_share());
+
+        // Zero-total guard is preserved when both arena and Spark bytes are zero.
+        let empty = routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: 0, widest: 0 },
+            Some(0),
+            &[],
+        )?;
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.spark_rank_share(), 0.0);
+
+        // Addition overflow fails closed.
+        assert!(routed_expert_bytes(
+            fitq_layout::ExpertBytes { total: 0, widest: 1 },
+            Some(u64::MAX),
+            &[rank(1)],
+        )
+        .is_err());
+        Ok(())
+    }
 }

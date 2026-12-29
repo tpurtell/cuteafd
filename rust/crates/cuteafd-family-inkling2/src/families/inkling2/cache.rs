@@ -294,6 +294,18 @@ impl cuteafd_engine::prefix::PrefixFamily for InklingPrefix<'_> {
     fn record_format(&self) -> cuteafd_core::PrefixIdentity {
         self.bank.layout.prefix_identity(self.banks().count(), self.draft.as_ref().map(|draft| draft.drafter.draft_records()))
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "inkling2",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "inkling2 carries positional SWA/conv sequence marks (and optional pooled draft pages / draft marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+        )
+    }
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, ReuseRule};
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.bank.layout.kv_format.bms_layout().is_some(), true), page_rows: 64, pages: self.bank.layout.pool_pages,

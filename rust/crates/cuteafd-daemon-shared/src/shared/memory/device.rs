@@ -251,9 +251,32 @@ impl<'a> Allocation<'a> {
     /// on the exact raw backing recorded in `memory_ledger` (`other_bytes == 0`).
     #[track_caller]
     pub fn dmabuf_exportable(device: Device<'a>, logical_bytes: usize, tag: super::Tag) -> Result<Self> {
-        let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
         let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
         let raw_bytes = super::dmabuf_raw_bytes_for_align(logical_bytes, page_bytes)?;
+        Self::dmabuf_exportable_exact_raw(device, logical_bytes, raw_bytes, tag)
+    }
+
+    /// GPUDirect dma-buf exportable device allocation with an explicit raw physical allocation
+    /// byte count `raw_bytes` (must be `>= dmabuf_overalloc_bytes(logical_bytes, 4 KiB)`, e.g.
+    /// `logical_bytes + DMABUF_AFFINE_OVERALLOC_BYTES` for linear page-scaled KV pools).
+    ///
+    /// Guarantees `self.buffer` is 4 KiB-aligned in both base pointer and length while
+    /// `self.raw_buffer().bytes == raw_bytes` reconciles byte-for-byte against linear planner
+    /// `ByteCurve`s (`other_bytes == 0`).
+    #[track_caller]
+    pub fn dmabuf_exportable_exact_raw(
+        device: Device<'a>,
+        logical_bytes: usize,
+        raw_bytes: usize,
+        tag: super::Tag,
+    ) -> Result<Self> {
+        let _site = cuteafd_ffi::memory_ledger::allocation_site(std::panic::Location::caller());
+        let page_bytes = crate::shared::prefix::remote_copy::dmabuf_export_align()?;
+        let min_raw = super::dmabuf_raw_bytes_for_align(logical_bytes, page_bytes)?;
+        ensure!(
+            raw_bytes >= min_raw,
+            "dmabuf_exportable_exact_raw raw_bytes ({raw_bytes}) < required minimum ({min_raw}) for logical_bytes={logical_bytes}"
+        );
         let mut raw = device.run(|| device.library.alloc_device_buffer(raw_bytes, tag))?;
         let interior = match cuteafd_core::remote_arena::dmabuf_interior_range(
             raw.ptr as usize,

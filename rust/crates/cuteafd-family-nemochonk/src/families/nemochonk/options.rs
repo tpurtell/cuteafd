@@ -3,7 +3,10 @@ use crate::shared::{
     prefill_packing::PackingMode,
     prefix::{PrefixArgs, Toggle},
 };
-use cuteafd_core::{GqaKvFormat, KvFormatError, KvPrecision};
+use cuteafd_core::{
+    expert_cache::{ExpertSwapBoundary, ExpertSwapBoundaryError},
+    GqaKvFormat, KvFormatError, KvPrecision,
+};
 use cuteafd_loader_nemochonk::{
     families::nemochonk::{
         config::{CoreNumericsMode, NemoChonkConfig},
@@ -50,6 +53,21 @@ pub struct Args {
     /// Use `exact` for 16 bits, or force `core:int8`, `rtx:int8` or `int8` (both).
     #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
     pub fitq_decode: fitq_decode::Request,
+    /// Partial-layer expert cache swap boundary (`#1520` / `#1574`): `off` (default, v10 whole-layer
+    /// placement), `static` (balanced static partial startup fill over ungated `ClampedRelu2`
+    /// FITQ 2.0 slots overlapped with masked Spark decode waves; prefill stays unmasked on Sparks),
+    /// or `on` (step-boundary lossless online expert swapping over `#1518` pull; non-speculative
+    /// `--mtp 0` only until Step 4 residency-independent combine preserves strict bitwise
+    /// `spec == decode` invariance). Unknown values fail closed.
+    #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
+    pub expert_swap_boundary: ExpertSwapBoundary,
+    /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_BUDGET_BYTES")]
+    pub expert_static_budget_bytes: Option<u64>,
+    /// Diagnostic test-only JSON map (`{"<sublayer_id>": [<expert_id>, ...]}`) supplying a per-layer
+    /// expert preference permutation for `EXPERT_SWAP_BOUNDARY=static|on`.
+    #[arg(long, hide = true, env = "CUTEAFD_EXPERT_STATIC_RANKING_JSON")]
+    pub expert_static_ranking_json: Option<std::path::PathBuf>,
     /// `DECODE_ROWS`: decode/verify rows per step (`auto` = 64, or 64 / 128).
     #[arg(long, default_value = "auto")]
     pub decode_rows: DecodeRowsSetting,
@@ -97,6 +115,71 @@ pub struct Args {
     pub prefix: PrefixArgs,
 }
 
+fn parse_expert_swap_boundary(raw: &str) -> Result<ExpertSwapBoundary, String> {
+    raw.parse()
+        .map_err(|err: ExpertSwapBoundaryError| err.to_string())
+}
+
+struct ExpertStaticRankingMap(std::collections::BTreeMap<usize, Vec<usize>>);
+
+impl<'de> serde::Deserialize<'de> for ExpertStaticRankingMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ExpertStaticRankingMap;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object mapping non-negative integer sublayer ids to expert id lists")
+            }
+
+            fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
+            where
+                M: serde::de::MapAccess<'de>,
+            {
+                let mut out = std::collections::BTreeMap::new();
+                while let Some((k, v)) = access.next_entry::<String, Vec<usize>>()? {
+                    let sublayer: usize = k.parse().map_err(|err| {
+                        serde::de::Error::custom(format!("invalid sublayer key {k:?}: {err}"))
+                    })?;
+                    if out.insert(sublayer, v).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate numeric sublayer id {sublayer} (key {k:?})"
+                        )));
+                    }
+                }
+                Ok(ExpertStaticRankingMap(out))
+            }
+        }
+
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+impl Args {
+    /// Optional diagnostic per-sublayer expert preference permutation loaded from JSON when configured.
+    pub fn load_expert_static_ranking(
+        &self,
+    ) -> anyhow::Result<Option<std::collections::BTreeMap<usize, Vec<usize>>>> {
+        use anyhow::Context as _;
+        let Some(path) = &self.expert_static_ranking_json else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
+        let parsed: ExpertStaticRankingMap = serde_json::from_str(&raw).map_err(|err| {
+            anyhow::anyhow!(
+                "parsing --expert-static-ranking-json {}: {err}",
+                path.display()
+            )
+        })?;
+        Ok(Some(parsed.0))
+    }
+}
+
 fn parse_core_view(raw: &str) -> Result<CoreView, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "original" => Ok(CoreView::Original),
@@ -137,6 +220,8 @@ pub enum OptionError {
     Exl3Prefill(anyhow::Error),
     #[error("{0:#}")]
     Exl3Decode(anyhow::Error),
+    #[error("{0}")]
+    ExpertSwapBoundary(String),
     #[error(transparent)]
     Prefill(#[from] PrefillError),
 }
@@ -150,6 +235,7 @@ pub struct Resolved {
     pub fitq_prefill: fitq_prefill::Request,
     pub routed_prefill: fitq_prefill::Policy,
     pub fitq_decode: fitq_decode::Decode,
+    pub expert_swap_boundary: ExpertSwapBoundary,
     pub decode_rows: usize,
     pub concurrency: usize,
     pub kv: NemoChonkKvFormats,
@@ -192,6 +278,7 @@ impl Resolved {
             .value("decode-graphs", self.decode_graphs)
             .value("mtp", self.mtp)
             .value("vision", vision_mode_label(self.vision))
+            .value("expert-swap-boundary", self.expert_swap_boundary.to_string())
             .publish();
         cuteafd_bench::context::set_resolved_with_default(
             "exl3-decode",
@@ -523,6 +610,39 @@ fn resolve_inner(
         spark_ranks,
     )
     .map_err(OptionError::Exl3Decode)?;
+    if args.expert_swap_boundary.is_enabled() {
+        let mode = args.expert_swap_boundary;
+        if !is_native_fitq2 || !routed.is_exl3() {
+            return Err(OptionError::ExpertSwapBoundary(format!(
+                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires a native FITQ 2.0 checkpoint"
+            )));
+        }
+        if devices.len() != 1 {
+            return Err(OptionError::ExpertSwapBoundary(format!(
+                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} supports 1 coordinator GPU (drop --split-device)"
+            )));
+        }
+        if spark_ranks == 0 {
+            return Err(OptionError::ExpertSwapBoundary(format!(
+                "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers"
+            )));
+        }
+        if mode.is_online() && mtp > 0 {
+            return Err(OptionError::ExpertSwapBoundary(
+                "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting until Step 4 \
+                 residency-independent combine preserves strict bitwise spec == decode invariance; \
+                 pass --mtp 0 or use EXPERT_SWAP_BOUNDARY=static"
+                    .into(),
+            ));
+        }
+    } else if args.expert_static_budget_bytes.is_some()
+        || args.expert_static_ranking_json.is_some()
+    {
+        return Err(OptionError::ExpertSwapBoundary(
+            "--expert-static-budget-bytes and --expert-static-ranking-json require EXPERT_SWAP_BOUNDARY=static or on"
+                .into(),
+        ));
+    }
     let maximum = cfg.max_position_embeddings;
     let context = args.max_context.filter(|&tokens| tokens > 0).unwrap_or(maximum);
     if context > maximum {
@@ -538,6 +658,7 @@ fn resolve_inner(
         fitq_prefill: args.fitq_prefill,
         routed_prefill,
         fitq_decode,
+        expert_swap_boundary: args.expert_swap_boundary,
         decode_rows: requested as usize,
         concurrency: usize::from(args.max_sequences),
         kv,
@@ -1179,5 +1300,192 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn expert_swap_boundary_cli_options_and_fail_closed_matrix() {
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_loader_io::formats::exl3_storage::{
+            Exl3Codebook, FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2,
+        };
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            flash_params_json, write_fitq2_nemochonk_snapshot_with_sha, Fitq2FixtureOpts,
+        };
+        use sha2::{Digest, Sha256};
+
+        let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+                include_mtp: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let slots_backend = RoutedBackend::Exl3 {
+            codebook: Exl3Codebook::FitqF32,
+            tiers: vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2],
+        };
+
+        // 1. Default is strictly Off.
+        let off_args = parse(&["--host-cache-bytes", "0"]);
+        assert_eq!(off_args.expert_swap_boundary, ExpertSwapBoundary::Off);
+        let off = resolve_for_checkpoint_view(&off_args, &cfg, &view, true, 2, &slots_backend).unwrap();
+        assert_eq!(off.expert_swap_boundary, ExpertSwapBoundary::Off);
+
+        // 2. Invalid enum values fail closed at CLI parse.
+        for bad in ["cohort", "auto", "step", "dynamic", ""] {
+            assert!(
+                try_parse(&["--expert-swap-boundary", bad]).is_err(),
+                "invalid --expert-swap-boundary {bad:?} must fail closed"
+            );
+        }
+
+        // 3. Diagnostic overrides without static|on fail closed.
+        let budget_off = resolve_for_checkpoint_view(
+            &parse(&["--host-cache-bytes", "0", "--expert-static-budget-bytes", "1048576"]),
+            &cfg,
+            &view,
+            true,
+            2,
+            &slots_backend,
+        );
+        assert!(matches!(budget_off, Err(OptionError::ExpertSwapBoundary(_))));
+
+        // 4. `static` accepts MTP active on 1xRTX + 2 Sparks; `on` refuses active MTP and accepts `--mtp 0`.
+        let st = resolve_for_checkpoint_view(
+            &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "static"]),
+            &cfg,
+            &view,
+            true,
+            2,
+            &slots_backend,
+        )
+        .unwrap();
+        assert_eq!(st.expert_swap_boundary, ExpertSwapBoundary::Static);
+        assert_eq!(st.mtp, 3);
+
+        let on_with_mtp = resolve_for_checkpoint_view(
+            &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "on"]),
+            &cfg,
+            &view,
+            true,
+            2,
+            &slots_backend,
+        );
+        assert!(
+            matches!(on_with_mtp, Err(OptionError::ExpertSwapBoundary(ref m)) if m.contains("MTP")),
+            "expected MTP refusal for on mode, got {on_with_mtp:?}"
+        );
+        let on_no_mtp = resolve_for_checkpoint_view(
+            &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "on", "--mtp", "0"]),
+            &cfg,
+            &view,
+            true,
+            2,
+            &slots_backend,
+        )
+        .unwrap();
+        assert_eq!(on_no_mtp.expert_swap_boundary, ExpertSwapBoundary::On);
+        assert_eq!(on_no_mtp.mtp, 0);
+
+        // 5. Non-FITQ2 (MXFP4/MC), TP2, and 0 Sparks all fail closed for both `static` and `on`.
+        for mode in ["static", "on"] {
+            let non_fitq2 = resolve(
+                &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", mode, "--mtp", "0"]),
+                &cfg,
+                true,
+                2,
+            );
+            assert!(matches!(non_fitq2, Err(OptionError::ExpertSwapBoundary(_))));
+
+            let tp2 = resolve_for_checkpoint_view(
+                &parse(&[
+                    "--host-cache-bytes", "0", "--expert-swap-boundary", mode, "--mtp", "0",
+                    "--split-device", "1",
+                ]),
+                &cfg,
+                &view,
+                true,
+                2,
+                &slots_backend,
+            );
+            assert!(matches!(tp2, Err(OptionError::ExpertSwapBoundary(_))));
+
+            let no_sparks = resolve_for_checkpoint_view(
+                &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", mode, "--mtp", "0"]),
+                &cfg,
+                &view,
+                true,
+                0,
+                &slots_backend,
+            );
+            assert!(matches!(no_sparks, Err(OptionError::ExpertSwapBoundary(_))));
+        }
+
+        // 6. `load_expert_static_ranking` parses valid JSON and refuses both repeated identical
+        //    JSON keys (`"3"` twice) and numerically duplicate keys (`"3"` vs `"03"`).
+        let ok_path = dir.path().join("ranking_ok.json");
+        std::fs::write(&ok_path, r#"{"3": [2, 1, 0], "5": [0, 3]}"#).unwrap();
+        let ok_args = parse(&[
+            "--host-cache-bytes", "0",
+            "--expert-swap-boundary", "static",
+            "--expert-static-ranking-json", ok_path.to_str().unwrap(),
+        ]);
+        let parsed = ok_args.load_expert_static_ranking().unwrap().unwrap();
+        assert_eq!(parsed.get(&3), Some(&vec![2, 1, 0]));
+        assert_eq!(parsed.get(&5), Some(&vec![0, 3]));
+
+        let identical_dup_path = dir.path().join("ranking_dup_identical.json");
+        std::fs::write(&identical_dup_path, r#"{"3": [0, 1], "3": [1, 0]}"#).unwrap();
+        let identical_dup_args = parse(&[
+            "--host-cache-bytes", "0",
+            "--expert-swap-boundary", "static",
+            "--expert-static-ranking-json", identical_dup_path.to_str().unwrap(),
+        ]);
+        let identical_dup_err = identical_dup_args
+            .load_expert_static_ranking()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            identical_dup_err.contains("duplicate numeric sublayer id 3")
+                && identical_dup_err.contains(r#"key "3""#),
+            "{identical_dup_err}"
+        );
+
+        let dup_path = dir.path().join("ranking_dup.json");
+        std::fs::write(&dup_path, r#"{"3": [0, 1], "03": [1, 0]}"#).unwrap();
+        let dup_args = parse(&[
+            "--host-cache-bytes", "0",
+            "--expert-swap-boundary", "static",
+            "--expert-static-ranking-json", dup_path.to_str().unwrap(),
+        ]);
+        let dup_err = dup_args.load_expert_static_ranking().unwrap_err().to_string();
+        assert!(
+            dup_err.contains("duplicate numeric sublayer id 3")
+                && dup_err.contains(r#"key "03""#),
+            "{dup_err}"
+        );
+
+        let invalid_key_path = dir.path().join("ranking_bad_key.json");
+        std::fs::write(&invalid_key_path, r#"{"not-a-layer": [0, 1]}"#).unwrap();
+        let invalid_key_args = parse(&[
+            "--host-cache-bytes", "0",
+            "--expert-swap-boundary", "static",
+            "--expert-static-ranking-json", invalid_key_path.to_str().unwrap(),
+        ]);
+        let invalid_key_err = invalid_key_args
+            .load_expert_static_ranking()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            invalid_key_err.contains(r#"invalid sublayer key "not-a-layer""#),
+            "{invalid_key_err}"
+        );
     }
 }
