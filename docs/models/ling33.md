@@ -167,7 +167,24 @@ in tokens per second:
 
 The cards held 37 instead of 41 expert layers on two RTX and 16 instead of 19 on one. The original checkpoint on 2 RTX and 4 Sparks wrote
 one long answer with 49.9 tokens/s instead of 38.1 ([below](#the-original-checkpoint-on-2-rtx-and-4-sparks)).
-**Not measured:** the 2-bit package, one RTX with 4 Sparks, and more than 16 requests at once.
+
+Measured with the published 2-bit package on two RTX without Sparks on 29 December 2026, commit `d05d777358`, 425 W per card, job #41528:
+every option at its default (INT8, prefix cache, image tower on a card, no decode graphs), `CONCURRENCY=40` for the last row, and one start
+with and one without the drafter for 1 and 16 requests and for 40. Answers of up to 300 tokens without thinking, one run each, while the
+machine was busy with other work. All requests together, in tokens per second:
+
+| Requests at once | Without drafter | With drafter |
+| --- | --- | --- |
+| 1: maths / code / chat | 58.7 / 61.1 / 59.5 | 219.8 / 251.5 / 110.3 |
+| 16 | 541.8 | 569.6 (+5%) |
+| 40 | 764.0 | 675.8 (-12%) |
+
+**On this layout a server that is always full with about 40 requests is faster with `SPECULATOR=off`.** The 40 answers
+were the same with and without the drafter. These answers are shorter than those of the table above and to other questions, so the two
+tables don't compare the packages.
+
+**Not measured:** the 2-bit package with Sparks, one RTX with 4 Sparks, the 4-bit package with more than 16 requests at once, and more
+than 40 with any package.
 
 What it costs with every option at its default, planned at commit `7e2089c301` with the published packages and `VISION=auto`, not measured:
 
