@@ -659,6 +659,9 @@ pub(crate) fn routed_initial_words(
     emit("global_to_combined", &plan.global_to_combined)?;
     emit("dummy_scales", &plan.dummy_scales)?;
     emit("unit_scales", &plan.unit_scales)?;
+    if let Some(ragged_map) = &plan.ragged_map {
+        emit("ragged_map", ragged_map)?;
+    }
     for tier in &plan.tiers {
         if tier.srow_header_bytes > 0 {
             let factor = tier
@@ -720,6 +723,22 @@ impl Fitq2Stager {
                 sink.zero_view("up_suh", expert * hidden_row, hidden_row)?;
                 sink.zero_view("down_svh", expert * hidden_row, hidden_row)?;
                 sink.zero_view("intermediate_rotations", expert * inter_row, inter_row)?;
+            }
+        }
+        if plan.is_ragged() {
+            // Zero any 0-block ragged expert's empty intermediate-rotation slice (since
+            // `routed_units` skips empty sign ranges rather than issuing a zero-byte file read).
+            for p in &plan.projections {
+                if p.in_sign_range.is_empty() && p.input_signs_bytes > 0 {
+                    for (view, offset) in &p.in_signs_destinations {
+                        sink.zero_view(view, *offset, p.input_signs_bytes)?;
+                    }
+                }
+                if p.out_sign_range.is_empty() && p.output_signs_bytes > 0 {
+                    for (view, offset) in &p.out_signs_destinations {
+                        sink.zero_view(view, *offset, p.output_signs_bytes)?;
+                    }
+                }
             }
         }
         self.run(routed_units(&plan.projections)?, sink).with_context(|| plan.layer_prefix.clone())

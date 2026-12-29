@@ -534,6 +534,11 @@ _FITQ2_DENSE_CODE_FAMILIES = {'glm5_flash': 'GLM 5.3 Flash', 'glm54': 'GLM-5.4',
                               'ling33': 'Ling-3.3-flash', 'qwen4_moe': 'Qwen4 MoE', 'nemochonk': 'NemoChonk',
                               'muse_glimmer': 'Muse-Glimmer'}
 _FITQ2_DENSE_CODES_KEY = 'CUTEAFD_WIP_FITQ_DENSE_CODES'
+_FITQ2_RAGGED_FEATURE = 'ragged_expert_intermediate'
+_FITQ2_ALLOWED_REQUIRED_FEATURES = frozenset({_FITQ2_RAGGED_FEATURE})
+# Single named threshold matching Rust `RAGGED_FILLED_THRESHOLD_PCT`: layers keeping >= 95%
+# of their full intermediate width stay ZeroFilledFull on uniform Program A (#1537).
+RAGGED_FILLED_THRESHOLD_PCT = 95
 # The engine takes Hy4-flash vision from another checkpoint, so its records need no program here.
 _HY4F_VISION_PREFIX = 'vit.'
 _FITQ2_NAME_KEYS = frozenset({'embedding', 'experts', 'head', 'layers'})
@@ -739,9 +744,60 @@ def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: b
     if not isinstance(meta, dict):
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta object')
     req_features = meta.get('required_features')
-    if req_features is not None and (not isinstance(req_features, list) or len(req_features) > 0):
-        raise ValueError(f'unsupported FITQ required_features in {manifest_path}: {req_features!r}')
+    if req_features is not None:
+        if (not isinstance(req_features, list)
+                or any(not isinstance(f, str) or f not in _FITQ2_ALLOWED_REQUIRED_FEATURES for f in req_features)):
+            raise ValueError(f'unsupported FITQ required_features in {manifest_path}: {req_features!r}')
+        if _FITQ2_RAGGED_FEATURE in req_features:
+            _validate_ragged_manifest_meta(meta, manifest_path)
     return manifest
+
+
+def _validate_ragged_manifest_meta(meta: dict, manifest_path: Path) -> bool:
+    """Validate `meta.ragged_expert_intermediate` (`FORMAT-3b.md` §1) and return True iff any
+    non-MTP layer keeps strictly less than `RAGGED_FILLED_THRESHOLD_PCT` (95%) of full width."""
+    ragged = meta.get(_FITQ2_RAGGED_FEATURE)
+    if not isinstance(ragged, dict):
+        raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta.{_FITQ2_RAGGED_FEATURE}')
+    if ragged.get('version') != 1 or ragged.get('unit') != _FITQ2_ROTATION:
+        raise ValueError(
+            f'invalid FITQ 2.0 ragged header in {manifest_path}: '
+            f'version={ragged.get("version")!r} unit={ragged.get("unit")!r}'
+        )
+    layers = ragged.get('layers')
+    if not isinstance(layers, dict) or not layers:
+        raise ValueError(f'invalid FITQ 2.0 ragged layers map in {manifest_path}')
+    has_ragged_trunk = False
+    for key, entry in layers.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            raise ValueError(f'invalid FITQ 2.0 ragged layer {key!r} in {manifest_path}')
+        full_blocks = entry.get('full_blocks')
+        blocks = entry.get('blocks')
+        if (type(full_blocks) is not int or full_blocks <= 0
+                or not isinstance(blocks, list) or not blocks
+                or any(type(b) is not int or b < 0 or b > full_blocks for b in blocks)):
+            raise ValueError(f'invalid FITQ 2.0 ragged layer {key!r} blocks in {manifest_path}')
+        kept = sum(blocks)
+        total = full_blocks * len(blocks)
+        if not key.startswith('mtp.') and kept * 100 < total * RAGGED_FILLED_THRESHOLD_PCT:
+            has_ragged_trunk = True
+    return has_ragged_trunk
+
+
+def fitq2_uses_ragged_storage(values) -> bool:
+    """Return True iff the FITQ 2.0 checkpoint at `values` has any trunk layer below 95% width."""
+    snapshot = checkpoint_snapshot(values, default_model='')
+    if snapshot is None:
+        return False
+    manifest_path = snapshot / _FITQ2_MANIFEST
+    if not manifest_path.is_file():
+        return False
+    manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=True)
+    meta = manifest['meta']
+    req = meta.get('required_features') or []
+    if _FITQ2_RAGGED_FEATURE not in req:
+        return False
+    return _validate_ragged_manifest_meta(meta, manifest_path)
 
 
 def _check_dense_code(family, manifest_path, name, code, dense_codes):
@@ -935,12 +991,19 @@ def fitq2_native_scope(family, values) -> str:
                         raise ValueError(f'GLM-5.4 decoded vision matrix {name} in {manifest_path} has unsupported host-decoded code {record.get("code")!r}')
                 continue
         # These loaders decode input-only rotated heads to BF16 at load time.
-        plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33', 'deepseek_v41')
+        plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33', 'deepseek_v41', 'nemochonk')
                         and name == names['head'] and record.get('rot_out') == 1)
         # V4.1's native vision tower uses input-rotated fq6 with no output signs.
         if family == 'deepseek_v41' and name.startswith(('vision.', 'aligner.', 'image_')) and kind == 'packed':
             if record.get('code') != 'fq6' or record.get('rot_out') != 1:
                 raise ValueError(f'V4.1 vision matrix {name} requires fq6 with rot_out=1')
+            plain_output = True
+        # NemoChonk's Pixtral vision tower in stock FITQ 2.0 uses input-rotated fq6 (`rot_out=1`).
+        if (family == 'nemochonk'
+                and name.startswith(('vision_encoder.', 'patch_merger.', 'vision_language_adapter.'))
+                and kind == 'packed'):
+            if record.get('code') != 'fq6' or record.get('rot_out') != 1:
+                raise ValueError(f'NemoChonk vision matrix {name} requires fq6 with rot_out=1')
             plain_output = True
         if kind in ('packed', 'plain8'):
             shape = record.get('shape')
@@ -1079,6 +1142,7 @@ def family_scopes(cards, config_reader):
     # (FAMILY=COUNT, read by native/cmake/shared/{exl3,fp8_moe}.cmake), so one
     # card's geometry is never exported at another card's TP.
     ling_worlds = set()
+    ragged_geoms = set()
     scopes, spark_scopes, roles, counts, env = set(), set(), set(), set(), {}
     for card in cards:
         family = card.get('family')
@@ -1330,6 +1394,8 @@ def family_scopes(cards, config_reader):
             if fmt == 'fitq':
                 native = fitq2_native_scope(family, values)
                 scopes.add(geom + native)
+                if fitq2_uses_ragged_storage(values):
+                    ragged_geoms.add(geom)
                 if count:
                     counts.add(f'{geom}:fitq={count}')
             elif fmt == 'exl3':
@@ -1422,6 +1488,8 @@ def family_scopes(cards, config_reader):
             spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:', 'v41_dspark:'))}
     if ling_worlds:
         env['CUTEAFD_WIP_LING3_SPARK_WORLDS'] = ','.join(map(str, sorted(ling_worlds)))
+    if ragged_geoms:
+        env['CUTEAFD_WIP_FITQ_RAGGED'] = ';'.join(sorted(ragged_geoms))
     env.update(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=';'.join(sorted(scopes)),
                CUTEAFD_WIP_GENERIC_SPARK_COUNTS=';'.join(sorted(counts)),
                CUTEAFD_WIP_EXPERT_FAMILIES=';'.join(sorted(spark_scopes)),

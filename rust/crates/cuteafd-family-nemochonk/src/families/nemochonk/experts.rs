@@ -24,7 +24,10 @@ use crate::shared::{
         },
         fp8::{self, Fp8Experts, Fp8Modules, Fp8Weights},
         rtx::{
-            exl3::{fitq2::fitq2_rtx_workspace_requests, Exl3Tp2, Exl3Tp2Weights},
+            exl3::{
+                fitq2::{fitq2_rtx_packages_workspace_requests, fitq2_rtx_workspace_requests},
+                Exl3Tp2, Exl3Tp2Weights,
+            },
             fp8moe::Fp8MoeTp2,
             whole::Whole,
             ExpertInput, Routes, RtxExpertLayer, RtxSelectionPolicy, RtxShard,
@@ -50,7 +53,7 @@ use crate::shared::{
     spark_waves::{single_reply_eligible, RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
 };
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::{ExpertGeometry, SparkIngress};
+use cuteafd_core::{ExpertGeometry, ExpertPackage, SparkIngress};
 use cuteafd_ffi::{
     expert_usage::UsagePhase, nemochonk::NemoChonkExpertInputQuant, CuteafdDeviceBuffer as Buffer, F32Bf16Narrow,
     NativeLibrary,
@@ -1120,6 +1123,39 @@ impl<'a> MtpExpertsBackend<'a> {
         Ok(RtxWorkspace { rows: max_rows, policy, requests })
     }
 
+    /// Multi-package / ragged-aware variant of [`Self::plan_fitq2_workspace`].
+    pub fn plan_fitq2_workspace_for(
+        package: &Path,
+        geometry: ExpertGeometry,
+        max_rows: usize,
+        policy: impl Into<RoutedPrograms>,
+        tile_order: ExpertTileOrder,
+        ragged: bool,
+    ) -> Result<RtxWorkspace> {
+        let policy = policy.into();
+        ensure!(
+            !policy.c6_decode && max_rows <= fitq_prefill::ROUTED_DECODE_ROWS as usize,
+            "NemoChonk native FITQ 2.0 MTP routed experts bind decode programs of at most {} rows (got {max_rows} rows, {})",
+            fitq_prefill::ROUTED_DECODE_ROWS,
+            policy.label()
+        );
+        if policy.decode == fitq_prefill::Policy::Int8 {
+            ensure!(
+                max_rows <= fitq_decode::STRIPED_MAX_ROWS,
+                "NemoChonk native FITQ 2.0 MTP INT8 decode requires DECODE_ROWS <= {}, got {max_rows}",
+                fitq_decode::STRIPED_MAX_ROWS
+            );
+        }
+        let entry = ExpertPackage {
+            geometry,
+            package: package.to_path_buf(),
+            layers: vec![geometry.layers as usize],
+            ragged,
+        };
+        let requests = fitq2_rtx_packages_workspace_requests(&[entry], 1, max_rows, policy, tile_order)?;
+        Ok(RtxWorkspace { rows: max_rows, policy, requests })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn load_exl3(
         device: Device<'a>,
@@ -1188,11 +1224,16 @@ impl<'a> MtpExpertsBackend<'a> {
             catalog, view, tile_order,
         )?
         .context("NemoChonk native FITQ 2.0 MTP routed staging plan missing")?;
-        let weights = Exl3Tp2Weights::load_fitq2(
-            device,
+        let mtp_entry = ExpertPackage {
             geometry,
+            package: package.to_path_buf(),
+            layers: vec![cfg.n_layers],
+            ragged: mtp_plan.is_ragged(),
+        };
+        let weights = Exl3Tp2Weights::load_fitq2_packages(
+            device,
             view,
-            package,
+            &[mtp_entry],
             RtxShard::Whole,
             vec![(V41Exl3Layer::Dspark(0), mtp_plan)],
             workspace,
@@ -1662,6 +1703,30 @@ impl<'a> RoutedExperts<'a> {
         Ok(RtxWorkspace { rows: max_rows, policy, requests })
     }
 
+    /// Multi-package (e.g. hybrid uniform `ZeroFilledFull` + compact `-ragged`) variant of
+    /// [`Self::plan_trunk_fitq2_workspace`]: sizes shared scratch once plus each bound entry's
+    /// private storage and one FP32 output.
+    pub fn plan_trunk_fitq2_packages_workspace(
+        entries: &[ExpertPackage],
+        tp: usize,
+        max_rows: usize,
+        policy: impl Into<RoutedPrograms>,
+        tile_order: ExpertTileOrder,
+    ) -> Result<RtxWorkspace> {
+        ensure!(
+            matches!(tp, 1 | 2),
+            "NemoChonk native FITQ 2.0 RTX trunk onboarding supports 1 or 2 GPUs, not {tp}"
+        );
+        let policy = policy.into();
+        ensure!(
+            !policy.c6_decode,
+            "NemoChonk native FITQ 2.0 trunk routed experts have no C6 decode program (got {})",
+            policy.label()
+        );
+        let requests = fitq2_rtx_packages_workspace_requests(entries, tp, max_rows, policy, tile_order)?;
+        Ok(RtxWorkspace { rows: max_rows, policy, requests })
+    }
+
     /// Load onboarded native FITQ 2.0 trunk routed experts onto 1 (`RtxShard::Whole`) or
     /// 2 (`RtxShard::Tp2`) RTX coordinator GPUs straight from `#1061` [`RoutedLayerStaging`]
     /// plans into ONE rank-wide `DeviceWeightArena` per GPU via shared
@@ -1701,6 +1766,11 @@ impl<'a> RoutedExperts<'a> {
             policy.label()
         );
 
+        let entries = catalog.trunk_expert_packages(cfg, package, &sublayers);
+        ensure!(
+            !entries.is_empty(),
+            "NemoChonk FITQ 2.0 trunk expert load resolved zero package entries"
+        );
         let mut loaded = Vec::with_capacity(world);
         for rank in 0..world {
             let mut all_plans =
@@ -1723,16 +1793,28 @@ impl<'a> RoutedExperts<'a> {
                     rank: u8::try_from(rank)?,
                 }
             };
-            let weights = Exl3Tp2Weights::load_fitq2(
-                devices[rank],
-                geometry,
-                view,
-                package,
-                shard,
-                selected,
-                workspace,
-                budgets[rank],
-            )?;
+            let weights = if entries.len() == 1 && !entries[0].ragged {
+                Exl3Tp2Weights::load_fitq2(
+                    devices[rank],
+                    geometry,
+                    view,
+                    package,
+                    shard,
+                    selected,
+                    workspace,
+                    budgets[rank],
+                )?
+            } else {
+                Exl3Tp2Weights::load_fitq2_packages(
+                    devices[rank],
+                    view,
+                    &entries,
+                    shard,
+                    selected,
+                    workspace,
+                    budgets[rank],
+                )?
+            };
             let exec = weights.execution_with_modules(preloaded[rank].take())?;
             ensure!(
                 !exec.uses_fp8_input(),
@@ -3477,7 +3559,7 @@ mod tests {
                     let arena = rank_arena_layout(0, "fitq2", &plan_refs)?;
                     let mut packed = Packed::default();
                     for l in &inv_routed {
-                        packed.extend(if tp == 1 { l.whole } else { l.halves });
+                        packed.extend(if tp == 1 { l.whole } else { l.rtx[0] });
                     }
                     assert_eq!(
                         packed.bytes(),
@@ -3572,7 +3654,7 @@ mod tests {
                         assert_eq!(sample_plan.arena_alignment_bytes, NANO_LAYER_ALIGN_PAD);
                         assert_eq!(sample_plan.arena_bytes, exp_layer);
                         assert_eq!(
-                            if tp == 1 { inv_routed[0].whole.bytes() } else { inv_routed[0].halves.bytes() },
+                            if tp == 1 { inv_routed[0].whole.bytes() } else { inv_routed[0].rtx[0].bytes() },
                             exp_layer
                         );
                         assert_eq!(packed.bytes(), exp_rank);

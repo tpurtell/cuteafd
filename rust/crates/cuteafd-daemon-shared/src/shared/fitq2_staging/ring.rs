@@ -239,8 +239,12 @@ fn convert<'a>(job: &StagingJob<'a>, source: &[u8], out: &mut [u8]) -> Result<Ve
                 );
                 unpack_signs_f16_range_into(src, p.global_shape[1], p.in_sign_range.clone(), &mut dst[..real_bytes])
                     .with_context(|| p.sign_in_record.clone())?;
-                for slot in dst[real_bytes..].chunks_exact_mut(2) {
-                    slot.copy_from_slice(&SIGN_POS_F16_BITS.to_le_bytes());
+                if p.has_trailing_zero_fill() {
+                    for slot in dst[real_bytes..].chunks_exact_mut(2) {
+                        slot.copy_from_slice(&SIGN_POS_F16_BITS.to_le_bytes());
+                    }
+                } else {
+                    dst[real_bytes..].fill(0);
                 }
                 for (view, offset) in &p.in_signs_destinations { put(view.as_str().into(), *offset, converted.clone()); }
             }
@@ -254,8 +258,12 @@ fn convert<'a>(job: &StagingJob<'a>, source: &[u8], out: &mut [u8]) -> Result<Ve
                 );
                 unpack_signs_f16_range_into(src, p.global_shape[0], p.out_sign_range.clone(), &mut dst[..real_bytes])
                     .with_context(|| p.record_name.clone())?;
-                for slot in dst[real_bytes..].chunks_exact_mut(2) {
-                    slot.copy_from_slice(&SIGN_POS_F16_BITS.to_le_bytes());
+                if p.has_trailing_zero_fill() {
+                    for slot in dst[real_bytes..].chunks_exact_mut(2) {
+                        slot.copy_from_slice(&SIGN_POS_F16_BITS.to_le_bytes());
+                    }
+                } else {
+                    dst[real_bytes..].fill(0);
                 }
                 for (view, offset) in &p.out_signs_destinations { put(view.as_str().into(), *offset, converted.clone()); }
             }

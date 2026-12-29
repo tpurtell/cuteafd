@@ -353,6 +353,15 @@ pub fn residency_for_fitq2_layer(
         plan.experts,
         plan.global_to_combined.len()
     );
+    if let Some(ragged_map) = &plan.ragged_map {
+        ensure!(
+            !plan.is_partial_residency() && ragged_map.len() == expected_descriptor_words,
+            "{}: invalid FITQ 2.0 ragged_map (len={}, partial={})",
+            plan.layer_prefix,
+            ragged_map.len(),
+            plan.is_partial_residency()
+        );
+    }
 
     let mut buffers = plan
         .arena_regions
@@ -376,7 +385,7 @@ pub fn residency_for_fitq2_layer(
         Ok(())
     })?;
 
-    Ok(V41Exl3Residency {
+    let residency = V41Exl3Residency {
         layer,
         world: plan.world,
         rank: plan.rank,
@@ -402,7 +411,11 @@ pub fn residency_for_fitq2_layer(
         unit_map: None,
         buffers,
         loads: Vec::new(),
-    })
+    };
+    if plan.is_ragged() {
+        super::execution::validate_ragged_map(&residency, plan.gated, plan.hidden, &plan.descriptor_map)?;
+    }
+    Ok(residency)
 }
 
 /// Build a [`SparkSlice`] from any backbone [`V41Exl3Residency`].

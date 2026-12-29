@@ -1506,15 +1506,19 @@ pub fn contract(
             ));
         } else if count > 0 {
             let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
+            let has_uniform = inv.routed[..count].iter().any(|l| !l.is_ragged);
+            let has_ragged = inv.routed[..count].iter().any(|l| l.is_ragged);
+            let package_count = (usize::from(has_uniform) + usize::from(has_ragged)).max(1);
             let rtx_ws = match s.rtx_expert_workspace {
                 Some(ws) => ws,
                 None if inv.routed_backend.is_exl3() => {
-                    workspace::rtx_exl3_workspace_parts_for_backend(
+                    workspace::rtx_exl3_workspace_parts_for_backend_packages(
                         cfg,
                         expert_width,
                         rows.max(s.decode_rows),
                         &inv.routed_backend,
                         routed_programs,
+                        package_count,
                     )
                     .map_err(refusal)?
                 }
@@ -1528,7 +1532,7 @@ pub fn contract(
             for gpu in 0..gpus {
                 let mut packed = Packed::default();
                 for layer in &inv.routed[..count] {
-                    packed.extend(if gpus == 1 { layer.whole } else { layer.halves });
+                    packed.extend(if gpus == 1 { layer.whole } else { layer.rtx[gpu] });
                 }
                 let location = Location::coordinator(gpu as u8);
                 components.extend(when(
@@ -1998,9 +2002,15 @@ pub fn execution(
         ));
     }
     let pair = gpus == 2;
-    let mut packed = Packed::default();
+    let mut packed_whole = Packed::default();
+    let mut packed_ranks = [Packed::default(), Packed::default()];
     for layer in &inv.routed[..count] {
-        packed.extend(if pair { layer.halves } else { layer.whole });
+        if pair {
+            packed_ranks[0].extend(layer.rtx[0]);
+            packed_ranks[1].extend(layer.rtx[1]);
+        } else {
+            packed_whole.extend(layer.whole);
+        }
     }
     let layers = modes
         .iter()
@@ -2057,7 +2067,7 @@ pub fn execution(
                         .filter(|_| gpu == 0)
                         .and_then(|pc| pc.arena_layout.as_ref())
                         .map_or(
-                            if count == 0 { 0 } else { packed.bytes() },
+                            if count == 0 { 0 } else { packed_whole.bytes() },
                             |a| a.bytes() as u64,
                         );
                     ExpertRange {
@@ -2075,7 +2085,7 @@ pub fn execution(
         tp2: (pair && count > 0).then(|| placement::Tp2Range {
             first: local[0],
             layers: count,
-            peak_bytes: [packed.bytes(); 2],
+            peak_bytes: [packed_ranks[0].bytes(), packed_ranks[1].bytes()],
         }),
         draft_experts: inv.mtp.as_ref().filter(|_| s.mtp).map(|(_, experts)| {
             let gpu = head_rank(gpus) as u8;

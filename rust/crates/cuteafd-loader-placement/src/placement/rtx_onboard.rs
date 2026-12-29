@@ -201,15 +201,22 @@ pub fn exl3_routed_prefill(catalog: &crate::OfficialV41Catalog, manifest: Option
 /// sibling fails closed; it never sizes (or runs) another precision.
 pub fn routed_capacity_manifest(root: &std::path::Path, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
     programs: impl Into<crate::plan::fitq_decode::RoutedPrograms>) -> Result<serde_json::Value> {
+    routed_capacity_manifest_for(root, codebook, capacity, programs, false)
+}
+
+/// [`routed_capacity_manifest`] with explicit `ragged` sibling selection (`#1537`).
+pub fn routed_capacity_manifest_for(root: &std::path::Path, codebook: cuteafd_loader_io::Exl3Codebook, capacity: u32,
+    programs: impl Into<crate::plan::fitq_decode::RoutedPrograms>, ragged: bool) -> Result<serde_json::Value> {
     let programs = programs.into();
-    let path = root.join(programs.export(capacity)).join("v41_exl3.json");
+    let path = root.join(programs.export_for(capacity, ragged)).join("v41_exl3.json");
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).with_context(|| format!(
         "read {}{}", path.display(),
-        if programs.a8_decode(capacity) { " (int8 decode needs this export; EXL3_DECODE=exact keeps A16)" }
+        if ragged { " (ragged FITQ 2.0 layers require -ragged AOT exports built with --fitq-ragged / CUTEAFD_FITQ_RAGGED)" }
+        else if programs.a8_decode(capacity) { " (int8 decode needs this export; EXL3_DECODE=exact keeps A16)" }
         else if programs.prefill.routed_a8(capacity) { " (int8 prefill needs this export; EXL3_PREFILL=exact keeps A16)" }
         else { "" }))?)?;
     codebook.check_aot_manifest(&value)?;
-    programs.check_export(capacity, &value).with_context(|| path.display().to_string())?;
+    programs.check_export_for(capacity, &value, ragged).with_context(|| path.display().to_string())?;
     Ok(value)
 }
 
