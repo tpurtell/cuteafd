@@ -264,15 +264,16 @@ fn section_6_tp2_counts_use_exact_pages_and_real_layer_ownership() {
 #[test]
 fn qwen4_moe_executor_registers_2rtx_layers_and_hops() {
     let executor = families::executor("qwen4_moe").unwrap();
-    assert_eq!(executor.modes, &[W0, W1]);
+    assert_eq!(executor.modes, &[W0, W1, LayerMode::HeadSplit]);
     assert_eq!(executor.attention_default(), AttentionPlacement::Layers);
     assert!(executor.hops);
-    assert!(executor.runs(W0) && executor.runs(W1));
-    for mode in [S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+    assert!(executor.runs(W0) && executor.runs(W1) && executor.runs(LayerMode::HeadSplit));
+    for mode in [S0, S1, LayerMode::ContextSplit] {
         assert!(!executor.runs(mode), "{mode:?}");
     }
     assert_eq!(executor.check_attention(None, 2, true).unwrap(), AttentionPlacement::Layers);
     assert_eq!(executor.check_attention(Some(AttentionPlacement::Layers), 2, true).unwrap(), AttentionPlacement::Layers);
+    assert_eq!(executor.check_attention(Some(AttentionPlacement::Heads), 2, true).unwrap(), AttentionPlacement::Heads);
     assert_eq!(executor.check_attention(None, 1, false).unwrap(), AttentionPlacement::Heads);
     assert!(matches!(executor.check_attention(Some(AttentionPlacement::Context), 2, true),
         Err(PlacementError::AttentionPlacement { family: "qwen4_moe", mode: AttentionPlacement::Context, .. })));
@@ -291,7 +292,7 @@ fn qwen4_moe_executor_registers_2rtx_layers_and_hops() {
     assert!(local.layers.iter().all(|layer| layer.mode == W0));
     assert!(local.hops.is_empty());
     executor.check(&local).unwrap();
-    for mode in [S0, S1, LayerMode::HeadSplit, LayerMode::ContextSplit] {
+    for mode in [S0, S1, LayerMode::ContextSplit] {
         let mut unsupported = local.clone();
         unsupported.layers[0].mode = mode;
         assert!(matches!(executor.check(&unsupported),
