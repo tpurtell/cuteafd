@@ -552,21 +552,19 @@ stated hardware or marked unmeasured. Debug, profiling and capacity knobs are
 documented in their own sections, not here. A PR that adds an optional,
 default-off performance lever adds its row here in the same PR (AGENTS.md).
 
-V4.1 coordinator builds can opt into native SM120 MXFP4 overlay scoring
-with CMake `-DCUTEAFD_V41_INDEX_MXFP4=ON` (default OFF). This requires
+V4.1 coordinators fuse MXFP4 scoring and Top-512 selection by default
+during prefill. They preload the kernels on each RTX device during admission.
+Decode, speculative verification, audits and single-group followers eligible
+for graph capture keep the separate scorer. The causal bypass for up to
+512 candidates is unchanged.
+
+For the separate scorer, V4.1 coordinator builds can opt into native SM120
+MXFP4 overlay scoring with CMake `-DCUTEAFD_V41_INDEX_MXFP4=ON` (default OFF). This requires
 `CUTEAFD_ENABLE_V41_FP8_AOT=ON`, a verified SparkInfer pin supporting
 native overlay scoring and 4-byte aligned packed queries, keys and proposals.
 Eager and captured launches reuse the same score and selection buffers.
 The MMA accumulation order changes. Serving fidelity and speed remain
 unqualified.
-
-For private V4.1 coordinator WIP builds, `CUTEAFD_WIP_CARGO_FEATURES=dev-private-top512`
-also sets `-DCUTEAFD_V41_PREFILL_TOP512=ON` (default OFF). It requires the
-V4.1 FP8 AOT build and a verified SparkInfer pin providing `_v41_top512`.
-The native library includes four fused MXFP4 selection kernels for eligible
-prefill groups. Decode, verification, audits and single-group capturable
-followers keep the existing selector. The coordinator preloads the kernels
-on each device during admission. Serving fidelity and speed remain unqualified.
 
 Ling-3.3-flash (`ling33`) and GLM-5.4 (`glm54`) FITQ 2.0 deployments can opt
 into native packed GPU execution for `kv_a_proj_with_mqa` (`plain8`, `rot_in=128`,

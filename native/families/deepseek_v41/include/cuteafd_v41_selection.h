@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-// Private prefill ABI for a single contiguous ScoreGroup. The caller supplies
+// Fused prefill ABI for a single contiguous ScoreGroup. The caller supplies
 // device-local, lifetime-pinned views and a non-default stream on that device.
 // Use the source wave's scratch guard and stream through publication. Keep
 // metadata and proposals at stable addresses. Contents may change on replay.

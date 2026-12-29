@@ -295,15 +295,6 @@ _wip_ordered_tokens() {
   [[ -n "$raw" ]] || return 0
   tr ';' '\n' <<<"$raw" | sed '/^$/d' | awk '!seen[$0]++' | paste -sd';' -
 }
-# This Cargo feature also selects four native kernels. Use the same resolved
-# switch for both cache identity and CMake, including an explicit OFF on reuse.
-_wip_v41_prefill_top512() {
-  if [[ "$v41_coordinator_aot" == ON && "${CUTEAFD_WIP_CARGO_FEATURES:-}" =~ (^|[[:space:],])dev-private-top512($|[[:space:],]) ]]; then
-    echo ON
-  else
-    echo OFF
-  fi
-}
 wip_native_key() {
   local family_var active_families=() active_live_rows=()
   local context_split_effective=OFF mimo_geoms="" glmf_wide="" max_ctx="" live_rows_effective=""
@@ -376,7 +367,6 @@ wip_native_key() {
       "$coordinator_aot" "$xgrammar" "$audio_aot" "$exl3_aot" "$nvfp4_aot" \
       "$v41_expert_aot" "$v41_coordinator_aot" "$v41_nvfp4_aot" "$vision_attention_aot" \
       "$ergo_aot" "$qwen4_moe_aot" "${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}"
-    [[ "$(_wip_v41_prefill_top512)" != ON ]] || printf 'v41-prefill-top512 ON\n'
     [[ "${CUTEAFD_WIP_NANO_REPLY:-OFF}" != ON ]] || printf 'nano-reply ON\n'
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
@@ -522,7 +512,6 @@ cmake \
   -DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_V41_ATTENTION_AOT="$v41_coordinator_aot" \
   -DCUTEAFD_ENABLE_V41_HC_LAGGED_AOT="$v41_coordinator_aot" \
-  -DCUTEAFD_V41_PREFILL_TOP512="$(_wip_v41_prefill_top512)" \
   -DCUTEAFD_ENABLE_V41_NARROW_AOT="$v41_coordinator_aot" \
   -DCUTEAFD_ENABLE_RDMA=ON \
   -DCUTEAFD_EXPORT_LINEINFO="${CUTEAFD_WIP_EXPORT_LINEINFO:-OFF}" \
