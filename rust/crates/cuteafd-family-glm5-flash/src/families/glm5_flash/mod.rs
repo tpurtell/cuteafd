@@ -183,7 +183,9 @@ pub struct EngineArgs {
     /// The DSA index cache: `keys` keeps every token's BF16 key | gate row beside its latent
     /// record (11,804 B per token over the 11 MLA layers); `compact` keeps only the pooled keys
     /// and each sequence's open pool (at most three rows), 6,172 B per token, with the same
-    /// pooled keys bit for bit. A two-GPU head split keeps `keys`.
+    /// pooled keys bit for bit. Under a two-GPU head split (`ATTENTION_PLACEMENT=heads`),
+    /// launcher `auto` defaults to `keys` while explicit `compact` is supported (`context` always
+    /// uses `compact`).
     #[arg(long, value_enum, env = "CUTEAFD_GLMF_INDEX_CACHE", default_value = "keys")]
     pub index_cache: engine::IndexCache,
     /// Rows per unit; 0 selects the shared topology policy (at most 4096).
