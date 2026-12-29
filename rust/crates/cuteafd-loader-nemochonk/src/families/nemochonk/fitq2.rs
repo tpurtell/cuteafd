@@ -257,23 +257,6 @@ fn check_record_input_rotated_128(name: &str, record: &Record, manifest: &Manife
     Ok(())
 }
 
-/// True iff `manifest` quantizes `mtp_layers.0` pair projections (`indexer.wk` or
-/// `routed_expert_down_proj`), whose sibling BF16 kernels (`weights_proj` / `gate`)
-/// are fused-only today.
-pub fn mtp_has_quantized_pair_proj(manifest: &Manifest) -> bool {
-    [
-        "mtp_layers.0.attention.indexer.wk.weight",
-        "mtp_layers.0.routed_expert_down_proj.weight",
-    ]
-    .iter()
-    .any(|name| {
-        manifest
-            .records
-            .get(*name)
-            .is_some_and(|r| matches!(r.kind, Kind::Linear { .. }))
-    })
-}
-
 fn is_trunk_dsa_kv(cfg: &NemoChonkConfig, name: &str) -> bool {
     let Some(rest) = name.strip_prefix("layers.") else {
         return false;
@@ -837,9 +820,6 @@ pub struct Fitq2Catalog {
     pub routed: SlotPrograms,
     pub has_mtp: bool,
     pub mtp_routed_is_fitq2: bool,
-    /// True iff `mtp_layers.0` quantizes `indexer.wk` or `routed_expert_down_proj` (whose paired
-    /// BF16 siblings `weights_proj` and `gate` only have fused BF16 kernels today; requires `--mtp 0`).
-    pub mtp_has_quantized_pair_proj: bool,
     pub has_vision: bool,
     /// True iff the bundled Pixtral vision tower contains native FITQ 2.0 `Kind::NativeVisionFq6`
     /// records (PR 1 requires `VISION=off` / `VISION=auto` -> off until `#1616` implements execution).
@@ -968,7 +948,6 @@ impl Fitq2Catalog {
             }
             accounted.insert(weight);
         }
-        let mtp_has_quantized_pair_proj = mtp_has_quantized_pair_proj(manifest);
 
         // 2. Validate every sparse MoE sublayer's ungated clamped_relu2 routed experts
         //    (`w1/w2`, `gate_up/down`, or `up/down`), enforcing FORMAT-3b.md §1 full_blocks == config width
@@ -1378,7 +1357,6 @@ impl Fitq2Catalog {
             routed,
             has_mtp,
             mtp_routed_is_fitq2,
-            mtp_has_quantized_pair_proj,
             has_vision,
             vision_is_fitq2_fq6,
             embedding_is_int8row,

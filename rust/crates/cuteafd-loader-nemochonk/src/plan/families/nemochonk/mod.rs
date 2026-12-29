@@ -1117,7 +1117,7 @@ impl Family for NemoChonk {
             )),
             ..Default::default()
         };
-        let default_mtp = catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj;
+        let default_mtp = catalog.has_mtp;
         if sparks > 0 && catalog.is_ragged {
             let accounting = resident_accounting(&exact, &dense, &[])?;
             return Ok(Some(ExecutablePlan {
@@ -1275,23 +1275,6 @@ impl Family for NemoChonk {
             .layout
             .as_ref()
             .map_or(default_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
-        if planned_mtp && catalog.mtp_has_quantized_pair_proj {
-            return Ok(Some(ExecutablePlan {
-                runtime: RuntimeStatus::Planned,
-                accounting,
-                expert_tile_order: tile_order,
-                host_ledger: None,
-                unqualified_work_warnings: Vec::new(),
-                memory_layout: None,
-                placement_supported: false,
-                fits: false,
-                hints: vec![Hint {
-                    what: "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling BF16 pair kernels (weights_proj/gate) are fused-only today".into(),
-                    how: "Pass --mtp 0 until unfused BF16 pair projections are exported for quantized MTP core.".into(),
-                }],
-                deployment: base_deployment(false),
-            }));
-        }
         if catalog.vision_is_fitq2_fq6 && !matches!(ctx.options.vision, MediaMode::Off | MediaMode::Auto) {
             return Ok(Some(ExecutablePlan {
                 runtime: RuntimeStatus::Planned,
@@ -1363,6 +1346,42 @@ impl Family for NemoChonk {
         ) {
             Ok(outcome) => outcome,
             Err(error) => {
+                let fits_without_drafter = planned_mtp
+                    && cuteafd_loader_placement::placement::expert_cache::is_capacity_shortfall(
+                        &error,
+                    )
+                    && {
+                        let mut without_mtp = layout_opts.clone();
+                        without_mtp.native_mtp_layers = 0;
+                        placement::solve_fitq2(
+                            &cfg,
+                            &catalog,
+                            ctx,
+                            &without_mtp,
+                            effective_prefill,
+                            effective_decode,
+                        )
+                        .is_ok()
+                    };
+                let (what, how) = if fits_without_drafter {
+                    (
+                        format!(
+                            "NemoChonk FITQ 2.0 placement refused: {error:#} \
+                             (fits without the MTP drafter; pass --mtp 0 or SPECULATOR=off)"
+                        ),
+                        "It fits without the MTP drafter: pass --mtp 0 or SPECULATOR=off to serve without it. \
+                         Otherwise use an even H128 Spark world (Nano: 0/1/2/4/8, Flash: 0/1/2/4/7/8), \
+                         automatic RTX onboarding, a smaller KV format, or more device memory."
+                            .into(),
+                    )
+                } else {
+                    (
+                        format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
+                        "Use an even H128 Spark world (Nano: 0/1/2/4/8, Flash: 0/1/2/4/7/8), \
+                         automatic RTX onboarding, a smaller KV format, or more device memory."
+                            .into(),
+                    )
+                };
                 return Ok(Some(ExecutablePlan {
                     runtime: RuntimeStatus::Planned,
                     accounting,
@@ -1372,10 +1391,7 @@ impl Family for NemoChonk {
                     memory_layout: None,
                     placement_supported: false,
                     fits: false,
-                    hints: vec![Hint {
-                        what: format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
-                        how: "Use an even H128 Spark world (Nano: 0/1/2/4/8, Flash: 0/1/2/4/7/8), automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
-                    }],
+                    hints: vec![Hint { what, how }],
                     deployment: base_deployment(planned_mtp),
                 }));
             }

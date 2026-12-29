@@ -1466,8 +1466,8 @@ pub(super) fn with_runtime<T>(
                 fitq2_cat,
                 view,
                 &inv,
-                settings,
-                solve_budgets,
+                settings.clone(),
+                solve_budgets.clone(),
                 tile_order,
                 &swap,
                 |ws_rows| {
@@ -1484,7 +1484,19 @@ pub(super) fn with_runtime<T>(
                         output: u64::try_from(ws.requests[1])?,
                     })
                 },
-            )?;
+            )
+            .map_err(|err| {
+                if settings.mtp
+                    && cuteafd_loader_placement::placement::expert_cache::is_capacity_shortfall(&err)
+                    && recipe::fits_without_mtp(cfg, &inv, &settings, solve_budgets.clone())
+                {
+                    err.context(
+                        "It fits without the MTP drafter: pass --mtp 0 or SPECULATOR=off to serve without it",
+                    )
+                } else {
+                    err
+                }
+            })?;
             reconcile_admitted_expert_swap_boundary(&mut resolved, &admitted);
             (
                 admitted.settings,
@@ -1495,10 +1507,24 @@ pub(super) fn with_runtime<T>(
                 admitted.partial_expert_cache,
             )
         } else {
+            let solve_refused = |r: p::Refusal| {
+                if settings.mtp
+                    && cuteafd_loader_placement::placement::fitq2_admission::lacks_memory(&r)
+                    && recipe::fits_without_mtp(cfg, &inv, &settings, solve_budgets.clone())
+                {
+                    anyhow::anyhow!(
+                        "NemoChonk placement refused: {r}. It fits without the MTP drafter: pass \
+                         --mtp 0 or SPECULATOR=off to serve without it."
+                    )
+                } else {
+                    refused(r)
+                }
+            };
             let (solved, no_onboard, vision_placement) =
-                recipe::solve(cfg, &inv, &settings, solve_budgets).map_err(refused)?;
-            let placed =
-                recipe::execution(cfg, &inv, &settings, &solved, no_onboard).map_err(refused)?;
+                recipe::solve(cfg, &inv, &settings, solve_budgets.clone())
+                    .map_err(&solve_refused)?;
+            let placed = recipe::execution(cfg, &inv, &settings, &solved, no_onboard)
+                .map_err(&solve_refused)?;
             (settings, solved, no_onboard, vision_placement, placed, None)
         };
     let _ = no_onboard;

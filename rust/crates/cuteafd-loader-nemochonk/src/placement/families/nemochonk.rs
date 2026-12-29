@@ -2224,6 +2224,27 @@ pub fn solve(
     solve_inner(cfg, inv, s, budgets, None)
 }
 
+/// Returns `true` when `s.mtp` is enabled and the exact same launch fits once the MTP drafter is
+/// disabled, so capacity refusals caused by the drafter can direct users to `--mtp 0` /
+/// `SPECULATOR=off`.
+pub fn fits_without_mtp(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    s: &Settings,
+    budgets: Vec<p::Budget>,
+) -> bool {
+    if !s.mtp {
+        return false;
+    }
+    let mut inv_no_mtp = inv.clone();
+    inv_no_mtp.mtp = None;
+    let mut s_no_mtp = s.clone();
+    s_no_mtp.mtp = false;
+    s_no_mtp.mtp_expert_workspace = None;
+    s_no_mtp.mtp_trellis_scratch = None;
+    solve(cfg, &inv_no_mtp, &s_no_mtp, budgets).is_ok()
+}
+
 fn solve_inner(
     cfg: &NemoChonkConfig,
     inv: &Inventory,

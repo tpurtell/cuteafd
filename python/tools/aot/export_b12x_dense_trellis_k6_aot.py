@@ -355,8 +355,12 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_flash_dense_up_tp2", 5632, 11264, 1),
     ("nemochonk_flash_dense_down", 22528, 5632, 1),
     ("nemochonk_flash_dense_down_tp2", 11264, 5632, 2),
-    # Quantized MTP envelopes use whole [d, 2d] weights even with two trunk ranks.
+    # Quantized MTP envelopes & FITQ 2.0 MTP indexer/LatentMoE projections use whole weights even on TP2.
     ("nemochonk_flash_mtp_linear", 11264, 5632, 1),
+    ("nemochonk_flash_mtp_index_k", 5632, 128, 1),
+    ("nemochonk_flash_mtp_index_q", 5632, 1024, 1),
+    ("nemochonk_flash_mtp_routed_down", 5632, 1536, 1),
+    ("nemochonk_flash_mtp_routed_up", 1536, 5632, 1),
     ("nemochonk_flash_shared_up", 5632, 7168, 1),
     ("nemochonk_flash_shared_up_tp2", 5632, 3584, 1),
     ("nemochonk_flash_shared_down", 7168, 5632, 1),

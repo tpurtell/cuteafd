@@ -158,7 +158,7 @@ pub struct IndexerWeights {
     pub q_input_norm_w: Buffer,
     pub q_input_norm_b: Buffer,
     pub wq_b: LinearWeight,
-    pub wk: Buffer,
+    pub wk: LinearWeight,
     pub k_norm_w: Buffer,
     pub k_norm_b: Buffer,
     pub weights_proj: Buffer,
@@ -183,7 +183,7 @@ pub struct ClampedFfnWeights {
 pub struct MoeCoreWeights {
     pub gate: Buffer,
     pub router_biases: Buffer,
-    pub down_proj: Buffer,
+    pub down_proj: LinearWeight,
     pub latent_norm: Buffer,
     pub up_proj: LinearWeight,
     pub shortcut_reader: Option<Buffer>,
@@ -1418,6 +1418,11 @@ impl<'a> RankWeights<'a> {
 
     fn linear(&self, stem: &str, k: usize, n: usize) -> Result<LinearWeight> {
         if let Some(&index) = self.trellis_index.get(stem) {
+            let shape = self.trellis[index].shape;
+            ensure!(
+                shape == [n, k],
+                "{stem}: mounted trellis shape {shape:?} differs from expected [{n}, {k}]"
+            );
             return Ok(LinearWeight::Trellis { index, k, n });
         }
         if self.core_mode == CoreNumericsMode::Fp8Block128 && self.fp8_shapes.contains_key(stem) {
@@ -1541,7 +1546,7 @@ impl<'a> RankWeights<'a> {
             q_input_norm_w: self.get(&format!("{prefix}.q_input_norm.weight"))?,
             q_input_norm_b: self.get(&format!("{prefix}.q_input_norm.bias"))?,
             wq_b: self.linear(&format!("{prefix}.wq_b"), dim, n_heads * head_dim)?,
-            wk: self.get(&format!("{prefix}.wk.weight"))?,
+            wk: self.linear(&format!("{prefix}.wk"), dim, head_dim)?,
             k_norm_w: self.get(&format!("{prefix}.k_norm.weight"))?,
             k_norm_b: self.get(&format!("{prefix}.k_norm.bias"))?,
             weights_proj: self.get(&format!("{prefix}.weights_proj.weight"))?,
@@ -1573,7 +1578,11 @@ impl<'a> RankWeights<'a> {
         Ok(MoeCoreWeights {
             gate: self.get(&format!("{p}.gate.weight"))?,
             router_biases: self.get(&format!("{p}.router_biases"))?,
-            down_proj: self.get(&format!("{p}.routed_expert_down_proj.weight"))?,
+            down_proj: self.linear(
+                &format!("{p}.routed_expert_down_proj"),
+                cfg.dim,
+                cfg.moe.expert_latent_dim,
+            )?,
             latent_norm: self.get(&format!("{p}.routed_expert_norm.weight"))?,
             up_proj: self.linear(
                 &format!("{p}.routed_expert_up_proj"),
@@ -1598,12 +1607,6 @@ impl<'a> RankWeights<'a> {
     }
 
     pub fn mtp_core(&self, cfg: &NemoChonkConfig) -> Result<MtpCoreWeights> {
-        ensure!(
-            !self.trellis_index.contains_key("mtp_layers.0.attention.indexer.wk")
-                && !self.trellis_index.contains_key("mtp_layers.0.routed_expert_down_proj"),
-            "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling \
-             BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
-        );
         let mtp = cfg.mtp.as_ref().context("NemoChonk config lacks mtp")?;
         let d = cfg.dim;
         let q_dim = cfg.n_heads * cfg.head_dim;
@@ -1632,13 +1635,17 @@ impl<'a> RankWeights<'a> {
             moe: MoeCoreWeights {
                 gate: self.get(&format!("{p}.gate.weight"))?,
                 router_biases: self.get(&format!("{p}.router_biases"))?,
-                down_proj: self.get(&format!("{p}.routed_expert_down_proj.weight"))?,
+                down_proj: self.linear(
+                    &format!("{p}.routed_expert_down_proj"),
+                    d,
+                    cfg.moe.expert_latent_dim,
+                )?,
                 latent_norm: self.get(&format!("{p}.routed_expert_norm.weight"))?,
                 up_proj: self.linear(
-                &format!("{p}.routed_expert_up_proj"),
-                cfg.moe.expert_latent_dim,
-                cfg.dim,
-            )?,
+                    &format!("{p}.routed_expert_up_proj"),
+                    cfg.moe.expert_latent_dim,
+                    cfg.dim,
+                )?,
                 shortcut_reader: None,
                 shortcut_norm: mtp
                     .shortcut_moe
@@ -2925,6 +2932,110 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fitq2_quantized_mtp_pair_projections_mount_packed_with_standalone_bf16_and_zero_other() -> Result<()> {
+        use crate::shared::fitq2_staging::HostArenaSink;
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_loader_nemochonk::plan::families::nemochonk::tests::{
+            tiny_params_json, write_real_package_ragged_nemochonk_snapshot,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 512usize << 20)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let cfg = write_real_package_ragged_nemochonk_snapshot(
+            dir.path(),
+            &tiny_params_json(),
+            &|_sub_opt, e, full_blocks| if e % 2 == 0 { full_blocks - 1 } else { full_blocks },
+            true,
+            true,
+            false,
+            &|_| {},
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let manifest = view.fitq2().expect("FITQ 2.0 manifest");
+        let checkpoint = Checkpoint::open_view(&view)?;
+        let (mode, mtp_layout, mtp_catalog) = fitq2_core_region_plan(&cfg, &view, 0, 1, true)?;
+        let mtp_dense = plan_core_dense_staging(&cfg, &mtp_catalog, manifest, 0, 1, true)?;
+        let mtp_exact = plan_core_exact_staging(&cfg, &mtp_catalog, manifest, 0, 1, true)?;
+
+        // Non-decompression invariant: none of the 4 fq6 MTP projections go through Bf16Rows.
+        assert!(mtp_exact.decoded_verbatim.is_empty() && mtp_exact.decoded_embedding.is_none());
+        let mut mtp_host = HostArenaSink::new(mtp_layout.clone());
+        stage_fitq2_core_with_manifest_into_sink(
+            dir.path(),
+            Some(manifest),
+            &mtp_dense,
+            &mtp_exact,
+            false,
+            &mut mtp_host,
+        )?;
+        mtp_host.verify_complete()?;
+
+        let mtp_rw = RankWeights::load_mtp(device, &checkpoint, &cfg, mode, 1)?;
+        assert_eq!(mtp_rw.layout().bytes(), mtp_layout.bytes(), "other_bytes must be 0");
+
+        let core = mtp_rw.mtp_core(&cfg)?;
+        let idx_w = core.dsa.indexer.expect("MTP indexer");
+        let mtp_cfg = cfg.mtp.as_ref().expect("MTP config");
+
+        // All 4 MTP projections resolve to packed native LinearWeight::Trellis (NEVER Bf16).
+        let assert_trellis = |lw: LinearWeight, stem: &str, want_k: usize, want_n: usize| -> Result<()> {
+            match lw {
+                LinearWeight::Trellis { index, k, n } => {
+                    assert_eq!((k, n), (want_k, want_n), "{stem} dims");
+                    let cw = mtp_rw.trellis_weight(index)?;
+                    assert_eq!(cw.shape, [want_n, want_k], "{stem} CoreWeights shape");
+                    assert_eq!(cw.width(), 6, "{stem} must remain packed 6-bit fq6");
+                    assert!(
+                        !mtp_rw.views.contains_key(&format!("{stem}.weight")),
+                        "{stem} must not retain any expanded dense BF16 view"
+                    );
+                    Ok(())
+                }
+                other => anyhow::bail!("{stem}: expected LinearWeight::Trellis, found {other:?}"),
+            }
+        };
+        assert_trellis(idx_w.wk, "mtp_layers.0.attention.indexer.wk", cfg.dim, mtp_cfg.dsa.head_dim)?;
+        assert_trellis(
+            idx_w.wq_b,
+            "mtp_layers.0.attention.indexer.wq_b",
+            cfg.dim,
+            mtp_cfg.dsa.n_heads * mtp_cfg.dsa.head_dim,
+        )?;
+        assert_trellis(
+            core.moe.down_proj,
+            "mtp_layers.0.routed_expert_down_proj",
+            cfg.dim,
+            cfg.moe.expert_latent_dim,
+        )?;
+        assert_trellis(
+            core.moe.up_proj,
+            "mtp_layers.0.routed_expert_up_proj",
+            cfg.moe.expert_latent_dim,
+            cfg.dim,
+        )?;
+
+        // Standalone BF16 sibling weights (`weights_proj` & `gate`) are mounted verbatim with exact extents.
+        assert_eq!(idx_w.weights_proj.bytes, mtp_cfg.dsa.n_heads * cfg.dim * 2);
+        assert_eq!(core.moe.gate.bytes, cfg.moe.num_experts * cfg.dim * 2);
+        let mut got_wp = vec![0u8; idx_w.weights_proj.bytes];
+        library.copy_d2h_quiescent(&mut got_wp, idx_w.weights_proj)?;
+        assert_eq!(
+            got_wp.as_slice(),
+            mtp_host.view_bytes("mtp_layers.0.attention.indexer.weights_proj.weight")?
+        );
+        let mut got_gate = vec![0u8; core.moe.gate.bytes];
+        library.copy_d2h_quiescent(&mut got_gate, core.moe.gate)?;
+        assert_eq!(got_gate.as_slice(), mtp_host.view_bytes("mtp_layers.0.gate.weight")?);
         Ok(())
     }
 }
