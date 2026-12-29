@@ -295,11 +295,6 @@ pub fn validate_family_kv_tier_spec(
             if !backing.any() {
                 return Err("Supported FamilyKvTierSpec must enable at least one backing tier");
             }
-            if spec.has_positional_marks || layout.mark_bytes > 0 {
-                return Err(
-                    "Supported FamilyKvTierSpec cannot carry positional marks (vaulted mark payloads not implemented)",
-                );
-            }
             if spec.has_draft_state || layout_has_draft {
                 return Err(
                     "Supported FamilyKvTierSpec cannot carry draft pages/rings (vaulted draft payloads not implemented)",
@@ -308,10 +303,20 @@ pub fn validate_family_kv_tier_spec(
             if layout.mark_store != MarkStore::Arena {
                 return Err("Supported FamilyKvTierSpec requires MarkStore::Arena (no pool-backed marks)");
             }
-            if layout.open_page != OpenPageRows::NoBmsPages {
-                return Err(
-                    "Supported FamilyKvTierSpec cannot have BMS open-page staging rows",
-                );
+            match layout.open_page {
+                OpenPageRows::NoBmsPages => {}
+                OpenPageRows::CarriedByMark => {
+                    if !spec.has_positional_marks || layout.mark_bytes == 0 {
+                        return Err(
+                            "Supported FamilyKvTierSpec with OpenPageRows::CarriedByMark requires positional marks (mark_bytes > 0)",
+                        );
+                    }
+                }
+                OpenPageRows::NotCarried => {
+                    return Err(
+                        "Supported FamilyKvTierSpec cannot use OpenPageRows::NotCarried (open-page rows are not carried in positional marks)",
+                    );
+                }
             }
             if layout.page_rows == 0 || usize::from(native_unit_rows) != layout.page_rows {
                 return Err(

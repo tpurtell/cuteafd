@@ -43,7 +43,7 @@ use crate::media::{round_frontier, snapshot_media, verify_media, MediaError, Med
 use super::entry::{victim, After, Entry, EntryId, Mark};
 use super::family::{BoxError, CaptureTicket, Eviction, FamilyLayout, MarkStore, PageOwners, PrefixFamily, RestoreCandidate,
     RestoreContext, RestoreFidelity, RestorePlan};
-use super::marks::MarkArena;
+use super::marks::{MarkArena, MarkSlot};
 use super::pages::{Need, PoolExhausted, RefPagePool};
 use cuteafd_core::prefix::{Retention, SnapshotKind};
 use cuteafd_core::PrefixIdentity;
@@ -1691,6 +1691,72 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             // exact positional restore.
             requires_positional_mark: self.layout.mark_bytes > 0,
         })
+    }
+
+    /// Returns the device arena [`MarkSlot`] currently held by retained entry `id`, if any.
+    pub fn snapshot_entry_mark_slot(&self, id: EntryId) -> Option<MarkSlot> {
+        match self.entries.get(&id)?.mark {
+            Some(Mark::Slot(slot)) => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// Free device arena mark slots currently available without evicting a retained snapshot.
+    pub fn mark_arena_free(&self) -> usize {
+        self.arena.free()
+    }
+
+    /// Total device arena mark slots admitted on this cache.
+    pub fn mark_arena_slots(&self) -> usize {
+        self.arena.slots()
+    }
+
+    /// Reserves a temporary device arena [`MarkSlot`] for staging a vaulted positional mark
+    /// restore (`#1521`). Drains `family` before reusing any slot; if all arena slots are
+    /// currently held by retained device snapshots, evicts the LRU mark-bearing snapshot to free
+    /// one slot. Returns `Ok(None)` if this cache has no arena mark slots or none can be freed.
+    pub fn take_staging_mark_slot<F: PrefixFamily<M>>(
+        &mut self,
+        family: &F,
+    ) -> Result<Option<MarkSlot>, PrefixError> {
+        if !self.arena_marks() || self.arena.slots() == 0 {
+            return Ok(None);
+        }
+        self.drain(family)?;
+        while self.arena.free() == 0 {
+            let Some(id) = self.mark_victim() else {
+                return Ok(None);
+            };
+            self.evict(family, id)?;
+        }
+        Ok(self.arena.take().ok())
+    }
+
+    /// Returns a temporary staging [`MarkSlot`] acquired via [`Self::take_staging_mark_slot`]
+    /// back to the arena after unconditionally draining `family` (so GPU D2D copies reading from
+    /// `slot` inside `restore_with` have strictly completed before reuse).
+    pub fn release_staging_mark_slot<F: PrefixFamily<M>>(
+        &mut self,
+        family: &F,
+        slot: MarkSlot,
+    ) -> Result<(), PrefixError> {
+        family
+            .drain()
+            .map_err(|source| PrefixError::Family { what: "staging mark drain", source })?;
+        self.dirty = false;
+        self.arena.give_back(slot);
+        Ok(())
+    }
+
+    /// Permanently quarantines a temporary staging [`MarkSlot`] whose restore DMA failed
+    /// non-quiescently so the arena never hands that slot out again.
+    pub fn quarantine_staging_mark_slot(&mut self, slot: MarkSlot) {
+        self.quarantine.push(Quarantined {
+            _pages: Vec::new(),
+            _mark: Some(Mark::Slot(slot)),
+            _draft: None,
+        });
+        self.stats.quarantined += 1;
     }
 
     fn build_evictable_snapshot(

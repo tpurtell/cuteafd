@@ -590,6 +590,8 @@ pub struct Adapter<'r, 'a, E: Execution<'a>> {
     vision: Option<MistralSpanExpander>,
     slot_media: RefCell<Vec<Option<RequestMedia>>>,
     profile: RefCell<[f64; 2]>,
+    spark_kv_tier: RefCell<Option<crate::shared::prefix::SparkKvTierSpec>>,
+    spark_kv_topology: String,
 }
 
 impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
@@ -627,7 +629,20 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             vision,
             slot_media: RefCell::new(slot_media),
             profile: RefCell::new([0.; 2]),
+            spark_kv_tier: RefCell::new(None),
+            spark_kv_topology: String::new(),
         })
+    }
+
+    /// Attaches the admitted `#1519` Spark KV-tiering spec for `KV_TIER=spark|spark-ddr5`.
+    pub fn with_spark_kv_tier(
+        mut self,
+        spec: crate::shared::prefix::SparkKvTierSpec,
+        topology: String,
+    ) -> Self {
+        self.spark_kv_tier = RefCell::new(Some(spec));
+        self.spark_kv_topology = topology;
+        self
     }
 
     pub(super) fn execution(&self) -> &RefCell<E> {
@@ -651,7 +666,8 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
         args: &PrefixArgs,
         lanes: usize,
     ) -> Result<(NemoChonkPrefix<'a>, PrefixCache<HostCopyEngine<'a>, ()>)> {
-        NemoChonkPrefix::create_cache(
+        let spark_spec = self.spark_kv_tier.borrow_mut().take();
+        NemoChonkPrefix::create_cache_with_spark(
             self.cfg,
             self.shape.core_mode,
             self.shape.kv,
@@ -663,6 +679,7 @@ impl<'r, 'a, E: Execution<'a>> Adapter<'r, 'a, E> {
             args,
             lanes,
             self.shape.host_prefix_bytes,
+            spark_spec,
         )
     }
 
@@ -931,6 +948,57 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         lanes: usize,
     ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>, ()>)> {
         self.admitted_cache(args, lanes)
+    }
+
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+    ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>> {
+        let mode = args.kv_tier.into_mode();
+        if !mode.uses_spark() {
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+        }
+        ensure!(
+            self.shape.host_prefix_bytes > 0,
+            "NemoChonk KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota for vaulted GDP positional marks (#1521)",
+            mode.label()
+        );
+        let (fallback_ddr5, mark_host_ddr5) = match mode {
+            crate::shared::kv_paging::KvTierMode::SparkDdr5 => {
+                // Single shared CudaCopyEngine registering BOTH DSA KV/indexer AND GDP/BMS mark arenas.
+                let fb_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.library,
+                    family.snapshot_owners(),
+                )?;
+                (Some((fb_cuda, self.shape.host_prefix_bytes)), None)
+            }
+            crate::shared::kv_paging::KvTierMode::Spark => {
+                // Dedicated CudaCopyEngine registering ONLY GDP/BMS mark arenas (DSA KV stays on Spark).
+                let mark_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.library,
+                    family.mark_owners(),
+                )?;
+                (None, Some((mark_cuda, self.shape.host_prefix_bytes)))
+            }
+            _ => (None, None),
+        };
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_with_spark(
+            args,
+            family,
+            cache,
+            crate::shared::kv_paging::SparkKvTierFactoryConfig {
+                library: self.library,
+                fallback_ddr5,
+                mark_host_ddr5,
+                reserved_vault_slots: 0,
+                kv_min_tokens: 0,
+                vault_limits: None,
+                topology: self.spark_kv_topology.clone(),
+                kv_format: self.shape.kv.dsa.label(),
+            },
+        )
     }
 
     fn prepare(
@@ -1795,6 +1863,8 @@ mod tests {
             vision: None,
             slot_media: RefCell::new((0..shape.slots).map(|_| None).collect()),
             profile: RefCell::new([0.; 2]),
+            spark_kv_tier: RefCell::new(None),
+            spark_kv_topology: String::new(),
         };
         test(&adapter)
     }

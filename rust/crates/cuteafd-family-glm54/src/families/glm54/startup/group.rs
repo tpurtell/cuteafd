@@ -281,12 +281,13 @@ impl Planned {
         let delivered = Group::<N>::new(launch)?.deliver(peers, devices, dense, sets)?;
         let mut mounted = Vec::new();
         let mut ranks = delivered.into_iter();
-        let engine = Engine::open_with(
+        let engine = Engine::open_with_loader(
             programs,
             &devices,
             launch,
             self.pages()?,
             self.taps(),
+            self.inputs.dmabuf_kv,
             |rank, device, _| {
                 let delivered = ranks.next().context("missing GLM-5.4 rank")?;
                 let target = routed_target::<N>(rank, &layers, &cards, delivered.routed.len())?;

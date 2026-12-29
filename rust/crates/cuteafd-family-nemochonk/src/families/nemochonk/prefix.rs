@@ -221,6 +221,37 @@ impl<'a> NemoChonkPrefix<'a> {
         lanes: usize,
         admitted_host_bytes: u64,
     ) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
+        Self::create_cache_with_spark(
+            cfg,
+            core_mode,
+            kv,
+            context,
+            gdp,
+            dsa,
+            readers,
+            mtp,
+            args,
+            lanes,
+            admitted_host_bytes,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_cache_with_spark(
+        cfg: &NemoChonkConfig,
+        core_mode: CoreNumericsMode,
+        kv: NemoChonkKvFormats,
+        context: usize,
+        gdp: Vec<Rc<GdpBank<'a>>>,
+        dsa: Vec<Rc<DsaBank<'a>>>,
+        readers: Vec<Vec<Reader>>,
+        mtp: Option<Rc<MtpPages<'a>>>,
+        args: &PrefixArgs,
+        lanes: usize,
+        admitted_host_bytes: u64,
+        spark_spec: Option<crate::shared::prefix::SparkKvTierSpec>,
+    ) -> Result<(Self, PrefixCache<HostCopyEngine<'a>, ()>)> {
         ensure!(
             gdp.len() == dsa.len(),
             "NemoChonk prefix GDP and DSA rank counts differ"
@@ -267,7 +298,21 @@ impl<'a> NemoChonkPrefix<'a> {
             identity,
             copies,
         };
-        let rule = args.mark_rule_with_host(lanes, admitted_host_bytes > 0);
+        let kv_tier_mode = args.kv_tier.into_mode();
+        if kv_tier_mode.is_enabled() {
+            ensure!(
+                family.mtp.is_none(),
+                "NemoChonk KV_TIER={} does not yet support native MTP pooled draft pages; pass --mtp 0 (#1521)",
+                kv_tier_mode.label()
+            );
+            ensure!(
+                admitted_host_bytes > 0,
+                "NemoChonk KV_TIER={} requires positive admitted HOST_CACHE_BYTES for vaulted GDP positional marks (#1521)",
+                kv_tier_mode.label()
+            );
+        }
+        let host_stages_marks = admitted_host_bytes > 0 && !kv_tier_mode.is_enabled();
+        let rule = args.mark_rule_with_host(lanes, host_stages_marks);
         let explicit_nonzero = matches!(
             args.host_cache_bytes,
             crate::shared::prefix::HostBudget::Bytes(bytes) if bytes > 0
@@ -278,12 +323,40 @@ impl<'a> NemoChonkPrefix<'a> {
                 && config.mark_slots == rule.slots(family.layout.mark_bytes),
             "NemoChonk prefix owners differ from the requested host tier or GDP mark count"
         );
-        let host = if admitted_host_bytes > 0 {
-            let cfg = args.host_config_for(family.layout, context, admitted_host_bytes)?;
-            let copy = HostCopyEngine::registered_owned(library, family.snapshot_owners())?;
-            Some((cfg, copy))
+        let (host, reported_bytes) = if kv_tier_mode.uses_spark() {
+            let spark_spec = spark_spec.context(
+                "NemoChonk KV_TIER=spark|spark-ddr5 requires an admitted SparkKvTierSpec with connected Spark peers",
+            )?;
+            let cluster_bytes = spark_spec
+                .per_rank_arena_bytes
+                .saturating_mul(spark_spec.peers.len()) as u64;
+            // SAFETY: `family.kv_owners()` holds strong `Rc<Allocation>` references to the 4 KiB
+            // dma-buf exportable DSA KV + planar indexer backings retained through drop/quarantine.
+            let engine = unsafe {
+                crate::shared::prefix::HostTier::build(
+                    cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
+                    library,
+                    &[],
+                    family.kv_owners(),
+                    vec![],
+                    Some(spark_spec),
+                )?
+            };
+            let mut host_cfg = cuteafd_hostcache::config::Config::default();
+            host_cfg.bytes = 0;
+            let prepared =
+                HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+            (prepared, cluster_bytes)
         } else {
-            None
+            let host = if admitted_host_bytes > 0 {
+                let cfg = args.host_config_for(family.layout, context, admitted_host_bytes)?;
+                let copy = HostCopyEngine::registered_owned(library, family.snapshot_owners())?;
+                Some((cfg, copy))
+            } else {
+                None
+            };
+            let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
+            (prepared, admitted_host_bytes)
         };
         let cache = PrefixCache::new(family.layout, config, host)?;
         let tokens = (family.layout.pages * family.layout.page_rows) as u64;
@@ -292,17 +365,33 @@ impl<'a> NemoChonkPrefix<'a> {
             Some(tokens),
             family.layout.pages as u64,
             &family.identity.to_string(),
-            admitted_host_bytes,
+            reported_bytes,
         );
         Ok((family, cache))
     }
 
-    fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+    pub(super) fn snapshot_owners(&self) -> Vec<Rc<Allocation<'a>>> {
         self.dsa
             .iter()
             .flat_map(|bank| bank.owners())
             .chain(self.gdp.iter().filter_map(|bank| bank.mark_owner()))
             .chain(self.mtp.iter().map(|mtp| mtp.owner()))
+            .collect()
+    }
+
+    /// DSA KV and planar indexer page allocations only (4 KiB dma-buf exportable under
+    /// `KV_TIER=spark|spark-ddr5`).
+    pub fn kv_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.dsa.iter().flat_map(|bank| bank.kv_owners()).collect()
+    }
+
+    /// Positional mark arena allocations only (GDP marks + optional BMS open-page marks),
+    /// registered into `mark_host_ddr5` under `KV_TIER=spark`.
+    pub fn mark_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.gdp
+            .iter()
+            .filter_map(|bank| bank.mark_owner())
+            .chain(self.dsa.iter().filter_map(|bank| bank.open_mark_owner()))
             .collect()
     }
 
@@ -391,15 +480,26 @@ impl PrefixFamily for NemoChonkPrefix<'_> {
         self.layout
     }
     fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
-        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
-            "nemochonk",
-            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-            true,
-            self.layout.mark_bytes > 0,
-            self.layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
-            self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
-            "nemochonk carries positional Rank-3 GDP recurrent marks (and optional pooled draft pages / BMS marks); vaulted mark and draft payloads are not yet implemented (#1521)",
-        )
+        let has_draft = self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0;
+        if self.layout.mark_bytes > 0 && !has_draft {
+            cuteafd_engine::prefix::FamilyKvTierSpec::supported_with_marks_spark_and_host_ddr5(
+                "nemochonk",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                PAGE_ROWS as u16,
+                self.layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+                false,
+            )
+        } else {
+            cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+                "nemochonk",
+                cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+                true,
+                self.layout.mark_bytes > 0,
+                self.layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+                has_draft,
+                "nemochonk KV tiering does not yet support native MTP pooled draft pages; pass --mtp 0 (#1521)",
+            )
+        }
     }
     fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
         self.mtp.as_ref()?.table().reservation(placement.slot)
@@ -765,6 +865,136 @@ mod tests {
                     && !with_bf16_draft.to_string().contains("gqa_planes"),
                 "published prefix identity must describe row-packed draft KV: {with_bf16_draft}"
             );
+        }
+        Ok(())
+    }
+
+    /// `#1521` PR 7: verifies NemoChonk `NemoChonkPrefix::kv_tier_spec()`,
+    /// `DsaPageLayout::allocate_with_dmabuf` (including non-4KiB-multiple `pages = 3` where
+    /// `KvRows::new` requires exact sliced view while `kv_owners` retains 4 KiB dma-buf backing),
+    /// and 1:1 `PrefixFamilyPageMapper::component_specs()` parity with `recipe::spark_kv_components`
+    /// across BOTH 1-GPU (`Whole`) and 2-GPU (`Layers`), non-BMS (`Fp8`) and BMS (`I4m`).
+    #[test]
+    fn nemochonk_kv_tier_spec_dmabuf_and_spark_components_match_live_mapper() -> Result<()> {
+        use crate::shared::kv_paging::PrefixFamilyPageMapper;
+        use crate::shared::memory::device::{Device, Stream};
+        use cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES;
+        use cuteafd_engine::prefix::validate_family_kv_tier_spec;
+        use cuteafd_loader_nemochonk::placement::families::nemochonk as recipe;
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let cfg = nano_config();
+
+        for (gpus, dsa_kv) in [
+            (1usize, GqaRowServingLayout::Fp8),
+            (2usize, GqaRowServingLayout::Fp8),
+            (2usize, GqaRowServingLayout::I4m),
+        ] {
+            let kv = NemoChonkKvFormats {
+                dsa: dsa_kv,
+                draft: GqaPlaneKvLayout::Bf16,
+            };
+            let state_layout = GdpStateLayout::new(&cfg, gpus, 2, 2, 64, false)?;
+            let mut gdp_banks = Vec::with_capacity(gpus);
+            let mut dsa_banks = Vec::with_capacity(gpus);
+            let mut readers = Vec::with_capacity(gpus);
+            let mut gpu_ranges: Vec<(i32, u64, u64)> = Vec::new();
+            // `pages = 3` intentionally exercises non-4KiB-multiple FP8 KV (`3 * 33_792 = 101_376`,
+            // `101_376 % 4096 = 3072`) and planar indexer (`3 * 8_448 = 25_344`, `25_344 % 4096 = 768`).
+            let pages = 3usize;
+            for rank in 0..gpus {
+                let device = Device { library: &library, id: rank as i32 };
+                let stream = Rc::new(Stream::new(device)?);
+                let gdp = Rc::new(state_layout.allocate(rank, device, vec![Rc::clone(&stream)])?);
+                let dsa_layout = DsaPageLayout::new(&cfg, rank, gpus, dsa_kv, pages)?;
+                let dsa = Rc::new(dsa_layout.allocate_with_dmabuf(rank, device, &state_layout, true)?);
+                let kv_backings = dsa.kv_owners();
+                let owned_kv = dsa_layout.owned_kv_blocks().count();
+                let owned_idx = dsa_layout.owned_indexer_blocks().count();
+                assert_eq!(kv_backings.len(), owned_kv + owned_idx);
+                for (i, alloc) in kv_backings.iter().enumerate() {
+                    let logical = if i < owned_kv {
+                        pages * dsa_layout.kv_page_bytes()
+                    } else {
+                        pages * dsa_layout.idx_page_bytes()
+                    };
+                    assert_eq!(
+                        alloc.raw_buffer().bytes,
+                        logical + DMABUF_AFFINE_OVERALLOC_BYTES,
+                        "rank {rank} backing {i} raw bytes must match dsa_curve_with_dmabuf"
+                    );
+                    assert_eq!(alloc.buffer.ptr as usize % 4096, 0);
+                    assert_eq!(alloc.buffer.bytes % 4096, 0);
+                    gpu_ranges.push((rank as i32, alloc.buffer.ptr as u64, alloc.buffer.bytes as u64));
+                }
+                if dsa_kv.bms_layout().is_none() {
+                    let first_block = dsa_layout.owned_kv_blocks().next().unwrap();
+                    let layer = dsa.layer(first_block)?;
+                    assert_eq!(layer.kv.bytes(), pages * dsa_layout.kv_page_bytes());
+                    assert_eq!(
+                        layer.indexer.unwrap().bytes,
+                        pages * dsa_layout.idx_page_bytes()
+                    );
+                }
+                readers.push(vec![Reader { device: rank as i32, stream: stream.raw }]);
+                gdp_banks.push(gdp);
+                dsa_banks.push(dsa);
+            }
+
+            let rank_layouts: Vec<_> = gdp_banks
+                .iter()
+                .zip(&dsa_banks)
+                .map(|(g, d)| (g.layout(), d.layout()))
+                .collect();
+            let (layout, identity) = family_layout(&cfg, CoreNumericsMode::Bf16, kv, &rank_layouts)?;
+            let family = NemoChonkPrefix {
+                gdp_blocks: cfg.gdp_blocks(),
+                mtp: None,
+                gdp: gdp_banks,
+                dsa: dsa_banks,
+                context: pages * PAGE_ROWS,
+                layout,
+                identity,
+                copies: PrefixCopies::new(&library, readers)?,
+            };
+            let spec = family.kv_tier_spec();
+            validate_family_kv_tier_spec(&spec, family.layout())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            assert!(spec.has_positional_marks);
+            assert!(!spec.has_draft_state);
+            assert!(!spec.parity_pool);
+
+            // Live `PrefixFamilyPageMapper` component geometry must match `recipe::spark_kv_components` 1:1!
+            let mapper = PrefixFamilyPageMapper::from_family_with_devices(&family, |r| {
+                gpu_ranges
+                    .iter()
+                    .find(|&&(_, base, len)| r.addr >= base && r.addr + r.bytes as u64 <= base + len)
+                    .map(|&(dev, _, _)| dev)
+                    .ok_or_else(|| crate::shared::kv_paging::KvPagingError::Rejected("unmapped".into()))
+            })?;
+            let planned = recipe::spark_kv_components(&cfg, gpus, dsa_kv)?;
+            assert_eq!(
+                mapper.component_specs(),
+                planned,
+                "gpus={gpus} dsa_kv={dsa_kv:?}: mapper components must match spark_kv_components 1:1"
+            );
+            assert_eq!(mapper.device_ids().len(), gpus);
+
+            // Fail-closed when MTP pooled draft pages are active (`draft_page_bytes > 0`).
+            let mut mtp_family = family;
+            mtp_family.layout.draft_page_bytes = 4096;
+            let mtp_spec = mtp_family.kv_tier_spec();
+            assert!(
+                matches!(
+                    mtp_spec.eligibility,
+                    cuteafd_core::prefix::KvTierEligibility::Unsupported { reason }
+                        if reason.contains("MTP") && reason.contains("#1521")
+                ),
+                "active MTP draft pages must produce Unsupported spec: {mtp_spec:?}"
+            );
+            validate_family_kv_tier_spec(&mtp_spec, mtp_family.layout())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         }
         Ok(())
     }

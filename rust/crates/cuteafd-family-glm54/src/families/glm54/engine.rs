@@ -78,10 +78,32 @@ pub struct Cache<'a> {
 
 impl<'a> Cache<'a> {
     pub fn new(device: Device<'a>, layout: CacheLayout) -> Result<Self> {
+        Self::new_with_dmabuf(device, layout, false)
+    }
+
+    /// Allocates GPU history/window KV records and indexer keys. When `dmabuf == true`
+    /// (`KV_TIER=spark|spark-ddr5`), uses 4 KiB dma-buf exportable backing (`other_bytes == 0`
+    /// matching `Glm54Inputs::pool_owners` with `+DMABUF_AFFINE_OVERALLOC_BYTES` before 2 MiB
+    /// granularity rounding).
+    pub fn new_with_dmabuf(device: Device<'a>, layout: CacheLayout, dmabuf: bool) -> Result<Self> {
         // Whole units of the driver, which the plan counts.
         let rounded = |bytes: usize| bytes.next_multiple_of(SM120_ALLOCATION_GRANULARITY_BYTES as usize);
-        Ok(Self { records: Rc::new(Allocation::new(device, rounded(layout.bytes()?), Tag::kv("glm54/records"))?),
-            keys: Rc::new(Allocation::new(device, rounded(layout.index_bytes()?), Tag::kv("glm54/index-keys"))?), layout, open: None })
+        let alloc = |logical: usize, tag| -> Result<Rc<Allocation<'a>>> {
+            if dmabuf {
+                let padded = logical
+                    .checked_add(cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES)
+                    .context("GLM-5.4 dma-buf KV allocation overflow")?;
+                Ok(Rc::new(Allocation::dmabuf_exportable_exact_raw(device, logical, rounded(padded), tag)?))
+            } else {
+                Ok(Rc::new(Allocation::new(device, rounded(logical), tag)?))
+            }
+        };
+        Ok(Self {
+            records: alloc(layout.bytes()?, Tag::kv("glm54/records"))?,
+            keys: alloc(layout.index_bytes()?, Tag::kv("glm54/index-keys"))?,
+            layout,
+            open: None,
+        })
     }
 
     pub fn records(&self) -> Buffer { self.records.buffer }
@@ -209,14 +231,23 @@ pub struct Part<'a, 'p> {
 impl<'a> Engine<'a> {
     /// The engine of `launch`, with `pages` pages of every bank on each GPU. Loads the dense weights.
     pub fn open(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, taps: &[usize]) -> Result<Self> {
-        Self::open_with(programs, devices, launch, pages, taps, |gpu, device, card| {
+        Self::open_with_dmabuf(programs, devices, launch, pages, taps, false)
+    }
+
+    pub fn open_with_dmabuf(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, taps: &[usize], dmabuf_kv: bool) -> Result<Self> {
+        Self::open_with_loader(programs, devices, launch, pages, taps, dmabuf_kv, |gpu, device, card| {
             let arena = DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("glm54/weights"))?;
             Weights::load(device, &launch.catalog, &launch.view, card, &arena, gpu, launch.shape.gpus, launch.shape.context)
         })
     }
 
     pub(super) fn open_with(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, taps: &[usize],
-        mut load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
+        load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
+        Self::open_with_loader(programs, devices, launch, pages, taps, false, load)
+    }
+
+    pub(super) fn open_with_loader(programs: &'a Programs<'a>, devices: &[Device<'a>], launch: &Launch, pages: usize, taps: &[usize],
+        dmabuf_kv: bool, mut load: impl FnMut(usize, Device<'a>, &DenseCard) -> Result<Weights<'a>>) -> Result<Self> {
         let (cfg, shape, gpus) = (&launch.catalog.cfg, &launch.shape, launch.shape.gpus);
         bms::check(cfg, gpus, shape.waves, shape.decode_rows)?;
         ensure!(devices.len() == gpus, "GLM-5.4 was planned for {gpus} GPUs, not {}", devices.len());
@@ -229,10 +260,14 @@ impl<'a> Engine<'a> {
         }).collect::<Result<_>>()?;
         let plan = Plan { precision: launch.precision, cache: CacheLayout::new(cfg, gpus, pages, shape.sequences, shape.most_rows())?,
             programs: &launch.steps, decode_rows: shape.decode_rows, prefill_rows: shape.prefill_rows, context: shape.context, sequences: shape.sequences };
-        Self::new(programs, cfg.clone(), parts, plan, taps)
+        Self::new_with_dmabuf(programs, cfg.clone(), parts, plan, taps, dmabuf_kv)
     }
 
     pub fn new(programs: &'a Programs<'a>, cfg: GlmLoopConfig, parts: Vec<Part<'a, '_>>, plan: Plan<'_>, taps: &[usize]) -> Result<Self> {
+        Self::new_with_dmabuf(programs, cfg, parts, plan, taps, false)
+    }
+
+    pub fn new_with_dmabuf(programs: &'a Programs<'a>, cfg: GlmLoopConfig, parts: Vec<Part<'a, '_>>, plan: Plan<'_>, taps: &[usize], dmabuf_kv: bool) -> Result<Self> {
         let gpus = parts.len();
         bms::check(&cfg, gpus, parts.iter().map(|part| part.step.waves.len() - 1).max().unwrap_or(0), plan.decode_rows)?;
         ensure!(matches!(gpus, 1 | 2) && parts.iter().all(|part| part.pair.is_some() == (gpus == 2)), "GLM-5.4 on {gpus} GPUs");
@@ -251,7 +286,7 @@ impl<'a> Engine<'a> {
         let gpus = parts.into_iter().enumerate().map(|(gpu, part)| {
             let rank = Rank { gpus, gpu, splits: if gpus == 2 { plan.programs.splits.context("GLM-5.4's partial attention has no split plan")? } else { 0 },
                 admitted_pages: usize::try_from(scored_decode::admitted_pages(plan.context as u64, PAGE_ROWS as u64))? };
-            Gpu::new(programs, &cfg, &lists, rank, decode_route, part, &plan, rows)
+            Gpu::new(programs, &cfg, &lists, rank, decode_route, part, &plan, rows, dmabuf_kv)
         }).collect::<Result<Vec<_>>>()?;
         let exchange = exchange.map(|buffers| {
             let library = gpus[0].stream.device.library;
@@ -762,7 +797,7 @@ impl<'a> Engine<'a> {
 impl<'a> Gpu<'a> {
     #[allow(clippy::too_many_arguments)]
     fn new(programs: &'a Programs<'a>, cfg: &GlmLoopConfig, lists: &Lists, rank: Rank, decode_route: Route, part: Part<'a, '_>, plan: &Plan<'_>,
-        rows: usize) -> Result<Self> {
+        rows: usize, dmabuf_kv: bool) -> Result<Self> {
         let Part { device, weights, card, step, pair } = part;
         // Both lists have the same matrices.
         let projections = Projections::load(device, programs, cfg, &lists.decode, &weights, rank.gpus, card, plan.precision, rows,
@@ -786,7 +821,7 @@ impl<'a> Gpu<'a> {
             step: arena(step.step)?,
             waves, live,
             scratch: Allocation::new(device, scratch.max(16), Tag::workspace("glm54/scratch"))?,
-            cache: Cache::new(device, plan.cache.clone())?,
+            cache: Cache::new_with_dmabuf(device, plan.cache.clone(), dmabuf_kv)?,
             stream: Rc::new(Stream::new(device)?),
             rank, weights, projections, decode, prefill, half, bms: None, uploaded: Vec::new(),
         };

@@ -1980,6 +1980,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     continue;
                 };
                 if pending.ready.job().job.events.is_closed() {
+                    tier.discard_ready_restore_mark(conversation_id);
                     accepted_events.retire(&pending.ready.job().job.events);
                     release(family, cache, free_slots, &pending.placement, geometry.family, || {
                         engine.cancel(&pending.placement)
@@ -1989,6 +1990,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 let ready = match pending.ready.reconcile(resume) {
                     Ok(ready) => ready,
                     Err(waiter) => {
+                        tier.discard_ready_restore_mark(conversation_id);
                         release(family, cache, free_slots, &pending.placement, geometry.family, || {
                             engine.cancel(&pending.placement)
                         });
@@ -2007,7 +2009,6 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 let (Prompt { job, tokens, keys }, request_media) = ready.into_parts();
                 let mut placement = pending.placement;
                 let saved_media = meta.as_ref().map_or(&[][..], |m| m.media.as_slice());
-                let family_meta = meta.as_ref().map(|m| &m.family_meta);
                 let approximate_from = meta.as_ref().and_then(|m| m.approximate_from);
                 let candidate = cuteafd_engine::prefix::RestoreCandidate {
                     common: resume,
@@ -2028,8 +2029,16 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                 };
                 let mut seq = B::Draft::default();
                 let _sidecar = crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn)?;
-                let restored = family
-                    .restore_with(None, family_meta, &mut placement, &plan, &ctx)
+                let restored = tier
+                    .apply_ready_restore(
+                        conversation_id,
+                        cache,
+                        family,
+                        &mut placement,
+                        meta.as_ref(),
+                        &plan,
+                        &ctx,
+                    )
                     .map_err(|e| anyhow::anyhow!("vaulted family restore: {e}"))
                     .and_then(|()| {
                         if placement.len() != resume {

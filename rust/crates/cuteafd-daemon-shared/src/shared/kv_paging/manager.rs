@@ -30,7 +30,7 @@ use super::tx::{
 use super::vault::{BackingVault, VaultFetchReq, VaultHandle, VaultStoreReq};
 use super::{BackingTier, KvPagingError, KvTierMode, TierHealth};
 use cuteafd_core::prefix::SnapshotKind;
-use cuteafd_engine::prefix::{EntryId, PrefixCache, PrefixError, PrefixFamily};
+use cuteafd_engine::prefix::{EntryId, MarkSlot, PrefixCache, PrefixError, PrefixFamily};
 use cuteafd_engine::reserve::{Demand, DraftDemand, KvReserve, Lease, Room};
 use cuteafd_hostcache::copy::CopyEngine;
 use std::collections::{BTreeMap, BTreeSet};
@@ -184,6 +184,9 @@ pub struct ActiveEviction {
     pub inflight_tx: Option<MigrationTx>,
     /// Explicit DMA source page references retained on `PrefixCache` while `inflight_tx` is live.
     pub held_cache_pages: Vec<u32>,
+    /// Device arena [`MarkSlot`] owned by `entry_id` at eviction start for mark-bearing families
+    /// (`None` for mark-free families). Re-verified across incremental steps before ownership flip.
+    pub expected_mark_slot: Option<MarkSlot>,
     pub total_vault_lru_dropped: usize,
 }
 
@@ -730,10 +733,21 @@ impl KvTierCoordinator {
         &mut self,
         vault: &mut V,
     ) -> Result<Option<u64>, KvPagingError> {
+        self.drop_lru_vault_snapshot_matching(vault, |_| true)
+    }
+
+    /// Picks the LRU unpinned vaulted snapshot on `vault.tier()` matching `predicate` (prompt
+    /// first at equal `last_use`) and releases all of its component slots from `vault`, retaining
+    /// any failed slot release in `self.unreleased_vault_slots`.
+    pub fn drop_lru_vault_snapshot_matching<V: BackingVault + ?Sized>(
+        &mut self,
+        vault: &mut V,
+        mut predicate: impl FnMut(&VaultedSnapshot) -> bool,
+    ) -> Result<Option<u64>, KvPagingError> {
         let victim_id = self
             .vaulted
             .iter()
-            .filter(|(_, s)| !s.pinned_by_restore && s.tier == vault.tier())
+            .filter(|(_, s)| !s.pinned_by_restore && s.tier == vault.tier() && predicate(s))
             .min_by_key(|(&id, s)| (s.last_use, s.kind == SnapshotKind::Turn, id))
             .map(|(&id, _)| id);
         let Some(id) = victim_id else {
@@ -1365,7 +1379,34 @@ impl KvTierCoordinator {
             let Some(victim) = victim else {
                 return Ok(EvictOutcome::NoEvictableVictim);
             };
-            let complete_units = victim.tokens.len() / native_rows;
+            let has_marks = cache.layout().mark_bytes > 0;
+            let expected_mark_slot = if has_marks {
+                let Some(slot) = cache.snapshot_entry_mark_slot(victim.id) else {
+                    // Mark-bearing snapshot without a live GPU arena mark cannot be vaulted
+                    // byte-identically: drop cleanly on card.
+                    cache
+                        .evict_snapshot(family, victim.id)
+                        .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+                    self.accounting.card_clean_drops =
+                        self.accounting.card_clean_drops.saturating_add(1);
+                    return Ok(EvictOutcome::DroppedCleanly {
+                        evicted_entry: victim.id,
+                    });
+                };
+                Some(slot)
+            } else {
+                None
+            };
+            // Mark-bearing families (e.g. GLM-5.4 looped window, NemoChonk GDP, optional BMS
+            // `OpenPageRows::CarriedByMark`) restore exact frontiers only: vault ALL `ceil(len /
+            // native_rows)` physical pages (including any partial tail page holding partial KV
+            // records / BMS headers / planar indexer keys) alongside the exact token frontier.
+            // Mark-free families continue vaulting `floor(len / native_rows)` complete units.
+            let complete_units = if has_marks {
+                victim.tokens.len().div_ceil(native_rows)
+            } else {
+                victim.tokens.len() / native_rows
+            };
             if complete_units == 0 {
                 // Incomplete/partial tail unit: never vault; drop cleanly to free room if needed.
                 cache
@@ -1378,7 +1419,7 @@ impl KvTierCoordinator {
                 });
             }
 
-            // Verify EVERY page in the complete units is SOLELY owned by this victim snapshot
+            // Verify EVERY page in the vaulted units is SOLELY owned by this victim snapshot
             // (zero running-request refs, zero pending DMA refs, AND zero other retained inactive
             // snapshots sharing it!).
             let sole_owned: BTreeSet<u32> = victim.sole_owner_pages.iter().copied().collect();
@@ -1408,12 +1449,17 @@ impl KvTierCoordinator {
                 .iter()
                 .map(|&p| (p, u64::from(cache.pool().generation(p))))
                 .collect();
+            let vaulted_tokens = if has_marks {
+                victim.tokens.clone()
+            } else {
+                victim.tokens[..complete_units * native_rows].to_vec()
+            };
 
             self.active_eviction = Some(ActiveEviction {
                 entry_id: victim.id,
                 kind: victim.kind,
                 tier: vault_tier,
-                tokens: victim.tokens[..complete_units * native_rows].to_vec(),
+                tokens: vaulted_tokens,
                 unit_pages,
                 unit_frames,
                 pages_per_unit,
@@ -1422,17 +1468,21 @@ impl KvTierCoordinator {
                 moved_units: Vec::with_capacity(complete_units),
                 inflight_tx: None,
                 held_cache_pages: Vec::new(),
+                expected_mark_slot,
                 total_vault_lru_dropped: 0,
             });
         }
 
         let mut active = self.active_eviction.take().expect("active eviction set");
 
-        // Re-verify sole ownership and unchanged page generations before continuing an incremental
-        // eviction across steps (a running request or newly captured snapshot could have forked
-        // from `active.entry_id` between steps!).
+        // Re-verify sole ownership, unchanged page generations, and intact mark slot before
+        // continuing an incremental eviction across steps (a running request or newly captured
+        // snapshot could have forked from `active.entry_id` between steps!).
         let still_sole_owned = Some(active.entry_id) != keep
             && cache.is_sole_entry_owner(active.entry_id, &active.unit_pages)
+            && active
+                .expected_mark_slot
+                .is_none_or(|slot| cache.snapshot_entry_mark_slot(active.entry_id) == Some(slot))
             && active
                 .unit_frames
                 .iter()
@@ -1805,8 +1855,11 @@ impl KvTierCoordinator {
             });
         }
 
-        // Final exclusive-ownership + recyclability verification before ownership flip!
+        // Final exclusive-ownership, mark-slot, and recyclability verification before flip!
         if !cache.is_sole_entry_owner(active.entry_id, &active.unit_pages)
+            || !active
+                .expected_mark_slot
+                .is_none_or(|slot| cache.snapshot_entry_mark_slot(active.entry_id) == Some(slot))
             || !self.fences.all_recyclable(&active.unit_frames)
         {
             let _ = vault.with_vault(cache, |v| {

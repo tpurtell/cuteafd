@@ -141,6 +141,9 @@ pub struct Backend<'a, M> {
     packing: PackingMode,
     profile: RefCell<[f64; 2]>,
     failed: Cell<bool>,
+    spark_kv_tier: RefCell<Option<crate::shared::prefix::SparkKvTierSpec>>,
+    spark_kv_topology: String,
+    host_quota_bytes: u64,
 }
 
 impl<M> Drop for Backend<'_, M> {
@@ -176,7 +179,22 @@ fn reserve(window: &mut WindowPool, sequences: &[(usize, usize, usize)]) -> Resu
 impl<'a, M> Backend<'a, M> {
     pub fn new(engine: Engine<'a>, host: Host<'a>, window: WindowPool, media: M, sizes: Sizes, memory: Memory, packing: PackingMode) -> Self {
         Self { host: RefCell::new(host), engine, window: Rc::new(RefCell::new(window)), media, sizes, memory, marks: RefCell::default(), packing,
-            profile: RefCell::default(), failed: Cell::new(false) }
+            profile: RefCell::default(), failed: Cell::new(false), spark_kv_tier: RefCell::new(None), spark_kv_topology: String::new(), host_quota_bytes: 0 }
+    }
+
+    /// Attaches the admitted `#1519` Spark KV-tiering spec and coordinator host prefix quota
+    /// (for vaulted positional marks under `KV_TIER=spark`, and DDR5 fallback + marks under
+    /// `KV_TIER=spark-ddr5`).
+    pub fn with_spark_kv_tier(
+        mut self,
+        spec: crate::shared::prefix::SparkKvTierSpec,
+        topology: String,
+        host_quota_bytes: u64,
+    ) -> Self {
+        self.spark_kv_tier = RefCell::new(Some(spec));
+        self.spark_kv_topology = topology;
+        self.host_quota_bytes = host_quota_bytes;
+        self
     }
 
     /// Makes the decode steps graphs ([`Engine::record_graphs`]), after a first step without them: what the first launch of a
@@ -405,11 +423,63 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         let family = Prefix::new(&self.engine.cfg, self.engine.gpus.iter().map(|gpu| (gpu.cache.clone(), gpu.stream.clone())).collect(),
             self.window.clone(), self.sizes.marks)?;
         self.marks.replace(family.planned_owners());
-        let (layout, cache) = (family.layout(), family.cache(args, self.sizes.context, lanes)?);
-        let host_bytes = cache.host_config().map_or(0, |config| config.bytes);
+        let spark_spec = self.spark_kv_tier.borrow_mut().take();
+        let layout = family.layout();
+        let (cache, host_bytes) = family.cache_with_spark(args, self.sizes.context, lanes, spark_spec)?;
         let capacity = (layout.pages * layout.page_rows) as u64;
         cuteafd_bench::context::set_kv(capacity, Some(capacity), layout.pages as u64, &family.record_format().to_string(), host_bytes);
         Ok((family, cache))
+    }
+
+    fn build_kv_tier_runtime(
+        &self,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+    ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>> {
+        let mode = args.kv_tier.into_mode();
+        if !mode.uses_spark() {
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+        }
+        ensure!(
+            self.host_quota_bytes > 0,
+            "GLM-5.4 KV_TIER={} requires a positive admitted HOST_CACHE_BYTES quota for vaulted positional marks (#1521)",
+            mode.label()
+        );
+        let (fallback_ddr5, mark_host_ddr5) = match mode {
+            crate::shared::kv_paging::KvTierMode::SparkDdr5 => {
+                // Single shared CudaCopyEngine registering BOTH KV/index pages AND mark arenas.
+                let fb_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.library(),
+                    family.owners(),
+                )?;
+                (Some((fb_cuda, self.host_quota_bytes)), None)
+            }
+            crate::shared::kv_paging::KvTierMode::Spark => {
+                // Dedicated CudaCopyEngine registering ONLY mark arenas (KV stays on Spark).
+                let mark_cuda = crate::shared::prefix::CudaCopyEngine::registered_owned(
+                    self.library(),
+                    family.mark_owners(),
+                )?;
+                (None, Some((mark_cuda, self.host_quota_bytes)))
+            }
+            _ => (None, None),
+        };
+        crate::shared::kv_paging::build_shared_kv_tier_runtime_with_spark(
+            args,
+            family,
+            cache,
+            crate::shared::kv_paging::SparkKvTierFactoryConfig {
+                library: self.library(),
+                fallback_ddr5,
+                mark_host_ddr5,
+                reserved_vault_slots: 0,
+                kv_min_tokens: 0,
+                vault_limits: None,
+                topology: self.spark_kv_topology.clone(),
+                kv_format: self.engine.cfg.kv_cache.label(),
+            },
+        )
     }
 
     fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {

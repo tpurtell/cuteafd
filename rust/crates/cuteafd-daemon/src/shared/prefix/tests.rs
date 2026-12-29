@@ -356,6 +356,7 @@ struct Cli {
                 let plan_err = prefix_budget(geom, memory.total, PrefixRequest {
                     entries: 8, slots: 4, context: 32768, mark_budget: 2 << 30,
                     host_bytes: Some(bad), placement: cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                    kv_tier: Default::default(),
                 }).unwrap_err();
                 let cli = Cli::parse_from(["serve", "--host-cache-bytes", &bad.to_string()]);
                 let serve_err = cli.prefix.host_config_for(layout, 32768, bad).unwrap_err();
@@ -365,6 +366,7 @@ struct Cli {
                 let ok_budget = prefix_budget(geom, memory.total, PrefixRequest {
                     entries: 8, slots: 4, context: 32768, mark_budget: 2 << 30,
                     host_bytes: Some(min_mib * MIB), placement: cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                    kv_tier: Default::default(),
                 })?;
                 assert_eq!(ok_budget.host_prefix, Some((min_mib * MIB, 256 * MIB)));
                 assert_eq!(cli.prefix.host_config_for(layout, 32768, min_mib * MIB)?.bytes, min_mib * MIB);
@@ -372,10 +374,12 @@ struct Cli {
                 let small_auto = prefix_budget(geom, small_memory.total, PrefixRequest {
                     entries: 8, slots: 4, context: 32768, mark_budget: 2 << 30,
                     host_bytes: None, placement: cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                    kv_tier: Default::default(),
                 })?;
                 let host_off = prefix_budget(geom, small_memory.total, PrefixRequest {
                     entries: 8, slots: 4, context: 32768, mark_budget: 2 << 30,
                     host_bytes: Some(0), placement: cuteafd_core::remote_arena::HostCachePlacementMode::Local,
+                    kv_tier: Default::default(),
                 })?;
                 assert_eq!(small_auto, host_off);
                 assert!(cli_auto.prefix.resolve_host_config_with(layout, 32768, 4, || Ok(small_memory))?.is_none());

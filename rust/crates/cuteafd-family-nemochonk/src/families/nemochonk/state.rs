@@ -564,6 +564,20 @@ impl DsaPageLayout {
     }
 
     pub fn allocate<'a>(&self, rank: usize, device: Device<'a>, gdp: &GdpStateLayout) -> Result<DsaBank<'a>> {
+        self.allocate_with_dmabuf(rank, device, gdp, false)
+    }
+
+    /// Allocates owned DSA KV and planar FP8 indexer pools (plus BMS open-page staging/marks when
+    /// applicable). When `dmabuf == true` (`KV_TIER=spark|spark-ddr5`), each DSA KV and indexer
+    /// backing uses 4 KiB dma-buf exportable storage with exact `+DMABUF_AFFINE_OVERALLOC_BYTES`
+    /// raw overhead (`other_bytes == 0` matching `dsa_curve_with_dmabuf`).
+    pub fn allocate_with_dmabuf<'a>(
+        &self,
+        rank: usize,
+        device: Device<'a>,
+        gdp: &GdpStateLayout,
+        dmabuf: bool,
+    ) -> Result<DsaBank<'a>> {
         let open = self.staging(gdp)?.map(|layout| -> Result<_> {
             let bytes = layout.slot_bytes()?.checked_mul(gdp.marks())
                 .context("NemoChonk BMS mark arena overflow")?;
@@ -582,17 +596,28 @@ impl DsaPageLayout {
         let idx_tag = Tag::kv(owner(rank, "dsa.indexer"));
         let kv_bytes = self.kv_backing_bytes()?;
         let idx_bytes = self.idx_backing_bytes()?;
+        let alloc_backing = |logical: usize, tag: Tag| -> Result<Rc<Allocation<'a>>> {
+            if dmabuf {
+                let raw = logical
+                    .checked_add(cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES)
+                    .context("NemoChonk dma-buf DSA backing overflow")?;
+                Ok(Rc::new(Allocation::dmabuf_exportable_exact_raw(device, logical, raw, tag)?))
+            } else {
+                Ok(Rc::new(Allocation::new(device, logical, tag)?))
+            }
+        };
         let kv_backings = self
             .owned_kv_blocks()
             .map(|_| {
-                let allocation = Rc::new(Allocation::new(device, kv_bytes, kv_tag)?);
-                let rows = self.program.map(|p| KvRows::new(p, self.pages, allocation.buffer)).transpose()?;
+                let allocation = alloc_backing(kv_bytes, kv_tag)?;
+                let kv_view = view(allocation.buffer, 0, kv_bytes)?;
+                let rows = self.program.map(|p| KvRows::new(p, self.pages, kv_view)).transpose()?;
                 Ok((allocation, rows))
             })
             .collect::<Result<Vec<_>>>()?;
         let idx_backings = self
             .owned_indexer_blocks()
-            .map(|_| Ok(Rc::new(Allocation::new(device, idx_bytes, idx_tag)?)))
+            .map(|_| alloc_backing(idx_bytes, idx_tag))
             .collect::<Result<Vec<_>>>()?;
         Ok(DsaBank {
             open,
@@ -650,7 +675,8 @@ impl<'a> DsaBank<'a> {
             .get(block)
             .copied()
             .flatten()
-            .map(|ord| self.idx_backings[ord].buffer);
+            .map(|ord| view(self.idx_backings[ord].buffer, 0, self.layout.idx_backing_bytes()?))
+            .transpose()?;
         Ok(DsaLayerPages { kv, indexer })
     }
 
@@ -663,7 +689,7 @@ impl<'a> DsaBank<'a> {
         ensure!(rows.is_none() && !open.failed.get(), "unavailable BMS layer");
         let staging = view(open.slot(0)?, open.layout.offset(0, ord).context("BMS layer outside staging")?,
             open.layout.layer_bytes()?)?;
-        Ok((pool.buffer, staging))
+        Ok((view(pool.buffer, 0, self.layout.kv_backing_bytes()?)?, staging))
     }
 
     pub fn kv_layer(&self, block: usize) -> Result<KvRows> {
@@ -688,7 +714,7 @@ impl<'a> DsaBank<'a> {
             .copied()
             .flatten()
             .with_context(|| format!("NemoChonk DSA indexer block {block} not owned here"))?;
-        Ok(self.idx_backings[ord].buffer)
+        view(self.idx_backings[ord].buffer, 0, self.layout.idx_backing_bytes()?)
     }
 
     /// All copy views for `rows` leading tokens of `page` across every owned DSA KV & indexer backing.
@@ -732,6 +758,22 @@ impl<'a> DsaBank<'a> {
             .chain(self.open.iter().filter_map(|o| o.marks.as_ref()))
             .cloned()
             .collect()
+    }
+
+    /// Owned DSA KV and planar indexer backing allocations only (4 KiB dma-buf exportable under
+    /// `KV_TIER=spark|spark-ddr5`; excludes BMS open-page mark arenas).
+    pub fn kv_owners(&self) -> Vec<Rc<Allocation<'a>>> {
+        self.kv_backings
+            .iter()
+            .map(|(allocation, _)| allocation)
+            .chain(&self.idx_backings)
+            .cloned()
+            .collect()
+    }
+
+    /// Optional BMS open-page mark arena allocation on this rank.
+    pub fn open_mark_owner(&self) -> Option<Rc<Allocation<'a>>> {
+        self.open.as_ref().and_then(|o| o.marks.clone())
     }
 }
 

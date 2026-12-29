@@ -446,6 +446,7 @@ impl<'a> Backend<'a> for Hy4Backend<'a> {
             crate::shared::kv_paging::SparkKvTierFactoryConfig {
                 library: self.library,
                 fallback_ddr5,
+                mark_host_ddr5: None,
                 reserved_vault_slots: 0,
                 kv_min_tokens: 0,
                 vault_limits: None,

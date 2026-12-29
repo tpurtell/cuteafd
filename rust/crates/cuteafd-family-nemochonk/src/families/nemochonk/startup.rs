@@ -235,6 +235,7 @@ fn prefix_budget(
                 crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
             },
             placement: prefix.host_cache_placement.into_mode(),
+            kv_tier: prefix.kv_tier.into_plan_mode(),
         },
     )
 }
@@ -343,6 +344,7 @@ fn settings(
             .as_ref()
             .and_then(|plans| plans.iter().map(|t| t.mtp).max()),
         spark_exl3_workspaces,
+        dmabuf_kv: args.engine.prefix.kv_tier.into_mode().uses_spark(),
     }
 }
 
@@ -1758,8 +1760,16 @@ pub(super) fn with_runtime<T>(
             )?))
         })
         .collect::<Result<_>>()?;
+    let dmabuf_kv = prefix.kv_tier.into_mode().uses_spark();
     let dsa_banks: Vec<Rc<super::state::DsaBank<'_>>> = (0..ranks)
-        .map(|rank| Ok(Rc::new(dsa_layouts[rank].allocate(rank, devices[rank], &gdp_layout)?)))
+        .map(|rank| {
+            Ok(Rc::new(dsa_layouts[rank].allocate_with_dmabuf(
+                rank,
+                devices[rank],
+                &gdp_layout,
+                dmabuf_kv,
+            )?))
+        })
         .collect::<Result<_>>()?;
     let readers: Vec<Vec<Reader>> = (0..ranks)
         .map(|rank| {
@@ -1922,7 +1932,28 @@ pub(super) fn with_runtime<T>(
         readers,
         mtp: mtp_pages,
     };
-    let adapter = scheduler::Adapter::new(cfg, owners, execution, shape, vision_expander)?;
+    let mut adapter = scheduler::Adapter::new(cfg, owners, execution, shape, vision_expander)?;
+    if prefix.kv_tier.into_mode().uses_spark() {
+        let components = recipe::spark_kv_components(cfg, ranks, resolved.kv.dsa)?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &solved,
+            peers.len(),
+            cache::PAGE_ROWS as u16,
+            &components,
+            None,
+        )?;
+        adapter = adapter.with_spark_kv_tier(
+            crate::shared::prefix::SparkKvTierSpec {
+                library: Arc::clone(&library),
+                peers: peers.to_vec(),
+                per_rank_arena_bytes: usize::try_from(spark_kv_plan.per_rank_arena_bytes)?,
+                gpu_ids: physical.clone(),
+                shared_ctx: None,
+                timeout: std::time::Duration::from_secs(30),
+            },
+            format!("{ranks}xRTX+{}xSpark", peers.len()),
+        );
+    }
     library.cuda_set_device(head_device.id)?;
     let _keep_streams = streams;
     run(Runtime {
@@ -2351,6 +2382,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
+            dmabuf_kv: false,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),
@@ -2641,6 +2673,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: Some(spark_exl3_ws.clone()),
+            dmabuf_kv: false,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),
@@ -3820,6 +3853,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: Some(spark_exl3_ws),
+            dmabuf_kv: false,
         };
         let working = SparkWorkingSet {
             rtx_layers: Vec::new(),
@@ -3986,6 +4020,7 @@ mod tests {
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
                 spark_exl3_workspaces: Some(spark_exl3_ws),
+                dmabuf_kv: false,
             };
             let spark_cap = 120u64 << 30;
             let mut b = Vec::new();
@@ -4273,6 +4308,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
+            dmabuf_kv: false,
         };
         let link = recipe::spark_link_for(&nano_cfg, 2, &dummy_settings, SparkIngress::Bf16)
             .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -4638,6 +4674,7 @@ mod tests {
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
                 spark_exl3_workspaces: None,
+                dmabuf_kv: false,
             };
             let real_link =
                 recipe::spark_link_for(&real_cfg, 2, &real_settings, cuteafd_core::SparkIngress::Bf16)
@@ -5028,6 +5065,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
+            dmabuf_kv: false,
         };
         let link4 = recipe::spark_link_for(&cfg, 4, &solve_settings4, inv4.spark_ingress())
             .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -5528,6 +5566,7 @@ mod tests {
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
                 spark_exl3_workspaces: None,
+                dmabuf_kv: false,
             };
             let link = recipe::spark_link_for(&cfg, world, &solve_settings, inv.spark_ingress())
                 .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?

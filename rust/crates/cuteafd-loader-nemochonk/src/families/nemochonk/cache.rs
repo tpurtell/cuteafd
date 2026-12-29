@@ -582,6 +582,8 @@ pub struct PrefixRequest {
     pub mark_budget: u64,
     pub host_bytes: Option<u64>,
     pub placement: cuteafd_core::remote_arena::HostCachePlacementMode,
+    /// Opt-in `#1521` exclusive whole-page KV tiering mode (`Off` by default: 0 delta).
+    pub kv_tier: cuteafd_core::prefix::KvTierPlanMode,
 }
 
 pub fn prefix_budget(
@@ -593,6 +595,13 @@ pub fn prefix_budget(
         request.placement != cuteafd_core::remote_arena::HostCachePlacementMode::Spark,
         "NemoChonk host prefix placement supports auto or local only"
     );
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            request.entries > 0,
+            "NemoChonk KV_TIER={} requires --prefix-cache-entries > 0 (#1521)",
+            request.kv_tier.label()
+        );
+    }
     let slot_bytes = host_geom.mark_bytes;
     let host_prefix = if request.entries > 0 && request.host_bytes != Some(0) {
         let chunk = host_geom.chunk_bytes();
@@ -603,12 +612,22 @@ pub fn prefix_budget(
     } else {
         None
     };
+    if request.kv_tier.is_enabled() {
+        ensure!(
+            host_prefix.is_some(),
+            "NemoChonk KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted Rank-3 GDP positional marks (and DDR5 KV when enabled); pass --host-cache-bytes auto|<size> (#1521)",
+            request.kv_tier.label()
+        );
+    }
+    // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots retain live device GDP
+    // marks until KvTierRuntime evicts them; keep full device mark slots instead of 2 staging slots.
+    let host_stages_marks = host_prefix.is_some() && !request.kv_tier.is_enabled();
     let marks = cuteafd_core::prefix::mark_slots_with_host(
         request.slots,
         request.entries,
         slot_bytes,
         request.mark_budget,
-        host_prefix.is_some(),
+        host_stages_marks,
     );
     ensure!(
         request.entries == 0 || marks > 0,

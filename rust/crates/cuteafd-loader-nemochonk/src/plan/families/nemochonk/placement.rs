@@ -401,6 +401,20 @@ fn solve(
     );
 
     let mtp = opts.native_mtp_layers > 0 && model.has_mtp();
+    if opts.kv_tier.is_enabled() {
+        ensure!(
+            !mtp,
+            "NemoChonk KV_TIER={} does not yet support native MTP pooled draft pages; pass --mtp 0 (or use --kv-tier off) (#1521)",
+            opts.kv_tier.label()
+        );
+        if opts.kv_tier.uses_spark() {
+            ensure!(
+                sparks > 0,
+                "NemoChonk KV_TIER={} requires connected Spark ranks (got 0 Sparks; #1521)",
+                opts.kv_tier.label()
+            );
+        }
+    }
     let inv = inventory(model, input, gpus, sparks)?;
     let (decode, active_mtp_tiers) = if fitq2::is_fitq2_checkpoint(input.checkpoint()) {
         let view = input.checkpoint().view.as_ref().context(
@@ -451,12 +465,20 @@ fn solve(
             mark_budget: opts.mimo_prefix_mark_bytes,
             host_bytes: opts.host_cache_bytes,
             placement: opts.host_cache_placement,
+            kv_tier: opts.kv_tier,
         },
     )?;
     let host_prefix = prefix.host_prefix;
     let marks = opts.prefix_slots.unwrap_or(prefix.marks);
+    if opts.kv_tier.is_enabled() {
+        ensure!(
+            marks > 0,
+            "NemoChonk KV_TIER={} requires at least 1 device mark slot (got PREFIX_SLOTS=0; #1521)",
+            opts.kv_tier.label()
+        );
+    }
     ensure!(
-        host_prefix.is_none() || marks == prefix.marks,
+        host_prefix.is_none() || opts.kv_tier.is_enabled() || marks == prefix.marks,
         "NemoChonk host retention requires {} device staging marks", prefix.marks
     );
 
@@ -567,6 +589,7 @@ fn solve(
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces,
+        dmabuf_kv: opts.kv_tier.uses_spark(),
     };
     let (plan, no_onboard, encoder) =
         recipe::solve(cfg, &inv, &settings, budgets).map_err(|refusal| anyhow::anyhow!("{refusal}"))?;
@@ -622,6 +645,35 @@ fn solve(
             kv_tokens: 0,
             items,
         });
+    }
+
+    let mut spark_kv_note = None;
+    if opts.kv_tier.uses_spark() {
+        let components = recipe::spark_kv_components(cfg, gpus, kv.dsa)?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &plan,
+            sparks,
+            cache::PAGE_ROWS as u16,
+            &components,
+            opts.target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "NemoChonk KV_TIER={} Spark vault admission refused",
+                opts.kv_tier.label()
+            )
+        })?;
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        spark_kv_note = Some(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted GDP marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            opts.kv_tier.label(),
+            spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
+            spark_kv_plan.cluster_arena_bytes as f64 / GIB,
+            spark_kv_plan.complete_vault_tokens,
+            spark_kv_plan.complete_native_units,
+            spark_kv_plan.per_rank_registration_bytes,
+            host_prefix.map_or(0, |(q, _)| q) as f64 / GIB,
+        ));
     }
 
     report.encoder = encoder;
@@ -759,7 +811,7 @@ fn solve(
     } else {
         "MXFP4"
     };
-    let notes = vec![
+    let mut notes = vec![
         format!(
             "NemoChonk shared contract (#962/#967/#993): {gpus} RTX ({}), {sparks} Spark ranks; core={} ({}); \
              pool {} tokens ({bpt} B/tok, GQA_KV_CACHE={}, DRAFT_KV_CACHE={}); C{slots} GDP slots + {marks} device marks \
@@ -789,6 +841,9 @@ fn solve(
         },
         "Sizing only: NemoChonk remains Planned until the M4 native serving engine and M2/M4 kernel censuses land (#962).".into(),
     ];
+    if let Some(note) = spark_kv_note {
+        notes.push(note);
+    }
     Ok(MemoryLayout {
         devices,
         pool_tokens: plan.pool_tokens,
@@ -903,6 +958,20 @@ pub(super) fn solve_fitq2(
     );
 
     let mtp = opts.native_mtp_layers > 0 && catalog.has_mtp;
+    if opts.kv_tier.is_enabled() {
+        ensure!(
+            !mtp,
+            "NemoChonk KV_TIER={} does not yet support native MTP pooled draft pages; pass --mtp 0 (or use --kv-tier off) (#1521)",
+            opts.kv_tier.label()
+        );
+        if opts.kv_tier.uses_spark() {
+            ensure!(
+                sparks > 0,
+                "NemoChonk KV_TIER={} requires connected Spark ranks (got 0 Sparks; #1521)",
+                opts.kv_tier.label()
+            );
+        }
+    }
     let inv = header_inventory_for(cfg, ctx.input, catalog.core_mode, mtp, gpus, sparks)?;
     let kv = opts.nemochonk_kv;
 
@@ -932,12 +1001,20 @@ pub(super) fn solve_fitq2(
             mark_budget: opts.mimo_prefix_mark_bytes,
             host_bytes: opts.host_cache_bytes,
             placement: opts.host_cache_placement,
+            kv_tier: opts.kv_tier,
         },
     )?;
     let host_prefix = prefix.host_prefix;
     let marks = opts.prefix_slots.unwrap_or(prefix.marks);
+    if opts.kv_tier.is_enabled() {
+        ensure!(
+            marks > 0,
+            "NemoChonk KV_TIER={} requires at least 1 device mark slot (got PREFIX_SLOTS=0; #1521)",
+            opts.kv_tier.label()
+        );
+    }
     ensure!(
-        host_prefix.is_none() || marks == prefix.marks,
+        host_prefix.is_none() || opts.kv_tier.is_enabled() || marks == prefix.marks,
         "NemoChonk host retention requires {} device staging marks",
         prefix.marks
     );
@@ -1083,6 +1160,7 @@ pub(super) fn solve_fitq2(
         head_trellis_scratch: None,
         mtp_trellis_scratch: None,
         spark_exl3_workspaces,
+        dmabuf_kv: opts.kv_tier.uses_spark(),
     };
 
     let (plan, no_onboard, encoder) =
@@ -1152,6 +1230,35 @@ pub(super) fn solve_fitq2(
         });
     }
 
+    let mut spark_kv_note = None;
+    if opts.kv_tier.uses_spark() {
+        let components = recipe::spark_kv_components(cfg, gpus, kv.dsa)?;
+        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &plan,
+            sparks,
+            cache::PAGE_ROWS as u16,
+            &components,
+            opts.target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "NemoChonk FITQ 2.0 KV_TIER={} Spark vault admission refused",
+                opts.kv_tier.label()
+            )
+        })?;
+        cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        spark_kv_note = Some(format!(
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted GDP marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            opts.kv_tier.label(),
+            spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
+            spark_kv_plan.cluster_arena_bytes as f64 / GIB,
+            spark_kv_plan.complete_vault_tokens,
+            spark_kv_plan.complete_native_units,
+            spark_kv_plan.per_rank_registration_bytes,
+            host_prefix.map_or(0, |(q, _)| q) as f64 / GIB,
+        ));
+    }
+
     let vision_active = encoder.as_ref().is_some_and(EncoderPlacement::vision_on);
     let capability = recipe::check_serving_capabilities(&recipe::ServingRequest {
         gpus,
@@ -1165,7 +1272,7 @@ pub(super) fn solve_fitq2(
     });
 
     let bpt = cache::total_kv_bytes_per_token(cfg, kv, mtp)?;
-    let notes = vec![
+    let mut notes = vec![
         format!(
             "NemoChonk native FITQ 2.0 (#993/#1061): {gpus} RTX ({}), {sparks} Spark ranks; core={}; \
              pool {} tokens ({bpt} B/tok, GQA_KV_CACHE={}, DRAFT_KV_CACHE={}); C{slots} GDP slots + {marks} device marks \
@@ -1193,6 +1300,9 @@ pub(super) fn solve_fitq2(
             "0 Sparks: all routed FITQ 2.0 expert blocks resident on coordinator RTX GPU(s)".into()
         },
     ];
+    if let Some(note) = spark_kv_note {
+        notes.push(note);
+    }
 
     let cell = ServingCell {
         cfg,

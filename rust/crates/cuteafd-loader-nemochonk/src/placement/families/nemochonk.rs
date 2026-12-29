@@ -466,6 +466,9 @@ pub struct Settings {
     pub mtp_trellis_scratch: Option<u64>,
     /// Exact package-derived SM121 Spark EXL3 execution workspaces per rank (`spark_slots::catalog_owner_bytes_with`).
     pub spark_exl3_workspaces: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
+    /// True when `KV_TIER=spark|spark-ddr5` requires 4 KiB dma-buf exportable DSA KV/indexer
+    /// backings (`DMABUF_AFFINE_OVERALLOC_BYTES` per backing, `other_bytes == 0`; `false` when `off|host-ddr5`).
+    pub dmabuf_kv: bool,
 }
 
 fn invalid(what: impl Into<String>) -> Refusal {
@@ -508,13 +511,101 @@ pub fn counts(inv: &Inventory) -> Vec<usize> {
 
 /// Page curve for one GPU's DSA KV + FP8 indexer pages across `backings` separate device buffers.
 pub fn dsa_curve(page_bytes: u64, backings: u64, maximum: u64) -> ByteCurve {
+    dsa_curve_with_dmabuf(page_bytes, backings, maximum, false)
+}
+
+/// Page curve for one GPU's DSA KV + FP8 indexer pages with optional per-backing
+/// `DMABUF_AFFINE_OVERALLOC_BYTES` dma-buf export headroom (`KV_TIER=spark|spark-ddr5`).
+pub fn dsa_curve_with_dmabuf(
+    page_bytes: u64,
+    backings: u64,
+    maximum: u64,
+    dmabuf: bool,
+) -> ByteCurve {
+    let first = if dmabuf {
+        page_bytes.saturating_add(
+            backings.saturating_mul(cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64),
+        )
+    } else {
+        page_bytes
+    };
     ByteCurve::paged(
-        page_bytes,
+        first,
         page_bytes,
         p::SM120_ALLOCATION_GRANULARITY_BYTES,
         backings,
         maximum,
     )
+}
+
+/// Exact Spark `#1519` KV-tiering component bank groups (`(banks_in_group, KvBankPage)`)
+/// matching `PrefixFamilyPageMapper::from_family_with_devices` 1:1 on both 1-GPU (`Whole`) and
+/// 2-GPU (`Layers` alternating whole DSA blocks, per-GPU single-device groups!).
+pub fn spark_kv_components(
+    cfg: &NemoChonkConfig,
+    gpus: usize,
+    kv_dsa: cuteafd_core::GqaRowServingLayout,
+) -> anyhow::Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>> {
+    anyhow::ensure!(
+        matches!(gpus, 1 | 2),
+        "NemoChonk Spark KV tiering supports 1 or 2 coordinator GPUs (got {gpus})"
+    );
+    let rows = cache::PAGE_ROWS;
+    let mut out = Vec::new();
+    for rank in 0..gpus {
+        let dsa = DsaPages::new(cfg, rank, gpus, kv_dsa)?;
+        let kv_page = if dsa.layers > 0 {
+            anyhow::ensure!(
+                dsa.kv_page_stride > 0 && dsa.kv_page_stride % rows == 0,
+                "invalid NemoChonk DSA KV page bytes ({}) for {rows} rows",
+                dsa.kv_page_stride
+            );
+            Some(cuteafd_core::remote_arena::KvBankPage {
+                page_bytes: dsa.kv_page_stride,
+                records_per_page: rows,
+                record_bytes: dsa.kv_page_stride / rows,
+                format_version: 1,
+                bms: None,
+            })
+        } else {
+            None
+        };
+        let idx_page_bytes = dsa.indexer_record_bytes * rows;
+        let idx_page = if dsa.indexer_layers > 0 {
+            anyhow::ensure!(
+                idx_page_bytes > 0 && idx_page_bytes % rows == 0,
+                "invalid NemoChonk DSA indexer page bytes ({idx_page_bytes}) for {rows} rows"
+            );
+            Some(cuteafd_core::remote_arena::KvBankPage {
+                page_bytes: idx_page_bytes,
+                records_per_page: rows,
+                record_bytes: dsa.indexer_record_bytes,
+                format_version: 1,
+                bms: None,
+            })
+        } else {
+            None
+        };
+        match (kv_page, idx_page) {
+            (Some(kv), Some(idx)) if kv == idx => {
+                let banks = u32::try_from(dsa.layers + dsa.indexer_layers)?;
+                out.push((banks, kv));
+            }
+            (kv, idx) => {
+                if let Some(kv) = kv {
+                    out.push((u32::try_from(dsa.layers)?, kv));
+                }
+                if let Some(idx) = idx {
+                    out.push((u32::try_from(dsa.indexer_layers)?, idx));
+                }
+            }
+        }
+    }
+    anyhow::ensure!(
+        !out.is_empty(),
+        "NemoChonk Spark KV tiering found zero owned DSA KV/indexer banks"
+    );
+    Ok(out)
 }
 
 /// Pool bytes per page on `gpu`: owned trunk DSA layers (KV + FP8 indexer) plus MTP on head GPU.
@@ -871,9 +962,18 @@ pub fn contract(
         if dsa.layers > 0 {
             let kv_id = at("dsa.kv");
             let kv_bytes = dsa.kv_page_bytes();
+            let first = if s.dmabuf_kv {
+                kv_bytes.saturating_add(
+                    dsa.layers.saturating_mul(
+                        cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64,
+                    ),
+                )
+            } else {
+                kv_bytes
+            };
             components.push(Component::allocation(
-                Allocation::buffer(&kv_id, location, kv_bytes, live, Category::Kv, "DSA KV records"),
-                dsa_curve(kv_bytes, dsa.layers, maximum),
+                Allocation::buffer(&kv_id, location, first, live, Category::Kv, "DSA KV records"),
+                dsa_curve_with_dmabuf(kv_bytes, dsa.layers, maximum, s.dmabuf_kv),
                 false,
                 maximum,
             ));
@@ -881,9 +981,18 @@ pub fn contract(
         if dsa.indexer_layers > 0 {
             let idx_id = at("dsa.indexer");
             let idx_bytes = dsa.indexer_page_bytes();
+            let first = if s.dmabuf_kv {
+                idx_bytes.saturating_add(
+                    dsa.indexer_layers.saturating_mul(
+                        cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64,
+                    ),
+                )
+            } else {
+                idx_bytes
+            };
             components.push(Component::allocation(
-                Allocation::buffer(&idx_id, location, idx_bytes, live, Category::Kv, "DSA FP8 indexer records"),
-                dsa_curve(idx_bytes, dsa.indexer_layers, maximum),
+                Allocation::buffer(&idx_id, location, first, live, Category::Kv, "DSA FP8 indexer records"),
+                dsa_curve_with_dmabuf(idx_bytes, dsa.indexer_layers, maximum, s.dmabuf_kv),
                 false,
                 maximum,
             ));

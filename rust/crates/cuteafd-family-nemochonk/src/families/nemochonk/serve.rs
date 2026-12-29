@@ -74,6 +74,18 @@ pub(super) fn checked(
     cfg: &NemoChonkConfig,
 ) -> Result<(options::Resolved, PrefixArgs)> {
     args.engine.prefix.reject_spark_placement("NemoChonk")?;
+    args.engine.prefix.check_kv_tier(
+        crate::shared::prefix::FamilyPrefixCapabilities::for_family("nemochonk"),
+        "nemochonk",
+        "NemoChonk",
+    )?;
+    if args.engine.prefix.kv_tier.into_mode().uses_spark() {
+        anyhow::ensure!(
+            !args.peers.is_empty(),
+            "NemoChonk KV_TIER={} requires connected Spark peers (--peers ...; #1521)",
+            args.engine.prefix.kv_tier.into_mode().label()
+        );
+    }
     let checkpoint = input.checkpoint();
     let (default_decode, has_supported_experts, routed_backend, resolved) =
         if let Some(view) = checkpoint.view.as_ref().filter(|v| v.fitq2().is_some()) {
@@ -153,6 +165,13 @@ pub(super) fn checked(
         .is_some_and(|c| c.is_fitq())
         .then_some(cfg.moe.expert_hidden_dim / 128);
     resolved.publish(default_decode);
+    if args.engine.prefix.kv_tier.into_mode().is_enabled() {
+        anyhow::ensure!(
+            resolved.mtp == 0,
+            "NemoChonk KV_TIER={} does not yet support native MTP pooled draft pages; pass --mtp 0 (or use --kv-tier off) (#1521)",
+            args.engine.prefix.kv_tier.into_mode().label()
+        );
+    }
     args.engine.draft_length.report_inactive(resolved.mtp > 0);
     let mut prefix = args.engine.prefix.clone();
     prefix.resolve_entries(resolved.concurrency);

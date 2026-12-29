@@ -66,6 +66,16 @@ fn validate_plan_kv_tier(args: &PlanArgs, family: &str) -> Result<()> {
             );
         }
     }
+    if canonical == "nemochonk" {
+        let mtp_on = !args.no_speculator && args.speculator != "off" && args.native_mtp_layers > 0;
+        if mtp_on {
+            anyhow::bail!(
+                "KV_TIER={} on nemochonk requires --native-mtp-layers 0 / SPECULATOR=off \
+                 (native MTP pooled draft pages are not yet vaulted; #1521)",
+                mode.label()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -79,7 +89,7 @@ fn plan_kv_tier_unqualified_warning(
         return None;
     }
     let desc = cuteafd_core::prefix::family_kv_tier_descriptor(family)?;
-    let parity = desc.family == "hy4"
+    let parity = matches!(desc.family, "hy4" | "glm54")
         && args.rtx == 2
         && attention == cuteafd_loader_placement::placement::AttentionPlacement::Context;
     Some(cuteafd_core::prefix::kv_tier_unqualified_warning(
@@ -10160,10 +10170,79 @@ mod tests {
         mm_zero_sparks.speculator = "off".into();
         assert!(validate_plan_kv_tier(&mm_zero_sparks, "minimax_m3").is_err());
 
+        // `glm54` (non-BMS and BMS CarriedByMark, 1-GPU Uniform and 2-GPU Parity ContextSplit,
+        // with or without DFlash2): succeeds across host-ddr5/ddr5/spark/spark-ddr5; fails closed
+        // on 0 Sparks under spark/spark-ddr5 and on HOST_CACHE_BYTES=0 under all enabled modes!
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let glm_ok = parse(&["--kv-tier", mode_flag, "--rtx", "2"]);
+            validate_plan_kv_tier(&glm_ok, "glm54").unwrap();
+            let w_ctx = plan_kv_tier_unqualified_warning(&glm_ok, "glm54", AttentionPlacement::Context)
+                .expect("unverified warning");
+            assert_eq!(w_ctx.family, "glm54");
+            assert!(
+                w_ctx.cell.contains(&format!("tier={expected_label}"))
+                    && w_ctx.cell.contains("parity=true")
+                    && w_ctx.cell.contains("tracking=#1521"),
+                "{}",
+                w_ctx.cell
+            );
+            let mut glm_bms = parse(&["--kv-tier", mode_flag]);
+            glm_bms.kv.mla = cuteafd_core::MlaKvLayout::I4m;
+            validate_plan_kv_tier(&glm_bms, "glm54").unwrap();
+
+            let glm_zero_host = parse(&["--kv-tier", mode_flag, "--host-cache-bytes", "0"]);
+            assert!(
+                validate_plan_kv_tier(&glm_zero_host, "glm54").is_err(),
+                "glm54 {mode_flag} with HOST_CACHE_BYTES=0 must fail closed (requires mark budget)"
+            );
+        }
+        for spark_mode in ["spark", "spark-ddr5"] {
+            let glm_zero_sparks = parse(&["--kv-tier", spark_mode, "--spark-ranks", "0"]);
+            assert!(validate_plan_kv_tier(&glm_zero_sparks, "glm54").is_err());
+        }
+
+        // `nemochonk` with MTP disabled (`--native-mtp-layers 0` or `SPECULATOR=off`): succeeds
+        // across host-ddr5/ddr5/spark/spark-ddr5; with MTP active, 0 Sparks, or HOST_CACHE_BYTES=0:
+        // fails closed!
+        for (mode_flag, expected_label) in [
+            ("host-ddr5", "host_ddr5"),
+            ("ddr5", "host_ddr5"),
+            ("spark", "spark"),
+            ("spark-ddr5", "spark_ddr5"),
+        ] {
+            let nc_ok = parse(&["--kv-tier", mode_flag, "--native-mtp-layers", "0"]);
+            validate_plan_kv_tier(&nc_ok, "nemochonk").unwrap();
+            let w = plan_kv_tier_unqualified_warning(&nc_ok, "nemochonk", AttentionPlacement::Layers)
+                .unwrap();
+            assert_eq!(w.family, "nemochonk");
+            assert!(
+                w.cell.contains(&format!("tier={expected_label}"))
+                    && w.cell.contains("parity=false")
+                    && w.cell.contains("tracking=#1521"),
+                "{}",
+                w.cell
+            );
+            let nc_mtp = parse(&["--kv-tier", mode_flag]); // default native_mtp_layers=3
+            assert!(validate_plan_kv_tier(&nc_mtp, "nemochonk").is_err());
+            let nc_zero_host = parse(&[
+                "--kv-tier", mode_flag, "--native-mtp-layers", "0", "--host-cache-bytes", "0",
+            ]);
+            assert!(validate_plan_kv_tier(&nc_zero_host, "nemochonk").is_err());
+        }
+        let nc_zero_sparks = parse(&[
+            "--kv-tier", "spark", "--native-mtp-layers", "0", "--spark-ranks", "0",
+        ]);
+        assert!(validate_plan_kv_tier(&nc_zero_sparks, "nemochonk").is_err());
+
         // Unsupported families fail closed for ALL enabled KV_TIER modes (including spark & spark-ddr5).
         for mode_flag in ["host-ddr5", "ddr5", "spark", "spark-ddr5"] {
             let arg = parse(&["--kv-tier", mode_flag]);
-            assert!(validate_plan_kv_tier(&arg, "glm54").is_err());
+            assert!(validate_plan_kv_tier(&arg, "ling33").is_err());
             assert!(validate_plan_kv_tier(&arg, "deepseek_v41").is_err());
         }
     }
