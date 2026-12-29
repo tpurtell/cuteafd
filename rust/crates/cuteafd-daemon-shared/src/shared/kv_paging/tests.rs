@@ -8471,6 +8471,10 @@ fn shared_prompt_is_preserved_across_all_reuse_rules_and_sole_turn_vaults_cleanl
         assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
         cache.release(&family, &p.pages).unwrap();
 
+        // Evict strictly from Turn bank: Prompt MUST NOT be dropped!
+        let anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+        let turn_id = cache.oldest_entry_in_bank(SnapshotKind::Turn, None).unwrap();
+        assert_eq!((cache.pool().free(), cache.pool().refs(p.pages[0])), (6, 2));
         let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
             &family,
@@ -8481,7 +8485,24 @@ fn shared_prompt_is_preserved_across_all_reuse_rules_and_sole_turn_vaults_cleanl
             mk_store,
             8,
         )?;
-        assert!(matches!(ev, EvictOutcome::DroppedCleanly { .. }));
+        let EvictOutcome::MovedToVault {
+            snapshot_id, evicted_entry, units_moved: 1, vault_lru_dropped: 0,
+        } = ev else {
+            panic!("expected one private Turn unit to move, got {ev:?}");
+        };
+        assert_eq!(evicted_entry, turn_id);
+        let snap = &coord.vaulted_snapshots()[&snapshot_id];
+        assert_eq!(snap.kind, SnapshotKind::Turn);
+        assert_eq!(snap.tokens, turn);
+        assert_eq!(snap.shared_prefix, Some((anchor, 1)));
+        assert_eq!(snap.units.len(), 1);
+        assert_eq!(snap.units[0].logical_unit_idx, 1);
+        assert_eq!(vault.total_writes_submitted, 1);
+        assert_eq!(coord.accounting().card_clean_drops, 0);
+        assert_eq!(cache.pool().free(), 7);
+        assert_eq!(cache.pool().refs(p.pages[0]), 1);
+        assert_eq!(cache.pool().refs(p.pages[1]), 0);
+        assert_eq!(cache.oldest_entry_in_bank(SnapshotKind::Prompt, None), Some(anchor));
         assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
         assert_eq!(
             cache.retained_bank_entries(SnapshotKind::Prompt),
@@ -8495,6 +8516,14 @@ fn shared_prompt_is_preserved_across_all_reuse_rules_and_sole_turn_vaults_cleanl
         let mut branch = prompt.clone();
         branch.push(999);
         assert_eq!(cache.peek(&branch, false), 64);
+        let fork = cache.admit(&family, &branch, 128, false, |pages| CpuPlacement { pages }).unwrap();
+        assert_eq!(fork.resume, 64);
+        assert_eq!(fork.placement.pages[0], p.pages[0]);
+        cache.release(&family, &fork.placement.pages).unwrap();
+        assert_eq!(coord.drop_lru_vault_snapshot(&mut vault)?, Some(snapshot_id));
+        assert_eq!(vault.vault_free_slots(0)?, 8);
+        assert_eq!(cache.peek(&branch, false), 64, "dropping the Turn cannot retire its Prompt");
+
         // Now the surviving Prompt is sole owner of its page and can vault cleanly under pressure!
         let ev_prompt = coord.evict_inactive_snapshot_to_vault_in_bank(
             &mut cache,
