@@ -22,8 +22,10 @@ use crate::shared::{
 
 pub use crate::shared::draft::home::Target;
 
-// The scheduler owns lane 0 even at TP2. A second decode lane would
-// need its own graph clock, so leave drafting eager in that case.
+// This checks the family policy. With LaneSupport::One the scheduler uses
+// lane 0 on both TP1 and TP2, leaving clock 1 free on the drafter's GPU.
+// If the policy ever allows two lanes, keep every layout eager until we
+// can check the resolved lane count or give the drafter its own clock.
 pub(super) fn draft_clock_available() -> bool {
     cuteafd_loader_plan::plan::family_policy::family_policy(cuteafd_loader_glm54::plan::ID)
         .is_some_and(|policy| policy.decode_lanes.max_lanes() == 1)
@@ -75,6 +77,8 @@ impl<'a> Drafter<'a> {
                 })?;
             if graphs && draft_clock_available() {
                 drafter.enable_gqa_graphs(usize::from(admitted.home == DraftHome::Gpu1));
+            } else if graphs {
+                tracing::warn!("GLM-5.4 decode lane policy does not guarantee a spare graph clock, drafting eagerly");
             }
             if !is_recording() { drafter.prepare_workspace()?; }
             Ok(drafter)

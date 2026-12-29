@@ -692,8 +692,8 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
                     position: seq.placement.len, valid_from: seq.seq.valid_from }));
             }
             let mut out = vec![Vec::new(); sequences.len()];
-            if wanted.is_empty() { return Ok(out); }
-            let target = self.engine.graphs.as_ref().filter(|graphs| !graphs.paused.get());
+            // Zero-depth calls still contribute elapsed time without starting a graph cycle.
+            let target = self.engine.graphs.as_ref().filter(|graphs| !wanted.is_empty() && !graphs.paused.get());
             let graphs = target.and(draft.graphs.as_ref());
             let mut batches = || -> Result<()> {
                 let lead = self.engine.lead();

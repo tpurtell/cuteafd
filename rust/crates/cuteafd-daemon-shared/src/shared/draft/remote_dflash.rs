@@ -142,9 +142,10 @@ impl<'a> RemoteDflash<'a> {
 
     pub fn require_live(&self) -> Result<()> { self.bridge.require_live() }
 
-    /// The drafter's stream on its own GPU.
+    /// The bridge stream used to record and replay the draft graph.
     pub(super) fn graph_stream(&self) -> &crate::shared::memory::device::Stream<'a> { &self.bridge.stream }
 
+    /// The drafter's stream on its own GPU.
     pub fn draft_stream(&self) -> *mut c_void { self.bridge.stream.raw }
 
     pub fn publish_abort(&self) -> Result<()> { self.bridge.publish_abort() }

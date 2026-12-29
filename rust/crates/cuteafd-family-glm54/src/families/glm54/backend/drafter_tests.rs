@@ -110,6 +110,7 @@ fn one_draft_cycle_per_nonempty_round_on_the_home_gpu() -> Result<()> {
                 bench.prefill(&mut placement, &mut draft, 40)?;
                 slots.push((placement, draft));
             }
+            bench.fixture.trace_program_launches(bench.library)?;
             {
                 let (backend, selector) = (&bench.backend, &mut bench.selector);
                 let mut submit = |depth| {
@@ -118,6 +119,7 @@ fn one_draft_cycle_per_nonempty_round_on_the_home_gpu() -> Result<()> {
                 };
                 submit(0)?;
                 backend.eagerly(|| submit(3))?;
+                ensure!(bench.fixture.graph_launches(bench.library)?.is_empty());
                 ensure!(cycles() == expected);
                 for _ in 0..2 {
                     submit(3)?;
@@ -125,8 +127,13 @@ fn one_draft_cycle_per_nonempty_round_on_the_home_gpu() -> Result<()> {
                     ensure!(cycles() == expected);
                 }
             }
+            let launches = bench.fixture.graph_launches(bench.library)?;
+            ensure!(launches.len() == 4 && launches[0] != launches[1] && launches[..2] == launches[2..],
+                "expected the same two draft graphs for both rounds, got {launches:?}");
             let (placement, draft) = &mut slots[0];
             bench.round(placement, draft)?;
+            ensure!(bench.fixture.graph_launches(bench.library)?.get(4) == Some(&launches[1]),
+                "slot 0 should replay the single-sequence graph captured for slot 2");
             expected[gpus - 1][1] += 1;
             for epoch in &mut expected { epoch[0] += 1; }
             ensure!(cycles() == expected);

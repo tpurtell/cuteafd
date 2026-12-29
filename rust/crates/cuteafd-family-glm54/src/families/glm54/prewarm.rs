@@ -20,6 +20,7 @@ struct Proposal {
     spark_ranks: usize,
     onboard_layers: usize,
     entries: Vec<Entry>,
+    // The generator emits profiles only for measured draft replays on this layout.
     #[serde(default)]
     drafts: Vec<DraftProposal>,
 }
