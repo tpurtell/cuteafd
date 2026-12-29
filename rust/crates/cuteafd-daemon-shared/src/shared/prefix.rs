@@ -459,8 +459,8 @@ impl PrefixArgs {
     /// Refuses `--prefix-draft on` for a family that does not take the option.
     pub fn check_prefix_draft(&self, family: &str) -> Result<()> {
         anyhow::ensure!(self.prefix_draft != cuteafd_core::prefix::PrefixDraft::On
-            || matches!(family, "glm5_flash" | "mimo_v2" | "qwen4"),
-            "PREFIX_DRAFT=on (--prefix-draft on) is for glm5_flash, mimo_v2 and qwen4 only; family {family} does not take it: \
+            || matches!(family, "glm5_flash" | "mimo_v2" | "qwen4" | "lfm3"),
+            "PREFIX_DRAFT=on (--prefix-draft on) is for glm5_flash, mimo_v2, qwen4 and lfm3 only; family {family} does not take it: \
              use auto or leave it out");
         Ok(())
     }

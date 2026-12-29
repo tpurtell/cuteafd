@@ -6129,6 +6129,23 @@ def test_plan_and_server_get_the_same_prefix_draft(tmp_path, family):
     assert refused.returncode != 0 and "PREFIX_DRAFT must be auto, on or off" in refused.stderr
 
 
+def test_lfm3_plan_and_server_get_the_same_prefix_draft(tmp_path):
+    """#1583: LFM3 takes PREFIX_DRAFT, with and without a drafter, and hands it to the plan and the server alike."""
+    for speculator in ("", "SPECULATOR=off\n"):
+        for value in (None, "auto", "on", "off"):
+            keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + speculator + (f"PREFIX_DRAFT={value}\n" if value else "")
+            result = _family_launch_result(tmp_path / f"{len(speculator)}-{value}", LFM3_FIXTURE_CONFIG,
+                                           "LiquidAI/LFM3-1.7B-NVFP4", keys, extra_args=("--wip", "lfm3-test"))
+            assert result.returncode == 0, result.stderr
+            serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+            plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+            for command in (serve, plan):
+                assert _kv_flag(command, "--prefix-draft") == (value if value in ("on", "off") else None), command
+    refused = _family_launch_result(tmp_path / "bad", LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+                                    "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nPREFIX_DRAFT=yes\n", extra_args=("--wip", "lfm3-test"))
+    assert refused.returncode != 0 and "PREFIX_DRAFT must be auto, on or off" in refused.stderr
+
+
 def test_qwen_moe_drafter_rules_follow_the_serving_coordinator_count(tmp_path):
     """Two resolved cards with COORDINATOR_SPLIT=off serve from the first alone: the DFlash2
     default reads that serving count, not the resolved cards."""

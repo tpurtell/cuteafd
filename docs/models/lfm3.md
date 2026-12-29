@@ -104,10 +104,12 @@ The default suits low to moderate concurrency. Two measured limits (1× RTX PRO 
   `0.89×` at `DECODE_ROWS=64` and `0.95×` at `DECODE_ROWS=128`, while steady full-batch throughput is
   `0.99×` at 64 rows and `1.04×` at 128 rows. At 8 requests DFlash2 beats `SPECULATOR=off` on both
   whole-wave and steady throughput. At 64 requests `SPECULATOR=off` stays fastest.
-- **Cold drafts after a prefix hit.** In a second turn that resumed at a prefix mark, 2.23 of 15 fixed
-  drafts were accepted a round. The reference drafter accepts 6.72 on the same text with the engine's
-  2,048 context rows, and 2.18 with only the rows since the hit. This is one dialogue whose answer copies
-  numbers from the first turn, so an ordinary chat probably loses less.
+- **Cold drafts after a prefix hit** with `PREFIX_DRAFT=off`, or `auto` with `HOST_CACHE_BYTES=0`. In a
+  second turn that resumed at a prefix mark without the drafter's rings, 2.23 of 15 fixed drafts were
+  accepted a round. The reference drafter accepts 6.72 on the same text with the engine's 2,048 context
+  rows, and 2.18 with only the rows since the hit. This is one dialogue whose answer copies numbers from
+  the first turn; ten other conversations lose less (table under **Prefix cache** below). By default
+  marks hold the rings.
 
 With 15 fixed drafts and one request at a time, four prompts gave 3.08 accepted drafts a round in the
 engine and 3.19 in the reference (380 rounds).
@@ -171,8 +173,33 @@ engine and 3.19 in the reference (380 rounds).
   BMS KV pages (`i4m`, `i8:i4m`) by the planner and `serve-lfm3`.
 - **Past position 128,000.** The drafter was trained for 128,000 positions. Once a whole block
   no longer fits below that, the request goes on target-only to the end of the 262,144 context.
-- **Prefix cache.** Marks hold no drafter state. After a prefix hit the drafter starts cold at
-  the restored frontier and warms up over the following tokens (the loss is measured above).
+- **Prefix cache.** A prefix mark also holds the drafter's context rings of its request
+  (`PREFIX_DRAFT=auto`, on with the host tier), so a follow-up turn drafts with what the drafter had
+  read. The rings are 10,813,440 B with `DRAFT_KV_CACHE=fp8`, 11,141,120 B with `i8` and 20,971,520 B
+  with `bf16`, beside 1,724,416 B of target state (FP8 KV). With the host tier they cost main memory and
+  only the staging marks on the card grow. A mark holds no rings if the drafter has not read up to it,
+  as past position 128,000; its follow-ups, and all with `PREFIX_DRAFT=off`, start cold at the restored
+  row.
+
+  With the rings, follow-up turns decode about 24 % faster with one request at a time (#1583). Measured
+  2026-12-29 on 1× RTX PRO 6000 (425 W, driver 595.112.13, `LFM3-1.7B-NVFP4`, `FP8` KV and rings,
+  `DECODE_ROWS=64`, default draft policy): ten conversations of three turns, at most 700 tokens an
+  answer, one start with `PREFIX_DRAFT=off` and then one with `on`.
+
+  | Turn | Accepted drafts a round, off → on | Decode tok/s, off → on | Median ratio | Median first token, off → on |
+  | --- | ---: | ---: | ---: | ---: |
+  | 1 (no prefix hit) | 2.03 → 2.03 | 1,044 → 1,085 | 1.03 | 5.6 → 4.9 ms |
+  | 2 | 1.62 → 2.67 | 924 → 1,243 | 1.23 | 5.8 → 6.1 ms |
+  | 3 | 1.89 → 3.10 | 1,006 → 1,413 | 1.37 | 7.4 → 7.4 ms |
+  | 2 and 3 | 1.75 → 2.87 | 963 → 1,322 | 1.27 | 6.4 → 7.3 ms |
+
+  The 24 % are the 1.27 of turns 2 and 3 over the 1.03 of turn 1, where rings play no part: the arms ran
+  one after the other on a machine with other load. All 30 answers are the same with and without the
+  rings. The marks of all 20 follow-ups came from main memory; one mark takes 1,724,416 B without and
+  12,537,856 B with the rings. `lfm3-golden --prefix-check-at N --draft DIR` found the restored rings
+  equal byte for byte in `fp8` (marks at rows 1,000, 2,048, 5,001 and 12,289), `bf16` and `i8` (5,001),
+  and the drafter's next 15 tokens the same. Not measured: several requests at once, and speed with
+  `bf16` or `i8` rings. These prompts are not those of the tables above, so compare only within a table.
 - **Not there.** No token tree, no longer blocks, no drafter on the in-process LFM3 sidecar
   (`SIDECAR_LFM3`).
 - **Drafter rings.** `DRAFT_KV_CACHE` stores them as `fp8` (the default), `bf16` or `i8`; the plan

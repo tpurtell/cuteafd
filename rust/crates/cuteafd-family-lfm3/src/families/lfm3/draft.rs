@@ -21,7 +21,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{ArenaTag, Tag};
 use cuteafd_ffi::{programs::{Programs, Scalar}, CuteafdDeviceBuffer as B};
 use cuteafd_loader_lfm3::families::lfm3::draft::{self as plan, Drafter};
-use std::{cell::{Cell, RefCell}, ops::Range};
+use std::{cell::{Cell, RefCell}, ops::Range, rc::Rc};
 
 /// Rows of a unit's `hidden` that go to the drafter's tap rows `to..`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,14 @@ pub fn packed_context(members: impl IntoIterator<Item = (bool, usize, crate::sha
     }).collect()
 }
 
+/// A request goes on at `frontier` with the rows of `kept` in its rings, or with none. The proposal of whoever wrote its
+/// snapshot is not part of it.
+pub fn restored(seq: &mut DraftState, frontier: usize, kept: dflash::RingSpan) {
+    use scheduler::DraftState as _;
+    seq.restored(frontier);
+    if let Some((first, _)) = kept { seq.valid_from = first; }
+}
+
 /// After the launches of [`accept`] succeeded: every drafting request that kept rows continues from its next token.
 pub fn continue_drafts(verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>]) {
     for sequence in verified.iter_mut() {
@@ -190,7 +198,8 @@ pub fn drafting(sequences: &[scheduler::DraftSeq<'_, Placement, DraftState>], bl
 
 /// The drafter and the recording convolution of the card.
 pub struct Speculation<'a> {
-    pub drafter: GlmDrafter<'a>,
+    /// Shared with the prefix cache, which copies its rings ([`super::prefix::Prefix`]).
+    pub drafter: Rc<GlmDrafter<'a>>,
     pub programs: SpecPrograms<Twin<'a>>,
     /// `[conv layers][rows][2048]` BF16.
     replay: Allocation<'a>,
@@ -254,7 +263,7 @@ impl<'a> Speculation<'a> {
             unsafe { library.reserve_h2d_ordered(table.buffer, stream.raw)? };
             let mut ordinal = 0;
             let conv = conv.iter().map(|&is| is.then(|| { ordinal += 1; ordinal - 1 })).collect();
-            Ok(Self { drafter: GlmDrafter::Local(drafter), programs: pair, replay, table, conv, rows, slots,
+            Ok(Self { drafter: Rc::new(GlmDrafter::Local(drafter)), programs: pair, replay, table, conv, rows, slots,
                 positions: admitted.positions, recording: Cell::new(false), taps: RefCell::new(Vec::new()),
                 pending: Pending::default() })
         })

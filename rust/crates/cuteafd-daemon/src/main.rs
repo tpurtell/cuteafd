@@ -963,7 +963,7 @@ mod media_defaults_tests {
             super::validate_command_host_cache_placement(&command)
         };
         for (sub, family, takes) in [("serve-glmf", "glm5_flash", true), ("serve-mimo", "mimo_v2", true), ("serve-qwen4", "qwen4", true),
-            ("serve-lfm3", "lfm3", false), ("serve-ergo", "ergo", false), ("serve-glm", "glm5", false), ("serve-kimi", "kimi_k3", false)] {
+            ("serve-lfm3", "lfm3", true), ("serve-ergo", "ergo", false), ("serve-glm", "glm5", false), ("serve-kimi", "kimi_k3", false)] {
             for value in ["auto", "off"] { check(sub, value)?; }
             match check(sub, "on") {
                 Ok(()) => assert!(takes, "{sub}"),

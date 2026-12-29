@@ -330,6 +330,7 @@ fn solve(
             pages,
             sequences: SLOTS,
             marks: MARKS,
+            mark_rings: 0,
             rows: ROWS,
             head_rows: HEADS,
             context: CONTEXT,
@@ -893,7 +894,7 @@ fn bms_qualification_host_prefix_probe() -> Result<()> {
         })
         .collect();
     let copy = HostCopyEngine::registered_owned(&library, copy_owners)?;
-    let mut cache: PrefixCache<HostCopyEngine<'_>> = PrefixCache::new(
+    let mut cache: super::prefix::Snapshots<'_> = PrefixCache::new(
         layout,
         PrefixConfig {
             entries: 2,

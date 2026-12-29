@@ -57,7 +57,8 @@ pub fn solve(
     );
     shared::validate_rows(s.slots, s.head_rows, s.rows)?;
     let layout = CacheLayout::new(&cfg, s.formats, world, s.rows, 1, s.slots)?;
-    let mark_bytes = layout.mark_bytes * world;
+    let mark_rings = s.drafter.map_or(0, |drafter| drafter.mark_rings);
+    let mark_bytes = layout.mark_bytes * world + mark_rings;
     let family = FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(layout.bms.is_some(), true),
         page_rows: 64,
         pages: context.div_ceil(64),
@@ -157,6 +158,7 @@ pub fn solve(
             pages,
             sequences: s.slots,
             marks: mark_slots,
+            mark_rings,
             rows: s.rows,
             head_rows: s.head_rows,
             context,

@@ -1,4 +1,5 @@
 //! Hardware qualification on checkpoint token IDs, including the production COW tail and retained marks.
+pub(super) mod rings;
 mod sweep;
 
 use super::{
