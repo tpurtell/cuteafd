@@ -29,6 +29,10 @@ launch geometry); when a shape is traced on more than one quant, the costlier
 quant's measured arena and largest capture price it. A shape with no trace
 warms the engine's bootstrap set, never another shape's list.
 
+For GLM-5.4 pass one --trace per coordinator GPU in launch rank order.
+A draft key names its logical home rank and must be in that rank's trace.
+Off-mode traces contain only target keys and preserve earlier draft profiles.
+
 Qwen4 keys its list by resolved capture shape (RTX count, Sparks attached):
 pass `--shape` with `--merge qwen_prewarm.json` to install the generated object
 into that shape's entry, replacing its `trace: null`; every other shape keeps
@@ -660,6 +664,32 @@ def glm54_identity(shape):
     return tuple(map(int, match.groups()))
 
 
+GLM54_DRAFT_BOUNDS = (256, 768, 1536, 2056)
+GLM54_DRAFT_KEY = re.compile(
+    r'DraftKey \{ profile: DraftProfile \{ home: ([01]), representation: "(BF16|FP8|NVFP4)", '
+    r'kv: "(bf16|fp8|i8)", mode: "w8a16", block: 8, max_sequences: (\d+), '
+    r'ladder: (\[[\d, ]+\]) \}, sequences: (\d+), bound: (\d+) \}')
+
+
+def glm54_draft_identity(shape):
+    match = GLM54_DRAFT_KEY.fullmatch(shape)
+    if not match or match[5] != str(list(GLM54_DRAFT_BOUNDS)):
+        raise ValueError(f"invalid GLM-5.4 draft key {shape!r}")
+    home, capacity, sequences, bound = map(int, (match[1], match[4], match[6], match[7]))
+    if not 1 <= sequences <= capacity <= 32 or bound not in GLM54_DRAFT_BOUNDS:
+        raise ValueError(f"invalid GLM-5.4 draft geometry {shape!r}")
+    profile = dict(home=home, representation=match[2], kv=match[3], mode="w8a16",
+                   block=8, max_sequences=capacity, ladder=list(GLM54_DRAFT_BOUNDS))
+    return profile, (sequences, bound)
+
+
+def glm54_request_counts(cache, site):
+    cycles = cache["update_sites"].get(site, {})
+    requests = [cycles[name] for name in ("decode", "verify") if name in cycles]
+    return {name: sum(row[name] for row in requests)
+            for name in ("hits", "misses", "captures", "evictions", "donor_rekeys", "eager_runs")}
+
+
 def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
     """One settled snapshot per rank of the same placement. Only table
     readers prove stride demand. Attribute shared siblings once per row
@@ -668,16 +698,35 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
             or onboard_layers is None or min(spark_ranks, onboard_layers) < 0):
         raise ValueError("GLM-5.4 needs --ranks 1 or 2, one trace per rank, --spark-ranks and --onboard-layers")
     devices, hits, captures = {}, {}, {}
-    for trace in traces:
+    draft_profile, draft_hits, draft_seen = None, {}, set()
+    draft_bytes = 0
+    for rank, trace in enumerate(traces):
         cache = trace["cache"]
         device = cache["device"]
         if (trace["schema_version"] != 2 or device < 0 or device in devices
                 or cache["pending_capture"] or cache["charged"] <= 0):
             raise ValueError("GLM-5.4 needs settled schema-2 traces on distinct devices")
+        if set(cache["update_sites"]) - {"glm54.decode", "glm54.draft"}:
+            raise ValueError(f"foreign GLM-5.4 site counters on device {device}")
         seen, shares = set(), {}
         for graph in trace["graphs"]:
-            if graph["site"] != "glm54.decode" or graph["device"] != device or graph["spans_devices"]:
-                raise ValueError("expected an isolated GLM-5.4 decode bank")
+            if graph["device"] != device or graph["spans_devices"]:
+                raise ValueError("expected a local GLM-5.4 graph on the trace device")
+            if graph["site"] == "glm54.draft":
+                profile, key = glm54_draft_identity(graph["shape"])
+                if profile["home"] != rank or (draft_profile is not None and draft_profile != profile):
+                    raise ValueError(f"wrong GLM-5.4 draft home or mixed profile on rank {rank} device {device}")
+                if key in draft_seen:
+                    raise ValueError(f"duplicate GLM-5.4 draft key {key}")
+                draft_profile = profile
+                draft_seen.add(key)
+                replays = glm_request_replays(graph)
+                if replays > 0:
+                    draft_hits[key] = replays
+                    draft_bytes += graph["capture_bytes"] or 0
+                continue
+            if graph["site"] != "glm54.decode":
+                raise ValueError(f"foreign GLM-5.4 graph site {graph['site']!r}")
             key = glm54_identity(graph["shape"])
             if key in seen:
                 raise ValueError(f"duplicate GLM-5.4 key {key}")
@@ -697,7 +746,7 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
                 captures[geometry] = captures.get(geometry, 0) + graph["captures"]
         if not any(columns for _, columns in shares):
             raise ValueError("missing GLM-5.4 table readers")
-        devices[device] = cache, shares
+        devices[device] = rank, cache, shares
     if not hits:
         raise ValueError("no GLM-5.4 table reader request replays")
     entries = [dict(rows=r, columns=c, replay_hits=hits[r, c])
@@ -707,21 +756,30 @@ def generate_glm54(traces, ranks, spark_ranks, onboard_layers):
     selected = hits.keys() | captures.keys()
     selected |= {(rows, 0) for rows, _ in selected}
     arenas = []
-    for device, (cache, shares) in sorted(devices.items()):
+    for device, (rank, cache, shares) in sorted(devices.items()):
         # Key histories can expire. Use cumulative site counters for churn,
         # excluding the Other cycle used by the startup capture pass.
-        cycles = cache["update_sites"]["glm54.decode"]
-        requests = [cycles[name] for name in ("decode", "verify") if name in cycles]
-        if not requests or not any(row["hits"] for row in requests):
+        counters = glm54_request_counts(cache, "glm54.decode")
+        if not counters["hits"]:
             raise ValueError(f"no GLM-5.4 request replay counters on device {device}")
-        counters = {name: sum(row[name] for row in requests)
-                    for name in ("hits", "misses", "captures", "evictions", "donor_rekeys", "eager_runs")}
-        arenas.append(dict(device=device, charged_bytes=cache["charged"], level_bytes=cache["level"],
-                           reserve_bytes=cache["reserve"], hard_stopped=cache["hard_stopped"],
-                           requests=counters,
-                           selected_capture_bytes=sum(shares.get(key, 0) for key in selected)))
-    return dict(ranks=ranks, spark_ranks=spark_ranks, onboard_layers=onboard_layers,
-                entries=entries, arenas=arenas)
+        arena = dict(device=device, charged_bytes=cache["charged"], level_bytes=cache["level"],
+                     reserve_bytes=cache["reserve"], hard_stopped=cache["hard_stopped"],
+                     requests=counters, selected_capture_bytes=sum(shares.get(key, 0) for key in selected))
+        if draft_profile is not None and rank == draft_profile["home"]:
+            draft = glm54_request_counts(cache, "glm54.draft")
+            if draft_hits and not draft["hits"]:
+                raise ValueError(f"no GLM-5.4 draft replay counters on device {device}")
+            arena.update(draft_requests=draft, draft_selected_capture_bytes=draft_bytes)
+        elif "glm54.draft" in cache["update_sites"]:
+            raise ValueError(f"unexpected GLM-5.4 draft counters on device {device}")
+        arenas.append(arena)
+    row = dict(ranks=ranks, spark_ranks=spark_ranks, onboard_layers=onboard_layers,
+               entries=entries, arenas=arenas)
+    if draft_hits:
+        keys = sorted(draft_hits, key=lambda key: (-draft_hits[key], key))
+        row["drafts"] = [dict(profile=draft_profile,
+                              entries=[dict(sequences=n, bound=b, replay_hits=draft_hits[n, b]) for n, b in keys])]
+    return row
 
 
 def merge_glm54_layout(path, row):
@@ -733,6 +791,13 @@ def merge_glm54_layout(path, row):
         data = json.loads(path.read_text())
         if data.get("family") != "glm54" or data.get("schema_version") != 1:
             raise ValueError(f"{path} is not a GLM-5.4 prewarm list")
+    # Target-only traces and other draft homes must not erase qualified profiles.
+    old = next((entry for entry in data["layouts"] if placement(entry) == placement(row)), {})
+    drafts = list(row.get("drafts", []))
+    current = [d["profile"] for d in drafts]
+    drafts.extend(d for d in old.get("drafts", []) if d["profile"] not in current)
+    if drafts:
+        row = dict(row, drafts=sorted(drafts, key=lambda d: json.dumps(d["profile"], sort_keys=True)))
     others = [entry for entry in data["layouts"] if placement(entry) != placement(row)]
     data["layouts"] = sorted(others + [row], key=placement)
     path.write_text(json.dumps(data, indent=2) + "\n")

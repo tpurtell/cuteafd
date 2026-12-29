@@ -2585,3 +2585,26 @@ def test_glm54_single_request_capture_is_not_a_replay_or_a_cold_startup_key():
         dict(rows=16, columns=256, replay_hits=0, unreplayed_captures=1),
     ]
     assert proposal["arenas"][0]["selected_capture_bytes"] == 110376
+
+
+def test_glm54_draft_profile_and_target_only_merge(tmp_path):
+    shape = ('DraftKey { profile: DraftProfile { home: 1, representation: "FP8", kv: "fp8", '
+             'mode: "w8a16", block: 8, max_sequences: 16, ladder: [256, 768, 1536, 2056] }, '
+             'sequences: 3, bound: 768 }')
+    profile, key = MODULE.glm54_draft_identity(shape)
+    assert key == (3, 768)
+    assert profile == dict(home=1, representation="FP8", kv="fp8", mode="w8a16", block=8,
+                           max_sequences=16, ladder=[256, 768, 1536, 2056])
+    for wrong in (shape.replace("sequences: 3", "sequences: 17"), shape.replace("bound: 768", "bound: 512"),
+                  shape.replace("block: 8", "block: 4"), shape.replace("1536", "1024")):
+        with pytest.raises(ValueError, match="GLM-5.4 draft"):
+            MODULE.glm54_draft_identity(wrong)
+    path = tmp_path / "prewarm.json"
+    target = dict(ranks=2, spark_ranks=2, onboard_layers=0, entries=[])
+    for kv in ("fp8", "bf16"):
+        row = dict(target, drafts=[dict(profile=dict(profile, kv=kv), entries=[])])
+        MODULE.merge_glm54_layout(path, row)
+    MODULE.merge_glm54_layout(path, target)
+    layouts = json.loads(path.read_text())["layouts"]
+    assert len(layouts) == 1
+    assert sorted(d["profile"]["kv"] for d in layouts[0]["drafts"]) == ["bf16", "fp8"]
