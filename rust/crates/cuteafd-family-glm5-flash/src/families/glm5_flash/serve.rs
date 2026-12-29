@@ -831,6 +831,29 @@ fn prefix_cache<'e, 'a>(
     Ok((family, cache))
 }
 
+/// Scratch placements are cold, with disjoint units. Release them as one
+/// batch so a failed drain or acknowledgement never recycles a subset of
+/// the slots. Only retirement failures are terminal. An ordinary probe
+/// error still returns every unit and slot to the live scheduler.
+fn finish_verify_timing<T>(
+    result: Result<T>,
+    placements: &[GlmfPlacement],
+    free_slots: &mut Vec<i32>,
+    retire: impl FnOnce(&[u32]) -> Result<()>,
+) -> Result<T> {
+    if placements.is_empty() { return result; }
+    let units: Vec<_> = placements.iter().flat_map(|p| p.units.iter().copied()).collect();
+    if let Err(error) = retire(&units) {
+        let slots: Vec<_> = placements.iter().map(|p| p.slot).collect();
+        tracing::error!(?slots, error = %format_args!("{error:#}"), "retaining GLM Flash verify-timing scratch");
+        return Err(super::engine::retirement_error(result, error.context(format!(
+            "GLM Flash verify-timing scratch retained for slots {slots:?}"
+        ))));
+    }
+    free_slots.extend(placements.iter().map(|p| p.slot));
+    result
+}
+
 /// The serving decode path the verify-timing probe drives.
 struct TimingTarget<'r, 'e, 'a> {
     engine: &'r GlmfEngine<'e>,
@@ -1057,18 +1080,21 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
             let library = target.library;
             probe::verify_timing::run(&mut target, Some(library), "glm5_flash", timing, tokens, &mut placements)
         })();
-        // Drained before release: the scratch units' last readers are complete.
-        if let Err(error) = self.guard_step_consumer(|| self.engine.synchronize()) {
-            return result.and(Err(error));
-        }
-        for placement in &placements {
-            family.finish_request()?;
-            if let Err(error) = cache.release(family, &placement.units) {
-                tracing::error!(%error, "releasing a GLM 5.3 Flash verify-timing sequence's units");
+        finish_verify_timing(result, &placements, free_slots, |units| {
+            // Both the submission guard and a failed remote acknowledgement
+            // close the engine. The scheduler then fails every pending client.
+            self.guard_step_consumer(|| self.engine.synchronize())?;
+            for _ in &placements { family.finish_request()?; }
+            // PrefixCache drains pending copies before changing any refcount.
+            // A failed copy fence is terminal too. Retire compute and links
+            // before quarantining the cache to prevent another copy drain.
+            if let Err(error) = cache.release(family, units) {
+                let shutdown = self.engine.shutdown_submission();
+                self.engine.retain_serving_storage();
+                return Err(super::engine::retirement_error(shutdown, error.into()));
             }
-            free_slots.push(placement.slot);
-        }
-        result
+            Ok(())
+        })
     }
 
     fn library(&self) -> &'a cuteafd_ffi::NativeLibrary {
@@ -1126,6 +1152,8 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
     }
 
     fn prepare_admit(&self, slot: i32, neural: bool) -> Result<()> {
+        // The scheduler still owns the slot and has allocated no KV units.
+        // Fail before touching a retained ring, including a stale mapping.
         self.engine.require_live()?;
         let slot_idx = usize::try_from(slot).context("invalid KDA slot")?;
         if let Some(stale) = self.kda_to_draft_slot.borrow_mut().get_mut(slot_idx).and_then(Option::take) {
@@ -1768,6 +1796,28 @@ mod scheduler_contract_tests {
     use crate::shared::qwen::scheduler::Placement as _;
 
     #[test]
+    fn verify_timing_recycles_all_scratch_only_after_successful_retirement() {
+        let placements = [GlmfPlacement::new(vec![10, 11], 3), GlmfPlacement::new(vec![12], 2)];
+        let mut slots = vec![1];
+        let probe = || Err::<(), _>(anyhow::anyhow!("probe failed"));
+        let err = finish_verify_timing(probe(), &placements, &mut slots, |units| {
+            assert_eq!(units, [10, 11, 12]);
+            anyhow::bail!("copy drain failed")
+        }).unwrap_err();
+        let message = format!("{err:#}");
+        for cause in ["slots [3, 2]", "copy drain failed", "probe failed"] {
+            assert!(message.contains(cause), "{message}");
+        }
+        assert_eq!(slots, [1]);
+        let err = finish_verify_timing(probe(), &placements, &mut slots, |units| {
+            assert_eq!(units, [10, 11, 12]);
+            Ok(())
+        }).unwrap_err();
+        assert_eq!(err.to_string(), "probe failed");
+        assert_eq!(slots, [1, 3, 2]);
+    }
+
+    #[test]
     fn failed_drain_retains_glmf_owners_and_fails_both_active_and_queued_clients() -> Result<()> {
         use crate::shared::qwen::scheduler::{testing::native_request, Backend};
         use crate::shared::token_io::SelectPlacement;
@@ -1822,6 +1872,7 @@ mod scheduler_contract_tests {
             assert!(backend.free_draft_slots.borrow().is_empty());
             result
         }).expect_err("failed drain must fail the scheduler");
+        assert!(err.to_string().contains("serving storage quarantined"), "{err:#}");
         assert!(format!("{err:#}").contains("rank drainage"), "{err:#}");
         let events = fixture.events()?;
         assert_eq!(events[before..].matches('f').count(), 1, "do not retry a failed drain");

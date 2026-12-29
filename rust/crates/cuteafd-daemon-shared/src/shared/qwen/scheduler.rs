@@ -161,7 +161,9 @@ pub trait Backend<'a> {
     /// may call [`Self::placement`] again on a restore-failure fallback to cold
     /// admission, ring allocation and reset live here rather than inside
     /// [`Self::placement`]. `neural` is false when neural drafting is disabled
-    /// (including `no_speculation` probes).
+    /// (including `no_speculation` probes). An error here is terminal. Both
+    /// regular and vaulted admission return the reserved slot exactly once
+    /// before exiting the scheduler. No KV units have been acquired yet.
     fn prepare_admit(&self, _slot: i32, _neural: bool) -> Result<()> { Ok(()) }
     /// Undo [`Self::prepare_admit`] when admission does not take ownership of a
     /// live placement (e.g., transient KV deferral, vaulted-restore miss, or
@@ -1757,7 +1759,8 @@ pub fn retire_serving_queues<M: Clone + Default>(
     )).inspect_err(|error| {
         retain();
         library.quarantine_module_after_failed_drain();
-        tracing::error!(%error, "serving queues did not drain; quarantining engine and serving storage");
+        tracing::error!(family = family.kv_tier_spec().family, error = %format_args!("{error:#}"),
+            "serving queues did not drain; quarantining engine and serving storage");
     })
 }
 

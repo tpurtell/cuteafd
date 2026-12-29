@@ -2100,6 +2100,15 @@ fn validate_attention_shares(plan: &cuteafd_loader_placement::placement::LayerEx
     Ok(())
 }
 
+/// Surface the retirement failure even when the operation already failed.
+/// Keep the original error as the source for callers that inspect the chain.
+pub(super) fn retirement_error<T>(result: Result<T>, retirement: anyhow::Error) -> anyhow::Error {
+    match result {
+        Ok(_) => retirement,
+        Err(cause) => cause.context(format!("{retirement:#}")),
+    }
+}
+
 /// The caches store `stored` records; the loaded programs write and read `loaded` ones.
 fn check_record(stored: cuteafd_core::MlaKvLayout, loaded: cuteafd_core::MlaKvLayout) -> Result<()> {
     ensure!(stored == loaded,
@@ -2516,11 +2525,11 @@ impl<'a> GlmfEngine<'a> {
         // A failed KV-tier shutdown bypasses the scheduler retirement hook.
         // Do not touch DMA targets or retry drainage on a quarantined library.
         if engine.library.is_quarantined_after_failed_drain() {
-            return result.and(Err(anyhow::anyhow!("GLM Flash serving storage quarantined")));
+            return Err(retirement_error(result, anyhow::anyhow!("GLM Flash serving storage quarantined")));
         }
         if let Err(error) = engine.shutdown_submission() {
             engine.retain_serving_storage();
-            return result.and(Err(error));
+            return Err(retirement_error(result, error.context("GLM Flash serving storage quarantined")));
         }
         drop(ManuallyDrop::into_inner(owners));
         result
@@ -3899,8 +3908,10 @@ impl<'a> GlmfEngine<'a> {
         if let Some(drafter) = &self.drafter {
             if let Err(error) = drafter.finish_request() {
                 // Never return a ring with a missing remote acknowledgement.
-                let _ = self.shutdown_submission();
-                return Err(error);
+                return Err(match self.shutdown_submission() {
+                    Ok(()) => error,
+                    Err(drain) => error.context(format!("GLM Flash acknowledgement failed to drain: {drain:#}")),
+                });
             }
         }
         Ok(())
