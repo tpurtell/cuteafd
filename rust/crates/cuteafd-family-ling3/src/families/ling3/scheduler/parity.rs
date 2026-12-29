@@ -284,6 +284,9 @@ impl PrefixFamily for HostPrefix {
             page_bytes: 64, mark_bytes: 8, draft_bytes: 0, draft_page_bytes: if self.drafter.is_some() { 8 } else { 0 },
             rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: Default::default() }
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::test_only("ling3_parity_test", 64, true, false, self.drafter.is_some())
+    }
     fn draft_demand(&self, p: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
         self.drafter.as_ref()?.table().reservation(p.slot)
     }

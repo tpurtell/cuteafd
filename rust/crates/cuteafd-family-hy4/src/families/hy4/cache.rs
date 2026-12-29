@@ -580,6 +580,35 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
             .with_split(if self.parity { KvSplit::Tokens { ranks } } else { KvSplit::layers(ranks) })
     }
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        use cuteafd_core::prefix::OpenPageRows;
+        use cuteafd_engine::prefix::{FamilyKvTierSpec, KvTierPageKind};
+        let layout = self.layout();
+        if layout.mark_bytes == 0
+            && layout.draft_bytes == 0
+            && layout.draft_page_bytes == 0
+            && layout.open_page == OpenPageRows::NoBmsPages
+        {
+            FamilyKvTierSpec::supported_host_ddr5(
+                "hy4",
+                KvTierPageKind::MlaPagedKv,
+                PAGE_ROWS as u16,
+                self.parity,
+                false,
+            )
+        } else {
+            FamilyKvTierSpec::unsupported(
+                "hy4",
+                KvTierPageKind::MlaPagedKv,
+                true,
+                layout.mark_bytes > 0,
+                self.parity,
+                layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+                "hy4 BMS open-page staging carries positional marks; vaulted mark payloads are not yet implemented (#1521)",
+            )
+        }
+    }
+
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners, ReuseRule};
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.ranks[0].bms.is_some(), true),

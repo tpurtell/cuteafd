@@ -239,6 +239,15 @@ impl PrefixFamily<()> for SimulatedKvFamily {
     fn layout(&self) -> FamilyLayout {
         self.layout
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::test_only(
+            "glm54_cpu_sim",
+            self.layout.page_rows,
+            self.layout.mark_bytes > 0,
+            self.layout.page_owners == PageOwners::Parity,
+            self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
+        )
+    }
     fn pages<'p>(&self, p: &'p ServingPlacement) -> &'p [u32] {
         &p.pages
     }
@@ -4052,33 +4061,42 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
         "Review #5393 #1-#2: /v1/stats must surface primary_eviction_halted=true"
     );
 
-    // Part 2 (Review #5393 #1-#2): Spark primary (`AlwaysFailReleaseVault`) + healthy HostDdr5
-    // fallback: abandoning a wedged detached Spark slot halts ONLY new Spark evictions while
-    // keeping an existing healthy vaulted snapshot on Spark intact & restorable AND spilling new
-    // evictions cleanly to HostDdr5!
+    // Part 2 (Review #5393 #1-#2 / #51797): Spark primary (with FREE capacity left, wedging ONLY
+    // the detached rejected slot `(vault=0, slot=0, gen=99)`) + healthy HostDdr5 fallback:
+    // abandoning the wedged Spark slot halts newly started Spark evictions (so S3 spills to
+    // HostDdr5 EVEN THOUGH Spark still has a free slot!), while keeping healthy vaulted snapshot
+    // S2 on Spark intact AND completing a byte-exact restore of S2 from halted Spark!
     {
-        struct AlwaysFailSparkVault(HostDdr5Vault);
-        impl BackingVault for AlwaysFailSparkVault {
-            fn tier(&self) -> BackingTier { BackingVault::tier(&self.0) }
-            fn health(&self) -> &TierHealth { self.0.health() }
-            fn vault_count(&self) -> usize { self.0.vault_count() }
-            fn vault_layout(&self, id: u32) -> Result<KvVaultLayout, KvPagingError> { self.0.vault_layout(id) }
-            fn vault_geometry(&self, id: u32) -> Result<VaultComponentGeometry, KvPagingError> { self.0.vault_geometry(id) }
-            fn vault_capacity(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_capacity(id) }
-            fn vault_free_slots(&self, id: u32) -> Result<u32, KvPagingError> { self.0.vault_free_slots(id) }
-            fn destination_address_space(&self, d: u32) -> u64 { self.0.destination_address_space(d) }
-            fn reserve_slot(&mut self, id: u32) -> Result<(u32, u64), KvPagingError> { self.0.reserve_slot(id) }
-            fn release_slot(&mut self, id: u32, slot: u32, _gen: u64) -> Result<(), KvPagingError> {
-                Err(KvPagingError::Rejected(format!("wedged spark vault {id} slot {slot}")))
-            }
-            fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_seal(req) }
-            fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> { self.0.submit_fetch(req) }
-            fn drive(&mut self) -> Result<(), KvPagingError> { self.0.drive() }
-            fn poll_ticket(&mut self, t: BackingTicket) -> VaultStatus { self.0.poll_ticket(t) }
-            fn has_pending_work(&self) -> bool { self.0.has_pending_work() }
-            fn mark_down(&mut self, q: bool, r: String) { self.0.mark_down(q, r); }
+        struct WedgedSlotSparkVault {
+            inner: HostDdr5Vault,
+            wedged: (u32, u32, u64),
         }
-        impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for AlwaysFailSparkVault {
+        impl BackingVault for WedgedSlotSparkVault {
+            fn tier(&self) -> BackingTier { BackingVault::tier(&self.inner) }
+            fn health(&self) -> &TierHealth { self.inner.health() }
+            fn vault_count(&self) -> usize { self.inner.vault_count() }
+            fn vault_layout(&self, id: u32) -> Result<KvVaultLayout, KvPagingError> { self.inner.vault_layout(id) }
+            fn vault_geometry(&self, id: u32) -> Result<VaultComponentGeometry, KvPagingError> { self.inner.vault_geometry(id) }
+            fn vault_capacity(&self, id: u32) -> Result<u32, KvPagingError> { self.inner.vault_capacity(id) }
+            fn vault_free_slots(&self, id: u32) -> Result<u32, KvPagingError> { self.inner.vault_free_slots(id) }
+            fn destination_address_space(&self, d: u32) -> u64 { self.inner.destination_address_space(d) }
+            fn reserve_slot(&mut self, id: u32) -> Result<(u32, u64), KvPagingError> { self.inner.reserve_slot(id) }
+            fn release_slot(&mut self, id: u32, slot: u32, gen: u64) -> Result<(), KvPagingError> {
+                if (id, slot, gen) == self.wedged {
+                    return Err(KvPagingError::Rejected(format!(
+                        "wedged spark vault {id} slot {slot} gen {gen}"
+                    )));
+                }
+                self.inner.release_slot(id, slot, gen)
+            }
+            fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> { self.inner.submit_seal(req) }
+            fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> { self.inner.submit_fetch(req) }
+            fn drive(&mut self) -> Result<(), KvPagingError> { self.inner.drive() }
+            fn poll_ticket(&mut self, t: BackingTicket) -> VaultStatus { self.inner.poll_ticket(t) }
+            fn has_pending_work(&self) -> bool { self.inner.has_pending_work() }
+            fn mark_down(&mut self, q: bool, r: String) { self.inner.mark_down(q, r); }
+        }
+        impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M> for WedgedSlotSparkVault {
             fn backing_tier(&self) -> BackingTier { BackingTier::SparkRdma }
             fn access_vault(
                 &mut self,
@@ -4102,20 +4120,25 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
             },
             None,
         )?;
+        // 3 slots on Spark so 1 slot remains FREE after vaulting S1 and S2 (proving S3 spills to
+        // HostDdr5 strictly because Spark evictions are halted, not because Spark is full!).
         let spark_layouts = [
-            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
-            KvVaultLayout::new(2, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(3, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+            KvVaultLayout::new(3, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
         ];
         let ddr5_layouts = [
             KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
             KvVaultLayout::new(4, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
         ];
-        let spark_v = AlwaysFailSparkVault(HostDdr5Vault::with_tier(
-            BackingTier::SparkRdma,
-            &spark_layouts,
-            true,
-            Some(Arc::clone(&dev_mem2)),
-        )?);
+        let spark_v = WedgedSlotSparkVault {
+            inner: HostDdr5Vault::with_tier(
+                BackingTier::SparkRdma,
+                &spark_layouts,
+                true,
+                Some(Arc::clone(&dev_mem2)),
+            )?,
+            wedged: (0, 0, 99),
+        };
         let ddr5_v = HostDdr5Vault::new(&ddr5_layouts, true, Some(Arc::clone(&dev_mem2)))?;
         let mut rt = KvTierRuntime::new(
             KvTierConfig {
@@ -4133,19 +4156,31 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
             Arc::new(AtomicBool::new(false)),
         )?;
 
-        // Vault two 1-page snapshots S1 and S2 onto 2-slot Spark vault.
+        // Vault two 1-page snapshots S1 and S2 with real deterministic KV bytes onto 3-slot Spark.
         let tok_s1 = vec![101u32; 64];
         let tok_s2 = vec![102u32; 64];
         for tok in [&tok_s1, &tok_s2] {
             let a = cache2.admit_cold(&family2, 64, 64, |pages| ServingPlacement {
                 len: 64, slot: 0, pages, verified_tokens: tok.clone(),
             })?;
+            let page = a.placement.pages[0];
+            for (pos, &t) in tok.iter().enumerate() {
+                let lat = expected_latent_row(t, pos);
+                let idx = expected_index_row(t, pos);
+                let mut guard = dev_mem2.lock().unwrap();
+                let lo = latent_page_offset(page) + pos * LATENT_ROW_BYTES;
+                guard[lo..lo + LATENT_ROW_BYTES].copy_from_slice(&lat);
+                let io = index_page_offset(page) + pos * INDEX_ROW_BYTES;
+                guard[io..io + INDEX_ROW_BYTES].copy_from_slice(&idx);
+            }
             cache2.capture_media(&family2, SnapshotKind::Turn, tok, &[], &a.placement, After::default())?;
             cache2.release(&family2, &a.placement.pages)?;
             cache2.tick();
             assert_eq!(rt.ensure_free_pages(&mut cache2, &family2, 4, None)?, EvictStepResult::Sufficient);
         }
         assert_eq!(rt.coordinator().vaulted_snapshots().len(), 2);
+        // Zero card memory after vaulting so restore byte-exactness is strictly proven.
+        dev_mem2.lock().unwrap().fill(0);
         let s2_id = rt
             .coordinator()
             .vaulted_snapshots()
@@ -4155,7 +4190,8 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
             .expect("S2 vaulted on Spark");
 
         // Attempt `register_vaulted_snapshot` with duplicate `s2_id` on Spark: its rejected slot
-        // fails `release_slot` and enters detached `unreleased_vault_slots` while S2 stays intact!
+        // `(0, 0, 99)` fails `release_slot` and enters detached `unreleased_vault_slots` while S2
+        // stays intact and 1 Spark slot remains free!
         let _ = rt.register_vaulted_snapshot(
             &mut cache2,
             VaultedSnapshot {
@@ -4206,17 +4242,8 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
         );
         assert_eq!(rt.coordinator().unreleased_vault_slot_count(), 0);
 
-        // 1. Existing healthy snapshot S2 on halted Spark is NOT dropped and remains matchable!
-        let identity2 = family2.record_format();
-        let mut query_s2 = tok_s2.clone();
-        query_s2.extend_from_slice(&[7u32; 8]);
-        let hit = rt
-            .match_vaulted_prefix(&query_s2, &[], true, &identity2, None)
-            .expect("Review #5393 #2: healthy vaulted S2 on halted Spark must remain restorable!");
-        assert_eq!(hit.snapshot_id, s2_id);
-        assert_eq!(hit.tier, BackingTier::SparkRdma);
-
-        // 2. New card pressure eviction MUST skip halted Spark and spill cleanly to HostDdr5!
+        // 1. New card pressure eviction MUST skip halted Spark (despite free Spark slot) and spill
+        //    cleanly to HostDdr5!
         let tok_s3 = vec![103u32; 64];
         let a3 = cache2.admit_cold(&family2, 64, 64, |pages| ServingPlacement {
             len: 64, slot: 0, pages, verified_tokens: tok_s3.clone(),
@@ -4235,6 +4262,89 @@ fn kv_tier_stuck_unreleased_vault_slot_does_not_hang_deferred_admission_or_shutd
             BackingTier::HostDdr5,
             "Review #5393 #1-#2: new eviction must spill cleanly to HostDdr5 instead of halted Spark"
         );
+
+        // 2. Existing healthy snapshot S2 on halted Spark is NOT dropped, matches, AND completes
+        //    a full byte-exact restore from Spark (Codex #51797 nit)!
+        let identity2 = family2.record_format();
+        let mut query_s2 = tok_s2.clone();
+        query_s2.extend_from_slice(&[7u32; 8]);
+        let hit = rt
+            .match_vaulted_prefix(&query_s2, &[], true, &identity2, None)
+            .expect("Review #5393 #2: healthy vaulted S2 on halted Spark must remain restorable!");
+        assert_eq!(hit.snapshot_id, s2_id);
+        assert_eq!(hit.tier, BackingTier::SparkRdma);
+
+        let mut reserve2 = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), PAGE_ROWS);
+        let lease2 = reserve2.lease(query_s2.len(), 16, 1, 256).unwrap();
+        let (conv_id, card_pages) = match rt.begin_vaulted_restore(
+            &mut cache2,
+            &family2,
+            &mut reserve2,
+            &[],
+            &lease2,
+            None,
+            false,
+            s2_id,
+            |pages| ServingPlacement {
+                len: 0,
+                slot: 0,
+                pages,
+                verified_tokens: Vec::new(),
+            },
+        )? {
+            BeginRestoreOutcome::Admitted {
+                conversation_id,
+                card_pages,
+                ..
+            } => (conversation_id, card_pages),
+            other => panic!("expected Admitted for S2 restore on halted Spark, got {:?}", std::mem::discriminant(&other)),
+        };
+
+        let mut ready_seen = false;
+        for _ in 0..8 {
+            let step = rt.poll_and_step(&mut cache2, &family2)?;
+            for c in step.completions {
+                if let RestoreCompletion::Ready {
+                    conversation_id,
+                    snapshot_id,
+                    tier,
+                    resume,
+                    ..
+                } = c
+                {
+                    assert_eq!(conversation_id, conv_id);
+                    assert_eq!(snapshot_id, s2_id);
+                    assert_eq!(tier, BackingTier::SparkRdma);
+                    assert_eq!(resume, 64);
+                    ready_seen = true;
+                }
+            }
+            if ready_seen {
+                break;
+            }
+        }
+        assert!(
+            ready_seen,
+            "#51797: healthy vaulted S2 on eviction-halted Spark MUST complete restore cleanly"
+        );
+        // Verify restored KV bytes in card_pages[0] are byte-identical to original S2 rows!
+        let restored_page = card_pages[0];
+        let guard = dev_mem2.lock().unwrap();
+        for (pos, &t) in tok_s2.iter().enumerate() {
+            let want_lat = expected_latent_row(t, pos);
+            let lo = latent_page_offset(restored_page) + pos * LATENT_ROW_BYTES;
+            assert_eq!(&guard[lo..lo + LATENT_ROW_BYTES], &want_lat, "S2 restored latent mismatch at pos {pos}");
+            let want_idx = expected_index_row(t, pos);
+            let io = index_page_offset(restored_page) + pos * INDEX_ROW_BYTES;
+            assert_eq!(&guard[io..io + INDEX_ROW_BYTES], &want_idx, "S2 restored index mismatch at pos {pos}");
+        }
+        drop(guard);
+        assert_eq!(rt.coordinator().accounting().restores_completed, 1);
+        assert!(
+            !rt.coordinator().vaulted_snapshots().contains_key(&s2_id),
+            "S2 vault copy must be exclusively deleted after restore completion"
+        );
+        cache2.release(&family2, &card_pages)?;
     }
     Ok(())
 }
@@ -4718,5 +4828,601 @@ fn kv_tier_frame_quarantined_decode_isolation_releases_healthy_pages_and_pins_ba
         "failed cancel must fail closed and retain even healthy pages"
     );
     assert_eq!(runtime.quarantined_state_slot_count(), 2);
+    Ok(())
+}
+
+/// PR 5 (`#1521`): Real `CudaPrefixHostVault` + `PrefixFamilyPageMapper` + `build_shared_kv_tier_runtime`
+/// over real `Fixture::build_for_tests()` + `CudaCopyEngine` (`HostCopyEngine::prepare_for_kv_tier`),
+/// verifying BOTH `PageOwners::Uniform` and `PageOwners::Parity` byte-exact D2H/H2D eviction + restore,
+/// exact `PrefixIdentity` preservation, `other_bytes == 0` pinned-chunk accounting, and structured
+/// `[UNQUALIFIED_WORK]` emission (emitted when enabled, 0 when `off`).
+#[test]
+fn kv_tier_shared_cuda_host_vault_uniform_parity_unqualified_work_and_fail_closed()
+-> anyhow::Result<()> {
+    use cuteafd_core::prefix::{
+        FamilyKvTierSpec as CoreFamilyKvTierSpec, KvTierPageKind, OpenPageRows,
+    };
+    use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+    use cuteafd_core::{KvRecords, PrefixIdentity};
+    use std::collections::BTreeMap;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event as TracingEvent, Level, Metadata, Subscriber};
+
+    #[derive(Debug, Default)]
+    struct Captured {
+        target: String,
+        level: Option<Level>,
+        fields: BTreeMap<String, String>,
+    }
+    struct Visitor<'a>(&'a mut BTreeMap<String, String>);
+    impl Visit for Visitor<'_> {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+    struct CaptureSub(Arc<Mutex<Vec<Captured>>>);
+    impl Subscriber for CaptureSub {
+        fn enabled(&self, _m: &Metadata<'_>) -> bool { true }
+        fn new_span(&self, _a: &Attributes<'_>) -> Id { Id::from_u64(1) }
+        fn record(&self, _s: &Id, _v: &Record<'_>) {}
+        fn record_follows_from(&self, _s: &Id, _f: &Id) {}
+        fn event(&self, ev: &TracingEvent<'_>) {
+            let mut fields = BTreeMap::new();
+            ev.record(&mut Visitor(&mut fields));
+            self.0.lock().unwrap().push(Captured {
+                target: ev.metadata().target().to_owned(),
+                level: Some(*ev.metadata().level()),
+                fields,
+            });
+        }
+        fn enter(&self, _s: &Id) {}
+        fn exit(&self, _s: &Id) {}
+    }
+
+    struct CudaAllocFamily<'a> {
+        library: &'a NativeLibrary,
+        /// Per-rank `(latent_pool, index_pool)` real device allocations registered in `CudaCopyEngine`.
+        ranks: Vec<(Allocation<'a>, Allocation<'a>)>,
+        pages_per_rank: usize,
+        parity: bool,
+        identity: PrefixIdentity,
+        spec: CoreFamilyKvTierSpec,
+        layout_override: Option<FamilyLayout>,
+    }
+
+    impl<'a> CudaAllocFamily<'a> {
+        fn new(
+            library: &'a NativeLibrary,
+            parity: bool,
+            pages_per_rank: usize,
+            spec: CoreFamilyKvTierSpec,
+        ) -> anyhow::Result<Self> {
+            let rank_ids: &[i32] = if parity { &[0, 1] } else { &[0] };
+            let mut ranks = Vec::with_capacity(rank_ids.len());
+            for &id in rank_ids {
+                let dev = Device { library, id };
+                let lat = Allocation::new(dev, pages_per_rank * LATENT_PAGE_BYTES, Tag::kv("test/kv-lat"))?;
+                let idx = Allocation::new(dev, pages_per_rank * INDEX_PAGE_BYTES, Tag::kv("test/kv-idx"))?;
+                ranks.push((lat, idx));
+            }
+            Ok(Self {
+                library,
+                ranks,
+                pages_per_rank,
+                parity,
+                identity: PrefixIdentity::new("hy4_cpu_cuda_vault_v1", KvRecords::Native),
+                spec,
+                layout_override: None,
+            })
+        }
+
+        fn buffers(&self) -> Vec<CuteafdDeviceBuffer> {
+            self.ranks
+                .iter()
+                .flat_map(|(l, i)| [l.buffer, i.buffer])
+                .collect()
+        }
+
+        fn write_page(&self, page: u32, tokens: &[u32]) -> anyhow::Result<()> {
+            let (rank_idx, local) = if self.parity {
+                ((page & 1) as usize, (page >> 1) as usize)
+            } else {
+                (0, page as usize)
+            };
+            let mut lat = vec![0u8; LATENT_PAGE_BYTES];
+            let mut idx = vec![0u8; INDEX_PAGE_BYTES];
+            for (pos, &tok) in tokens.iter().enumerate().take(PAGE_ROWS) {
+                lat[pos * LATENT_ROW_BYTES..(pos + 1) * LATENT_ROW_BYTES]
+                    .copy_from_slice(&expected_latent_row(tok, pos));
+                idx[pos * INDEX_ROW_BYTES..(pos + 1) * INDEX_ROW_BYTES]
+                    .copy_from_slice(&expected_index_row(tok, pos));
+            }
+            let lat_buf = CuteafdDeviceBuffer {
+                ptr: (self.ranks[rank_idx].0.buffer.ptr as usize + local * LATENT_PAGE_BYTES) as *mut std::ffi::c_void,
+                bytes: LATENT_PAGE_BYTES,
+                device_id: self.ranks[rank_idx].0.buffer.device_id,
+                flags: self.ranks[rank_idx].0.buffer.flags,
+            };
+            let idx_buf = CuteafdDeviceBuffer {
+                ptr: (self.ranks[rank_idx].1.buffer.ptr as usize + local * INDEX_PAGE_BYTES) as *mut std::ffi::c_void,
+                bytes: INDEX_PAGE_BYTES,
+                device_id: self.ranks[rank_idx].1.buffer.device_id,
+                flags: self.ranks[rank_idx].1.buffer.flags,
+            };
+            self.library.copy_h2d(lat_buf, &lat)?;
+            self.library.copy_h2d(idx_buf, &idx)?;
+            Ok(())
+        }
+
+        fn zero_all(&self) -> anyhow::Result<()> {
+            let z_lat = vec![0u8; self.pages_per_rank * LATENT_PAGE_BYTES];
+            let z_idx = vec![0u8; self.pages_per_rank * INDEX_PAGE_BYTES];
+            for (lat, idx) in &self.ranks {
+                self.library.copy_h2d(lat.buffer, &z_lat)?;
+                self.library.copy_h2d(idx.buffer, &z_idx)?;
+            }
+            Ok(())
+        }
+
+        fn read_page(&self, page: u32) -> anyhow::Result<(Vec<u8>, Vec<u8>)> {
+            let (rank_idx, local) = if self.parity {
+                ((page & 1) as usize, (page >> 1) as usize)
+            } else {
+                (0, page as usize)
+            };
+            let mut lat = vec![0u8; LATENT_PAGE_BYTES];
+            let mut idx = vec![0u8; INDEX_PAGE_BYTES];
+            let lat_buf = CuteafdDeviceBuffer {
+                ptr: (self.ranks[rank_idx].0.buffer.ptr as usize + local * LATENT_PAGE_BYTES) as *mut std::ffi::c_void,
+                bytes: LATENT_PAGE_BYTES,
+                device_id: self.ranks[rank_idx].0.buffer.device_id,
+                flags: self.ranks[rank_idx].0.buffer.flags,
+            };
+            let idx_buf = CuteafdDeviceBuffer {
+                ptr: (self.ranks[rank_idx].1.buffer.ptr as usize + local * INDEX_PAGE_BYTES) as *mut std::ffi::c_void,
+                bytes: INDEX_PAGE_BYTES,
+                device_id: self.ranks[rank_idx].1.buffer.device_id,
+                flags: self.ranks[rank_idx].1.buffer.flags,
+            };
+            self.library.copy_d2h_quiescent(&mut lat, lat_buf)?;
+            self.library.copy_d2h_quiescent(&mut idx, idx_buf)?;
+            Ok((lat, idx))
+        }
+    }
+
+    impl PrefixFamily<()> for CudaAllocFamily<'_> {
+        type Placement = ServingPlacement;
+        fn layout(&self) -> FamilyLayout {
+            if let Some(l) = self.layout_override {
+                return l;
+            }
+            FamilyLayout {
+                open_page: OpenPageRows::NoBmsPages,
+                page_rows: PAGE_ROWS,
+                pages: if self.parity { self.pages_per_rank * 2 } else { self.pages_per_rank },
+                page_bytes: LATENT_PAGE_BYTES + INDEX_PAGE_BYTES,
+                mark_bytes: 0,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+                rule: ReuseRule::EXACT,
+                mark_store: MarkStore::Arena,
+                page_owners: if self.parity { PageOwners::Parity } else { PageOwners::Uniform },
+            }
+        }
+        fn kv_tier_spec(&self) -> CoreFamilyKvTierSpec { self.spec }
+        fn record_format(&self) -> PrefixIdentity { self.identity }
+        fn pages<'p>(&self, p: &'p ServingPlacement) -> &'p [u32] { &p.pages }
+        fn extend_pages(&self, p: &mut ServingPlacement, pages: &[u32]) -> Result<(), BoxError> {
+            p.pages.extend_from_slice(pages);
+            Ok(())
+        }
+        fn commit_point(&self, p: &ServingPlacement) -> usize { p.len }
+        fn capture(&self, _: MarkSlot, _: &ServingPlacement, _: usize) -> Result<(), BoxError> { Ok(()) }
+        fn restore(&self, _: Option<MarkSlot>, p: &mut ServingPlacement, len: usize) -> Result<(), BoxError> {
+            p.len = len;
+            Ok(())
+        }
+        fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+        fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+        fn page_device(&self, page: u32) -> Option<u8> {
+            self.parity.then_some((page & 1) as u8)
+        }
+        fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
+            let (rank_idx, local) = if self.parity {
+                ((page & 1) as usize, (page >> 1) as usize)
+            } else {
+                (0, page as usize)
+            };
+            vec![
+                DeviceRange {
+                    addr: self.ranks[rank_idx].0.buffer.ptr as u64 + (local * LATENT_PAGE_BYTES) as u64,
+                    bytes: LATENT_PAGE_BYTES,
+                },
+                DeviceRange {
+                    addr: self.ranks[rank_idx].1.buffer.ptr as u64 + (local * INDEX_PAGE_BYTES) as u64,
+                    bytes: INDEX_PAGE_BYTES,
+                },
+            ]
+        }
+        fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.configure_memory(&library, 1, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+
+    // 1. Test BOTH Uniform (1 GPU) and Parity (2 GPU ContextSplit) end-to-end through
+    //    `HostCopyEngine::prepare_for_kv_tier` + `build_shared_kv_tier_runtime`!
+    for parity in [false, true] {
+        let spec = CoreFamilyKvTierSpec::supported_host_ddr5(
+            "hy4",
+            KvTierPageKind::MlaPagedKv,
+            PAGE_ROWS as u16,
+            parity,
+            false,
+        );
+        let family = CudaAllocFamily::new(&library, parity, 4, spec)?;
+        let engine = HostCopyEngine::registered(&library, &family.buffers())?;
+        let mut host_cfg = cuteafd_hostcache::config::Config::default();
+        host_cfg.bytes = 64 * 1024; // holds 12 pages of 5,120 B each
+        host_cfg.chunk_bytes = 64 * 1024;
+        let args = make_prefix_args(8, KvTierModeArg::HostDdr5);
+        let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+        // Review #5407 I1/I2: quota is admitted once (second admission fails closed) and
+        // `has_vault()` stays `false` until `CudaPrefixHostVault` actually attaches!
+        let mut prepared = prepared;
+        {
+            let (_, ref mut eng) = prepared.as_mut().expect("prepared host copy engine");
+            assert!(
+                !eng.has_vault(),
+                "has_vault() must remain false before CudaPrefixHostVault attaches"
+            );
+            assert!(
+                eng.retain_zero_byte_host_cache(),
+                "retain_zero_byte_host_cache() keeps 0-byte HostCache alive for attach"
+            );
+            assert!(
+                eng.as_cuda_mut()
+                    .unwrap()
+                    .set_exclusive_vault_quota_bytes(32 * 1024)
+                    .is_err(),
+                "second exclusive quota admission must fail closed"
+            );
+        }
+        let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 8, mark_slots: 0, keep_logits: true, min_tokens: 64 },
+            prepared,
+        )?;
+        // SlabPool MUST remain disabled (no dual non-exclusive host caching!).
+        assert!(cache.host_config().is_none_or(|c| c.bytes == 0));
+        assert!(
+            !cache.host_engine().expect("engine retained").has_vault(),
+            "has_vault() still false before build_shared_kv_tier_runtime"
+        );
+
+        // Capture [UNQUALIFIED_WORK] tracing event on enable!
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut rt = cuteafd_core::test_tracing::with_default(CaptureSub(Arc::clone(&events)), || {
+            build_shared_kv_tier_runtime(&args, &family, &mut cache)
+        })?
+        .expect("supported family must construct CudaPrefixHostVault KvTierRuntime");
+        assert!(
+            cache.host_engine().expect("engine retained").has_vault(),
+            "has_vault() becomes true once CudaPrefixHostVault is attached"
+        );
+
+        let captured = events.lock().unwrap();
+        let uw: Vec<_> = captured
+            .iter()
+            .filter(|e| e.target == UNQUALIFIED_WORK_TARGET)
+            .collect();
+        assert_eq!(uw.len(), 1, "expected exactly 1 [UNQUALIFIED_WORK] warning on enable (parity={parity})");
+        assert_eq!(uw[0].level, Some(Level::WARN));
+        assert_eq!(uw[0].fields.get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+        assert_eq!(uw[0].fields.get("area").map(String::as_str), Some("kv_tier"));
+        assert_eq!(uw[0].fields.get("family").map(String::as_str), Some("hy4"));
+        let cell = uw[0].fields.get("cell").map(String::as_str).unwrap_or("");
+        assert!(
+            cell.contains("tier=host_ddr5")
+                && cell.contains("page_kind=mla_paged_kv")
+                && cell.contains(&format!("parity={parity}"))
+                && cell.contains("tracking=#1521"),
+            "unexpected cell: {cell}"
+        );
+        drop(captured);
+
+        // Verify pinned chunks are accounted inside `CudaCopyEngine` (`other_bytes == 0`, pinned tag).
+        {
+            use crate::shared::memory::receipts::Inventory;
+            use cuteafd_core::memory_layout::Category;
+            use cuteafd_loader_placement::placement::planner::{CoordinatorDevices, Lifetime, Location};
+            let phys = if parity { vec![0, 1] } else { vec![0] };
+            let devs = CoordinatorDevices::new(&phys)?;
+            let mut inv = Inventory::new(devs, "kv_tier", Lifetime::TARGET, Category::Prefix, "host");
+            cache
+                .host_engine()
+                .expect("cuda host engine retained")
+                .allocation_receipts(&mut inv, "kv_tier")?;
+            let pinned_total: u64 = inv
+                .receipts
+                .iter()
+                .filter(|r| r.allocation.location == Location::PINNED)
+                .map(|r| r.allocation.bytes)
+                .sum();
+            assert!(
+                pinned_total > 0 && pinned_total <= 64 * 1024,
+                "pinned vault chunks ({pinned_total} B) must be positive and <= admitted quota 64 KiB"
+            );
+        }
+
+        // Admit a 2-page (128-token) prompt (under Parity: page 0 on GPU 0, page 1 on GPU 1!),
+        // write deterministic bytes, capture, evict to HostDdr5, zero GPU buffers, restore, and
+        // verify EVERY byte on EVERY rank!
+        let tokens: Vec<u32> = (0..128).map(|i| 40 + (i as u32 % 40)).collect();
+        let a = cache.admit_cold(&family, 128, 128, |pages| ServingPlacement {
+            len: 128, slot: 0, pages, verified_tokens: tokens.clone(),
+        })?;
+        assert_eq!(a.placement.pages.len(), 2);
+        family.write_page(a.placement.pages[0], &tokens[0..64])?;
+        family.write_page(a.placement.pages[1], &tokens[64..128])?;
+        cache.capture_media(&family, SnapshotKind::Turn, &tokens, &[], &a.placement, After::default())?;
+        cache.release(&family, &a.placement.pages)?;
+
+        // Force pressure eviction of the 2-page snapshot into CudaPrefixHostVault.
+        let total_pages = family.layout().pages;
+        assert_eq!(
+            rt.ensure_free_pages(&mut cache, &family, total_pages, None)?,
+            EvictStepResult::Sufficient
+        );
+        assert_eq!(rt.coordinator().vaulted_snapshots().len(), 1);
+        family.zero_all()?;
+
+        // Query a continuation prompt (> 128 captured tokens) so exact-whole-prompt `After`
+        // gating does not mask the PrefixIdentity check below.
+        let mut query = tokens.clone();
+        query.extend_from_slice(&[99, 100]);
+
+        // Prefix-identity mismatch MUST NOT match!
+        let wrong_id = PrefixIdentity::new("other_format_v1", KvRecords::Native);
+        assert!(rt.match_vaulted_prefix(&query, &[], true, &wrong_id, None).is_none());
+
+        // Matching identity restores byte-exact KV on BOTH Uniform and Parity pools!
+        let hit = rt
+            .match_vaulted_prefix(&query, &[], true, &family.record_format(), None)
+            .expect("vaulted snapshot must match exact PrefixIdentity");
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 256).unwrap(), PAGE_ROWS);
+        let lease = reserve.lease(query.len(), 16, 1, 256).unwrap();
+        let (conv_id, card_pages) = match rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease,
+            None,
+            false,
+            hit.snapshot_id,
+            |pages| ServingPlacement { len: 0, slot: 0, pages, verified_tokens: Vec::new() },
+        )? {
+            BeginRestoreOutcome::Admitted { conversation_id, card_pages, .. } => (conversation_id, card_pages),
+            _ => panic!("expected Admitted"),
+        };
+        let mut restored_ok = false;
+        for _ in 0..8 {
+            let rep = rt.poll_and_step(&mut cache, &family)?;
+            if rep.completions.iter().any(|c| matches!(c, RestoreCompletion::Ready { conversation_id, .. } if *conversation_id == conv_id)) {
+                restored_ok = true;
+                break;
+            }
+        }
+        assert!(restored_ok, "CudaPrefixHostVault restore must complete cleanly (parity={parity})");
+        let restored_units = tokens.len() / PAGE_ROWS;
+        assert!(
+            card_pages.len() >= restored_units,
+            "restored lease must hold at least {restored_units} prefix pages (got {})",
+            card_pages.len()
+        );
+        for (unit_idx, &page) in card_pages[..restored_units].iter().enumerate() {
+            let (got_lat, got_idx) = family.read_page(page)?;
+            let slice = &tokens[unit_idx * PAGE_ROWS..(unit_idx + 1) * PAGE_ROWS];
+            for (pos, &tok) in slice.iter().enumerate() {
+                assert_eq!(
+                    &got_lat[pos * LATENT_ROW_BYTES..(pos + 1) * LATENT_ROW_BYTES],
+                    &expected_latent_row(tok, pos),
+                    "parity={parity} unit={unit_idx} pos={pos} latent mismatch"
+                );
+                assert_eq!(
+                    &got_idx[pos * INDEX_ROW_BYTES..(pos + 1) * INDEX_ROW_BYTES],
+                    &expected_index_row(tok, pos),
+                    "parity={parity} unit={unit_idx} pos={pos} index mismatch"
+                );
+            }
+        }
+        cache.release(&family, &card_pages)?;
+        rt.shutdown(&mut cache, &family, Vec::new())?;
+    }
+
+    // 2. Default `--kv-tier off`: ZERO [UNQUALIFIED_WORK] warnings, returns Ok(None), prepare is no-op!
+    {
+        let spec = CoreFamilyKvTierSpec::supported_host_ddr5(
+            "hy4",
+            KvTierPageKind::MlaPagedKv,
+            PAGE_ROWS as u16,
+            false,
+            false,
+        );
+        let family = CudaAllocFamily::new(&library, false, 2, spec)?;
+        let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots: 0, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let off_args = make_prefix_args(4, KvTierModeArg::Off);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let rt = cuteafd_core::test_tracing::with_default(CaptureSub(Arc::clone(&events)), || {
+            build_shared_kv_tier_runtime(&off_args, &family, &mut cache)
+        })?;
+        assert!(rt.is_none(), "KV_TIER=off must return Ok(None)");
+        assert!(
+            events.lock().unwrap().iter().all(|e| e.target != UNQUALIFIED_WORK_TARGET),
+            "KV_TIER=off must emit ZERO [UNQUALIFIED_WORK] warnings"
+        );
+    }
+
+    // 3. Fail-closed negative checks (Unsupported spec, layout mismatch, Spark on HostDdr5-only,
+    //    missing prepare_for_kv_tier): ALL fail closed with ZERO [UNQUALIFIED_WORK] emissions!
+    {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ddr5_args = make_prefix_args(4, KvTierModeArg::HostDdr5);
+        let spark_args = make_prefix_args(4, KvTierModeArg::Spark);
+
+        // 3a. Unsupported family spec fails closed with its exact reason.
+        let unsup_spec = CoreFamilyKvTierSpec::unsupported(
+            "glm54",
+            KvTierPageKind::MlaHybridWithMarks,
+            true,
+            true,
+            false,
+            false,
+            "glm54 carries positional looped-window marks (#1521)",
+        );
+        let mut fam_unsup = CudaAllocFamily::new(&library, false, 2, unsup_spec)?;
+        let mut l = fam_unsup.layout();
+        l.mark_bytes = 4096;
+        fam_unsup.layout_override = Some(l);
+        let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            fam_unsup.layout(),
+            PrefixConfig { entries: 4, mark_slots: 2, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let err = cuteafd_core::test_tracing::with_default(CaptureSub(Arc::clone(&events)), || {
+            build_shared_kv_tier_runtime(&ddr5_args, &fam_unsup, &mut cache)
+        })
+        .err()
+        .expect("Unsupported family spec must fail closed");
+        assert!(err.to_string().contains("looped-window marks"), "{err:#}");
+
+        // 3b. Supported spec disagreeing with mark_bytes > 0 fails closed.
+        let bad_spec = CoreFamilyKvTierSpec::supported_host_ddr5(
+            "hy4",
+            KvTierPageKind::MlaPagedKv,
+            PAGE_ROWS as u16,
+            false,
+            false,
+        );
+        let mut fam_bad = CudaAllocFamily::new(&library, false, 2, bad_spec)?;
+        let mut l_bad = fam_bad.layout();
+        l_bad.mark_bytes = 1024;
+        fam_bad.layout_override = Some(l_bad);
+        let mut cache_bad: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            fam_bad.layout(),
+            PrefixConfig { entries: 4, mark_slots: 2, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let err = cuteafd_core::test_tracing::with_default(CaptureSub(Arc::clone(&events)), || {
+            build_shared_kv_tier_runtime(&ddr5_args, &fam_bad, &mut cache_bad)
+        })
+        .err()
+        .expect("Supported spec with mark_bytes > 0 must fail closed");
+        assert!(err.to_string().contains("has_positional_marks"), "{err:#}");
+
+        // 3c. Supported HostDdr5-only spec fails closed on KV_TIER=spark.
+        let fam_ok = CudaAllocFamily::new(&library, false, 2, bad_spec)?;
+        let mut cache_ok: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            fam_ok.layout(),
+            PrefixConfig { entries: 4, mark_slots: 0, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let err = cuteafd_core::test_tracing::with_default(CaptureSub(Arc::clone(&events)), || {
+            build_shared_kv_tier_runtime(&spark_args, &fam_ok, &mut cache_ok)
+        })
+        .err()
+        .expect("KV_TIER=spark on HostDdr5-only family must fail closed");
+        assert!(err.to_string().contains("KV_TIER=spark"), "{err:#}");
+
+        // 3d. Supported HostDdr5 spec without prepared CudaCopyEngine fails closed.
+        let err = cuteafd_core::test_tracing::with_default(CaptureSub(Arc::clone(&events)), || {
+            build_shared_kv_tier_runtime(&ddr5_args, &fam_ok, &mut cache_ok)
+        })
+        .err()
+        .expect("KV_TIER=host-ddr5 without prepared CudaCopyEngine must fail closed");
+        assert!(err.to_string().contains("HOST_CACHE_BYTES"), "{err:#}");
+
+        assert!(
+            events.lock().unwrap().iter().all(|e| e.target != UNQUALIFIED_WORK_TARGET),
+            "fail-closed rejections must emit ZERO [UNQUALIFIED_WORK] warnings"
+        );
+    }
+
+    // 4. Review #5407 I6: `CudaPrefixHostVault::release_slot` MUST fail closed while a seal/fetch
+    //    ticket is still pending on `(vault_id, slot, generation)`, and succeed once terminal.
+    {
+        let spec = CoreFamilyKvTierSpec::supported_host_ddr5(
+            "hy4",
+            KvTierPageKind::MlaPagedKv,
+            PAGE_ROWS as u16,
+            false,
+            false,
+        );
+        let family = CudaAllocFamily::new(&library, false, 4, spec)?;
+        let engine = HostCopyEngine::registered(&library, &family.buffers())?;
+        let mut host_cfg = cuteafd_hostcache::config::Config::default();
+        host_cfg.bytes = 64 * 1024;
+        host_cfg.chunk_bytes = 64 * 1024;
+        let args = make_prefix_args(4, KvTierModeArg::HostDdr5);
+        let prepared = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, engine)))?;
+        let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots: 0, keep_logits: true, min_tokens: 64 },
+            prepared,
+        )?;
+        let mapper = PrefixFamilyPageMapper::from_family(&family)?;
+        let components = mapper.component_specs();
+        let page_bytes = mapper.page_bytes();
+        let mut vault = {
+            let cuda = cache.host_engine_mut().unwrap().as_cuda_mut().unwrap();
+            let quota = cuda.exclusive_vault_quota_bytes().unwrap();
+            let v = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota)?;
+            cuda.mark_vault_attached()?;
+            v
+        };
+        let segs = family.page_segments(0);
+        let mut pending_check = Ok(());
+        vault.access_vault(&mut cache, &mut |bv| {
+            let (slot, gen) = bv.reserve_slot(0).expect("reserve slot");
+            let ticket = bv
+                .submit_seal(&VaultStoreReq {
+                    vault_id: 0,
+                    slot,
+                    generation: gen,
+                    device_id: 0,
+                    bank_ranges: vec![segs[0]],
+                    producer_ready_token: 0,
+                })
+                .expect("submit seal");
+            // While ticket has not been driven/polled to terminal, release_slot MUST refuse!
+            let refused = bv.release_slot(0, slot, gen);
+            if refused.is_ok() {
+                pending_check = Err(anyhow::anyhow!(
+                    "release_slot succeeded while async seal ticket was still pending"
+                ));
+                return;
+            }
+            bv.drive().expect("drive seal");
+            assert_eq!(bv.poll_ticket(ticket), VaultStatus::Sealed);
+            // Once terminal, release_slot succeeds cleanly!
+            if let Err(err) = bv.release_slot(0, slot, gen) {
+                pending_check = Err(anyhow::anyhow!("release_slot failed after completion: {err}"));
+            }
+        })?;
+        pending_check?;
+    }
+
     Ok(())
 }

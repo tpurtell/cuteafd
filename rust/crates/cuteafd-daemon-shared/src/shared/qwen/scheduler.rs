@@ -286,11 +286,11 @@ pub trait Backend<'a> {
     ///   explicit `--kv-tier spark|host-ddr5` request can never silently degrade to disabled mode.
     fn build_kv_tier_runtime(
         &self,
-        _args: &PrefixArgs,
-        _family: &Self::Prefix,
-        _cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
+        args: &PrefixArgs,
+        family: &Self::Prefix,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, Self::Meta>,
     ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>> {
-        Ok(None)
+        crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache)
     }
 }
 
@@ -4084,6 +4084,9 @@ mod failed_release_tests {
                 draft_bytes: 0, rule: ReuseRule::EXACT, mark_store: MarkStore::Arena,
                 page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
         }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_queued", 64, self.mark_bytes.get() > 0, false, false)
+        }
         fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
         fn commit_point(&self, _: &Placed) -> usize { 64 }
         fn capture(&self, mark: MarkSlot, placement: &Placed, _: usize) -> Result<(), BoxError> {
@@ -4821,6 +4824,9 @@ mod probed_decode_tests {
         fn layout(&self) -> FamilyLayout {
             FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages, page_rows: 64, pages: 4, page_bytes: 64, mark_bytes: 0, draft_bytes: 0,
                 rule: ReuseRule::EXACT, mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, draft_page_bytes: 0 }
+        }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_family", 64, false, false, false)
         }
         fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }
         fn commit_point(&self, placement: &Placed) -> usize { placement.len }
@@ -6181,6 +6187,9 @@ mod probed_decode_tests {
                 page_owners: PageOwners::Uniform,
                 draft_page_bytes: 0,
             }
+        }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_sidecar_fixture", 64, false, false, false)
         }
         fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }
         fn commit_point(&self, placement: &Placed) -> usize { placement.len }

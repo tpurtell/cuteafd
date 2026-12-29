@@ -470,11 +470,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 HostCache::with_rule(host_config, layout.host_layout(), engine, layout.reuse(), EvictionOrder::LeastRecent)
                     .map_err(|e| PrefixError::Host(format!("{e:#}")))?
             }),
-            // A vault-attached engine must remain reachable even when the prefix `SlabPool` is
-            // disabled (`bytes == 0`) or `config.entries == 0`. Force `bytes = 0` so `HostCache`
-            // allocates zero `SlabPool` chunks (`snapshots: None`) and prefix paths stay off.
-            // Non-vault engines with disabled host cache or `entries == 0` fall through to `None`.
-            Some((mut host_config, engine)) if engine.has_vault() => Some({
+            // A vault-attached or KV-tier-prepared engine must remain reachable even when the
+            // prefix `SlabPool` is disabled (`bytes == 0`) or `config.entries == 0`. Force
+            // `bytes = 0` so `HostCache` allocates zero `SlabPool` chunks (`snapshots: None`)
+            // and prefix paths stay off. Non-vault engines with disabled host cache or
+            // `entries == 0` fall through to `None`.
+            Some((mut host_config, engine)) if engine.retain_zero_byte_host_cache() => Some({
                 host_config.bytes = 0;
                 HostCache::with_rule(host_config, layout.host_layout(), engine, layout.reuse(), EvictionOrder::LeastRecent)
                     .map_err(|e| PrefixError::Host(format!("{e:#}")))?

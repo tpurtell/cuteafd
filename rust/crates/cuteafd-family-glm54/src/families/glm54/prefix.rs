@@ -252,6 +252,18 @@ impl PrefixFamily for Prefix<'_> {
     }
 
     fn record_format(&self) -> PrefixIdentity { self.identity }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "glm54",
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "glm54 carries positional second-cycle looped-window marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
     fn capture_reach(&self) -> usize { 0 }
     fn pages<'p>(&self, placement: &'p Placement) -> &'p [u32] { &placement.pages }
 

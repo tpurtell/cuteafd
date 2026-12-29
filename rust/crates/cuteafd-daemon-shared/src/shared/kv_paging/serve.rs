@@ -28,22 +28,27 @@ use super::manager::{
     CancelOutcome, CleanupPollReport, EvictOutcome, ExclusiveAccounting, KvTierConfig,
     KvTierCoordinator, RestoreAdmission, RestoreState, TierFailureReport, VaultedSnapshot,
 };
-use super::tx::{ComponentLeg, ConsumerEventId, FramePinSet, StoreLegSpec};
+use super::tx::{BackingTicket, ComponentLeg, ConsumerEventId, FramePinSet, StoreLegSpec};
 use super::vault::{
-    BackingVault, HostDdr5Vault, RemoteVaultCarrier, SparkRdmaVault, SparkVaultRegistry,
+    validate_fetch_request, validate_seal_request, BackingVault, HostDdr5Vault,
+    RemoteVaultCarrier, SlotPool, SparkRdmaVault, SparkVaultRegistry, VaultComponentGeometry,
     VaultFetchReq, VaultHandle, VaultStoreReq,
 };
 use super::{BackingTier, KvPagingError, KvTierMode, TierHealth};
-use crate::shared::prefix::remote_copy::{ProducerReady, RemoteArenaCopyEngine};
-use crate::shared::prefix::HostCopyEngine;
-use cuteafd_core::prefix::SnapshotKind;
+use crate::shared::prefix::cuda_copy::CudaCopyEngine;
+use crate::shared::prefix::remote_copy::{ProducerReady, RemoteArenaCopyEngine, VaultStatus};
+use crate::shared::prefix::{HostCopyEngine, PrefixArgs};
+use cuteafd_core::prefix::{kv_tier_unqualified_warning, KvTierEligibility, SnapshotKind};
+use cuteafd_core::remote_arena::{KvBankPage, KvVaultLayout};
 use cuteafd_core::PrefixIdentity;
 use cuteafd_engine::media::MediaSpan;
 use cuteafd_engine::prefix::{
-    After, EntryId, PrefixCache, PrefixFamily, SnapshotEntryMeta,
+    validate_family_kv_tier_spec, After, EntryId, PageOwners, PrefixCache, PrefixFamily,
+    SnapshotEntryMeta,
 };
 use cuteafd_engine::reserve::{Demand, DraftDemand, KvReserve, Lease};
-use cuteafd_hostcache::copy::CopyEngine;
+use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
+use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
 use cuteafd_transport::remote_arena::{NativeRemoteArenaBackend, RemoteArenaBackend};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -484,11 +489,12 @@ pub struct KvTierServingStats {
     pub fallback_tier: Option<BackingTier>,
     pub primary_active: bool,
     pub fallback_active: bool,
-    /// True once new evictions/stores to the primary tier have been halted for this
-    /// `KvTierRuntime` instance's lifetime after a detached vault slot exhausted bounded
-    /// release retries (existing vaulted snapshots and active restores remain intact).
+    /// True once newly started evictions/stores to the primary tier have been halted for this
+    /// `KvTierRuntime` instance's lifetime after a detached vault slot exhausted bounded release
+    /// retries (any already in-flight incremental eviction step continues on its locked tier
+    /// unless the tier goes `Down`; existing vaulted snapshots and active restores remain intact).
     pub primary_eviction_halted: bool,
-    /// True once new evictions/stores to the fallback tier have been halted for this
+    /// True once newly started evictions/stores to the fallback tier have been halted for this
     /// `KvTierRuntime` instance's lifetime.
     pub fallback_eviction_halted: bool,
     pub vaulted_snapshots: usize,
@@ -497,10 +503,10 @@ pub struct KvTierServingStats {
     pub unreleased_vault_slots: usize,
     /// Count of detached unreleased vault slots abandoned after exhausting bounded release
     /// retries (Review #5389 #2 / #5393 #1-#2/N1). Monotonic over the lifetime of this
-    /// `KvTierRuntime` instance (resets if the runtime is rebuilt). Whenever incremented, new
-    /// evictions/stores to the offending tier are halted for this runtime's lifetime so leaked
-    /// vault capacity is observable and bounded without dropping healthy vaulted snapshots or
-    /// failing active restores.
+    /// `KvTierRuntime` instance (resets if the runtime is rebuilt). Abandoned vault-slot capacity
+    /// may remain lost for this runtime's lifetime; whenever incremented, newly started
+    /// evictions/stores to the offending tier are halted so further vault allocation is strictly
+    /// bounded without dropping healthy vaulted snapshots or failing active restores.
     pub abandoned_vault_slots: u64,
     pub quarantined_frames: usize,
     pub quarantined_buffers: usize,
@@ -533,10 +539,13 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     quarantined_state_slots: BTreeSet<i32>,
     /// Bounded retry counter per detached unreleased vault slot `(tier, vault_id, slot, gen)`.
     unreleased_slot_retries: BTreeMap<(BackingTier, u32, u32, u64), u32>,
-    /// Tiers halted for NEW evictions/stores for the lifetime of this `KvTierRuntime` instance
-    /// after abandoning a permanently wedged detached vault slot (Review #5393 #1-#2). Existing
-    /// vaulted snapshots and in-flight restores on these tiers remain intact; new evictions spill
-    /// to any remaining healthy non-halted tier or drop cleanly on card.
+    /// Tiers halted for NEWLY STARTED evictions/stores for the lifetime of this `KvTierRuntime`
+    /// instance after abandoning a permanently wedged detached vault slot (Review #5393 #1-#2 /
+    /// #51797). An already in-flight incremental `ActiveEviction` continues on its locked tier
+    /// unless that tier goes `Down`; existing vaulted snapshots and in-flight restores remain
+    /// intact; newly started evictions spill to any remaining healthy non-halted tier or drop
+    /// cleanly on card while strictly bounding further vault allocation (abandoned slot capacity
+    /// may remain lost for the runtime's lifetime).
     eviction_halted_tiers: BTreeSet<BackingTier>,
     /// Count of detached unreleased vault slots abandoned after `MAX_UNRELEASED_SLOT_RETRIES`.
     /// Monotonic over the lifetime of this `KvTierRuntime` instance (resets if rebuilt).
@@ -696,8 +705,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.abandoned_vault_slots
     }
 
-    /// True if new evictions/stores to `tier` have been halted for this runtime's lifetime
-    /// after abandoning a permanently wedged detached vault slot (Review #5393 #1-#2).
+    /// True if newly started evictions/stores to `tier` have been halted for this runtime's
+    /// lifetime after abandoning a permanently wedged detached vault slot (Review #5393 #1-#2 /
+    /// #51797). Halting does not abort an already in-flight incremental eviction step; abandoned
+    /// vault-slot capacity may remain lost for this runtime's lifetime while strictly bounding
+    /// further allocation on `tier`.
     pub fn is_eviction_halted(&self, tier: BackingTier) -> bool {
         self.eviction_halted_tiers.contains(&tier)
     }
@@ -930,12 +942,18 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     /// Selects destination backing tier following the strict Spark-first + DDR5-fallback hierarchy:
-    /// 1. Continuing an in-progress `ActiveEviction` always uses its locked tier.
-    /// 2. Primary tier (Spark `#1519` when `KV_TIER=spark`) if active with free unit capacity.
-    /// 3. Fallback tier (Host DDR5 within `HOST_CACHE_BYTES`) if attached, active, with free unit
-    ///    capacity (avoiding needless Spark LRU drops when DDR5 slack is available).
-    /// 4. Primary tier if active with a droppable unpinned vaulted snapshot (LRU replace).
-    /// 5. Fallback tier if active with a droppable unpinned vaulted snapshot (LRU replace).
+    /// 1. Continuing an already in-progress `ActiveEviction` always uses its locked tier as long
+    ///    as that tier stays `Active` (halting newly started evictions via `eviction_halted_tiers`
+    ///    does not abort an already in-flight incremental eviction step).
+    /// 2. Primary tier (Spark `#1519` when `KV_TIER=spark`) if active, not eviction-halted, and
+    ///    with free unit capacity.
+    /// 3. Fallback tier (Host DDR5 within `HOST_CACHE_BYTES`) if attached, active, not
+    ///    eviction-halted, and with free unit capacity (avoiding needless Spark LRU drops when
+    ///    DDR5 slack is available).
+    /// 4. Primary tier if active, not eviction-halted, with a droppable unpinned vaulted snapshot
+    ///    (LRU replace).
+    /// 5. Fallback tier if active, not eviction-halted, with a droppable unpinned vaulted snapshot
+    ///    (LRU replace).
     /// 6. Otherwise returns `None` -> caller drops inactive card snapshot cleanly (zero jam!).
     fn choose_eviction_tier(&mut self, cache: &mut PrefixCache<E, M>) -> Option<BackingTier> {
         if let Some(active) = self.coordinator.active_eviction() {
@@ -976,7 +994,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     /// Registers an explicitly vaulted snapshot via [`KvTierCoordinator::record_vaulted_snapshot`],
     /// handling [`super::RecordVaultedSnapshotError`] cleanly by releasing every rejected slot
     /// binding back to its matching vault (retaining any failed release in `unreleased_vault_slots`
-    /// so zero vault capacity is ever leaked!).
+    /// for bounded retries; if a permanently wedged slot exhausts retries and is abandoned, its
+    /// capacity may remain lost for this runtime's lifetime while `abandoned_vault_slots` records
+    /// it and halting newly started evictions to that tier strictly bounds further allocation).
     pub fn register_vaulted_snapshot(
         &mut self,
         cache: &mut PrefixCache<E, M>,
@@ -2209,4 +2229,1007 @@ fn spans_match_prefix(resume: usize, saved: &[MediaSpan], query: &[MediaSpan]) -
         .iter()
         .zip(query_prefix.iter())
         .all(|(a, b)| a == b && a.start.saturating_add(a.len) <= resume)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LinearSegment {
+    base_addr: u64,
+    stride_bytes: i64,
+    bytes: usize,
+}
+
+impl LinearSegment {
+    fn range_for(&self, local_idx: usize) -> Option<DeviceRange> {
+        let delta = i128::from(local_idx as u64).checked_mul(i128::from(self.stride_bytes))?;
+        let addr = i128::from(self.base_addr).checked_add(delta)?;
+        Some(DeviceRange {
+            addr: u64::try_from(addr).ok()?,
+            bytes: self.bytes,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ComponentGroup {
+    page: KvBankPage,
+    segment_indices: Vec<usize>,
+}
+
+/// Generic, zero-allocation-at-runtime [`KvTierPageMapper`] derived directly from any mark-free
+/// [`PrefixFamily`]'s registered linear-stride `page_segments` (supporting both
+/// [`PageOwners::Uniform`] and [`PageOwners::Parity`]).
+pub struct PrefixFamilyPageMapper {
+    parity: bool,
+    /// `[uniform]` for `PageOwners::Uniform`, or `[even_gpu0, odd_gpu1]` for `PageOwners::Parity`.
+    templates: Vec<Vec<LinearSegment>>,
+    components: Vec<ComponentGroup>,
+    host_specs: Vec<StoreLegSpec>,
+    page_bytes: usize,
+}
+
+impl PrefixFamilyPageMapper {
+    /// Extracts and exhaustively verifies linear page segment templates across every physical page
+    /// `0..family.layout().pages`, grouping homogeneous segment sizes into component vaults.
+    pub fn from_family<M: Clone + Default, F: PrefixFamily<M>>(
+        family: &F,
+    ) -> Result<Self, KvPagingError> {
+        let layout = family.layout();
+        if layout.pages == 0 || layout.page_rows == 0 || layout.page_bytes == 0 {
+            return Err(KvPagingError::InvalidConfig(
+                "PrefixFamilyPageMapper requires positive pages, page_rows, and page_bytes".into(),
+            ));
+        }
+        let subpage_rows = u16::try_from(layout.page_rows)
+            .map_err(|_| KvPagingError::Overflow("prefix_mapper_page_rows_u16"))?;
+        let parity = layout.page_owners == PageOwners::Parity;
+        if parity && (layout.pages < 2 || layout.pages % 2 != 0) {
+            return Err(KvPagingError::InvalidConfig(
+                "parity PrefixFamilyPageMapper requires an even non-zero page count".into(),
+            ));
+        }
+
+        let extract_template = |p0: u32, p1: Option<u32>| -> Result<Vec<LinearSegment>, KvPagingError> {
+            let s0 = family.page_segments(p0);
+            if s0.is_empty() {
+                return Err(KvPagingError::InvalidConfig(format!(
+                    "PrefixFamily::page_segments({p0}) returned empty segments"
+                )));
+            }
+            let total: usize = s0.iter().map(|r| r.bytes).sum();
+            if total != layout.page_bytes {
+                return Err(KvPagingError::InvalidConfig(format!(
+                    "PrefixFamily::page_segments({p0}) total bytes ({total}) != layout.page_bytes ({})",
+                    layout.page_bytes
+                )));
+            }
+            for seg in &s0 {
+                if seg.bytes == 0 || seg.bytes % layout.page_rows != 0 {
+                    return Err(KvPagingError::InvalidConfig(format!(
+                        "segment bytes ({}) must be a positive multiple of page_rows ({})",
+                        seg.bytes, layout.page_rows
+                    )));
+                }
+            }
+            let s1 = p1.map(|p| family.page_segments(p));
+            if let Some(ref s1) = s1 {
+                if s1.len() != s0.len() {
+                    return Err(KvPagingError::InvalidConfig(
+                        "PrefixFamily::page_segments length varies across pages".into(),
+                    ));
+                }
+            }
+            let mut out = Vec::with_capacity(s0.len());
+            for (idx, seg0) in s0.iter().enumerate() {
+                let stride_bytes = if let Some(ref s1) = s1 {
+                    let seg1 = s1[idx];
+                    if seg1.bytes != seg0.bytes {
+                        return Err(KvPagingError::InvalidConfig(
+                            "PrefixFamily::page_segments byte sizes vary across pages".into(),
+                        ));
+                    }
+                    let diff = i128::from(seg1.addr) - i128::from(seg0.addr);
+                    i64::try_from(diff)
+                        .map_err(|_| KvPagingError::Overflow("prefix_mapper_segment_stride"))?
+                } else {
+                    0
+                };
+                out.push(LinearSegment {
+                    base_addr: seg0.addr,
+                    stride_bytes,
+                    bytes: seg0.bytes,
+                });
+            }
+            Ok(out)
+        };
+
+        let templates = if parity {
+            let even = extract_template(0, (layout.pages >= 4).then_some(2))?;
+            let odd = extract_template(1, (layout.pages >= 4).then_some(3))?;
+            if even.len() != odd.len()
+                || even.iter().zip(&odd).any(|(a, b)| a.bytes != b.bytes)
+            {
+                return Err(KvPagingError::InvalidConfig(
+                    "parity even/odd page_segments shapes disagree".into(),
+                ));
+            }
+            vec![even, odd]
+        } else {
+            vec![extract_template(0, (layout.pages >= 2).then_some(1))?]
+        };
+
+        // Exhaustively verify every physical page matches its linear template (and parity owner).
+        for page in 0..layout.pages {
+            let page_u32 = u32::try_from(page)
+                .map_err(|_| KvPagingError::Overflow("prefix_mapper_page_u32"))?;
+            if parity && family.page_device(page_u32) != Some((page & 1) as u8) {
+                return Err(KvPagingError::InvalidConfig(format!(
+                    "parity page {page_u32} reported unexpected page_device {:?}",
+                    family.page_device(page_u32)
+                )));
+            }
+            let (tmpl, local) = if parity {
+                (&templates[page & 1], page >> 1)
+            } else {
+                (&templates[0], page)
+            };
+            let got = family.page_segments(page_u32);
+            if got.len() != tmpl.len() {
+                return Err(KvPagingError::InvalidConfig(format!(
+                    "page {page_u32} segment count {} != template {}",
+                    got.len(),
+                    tmpl.len()
+                )));
+            }
+            for (seg_idx, (actual, lin)) in got.iter().zip(tmpl.iter()).enumerate() {
+                let expected = lin
+                    .range_for(local)
+                    .ok_or(KvPagingError::Overflow("prefix_mapper_verify_range"))?;
+                if *actual != expected {
+                    return Err(KvPagingError::InvalidConfig(format!(
+                        "page {page_u32} segment {seg_idx} is non-linear (got {actual:?}, expected {expected:?})"
+                    )));
+                }
+            }
+        }
+
+        // Group segments by homogeneous byte size into `#1519`-compatible component vaults.
+        let mut by_size: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (idx, seg) in templates[0].iter().enumerate() {
+            if let Some((_, indices)) = by_size.iter_mut().find(|(sz, _)| *sz == seg.bytes) {
+                indices.push(idx);
+            } else {
+                by_size.push((seg.bytes, vec![idx]));
+            }
+        }
+        let mut components = Vec::with_capacity(by_size.len());
+        let mut host_specs = Vec::with_capacity(by_size.len());
+        for (vault_idx, (seg_bytes, segment_indices)) in by_size.into_iter().enumerate() {
+            let page = KvBankPage {
+                page_bytes: seg_bytes as u64,
+                records_per_page: layout.page_rows as u64,
+                record_bytes: (seg_bytes / layout.page_rows) as u64,
+                format_version: 1,
+                bms: None,
+            };
+            components.push(ComponentGroup {
+                page,
+                segment_indices,
+            });
+            host_specs.push(StoreLegSpec {
+                vault_id: vault_idx as u32,
+                owner_rank: 0,
+                format_tag: (vault_idx as u64) + 1,
+                subpage_rows,
+            });
+        }
+
+        Ok(Self {
+            parity,
+            templates,
+            components,
+            host_specs,
+            page_bytes: layout.page_bytes,
+        })
+    }
+
+    pub fn component_specs(&self) -> Vec<(u32, KvBankPage)> {
+        self.components
+            .iter()
+            .map(|c| (c.segment_indices.len() as u32, c.page))
+            .collect()
+    }
+
+    pub fn page_bytes(&self) -> usize {
+        self.page_bytes
+    }
+
+    fn page_ranges_for_component(&self, page: u32, comp: &ComponentGroup) -> Vec<DeviceRange> {
+        let (tmpl, local) = if self.parity {
+            (&self.templates[(page as usize) & 1], (page as usize) >> 1)
+        } else {
+            (&self.templates[0], page as usize)
+        };
+        let mut out = Vec::with_capacity(comp.segment_indices.len());
+        for &idx in &comp.segment_indices {
+            if let Some(range) = tmpl[idx].range_for(local) {
+                out.push(range);
+            }
+        }
+        out
+    }
+}
+
+impl KvTierPageMapper for PrefixFamilyPageMapper {
+    fn store_leg_specs(&self, tier: BackingTier) -> &[StoreLegSpec] {
+        match tier {
+            BackingTier::HostDdr5 => &self.host_specs,
+            BackingTier::SparkRdma => &[],
+        }
+    }
+
+    fn build_store_reqs(
+        &mut self,
+        _tier: BackingTier,
+        unit_pages: &[u32],
+        legs: &[ComponentLeg],
+    ) -> Vec<VaultStoreReq> {
+        if unit_pages.len() != 1 || legs.len() != self.components.len() {
+            return Vec::new();
+        }
+        let page = unit_pages[0];
+        self.components
+            .iter()
+            .zip(legs)
+            .map(|(comp, leg)| VaultStoreReq {
+                vault_id: leg.vault_id,
+                slot: leg.slot,
+                generation: leg.generation,
+                bank_ranges: self.page_ranges_for_component(page, comp),
+                producer_ready_token: 0,
+                device_id: 0,
+            })
+            .collect()
+    }
+
+    fn build_fetch_reqs(
+        &mut self,
+        _tier: BackingTier,
+        unit_idx: usize,
+        frames: &[(u32, u64)],
+        legs: &[ComponentLeg],
+    ) -> Vec<VaultFetchReq> {
+        if frames.len() != 1 || legs.len() != self.components.len() {
+            return Vec::new();
+        }
+        let page = frames[0].0;
+        // Under PageOwners::Parity, logical unit `unit_idx` MUST land on matching GPU parity.
+        if self.parity && ((page as usize) & 1) != (unit_idx & 1) {
+            return Vec::new();
+        }
+        self.components
+            .iter()
+            .zip(legs)
+            .map(|(comp, leg)| {
+                let dst_ranges = self
+                    .page_ranges_for_component(page, comp)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(bank, r)| (bank as u32, r))
+                    .collect();
+                VaultFetchReq {
+                    vault_id: leg.vault_id,
+                    slot: leg.slot,
+                    generation: leg.generation,
+                    dst_ranges,
+                    device_id: 0,
+                }
+            })
+            .collect()
+    }
+}
+
+struct CudaComponentPool {
+    layout: KvVaultLayout,
+    geometry: VaultComponentGeometry,
+    slots: SlotPool,
+    sealed_gen: Vec<Option<u64>>,
+    slot_offset: usize,
+    bank_bytes: usize,
+}
+
+struct CudaTicketState {
+    event: Event,
+    vault_id: u32,
+    slot: u32,
+    generation: u64,
+    is_seal: bool,
+    terminal: Option<VaultStatus>,
+}
+
+struct CudaPrefixHostVaultState {
+    pools: Vec<CudaComponentPool>,
+    chunks: Vec<HostChunk>,
+    slots_per_chunk: usize,
+    page_bytes: usize,
+    total_pinned_bytes: u64,
+    health: TierHealth,
+    next_ticket: u64,
+    tickets: BTreeMap<u64, CudaTicketState>,
+}
+
+impl CudaPrefixHostVaultState {
+    fn host_range_for(
+        &self,
+        vault_id: u32,
+        slot: u32,
+        bank: u32,
+    ) -> Result<HostRange, KvPagingError> {
+        let pool = self
+            .pools
+            .get(vault_id as usize)
+            .ok_or(KvPagingError::UnknownVault { vault_id })?;
+        let slot_idx = slot as usize;
+        let chunk_idx = slot_idx / self.slots_per_chunk;
+        let in_chunk_slot = slot_idx % self.slots_per_chunk;
+        let chunk = self.chunks.get(chunk_idx).ok_or_else(|| {
+            KvPagingError::Rejected(format!("slot {slot} chunk index {chunk_idx} out of bounds"))
+        })?;
+        let offset = in_chunk_slot
+            .checked_mul(self.page_bytes)
+            .and_then(|o| o.checked_add(pool.slot_offset))
+            .and_then(|o| o.checked_add((bank as usize).checked_mul(pool.bank_bytes)?))
+            .ok_or(KvPagingError::Overflow("cuda_host_vault_offset"))?;
+        if offset
+            .checked_add(pool.bank_bytes)
+            .is_none_or(|end| end > chunk.bytes)
+        {
+            return Err(KvPagingError::Rejected(format!(
+                "slot {slot} bank {bank} range exceeds pinned chunk {} bytes",
+                chunk.bytes
+            )));
+        }
+        Ok(HostRange {
+            chunk: chunk.id,
+            offset,
+            bytes: pool.bank_bytes,
+        })
+    }
+}
+
+/// Real pinned-DDR5 [`ServingVault`] backed by the sole [`CudaCopyEngine`] inside
+/// `PrefixCache<HostCopyEngine<'a>, M>` (`Tag::prefix("shared/prefix-host")`, `other_bytes == 0`,
+/// zero steady-state allocations, real async CUDA D2H/H2D transfers + events).
+pub struct CudaPrefixHostVault {
+    state: CudaPrefixHostVaultState,
+}
+
+impl CudaPrefixHostVault {
+    /// Preallocates pinned host chunks strictly within `quota_bytes` through `cuda` and publishes
+    /// measured page-table overhead via `cuda.chunks_reserved`.
+    pub fn new(
+        cuda: &mut CudaCopyEngine<'_>,
+        components: &[(u32, KvBankPage)],
+        page_bytes: usize,
+        quota_bytes: u64,
+    ) -> Result<Self, KvPagingError> {
+        if components.is_empty() || page_bytes == 0 {
+            return Err(KvPagingError::InvalidConfig(
+                "CudaPrefixHostVault requires non-empty components and positive page_bytes".into(),
+            ));
+        }
+        let total_slots_u64 = quota_bytes / (page_bytes as u64);
+        if total_slots_u64 == 0 {
+            return Err(KvPagingError::InvalidConfig(format!(
+                "HOST_CACHE_BYTES ({quota_bytes} B) cannot hold even one KV page ({page_bytes} B)"
+            )));
+        }
+        let total_slots = u32::try_from(total_slots_u64.min(u64::from(u32::MAX)))
+            .map_err(|_| KvPagingError::Overflow("cuda_host_vault_slots"))?;
+        let total_slots_usize = total_slots as usize;
+
+        let mut pools = Vec::with_capacity(components.len());
+        let mut slot_offset = 0usize;
+        for &(group_banks, page) in components {
+            let bank_bytes = usize::try_from(page.page_bytes)
+                .map_err(|_| KvPagingError::Overflow("cuda_host_bank_bytes"))?;
+            let comp_bytes = (group_banks as usize)
+                .checked_mul(bank_bytes)
+                .ok_or(KvPagingError::Overflow("cuda_host_comp_bytes"))?;
+            let layout = KvVaultLayout::new(u64::from(total_slots), group_banks, page, 1)
+                .map_err(|e| KvPagingError::InvalidConfig(format!("vault layout error: {e}")))?;
+            let geometry = VaultComponentGeometry::full_density(layout)?;
+            let slots = SlotPool::new(total_slots)?;
+            pools.push(CudaComponentPool {
+                layout,
+                geometry,
+                slots,
+                sealed_gen: vec![None; total_slots_usize],
+                slot_offset,
+                bank_bytes,
+            });
+            slot_offset = slot_offset
+                .checked_add(comp_bytes)
+                .ok_or(KvPagingError::Overflow("cuda_host_slot_offset"))?;
+        }
+        if slot_offset != page_bytes {
+            return Err(KvPagingError::InvalidConfig(format!(
+                "component bytes sum ({slot_offset}) != page_bytes ({page_bytes})"
+            )));
+        }
+
+        let chunk_cap = (256usize << 20).max(page_bytes);
+        let slots_per_chunk = (chunk_cap / page_bytes).max(1);
+        let mut chunks = Vec::new();
+        let mut remaining = total_slots_usize;
+        let mut total_pinned_bytes = 0u64;
+        while remaining > 0 {
+            let take = remaining.min(slots_per_chunk);
+            let bytes = take
+                .checked_mul(page_bytes)
+                .ok_or(KvPagingError::Overflow("cuda_host_chunk_bytes"))?;
+            match cuda.allocate_chunk(bytes) {
+                Ok(chunk) => {
+                    total_pinned_bytes = total_pinned_bytes
+                        .checked_add(bytes as u64)
+                        .ok_or(KvPagingError::Overflow("cuda_host_total_pinned"))?;
+                    chunks.push(chunk);
+                    remaining -= take;
+                }
+                Err(err) => {
+                    for chunk in chunks.drain(..) {
+                        let _ = cuda.release_chunk(chunk);
+                    }
+                    return Err(KvPagingError::InvalidConfig(format!(
+                        "failed to allocate pinned KV tier chunk ({bytes} B): {err:#}"
+                    )));
+                }
+            }
+        }
+        if let Err(err) = cuda.chunks_reserved(chunks.len()) {
+            for chunk in chunks.drain(..) {
+                let _ = cuda.release_chunk(chunk);
+            }
+            return Err(KvPagingError::InvalidConfig(format!(
+                "failed to publish pinned KV tier mapping cost: {err:#}"
+            )));
+        }
+
+        Ok(Self {
+            state: CudaPrefixHostVaultState {
+                pools,
+                chunks,
+                slots_per_chunk,
+                page_bytes,
+                total_pinned_bytes,
+                health: TierHealth::Active,
+                next_ticket: 1,
+                tickets: BTreeMap::new(),
+            },
+        })
+    }
+
+    pub fn total_pinned_bytes(&self) -> u64 {
+        self.state.total_pinned_bytes
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.state.chunks.len()
+    }
+}
+
+struct CudaVaultSession<'s, 'a> {
+    cuda: &'s mut CudaCopyEngine<'a>,
+    state: &'s mut CudaPrefixHostVaultState,
+}
+
+impl CudaVaultSession<'_, '_> {
+    fn poll_one(&mut self, id: u64) {
+        let Some(t) = self.state.tickets.get(&id) else {
+            return;
+        };
+        if t.terminal.is_some() {
+            return;
+        }
+        let event = t.event;
+        match self.cuda.completed(event) {
+            Ok(true) => {
+                if let Some(t) = self.state.tickets.get_mut(&id) {
+                    if t.is_seal {
+                        let Some(pool) = self.state.pools.get_mut(t.vault_id as usize) else {
+                            t.terminal = Some(VaultStatus::Failed {
+                                quiescent: true,
+                                reason: format!("seal completion unknown vault {}", t.vault_id),
+                            });
+                            return;
+                        };
+                        match pool
+                            .slots
+                            .validate_reserved(t.vault_id, t.slot, t.generation)
+                        {
+                            Ok(()) => {
+                                if let Some(entry) = pool.sealed_gen.get_mut(t.slot as usize) {
+                                    *entry = Some(t.generation);
+                                }
+                            }
+                            Err(err) => {
+                                t.terminal = Some(VaultStatus::Failed {
+                                    quiescent: true,
+                                    reason: format!("seal completion slot validation failed: {err}"),
+                                });
+                                return;
+                            }
+                        }
+                    }
+                    t.terminal = Some(if t.is_seal {
+                        VaultStatus::Sealed
+                    } else {
+                        VaultStatus::CompleteGpuVisible
+                    });
+                }
+            }
+            Ok(false) => {}
+            Err(err) => {
+                let reason = format!("CUDA KV tier event poll failed: {err:#}");
+                self.state.health = TierHealth::Down {
+                    quiescent: false,
+                    reason: reason.clone(),
+                };
+                if let Some(t) = self.state.tickets.get_mut(&id) {
+                    t.terminal = Some(VaultStatus::Failed {
+                        quiescent: false,
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+}
+
+impl BackingVault for CudaVaultSession<'_, '_> {
+    fn tier(&self) -> BackingTier {
+        BackingTier::HostDdr5
+    }
+
+    fn health(&self) -> &TierHealth {
+        &self.state.health
+    }
+
+    fn vault_count(&self) -> usize {
+        self.state.pools.len()
+    }
+
+    fn vault_layout(&self, vault_id: u32) -> Result<KvVaultLayout, KvPagingError> {
+        self.state
+            .pools
+            .get(vault_id as usize)
+            .map(|p| p.layout)
+            .ok_or(KvPagingError::UnknownVault { vault_id })
+    }
+
+    fn vault_geometry(&self, vault_id: u32) -> Result<VaultComponentGeometry, KvPagingError> {
+        self.state
+            .pools
+            .get(vault_id as usize)
+            .map(|p| p.geometry.clone())
+            .ok_or(KvPagingError::UnknownVault { vault_id })
+    }
+
+    fn vault_capacity(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+        self.state
+            .pools
+            .get(vault_id as usize)
+            .map(|p| p.slots.capacity)
+            .ok_or(KvPagingError::UnknownVault { vault_id })
+    }
+
+    fn vault_free_slots(&self, vault_id: u32) -> Result<u32, KvPagingError> {
+        self.state
+            .pools
+            .get(vault_id as usize)
+            .map(|p| p.slots.free_len())
+            .ok_or(KvPagingError::UnknownVault { vault_id })
+    }
+
+    fn destination_address_space(&self, _device_id: u32) -> u64 {
+        // Unified CUDA UVA address space enforced by `CudaCopyEngine::Regions`.
+        0
+    }
+
+    fn reserve_slot(&mut self, vault_id: u32) -> Result<(u32, u64), KvPagingError> {
+        if let TierHealth::Down { quiescent, reason } = &self.state.health {
+            return Err(KvPagingError::TierDown {
+                tier: BackingTier::HostDdr5,
+                quiescent: *quiescent,
+                reason: reason.clone(),
+            });
+        }
+        let pool = self
+            .state
+            .pools
+            .get_mut(vault_id as usize)
+            .ok_or(KvPagingError::UnknownVault { vault_id })?;
+        pool.slots.reserve(vault_id)
+    }
+
+    fn release_slot(
+        &mut self,
+        vault_id: u32,
+        slot: u32,
+        generation: u64,
+    ) -> Result<(), KvPagingError> {
+        if self.state.tickets.values().any(|t| {
+            t.terminal.is_none()
+                && t.vault_id == vault_id
+                && t.slot == slot
+                && t.generation == generation
+        }) {
+            return Err(KvPagingError::Rejected(format!(
+                "cannot release vault {vault_id} slot {slot} generation {generation} while an async CUDA copy ticket is still pending"
+            )));
+        }
+        let pool = self
+            .state
+            .pools
+            .get_mut(vault_id as usize)
+            .ok_or(KvPagingError::UnknownVault { vault_id })?;
+        pool.slots.release(vault_id, slot, generation)?;
+        if let Some(entry) = pool.sealed_gen.get_mut(slot as usize) {
+            *entry = None;
+        }
+        Ok(())
+    }
+
+    fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
+        if let TierHealth::Down { quiescent, reason } = &self.state.health {
+            return Err(KvPagingError::TierDown {
+                tier: BackingTier::HostDdr5,
+                quiescent: *quiescent,
+                reason: reason.clone(),
+            });
+        }
+        let pool = self
+            .state
+            .pools
+            .get(req.vault_id as usize)
+            .ok_or(KvPagingError::UnknownVault {
+                vault_id: req.vault_id,
+            })?;
+        validate_seal_request(req.vault_id, pool.layout, &pool.slots, req)?;
+        self.cuda
+            .check_registered(&req.bank_ranges)
+            .map_err(|e| KvPagingError::Rejected(format!("unregistered KV store range: {e:#}")))?;
+
+        let mut copies = Vec::with_capacity(req.bank_ranges.len());
+        for (bank, &dev_range) in req.bank_ranges.iter().enumerate() {
+            let host_range = self.state.host_range_for(req.vault_id, req.slot, bank as u32)?;
+            copies.push((dev_range, host_range));
+        }
+
+        if let Err(err) = self.cuda.d2h_many(Stream::Store, &copies) {
+            let reason = format!("CUDA KV tier d2h_many failed: {err:#}");
+            self.state.health = TierHealth::Down {
+                quiescent: false,
+                reason: reason.clone(),
+            };
+            return Err(KvPagingError::Transport {
+                quiescent: false,
+                reason,
+            });
+        }
+        let event = match self.cuda.record(Stream::Store) {
+            Ok(ev) => ev,
+            Err(err) => {
+                let reason = format!("CUDA KV tier store event record failed: {err:#}");
+                self.state.health = TierHealth::Down {
+                    quiescent: false,
+                    reason: reason.clone(),
+                };
+                return Err(KvPagingError::Transport {
+                    quiescent: false,
+                    reason,
+                });
+            }
+        };
+        let id = self.state.next_ticket;
+        self.state.next_ticket = self
+            .state
+            .next_ticket
+            .checked_add(1)
+            .ok_or(KvPagingError::Overflow("cuda_host_ticket_id"))?;
+        self.state.tickets.insert(
+            id,
+            CudaTicketState {
+                event,
+                vault_id: req.vault_id,
+                slot: req.slot,
+                generation: req.generation,
+                is_seal: true,
+                terminal: None,
+            },
+        );
+        Ok(BackingTicket::Host(id))
+    }
+
+    fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> {
+        if let TierHealth::Down { quiescent, reason } = &self.state.health {
+            return Err(KvPagingError::TierDown {
+                tier: BackingTier::HostDdr5,
+                quiescent: *quiescent,
+                reason: reason.clone(),
+            });
+        }
+        let pool = self
+            .state
+            .pools
+            .get(req.vault_id as usize)
+            .ok_or(KvPagingError::UnknownVault {
+                vault_id: req.vault_id,
+            })?;
+        validate_fetch_request(req.vault_id, pool.layout, &pool.slots, req)?;
+        if pool.sealed_gen.get(req.slot as usize).copied().flatten() != Some(req.generation) {
+            return Err(KvPagingError::Rejected(format!(
+                "vault {} slot {} generation {} is not sealed",
+                req.vault_id, req.slot, req.generation
+            )));
+        }
+        let dst_only: Vec<DeviceRange> = req.dst_ranges.iter().map(|&(_, r)| r).collect();
+        self.cuda
+            .check_registered(&dst_only)
+            .map_err(|e| KvPagingError::Rejected(format!("unregistered KV fetch range: {e:#}")))?;
+
+        let mut copies = Vec::with_capacity(req.dst_ranges.len());
+        for &(bank, dev_range) in &req.dst_ranges {
+            let host_range = self.state.host_range_for(req.vault_id, req.slot, bank)?;
+            copies.push((host_range, dev_range));
+        }
+
+        if let Err(err) = self.cuda.h2d_many(Stream::Restore, &copies) {
+            let reason = format!("CUDA KV tier h2d_many failed: {err:#}");
+            self.state.health = TierHealth::Down {
+                quiescent: false,
+                reason: reason.clone(),
+            };
+            return Err(KvPagingError::Transport {
+                quiescent: false,
+                reason,
+            });
+        }
+        let event = match self.cuda.record(Stream::Restore) {
+            Ok(ev) => ev,
+            Err(err) => {
+                let reason = format!("CUDA KV tier restore event record failed: {err:#}");
+                self.state.health = TierHealth::Down {
+                    quiescent: false,
+                    reason: reason.clone(),
+                };
+                return Err(KvPagingError::Transport {
+                    quiescent: false,
+                    reason,
+                });
+            }
+        };
+        let id = self.state.next_ticket;
+        self.state.next_ticket = self
+            .state
+            .next_ticket
+            .checked_add(1)
+            .ok_or(KvPagingError::Overflow("cuda_host_ticket_id"))?;
+        self.state.tickets.insert(
+            id,
+            CudaTicketState {
+                event,
+                vault_id: req.vault_id,
+                slot: req.slot,
+                generation: req.generation,
+                is_seal: false,
+                terminal: None,
+            },
+        );
+        Ok(BackingTicket::Host(id))
+    }
+
+    fn drive(&mut self) -> Result<(), KvPagingError> {
+        let ids: Vec<u64> = self
+            .state
+            .tickets
+            .iter()
+            .filter_map(|(&id, t)| t.terminal.is_none().then_some(id))
+            .collect();
+        for id in ids {
+            self.poll_one(id);
+        }
+        Ok(())
+    }
+
+    fn poll_ticket(&mut self, ticket: BackingTicket) -> VaultStatus {
+        let BackingTicket::Host(id) = ticket else {
+            return VaultStatus::Closed;
+        };
+        self.poll_one(id);
+        let ready = self
+            .state
+            .tickets
+            .get_mut(&id)
+            .and_then(|t| t.terminal.take());
+        match ready {
+            Some(status) => {
+                self.state.tickets.remove(&id);
+                status
+            }
+            None if self.state.tickets.contains_key(&id) => VaultStatus::Pending,
+            None => VaultStatus::Closed,
+        }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        !self.state.tickets.is_empty()
+    }
+
+    fn mark_down(&mut self, quiescent: bool, reason: String) {
+        if self.state.health.is_active() {
+            self.state.health = TierHealth::Down { quiescent, reason };
+        }
+    }
+}
+
+impl<'a, M: Clone + Default> ServingVault<HostCopyEngine<'a>, M> for CudaPrefixHostVault {
+    fn backing_tier(&self) -> BackingTier {
+        BackingTier::HostDdr5
+    }
+
+    fn access_vault(
+        &mut self,
+        cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+        f: &mut dyn FnMut(&mut dyn BackingVault),
+    ) -> Result<(), KvPagingError> {
+        let cuda = cache
+            .host_engine_mut()
+            .and_then(HostCopyEngine::as_cuda_mut)
+            .ok_or_else(|| {
+                KvPagingError::InvalidConfig(
+                    "PrefixCache does not own a CudaCopyEngine for HostDdr5 KV tiering".into(),
+                )
+            })?;
+        let mut session = CudaVaultSession {
+            cuda,
+            state: &mut self.state,
+        };
+        f(&mut session);
+        Ok(())
+    }
+}
+
+/// Shared declarative `#1521` KV-tiering runtime builder for every `shared::qwen::scheduler`
+/// family (`#1566` impl/verify split: default-off zero overhead, fail-closed on unsupported
+/// families/modes or layout mismatches, structured `[UNQUALIFIED_WORK]` warning when enabled on
+/// an unverified family).
+pub fn build_shared_kv_tier_runtime<'a, M, F>(
+    args: &PrefixArgs,
+    family: &F,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, M>,
+) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, M>>>
+where
+    M: Clone + Default,
+    F: PrefixFamily<M>,
+{
+    let mode = args.kv_tier.into_mode();
+    if !mode.is_enabled() {
+        return Ok(None);
+    }
+
+    let spec = family.kv_tier_spec();
+    let layout = family.layout();
+    validate_family_kv_tier_spec(&spec, layout).map_err(|err| {
+        anyhow::anyhow!(
+            "family '{}' FamilyKvTierSpec failed layout contract validation: {err}",
+            spec.family
+        )
+    })?;
+
+    let (backing, native_unit_rows, hardware_verified) = match spec.eligibility {
+        KvTierEligibility::Supported {
+            backing,
+            native_unit_rows,
+            hardware_verified,
+        } => (backing, native_unit_rows, hardware_verified),
+        KvTierEligibility::Unsupported { reason } => {
+            anyhow::bail!(
+                "KV_TIER={mode:?} is not supported for family '{}': {reason}",
+                spec.family
+            );
+        }
+    };
+
+    match mode {
+        KvTierMode::Off => Ok(None),
+        KvTierMode::Spark => {
+            anyhow::ensure!(
+                backing.spark_rdma,
+                "KV_TIER=spark is not yet supported for family '{}': Spark #1519 vault staging is not wired for this family (#1521)",
+                spec.family
+            );
+            anyhow::bail!(
+                "KV_TIER=spark for family '{}' requires a family-provided #1519 Spark vault runtime",
+                spec.family
+            );
+        }
+        KvTierMode::HostDdr5 => {
+            anyhow::ensure!(
+                backing.host_ddr5,
+                "KV_TIER=host-ddr5 is not supported for family '{}' (#1521)",
+                spec.family
+            );
+            let mapper = PrefixFamilyPageMapper::from_family(family)
+                .map_err(|e| anyhow::anyhow!("family '{}' KV tier mapper init failed: {e}", spec.family))?;
+            let components = mapper.component_specs();
+            let page_bytes = mapper.page_bytes();
+
+            let cuda = cache
+                .host_engine_mut()
+                .and_then(HostCopyEngine::as_cuda_mut)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "KV_TIER=host-ddr5 for family '{}' requires a registered CudaCopyEngine with positive HOST_CACHE_BYTES",
+                        spec.family
+                    )
+                })?;
+            let quota_bytes = cuda.exclusive_vault_quota_bytes().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "KV_TIER=host-ddr5 for family '{}' requires HostCopyEngine::prepare_for_kv_tier with positive HOST_CACHE_BYTES",
+                    spec.family
+                )
+            })?;
+            // Verify registration of boundary pages (covering both GPU halves on parity pools)
+            // before allocating pinned vault chunks.
+            let mut check_pages = BTreeSet::new();
+            check_pages.insert(0u32);
+            if layout.pages > 1 {
+                check_pages.insert(1u32);
+                check_pages.insert((layout.pages - 1) as u32);
+            }
+            if layout.pages > 2 {
+                check_pages.insert((layout.pages - 2) as u32);
+            }
+            for page in check_pages {
+                let segs = family.page_segments(page);
+                cuda.check_registered(&segs).map_err(|e| {
+                    anyhow::anyhow!(
+                        "KV_TIER=host-ddr5 for family '{}' page {page} is not registered in CudaCopyEngine: {e:#}",
+                        spec.family
+                    )
+                })?;
+            }
+            let vault = CudaPrefixHostVault::new(cuda, &components, page_bytes, quota_bytes)
+                .map_err(|e| anyhow::anyhow!("family '{}' HostDdr5 KV vault init failed: {e}", spec.family))?;
+            cuda.mark_vault_attached()?;
+
+            let runtime = KvTierRuntime::new(
+                KvTierConfig {
+                    mode: KvTierMode::HostDdr5,
+                    native_unit_rows,
+                    max_restore_units_per_step: 4,
+                    max_evict_units_per_step: 4,
+                },
+                Box::new(vault),
+                None,
+                Box::new(mapper),
+                None,
+                WakeSignal::new(),
+                Arc::new(tokio::sync::Notify::new()),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .map_err(|e| anyhow::anyhow!("family '{}' KvTierRuntime init failed: {e}", spec.family))?;
+
+            if !hardware_verified {
+                kv_tier_unqualified_warning(
+                    spec.family,
+                    BackingTier::HostDdr5.label(),
+                    spec.page_kind,
+                    spec.parity_pool,
+                )
+                .emit();
+            }
+            Ok(Some(runtime))
+        }
+    }
 }

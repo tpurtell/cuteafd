@@ -630,6 +630,10 @@ pub(crate) struct PlanArgs {
     /// and reserves `remote-arena/kv` first per `SPARK_ADMISSION_ORDER`.
     #[arg(long, env = "CUTEAFD_HOST_CACHE_PLACEMENT", value_enum, default_value_t = crate::shared::prefix::HostCachePlacementArg::Auto)]
     pub(crate) host_cache_placement: crate::shared::prefix::HostCachePlacementArg,
+    /// Opt-in `#1521` Landing 1 exclusive whole-page KV tiering (`off`, `spark`, or `host-ddr5`;
+    /// default `off` leaves v10 plans, memory owners, and warnings completely unchanged).
+    #[arg(long, env = "CUTEAFD_KV_TIER", value_enum, default_value_t = crate::shared::prefix::KvTierModeArg::Off)]
+    pub(crate) kv_tier: crate::shared::prefix::KvTierModeArg,
     /// V4.1 Engram table placement (`auto`, `local`, or `spark`) for --layout (RFC #425 R2 §5).
     /// `auto` is fit-driven across all Spark topologies (`SPARK_COUNT > 0`) with ABI-supported
     /// 264 B/row FP8/StridedPLE Engram tables: it selects Spark RemoteArena Engram

@@ -102,6 +102,9 @@ impl PrefixFamily for Snapshots {
         FamilyLayout { page_rows: PAGE_ROWS, pages: PAGES, page_bytes: 64, mark_bytes: 64, draft_bytes: 0, draft_page_bytes: 0, rule: ReuseRule::EXACT,
             mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform, open_page: cuteafd_core::prefix::OpenPageRows::of(false, false) }
     }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::test_only("glm54_media_test", PAGE_ROWS, true, false, false)
+    }
     fn record_format(&self) -> PrefixIdentity {
         let cfg = GlmLoopConfig::from_hf(&testing::config()).unwrap();
         PrefixIdentity::new("glm54_media_test", KvRecords::Mla { layout: cfg.kv_cache, latent: cfg.kv_lora_rank, rope: cfg.qk_rope_head_dim })

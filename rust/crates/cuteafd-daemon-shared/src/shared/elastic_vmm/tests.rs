@@ -1024,6 +1024,9 @@ fn end_to_end_coordinator_prefix_cache_priority_reclaim_multi_sidecar_conservati
                 draft_page_bytes: 0,
             }
         }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_elastic_vmm", 64, false, false, false)
+        }
         fn pages<'p>(&self, placement: &'p Self::Placement) -> &'p [u32] {
             &placement.pages
         }

@@ -366,6 +366,19 @@ impl PrefixFamily for MimoPrefix<'_, '_> {
         self.identity.clone()
     }
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "mimo_v2",
+            cuteafd_engine::prefix::KvTierPageKind::GqaHybridWithMarks,
+            false,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "mimo_v2 uses a custom serving loop outside shared::qwen::scheduler with positional SWA ring marks (and optional draft/BMS marks; #1521)",
+        )
+    }
+
 
     fn layout(&self) -> FamilyLayout {
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.engine.bms.is_some(), true),

@@ -327,6 +327,18 @@ impl<'a> KimiPrefix<'a> {
 
 impl PrefixFamily<SnapshotMeta> for KimiPrefix<'_> {
     type Placement = Placement;
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "kimi_k3",
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "kimi_k3 carries positional KDA recurrent marks, SnapshotMeta, and optional pooled draft pages / BMS marks; vaulted mark and draft payloads are not yet implemented (#1521)",
+        )
+    }
     fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
         self.0.draft.as_ref()?.common().mla_reservation(placement.slot)
     }

@@ -464,6 +464,7 @@ impl<'e, 'a> Backend<'a> for MiniMaxBackend<'e, 'a> {
         let host = self.host.clone().map(|config| HostCopyEngine::registered_owned(self.library(),
             family.snapshot_owners()).map(|copy| (config, copy))).transpose()?;
         let host_bytes = host.as_ref().map_or(0, |(config, _)| config.bytes);
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, host)?;
         let layout = family.layout();
         let cache = PrefixCache::new(layout, PrefixConfig { entries: args.prefix_cache_entries,
             mark_slots: family.mark_slots(), keep_logits: true, min_tokens: args.prefix_cache_min_tokens }, host)?;

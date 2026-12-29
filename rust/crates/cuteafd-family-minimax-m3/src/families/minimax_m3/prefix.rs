@@ -232,6 +232,37 @@ impl PrefixFamily for MiniMaxPrefix<'_> {
     type Placement = Placement;
 
     fn layout(&self) -> FamilyLayout { self.0.layout }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        use cuteafd_core::prefix::OpenPageRows;
+        use cuteafd_engine::prefix::{FamilyKvTierSpec, KvTierPageKind, PageOwners};
+        let layout = self.0.layout;
+        let parity = layout.page_owners == PageOwners::Parity;
+        if layout.mark_bytes == 0
+            && layout.draft_bytes == 0
+            && layout.draft_page_bytes == 0
+            && layout.open_page == OpenPageRows::NoBmsPages
+            && self.0.draft.is_none()
+            && !self.0.bms
+        {
+            FamilyKvTierSpec::supported_host_ddr5(
+                "minimax_m3",
+                KvTierPageKind::StandardPagedKv,
+                PAGE_ROWS as u16,
+                parity,
+                false,
+            )
+        } else {
+            FamilyKvTierSpec::unsupported(
+                "minimax_m3",
+                KvTierPageKind::StandardPagedKv,
+                true,
+                layout.mark_bytes > 0,
+                parity,
+                layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+                "minimax_m3 with dSpark drafter or BMS open-page staging carries positional marks; vaulted mark payloads are not yet implemented (#1521)",
+            )
+        }
+    }
     fn write_frontier(&self, len: usize) -> usize {
         if self.0.bms { cuteafd_core::bms_write_frontier(len) } else { len }
     }

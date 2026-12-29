@@ -256,6 +256,17 @@ impl PrefixFamily for LingPrefix<'_> {
     type Placement = Placement;
     fn record_format(&self) -> PrefixIdentity { self.identity }
     fn layout(&self) -> FamilyLayout { self.layout }
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "ling3",
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+            true,
+            self.layout.mark_bytes > 0,
+            self.layout.page_owners == cuteafd_engine::prefix::PageOwners::Parity,
+            self.layout.draft_bytes > 0 || self.layout.draft_page_bytes > 0,
+            "ling3 carries positional KDA recurrent and conv-tail marks (and optional pooled draft pages / BMS marks); vaulted mark and draft payloads are not yet implemented (#1521)",
+        )
+    }
     fn draft_demand(&self, placement: &Placement) -> Option<cuteafd_engine::reserve::DraftDemand> {
         self.mtp.as_ref()?.table().reservation(placement.slot)
     }
