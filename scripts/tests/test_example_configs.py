@@ -47,6 +47,9 @@ QUALIFICATION = {*(f"nemochonk-{model}-mxfp4-{size}.config" for model in ("nano"
                  "hy4-flash-exl3-k4-mc-1rtx-4spark.config",
                  *(f"hy4.1-flash-fitq2-4bpw-{size}.config" for size in ("min", "max", "1rtx-1spark")),
                  *(f"ling33-fitq2-{bits}bpw-{size}.config" for bits in (2, 4) for size in ("min", "max")),
+                 "glm54-fitq2-2bpw-min.config",
+                 "glm54-fitq2-3.25bpw-1rtx-4spark.config",
+                 "glm54-fitq2-3.25bpw-max.config",
                  "glm54-fitq2-k4-max.config", "glm54-fitq2-k4-1rtx-4spark.config",
                  "hy4-exl3-k4-mc-min.config", "hy4-exl3-k4-mc-max.config",
                  "hy4-exl3-k4-mc-k8-max.config", "hy4-exl3-k4-mc-k6-max.config",
@@ -1702,10 +1705,17 @@ def test_hy41_flash_fitq2_configs_pin_the_published_package(size, rtx) -> None:
 
 
 def test_glm54_configs_pin_the_published_packages() -> None:
-    """#1210: the pins here and in release-scope.py are the same, and every layout has run."""
-    published = {"K4": "56c2f29778262b091d4d3301fa5a3486037de7a3"}
+    """#1210: the pins here and in release-scope.py are the same."""
+    published = {
+        "2bpw": "7ca84673ccba6d65e125d8b5fe0998dc9a3d120e",
+        "3.25bpw": "7b071cf34c70d23d9783f1adf40b6d1cd6ce5970",
+        "K4": "56c2f29778262b091d4d3301fa5a3486037de7a3"}
     release_scope = (ROOT / "scripts/build/release-scope.py").read_text()
-    layouts = {"k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
+    layouts = {
+        "2bpw-min": ("1", "0", 2),
+        "3.25bpw-1rtx-4spark": ("1", "0", 4),
+        "3.25bpw-max": ("2", "0,1", 4),
+        "k4-max": ("2", "0,1", 4), "k4-1rtx-4spark": ("1", "0", 4)}
     readme = (EXAMPLES / "README.md").read_text().split("## Families under qualification", 1)[1]
     guide = (ROOT / "docs/models/glm54.md").read_text()
     assert {path.name for path in EXAMPLES.glob("*.config") if "GLM-5.4" in keys(path)["MODEL_ID"]} == {
@@ -1713,7 +1723,7 @@ def test_glm54_configs_pin_the_published_packages() -> None:
     for size, (rtx, gpus, sparks) in layouts.items():
         name = f"glm54-fitq2-{size}.config"
         text, values = (EXAMPLES / name).read_text(), keys(EXAMPLES / name)
-        bits = size[:2].upper()
+        bits = size.split("-")[0].replace("k4", "K4")
         package, revision = f"wrldsuksgo2mars/GLM-5.4-FITQ2-{bits}", published[bits]
         assert f"('{package}', '{revision}')" in release_scope, name
         # Every other setting stays at its default: INT8 core and experts, BF16 replies, the KV format, the drafter.
@@ -1726,7 +1736,8 @@ def test_glm54_configs_pin_the_published_packages() -> None:
             "COORDINATOR_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-coordinator:v9.0.0",
             "SPARK_EXPERT_DOCKER_INFERENCE": "ghcr.io/tpurtell/cuteafd-spark-expert:v9.0.0"}, name
         words = " ".join(text.replace("#", " ").split())
-        assert "Tested with this layout" in words, name
+        label = "Tested with this layout" if bits == "K4" else "Awaiting qualification"
+        assert label in words, name
         assert revision in guide, name
         assert f"({name})" in readme and f"examples/configs/{name}" in guide, name
         assert not [token for token in PRIVATE if token in text], name

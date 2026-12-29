@@ -120,6 +120,21 @@
       }
     },
     {
+      "name": "glm54-fitq2-2bpw-export-min",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-2bpw-min.config"
+    },
+    {
+      "name": "glm54-fitq2-3.25bpw-export-1rtx-4spark",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-3.25bpw-1rtx-4spark.config"
+    },
+    {
+      "name": "glm54-fitq2-3.25bpw-export-max",
+      "family": "glm54",
+      "config": "examples/configs/glm54-fitq2-3.25bpw-max.config"
+    },
+    {
       "name": "glm54-fitq2-k4-export-1rtx-4spark",
       "family": "glm54",
       "config": "examples/configs/glm54-fitq2-k4-1rtx-4spark.config"

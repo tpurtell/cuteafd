@@ -746,6 +746,9 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
     matrix = ROOT / release.DEFAULT_MATRIX
     registry = release.scopes_module(ROOT)._load_fitq_aot_registry()
     layouts = {
+        "examples/configs/glm54-fitq2-2bpw-min.config": ("M", False, 2),
+        "examples/configs/glm54-fitq2-3.25bpw-1rtx-4spark.config": ("X", False, 4),
+        "examples/configs/glm54-fitq2-3.25bpw-max.config": ("X", True, 4),
         "examples/configs/glm54-fitq2-k4-1rtx-4spark.config": ("X", False, 4),
         "examples/configs/glm54-fitq2-k4-max.config": ("X", True, 4),
     }
@@ -774,8 +777,7 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
         experts = release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
         assert {p for p in experts if p.startswith("glm:") and p.endswith("-fitq")} == packages
         counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
-        # Only the full release expands the example layouts to every valid Spark count.
-        expected = {"glm:fitq=2", "glm:fitq=4"} if scope == "all" else {"glm:fitq=4"}
+        expected = {"glm:fitq=2", "glm:fitq=4"}
         assert {count for count in counts if count.startswith("glm:fitq=")} == expected
 
 
