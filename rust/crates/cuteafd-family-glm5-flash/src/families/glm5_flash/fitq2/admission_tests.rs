@@ -2686,9 +2686,19 @@ fn glmf_fitq2_plan_layout_threads_expert_swap_boundary_static_and_rejects_invali
         rtx0.items.iter().any(|it| it.category == cuteafd_core::memory_layout::Category::Experts && it.bytes > 0),
         "expected partial expert arena on rtx0"
     );
+    assert!(
+        report
+            .unqualified_work_warnings
+            .iter()
+            .all(|w| w.area != "expert_swap_boundary"),
+        "qualified 1xRTX+2xSpark static without drafting (#1520 Step 2) must emit ZERO expert_swap_boundary warning: {:?}",
+        report.unqualified_work_warnings
+    );
 
     // Option C3 (`#1520` Step 4, Decision #455): `EXPERT_SWAP_BOUNDARY=on` with active DFlash2
-    // drafter fits cleanly in `cuteafd plan` with online expert-cache owners accounted.
+    // drafter fits cleanly in `cuteafd plan` with online expert-cache owners accounted, AND retains
+    // `[UNQUALIFIED_WORK]` (`area="expert_swap_boundary"`) until live GPU fixed-snapshot `R_t`
+    // verify-vs-serial-decode qualification passes.
     let mut on_draft_layout = base_layout(1);
     on_draft_layout.glmf_drafter_disabled = false;
     on_draft_layout.glmf_drafter_snapshot = Some(kit.draft.path().to_owned());
@@ -2709,6 +2719,18 @@ fn glmf_fitq2_plan_layout_threads_expert_swap_boundary_static_and_rejects_invali
         on_draft_memory.notes.iter().any(|n| n.contains("EXPERT_SWAP_BOUNDARY=on:")),
         "expected online summary note with active drafter, got: {:?}",
         on_draft_memory.notes
+    );
+    let on_draft_warn = on_draft
+        .unqualified_work_warnings
+        .iter()
+        .find(|w| w.area == "expert_swap_boundary")
+        .context("1xRTX+2xSpark on + DFlash2 must emit [UNQUALIFIED_WORK] warning")?;
+    assert_eq!(on_draft_warn.family, "glm5_flash");
+    assert_eq!(on_draft_warn.cell, "boundary=on/1xRTX+2xSpark+draft");
+    assert!(
+        on_draft_warn.detail.contains("#1520") && on_draft_warn.detail.contains("R_t"),
+        "expected #1520 Step 4 fixed-snapshot R_t gate in detail: {}",
+        on_draft_warn.detail
     );
 
     // Invalid: 2 coordinator GPUs must be rejected fail-closed.

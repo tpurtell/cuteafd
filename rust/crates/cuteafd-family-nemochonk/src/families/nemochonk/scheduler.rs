@@ -1379,10 +1379,9 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
     }
 
     fn begin_expert_round(&self) -> Result<()> {
-        self.submit(|e| {
-            e.begin_online_expert_round();
-            Ok(())
-        })
+        self.submit(|_| Ok(()))?;
+        self.execution.borrow_mut().begin_online_expert_round();
+        Ok(())
     }
 
     fn pump_expert_transfers(&self) -> Result<()> {

@@ -643,12 +643,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
 
     /// Atomically commit all queued [`ReadySwapCommit`]s in FIFO completion order when unpinned.
     /// Returns `Ok(0)` without mutating `MasterResidentTable` if any map pin is still active.
+    ///
+    /// Preserves destination-bundle ownership in `ready_commits` if `commit_swap` fails (never
+    /// pops and drops a `ReadySwapCommit` before its swap commits).
     pub fn commit_ready_swaps(&mut self, now_ns: u64) -> Result<usize> {
         if self.is_map_pinned() {
             return Ok(0);
         }
         let mut committed = 0usize;
-        while let Some(ready) = self.ready_commits.pop_front() {
+        while let Some(ready) = self.ready_commits.front().copied() {
             let (_, evicted_needs_retire) = self.master.commit_swap(
                 ready.layer_id,
                 ready.promote_expert,
@@ -656,6 +659,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 ready.dst_bundle,
                 &self.epochs,
             )?;
+            let _ = self.ready_commits.pop_front();
             self.policy.commit_swap(
                 ready.layer_id,
                 ready.promote_expert,
@@ -1055,10 +1059,9 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 } => match self.repack.poll_repack(repack_fence_id) {
                     Ok(false) => {}
                     Ok(true) => {
-                        // GPU repack DMA from the staging slot finished: free the staging slot
-                        // immediately so `#1518` RDMA transfers can reuse it right away!
-                        self.staging.release_free(slot)?;
                         if allow_commit {
+                            // Commit BEFORE freeing the staging slot so any fallible `commit_swap`
+                            // error preserves `dst_bundle` ownership inside `StagingSlotState::Repacking`.
                             let (_, evicted_needs_retire) = self.master.commit_swap(
                                 layer_id,
                                 promote_expert,
@@ -1066,6 +1069,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                                 dst_bundle,
                                 &self.epochs,
                             )?;
+                            self.staging.release_free(slot)?;
                             self.policy.commit_swap(
                                 layer_id,
                                 promote_expert,
@@ -1076,9 +1080,12 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             self.telemetry.swaps_committed += 1;
                             summary.swaps_committed += 1;
                         } else {
-                            // Map is pinned (or pumping mid-round): defer the atomic map flip to
-                            // the safe unpinned round boundary while keeping `dst_bundle` reserved
-                            // and both experts marked `in_flight` in `self.policy`.
+                            // GPU repack DMA from the staging slot finished while pinned (or
+                            // pumping mid-round): release the staging slot so `#1518` RDMA
+                            // transfers can reuse it right away, and transfer `dst_bundle`
+                            // ownership cleanly to `ready_commits` for atomic publication at the
+                            // next unpinned round boundary.
+                            self.staging.release_free(slot)?;
                             self.ready_commits.push_back(ReadySwapCommit {
                                 promotion_id,
                                 layer_id,

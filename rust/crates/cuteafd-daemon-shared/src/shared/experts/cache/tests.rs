@@ -2450,3 +2450,537 @@ fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservatio
     check_slot_conservation(&coord);
     Ok(())
 }
+
+/// `#1520` Step 4 Option C3 (Decision `#455`, Review `#5530` `[IMPORTANT 2]`):
+/// Execution-level deterministic multi-round same-snapshot `R_t` verify vs serial-decode parity
+/// test under `EXPERT_SWAP_BOUNDARY=on` with real mid-round async `#1518` swaps completing into
+/// `ready_commits`, covering:
+/// 1. Full acceptance (`K = 3`, all 3 drafts accepted -> 4 rows kept),
+/// 2. Partial acceptance + draft rejection + KV/recurrent state rollback (`1` of `3` accepted),
+/// 3. Full rejection + rollback (`0` of `3` accepted) + next-step continuity across FIFO swap
+///    promotion (`R_0 -> R_1 -> R_2`), AND
+/// 4. Negative control proving the toy MoE combine has genuine 1-ULP RTX-TP1 vs Spark-TP2
+///    sensitivity that catches any mid-round map mutation or cross-snapshot comparison!
+#[test]
+fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_negative_control(
+) -> Result<()> {
+    const VOCAB: usize = 8;
+    const LAYERS: [usize; 2] = [3, 4];
+    const NUM_EXPERTS: usize = 8;
+
+    /// Round-to-nearest-even BF16 emulation (exact IEEE-754 BF16 ULP behavior).
+    fn bf16(x: f32) -> f32 {
+        let bits = x.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
+        f32::from_bits(rounded)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FrozenResidencySnapshot {
+        epoch: SwapEpoch,
+        layers: BTreeMap<usize, (Vec<i32>, Vec<u64>)>,
+    }
+
+    impl FrozenResidencySnapshot {
+        fn capture(master: &MasterResidentTable) -> Self {
+            let layers = master
+                .layers()
+                .map(|(&lid, st)| (lid, (st.descriptor_map.clone(), st.resident_bitset.clone())))
+                .collect();
+            Self {
+                epoch: master.global_epoch(),
+                layers,
+            }
+        }
+
+        fn is_resident(&self, layer_id: usize, expert_id: usize) -> bool {
+            let (desc, bits) = &self.layers[&layer_id];
+            let bit_set = (bits[expert_id / 64] & (1u64 << (expert_id % 64))) != 0;
+            // Planar descriptor_map layout: [gate[E], up[E], down[E]].
+            let desc_resident = desc[expert_id] >= 0
+                && desc[NUM_EXPERTS + expert_id] >= 0
+                && desc[2 * NUM_EXPERTS + expert_id] >= 0;
+            assert_eq!(
+                bit_set, desc_resident,
+                "layer {layer_id} expert {expert_id} descriptor/bitset mismatch"
+            );
+            bit_set
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ToyModelState {
+        kv_cache: Vec<[u32; VOCAB]>,
+        recurrent: [u32; VOCAB],
+    }
+
+    impl ToyModelState {
+        fn initial(prompt_tokens: &[u32]) -> Self {
+            let mut st = Self {
+                kv_cache: Vec::new(),
+                recurrent: [0u32; VOCAB],
+            };
+            for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                let mut kv = [0u32; VOCAB];
+                for (d, slot) in kv.iter_mut().enumerate() {
+                    let v = bf16(0.125 * ((tok as usize + pos * 3 + d) % 7 + 1) as f32);
+                    *slot = v.to_bits();
+                    st.recurrent[d] = bf16(f32::from_bits(st.recurrent[d]) + v * 0.25).to_bits();
+                }
+                st.kv_cache.push(kv);
+            }
+            st
+        }
+    }
+
+    /// Deterministic top-2 expert router hitting all experts `0..8` including swap targets `5, 6, 7`.
+    fn route_top2(layer_id: usize, token: u32, pos: usize) -> [usize; 2] {
+        let e0 = if layer_id == 3 {
+            // Ensure layer 3 regularly routes to expert 5 (swapped after R0) and expert 7 (after R1).
+            match (token as usize + pos) % 3 {
+                0 => 5,
+                1 => 7,
+                _ => 0,
+            }
+        } else {
+            // Ensure layer 4 regularly routes to expert 6 (swapped after R1).
+            match (token as usize + pos) % 3 {
+                0 => 6,
+                1 => 1,
+                _ => 4,
+            }
+        };
+        let e1 = (e0 + 1 + ((token as usize + pos * 5 + layer_id) % (NUM_EXPERTS - 1))) % NUM_EXPERTS;
+        [e0, e1]
+    }
+
+    /// Execute one token through the 2-layer MoE + KV/recurrent state model against `snapshot`.
+    ///
+    /// RTX-resident experts execute a TP1 accumulation `bf16(a + b)` while Spark-remote experts
+    /// execute a TP2 split reduction `bf16(bf16(a) + bf16(b))` with `a ≈ 1.003` and `b ≈ 0.003`
+    /// (genuine 1-ULP BF16 divergence near `1.0`, matching real RTX TP1 vs 2xSpark TP2 physics!).
+    fn step_one_token(
+        state: &mut ToyModelState,
+        token: u32,
+        snapshot: &FrozenResidencySnapshot,
+    ) -> ([u32; VOCAB], u32) {
+        let pos = state.kv_cache.len();
+        let mut hidden = [0.0f32; VOCAB];
+        // Attend over every committed KV row + recurrent state (so any un-rolled-back suffix
+        // immediately corrupts subsequent steps).
+        for (d, h) in hidden.iter_mut().enumerate() {
+            let mut acc = f32::from_bits(state.recurrent[d]);
+            for (k_pos, kv) in state.kv_cache.iter().enumerate() {
+                let w = 1.0 / ((pos - k_pos + 2) as f32);
+                acc = bf16(acc + f32::from_bits(kv[d]) * w);
+            }
+            let emb = bf16(0.25 * (((token as usize * 5 + pos * 3 + d) % 11) as f32 - 5.0));
+            *h = bf16(acc + emb);
+        }
+
+        for layer_id in LAYERS {
+            let routed = route_top2(layer_id, token, pos);
+            for (d, h) in hidden.iter_mut().enumerate() {
+                let mut layer_acc = *h;
+                for &expert in &routed {
+                    let sign = if (expert + d + pos + token as usize) % 2 == 0 { 1.0 } else { -1.0 };
+                    // Choose (a, b) near 1.0 whose TP1 sum `bf16(a + b)` differs by 1 BF16 ULP from
+                    // TP2 split `bf16(bf16(a) + bf16(b))` (`1.003 + 0.003 = 1.006 -> 1.0078125` vs
+                    // `bf16(1.003) + bf16(0.003) = 1.0 + 0.00299 -> 1.0`).
+                    let a = sign * (1.0 + 0.003 + 0.0001 * ((expert + d) % 3) as f32);
+                    let b = sign * (0.003 + 0.0001 * ((layer_id + pos) % 3) as f32);
+                    let expert_out = if snapshot.is_resident(layer_id, expert) {
+                        bf16(a + b)
+                    } else {
+                        bf16(bf16(a) + bf16(b))
+                    };
+                    layer_acc = bf16(layer_acc + expert_out * 0.5);
+                }
+                *h = layer_acc;
+            }
+        }
+
+        let mut logits_bits = [0u32; VOCAB];
+        let mut kv_entry = [0u32; VOCAB];
+        let mut best_tok = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for d in 0..VOCAB {
+            let logit = bf16(hidden[d] + 0.03125 * (((d * 7 + token as usize + pos) % 9) as f32));
+            logits_bits[d] = logit.to_bits();
+            kv_entry[d] = hidden[d].to_bits();
+            state.recurrent[d] =
+                bf16(f32::from_bits(state.recurrent[d]) * 0.5 + hidden[d] * 0.25).to_bits();
+            if logit > best_val || (logit == best_val && d < best_tok) {
+                best_val = logit;
+                best_tok = d;
+            }
+        }
+        state.kv_cache.push(kv_entry);
+        (logits_bits, best_tok as u32)
+    }
+
+    /// Multi-token speculative verify + rejection/rollback executing against live `master`.
+    fn verify_spec_round(
+        state: &mut ToyModelState,
+        anchor: u32,
+        drafts: &[u32],
+        live_master: &MasterResidentTable,
+    ) -> (Vec<[u32; VOCAB]>, Vec<u32>, usize) {
+        let base_len = state.kv_cache.len();
+        let mut working = state.clone();
+        let mut row_logits = Vec::with_capacity(drafts.len() + 1);
+        let mut target_tokens = Vec::with_capacity(drafts.len() + 1);
+        let mut post_row_states = Vec::with_capacity(drafts.len() + 1);
+
+        let inputs: Vec<u32> = std::iter::once(anchor).chain(drafts.iter().copied()).collect();
+        for tok in inputs {
+            let snap = FrozenResidencySnapshot::capture(live_master);
+            let (logits, target) = step_one_token(&mut working, tok, &snap);
+            row_logits.push(logits);
+            target_tokens.push(target);
+            post_row_states.push(working.clone());
+        }
+
+        // Speculative acceptance scan: count consecutive matching draft tokens.
+        let mut accepted_drafts = 0usize;
+        while accepted_drafts < drafts.len() && drafts[accepted_drafts] == target_tokens[accepted_drafts] {
+            accepted_drafts += 1;
+        }
+        let kept_rows = accepted_drafts + 1;
+        // Roll back the rejected draft suffix so KV and recurrent state match the exact accepted frontier!
+        *state = post_row_states[accepted_drafts].clone();
+        assert_eq!(state.kv_cache.len(), base_len + kept_rows);
+        (
+            row_logits[..kept_rows].to_vec(),
+            target_tokens[..kept_rows].to_vec(),
+            accepted_drafts,
+        )
+    }
+
+    /// Plain serial 1-token-at-a-time decode on the frozen snapshot `R_t`.
+    fn serial_decode_on_snapshot(
+        state_before: &ToyModelState,
+        anchor: u32,
+        steps: usize,
+        frozen: &FrozenResidencySnapshot,
+    ) -> (Vec<[u32; VOCAB]>, Vec<u32>, ToyModelState) {
+        let mut st = state_before.clone();
+        let mut logits = Vec::with_capacity(steps);
+        let mut emitted = Vec::with_capacity(steps);
+        let mut cur = anchor;
+        for _ in 0..steps {
+            let (l, next) = step_one_token(&mut st, cur, frozen);
+            logits.push(l);
+            emitted.push(next);
+            cur = next;
+        }
+        (logits, emitted, st)
+    }
+
+    let mut coord = make_coordinator(2, 4)?;
+    let mut spec_state = ToyModelState::initial(&[1, 4, 2]);
+    let mut serial_state = spec_state.clone();
+    let mut anchor = 3u32;
+    let mut lane_synced_epoch = SwapEpoch(0);
+    let mut next_fence = 100u64;
+
+    // -------------------------------------------------------------------------
+    // ROUND 1: Full acceptance (K = 3, all 3 drafts accepted -> 4 verified rows)
+    // while async Pull #1 + Repack #1 (`L3 expert 5`) COMPLETE mid-round while pinned!
+    // -------------------------------------------------------------------------
+    let (pin1, ep_r1) = coord.begin_spec_round();
+    assert_eq!(ep_r1, SwapEpoch(0));
+    let snapshot_r0 = FrozenResidencySnapshot::capture(coord.master());
+
+    // Build a 3-token draft proposal matching target on R_0 (full acceptance scenario).
+    let (_, r1_perfect_targets, _) = serial_decode_on_snapshot(&spec_state, anchor, 3, &snapshot_r0);
+    let r1_drafts = r1_perfect_targets;
+
+    // Mid-round async `#1518` transfer completes BEFORE verify runs!
+    let demand_r1 = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(5, 40)])],
+        hot_routes: 0,
+        cold_routes: 40,
+        observed_waves: 4,
+    };
+    assert_eq!(coord.pump_transfers(1_000, Some(&demand_r1), |_| Ok(false))?.swaps_requested, 1);
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    coord.repack_mut().set_ready(1, Ok(true));
+    let p1 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    assert_eq!(p1.swaps_committed, 0, "pinned Round 1 must NOT commit L3 expert 5 mid-round");
+    assert_eq!(p1.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(coord.global_epoch(), SwapEpoch(0));
+
+    // Verify runs on pinned R_0 while `ready_commits` holds completed Swap #1!
+    let (vep1, changed1) = coord.begin_lane_step(0, lane_synced_epoch)?;
+    assert_eq!(vep1, SwapEpoch(0));
+    assert!(changed1.is_empty());
+    let r1_state_before = spec_state.clone();
+    let (r1_verify_logits, r1_verify_tokens, r1_acc) =
+        verify_spec_round(&mut spec_state, anchor, &r1_drafts, coord.master());
+    assert_eq!(r1_acc, 3, "Round 1 must exercise full 3/3 draft acceptance");
+    let f1 = next_fence;
+    next_fence += 1;
+    coord.end_lane_step(0, vep1, f1)?;
+    lane_synced_epoch = vep1;
+
+    // Compare against serial plain decode on frozen R_0 -> 100% bit-identical!
+    let (r1_serial_logits, r1_serial_tokens, r1_serial_after) =
+        serial_decode_on_snapshot(&serial_state, anchor, r1_acc + 1, &snapshot_r0);
+    assert_eq!(r1_verify_tokens, r1_serial_tokens, "Round 1 emitted tokens diverged");
+    assert_eq!(r1_verify_logits, r1_serial_logits, "Round 1 logits raw bits diverged on R_0");
+    assert_eq!(spec_state, r1_serial_after, "Round 1 post-accept KV/recurrent state diverged");
+    serial_state = r1_serial_after;
+    let r1_anchor_for_neg = anchor;
+    anchor = *r1_verify_tokens.last().unwrap();
+
+    // Unpin Round 1 -> boundary tick commits L3 expert 5 atomically (`R_0 -> R_1`)!
+    coord.end_spec_round(pin1)?;
+    let b1 = coord.tick(4_000, None, |_| Ok(false))?;
+    assert_eq!(b1.swaps_committed, 1);
+    assert_eq!(b1.epoch, SwapEpoch(1));
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    let snapshot_r1 = FrozenResidencySnapshot::capture(coord.master());
+
+    // NEGATIVE CONTROL (proves non-vacuity of the 1-ULP residency-sensitivity check!):
+    // If L3 expert 5 had committed mid-round (between row 0 and row 1 without Option C3 pinning),
+    // verify row 1+ would run on R_1 while serial decode ran on R_0, producing DIFFERENT raw bits!
+    let mut unpinned_state = r1_state_before.clone();
+    let mut unpinned_logits = Vec::new();
+    let mut neg_tok = r1_anchor_for_neg;
+    for (idx, next_in) in std::iter::once(r1_anchor_for_neg)
+        .chain(r1_drafts.iter().copied())
+        .enumerate()
+    {
+        let snap = if idx == 0 { &snapshot_r0 } else { &snapshot_r1 };
+        let (l, t) = step_one_token(&mut unpinned_state, next_in, snap);
+        unpinned_logits.push(l);
+        neg_tok = t;
+    }
+    let _ = neg_tok;
+    assert_ne!(
+        unpinned_logits, r1_serial_logits,
+        "NEGATIVE CONTROL FAILED: mid-round R_0 -> R_1 mutation MUST change 1-ULP BF16 output bits!"
+    );
+
+    // -------------------------------------------------------------------------
+    // ROUND 2: Partial acceptance + draft rejection + KV/recurrent rollback (1 of 3 accepted,
+    // 2 drafts rejected & rolled back) while TWO async swaps (`L4 expert 6` then `L3 expert 7`)
+    // finish out-of-order mid-round into `ready_commits`!
+    // -------------------------------------------------------------------------
+    let (pin2, ep_r2) = coord.begin_spec_round();
+    assert_eq!(ep_r2, SwapEpoch(1));
+    assert_eq!(FrozenResidencySnapshot::capture(coord.master()), snapshot_r1);
+
+    // Construct a partial-accept draft proposal on R_1: draft[0] matches, draft[1] mismatches!
+    let (_, r2_oracle_targets, _) = serial_decode_on_snapshot(&spec_state, anchor, 3, &snapshot_r1);
+    let wrong_d1 = (r2_oracle_targets[1] + 1) % (VOCAB as u32);
+    let wrong_d2 = (r2_oracle_targets[2] + 2) % (VOCAB as u32);
+    let r2_drafts = vec![r2_oracle_targets[0], wrong_d1, wrong_d2];
+
+    // Queue TWO mid-round async swaps (`L3 expert 7`, `L4 expert 6`) finishing out of order (L4 first!).
+    let demand_r2 = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(7, 50)]), (4, 4, vec![(6, 35)])],
+        hot_routes: 0,
+        cold_routes: 85,
+        observed_waves: 6,
+    };
+    assert_eq!(coord.pump_transfers(5_000, Some(&demand_r2), |_| Ok(false))?.swaps_requested, 2);
+    let (t_l3, t_l4) = match (
+        coord.staging().state(0).unwrap().clone(),
+        coord.staging().state(1).unwrap().clone(),
+    ) {
+        (
+            StagingSlotState::Pulling { ticket: a, layer_id: 3, .. },
+            StagingSlotState::Pulling { ticket: b, layer_id: 4, .. },
+        ) => (a, b),
+        other => panic!("unexpected pulling slots in Round 2: {other:?}"),
+    };
+    coord.pull_client().unwrap().set_state(t_l3, State::Complete);
+    coord.pull_client().unwrap().set_state(t_l4, State::Complete);
+    coord.pump_transfers(6_000, None, |_| Ok(false))?;
+    // Finish L4 repack (fence 3) BEFORE L3 repack (fence 2) to verify FIFO order!
+    coord.repack_mut().set_ready(3, Ok(true));
+    assert_eq!(coord.pump_transfers(7_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    coord.repack_mut().set_ready(2, Ok(true));
+    assert_eq!(coord.pump_transfers(8_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 2);
+    assert_eq!(coord.ready_commits()[0].layer_id, 4);
+    assert_eq!(coord.ready_commits()[1].layer_id, 3);
+    assert_eq!(coord.global_epoch(), SwapEpoch(1), "Round 2 map must remain frozen at R_1");
+
+    // Lane sync sees only `[3]` changed from Round 1!
+    let (vep2, changed2) = coord.begin_lane_step(0, lane_synced_epoch)?;
+    assert_eq!(vep2, SwapEpoch(1));
+    assert_eq!(changed2, vec![3]);
+    let (r2_verify_logits, r2_verify_tokens, r2_acc) =
+        verify_spec_round(&mut spec_state, anchor, &r2_drafts, coord.master());
+    assert_eq!(r2_acc, 1, "Round 2 must exercise partial 1/3 acceptance + 2-row rollback");
+    let f2 = next_fence;
+    next_fence += 1;
+    coord.end_lane_step(0, vep2, f2)?;
+    lane_synced_epoch = vep2;
+
+    // Compare against serial plain decode on frozen R_1 -> 100% bit-identical including rollback!
+    let (r2_serial_logits, r2_serial_tokens, r2_serial_after) =
+        serial_decode_on_snapshot(&serial_state, anchor, r2_acc + 1, &snapshot_r1);
+    assert_eq!(r2_verify_tokens, r2_serial_tokens, "Round 2 accepted+correction tokens diverged");
+    assert_eq!(r2_verify_logits, r2_serial_logits, "Round 2 logits raw bits diverged on R_1");
+    assert_eq!(spec_state, r2_serial_after, "Round 2 rolled-back KV/recurrent state diverged");
+
+    // Cross-snapshot check: confirm Round 2 on R_1 genuinely differs in raw bits from R_0!
+    let (r2_on_r0_logits, _, _) =
+        serial_decode_on_snapshot(&serial_state, anchor, r2_acc + 1, &snapshot_r0);
+    assert_ne!(
+        r2_verify_logits, r2_on_r0_logits,
+        "Round 2 on R_1 must genuinely differ from R_0 (proving residency-sensitive execution)"
+    );
+
+    serial_state = r2_serial_after;
+    anchor = *r2_verify_tokens.last().unwrap();
+
+    // Unpin Round 2 -> boundary tick commits BOTH swaps in exact FIFO order (`L4 -> ep 2`, `L3 -> ep 3`)!
+    coord.end_spec_round(pin2)?;
+    let b2 = coord.tick(9_000, None, |fid| Ok(fid == f1))?;
+    assert_eq!(b2.swaps_committed, 2);
+    assert_eq!(b2.epoch, SwapEpoch(3));
+    assert_eq!(coord.master().layer(4).unwrap().layer_epoch, SwapEpoch(2));
+    assert_eq!(coord.master().layer(3).unwrap().layer_epoch, SwapEpoch(3));
+    assert!(coord.master().layer(4).unwrap().is_resident(6));
+    assert!(coord.master().layer(3).unwrap().is_resident(7));
+    let snapshot_r2 = FrozenResidencySnapshot::capture(coord.master());
+
+    // -------------------------------------------------------------------------
+    // ROUND 3: Full rejection + rollback (0 of 3 accepted, all 3 drafts rolled back)
+    // starting from Round 2's rolled-back frontier on newly promoted `R_2` (`epoch 3`),
+    // while another async swap completes mid-round into `ready_commits`!
+    // -------------------------------------------------------------------------
+    let (pin3, ep_r3) = coord.begin_spec_round();
+    assert_eq!(ep_r3, SwapEpoch(3));
+
+    let (_, r3_oracle_targets, _) = serial_decode_on_snapshot(&spec_state, anchor, 1, &snapshot_r2);
+    let r3_drafts = vec![
+        (r3_oracle_targets[0] + 1) % (VOCAB as u32),
+        (r3_oracle_targets[0] + 2) % (VOCAB as u32),
+        (r3_oracle_targets[0] + 3) % (VOCAB as u32),
+    ];
+
+    // Queue another mid-round swap (`L4 expert 4`) into `ready_commits` while Round 3 is pinned!
+    let demand_r3 = RouteDeltaBatch {
+        layers: vec![(4, 4, vec![(4, 90)])],
+        hot_routes: 0,
+        cold_routes: 90,
+        observed_waves: 4,
+    };
+    assert_eq!(coord.pump_transfers(10_000, Some(&demand_r3), |fid| Ok(fid <= f2))?.swaps_requested, 1);
+    let t4 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t4, State::Complete);
+    coord.pump_transfers(11_000, None, |_| Ok(false))?;
+    coord.repack_mut().set_ready(4, Ok(true));
+    assert_eq!(coord.pump_transfers(12_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(coord.global_epoch(), SwapEpoch(3));
+
+    // Lane sync picks up BOTH changed layers `[3, 4]` from Round 2's boundary commits!
+    let (vep3, changed3) = coord.begin_lane_step(0, lane_synced_epoch)?;
+    assert_eq!(vep3, SwapEpoch(3));
+    assert_eq!(changed3, vec![3, 4]);
+    let (r3_verify_logits, r3_verify_tokens, r3_acc) =
+        verify_spec_round(&mut spec_state, anchor, &r3_drafts, coord.master());
+    assert_eq!(r3_acc, 0, "Round 3 must exercise full 0/3 rejection + 3-row rollback");
+    let f3 = next_fence;
+    coord.end_lane_step(0, vep3, f3)?;
+
+    let (r3_serial_logits, r3_serial_tokens, r3_serial_after) =
+        serial_decode_on_snapshot(&serial_state, anchor, 1, &snapshot_r2);
+    assert_eq!(r3_verify_tokens, r3_serial_tokens, "Round 3 correction token diverged");
+    assert_eq!(r3_verify_logits, r3_serial_logits, "Round 3 logits raw bits diverged on R_2");
+    assert_eq!(spec_state, r3_serial_after, "Round 3 full-rollback KV/recurrent state diverged");
+
+    // Unpin Round 3, commit queued swap, and drain final verify fence -> zero leaks!
+    coord.end_spec_round(pin3)?;
+    let b3 = coord.tick(13_000, None, |fid| Ok(fid <= f3))?;
+    assert_eq!(b3.swaps_committed, 1);
+    assert_eq!(b3.epoch, SwapEpoch(4));
+    assert!(coord.master().layer(4).unwrap().is_resident(4));
+    assert_eq!(coord.telemetry().active_map_pins, 0);
+    assert_eq!(coord.ready_commit_count(), 0);
+    assert_eq!(coord.master().retiring_count(), 0);
+    for (_, layer) in coord.master().layers() {
+        layer.validate()?;
+        assert_eq!(layer.resident_experts().len() + layer.fc1_free[0].len(), layer.fc1_caps[0]);
+        assert_eq!(layer.resident_experts().len() + layer.fc2_free[0].len(), layer.fc2_caps[0]);
+    }
+    Ok(())
+}
+
+/// Review `#5530` nit: fallible `commit_swap` errors must NOT consume destination bundle ownership
+/// before `commit_swap` succeeds (both in `commit_ready_swaps` and in `Repacking -> commit`).
+#[test]
+fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    let bogus_bundle = SlotBundle {
+        fc1_tier: 0,
+        fc1_local: 2,
+        fc2_tier: 0,
+        fc2_local: 2,
+    };
+
+    // 1) `commit_ready_swaps`: promote_expert=0 is ALREADY resident -> `commit_swap` fails and
+    //    `ready_commits` MUST retain the entry (never popped & dropped!).
+    coord.ready_commits.push_back(ReadySwapCommit {
+        promotion_id: PromotionId(77),
+        layer_id: 3,
+        promote_expert: 0,
+        evict_expert: 1,
+        dst_bundle: bogus_bundle,
+        completed_ns: 1_000,
+    });
+    assert!(coord.commit_ready_swaps(2_000).is_err());
+    assert_eq!(
+        coord.ready_commit_count(),
+        1,
+        "failed commit_swap must NOT pop ReadySwapCommit before commit succeeds"
+    );
+    assert_eq!(coord.ready_commits()[0].promotion_id, PromotionId(77));
+    coord.ready_commits.clear();
+
+    // 2) `tick` on a completed `Repacking` slot with an invalid `commit_swap`: staging slot MUST
+    //    remain in `StagingSlotState::Repacking` (never freed before commit succeeds!).
+    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let bogus_ticket = coord
+        .pull_client()
+        .unwrap()
+        .request(ExpertKey { layer: 3, expert: 0 }, 0)?;
+    coord.staging.occupy_pulling(
+        0,
+        PromotionId(88),
+        bogus_ticket,
+        3,
+        0, // already resident -> will fail commit_swap
+        1,
+        fq4,
+        bogus_bundle,
+        1_000,
+    )?;
+    coord.staging.transition_to_repacking(0, 99)?;
+    coord.repack_mut().set_ready(99, Ok(true));
+    assert!(coord.tick(3_000, None, |_| Ok(true)).is_err());
+    assert!(
+        matches!(
+            coord.staging().state(0),
+            Some(StagingSlotState::Repacking {
+                promotion_id: PromotionId(88),
+                dst_bundle,
+                ..
+            }) if *dst_bundle == bogus_bundle
+        ),
+        "failed commit_swap must preserve Repacking slot & dst_bundle ownership: {:?}",
+        coord.staging().state(0)
+    );
+    Ok(())
+}

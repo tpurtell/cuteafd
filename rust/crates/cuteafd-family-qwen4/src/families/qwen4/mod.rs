@@ -3727,9 +3727,10 @@ impl Opened {
         {
             warning.emit();
         }
+        let drafting = external_drafter.is_some() || draft.is_some();
         if let Some(cache) = partial_expert_cache.as_ref() {
             if let Some(warning) =
-                expert_swap_unqualified_warning(cache.plan.boundary, active_spark_world)
+                expert_swap_unqualified_warning(cache.plan.boundary, active_spark_world, drafting)
             {
                 warning.emit();
             }

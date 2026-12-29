@@ -2314,7 +2314,9 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         })
         .unmeasured()
     };
-    if let Some(warning) = super::expert_swap_unqualified_warning(swap.boundary, active_sparks) {
+    if let Some(warning) =
+        super::expert_swap_unqualified_warning(swap.boundary, active_sparks, speculator.is_some())
+    {
         unqualified_work_warnings.push(warning);
     }
 

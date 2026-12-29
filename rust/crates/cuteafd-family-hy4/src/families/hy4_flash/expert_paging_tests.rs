@@ -298,6 +298,12 @@ fn unqualified_work_warning_drops_qualified_1x2_and_keeps_unmeasured_cells() {
         assert_eq!(events[0].get("family").map(String::as_str), Some("hy4_flash"));
         let detail = events[0].get("detail").map(String::as_str).unwrap_or("");
         assert!(detail.contains("#1573"), "missing #1573: {detail}");
+        if mode.is_online() && dfly2 {
+            assert!(
+                detail.contains("#1520") && detail.contains("R_t"),
+                "on + DFly2 must cite #1520 Step 4 fixed-snapshot R_t gate: {detail}"
+            );
+        }
     }
 }
 

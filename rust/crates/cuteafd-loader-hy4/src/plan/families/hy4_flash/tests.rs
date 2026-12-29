@@ -2227,8 +2227,13 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
             .find(|w| w.area == "expert_swap_boundary");
         if mode.is_online() {
             assert!(
-                warn.is_some_and(|w| w.cell.contains("+dfly2") && w.detail.contains("#1573")),
-                "on + DFly2 on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK] until live-qualified: {warn:?}"
+                warn.is_some_and(|w| {
+                    w.cell.contains("+dfly2")
+                        && w.detail.contains("#1573")
+                        && w.detail.contains("#1520")
+                        && w.detail.contains("R_t")
+                }),
+                "on + DFly2 on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK] citing #1520 fixed-snapshot R_t gate: {warn:?}"
             );
             let gpu0 = dfly
                 .memory_layout

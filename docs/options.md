@@ -1912,11 +1912,14 @@ checkpoints (prefill stays unmasked on Sparks); `on` adds step-boundary lossless
 expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` is GLM-5.3-Flash,
 GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE FITQ 2.0 1×RTX + pure-TP Sparks
 only; speculative drafting is supported under per-step lossless pinned-map invariance — see
-[online swaps and drafting](#online-swaps-and-drafting); GLM-5.3-Flash, Hy4-flash (1×RTX + 2×Sparks without DFly2 in `on`), and Qwen4 MoE
-1×RTX + 2×Sparks are qualified, while GLM-5.4, NemoChonk, Ling-3.3-flash, Hy4-flash
-`on` + DFly2, and other Hy4-flash / Qwen4 MoE Spark topologies emit `[UNQUALIFIED_WORK]`
-until live GPU qualification clears them). Other families, non-FITQ2 checkpoints, and unknown
-values fail closed.
+[online swaps and drafting](#online-swaps-and-drafting); qualified `1×RTX + 2×Sparks` cells are
+`static` and `on` without drafting on GLM-5.3-Flash, Hy4-flash, and Qwen4 MoE plus `static` with
+a drafter on Hy4-flash (`#1573`) and Qwen4 MoE (`#1577`), while `on` + drafting emits
+`[UNQUALIFIED_WORK]` across all six families until `#1520` Step 4 live GPU fixed-snapshot `R_t`
+verify-vs-serial-decode bitwise qualification clears each family, and GLM-5.3-Flash `static` +
+drafting, GLM-5.4, NemoChonk, Ling-3.3-flash, and other Spark counts on GLM-5.3-Flash / Hy4-flash /
+Qwen4 MoE also emit `[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other
+families, non-FITQ2 checkpoints, and unknown values fail closed.
 
 ## Memory and pools
 
@@ -2875,12 +2878,17 @@ the `/experts` placeholder remains available without telemetry.
 and explicit drafting defaults across GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk,
 Ling-3.3-flash, and Qwen4 MoE (including default MTP in `serve-nemochonk` and
 `DFlash2` / `DFly2` / `dSpark` / `MTP` in `cuteafd plan`). Each draft + verify +
-rollback round pins the active resident-expert map snapshot so multi-token verify
-stays bit-identical to plain single-token decode on that map (per-step lossless
-Invariant I), while `#1518` RDMA staging and async GPU repacks keep running
-continuously in parallel into unreferenced slots and publish atomically at the
-verified step boundary with reader-fenced slot retirement. The `off`, `static`,
-and `on` modes share the same drafting defaults.
+rollback round pins the active resident-expert map snapshot `R_t` so multi-token
+verify stays bit-identical to serial single-token decode on that same snapshot `R_t`
+(per-step lossless Invariant I), while `#1518` RDMA staging and async GPU repacks
+keep running continuously in parallel into unreferenced slots and publish atomically
+at the verified step boundary with reader-fenced slot retirement. The `off`, `static`,
+and `on` modes share the same drafting defaults. Because independent `on` runs can
+observe different wall-clock swap schedules and residency maps, `EXPERT_SWAP_BOUNDARY=on`
+with active drafting retains `[UNQUALIFIED_WORK]` across all six families until the
+`#1520` Step 4 live GPU qualification gate compares real `on`-mode verify against
+serial decode on the same frozen snapshot `R_t` (including rejection/rollback and
+next-step state).
 
 Speculator (`SPECULATOR`):
 

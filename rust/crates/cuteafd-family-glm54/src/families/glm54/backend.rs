@@ -708,10 +708,11 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
     }
 
     fn begin_expert_round(&self) -> Result<()> {
-        self.guarded(|host| {
-            host.begin_online_expert_round();
-            Ok(())
-        })
+        // Validate live + spark_waves health BEFORE acquiring the map pin so a guarded postcheck
+        // failure can never leak a pin before the caller constructs `ExpertRoundGuard`.
+        self.guarded(|_| Ok(()))?;
+        self.host.borrow_mut().begin_online_expert_round();
+        Ok(())
     }
 
     fn pump_expert_transfers(&self) -> Result<()> {

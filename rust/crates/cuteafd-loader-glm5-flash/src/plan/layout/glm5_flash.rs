@@ -102,7 +102,7 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
     let mut pool = 0;
     let mut waste = Vec::new();
     let mut fitq_sparks = Vec::new();
-    let admitted = (|| -> anyhow::Result<(placement::Placement, glmf::GlmfWorkingSet)> {
+    let admitted = (|| -> anyhow::Result<(placement::Placement, glmf::GlmfWorkingSet, bool)> {
         // The launch's NoPE latent records (`MLA_KV_CACHE`) size the pool.
         let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
         let fp8 = cfg.kv_cache == cuteafd_core::MlaKvLayout::Fp8;
@@ -567,11 +567,11 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
         crate::families::glm5_flash::core_admission::check_decode(options.fitq_decode, usize::try_from(decode_rows_req)?)?;
         // The Sparks decode native FITQ 2.0 packages alone in INT8.
         if fitq.is_none() { options.fitq_decode.opt_in().check_spark_layers(!working.spark_layers.is_empty())?; }
-        Ok((placed, working))
+        Ok((placed, working, speculation))
     })();
     let mut selected = None;
     match admitted {
-        Ok((placed, working)) => {
+        Ok((placed, working, speculation)) => {
             report.replay_records = Some(if options.glmf_shared_replay
                 || (options.glmf_auto_replay && cuteafd_core::launch_settings::glmf_replay_records(None, None, ranks, options.pool_tokens.filter(|&n| n > 0).is_none(), working.spark_ranks > 0).value == "shared") {
                 "shared"
@@ -585,6 +585,14 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 );
                 notes.push(warning.format());
                 report.unqualified_work_warnings.push(warning);
+                if let Some(swap_warning) = fitq2::expert_swap_unqualified_warning(
+                    options.expert_swap_boundary,
+                    working.spark_ranks,
+                    speculation,
+                ) {
+                    notes.push(swap_warning.format());
+                    report.unqualified_work_warnings.push(swap_warning);
+                }
             }
             report.solver_placement = Some(placed.clone());
             pool = placed.pool_tokens;

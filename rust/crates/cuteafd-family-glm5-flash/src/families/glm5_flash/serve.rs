@@ -285,6 +285,19 @@ pub(super) fn fitq2_serving_warning(args: &super::EngineArgs, view: &cuteafd_loa
     ))
 }
 
+/// Structured `[UNQUALIFIED_WORK]` warning for unmeasured `EXPERT_SWAP_BOUNDARY` cells on GLM Flash.
+pub(super) fn fitq2_expert_swap_warning(
+    args: &super::EngineArgs,
+    sparks: usize,
+    drafting: bool,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::expert_swap_unqualified_warning(
+        args.expert_swap_boundary,
+        sparks,
+        drafting,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeRequest>,
     ready: tokio::sync::oneshot::Sender<Result<(usize, VisionReady, Arc<cuteafd_api::openai::ConsoleHub>)>>, stats: Arc<Mutex<serde_json::Value>>, max_sequences: usize,
@@ -382,6 +395,9 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         if opened.view.fitq2().is_some() {
             let sparks = if spark { args.peers.as_deref().map_or(0, |peers| peers.split(',').count()) } else { 0 };
             fitq2_serving_warning(&args, &opened.view, sparks)?.emit();
+            if let Some(swap_warning) = fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some()) {
+                swap_warning.emit();
+            }
         }
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
         schedule(engine, &opened, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,
@@ -2852,6 +2868,57 @@ mod constrained_spec_tests {
             round.contains("impl Drop for GlmfExpertRoundGuard")
                 && round.contains("self.engine.end_online_expert_round();"),
             "RAII GlmfExpertRoundGuard must release map pin on every error/cancel exit"
+        );
+    }
+
+    #[test]
+    fn glm5_flash_serve_emits_expert_swap_unqualified_warning_for_on_plus_draft() {
+        use clap::Parser;
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(flatten)]
+            engine: super::super::EngineArgs,
+        }
+        let make = |mode: &str| {
+            Cli::try_parse_from([
+                "glmf",
+                "--snapshot",
+                "/tmp/snap",
+                "--native-lib",
+                "/tmp/lib.so",
+                "--expert-swap-boundary",
+                mode,
+            ])
+            .unwrap()
+            .engine
+        };
+        assert_eq!(make("off").expert_swap_boundary, ExpertSwapBoundary::Off);
+        assert!(super::fitq2_expert_swap_warning(&make("static"), 2, false).is_none());
+        assert!(super::fitq2_expert_swap_warning(&make("on"), 2, false).is_none());
+
+        let on_draft = super::fitq2_expert_swap_warning(&make("on"), 2, true)
+            .expect("1xRTX+2xSpark on + draft must emit [UNQUALIFIED_WORK]");
+        assert_eq!(on_draft.area, "expert_swap_boundary");
+        assert_eq!(on_draft.family, "glm5_flash");
+        assert_eq!(on_draft.cell, "boundary=on/1xRTX+2xSpark+draft");
+        assert!(
+            on_draft.detail.contains("#1520") && on_draft.detail.contains("R_t"),
+            "{}",
+            on_draft.detail
+        );
+
+        let serve_src = include_str!("serve.rs")
+            .split_once("\nfn serve_loop")
+            .unwrap()
+            .1
+            .split_once("\n/// An admitted prompt")
+            .unwrap()
+            .0;
+        assert!(
+            serve_src.contains("fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some())"),
+            "serve_loop must emit expert_swap_boundary [UNQUALIFIED_WORK] using resolved engine.drafter"
         );
     }
 }
