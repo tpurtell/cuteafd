@@ -3,6 +3,7 @@
 use super::{GoldenArgs, mtp_golden, open_for, weights::fitq2_mtp::DraftExecution};
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
+use cuteafd_loader_io::formats::fitq2::slots::FITQ2_CODE_LADDER;
 use cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNativeFormat;
 
 #[derive(Parser)]
@@ -24,8 +25,9 @@ fn fitq2_mtp_device() -> Result<()> {
     let format = match invocation.residency.as_str() {
         "bf16" => MtpNativeFormat::Bf16,
         "block-fp8" => MtpNativeFormat::BlockFp8,
-        "fq6" => MtpNativeFormat::Fq6,
-        _ => anyhow::bail!("expected --residency bf16, block-fp8 or fq6"),
+        "fitq2-dense" | "plain8" => MtpNativeFormat::Fitq,
+        code if FITQ2_CODE_LADDER.iter().any(|&(name, _)| name == code) => MtpNativeFormat::Fitq,
+        _ => anyhow::bail!("expected --residency bf16, block-fp8, a FITQ code, or fitq2-dense for mixed codes"),
     };
     let count = args.spec_decode.context("expected --spec-decode")?;
     let depth = args.engine.mtp;

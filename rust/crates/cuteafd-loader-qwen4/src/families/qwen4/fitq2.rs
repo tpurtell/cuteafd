@@ -2860,8 +2860,8 @@ pub mod test_fixture {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum MtpFixtureCore {
         Bf16,
-        Fq6WithBf16Feedback,
-        Fq6,
+        FitqWithBf16Feedback,
+        Fitq,
     }
 
     /// Extend the same checkpoint with a whole draft and its independent expert allocation.
@@ -2886,7 +2886,7 @@ pub mod test_fixture {
         })
     }
 
-    fn write_snapshot_with_codes(
+    pub(super) fn write_snapshot_with_codes(
         dir: &Path,
         spec: &Qwen4Fitq2FixtureSpec,
         draft: Option<(MtpFixtureCore, &[usize])>,
@@ -3124,11 +3124,11 @@ pub mod test_fixture {
             }
 
             if let Some((core, codes)) = draft {
-                ensure!(!codes.is_empty() && spec.core_code == "fq6", "expected draft codes and an fq6 target");
+                ensure!(!codes.is_empty(), "expected draft codes");
                 let layer = cfg.layers as i64;
                 for (name, shape) in super::super::core::mtp_expected(&cfg) {
                     if core == MtpFixtureCore::Bf16
-                        || (core == MtpFixtureCore::Fq6WithBf16Feedback && name.starts_with("mtp.fc_"))
+                        || (core == MtpFixtureCore::FitqWithBf16Feedback && name.starts_with("mtp.fc_"))
                     {
                         add_exact(0, name, shape, layer, "native");
                     } else {
@@ -3232,7 +3232,7 @@ pub mod test_fixture {
             }
         }
 
-        // Dense core keep-list (lm_head + 40 layers) and any fq6 draft projections.
+        // Dense core keep-list (lm_head + 40 layers) and any quantized draft projections.
         for (name, shape) in keep_list_expected(&cfg).into_iter().chain(draft_dense) {
             let [n, k] = [shape[0], shape[1]];
             let stem = name.strip_suffix(".weight").unwrap_or(&name);
@@ -3498,7 +3498,7 @@ pub mod test_fixture {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn install_dense_bank(
+    pub fn install_dense_bank(
         root: &Path,
         class: SlotClass,
         codes: &[&str],
@@ -3653,7 +3653,6 @@ pub mod test_fixture {
             let marker = dense_marker(core_code)?;
             let core_bits = cuteafd_loader_io::formats::exl3_storage::core_width(marker);
             let core_book = Exl3Codebook::FitqF32.native_name(marker);
-            if shape == "qwen4moe_mtp_fc" && core_code != "fq6" { continue; }
             let core_name = format!("trellis_{shape}_{core_book}");
             let in_name = format!("trellis_input_k{k}_bf16_fitq2");
             let out_name = format!("trellis_output_n{n}_{out_dt}");
@@ -3707,6 +3706,22 @@ pub mod test_fixture {
                     "pointers": ptrs(&["input", "svh", "output"]),
                     "scalars": [json!({"type": "int32"}), json!({"type": "int32"})],
                     "scratch_bytes_at_capacity": {},
+                }));
+            }
+            // Exercise the extra fused scratch that only a plain8 feedback FC can
+            // add to a rank whose target otherwise has no fused projections.
+            if shape == "qwen4moe_mtp_fc" && core_bits == 8 {
+                let fused = format!("{core_name}_k8_fused");
+                policy["fused_program"] = json!(fused);
+                progs.push(json!({
+                    "name": format!("dense_trellis_k6_{fused}"), "capacity_rows": 129,
+                    "geometry": {"abi_version": 1, "fitq_abi": dense_abi, "fused_transform": true,
+                        "input_features": k, "output_features": n, "bits": 8, "codebook": core_book,
+                        "sharded_side": 1, "max_rows": 129, "split_k_blocks": 8, "splits": k.div_ceil(1024),
+                        "input_dtype": "bf16", "output_dtype": out_dt, "ctas_per_sm": 4, "exact_row_cap": 129},
+                    "pointers": ptrs(&["x", "payload", "suh", "svh", "scratch", "output"]),
+                    "scalars": [{"type": "int32"}, {"type": "int32"}],
+                    "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fused_scratch_bytes(129, k, n)?},
                 }));
             }
             if dense_ship_a8 && !is_head {

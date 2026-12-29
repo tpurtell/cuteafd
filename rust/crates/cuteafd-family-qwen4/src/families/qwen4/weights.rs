@@ -360,20 +360,23 @@ pub enum MtpFeedback<'a> {
 }
 
 impl MtpFeedback<'_> {
-    /// Residency validates that both projections have the same representation.
+    /// Both projections use the same representation, but their FITQ codes can differ.
     pub fn format(&self) -> &'static str {
         match self {
             Self::Fused(_) => "bf16",
             Self::Split([SplitWeights::Fp8 { .. }, _]) => "block-fp8",
+            Self::Split([SplitWeights::Trellis(a), SplitWeights::Trellis(b)])
+                if a.codebook.is_fitq() && a.codebook == b.codebook && a.bits != b.bits => "fitq2-dense",
             Self::Split([SplitWeights::Trellis(w), _]) => trellis_format(w),
         }
     }
 }
 
 fn trellis_format(w: &CoreWeights<'_>) -> &'static str {
-    use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+    use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::code_kind};
     match (w.codebook, w.bits) {
-        (Exl3Codebook::FitqF32, FITQ_Q4K6) => "fq6",
+        (Exl3Codebook::FitqF32, 8) => "plain8",
+        (Exl3Codebook::FitqF32, marker) => code_kind(marker).unwrap_or("unsupported"),
         (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 6) => "k6",
         (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 8) => "k8",
         _ => "unsupported",
@@ -415,11 +418,17 @@ impl<'a> MtpWeights<'a> {
         self.layer.check_compact_residency()?;
         let fp8 = self.layer.fp8_split();
         let trellis = self.layer.trellis_projections().next().map(|(_, w)| w);
+        let mut mixed = false;
         for (name, weight) in self.split_projections() {
             match weight {
                 SplitWeights::Fp8 { .. } if fp8 => (),
-                SplitWeights::Trellis(w) if trellis.is_some_and(|first|
-                    first.codebook == w.codebook && first.bits == w.bits && trellis_format(w) != "unsupported") => (),
+                SplitWeights::Trellis(w) => {
+                    let first = trellis.context("trellis MTP feedback requires a trellis layer")?;
+                    ensure!(first.codebook == w.codebook && trellis_format(w) != "unsupported"
+                        && (first.bits == w.bits || w.codebook.is_fitq()),
+                        "{name}: inconsistent MTP projection representation");
+                    mixed |= first.bits != w.bits;
+                }
                 _ => anyhow::bail!("{name}: inconsistent MTP projection representation"),
             }
         }
@@ -438,7 +447,7 @@ impl<'a> MtpWeights<'a> {
                 }
             }
         }
-        Ok(trellis.map_or("block-fp8", trellis_format))
+        Ok(if mixed { "fitq2-dense" } else { trellis.map_or("block-fp8", trellis_format) })
     }
 }
 

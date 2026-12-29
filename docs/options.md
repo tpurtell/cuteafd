@@ -2446,7 +2446,9 @@ all codes below for it, and its inventory check refuses an image without one of 
 `fq5p5`. `fq0p5` through `fq1p75` are CPU-tested and offline-AOT-verified in CuteAFD so far (not yet GPU-qualified in
 the engine; SparkInfer verified their SM120/SM121 kernels independently). `fq0p5` through `fq3p5` remain unsupported by
 the host BF16 head decoder.
-Qwen4 MoE supports all fourteen optional codes on the target model. Its bundled FITQ drafter still requires an `fq6` core.
+Qwen4 MoE reads each target and bundled MTP projection's own FITQ code. The two MTP feedback matrices
+can also stay in BF16 together. Bundled FITQ MTP is limited to planning and private qualification.
+Public FITQ launches use `dflash2` or `off`.
 NemoChonk reads the code of each core matrix independently, including the MTP drafter.
 Each requested code must be supported by at least one selected family. On GLM 5.3 Flash
 the codes cover the core, the vocabulary head and the bundled MTP drafter. Only developer builds can

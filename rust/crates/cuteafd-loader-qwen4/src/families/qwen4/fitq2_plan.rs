@@ -133,7 +133,7 @@ pub fn bind_mtp_programs(
     rank_sms: &[usize],
 ) -> Result<(MtpNative, super::RtxWorkspace)> {
     let source = match format {
-        MtpNativeFormat::Fq6 => "fq6",
+        MtpNativeFormat::Fitq => "FITQ",
         MtpNativeFormat::Bf16 | MtpNativeFormat::BlockFp8 => "BF16",
     };
     let plan = MtpNative::plan(view, format, bank.tile_order, device).context(MtpBinding::Checkpoint(source))?;
@@ -2153,7 +2153,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         external_bank,
         swap.boundary.is_enabled(),
         |topology, bank, sms| {
-            native.then(|| bind_mtp_programs(ctx.view, MtpNativeFormat::Fq6, 0, &manifest_path, topology, bank, sms)).transpose()
+            native.then(|| bind_mtp_programs(ctx.view, MtpNativeFormat::Fitq, 0, &manifest_path, topology, bank, sms)).transpose()
         },
     ) {
         Ok(resolved) => resolved,
@@ -2166,7 +2166,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         Err(err) => {
             if let Some(binding) = err.downcast_ref::<MtpBinding>() {
                 let how = match binding {
-                    MtpBinding::Checkpoint(_) => "Use a bundled fq6 MTP checkpoint with quantized experts.".into(),
+                    MtpBinding::Checkpoint(_) => "Use a bundled FITQ MTP checkpoint with quantized experts.".into(),
                     MtpBinding::Core => "Install PROGRAMS.json with the matching MTP core exports.".into(),
                     MtpBinding::Routed(package) => format!(
                         "Install the draft package exl3/{package}/rtx-tp1 beside --workspace-manifest."
@@ -4646,7 +4646,7 @@ mod tests {
         let inventory = report.fitq2.context("missing FITQ inventory")?;
         let order = inventory.expert_tile_order.context("missing tile order")?;
         let view = input.checkpoint().view.as_ref().context("missing FITQ view")?;
-        let draft = MtpNative::plan(view, MtpNativeFormat::Fq6, order, 0)?;
+        let draft = MtpNative::plan(view, MtpNativeFormat::Fitq, order, 0)?;
         let core = bytes("MTP core arena");
         let routed = bytes("MTP routed arena");
         assert_eq!(core, draft.arena().bytes() as u64);
@@ -4691,14 +4691,14 @@ mod tests {
         let kit = tempfile::tempdir()?;
         let manifest = install_fitq2_slot_program_bank(kit.path(), SlotClass::M, order)?;
         let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
-        for core in [MtpFixtureCore::Fq6WithBf16Feedback, MtpFixtureCore::Fq6] {
+        for core in [MtpFixtureCore::FitqWithBf16Feedback, MtpFixtureCore::Fitq] {
             for codes in [QWEN4_FITQ2_3BPW_PAIR.as_slice(), slots.as_slice()] {
                 let snap = tempfile::tempdir()?;
                 write_qwen4_fitq2_snapshot_with_mtp(snap.path(), &spec, Some((core, codes)))?;
                 let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
                 for ranks in [1, 2] {
                     let mut draft = check_mtp_memory(&input, &mtp_layout(&manifest, ranks))?;
-                    assert_eq!(draft.split_feedback(), core == MtpFixtureCore::Fq6);
+                    assert_eq!(draft.split_feedback(), core == MtpFixtureCore::Fitq);
                     assert_eq!(draft.programs.class, SlotClass::M);
                     assert_eq!(draft.routed.tiers.len(), codes.len());
                     draft.routed.arena_bytes += 1;
@@ -4718,6 +4718,74 @@ mod tests {
     }
 
     #[test]
+    fn fitq2_mtp_mixed_codes_bind_and_price_only_on_the_entry_rank() -> Result<()> {
+        use crate::families::qwen4::{
+            core_admission::CoreWeight,
+            fitq2::test_fixture::{add_int8_decode_programs, install_dense_bank, write_snapshot_with_codes},
+        };
+        use cuteafd_ffi::dense_trellis::fused_scratch_bytes;
+        use std::fs;
+
+        let snap = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
+        // A different code and signs split the draft Q from K/V/index. Gate and up can still stack.
+        spec.own_sign = Some("mtp.layers.0.self_attn.q_proj");
+        write_snapshot_with_codes(snap.path(), &spec, Some((MtpFixtureCore::Fitq, &spec.routed_codes)), |stem| match stem {
+            "mtp.fc_hidden" => "plain8",
+            "mtp.fc_embedding" | "mtp.layers.0.self_attn.q_proj" => "fq0p75",
+            "mtp.layers.0.mlp.shared_expert.gate_proj" | "mtp.layers.0.mlp.shared_expert.up_proj" => "fq4",
+            _ => "fq6",
+        })?;
+        let input = PlanInput::open_with_families(snap.path(), crate::FAMILIES)?;
+        let view = input.checkpoint().view.as_ref().context("missing FITQ view")?;
+        let catalog = Qwen4Fitq2Catalog::open(view)?;
+        assert!(catalog.is_uniform_fq6_core());
+        let kit = tempfile::tempdir()?;
+        let narrow = install_fitq2_program_bank(kit.path(), SlotClass::M, true, false, 1, true)?;
+        let report = mtp_report(&input, &mtp_layout(&narrow, 2))?;
+        let hint = mtp_refusal(&report, "MTP core program bank");
+        assert!(hint.what.contains(r#"CUTEAFD_FITQ_DENSE_CODES="fq0p75;fq4""#), "{hint:?}");
+
+        let manifest = install_dense_bank(kit.path(), SlotClass::M, &["fq6", "plain8", "fq0p75", "fq4"],
+            true, false, 1, true, ExpertTileOrder::InputMajor)?;
+        add_int8_decode_programs(&manifest, SlotClass::M)?;
+        let draft = check_mtp_memory(&input, &mtp_layout(&manifest, 2))?;
+        let topo = Qwen4Fitq2Topology::new(2, 0, 40, 40, 4096, 1, 64, MountMode::DirectMount)?
+            .with_decode(&catalog, fitq_decode::Decode::INT8)?;
+        let sms = [188, 188];
+        let target = verify_program_bank(&catalog, &topo, &manifest, Request::Int8, SparkReplyFormat::Bf16, &sms)?;
+        let mut combined = target.clone();
+        let added = draft.admit_programs(&mut combined, &topo, &sms, &manifest)?;
+        assert_eq!(combined.dense_core_programs, target.dense_core_programs);
+        assert_eq!(combined.core_charges.ranks[1], target.core_charges.ranks[1]);
+        let entry = &combined.core_charges.ranks[0];
+        for p in draft.dense() {
+            assert!(entry.body.contains(&CoreWeight::Trellis(p.core_weight_layout())), "{}", p.stem);
+        }
+        assert!(entry.a8_stacks.iter().any(|key| key.codebook() == "fitq_t4" && key.widths() == [512, 512]));
+        assert!(!entry.a8_stacks.iter().any(|key| key.codebook() == "fitq_fq0p75"));
+        for (slot, rows) in entry.projections.iter().zip([64, 129]) {
+            let scratch = slot.chain().unwrap();
+            assert_eq!(scratch.extents["fused"], fused_scratch_bytes(rows, 2048, 2048)?);
+            assert!(scratch.extents["a8"] > 0);
+        }
+
+        // Removing any one draft export leaves a usable target and must not publish partial charges.
+        let kit: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        for suffix in ["mtp_fc_fitq_plain8", "mtp_fc_fitq_plain8_k8_fused", "mtp_fc_fitq_fq0p75_a8",
+            "mtp_fc_fitq_plain8_a8_decode", "gdn_qkv_fitq_fq0p75_a8_decode", "shared_gate_up_fitq_t4_a8_decode"] {
+            let name = added.iter().find(|p| p.ends_with(suffix)).with_context(|| format!("missing {suffix}"))?;
+            let mut partial = kit.clone();
+            partial["programs"].as_array_mut().unwrap().retain(|p| p["name"] != name.as_str());
+            fs::write(&manifest, serde_json::to_vec(&partial)?)?;
+            let mut untouched = target.clone();
+            assert!(draft.admit_programs(&mut untouched, &topo, &sms, &manifest).is_err(), "{name}");
+            assert_eq!(untouched, target);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitq2_mtp_refuses_complete_legacy_bf16_core() -> Result<()> {
         let snap = tempfile::tempdir()?;
         let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
@@ -4730,8 +4798,8 @@ mod tests {
         assert!(legacy.accounting().is_err());
         let layout = mtp_layout(&manifest, 1);
         let report = mtp_report(&input, &layout)?;
-        let hint = mtp_refusal(&report, "missing fq6 MTP projection");
-        assert!(hint.how.contains("fq6 MTP checkpoint") && !hint.how.contains("exl3/"));
+        let hint = mtp_refusal(&report, "missing FITQ MTP projection");
+        assert!(hint.how.contains("FITQ MTP checkpoint") && !hint.how.contains("exl3/"));
         Ok(())
     }
 
@@ -4743,7 +4811,7 @@ mod tests {
         let snap = tempfile::tempdir()?;
         // The target's codes are of class M, the draft's of class X.
         let spec = Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR);
-        let draft = (MtpFixtureCore::Fq6WithBf16Feedback, QWEN4_FITQ2_4BPW_PAIR.as_slice());
+        let draft = (MtpFixtureCore::FitqWithBf16Feedback, QWEN4_FITQ2_4BPW_PAIR.as_slice());
         write_qwen4_fitq2_snapshot_with_mtp(snap.path(), &spec, Some(draft))?;
         let kit = tempfile::tempdir()?;
         install_fitq2_program_bank(kit.path(), SlotClass::X, true, false, 1, true)?;
@@ -5042,7 +5110,7 @@ mod tests {
                 assert!(
                     !bad_mtp_report.fits && !bad_mtp_report.executable()
                         && bad_mtp_report.memory_layout.is_none()
-                        && bad_mtp_report.hints.iter().any(|h| h.what.contains("complete fq6 core")),
+                        && bad_mtp_report.hints.iter().any(|h| h.what.contains("complete FITQ core")),
                     "{label} {rtx}rtx incomplete MTP must fail closed: {:?}", bad_mtp_report.hints
                 );
             }
