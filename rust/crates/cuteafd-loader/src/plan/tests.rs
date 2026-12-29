@@ -7282,6 +7282,25 @@ fn an_unset_mark_budget_takes_its_share_of_the_pool_and_nothing_else() {
             assert!(cost(&with_slots(&options, raised.slots + 1)) > 0.1, "{rtx:?}: {raised:?}");
         }
     }
+    // A tower that would give way ends the search, also if only the sound tower moves, loses a copy or goes off.
+    use cuteafd_loader_plan::plan::encoder::{EncoderKind, EncoderPlacement};
+    let tower = |kind, replicas: &[usize]| Some(EncoderPlacement { kind, weights: 1 << 30, scratch: 0,
+        replicas: replicas.to_vec(), reason: String::new(), shortfall: 0 });
+    let one_card = options(&[96 << 30], &|_| {});
+    let budget = one_card.layout.as_ref().unwrap().mimo_prefix_mark_bytes;
+    let planned = |vision: [Option<EncoderPlacement>; 2], audio: [Option<EncoderPlacement>; 2]| plan_automatic(&one_card, &config, |options| {
+        let raised = usize::from(options.layout.as_ref().unwrap().mimo_prefix_mark_bytes > budget);
+        let mut report = plan(dir.path(), options)?;
+        (report.encoder, report.audio_encoder) = (vision[raised].clone(), audio[raised].clone());
+        Ok(report)
+    }).unwrap();
+    let on = || tower(EncoderKind::Spark { rank: 0 }, &[1]);
+    assert!(planned([on(), on()], [on(), on()]).1.is_some(), "towers that stay are no obstacle");
+    for other in [tower(EncoderKind::Off, &[]), tower(EncoderKind::Rtx { gpu: 0 }, &[1]), tower(EncoderKind::Spark { rank: 0 }, &[]), None] {
+        let (report, raised) = planned([on(), on()], [on(), other.clone()]);
+        assert_eq!((raised, report.audio_encoder.map(|tower| tower.kind)), (None, on().map(|tower| tower.kind)), "sound: {other:?}");
+        assert_eq!(planned([on(), other.clone()], [on(), on()]).1, None, "pictures: {other:?}");
+    }
     // A set count, a host tier, marks in the pool and no retention keep their plan and never ask for a second.
     for (name, edit) in [("slots", (&|l: &mut layout::LayoutOptions| l.prefix_slots = Some(7)) as &dyn Fn(&mut layout::LayoutOptions)),
         ("host", &|l| l.host_cache_bytes = None), ("pool marks", &|l| l.glmf_pool_marks = true),

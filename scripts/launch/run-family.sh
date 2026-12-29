@@ -1988,6 +1988,9 @@ case "$RTX_GPUS" in auto|1|2) ;; *) release_die "RTX_GPUS must be auto, 1, or 2"
 [[ "$RTX_EXPERT_LAYERS" != all ]] || RTX_EXPERT_LAYERS=40
 ((!RELEASE_CONCURRENCY_EXPLICIT)) || [[ "$CONCURRENCY" =~ ^([1-9]|[1-5][0-9]|6[0-4])$ ]] || release_die "CONCURRENCY must be in 1..64"
 [[ "$PREFIX_CACHE_ENTRIES" == auto || "$PREFIX_CACHE_ENTRIES" =~ ^[0-9]+$ ]] || release_die "PREFIX_CACHE_ENTRIES must be auto or non-negative"
+# The plan never raises V4.1's mark budget: its marks are small. A set one reaches the plan and the server.
+local -a v41_mark_args
+release_mark_args v41_mark_args "$(get PREFIX_CACHE_MARK_MIB)"
 [[ "$MAX_CONTEXT_TOKENS" == auto ]] || { [[ "$MAX_CONTEXT_TOKENS" =~ ^[1-9][0-9]{0,6}$ ]] && ((MAX_CONTEXT_TOKENS <= 1048576)); } || release_die "MAX_CONTEXT_TOKENS must be auto or in 1..1048576"
 [[ "$MAX_OUTPUT_TOKENS" =~ ^-?[0-9]+$ ]] || release_die "MAX_OUTPUT_TOKENS must be an integer (<= 0: bounded only by the context)"
 [[ "$PREFILL_BATCH_TOKENS" =~ ^[0-9]+$ ]] && ((PREFILL_BATCH_TOKENS >= 80 && PREFILL_BATCH_TOKENS <= 4096)) || release_die "PREFILL_BATCH_TOKENS must be in 80..4096"
@@ -2257,7 +2260,7 @@ count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profi
   --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
   --pool-tokens "$count_pool" --prefill-rows "$count_prefill" --max-context-tokens "$MAX_CONTEXT_TOKENS" \
-  --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --host-cache-bytes "$HOST_CACHE_BYTES")"
+  --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --host-cache-bytes "$HOST_CACHE_BYTES")"
 release_validate_deployment "$count_plan" deepseek_v41 ||
   { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
 resolve_exl3_decode "$count_plan"
@@ -2516,7 +2519,7 @@ if [[ -n "$sidecar_spark_asr_rank" || -n "$sidecar_spark_tts_rank" ]]; then
       release_die "$v41_sc_host lacks Spark sidecar native runtime symbols (${v41_sc_caps[*]}) before startup"
   done
 fi
-fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-lanes=${resolved_decode_lanes}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
+fingerprint="$(printf '%s\n' "$engine_commit" "$RELEASE_MODEL_ID" "$RELEASE_MODEL_REVISION" "$ADDR" "$RELEASE_RTX_GPUS" "$gpu_uuid_csv" "$gpu_pci_csv" "$CONCURRENCY" "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" "$HTTP_QUEUE_WAIT_MS" "$HOST_CACHE_BYTES" "host-cache-placement=${v41_host_cache_placement}" "engram-placement=${v41_engram_placement}" "engram-warm=${v41_engram_warm}" ${engram_args[@]+"engram=$engram_model@$engram_revision"} ${sidecar_api_args[@]+"sidecar=${sidecar_api_args[*]}"} "$RTX_EXPERT_LAYERS" "${KV_POOL_SIZE}${POOL_TOKENS:+:planner=$POOL_TOKENS}" "$EMBEDDING" "$VISION" "$AUDIO" "memory=${memory_policy_args[*]}" "$PREFIX_CACHE_ENTRIES" ${v41_mark_args[@]+"marks=${v41_mark_args[*]}"} "$MAX_CONTEXT_TOKENS" "$MAX_OUTPUT_TOKENS" "$PREFILL_BATCH_TOKENS" "prefill-waves=${V41_PREFILL_WAVES:-}" "prefill-reserve=${V41_PREFILL_RESERVE_ROWS:-}" "decode-lanes=${resolved_decode_lanes}" "decode-rows=${resolved_decode_rows}" "decode-graphs=${v41_decode_graphs}" "$SPECULATOR" "draft-policy=$(get DRAFT_POLICY history)" "${draft_length:-auto}" "$TP2_ATTENTION" "$TP2_QUERY_PROJECTION" "$TP2_OUTPUT_PROJECTION" "$TP2_DSPARK_EXPERTS" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_DEVICE_MAP:-}" "${CUTEAFD_PROTOCOL_V2_VERBS_HOST_EXECUTION_LANES:-}" "${v41_worker_budget:-}" "$SPARK_COUNT" "$(release_hosts_csv)" "$peers" "spark-tp=${spark_tp}" "v41-spark-tp-roles=${spark_tp_roles_required}" | sha256sum | awk '{print $1}')"
 
 if ((dry_run)); then
   echo "Dry-run checks passed for native V4.1; no services changed."
@@ -2702,7 +2705,7 @@ fi
 
 start_coordinator() {
 echo "== starting native RTX coordinator =="
-local -a args=(--vision "$serve_vision" --audio "$AUDIO" serve-native "${attention_precision_args[@]}" "${vision_args[@]}" --snapshot "$v41_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so --rtx-gpus "$RELEASE_RTX_GPUS" --embedding-placement "$EMBEDDING" --listen "$ADDR" --prefill-batch-tokens "$PREFILL_BATCH_TOKENS" --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --max-context-tokens "$MAX_CONTEXT_TOKENS" --max-output-tokens "$MAX_OUTPUT_TOKENS" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
+local -a args=(--vision "$serve_vision" --audio "$AUDIO" serve-native "${attention_precision_args[@]}" "${vision_args[@]}" --snapshot "$v41_snapshot" --native-lib /opt/cuteafd/lib/libcuteafd_native.so --rtx-gpus "$RELEASE_RTX_GPUS" --embedding-placement "$EMBEDDING" --listen "$ADDR" --prefill-batch-tokens "$PREFILL_BATCH_TOKENS" --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" "${v41_mark_args[@]}" --max-context-tokens "$MAX_CONTEXT_TOKENS" --max-output-tokens "$MAX_OUTPUT_TOKENS" --mapped-scale-preload-gib "$(get MAPPED_SCALE_PRELOAD_GIB 0)")
 [[ -z "$peers" ]] || args+=(--peers "$peers")
 case "$(get EXPERT_USAGE on)" in
   on) args+=(--expert-usage) ;;
@@ -4199,6 +4202,9 @@ case $family in
     host_cache_default=auto
     [[ "$family" != nemochonk ]] || host_cache_default=0
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
+    # A set mark budget is served and planned as it is; without one the plan below decides.
+    release_mark_args mark_args "$(get PREFIX_CACHE_MARK_MIB)"
+    family_args+=("${mark_args[@]}")
     [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement")
     release_kv_tier_normalize "$(get KV_TIER off)" family_kv_tier
     if [[ "$family_kv_tier" == spark || "$family_kv_tier" == spark-ddr5 ]]; then
@@ -4214,11 +4220,6 @@ case "$(get PREFIX_DRAFT auto)" in
   *) release_die "PREFIX_DRAFT must be auto, on or off" ;;
 esac
 family_args+=("${prefix_draft_args[@]}")
-# The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
-case $family in
-  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling33|nemochonk|qwen4_moe|glm54)
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)") ;;
-esac
 if [[ $family == mimo_v2 || $family == glm5 ]]; then
   [[ -z "$(get HTTP_QUEUE_DEPTH)" ]] || family_args+=(--http-queue-depth "$(get HTTP_QUEUE_DEPTH)")
   [[ -z "$(get HTTP_QUEUE_WAIT_MS)" ]] || family_args+=(--http-queue-wait-ms "$(get HTTP_QUEUE_WAIT_MS)")
@@ -4275,7 +4276,6 @@ if [[ $family == mimo_v2 ]]; then
   # prefill unchanged); a number pins the pool.
   mimo_pool="$(get POOL_TOKENS auto)"; [[ "$mimo_pool" != auto ]] || mimo_pool=0
   family_args+=(--pool-tokens "$mimo_pool")
-  [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   # PREFIX_PARTIAL=on: V4.1-style partial reuse (approximate; off = exact restores only).
   family_args+=(--prefix-partial "$(get PREFIX_PARTIAL off)")
   # GQA_KV_CACHE: i8 (the engine default: 8-bit full-attention records with FP32 scales per 32
@@ -4303,7 +4303,6 @@ if [[ "$family" == qwen3_5 ]]; then
     release_kv_cache dense_qwen_draft_kv DRAFT_KV_CACHE
   fi
   family_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --draft-kv-cache "$dense_qwen_draft_kv")
-  [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
 fi
 [[ "$family" != glm54 ]] || family_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
 prefix_points="$(family_prefix_points "$family")"
@@ -4928,9 +4927,6 @@ if [[ $family == glm5_flash ]]; then
     arena|pool) family_args+=(--prefix-marks "$prefix_marks") ;;
     *) echo "GLM5_FLASH_PREFIX_MARKS must be arena or pool" >&2; exit 2 ;;
   esac
-  # PREFIX_CACHE_MARK_MIB: the device budget of the prefix mark arena, MiB (unset: serve-glmf's
-  # 2048), as for MiMo; the host-off legacy arena retains its per-sequence floor.
-  [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   # Replay ownership is resolved alongside expert admission in Rust.
 fi
 # INSTANCE names a launch that runs beside others on disjoint hardware
@@ -5027,7 +5023,6 @@ audio_encoder_hash=""
   if [[ "$family" == qwen3_5 ]]; then
     plan_draft_args+=(--gqa-kv-cache "$dense_qwen_kv_cache" --draft-kv-cache "$dense_qwen_draft_kv" --prefill-rows 4096
       --prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   fi
   if [[ "$family" == mimo_v2 ]]; then
     plan_draft_args+=(--gqa-kv-cache "$mimo_kv" --swa-kv-cache "$mimo_swa_kv")
@@ -5035,7 +5030,6 @@ audio_encoder_hash=""
     plan_draft_args+=(--expert-input "${expert_input:-fp8}")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "${local_layers:-}" ]] || plan_draft_args+=(--rtx-expert-layers "$local_layers")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get DRAFT_CONTEXT_SLOTS)" ]] || plan_draft_args+=(--draft-context-slots "$(get DRAFT_CONTEXT_SLOTS)")
     [[ -z "$(get DRAFT_SEQUENCES)" ]] || plan_draft_args+=(--draft-sequences "$(get DRAFT_SEQUENCES)")
   fi
@@ -5043,7 +5037,6 @@ audio_encoder_hash=""
   if [[ "$family" == glm5_flash ]]; then
     plan_draft_args+=(--embedding-placement "$embedding")
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     # The plan resolves VISION=auto as serve-glmf would serve it: with the template source serving
     # gets, vision stays on; without one, a checkpoint template that cannot mark images plans text.
     [[ -z "$chat_template_from" || "$vision" == off ]] || plan_draft_args+=(--chat-template-from "$chat_template_from")
@@ -5085,14 +5078,12 @@ audio_encoder_hash=""
   if [[ "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == hy4_flash || "$family" == hy4 ]]; then
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
     [[ "$family" != minimax_m3 ]] || plan_draft_args+=(--gqa-kv-cache "$minimax_kv" --draft-kv-cache "$minimax_draft_kv")
-    [[ "$family" == hy4 || -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
   if [[ "$family" == ernie55_flash ]]; then
     plan_draft_args+=(--mla-kv-cache "$ernie_kv" --draft-kv-cache "$ernie_draft_kv"
       --prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
@@ -5101,7 +5092,6 @@ audio_encoder_hash=""
     plan_draft_args+=(--gqa-kv-cache "$dense_gqa_kv" --swa-kv-cache "$dense_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
     [[ "$family:$speculator" != muse_glimmer:dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
@@ -5114,7 +5104,6 @@ audio_encoder_hash=""
       plan_draft_args+=(--native-mtp-layers "$(get SPECULATOR_DEPTH)")
     fi
     plan_draft_args+=(--gqa-kv-cache "$nemochonk_kv" --draft-kv-cache "$nemochonk_draft_kv" --prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
   fi
@@ -5127,7 +5116,6 @@ audio_encoder_hash=""
     done
     [[ "$speculator" != dspark ]] || plan_draft_args+=(--draft-kv-cache "$ergo_draft_kv")
     [[ -z "${cfg_file[EMBEDDING]:-}" ]] || plan_draft_args+=(--embedding-placement "$embedding")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || plan_draft_args+=(--prefill-span-rows "$(get PREFILL_SPAN_ROWS)")
@@ -5151,7 +5139,6 @@ audio_encoder_hash=""
   [[ "$family:$speculator" != ling33:dspark ]] || plan_draft_args+=(--draft-kv-cache "$ling_draft_kv")
   if [[ "$family" == glm54 || "$family" == ling33 ]]; then
     plan_draft_args+=(--prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
   fi
   if [[ "$family" == glm5 || "$family" == glm54 || "$family" == ling33 ]]; then
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
@@ -5178,7 +5165,6 @@ audio_encoder_hash=""
   fi
   if [[ "$family" == qwen4_moe ]]; then
     plan_draft_args+=(--gqa-kv-cache "$kv_cache" --prefix-cache-entries "$effective_prefix_entries")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
     [[ "$(get RTX_EXPERT_LAYERS auto)" == auto ]] || plan_draft_args+=(--rtx-expert-layers "$(get RTX_EXPERT_LAYERS auto)")
@@ -5212,7 +5198,7 @@ audio_encoder_hash=""
   plan_draft_args+=(--decode-graphs "$decode_graphs" --max-context-tokens "$(get MAX_CONTEXT_TOKENS auto)")
   [[ -z "$decode_graph_buckets" ]] || plan_draft_args+=(--decode-graph-buckets "$decode_graph_buckets")
   for pair in 'CONCURRENCY:--concurrency' 'PREFIX_CACHE_ENTRIES:--prefix-cache-entries' \
-    'PREFILL_BATCH_TOKENS:--prefill-rows' \
+    'PREFIX_CACHE_MARK_MIB:--prefix-cache-mark-mib' 'PREFILL_BATCH_TOKENS:--prefill-rows' \
     'RTX_EXPERT_LAYERS:--rtx-expert-layers'; do
     key_name="${pair%%:*}"; flag="${pair#*:}"
     [[ "$key_name" != PREFILL_BATCH_TOKENS || ( "$family" != mimo_v2 && "$family" != glm5 ) ]] || continue

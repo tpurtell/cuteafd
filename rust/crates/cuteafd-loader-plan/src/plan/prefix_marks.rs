@@ -44,15 +44,17 @@ fn same_launch(a: &PlanReport, b: &PlanReport) -> bool {
         report.solver_placement.as_ref()
             .map(|placement| (placement.onboard_layers, placement.layers.iter().map(|layer| layer.experts).collect()))
     }
-    fn encoder(report: &PlanReport) -> Option<(&super::encoder::EncoderKind, &[usize])> {
-        report.encoder.as_ref().map(|encoder| (&encoder.kind, encoder.replicas.as_slice()))
+    // The picture and the sound tower are placed apart, and either may be the one that gives way.
+    fn encoders(report: &PlanReport) -> [Option<(&super::encoder::EncoderKind, &[usize])>; 2] {
+        [&report.encoder, &report.audio_encoder].map(|encoder| encoder.as_ref()
+            .map(|encoder| (&encoder.kind, encoder.replicas.as_slice())))
     }
     (a.fits, a.placement_supported, a.placement, a.spark_ranks, a.attention_placement, a.onboard_layers)
         == (b.fits, b.placement_supported, b.placement, b.spark_ranks, b.attention_placement, b.onboard_layers)
         && (a.prefill_unit_rows, a.prefill_waves, a.prefill_transports, a.prefill_reserve_rows, a.decode_lanes)
             == (b.prefill_unit_rows, b.prefill_waves, b.prefill_transports, b.prefill_reserve_rows, b.decode_lanes)
         && (a.speculator, a.tp2_dflash, a.replay_records) == (b.speculator, b.tp2_dflash, b.replay_records)
-        && homes(a) == homes(b) && encoder(a) == encoder(b)
+        && homes(a) == homes(b) && encoders(a) == encoders(b)
 }
 
 /// Plans a launch whose `PREFIX_CACHE_MARK_MIB` is not set. The plan stays the one of the default budget unless more

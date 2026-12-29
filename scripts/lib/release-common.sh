@@ -4309,6 +4309,15 @@ release_stage_wip_layout() {
 }
 
 
+# The mark budget flag for a set PREFIX_CACHE_MARK_MIB, the same for the plan and the server.
+release_mark_args() {
+  local -n release_marks_out="$1"
+  release_marks_out=()
+  [[ -n "$2" ]] || return 0
+  [[ "$2" =~ ^[0-9]{1,9}$ ]] || release_die "PREFIX_CACHE_MARK_MIB must be a number of MiB (unset: the plan decides)"
+  release_marks_out=(--prefix-cache-mark-mib "$2")
+}
+
 # The shared KV reservation flags for whichever keys the configuration sets (issue #951).
 release_kv_reserve_args() {
   local -n release_kv_out="$1"
