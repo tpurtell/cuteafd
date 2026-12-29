@@ -215,20 +215,29 @@ def test_glm54_attention_graph_replays_changed_ring_tables(native, suffix):
                          out[rows].data_ptr(), scratch.data_ptr(), count, block, heads, kvh, ring,
                          max_keys, 0, 0, dim ** -.5, stream()) == 0
 
-    # The 64-query route uses 256 keys per partition. Exercise the first and
-    # last live lengths of each bucket, including the final partial bucket.
-    for first in range(0, ring + block, 256):
-        bound = min(first + 256, ring + block)
+    # Keep the original partition-aligned coverage. Also replay the coarser
+    # serving graph across both sides of every 256-key edge inside its bound.
+    original = [*range(256, ring + block, 256), ring + block]
+    serving = [256, 768, 1536, 2056]
+    assert serving[-1] == ring + block
+    cases = dict.fromkeys((first, bound) for ladder in (original, serving)
+                          for first, bound in zip([0] + ladder, ladder))
+    for first, bound in cases:
         low, high = max(0, first + 1 - block), bound - block
         tables.copy_(tables.new_tensor([[0, 1, 2], [0, 0, low], [3, ring, ring + 1]]))
         launch(replay, bound)
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             launch(replay, bound)
-        for slots, lengths, ends in (
-            ([2, 0, 1], [low, min(33, low), 0], [2 * ring + 7, ring + 3, 1]),
-            ([1, 2, 0], [1, high, high - 1], [ring, 3 * ring - 1, 2 * ring + 2]),
-        ):
+        changes = [([2, 0, 1], [low, min(33, low), 0], [2 * ring + 7, ring + 3, 1])]
+        for edge in range(first + 256, bound, 256):
+            last = edge - block
+            changes.extend([
+                ([0, 2, 1], [0, last, last - 1], [ring, 2 * ring + 3, ring + 1]),
+                ([2, 1, 0], [last + 1, 1, last], [3 * ring + 5, 1, 2 * ring + 1]),
+            ])
+        changes.append(([1, 2, 0], [1, high, high - 1], [ring, 3 * ring - 1, 2 * ring + 2]))
+        for slots, lengths, ends in changes:
             tables.copy_(tables.new_tensor([slots, lengths, ends]))
             launch(eager, max(lengths) + block)
             for i, length in enumerate(lengths):
