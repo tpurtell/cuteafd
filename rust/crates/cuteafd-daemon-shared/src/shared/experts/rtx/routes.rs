@@ -227,7 +227,7 @@ mod tests {
             }
         }
         let v4 = crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs");
-        assert!(v4.contains("stats[\"v4_runtime\"] = engine.runtime_stats()"));
+        assert!(v4.contains("stats[\"v4_runtime\"] = self.engine.runtime_stats()"));
         for source in [
             crate::shared::source_paths::read_family_source("deepseek_v4", "engine/tp2.rs"),
             crate::shared::source_paths::read_family_source("glm5_flash", "engine.rs"),

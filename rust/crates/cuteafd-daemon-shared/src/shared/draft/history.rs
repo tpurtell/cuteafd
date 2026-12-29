@@ -587,7 +587,6 @@ mod tests {
         for (family, source, call) in [
             ("shared scheduler", include_str!("../qwen/scheduler.rs").to_owned(), "round_us: cycle.elapsed().as_micros() as u64"),
             ("GLM 5.3", crate::shared::source_paths::read_family_source("glm5", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
-            ("DeepSeek V4", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs"), "round_us: round_started.elapsed().as_micros() as u64"),
             ("V4.1", crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs"), "draft.observe_round(&requests, Some(timing()));"),
         ] {
             assert!(source.contains(call), "{family}");
@@ -682,10 +681,8 @@ mod tests {
         assert!(qwen.contains("constraint: a.constraint.as_ref()"), "shared qwen decode_round must pass constraint");
 
         let dsv4_src = crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs");
-        let dsv4_step = decode_body(&dsv4_src, "\nfn speculative_step(");
-        assert!(dsv4_step.contains("constraint: a.constraint.as_ref()"), "deepseek_v4 speculative_step must pass constraint");
-        let dsv4_prod = dsv4_src.split("\n#[cfg(test)]").next().unwrap();
-        assert!(dsv4_prod.contains("Compiler::with_vocab(") && !dsv4_prod.contains("Compiler::new("), "deepseek_v4 must use Compiler::with_vocab");
+        assert!(dsv4_src.contains("scheduler::schedule("));
+        assert!(include_str!("../qwen/scheduler.rs").contains("Compiler::with_vocab("));
 
         let v41_src = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
         let v41_shape = v41_src.split_once("\npub(super) fn shape_inputs<").unwrap().1

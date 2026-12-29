@@ -56,7 +56,7 @@ mod tests {
             ("V4.1", crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/speculative.rs"), "self.draft_width, cuteafd_core::HeadScore::Logit"),
             ("MiniMax", crate::shared::source_paths::read_family_source("minimax_m3", "backend.rs"), "HeadScore { cuteafd_core::HeadScore::Probability }"),
             ("Qwen dense", crate::shared::source_paths::read_family_source("qwen3_5", "serve.rs"), "self.drafter.is_some() { cuteafd_core::HeadScore::Probability }"),
-            ("DeepSeek V4", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs"), "engine.draft_block(), cuteafd_core::HeadScore::None"),
+            ("DeepSeek V4", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs"), "fn draft_head_kind(&self) -> cuteafd_core::HeadScore { cuteafd_core::HeadScore::None }"),
             ("Inkling", crate::shared::source_paths::read_family_source("inkling2", "backend.rs"), "draft.is_some() { cuteafd_core::HeadScore::CandidateProbability }"),
             ("Qwen Next", crate::shared::source_paths::read_family_source("qwen4", "engine.rs"), "head: HeadScore::None"),
         ] {

@@ -206,8 +206,12 @@ mod retirement_tests {
     }
 
     #[test]
-    fn deepseek_v4_retires_first_token_before_idle_receive() {
-        check_retirement_sites("deepseek_v4", &crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs"));
+    fn deepseek_v4_delegates_retirement_to_shared_scheduler() {
+        let source = crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs");
+        let prod = source.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(prod.matches("scheduler::schedule(").count(), 1);
+        assert!(prod.contains("primary_process_gpu_turn(true)"));
+        assert!(!prod.contains("fn decode_round(") && !prod.contains("TokenSelector::new("));
     }
 
     #[test]
@@ -229,7 +233,6 @@ mod retirement_tests {
         // leaving zero bare unmasked `batch.push_next(` / `batch.push_sequence_isolated(` sites.
         for (name, source) in [
             ("shared/qwen/scheduler.rs", include_str!("qwen/scheduler.rs").to_owned()),
-            ("deepseek_v4/serve.rs", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs")),
             ("glm5/serve.rs", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
         ] {
             assert!(source.contains("eos_stop_suppressed("), "{name} missing eos_stop_suppressed");

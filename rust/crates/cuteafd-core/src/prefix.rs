@@ -1796,12 +1796,12 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
     FamilyKvTierDescriptor {
         family: "deepseek_v4",
         page_kind: KvTierPageKind::CompressedMlaHybrid,
-        uses_shared_scheduler: false,
+        uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
         supports_kv_tier_host_ddr5: false,
         supports_kv_tier_spark: false,
         requires_host_mark_budget: true,
-        summary_reason: "deepseek_v4 uses a custom serving loop outside shared::qwen::scheduler with positional window marks and replicated C128 pages (#1521)",
+        summary_reason: "deepseek_v4 KV tier restore requires window and compressor marks, parity-owned C4 and replicated C128 pages (#1521)",
     },
     FamilyKvTierDescriptor {
         family: "deepseek_v41",

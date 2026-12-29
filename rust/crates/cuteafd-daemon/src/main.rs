@@ -1481,7 +1481,6 @@ mod media_defaults_tests {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let custom_loops = [
             "cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/scheduler.rs",
-            "cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs",
             "cuteafd-family-glm5/src/families/glm5/serve.rs",
             "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
         ];
@@ -1505,7 +1504,7 @@ mod media_defaults_tests {
                 "{rel} must attach process_paired_turn even on 1-card P2P fallback"
             );
             // Review #4813 #1 + Review #4844: structural single-offer contract across all
-            // 6 scheduler loops (top-of-loop idle/prefill gating, prefill round, pre-decode).
+            // scheduler loops (top-of-loop idle/prefill gating, prefill round, pre-decode).
             // Anchor directly on `crate::shared::api::run_scheduler(||` (never blind
             // `split("\n#[cfg(test)]")`, which truncates files with helper tests above `serve`).
             let is_v41 = rel.contains("deepseek_v41");
@@ -1711,6 +1710,7 @@ mod media_defaults_tests {
             "cuteafd-sidecar-tts/src/serve.rs must acquire piece turns via acquire_sidecar_turn"
         );
         let shared_delegates = [
+            ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs", "scheduler::schedule("),
             ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
             ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
             ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
