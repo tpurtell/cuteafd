@@ -205,6 +205,15 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
         }
         let spec = job.constraint.context("missing grammar")?;
         let mut state = compiler.matcher(&spec)?;
+        assert_eq!(
+            state.grammar_kind(),
+            GrammarKind::JsonSchema,
+            "{name}: non-tool response_format with thinking must classify as JsonSchema"
+        );
+        assert!(
+            state.in_reasoning(),
+            "{name}: thinking-enabled constraint must start in reasoning phase"
+        );
         if matches!(
             name,
             "zai-org--GLM-5.3-Flash" | "inclusionAI--Ling-3.2-flash"
@@ -230,7 +239,9 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
         for id in tokenizer.encode_ids("x>")? {
             state.accept(id)?;
         }
+        assert!(state.in_reasoning(), "{name}: still in reasoning before close token");
         state.accept(ids[0])?;
+        assert!(!state.in_reasoning(), "{name}: close token must transition to answer phase");
         for id in tokenizer.encode_ids("4")? {
             state.accept(id)?;
         }

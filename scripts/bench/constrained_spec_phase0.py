@@ -1135,8 +1135,11 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                 for idx_e, eid in enumerate(eids):
                     nt_tuple: tuple[int, ...] | None = None
                     ct_tuple: tuple[int, ...] | None = None
-                    if has_nt and isinstance(neural_raw[idx_e], list) and all(_is_strict_int(t) for t in neural_raw[idx_e]):
-                        nt_tuple = tuple(int(t) for t in neural_raw[idx_e])
+                    if has_nt:
+                        if neural_raw[idx_e] is None:
+                            nt_tuple = ()
+                        elif isinstance(neural_raw[idx_e], list) and all(_is_strict_int(t) for t in neural_raw[idx_e]):
+                            nt_tuple = tuple(int(t) for t in neural_raw[idx_e])
                     if has_ct and isinstance(committed_raw[idx_e], list) and all(_is_strict_int(t) for t in committed_raw[idx_e]):
                         ct_tuple = tuple(int(t) for t in committed_raw[idx_e])
                     cycle_by_eid[eid].append(
@@ -1150,6 +1153,56 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
                         }
                     )
 
+        elif rec_type is None and isinstance(obj.get("committed_tokens"), list):
+            # Custom-loop families (`glm5`, `glm5_flash`, `mimo_v2`) emit a raw
+            # per-round token record without `cycle_ms` (round timings live on
+            # `draft_round`). Join its `neural_tokens`/`committed_tokens`/`rows`
+            # so direct trace replay and per-row OLS slope work uniformly.
+            ids_raw = obj.get("ids") if isinstance(obj.get("ids"), list) else obj.get("request_ids")
+            if isinstance(ids_raw, list):
+                eids = [int(i) for i in ids_raw if _is_strict_int(i) and i >= 0]
+                if eids and len(eids) == len(ids_raw):
+                    seqs_val = len(eids)
+                    rows_val: int | None = None
+                    if _is_strict_int(obj.get("rows")) and int(obj["rows"]) > 0:
+                        rows_val = int(obj["rows"])
+                    elif (
+                        isinstance(obj.get("lengths"), list)
+                        and len(obj["lengths"]) == len(eids)
+                        and all(_is_strict_int(v) and v >= 0 for v in obj["lengths"])
+                    ):
+                        rows_val = sum(1 + int(v) for v in obj["lengths"])
+                    if rows_val is not None:
+                        eids_key = tuple(eids)
+                        for timing_entry in reversed(raw_timings):
+                            if timing_entry["rows"] is None and timing_entry["engine_request_ids"] == eids_key:
+                                timing_entry["rows"] = rows_val
+                                break
+                    neural_raw = obj.get("neural_tokens")
+                    committed_raw = obj.get("committed_tokens")
+                    has_nt = isinstance(neural_raw, list) and len(neural_raw) == len(eids)
+                    has_ct = isinstance(committed_raw, list) and len(committed_raw) == len(eids)
+                    for idx_e, eid in enumerate(eids):
+                        nt_tuple = None
+                        ct_tuple = None
+                        if has_nt:
+                            if neural_raw[idx_e] is None:
+                                nt_tuple = ()
+                            elif isinstance(neural_raw[idx_e], list) and all(_is_strict_int(t) for t in neural_raw[idx_e]):
+                                nt_tuple = tuple(int(t) for t in neural_raw[idx_e])
+                        if has_ct and isinstance(committed_raw[idx_e], list) and all(_is_strict_int(t) for t in committed_raw[idx_e]):
+                            ct_tuple = tuple(int(t) for t in committed_raw[idx_e])
+                        cycle_by_eid[eid].append(
+                            {
+                                "neural_tokens": nt_tuple,
+                                "committed_tokens": ct_tuple,
+                                "round_cycle_ms": None,
+                                "round_verify_ms": None,
+                                "round_rows": rows_val,
+                                "round_seqs": seqs_val,
+                            }
+                        )
+
     member_count_by_eid: dict[int, int] = collections.Counter(m.engine_request_id for m in raw_members)
     cycle_cursor_by_eid: dict[int, int] = collections.defaultdict(int)
     draft_cursor_by_eid: dict[int, int] = collections.defaultdict(int)
@@ -1162,20 +1215,32 @@ def parse_trace_lines(lines: list[str] | Any) -> ParsedTrace:
             if mapped_hid is not None:
                 updates["http_request_id"] = mapped_hid
 
+        dr_list = draft_timing_by_eid.get(eid)
+        dr_timing: tuple[float, float | None, int | None] | None = None
+        if dr_list is not None and len(dr_list) == member_count_by_eid[eid]:
+            d_idx = draft_cursor_by_eid[eid]
+            draft_cursor_by_eid[eid] = d_idx + 1
+            dr_timing = dr_list[d_idx]
+
         cyc_list = cycle_by_eid.get(eid)
         if cyc_list is not None and len(cyc_list) == member_count_by_eid[eid]:
             c_idx = cycle_cursor_by_eid[eid]
             cycle_cursor_by_eid[eid] = c_idx + 1
-            updates.update(cyc_list[c_idx])
-        else:
-            dr_list = draft_timing_by_eid.get(eid)
-            if dr_list is not None and len(dr_list) == member_count_by_eid[eid]:
-                d_idx = draft_cursor_by_eid[eid]
-                draft_cursor_by_eid[eid] = d_idx + 1
-                r_ms, v_ms, s_i = dr_list[d_idx]
-                updates["round_cycle_ms"] = r_ms
-                updates["round_verify_ms"] = v_ms
-                updates["round_seqs"] = s_i
+            cyc_entry = dict(cyc_list[c_idx])
+            if dr_timing is not None:
+                r_ms, v_ms, s_i = dr_timing
+                if cyc_entry.get("round_cycle_ms") is None:
+                    cyc_entry["round_cycle_ms"] = r_ms
+                if cyc_entry.get("round_verify_ms") is None:
+                    cyc_entry["round_verify_ms"] = v_ms
+                if cyc_entry.get("round_seqs") is None:
+                    cyc_entry["round_seqs"] = s_i
+            updates.update(cyc_entry)
+        elif dr_timing is not None:
+            r_ms, v_ms, s_i = dr_timing
+            updates["round_cycle_ms"] = r_ms
+            updates["round_verify_ms"] = v_ms
+            updates["round_seqs"] = s_i
 
         members.append(dataclasses.replace(m, **updates) if updates else m)
 
