@@ -2130,9 +2130,9 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         ) {
             return refusal_plan(
                 format!("{err:#}"),
-                "Use 1xRTX + active Sparks (1/2/4 pure-TP for on, 1/2/4/8 for static), a slot-ABI \
-                 FITQ 2.0 checkpoint with at least one Spark layer, and disable drafters for \
-                 EXPERT_SWAP_BOUNDARY=on (or set EXPERT_SWAP_BOUNDARY=off)."
+                "Use 1xRTX + active Sparks (1/2/4 pure-TP for on, 1/2/4/8 for static) and a \
+                 slot-ABI FITQ 2.0 checkpoint with at least one Spark layer (or set \
+                 EXPERT_SWAP_BOUNDARY=off)."
                     .into(),
             );
         }
@@ -2314,11 +2314,8 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
         })
         .unmeasured()
     };
-    if swap.boundary.is_enabled() {
-        unqualified_work_warnings.push(super::expert_swap_unqualified_warning(
-            swap.boundary,
-            active_sparks,
-        ));
+    if let Some(warning) = super::expert_swap_unqualified_warning(swap.boundary, active_sparks) {
+        unqualified_work_warnings.push(warning);
     }
 
     Ok(Some(ExecutablePlan {

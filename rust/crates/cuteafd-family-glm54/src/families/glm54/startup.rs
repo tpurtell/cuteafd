@@ -322,10 +322,6 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     };
     let health = media.encoder().health_handle();
     let partial = if let Some(cache) = &planned.admitted.partial_expert_cache {
-        ensure!(
-            cache.online.is_none() || planned.inputs.draft.is_none(),
-            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting"
-        );
         let lane = mounted
             .first()
             .and_then(Option::as_ref)

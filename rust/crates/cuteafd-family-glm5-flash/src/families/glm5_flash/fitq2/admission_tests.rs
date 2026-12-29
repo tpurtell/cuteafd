@@ -2687,6 +2687,30 @@ fn glmf_fitq2_plan_layout_threads_expert_swap_boundary_static_and_rejects_invali
         "expected partial expert arena on rtx0"
     );
 
+    // Option C3 (`#1520` Step 4, Decision #455): `EXPERT_SWAP_BOUNDARY=on` with active DFlash2
+    // drafter fits cleanly in `cuteafd plan` with online expert-cache owners accounted.
+    let mut on_draft_layout = base_layout(1);
+    on_draft_layout.glmf_drafter_disabled = false;
+    on_draft_layout.glmf_drafter_snapshot = Some(kit.draft.path().to_owned());
+    on_draft_layout.expert_swap_boundary = ExpertSwapBoundary::On;
+    let on_draft = kit.input.plan(&PlanOptions {
+        placement: ExpertPlacement::Sparks { ranks: 2 },
+        decode_rows: Some(64),
+        layout: Some(on_draft_layout),
+        ..Default::default()
+    })?;
+    assert!(
+        on_draft.placement_supported && on_draft.fits,
+        "online plan with active DFlash2 drafter must fit cleanly: {:?}",
+        on_draft.hints
+    );
+    let on_draft_memory = on_draft.memory_layout.as_ref().context("missing online+draft memory layout")?;
+    assert!(
+        on_draft_memory.notes.iter().any(|n| n.contains("EXPERT_SWAP_BOUNDARY=on:")),
+        "expected online summary note with active drafter, got: {:?}",
+        on_draft_memory.notes
+    );
+
     // Invalid: 2 coordinator GPUs must be rejected fail-closed.
     let two_gpu = kit.input.plan(&PlanOptions {
         placement: ExpertPlacement::Sparks { ranks: 2 },
@@ -3108,56 +3132,56 @@ fn glmf_fitq2_expert_swap_boundary_on_admission_and_owners() -> Result<()> {
         assert_eq!(master.layers().count(), mixed_online.expert_codes.len());
     }
 
-    // Fail-closed strict `spec == decode` guard: `EXPERT_SWAP_BOUNDARY=on` must refuse
-    // speculative drafting in BOTH serving (`prepare_tp2` + `--draft`) and placement planning
-    // (`LayoutOptions` with active drafter), while `static` continues to allow fixed-residency drafts.
+    // Option C3 (`#1520` Step 4, Decision #455): `EXPERT_SWAP_BOUNDARY=on` admits speculative
+    // drafting cleanly in BOTH serving (`prepare_tp2` + `--draft`) and direct FITQ2 admission
+    // (`fitq2::admit`), preserving `other_bytes == 0`.
     let mut spec_args = args.clone();
-    spec_args.draft = Some(std::path::PathBuf::from("/tmp/dummy-draft"));
-    let (mut spec_on_input, spec_on_process) = make_input(ExpertSwapBoundary::On)?;
-    spec_on_input.speculation = true;
-    let err = runtime::prepare_tp2(&spec_args, view, spec_on_input, 188, spec_on_process)
-        .err()
-        .expect("EXPERT_SWAP_BOUNDARY=on with --draft must fail closed");
+    spec_args.draft = Some(kit.draft.path().to_owned());
+    let (spec_on_input, _) = make_input(ExpertSwapBoundary::On)?;
+    let (spec_on_input, spec_on_process) =
+        with_drafter(&spec_args, spec_on_input, kit.draft.path(), Some(false))?;
+    let spec_on_process = spec_on_process.with_spark_capacities(vec![spark_cap; world]);
+    let (spec_on_admitted, _spec_on_pending) = runtime::prepare_tp2(
+        &spec_args,
+        view,
+        spec_on_input.clone(),
+        188,
+        spec_on_process.clone(),
+    )?;
+    let spec_on_cache = spec_on_admitted
+        .static_expert_cache
+        .as_ref()
+        .context("EXPERT_SWAP_BOUNDARY=on with --draft must populate static_expert_cache")?;
+    assert_eq!(spec_on_cache.plan.ledger.other_bytes, 0);
     assert!(
-        err.to_string().contains("spec == decode"),
-        "unexpected refusal message: {err:#}"
+        spec_on_cache.online.is_some(),
+        "EXPERT_SWAP_BOUNDARY=on with --draft must populate OnlineExpertCacheAdmission"
     );
 
-    use cuteafd_loader_placement::placement::OnboardSetting;
-    use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, PlanOptions};
-    let report = kit.input.plan(&PlanOptions {
-        placement: ExpertPlacement::Sparks { ranks: world },
-        decode_rows: Some(64),
-        layout: Some(LayoutOptions {
-            host_memory: Some(HOST),
-            rtx_bytes: vec![16 << 30],
-            spark_bytes: spark_cap,
-            decode_graphs: true,
-            force_gpu_embedding: true,
-            glmf_drafter_disabled: false,
-            drafter_bytes: 64 << 20,
-            decode_rows: 64,
-            onboard: Some(OnboardSetting::Layers(0)),
-            pool_tokens: Some(65_536),
-            workspace_manifest: Some(kit.manifest()),
-            fitq_prefill: "exact".parse().unwrap(),
-            fitq_decode: "exact".parse().unwrap(),
-            expert_swap_boundary: ExpertSwapBoundary::On,
-            ..Default::default()
-        }),
+    runtime::resolve_activations(&mut spec_args, view)?;
+    let spec_plan_opts = cuteafd_loader_plan::plan::layout::LayoutOptions {
+        rtx_bytes: vec![inventory::PRO_TOTAL_BYTES],
+        head_split: false,
+        decode_graphs: true,
+        workspace_manifest: Some(kit.manifest()),
+        decode_rows: 64,
+        fitq_prefill: spec_args.fitq_prefill,
+        fitq_decode: spec_args.fitq_decode,
+        expert_swap_boundary: ExpertSwapBoundary::On,
         ..Default::default()
-    })?;
-    assert!(
-        !report.placement_supported,
-        "cuteafd plan with EXPERT_SWAP_BOUNDARY=on and active drafter must fail closed"
-    );
-    assert!(
-        report
-            .hints
-            .iter()
-            .any(|h| h.what.contains("spec == decode") || h.how.contains("spec == decode")),
-        "expected spec == decode refusal in plan hints, got: {:?}",
-        report.hints
-    );
+    };
+    let spec_planned = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::admit(
+        view,
+        spec_on_input,
+        188,
+        &spec_plan_opts,
+        spec_on_process,
+    )?;
+    let spec_planned_cache = spec_planned
+        .static_expert_cache
+        .as_ref()
+        .context("fitq2::admit with EXPERT_SWAP_BOUNDARY=on and DFlash2 must populate static_expert_cache")?;
+    assert_eq!(spec_planned_cache.plan.ledger.other_bytes, 0);
+    assert!(spec_planned_cache.online.is_some());
     Ok(())
 }

@@ -3357,7 +3357,13 @@ mod tests {
             lo.expert_swap_boundary = ExpertSwapBoundary::On;
             lo.ling33_drafter_snapshot = Some(std::path::PathBuf::from("/tmp/ling33-dspark"));
         });
-        assert!(!on_draft.fits && refusal(&on_draft).contains("refuses speculative drafting"), "{}", refusal(&on_draft));
+        // Option C3 (`#1520` Step 4, Decision #455): `on` + drafter no longer fails on the
+        // online-paging speculative refusal (only fails on the dummy nonexistent drafter path).
+        assert!(
+            !refusal(&on_draft).contains("refuses speculative drafting"),
+            "{}",
+            refusal(&on_draft)
+        );
     }
 
     fn append_ling33_plain8_rot64_programs(programs: &mut Value) {

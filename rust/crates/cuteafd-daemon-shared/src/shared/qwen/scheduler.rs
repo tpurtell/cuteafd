@@ -222,6 +222,15 @@ pub trait Backend<'a> {
     fn draft_head<'d>(&self, _draft: &'d Self::Draft) -> Option<&'d [f32]> { None }
     fn accept(&self, verified: &mut [Verified<'_, Self::Placement, Self::Draft, Self::History>],
         speculative: bool) -> Result<()>;
+    /// Pin the resident-expert map snapshot across one draft + verify + rollback/commit round
+    /// (`#1520` Step 4 Option C3). Background `#1518` pulls and async repacks continue running
+    /// while atomic map publication defers until [`Self::end_expert_round`] + `accept`.
+    fn begin_expert_round(&self) -> Result<()> { Ok(()) }
+    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
+    /// while the active resident-expert map stays pinned.
+    fn pump_expert_transfers(&self) -> Result<()> { Ok(()) }
+    /// Release the active round-level expert map pin before `accept` (or on error/cancel drop).
+    fn end_expert_round(&self) {}
     /// Drop any unaccepted replay owned by this request before its storage is released.
     fn cancel(&self, _placement: &Self::Placement) -> Result<()> { Ok(()) }
     /// Page boundaries constrain packing and verify windows even when the backend
@@ -1158,6 +1167,27 @@ mod readiness_tests {
             .split_once("\nfn media_failure").unwrap().0;
         assert!(round.contains("console::Step::begin(lease.index())"));
         assert!(!round.contains("engine.accept(&mut verified"), "commit goes through the lane commit");
+    }
+
+    #[test]
+    fn decode_round_pins_expert_map_across_draft_pump_verify_and_unpins_before_accept() {
+        let round = include_str!("scheduler.rs").split_once("\nasync fn decode_round").unwrap().1
+            .split_once("\nfn media_failure").unwrap().0;
+        let begin = round.find("engine.begin_expert_round()?;").expect("begin_expert_round");
+        let draft = round.find("engine.draft(").expect("draft");
+        let pump = round.find("engine.pump_expert_transfers()?;").expect("pump_expert_transfers");
+        let verify = round.find("engine.verify_device(").expect("verify_device");
+        let disarm = round.find("expert_round.disarm();").expect("expert_round.disarm");
+        let commit = round.find("lanes::commit(&mut Accept").expect("lanes::commit");
+        assert!(
+            begin < draft && draft < pump && pump < verify && verify < disarm && disarm < commit,
+            "Option C3 round lifecycle order violated: begin={begin} draft={draft} pump={pump} verify={verify} disarm={disarm} commit={commit}"
+        );
+        assert!(
+            round.contains("impl<'a, B: Backend<'a>> Drop for ExpertRoundGuard")
+                && round.contains("self.engine.end_expert_round();"),
+            "RAII ExpertRoundGuard must release map pin on every error/cancel exit"
+        );
     }
 
     #[test]
@@ -3716,6 +3746,30 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         prefetch_anchors(engine, active.iter().filter(|a| !a.job.events.is_closed())
             .map(|a| (a.history.as_slice(), &a.next)));
     }
+    // Option C3 (`#1520` Step 4, Decision #455): pin the active resident-expert map snapshot
+    // across draft + verify + selection/rollback while `#1518` RDMA staging and async GPU repacks
+    // keep running continuously in parallel. RAII guard guarantees zero leaked pins on any error
+    // or cancellation path.
+    engine.begin_expert_round()?;
+    struct ExpertRoundGuard<'e, 'a, B: Backend<'a>> {
+        engine: &'e B,
+        armed: bool,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+    impl<'a, B: Backend<'a>> ExpertRoundGuard<'_, 'a, B> {
+        fn disarm(&mut self) {
+            if self.armed {
+                self.armed = false;
+                self.engine.end_expert_round();
+            }
+        }
+    }
+    impl<'a, B: Backend<'a>> Drop for ExpertRoundGuard<'_, 'a, B> {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+    let mut expert_round = ExpertRoundGuard { engine, armed: true, _marker: std::marker::PhantomData };
     let neural = matches!(drafts, Drafts::Neural { .. });
     let mut tally = console::Step::begin(lease.index());
     let engine_before = tally.live().then(|| *engine.profile().borrow());
@@ -3831,6 +3885,9 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
         }
     };
     lane.steps += 1;
+    // Pump any `#1518` RDMA pulls that landed during drafting straight into async GPU repack
+    // while keeping the active resident-expert map strictly pinned for verify.
+    engine.pump_expert_transfers()?;
     let timer = Instant::now();
     let want_forced_trace = trace.is_some();
     let mut raw_all_masks_none = vec![true; sequences.len()];
@@ -3967,6 +4024,10 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             neural: effective_neural(neural, &request.job.probe) });
         first_row += rows.len();
     }
+    // Release the round-level map pin right before `accept()` commits verified state and
+    // ticks the step-boundary swap coordinator; verify's non-blocking GPU completion fence
+    // keeps every evicted slot of the pinned epoch protected until GPU work finishes.
+    expert_round.disarm();
     lanes::commit(&mut Accept { engine, verified, spec, page_rows: cache.pool().page_rows() }).await?;
     let commit_us = console::us(commit_timer);
     if let Some(policy) = shared.as_mut() {

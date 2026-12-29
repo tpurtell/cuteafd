@@ -767,48 +767,11 @@ impl StaticPartialTrace {
 }
 
 /// Interval between periodic structured online expert cache telemetry logs (10 seconds).
-const ONLINE_TELEMETRY_LOG_INTERVAL_NS: u64 = 10_000_000_000;
-
-/// `#1520` Step 3 online step-boundary expert swapping runtime state (`None` in `static` mode).
-struct OnlinePartialRuntime<'a> {
-    observer: std::sync::Arc<crate::shared::experts::cache::WaveRouteObserver>,
-    coordinator: crate::shared::experts::cache::OnlineSwapCoordinator<
-        crate::shared::experts::cache::PullTransportClient<'a>,
-        crate::shared::experts::cache::GpuRepackExecutor<'a>,
-    >,
-    lane_synced_epoch: crate::shared::experts::cache::SwapEpoch,
-    lane_meta_stage: HostAllocation<'a>,
-    lane_meta_stage_alias: *mut c_void,
-    lane_meta_stage_frame_bytes: usize,
-    /// Per partial layer: `(descriptor_stage_offset, bitset_stage_offset, descriptor_device_ptr)`.
-    layer_stage_map: std::collections::BTreeMap<usize, (usize, usize, *mut c_void)>,
-    step_events: Vec<*mut c_void>,
-    next_step_fence_id: u64,
-    active_step_events: std::collections::BTreeMap<u64, usize>,
-    free_step_event_slots: std::collections::VecDeque<usize>,
-    delta_scratch: crate::shared::experts::cache::RouteDeltaBatch,
-    last_log_ns: u64,
-}
-
-impl OnlinePartialRuntime<'_> {
-    fn poll_step_event(&mut self, library: &NativeLibrary, fence_id: u64) -> Result<bool> {
-        let Some(&slot) = self.active_step_events.get(&fence_id) else {
-            return Ok(true);
-        };
-        let event = self.step_events[slot];
-        // SAFETY: `event` is live on this runtime until `GlmfEngine::drop` after stream drain.
-        let done = unsafe { library.cuda_event_query(event)? };
-        if done {
-            self.active_step_events.remove(&fence_id);
-            self.free_step_event_slots.push_back(slot);
-        }
-        Ok(done)
-    }
-}
-
-/// `#1520` Step 2b/Step 3 partial-layer expert cache on GPU 0 (decode/verify overlapped
+/// `#1520` Step 2b/Step 3/Step 4 partial-layer expert cache on GPU 0 (decode/verify overlapped
 /// with masked Spark waves; prefill remains 100% unmasked on Sparks).
 struct StaticPartialCache<'a> {
+    /// Declared FIRST before `lane` so `OnlineStepDriver` / `GpuRepackExecutor` drops before `LocalLane`!
+    online: Option<RefCell<crate::shared::experts::cache::OnlineStepDriver<'a>>>,
     lane: Rc<LocalLane<'a>>,
     bitsets: Dev<'a>,
     layers: std::collections::BTreeMap<usize, (usize, bool)>,
@@ -817,7 +780,6 @@ struct StaticPartialCache<'a> {
     rtx_ids: Dev<'a>,
     cold_masks: Dev<'a>,
     hot_plus_shared: Dev<'a>,
-    online: Option<RefCell<OnlinePartialRuntime<'a>>>,
     trace: Option<RefCell<StaticPartialTrace>>,
 }
 
@@ -2715,10 +2677,6 @@ impl<'a> GlmfEngine<'a> {
             self.ranks() == 1 && !cache.partial_layer_ids.is_empty(),
             "static partial expert cache requires 1 coordinator GPU and nonempty partial layers"
         );
-        ensure!(
-            !(cache.online.is_some() && self.drafter.is_some()),
-            "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (strict spec == decode bitwise contract)"
-        );
         let installed = native_local_layers(lane.experts.borrow().as_ref(), self.device)?;
         for &layer in &cache.partial_layer_ids {
             ensure!(
@@ -2790,210 +2748,61 @@ impl<'a> GlmfEngine<'a> {
         )?;
 
         let online = if let Some(online_cfg) = &cache.online {
-            use crate::shared::experts::{
-                cache::{
-                    ExpertCodePair, GpuRepackExecutor, MasterLayerInit, MasterResidentTable,
-                    OnlinePolicyConfig, OnlineSwapCoordinator, PullTransportClient, SwapEpoch,
-                    WaveRouteObserver,
+            use crate::shared::experts::cache::{OnlineStepDriver, RepackDestOwner};
+            use cuteafd_loader_placement::placement::expert_cache::{
+                Fitq2OnlineCacheAdmission, OnlinePullPlanSizing,
+            };
+            let partial_entries: Vec<(
+                usize,
+                &cuteafd_loader_placement::formats::fitq2::RoutedLayerStaging,
+                usize,
+            )> = cache
+                .partial_layer_ids
+                .iter()
+                .map(|&layer_id| {
+                    let staging = partial_stagings[&layer_id];
+                    let &(bitset_off, _) = layers
+                        .get(&layer_id)
+                        .expect("validated partial layer bitset offset");
+                    (layer_id, staging, bitset_off)
+                })
+                .collect();
+            let fitq2_online = Fitq2OnlineCacheAdmission {
+                sizing: OnlinePullPlanSizing {
+                    spark_world: online_cfg.spark_world,
+                    routed_tp: online_cfg.spark_world,
+                    k_stage: online_cfg.k_stage,
+                    staging_slots: online_cfg.staging_slots,
+                    max_expert_pull_bytes: online_cfg.max_expert_pull_bytes,
+                    pull_slot_stride_bytes: online_cfg.pull_slot_stride_bytes,
+                    pull_area_logical_bytes: online_cfg.pull_area_logical_bytes,
+                    pull_area_raw_bytes: online_cfg.pull_area_raw_bytes,
+                    lane_meta_stage_bytes: online_cfg.lane_meta_stage_bytes,
+                    pull_words_bytes: online_cfg.pull_words_bytes,
+                    spark_export_arena_bytes: online_cfg.spark_export_arena_bytes,
+                    spark_export_reg_bytes: online_cfg.spark_export_reg_bytes,
                 },
-                exl3::fitq2::residency_for_fitq2_layer,
-                pull::now_ns,
-                pull_attach,
+                expert_codes: online_cfg.expert_codes.clone(),
             };
-            use cuteafd_loader_placement::V41Exl3Layer;
-
-            let mut device_targets = std::collections::BTreeMap::new();
-            let mut target_geoms = std::collections::BTreeMap::new();
-            let mut swappable_layer_ids = Vec::new();
-            let mut inits = Vec::with_capacity(cache.partial_layer_ids.len());
-            for &layer_id in &cache.partial_layer_ids {
-                let staging = partial_stagings[&layer_id];
-                // Complete layers (`resident_experts.is_none()`) stay fixed on `skip_spark = true`
-                // and are excluded from online swapping; only genuinely partial-residency layers
-                // enter `MasterResidentTable` and `WaveRouteObserver`.
-                if staging.resident_experts.is_none() {
-                    continue;
-                }
-                let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
-                if !layout.partial_residency {
-                    continue;
-                }
-                let target = lane
-                    .experts
-                    .borrow()
-                    .fitq2_swap_target(layer_id)?
-                    .with_context(|| format!("layer {layer_id} does not expose FITQ 2.0 online swap buffers"))?;
-                target_geoms.insert(layer_id, target.geometry());
-                let raw_codes = online_cfg
-                    .expert_codes
-                    .get(&layer_id)
-                    .with_context(|| format!("missing online expert_codes for layer {layer_id}"))?;
-                let expert_codes = raw_codes
-                    .iter()
-                    .map(|&(fc1_marker, fc2_marker)| ExpertCodePair { fc1_marker, fc2_marker })
-                    .collect();
-                let &(bitset_off, _) = layers.get(&layer_id).context("missing layer bitset offset")?;
-                inits.push(MasterLayerInit {
-                    layer_id,
-                    layout,
-                    gated: staging.gated,
-                    expert_codes,
-                    descriptor_map: staging.descriptor_map.clone(),
-                    resident_bitset: staging.resident_bitset(),
-                    bitset_device_offset: bitset_off,
-                });
-                swappable_layer_ids.push(layer_id);
-                device_targets.insert(layer_id, target);
-            }
-
-            if inits.is_empty() {
-                // All cached layers are complete (`skip_spark = true`); run as fixed static residency.
-                self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
-                None
-            } else {
-            let master = MasterResidentTable::new(inits, online_cfg.k_stage)?;
-            // Upload post-k_stage descriptor_map and resident_bitset once at startup so GPU 0
-            // begins in exact SwapEpoch(0) sync before priming and before any CUDA graph capture.
-            let mut layer_stage_map = std::collections::BTreeMap::new();
-            let mut stage_cursor = 0usize;
-            for (&layer_id, state) in master.layers() {
-                let target = &device_targets[&layer_id];
-                let mut desc_le = vec![0u8; state.descriptor_map_bytes()];
-                state.write_descriptor_map_le(&mut desc_le)?;
-                self.library.copy_h2d(target.descriptor_map, &desc_le)?;
-
-                let bit_slice = &mut host_bitsets
-                    [state.bitset_device_offset..state.bitset_device_offset + state.bitset_bytes()];
-                state.write_bitset_le(bit_slice)?;
-
-                let resident_count: usize = state.resident_bitset.iter().map(|w| w.count_ones() as usize).sum();
-                if let Some(entry) = layers.get_mut(&layer_id) {
-                    entry.1 = resident_count == self.cfg.experts;
-                }
-                let desc_stage_off = stage_cursor;
-                stage_cursor += state.descriptor_map_bytes();
-                let bit_stage_off = stage_cursor;
-                stage_cursor += state.bitset_bytes();
-                layer_stage_map.insert(layer_id, (desc_stage_off, bit_stage_off, target.descriptor_map.ptr));
-            }
-            self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
-
-            let ring_depth = cuteafd_core::expert_cache::ONLINE_STEP_EVENT_RING;
-            let stage_bytes = usize::try_from(online_cfg.lane_meta_stage_bytes)?;
-            let frame_bytes = stage_cursor.max(256);
-            let required_stage_bytes = frame_bytes
-                .checked_mul(ring_depth)
-                .context("online lane_meta_stage ring bytes overflow")?;
-            ensure!(
-                required_stage_bytes <= stage_bytes,
-                "online lane_meta_stage ring {required_stage_bytes} exceeds admitted {stage_bytes}"
-            );
-            let lane_meta_stage = HostAllocation::new(
-                self.library,
-                stage_bytes,
-                Tag::staging(cuteafd_core::expert_cache::OWNER_LANE_META_STAGE),
-            )?;
-            let lane_meta_stage_alias = self
-                .library
-                .cuda_host_buffer_device_alias(lane_meta_stage.buffer)?
-                .ptr;
-
-            // Attach `#1518` expert pull transport; if attach fails (e.g. Spark export ring
-            // unavailable), degrade cleanly to static residency without crashing serving!
-            let (pull_client, area_lease) = if spark_peers.len() == online_cfg.spark_world {
-                match pull_attach::attach(
-                    library_arc,
-                    spark_peers,
-                    &[self.device],
-                    usize::try_from(online_cfg.pull_area_logical_bytes)?,
-                    false,
-                ) {
-                    Ok((transport, _)) => match PullTransportClient::new(transport, 0, online_cfg.spark_world) {
-                        Ok(client) => {
-                            let lease = client.area_lease();
-                            (Some(client), Some(lease))
-                        }
-                        Err(err) => {
-                            tracing::warn!(%err, "EXPERT_SWAP_BOUNDARY=on: pull area lease failed; falling back to static residency");
-                            (None, None)
-                        }
-                    },
-                    Err(err) => {
-                        tracing::warn!(%err, "EXPERT_SWAP_BOUNDARY=on: #1518 pull attach failed; falling back to static residency");
-                        (None, None)
-                    }
-                }
-            } else {
-                tracing::warn!(
-                    peers = spark_peers.len(),
-                    world = online_cfg.spark_world,
-                    "EXPERT_SWAP_BOUNDARY=on: peer count disagrees with admitted world; falling back to static residency"
-                );
-                (None, None)
-            };
-
-            let repack = GpuRepackExecutor::new(
-                self.library,
-                area_lease,
-                vec![Box::new(Rc::clone(&lane))],
-                device_targets,
-                online_cfg.staging_slots,
-            )?;
-            let start_ns = now_ns();
-            let policy_cfg = OnlinePolicyConfig {
-                max_in_flight: online_cfg.staging_slots,
-                max_swaps_per_step: online_cfg.staging_slots,
-                ..Default::default()
-            };
-            let coordinator = OnlineSwapCoordinator::new(
-                policy_cfg,
-                master,
-                target_geoms,
-                1,
-                online_cfg.staging_slots,
-                online_cfg.pull_slot_stride_bytes,
-                online_cfg.spark_world,
-                pull_client,
-                repack,
-                start_ns,
-            )?;
-            let mut step_events = Vec::with_capacity(ring_depth);
-            for _ in 0..ring_depth {
-                match self.library.cuda_event_create_ordering() {
-                    Ok(ev) => step_events.push(ev),
-                    Err(err) => {
-                        for ev in step_events {
-                            // SAFETY: newly created unused events.
-                            let _ = unsafe { self.library.cuda_event_destroy(ev) };
-                        }
-                        return Err(err);
-                    }
-                }
-            }
-            let observer = std::sync::Arc::new(WaveRouteObserver::new(
-                swappable_layer_ids,
+            let dest_owners: Vec<Box<dyn RepackDestOwner + 'a>> = vec![Box::new(Rc::clone(&lane))];
+            OnlineStepDriver::start(
+                "GLM Flash",
+                library_arc,
+                self.device,
                 self.cfg.experts,
-            )?);
-            Some(RefCell::new(OnlinePartialRuntime {
-                observer,
-                coordinator,
-                lane_synced_epoch: SwapEpoch(0),
-                lane_meta_stage,
-                lane_meta_stage_alias,
-                lane_meta_stage_frame_bytes: frame_bytes,
-                layer_stage_map,
-                step_events,
-                next_step_fence_id: 1,
-                active_step_events: std::collections::BTreeMap::new(),
-                free_step_event_slots: (0..ring_depth).collect(),
-                delta_scratch: Default::default(),
-                last_log_ns: start_ns,
-            }))
-            }
+                &partial_entries,
+                &fitq2_online,
+                spark_peers,
+                |layer_id| lane.experts.borrow().fitq2_swap_target(layer_id),
+                dest_owners,
+                &mut host_bitsets,
+                &mut layers,
+            )?
+            .map(RefCell::new)
         } else {
-            self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
             None
         };
+        self.library.copy_h2d(bitsets.buffer, &host_bitsets)?;
 
         let trace = if std::env::var_os("CUTEAFD_EXPERT_STATIC_TRACE")
             .is_some_and(|value| value == "1")
@@ -3009,13 +2818,14 @@ impl<'a> GlmfEngine<'a> {
             cached_experts = cache.plan.cached_expert_count,
             arena_bytes = cache.arena_layout.bytes(),
             online = online.is_some(),
-            online_transport_live = online.as_ref().is_some_and(|o| !o.borrow().coordinator.is_transport_down()),
+            online_transport_live = online.as_ref().is_some_and(|o| !o.borrow().is_transport_down()),
             ref_off_onboard_layers = cache.reference_off_onboard_layers,
             ref_off_arena_bytes = cache.reference_off_arena_bytes,
             trace = trace.is_some(),
             "GLM Flash EXPERT_SWAP_BOUNDARY partial cache installed on GPU 0"
         );
         self.static_partial = Some(StaticPartialCache {
+            online,
             lane,
             bitsets,
             layers,
@@ -3024,7 +2834,6 @@ impl<'a> GlmfEngine<'a> {
             rtx_ids,
             cold_masks,
             hot_plus_shared,
-            online,
             trace,
         });
         Ok(())
@@ -3039,7 +2848,7 @@ impl<'a> GlmfEngine<'a> {
             .as_ref()?
             .online
             .as_ref()
-            .map(|rt| std::sync::Arc::clone(&rt.borrow().observer))
+            .map(|rt| rt.borrow().observer())
     }
 
     /// Current structured telemetry snapshot when `EXPERT_SWAP_BOUNDARY=on` (`None` otherwise).
@@ -3050,7 +2859,44 @@ impl<'a> GlmfEngine<'a> {
             .as_ref()?
             .online
             .as_ref()
-            .map(|rt| rt.borrow().coordinator.telemetry())
+            .map(|rt| rt.borrow().telemetry())
+    }
+
+    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
+    /// (`#1520` Step 4 Option C3). Background `#1518` pulls and async repacks continue running
+    /// while atomic map publication defers until [`Self::end_online_expert_round`] + boundary tick.
+    pub fn begin_online_expert_round(&self) {
+        let Some(partial) = &self.static_partial else {
+            return;
+        };
+        let Some(online_cell) = &partial.online else {
+            return;
+        };
+        let _ = online_cell.borrow_mut().begin_spec_round();
+    }
+
+    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
+    /// while the active resident-expert map stays pinned.
+    pub fn pump_online_expert_transfers(&self) -> Result<()> {
+        let Some(partial) = &self.static_partial else {
+            return Ok(());
+        };
+        let Some(online_cell) = &partial.online else {
+            return Ok(());
+        };
+        online_cell.borrow_mut().pump_transfers()?;
+        Ok(())
+    }
+
+    /// Release the active round-level map pin before `Commit::publish` (or on error/cancel drop).
+    pub fn end_online_expert_round(&self) {
+        let Some(partial) = &self.static_partial else {
+            return;
+        };
+        let Some(online_cell) = &partial.online else {
+            return;
+        };
+        let _ = online_cell.borrow_mut().end_spec_round();
     }
 
     /// Legal step-boundary hook invoked between decode/verify steps (`Commit::publish`):
@@ -3064,49 +2910,7 @@ impl<'a> GlmfEngine<'a> {
         let Some(online_cell) = &partial.online else {
             return Ok(());
         };
-        let mut rt = online_cell.borrow_mut();
-        let now = crate::shared::experts::pull::now_ns();
-        let rt_ref = &mut *rt;
-        rt_ref.observer.drain_deltas(&mut rt_ref.delta_scratch);
-        let deltas = &rt_ref.delta_scratch;
-        let library = self.library;
-        let step_events = &rt_ref.step_events;
-        let active_step_events = &mut rt_ref.active_step_events;
-        let free_step_event_slots = &mut rt_ref.free_step_event_slots;
-        let summary = rt_ref.coordinator.tick(now, Some(deltas), |fence_id| {
-            let Some(&slot) = active_step_events.get(&fence_id) else {
-                return Ok(true);
-            };
-            let event = step_events[slot];
-            // SAFETY: live ordering event owned by this runtime.
-            let done = unsafe { library.cuda_event_query(event)? };
-            if done {
-                active_step_events.remove(&fence_id);
-                free_step_event_slots.push_back(slot);
-            }
-            Ok(done)
-        })?;
-        let should_log = summary.slots_quarantined > 0
-            || (summary.transport_down && rt_ref.last_log_ns == 0)
-            || now.saturating_sub(rt_ref.last_log_ns) >= ONLINE_TELEMETRY_LOG_INTERVAL_NS;
-        if should_log {
-            rt_ref.last_log_ns = now;
-            let t = rt_ref.coordinator.telemetry();
-            tracing::info!(
-                epoch = t.current_epoch,
-                swaps_requested = t.swaps_requested,
-                swaps_committed = t.swaps_committed,
-                pull_failed_link = t.pull_failed_link,
-                pull_failed_starved = t.pull_failed_starved,
-                pull_failed_stalled = t.pull_failed_stalled,
-                slots_quarantined = t.slots_quarantined,
-                k_stage_stalls = t.k_stage_stalls,
-                hit_rate = t.hit_rate(),
-                step_boundary_stalls = t.step_boundary_stalls,
-                transport_down = t.transport_down,
-                "GLM Flash EXPERT_SWAP_BOUNDARY=on telemetry"
-            );
-        }
+        online_cell.borrow_mut().tick()?;
         Ok(())
     }
 
@@ -3124,82 +2928,15 @@ impl<'a> GlmfEngine<'a> {
         let Some(online_cell) = &partial.online else {
             return Ok(None);
         };
-        let mut rt = online_cell.borrow_mut();
-        // Non-blockingly reclaim any already-finished step events so their ring frames are idle.
-        if rt.free_step_event_slots.is_empty() {
-            let active_ids: Vec<u64> = rt.active_step_events.keys().copied().collect();
-            for fid in active_ids {
-                if rt.poll_step_event(self.library, fid)? {
-                    break;
-                }
-            }
+        // SAFETY: `partial.bitsets` covers every swappable layer's bitset range on GPU 0,
+        // `self.stream` is GPU 0's live compute stream paired with `end_online_expert_step`,
+        // and `GlmfEngine::drop` drains all streams before releasing `static_partial`.
+        unsafe {
+            online_cell
+                .borrow_mut()
+                .begin_step(partial.bitsets.buffer.ptr, self.stream)
+                .map(Some)
         }
-        // Only if all `ONLINE_STEP_EVENT_RING` (8) full decode steps are still simultaneously
-        // queued on GPU without completing, wait on the oldest event alone (never `stream.drain()`)
-        // so neither `lane_meta_stage` nor epoch retirement fencing can ever be corrupted.
-        let ring_slot = match rt.free_step_event_slots.pop_front() {
-            Some(slot) => slot,
-            None => {
-                let (&oldest_fid, &oldest_slot) = rt
-                    .active_step_events
-                    .iter()
-                    .next()
-                    .context("online step event ring empty with no active events")?;
-                let oldest_event = rt.step_events[oldest_slot];
-                // SAFETY: live ordering event owned by this runtime.
-                unsafe {
-                    self.library.cuda_event_synchronize(oldest_event)?;
-                }
-                rt.active_step_events.remove(&oldest_fid);
-                oldest_slot
-            }
-        };
-        let synced = rt.lane_synced_epoch;
-        let (epoch, changed) = rt.coordinator.begin_lane_step(0, synced)?;
-        if !changed.is_empty() {
-            let mut regions: Vec<(*mut c_void, *const c_void, u64)> =
-                Vec::with_capacity(changed.len() * 2);
-            let frame_base = ring_slot * rt.lane_meta_stage_frame_bytes;
-            let alias_base = rt.lane_meta_stage_alias.wrapping_byte_add(frame_base);
-            let bitsets_base = partial.bitsets.buffer.ptr;
-            let rt_ref = &mut *rt;
-            let stage_bytes =
-                &mut rt_ref.lane_meta_stage.bytes_mut()[frame_base..frame_base + rt_ref.lane_meta_stage_frame_bytes];
-            for &layer_id in &changed {
-                let state = rt_ref
-                    .coordinator
-                    .master()
-                    .layer(layer_id)
-                    .with_context(|| format!("missing online master layer {layer_id}"))?;
-                let &(desc_off, bit_off, desc_dev_ptr) = rt_ref
-                    .layer_stage_map
-                    .get(&layer_id)
-                    .with_context(|| format!("missing online stage offsets for layer {layer_id}"))?;
-                let desc_len = state.descriptor_map_bytes();
-                let bit_len = state.bitset_bytes();
-                state.write_descriptor_map_le(&mut stage_bytes[desc_off..desc_off + desc_len])?;
-                state.write_bitset_le(&mut stage_bytes[bit_off..bit_off + bit_len])?;
-                regions.push((
-                    desc_dev_ptr,
-                    alias_base.wrapping_byte_add(desc_off) as *const c_void,
-                    desc_len as u64,
-                ));
-                regions.push((
-                    bitsets_base.wrapping_byte_add(state.bitset_device_offset),
-                    alias_base.wrapping_byte_add(bit_off) as *const c_void,
-                    bit_len as u64,
-                ));
-            }
-            for chunk in regions.chunks(cuteafd_ffi::peer_exchange::SM_COPY_MAX_REGIONS) {
-                // SAFETY: mapped pinned `lane_meta_stage_alias` ring frame is verified idle by its
-                // prior event completion and fixed device destinations stay live on `self.stream`.
-                unsafe {
-                    self.library.sm_copy_regions(chunk, self.stream)?;
-                }
-            }
-            rt_ref.lane_synced_epoch = epoch;
-        }
-        Ok(Some((epoch, ring_slot)))
     }
 
     /// End of a decode or verify step: record a non-blocking GPU completion fence on `self.stream`
@@ -3209,7 +2946,7 @@ impl<'a> GlmfEngine<'a> {
         &self,
         step_token: Option<(crate::shared::experts::cache::SwapEpoch, usize)>,
     ) -> Result<()> {
-        let Some((epoch, ring_slot)) = step_token else {
+        let Some(token) = step_token else {
             return Ok(());
         };
         let Some(partial) = &self.static_partial else {
@@ -3218,17 +2955,8 @@ impl<'a> GlmfEngine<'a> {
         let Some(online_cell) = &partial.online else {
             return Ok(());
         };
-        let mut rt = online_cell.borrow_mut();
-        let event = rt.step_events[ring_slot];
-        // SAFETY: `event` and `self.stream` belong to this engine.
-        unsafe {
-            self.library.cuda_event_record(event, self.stream)?;
-        }
-        let fence_id = rt.next_step_fence_id;
-        rt.next_step_fence_id = rt.next_step_fence_id.wrapping_add(1).max(1);
-        rt.active_step_events.insert(fence_id, ring_slot);
-        rt.coordinator.end_lane_step(0, epoch, fence_id)?;
-        Ok(())
+        // SAFETY: paired with `begin_online_expert_step` on the exact same `self.stream`.
+        unsafe { online_cell.borrow_mut().end_step(token, self.stream) }
     }
 
     pub fn install_local(&mut self, layers: Vec<usize>, experts: Experts<'a>) -> Result<()> {
@@ -3870,7 +3598,7 @@ impl<'a> GlmfEngine<'a> {
             }
             if rank == repack_idx && has_online_repack {
                 let online = self.static_partial.as_ref().unwrap().online.as_ref().unwrap();
-                return self.on(0, || online.borrow().coordinator.repack().drain_shutdown());
+                return self.on(0, || online.borrow().drain_repack_shutdown());
             }
             // SAFETY: the engine owns these streams and retains all queued operands.
             self.on(rank, || unsafe { self.library.cuda_stream_synchronize(self.stream_of(rank)) })
@@ -4969,11 +4697,6 @@ impl<'a> GlmfEngine<'a> {
             for rank in 0..self.ranks() { self.graphs_of(rank).borrow_mut().cache_cycle(cycle); }
         }
         if spec {
-            ensure!(
-                !self.static_partial.as_ref().is_some_and(|p| p.online.is_some()),
-                "EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
-                 residency-independent combine preserves strict bitwise spec == decode invariance"
-            );
             // The step records at its programs' capacity; the commit reads that many rows.
             self.replay_rows.set(replay_rows_of(decode_cap(rows)));
         }
@@ -6629,24 +6352,8 @@ impl Drop for GlmfEngine<'_> {
         self.graphs = RefCell::new(GraphBank::new());
         if let Some(peer) = &mut self.peer { peer.graphs = RefCell::new(GraphBank::new()); }
         if let Some(partial) = self.static_partial.take() {
-            if let Some(online) = partial.online.map(RefCell::into_inner) {
-                let t = online.coordinator.telemetry();
-                tracing::info!(
-                    epoch = t.current_epoch,
-                    swaps_requested = t.swaps_requested,
-                    swaps_committed = t.swaps_committed,
-                    pull_failed_link = t.pull_failed_link,
-                    slots_quarantined = t.slots_quarantined,
-                    hit_rate = t.hit_rate(),
-                    step_boundary_stalls = t.step_boundary_stalls,
-                    transport_down = t.transport_down,
-                    "GLM Flash EXPERT_SWAP_BOUNDARY=on engine drop summary"
-                );
-                for event in online.step_events {
-                    // SAFETY: engine stream drained above; no launch references these events.
-                    let _ = unsafe { self.library.cuda_event_destroy(event) };
-                }
-            }
+            // `partial.online` (`OnlineStepDriver`) logs its drop summary and destroys its
+            // `StepEventRing` automatically when `partial` drops after `shutdown_submission()`.
             if let Some(trace) = partial.trace.map(RefCell::into_inner) {
                 trace.log_summary("engine_drop");
                 for event in [trace.ev_start, trace.ev_rtx, trace.ev_done] {

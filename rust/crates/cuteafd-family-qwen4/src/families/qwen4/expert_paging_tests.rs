@@ -506,12 +506,27 @@ fn qwen4_expert_swap_live_admission_reconciliation_and_unqualified_warning() -> 
         available: 200u64 << 30,
     };
 
-    // 1) Verify `[UNQUALIFIED_WORK]` tracing target emission when enabled vs silent when `off`.
+    // 1) Verify `[UNQUALIFIED_WORK]` tracing target is SILENT on qualified 1xRTX+2xSpark (`#1577`)
+    //    and continues emitting on unmeasured Spark topologies (e.g. 4 Sparks).
     {
         let cap = UnqualifiedCapture::default();
         tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
             for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-                expert_swap_unqualified_warning(mode, 2).emit();
+                if let Some(w) = expert_swap_unqualified_warning(mode, 2) {
+                    w.emit();
+                }
+            }
+        });
+        assert!(
+            cap.take().is_empty(),
+            "qualified 1xRTX+2xSpark (#1577) must emit ZERO [UNQUALIFIED_WORK] warnings"
+        );
+
+        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+            for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+                if let Some(w) = expert_swap_unqualified_warning(mode, 4) {
+                    w.emit();
+                }
             }
         });
         let events = cap.take();
@@ -528,7 +543,7 @@ fn qwen4_expert_swap_live_admission_reconciliation_and_unqualified_warning() -> 
             assert_eq!(ev.get("family").map(String::as_str), Some("qwen4_moe"));
             assert!(
                 ev.get("cell")
-                    .is_some_and(|c| c.contains(expected_mode) && c.contains("2xSpark")),
+                    .is_some_and(|c| c.contains(expected_mode) && c.contains("4xSpark")),
                 "{ev:?}"
             );
             assert!(

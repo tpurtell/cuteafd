@@ -253,6 +253,33 @@ impl<'a> PartialExpertCache<'a> {
         unsafe { online.end_step(token, stream) }
     }
 
+    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
+    /// (`#1520` Step 4 Option C3).
+    pub fn begin_round(&mut self) {
+        let Some(online) = &mut self.online else {
+            return;
+        };
+        let _ = online.begin_spec_round();
+    }
+
+    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
+    /// while keeping the pinned resident-expert map immutable.
+    pub fn pump_transfers(&mut self) -> Result<()> {
+        let Some(online) = &mut self.online else {
+            return Ok(());
+        };
+        online.pump_transfers()?;
+        Ok(())
+    }
+
+    /// Release the active round-level map pin before `accept` (or on error/cancel drop).
+    pub fn end_round(&mut self) {
+        let Some(online) = &mut self.online else {
+            return;
+        };
+        let _ = online.end_spec_round();
+    }
+
     /// Legal step-boundary hook (invoked after step commit): drains route deltas, polls fences,
     /// commits ready swaps, and schedules new `#1518` pulls without stalling.
     pub fn tick(&mut self) -> Result<()> {

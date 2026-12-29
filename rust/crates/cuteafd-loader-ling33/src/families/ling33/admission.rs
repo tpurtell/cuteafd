@@ -396,14 +396,6 @@ pub fn admit_with_boundary(
         "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires InputMajor tile order, got {:?}",
         bank.tile_order
     );
-    if online_mode {
-        ensure!(
-            inputs.draft.is_none(),
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
-        );
-    }
     if let Onboard::Layers(p) = onboard {
         ensure!(
             p < inputs.routed.len(),

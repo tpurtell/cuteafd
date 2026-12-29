@@ -514,11 +514,6 @@ impl Hy4Inputs {
                     self.routed.len()
                 )));
             }
-            if pc.online.is_some() && self.draft.is_some() {
-                return Err(invalid(
-                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
-                ));
-            }
             let capacity_rows = usize::try_from(self.prefill.rows.max(u64::from(self.decode_rows)))
                 .map_err(|_| Refusal::Overflow("Hy4 partial workspace rows"))?;
             if pc.workspace_rows == 0 || pc.workspace_rows > capacity_rows {
@@ -1129,11 +1124,6 @@ impl Recipe for Hy4Inputs {
                     pc.pinned_layers,
                     self.routed.len()
                 )));
-            }
-            if pc.online.is_some() && self.draft.is_some() {
-                return Err(invalid(
-                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
-                ));
             }
             let capacity_rows = usize::try_from(self.prefill.rows.max(u64::from(self.decode_rows)))
                 .map_err(|_| Refusal::Overflow("Hy4 partial workspace rows"))?;

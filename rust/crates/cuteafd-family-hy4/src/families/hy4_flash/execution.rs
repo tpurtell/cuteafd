@@ -3061,6 +3061,39 @@ impl<'a> Hy4Engine<'a> {
         self.partial_cache.as_ref().and_then(PartialExpertCache::telemetry)
     }
 
+    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
+    /// (`#1520` Step 4 Option C3).
+    pub fn begin_online_expert_round(&mut self) -> Result<()> {
+        self.require_live()?;
+        if let Some(partial) = self.partial_cache.as_mut() {
+            partial.begin_round();
+        }
+        Ok(())
+    }
+
+    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
+    /// while keeping the pinned resident-expert map immutable.
+    pub fn pump_online_expert_transfers(&mut self) -> Result<()> {
+        self.require_live()?;
+        if self.partial_cache.is_none() {
+            return Ok(());
+        }
+        let lead_device = self.ranks[0].device;
+        let partial = self.partial_cache.as_mut().expect("partial cache present");
+        if let Err(err) = lead_device.run(|| partial.pump_transfers()) {
+            self.terminate();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Release the active round-level map pin before `accept` (or on error/cancel drop).
+    pub fn end_online_expert_round(&mut self) {
+        if let Some(partial) = self.partial_cache.as_mut() {
+            partial.end_round();
+        }
+    }
+
     /// Legal step-boundary hook (`#1520` / `#1572`, non-blocking): drains route deltas, polls
     /// finished fences, commits ready swaps, and schedules new `#1518` pulls. Fails closed if the
     /// engine is already terminal, and marks the engine terminal + drains cleanly on any error.

@@ -1534,6 +1534,28 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     free_kda: &mut Vec<i32>, free_slots: &mut Vec<usize>, trace: &mut Option<crate::shared::speculation_trace::Trace>)
     -> Result<Option<Vec<bool>>> {
     let drafter = engine.drafter.as_ref();
+    // Option C3 (`#1520` Step 4, Decision #455): pin the active resident-expert map snapshot
+    // across draft + verify + selection/rollback while `#1518` RDMA staging and async GPU repacks
+    // keep running continuously in parallel. RAII guard guarantees zero leaked pins on error.
+    engine.begin_online_expert_round();
+    struct GlmfExpertRoundGuard<'e, 'a> {
+        engine: &'e GlmfEngine<'a>,
+        armed: bool,
+    }
+    impl GlmfExpertRoundGuard<'_, '_> {
+        fn disarm(&mut self) {
+            if self.armed {
+                self.armed = false;
+                self.engine.end_online_expert_round();
+            }
+        }
+    }
+    impl Drop for GlmfExpertRoundGuard<'_, '_> {
+        fn drop(&mut self) {
+            self.disarm();
+        }
+    }
+    let mut expert_round = GlmfExpertRoundGuard { engine, armed: true };
     let mut tally = console::Step::begin(lease.index());
     let (draft0, verify0, emit0) = (lane.draft_s, lane.verify_s, lane.emit_s);
     let engine_before = tally.live().then(|| *engine.profile.borrow());
@@ -1628,6 +1650,9 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
     let mut rows: Vec<(&mut GlmfPlacement, usize)> = active.iter_mut().zip(&sequences)
         .map(|(a, s)| (&mut a.placement, s.len())).collect();
     lane.steps += 1;
+    // Pump any `#1518` RDMA pulls that landed during drafting straight into async GPU repack
+    // while keeping the active resident-expert map strictly pinned for verify.
+    engine.pump_online_expert_transfers()?;
     let timer = Instant::now();
     let want_forced_trace = trace.is_some();
     let mut raw_all_masks_none = vec![true; sequences.len()];
@@ -1731,6 +1756,9 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
         engine.seal_committed(&active.iter().zip(&starts).map(|(a, &start)| (&a.placement, start)).collect::<Vec<_>>())?;
     }
     let timer = Instant::now();
+    // Release the round-level map pin right before `Commit::publish` ticks the step-boundary
+    // swap coordinator; verify's non-blocking GPU completion fence protects evicted slots.
+    expert_round.disarm();
     lanes::commit(&mut Commit { engine, drafter, spec, commits: &commits, context: &context, kept: &kept,
         active: &mut *active }).await?;
     lane.verify_s += timer.elapsed().as_secs_f64();
@@ -2793,5 +2821,37 @@ mod constrained_spec_tests {
         assert!(turn.is_scheduler_attached());
         drop(_media);
         assert!(acquire_sidecar_turn(Some(&turn)).is_err());
+    }
+
+    #[test]
+    fn glm5_flash_decode_round_pins_expert_map_across_draft_pump_verify_and_unpins_before_commit() {
+        let round = include_str!("serve.rs")
+            .split_once("\nasync fn decode_round")
+            .unwrap()
+            .1
+            .split_once("\n#[cfg(test)]")
+            .unwrap()
+            .0;
+        let begin = round
+            .find("engine.begin_online_expert_round();")
+            .expect("begin_online_expert_round");
+        let draft = round.find("drafter.draft_device(").expect("draft_device");
+        let pump = round
+            .find("engine.pump_online_expert_transfers()?;")
+            .expect("pump_online_expert_transfers");
+        let verify = round.find("engine.verify_device(").expect("verify_device");
+        let disarm = round
+            .find("expert_round.disarm();")
+            .expect("expert_round.disarm");
+        let commit = round.find("lanes::commit(&mut Commit").expect("lanes::commit");
+        assert!(
+            begin < draft && draft < pump && pump < verify && verify < disarm && disarm < commit,
+            "GLM Flash Option C3 round order violated: begin={begin} draft={draft} pump={pump} verify={verify} disarm={disarm} commit={commit}"
+        );
+        assert!(
+            round.contains("impl Drop for GlmfExpertRoundGuard")
+                && round.contains("self.engine.end_online_expert_round();"),
+            "RAII GlmfExpertRoundGuard must release map pin on every error/cancel exit"
+        );
     }
 }

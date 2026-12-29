@@ -212,14 +212,6 @@ impl ServeArgs {
                 !matches!(self.rtx_expert_layers, OnboardSetting::All),
                 "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
             );
-            if mode.is_online() {
-                ensure!(
-                    self.dfly2 != Some(true),
-                    "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--dfly2) until \
-                     Step 4 residency-independent combine preserves strict bitwise spec == decode \
-                     invariance; drop --dfly2 / pass --dfly2=false or use EXPERT_SWAP_BOUNDARY=static"
-                );
-            }
         } else {
             ensure!(
                 self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none(),
@@ -1243,12 +1235,14 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let effective_engram_warm = worker_args.engram_warm && engram_session.is_none();
 
             cuteafd_loader_placement::placement::reserve::log_plan(&admitted.solved, "hy4_flash");
-            if worker_args.expert_swap_boundary.is_enabled() {
+            if let Some(warning) =
                 cuteafd_loader_hy4::families::hy4_flash::fitq2::routed::expert_swap_unqualified_warning(
                     worker_args.expert_swap_boundary,
                     worker_args.peers.len(),
+                    inputs.draft.is_some(),
                 )
-                .emit();
+            {
+                warning.emit();
             }
             publish_provenance(&worker_args, &pre, &admitted, resolved_attention, decode_rows)?;
             let sampled_free: Vec<u64> = pre.gpus.iter().map(|g| g.free_bytes).collect();
@@ -1353,10 +1347,6 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             };
 
             let partial_cache = if let Some(cache) = &admitted.partial_expert_cache {
-                ensure!(
-                    cache.online.is_none() || inputs.draft.is_none(),
-                    "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting"
-                );
                 let lane = onboarded
                     .first()
                     .and_then(Option::as_ref)

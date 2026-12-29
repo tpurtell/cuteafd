@@ -114,12 +114,6 @@ fn with_sparks(
             sparks > 0,
             "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (1, 2, or 4 Sparks)"
         );
-        ensure!(
-            !mode.is_online() || options.ling33_drafter_snapshot.is_none(),
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
-        );
     }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
     let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;

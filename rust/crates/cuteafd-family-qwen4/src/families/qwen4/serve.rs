@@ -641,6 +641,15 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
         }
         self.engine.tick_online_expert_cache_guarded()
     }
+    fn begin_expert_round(&self) -> Result<()> {
+        self.engine.begin_online_expert_round()
+    }
+    fn pump_expert_transfers(&self) -> Result<()> {
+        self.engine.pump_online_expert_transfers_guarded()
+    }
+    fn end_expert_round(&self) {
+        self.engine.end_online_expert_round();
+    }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.engine.bms_sealer()
     }

@@ -125,27 +125,21 @@ fn cli_and_option_validation_for_glm54_expert_swap_boundary() {
     .unwrap();
     assert_eq!(o.expert_swap_boundary, ExpertSwapBoundary::On);
 
-    // Static allows `--draft`; On refuses `--draft` fail-closed.
-    assert!(options(base(&[
-        "--expert-swap-boundary",
-        "static",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--draft",
-        "/tmp/draft",
-    ]))
-    .is_ok());
-    let draft_err = options(base(&[
-        "--expert-swap-boundary",
-        "on",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--draft",
-        "/tmp/draft",
-    ]))
-    .unwrap_err()
-    .to_string();
-    assert!(draft_err.contains("refuses speculative drafting"), "{draft_err}");
+    // Both Static and On allow `--draft` (`#1520` Step 4 Option C3, Decision #455).
+    for mode in ["static", "on"] {
+        assert!(
+            options(base(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--draft",
+                "/tmp/draft",
+            ]))
+            .is_ok(),
+            "{mode} must permit --draft"
+        );
+    }
 
     // Both Static and On refuse 0 Sparks, TP2, and `--rtx-expert-layers all`.
     for mode in ["static", "on"] {
@@ -549,13 +543,18 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
                 assert_eq!(count, 2, "{mode}: looped layer {loop_layer} must run twice per decode step");
             }
         }
-        // Verify `verify_device(..., speculative=true)` fails closed in `on` mode!
+        // Option C3 (`#1520` Step 4): `on` mode no longer refuses speculative verify because of
+        // online paging — only missing drafter refuses speculative verify here, and round pin/pump/
+        // unpin hooks execute cleanly with zero leaked pins.
         if mode == "on" && cache.online.is_some() {
+            backend.begin_expert_round()?;
+            backend.pump_expert_transfers()?;
+            backend.end_expert_round();
             let err = backend
                 .verify_device(&mut [(&mut req, &[13])], true, &pool)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("refuses speculative"), "{err}");
+            assert!(err.contains("has no drafter"), "{err}");
         }
 
         backend.host().test_exchange = None;

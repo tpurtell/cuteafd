@@ -448,17 +448,32 @@ fn expert_swap_boundary_plan_static_on_warnings_and_refusals() {
         "on must charge {OWNER_REMOTE_ARENA_EXPERT_EXPORT} on every Spark rank"
     );
 
-    // 4) Fail-closed refusals:
-    //    a) `on` + active drafter
+    // 4) Option C3 (`#1520` Step 4, Decision #455): `on` + active drafter fits cleanly with
+    //    exact named online owners and zero `other_bytes`.
     let on_draft = plan(1, 4, |options| {
         let layout = options.layout.as_mut().unwrap();
         layout.expert_swap_boundary = ExpertSwapBoundary::On;
+        layout.pool_tokens = Some(524_288);
     });
-    assert!(!on_draft.fits);
-    let msg = refusal(&on_draft);
-    assert!(msg.contains("refuses speculative drafting"), "{msg}");
+    assert!(on_draft.fits, "EXPERT_SWAP_BOUNDARY=on + drafter must fit cleanly: {:?}", on_draft.hints);
+    let on_draft_mem = on_draft.memory_layout.as_ref().expect("on+draft memory layout");
+    assert!(
+        on_draft_mem.devices[0]
+            .items
+            .iter()
+            .any(|item| item.group == OWNER_PULL_AREA),
+        "on + drafter must charge {OWNER_PULL_AREA} on GPU 0"
+    );
+    assert!(
+        on_draft_mem
+            .devices
+            .iter()
+            .all(|d| d.items.iter().all(|item| item.group != "other")),
+        "on + drafter must have zero 'other' bytes"
+    );
 
-    //    b) TP2 (`gpus=2`)
+    // 5) Remaining fail-closed topology refusals:
+    //    a) TP2 (`gpus=2`)
     let tp2 = plan(2, 2, |options| {
         let layout = options.layout.as_mut().unwrap();
         layout.expert_swap_boundary = ExpertSwapBoundary::Static;

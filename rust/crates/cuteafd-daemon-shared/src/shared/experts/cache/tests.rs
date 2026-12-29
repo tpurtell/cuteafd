@@ -2145,3 +2145,308 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
     assert!(coord.master().layer(2).unwrap().is_resident(3));
     Ok(())
 }
+
+/// `#1520` Step 4 Option C3 (Decision #455, Codex #52344):
+/// Pinned-map verify-vs-decode invariance — even when `#1518` RDMA pulls AND async GPU repacks
+/// complete mid-round (between draft and verify), `MasterResidentTable` and `global_epoch` stay
+/// byte-identical so verify and sequential plain decode observe the exact same resident map `R_E`.
+#[test]
+fn option_c3_pinned_map_verify_vs_decode_invariance_under_concurrent_repack() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    let l3_desc_before = coord.master().layer(3).unwrap().descriptor_map.clone();
+    let l3_bits_before = coord.master().layer(3).unwrap().resident_bitset.clone();
+    let l4_desc_before = coord.master().layer(4).unwrap().descriptor_map.clone();
+    let l4_bits_before = coord.master().layer(4).unwrap().resident_bitset.clone();
+
+    // Begin speculative round: pin active map at epoch 0.
+    let (pin, pinned_ep) = coord.begin_spec_round();
+    assert_eq!(pinned_ep, SwapEpoch(0));
+    assert!(coord.is_map_pinned());
+    assert_eq!(coord.pinned_epoch(), Some(SwapEpoch(0)));
+    assert_eq!(coord.telemetry().active_map_pins, 1);
+    assert_eq!(coord.telemetry().pinned_rounds_started, 1);
+
+    // Hot signal arrives and pull #1 starts during the pinned round.
+    let d1 = RouteDeltaBatch {
+        layers: vec![(3, 5, vec![(5, 25)])],
+        hot_routes: 2,
+        cold_routes: 25,
+        observed_waves: 5,
+    };
+    let s1 = coord.pump_transfers(1_000, Some(&d1), |_| Ok(true))?;
+    assert_eq!(s1.swaps_requested, 1);
+    assert_eq!(s1.swaps_committed, 0);
+    assert!(s1.map_pinned);
+
+    // Pull #1 completes mid-round (during draft) -> pump submits async GPU repack immediately!
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    let s2 = coord.pump_transfers(2_000, None, |_| Ok(true))?;
+    assert_eq!(s2.swaps_committed, 0);
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 3, promote_expert: 5, .. })
+    ));
+
+    // Async GPU repack finishes BEFORE verify even runs!
+    // Even if a mid-round `tick()` runs (e.g., NemoChonk `mtp_draft` -> `complete()`), the map
+    // MUST stay strictly frozen at `SwapEpoch(0)` and defer commit to `ready_commits`!
+    coord.repack_mut().set_ready(1, Ok(true));
+    let s3 = coord.tick(3_000, None, |_| Ok(true))?;
+    assert_eq!(s3.swaps_committed, 0, "pinned round MUST NOT commit swap mid-round");
+    assert_eq!(s3.swaps_deferred, 1);
+    assert_eq!(s3.ready_commits_pending, 1);
+    assert_eq!(s3.epoch, SwapEpoch(0));
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(coord.telemetry().swaps_deferred_by_pin, 1);
+    // Staging slot 0 was freed immediately once GPU repack completed!
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+    // Explicit `commit_ready_swaps` while pinned also refuses to mutate the map.
+    assert_eq!(coord.commit_ready_swaps(3_500)?, 0);
+
+    // Verify (lane 0) and sequential plain decode oracle (lane 1) observe byte-identical maps!
+    let (ep_verify, changed_verify) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    let (ep_decode, changed_decode) = coord.begin_lane_step(1, SwapEpoch(0))?;
+    assert_eq!(ep_verify, SwapEpoch(0));
+    assert_eq!(ep_decode, SwapEpoch(0));
+    assert!(changed_verify.is_empty());
+    assert!(changed_decode.is_empty());
+    assert_eq!(coord.master().layer(3).unwrap().descriptor_map, l3_desc_before);
+    assert_eq!(coord.master().layer(3).unwrap().resident_bitset, l3_bits_before);
+    assert_eq!(coord.master().layer(4).unwrap().descriptor_map, l4_desc_before);
+    assert_eq!(coord.master().layer(4).unwrap().resident_bitset, l4_bits_before);
+    coord.end_lane_step(0, ep_verify, 10)?;
+    coord.end_lane_step(1, ep_decode, 11)?;
+
+    // Release pin at verified boundary and tick -> deferred swap commits atomically (`0 -> 1`).
+    assert_eq!(coord.end_spec_round(pin)?, SwapEpoch(0));
+    assert!(!coord.is_map_pinned());
+    let s4 = coord.tick(4_000, None, |_| Ok(true))?;
+    assert_eq!(s4.swaps_committed, 1);
+    assert_eq!(s4.ready_commits_pending, 0);
+    assert_eq!(s4.epoch, SwapEpoch(1));
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    assert_eq!(coord.telemetry().active_map_pins, 0);
+    assert_eq!(coord.telemetry().pinned_rounds_released, 1);
+    Ok(())
+}
+
+/// `#1520` Step 4 Option C3 (Operator/Codex #52471):
+/// Continuous async `#1518` RDMA staging & repack overlap while the snapshot is pinned:
+/// with ONLY 1 staging slot (`staging_slots = 1`), completing Repack #1 mid-round frees staging
+/// slot 0 IMMEDIATELY and launches Pull #2 into slot 0 while the draft+verify round is STILL
+/// pinned; at the round boundary, Swap #1 commits with reader-fenced eviction while Repack #2
+/// stays cleanly in flight (never stalled or cancelled!).
+#[test]
+fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_while_pinned() -> Result<()> {
+    // Tight `staging_slots = 1` proves zero staging-slot saturation across pinned rounds!
+    let mut coord = make_coordinator(2, 1)?;
+    let (pin, ep0) = coord.begin_spec_round();
+    assert_eq!(ep0, SwapEpoch(0));
+
+    // Seed demand for BOTH layer 3 (expert 5) and layer 4 (expert 6).
+    let demand = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(5, 30)]), (4, 4, vec![(6, 20)])],
+        hot_routes: 0,
+        cold_routes: 50,
+        observed_waves: 8,
+    };
+    let s1 = coord.pump_transfers(1_000, Some(&demand), |_| Ok(false))?;
+    assert_eq!(s1.swaps_requested, 1, "single staging slot launches highest-gain L3 pull first");
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Pulling { layer_id: 3, promote_expert: 5, .. })
+    ));
+
+    // Pull #1 finishes during draft -> pump immediately closes ticket & starts Repack #1 on slot 0.
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    let _ = coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    assert_eq!(coord.pull_client().unwrap().close_calls(t1), 1);
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 3, promote_expert: 5, repack_fence_id: 1, .. })
+    ));
+
+    // Repack #1 finishes while STILL pinned!
+    // Pump MUST:
+    //  1) defer Swap #1 into `ready_commits` (map frozen at epoch 0),
+    //  2) free staging slot 0 IMMEDIATELY, AND
+    //  3) launch Pull #2 (L4 expert 6) into the freed staging slot 0 in the SAME call!
+    coord.repack_mut().set_ready(1, Ok(true));
+    let s2 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    assert_eq!(s2.swaps_committed, 0);
+    assert_eq!(s2.swaps_deferred, 1);
+    assert_eq!(s2.swaps_requested, 1, "freed staging slot 0 must immediately launch L4 pull while pinned");
+    assert_eq!(s2.ready_commits_pending, 1);
+    assert_eq!(coord.global_epoch(), SwapEpoch(0));
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Pulling { layer_id: 4, promote_expert: 6, .. })
+    ));
+
+    // Pull #2 ALSO lands during verify -> starts Repack #2 (fence 2, still running on GPU).
+    let t2 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t2, State::Complete);
+    let _ = coord.pump_transfers(4_000, None, |_| Ok(false))?;
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 4, promote_expert: 6, repack_fence_id: 2, .. })
+    ));
+
+    // Verify executes on pinned epoch 0 and submits GPU completion fence 100 (still in flight).
+    let (verify_ep, changed) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(verify_ep, SwapEpoch(0));
+    assert!(changed.is_empty());
+    coord.end_lane_step(0, verify_ep, 100)?;
+
+    // Round boundary: release pin and tick while verify fence 100 AND Repack #2 are STILL running!
+    coord.end_spec_round(pin)?;
+    let s3 = coord.tick(5_000, None, |_| Ok(false))?;
+    assert_eq!(s3.swaps_committed, 1, "Swap #1 commits atomically at round boundary");
+    assert_eq!(s3.epoch, SwapEpoch(1));
+    assert_eq!(s3.ready_commits_pending, 0);
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    // Verify fence 100 is still running -> evicted L3 bundle MUST stay fenced in `retiring`!
+    assert_eq!(coord.master().retiring_count(), 1);
+    assert!(coord.policy().is_retiring(3, 1).unwrap());
+    // Incomplete Repack #2 MUST stay cleanly in flight (NOT stalled or cancelled!).
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 4, promote_expert: 6, repack_fence_id: 2, .. })
+    ));
+
+    // Next tick: verify fence 100 completes AND Repack #2 finishes -> retired L3 slot reclaims and
+    // Swap #2 commits cleanly!
+    coord.repack_mut().set_ready(2, Ok(true));
+    let s4 = coord.tick(6_000, None, |fid| Ok(fid == 100))?;
+    assert_eq!(s4.steps_retired, 1);
+    assert_eq!(s4.bundles_reclaimed, 1);
+    assert_eq!(s4.swaps_committed, 1);
+    assert_eq!(s4.epoch, SwapEpoch(2));
+    assert!(coord.master().layer(4).unwrap().is_resident(6));
+    assert_eq!(coord.master().retiring_count(), 0);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+    Ok(())
+}
+
+/// `#1520` Step 4 Option C3 (Codex #52344):
+/// Rejected-tail rollback, multi-swap FIFO ordering, nested-pin fail-closed release, and exact
+/// physical slot conservation across partial & full draft rejections (zero leaked pins or slots!).
+#[test]
+fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservation() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    let check_slot_conservation = |c: &OnlineSwapCoordinator<MockPullClient, MockRepack>| {
+        for (&lid, layer) in c.master().layers() {
+            layer.validate().unwrap();
+            let resident = layer.resident_experts().len();
+            let free_fc1 = layer.fc1_free[0].len();
+            let free_fc2 = layer.fc2_free[0].len();
+            assert_eq!(
+                resident + free_fc1,
+                layer.fc1_caps[0],
+                "layer {lid} FC1 physical slot leak (resident={resident}, free={free_fc1}, cap={})",
+                layer.fc1_caps[0]
+            );
+            assert_eq!(
+                resident + free_fc2,
+                layer.fc2_caps[0],
+                "layer {lid} FC2 physical slot leak (resident={resident}, free={free_fc2}, cap={})",
+                layer.fc2_caps[0]
+            );
+        }
+    };
+
+    // Round 1 (partial draft tail rejection & rollback):
+    // Queue TWO completed repacks (L3 expert 5, then L4 expert 6) while pinned!
+    let (pin1, ep1) = coord.begin_spec_round();
+    assert_eq!(ep1, SwapEpoch(0));
+    let d = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(5, 30)]), (4, 4, vec![(6, 20)])],
+        hot_routes: 0,
+        cold_routes: 50,
+        observed_waves: 8,
+    };
+    let s = coord.pump_transfers(1_000, Some(&d), |_| Ok(false))?;
+    assert_eq!(s.swaps_requested, 2);
+    let (t_l3, t_l4) = match (
+        coord.staging().state(0).unwrap().clone(),
+        coord.staging().state(1).unwrap().clone(),
+    ) {
+        (
+            StagingSlotState::Pulling { ticket: a, layer_id: 3, .. },
+            StagingSlotState::Pulling { ticket: b, layer_id: 4, .. },
+        ) => (a, b),
+        other => panic!("unexpected pulling slots: {other:?}"),
+    };
+    coord.pull_client().unwrap().set_state(t_l3, State::Complete);
+    coord.pull_client().unwrap().set_state(t_l4, State::Complete);
+    coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    // Finish L4 repack (fence 2) BEFORE L3 repack (fence 1) to prove exact FIFO completion order!
+    coord.repack_mut().set_ready(2, Ok(true));
+    let sd1 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    assert_eq!(sd1.swaps_deferred, 1);
+    coord.repack_mut().set_ready(1, Ok(true));
+    let sd2 = coord.pump_transfers(4_000, None, |_| Ok(false))?;
+    assert_eq!(sd2.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 2);
+    assert_eq!(coord.ready_commits()[0].layer_id, 4);
+    assert_eq!(coord.ready_commits()[1].layer_id, 3);
+
+    // Verify runs on pinned epoch 0 (submits GPU fence 201), then rejects draft tail tokens.
+    let (vep, _) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(vep, SwapEpoch(0));
+    coord.end_lane_step(0, vep, 201)?;
+
+    // Also test nested pin: a nested pin MUST keep commits blocked until EVERY pin releases!
+    let (nested_pin, nested_ep) = coord.begin_spec_round();
+    assert_eq!(nested_ep, SwapEpoch(0));
+    assert_eq!(coord.telemetry().active_map_pins, 2);
+    coord.end_spec_round(nested_pin)?;
+    assert!(coord.is_map_pinned(), "outer pin1 still active");
+    assert_eq!(coord.tick(4_500, None, |_| Ok(false))?.swaps_committed, 0);
+
+    // Double-unpin and unknown pin fail closed!
+    assert!(coord.end_spec_round(nested_pin).is_err());
+    assert!(coord.end_spec_round(MapPinId(9999)).is_err());
+
+    // After rejected-tail rollback finishes, outer pin1 releases and boundary tick commits BOTH
+    // swaps atomically in exact FIFO order (`L4 -> epoch 1`, `L3 -> epoch 2`) while keeping BOTH
+    // evicted bundles fenced on verify fence 201!
+    coord.end_spec_round(pin1)?;
+    assert!(!coord.is_map_pinned());
+    let sb = coord.tick(5_000, None, |_| Ok(false))?;
+    assert_eq!(sb.swaps_committed, 2);
+    assert_eq!(sb.epoch, SwapEpoch(2));
+    assert_eq!(coord.master().layer(4).unwrap().layer_epoch, SwapEpoch(1));
+    assert_eq!(coord.master().layer(3).unwrap().layer_epoch, SwapEpoch(2));
+    assert_eq!(coord.master().retiring_count(), 2);
+
+    // Round 2 (next step from exact rolled-back frontier, full draft rejection):
+    // Lane 0 synced at epoch 0 now receives complete tables for BOTH changed layers `[3, 4]` at
+    // pinned epoch 2!
+    let (pin2, ep2) = coord.begin_spec_round();
+    assert_eq!(ep2, SwapEpoch(2));
+    let (vep2, changed2) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(vep2, SwapEpoch(2));
+    assert_eq!(changed2, vec![3, 4]);
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    assert!(coord.master().layer(4).unwrap().is_resident(6));
+    coord.end_lane_step(0, vep2, 202)?;
+    coord.end_spec_round(pin2)?;
+
+    // Fence 201 completes while fence 202 is still running -> Round 1's 2 retired bundles reclaim!
+    let sr1 = coord.tick(6_000, None, |fid| Ok(fid == 201))?;
+    assert_eq!(sr1.steps_retired, 1);
+    assert_eq!(sr1.bundles_reclaimed, 2);
+    assert_eq!(coord.master().retiring_count(), 0);
+
+    // Fence 202 completes -> completely quiescent, zero leaked pins/slots/bundles!
+    let sr2 = coord.tick(7_000, None, |fid| Ok(fid == 202))?;
+    assert_eq!(sr2.steps_retired, 1);
+    assert_eq!(coord.telemetry().active_map_pins, 0);
+    assert_eq!(coord.ready_commit_count(), 0);
+    assert_eq!(coord.master().retiring_count(), 0);
+    check_slot_conservation(&coord);
+    Ok(())
+}

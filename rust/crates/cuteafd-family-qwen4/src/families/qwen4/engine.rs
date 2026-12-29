@@ -3369,6 +3369,66 @@ impl<'a> Qwen4Engine<'a> {
         experts.partial.as_ref()?.borrow().telemetry()
     }
 
+    /// Pin the active resident-expert map snapshot across one draft + verify + commit round
+    /// (`#1520` Step 4 Option C3).
+    pub fn begin_online_expert_round(&self) -> Result<()> {
+        if !self.has_online_expert_cache() {
+            return Ok(());
+        }
+        self.require_live()?;
+        if let Some(Experts::Hybrid(experts)) = &self.experts {
+            if let Some(partial) = &experts.partial {
+                partial.borrow_mut().begin_round();
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-blocking mid-round `#1518` pull/repack transfer pump invoked between draft and verify
+    /// while keeping the pinned resident-expert map immutable.
+    pub fn pump_online_expert_transfers_guarded(&self) -> Result<()> {
+        if !self.has_online_expert_cache() {
+            return Ok(());
+        }
+        self.require_live()?;
+        struct PanicGuard<'e, 'a>(&'e Qwen4Engine<'a>, bool);
+        impl Drop for PanicGuard<'_, '_> {
+            fn drop(&mut self) {
+                if !self.1 {
+                    let _ = self.0.shutdown_submission();
+                }
+            }
+        }
+        let mut guard = PanicGuard(self, false);
+        let res = match &self.experts {
+            Some(Experts::Hybrid(experts)) => match &experts.partial {
+                Some(partial) => partial.borrow_mut().pump_transfers(),
+                None => Ok(()),
+            },
+            _ => Ok(()),
+        };
+        match res {
+            Ok(()) => {
+                guard.1 = true;
+                Ok(())
+            }
+            Err(err) => {
+                guard.1 = true;
+                self.shutdown_submission()?;
+                Err(err)
+            }
+        }
+    }
+
+    /// Release the active round-level map pin before `accept` (or on error/cancel drop).
+    pub fn end_online_expert_round(&self) {
+        if let Some(Experts::Hybrid(experts)) = &self.experts {
+            if let Some(partial) = &experts.partial {
+                partial.borrow_mut().end_round();
+            }
+        }
+    }
+
     /// Legal step-boundary hook (`EXPERT_SWAP_BOUNDARY=on`), guarded by live-state + fail-closed
     /// terminal shutdown on error or panic.
     pub fn tick_online_expert_cache_guarded(&self) -> Result<()> {
@@ -4601,11 +4661,6 @@ impl<'a> Qwen4Engine<'a> {
 
     fn verify_step(&self, sequences: &mut [(&mut Qwen4Placement, &[u32])], on_layer: LayerHook<'_>,
         spec: bool, graphs: bool) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            !(spec && self.has_online_expert_cache()),
-            "Qwen4 MoE EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance"
-        );
         self.last_verify.clear();
         if let Some(bms) = &self.bms { bms.require_idle()?; }
         let rows: usize = sequences.iter().map(|(_, t)| t.len()).sum();

@@ -849,11 +849,6 @@ pub fn contract(
                 inv.routed.len()
             )));
         }
-        if pc.online.is_some() && s.mtp {
-            return Err(invalid(
-                "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting until Step 4 residency-independent combine",
-            ));
-        }
         let max_step_rows = usize::try_from(rows.max(s.decode_rows))
             .map_err(|_| Refusal::Overflow("nemochonk partial workspace rows"))?;
         if pc.workspace_rows == 0 || pc.workspace_rows > max_step_rows {
@@ -2419,12 +2414,6 @@ pub fn admit_with_boundary(
         ensure!(
             tile_order == ExpertTileOrder::InputMajor,
             "NemoChonk EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {tile_order:?}"
-        );
-        ensure!(
-            !settings.mtp,
-            "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             pass --mtp 0 or use EXPERT_SWAP_BOUNDARY=static"
         );
     }
     if let p::Pin::Exact(p) = settings.onboard {
