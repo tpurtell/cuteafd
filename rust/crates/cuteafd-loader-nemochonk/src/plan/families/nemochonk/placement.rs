@@ -980,7 +980,7 @@ pub(super) fn solve_fitq2(
              BF16 pair kernels (weights_proj/gate) are fused-only today; pass --mtp 0"
         );
     }
-    if sparks > 0 && catalog.has_ragged_trunk_layers() {
+    if sparks > 0 && catalog.is_ragged {
         anyhow::bail!(
             "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported \
              (scoped to PR 4 / #1615); serve locally on 2x RTX (0 Sparks)"

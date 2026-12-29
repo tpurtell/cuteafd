@@ -1118,7 +1118,7 @@ impl Family for NemoChonk {
             ..Default::default()
         };
         let default_mtp = catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj;
-        if sparks > 0 && catalog.has_ragged_trunk_layers() {
+        if sparks > 0 && catalog.is_ragged {
             let accounting = resident_accounting(&exact, &dense, &[])?;
             return Ok(Some(ExecutablePlan {
                 runtime: RuntimeStatus::Planned,

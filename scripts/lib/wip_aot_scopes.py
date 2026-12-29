@@ -734,7 +734,9 @@ def qwen4_moe_exl3_bits(values):
     return bits
 
 
-def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: bool) -> dict:
+def _load_fitq2_manifest_container(
+    manifest_path: Path, *, require_tile_order: bool, family: str | None = None
+) -> dict:
     """Load and validate the shared FITQ 2.0 manifest container header and required_features."""
     if os.path.islink(manifest_path) and not manifest_path.exists():
         raise ValueError(f'FITQ 2.0 manifest {manifest_path} is a dangling symlink')
@@ -757,8 +759,9 @@ def _load_fitq2_manifest_container(manifest_path: Path, *, require_tile_order: b
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta object')
     req_features = meta.get('required_features')
     if req_features is not None:
+        allowed_features = _FITQ2_ALLOWED_REQUIRED_FEATURES if family == 'nemochonk' else frozenset()
         if (not isinstance(req_features, list)
-                or any(not isinstance(f, str) or f not in _FITQ2_ALLOWED_REQUIRED_FEATURES for f in req_features)):
+                or any(not isinstance(f, str) or f not in allowed_features for f in req_features)):
             raise ValueError(f'unsupported FITQ required_features in {manifest_path}: {req_features!r}')
         if _FITQ2_RAGGED_FEATURE in req_features:
             _validate_ragged_manifest_meta(meta, manifest_path)
@@ -799,7 +802,7 @@ def _validate_ragged_manifest_meta(meta: dict, manifest_path: Path) -> bool:
     return has_ragged_trunk
 
 
-def fitq2_uses_ragged_storage(values) -> bool:
+def fitq2_uses_ragged_storage(values, *, family: str = 'nemochonk') -> bool:
     """Return True iff the FITQ 2.0 checkpoint at `values` has any trunk layer below 95% width."""
     snapshot = checkpoint_snapshot(values, default_model='')
     if snapshot is None:
@@ -807,7 +810,7 @@ def fitq2_uses_ragged_storage(values) -> bool:
     manifest_path = snapshot / _FITQ2_MANIFEST
     if not manifest_path.is_file():
         return False
-    manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=True)
+    manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=True, family=family)
     meta = manifest['meta']
     req = meta.get('required_features') or []
     if _FITQ2_RAGGED_FEATURE not in req:
@@ -831,7 +834,7 @@ def _validate_dense_fitq2(family, values):
     if snapshot is not None:
         manifest_path = snapshot / _FITQ2_MANIFEST
         if manifest_path.is_file() or manifest_path.is_symlink():
-            manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=False)
+            manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=False, family=family)
             dense_codes = {'fq6', *os.environ.get(_FITQ2_DENSE_CODES_KEY, '').split(';')}
             tensors = manifest.get('tensors', {})
             if not isinstance(tensors, dict):
@@ -886,7 +889,7 @@ def fitq2_native_scope(family, values) -> str:
             f'cannot derive FITQ 2.0 WIP AOT scope for {family} ({model or snapshot}): '
             f'checkpoint {_FITQ2_MANIFEST} is missing'
         )
-    manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=True)
+    manifest = _load_fitq2_manifest_container(manifest_path, require_tile_order=True, family=family)
     meta = manifest['meta']
     if not isinstance(meta.get('snapshot'), str) or not meta['snapshot'].strip():
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing meta.snapshot')

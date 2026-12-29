@@ -12224,3 +12224,199 @@ fn ragged_nemochonk_flash_real_block_distribution_mtp_on_2x_rtx_zero_other() {
         acc.other_bytes,
     );
 }
+
+/// OCR #5596 `[IMPORTANT #1]` regression test:
+/// `Fitq2Catalog::resolve_decode` (`check_routed_decode_bank`) must track INT8 decode programs
+/// per active ragged mode, return `NoInt8` (falling back to 16-bit under `EXL3_DECODE=auto`)
+/// whenever ANY required mode lacks programs, fail closed on a partial ragged set, and NEVER
+/// fall through to uniform-only `bank_a8_decode` for a mode requiring `-a8-decode-ragged`:
+/// 1. Hybrid checkpoint (`modes == [false, true]`) with uniform `-a8-decode` only -> `Exact`.
+/// 2. All-ragged checkpoint (`modes == [true]`) with uniform `-a8-decode` only -> `Exact`.
+/// 3. Partial `-a8-decode-ragged` (e.g. `m1` only) -> hard error (not `NoInt8` fallback).
+/// 4. Complete required modes -> `Int8`.
+#[test]
+fn ragged_routed_decode_auto_requires_each_active_mode_and_never_falls_through() {
+    use crate::families::nemochonk::fitq2::Fitq2Catalog;
+    use cuteafd_loader_io::Exl3Codebook;
+    use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Policy};
+    use cuteafd_loader_plan::plan::PlanInput;
+
+    let nano = nano_params_json();
+    let base_cfg = NemoChonkConfig::from_params(&nano).unwrap();
+    let first_moe_sub = base_cfg.blocks[base_cfg.moe_blocks()[0]].mixer_sublayer;
+
+    for (label, is_hybrid) in [("hybrid", true), ("all_ragged", false)] {
+        let snap_dir = tempfile::tempdir().unwrap();
+        let cfg = write_real_package_ragged_nemochonk_snapshot(
+            snap_dir.path(),
+            &nano,
+            &|sub_opt, _e, full_blocks| match sub_opt {
+                Some(sub) if is_hybrid && sub == first_moe_sub => full_blocks,
+                Some(_) => full_blocks / 2,
+                None => full_blocks,
+            },
+            false,
+            false,
+            false,
+            &|_| {},
+        );
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original).unwrap();
+        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+        let expected_modes = if is_hybrid { vec![false, true] } else { vec![true] };
+        assert_eq!(cat.trunk_ragged_modes(&cfg, cfg.moe_blocks().len()), expected_modes, "{label}");
+
+        // Build a program bank containing BOTH uniform and ragged A8 decode exports, then remove
+        // all `-a8-decode-ragged` dirs so ONLY uniform `m{1,16,64}-a8-decode` exist.
+        let bank_dir = tempfile::tempdir().unwrap();
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![2],
+                spark_worlds: vec![],
+                include_mtp: false,
+                ..Default::default()
+            },
+        );
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank_dir.path(), &cfg, &cat);
+        let pkg_name = Exl3Codebook::FitqF32.package_name(
+            "nemochonk_nano",
+            cat.routed_manifest.decoder_tiers(),
+        );
+        let rtx_layout = bank_dir.path().join("share/exl3").join(&pkg_name).join("rtx-tp2");
+
+        // Complete bank resolves routed decode to INT8.
+        let complete = cat
+            .resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+            .unwrap();
+        assert_eq!(complete.decode.routed, Policy::Int8, "{label}: complete bank should select Int8");
+
+        // Save ragged A8 decode manifests, then remove all `-a8-decode-ragged` exports.
+        let mut saved_ragged = Vec::new();
+        for cap in fitq_decode::ROUTED_CAPACITIES {
+            let p = rtx_layout.join(format!("m{cap}-a8-decode-ragged/v41_exl3.json"));
+            saved_ragged.push((p.clone(), std::fs::read(&p).unwrap()));
+            std::fs::remove_file(&p).unwrap();
+        }
+
+        // Uniform `-a8-decode` alone MUST return NoInt8 -> AUTO falls back to Exact (16-bit).
+        let uniform_only = cat
+            .resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+            .unwrap();
+        assert_eq!(
+            uniform_only.decode.routed,
+            Policy::Exact,
+            "{label}: missing -a8-decode-ragged must fall back to Exact under AUTO, got {:?}",
+            uniform_only
+        );
+        assert!(
+            uniform_only.why_exact.as_deref().is_some_and(|w| w.contains("-a8-decode-ragged")),
+            "{label}: why_exact should name missing -a8-decode-ragged: {:?}",
+            uniform_only.why_exact
+        );
+
+        // Partial `-a8-decode-ragged` (only m1 present) MUST fail closed (NOT silently fall back).
+        std::fs::write(&saved_ragged[0].0, &saved_ragged[0].1).unwrap();
+        let partial_err = format!(
+            "{:#}",
+            cat.resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+                .unwrap_err()
+        );
+        assert!(
+            partial_err.contains("only some of the INT8 decode programs"),
+            "{label}: partial ragged A8 decode bank must fail closed, got: {partial_err}"
+        );
+
+        // Restore all `-a8-decode-ragged` exports.
+        for (p, bytes) in &saved_ragged[1..] {
+            std::fs::write(p, bytes).unwrap();
+        }
+        // For all-ragged checkpoints, deleting uniform `-a8-decode` still resolves to INT8
+        // (only ragged mode is active); for hybrid checkpoints, deleting uniform `-a8-decode`
+        // cleanly falls back to Exact.
+        for cap in fitq_decode::ROUTED_CAPACITIES {
+            std::fs::remove_file(rtx_layout.join(format!("m{cap}-a8-decode/v41_exl3.json"))).unwrap();
+        }
+        let ragged_only = cat
+            .resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+            .unwrap();
+        if is_hybrid {
+            assert_eq!(
+                ragged_only.decode.routed,
+                Policy::Exact,
+                "hybrid checkpoint missing uniform -a8-decode must fall back to Exact"
+            );
+        } else {
+            assert_eq!(
+                ragged_only.decode.routed,
+                Policy::Int8,
+                "all-ragged checkpoint with complete -a8-decode-ragged must select Int8"
+            );
+        }
+    }
+}
+
+/// Claude `#53535` PR 1 finding: even when EVERY trunk layer of a ragged FITQ 2.0 package stays
+/// `>=95%` filled (`ZeroFilledFull`, so `catalog.is_ragged && !catalog.has_ragged_trunk_layers()`),
+/// `solve_fitq2` / `fitq2_executable_plan` MUST still refuse `sparks > 0` naming `#1615` because
+/// Spark mount and SparkNest push do not support ragged trailing zero-fill until PR 4 (`#1615`).
+#[test]
+fn ragged_all_filled_layers_still_refuse_sparks_naming_1615() {
+    use crate::families::nemochonk::fitq2::Fitq2Catalog;
+    use cuteafd_loader_plan::plan::PlanInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &nano_params_json(),
+        &|_sub_opt, e, full_blocks| {
+            // Narrow only expert 0 by 1 block -> >99% filled (ZeroFilledFull), still ragged manifest!
+            if e == 0 { full_blocks - 1 } else { full_blocks }
+        },
+        false,
+        false,
+        false,
+        &|_| {},
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+    assert!(cat.is_ragged);
+    assert!(!cat.has_ragged_trunk_layers());
+
+    let bank_dir = tempfile::tempdir().unwrap();
+    let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        bank_dir.path(),
+        &cfg,
+        &cat,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![2],
+            include_mtp: false,
+            ..Default::default()
+        },
+    );
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let mut opts = plan_options(2, 2, 16, 64);
+    opts.vision = MediaMode::Off;
+    {
+        let layout = opts.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+        layout.native_mtp_layers = 0;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.workspace_manifest = Some(manifest);
+    }
+    let report = input.plan(&opts).unwrap();
+    assert!(
+        !report.placement_supported && !report.executable(),
+        "ragged >=95%-filled package with sparks > 0 must fail closed: {:?}",
+        report.hints
+    );
+    assert!(
+        report.hints.iter().any(|h| h.what.contains("#1615")),
+        "ragged Spark refusal must name #1615: {:?}",
+        report.hints
+    );
+}

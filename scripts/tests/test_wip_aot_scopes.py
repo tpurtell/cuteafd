@@ -2080,6 +2080,25 @@ def test_ragged_nemochonk_flash_wip_scopes_and_real_sparknest_package(tmp_path, 
     assert fam_r == "nemochonk"
     assert scopes_r["CUTEAFD_WIP_FITQ_RAGGED"] == "nemochonk_flash"
 
+    # 3b. OCR #5596 [NIT #2]: Non-NemoChonk FITQ 2.0 family (e.g. qwen4_moe) with
+    # `ragged_expert_intermediate` MUST fail early at WIP scoping rather than after a full build.
+    non_nemo_ragged = _write_fitq2_snapshot(
+        tmp_path / "qwen4-moe-ragged",
+        family="qwen4_moe",
+        routed_codes=("fq4",),
+    )
+    q_mf_path = non_nemo_ragged / "fitq_manifest.json"
+    q_mf = json.loads(q_mf_path.read_text(encoding="utf-8"))
+    q_mf["meta"]["required_features"] = ["ragged_expert_intermediate"]
+    q_mf["meta"]["ragged_expert_intermediate"] = {
+        "block": 128,
+        "align_blocks": 1,
+        "layers": {"0": {"full_blocks": 4, "blocks": [2, 4]}},
+    }
+    q_mf_path.write_text(json.dumps(q_mf), encoding="utf-8")
+    with pytest.raises(ValueError, match="unsupported FITQ required_features"):
+        wip.config_scopes({"MODEL_ID": str(non_nemo_ragged), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+
     # 4. Real local SparkNest 3.4bpw-no-zeros snapshot (when mounted).
     real_snap = Path(
         "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros"

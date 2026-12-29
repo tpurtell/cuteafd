@@ -56,10 +56,19 @@ pub(super) fn resolve_companion_params(
     }
     let params_path = snapshot.join("params.json");
     if params_path.is_file() {
-        let params_bytes = view::metadata_bytes(&params_path)
-            .with_context(|| format!("reading companion params.json ({})", params_path.display()))?;
-        let params: Value = serde_json::from_slice(&params_bytes)
-            .with_context(|| format!("parsing companion params.json ({})", params_path.display()))?;
+        let read = view::metadata_bytes(&params_path)
+            .with_context(|| format!("reading companion params.json ({})", params_path.display()))
+            .and_then(|bytes| {
+                let params: Value = serde_json::from_slice(&bytes).with_context(|| {
+                    format!("parsing companion params.json ({})", params_path.display())
+                })?;
+                Ok((bytes, params))
+            });
+        let (params_bytes, params) = match read {
+            Ok(read) => read,
+            Err(error) if header_policy::is_nemochonk_hf_config(&raw_config) => return Err(error),
+            Err(_) => return Ok((raw_config, None)),
+        };
         if header_policy::is_nemochonk_hf_config(&raw_config)
             || header_policy::is_nemochonk_config(&params)
         {
@@ -1473,6 +1482,67 @@ mod sliced_tests {
 
         // Orphan underscore scale without its bare weight fails closed.
         assert!(cp.projection("layers.2.feed_forward.up_proj").is_err());
+    }
+
+    /// OCR #5596 `[NIT #4]`:
+    /// A non-NemoChonk checkpoint with an unrelated/malformed `params.json` beside `config.json`
+    /// must still load `config.json` cleanly via both `read_plain_config` and
+    /// `CheckpointView::select_config`, whereas a NemoChonk HF checkpoint must reject malformed
+    /// companion `params.json`.
+    #[test]
+    fn malformed_companion_params_ignored_for_non_nemochonk_and_rejected_for_nemochonk() -> Result<()> {
+        let non_nemo = tempfile::tempdir()?;
+        std::fs::write(
+            non_nemo.path().join("config.json"),
+            json!({ "model_type": "qwen4_moe", "num_hidden_layers": 2 }).to_string(),
+        )?;
+        std::fs::write(non_nemo.path().join("params.json"), b"{not valid json")?;
+
+        let plain = read_plain_config(non_nemo.path())?;
+        assert_eq!(plain["model_type"], "qwen4_moe");
+        let selected_cfg = CheckpointView::select_config(non_nemo.path(), CoreView::Original)?;
+        assert_eq!(selected_cfg["model_type"], "qwen4_moe");
+        let view = CheckpointView::select(non_nemo.path(), CoreView::Original)?;
+        assert_eq!(view.config()?["model_type"], "qwen4_moe");
+        assert!(
+            !view.metadata_files().iter().any(|f| f == "params.json"),
+            "non-NemoChonk view must not bind ignored malformed params.json"
+        );
+
+        let nemo = tempfile::tempdir()?;
+        std::fs::write(
+            nemo.path().join("config.json"),
+            json!({
+                "model_type": "nemochonk",
+                "architectures": ["NemoChonkForCausalLM"],
+                "num_hidden_layers": 2
+            })
+            .to_string(),
+        )?;
+        std::fs::write(nemo.path().join("params.json"), b"{not valid json")?;
+
+        let plain_err = format!("{:#}", read_plain_config(nemo.path()).unwrap_err());
+        assert!(
+            plain_err.contains("parsing companion params.json"),
+            "NemoChonk read_plain_config must reject malformed params.json, got: {plain_err}"
+        );
+        let select_cfg_err = format!(
+            "{:#}",
+            CheckpointView::select_config(nemo.path(), CoreView::Original).unwrap_err()
+        );
+        assert!(
+            select_cfg_err.contains("parsing companion params.json"),
+            "NemoChonk CheckpointView::select_config must reject malformed params.json, got: {select_cfg_err}"
+        );
+        let view_err = format!(
+            "{:#}",
+            CheckpointView::select(nemo.path(), CoreView::Original).unwrap_err()
+        );
+        assert!(
+            view_err.contains("parsing companion params.json"),
+            "NemoChonk CheckpointView::select must reject malformed params.json, got: {view_err}"
+        );
+        Ok(())
     }
 
 }

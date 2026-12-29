@@ -329,7 +329,7 @@ impl TowerSpec {
 
     pub fn from_snapshot(snapshot: &Path, max_tokens: usize) -> Result<Self> {
         let cfg = cuteafd_loader_placement::plan::checkpoint::read_plain_config(snapshot)
-            .map_err(|error| VisionError::Unsupported(error.to_string()))?;
+            .map_err(|error| VisionError::Unsupported(format!("{error:#}")))?;
         use cuteafd_loader_placement::plan::checkpoint::header_policy::{ling_model, LingModel};
         if ling_model(&cfg) == Some(LingModel::Flash33) {
             return Self::ling_still(snapshot, max_tokens);

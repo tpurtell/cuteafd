@@ -1883,7 +1883,7 @@ mod tests {
             "hybrid_layer_pattern": "M-M*EM",
             "gdp": {},
             "residual": { "wide_residual": {} },
-            "moe": { "expert_latent_dim": 256, "expert_hidden_dim": 512, "num_experts": 3 },
+            "moe": { "expert_latent_dim": 256, "expert_hidden_dim": 512, "num_experts": 4 },
             "quantization_config": {
                 "quant_method": "fitq",
                 "version": "2.0",
@@ -1894,7 +1894,7 @@ mod tests {
 
         let build_ragged_dir = |blocks: &[usize], corrupt_e1_srow: Option<f32>| -> Result<(tempfile::TempDir, BTreeMap<String, Vec<u8>>)> {
             let dir = tempfile::tempdir()?;
-            let codes = ["fq2p5", "fq4", "fq6"];
+            let codes = ["fq2p5", "fq4", "fq6", "fq4"];
             let mut nemochonk_cfg_cur = nemochonk_cfg.clone();
             nemochonk_cfg_cur["moe"]["num_experts"] = json!(blocks.len());
             let mut raw = BTreeMap::<String, Vec<u8>>::new();
@@ -2001,17 +2001,40 @@ mod tests {
                 sink.verify_complete()?;
 
                 for p in &plan.projections {
-                    let n_e = filled_blocks[p.expert];
-                    let shard = RaggedExpertShard::for_expert(n_e, p.expert, 2, rank)?;
-                    let want_fill = shard.count_blocks < 2;
+                    // Literal expected (start_blocks, count_blocks, want_fill) per (expert, rank) —
+                    // never derived from `RaggedExpertShard::for_expert` or `p.*_range`.
+                    let (exp_start_blocks, exp_count_blocks, want_fill) = match (p.expert, rank) {
+                        (0, 0) => (0usize, 2usize, false),
+                        (0, 1) => (2usize, 1usize, true),
+                        (1, 0) => (0usize, 1usize, true),
+                        (1, 1) => (1usize, 2usize, false),
+                        (_, 0) => (0usize, 2usize, false),
+                        (_, 1) => (2usize, 2usize, false),
+                        _ => unreachable!(),
+                    };
+                    let exp_tile_range = (exp_start_blocks * 8)..((exp_start_blocks + exp_count_blocks) * 8);
+                    let exp_elem_range = (exp_start_blocks * 128)..((exp_start_blocks + exp_count_blocks) * 128);
+                    let is_down = p.kind.is_down();
                     assert_eq!(p.has_trailing_zero_fill(), want_fill, "{} rank={rank} {order:?}", p.record_name);
+                    if is_down {
+                        assert_eq!(p.k_tile_range, exp_tile_range, "{} rank={rank}: k_tile_range", p.record_name);
+                        assert_eq!(p.n_tile_range, 0..16, "{} rank={rank}: n_tile_range", p.record_name);
+                        assert_eq!(p.s_row_range, 0..256, "{} rank={rank}: s_row_range", p.record_name);
+                        assert_eq!(p.in_sign_range, exp_elem_range, "{} rank={rank}: in_sign_range", p.record_name);
+                        assert_eq!(p.out_sign_range, 0..256, "{} rank={rank}: out_sign_range", p.record_name);
+                    } else {
+                        assert_eq!(p.k_tile_range, 0..16, "{} rank={rank}: k_tile_range", p.record_name);
+                        assert_eq!(p.n_tile_range, exp_tile_range, "{} rank={rank}: n_tile_range", p.record_name);
+                        assert_eq!(p.s_row_range, exp_elem_range, "{} rank={rank}: s_row_range", p.record_name);
+                        assert_eq!(p.in_sign_range, 0..256, "{} rank={rank}: in_sign_range", p.record_name);
+                        assert_eq!(p.out_sign_range, exp_elem_range, "{} rank={rank}: out_sign_range", p.record_name);
+                    }
 
                     let got_tiles = &sink.view_bytes(&p.tiles_buffer)?[p.tiles_offset..p.tiles_offset + p.tiles_bytes];
                     let got_srow = &sink.view_bytes(&p.srow_buffer)?[p.srow_offset..p.srow_offset + p.row_scales_bytes];
                     let raw_streams = &raw[&format!("{}.streams", p.record_name)];
                     let raw_srow = &raw[&format!("{}.s_row", p.record_name)];
 
-                    let is_down = p.kind.is_down();
                     let stride_tiles = p.global_shape[0] / 16;
                     let real_k = p.k_tile_range.len();
                     let real_n = p.n_tile_range.len();
@@ -2129,10 +2152,12 @@ mod tests {
             assert!(format!("{err:#}").contains("0 blocks"), "rank={rank}: {err:#}");
         }
 
-        // Compact ragged (<95% kept width): 3 experts [1, 3, 4] (8/12 = 66.7% < 95%) across TP2:
-        // - e=0 (fq2p5, n_e=1): rank 0 has 1 block, rank 1 has 0 blocks -> empty fq2p5 tier gets 16B stub!
-        // - e=1 (fq4, n_e=3): rank 0 has 1 block, rank 1 has 2 blocks
-        // - e=2 (fq6, n_e=4): rank 0 has 2 blocks, rank 1 has 2 blocks
+        // Compact ragged (<95% kept width): 4 experts [1, 3, 4, 2] (10/16 = 62.5% < 95%) across TP2,
+        // with TWO same-code experts (`e=1` and `e=3` both `fq4`) to verify non-zero prefix-sum offsets:
+        // - e=0 (fq2p5, n_e=1): rank 0 has 1 block (0..1), rank 1 has 0 blocks -> empty fq2p5 tier gets 16B stub!
+        // - e=1 (fq4,   n_e=3): rank 0 has 1 block (0..1), rank 1 has 2 blocks (1..3)
+        // - e=2 (fq6,   n_e=4): rank 0 has 2 blocks (0..2), rank 1 has 2 blocks (2..4)
+        // - e=3 (fq4,   n_e=2): rank 0 has 1 block (0..1, fq4 offset=1), rank 1 has 1 block (1..2, fq4 offset=2)
         // Verifies prefix-sum offsets, 3*E ragged_map upload via routed_initial_words, 16B empty
         // stubs, zeroed intermediate_rotations tails, rank-asymmetric TP2 arenas, PR 2's
         // validate_ragged_map, and fail-closed on spark=true / N64Major / SparkNest push!
@@ -2143,7 +2168,7 @@ mod tests {
             };
             use cuteafd_loader_placement::V41Exl3Layer;
 
-            let compact_blocks = [1usize, 3, 4];
+            let compact_blocks = [1usize, 3, 4, 2];
             let (cdir, craw) = build_ragged_dir(&compact_blocks, None)?;
             let cview = CheckpointView::select(cdir.path(), CoreView::Original)?;
             let mut cstager = Fitq2Stager::new(cdir.path());
@@ -2173,7 +2198,20 @@ mod tests {
             for (rank, plan) in [(0usize, &p0), (1usize, &p1)] {
                 plan.verify_accounting()?;
                 let rmap = plan.ragged_map.as_ref().expect("compact ragged plan must carry ragged_map");
-                assert_eq!(rmap.len(), 3 * plan.experts);
+                let expected_rmap: Vec<i32> = if rank == 0 {
+                    vec![
+                        0, 0, 0, 0, // ungated gate row
+                        1, 1, 2, (1 << 12) | 1, // up row: fq2p5[0+1], fq4[0+1], fq6[0+2], fq4[1+1]
+                        1, 1, 2, (1 << 12) | 1, // down row
+                    ]
+                } else {
+                    vec![
+                        0, 0, 0, 0, // ungated gate row
+                        0, 2, 2, (2 << 12) | 1, // up row: fq2p5[0+0], fq4[0+2], fq6[0+2], fq4[2+1]
+                        0, 2, 2, (2 << 12) | 1, // down row
+                    ]
+                };
+                assert_eq!(rmap, &expected_rmap, "rank={rank}: literal ragged_map prefix-sum mismatch");
 
                 // Claude #53215 forward note #2: routed_initial_words MUST emit `ragged_map`.
                 let mut emitted = BTreeMap::<String, Vec<i32>>::new();

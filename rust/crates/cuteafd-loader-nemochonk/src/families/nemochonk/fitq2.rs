@@ -3567,35 +3567,65 @@ impl Fitq2Catalog {
         sparks: usize,
         draft: Option<&[usize]>,
     ) -> Result<()> {
+        use cuteafd_loader_placement::plan::fitq_programs::Int8Programs;
         use cuteafd_loader_plan::plan::fitq_bank::{bank_a8_decode, package_root_beside};
         let family = crate::plan::families::nemochonk::exl3_package_family(cfg)
             .context("unknown NemoChonk routed geometry")?;
         let root = |tiers| package_root_beside(manifest, &Exl3Codebook::FitqF32.package_name(family, tiers));
         let trunk = root(self.routed_manifest.decoder_tiers())?;
         let rtx_layout = trunk.join(format!("rtx-tp{gpus}"));
-        let mut layouts = vec![rtx_layout.clone()];
+        if self.has_ragged_trunk_layers() || (draft.is_some() && self.mtp_is_ragged) {
+            let mut required: Vec<(PathBuf, bool)> = self
+                .trunk_ragged_modes(cfg, cfg.moe_blocks().len())
+                .into_iter()
+                .map(|ragged| (rtx_layout.clone(), ragged))
+                .collect();
+            if let Some(tiers) = draft {
+                required.push((root(tiers)?.join("rtx-tp1"), self.mtp_is_ragged));
+            }
+            // A separate SM121 build verifies the sealed policy on each remote worker.
+            if sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)? {
+                required.extend(
+                    (0..sparks).map(|rank| (trunk.join(format!("tp{sparks}-rank{rank}")), false)),
+                );
+            }
+            if required.is_empty() {
+                return Err(fitq_decode::NoInt8("no NemoChonk routed INT8 decode programs".into()).into());
+            }
+            let mut checked = Vec::with_capacity(required.len());
+            for (layout, ragged) in required {
+                let mut progs = Int8Programs::default();
+                let suffix = if ragged { "-a8-decode-ragged" } else { "-a8-decode" };
+                for cap in fitq_decode::ROUTED_CAPACITIES {
+                    let path = layout.join(format!("m{cap}{suffix}/v41_exl3.json"));
+                    if path.try_exists().with_context(|| path.display().to_string())? {
+                        progs.found();
+                    } else {
+                        progs.missing(path.display().to_string());
+                    }
+                }
+                checked.push(progs);
+            }
+            // Fail closed first if any active mode has a partial INT8 decode set.
+            for progs in &checked {
+                if progs.has_any() {
+                    progs.decode("nemochonk")?;
+                }
+            }
+            // Otherwise return NoInt8 if any active mode lacks INT8 decode programs completely,
+            // never falling through to uniform-only `bank_a8_decode` when `-ragged` is required.
+            for progs in &checked {
+                progs.decode("nemochonk")?;
+            }
+            return Ok(());
+        }
+        let mut layouts = vec![rtx_layout];
         if let Some(tiers) = draft {
             layouts.push(root(tiers)?.join("rtx-tp1"));
         }
         // A separate SM121 build verifies the sealed policy on each remote worker.
         if sparks > 0 && trunk.try_exists()? && pkg_root_has_spark_layouts(&trunk, sparks)? {
             layouts.extend((0..sparks).map(|rank| trunk.join(format!("tp{sparks}-rank{rank}"))));
-        }
-        if self.has_ragged_trunk_layers() {
-            let modes = self.trunk_ragged_modes(cfg, cfg.moe_blocks().len());
-            let mut any = false;
-            for &ragged in &modes {
-                let suffix = if ragged { "-a8-decode-ragged" } else { "-a8-decode" };
-                for cap in fitq_decode::ROUTED_CAPACITIES {
-                    let path = rtx_layout.join(format!("m{cap}{suffix}/v41_exl3.json"));
-                    if path.try_exists().with_context(|| path.display().to_string())? {
-                        any = true;
-                    }
-                }
-            }
-            if any {
-                return Ok(());
-            }
         }
         for layout in layouts {
             if bank_a8_decode(&layout, &fitq_decode::ROUTED_CAPACITIES)?.has_any() {
@@ -3967,11 +3997,8 @@ pub fn verify_fitq2_program_bank_with_partial(
     let moe_blocks = cfg.moe_blocks();
     let moe_layers = moe_blocks.len();
     if req.sparks > 0 && req.onboard_layers < moe_layers {
-        let spark_has_ragged = moe_blocks[req.onboard_layers..]
-            .iter()
-            .any(|&b| catalog.sublayer_is_ragged(cfg.blocks[b].mixer_sublayer));
         ensure!(
-            !spark_has_ragged,
+            !catalog.is_ragged,
             "NemoChonk FITQ 2.0 ragged Spark offload is not yet supported (scoped to PR 4 / #1615); \
              serve locally on 2x RTX (0 Sparks)"
         );
