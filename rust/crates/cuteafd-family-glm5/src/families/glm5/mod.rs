@@ -3,6 +3,7 @@
 use crate::shared::speculation::dflash;
 mod graph_sites;
 pub use crate::shared::bms_mla::{bms, bms_slots, bms_state};
+pub mod backend;
 pub mod engine;
 pub mod prefix;
 mod packed_check;

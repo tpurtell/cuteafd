@@ -194,7 +194,6 @@ mod tests {
     fn every_serve_loop_wires_shared_phase_recording_points() {
         let single_lane_loops = [
             ("shared/qwen/scheduler.rs", include_str!("qwen/scheduler.rs").to_owned()),
-            ("families/glm5/serve.rs", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
             ("families/mimo_v2/serve.rs", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs")),
             ("families/deepseek_v4/serve.rs", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs")),
         ];

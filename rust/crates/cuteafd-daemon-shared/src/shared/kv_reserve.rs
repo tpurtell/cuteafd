@@ -499,9 +499,8 @@ mod tests {
     #[test]
     fn every_serve_loop_reserves_by_chunks_and_stalls_instead_of_truncating() {
         for (family, source) in [
-            ("Qwen scheduler (Qwen, Kimi, Step-5, GLM Flash)", include_str!("qwen/scheduler.rs").to_owned()),
+            ("Qwen scheduler (Qwen, Kimi, Step-5, GLM, GLM Flash)", include_str!("qwen/scheduler.rs").to_owned()),
             ("V4", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs")),
-            ("GLM", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
             ("MiMo", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs")),
         ] {
             assert!(source.contains("reserve.admit(") && source.contains("reserve.round("), "{family}");

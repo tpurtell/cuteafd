@@ -110,7 +110,6 @@ mod first_request_tests {
             assert_eq!(calls.get(), usize::from(completed > 0));
         }
         for (name, source) in [
-            ("glm5", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
             ("qwen", include_str!("qwen/scheduler.rs").to_owned()),
         ] {
             let publish = source.split_once("\nfn publish").unwrap().1.split_once("\n}\n").unwrap().0;

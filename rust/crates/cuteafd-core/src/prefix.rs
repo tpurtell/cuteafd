@@ -1736,11 +1736,11 @@ pub const ALL_FAMILY_KV_TIER_DESCRIPTORS: &[FamilyKvTierDescriptor] = &[
     FamilyKvTierDescriptor {
         family: "glm5",
         page_kind: KvTierPageKind::MlaHybridWithMarks,
-        uses_shared_scheduler: false,
+        uses_shared_scheduler: true,
         supports_spark_kv_vault: false,
         supports_kv_tier_host_ddr5: false,
         supports_kv_tier_spark: false,
-        summary_reason: "glm5 uses a custom serving loop outside shared::qwen::scheduler (with optional BMS open-page marks / pooled draft pages); KvTierRuntime hookup is not wired yet (#1521)",
+        summary_reason: "glm5 carries optional BMS open-page marks and pooled draft pages; KvTierRuntime qualification is not wired yet (#1521)",
     },
     FamilyKvTierDescriptor {
         family: "glm5_flash",

@@ -189,8 +189,9 @@ mod retirement_tests {
     }
 
     #[test]
-    fn glm5_retires_first_token_before_idle_receive() {
-        check_retirement_sites("glm5", &crate::shared::source_paths::read_family_source("glm5", "serve.rs"));
+    fn glm5_delegates_retirement_to_shared_scheduler() {
+        let source = crate::shared::source_paths::read_family_source("glm5", "serve.rs");
+        assert!(source.contains("scheduler::schedule("));
     }
 
     #[test]
@@ -229,7 +230,6 @@ mod retirement_tests {
         for (name, source) in [
             ("shared/qwen/scheduler.rs", include_str!("qwen/scheduler.rs").to_owned()),
             ("deepseek_v4/serve.rs", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs")),
-            ("glm5/serve.rs", crate::shared::source_paths::read_family_source("glm5", "serve.rs")),
             ("mimo_v2/serve.rs", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs")),
         ] {
             assert!(source.contains("eos_stop_suppressed("), "{name} missing eos_stop_suppressed");

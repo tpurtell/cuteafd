@@ -163,7 +163,13 @@ fn snapshot_identity(snapshot: &std::path::Path) -> Result<serde_json::Value> {
 pub fn probe_features(prompt: &Prompt, media: &mut RequestMedia,
     cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &std::path::Path,
     expander: Option<&MistralSpanExpander>) -> Result<()> {
-    let Some(probe) = prompt.job.probe.as_ref().filter(|p| p.spec.score_from.is_some() && !p.spec.media.is_empty()) else {
+    probe_features_job(&prompt.job, media, cache, snapshot, expander)
+}
+
+pub fn probe_features_job(job: &NativeRequest, media: &mut RequestMedia,
+    cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &std::path::Path,
+    expander: Option<&MistralSpanExpander>) -> Result<()> {
+    let Some(probe) = job.probe.as_ref().filter(|p| p.spec.score_from.is_some() && !p.spec.media.is_empty()) else {
         return Ok(());
     };
     let Some(root) = std::env::var_os("CUTEAFD_MEDIA_FEATURES_DIR") else { return Ok(()); };
@@ -171,7 +177,7 @@ pub fn probe_features(prompt: &Prompt, media: &mut RequestMedia,
     anyhow::ensure!(probe.spec.cold && probe.spec.no_speculation, "feature probes require explicit cold/no_speculation");
     probe.spec.validate_media_geometry(cuteafd_core::media::ImageTokenGeometry {
         merge: expander.merge, row_markers: 1 })?;
-    crate::shared::probe::features::apply_probe_features(&prompt.job, media, cache,
+    crate::shared::probe::features::apply_probe_features(job, media, cache,
         &std::path::PathBuf::from(root), &snapshot_identity(snapshot)?,
         "446a570e62b04a89ea001604ada7366baac2ea67")
 }

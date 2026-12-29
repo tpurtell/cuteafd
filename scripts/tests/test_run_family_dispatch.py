@@ -5395,7 +5395,7 @@ def test_servers_and_launcher_agree_where_the_shared_start_is_on_by_default() ->
     import re
 
     on = {path.parts[path.parts.index("families") + 1] for path in (ROOT / "rust/crates").glob("cuteafd-family-*/src/families/*/**/*.rs")
-          if re.search(r"fn shared_start_by_default\(&self\) -> bool \{ true \}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
+          if re.search(r"fn shared_start_by_default\(&self\) -> bool \{\s*true\s*\}|MessageStarts::load\([^;]*, true\)\?;", path.read_text())}
     assert on == {"ernie55_flash", "glm5", "glm54", "glm5_flash", "hy4_flash", "kimi_k3", "mimo_v2", "muse_glimmer", "nemochonk", "qwen3_5", "qwen4", "step5"}
     points = subprocess.run(["bash", "-c", 'source "$1"; for family in "${@:2}"; do family_prefix_points "$family"; done', "_",
                              str(ROOT / "scripts/lib/family-keys.sh"), *sorted(on - {"qwen4"}), "qwen4_moe"], capture_output=True, text=True, check=True)

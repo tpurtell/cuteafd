@@ -339,11 +339,11 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
         cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
             "glm5",
             cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
-            false,
+            true,
             layout.mark_bytes > 0,
             layout.page_owners == PageOwners::Parity,
             layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
-            "glm5 uses a custom serving loop outside shared::qwen::scheduler (with optional BMS open-page marks / pooled draft pages); KvTierRuntime hookup is not wired yet (#1521)",
+            "glm5 carries optional BMS open-page marks and pooled draft pages; KvTierRuntime qualification is not wired yet (#1521)",
         )
     }
     /// A BMS open page is rewritten when it seals, so capture and fork copy it (RFC #402 C6).
@@ -1006,7 +1006,7 @@ mod ownership_tests {
                 let lease = reserve.lease(16_320, 3000, 4, Reserve::limit(&cache, &family, 1 << 20))?;
                 let rows = reserve.admit(&cache, &family, &active, &stalled, &[], &lease).unwrap();
                 let placement = cache.admit_cold(&family, 16_320, rows,
-                    |pages| GlmPlacement { pages, len: 16_320, draft_slot: Some(slot), bms_slot: None })?.placement;
+                    |pages| GlmPlacement { pages, len: 16_320, state_slot: slot as i32, draft_slot: Some(slot), bms_slot: None, media_spans: Vec::new() })?.placement;
                 family.frontiers.borrow_mut()[slot] = 16_320;
                 let initial_rows = placement.pages.len() * PAGE_ROWS;
                 active.push(Request { placement, lease, produced: 1, initial_rows, media: vec![slot as u8; 128] });
@@ -1078,7 +1078,7 @@ mod ownership_tests {
         assert_eq!(layout.reuse().skipped(2700, 2760), 2688, "a partial match");
         assert_eq!(layout.reuse().skipped(2624, 2624), 2624);
         let family = Prefix { device: MockDevice { layout, frontiers: std::cell::RefCell::new([0; 3]) } };
-        let mut placement = GlmPlacement { pages: (0..42).collect(), len: 0, draft_slot: None, bms_slot: None };
+        let mut placement = GlmPlacement { pages: (0..42).collect(), len: 0, state_slot: 0, draft_slot: None, bms_slot: None, media_spans: Vec::new() };
         let refused = family.restore(None, &mut placement, 2660).unwrap_err().to_string();
         assert!(refused.contains("inside an open page"), "{refused}");
         assert_eq!(placement.len, 0, "nothing restored");
@@ -1106,7 +1106,7 @@ mod ownership_tests {
         let mut cache = PrefixCache::<StubCopyEngine>::new(layout, PrefixConfig {
             entries: 4, mark_slots: 4, keep_logits: true, min_tokens: 1 }, None)?;
         let prompt: Vec<u32> = (100..170).collect();
-        let placement = |slot: usize| move |pages: Vec<u32>| GlmPlacement { pages, len: 0, draft_slot: None, bms_slot: Some(slot) };
+        let placement = |slot: usize| move |pages: Vec<u32>| GlmPlacement { pages, len: 0, state_slot: slot as i32, draft_slot: None, bms_slot: Some(slot), media_spans: Vec::new() };
         let cold = cache.admit(&family, &prompt, 160, false, placement(0))?;
         assert_eq!(cold.resume, 0);
         let mut cold = cold.placement;
@@ -1117,7 +1117,7 @@ mod ownership_tests {
         assert!(repeat.after.is_some_and(|after| after.logits.is_some()), "the first token comes from the snapshot");
         assert_eq!(cache.stats().hit_tokens, prompt.len() as u64);
         // Without the mark the same restore is refused: the staging would be the slot's stale rows.
-        let mut bare = GlmPlacement { pages: (0..3).collect(), len: 0, draft_slot: None, bms_slot: Some(2) };
+        let mut bare = GlmPlacement { pages: (0..3).collect(), len: 0, state_slot: 2, draft_slot: None, bms_slot: Some(2), media_spans: Vec::new() };
         assert!(family.restore(None, &mut bare, prompt.len()).is_err());
         family.restore(Some(MarkSlot(0)), &mut bare, prompt.len()).unwrap();
         cache.release(&family, &cold.pages)?;

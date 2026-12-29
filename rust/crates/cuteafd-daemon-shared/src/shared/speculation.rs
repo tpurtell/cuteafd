@@ -47,7 +47,7 @@ mod tests {
         // These are wiring checks for adapters whose constructors require an
         // admitted accelerator. The policy itself is exercised with CPU replays.
         for (family, source, declaration) in [
-            ("GLM 5.3 / ML4", crate::shared::source_paths::read_family_source("glm5", "serve.rs"), "d.score_source())"),
+            ("GLM 5.3 / ML4", crate::shared::source_paths::read_family_source("glm5", "backend.rs"), "d.score_source())"),
             ("GLM Flash", crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs"), "drafter.head_kind())"),
             ("GLM Flash routes", crate::shared::source_paths::read_family_source("glm5_flash", "dspark.rs"), "Self::Dflash2(d) => d.score_source()"),
             ("Kimi", crate::shared::source_paths::read_family_source("kimi_k3", "draft_common.rs"), "Self::Block { .. } => cuteafd_core::HeadScore::Probability"),

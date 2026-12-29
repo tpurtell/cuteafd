@@ -125,6 +125,12 @@ pub trait Backend<'a> {
     fn boundaries_by_default(&self) -> usize { 0 }
     /// Optional checkpoint/view system fingerprint advertised on `InferenceChunk::Ready`.
     fn system_fingerprint(&self) -> Option<String> { None }
+    /// Maps a media admission/encoding error to the client-facing failure.
+    /// Defaults to [`media_failure`]; families whose client contract sanitizes
+    /// raw encoder errors (e.g. `shared::vision::encoder::failure`) override it.
+    fn media_failure(&self, error: cuteafd_engine::media::MediaError) -> NativeFailure {
+        media_failure(error)
+    }
     /// Optional family-specific fields merged into `/v1/stats` when published.
     /// `idle` is true only when the scheduler is idle (no active, prefilling,
     /// stalled, or in-flight KV restore/tier work).
@@ -2082,7 +2088,7 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                         });
                         let events = waiter.job.job.events.clone();
                         if let Err((_, error)) = media.enqueue(waiter) {
-                            let _ = events.send(Err(media_failure(error)));
+                            let _ = events.send(Err(engine.media_failure(error)));
                             accepted_events.retire(&events);
                         }
                         continue;
@@ -2565,7 +2571,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         ready
                     }
                     MediaPoll::Failed(prompt, error) => {
-                        let _ = prompt.job.events.send(Err(media_failure(error)));
+                        let _ = prompt.job.events.send(Err(engine.media_failure(error)));
                         accepted_events.retire(&prompt.job.events);
                         continue;
                     }
@@ -2747,9 +2753,16 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             continue;
                         }
                         let resume = peek_prompt(engine, &cache, neural, &prompt);
-                        let waiter = MediaWaiter::new(prompt, request_media, jobs, resume)?;
+                        let waiter = match MediaWaiter::new(prompt, request_media, jobs, resume) {
+                            Ok(waiter) => waiter,
+                            Err(error) => {
+                                let _ = events.send(Err(engine.media_failure(error)));
+                                accepted_events.retire(&events);
+                                continue;
+                            }
+                        };
                         if let Err((_, error)) = media.enqueue(waiter) {
-                            let _ = events.send(Err(media_failure(error)));
+                            let _ = events.send(Err(engine.media_failure(error)));
                             accepted_events.retire(&events);
                         }
                         continue;
@@ -3086,7 +3099,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     release(family, cache, &mut free_slots, &admitted.placement, geometry.family, || engine.cancel(&admitted.placement));
                     let events = waiter.job.job.events.clone();
                     if let Err((_, error)) = media.enqueue(waiter) {
-                        let _ = events.send(Err(media_failure(error)));
+                        let _ = events.send(Err(engine.media_failure(error)));
                         accepted_events.retire(&events);
                     }
                     continue;
@@ -4451,6 +4464,20 @@ mod media_failure_tests {
     fn encoder_failure_retains_the_precise_reason() {
         assert!(matches!(super::media_failure(cuteafd_engine::media::MediaError::Encoder("socket died".into())),
             cuteafd_api::openai::NativeFailure::Unavailable(message) if message == "vision encoder unavailable: socket died"));
+    }
+
+    #[test]
+    fn scheduler_routes_media_errors_through_backend_hook() {
+        let source = include_str!("scheduler.rs");
+        let loop_src = source
+            .split_once("\nfn progress_kv_tier")
+            .unwrap()
+            .1
+            .split_once("\nfn media_failure(")
+            .unwrap()
+            .0;
+        assert!(loop_src.contains("engine.media_failure(error)"));
+        assert!(!loop_src.contains("Err(media_failure("), "all scheduler media error paths must delegate through engine.media_failure");
     }
 }
 

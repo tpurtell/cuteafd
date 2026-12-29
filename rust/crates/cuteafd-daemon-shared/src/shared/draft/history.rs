@@ -586,7 +586,6 @@ mod tests {
     fn every_family_feeds_its_round_time_to_the_policy() {
         for (family, source, call) in [
             ("shared scheduler", include_str!("../qwen/scheduler.rs").to_owned(), "round_us: cycle.elapsed().as_micros() as u64"),
-            ("GLM 5.3", crate::shared::source_paths::read_family_source("glm5", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
             ("MiMo", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
             ("DeepSeek V4", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs"), "round_us: round_started.elapsed().as_micros() as u64"),
             ("V4.1", crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs"), "draft.observe_round(&requests, Some(timing()));"),
@@ -608,7 +607,6 @@ mod tests {
         // Every family configures readback through this one helper.
         for source in [
             include_str!("../qwen/scheduler.rs").to_owned(),
-            crate::shared::source_paths::read_family_source("glm5", "serve.rs"),
             crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs"),
         ] {
             assert!(source.contains("history::score_readback("));
@@ -694,10 +692,6 @@ mod tests {
             .split_once("\npub(super) fn record_v41_constrained_round").unwrap().0;
         assert!(v41_shape.contains("request.constraint.as_ref()"), "deepseek_v41 shape_inputs must pass constraint");
         assert!(v41_shape.contains("r.constraint.as_ref()"), "deepseek_v41 shape_inputs_without_draft must pass constraint");
-
-        let glm5_src = crate::shared::source_paths::read_family_source("glm5", "serve.rs");
-        let glm5 = decode_body(&glm5_src, "\nasync fn decode_round");
-        assert!(glm5.contains("constraint: a.constraint.as_ref()"), "glm5 decode_round must pass constraint");
 
         let mimo_src = crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs");
         let mimo = decode_body(&mimo_src, "\nasync fn decode_round");

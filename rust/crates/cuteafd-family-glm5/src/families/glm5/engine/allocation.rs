@@ -336,6 +336,37 @@ pub(crate) fn host_engine_census_label<E: cuteafd_hostcache::copy::CopyEngine, M
 }
 
 impl GlmEngine<'_> {
+    /// Collects startup census receipts for the prefix family and its host copy engine.
+    pub fn collect_prefix_census_receipts(
+        &self,
+        prefix: &super::super::prefix::GlmPrefix<'_, '_>,
+        cache: &cuteafd_engine::prefix::PrefixCache<crate::shared::prefix::HostCopyEngine<'_>>,
+    ) -> Result<Vec<Receipt>> {
+        let physical = self.census_physical_devices()?;
+        let devices = CoordinatorDevices::new(&physical)?;
+        let mut receipts = prefix.allocation_receipts(devices)?;
+        if let Some(copy) = cache.host_engine() {
+            let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "glm.serving",
+                Lifetime { first: Phase::Warmup, last: Phase::Growth }, Category::Workspace, "serving owners");
+            copy.allocation_receipts(&mut inventory, host_engine_census_label(cache))?;
+            receipts.extend(inventory.receipts);
+        }
+        Ok(receipts)
+    }
+
+    /// Collects startup census receipts for the scheduler's token selector.
+    pub fn collect_selector_census_receipts(
+        &self,
+        selector: &crate::shared::token_io::TokenSelector<'_>,
+    ) -> Result<Vec<Receipt>> {
+        let physical = self.census_physical_devices()?;
+        let devices = CoordinatorDevices::new(&physical)?;
+        let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "glm.serving",
+            Lifetime { first: Phase::Warmup, last: Phase::Growth }, Category::Workspace, "serving owners");
+        selector.allocation_receipts(&mut inventory, "selector")?;
+        Ok(inventory.receipts)
+    }
+
     /// Passive startup snapshot of the retained serving roots. This does not
     /// establish observed lifetimes or replace measured runtime/RSS deltas.
     pub fn allocation_census(&self,
@@ -344,12 +375,25 @@ impl GlmEngine<'_> {
         selector: &crate::shared::token_io::TokenSelector<'_>,
         decode_link: Option<&crate::shared::spark_intake::SparkLink<'_>>)
         -> Result<crate::shared::memory::receipts::Census> {
+        let prefix_receipts = self.collect_prefix_census_receipts(prefix, cache)?;
+        let selector_receipts = self.collect_selector_census_receipts(selector)?;
+        self.allocation_census_from_receipts(prefix_receipts, selector_receipts, decode_link)
+    }
+
+    /// Passive startup snapshot assembled from pre-collected prefix and selector receipts
+    /// captured inside the shared scheduler's initialization hooks.
+    pub fn allocation_census_from_receipts(
+        &self,
+        prefix_receipts: Vec<Receipt>,
+        selector_receipts: Vec<Receipt>,
+        decode_link: Option<&crate::shared::spark_intake::SparkLink<'_>>,
+    ) -> Result<crate::shared::memory::receipts::Census> {
         let physical = self.census_physical_devices()?;
         let devices = CoordinatorDevices::new(&physical)?;
         let mut census = crate::shared::memory::receipts::Census::default();
         for receipts in [self.target_buffer_receipts()?, self.target_hook_receipts()?,
             self.weight_receipts()?, self.expert_receipts()?, self.exchange_receipts()?,
-            prefix.allocation_receipts(devices)?] {
+            prefix_receipts, selector_receipts] {
             census.owners(receipts);
         }
         self.embedding.allocation_aliases(&mut census, devices, "glm.embedding")?;
@@ -358,10 +402,6 @@ impl GlmEngine<'_> {
         }
         let mut inventory = crate::shared::memory::receipts::Inventory::new(devices, "glm.serving",
             Lifetime { first: Phase::Warmup, last: Phase::Growth }, Category::Workspace, "serving owners");
-        selector.allocation_receipts(&mut inventory, "selector")?;
-        if let Some(copy) = cache.host_engine() {
-            copy.allocation_receipts(&mut inventory, host_engine_census_label(cache))?;
-        }
         if let Some(skip) = &self.skip { skip.allocation_receipts(&mut inventory, "skip_intake")?; }
         census.owners(inventory.receipts);
         if let Some(upload) = self.warmup_upload_receipt()? { census.owners(vec![upload]); }

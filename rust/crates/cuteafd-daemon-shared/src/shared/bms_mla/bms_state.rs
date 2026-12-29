@@ -336,11 +336,11 @@ mod tests {
             assert!(at(writer) < at("self.seal_bms(index, true)") && at("self.seal_bms(index, true)") < at(reader)
                 && at(reader) < at("self.seal_bms(index, false)") && at("self.seal_bms(index, false)") < at(after), "{name}");
         }
-        let serve = crate::shared::source_paths::read_family_source("glm5", "serve.rs");
-        let round = serve.split("async fn decode_round(").nth(1).unwrap();
-        let at = |needle: &str| round.find(needle).unwrap_or_else(|| panic!("decode_round: {needle}"));
-        assert!(at("request.placement.len = start + j + 1") < at("engine.seal_committed(")
-            && at("engine.seal_committed(") < at("lanes::commit(&mut DraftContext"));
+        let backend = crate::shared::source_paths::read_family_source("glm5", "backend.rs");
+        let accept = backend.split("fn accept(").nth(1).unwrap().split("\n    fn cancel(").next().unwrap();
+        let at = |needle: &str| accept.find(needle).unwrap_or_else(|| panic!("glm5/backend.rs accept: {needle}"));
+        assert!(at("seq.placement.len = seq.start + keep") < at("self.engine.seal_committed(")
+            && at("self.engine.seal_committed(") < at(".update(&context)"));
     }
 
     #[test]

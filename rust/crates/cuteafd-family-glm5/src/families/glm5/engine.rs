@@ -310,11 +310,23 @@ fn placement_pages(tables: &StepTables) -> Vec<u32> {
 pub struct GlmPlacement {
     pub pages: Vec<u32>,
     pub len: usize,
+    /// Scheduler state slot (`0..max_sequences`) in serving; `0` in standalone tools.
+    pub state_slot: i32,
     /// The sequence's drafter slot (whose draft state its prefix snapshots carry), if any.
     pub draft_slot: Option<usize>,
     /// Its open-page staging slot over BMS latent pages (`None` on every other record), held
     /// from admission until release ([`super::bms_slots`]).
     pub bms_slot: Option<usize>,
+    /// Prompt media spans (for prefix turn retention and packed-prefill exclusion).
+    pub media_spans: Vec<cuteafd_core::MediaSpan>,
+}
+
+impl crate::shared::qwen::scheduler::Placement for GlmPlacement {
+    fn len(&self) -> usize { self.len }
+    fn set_len(&mut self, len: usize) { self.len = len; }
+    fn units(&self) -> &[u32] { &self.pages }
+    fn slot(&self) -> i32 { self.state_slot }
+    fn spans(&self) -> &[cuteafd_core::MediaSpan] { &self.media_spans }
 }
 
 impl GlmPlacement {
@@ -379,7 +391,7 @@ impl PageAllocator {
             Ok(pages) => pages,
             Err(error) => { self.give_slot(bms_slot); return Err(error); }
         };
-        Ok(GlmPlacement { pages, len: 0, draft_slot: None, bms_slot })
+        Ok(GlmPlacement { pages, len: 0, state_slot: bms_slot.map_or(0, |s| s as i32), draft_slot: None, bms_slot, media_spans: Vec::new() })
     }
 
     /// A second sequence starting as `source`'s first `len` rows: full pages shared, the
@@ -391,7 +403,7 @@ impl PageAllocator {
             Ok(fork) => fork,
             Err(error) => { self.give_slot(bms_slot); return Err(error); }
         };
-        Ok((GlmPlacement { pages: fork.pages, len: 0, draft_slot: None, bms_slot }, fork.copy))
+        Ok((GlmPlacement { pages: fork.pages, len: 0, state_slot: bms_slot.map_or(0, |s| s as i32), draft_slot: None, bms_slot, media_spans: Vec::new() }, fork.copy))
     }
 
     pub fn release(&mut self, placement: GlmPlacement) {
@@ -804,6 +816,7 @@ pub struct GlmEngine<'a> {
     pub width_taps: RefCell<Option<Vec<WidthTap>>>,
     graphs: RefCell<crate::shared::decode_graph::GraphBank<GraphKey, GraphExec<'a>>>,
     use_graphs: bool,
+    graphs_paused: Cell<bool>,
     decode_buckets_active: Cell<bool>,
     /// Per-rank owner-backed 16-byte device `DecodeStepHeader` reference while recording/running
     /// a zero-waste bucketed decode graph segment; `None` outside bucketed capture.
@@ -1001,6 +1014,7 @@ impl<'a> GlmEngine<'a> {
             exchange_host: RefCell::new([0.0; 4]), width_taps: RefCell::new(None),
             graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             use_graphs: true,
+            graphs_paused: Cell::new(false),
             decode_buckets_active: Cell::new(false),
             active_step_header: [Cell::new(None), Cell::new(None)],
             expert_usage: None, usage_lookup: None, usage_active: Cell::new(false), graph_cycles: RefCell::new(None), graphs_ready: Cell::new(false), drafter: None, prefix_mark_slots: 0, draft_core_head: None, target_core_head: None, embedding, fp8_prefill: Default::default(), selection_dump: None })
@@ -1357,6 +1371,16 @@ impl<'a> GlmEngine<'a> {
     /// Records whether decode/verify CUDA graphs are enabled for this engine.
     pub fn set_decode_graphs(&mut self, enabled: bool) {
         self.use_graphs = enabled;
+    }
+
+    /// Runs `body` eagerly without capturing or replaying serving decode CUDA graphs.
+    pub fn without_graphs<T>(&self, body: impl FnOnce() -> Result<T>) -> Result<T> {
+        struct Reset<'a>(&'a Cell<bool>, bool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _reset = Reset(&self.graphs_paused, self.graphs_paused.replace(true));
+        body()
     }
 
     /// Configures zero-waste `*d_live_rows` bucketed decode graphs (`[1, 4, 8, 16, 32, 48, 64]`,
@@ -2268,6 +2292,7 @@ impl<'a> GlmEngine<'a> {
         let w1 = peer_workspaces.as_ref().map(|p| p.get(0)).transpose()?;
         let layers = &self.weights.layers;
         let eligible = self.layer_execution.is_none()
+            && !self.graphs_paused.get()
             && decode_graph_eligible(tables.decode, logit_rows, on_layer.is_some(),
                 layers.len() == self.cfg.layers, self.pending_media.borrow().is_some());
         // Initialize this step's TP2 route diagnostics BEFORE deciding bucketed vs exact-row
@@ -4601,9 +4626,11 @@ mod prefill_unit_tests {
         assert!(head.find("self.launch_head(").unwrap() < head.find("scoring.record(").unwrap());
         assert!(!head.contains("Vec::"));
         let serve = include_str!("serve.rs");
-        assert!(serve.contains("probe::validate_scoring(&job.probe, true)"));
-        assert!(serve.contains("let prefill_rows = engine.prefill_capacity();"));
-        assert!(serve.contains("engine.prefill_streamed_scoring("));
+        let backend = include_str!("backend.rs");
+        assert!(serve.contains("scheduler::schedule("));
+        assert!(backend.contains("fn streamed_prefill_scoring(&self) -> bool { true }"));
+        assert!(backend.contains("prefill_rows: self.engine.prefill_capacity()"));
+        assert!(backend.contains("self.engine.prefill_streamed_scoring("));
     }
 
     #[test]
@@ -4652,9 +4679,10 @@ mod prefill_unit_tests {
         let head = source.split("fn prefill_logits(").nth(1).unwrap().split("fn reduce(").next().unwrap();
         assert!(head.contains("PrefillLogitsPlan::None => Ok(None)"));
         assert!(!head.contains("cuda_stream_synchronize("));
-        let serving = include_str!("serve.rs");
-        assert!(serving.contains("usize::from(end == p.tokens.len())"));
-        // A non-final chunk is explicitly headless, unlike the final one.
+        let backend = include_str!("backend.rs");
+        assert!(backend.contains("self.engine.prefill_media_device("));
+        assert!(backend.contains("let needs_head: Vec<bool> = sequences.iter().map(|seq| seq.next.is_none()).collect();"));
+        // A non-final chunk is explicitly headless in packed prefill, unlike the final one.
         assert_eq!(usize::from(4096 == 8192), 0);
         assert_eq!(usize::from(8192 == 8192), 1);
     }

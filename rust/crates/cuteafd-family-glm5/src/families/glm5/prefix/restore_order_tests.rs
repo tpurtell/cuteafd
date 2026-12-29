@@ -75,7 +75,7 @@ fn the_first_gather_of_a_serial_prefill_follows_the_restores_tail_copy() -> Resu
     let family = GlmPrefix::new(&engine, true, 0)?;
     let mut cache = PrefixCache::<crate::shared::prefix::CudaCopyEngine<'_>>::new(family.layout(),
         PrefixConfig { entries: 4, mark_slots: 0, keep_logits: false, min_tokens: 1 }, None)?;
-    let placement = |pages| GlmPlacement { pages, len: 0, draft_slot: None, bms_slot: None };
+    let placement = |pages| GlmPlacement { pages, len: 0, state_slot: 0, draft_slot: None, bms_slot: None, media_spans: Vec::new() };
     let (mut missing, mut gathered) = (Vec::new(), Vec::<usize>::new());
     // 100 rows end inside page 1 (GPU 1), 164 inside page 2 (GPU 0).
     for (token, len, owner) in [(1u32, 100usize, 1usize), (2, 164, 0), (3, 100, 1)] {
