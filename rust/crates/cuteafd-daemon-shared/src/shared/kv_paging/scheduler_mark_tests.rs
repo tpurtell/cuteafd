@@ -18,8 +18,9 @@
 //! 5. Full-bank multi-page conversations (`6 units > max_evict_units_per_step = 4`), mid-prefill
 //!    prompt checkpoint points (`finish_point`), cancelled-prefill `park_media`, AND delayed
 //!    async stores (`12 > 8` polls) interleaved with concurrent active decodes: zero
-//!    `turns_without_mark`, zero unvaulted `card_clean_drops`, zero restarts from unit 0, exact
-//!    `hit == 385` turn restores!
+//!    `turns_without_mark`, zero unvaulted drops of sole-owner turns/prompts (only shared-prefix
+//!    clean drops counted in `card_clean_drops`), zero restarts from unit 0, exact `hit == 385`
+//!    turn restores!
 //! 6. Startup `verify_startup_allocation_receipts` (`plan == runtime`) directly through the
 //!    production `HostDdr5`, `Spark`, and `SparkDdr5` factory/sizing helpers, plus fail-closed
 //!    `mark_segments` vs `layout.mark_bytes` startup mismatch guard (`#1583`).
@@ -1957,9 +1958,13 @@ fn real_scheduler_mark_shutdown_with_parked_restores_and_evictions_drains_cleanl
 /// active decodes!
 ///
 /// Verifies:
-/// - **Exact** `turns_without_mark` field absence (NO `.unwrap_or(0)`!), `captures_turn == 5`.
+/// - **Exact** `turns_without_mark` field absence (NO `.unwrap_or(0)`!), `captures_turn == expected_turns`.
 /// - **Exact** `hit == 385` (turn length, NOT prompt length `>= 384`!).
-/// - **Exact** `card_clean_drops == 0`.
+/// - **Exact** `card_clean_drops`: `1` in Part A (shared `P2@192` checkpoint), `card_clean_drops +
+///   prompt_captures_skipped_blocked == expected_turns` (`<= 5` clean drops of shared Prompts in
+///   sync Part B; `<= expected_turns` in delayed Part B — zero unvaulted drops of sole-owner
+///   turns/prompts!), and `1` in Part C (shared `p_cancel@128` after `q_parked` extends it).
+/// - **Exact** `max_eviction_steps_per_tick <= 1` across every part.
 /// - Delayed stores (`12 > 8` polls) park on `ActiveEviction { inflight_tx: Some(_) }`, return
 ///   `InProgress`, resume without restarting from unit 0 (`seal_submits == exact` and zero extra
 ///   mark copies or redundant drains), AND concurrent active decodes keep stepping between ticks!
@@ -2155,22 +2160,32 @@ fn real_scheduler_full_bank_long_conversations_delayed_stores_and_prefill_points
             "{label}: every decoding conversation must capture its turn snapshot"
         );
         let fin = telemetry.lock().unwrap().clone();
-        // Every decoding conversation captures both a 384-tok Prompt snapshot and a 385-tok Turn
-        // snapshot sharing pages 0..6; when a Prompt is evicted before its own Turn, it is dropped
-        // cleanly as a shared prefix (`<= expected_turns` drops; exact 5 in sync_store) while ALL
-        // sole-owner 385-tok Turns (7 pages each) are vaulted with zero unvaulted Turn drops!
+        // Every decoding conversation captures both a 384-tok Prompt snapshot (unless blocked by
+        // an in-flight eviction under the 1-step-per-tick budget, which is explicitly counted in
+        // `prompt_captures_skipped_blocked`) and a 385-tok Turn snapshot sharing pages 0..6; when
+        // a shared Prompt is evicted from the Prompt bank ahead of its own Turn, it drops cleanly
+        // (`card_clean_drops + prompt_captures_skipped_blocked == expected_turns` in sync_store;
+        // `card_clean_drops <= expected_turns` in delayed), while ALL sole-owner 385-tok Turns
+        // (7 pages each) vault cleanly with zero unvaulted Turn drops!
         if seal_delay_drives == 0 {
             assert_eq!(
-                fin.accounting.card_clean_drops, 5,
-                "{label}: only the 5 Prompts superseded by their own longer Turn may drop cleanly"
+                fin.accounting.card_clean_drops + fin.prompt_captures_skipped_blocked,
+                expected_turns,
+                "{label}: every Conv prompt must be either cleanly dropped as shared or counted in prompt_captures_skipped_blocked (fin={fin:?}, prefix_cache={prefix_cache})"
             );
+            assert!(fin.accounting.card_clean_drops <= expected_turns);
         } else {
             assert!(
                 fin.accounting.card_clean_drops <= expected_turns,
-                "{label}: card_clean_drops ({}) must not exceed superseded Prompt count ({expected_turns})",
+                "{label}: card_clean_drops ({}) must not exceed shared Prompt count ({expected_turns})",
                 fin.accounting.card_clean_drops
             );
         }
+        assert!(
+            fin.max_eviction_steps_per_tick <= 1,
+            "{label}: per-tick eviction step budget must stay <= 1 (got {})",
+            fin.max_eviction_steps_per_tick
+        );
         assert!(
             fin.accounting.vault_writes_submitted >= 3 * 7,
             "{label}: all three 7-page (385-tok) evicted turns must be vaulted (writes={})",
@@ -2726,6 +2741,491 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             "SparkDdr5 receipt drift must fail closed"
         );
         let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+    }
+
+    Ok(())
+}
+
+/// Shared scheduler runner with loop-abort disabled for long deterministic replies (fixture repeats
+/// every 26 tokens). Used by Claude's `#53410` regression probes below.
+fn run_mark_scheduler_no_loop_abort<'a>(
+    backend: &MarkSchedulerBackend<'a>,
+    dir: &Path,
+    rx: &mut mpsc::Receiver<NativeRequest>,
+    stats: &Mutex<serde_json::Value>,
+    sequences: usize,
+    prefix: &PrefixArgs,
+) -> anyhow::Result<()> {
+    let mut media = MediaAdmission::new(EmbeddingCache::new(0), crate::shared::qwen::Encoder::Off, 4);
+    let off = LoopAbortConfig {
+        run: 0,
+        copies: 8,
+        fast_span: 0,
+        fast_copies: 8,
+    };
+    schedule(
+        backend,
+        dir,
+        rx,
+        stats,
+        sequences,
+        Drafts::None,
+        Default::default(),
+        Vec::new(),
+        DecodeShareArgs { decode_share: 0.2 },
+        prefix,
+        off,
+        SelectPlacement::Host,
+        &mut media,
+        None,
+        None,
+        || Ok(()),
+    )
+}
+
+/// Claude `#53410` `[BLOCKER] #1` repro: two requests share a tight 40-page pool while the full
+/// Turn bank's oldest snapshot is stored slowly. The request that finishes first (and parks in
+/// `deferred_captures`) MUST NOT cause `KvReserve::round` to deadlock-break the other request
+/// early with `finish_reason=length`; under genuine page pressure the oldest deferred capture is
+/// dropped instead so the live request finishes every requested token with `deadlock_breaks == 0`.
+fn run_deferred_turn_two_requests(
+    seal_delay: usize,
+) -> anyhow::Result<(usize, usize, serde_json::Value, KvTierServingStats)> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(
+        device,
+        4 * TEST_VOCAB * 4,
+        Tag::workspace("test/probe-deferred-head"),
+    )?;
+    let dir = exact_byte_tokenizer();
+    let (pages, marks) = (40, 8);
+    let sim = MarkSimState::new(pages, marks, 2);
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let ctrl = VaultControl::default();
+    ctrl.seal_delay_drives.store(seal_delay, Ordering::Release);
+    let backend = make_backend(
+        &library,
+        head.buffer,
+        stream.raw,
+        pages,
+        marks,
+        2048,
+        512,
+        2,
+        OpenPageRows::NoBmsPages,
+        Arc::clone(&sim),
+        make_mark_runtime_builder(
+            Arc::clone(&sim),
+            MarkRuntimeSpec {
+                vault_slots: 128,
+                mark_vault_slots: 64,
+                ..MarkRuntimeSpec::default()
+            },
+            ctrl.clone(),
+            Arc::clone(&telemetry),
+        ),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let mut prefix = make_prefix_args(1, KvTierModeArg::HostDdr5);
+    prefix.reserve.kv_decode_reserve_chunk = 64;
+    let mut out = (0, 0);
+    std::thread::scope(|scope| {
+        let client = scope.spawn(move || {
+            let (x, ev) = native_request(&make_prompt(41, 64), 2);
+            tx.blocking_send(x).unwrap();
+            assert!(collect_request(ev).finished);
+            let (a, ev_a) = native_request(&make_prompt(43, 128), 640);
+            let (b, ev_b) = native_request(&make_prompt(45, 128), 1760);
+            tx.blocking_send(a).unwrap();
+            tx.blocking_send(b).unwrap();
+            let (a, b) = (collect_request(ev_a), collect_request(ev_b));
+            assert!(a.finished && a.error.is_none() && b.finished && b.error.is_none());
+            drop(tx);
+            (a.generated_text.len(), b.generated_text.len())
+        });
+        run_mark_scheduler_no_loop_abort(&backend, dir.path(), &mut rx, &stats, 2, &prefix)
+            .unwrap();
+        out = client.join().unwrap();
+    });
+    let json = stats.lock().unwrap().clone();
+    let fin = telemetry.lock().unwrap().clone();
+    Ok((out.0, out.1, json, fin))
+}
+
+#[test]
+fn real_scheduler_deferred_turn_does_not_truncate_other_reply_fast_store() -> anyhow::Result<()> {
+    let (a, b, json, fin) = run_deferred_turn_two_requests(0)?;
+    assert_eq!((a, b), (640, 1760));
+    assert_eq!(json["kv_reserve"]["deadlock_breaks"].as_u64(), Some(0));
+    assert!(fin.max_eviction_steps_per_tick <= 1);
+    assert!(fin.shutdown_completed);
+    Ok(())
+}
+
+#[test]
+fn real_scheduler_deferred_turn_does_not_truncate_other_reply_slow_store() -> anyhow::Result<()> {
+    let (a, b, json, fin) = run_deferred_turn_two_requests(15_000)?;
+    assert_eq!(
+        (a, b),
+        (640, 1760),
+        "slow store on deferred Turn capture must never truncate sibling request B"
+    );
+    assert_eq!(
+        json["kv_reserve"]["deadlock_breaks"].as_u64(),
+        Some(0),
+        "deadlock_breaks must remain 0; stall pressure must drop deferred capture instead"
+    );
+    assert!(
+        fin.deferred_captures_dropped_pressure >= 1,
+        "stall recovery must drop the deferred capture cleanly under tight pool pressure (got {})",
+        fin.deferred_captures_dropped_pressure
+    );
+    assert!(
+        fin.max_eviction_steps_per_tick <= 1,
+        "per-tick eviction step budget must stay <= 1 (got {})",
+        fin.max_eviction_steps_per_tick
+    );
+    assert!(fin.shutdown_completed);
+    Ok(())
+}
+
+/// Claude `#53410` `[IMPORTANT] #2` repro: page pressure from a growing request while an inactive
+/// 7-page conversation is mid-eviction MUST NOT drop that conversation from the card unvaulted —
+/// it must finish vaulting and come back with all 385/385 tokens intact!
+fn run_growth_keeps_conversation_being_stored(seal_delay: usize) -> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(
+        device,
+        4 * TEST_VOCAB * 4,
+        Tag::workspace("test/probe-growth-head"),
+    )?;
+    let dir = exact_byte_tokenizer();
+    let (pages, marks) = (24, 16);
+    let sim = MarkSimState::new(pages, marks, 2);
+    let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+    let ctrl = VaultControl::default();
+    ctrl.seal_delay_drives.store(seal_delay, Ordering::Release);
+    let backend = make_backend(
+        &library,
+        head.buffer,
+        stream.raw,
+        pages,
+        marks,
+        2048,
+        512,
+        2,
+        OpenPageRows::NoBmsPages,
+        Arc::clone(&sim),
+        make_mark_runtime_builder(
+            Arc::clone(&sim),
+            MarkRuntimeSpec {
+                vault_slots: 128,
+                mark_vault_slots: 64,
+                ..MarkRuntimeSpec::default()
+            },
+            ctrl.clone(),
+            Arc::clone(&telemetry),
+        ),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let mut prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
+    prefix.reserve.kv_decode_reserve_chunk = 64;
+    let mut hit = 0;
+    std::thread::scope(|scope| {
+        let client = scope.spawn(move || {
+            let p = make_prompt(41, 384);
+            let (x, ev) = native_request(&p, 2);
+            tx.blocking_send(x).unwrap();
+            let x = collect_request(ev);
+            assert!(x.finished);
+            let (a, ev) = native_request(&make_prompt(43, 128), 1150);
+            tx.blocking_send(a).unwrap();
+            assert!(collect_request(ev).finished);
+            let (q, ev) =
+                native_request(&format!("{p}{}{}", x.generated_text, make_prompt(90, 8)), 1);
+            tx.blocking_send(q).unwrap();
+            let q = collect_request(ev);
+            assert!(q.finished && q.error.is_none());
+            drop(tx);
+            q.prompt_cache_hit_tokens
+        });
+        run_mark_scheduler_no_loop_abort(&backend, dir.path(), &mut rx, &stats, 2, &prefix)
+            .unwrap();
+        hit = client.join().unwrap();
+    });
+    let json = stats.lock().unwrap().clone();
+    let fin = telemetry.lock().unwrap().clone();
+    assert_eq!(
+        hit, 385,
+        "delay={seal_delay}: 7-page conversation being stored under growth pressure must restore all 385/385 tokens"
+    );
+    assert_eq!(json["kv_reserve"]["deadlock_breaks"].as_u64(), Some(0));
+    assert!(fin.max_eviction_steps_per_tick <= 1);
+    assert!(fin.shutdown_completed);
+    Ok(())
+}
+
+#[test]
+fn real_scheduler_growth_keeps_conversation_being_stored_fast_store() -> anyhow::Result<()> {
+    run_growth_keeps_conversation_being_stored(0)
+}
+
+#[test]
+fn real_scheduler_growth_keeps_conversation_being_stored_12_polls() -> anyhow::Result<()> {
+    run_growth_keeps_conversation_being_stored(12)
+}
+
+/// `#53410` `[IMPORTANT] #4`, `[NIT] #6`, `[NIT] #7`:
+/// 1. Non-head-of-line `deferred_capture_waiters`: when request A finishes and parks in
+///    `deferred_captures` behind a held store (`hold_seals = true`), a matching follow-up A2
+///    queued FIRST parks without blocking an unrelated prompt C queued SECOND — C completes while
+///    `hold_seals` is STILL `true`, and once `hold_seals` releases, A2 wakes and hits A's exact
+///    Turn frontier!
+/// 2. Blocked Prompt capture on a continuing decode request (`capture_reach == 0`) is explicitly
+///    counted (`prefix_cache.capture_skips >= 1`, `kv_tier.prompt_captures_skipped_blocked >= 1`)
+///    and logged instead of being silently dropped; AND a blocked mid-prefill checkpoint
+///    (`pending_points`) retries cleanly between chunks once eviction drains.
+/// 3. Across bursts of concurrent completions, checkpoints, and admissions, `max_eviction_steps_per_tick`
+///    remains strictly `<= 1`!
+#[test]
+fn real_scheduler_non_blocking_deferred_followup_continuing_prompt_tracking_and_one_step_budget()
+-> anyhow::Result<()> {
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(
+        device,
+        4 * TEST_VOCAB * 4,
+        Tag::workspace("test/non-hol-head"),
+    )?;
+    let dir = exact_byte_tokenizer();
+
+    // Part 1: Non-head-of-line unrelated admission during deferred-capture follow-up wait (#7)
+    //         + continuing-request blocked prompt capture accounting (#4) + 1-step-per-tick (#6)!
+    {
+        let sim = MarkSimState::new(32, 8, 4);
+        let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+        let ctrl = VaultControl::default();
+        let backend = make_backend(
+            &library,
+            head.buffer,
+            stream.raw,
+            32,
+            8,
+            512,
+            512,
+            4,
+            OpenPageRows::NoBmsPages,
+            Arc::clone(&sim),
+            make_mark_runtime_builder(
+                Arc::clone(&sim),
+                MarkRuntimeSpec {
+                    vault_slots: 64,
+                    mark_vault_slots: 32,
+                    max_evict_units_per_step: 4,
+                    max_poll_rounds_per_step: 4,
+                    ..MarkRuntimeSpec::default()
+                },
+                ctrl.clone(),
+                Arc::clone(&telemetry),
+            ),
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let prefix = make_prefix_args(1, KvTierModeArg::HostDdr5); // 1-entry Prompt & Turn banks!
+        let ctrl_client = ctrl.clone();
+
+        std::thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                // Step 1: Fill the 1-entry Turn bank (and 1-entry Prompt bank) with X (128 tok, 2 out).
+                let px = make_prompt(10, 128);
+                let (rx_req, ev_x) = native_request(&px, 2);
+                tx.blocking_send(rx_req).unwrap();
+                let ox = collect_request(ev_x);
+                assert!(ox.finished && ox.error.is_none());
+
+                // Step 2: Freeze vault stores (`hold_seals = true`), then run A (128 tok, 2 out).
+                // - A's Prompt bank is full with X_p (shared with X_t -> clean drop on proactive
+                //   headroom), freeing Prompt bank for A_p; THEN when A finishes its Turn, Turn
+                //   bank is full with sole-owner X_t, so X_t starts vaulting under `hold_seals`,
+                //   staying `InProgress` -> A's Turn capture parks in `deferred_captures`!
+                ctrl_client.hold_seals.store(true, Ordering::Release);
+                let pa = make_prompt(20, 128);
+                let (ra, ev_a) = native_request(&pa, 2);
+                tx.blocking_send(ra).unwrap();
+                let oa = collect_request(ev_a);
+                assert!(oa.finished && oa.error.is_none());
+
+                // Wait deterministically until X_t's seal is in flight (confirming A is parked in
+                // `deferred_captures` behind X_t's held store!).
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while ctrl_client.in_flight_seals.load(Ordering::Acquire) == 0 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "expected X_t's store to be in flight while hold_seals=true"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+
+                // Step 3: Queue A's follow-up A2 FIRST (matches parked A in `deferred_captures` ->
+                // parks in `deferred_capture_waiters`), THEN queue unrelated prompt S (`max_tokens = 1`
+                // -> replaces pinned A_p in the 1-entry Prompt bank with sole-owner S_p!) AND
+                // continuing decode request C (`max_tokens = 3` -> Prompt bank now holds vaultable
+                // sole-owner S_p while `X_t` is still frozen in `active_eviction`, so C's Prompt
+                // capture MUST defer/expire and be explicitly counted in `capture_skips` +
+                // `prompt_captures_skipped_blocked` without dropping S_p unvaulted!).
+                let a2_prompt = format!("{pa}{}{}", oa.generated_text, make_prompt(21, 8));
+                let (ra2, ev_a2) = native_request(&a2_prompt, 1);
+                let ps = make_prompt(29, 128);
+                let (rs, ev_s) = native_request(&ps, 1);
+                let pc = make_prompt(30, 128);
+                let (rc, ev_c) = native_request(&pc, 3);
+                tx.blocking_send(ra2).unwrap();
+                tx.blocking_send(rs).unwrap();
+                let os = collect_request(ev_s);
+                assert!(
+                    os.finished && os.error.is_none(),
+                    "unrelated prompt S must admit and finish while A2 waits on deferred capture"
+                );
+                tx.blocking_send(rc).unwrap();
+
+                // C MUST also finish while `hold_seals` is STILL `true` (proving zero head-of-line
+                // blocking behind A2!), AND C's blocked Prompt capture on a continuing decode
+                // request must be counted instead of silently dropped!
+                let oc = collect_request(ev_c);
+                assert!(
+                    oc.finished && oc.error.is_none(),
+                    "unrelated prompt C must admit and finish while A2 waits on deferred capture"
+                );
+                assert!(
+                    ctrl_client.hold_seals.load(Ordering::Acquire),
+                    "S and C must complete BEFORE hold_seals is released"
+                );
+
+                // Step 4: Release `hold_seals` -> X_t finishes vaulting, A's deferred Turn
+                // publishes, A2 wakes up and gets an EXACT prefix hit on A (129 tokens)!
+                ctrl_client.hold_seals.store(false, Ordering::Release);
+                let oa2 = collect_request(ev_a2);
+                assert!(oa2.finished && oa2.error.is_none());
+                assert_eq!(
+                    oa2.prompt_cache_hit_tokens, 129,
+                    "follow-up A2 must wake after A's deferred Turn publishes and hit exact 129 tokens"
+                );
+                drop(tx);
+            });
+            run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 4, &prefix, None).unwrap();
+            client.join().unwrap();
+        });
+
+        let stats_json = stats.lock().unwrap().clone();
+        let fin = telemetry.lock().unwrap().clone();
+        assert!(
+            fin.prompt_captures_skipped_blocked >= 1,
+            "blocked Prompt capture on continuing decode C must be counted (got {})",
+            fin.prompt_captures_skipped_blocked
+        );
+        assert!(
+            stats_json["prefix_cache"]["capture_skips"].as_u64().unwrap_or(0) >= 1,
+            "prefix_cache.capture_skips must reflect the blocked continuing Prompt capture"
+        );
+        assert!(
+            fin.max_eviction_steps_per_tick <= 1,
+            "scheduler must execute at most 1 bounded eviction step per tick (got {})",
+            fin.max_eviction_steps_per_tick
+        );
+        assert!(fin.shutdown_completed);
+    }
+
+    // Part 2: Mid-prefill checkpoint (`finish_point`) deferred into `pending_points` retries
+    //         between prefill chunks once bounded eviction drains, and bursts of concurrent
+    //         finishing requests still uphold `max_eviction_steps_per_tick <= 1`!
+    {
+        let sim = MarkSimState::new(48, 8, 4);
+        let telemetry = Arc::new(Mutex::new(KvTierServingStats::default()));
+        let ctrl = VaultControl::default();
+        ctrl.seal_delay_drives.store(6, Ordering::Release);
+        let backend = make_backend(
+            &library,
+            head.buffer,
+            stream.raw,
+            48,
+            8,
+            512,
+            192, // 2-chunk prefill at 192 -> triggers `finish_point`!
+            4,
+            OpenPageRows::NoBmsPages,
+            Arc::clone(&sim),
+            make_mark_runtime_builder(
+                Arc::clone(&sim),
+                MarkRuntimeSpec {
+                    vault_slots: 128,
+                    mark_vault_slots: 64,
+                    max_evict_units_per_step: 2,
+                    max_poll_rounds_per_step: 2,
+                    ..MarkRuntimeSpec::default()
+                },
+                ctrl.clone(),
+                Arc::clone(&telemetry),
+            ),
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+        let mut prefix = make_prefix_args(1, KvTierModeArg::HostDdr5);
+        prefix.prefix_point_gap = 192;
+
+        std::thread::scope(|scope| {
+            let client = scope.spawn(move || {
+                // Burst 4 concurrent requests so multiple finish/checkpoint events collide on the
+                // 1-entry banks under delayed multi-step stores!
+                let mut handles = Vec::new();
+                for tag in [71u8, 72, 73, 74] {
+                    let p = make_prompt(tag, 384);
+                    let (req, ev) = native_request(&p, 3);
+                    tx.blocking_send(req).unwrap();
+                    handles.push(ev);
+                }
+                for ev in handles {
+                    let o = collect_request(ev);
+                    assert!(o.finished && o.error.is_none());
+                }
+                drop(tx);
+            });
+            run_mark_scheduler(&backend, dir.path(), &mut rx, &stats, 4, &prefix, None).unwrap();
+            client.join().unwrap();
+        });
+
+        let fin = telemetry.lock().unwrap().clone();
+        assert!(
+            fin.max_eviction_steps_per_tick <= 1,
+            "burst of concurrent checkpoints & finishes must never exceed 1 eviction step per tick (got {})",
+            fin.max_eviction_steps_per_tick
+        );
+        assert!(fin.accounting.vault_writes_submitted > 0);
+        assert!(fin.shutdown_completed);
     }
 
     Ok(())

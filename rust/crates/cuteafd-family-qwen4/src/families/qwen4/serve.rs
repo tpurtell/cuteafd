@@ -191,7 +191,7 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
     engine_args.requested_vision_off = requested_vision_off(args.vision, args.requested_vision)?;
     engine_args.slots = cuteafd_core::concurrency::state_slots(args.max_sequences as u64) as usize;
     engine_args.elastic_vmm_config = args.api.sidecar.elastic_vmm_config();
-    if args.prefix.keeps_draft() { engine_args.keep_rings()?; }
+    if args.prefix.keeps_draft_for(family) { engine_args.keep_rings()?; }
     if kv_tier_mode.is_enabled() {
         anyhow::ensure!(
             engine_args.mark_ring_bytes == 0,
@@ -922,16 +922,16 @@ mod bucket_vision_intent_tests {
         let off = PrefixCli::parse_from(["serve-qwen4"]);
         assert_eq!(off.prefix.kv_tier, KvTierModeArg::Off);
         assert_eq!(off.prefix.prefix_draft, PrefixDraft::Auto);
-        assert!(off.prefix.keeps_draft());
+        assert!(off.prefix.keeps_draft_for("qwen4_moe"));
 
-        // With KV_TIER enabled, PREFIX_DRAFT=auto resolves to off (cold DFlash2) so Qwen4 MoE +
-        // DFlash2 + KV_TIER is accepted by default matching `cuteafd plan`, while explicit `on`
-        // still resolves true so startup validation fails closed.
+        // With KV_TIER enabled, Qwen4 MoE (draft rings not vaulted) resolves PREFIX_DRAFT=auto to
+        // off (cold DFlash2) matching `cuteafd plan`, while explicit `on` still resolves true so
+        // startup validation fails closed.
         for mode in ["spark", "spark-ddr5", "host-ddr5"] {
             let auto = PrefixCli::parse_from(["serve-qwen4", "--kv-tier", mode]);
             assert_eq!(auto.prefix.prefix_draft, PrefixDraft::Auto);
             assert!(
-                !auto.prefix.keeps_draft(),
+                !auto.prefix.keeps_draft_for("qwen4_moe"),
                 "KV_TIER={mode} with default PREFIX_DRAFT=auto must resolve off for cold DFlash2"
             );
 
@@ -943,7 +943,7 @@ mod bucket_vision_intent_tests {
                 "on",
             ]);
             assert!(
-                explicit_on.prefix.keeps_draft(),
+                explicit_on.prefix.keeps_draft_for("qwen4_moe"),
                 "KV_TIER={mode} with explicit PREFIX_DRAFT=on must stay true so startup fails closed"
             );
         }

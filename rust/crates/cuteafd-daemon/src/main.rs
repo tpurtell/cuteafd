@@ -1190,8 +1190,12 @@ mod media_defaults_tests {
                 panic!("expected ServeQwen4 command");
             };
             assert!(
-                !args.prefix.keeps_draft(),
-                "serve-qwen4 --kv-tier {mode} --prefix-draft auto must resolve keeps_draft() == false"
+                !args.prefix.keeps_draft_for("qwen4_moe"),
+                "serve-qwen4 --kv-tier {mode} --prefix-draft auto must resolve keeps_draft_for(qwen4_moe) == false"
+            );
+            assert!(
+                args.prefix.keeps_draft_for("lfm3"),
+                "LFM3 (rings vaulted in mark) keeps PREFIX_DRAFT=auto enabled under KV_TIER={mode}"
             );
 
             let mut warm_argv = vec![

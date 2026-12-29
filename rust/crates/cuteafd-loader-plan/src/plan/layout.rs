@@ -487,14 +487,18 @@ impl LayoutOptions {
 
     /// Whether `family`'s prefix marks hold the drafter's context, if it can keep it.
     ///
-    /// Under `KV_TIER != off`, warm DFlash2 prefix rings are not vaulted, so `PREFIX_DRAFT=auto`
-    /// resolves to off (cold DFlash2) while explicit `PREFIX_DRAFT=on` still resolves to `true`
-    /// so plan validation fails closed.
+    /// Under `KV_TIER != off`, consults [`cuteafd_core::prefix::family_kv_tier_vaults_draft_rings`]:
+    /// families whose drafter rings are vaulted inside the positional mark (such as LFM3) keep
+    /// `PREFIX_DRAFT=auto` enabled, while families whose drafter rings are not vaulted (such as
+    /// Qwen4 MoE) resolve `PREFIX_DRAFT=auto` to off (cold DFlash2) while preserving explicit
+    /// `PREFIX_DRAFT=on` as `true` so plan validation fails closed.
     pub fn keeps_draft(&self, family: &str) -> bool {
         self.prefix_entries(family) > 0
-            && self
-                .prefix_draft
-                .keeps(self.host_cache_bytes != Some(0) && !self.kv_tier.is_enabled())
+            && self.prefix_draft.keeps_with_kv_tier(
+                self.host_cache_bytes != Some(0),
+                self.kv_tier.is_enabled(),
+                cuteafd_core::prefix::family_kv_tier_vaults_draft_rings(family),
+            )
     }
 
     pub fn glm_draft_sequences(&self) -> u64 {
@@ -2344,12 +2348,13 @@ mod spark_capacity_tests {
     }
 
     #[test]
-    fn layout_options_keeps_draft_auto_resolves_off_under_kv_tier() {
+    fn layout_options_keeps_draft_auto_follows_per_family_kv_tier_policy() {
         use cuteafd_core::prefix::{KvTierPlanMode, PrefixDraft};
         let mut opts = LayoutOptions::default();
         opts.prefix_draft = PrefixDraft::Auto;
         opts.kv_tier = KvTierPlanMode::Off;
         assert!(opts.keeps_draft("qwen4_moe"));
+        assert!(opts.keeps_draft("lfm3"));
 
         for mode in [
             KvTierPlanMode::Spark,
@@ -2357,18 +2362,31 @@ mod spark_capacity_tests {
             KvTierPlanMode::HostDdr5,
         ] {
             opts.kv_tier = mode;
+            opts.host_cache_bytes = None;
             opts.prefix_draft = PrefixDraft::Auto;
             assert!(
                 !opts.keeps_draft("qwen4_moe"),
-                "plan LayoutOptions::keeps_draft must treat PREFIX_DRAFT=auto as off under KV_TIER={mode:?}"
+                "plan LayoutOptions::keeps_draft must treat Qwen4 PREFIX_DRAFT=auto as off under KV_TIER={mode:?}"
             );
+            assert!(
+                opts.keeps_draft("lfm3"),
+                "plan LayoutOptions::keeps_draft must keep LFM3 PREFIX_DRAFT=auto enabled under KV_TIER={mode:?}"
+            );
+            opts.host_cache_bytes = Some(0);
+            assert!(
+                !opts.keeps_draft("lfm3"),
+                "LFM3 PREFIX_DRAFT=auto must still resolve off when HOST_CACHE_BYTES=0"
+            );
+            opts.host_cache_bytes = None;
             opts.prefix_draft = PrefixDraft::On;
             assert!(
                 opts.keeps_draft("qwen4_moe"),
                 "explicit PREFIX_DRAFT=on must remain true so plan validation fails closed"
             );
+            assert!(opts.keeps_draft("lfm3"));
             opts.prefix_draft = PrefixDraft::Off;
             assert!(!opts.keeps_draft("qwen4_moe"));
+            assert!(!opts.keeps_draft("lfm3"));
         }
     }
 }

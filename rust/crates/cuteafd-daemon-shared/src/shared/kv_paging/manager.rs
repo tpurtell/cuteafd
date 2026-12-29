@@ -187,6 +187,10 @@ pub struct ActiveEviction {
     /// Device arena [`MarkSlot`] owned by `entry_id` at eviction start for mark-bearing families
     /// (`None` for mark-free families). Re-verified across incremental steps before ownership flip.
     pub expected_mark_slot: Option<MarkSlot>,
+    /// Superseded strict-prefix `Prompt` entries (only under partial exact reuse rules, NEVER
+    /// under `ReuseRule::EXACT`) to be retired atomically at the final ownership flip once every
+    /// unit of this Turn snapshot commits to the vault (never before store commit!).
+    pub superseded_prompts: Vec<EntryId>,
     pub total_vault_lru_dropped: usize,
 }
 
@@ -1524,47 +1528,34 @@ impl KvTierCoordinator {
 
             // Verify EVERY page in the vaulted units is SOLELY owned by this victim snapshot
             // (zero running-request refs, zero pending DMA refs, AND zero other retained inactive
-            // snapshots sharing it!). If `victim` is a `Turn` snapshot blocked ONLY by its own
-            // superseded inactive `Prompt` prefix snapshot(s), evict those superseded Prompt
-            // snapshots first so the longer Turn snapshot vaults exclusively rather than dropping!
+            // snapshots sharing it!), or blocked ONLY by superseded strict-prefix Prompt entries
+            // that the vaulted Turn can serve identically under the layout's ReuseRule (NEVER
+            // under `ReuseRule::EXACT` or approximate replay rules). Any superseded Prompts are
+            // retained intact until the final ownership flip succeeds so a failed/full-vault store
+            // never loses both snapshots!
             let total_unit_pages = complete_units
                 .checked_mul(pages_per_unit)
                 .ok_or(KvPagingError::Overflow("evict_total_unit_pages"))?;
-            let mut victim = victim;
-            let mut sole_owned: BTreeSet<u32> = victim.sole_owner_pages.iter().copied().collect();
-            let mut all_complete_pages_sole_owned = victim
+            let vaulted_tokens = if has_marks {
+                victim.tokens.clone()
+            } else {
+                victim.tokens[..complete_units * native_rows].to_vec()
+            };
+            let superseded_prompts = victim
                 .pages
                 .get(..total_unit_pages)
-                .is_some_and(|slice| slice.iter().all(|p| sole_owned.contains(p)));
-            if !all_complete_pages_sole_owned && victim.kind == SnapshotKind::Turn {
-                if let Some(req_pages) = victim.pages.get(..total_unit_pages) {
-                    let superseded =
-                        cache.superseded_prompt_entries_for_turn(victim.id, req_pages, keep);
-                    if !superseded.is_empty() {
-                        for pid in superseded {
-                            if cache
-                                .evict_snapshot(family, pid)
-                                .map_err(|e| KvPagingError::Prefix(e.to_string()))?
-                            {
-                                self.accounting.card_clean_drops =
-                                    self.accounting.card_clean_drops.saturating_add(1);
-                            }
-                        }
-                        if let Some(refreshed) = cache.evictable_snapshot_by_id(victim.id) {
-                            victim = refreshed;
-                            sole_owned = victim.sole_owner_pages.iter().copied().collect();
-                            all_complete_pages_sole_owned = victim
-                                .pages
-                                .get(..total_unit_pages)
-                                .is_some_and(|slice| slice.iter().all(|p| sole_owned.contains(p)));
-                        }
-                    }
-                }
-            }
-            if !all_complete_pages_sole_owned {
+                .and_then(|req_pages| {
+                    cache.exclusive_vault_superseded_prompts(
+                        &victim,
+                        req_pages,
+                        vaulted_tokens.len(),
+                        keep,
+                    )
+                });
+            let Some(superseded_prompts) = superseded_prompts else {
                 // Victim shares complete-unit pages with a running request, pending DMA, or another
-                // retained inactive snapshot: drop only this victim's refs cleanly (zero duplicate
-                // vault copies, zero dangling card frames for the surviving holder!).
+                // non-superseded retained inactive snapshot: drop only this victim's refs cleanly
+                // (zero duplicate vault copies, zero dangling card frames for the surviving holder!).
                 cache
                     .evict_snapshot(family, victim.id)
                     .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
@@ -1573,18 +1564,13 @@ impl KvTierCoordinator {
                 return Ok(EvictOutcome::DroppedCleanly {
                     evicted_entry: victim.id,
                 });
-            }
+            };
 
             let unit_pages = victim.pages[..total_unit_pages].to_vec();
             let unit_frames: Vec<(u32, u64)> = unit_pages
                 .iter()
                 .map(|&p| (p, u64::from(cache.pool().generation(p))))
                 .collect();
-            let vaulted_tokens = if has_marks {
-                victim.tokens.clone()
-            } else {
-                victim.tokens[..complete_units * native_rows].to_vec()
-            };
 
             self.active_eviction = Some(ActiveEviction {
                 entry_id: victim.id,
@@ -1600,6 +1586,7 @@ impl KvTierCoordinator {
                 inflight_tx: None,
                 held_cache_pages: Vec::new(),
                 expected_mark_slot,
+                superseded_prompts,
                 total_vault_lru_dropped: 0,
             });
         }
@@ -1608,10 +1595,11 @@ impl KvTierCoordinator {
         let budget = self.config.max_evict_units_per_step.max(1);
 
         // O(budget) per-step re-verification of sole ownership (accounting for any DMA refs held
-        // by a parked `active.inflight_tx`), unchanged page generations, and intact mark slot
-        // before continuing an incremental eviction across steps! Checking logical unit 0 catches
-        // any prefix fork from `active.entry_id` immediately without O(N^2) per-step full-entry
-        // rescans; a single full O(N) check runs once at final ownership flip below.
+        // by a parked `active.inflight_tx` and any superseded Prompts queued for atomic final-flip
+        // retirement), unchanged page generations, and intact mark slot before continuing an
+        // incremental eviction across steps! Checking logical unit 0 catches any prefix fork from
+        // `active.entry_id` immediately without O(N^2) per-step full-entry rescans; a single full
+        // O(N) check runs once at final ownership flip below.
         let step_start_idx = active.next_unit_idx.saturating_mul(active.pages_per_unit);
         let step_end_idx = active
             .next_unit_idx
@@ -1622,11 +1610,12 @@ impl KvTierCoordinator {
         let checked_indices =
             (0..root_end_idx).chain(step_start_idx.max(root_end_idx)..step_end_idx);
         let still_sole_owned = Some(active.entry_id) != keep
-            && cache.is_sole_entry_owner_at(
+            && cache.is_sole_entry_owner_with_superseded_at(
                 active.entry_id,
                 &active.unit_pages,
                 checked_indices.clone(),
                 &active.held_cache_pages,
+                &active.superseded_prompts,
             )
             && active
                 .expected_mark_slot
@@ -2010,11 +1999,48 @@ impl KvTierCoordinator {
 
         // Final full-snapshot exclusive-ownership, generation, mark-slot, and recyclability
         // verification ONCE before ownership flip (O(N) total across the whole eviction)!
-        if !cache.is_sole_entry_owner(active.entry_id, &active.unit_pages)
-            || !active
+        // If this eviction deferred retiring superseded strict-prefix Prompt entries, re-verify
+        // right here and retire them ONLY after `active.entry_id` flips cleanly to the vault.
+        let final_superseded: Option<Vec<EntryId>> = if cache.is_sole_entry_owner(active.entry_id, &active.unit_pages) {
+            Some(Vec::new())
+        } else if !active.superseded_prompts.is_empty() {
+            let current = cache.superseded_prompt_entries_for_turn(
+                active.entry_id,
+                &active.unit_pages,
+                active.tokens.len(),
+                keep,
+                &[],
+            );
+            (!current.is_empty()).then_some(current)
+        } else {
+            None
+        };
+        let Some(final_superseded) = final_superseded else {
+            let _ = vault.with_vault(cache, |v| {
+                Self::release_units_from_vault(&active.moved_units, v);
+                Ok(())
+            });
+            let any_q = active
                 .unit_frames
                 .iter()
-                .all(|&(p, g)| u64::from(cache.pool().generation(p)) == g)
+                .any(|&(f, g)| self.fences.is_quarantined(f, g));
+            let outcome = if any_q {
+                CancelOutcome::Quarantined {
+                    frames: active.unit_frames,
+                }
+            } else {
+                CancelOutcome::DrainedClean
+            };
+            return Ok(EvictOutcome::RolledBack {
+                outcome,
+                reason: "eviction frames became pinned or shared before final ownership flip"
+                    .into(),
+            });
+        };
+        if !active
+            .unit_frames
+            .iter()
+            .all(|&(p, g)| u64::from(cache.pool().generation(p)) == g)
             || !active
                 .expected_mark_slot
                 .is_none_or(|slot| cache.snapshot_entry_mark_slot(active.entry_id) == Some(slot))
@@ -2053,8 +2079,8 @@ impl KvTierCoordinator {
         }
 
         // Step 4 ownership flip: evict card snapshot FIRST (can fail with `Held` when a host
-        // snapshot copy did not drain!); publish vaulted binding ONLY on `Ok(true)`, and cleanly
-        // reclaim ALL staged vault slots on `Err` or missing entry!
+        // snapshot copy did not drain!); publish vaulted binding ONLY on `Ok(true)`, THEN retire
+        // any verified superseded Prompt entries so a failed flip never loses either snapshot!
         match cache.evict_snapshot(family, active.entry_id) {
             Ok(true) => {
                 let snapshot_id = self.alloc_snapshot_id()?;
@@ -2073,6 +2099,15 @@ impl KvTierCoordinator {
                         pinned_by_restore: false,
                     },
                 );
+                for pid in final_superseded {
+                    if cache
+                        .evict_snapshot(family, pid)
+                        .map_err(|e| KvPagingError::Prefix(e.to_string()))?
+                    {
+                        self.accounting.card_clean_drops =
+                            self.accounting.card_clean_drops.saturating_add(1);
+                    }
+                }
                 Ok(EvictOutcome::MovedToVault {
                     snapshot_id,
                     evicted_entry: active.entry_id,

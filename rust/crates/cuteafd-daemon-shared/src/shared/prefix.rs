@@ -304,16 +304,35 @@ impl PrefixArgs {
         }
     }
 
-    /// Whether this launch's marks hold the drafter's context, for a family that can.
+    /// Whether this launch's marks hold the drafter's context, for a family that can, given
+    /// whether that family vaults its drafter context rings inside its KV-tier positional mark
+    /// (`vaults_draft_rings`).
     ///
-    /// Under `KV_TIER != off`, warm DFlash2 prefix rings are not vaulted, so `PREFIX_DRAFT=auto`
-    /// resolves to off (cold DFlash2) while explicit `PREFIX_DRAFT=on` still resolves to `true`
-    /// so startup validation fails closed.
-    pub fn keeps_draft(&self) -> bool {
+    /// Under `KV_TIER != off`:
+    /// - Families whose drafter rings are vaulted inside the positional mark (e.g. LFM3 once
+    ///   `#1583` lands) keep `PREFIX_DRAFT=auto` enabled (`true`).
+    /// - Families whose drafter rings are not vaulted (e.g. Qwen4 MoE) resolve `PREFIX_DRAFT=auto`
+    ///   to `false` (cold DFlash2), while explicit `PREFIX_DRAFT=on` stays `true` so startup
+    ///   validation fails closed.
+    pub fn keeps_draft_with_kv_tier(&self, vaults_draft_rings: bool) -> bool {
         self.prefix_cache_entries > 0
-            && self
-                .prefix_draft
-                .keeps(self.host_cache_bytes.enabled() && !self.kv_tier.into_mode().is_enabled())
+            && self.prefix_draft.keeps_with_kv_tier(
+                self.host_cache_bytes.enabled(),
+                self.kv_tier.into_mode().is_enabled(),
+                vaults_draft_rings,
+            )
+    }
+
+    /// Per-family wrapper over [`Self::keeps_draft_with_kv_tier`] consulting
+    /// [`cuteafd_core::prefix::family_kv_tier_vaults_draft_rings`].
+    pub fn keeps_draft_for(&self, family: &str) -> bool {
+        self.keeps_draft_with_kv_tier(cuteafd_core::prefix::family_kv_tier_vaults_draft_rings(family))
+    }
+
+    /// Whether this launch's marks hold the drafter's context for a family whose drafter rings are
+    /// not vaulted under `KV_TIER` (`vaults_draft_rings = false`).
+    pub fn keeps_draft(&self) -> bool {
+        self.keeps_draft_with_kv_tier(false)
     }
 
     pub fn resolve_entries(&mut self, concurrency: usize) {
@@ -1225,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn prefix_draft_auto_resolves_off_when_kv_tier_is_enabled_while_on_stays_true() {
+    fn prefix_draft_auto_follows_per_family_kv_tier_ring_vaulting_policy() {
         #[derive(clap::Parser)]
         struct Cli {
             #[command(flatten)]
@@ -1234,22 +1253,49 @@ mod tests {
         // Default `KV_TIER=off` + `HOST_CACHE_BYTES=auto` + `PREFIX_DRAFT=auto` keeps draft rings.
         let off_auto = Cli::parse_from(["serve"]);
         assert!(off_auto.prefix.keeps_draft());
+        assert!(off_auto.prefix.keeps_draft_for("qwen4_moe"));
+        assert!(off_auto.prefix.keeps_draft_for("lfm3"));
 
-        // Enabled `KV_TIER` treats `PREFIX_DRAFT=auto` as off (cold DFlash2), while explicit `on`
-        // stays `true` so startup validation fails closed and explicit `off` stays `false`.
+        // Enabled `KV_TIER`:
+        // - Qwen4 (draft rings NOT vaulted) resolves `PREFIX_DRAFT=auto` to `false` (cold DFlash2)
+        //   while explicit `on` stays `true` so startup validation fails closed.
+        // - LFM3 (draft rings ARE part of the vaulted mark after `#1583`) keeps `PREFIX_DRAFT=auto`
+        //   enabled (`true`) while `HOST_CACHE_BYTES != 0`, and resolves `false` on `HOST_CACHE_BYTES=0`
+        //   or explicit `PREFIX_DRAFT=off`.
         for mode in ["spark", "spark-ddr5", "host-ddr5"] {
             let auto_cli = Cli::parse_from(["serve", "--kv-tier", mode, "--prefix-draft", "auto"]);
             assert!(
                 !auto_cli.prefix.keeps_draft(),
                 "KV_TIER={mode} with PREFIX_DRAFT=auto must resolve keeps_draft() == false"
             );
+            assert!(
+                !auto_cli.prefix.keeps_draft_for("qwen4_moe"),
+                "Qwen4 KV_TIER={mode} with PREFIX_DRAFT=auto must resolve false (cold DFlash2)"
+            );
+            assert!(
+                auto_cli.prefix.keeps_draft_for("lfm3"),
+                "LFM3 KV_TIER={mode} with PREFIX_DRAFT=auto must stay true (rings vaulted in mark)"
+            );
+            let host_zero = Cli::parse_from([
+                "serve",
+                "--kv-tier",
+                mode,
+                "--host-cache-bytes",
+                "0",
+                "--prefix-draft",
+                "auto",
+            ]);
+            assert!(!host_zero.prefix.keeps_draft_for("lfm3"));
+
             let on_cli = Cli::parse_from(["serve", "--kv-tier", mode, "--prefix-draft", "on"]);
             assert!(
-                on_cli.prefix.keeps_draft(),
-                "KV_TIER={mode} with explicit PREFIX_DRAFT=on must keep keeps_draft() == true"
+                on_cli.prefix.keeps_draft_for("qwen4_moe"),
+                "KV_TIER={mode} with explicit PREFIX_DRAFT=on must keep keeps_draft_for(qwen4_moe) == true"
             );
+            assert!(on_cli.prefix.keeps_draft_for("lfm3"));
             let off_cli = Cli::parse_from(["serve", "--kv-tier", mode, "--prefix-draft", "off"]);
-            assert!(!off_cli.prefix.keeps_draft());
+            assert!(!off_cli.prefix.keeps_draft_for("qwen4_moe"));
+            assert!(!off_cli.prefix.keeps_draft_for("lfm3"));
         }
     }
 }

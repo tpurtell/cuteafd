@@ -558,6 +558,14 @@ pub struct KvTierServingStats {
     pub quarantined_buffers: usize,
     pub accounting: ExclusiveAccounting,
     pub marks: Option<MarkVaultStats>,
+    /// Count of continuing-request prompt / prefill-checkpoint captures dropped after eviction
+    /// stayed in progress past `capture_reach` or request retirement.
+    pub prompt_captures_skipped_blocked: u64,
+    /// Count of deferred retiring captures dropped under genuine KV page pressure to unblock
+    /// stalled live requests without deadlock-breaking them.
+    pub deferred_captures_dropped_pressure: u64,
+    /// Peak number of bounded eviction steps executed within any single scheduler tick (`<= 1`).
+    pub max_eviction_steps_per_tick: u64,
     pub shutdown_completed: bool,
 }
 
@@ -636,6 +644,10 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     max_poll_rounds_per_step: usize,
     next_conversation_id: u64,
     next_step_id: u64,
+    prompt_captures_skipped_blocked: u64,
+    deferred_captures_dropped_pressure: u64,
+    eviction_steps_this_tick: u64,
+    max_eviction_steps_per_tick: u64,
     telemetry: Option<Arc<Mutex<KvTierServingStats>>>,
     shutdown_done: bool,
 }
@@ -711,6 +723,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             max_poll_rounds_per_step: 8,
             next_conversation_id: 1,
             next_step_id: 1,
+            prompt_captures_skipped_blocked: 0,
+            deferred_captures_dropped_pressure: 0,
+            eviction_steps_this_tick: 0,
+            max_eviction_steps_per_tick: 0,
             telemetry: None,
             shutdown_done: false,
         })
@@ -868,6 +884,38 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.coordinator.tier_health(tier).is_active() && !self.eviction_halted_tiers.contains(&tier)
     }
 
+    /// Resets the per-tick bounded eviction step counter at the start of a scheduler loop tick.
+    pub fn begin_scheduler_tick(&mut self) {
+        self.eviction_steps_this_tick = 0;
+    }
+
+    /// Records a prompt or prefill-checkpoint capture skipped because KV-tier eviction remained in
+    /// progress past `capture_reach` or retirement.
+    pub fn record_prompt_capture_skipped_blocked(&mut self) {
+        self.prompt_captures_skipped_blocked =
+            self.prompt_captures_skipped_blocked.saturating_add(1);
+        self.publish_telemetry();
+    }
+
+    /// Records a deferred retiring capture dropped under genuine KV page pressure to unblock a
+    /// stalled live request.
+    pub fn record_deferred_capture_dropped_pressure(&mut self) {
+        self.deferred_captures_dropped_pressure =
+            self.deferred_captures_dropped_pressure.saturating_add(1);
+        self.publish_telemetry();
+    }
+
+    /// True when a background `ProgressDriverHandle` is attached and the active eviction is
+    /// parked waiting on an in-flight async wire transfer (so an otherwise idle scheduler sleeps
+    /// on `scheduler_wakeup` rather than spinning).
+    pub fn has_parked_driver_work(&self) -> bool {
+        self.driver.is_some()
+            && self
+                .coordinator
+                .active_eviction()
+                .is_some_and(|a| a.inflight_tx.is_some())
+    }
+
     pub fn stats_snapshot(&self) -> KvTierServingStats {
         let primary_tier = self.primary.backing_tier();
         let fallback_tier = self.fallback.as_ref().map(|f| f.backing_tier());
@@ -891,6 +939,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             quarantined_buffers: self.coordinator.fences().quarantined_buffer_count(),
             accounting: self.coordinator.accounting(),
             marks: self.mark_vault.as_ref().map(|v| v.stats()),
+            prompt_captures_skipped_blocked: self.prompt_captures_skipped_blocked,
+            deferred_captures_dropped_pressure: self.deferred_captures_dropped_pressure,
+            max_eviction_steps_per_tick: self.max_eviction_steps_per_tick,
             shutdown_completed: self.shutdown_done,
         }
     }
@@ -945,6 +996,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 "restores_completed": snap.accounting.restores_completed,
                 "vault_copies_deleted_after_restore": snap.accounting.vault_copies_deleted_after_restore,
             },
+            "prompt_captures_skipped_blocked": snap.prompt_captures_skipped_blocked,
+            "deferred_captures_dropped_pressure": snap.deferred_captures_dropped_pressure,
+            "max_eviction_steps_per_tick": snap.max_eviction_steps_per_tick,
             "shutdown_completed": snap.shutdown_completed,
         });
         if let Some(marks) = snap.marks {
@@ -978,6 +1032,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     fn sync_pending_flag(&mut self, cache: &mut PrefixCache<E, M>) {
+        cache.set_kv_tier_active_eviction(
+            self.coordinator.active_eviction().map(|a| a.entry_id),
+        );
         let mut pending = self.has_active_work();
         if !pending {
             let mut primary_pending = false;
@@ -1363,6 +1420,44 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         Ok(EvictStepResult::Sufficient)
     }
 
+    /// Single-step bounded variant of [`Self::ensure_free_halves`] used by the serving scheduler
+    /// so per-tick eviction work never exceeds ONE bounded eviction step (`<= max_evict_units_per_step`
+    /// units and `<= max_poll_rounds_per_step` polls).
+    ///
+    /// Returns [`EvictStepResult::Sufficient`] with zero work if `needed_halves` are already free;
+    /// otherwise executes AT MOST ONE eviction step and returns `Sufficient` iff `needed_halves`
+    /// are now free, else `InProgress` (or `NoEvictableVictim` / `RolledBack`).
+    pub fn ensure_free_halves_step<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        needed_halves: [usize; 2],
+        keep: Option<EntryId>,
+    ) -> Result<EvictStepResult, KvPagingError> {
+        let satisfied = |c: &PrefixCache<E, M>| {
+            let free = c.pool().free_halves();
+            free[0] >= needed_halves[0] && free[1] >= needed_halves[1]
+        };
+        if satisfied(cache) {
+            return Ok(EvictStepResult::Sufficient);
+        }
+        let res = match self.evict_one_inactive_step_in_bank(cache, family, None, keep)? {
+            SingleEvictProgress::Progressed => {
+                if satisfied(cache) {
+                    EvictStepResult::Sufficient
+                } else {
+                    EvictStepResult::InProgress
+                }
+            }
+            SingleEvictProgress::InProgress => EvictStepResult::InProgress,
+            SingleEvictProgress::NoVictim => EvictStepResult::NoEvictableVictim,
+            SingleEvictProgress::RolledBack(reason) => EvictStepResult::RolledBack { reason },
+        };
+        self.sync_pending_flag(cache);
+        self.refresh_accounting(cache);
+        Ok(res)
+    }
+
     /// Convenience wrapper over [`Self::ensure_free_halves`] for `needed_pages` starting at
     /// logical position 0 (correctly split per-half for parity pools via `pool().need_for`).
     pub fn ensure_free_pages<F: PrefixFamily<M>>(
@@ -1374,6 +1469,76 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     ) -> Result<EvictStepResult, KvPagingError> {
         let need_halves = cache.pool().need_for(0..needed_pages).0;
         self.ensure_free_halves(cache, family, need_halves, keep)
+    }
+
+    /// True iff `kind`'s bank is full, the exact oldest entry that `PrefixCache::prepare_capture`
+    /// will evict from `kind`'s bank is NOT the currently active eviction (or one of its deferred
+    /// superseded prompts), is freeable (not pinned by any live/deferred request), frees a mark
+    /// slot if the GPU `MarkArena` is full, AND is guaranteed non-vaultable (shares complete-unit
+    /// pages with another retained snapshot and is not exclusively vaultable).
+    ///
+    /// Used by the scheduler when the tick's single vault-eviction step was already spent (or an
+    /// eviction of another snapshot is in flight) so a capture that only requires a zero-DMA
+    /// in-memory clean drop of a non-vaultable shared prefix does not stall or desynchronize the
+    /// Prompt and Turn banks (`#53410` `[IMPORTANT] #3/#4`, `[NIT] #6`).
+    pub fn bank_victim_is_unvaultable(
+        &self,
+        cache: &PrefixCache<E, M>,
+        kind: SnapshotKind,
+    ) -> bool {
+        let bank_full =
+            cache.max_entries() > 0 && cache.retained_bank_entries(kind) >= cache.max_entries();
+        if !bank_full {
+            return false;
+        }
+        let active_id = self.coordinator.active_eviction().map(|a| a.entry_id);
+        let Some(oldest_id) = cache.oldest_entry_in_bank(kind, active_id) else {
+            return false;
+        };
+        if self
+            .coordinator
+            .active_eviction()
+            .is_some_and(|a| a.superseded_prompts.contains(&oldest_id))
+        {
+            return false;
+        }
+        let has_marks = cache.layout().mark_bytes > 0;
+        let mark_arena_full = has_marks
+            && cache.mark_arena_slots() > 0
+            && cache.mark_arena_free() == 0;
+        if mark_arena_full && cache.snapshot_entry_mark_slot(oldest_id).is_none() {
+            return false;
+        }
+        // If `oldest_id` has all of its pages pinned by a live/deferred request, it cannot be
+        // vaulted by `KV_TIER` either — `prepare_capture` dropping its bank entry only releases
+        // the redundant bank/mark slot while keeping the live request's pages intact.
+        let Some(victim) = cache.evictable_snapshot_by_id(oldest_id) else {
+            return true;
+        };
+        let page_rows = cache.layout().page_rows.max(1);
+        let native_rows = usize::from(self.coordinator.config().native_unit_rows).max(1);
+        let pages_per_unit = (native_rows / page_rows).max(1);
+        let complete_units = if has_marks {
+            victim.tokens.len().div_ceil(native_rows)
+        } else {
+            victim.tokens.len() / native_rows
+        };
+        if complete_units == 0 {
+            return true;
+        }
+        let total_unit_pages = complete_units.saturating_mul(pages_per_unit);
+        let vaulted_len = if has_marks {
+            victim.tokens.len()
+        } else {
+            complete_units.saturating_mul(native_rows)
+        };
+        victim
+            .pages
+            .get(..total_unit_pages)
+            .and_then(|req_pages| {
+                cache.exclusive_vault_superseded_prompts(&victim, req_pages, vaulted_len, None)
+            })
+            .is_none()
     }
 
     /// Returns `true` when capturing a `kind` snapshot right now would force `PrefixCache` to
@@ -1491,10 +1656,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         if !prompt_bank_full && !turn_bank_full && !mark_arena_full {
             return Ok(false);
         }
-        let target_bank = if turn_bank_full {
-            Some(SnapshotKind::Turn)
-        } else if prompt_bank_full {
+        let target_bank = if prompt_bank_full {
             Some(SnapshotKind::Prompt)
+        } else if turn_bank_full {
+            Some(SnapshotKind::Turn)
         } else {
             None
         };
@@ -1508,6 +1673,23 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     fn evict_one_inactive_step_in_bank<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        bank: Option<SnapshotKind>,
+        keep: Option<EntryId>,
+    ) -> Result<SingleEvictProgress, KvPagingError> {
+        let res = self.evict_one_inactive_step_in_bank_inner(cache, family, bank, keep);
+        if !matches!(res, Ok(SingleEvictProgress::NoVictim)) {
+            self.eviction_steps_this_tick = self.eviction_steps_this_tick.saturating_add(1);
+            self.max_eviction_steps_per_tick = self
+                .max_eviction_steps_per_tick
+                .max(self.eviction_steps_this_tick);
+        }
+        res
+    }
+
+    fn evict_one_inactive_step_in_bank_inner<F: PrefixFamily<M>>(
         &mut self,
         cache: &mut PrefixCache<E, M>,
         family: &F,
@@ -1588,39 +1770,22 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 let pages_per_unit = (native_rows / page_rows).max(1);
                 let complete_units = victim.tokens.len().div_ceil(native_rows);
                 let total_unit_pages = complete_units.saturating_mul(pages_per_unit);
-                let mut victim = victim;
-                let mut sole_owned: BTreeSet<u32> = victim.sole_owner_pages.iter().copied().collect();
-                let mut all_pages_sole_owned = complete_units > 0
+                // Share the exact same exclusive-vaultability check as `KvTierCoordinator` (never
+                // evict any superseded Prompt here — `manager.rs` retires verified superseded
+                // Prompts ONLY at the final ownership flip once store + mark capture succeed!).
+                let all_pages_sole_owned = complete_units > 0
                     && victim
                         .pages
                         .get(..total_unit_pages)
-                        .is_some_and(|slice| slice.iter().all(|p| sole_owned.contains(p)));
-                if !all_pages_sole_owned && complete_units > 0 && victim.kind == SnapshotKind::Turn {
-                    if let Some(req_pages) = victim.pages.get(..total_unit_pages) {
-                        let superseded =
-                            cache.superseded_prompt_entries_for_turn(victim.id, req_pages, keep);
-                        if !superseded.is_empty() {
-                            for pid in superseded {
-                                if cache
-                                    .evict_snapshot(family, pid)
-                                    .map_err(|e| KvPagingError::Prefix(e.to_string()))?
-                                {
-                                    self.coordinator.record_card_clean_drop();
-                                }
-                            }
-                            if let Some(refreshed) = cache.evictable_snapshot_by_id(victim.id) {
-                                victim = refreshed;
-                                sole_owned = victim.sole_owner_pages.iter().copied().collect();
-                                all_pages_sole_owned = victim
-                                    .pages
-                                    .get(..total_unit_pages)
-                                    .is_some_and(|slice| {
-                                        slice.iter().all(|p| sole_owned.contains(p))
-                                    });
-                            }
-                        }
-                    }
-                }
+                        .and_then(|req_pages| {
+                            cache.exclusive_vault_superseded_prompts(
+                                &victim,
+                                req_pages,
+                                victim.tokens.len(),
+                                keep,
+                            )
+                        })
+                        .is_some();
                 if all_pages_sole_owned {
                     let Some(slot) = mark_slot else {
                         // No live GPU mark slot: let manager drop cleanly on card.
@@ -1967,6 +2132,73 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         snapshot_id: u64,
         build_placement: impl FnOnce(Vec<u32>) -> F::Placement,
     ) -> Result<BeginRestoreOutcome<F::Placement>, KvPagingError> {
+        let mut stepped = false;
+        self.begin_vaulted_restore_inner(
+            cache,
+            family,
+            reserve,
+            active_demands,
+            lease,
+            draft,
+            stalled,
+            snapshot_id,
+            true,
+            false,
+            &mut stepped,
+            build_placement,
+        )
+    }
+
+    /// Bounded-step variant of [`Self::begin_vaulted_restore`] honoring the scheduler's per-tick
+    /// single-eviction-step budget: if card halves are short and `*eviction_stepped` is already
+    /// `true`, returns [`BeginRestoreOutcome::Waiting`] without running another eviction step;
+    /// otherwise runs at most ONE bounded eviction step via [`Self::ensure_free_halves_step`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_vaulted_restore_with_evict_budget<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        reserve: &mut KvReserve,
+        active_demands: &[Demand<'_>],
+        lease: &Lease,
+        draft: Option<DraftDemand>,
+        stalled: bool,
+        snapshot_id: u64,
+        eviction_stepped: &mut bool,
+        build_placement: impl FnOnce(Vec<u32>) -> F::Placement,
+    ) -> Result<BeginRestoreOutcome<F::Placement>, KvPagingError> {
+        self.begin_vaulted_restore_inner(
+            cache,
+            family,
+            reserve,
+            active_demands,
+            lease,
+            draft,
+            stalled,
+            snapshot_id,
+            !*eviction_stepped,
+            true,
+            eviction_stepped,
+            build_placement,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_vaulted_restore_inner<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        reserve: &mut KvReserve,
+        active_demands: &[Demand<'_>],
+        lease: &Lease,
+        draft: Option<DraftDemand>,
+        stalled: bool,
+        snapshot_id: u64,
+        allow_evict: bool,
+        single_step_evict: bool,
+        eviction_stepped: &mut bool,
+        build_placement: impl FnOnce(Vec<u32>) -> F::Placement,
+    ) -> Result<BeginRestoreOutcome<F::Placement>, KvPagingError> {
         let hot_card_tokens = cache
             .pool()
             .capacity()
@@ -2011,7 +2243,18 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         let need_halves = cache.pool().need_for(0..admitted_pages).0;
         let free_h = cache.pool().free_halves();
         if free_h[0] < need_halves[0] || free_h[1] < need_halves[1] {
-            let evict_res = self.ensure_free_halves(cache, family, need_halves, None);
+            if !allow_evict {
+                self.coordinator.unpin_vaulted_snapshot(snapshot_id);
+                return Ok(BeginRestoreOutcome::Waiting);
+            }
+            let evict_res = if single_step_evict {
+                self.ensure_free_halves_step(cache, family, need_halves, None)
+            } else {
+                self.ensure_free_halves(cache, family, need_halves, None)
+            };
+            if !matches!(evict_res, Ok(EvictStepResult::NoEvictableVictim)) {
+                *eviction_stepped = true;
+            }
             match evict_res {
                 Ok(EvictStepResult::Sufficient) => {}
                 Ok(EvictStepResult::InProgress) => {
@@ -2274,6 +2517,19 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         cache: &mut PrefixCache<E, M>,
         family: &F,
     ) -> Result<StepProgressReport<M>, KvPagingError> {
+        self.poll_and_step_with_eviction_budget(cache, family, true)
+    }
+
+    /// Variant of [`Self::poll_and_step`] that executes Step 2's bounded eviction step ONLY when
+    /// `allow_evict` is `true`, allowing the scheduler to poll cleanup, restores, and already-free
+    /// promotions after restore admission or at end-of-tick without exceeding one eviction step
+    /// per tick (`#53410` `[NIT] #6`).
+    pub fn poll_and_step_with_eviction_budget<F: PrefixFamily<M>>(
+        &mut self,
+        cache: &mut PrefixCache<E, M>,
+        family: &F,
+        allow_evict: bool,
+    ) -> Result<StepProgressReport<M>, KvPagingError> {
         let mut report = StepProgressReport::default();
 
         // Review #5381 B1 + I8: sweep any restores already failed by an earlier eviction/cleanup
@@ -2396,13 +2652,18 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             .coordinator
             .active_eviction()
             .map(|a| (a.entry_id, a.next_unit_idx));
-        if self.coordinator.active_eviction().is_some() || self.needs_staging_mark_room(cache) {
-            report.eviction_stepped = true;
+        if allow_evict
+            && (self.coordinator.active_eviction().is_some() || self.needs_staging_mark_room(cache))
+        {
             match self.evict_one_inactive_step_in_bank(cache, family, None, None) {
                 Ok(progress) => {
+                    if !matches!(progress, SingleEvictProgress::NoVictim) {
+                        report.eviction_stepped = true;
+                    }
                     mark_evict_outcome = Some(Ok(progress));
                 }
                 Err(err) => {
+                    report.eviction_stepped = true;
                     tracing::warn!(error = %err, "kv_tier incremental eviction step failed");
                     report.eviction_error = Some(err.to_string());
                     mark_evict_outcome = Some(Err(()));
@@ -2666,7 +2927,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         meta: pending.meta,
                     });
                 }
-            } else {
+            } else if allow_evict {
                 // 3-state stall accounting (Review #5450 + Review #5453):
                 // - `Progressed` (completed victim eviction or tier failover): reset stalls to 0.
                 // - `InProgress` with a genuine forward unit step (`active_evict_after !=
@@ -3132,6 +3393,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.meta.clear();
         self.pending_slot_releases.clear();
         self.shutdown_done = true;
+        cache.set_kv_tier_active_eviction(None);
+        cache.set_kv_tier_defer_card_eviction(false);
         self.refresh_accounting(cache);
         Ok(ShutdownReport {
             driver_stats,

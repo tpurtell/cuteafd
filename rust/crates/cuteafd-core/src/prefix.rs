@@ -520,6 +520,30 @@ impl PrefixDraft {
     pub const fn keeps(self, host: bool) -> bool {
         match self { Self::Auto => host, Self::On => true, Self::Off => false }
     }
+
+    /// Whether a launch keeps the drafter's prefix rings under optional `KV_TIER`:
+    /// `Auto` stays on when `host` is enabled AND either `kv_tier_enabled` is false OR the family
+    /// vaults its drafter rings inside its positional mark (`vaults_draft_rings == true`, e.g.
+    /// LFM3 once `#1583` lands). Families that do not vault draft rings (e.g. Qwen4 MoE) resolve
+    /// `Auto` to `false` under `KV_TIER != off`, while explicit `On` stays `true` so startup
+    /// validation fails closed.
+    pub const fn keeps_with_kv_tier(
+        self,
+        host: bool,
+        kv_tier_enabled: bool,
+        vaults_draft_rings: bool,
+    ) -> bool {
+        self.keeps(host && (!kv_tier_enabled || vaults_draft_rings))
+    }
+}
+
+/// Whether `family` vaults its drafter context rings inside its KV-tier positional mark so
+/// `PREFIX_DRAFT=auto` can remain enabled (`true`) under `KV_TIER != off`.
+///
+/// LFM3 keeps its DFlash2 rings inside the positional mark (`#1583`), whereas Qwen4 MoE does not
+/// yet vault draft rings under `KV_TIER` (`#1521`).
+pub fn family_kv_tier_vaults_draft_rings(family: &str) -> bool {
+    matches!(family, "lfm3")
 }
 impl std::str::FromStr for PrefixDraft {
     type Err = String;

@@ -8380,3 +8380,243 @@ fn restore_release_slot_error_releases_sibling_legs_tracks_failed_leg_and_retrie
     assert_eq!(vault.vault_free_slots(0)?, 4);
     Ok(())
 }
+
+/// `#53410` `[IMPORTANT] #3` + `[NIT] #10`:
+/// - Under `ReuseRule::EXACT`, a shorter Prompt snapshot sharing pages with its Turn snapshot is
+///   NEVER dropped as superseded (a regenerate/retry/branch can hit the Prompt but not the Turn!).
+/// - Under `ReuseRule::paged(64)`, a page-aligned strict-prefix Prompt is retired ONLY at the
+///   final ownership flip once the Turn commits to the vault — NEVER before vault admission /
+///   store completion, so a full-vault drop or mid-eviction third-party fork preserves the Prompt!
+#[test]
+fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Result<(), KvPagingError> {
+    let leg_specs = [tx::StoreLegSpec {
+        vault_id: 0,
+        owner_rank: 0,
+        format_tag: 1,
+        subpage_rows: 64,
+    }];
+    let mk_store = |pages: &[u32], legs: &[ComponentLeg]| {
+        vec![VaultStoreReq {
+            vault_id: legs[0].vault_id,
+            slot: legs[0].slot,
+            generation: legs[0].generation,
+            bank_ranges: vec![DeviceRange {
+                addr: u64::from(pages[0]) * 4096,
+                bytes: 4096,
+            }],
+            producer_ready_token: 0,
+            device_id: 0,
+        }]
+    };
+
+    // Case 1: `ReuseRule::EXACT` — Prompt is NOT superseded; Turn drops cleanly while Prompt stays!
+    {
+        let mut family = CpuTestFamily::new(64, 8);
+        family.layout.rule = cuteafd_core::prefix::ReuseRule::EXACT;
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts)?;
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            ..Default::default()
+        });
+
+        let prompt = seq_tokens(10, 64);
+        let mut turn = prompt.clone();
+        turn.extend(seq_tokens(11, 64));
+        let p = cache
+            .admit(&family, &turn, 128, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        family.override_commit = Some(64);
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt, &p, After::default()).unwrap());
+        family.override_commit = Some(128);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+
+        // Evict strictly from Turn bank: under ReuseRule::EXACT, Prompt MUST NOT be dropped!
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev, EvictOutcome::DroppedCleanly { .. }));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
+        assert_eq!(
+            cache.retained_bank_entries(SnapshotKind::Prompt),
+            1,
+            "ReuseRule::EXACT must keep Prompt snapshot intact"
+        );
+        let mut branch = prompt.clone();
+        branch.push(999);
+        assert_eq!(cache.peek(&branch, false), 64);
+    }
+
+    // Case 2: `ReuseRule::paged(64)` — full vault (0 free slots) fails Turn store: Prompt MUST NOT
+    // be lost before store commit!
+    {
+        let mut family = CpuTestFamily::new(64, 8);
+        family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(64);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        // 1-slot vault (Turn needs 2 slots, so unit 1 hits VaultFull with no droppable vault snapshot!).
+        let layouts = [KvVaultLayout::new(1, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts)?;
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            max_evict_units_per_step: 4,
+            ..Default::default()
+        });
+
+        let prompt = seq_tokens(20, 64);
+        let mut turn = prompt.clone();
+        turn.extend(seq_tokens(21, 64));
+        let p = cache
+            .admit(&family, &turn, 128, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        family.override_commit = Some(64);
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt, &p, After::default()).unwrap());
+        family.override_commit = Some(128);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev, EvictOutcome::DroppedCleanly { .. }));
+        assert_eq!(
+            cache.retained_bank_entries(SnapshotKind::Prompt),
+            1,
+            "failed/full-vault Turn store MUST preserve the Prompt snapshot!"
+        );
+        let mut branch = prompt.clone();
+        branch.push(999);
+        assert_eq!(cache.peek(&branch, false), 64);
+    }
+
+    // Case 3: `ReuseRule::paged(64)` — mid-eviction third-party fork rolls back Turn AND keeps Prompt;
+    // then clean multi-step completion retires Prompt ONLY at the final ownership flip!
+    {
+        let mut family = CpuTestFamily::new(64, 8);
+        family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(64);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        )
+        .unwrap();
+        let layouts = [KvVaultLayout::new(8, 1, plain_page(64, 64), 1).unwrap()];
+        let mut vault = HostDdr5Vault::new_metadata_only_for_test(BackingTier::HostDdr5, &layouts)?;
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5,
+            native_unit_rows: 64,
+            max_evict_units_per_step: 1, // 2-unit Turn takes 2 steps!
+            ..Default::default()
+        });
+
+        let prompt = seq_tokens(30, 64);
+        let mut turn = prompt.clone();
+        turn.extend(seq_tokens(31, 64));
+        let p = cache
+            .admit(&family, &turn, 128, false, |pages| CpuPlacement { pages })
+            .unwrap()
+            .placement;
+        family.override_commit = Some(64);
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &prompt, &p, After::default()).unwrap());
+        family.override_commit = Some(128);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &turn, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+
+        // Step 1 moves unit 0 -> InProgress; Prompt MUST STILL be present on card!
+        let ev1 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev1, EvictOutcome::InProgress { units_moved_total: 1, .. }));
+        assert_eq!(
+            cache.retained_bank_entries(SnapshotKind::Prompt),
+            1,
+            "Prompt must NOT be evicted before final ownership flip!"
+        );
+
+        // Third-party request forks the shared page -> Step 2 MUST roll back keeping BOTH snapshots!
+        let mut fork_q = prompt.clone();
+        fork_q.push(999);
+        let fork = cache
+            .admit(&family, &fork_q, 128, false, |pages| CpuPlacement { pages })
+            .unwrap();
+        let ev2 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev2, EvictOutcome::RolledBack { .. }));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 1);
+        cache.release(&family, &fork.placement.pages).unwrap();
+
+        // Now complete cleanly across 2 steps: Prompt stays after step 1, retires AT final flip!
+        let ev3 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev3, EvictOutcome::InProgress { units_moved_total: 1, .. }));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
+        let ev4 = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache,
+            &family,
+            &mut vault,
+            Some(SnapshotKind::Turn),
+            None,
+            &leg_specs,
+            mk_store,
+            8,
+        )?;
+        assert!(matches!(ev4, EvictOutcome::MovedToVault { units_moved: 2, .. }));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 0);
+        assert_eq!(cache.pool().free(), 8, "all shared pages freed cleanly at final flip");
+    }
+    Ok(())
+}

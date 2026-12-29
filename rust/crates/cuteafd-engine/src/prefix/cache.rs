@@ -439,6 +439,14 @@ pub struct PrefixCache<E: CopyEngine, M = ()> {
     serving_detail: std::cell::RefCell<Option<(std::time::Instant, [usize; 5])>>,
     /// Opt-in elastic VMM slab reclaimer (`None` when `ELASTIC_VMM=off`).
     reclaimer: Option<Box<dyn SlabReclaimer>>,
+    /// Entry currently being vaulted by `#1521` KV tiering (`None` when `KV_TIER=off` or idle):
+    /// protected from unvaulted card eviction inside `make_room_for` / `prepare_capture` and marks
+    /// the cache non-settled so `KvReserve::round` never deadlock-breaks while pages are draining.
+    kv_tier_protected_eviction: Option<EntryId>,
+    /// Temporary guard set around `KvReserve::round` while `#1521` KV tiering is actively making
+    /// room so `make_room_for` never drops unvaulted card snapshots out from under a growing
+    /// request (always `false` when `KV_TIER=off`).
+    kv_tier_defer_card_eviction: bool,
 }
 
 /// A retained snapshot holds other state than this engine reads (an older layout, for one).
@@ -508,9 +516,35 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             stats: PrefixStats::default(),
             serving_detail: std::cell::RefCell::new(None),
             reclaimer: None,
+            kv_tier_protected_eviction: None,
+            kv_tier_defer_card_eviction: false,
             layout,
             config,
         })
+    }
+
+    /// Updates the entry currently being vaulted by `#1521` KV tiering (`None` when idle or
+    /// `KV_TIER=off`). While `Some(id)`, `make_room_for` and `prepare_capture` skip `id` and
+    /// [`Self::settled`] returns `false`.
+    pub fn set_kv_tier_active_eviction(&mut self, entry: Option<EntryId>) {
+        self.kv_tier_protected_eviction = entry;
+    }
+
+    /// Temporarily prevents [`Self::make_room_for`] from evicting unvaulted card snapshots while
+    /// `#1521` KV tiering is draining a bounded eviction step to satisfy page growth.
+    pub fn set_kv_tier_defer_card_eviction(&mut self, defer: bool) {
+        self.kv_tier_defer_card_eviction = defer;
+    }
+
+    /// Total device snapshot evictions performed so far (O(1) counter read, zero entry scans).
+    pub fn eviction_count(&self) -> u64 {
+        self.stats.evictions
+    }
+
+    /// Records a skipped snapshot capture (e.g. a deferred prompt/checkpoint capture whose
+    /// frontier moved past `capture_reach` while a KV-tier eviction stayed in progress).
+    pub fn note_capture_skip(&mut self) {
+        self.stats.capture_skips += 1;
     }
 
     /// Install or remove an opt-in elastic VMM [`SlabReclaimer`] (`None` when `ELASTIC_VMM=off`).
@@ -1350,7 +1384,14 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         }
         let pending = self.pending.iter().filter(|p| p.kind == kind).count();
         while self.retained.bank(kind).entries() + pending >= self.config.entries {
-            let oldest = victim(self.entries.iter().filter(|(_, e)| e.kind == kind).map(|(&id, e)| (id, e.kind, e.last_use)));
+            let oldest = victim(
+                self.entries
+                    .iter()
+                    .filter(|(&id, e)| {
+                        e.kind == kind && Some(id) != self.kv_tier_protected_eviction
+                    })
+                    .map(|(&id, e)| (id, e.kind, e.last_use)),
+            );
             match oldest {
                 Some(id) => self.evict(family, id)?,
                 None => break,
@@ -1365,7 +1406,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             loop {
                 match self.arena.take() {
                     Ok(slot) => break Some(slot),
-                    Err(_) => match self.mark_victim() {
+                    Err(_) => match self.mark_victim_except(self.kv_tier_protected_eviction) {
                         Some(id) => self.evict(family, id)?,
                         None => {
                             self.stats.capture_skips += 1;
@@ -1490,10 +1531,13 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// `Resident` sidecars -> (4) device-only prefix entries -> (5) active `Quiescing` sidecars.
     pub fn make_room_for<F: PrefixFamily<M>>(&mut self, family: &F, need: Need, keep: Option<EntryId>)
         -> Result<bool, PrefixError> {
+        if self.kv_tier_defer_card_eviction {
+            return Ok(self.pool.fits(need));
+        }
         let frees = family.eviction() == Eviction::FreesPages;
         if self.reclaimer.is_none() {
             while !self.pool.fits(need) {
-                let victim = if frees { self.freeing_victim(keep) } else { self.victim(keep) };
+                let victim = if frees { self.freeing_victim_for_room(keep) } else { self.victim_for_room(keep) };
                 match victim {
                     Some(id) => self.evict(family, id)?,
                     None => {
@@ -1531,7 +1575,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
         // Priority (4): device-only prefix entries.
         while !self.pool.fits(need) {
-            let victim = if frees { self.freeing_victim(keep) } else { self.victim(keep) };
+            let victim = if frees { self.freeing_victim_for_room(keep) } else { self.victim_for_room(keep) };
             match victim {
                 Some(id) => self.evict(family, id)?,
                 None => break,
@@ -1588,6 +1632,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 .iter()
                 .filter(|(&id, e)| {
                     Some(id) != keep
+                        && Some(id) != self.kv_tier_protected_eviction
                         && (!host_mirrored_only || self.entry_is_host_mirrored(e))
                         && freeable.as_ref().is_none_or(|set| {
                             e.pages.iter().chain(e.mark_pages()).any(|p| set.contains(p))
@@ -1839,6 +1884,17 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         self.build_evictable_snapshot(id, &freeable)
     }
 
+    /// Returns the oldest retained snapshot `EntryId` in `kind`'s bank (excluding `keep`),
+    /// matching `prepare_capture`'s bank eviction order.
+    pub fn oldest_entry_in_bank(&self, kind: SnapshotKind, keep: Option<EntryId>) -> Option<EntryId> {
+        victim(
+            self.entries
+                .iter()
+                .filter(|(&id, e)| Some(id) != keep && e.kind == kind)
+                .map(|(&id, e)| (id, e.kind, e.last_use)),
+        )
+    }
+
     /// Select the oldest freeable retained snapshot strictly within the `kind` bank (`Prompt` or
     /// `Turn`) matching `prepare_capture`'s per-bank eviction order while skipping snapshots whose
     /// pages are all pinned by active requests, so pre-capture KV tiering vaults a freeable victim
@@ -1943,6 +1999,56 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         true
     }
 
+    /// Variant of [`Self::is_sole_entry_owner_at`] that additionally allows page references owned
+    /// by retained superseded `Prompt` entries in `superseded_prompts` (which will be retired
+    /// atomically at the final ownership flip once the Turn store commits).
+    pub fn is_sole_entry_owner_with_superseded_at(
+        &self,
+        id: EntryId,
+        unit_pages: &[u32],
+        indices: impl IntoIterator<Item = usize>,
+        held_dma_pages: &[u32],
+        superseded_prompts: &[EntryId],
+    ) -> bool {
+        if superseded_prompts.is_empty() {
+            return self.is_sole_entry_owner_at(id, unit_pages, indices, held_dma_pages);
+        }
+        let Some(entry) = self.entries.get(&id) else {
+            return false;
+        };
+        if entry.pages.len() < unit_pages.len() {
+            return false;
+        }
+        let mark_pages = entry.mark_pages();
+        let mut sup_refs: BTreeMap<u32, u32> = BTreeMap::new();
+        for &sid in superseded_prompts {
+            if let Some(sup) = self.entries.get(&sid) {
+                for &p in sup.pages.iter().chain(sup.mark_pages()) {
+                    *sup_refs.entry(p).or_default() += 1;
+                }
+            }
+        }
+        for idx in indices {
+            let Some(&p) = unit_pages.get(idx) else {
+                return false;
+            };
+            if entry.pages[idx] != p {
+                return false;
+            }
+            let mark_r = mark_pages.iter().filter(|&&mp| mp == p).count() as u32;
+            let dma_r = held_dma_pages.iter().filter(|&&dp| dp == p).count() as u32;
+            let sup_r = sup_refs.get(&p).copied().unwrap_or(0);
+            let expected = 1u32
+                .saturating_add(mark_r)
+                .saturating_add(dma_r)
+                .saturating_add(sup_r);
+            if self.pool.refs(p) != expected {
+                return false;
+            }
+        }
+        true
+    }
+
     /// True if `kind`'s retained bank already holds an exact-token snapshot matching `tokens`
     /// (used by KV tiering to distinguish exact-token replacement from unvaulted card eviction).
     pub fn has_exact_snapshot(&self, kind: SnapshotKind, tokens: &[u32]) -> bool {
@@ -1951,24 +2057,35 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .any(|e| e.kind == kind && e.tokens.as_slice() == tokens)
     }
 
-    /// Returns inactive `SnapshotKind::Prompt` entries that are strict token prefixes of retained
-    /// `SnapshotKind::Turn` entry `turn_id`, share at least one page in `required_pages`, and
-    /// whose eviction makes `turn_id` the sole remaining pool owner of EVERY page in
-    /// `required_pages` (zero running-request refs, zero pending DMA refs, and zero third-party
-    /// snapshot refs).
-    ///
-    /// Prevents a conversation's own superseded Prompt snapshot from blocking its longer Turn
-    /// snapshot from vaulting cleanly when the Turn bank evicts ahead of the Prompt bank.
+    /// Returns inactive `SnapshotKind::Prompt` entries that are strict token prefixes (`<`) of
+    /// retained `SnapshotKind::Turn` entry `turn_id`, can be served identically at their exact
+    /// frontier by the vaulted Turn (`vaulted_tokens_len`) under this cache's [`ReuseRule`]
+    /// (partial exact reuse without approximate replay — NEVER under `ReuseRule::EXACT` or
+    /// approximate replay rules, where a regenerate/retry/branch can hit the Prompt but not the
+    /// Turn!), share at least one page in `required_pages`, and whose retirement at final
+    /// ownership flip makes `turn_id` the sole remaining pool owner of EVERY page in
+    /// `required_pages` (aside from explicit `held_dma_pages` retained for an in-flight eviction
+    /// of `turn_id`).
     pub fn superseded_prompt_entries_for_turn(
         &self,
         turn_id: EntryId,
         required_pages: &[u32],
+        vaulted_tokens_len: usize,
         keep: Option<EntryId>,
+        held_dma_pages: &[u32],
     ) -> Vec<EntryId> {
+        let rule = self.layout.reuse();
+        if !rule.partial() || rule.replay.is_some() {
+            return Vec::new();
+        }
         let Some(turn) = self.entries.get(&turn_id) else {
             return Vec::new();
         };
         if turn.kind != SnapshotKind::Turn || required_pages.is_empty() {
+            return Vec::new();
+        }
+        let effective_turn_len = vaulted_tokens_len.min(turn.tokens.len());
+        if effective_turn_len == 0 {
             return Vec::new();
         }
         let req_set: std::collections::BTreeSet<u32> = required_pages.iter().copied().collect();
@@ -1976,11 +2093,17 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .entries
             .iter()
             .filter_map(|(&id, e)| {
+                let prompt_len = e.tokens.len();
                 (id != turn_id
                     && Some(id) != keep
                     && e.kind == SnapshotKind::Prompt
-                    && e.tokens.len() <= turn.tokens.len()
+                    && prompt_len > 0
+                    && prompt_len < turn.tokens.len()
+                    && prompt_len <= effective_turn_len
+                    && rule.skipped(prompt_len, effective_turn_len) == prompt_len
+                    && e.identity == turn.identity
                     && turn.tokens.starts_with(&e.tokens)
+                    && verify_media(prompt_len, &turn.media, &e.media)
                     && e.pages.iter().chain(e.mark_pages()).any(|p| req_set.contains(p)))
                 .then_some(id)
             })
@@ -1998,6 +2121,9 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 *combined_refs.entry(p).or_default() += 1;
             }
         }
+        for &dp in held_dma_pages {
+            *combined_refs.entry(dp).or_default() += 1;
+        }
         let becomes_sole_owner = required_pages.iter().all(|p| {
             let owned = combined_refs.get(p).copied().unwrap_or(0);
             owned > 0 && owned == self.pool.refs(*p)
@@ -2006,6 +2132,40 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             return Vec::new();
         }
         candidates
+    }
+
+    /// Shared eligibility check for exclusive KV-tier vaulting of `victim`'s `required_pages`:
+    /// returns `Some(Vec::new())` if `victim` is already the sole pool owner of every page in
+    /// `required_pages`, `Some(superseded)` if `victim` is a `Turn` snapshot blocked ONLY by
+    /// superseded `Prompt` prefix snapshot(s) that the vaulted Turn can serve identically (to be
+    /// retired ONLY at final ownership flip, NEVER before store commit!), or `None` if any other
+    /// live request, pending DMA, or non-superseded snapshot shares a page.
+    pub fn exclusive_vault_superseded_prompts(
+        &self,
+        victim: &EvictableSnapshot,
+        required_pages: &[u32],
+        vaulted_tokens_len: usize,
+        keep: Option<EntryId>,
+    ) -> Option<Vec<EntryId>> {
+        if required_pages.is_empty() || victim.pages.len() < required_pages.len() {
+            return None;
+        }
+        let sole_owned: std::collections::BTreeSet<u32> =
+            victim.sole_owner_pages.iter().copied().collect();
+        if required_pages.iter().all(|p| sole_owned.contains(p)) {
+            return Some(Vec::new());
+        }
+        if victim.kind != SnapshotKind::Turn {
+            return None;
+        }
+        let superseded = self.superseded_prompt_entries_for_turn(
+            victim.id,
+            required_pages,
+            vaulted_tokens_len,
+            keep,
+            &[],
+        );
+        (!superseded.is_empty()).then_some(superseded)
     }
 
     /// Evict a previously selected retained snapshot after its exclusive move-out completes (or
@@ -2175,9 +2335,12 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     }
 
     /// Whether every retained page is visible to [`PrefixCache::reservable`]: no capture is
-    /// still queued and no elastic VMM slab lend/reclaim transition is in flight.
+    /// still queued, no KV-tier eviction is in flight or deferring card eviction, and no elastic
+    /// VMM slab lend/reclaim transition is in flight.
     pub fn settled(&self) -> bool {
         self.pending.is_empty()
+            && self.kv_tier_protected_eviction.is_none()
+            && !self.kv_tier_defer_card_eviction
             && !self.reclaimer.as_ref().is_some_and(|r| r.transition_in_flight())
     }
 
@@ -2465,6 +2628,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Evict every snapshot (tests and shutdown).
     pub fn clear<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
+        self.kv_tier_protected_eviction = None;
+        self.kv_tier_defer_card_eviction = false;
         while let Some(id) = self.victim(None) {
             self.evict(family, id)?;
         }
@@ -2473,6 +2638,15 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     fn victim(&self, keep: Option<EntryId>) -> Option<EntryId> {
         victim(self.entries.iter().filter(|(&id, _)| Some(id) != keep).map(|(&id, e)| (id, e.kind, e.last_use)))
+    }
+
+    fn victim_for_room(&self, keep: Option<EntryId>) -> Option<EntryId> {
+        victim(
+            self.entries
+                .iter()
+                .filter(|(&id, _)| Some(id) != keep && Some(id) != self.kv_tier_protected_eviction)
+                .map(|(&id, e)| (id, e.kind, e.last_use)),
+        )
     }
 
     /// [`Eviction::FreesPages`]: the least recently used snapshot (prompt first at equal use)
@@ -2490,9 +2664,18 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .map(|(&id, e)| (id, e.kind, e.last_use)))
     }
 
-    fn freeing_victim(&self, keep: Option<EntryId>) -> Option<EntryId> {
+    fn freeing_victim_for_room(&self, keep: Option<EntryId>) -> Option<EntryId> {
         let freeable: std::collections::BTreeSet<u32> = self.snapshot_only_pages().collect();
-        self.freeing_victim_with_set(keep, &freeable)
+        victim(
+            self.entries
+                .iter()
+                .filter(|(&id, e)| {
+                    Some(id) != keep
+                        && Some(id) != self.kv_tier_protected_eviction
+                        && e.pages.iter().chain(e.mark_pages()).any(|p| freeable.contains(p))
+                })
+                .map(|(&id, e)| (id, e.kind, e.last_use)),
+        )
     }
 
     fn drain<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
