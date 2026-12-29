@@ -273,11 +273,19 @@ impl<'a, M> Backend<'a, M> {
         let others = experts.into_iter().chain(drafter).collect::<Vec<_>>();
         let drained = self.engine.stop(&others, || spark.as_mut().map_or(Ok(()), |spark| spark.terminal_quiesce()));
         if drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }
-        crate::shared::decode_graph::fatal_drain(drained, "GLM-5.4");
-        // The joint drain includes the GPU 1 bridge. Its stream and the primed
-        // workspace still belong to the host until these events and graphs drop.
-        if let Some(graphs) = host.drafter.as_mut().and_then(|draft| draft.graphs.take()) {
-            graphs.bank.clear();
+        if crate::shared::decode_graph::fatal_drain_checked(drained, "GLM-5.4") {
+            // The joint drain includes the GPU 1 bridge. Settle the final
+            // markers while both sites and their operands still exist.
+            if let Some(graphs) = host.drafter.as_mut().and_then(|draft| draft.graphs.take()) {
+                if let Err(error) = graphs.bank.poll().and_then(|_| self.engine.graphs.as_ref().map_or(Ok(()), |target| target.poll())) {
+                    tracing::warn!(%error, "GLM-5.4 final graph sample failed after drain");
+                }
+                graphs.bank.clear();
+            }
+        } else {
+            // A non-aborting fault policy still cannot free unproved graph
+            // operands or destroy the remote stream underneath its launches.
+            std::mem::forget(host.drafter.take());
         }
         let repack_drained = self.engine.lead().stream.device.run(|| host.drain_online_repack_shutdown());
         if repack_drained.is_err() { self.engine.lead().stream.device.library.quarantine_module_after_failed_drain(); }

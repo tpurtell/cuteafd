@@ -22,8 +22,13 @@ struct Bench<'f, 'a> {
 }
 
 fn bench(gpus: usize, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<()> {
+    bench_with_graphs(gpus, false, run)
+}
+
+fn bench_with_graphs(gpus: usize, graphs: bool, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
-    let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &["--draft-sequences", "2"]].concat())?;
+    let options = ["--draft-sequences", "2", "--decode-graphs", if graphs { "true" } else { "false" }];
+    let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &[&DRAFT[..], &options].concat())?;
     let (args, planned) = (&deployment.args, &deployment.planned);
     // The fixture has no kernel for taps, so the drafter gets the states without their contents.
     with_programs(&deployment, true, &[], |fixture, library, programs, engine, mut host| {
@@ -37,7 +42,11 @@ fn bench(gpus: usize, run: impl FnOnce(Bench<'_, '_>) -> Result<()>) -> Result<(
         let pages = pool.alloc(4).context("no pages")?;
         let selector = TokenSelector::new(library, args.token_io.token_select, engine.cfg.vocab_size, sizes.decode_rows)?;
         let memory = Memory { plan: planned.admitted.solved.clone(), devices: args.devices() };
-        let backend = Backend::new(engine, host, window, images(), sizes, memory, args.prefill_packing);
+        let mut backend = Backend::new(engine, host, window, images(), sizes, memory, args.prefill_packing);
+        if graphs {
+            fixture.configure_capture_nodes(library, 3)?;
+            backend.record_graphs(&planned.inputs.graph_reserve, None)?;
+        }
         ensure!(backend.host.borrow().drafter.as_ref().is_some_and(|drafter| drafter.common.is_remote()) == (gpus == 2));
         run(Bench { fixture, library, backend, selector, pool, pages })
     })
@@ -80,6 +89,55 @@ impl Bench<'_, '_> {
     }
 
     fn launches(&self) -> Result<usize> { Ok(self.fixture.program_launches(self.library)?.len()) }
+}
+
+/// Three slots require two chunks. Neither the second chunk nor a draft-free
+/// step ages the target. The single-sequence tail can replay on another slot.
+#[test]
+fn one_draft_cycle_per_nonempty_round_on_the_home_gpu() -> Result<()> {
+    use crate::shared::decode_graph::{device::snapshots, sections::testing::GRAPHS, testing::prewarm_off_on_this_thread};
+    let _one = GRAPHS.lock().unwrap_or_else(|error| error.into_inner());
+    let _lazy = prewarm_off_on_this_thread();
+    for gpus in [1, 2] {
+        bench_with_graphs(gpus, true, |mut bench| {
+            let cycles = || snapshots().into_iter().map(|gpu| gpu.epochs.cycles).collect::<Vec<_>>();
+            let mut expected = vec![[0, 0]; gpus];
+            let mut slots = Vec::new();
+            for slot in 0..3 {
+                let pages = bench.pool.alloc(4).context("no draft pages")?;
+                let mut placement = bench.backend.placement(pages, slot);
+                let mut draft = DraftState::default();
+                bench.prefill(&mut placement, &mut draft, 40)?;
+                slots.push((placement, draft));
+            }
+            {
+                let (backend, selector) = (&bench.backend, &mut bench.selector);
+                let mut submit = |depth| {
+                    let mut seqs = slots.iter_mut().map(|(placement, seq)| DraftSeq { placement, seq, depth }).collect::<Vec<_>>();
+                    backend.draft(&mut seqs, &mut DraftTiming::default(), selector)
+                };
+                submit(0)?;
+                backend.eagerly(|| submit(3))?;
+                ensure!(cycles() == expected);
+                for _ in 0..2 {
+                    submit(3)?;
+                    expected[gpus - 1][1] += 1;
+                    ensure!(cycles() == expected);
+                }
+            }
+            let (placement, draft) = &mut slots[0];
+            bench.round(placement, draft)?;
+            expected[gpus - 1][1] += 1;
+            for epoch in &mut expected { epoch[0] += 1; }
+            ensure!(cycles() == expected);
+            let ran = bench.backend.host.borrow().drafter.as_ref().unwrap().graphs.as_ref().context("no draft bank")?.bank.ran.get();
+            ensure!(ran == [3, 2, 0], "draft replay, capture, eager: {ran:?}");
+            bench.backend.terminate();
+            ensure!(bench.backend.host.borrow().drafter.as_ref().unwrap().graphs.is_none());
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 /// A request ends while the drafter still reads its states, and the next one gets its slot. Nobody waits for the drafter in
