@@ -1059,41 +1059,24 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 } => match self.repack.poll_repack(repack_fence_id) {
                     Ok(false) => {}
                     Ok(true) => {
+                        // GPU repack DMA from the staging slot is complete and `poll_repack` has
+                        // already consumed `repack_fence_id`: release the staging slot immediately
+                        // and transfer `dst_bundle` ownership into `ready_commits` BEFORE
+                        // attempting publication. If `commit_swap` fails transiently, the swap
+                        // stays safely at the front of `ready_commits` with `dst_bundle` intact
+                        // and the next tick retries publication without re-polling a consumed fence.
+                        self.staging.release_free(slot)?;
+                        self.ready_commits.push_back(ReadySwapCommit {
+                            promotion_id,
+                            layer_id,
+                            promote_expert,
+                            evict_expert,
+                            dst_bundle,
+                            completed_ns: now_ns,
+                        });
                         if allow_commit {
-                            // Commit BEFORE freeing the staging slot so any fallible `commit_swap`
-                            // error preserves `dst_bundle` ownership inside `StagingSlotState::Repacking`.
-                            let (_, evicted_needs_retire) = self.master.commit_swap(
-                                layer_id,
-                                promote_expert,
-                                evict_expert,
-                                dst_bundle,
-                                &self.epochs,
-                            )?;
-                            self.staging.release_free(slot)?;
-                            self.policy.commit_swap(
-                                layer_id,
-                                promote_expert,
-                                evict_expert,
-                                now_ns,
-                                evicted_needs_retire,
-                            );
-                            self.telemetry.swaps_committed += 1;
-                            summary.swaps_committed += 1;
+                            summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
                         } else {
-                            // GPU repack DMA from the staging slot finished while pinned (or
-                            // pumping mid-round): release the staging slot so `#1518` RDMA
-                            // transfers can reuse it right away, and transfer `dst_bundle`
-                            // ownership cleanly to `ready_commits` for atomic publication at the
-                            // next unpinned round boundary.
-                            self.staging.release_free(slot)?;
-                            self.ready_commits.push_back(ReadySwapCommit {
-                                promotion_id,
-                                layer_id,
-                                promote_expert,
-                                evict_expert,
-                                dst_bundle,
-                                completed_ns: now_ns,
-                            });
                             self.telemetry.swaps_deferred_by_pin += 1;
                             summary.swaps_deferred += 1;
                         }

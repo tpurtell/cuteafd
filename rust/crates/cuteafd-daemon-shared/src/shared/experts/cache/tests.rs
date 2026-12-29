@@ -388,6 +388,7 @@ impl ExpertPullClient for MockPullClient {
 struct MockRepack {
     next_fence: u64,
     ready: BTreeMap<u64, Result<bool>>,
+    poll_counts: BTreeMap<u64, usize>,
     drain_ok: bool,
     fail_start: Option<bool>, // Some(true) = PostEnqueue, Some(false) = PreEnqueue
     started: Vec<(usize, u64, usize, usize)>,
@@ -398,6 +399,7 @@ impl MockRepack {
         Self {
             next_fence: 1,
             ready: BTreeMap::new(),
+            poll_counts: BTreeMap::new(),
             drain_ok: true,
             fail_start: None,
             started: Vec::new(),
@@ -406,6 +408,10 @@ impl MockRepack {
 
     fn set_ready(&mut self, fence: u64, val: Result<bool>) {
         self.ready.insert(fence, val);
+    }
+
+    fn poll_count(&self, fence: u64) -> usize {
+        self.poll_counts.get(&fence).copied().unwrap_or(0)
     }
 }
 
@@ -431,15 +437,23 @@ impl RepackExecutor for MockRepack {
     }
 
     fn poll_repack(&mut self, fence_id: u64) -> Result<bool> {
+        *self.poll_counts.entry(fence_id).or_default() += 1;
+        // Mirror `GpuRepackExecutor::poll_repack`: consuming an `Ok(true)` fence removes it from
+        // `active_fences`, so any accidental re-poll of the same `fence_id` fails with unknown fence.
         match self.ready.get(&fence_id) {
-            Some(Ok(val)) => Ok(*val),
+            Some(Ok(true)) => {
+                self.ready.remove(&fence_id);
+                Ok(true)
+            }
+            Some(Ok(false)) => Ok(false),
             Some(Err(e)) => bail!("{e}"),
-            None => bail!("unknown fence {fence_id}"),
+            None => bail!("unknown repack fence_id {fence_id}"),
         }
     }
 
-    fn drain_repack_fallback(&mut self, _fence_id: u64) -> Result<()> {
+    fn drain_repack_fallback(&mut self, fence_id: u64) -> Result<()> {
         if self.drain_ok {
+            self.ready.remove(&fence_id);
             Ok(())
         } else {
             bail!("injected repack drain failure")
@@ -2918,11 +2932,18 @@ fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_nega
     Ok(())
 }
 
-/// Review `#5530` nit: fallible `commit_swap` errors must NOT consume destination bundle ownership
-/// before `commit_swap` succeeds (both in `commit_ready_swaps` and in `Repacking -> commit`).
+/// Review `#5530` + `#5541` `[IMPORTANT 2]`:
+/// Fallible `commit_swap` errors must preserve destination bundle ownership without re-polling a
+/// consumed repack fence:
+/// 1. `commit_ready_swaps` retains the front `ReadySwapCommit` on error.
+/// 2. After `Repacking -> poll_repack == Ok(true)` followed by a transient `commit_swap` error,
+///    the staging slot is immediately freed (NEVER left in `Repacking` and NEVER quarantined), the
+///    completed swap + `dst_bundle` are retained in `ready_commits`, and the next `tick` publishes
+///    the retained swap without calling `poll_repack` again on the consumed fence (`slots_quarantined == 0`).
 #[test]
 fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<()> {
     let mut coord = make_coordinator(2, 4)?;
+    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
     let bogus_bundle = SlotBundle {
         fc1_tier: 0,
         fc1_local: 2,
@@ -2949,38 +2970,106 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     assert_eq!(coord.ready_commits()[0].promotion_id, PromotionId(77));
     coord.ready_commits.clear();
 
-    // 2) `tick` on a completed `Repacking` slot with an invalid `commit_swap`: staging slot MUST
-    //    remain in `StagingSlotState::Repacking` (never freed before commit succeeds!).
-    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
-    let bogus_ticket = coord
-        .pull_client()
-        .unwrap()
-        .request(ExpertKey { layer: 3, expert: 0 }, 0)?;
-    coord.staging.occupy_pulling(
-        0,
-        PromotionId(88),
-        bogus_ticket,
-        3,
-        0, // already resident -> will fail commit_swap
-        1,
-        fq4,
-        bogus_bundle,
-        1_000,
-    )?;
-    coord.staging.transition_to_repacking(0, 99)?;
-    coord.repack_mut().set_ready(99, Ok(true));
-    assert!(coord.tick(3_000, None, |_| Ok(true)).is_err());
+    // 2) Drive a real promotion on layer 3 (promote cold expert 5, evict resident expert 1) into
+    //    `StagingSlotState::Repacking` with fence 1.
+    let deltas = RouteDeltaBatch {
+        layers: vec![(3, 5, vec![(5, 10)])],
+        hot_routes: 0,
+        cold_routes: 10,
+        observed_waves: 5,
+    };
+    let s_req = coord.tick(1_000, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s_req.swaps_requested, 1);
+    let ticket = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket, State::Complete);
+    let _ = coord.tick(2_000, None, |_| Ok(true))?;
+    let (promo_id, reserved_bundle, fence_id) = match coord.staging().state(0) {
+        Some(StagingSlotState::Repacking {
+            promotion_id,
+            layer_id: 3,
+            promote_expert: 5,
+            evict_expert: 1,
+            dst_bundle,
+            repack_fence_id,
+            ..
+        }) => (*promotion_id, *dst_bundle, *repack_fence_id),
+        other => panic!("expected slot 0 in Repacking for L3 5->1, got {other:?}"),
+    };
+
+    // Inject a transient `commit_swap` failure by temporarily swapping expert 1 out (so `commit_swap`
+    // rejects `evict_expert == 1` as not resident when fence 1 completes).
+    let tmp_bundle = coord
+        .master
+        .reserve_dest_bundle(3, fq4)?
+        .expect("second k_stage slot must be free");
+    coord.master.commit_swap(3, 6, 1, tmp_bundle, &coord.epochs)?;
+    assert!(!coord.master().layer(3).unwrap().is_resident(1));
+
+    // Complete fence 1: `poll_repack(fence_id)` returns `Ok(true)` and consumes `fence_id` (just
+    // like `GpuRepackExecutor::active_fences.remove`), then `commit_swap` fails transiently.
+    coord.repack_mut().set_ready(fence_id, Ok(true));
     assert!(
-        matches!(
-            coord.staging().state(0),
-            Some(StagingSlotState::Repacking {
-                promotion_id: PromotionId(88),
-                dst_bundle,
-                ..
-            }) if *dst_bundle == bogus_bundle
-        ),
-        "failed commit_swap must preserve Repacking slot & dst_bundle ownership: {:?}",
+        coord.tick(3_000, None, |_| Ok(true)).is_err(),
+        "transient commit_swap failure must propagate error"
+    );
+
+    // Verify all 3 post-failure invariants:
+    // (a) staging slot is cleanly Freed (NOT left in Repacking and NOT Quarantined),
+    assert!(
+        matches!(coord.staging().state(0), Some(StagingSlotState::Free)),
+        "completed repack must free staging slot even when commit_swap fails: {:?}",
         coord.staging().state(0)
     );
+    assert_eq!(coord.staging().quarantined_count(), 0);
+    assert_eq!(coord.telemetry().slots_quarantined, 0);
+    // (b) pending swap + reserved `dst_bundle` are safely retained in `ready_commits`,
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(
+        coord.ready_commits()[0],
+        ReadySwapCommit {
+            promotion_id: promo_id,
+            layer_id: 3,
+            promote_expert: 5,
+            evict_expert: 1,
+            dst_bundle: reserved_bundle,
+            completed_ns: 3_000,
+        }
+    );
+    // (c) `poll_repack` was called exactly once on the consumed fence, and not miscounted as pin-deferred.
+    assert_eq!(coord.repack().poll_count(fence_id), 1);
+    assert_eq!(coord.telemetry().swaps_deferred_by_pin, 0);
+    assert_eq!(coord.telemetry().swaps_committed, 0);
+
+    // Clear the transient `commit_swap` failure condition (restore expert 1 as resident).
+    let restore_bundle = coord
+        .master
+        .reserve_dest_bundle(3, fq4)?
+        .expect("retired expert 1 slot must be free");
+    coord.master.commit_swap(3, 1, 6, restore_bundle, &coord.epochs)?;
+    assert!(coord.master().layer(3).unwrap().is_resident(1));
+
+    // Next `tick` MUST NOT re-poll the consumed fence (which would fail with unknown repack fence_id
+    // and quarantine the slot!), and MUST publish the retained swap cleanly with zero quarantines!
+    let retry = coord.tick(4_000, None, |_| Ok(true))?;
+    assert_eq!(retry.swaps_committed, 1);
+    assert_eq!(retry.slots_quarantined, 0);
+    assert_eq!(coord.telemetry().slots_quarantined, 0);
+    assert_eq!(coord.staging().quarantined_count(), 0);
+    assert_eq!(coord.telemetry().swaps_committed, 1);
+    assert_eq!(coord.telemetry().swaps_deferred_by_pin, 0);
+    assert_eq!(
+        coord.repack().poll_count(fence_id),
+        1,
+        "next tick must NEVER re-poll an already-consumed repack fence"
+    );
+    assert_eq!(coord.ready_commit_count(), 0);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+    let layer3 = coord.master().layer(3).unwrap();
+    layer3.validate()?;
+    assert!(layer3.is_resident(5), "retained swap must promote expert 5 on retry");
+    assert!(!layer3.is_resident(1), "retained swap must evict expert 1 on retry");
+    assert_eq!(layer3.decode_bundle(5)?, Some(reserved_bundle));
+    assert_eq!(layer3.resident_experts().len() + layer3.fc1_free[0].len(), layer3.fc1_caps[0]);
+    assert_eq!(layer3.resident_experts().len() + layer3.fc2_free[0].len(), layer3.fc2_caps[0]);
     Ok(())
 }

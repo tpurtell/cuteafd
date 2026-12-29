@@ -285,17 +285,21 @@ pub(super) fn fitq2_serving_warning(args: &super::EngineArgs, view: &cuteafd_loa
     ))
 }
 
-/// Structured `[UNQUALIFIED_WORK]` warning for unmeasured `EXPERT_SWAP_BOUNDARY` cells on GLM Flash.
-pub(super) fn fitq2_expert_swap_warning(
+/// Emit the structured `[UNQUALIFIED_WORK]` warning for unmeasured `EXPERT_SWAP_BOUNDARY` cells on GLM Flash.
+pub(super) fn emit_fitq2_expert_swap_warning(
     args: &super::EngineArgs,
     sparks: usize,
     drafting: bool,
-) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
-    cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::expert_swap_unqualified_warning(
-        args.expert_swap_boundary,
-        sparks,
-        drafting,
-    )
+) {
+    if let Some(warning) =
+        cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::expert_swap_unqualified_warning(
+            args.expert_swap_boundary,
+            sparks,
+            drafting,
+        )
+    {
+        warning.emit();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,9 +399,7 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         if opened.view.fitq2().is_some() {
             let sparks = if spark { args.peers.as_deref().map_or(0, |peers| peers.split(',').count()) } else { 0 };
             fitq2_serving_warning(&args, &opened.view, sparks)?.emit();
-            if let Some(swap_warning) = fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some()) {
-                swap_warning.emit();
-            }
+            emit_fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some());
         }
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
         schedule(engine, &opened, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,
@@ -2875,6 +2877,9 @@ mod constrained_spec_tests {
     fn glm5_flash_serve_emits_expert_swap_unqualified_warning_for_on_plus_draft() {
         use clap::Parser;
         use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+        use std::collections::BTreeMap;
+        use std::sync::{Arc, Mutex};
 
         #[derive(Parser)]
         struct Cli {
@@ -2895,19 +2900,114 @@ mod constrained_spec_tests {
             .engine
         };
         assert_eq!(make("off").expert_swap_boundary, ExpertSwapBoundary::Off);
-        assert!(super::fitq2_expert_swap_warning(&make("static"), 2, false).is_none());
-        assert!(super::fitq2_expert_swap_warning(&make("on"), 2, false).is_none());
 
-        let on_draft = super::fitq2_expert_swap_warning(&make("on"), 2, true)
-            .expect("1xRTX+2xSpark on + draft must emit [UNQUALIFIED_WORK]");
-        assert_eq!(on_draft.area, "expert_swap_boundary");
-        assert_eq!(on_draft.family, "glm5_flash");
-        assert_eq!(on_draft.cell, "boundary=on/1xRTX+2xSpark+draft");
+        #[derive(Default)]
+        struct UnqualifiedCapture {
+            events: Arc<Mutex<Vec<(tracing::Level, BTreeMap<String, String>)>>>,
+        }
+        impl UnqualifiedCapture {
+            fn take(&self) -> Vec<(tracing::Level, BTreeMap<String, String>)> {
+                std::mem::take(&mut *self.events.lock().unwrap())
+            }
+        }
+        struct CaptureSubscriber(Arc<Mutex<Vec<(tracing::Level, BTreeMap<String, String>)>>>);
+        impl tracing::Subscriber for CaptureSubscriber {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == UNQUALIFIED_WORK_TARGET
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+                    return;
+                }
+                struct Visitor(BTreeMap<String, String>);
+                impl tracing::field::Visit for Visitor {
+                    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                        self.0.insert(field.name().to_owned(), value.to_owned());
+                    }
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0.insert(field.name().to_owned(), format!("{value:?}"));
+                    }
+                }
+                let mut visitor = Visitor(BTreeMap::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push((*event.metadata().level(), visitor.0));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let cap = UnqualifiedCapture::default();
+
+        // Qualified 1xRTX+2xSpark cells (`off`, `static` without draft, `on` without draft) MUST
+        // emit ZERO `[UNQUALIFIED_WORK]` tracing events through the startup helper.
+        tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+            for (mode, sparks, drafting) in [
+                ("off", 2, false),
+                ("off", 4, true),
+                ("static", 2, false),
+                ("on", 2, false),
+            ] {
+                super::emit_fitq2_expert_swap_warning(&make(mode), sparks, drafting);
+            }
+        });
         assert!(
-            on_draft.detail.contains("#1520") && on_draft.detail.contains("R_t"),
-            "{}",
-            on_draft.detail
+            cap.take().is_empty(),
+            "off and qualified 1xRTX+2xSpark without drafting must emit ZERO [UNQUALIFIED_WORK] warnings"
         );
+
+        // Unmeasured cells (`on + draft` on 1xRTX+2xSpark, `static + draft` on 1xRTX+2xSpark, and
+        // `sparks != 2`) MUST emit actual WARN `[UNQUALIFIED_WORK]` tracing events.
+        for (mode, sparks, drafting, expected_cell, require_step4_rt) in [
+            ("on", 2, true, "boundary=on/1xRTX+2xSpark+draft", true),
+            ("static", 2, true, "boundary=static/1xRTX+2xSpark+draft", false),
+            ("static", 1, false, "boundary=static/1xRTX+1xSpark", false),
+            ("static", 4, false, "boundary=static/1xRTX+4xSpark", false),
+            ("on", 1, false, "boundary=on/1xRTX+1xSpark", false),
+            ("on", 4, false, "boundary=on/1xRTX+4xSpark", false),
+            ("on", 4, true, "boundary=on/1xRTX+4xSpark+draft", true),
+        ] {
+            tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
+                super::emit_fitq2_expert_swap_warning(&make(mode), sparks, drafting);
+            });
+            let events = cap.take();
+            assert_eq!(
+                events.len(),
+                1,
+                "mode={mode} sparks={sparks} drafting={drafting} must emit 1 [UNQUALIFIED_WORK] tracing event"
+            );
+            let (level, fields) = &events[0];
+            assert_eq!(*level, tracing::Level::WARN);
+            assert_eq!(
+                fields.get("marker").map(String::as_str),
+                Some(UNQUALIFIED_WORK_MARKER)
+            );
+            assert_eq!(
+                fields.get("area").map(String::as_str),
+                Some("expert_swap_boundary")
+            );
+            assert_eq!(
+                fields.get("family").map(String::as_str),
+                Some("glm5_flash")
+            );
+            assert_eq!(fields.get("cell").map(String::as_str), Some(expected_cell));
+            let detail = fields.get("detail").map(String::as_str).unwrap_or("");
+            assert!(detail.contains("#1520"), "missing #1520 in detail: {detail}");
+            if require_step4_rt {
+                assert!(
+                    detail.contains("R_t"),
+                    "on + draft must cite fixed-snapshot R_t gate: {detail}"
+                );
+            }
+        }
 
         let serve_src = include_str!("serve.rs")
             .split_once("\nfn serve_loop")
@@ -2917,8 +3017,8 @@ mod constrained_spec_tests {
             .unwrap()
             .0;
         assert!(
-            serve_src.contains("fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some())"),
-            "serve_loop must emit expert_swap_boundary [UNQUALIFIED_WORK] using resolved engine.drafter"
+            serve_src.contains("emit_fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some());"),
+            "serve_loop must invoke emit_fitq2_expert_swap_warning(&args, sparks, engine.drafter.is_some()) directly"
         );
     }
 }
