@@ -22,7 +22,7 @@ from pathlib import Path
 
 import pytest
 
-from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
+from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_lfm3_sizing, fake_nvidia_smi
 from test_run_family_dispatch import LFM3_FIXTURE_CONFIG, SPLIT_CONFIGS, _family_launch_result
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -96,6 +96,7 @@ def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProc
 
 def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: int = 0) -> Path:
     path.write_text(json.dumps({
+        "lfm3_sizing": fake_lfm3_sizing(),
         "spark_ranks": spark_expert_world,
         "spark_expert_world": spark_expert_world,
         "asr_sizing": ASR_8K,

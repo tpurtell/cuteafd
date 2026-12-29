@@ -21,9 +21,9 @@ from pathlib import Path
 
 import pytest
 
-from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_nvidia_smi
+from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_lfm3_sizing, fake_nvidia_smi
 from test_run_family_dispatch import (
-    LFM3_FIXTURE_CONFIG,
+    LFM3_FIXTURE_CONFIG, LFM3_DRAFTER, _deployment_plans,
     SPLIT_CONFIGS,
     _family_launch_result as _base_family_launch_result,
 )
@@ -65,6 +65,7 @@ def _selector(tmp_path: Path, *args: str, gpus=None) -> subprocess.CompletedProc
 
 def _write_deployment(path: Path, rtx_devices: list[dict], spark_expert_world: int = 0) -> Path:
     path.write_text(json.dumps({
+        "lfm3_sizing": fake_lfm3_sizing(),
         "spark_ranks": spark_expert_world,
         "spark_expert_world": spark_expert_world,
         "memory_layout": {"devices": rtx_devices},
@@ -107,6 +108,9 @@ def test_sidecar_admit_succeeds_with_generous_kv_and_tracks_pool_tokens(tmp_path
     assert int(2.6 * GIB) <= data_128k["estimated_bytes"] <= int(3.2 * GIB)
     assert data_128k["remaining_primary_kv_bytes"] > 50 * GIB
 
+    plan = json.loads(deployment.read_text())
+    plan["lfm3_sizing"] = fake_lfm3_sizing(pool=65536)
+    deployment.write_text(json.dumps(plan))
     res_64k = _selector(
         tmp_path / "64k",
         "sidecar-admit",
@@ -122,6 +126,33 @@ def test_sidecar_admit_succeeds_with_generous_kv_and_tracks_pool_tokens(tmp_path
     # 65536 fewer tokens * 6336 B/token = 415,236,096 B (~396 MiB) smaller.
     delta = data_128k["estimated_bytes"] - data_64k["estimated_bytes"]
     assert delta == 65536 * 6336
+
+
+def test_sidecar_admit_requires_matching_drafter_and_charges_it_once(tmp_path: Path) -> None:
+    deployment = _write_deployment(tmp_path / "plan.json", [
+        {"kind": "rtx", "index": 0, "items": [
+            {"category": "weights", "bytes": 92 * GIB},
+            {"category": "kv", "bytes": 4 * GIB},
+        ]},
+    ])
+    base = ("sidecar-admit", "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment))
+    on = (*base, "--lfm3-speculator", "dflash2")
+    # 4 GiB fits the target and the 512 MiB primary floor. The drafter crosses it.
+    assert _selector(tmp_path / "off", *base, gpus=fake_gpus(1, free_mib=96 << 10)).returncode == 0
+    mismatch = _selector(tmp_path / "mismatch", *on)
+    assert mismatch.returncode == 2 and "does not match" in mismatch.stderr
+    plan = json.loads(deployment.read_text())
+    plan["lfm3_sizing"] = fake_lfm3_sizing(dflash2=True)
+    deployment.write_text(json.dumps(plan))
+    refused = _selector(tmp_path / "tight", *on, gpus=fake_gpus(1, free_mib=96 << 10))
+    assert refused.returncode == 2 and "SIDECAR_LFM3_SPECULATOR=off" in refused.stderr
+    result = _selector(tmp_path / "fits", *on, "--min-primary-kv-bytes", "0", gpus=fake_gpus(1, free_mib=96 << 10))
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["estimated_bytes"] == 3_739_505_040
+    del plan["lfm3_sizing"]
+    deployment.write_text(json.dumps(plan))
+    missing = _selector(tmp_path / "missing", *on)
+    assert missing.returncode == 2 and "needs LFM3 sizing" in missing.stderr
 
 
 def test_sidecar_admit_refuses_tight_v41_max_kv_headroom(tmp_path: Path) -> None:
@@ -274,7 +305,7 @@ def test_sidecar_keys_recognized_validated_and_accepted_by_stop_mode(tmp_path: P
     script = f'''set -euo pipefail
 source "{COMMON}"
 source "{FAMILY_KEYS}"
-for k in SIDECAR_LFM3 SIDECAR_LFM3_REVISION SIDECAR_LFM3_POOL_TOKENS SIDECAR_LFM3_MAX_CONCURRENT SIDECAR_LFM3_PREFILL_CHUNK SIDECAR_LFM3_GPU SIDECAR_LFM3_ALIAS; do
+for k in SIDECAR_LFM3 SIDECAR_LFM3_SPECULATOR SIDECAR_LFM3_REVISION SIDECAR_LFM3_POOL_TOKENS SIDECAR_LFM3_MAX_CONCURRENT SIDECAR_LFM3_PREFILL_CHUNK SIDECAR_LFM3_GPU SIDECAR_LFM3_ALIAS; do
   release_known_key "$k"
 done
 release_load_config "{cfg}" stop
@@ -299,6 +330,7 @@ printf 'OK:%s:%s:%s:%s' "$SIDECAR_LFM3" "$SIDECAR_LFM3_POOL_TOKENS" "$SIDECAR_LF
     ("SIDECAR_LFM3_GPU=rtx:2", "auto, rtx, rtx:0 or rtx:1"),
     ("SIDECAR_LFM3_REVISION=not-a-sha", "40..64 lowercase hex"),
     ("SIDECAR_LFM3_ALIAS=lfm3 bad", "whitespace"),
+    ("SIDECAR_LFM3_SPECULATOR=mtp", "auto, off or dflash2"),
 ])
 def test_release_load_config_rejects_invalid_sidecar_keys(
     tmp_path: Path, bad_line: str, expected_err: str
@@ -374,6 +406,41 @@ def test_default_off_emits_zero_sidecar_flags(tmp_path: Path) -> None:
     assert "CUDA_MODULE_LOADING=LAZY" in argv_lazy, argv_lazy
 
 
+@pytest.mark.parametrize("mode", ["auto", "dflash2", "off"])
+def test_static_sidecar_dflash2_is_independent_of_primary(tmp_path: Path, mode: str) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    result = _family_launch_result(
+        tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/glmf",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\n"
+        f"SIDECAR_LFM3_SPECULATOR={mode}\nSIDECAR_LFM3_MAX_CONCURRENT=40\n",
+        physical_gpus=(0,), stage_lfm3_dflash2=mode != "off",
+    )
+    assert result.returncode == 0, result.stderr
+    argv = _extract_serve_argv(result, "serve-glmf")
+    plan = _deployment_plans(result)[-1]
+    for args in (argv, plan):
+        assert args[args.index("--sidecar-lfm3-max-sequences") + 1] == "40"
+        assert args[args.index("--sidecar-lfm3-snapshot") + 1] == str(snap)
+        assert f"{snap}:{snap}:ro" in args
+        if mode == "off":
+            assert "--sidecar-lfm3-draft" not in args
+        else:
+            assert args[args.index("--sidecar-lfm3-draft") + 1].endswith(LFM3_DRAFTER)
+    assert "--draft" not in argv and "--drafter-snapshot" not in plan
+
+
+def test_missing_static_sidecar_drafter_names_download_and_opt_out(tmp_path: Path) -> None:
+    snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
+    result = _family_launch_result(
+        tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/glmf",
+        f"SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\n",
+        physical_gpus=(0,), stage_lfm3_dflash2=False,
+    )
+    assert result.returncode == 2, result.stderr
+    assert "nest hf download LiquidAI/LFM3-1.7B-DFlash2 --revision " in result.stderr
+    assert "SIDECAR_LFM3_SPECULATOR=off" in result.stderr and "docker run -d" not in result.stderr
+
+
 def test_opt_in_sidecar_forwards_unthrottled_flags_and_optional_chunk(tmp_path: Path) -> None:
     snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
     # 1. Default unthrottled (no --sidecar-lfm3-prefill-rows emitted)
@@ -396,12 +463,8 @@ def test_opt_in_sidecar_forwards_unthrottled_flags_and_optional_chunk(tmp_path: 
     assert argv[argv.index("--sidecar-lfm3-pool-tokens") + 1] == "131072"
     assert argv[argv.index("--sidecar-lfm3-max-sequences") + 1] == "8"
     assert argv[argv.index("--sidecar-lfm3-alias") + 1] == "lfm3,claude-haiku-*"
+    assert argv[argv.index("--sidecar-lfm3-draft") + 1].endswith(LFM3_DRAFTER)
     assert "--sidecar-lfm3-prefill-rows" not in argv
-    # LFM3 as the primary model drafts by default (#1581); the sidecar does not: no other flag, none of a drafter,
-    # and it starts although no drafter is on the machine.
-    assert [arg for arg in argv if arg.startswith("--sidecar-lfm3")] == [
-        f"--sidecar-lfm3-{name}" for name in ("snapshot", "model-id", "device", "pool-tokens", "max-sequences", "alias")]
-    assert not any("LFM3-1.7B-DFlash2" in arg for arg in argv) and "LFM3-1.7B-DFlash2" not in res_default.stderr
     assert f"{snap}:{snap}:ro" in argv
     assert "CUDA_MODULE_LOADING=EAGER" in argv, argv
 
@@ -472,6 +535,7 @@ def test_opt_in_sidecar_v41_forwards_flags_and_changes_fingerprint(tmp_path: Pat
     assert on_argv[on_argv.index("--sidecar-lfm3-pool-tokens") + 1] == "131072"
     assert on_argv[on_argv.index("--sidecar-lfm3-alias") + 1] == "lfm3,claude-haiku-*"
     assert "--sidecar-lfm3-prefill-rows" not in on_argv
+    assert on_argv[on_argv.index("--sidecar-lfm3-draft") + 1].endswith(LFM3_DRAFTER)
     assert "CUDA_MODULE_LOADING=EAGER" in on_argv, on_argv
     # Spark workers must never inherit coordinator CUDA_MODULE_LOADING=EAGER.
     # The env var must appear only once in the entire launch transcript (on the
@@ -769,6 +833,13 @@ def test_run_family_elastic_vmm_default_off_zero_flags_and_qwen4_on_forwarding(
     argv_on = _extract_serve_argv(res_on, "serve-qwen4")
     assert argv_on.count("CUDA_MODULE_LOADING=EAGER") == 1, argv_on
     assert argv_on[argv_on.index("--elastic-vmm") + 1] == "on"
+    assert "--sidecar-lfm3-draft" not in argv_on and "ELASTIC_VMM has no drafter storage" in res_on.stderr
+    explicit = _family_launch_result(
+        tmp_path / "elastic-dflash2", SPLIT_CONFIGS["qwen4"], "Qwen/Qwen4-Test",
+        qwen4_base + f"SIDECAR_LFM3={snap}\nELASTIC_VMM=on\nSIDECAR_LFM3_SPECULATOR=dflash2\n",
+        physical_gpus=(0,), stage_lfm3_dflash2=False,
+    )
+    assert explicit.returncode == 2 and "dflash2 requires ELASTIC_VMM=off" in explicit.stderr
     assert argv_on[argv_on.index("--elastic-vmm-slab-mib") + 1] == "32"
     assert argv_on[argv_on.index("--sidecar-prefix-floor") + 1] == "0.30"
     assert argv_on[argv_on.index("--sidecar-stage-timeout-ms") + 1] == "2500"
@@ -1006,7 +1077,8 @@ def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_d
     # ASR's summary MUST report GPU 1's 43,008 MiB headroom!
     fn_start = run_family_text.index("shared_sidecar_args() {")
     fn_end = run_family_text.index("\n# CUDA_MODULE_LOADING", fn_start)
-    shared_sidecar_fn = run_family_text[fn_start:fn_end]
+    lfm3_fn = run_family_text[run_family_text.index("shared_lfm3_args() {"):run_family_text.index("shared_deployment_args() {")]
+    shared_sidecar_fn = lfm3_fn + run_family_text[fn_start:fn_end]
 
     fake_repo = tmp_path / "fake-repo"
     (fake_repo / "scripts/lib").mkdir(parents=True, exist_ok=True)
@@ -1054,12 +1126,14 @@ def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_d
         f'hf_home="{tmp_path}"\n'
         f'declare -A cfg=(\n'
         f'  [ELASTIC_VMM]=off\n'
+        f'  [SIDECAR_LFM3_SPECULATOR]=off\n'
         f'  [SIDECAR_LFM3]="{lfm3_snap}"\n'
         f'  [SIDECAR_ASR]="{asr_snap}"\n'
         f')\n'
         f'get() {{ printf "%s" "${{cfg[$1]:-${{2:-}}}}"; }}\n'
         f'shared_module_loading_args() {{ :; }}\n'
         f'{shared_sidecar_fn}\n'
+        f'shared_lfm3_args qwen4\n'
         f'shared_sidecar_args qwen4 "{{}}" "{FAKE_GPU_UUIDS[0]},{FAKE_GPU_UUIDS[1]}"\n'
         f'printf "SUMMARY=%s\\n" "$sidecar_summary"\n'
     )
@@ -1090,6 +1164,7 @@ def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_d
         f'get() {{ printf "%s" "${{cfg[$1]:-${{2:-}}}}"; }}\n'
         f'shared_module_loading_args() {{ :; }}\n'
         f'{shared_sidecar_fn}\n'
+        f'shared_lfm3_args qwen4\n'
         f'shared_sidecar_args qwen4 "{{}}" "{FAKE_GPU_UUIDS[0]}"\n'
         f'printf "SUMMARY=%s\\n" "$sidecar_summary"\n'
     )

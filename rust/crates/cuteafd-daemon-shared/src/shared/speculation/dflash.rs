@@ -1283,6 +1283,14 @@ impl<'a> DflashDrafter<'a> {
 
     pub fn is_peer(&self) -> bool { self.steps.is_peer() }
 
+    /// A resident vocabulary handle means this rank has already initialized cuBLAS.
+    /// Native target projections can have head scratch without a BLAS handle.
+    pub fn has_blas_vocabulary_head(&self) -> bool {
+        self.workspace.borrow().as_ref()
+            .and_then(|work| work.head.as_ref())
+            .is_some_and(|head| head.head.is_some())
+    }
+
     fn load_projections_for(programs: &'a cuteafd_ffi::programs::Programs<'a>, shapes: &[(usize, usize)],
         block: usize, sequences: usize)
         -> Result<cuteafd_ffi::draft_projection::DraftProjections<'a>> {

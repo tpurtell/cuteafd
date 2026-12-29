@@ -62,9 +62,9 @@ pub struct SidecarOwnerAccounting {
     pub pre_primary_baseline_bytes: u64,
     /// Whether this pre-primary static sidecar already initialized cuBLAS/cuBLASLt on `device`
     /// before the primary engine sampled `"sampled baseline"` (e.g. Qwen3-ASR / Qwen3-TTS).
-    /// When `true`, any SM120 `CUDA_MODULE_LOADING=EAGER` cuBLAS module residency is already
-    /// contained inside `"sampled baseline"`; pure-CuTe static sidecars (e.g. LFM3) leave this
-    /// `false` so the primary engine budgets and reconciles the EAGER cuBLAS delta once.
+    /// When `true`, SM120 `CUDA_MODULE_LOADING=EAGER` cuBLAS modules are already in that
+    /// sample. Pure-CuTe sidecars (e.g. LFM3 without DFlash2) leave this `false` so the
+    /// primary engine budgets and reconciles the EAGER cuBLAS delta once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pre_primary_cublas_initialized: bool,
 }
@@ -5304,18 +5304,21 @@ mod tests {
         assert!(!inputs_need_eager_blas_reserve(&mc_inputs, 0, dev));
         // Already-recorded reserve is idempotent.
         assert!(!inputs_need_eager_blas_reserve(&already_recorded_inputs, 0, dev));
-        // FP8 primary with pure-CuTe static LFM3 (`pre_primary_cublas_initialized=false`) needs it!
-        let _g_lfm3 = record_sidecar_owners(SidecarOwnerAccounting {
+        // DFlash2's vocabulary handle preloads the modules only on the sidecar's GPU.
+        let lfm3 = |device, pre_primary_cublas_initialized| record_sidecar_owners(SidecarOwnerAccounting {
             sidecar: "lfm3".into(),
-            device: dev,
+            device,
             weights_bytes: 1800 << 20,
             kv_bytes: 512 << 20,
             workspace_bytes: 256 << 20,
             pre_primary_baseline_bytes: (1800 + 512 + 256) << 20,
-            pre_primary_cublas_initialized: false,
+            pre_primary_cublas_initialized,
             ..Default::default()
-        })?;
+        });
+        let _g_lfm3 = lfm3(dev, false)?;
+        let _g_dflash2 = lfm3(dev + 1, true)?;
         assert!(inputs_need_eager_blas_reserve(&fp8_inputs, 0, dev));
+        assert!(!inputs_need_eager_blas_reserve(&fp8_inputs, 0, dev + 1));
 
         // Co-resident pre-primary Qwen3-ASR (`pre_primary_cublas_initialized=true`) already paid
         // EAGER cuBLAS init inside `"sampled baseline"`, so primary must not double-charge.

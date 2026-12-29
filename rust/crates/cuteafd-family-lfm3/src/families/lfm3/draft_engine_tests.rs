@@ -2,7 +2,7 @@
 //! drafter, the engine of one card, the drafter attached to it, and the engine's owners reconciled against the plan.
 //! The snapshots are those the plan command's test plans (`cuteafd_loader_lfm3::families::lfm3::testing`): the
 //! published target and drafter as headers over an all-zero payload.
-use super::{admission, engine::Engine, serve::{drafter_report, reconcile_runtime_inventory}};
+use super::{admission, engine::Engine, serve::{drafter_report, reconcile_runtime_inventory, sidecar_owner_accounting}};
 use crate::shared::{prefix::{budget::HostMemory, PrefixArgs}, token_io::SelectPlacement};
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -90,9 +90,16 @@ fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout, slots: usize,
     reports_the_drafter(&admitted.plan, drafter.weight_bytes())?;
 
     let mut engine = Engine::open(&programs, &checkpoint, &[0], formats, &admitted.capacity, false)?;
+    // Static sidecar admission must follow the actual vocabulary handle, even with graphs
+    // disabled. Neither the plan nor attaching a recorded drafter initializes cuBLAS.
+    let sidecar = |engine: &Engine<'_>| {
+        sidecar_owner_accounting(&admitted.plan, &graphs, &engine.ranks[0], None, None)
+    };
+    assert!(!sidecar(&engine).pre_primary_cublas_initialized);
     // Recorded: the weights' payload is not read. A real load then runs the drafter once on zeros, which allocates
     // its workspace and the staging of its ordered uploads; the fixture computes nothing, so both are made directly.
     crate::shared::experts::rtx::dense::recording(|| engine.attach_drafter(&programs, &drafter, false))?;
+    assert!(!sidecar(&engine).pre_primary_cublas_initialized);
     let lead = &engine.ranks[0];
     lead.stream.device.run(|| {
         let common = &lead.spec.as_ref().context("drafter attached")?.drafter;
@@ -102,6 +109,10 @@ fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout, slots: usize,
     let receipts = engine.inventory(&[0])?.receipts;
     let planned = &admitted.plan.facts.allocations;
     reconcile_runtime_inventory(planned, &receipts)?;
+    let accounting = sidecar(&engine);
+    assert!(accounting.pre_primary_cublas_initialized);
+    assert_eq!((accounting.device, accounting.other_bytes), (0, 0));
+    assert_eq!(accounting.pre_primary_baseline_bytes, accounting.total_bytes());
 
     // Not only the same owners: each drafter owner the engine keeps on the card has the plan's bytes, and together
     // they are the bulk of what the drafter adds.

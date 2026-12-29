@@ -57,6 +57,7 @@ DUAL_LAYER_BYTES_BY_FORMAT = {
     "nvfp4": 3_822_059_520,
 }
 
+# Elastic VMM slot estimate only. Static LFM3 uses the native deployment sizing.
 # In-process LFM3-1.7B-NVFP4 sidecar VRAM model (shares the primary CUDA context,
 # so 0 extra CUDA context overhead):
 # - 1,745 MiB NVFP4 safetensors weights
@@ -235,6 +236,25 @@ def price_spark_tts_from_sizing(
     return spark["solo_existing_worker"]
 
 
+def planned_lfm3_sidecar_bytes(
+    deployment: dict, pool_tokens: int, max_sequences: int, prefill_rows: int, dflash2: bool,
+) -> int:
+    """Only admit the static sidecar the Rust deployment actually sized."""
+    sizing = deployment.get("lfm3_sizing")
+    if not isinstance(sizing, dict):
+        raise SelectionError("deployment needs LFM3 sizing (pass --sidecar-lfm3-snapshot to cuteafd plan --deployment)")
+    if (sizing.get("pool_tokens") != pool_tokens or sizing.get("max_sequences") != max_sequences
+            or sizing.get("prefill_rows") != prefill_rows or sizing.get("dflash2") is not dflash2):
+        raise SelectionError("deployment LFM3 sizing does not match sidecar pool, concurrency, prefill or drafter")
+    total = 0
+    for key in ("weights_bytes", "kv_bytes", "workspace_bytes", "graphs_bytes"):
+        value = sizing.get(key)
+        if type(value) is not int or value < 0 or (key != "graphs_bytes" and value == 0):
+            raise SelectionError(f"invalid deployment LFM3 {key}")
+        total += value
+    return total
+
+
 def estimate_lfm3_sidecar_bytes(
     pool_tokens: int,
     max_concurrent: int,
@@ -341,6 +361,8 @@ def parse_args() -> argparse.Namespace:
                          help="JSON array of live per-rank Spark memory samples ([{\"bytes\": N, ...}, ...])")
     sidecar.add_argument("--pool-tokens", type=int, default=None)
     sidecar.add_argument("--max-concurrent", type=int, default=8)
+    sidecar.add_argument("--lfm3-speculator", choices=("off", "dflash2"), default="off")
+    sidecar.add_argument("--lfm3-prefill-rows", type=int, default=4096)
     sidecar.add_argument("--no-decode-graphs", action="store_true")
     sidecar.add_argument("--reserved-bytes", action="append", default=[],
                          help="already-admitted co-resident sidecar bytes per logical rank as RANK:BYTES (repeatable)")
@@ -666,11 +688,10 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
         label = "LFM3"
         remediation = "reduce SIDECAR_LFM3_POOL_TOKENS or disable SIDECAR_LFM3"
         pool_tokens = 131_072 if args.pool_tokens is None else args.pool_tokens
-        sidecar_bytes = estimate_lfm3_sidecar_bytes(
-            pool_tokens,
-            args.max_concurrent,
-            decode_graphs=not args.no_decode_graphs,
-        )
+        if args.lfm3_speculator == "dflash2":
+            if args.elastic_vmm:
+                raise SelectionError("SIDECAR_LFM3_SPECULATOR=dflash2 requires ELASTIC_VMM=off")
+            remediation = "set SIDECAR_LFM3_SPECULATOR=off, " + remediation
 
     spark_capable = kind in ("asr", "tts")
     placement = (args.gpu or "auto").strip()
@@ -715,6 +736,10 @@ def sidecar_admit(args: argparse.Namespace) -> dict:
     elif kind == "tts":
         tts_sizing = planned_tts_sidecar_sizing(deployment)
         sidecar_bytes = tts_sizing["native_ledger_bytes"]
+    elif not args.elastic_vmm:
+        sidecar_bytes = planned_lfm3_sidecar_bytes(
+            deployment, pool_tokens, args.max_concurrent, args.lfm3_prefill_rows, args.lfm3_speculator == "dflash2",
+        )
 
     # --- Spark placement attempt for SM121-capable sidecars (Qwen3-ASR, Qwen3-TTS) ---
     if spark_capable and effective in ("auto", "spark", "spark-idle", "spark-pin"):

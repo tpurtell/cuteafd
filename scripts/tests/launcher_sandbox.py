@@ -71,6 +71,15 @@ def copy_launcher_shared_inputs(source_root, destination_root):
             copy_input(source, target)
 
 
+def fake_lfm3_sizing(pool=131072, slots=8, rows=4096, dflash2=False):
+    """Launcher stub. Fixed owner samples from #1582, varying only the full KV pool."""
+    return dict(pool_tokens=pool, max_sequences=slots, prefill_rows=rows, dflash2=dflash2,
+                weights_bytes=2_336_345_472 if dflash2 else 1_829_707_264,
+                kv_bytes=926_248_960 + (pool - 131072) * 6336,
+                workspace_bytes=344_790_032 if dflash2 else 314_629_904,
+                graphs_bytes=132_120_576 if dflash2 else 127_926_272)
+
+
 def fake_deployment_memory_layout(rtx, ranks, spark_memory_cap=None):
     """Typed device records shared by process-boundary planner stubs.
 

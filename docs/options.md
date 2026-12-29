@@ -501,6 +501,10 @@ memory budgets. A launch awaiting generated-row verification reports
 `[UNQUALIFIED_WORK]`. A package that lies in SparkNest is pushed to the cards
 and the Sparks instead of read from the mount; the drafter follows in a push of its own.
 
+With `SIDECAR_LFM3` enabled, the static sidecar runs DFlash2 at full speed by default.
+`SIDECAR_LFM3_SPECULATOR=off` frees drafter memory for the primary model and can
+help when many requests run together. See [LFM3 speculation](models/lfm3.md#speculation).
+
 Developer builds with `dev-asr-batch` can decode up to four greedy,
 single-chunk Qwen3-ASR requests together on a static in-process RTX sidecar
 without a shared GPU turn. Each request reserves its full prompt and output
@@ -2612,7 +2616,8 @@ Benchmark cards report the resolved drafter placement, process CUDA owner and le
 | `SIDECAR_DEVICE` | `auto` | `auto`, `rtx`, `spark`, `spark-idle` | Global sidecar placement policy across GB10 Sparks and coordinator RTX GPUs. `auto` places SM121-capable sidecars on idle/non-expert Sparks (`--sidecar-only`) first, falling back to coordinator RTX without reducing the primary KV target (shared-expert `auto` promotion awaits unthrottled contention qualification). `spark-idle` requires an idle/non-expert Spark and fails closed if none fit. `spark` requires Spark hosting (idle Sparks first, then shared expert Sparks via deterministic fixed-order greedy placement) and fails closed if any enabled sidecar lacks SM121 support (`LFM3` Phase B / PR 2c) or Spark headroom. `rtx` forces coordinator RTX hosting. Overridden per sidecar by `SIDECAR_*_GPU`. |
 | `SIDECAR_LFM3` | unset (`off`) | `off`, `on`, HF repo ID, or absolute snapshot path | Opt-in in-process `LFM3-1.7B-NVFP4` sidecar sharing the primary server's CUDA context, HTTP listener, auth, and single usage accounting (`off` by default: zero overhead and unchanged `/v1/models`). `on` selects `LiquidAI/LFM3-1.7B-NVFP4` at its pinned revision (`cfe4b5eabe33e828256f760f72c0af600ceff0ad`). Automatically sets `CUDA_MODULE_LOADING=EAGER` in both `run-family.sh` and `cuteafd` process startup before Tokio/CUDA init (~212 MiB eager module memory overhead on RTX; refusing explicit `CUDA_MODULE_LOADING=LAZY`) so CUDA modules load before primary KV sizing and never deadlock a live primary decode behind a stream wait. Runs unthrottled at full speed behind a pre-endpoint model-name router across `/v1/chat/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/responses`, and `/v1/models` (reporting each model's own limits, capabilities, and `"role": "primary" \| "sidecar_llm"`). Faulted sidecars fail closed with HTTP `503` without affecting the primary model or falling through. Refused on `lfm3` itself and refused at startup when remaining RTX headroom cannot fit the primary model's fixed owners plus minimum KV floor. |
 | `SIDECAR_LFM3_REVISION` | unset | 40–64 lowercase hex | Explicit revision for `SIDECAR_LFM3`; unset uses the pinned revision for `LiquidAI/LFM3-1.7B-NVFP4` or resolves `refs/main` from the local HF cache. |
-| `SIDECAR_LFM3_POOL_TOKENS` | `131072` | positive multiple of 64 | Pinned KV pool token capacity for the in-process LFM3 sidecar (`131072` = 128K FP8 KV ≈ 792 MiB; ~2.83 GiB total in-process including 1,745 MiB NVFP4 weights, workspaces, and 122 MiB TP1 decode graphs on the shared CUDA context). |
+| `SIDECAR_LFM3_SPECULATOR` | `auto` | `auto`, `off`, `dflash2` | The static LFM3 sidecar uses the pinned `LiquidAI/LFM3-1.7B-DFlash2` on its own single RTX rank, even with a two-card primary. This setting is independent of the primary's `SPECULATOR`. A missing snapshot stops startup with a download command. With `ELASTIC_VMM=on`, `auto` serves without a drafter and `dflash2` is refused. |
+| `SIDECAR_LFM3_POOL_TOKENS` | `131072` | positive multiple of 64 | Pinned KV pool for the LFM3 sidecar. The default takes 792 MiB of full-attention FP8 KV. For a static sidecar, `cuteafd plan --deployment --sidecar-lfm3-snapshot PATH` includes retained device owners and graph reserve in `lfm3_sizing`. The launcher passes the same pool, concurrency, prefill rows and optional `--sidecar-lfm3-draft PATH` to plan and serve. |
 | `SIDECAR_LFM3_MAX_CONCURRENT` | `8` | 1–64 | Maximum concurrent sequences admitted by the in-process LFM3 sidecar (`--sidecar-lfm3-max-sequences`). |
 | `SIDECAR_LFM3_PREFILL_CHUNK` | unset (unthrottled `4096`) | 64–4096 | Optional `--sidecar-lfm3-prefill-rows` cap for the in-process LFM3 sidecar; unset runs full unthrottled 4096-row prefill units. |
 | `SIDECAR_LFM3_GPU` | `auto` | `auto`, `rtx`, `rtx:0`, `rtx:1` | Per-sidecar device override for `SIDECAR_LFM3` (`auto`/`rtx` pick the coordinator RTX GPU with larger remaining primary KV headroom; explicit `spark*` fails closed until LFM3 SM121 Spark AOT export lands in PR 2c). |
@@ -3355,6 +3360,7 @@ nothing else: it accepts `auto` and `on`, and `off` is refused with `DECODE_GRAP
 | `SIDECAR_DEVICE` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `SIDECAR_LFM3` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (off only) | ✓ | ✓ |
 | `SIDECAR_LFM3_REVISION` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (off only) | ✓ | ✓ |
+| `SIDECAR_LFM3_SPECULATOR` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (off only) | ✓ | ✓ |
 | `SIDECAR_LFM3_POOL_TOKENS` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (off only) | ✓ | ✓ |
 | `SIDECAR_LFM3_MAX_CONCURRENT` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (off only) | ✓ | ✓ |
 | `SIDECAR_LFM3_PREFILL_CHUNK` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ (off only) | ✓ | ✓ |

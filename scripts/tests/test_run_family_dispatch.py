@@ -1270,7 +1270,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
     if stage_ling33_dspark:
         _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
                   "75169994ab632375fed7c84011b090390ab04abc")
-    if stage_lfm3_dflash2 and family_config.get("model_type") == "lfm3":
+    if stage_lfm3_dflash2 and (family_config.get("model_type") == "lfm3" or "SIDECAR_LFM3=" in keys):
         _snapshot(hf, "LiquidAI/LFM3-1.7B-DFlash2", {"architectures": ["DFlash2DraftLfm3"]},
                   "2e5428869729d8afd7824b06d88c531d06593a92")
     if family_config.get("model_type") == "glm_loop":
@@ -1440,8 +1440,8 @@ exec python3 -c "$code" "$@"
             '"${STUB_SERVED_MODEL_ID:-deepseek-ai/DeepSeek-V4.1-Flash}"\n')
     deployment_stub = tmp_path / "deployment-stub.py"
     import inspect
-    from launcher_sandbox import fake_resolved_settings
-    deployment_stub.write_text(inspect.getsource(fake_resolved_settings) + "\n" + """import json, os, re, subprocess, sys
+    from launcher_sandbox import fake_lfm3_sizing, fake_resolved_settings
+    deployment_stub.write_text(inspect.getsource(fake_lfm3_sizing) + inspect.getsource(fake_resolved_settings) + "\n" + """import json, os, re, subprocess, sys
 args = sys.argv[1:]
 def check_exl3_prefill(request):
     # Request::check_checkpoint permits both codebooks for GLM Flash and Qwen4 MoE.
@@ -2005,6 +2005,10 @@ deployment = dict(encoder=report.get("encoder"), audio_encoder=report.get("audio
 if family in ("qwen4_moe", "nemochonk") and value("--speculator") == "auto":
     # Auto speculator resolves from the checkpoint; the depth follows the resolved drafter.
     args[args.index("--speculator") + 1] = deployment["speculator"]
+if value("--sidecar-lfm3-snapshot"):
+    deployment["lfm3_sizing"] = fake_lfm3_sizing(int(value("--sidecar-lfm3-pool-tokens")),
+        int(value("--sidecar-lfm3-max-sequences")), int(value("--sidecar-lfm3-prefill-rows", "4096")),
+        bool(value("--sidecar-lfm3-draft")))
 if value("--sidecar-asr-pool-tokens"):
     pool = int(value("--sidecar-asr-pool-tokens"))
     deployment["asr_sizing"] = dict(pool_tokens=pool, native_ledger_bytes={8192: 2_604_170_240, 8256: 2_611_510_528}[pool])

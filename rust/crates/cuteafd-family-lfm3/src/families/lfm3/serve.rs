@@ -17,7 +17,8 @@ use cuteafd_engine::media::{EmbeddingCache, MediaAdmission};
 use cuteafd_ffi::NativeLibrary;
 use cuteafd_loader_lfm3::{families::lfm3::cache::KvFormats, placement::families::lfm3 as lfm3_placement, plan::families::lfm3::LFM3};
 use cuteafd_loader_placement::{placement::planner as p, placement::planner::Context as ContextLimit, plan::Checkpoint, serving_capacity::prefill_waves::prefill_shape, serving_capacity::prefill_waves::PrefillError, serving_capacity::prefill_waves::PrefillOverrides, serving_capacity::prefill_waves::PrefillPlan};
-use cuteafd_loader_plan::plan::Family;
+use cuteafd_loader_plan::plan::{deployment::Lfm3Sizing, Family};
+use cuteafd_loader_lfm3::{families::lfm3::draft::{self, Drafter}, serving_capacity::lfm3_graphs};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -362,6 +363,12 @@ pub(super) fn reconcile_runtime_inventory(planned: &[p::Allocation], receipts: &
     Ok(())
 }
 
+fn scheduler_drafts(drafter: Option<&Drafter>) -> scheduler::Drafts {
+    drafter.map_or(scheduler::Drafts::None, |drafter| scheduler::Drafts::Neural {
+        depth: drafter.config.drafts(),
+    })
+}
+
 /// What the server reports of the DFlash2 drafter (`/v1/stats`, bench reports): whole, on the one card.
 pub(super) fn drafter_report(devices: &[i32], plan: &p::ResolvedPlan) -> Result<crate::shared::draft::report::DrafterLayout> {
     use crate::shared::draft::report::{admitted, Kind, Placement};
@@ -674,9 +681,7 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
             let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
             let length = boot.draft_length.clone();
             length.report_inactive(drafter.is_some());
-            let drafts = drafter.as_ref().map_or(scheduler::Drafts::None, |drafter| scheduler::Drafts::Neural {
-                depth: drafter.config.drafts(),
-            });
+            let drafts = scheduler_drafts(drafter.as_ref());
             scheduler::schedule(
                 &backend,
                 &boot.snapshot,
@@ -778,6 +783,7 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
 #[derive(Debug, Clone)]
 pub struct InProcessSidecarSpec {
     pub snapshot: PathBuf,
+    pub draft: Option<PathBuf>,
     pub native_lib: PathBuf,
     pub manifest: PathBuf,
     pub device: i32,
@@ -810,6 +816,7 @@ impl InProcessSidecarSpec {
         let aliases = args.resolved_aliases(&canonical)?;
         Ok(Self {
             snapshot,
+            draft: args.lfm3_draft.clone(),
             native_lib,
             manifest,
             device: args.lfm3_device.unwrap_or(default_device),
@@ -865,6 +872,7 @@ impl InProcessSidecarSpec {
             },
         )? as usize;
         if formats.full.bms_layout().is_some() {
+            ensure!(self.draft.is_none(), "{}", cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS);
             ensure!(
                 decode_rows <= cuteafd_core::KV_BMS_SEAL_ROWS,
                 "LFM3 sidecar BMS KV needs decode_rows <= {} (got {decode_rows})",
@@ -882,21 +890,116 @@ impl InProcessSidecarSpec {
     }
 }
 
-/// Named device owner breakdown derived from an admitted LFM3 plan (`other_bytes == 0`),
-/// separating admitted graph reserve (`graphs_bytes`) from actually resident graph bytes.
-pub fn sidecar_owner_accounting(
-    plan: &p::ResolvedPlan,
-    graph_policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
-    device: i32,
-    graphs_resident_bytes: Option<(u64, u64)>,
-    graph_namespace: Option<String>,
-) -> crate::shared::memory_report::reconcile::SidecarOwnerAccounting {
+/// The launcher plans a static sidecar before choosing its physical GPU. Startup repeats
+/// this same TP1 solve with the selected card's actual free memory and kernel scratch.
+struct StaticSidecarPlan {
+    launch: lfm3_graphs::Launch,
+    selection: lfm3_graphs::Selection,
+    context: ContextLimit,
+    slots: usize,
+    prefix: PrefixArgs,
+    drafter: Option<Drafter>,
+}
+
+impl StaticSidecarPlan {
+    fn new(spec: &InProcessSidecarSpec, checkpoint: &Checkpoint, manifest: &serde_json::Value, sms: usize) -> Result<Self> {
+        let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
+        let ceiling = crate::shared::context::checkpoint_context_config(
+            &checkpoint.config, &spec.manifest, "lfm3", max_context,
+        )?;
+        let context = ContextLimit::resolve(ceiling as u64, Some(max_context as u64));
+        let launch = lfm3_graphs::Launch {
+            requested: crate::shared::decode_graph::DecodeGraphBuckets::Off.into(),
+            decode_graphs: spec.decode_graphs,
+            ranks: 1,
+            formats,
+            context: context.maximum,
+            prefill_rows: prefill.unit_rows,
+            decode_rows,
+            pool_tokens: Some(spec.pool_tokens),
+            peer_host_hooks: cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks(),
+            drafter: spec.draft.is_some(),
+        };
+        let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, manifest)?;
+        let slots = spec.max_sequences;
+        let drafter = spec.draft.as_deref().map(|snapshot| {
+            let config = cuteafd_loader_lfm3::families::lfm3::Config::parse(checkpoint)?;
+            Drafter::open_at(&config, &spec.snapshot, &draft::DraftRequest {
+                snapshot,
+                ranks: 1,
+                context_slots: slots,
+                sequences: draft::batch_sequences(slots),
+                fp8: None,
+                kv_cache: cuteafd_core::WindowedPlaneKvLayout::Fp8,
+                sms,
+            })
+        }).transpose()?;
+        Ok(Self { launch, selection, context, slots, prefix: PrefixArgs::sidecar_device_only(slots), drafter })
+    }
+
+    fn admit(&self, checkpoint: &Checkpoint, samples: &[(u64, u64)], logical: Option<u64>,
+        host: crate::shared::prefix::budget::HostMemory, scratch: usize) -> Result<admission::Admitted> {
+        // Keep the process cap and padding. Primary KV limits do not apply to this pinned pool.
+        let mut policy = cuteafd_core::memory_policy::MemoryPolicy::current();
+        policy.kv_target = None;
+        policy.kv_min = None;
+        policy.kv_max = None;
+        // A TP1 sidecar always uses the padded graph policy. No TP2 live fallback is needed.
+        policy.scoped(|| admission::solve(
+            checkpoint,
+            admission::Settings {
+                formats: self.launch.formats,
+                context: self.context,
+                pool: self.launch.pool_tokens,
+                slots: self.slots,
+                rows: usize::try_from(self.launch.prefill_rows)?,
+                head_rows: self.launch.decode_rows,
+                prefix: &self.prefix,
+                selector: SelectPlacement::Device,
+                graphs: &self.selection.reserves,
+                drafter: self.drafter.as_ref(),
+            },
+            samples, logical, host, scratch,
+        ))
+    }
+}
+
+/// Price the sidecar in isolation. The launcher deducts its retained owners from
+/// each candidate's headroom alongside the primary plan and other sidecars.
+pub fn static_sidecar_sizing(args: &api::SidecarArgs, layout: &cuteafd_loader_plan::plan::layout::LayoutOptions)
+    -> Result<Lfm3Sizing> {
+    let manifest_path = layout.workspace_manifest.clone().unwrap_or_else(|| "/opt/cuteafd/share/PROGRAMS.json".into());
+    let spec = InProcessSidecarSpec::from_args(args, PathBuf::new(), manifest_path, 0)?;
+    let checkpoint = Checkpoint::open(&spec.snapshot)?;
+    let manifest = programs::manifest(&spec.manifest)?;
+    let capacity = *layout.rtx_bytes.iter().max().context("LFM3 sidecar needs an RTX")?;
+    let plan = StaticSidecarPlan::new(&spec, &checkpoint, &manifest, layout.coordinator_sms(0) as usize)?;
+    let native = programs::inventory(&manifest, 1, plan.launch.formats)?;
+    ensure!(plan.launch.prefill_rows <= native.rows as u64 && plan.launch.decode_rows <= native.head_rows,
+        "LFM3 sidecar rows exceed native capacities");
+    let (total, available) = cuteafd_loader_plan::plan::layout::recipe_host_memory(layout)?;
+    let host = crate::shared::prefix::budget::HostMemory { total, available };
+    let admitted = plan.admit(&checkpoint, &[(capacity, capacity)], None, host, native.scratch_bytes)?;
+    let (weights_bytes, kv_bytes, workspace_bytes, graphs_bytes) =
+        sidecar_owner_bytes(&admitted.plan, &plan.selection.reserves);
+    Ok(Lfm3Sizing {
+        pool_tokens: admitted.plan.pool_tokens,
+        max_sequences: plan.slots,
+        prefill_rows: admitted.capacity.rows,
+        dflash2: plan.drafter.is_some(),
+        weights_bytes, kv_bytes, workspace_bytes, graphs_bytes,
+    })
+}
+
+fn sidecar_owner_bytes(plan: &p::ResolvedPlan, graph_policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved])
+    -> (u64, u64, u64, u64) {
     use cuteafd_core::memory_layout::Category;
     let mut weights_bytes = 0u64;
     let mut kv_bytes = 0u64;
     let mut workspace_bytes = 0u64;
     for owner in plan.facts.allocations.iter().filter(|owner| {
-        owner.view.is_none() && owner.location.domain == p::Domain::Device
+        // The primary samples after the drafter has retired its load staging.
+        retained_owner(owner) && owner.location.domain == p::Domain::Device
     }) {
         match owner.category {
             Category::Weights | Category::Embedding | Category::Experts | Category::Drafter => {
@@ -911,9 +1014,28 @@ pub fn sidecar_owner_accounting(
         }
     }
     let graphs_bytes: u64 = graph_policy.iter().map(|r| r.bytes).sum();
+    (weights_bytes, kv_bytes, workspace_bytes, graphs_bytes)
+}
+
+/// Named device owner breakdown derived from an admitted LFM3 plan (`other_bytes == 0`),
+/// separating admitted graph reserve (`graphs_bytes`) from actually resident graph bytes.
+pub(super) fn sidecar_owner_accounting(
+    plan: &p::ResolvedPlan,
+    graph_policy: &[cuteafd_loader_placement::placement::graph_reserve::Resolved],
+    rank: &super::rank::Rank<'_>,
+    graphs_resident_bytes: Option<(u64, u64)>,
+    graph_namespace: Option<String>,
+) -> crate::shared::memory_report::reconcile::SidecarOwnerAccounting {
+    let (weights_bytes, kv_bytes, workspace_bytes, graphs_bytes) = sidecar_owner_bytes(plan, graph_policy);
+    // The primary samples after static sidecar warmup. Transfer only retained allocations
+    // and resident graphs to sidecar owners. Shared cuBLAS modules stay in that sample.
+    let pre_primary_baseline_bytes = weights_bytes
+        .saturating_add(kv_bytes)
+        .saturating_add(workspace_bytes)
+        .saturating_add(graphs_resident_bytes.map_or(0, |(level, _)| level));
     crate::shared::memory_report::reconcile::SidecarOwnerAccounting {
         sidecar: "lfm3".into(),
-        device,
+        device: rank.stream.device.id,
         weights_bytes,
         kv_bytes,
         workspace_bytes,
@@ -923,6 +1045,10 @@ pub fn sidecar_owner_accounting(
         other_bytes: 0,
         pool_tokens: plan.pool_tokens,
         served_context: usize::try_from(plan.served_context()).unwrap_or(0),
+        pre_primary_baseline_bytes,
+        // DFlash2 creates its BF16 vocabulary handle before primary admission. Charging
+        // EAGER module initialization again would also trim the primary KV pool twice.
+        pre_primary_cublas_initialized: rank.spec.as_ref().is_some_and(|spec| spec.drafter.has_blas_vocabulary_head()),
         ..Default::default()
     }
 }
@@ -1043,8 +1169,7 @@ where
 /// both share one CUDA context and the primary model's pre-weight VRAM sample
 /// automatically reflects LFM3's exact admitted footprint.
 pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<RunningLfm3Sidecar> {
-    let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
-    let unit_rows = usize::try_from(prefill.unit_rows)?;
+    spec.validate_cpu()?;
     let lanes = spec.max_sequences;
     let snapshot = spec.snapshot.clone();
     let encoding = Arc::new(Lfm3Encoding::from_snapshot(&snapshot)?);
@@ -1108,28 +1233,11 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
             let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
             library.cuda_set_device(boot.device)?;
             let manifest = programs::manifest(&boot.manifest)?;
-            let ceiling = crate::shared::context::checkpoint_context(
-                &boot.snapshot,
-                &boot.manifest,
-                "lfm3",
-                max_context,
-            )?;
-            let context = ContextLimit::resolve(ceiling as u64, Some(max_context as u64));
-            use cuteafd_loader_lfm3::serving_capacity::lfm3_graphs;
-            use cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks;
-            let launch = lfm3_graphs::Launch {
-                requested: crate::shared::decode_graph::DecodeGraphBuckets::Off.into(),
-                decode_graphs: boot.decode_graphs,
-                ranks: 1,
-                formats,
-                context: context.maximum,
-                prefill_rows: prefill.unit_rows,
-                decode_rows,
-                pool_tokens: Some(boot.pool_tokens),
-                peer_host_hooks: peer_graph_host_hooks(),
-                drafter: false,
-            };
-            let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, &manifest)?;
+            let plan = StaticSidecarPlan::new(&boot, &checkpoint, &manifest, library.sm_count()?)?;
+            let formats = plan.launch.formats;
+            let decode_rows = plan.launch.decode_rows;
+            let unit_rows = usize::try_from(plan.launch.prefill_rows)?;
+            let ceiling = usize::try_from(plan.context.maximum)?;
             let programs = library.programs()?.with_manifest_value(manifest)?;
             let metadata = programs.family_metadata("lfm3")?;
             let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
@@ -1166,43 +1274,11 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
             let host = host_memory()?;
             let logical = cuteafd_ffi::coordinator_gpu_budget().map(|cap| cap.0);
 
-            // Sidecar prefix config: exact prefix marks on GPU, zero host-RAM cache
-            // so the sidecar never competes for pinned host cache with the primary model.
-            let prefix_args = PrefixArgs::sidecar_device_only(lanes);
-
-            // Preserve GPU cap & padding from process MemoryPolicy, but decouple
-            // primary KV bounds so primary KV_MIN_TOKENS / KV_TARGET_TOKENS never
-            // reject LFM3's pinned pool_tokens.
-            let mut sidecar_policy = cuteafd_core::memory_policy::MemoryPolicy::current();
-            sidecar_policy.kv_target = None;
-            sidecar_policy.kv_min = None;
-            sidecar_policy.kv_max = None;
-            let (selected, admitted) = sidecar_policy.scoped(|| {
-                selection.solve(&launch, |candidate| {
-                    let admitted = admission::solve(
-                        &checkpoint,
-                        admission::Settings {
-                            formats,
-                            context,
-                            pool: Some(boot.pool_tokens),
-                            slots: lanes,
-                            rows: unit_rows,
-                            head_rows: decode_rows,
-                            prefix: &prefix_args,
-                            selector: SelectPlacement::Device,
-                            graphs: &candidate.reserves,
-                            drafter: None,
-                        },
-                        &samples,
-                        logical,
-                        host,
-                        scratch,
-                    )?;
-                    Ok((admitted.plan.pool_tokens, admitted))
-                })
-            })?;
-            let live = selected.live();
-            let graph_policy = selected.reserves;
+            let admitted = plan.admit(&checkpoint, &samples, logical, host, scratch)?;
+            let live = plan.selection.live();
+            let graph_policy = plan.selection.reserves;
+            let prefix_args = plan.prefix;
+            let drafter = plan.drafter;
 
             // Tag every LFM3 sidecar device allocation under an explicit owner scope.
             let _ledger_owner = cuteafd_ffi::memory_ledger::owner("sidecar/lfm3");
@@ -1214,6 +1290,9 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 &admitted.capacity,
                 live,
             )?;
+            if let Some(drafter) = &drafter {
+                engine.attach_drafter(&programs, drafter, live)?;
+            }
             reconcile_runtime_inventory(
                 &admitted.plan.facts.allocations,
                 &engine.inventory(&devices)?.receipts,
@@ -1236,23 +1315,13 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 .into_iter()
                 .find(|sample| sample.device == boot.device)
                 .map(|sample| (sample.level.unwrap_or(sample.charged), sample.charged));
-            let mut accounting = sidecar_owner_accounting(
+            let accounting = sidecar_owner_accounting(
                 &admitted.plan,
                 &graph_policy,
-                boot.device,
+                &engine.ranks[0],
                 sidecar_graph_resident,
                 Some("sidecar/lfm3".into()),
             );
-            // Static in-process sidecar (`ELASTIC_VMM=off`) allocates its weights, KV, workspace,
-            // and prewarmed graphs BEFORE the primary engine samples `"sampled baseline"`.
-            // Record those already-resident bytes so `reconcile` moves them out of `"sampled baseline"`
-            // into explicit named sidecar owners instead of double-counting them.
-            let prewarm_graph_bytes = sidecar_graph_resident.map(|(level, _)| level).unwrap_or(0);
-            accounting.pre_primary_baseline_bytes = accounting
-                .weights_bytes
-                .saturating_add(accounting.kv_bytes)
-                .saturating_add(accounting.workspace_bytes)
-                .saturating_add(prewarm_graph_bytes);
             let total_mib = accounting.total_bytes() / (1 << 20);
             tracing::info!(
                 model = %model_id,
@@ -1260,6 +1329,7 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                 pool_tokens = accounting.pool_tokens,
                 served_context = accounting.served_context,
                 total_mib,
+                dflash2 = drafter.is_some(),
                 weights_mib = accounting.weights_bytes / (1 << 20),
                 kv_mib = accounting.kv_bytes / (1 << 20),
                 graphs_mib = accounting.graphs_bytes / (1 << 20),
@@ -1287,7 +1357,7 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
                     &mut receiver,
                     &worker_stats,
                     lanes,
-                    scheduler::Drafts::None,
+                    scheduler_drafts(drafter.as_ref()),
                     length,
                     eos,
                     DecodeShareArgs { decode_share: 0.2 },
@@ -1401,6 +1471,7 @@ pub fn prepare_elastic_sidecar_plan(
     use cuteafd_loader_lfm3::serving_capacity::lfm3_graphs;
     use cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks;
 
+    ensure!(spec.draft.is_none(), "LFM3 sidecar drafting needs ELASTIC_VMM=off");
     elastic_cfg.validate()?;
     let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
     ensure!(
@@ -2111,6 +2182,53 @@ mod tests {
     }
 
     #[test]
+    fn static_sidecar_deployment_counts_drafter_and_keeps_contexts_above_batch_limit() -> Result<()> {
+        use cuteafd_loader_lfm3::families::lfm3::testing;
+        use cuteafd_loader_plan::plan::layout::LayoutOptions;
+        let root = tempfile::tempdir()?;
+        let target = root.path().join("target");
+        let draft = root.path().join("draft");
+        testing::write_target(&target);
+        testing::write_drafter(&draft, &cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        let manifest = programs::synthetic_drafter_manifest(64, 4096);
+        let path = root.path().join("PROGRAMS.json");
+        std::fs::write(&path, serde_json::to_vec(&manifest)?)?;
+        let layout = LayoutOptions {
+            workspace_manifest: Some(path.clone()),
+            host_memory: Some((128 << 30, 96 << 30)),
+            rtx_bytes: vec![96 << 30; 2],
+            ..Default::default()
+        };
+        let args = api::SidecarArgs {
+            lfm3_snapshot: Some(target.clone()),
+            lfm3_max_sequences: 40,
+            lfm3_prefill_rows: Some(512),
+            ..Default::default()
+        };
+        let off = static_sidecar_sizing(&args, &layout)?;
+        let args = api::SidecarArgs { lfm3_draft: Some(draft), ..args };
+        let on = static_sidecar_sizing(&args, &layout)?;
+        assert!(!off.dflash2 && on.dflash2);
+        assert_eq!((on.pool_tokens, on.max_sequences, on.prefill_rows), (131072, 40, 512));
+        let spec = InProcessSidecarSpec::from_args(&args, PathBuf::new(), path, 1)?;
+        let checkpoint = Checkpoint::open(&target)?;
+        let plan = StaticSidecarPlan::new(&spec, &checkpoint, &manifest, 188)?;
+        let drafter = plan.drafter.as_ref().context("sidecar drafter")?;
+        assert_eq!((drafter.capacity.context_slots, drafter.capacity.max_batch_sequences), (40, 32));
+        assert!(matches!(scheduler_drafts(Some(drafter)), scheduler::Drafts::Neural { depth: 15 }));
+        assert!(on.weights_bytes >= off.weights_bytes + drafter.weight_bytes());
+        assert!(on.workspace_bytes > off.workspace_bytes);
+        assert_eq!(on.kv_bytes, off.kv_bytes);
+        let native = programs::inventory(&manifest, 1, plan.launch.formats)?;
+        let admitted = plan.admit(&checkpoint, &[(90 << 30, 96 << 30)], None,
+            crate::shared::prefix::budget::HostMemory { total: 128 << 30, available: 96 << 30 },
+            native.scratch_bytes)?;
+        assert_eq!(sidecar_owner_bytes(&admitted.plan, &plan.selection.reserves),
+            (on.weights_bytes, on.kv_bytes, on.workspace_bytes, on.graphs_bytes));
+        Ok(())
+    }
+
+    #[test]
     fn in_process_sidecar_spec_defaults_unthrottled_and_validates_cpu_contract() -> Result<()> {
         let mut args = api::SidecarArgs::default();
         args.lfm3_snapshot = Some(PathBuf::from(
@@ -2148,13 +2266,14 @@ mod tests {
         assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));
         assert_eq!(decode_rows, 64);
         assert_eq!(max_context, 131_072);
-        // The sidecar has no drafter, whatever `serve-lfm3` does by default (#1581): both of its starts size and
-        // open the target alone.
-        let sidecar = include_str!("serve.rs").split_once("pub struct InProcessSidecarSpec").unwrap().1
-            .split_once("#[cfg(test)]").unwrap().0;
-        assert_eq!(sidecar.matches("lfm3_graphs::Launch {").count(), sidecar.matches("drafter: false,").count());
-        assert!(sidecar.contains("drafter: false,") && sidecar.contains("drafter: None,"));
-        assert!(!sidecar.contains("attach_drafter") && !sidecar.contains("drafter: Some"));
+        assert!(spec.draft.is_none());
+        args.lfm3_draft = Some("/hf/dflash2".into());
+        let drafting = InProcessSidecarSpec::from_args(&args, spec.native_lib.clone(), spec.manifest.clone(), 1)?;
+        assert_eq!(drafting.draft, args.lfm3_draft);
+        assert_eq!(drafting.validate_cpu()?.2, decode_rows);
+        let mut bms = drafting;
+        bms.gqa_kv_cache = "i4m".parse()?;
+        assert!(bms.validate_cpu().unwrap_err().to_string().contains("BMS KV"));
 
         // Optional explicit prefill chunk passes through cleanly.
         let mut custom = spec.clone();

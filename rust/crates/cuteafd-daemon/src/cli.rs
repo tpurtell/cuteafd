@@ -406,6 +406,17 @@ pub(crate) struct PlanArgs {
     /// Emit typed launch decisions; live artifact verification stays with the launcher.
     #[arg(long, conflicts_with_all = ["files", "fetch", "role", "file_layout"])]
     pub(crate) deployment: bool,
+    /// Include the static LFM3 sidecar and its optional single-card DFlash2 drafter.
+    #[arg(long, requires = "deployment")]
+    pub(crate) sidecar_lfm3_snapshot: Option<PathBuf>,
+    #[arg(long, requires = "sidecar_lfm3_snapshot")]
+    pub(crate) sidecar_lfm3_draft: Option<PathBuf>,
+    #[arg(long, requires = "sidecar_lfm3_snapshot")]
+    pub(crate) sidecar_lfm3_pool_tokens: Option<u64>,
+    #[arg(long, requires = "sidecar_lfm3_snapshot")]
+    pub(crate) sidecar_lfm3_max_sequences: Option<usize>,
+    #[arg(long, requires = "sidecar_lfm3_snapshot")]
+    pub(crate) sidecar_lfm3_prefill_rows: Option<usize>,
     /// Include native Qwen3-ASR memory sizing for this KV capacity in the deployment.
     #[arg(long, requires = "deployment")]
     pub(crate) sidecar_asr_pool_tokens: Option<u32>,

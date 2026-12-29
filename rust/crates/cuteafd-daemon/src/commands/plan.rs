@@ -2195,9 +2195,20 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             admission: AdmissionArgs { kv_pool_size: args.kv_pool_size.clone(),
                 pool_tokens: args.pool_tokens, memory_policy: args.memory.policy() },
         };
-        let spec = DeploymentSpec::from_report(&report, &deployment)?
+        let mut spec = DeploymentSpec::from_report(&report, &deployment)?
             .with_asr_pool(args.sidecar_asr_pool_tokens)?
             .with_tts_sizing(args.sidecar_tts)?;
+        if let Some(snapshot) = &args.sidecar_lfm3_snapshot {
+            let mut sidecar = crate::shared::api::SidecarArgs::default();
+            sidecar.lfm3_snapshot = Some(snapshot.clone());
+            sidecar.lfm3_draft = args.sidecar_lfm3_draft.clone();
+            sidecar.lfm3_pool_tokens = args.sidecar_lfm3_pool_tokens.unwrap_or(sidecar.lfm3_pool_tokens);
+            sidecar.lfm3_max_sequences = args.sidecar_lfm3_max_sequences.unwrap_or(sidecar.lfm3_max_sequences);
+            sidecar.lfm3_prefill_rows = args.sidecar_lfm3_prefill_rows;
+            sidecar.validate_cpu(family == "lfm3")?;
+            let layout = options.layout.as_ref().context("static LFM3 sidecar requires a deployment layout")?;
+            spec.lfm3_sizing = Some(crate::families::lfm3::serve::static_sidecar_sizing(&sidecar, layout)?);
+        }
         println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(spec)?, &args, settings, &cfg, replay_explicit))?);
     } else if args.json {
         println!("{}", serde_json::to_string_pretty(&resolved_output(serde_json::to_value(&report)?, &args, settings, &cfg, replay_explicit))?);
@@ -6735,7 +6746,9 @@ mod tests {
             json: true,
             resolve_settings_only: false,
             checkpoint_model_id: None,
-            deployment: false, sidecar_asr_pool_tokens: None, sidecar_tts: false, deployment_peers: vec![], spark_memory_samples: None,
+            deployment: false, sidecar_lfm3_snapshot: None, sidecar_lfm3_draft: None,
+            sidecar_lfm3_pool_tokens: None, sidecar_lfm3_max_sequences: None, sidecar_lfm3_prefill_rows: None,
+            sidecar_asr_pool_tokens: None, sidecar_tts: false, deployment_peers: vec![], spark_memory_samples: None,
             kv_pool_size: None,
             files: false, role: None, host: None, file_layout: None, fetch_parallel: 2, fetch: false, destination: None, source: None, forward_agent: false,
             dry_run: false, force: false, include_speculator: false,

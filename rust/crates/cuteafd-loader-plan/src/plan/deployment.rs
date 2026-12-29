@@ -96,9 +96,25 @@ pub struct TtsSizing {
     pub spark: TtsSparkSizing,
 }
 
+/// Retained TP1 owners on the coordinator selected for a static LFM3 sidecar.
+/// The graph reserve includes growth. Load staging retires before primary admission.
+#[derive(Debug, Serialize)]
+pub struct Lfm3Sizing {
+    pub pool_tokens: u64,
+    pub max_sequences: usize,
+    pub prefill_rows: usize,
+    pub dflash2: bool,
+    pub weights_bytes: u64,
+    pub kv_bytes: u64,
+    pub workspace_bytes: u64,
+    pub graphs_bytes: u64,
+}
+
 #[derive(Debug, Serialize)]
 pub struct DeploymentSpec<'a> {
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lfm3_sizing: Option<Lfm3Sizing>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub asr_sizing: Option<AsrSizing>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -360,7 +376,7 @@ impl<'a> DeploymentSpec<'a> {
                 }
             }
         }
-        Ok(Self { version: 1, asr_sizing: None, tts_sizing: None, family, snapshot: &report.snapshot,
+        Ok(Self { version: 1, lfm3_sizing: None, asr_sizing: None, tts_sizing: None, family, snapshot: &report.snapshot,
             rtx_gpus: options.rtx_gpus, spark_ranks: physical, spark_expert_world: ranks,
             replay_records: report.replay_records, spark_roles,
             prefill_unit_rows: report.prefill_unit_rows.unwrap_or(0),

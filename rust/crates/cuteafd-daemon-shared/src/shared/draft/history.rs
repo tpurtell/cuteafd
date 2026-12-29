@@ -11,7 +11,7 @@
 //! 3. [`Policy::observe`] after verification, with what the target accepted.
 use super::copy;
 use super::length::DraftLength;
-use crate::shared::speculation_trace::Trace;
+use crate::shared::{console, speculation_trace::Trace};
 use cuteafd_core::{DraftControl, DraftHistory, DraftOutcome, DrafterSpec, HeadScore};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -104,9 +104,11 @@ impl Policy {
     pub fn new(length: DraftLength, block: usize, head: HeadScore) -> Self {
         let spec = DrafterSpec { block, head, copy: copy::COPY_EXTENSION };
         let history = DraftHistory::new(spec, length.control()).with_cut_rule(length.cut_rule());
-        SPECULATION_ENABLED.store(block > 0 && history.control() != DraftControl::Off,
-            std::sync::atomic::Ordering::Relaxed);
-        cuteafd_bench::context::set_resolved("draft-mode", &length.label(block));
+        if !console::is_sidecar_scope() {
+            SPECULATION_ENABLED.store(block > 0 && history.control() != DraftControl::Off,
+                std::sync::atomic::Ordering::Relaxed);
+            cuteafd_bench::context::set_resolved("draft-mode", &length.label(block));
+        }
         tracing::info!(policy = %history.control().label(), block, head = ?head, copy_positions = spec.copy,
             requested_length = ?length.draft_length, "draft policy");
         let policy = Self { history, trace: replay_trace(), rounds: 0, contexts: Default::default() };
@@ -244,7 +246,9 @@ impl Policy {
     pub fn release(&mut self, id: u64) { self.history.release(id); self.contexts.remove(&id); }
 
     fn publish(&self) {
-        if let Ok(mut slot) = SNAPSHOT.lock() { *slot = Some(Arc::new(self.history.snapshot())); }
+        console::with_draft_totals(|engine| {
+            if let Ok(mut slot) = engine.draft_policy.lock() { *slot = Some(Arc::new(self.history.snapshot())); }
+        });
     }
 }
 
@@ -330,7 +334,6 @@ impl RoundTiming {
 
 /// The stats view may lag the policy by this many rounds.
 const PUBLISH_ROUNDS: u64 = 32;
-static SNAPSHOT: Mutex<Option<Arc<serde_json::Value>>> = Mutex::new(None);
 
 /// The latest published policy state for the serving `stats` payload.
 pub fn snapshot() -> serde_json::Value {
@@ -351,11 +354,13 @@ impl serde::Serialize for TraceSnapshot {
     }
 }
 pub fn trace_snapshot() -> TraceSnapshot {
-    TraceSnapshot(SNAPSHOT.lock().ok().and_then(|slot| slot.clone()))
+    TraceSnapshot(console::with_draft_totals(|engine| engine.draft_policy.lock().ok().and_then(|slot| slot.clone())))
 }
 
 /// The `SPECULATION_TRACE` file, shared with each family's own round records.
 pub fn replay_trace() -> Option<&'static Trace> {
+    // The primary may already have opened the shared writer.
+    if console::is_sidecar_scope() { return None; }
     static TRACE: OnceLock<Option<Trace>> = OnceLock::new();
     TRACE.get_or_init(|| match Trace::open() {
         Ok(trace) => trace,
@@ -478,6 +483,48 @@ mod tests {
         assert!(uncapped.len() + 1 > 8, "scored uncapped copy rows {}", uncapped.len() + 1);
         assert_eq!(capped.len() + 1, 8);
         assert_eq!(capped, (100..107).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn sidecar_drafting_leaves_primary_policy_and_trace_alone() -> anyhow::Result<()> {
+        use crate::shared::constraints::{self, TruncationReason};
+        // Start with no primary policy, isolated from parallel tests that publish their own.
+        const CHILD: &str = "CUTEAFD_TEST_SIDECAR_DRAFT_HISTORY";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir()?;
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", "shared::draft::history::tests::sidecar_drafting_leaves_primary_policy_and_trace_alone"])
+                .env(CHILD, "1")
+                .env("CUTEAFD_SPECULATION_TRACE", dir.path().join("primary.jsonl"))
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+            return Ok(());
+        }
+        let sidecar = Arc::new(console::EngineTotals::new());
+        {
+            let _scope = console::scope_sidecar(sidecar.clone());
+            let (policy, settings) = cuteafd_bench::context::capture_resolved(||
+                Policy::new(length(None), 15, HeadScore::Logit));
+            assert!(settings.0.is_empty());
+            assert!(policy.trace.is_none() && Trace::open()?.is_none());
+            constraints::record_round_stats(true, TruncationReason::StopToken, false, 0);
+            assert_eq!(snapshot()["block"], 15);
+            assert_eq!(snapshot()["constrained"]["stop_truncated_rounds"], 1);
+        }
+        assert!(snapshot().is_null());
+        assert!(!speculation_enabled());
+        // A primary started afterwards still opens its own writer and reports its own block.
+        let primary = Policy::new(length(None), 4, HeadScore::None);
+        assert!(primary.trace.is_some() && speculation_enabled());
+        assert_eq!(snapshot()["block"], 4);
+        assert_eq!(snapshot()["constrained"]["stop_truncated_rounds"], 0);
+        {
+            let _scope = console::scope_sidecar(sidecar);
+            assert!(replay_trace().is_none() && Trace::open()?.is_none());
+            assert_eq!(snapshot()["block"], 15);
+        }
+        Ok(())
     }
 
     #[test]

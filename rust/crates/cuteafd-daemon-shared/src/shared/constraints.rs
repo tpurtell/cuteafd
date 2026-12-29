@@ -176,11 +176,14 @@ struct ConstrainedRoundRecord {
     requests: Vec<ConstrainedMemberTrace>,
 }
 
-static CONSTRAINED_ROUNDS: AtomicU64 = AtomicU64::new(0);
-static GRAMMAR_TRUNCATED_ROUNDS: AtomicU64 = AtomicU64::new(0);
-static STOP_TRUNCATED_ROUNDS: AtomicU64 = AtomicU64::new(0);
-static ALL_MASKS_NONE_ROUNDS: AtomicU64 = AtomicU64::new(0);
-static FORCED_UNACCEPTED_TOKENS: AtomicU64 = AtomicU64::new(0);
+#[derive(Default)]
+pub(super) struct RoundStats {
+    constrained_rounds: AtomicU64,
+    grammar_truncated_rounds: AtomicU64,
+    stop_truncated_rounds: AtomicU64,
+    all_masks_none_rounds: AtomicU64,
+    forced_unaccepted_tokens: AtomicU64,
+}
 
 /// Record cheap per-member Phase 0 counters for `/v1/stats` (no-op for unconstrained requests).
 #[inline]
@@ -193,22 +196,25 @@ pub fn record_round_stats(
     if !constrained {
         return;
     }
-    CONSTRAINED_ROUNDS.fetch_add(1, Ordering::Relaxed);
-    match reason {
-        TruncationReason::GrammarViolation => {
-            GRAMMAR_TRUNCATED_ROUNDS.fetch_add(1, Ordering::Relaxed);
+    super::console::with_draft_totals(|engine| {
+        let stats = &engine.constrained;
+        stats.constrained_rounds.fetch_add(1, Ordering::Relaxed);
+        match reason {
+            TruncationReason::GrammarViolation => {
+                stats.grammar_truncated_rounds.fetch_add(1, Ordering::Relaxed);
+            }
+            TruncationReason::StopToken => {
+                stats.stop_truncated_rounds.fetch_add(1, Ordering::Relaxed);
+            }
+            TruncationReason::None | TruncationReason::Terminated | TruncationReason::ShadowError => {}
         }
-        TruncationReason::StopToken => {
-            STOP_TRUNCATED_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        if all_masks_none {
+            stats.all_masks_none_rounds.fetch_add(1, Ordering::Relaxed);
         }
-        TruncationReason::None | TruncationReason::Terminated | TruncationReason::ShadowError => {}
-    }
-    if all_masks_none {
-        ALL_MASKS_NONE_ROUNDS.fetch_add(1, Ordering::Relaxed);
-    }
-    if forced_unaccepted > 0 {
-        FORCED_UNACCEPTED_TOKENS.fetch_add(forced_unaccepted as u64, Ordering::Relaxed);
-    }
+        if forced_unaccepted > 0 {
+            stats.forced_unaccepted_tokens.fetch_add(forced_unaccepted as u64, Ordering::Relaxed);
+        }
+    });
 }
 
 /// Snapshot of lifetime constrained-speculation counters for `/v1/stats`.
@@ -220,12 +226,15 @@ pub fn record_round_stats(
 /// `grammar_truncated_at == Some(0)`, `grammar_truncated_source == "neural"`,
 /// and `phase == "answer"`.
 pub fn stats_snapshot() -> serde_json::Value {
-    serde_json::json!({
-        "constrained_rounds": CONSTRAINED_ROUNDS.load(Ordering::Relaxed),
-        "grammar_truncated_rounds": GRAMMAR_TRUNCATED_ROUNDS.load(Ordering::Relaxed),
-        "stop_truncated_rounds": STOP_TRUNCATED_ROUNDS.load(Ordering::Relaxed),
-        "all_masks_none_rounds": ALL_MASKS_NONE_ROUNDS.load(Ordering::Relaxed),
-        "forced_unaccepted_tokens": FORCED_UNACCEPTED_TOKENS.load(Ordering::Relaxed),
+    super::console::with_draft_totals(|engine| {
+        let stats = &engine.constrained;
+        serde_json::json!({
+            "constrained_rounds": stats.constrained_rounds.load(Ordering::Relaxed),
+            "grammar_truncated_rounds": stats.grammar_truncated_rounds.load(Ordering::Relaxed),
+            "stop_truncated_rounds": stats.stop_truncated_rounds.load(Ordering::Relaxed),
+            "all_masks_none_rounds": stats.all_masks_none_rounds.load(Ordering::Relaxed),
+            "forced_unaccepted_tokens": stats.forced_unaccepted_tokens.load(Ordering::Relaxed),
+        })
     })
 }
 

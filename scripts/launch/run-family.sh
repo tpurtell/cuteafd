@@ -772,9 +772,94 @@ release_profile_spark_wrapper "$(get PROFILE_SPARK)" "$(get PROFILE_SPARK_RANKS)
 spark_profile_wrapper=(${RELEASE_PROFILE_WRAPPER[@]+"${RELEASE_PROFILE_WRAPPER[@]}"})
 spark_profile_wrapper_args=(${RELEASE_PROFILE_WRAPPER_DOCKER_ARGS[@]+"${RELEASE_PROFILE_WRAPPER_DOCKER_ARGS[@]}"})
 }
+lfm3_draft_revision=2e5428869729d8afd7824b06d88c531d06593a92
+# Resolve the LFM3 snapshot and its own TP1 drafter once for both plan and serve.
+shared_lfm3_args() {
+  local primary_family="$1"
+  if [[ "$(get ELASTIC_VMM off)" == on && "$primary_family" != qwen4 && "$primary_family" != qwen4_moe ]]; then
+    release_die "ELASTIC_VMM=on is currently admitted only for qwen4/qwen4_moe (got $primary_family); set ELASTIC_VMM=off"
+  fi
+  lfm3_mount_args=()
+  lfm3_args=()
+  lfm3_enabled=0 lfm3_pinned=0
+  lfm3_pool="" lfm3_max_concurrent="" lfm3_prefill_chunk="" lfm3_gpu_sel="" lfm3_rev="" lfm3_aliases=""
+  lfm3_model_id="" lfm3_snapshot=""
+  local lfm3_spec
+  lfm3_spec="$(get SIDECAR_LFM3 "")"
+  if [[ -n "$lfm3_spec" && "$lfm3_spec" != off ]]; then
+    [[ "$primary_family" != lfm3 ]] ||
+      release_die "SIDECAR_LFM3 is unsupported when the primary family is already lfm3; set SIDECAR_LFM3=off"
+    lfm3_enabled=1
+    lfm3_pool="$(get SIDECAR_LFM3_POOL_TOKENS 131072)"
+    lfm3_max_concurrent="$(get SIDECAR_LFM3_MAX_CONCURRENT 8)"
+    lfm3_prefill_chunk="$(get SIDECAR_LFM3_PREFILL_CHUNK "")"
+    lfm3_gpu_sel="$(get SIDECAR_LFM3_GPU auto)"
+    lfm3_rev="$(get SIDECAR_LFM3_REVISION "")"
+    lfm3_aliases="$(get SIDECAR_LFM3_ALIAS "")"
+
+    lfm3_speculator="$(get SIDECAR_LFM3_SPECULATOR auto)"
+    release_validate_sidecar_lfm3_values \
+      "$lfm3_rev" "$lfm3_pool" "$lfm3_max_concurrent" "$lfm3_prefill_chunk" "$lfm3_gpu_sel" "$lfm3_aliases" "$lfm3_speculator"
+
+    local default_lfm3_id="LiquidAI/LFM3-1.7B-NVFP4"
+    local default_lfm3_rev="cfe4b5eabe33e828256f760f72c0af600ceff0ad"
+    if [[ "$lfm3_spec" == on ]]; then
+      lfm3_model_id="$default_lfm3_id"
+      [[ -n "$lfm3_rev" ]] || lfm3_rev="$default_lfm3_rev"
+    elif [[ "$lfm3_spec" == /* ]]; then
+      lfm3_snapshot="$(release_resolve_bounded "$lfm3_spec")" || exit 2
+      [[ -d "$lfm3_snapshot" ]] || release_die "SIDECAR_LFM3 local snapshot directory not found: $lfm3_spec"
+      lfm3_model_id="$default_lfm3_id"
+      lfm3_mount_args+=(-v "$lfm3_snapshot:$lfm3_snapshot:ro")
+    elif [[ "$lfm3_spec" == */* && "$lfm3_spec" != *[[:space:]]* ]]; then
+      lfm3_model_id="$lfm3_spec"
+      if [[ -z "$lfm3_rev" && "$lfm3_model_id" == "$default_lfm3_id" ]]; then
+        lfm3_rev="$default_lfm3_rev"
+      fi
+    else
+      release_die "SIDECAR_LFM3 must be off, on, a Hugging Face repo ID (ORG/MODEL), or an absolute snapshot directory path"
+    fi
+
+    if [[ -z "$lfm3_snapshot" ]]; then
+      if [[ -z "$lfm3_rev" ]]; then
+        lfm3_rev="$(release_resolve_model_revision "$lfm3_model_id" "" "$hf_home")" ||
+          release_die "SIDECAR_LFM3_REVISION is empty and the revision of $lfm3_model_id could not be resolved"
+      fi
+      [[ "$lfm3_rev" =~ ^[0-9a-f]{40,64}$ ]] ||
+        release_die "resolved SIDECAR_LFM3_REVISION is not 40..64 lowercase hex: $lfm3_rev"
+      local rel="hub/models--${lfm3_model_id//\//--}/snapshots/$lfm3_rev"
+      lfm3_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
+      [[ -d "$lfm3_snapshot" ]] ||
+        release_die "SIDECAR_LFM3 snapshot is missing: $lfm3_model_id@$lfm3_rev ($hf_home/$rel)"
+    fi
+    [[ "$lfm3_gpu_sel" != rtx:* ]] || lfm3_pinned=1
+    lfm3_args=(
+      --sidecar-lfm3-snapshot "$lfm3_snapshot"
+      --sidecar-lfm3-pool-tokens "$lfm3_pool"
+      --sidecar-lfm3-max-sequences "$lfm3_max_concurrent"
+    )
+    [[ -z "$lfm3_prefill_chunk" ]] || lfm3_args+=(--sidecar-lfm3-prefill-rows "$lfm3_prefill_chunk")
+    if [[ "$(get ELASTIC_VMM off)" == on ]]; then
+      [[ "$lfm3_speculator" != dflash2 ]] || release_die "SIDECAR_LFM3_SPECULATOR=dflash2 requires ELASTIC_VMM=off"
+      [[ "$lfm3_speculator" != auto ]] || echo "note: LFM3 sidecar serves without a drafter: ELASTIC_VMM has no drafter storage" >&2
+      lfm3_speculator=off
+    elif [[ "$lfm3_speculator" != off ]]; then
+      lfm3_speculator=dflash2
+      local draft_rel="hub/models--LiquidAI--LFM3-1.7B-DFlash2/snapshots/$lfm3_draft_revision"
+      [[ -f "$hf_home/$draft_rel/config.json" ]] ||
+        release_die "missing LFM3 sidecar drafter: run nest hf download LiquidAI/LFM3-1.7B-DFlash2 --revision $lfm3_draft_revision or set SIDECAR_LFM3_SPECULATOR=off"
+      lfm3_args+=(--sidecar-lfm3-draft "$container_hf_home/$draft_rel")
+    fi
+  fi
+}
+
 shared_deployment_args() {
   readiness_args=(--require-ready)
   [[ -z "$wip_slot" ]] || readiness_args=()
+  shared_lfm3_args "$1"
+  if ((lfm3_enabled)) && [[ "$(get ELASTIC_VMM off)" != on ]]; then
+    readiness_args+=("${lfm3_args[@]}")
+  fi
   local asr_spec tts_spec
   asr_spec="$(get SIDECAR_ASR "")"
   if [[ -n "$asr_spec" && "$asr_spec" != off ]]; then
@@ -1107,9 +1192,6 @@ shared_sidecar_args() {
   elastic_idle_evict_ms="${elastic_idle_evict_ms:-60000}"
 
   if [[ "$elastic_vmm" == on ]]; then
-    if [[ "$primary_family" != qwen4 && "$primary_family" != qwen4_moe ]]; then
-      release_die "ELASTIC_VMM=on is currently admitted only for qwen4/qwen4_moe (got $primary_family); set ELASTIC_VMM=off"
-    fi
     local proc_ver="${CUTEAFD_TEST_PROC_VERSION:-}"
     if [[ -z "$proc_ver" && -r /proc/version ]]; then
       proc_ver="$(cat /proc/version 2>/dev/null || true)"
@@ -1125,60 +1207,7 @@ shared_sidecar_args() {
     fi
   fi
 
-  # --- Phase 1: Parse, validate & resolve snapshots for all enabled sidecars ---
-  local lfm3_enabled=0 lfm3_pinned=0
-  local lfm3_pool="" lfm3_max_concurrent="" lfm3_prefill_chunk="" lfm3_gpu_sel="" lfm3_rev="" lfm3_aliases=""
-  local lfm3_model_id="" lfm3_snapshot=""
-  local lfm3_spec
-  lfm3_spec="$(get SIDECAR_LFM3 "")"
-  if [[ -n "$lfm3_spec" && "$lfm3_spec" != off ]]; then
-    [[ "$primary_family" != lfm3 ]] ||
-      release_die "SIDECAR_LFM3 is unsupported when the primary family is already lfm3; set SIDECAR_LFM3=off"
-    lfm3_enabled=1
-    lfm3_pool="$(get SIDECAR_LFM3_POOL_TOKENS 131072)"
-    lfm3_max_concurrent="$(get SIDECAR_LFM3_MAX_CONCURRENT 8)"
-    lfm3_prefill_chunk="$(get SIDECAR_LFM3_PREFILL_CHUNK "")"
-    lfm3_gpu_sel="$(get SIDECAR_LFM3_GPU auto)"
-    lfm3_rev="$(get SIDECAR_LFM3_REVISION "")"
-    lfm3_aliases="$(get SIDECAR_LFM3_ALIAS "")"
-
-    release_validate_sidecar_lfm3_values \
-      "$lfm3_rev" "$lfm3_pool" "$lfm3_max_concurrent" "$lfm3_prefill_chunk" "$lfm3_gpu_sel" "$lfm3_aliases"
-
-    local default_lfm3_id="LiquidAI/LFM3-1.7B-NVFP4"
-    local default_lfm3_rev="cfe4b5eabe33e828256f760f72c0af600ceff0ad"
-    if [[ "$lfm3_spec" == on ]]; then
-      lfm3_model_id="$default_lfm3_id"
-      [[ -n "$lfm3_rev" ]] || lfm3_rev="$default_lfm3_rev"
-    elif [[ "$lfm3_spec" == /* ]]; then
-      lfm3_snapshot="$(release_resolve_bounded "$lfm3_spec")" || exit 2
-      [[ -d "$lfm3_snapshot" ]] || release_die "SIDECAR_LFM3 local snapshot directory not found: $lfm3_spec"
-      lfm3_model_id="$default_lfm3_id"
-      sidecar_mount_args+=(-v "$lfm3_snapshot:$lfm3_snapshot:ro")
-    elif [[ "$lfm3_spec" == */* && "$lfm3_spec" != *[[:space:]]* ]]; then
-      lfm3_model_id="$lfm3_spec"
-      if [[ -z "$lfm3_rev" && "$lfm3_model_id" == "$default_lfm3_id" ]]; then
-        lfm3_rev="$default_lfm3_rev"
-      fi
-    else
-      release_die "SIDECAR_LFM3 must be off, on, a Hugging Face repo ID (ORG/MODEL), or an absolute snapshot directory path"
-    fi
-
-    if [[ -z "$lfm3_snapshot" ]]; then
-      if [[ -z "$lfm3_rev" ]]; then
-        lfm3_rev="$(release_resolve_model_revision "$lfm3_model_id" "" "$hf_home")" ||
-          release_die "SIDECAR_LFM3_REVISION is empty and the revision of $lfm3_model_id could not be resolved"
-      fi
-      [[ "$lfm3_rev" =~ ^[0-9a-f]{40,64}$ ]] ||
-        release_die "resolved SIDECAR_LFM3_REVISION is not 40..64 lowercase hex: $lfm3_rev"
-      local rel="hub/models--${lfm3_model_id//\//--}/snapshots/$lfm3_rev"
-      lfm3_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
-      [[ -d "$lfm3_snapshot" ]] ||
-        release_die "SIDECAR_LFM3 snapshot is missing: $lfm3_model_id@$lfm3_rev ($hf_home/$rel)"
-    fi
-    [[ "$lfm3_gpu_sel" == rtx:* ]] && lfm3_pinned=1
-  fi
-
+  sidecar_mount_args+=("${lfm3_mount_args[@]}")
   # --- 2. Parse, validate & resolve Qwen3-ASR STT sidecar (`SIDECAR_ASR`, RTX or SM121 Spark) ---
   local asr_enabled=0 asr_pinned=0
   local asr_pool="" asr_max_new="" asr_gpu="" asr_rev="" asr_aliases=""
@@ -1320,7 +1349,7 @@ shared_sidecar_args() {
   for kind in "${admit_order[@]}"; do
     if [[ "$kind" == lfm3 ]]; then
       local admit_json est_bytes
-      local -a lfm3_extra=()
+      local -a lfm3_extra=(--lfm3-speculator "$lfm3_speculator" --lfm3-prefill-rows "${lfm3_prefill_chunk:-4096}")
       if [[ "$elastic_vmm" == on ]]; then
         lfm3_extra=(--elastic-vmm --elastic-vmm-slab-mib "$elastic_slab_mib" --sidecar-prefix-floor "$elastic_prefix_floor")
         ((elastic_dummy_reserved == 0)) || lfm3_extra+=(--elastic-dummy-reserved)
@@ -1511,14 +1540,7 @@ shared_sidecar_args() {
     release_die "SIDECAR_ASR supports single-GPU (1xRTX) and 2-card TP2 (2xRTX) primary launches only (selected ${#primary_gpu_uuids[@]} coordinator RTX GPUs)"
   fi
   if ((lfm3_enabled)); then
-    sidecar_api_args+=(
-      --sidecar-lfm3-snapshot "$lfm3_snapshot"
-      --sidecar-lfm3-model-id "$lfm3_model_id"
-      --sidecar-lfm3-device "$lfm3_device"
-      --sidecar-lfm3-pool-tokens "$lfm3_pool"
-      --sidecar-lfm3-max-sequences "$lfm3_max_concurrent"
-    )
-    [[ -z "$lfm3_prefill_chunk" ]] || sidecar_api_args+=(--sidecar-lfm3-prefill-rows "$lfm3_prefill_chunk")
+    sidecar_api_args+=("${lfm3_args[@]}" --sidecar-lfm3-model-id "$lfm3_model_id" --sidecar-lfm3-device "$lfm3_device")
     [[ -z "$lfm3_aliases" ]] || sidecar_api_args+=(--sidecar-lfm3-alias "$lfm3_aliases")
   fi
 
@@ -1692,7 +1714,7 @@ shared_sidecar_args() {
   if ((lfm3_enabled && asr_enabled)) && [[ "$asr_placement" != spark && "$lfm3_device" == "$asr_device" && "$elastic_vmm" != on ]]; then
     local asr_dev_rem_mib="${rem_mib_by_device["$asr_device"]:-$asr_rem_mib}"
     summary_parts+=(
-      "$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process)"
+      "$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, speculator=$lfm3_speculator, ~${lfm3_est_mib} MiB in-process)"
       "$asr_model_id on logical GPU $asr_device (pool=$asr_pool, max_new_tokens=$asr_max_new, ~${asr_est_mib} MiB in-process; ~${asr_dev_rem_mib} MiB cumulative primary KV headroom left on logical GPU $asr_device)"
     )
   else
@@ -1700,7 +1722,7 @@ shared_sidecar_args() {
       if [[ "$elastic_vmm" == on ]]; then
         summary_parts+=("$lfm3_model_id on logical GPU $lfm3_device via ELASTIC_VMM (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, static reserve ~${lfm3_est_mib} MiB, elastic slot ${lfm3_slot_mib} MiB from ${lfm3_lend_mib} MiB lendable primary KV, slab=${elastic_slab_mib} MiB)")
       else
-        summary_parts+=("$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, ~${lfm3_est_mib} MiB in-process, ~${lfm3_rem_mib} MiB primary KV headroom left)")
+        summary_parts+=("$lfm3_model_id on logical GPU $lfm3_device (pool=$lfm3_pool, max_concurrent=$lfm3_max_concurrent, speculator=$lfm3_speculator, ~${lfm3_est_mib} MiB in-process, ~${lfm3_rem_mib} MiB primary KV headroom left)")
       fi
     fi
     if ((asr_enabled)); then
@@ -2191,13 +2213,13 @@ if ((dry_run == 0 && SPARK_COUNT > 0)) && [[ -z "$(get SPARK_MEMORY_CAP)" ]]; th
 
 fi
 release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
-shared_deployment_args
+shared_deployment_args deepseek_v41
 shared_graph_reserve_args
 v41_cap_args=(--gpu-memory-cap "$profile_cap")
 if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
   v41_cap_args=()
 fi
-count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
+count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${count_mounts[@]}" "${lfm3_mount_args[@]}" "$COORDINATOR_DOCKER_INFERENCE" \
   "${count_command[@]}" plan "$v41_snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --vision "$VISION" --audio "$AUDIO" \
   --deployment "${readiness_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" --rtx "$RELEASE_RTX_GPUS" \
   "${plan_memory_args[@]}" ${v41_cap_args[@]+"${v41_cap_args[@]}"} \
@@ -4065,7 +4087,7 @@ case "$speculator" in
         draft_revision=4f9088ea66c21f2b99ed657d1941c306b03e84d2
       fi
       if [[ -z "$draft_revision" && $family == lfm3 && $drafter == LiquidAI/LFM3-1.7B-DFlash2 ]]; then
-        draft_revision=2e5428869729d8afd7824b06d88c531d06593a92
+        draft_revision="$lfm3_draft_revision"
       fi
       if [[ -z "$draft_revision" && $family == glm54 && $drafter == Inferact/GLM-5.4-DFlash2 ]]; then
         draft_revision=428b793910c9be5b32fe2113d88fd7c65943a44d
@@ -5290,7 +5312,7 @@ audio_encoder_hash=""
     sample_generic_spark_memory
   fi
   [[ -z "$(get KV_POOL_SIZE)" ]] || deployment_args+=(--kv-pool-size "$(get KV_POOL_SIZE)")
-  shared_deployment_args
+  shared_deployment_args "$family"
   # Only unresolved settings enter the config channel. Every other serving
   # choice is already represented by the composed argv above.
   plan_config_dir="$(cuteafd_cache_root)/run-config"
@@ -5358,7 +5380,7 @@ audio_encoder_hash=""
     generic_cap_args=()
   fi
   deployment_plan() {
-    docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
+    docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" "${lfm3_mount_args[@]}" \
       "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
       "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"

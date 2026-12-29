@@ -77,7 +77,17 @@ A drafter that is not on the machine stops the launch with its download command.
 | 1 RTX | drafts | drafts |
 | 1 RTX with BMS KV pages (`GQA_KV_CACHE=i4m`, `i8:i4m`) | no drafter, with a note | refused |
 | 2 RTX | no drafter, with a note | refused |
-| In-process sidecar (`SIDECAR_LFM3`) | no drafter | not available |
+
+The in-process sidecar has its own `SIDECAR_LFM3_SPECULATOR` setting. With
+`SIDECAR_LFM3` enabled, `auto` (the default) and `dflash2` load the same pinned
+drafter on the sidecar's single RTX rank, even when the primary spans two cards.
+`off` disables sidecar drafting. With `ELASTIC_VMM=on`, the sidecar's mapped slot
+has no drafter storage, so `auto` serves without it and `dflash2` is refused.
+
+The static sidecar runs at full speed. The launcher's deployment plan includes
+the sidecar's drafter weights, context rings, workspace and graph reserve before
+choosing a GPU. The primary sizes its KV pool after the sidecar warms up.
+At high concurrency, try `SIDECAR_LFM3_SPECULATOR=off` to recover that memory.
 
 The default suits a few requests at a time. Two measured limits (#1531, 2026-12-28, 1× RTX PRO 6000 at
 425 W, `LFM3-1.7B-NVFP4`, `DECODE_ROWS=64`):
@@ -126,8 +136,7 @@ engine and 3.19 in the reference (380 rounds).
   no longer fits below that, the request goes on target-only to the end of the 262,144 context.
 - **Prefix cache.** Marks hold no drafter state. After a prefix hit the drafter starts cold at
   the restored frontier and warms up over the following tokens (the loss is measured above).
-- **Not there.** No token tree, no longer blocks, no drafter on the in-process LFM3 sidecar
-  (`SIDECAR_LFM3`).
+- **Limits.** No token tree or longer blocks.
 - **Drafter rings.** `DRAFT_KV_CACHE` stores them as `fp8` (the default), `bf16` or `i8`; the plan
   charges the format that is set.
 
