@@ -109,12 +109,15 @@ struct SparsePrefill {
     selected: *const i32,
     view: *const RawView,
     begins: *const u64,
+    attention: *mut u16,
+    projection_input: *mut u16,
 }
+const _: [(); 56] = [(); std::mem::size_of::<SparsePrefill>()];
 type GroupedLaunch = unsafe extern "C" fn(*const SparsePrefill, *mut c_void, *const u16,
     *const f32, *const u8, *const u8, *mut c_void, u64, *const f32, *mut u16, i32, *mut c_void) -> i32;
 
-/// Private golden input. Its pointers and the loaded symbol are borrowed for
-/// the immediate projection on the validated attention producer's stream.
+/// Fused single-pass producer. The projection queues attention (writing both
+/// BF16 planes) and grouped WO-A on one stream.
 pub struct V41GroupedPrefill<'a> {
     library: &'a NativeLibrary,
     launch: GroupedLaunch,
@@ -126,31 +129,33 @@ pub struct V41GroupedPrefill<'a> {
 impl V41GroupedPrefill<'_> {
     /// # Safety
     /// The validated attention inputs and all projection buffers remain live
-    /// for this stream and graph. Scratch and output are exclusive and disjoint
-    /// from every cache, selection, query, frequency and metadata allocation.
-    pub unsafe fn project(&self, plan: &crate::V41Fp8Plan<'_>, frequencies: CuteafdDeviceBuffer,
+    /// for this stream and graph. Both BF16 planes, scratch and output are
+    /// exclusive and disjoint from one another and all inputs.
+    pub unsafe fn project(&self, plan: &crate::V41Fp8Plan<'_>,
+        projection_input: CuteafdDeviceBuffer, frequencies: CuteafdDeviceBuffer,
         weight: CuteafdDeviceBuffer, scales: CuteafdDeviceBuffer, scratch: CuteafdDeviceBuffer,
         alpha: CuteafdDeviceBuffer, output: CuteafdDeviceBuffer, rows: u32, stream: *mut c_void) -> Result<()> {
         let (kernel, offset) = plan.select(rows)?;
         let info = kernel.info();
         ensure!(std::ptr::eq(self.library, kernel._library) && self.rows == rows as usize
-            && (info.input_dim, info.output_dim) == (32768, 8192), "grouped golden plan mismatch");
+            && (info.input_dim, info.output_dim) == (32768, 8192), "grouped prefill plan mismatch");
         let scratch = plan.scratch_slice(scratch, kernel, *offset)?;
         let scale_bytes = usize::try_from(info.packed_weight_scale_bytes)?;
         // WO-A stores eight independent FP8 projections from 4096 to 1024 channels.
         let groups = super::v41_fp8::groups(info.input_dim, info.output_dim);
         let weight_bytes = usize::try_from(u64::from(info.input_dim) * u64::from(info.output_dim) / groups)?;
-        for (b, n) in [(frequencies,self.rows*256), (weight,weight_bytes), (scales,scale_bytes),
+        for (b, n) in [(projection_input,self.rows*65536), (frequencies,self.rows*256),
+            (weight,weight_bytes), (scales,scale_bytes),
             (alpha,4), (output,self.rows*16384), (scratch,usize::try_from(info.scratch_bytes)?)] {
             ensure!(b.device_id == self.query.device_id && !b.ptr.is_null() && b.bytes >= n,
-                "invalid grouped golden projection buffer");
+                "invalid grouped prefill projection buffer");
         }
-        let inputs = SparsePrefill { view: &self.view, ..self.inputs };
+        let inputs = SparsePrefill { view: &self.view, projection_input: projection_input.ptr.cast(), ..self.inputs };
         // SAFETY: the native call consumes the host descriptor by value before returning.
         let status = unsafe { (self.launch)(&inputs, kernel.handle.as_ptr(), self.query.ptr.cast(),
             frequencies.ptr.cast(), weight.ptr.cast(), scales.ptr.cast(), scratch.ptr, scratch.bytes as u64,
             alpha.ptr.cast(), output.ptr.cast(), rows as i32, stream) };
-        crate::cuda_status_to_result("grouped golden projection", status)
+        crate::cuda_status_to_result("grouped prefill projection", status)
     }
 }
 
@@ -180,8 +185,9 @@ impl NativeLibrary {
         Ok(V41SparseAttention {
             _library: self,
             heads: 64,
-            // SAFETY: optional private entry point belongs to this library.
-            grouped: unsafe { self.lib.get(b"cuteafd_v41_grouped_golden").ok().map(|symbol| *symbol) },
+            // SAFETY: the single-pass symbol requires both BF16 destinations.
+            // Libraries built without V4.1 FP8 AOT omit it and fall back cleanly.
+            grouped: unsafe { self.lib.get(b"cuteafd_v41_grouped_prefill").ok().map(|symbol| *symbol) },
             launch: Some(unsafe { *self.lib.get(b"cuteafd_v41_sparse_attention")? }),
             split_launch: Some(unsafe { *self.lib.get(b"cuteafd_v41_sparse_attention_split")? }),
             batch_validate: unsafe { self.lib.get(b"cuteafd_v41_sparse_attention_batch_validate").ok().map(|symbol| *symbol) },
@@ -222,9 +228,9 @@ fn planned_backend(plan: cuteafd_core::coordinator_programs::AttentionReductionP
 }
 
 impl V41SparseAttention<'_> {
-    pub fn supports_grouped_golden(&self) -> bool { self.grouped.is_some() }
+    pub fn supports_grouped_prefill(&self) -> bool { self.grouped.is_some() }
 
-    pub fn grouped_golden(&self, query: CuteafdDeviceBuffer, sink: CuteafdDeviceBuffer,
+    pub fn grouped_prefill(&self, query: CuteafdDeviceBuffer, sink: CuteafdDeviceBuffer,
         metadata: CuteafdDeviceBuffer, selected: CuteafdDeviceBuffer, window: &V41SparseWindow,
         source: &V41SparseSource, output: CuteafdDeviceBuffer, rows: usize) -> Result<V41GroupedPrefill<'_>> {
         ensure!(self.heads == 64 && rows > cuteafd_core::V41_VOCAB_ROWS, "invalid grouped prefill");
@@ -232,10 +238,11 @@ impl V41SparseAttention<'_> {
         if let Some(b) = window.replay_begins {
             ensure!(!b.ptr.is_null() && b.device_id == query.device_id && b.bytes >= rows*8, "invalid replay bounds");
         }
-        Ok(V41GroupedPrefill { library: self._library, launch: self.grouped.context("grouped pilot absent")?,
+        Ok(V41GroupedPrefill { library: self._library, launch: self.grouped.context("grouped prefill kernel absent")?,
             query, rows, view, inputs: SparsePrefill { sink: sink.ptr.cast(), metadata: metadata.ptr.cast(),
                 selected: selected.ptr.cast(), view: std::ptr::null(),
-                begins: window.replay_begins.map_or(std::ptr::null(), |b| b.ptr.cast()) } })
+                begins: window.replay_begins.map_or(std::ptr::null(), |b| b.ptr.cast()),
+                attention: output.ptr.cast(), projection_input: std::ptr::null_mut() } })
     }
 
     pub fn heads(&self) -> usize { self.heads }

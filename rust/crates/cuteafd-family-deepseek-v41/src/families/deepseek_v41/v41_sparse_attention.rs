@@ -57,9 +57,11 @@ pub trait AttentionGraphTail {
     fn rollback(&mut self, checkpoint: Option<super::v41_block::FfnGraphState>);
     unsafe fn prepare(&mut self, stream: *mut c_void) -> Result<()>;
     unsafe fn enqueue(&mut self, attention: &QueuedSparseAttention, stream: *mut c_void) -> Result<()>;
-    fn supports_grouped_golden(&self) -> bool { false }
-    /// Same storage and stream contract as enqueue. False leaves the ordinary tail pending.
-    unsafe fn try_grouped_golden(&mut self, _attention: &QueuedSparseAttention,
+    fn supports_grouped_prefill(&self) -> bool { false }
+    /// Queue both attention (including its BF16 destination) and the projection.
+    /// False leaves the entire ordinary chain pending. Never read attention.values
+    /// before the fused producer has written it on this stream.
+    unsafe fn try_grouped_prefill(&mut self, _attention: &QueuedSparseAttention,
         _prefill: &cuteafd_ffi::V41GroupedPrefill<'_>, _stream: *mut c_void) -> Result<bool> { Ok(false) }
     unsafe fn restore_warmup(&mut self) -> Result<()>;
     unsafe fn replay_state(&mut self) -> Result<()>;
@@ -166,9 +168,8 @@ fn validate_plan_installation(installed: bool, graph_count: usize, pending: bool
 }
 
 // Bits 0..7 cover split, one-, two- and four-group launches for each cache
-// format. Descriptor batches use 8..9. Only wide 64-head FP4 launches can
-// select the register-Q pilot. Its build switch is native-only, so reserve
-// bit 10 even when the library uses four groups on both sides of the boundary.
+// format. Descriptor batches use 8..9. Wide 64-head FP4 prefill launches
+// select the register-Q kernel (bit 10).
 fn sparse_warmup_bit<const HEADS: usize>(rows: usize, source: bool, batched: bool) -> u16 {
     if batched {
         return 1 << (8 + usize::from(source));
@@ -187,7 +188,7 @@ fn sparse_warmup_bit<const HEADS: usize>(rows: usize, source: bool, batched: boo
 
 // Only the selected FP4-source layers of the encoder have a qualifying
 // producer. Keep replay, decode, packed units and compact TP2 on their own paths.
-fn grouped_golden_shape(step: Step, heads: usize, layer: usize, rows: usize,
+fn grouped_prefill_shape(step: Step, heads: usize, layer: usize, rows: usize,
     requests: usize, batch: bool, selected: bool) -> bool {
     step == Step::Prefill && heads == 64 && (2..20).contains(&layer)
         && rows > cuteafd_core::V41_VOCAB_ROWS
@@ -196,17 +197,17 @@ fn grouped_golden_shape(step: Step, heads: usize, layer: usize, rows: usize,
 }
 
 #[test]
-fn grouped_golden_excludes_decode_and_packed_prefill() {
+fn grouped_prefill_excludes_decode_and_packed_prefill() {
     let cap = cuteafd_core::V41_VOCAB_ROWS;
     for rows in [1, cuteafd_core::V41_VERIFY_ROWS, cap, cap + 1, 2752, 2688, 4096, 4097] {
         for layer in [0, 1, 2, 19, 20, 39] {
             let eligible = (2..20).contains(&layer) && rows > cap && rows <= 4096;
-            assert_eq!(grouped_golden_shape(Step::Prefill, 64, layer, rows, 1, false, true), eligible);
-            assert!(!grouped_golden_shape(Step::Decode, 64, layer, rows, 1, false, true));
-            assert!(!grouped_golden_shape(Step::Prefill, 32, layer, rows, 1, false, true));
-            assert!(!grouped_golden_shape(Step::Prefill, 64, layer, rows, 2, false, true));
-            assert!(!grouped_golden_shape(Step::Prefill, 64, layer, rows, 1, true, true));
-            assert!(!grouped_golden_shape(Step::Prefill, 64, layer, rows, 1, false, false));
+            assert_eq!(grouped_prefill_shape(Step::Prefill, 64, layer, rows, 1, false, true), eligible);
+            assert!(!grouped_prefill_shape(Step::Decode, 64, layer, rows, 1, false, true));
+            assert!(!grouped_prefill_shape(Step::Prefill, 32, layer, rows, 1, false, true));
+            assert!(!grouped_prefill_shape(Step::Prefill, 64, layer, rows, 2, false, true));
+            assert!(!grouped_prefill_shape(Step::Prefill, 64, layer, rows, 1, true, true));
+            assert!(!grouped_prefill_shape(Step::Prefill, 64, layer, rows, 1, false, false));
         }
     }
 }
@@ -382,34 +383,34 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
     ) -> Result<()> {
         f(self.storage.query.buffer.device_id, "sparse_attention", false, &mut self.graphs)
     }
-    fn grouped_golden_eligible(&self, queued: &QueuedSparseAttention, launches: &[RequestLaunch],
+    fn grouped_prefill_eligible(&self, queued: &QueuedSparseAttention, launches: &[RequestLaunch],
         selected: Option<CuteafdDeviceBuffer>, batch: Option<&V41SparseBatch>,
         tail: &Option<&mut dyn AttentionGraphTail>) -> bool {
-        self.storage.kernel.supports_grouped_golden()
-            && grouped_golden_shape(self.step, HEADS, queued.layer, queued.rows, launches.len(),
+        self.storage.kernel.supports_grouped_prefill()
+            && grouped_prefill_shape(self.step, HEADS, queued.layer, queued.rows, launches.len(),
                 batch.is_some(), selected.is_some())
-            && tail.as_ref().is_some_and(|t| t.supports_grouped_golden())
+            && tail.as_ref().is_some_and(|t| t.supports_grouped_prefill())
     }
 
     unsafe fn enqueue_chain(&self, sink: CuteafdDeviceBuffer, launches: &[RequestLaunch],
         selected: Option<CuteafdDeviceBuffer>, batch: Option<&V41SparseBatch>,
         queued: &QueuedSparseAttention, tail: &mut Option<&mut dyn AttentionGraphTail>) -> Result<()> {
-        // Keep the BF16 producer contract intact during qualification, including
-        // on graph replay. An eligible WO-A reads the second, fused launch.
-        unsafe { self.enqueue(sink, launches, selected, batch)?; }
-        let grouped = self.grouped_golden_eligible(queued, launches, selected, batch, tail);
-        let Some(tail) = tail.as_deref_mut() else { return Ok(()); };
         let stream = self.storage.stream.raw;
-        if grouped {
+        if self.grouped_prefill_eligible(queued, launches, selected, batch, tail) {
+            let tail = tail.as_deref_mut().context("grouped projection absent")?;
             let l = &launches[0];
-            ensure!(l.width == 0 && l.rows == queued.rows, "grouped golden launch geometry differs");
-            let prefill = self.storage.kernel.grouped_golden(self.storage.query.buffer, sink,
+            ensure!(l.width == 0 && l.rows == queued.rows, "grouped prefill launch geometry differs");
+            let prefill = self.storage.kernel.grouped_prefill(self.storage.query.buffer, sink,
                 self.storage.metadata.buffer, selected.context("grouped selection absent")?, &l.window,
                 l.source.as_ref().context("grouped source absent")?, queued.values, queued.rows)?;
             // SAFETY: metadata, query, selection and cache owners are still held on this same stream.
-            if unsafe { tail.try_grouped_golden(queued, &prefill, stream)? } { return Ok(()); }
+            if unsafe { tail.try_grouped_prefill(queued, &prefill, stream)? } { return Ok(()); }
         }
-        unsafe { tail.enqueue(queued, stream) }
+        // No eligible or accepting fused consumer. Preserve the ordinary
+        // producer and optional tail, including standalone BF16 callers.
+        unsafe { self.enqueue(sink, launches, selected, batch)?; }
+        if let Some(tail) = tail.as_deref_mut() { unsafe { tail.enqueue(queued, stream)?; } }
+        Ok(())
     }
 
     unsafe fn enqueue(
@@ -876,7 +877,8 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
             fingerprint.push(usize::MAX - 1); fingerprint.extend(identity);
             unsafe { tail.as_deref_mut().unwrap().prepare(self.storage.stream.raw)?; }
         }
-        if self.grouped_golden_eligible(&queued, &launches, selected, batch.as_ref(), &tail) {
+        let grouped = self.grouped_prefill_eligible(&queued, &launches, selected, batch.as_ref(), &tail);
+        if grouped {
             fingerprint.push(usize::MAX - 2);
         }
         let key = (layer, fingerprint.clone());
@@ -920,7 +922,11 @@ impl<'a,const HEADS:usize> LocalSparseAttentionWave<'a,HEADS> {
                 retained=self.graph_count(layer), key=?fingerprint,
                 "graph cache miss");
             tracing::debug!(target: "cuteafd::timing", layer, rows, batched = batch.is_some(), "sparse graph capture");
-            let needed = if batch.is_some() {
+            // Tails always warm eagerly. The fused launch gives no warmup
+            // credit to the ordinary register-Q producer (bit 10).
+            let needed = if grouped {
+                0
+            } else if batch.is_some() {
                 sparse_warmup_bit::<HEADS>(rows, selected.is_some(), true)
             } else {
                 launches.iter().fold(0u16, |mask, launch| {

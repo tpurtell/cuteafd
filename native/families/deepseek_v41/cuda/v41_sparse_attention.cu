@@ -1,5 +1,8 @@
 #include "cuteafd_v41_sparse_attention.h"
 #include "v41_capacity.h"
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
+#include "cuteafd_v41_grouped_prefill_internal.h"
+#endif
 #ifdef CUTEAFD_HAVE_V41_ATTENTION_AOT
 #include "cuteafd_v41_attention_aot_internal.h"
 #endif
@@ -90,7 +93,7 @@ __device__ __forceinline__ uint64_t locate(const cuteafd_v41_sparse_kv_t& v,cons
   return physical<v.source_capacity?((2ull<<62)|physical):UINT64_MAX;
 }
 struct GroupedOutput;
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
 // One warp produces one 4096-column WO-A group. Keep both BF16
 // boundaries of the AOT path (normalized attention and inverse RoPE).
 struct GroupedOutput {
@@ -98,6 +101,8 @@ struct GroupedOutput {
   uint32_t* values;
   uint8_t* scales;
   uint8_t* mma;
+  uint64_t* attention;
+  uint64_t* projection_input;
 
   __device__ void store(const __nv_bfloat16* scratch) const {
     const int lane=threadIdx.x%32, group=threadIdx.x/32;
@@ -106,9 +111,15 @@ struct GroupedOutput {
     for(int word=lane;word<1024;word+=32) {
       const int head=group*8+word/128, col=(word%128)*4;
       const auto* src=scratch?scratch+head*kKvStride+col:nullptr;
+      // One aligned quad feeds both row-major BF16 consumers and the
+      // group-major quantizer. Invalid metadata zeroes both destinations.
+      const uint64_t quad=src?*reinterpret_cast<const uint64_t*>(src):0;
+      const int offset=(row*8+group)*1024+word;
+      attention[offset]=quad;
+      projection_input[offset]=quad;
       float v[4];
 #pragma unroll
-      for(int i=0;i<4;++i)v[i]=src?__bfloat162float(src[i]):0.f;
+      for(int i=0;i<4;++i)v[i]=__bfloat162float(__ushort_as_bfloat16(uint16_t(quad>>(16*i))));
       if(col>=448) {
         const float* f=frequencies+row*64+col-448;
 #pragma unroll
@@ -330,7 +341,7 @@ __device__ __forceinline__ void unpack_fp4(const uint64_t* refs,const uint8_t* p
 }
 
 // Grid-constant descriptor avoids a per-thread copy for dynamic source indexing.
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
 template<bool Split,int Groups=1,bool SourceFP4=false,bool Batched=false,int Heads=64,bool RegQ=false,
     class Output=__nv_bfloat16*>
 #else
@@ -338,7 +349,7 @@ template<bool Split,int Groups=1,bool SourceFP4=false,bool Batched=false,int Hea
 #endif
 __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* query,const float* sink,
     const uint64_t* metadata,const int32_t* selected,
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
     Output output,
 #else
     __nv_bfloat16* output,
@@ -353,7 +364,7 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     const uint64_t position=metadata[uint64_t(blockIdx.x)*10+3];
     width=position<127?int(position+1):128;
   }
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
   constexpr bool Quant=std::is_same_v<Output,GroupedOutput>;
   static_assert(!Quant || RegQ);
 #endif
@@ -381,7 +392,7 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     m[8]<=v.source_proposal_capacity && (!m[7] || (m[8]<v.source_proposal_capacity &&
       m[7]-1<=(v.source_proposal_capacity-1-m[8])/m[9]));
   if(!valid) {
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
     if constexpr(Quant)output.store(nullptr);
     else
 #endif
@@ -596,7 +607,7 @@ __global__ __launch_bounds__(128*Groups,1) void attend(const __nv_bfloat16* quer
     __syncthreads();
   }
   if constexpr(RegQ) {
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
     if constexpr(Quant)prefill.finish(sink,output,kv);
     else
 #endif
@@ -687,10 +698,13 @@ extern "C" int32_t cuteafd_v41_sparse_attention_initialize(void) {
   const auto aot_status=cuteafd_v41_attention_aot_initialize();
   if(aot_status!=cudaSuccess)return aot_status;
 #endif
-#ifdef CUTEAFD_V41_PREFILL_REG_Q
-  const auto pilot=cudaFuncSetAttribute(attend<false,2,true,false,64,true>,
+  const auto prefill=cudaFuncSetAttribute(attend<false,2,true,false,64,true>,
       cudaFuncAttributeMaxDynamicSharedMemorySize,kPrefillBytes);
-  if(pilot!=cudaSuccess)return pilot;
+  if(prefill!=cudaSuccess)return prefill;
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
+  const auto grouped=cudaFuncSetAttribute(attend<false,2,true,false,64,true,GroupedOutput>,
+      cudaFuncAttributeMaxDynamicSharedMemorySize,kPrefillBytes);
+  if(grouped!=cudaSuccess)return grouped;
 #endif
   const auto status=initialize_format<false>();
   return status==cudaSuccess?initialize_format<true>():status;
@@ -699,7 +713,6 @@ template<bool FP4,int Heads=64> static int32_t dispatch_attention(const uint16_t
     const uint64_t* metadata,const int32_t* selected,uint16_t* output,int32_t rows,
     int32_t window_width,const cuteafd_v41_sparse_kv_t& v,void* stream,float* partial,
     int parts,const uint64_t* window_begins) {
-#ifdef CUTEAFD_V41_PREFILL_REG_Q
   if constexpr(FP4 && Heads==64) {
     // The runtime decode/verify cap can never exceed V41_VOCAB_ROWS.
     if(!partial && rows>CUTEAFD_V41_VOCAB_ROWS) {
@@ -709,7 +722,6 @@ template<bool FP4,int Heads=64> static int32_t dispatch_attention(const uint16_t
       return cudaGetLastError();
     }
   }
-#endif
   if(partial) {
     attend<true,1,FP4,false,Heads><<<dim3(rows,Heads/16,parts),128,kSharedBytes,reinterpret_cast<cudaStream_t>(stream)>>>(
       reinterpret_cast<const __nv_bfloat16*>(query),sink,metadata,selected,
@@ -976,20 +988,26 @@ extern "C" int32_t cuteafd_v41_sparse_attention_heads32_batch_aot(
 }
 #endif
 
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
-// Qualification only. The caller supplies disjoint AOT planes and the same
-// validated inputs as the immediately preceding BF16 launch.
-int32_t test_v41_grouped_output(const uint16_t* query,const float* sink,
-    const uint64_t* metadata,const int32_t* selected,const cuteafd_v41_sparse_kv_t& v,
-    const uint64_t* begins,int rows,const float* frequencies,uint8_t* values,
-    uint8_t* scales,uint8_t* mma,cudaStream_t stream) {
-  if(rows<=CUTEAFD_V41_VOCAB_ROWS || rows>4096 || v.compressed!=2)return cudaErrorInvalidValue;
-  const auto status=cudaFuncSetAttribute(attend<false,2,true,false,64,true,GroupedOutput>,
-      cudaFuncAttributeMaxDynamicSharedMemorySize,kPrefillBytes);
-  if(status!=cudaSuccess)return status;
-  const GroupedOutput output{frequencies,reinterpret_cast<uint32_t*>(values),scales,mma};
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
+int32_t v41_grouped_output(const SparsePrefill& sparse,const uint16_t* query,int rows,
+    const float* frequencies,uint8_t* values,uint8_t* scales,uint8_t* mma,cudaStream_t stream) {
+  if(rows<=CUTEAFD_V41_VOCAB_ROWS || rows>4096 || !sparse.view || sparse.view->compressed!=2)
+    return cudaErrorInvalidValue;
+  // This is the only attention launch. Apply the ordinary sparse ABI checks
+  // to each writable plane before either can clobber a live KV or query.
+  uint16_t* planes[]={sparse.attention,sparse.projection_input};
+  for(auto* plane:planes) {
+    const auto status=validate_attention(query,sparse.sink,sparse.metadata,sparse.selected,plane,
+        rows,0,sparse.view,stream,nullptr,0,1,sparse.begins);
+    if(status!=cudaSuccess)return status;
+  }
+  const uint64_t bytes=uint64_t(rows)*64*512*2;
+  if(!disjoint(sparse.attention,bytes,sparse.projection_input,bytes))return cudaErrorInvalidValue;
+  const GroupedOutput output{frequencies,reinterpret_cast<uint32_t*>(values),scales,mma,
+      reinterpret_cast<uint64_t*>(sparse.attention),reinterpret_cast<uint64_t*>(sparse.projection_input)};
   attend<false,2,true,false,64,true,GroupedOutput><<<rows,256,kPrefillBytes,stream>>>(
-      reinterpret_cast<const __nv_bfloat16*>(query),sink,metadata,selected,output,0,v,nullptr,begins);
+      reinterpret_cast<const __nv_bfloat16*>(query),sparse.sink,sparse.metadata,sparse.selected,
+      output,0,*sparse.view,nullptr,sparse.begins);
   return cudaGetLastError();
 }
 #endif

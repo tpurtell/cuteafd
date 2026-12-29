@@ -39,20 +39,18 @@ static uint16_t BFloat16(float value) {
   return uint16_t((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
 
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
 #include "cuteafd_v41_attention_ops.h"
+#include "cuteafd_v41_grouped_prefill_internal.h"
 // Turn generated module-load failures into selftest failures.
 #define CUTE_DSL_CUDA_ERROR_CHECK(err) Check(err)
 #include "v41_o_a_fp8_m1024_quant_rope.h"
 #undef CUTE_DSL_CUDA_ERROR_CHECK
 
-int32_t test_v41_grouped_output(const uint16_t*,const float*,const uint64_t*,const int32_t*,
-    const cuteafd_v41_sparse_kv_t&,const uint64_t*,int,const float*,uint8_t*,uint8_t*,uint8_t*,cudaStream_t);
-
 // Reuse the serial BF16 reference, real backbone frequencies and exported
 // grouped quantizer. A non-tile-aligned row count exercises MMA group strides.
 static void CheckGroupedOutput(const uint16_t* q,const float* sink,const uint64_t* meta,
-    const int32_t* selected,const cuteafd_v41_sparse_kv_t& view,const uint64_t* bounds,
+    const int32_t* selected,const cuteafd_v41_sparse_kv_t& view,
     uint16_t* serial,const std::vector<uint64_t>& metadata,cudaStream_t stream) {
   const int rows=metadata.size()/10;
   std::vector<uint64_t> positions;
@@ -62,25 +60,68 @@ static void CheckGroupedOutput(const uint16_t* q,const float* sink,const uint64_
   auto* f=reinterpret_cast<float*>(freq.data);
   const int bytes=rows*32768, scales=rows*1024, mma=((rows+127)/128)*128*1024;
   Buffer reference(bytes+scales+mma),candidate(reference.bytes);
-  reference.Fill(0x5a);
-  candidate.Fill(0x5a);
+  Buffer attention(bytes*2),input(bytes*2);
+  SparsePrefill sparse{sink,meta,selected,&view,nullptr,reinterpret_cast<uint16_t*>(attention.data),
+      reinterpret_cast<uint16_t*>(input.data)};
+  auto launch=[&](const SparsePrefill& args) {
+    return cudaError_t(v41_grouped_output(args,q,rows,f,candidate.data,candidate.data+bytes,
+        candidate.data+bytes+scales,stream));
+  };
+  auto alias=sparse;
+  alias.projection_input=alias.attention;
+  if(launch(alias)!=cudaErrorInvalidValue)throw std::runtime_error("overlapping BF16 planes accepted");
+  alias.projection_input=const_cast<uint16_t*>(q);
+  if(launch(alias)!=cudaErrorInvalidValue)throw std::runtime_error("BF16 query overwrite accepted");
   cuteafd_v41_o_a_fp8_m1024_quant_rope_Kernel_Module_t module{};
   cuteafd_v41_o_a_fp8_m1024_quant_rope_Kernel_Module_Load(&module);
   Check(cudaError_t(cuteafd_v41_backbone_frequencies(
       reinterpret_cast<uint64_t*>(pos.data),f,rows,2,stream)));
-  Check(cudaError_t(cute_dsl_cuteafd_v41_o_a_fp8_m1024_quant_rope_wrapper(
-      &module,serial,serial,f,reference.data,reference.data+bytes,reference.data+bytes+scales,
-      rows,rows*64,rows*32,stream)));
-  Check(cudaError_t(test_v41_grouped_output(q,sink,meta,selected,view,bounds,rows,f,
-      candidate.data,candidate.data+bytes,candidate.data+bytes+scales,stream)));
-  Check(cudaStreamSynchronize(stream));
+  auto compare=[](const char* label,const void* expected,const Buffer& actual) {
+    std::vector<uint8_t> a(actual.bytes),b(actual.bytes);
+    Check(cudaMemcpy(a.data(),expected,a.size(),cudaMemcpyDeviceToHost));
+    Check(cudaMemcpy(b.data(),actual.data,b.size(),cudaMemcpyDeviceToHost));
+    const auto diff=std::mismatch(a.begin(),a.end(),b.begin());
+    if(diff.first!=a.end())throw std::runtime_error(std::string(label)+" differs at byte "+
+        std::to_string(diff.first-a.begin()));
+  };
+  auto run=[&](uint16_t* expected,cudaGraphExec_t graph) {
+    reference.Fill(0x5a);
+    candidate.Fill(0x5a);
+    attention.Fill(0xcd);
+    input.Fill(0xab);
+    Check(cudaError_t(cute_dsl_cuteafd_v41_o_a_fp8_m1024_quant_rope_wrapper(
+        &module,expected,expected,f,reference.data,reference.data+bytes,reference.data+bytes+scales,
+        rows,rows*64,rows*32,stream)));
+    Check(graph?cudaGraphLaunch(graph,stream):launch(sparse));
+    Check(cudaStreamSynchronize(stream));
+    compare("BF16 attention",expected,attention);
+    compare("BF16 projection input",expected,input);
+    compare("fused WO-A vs AOT",reference.data,candidate);
+  };
+  run(serial,nullptr);
+
+  // Replay with one invalid bound. Both BF16 planes must be zero for that
+  // row, while the grouped scales and signed zeros must still match the AOT.
+  Buffer bounds(rows*8),bounded(bytes*2);
+  bounds.Fill(0);
+  sparse.begins=reinterpret_cast<const uint64_t*>(bounds.data);
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  Check(cudaStreamBeginCapture(stream,cudaStreamCaptureModeThreadLocal));
+  Check(launch(sparse));
+  Check(cudaStreamEndCapture(stream,&graph));
+  Check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
+  std::vector<uint64_t> starts(rows);
+  starts[rows/2]=metadata[(rows/2)*10]+1;
+  bounds.Copy(starts);
+  auto* expected=reinterpret_cast<uint16_t*>(bounded.data);
+  Check(cudaError_t(cuteafd_v41_sparse_attention_bounded(q,sink,meta,selected,expected,
+      rows,0,&view,stream,sparse.begins,nullptr,0,1)));
+  run(expected,exec);
+  Check(cudaGraphExecDestroy(exec));
+  Check(cudaGraphDestroy(graph));
   cuteafd_v41_o_a_fp8_m1024_quant_rope_Kernel_Module_Unload(&module);
-  std::vector<uint8_t> a(reference.bytes),b(candidate.bytes);
-  Check(cudaMemcpy(a.data(),reference.data,a.size(),cudaMemcpyDeviceToHost));
-  Check(cudaMemcpy(b.data(),candidate.data,b.size(),cudaMemcpyDeviceToHost));
-  const auto diff=std::mismatch(a.begin(),a.end(),b.begin());
-  if(diff.first!=a.end())throw std::runtime_error("fused WO-A differs from AOT at byte "+
-      std::to_string(diff.first-a.begin()));
+  std::cout << "PASS single-pass grouped BF16 and MXFP8 outputs, eager and bounded replay" << std::endl;
 }
 #endif
 
@@ -156,8 +197,8 @@ static void WidthInvariantChecks(cudaStream_t stream, int heads) {
       if(!std::equal(expected.begin(),expected.begin()+size_t(width)*heads*dim,actual.begin()))
         throw std::runtime_error("nonuniform attention differs from serial rows at width "+std::to_string(width));
     }
-#ifdef CUTEAFD_TEST_V41_GROUPED_OUTPUT
-    if(heads==64 && format==2)CheckGroupedOutput(qp,sp,mp,ip,v,bp,rp,metadata,stream);
+#ifdef CUTEAFD_HAVE_V41_GROUPED_PREFILL
+    if(heads==64 && format==2)CheckGroupedOutput(qp,sp,mp,ip,v,rp,metadata,stream);
 #endif
     const int parts=format?10:2;
     Buffer scratch(size_t(64)*parts*heads*514*4),descriptors(64*sizeof(v));
