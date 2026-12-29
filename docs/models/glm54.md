@@ -2,7 +2,8 @@
 
 `zai-org/GLM-5.4` (`model_type` `glm_loop`, family `glm54`, `cuteafd serve-glm54`), from FITQ 2.0 packages only.
 
-**Status, 2026-12-27** The [example configs](#start-it) use 4-bit experts on one or two RTX PRO 6000 cards with four Sparks.
+**Status, 2026-12-29** The [2bpw and 3.25bpw examples](#start-it) await qualification.
+The K4 examples use 4-bit experts on one or two RTX PRO 6000 cards with four Sparks.
 The quality test passed on one card and has yet to run on two. On two cards, one of nine image requests
 received no answer (#1421). All 3-bit measurements below are historical results for a retired package.
 
@@ -104,12 +105,19 @@ Measured on 2026-12-26 and 27, once per layout, with a **build of GLM-5.4 alone*
 
 ## Start it
 
-The example configs use default settings and pin the
+The K4 examples use default settings and pin the
 [4-bit package](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-K4) to revision
 `56c2f29778262b091d4d3301fa5a3486037de7a3`.
 
+The [2bpw package](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw) is pinned to `7ca84673ccba6d65e125d8b5fe0998dc9a3d120e`.
+
+The [3.25bpw package](https://huggingface.co/wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw) is pinned to `7b071cf34c70d23d9783f1adf40b6d1cd6ce5970`.
+
 | Package | Layout | Config |
 | --- | --- | --- |
+| GLM-5.4-FITQ2-2bpw | 1 RTX + 2 Sparks | [min](../../examples/configs/glm54-fitq2-2bpw-min.config) |
+| GLM-5.4-FITQ2-3.25bpw | 1 RTX + 4 Sparks | [1rtx-4spark](../../examples/configs/glm54-fitq2-3.25bpw-1rtx-4spark.config) |
+| GLM-5.4-FITQ2-3.25bpw | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-3.25bpw-max.config) |
 | `GLM-5.4-FITQ2-K4`, experts at 4 bits | 2 RTX + 4 Sparks | [max](../../examples/configs/glm54-fitq2-k4-max.config) |
 | `GLM-5.4-FITQ2-K4`, experts at 4 bits | 1 RTX + 4 Sparks | [1 RTX + 4 Sparks](../../examples/configs/glm54-fitq2-k4-1rtx-4spark.config) |
 
