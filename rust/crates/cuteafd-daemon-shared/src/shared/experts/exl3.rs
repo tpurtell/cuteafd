@@ -747,12 +747,20 @@ impl<'a> Exl3Weights<'a> {
         let descriptor = read("descriptor_map")?.chunks_exact(4)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
         let descriptor_bits = if self.layout.experts <= 512 { 9 } else { 10 };
-        let bound = fitq_ws_a8::effective_w2_bound_slots(&fitq_ws_a8::ScaleTables {
+        let tables = fitq_ws_a8::ScaleTables {
             hidden,
             bits: std::array::from_fn(|t| bits.get(t).copied().unwrap_or(fitq_ws_a8::ABSENT_CODE)),
             q_factors: std::array::from_fn(|t| tiers.get(t).and_then(|(_, factor)| *factor)),
             w2_srow: std::array::from_fn(|t| tiers.get(t).map_or(&[][..], |(rows, _)| rows.as_slice())),
-            down_svh: &svh, descriptor: &descriptor, total_experts: self.layout.experts, descriptor_bits })?;
+            down_svh: &svh, descriptor: &descriptor, total_experts: self.layout.experts, descriptor_bits };
+        let bound = if self.layout.buffers.iter().any(|buffer| buffer.name == "ragged_map") {
+            let ragged_map = read("ragged_map")?.chunks_exact(4)
+                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
+            let blocks = fitq_ws_a8::expert_blocks_from_ragged_map(&ragged_map, self.layout.experts)?;
+            fitq_ws_a8::effective_w2_bound_slots_ragged(&tables, &blocks)?
+        } else {
+            fitq_ws_a8::effective_w2_bound_slots(&tables)?
+        };
         Ok(*self.fitq_ws_a8_bound.get_or_init(|| bound))
     }
 

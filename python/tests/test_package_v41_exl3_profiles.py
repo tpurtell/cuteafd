@@ -159,9 +159,10 @@ class PackageProfileTests(unittest.TestCase):
                       codebook='mcg', loopback=False,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
                       ml4_compact_pin=True, qualify_mul1_a8=False,
-                      fitq_a8_decode=False, mul1_a8_decode=False):
+                      fitq_a8_decode=False, mul1_a8_decode=False, fitq_ragged=False):
         args = argparse.Namespace(
             qualify_mul1_a8=qualify_mul1_a8, fitq_a8_decode=fitq_a8_decode, mul1_a8_decode=mul1_a8_decode,
+            fitq_ragged=fitq_ragged,
             hy4f_live_core=hy4f_live_core, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
@@ -317,7 +318,8 @@ class PackageProfileTests(unittest.TestCase):
             return meta
 
         def export_slots(raw, width, experts, capacity, slot_class, path, *, topk, output_dtype, hidden, swiglu_limit,
-                         tile=None, activation='silu', slot_kernel=None, ws_dynamic_tiles=False, shared_fc1_rotation=False):
+                         tile=None, activation='silu', slot_kernel=None, ws_dynamic_tiles=False,
+                         shared_fc1_rotation=False, ragged=False):
             prefill = path.endswith('_prefill')
             raw.mkdir(parents=True)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
@@ -328,7 +330,7 @@ class PackageProfileTests(unittest.TestCase):
                 menu, mask = caps.routed_fitq2_slot_menus()[path, slot_kernel][slot_class]
             reduce = path == 'a8_prefill'
             objects = [dict(label=label, pointer_slots=pointers, scalar_slots=scalars) for label, (pointers, scalars) in zip(
-                ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce))]
+                ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce, ragged=ragged))]
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
                         bits=menu if slot_class in package.EXL3_SLOT_MENUS else list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
                         sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
@@ -337,6 +339,8 @@ class PackageProfileTests(unittest.TestCase):
                         fitq2_routed_layout='option_c_input_major',
                         fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
                                          tile_order='input_major', path=path))
+            if ragged:
+                meta['ragged'] = True
             if slot_kernel:
                 meta['fitq2_slots']['kernel'] = slot_kernel
             if slot_class in package.EXL3_SLOT_MENUS:
@@ -3321,6 +3325,79 @@ class PackageProfileTests(unittest.TestCase):
             (out / 'manifest.json').write_text(json.dumps(forged))
             with self.assertRaisesRegex(ValueError, 'FITQ Spark packages require even non-compact worlds'):
                 self.verify_slots(out)
+
+    def test_fitq_ragged_slot_siblings_build_and_verify_fail_closed(self):
+        # Default slot_exports omits ragged siblings; opt-in ragged=True adds all supported paths,
+        # skips C6, and forces 128-neuron FC1 N tiles on generic A16 decode.
+        for slot_class in ('M', 'X'):
+            uniform = package.slot_exports('nemochonk_flash', 'coordinator', 3584, slot_class, (1, 16, 256), a8_decode=True)
+            with_ragged = package.slot_exports(
+                'nemochonk_flash', 'coordinator', 3584, slot_class, (1, 16, 256), a8_decode=True, ragged=True
+            )
+            uniform_part = [entry for entry in with_ragged if not entry[2].get('ragged')]
+            self.assertEqual(uniform_part, uniform)
+            ragged_only = [entry for entry in with_ragged if entry[2].get('ragged')]
+            self.assertEqual(
+                [(c, s, o['path'], o.get('slot_kernel'), o.get('tile')) for c, s, o in ragged_only],
+                [
+                    (1, 'ragged', 'a16_decode', 'generic', (64, 128, 64, 128)),
+                    (16, 'ragged', 'a16_decode', 'generic', (64, 128, 64, 128)),
+                    (256, 'ragged', 'a16_prefill', None, None),
+                    (256, 'a8-ragged', 'a8_prefill', None, None),
+                    (1, 'a8-decode-ragged', 'a8_decode', None, (64, 256, 64, 256)),
+                    (16, 'a8-decode-ragged', 'a8_decode', None, (64, 256, 64, 256)),
+                    (64, 'a8-decode-ragged', 'a8_decode', None, (64, 256, 64, 256)),
+                ],
+            )
+        # Gated coordinator class M still emits uniform C6, never a ragged C6 sibling.
+        gated_ragged = [
+            entry for entry in package.slot_exports('glmf', 'coordinator', 1024, 'M', (16,), a8_decode=True, ragged=True)
+            if entry[2].get('ragged')
+        ]
+        self.assertTrue(all(o.get('slot_kernel') != 'c6' for _, _, o in gated_ragged))
+        with self.assertRaisesRegex(ValueError, 'FITQ 2.0 slot classes only'):
+            package.slot_exports('v41', 'coordinator', 2304, 'mul1', (16,), ragged=True)
+
+        # End-to-end build + verify for coordinator and Spark FITQ ragged slot packages.
+        for role, profiles in (('coordinator', ()), ('spark', ('tp2-width3584',))):
+            with tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(
+                    Path(root), role, package.FITQ_SLOT_CLASSES['X'], geometry='nemochonk_flash',
+                    capacities=(1, 256), codebook='fitq', profiles=profiles,
+                    fitq_a8_decode=True, fitq_ragged=True,
+                )
+                self.assertIs(manifest.get('fitq_ragged'), True)
+                ragged_variants = [v for v in manifest['variants'] if v.get('ragged')]
+                uniform_variants = [v for v in manifest['variants'] if not v.get('ragged')]
+                self.assertEqual(len(ragged_variants), len(uniform_variants))
+                for v in uniform_variants:
+                    self.assertNotIn('ragged', v)
+                for v in ragged_variants:
+                    self.assertIs(v['ragged'], True)
+                    meta = json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
+                    self.assertIs(meta['ragged'], True)
+                    self.assertEqual(meta['objects'][0]['pointer_slots'][-1], 'ragged_map_ptr')
+
+                # Tampering: stripping ragged_map_ptr from a ragged variant must fail verify().
+                target = ragged_variants[0]['directory']
+                meta_path = out / target / 'v41_exl3.json'
+                tampered = json.loads(meta_path.read_text())
+                tampered['objects'][0]['pointer_slots'].pop()
+                meta_path.write_text(json.dumps(tampered))
+                repacked = json.loads((out / 'manifest.json').read_text())
+                rel = f'{target}/v41_exl3.json'
+                repacked['files'][rel] = {'bytes': meta_path.stat().st_size, 'sha256': package.digest(meta_path)}
+                (out / 'manifest.json').write_text(json.dumps(repacked))
+                with self.assertRaisesRegex(ValueError, 'program arguments'):
+                    self.verify_slots(out)
+
+        # Non-FITQ or loopback packages reject --fitq-ragged before compiling.
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, '--fitq-ragged requires a FITQ 2.0 slot package'):
+                self.build_fixture(
+                    Path(root), 'coordinator', (4, 5), geometry='hy4f', capacities=(1,),
+                    codebook='mul1', fitq_ragged=True,
+                )
 
 
 if __name__ == '__main__':
