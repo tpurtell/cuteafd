@@ -183,15 +183,17 @@ def test_sidecar_admit_succeeds_with_generous_kv_and_tracks_pool_tokens(tmp_path
 
 
 def test_sidecar_admit_requires_matching_drafter_and_charges_it_once(tmp_path: Path) -> None:
+    drafted_bytes = 3_739_505_040
+    # Leave the primary one byte below its 512 MiB floor only when drafting.
+    kv = drafted_bytes + 512 * MIB - 1
     deployment = _write_deployment(tmp_path / "plan.json", [
         {"kind": "rtx", "index": 0, "items": [
-            {"category": "weights", "bytes": 92 * GIB},
-            {"category": "kv", "bytes": 4 * GIB},
+            {"category": "weights", "bytes": 96 * GIB - kv},
+            {"category": "kv", "bytes": kv},
         ]},
     ])
     base = ("sidecar-admit", "--uuids", FAKE_GPU_UUIDS[0], "--deployment", str(deployment))
     on = (*base, "--lfm3-speculator", "dflash2")
-    # 4 GiB fits the target and the 512 MiB primary floor. The drafter crosses it.
     assert _selector(tmp_path / "off", *base, gpus=fake_gpus(1, free_mib=96 << 10)).returncode == 0
     mismatch = _selector(tmp_path / "mismatch", *on)
     assert mismatch.returncode == 2 and "does not match" in mismatch.stderr
@@ -202,7 +204,7 @@ def test_sidecar_admit_requires_matching_drafter_and_charges_it_once(tmp_path: P
     assert refused.returncode == 2 and "SIDECAR_LFM3_SPECULATOR=off" in refused.stderr
     result = _selector(tmp_path / "fits", *on, "--min-primary-kv-bytes", "0", gpus=fake_gpus(1, free_mib=96 << 10))
     assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["estimated_bytes"] == 3_739_505_040
+    assert json.loads(result.stdout)["estimated_bytes"] == drafted_bytes
     del plan["lfm3_sizing"]
     deployment.write_text(json.dumps(plan))
     missing = _selector(tmp_path / "missing", *on)
