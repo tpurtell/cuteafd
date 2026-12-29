@@ -1916,6 +1916,16 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             return Ok(BeginRestoreOutcome::SnapshotUnavailable);
         }
 
+        // Manual review #52431 (BMS late-seal race): a previously ended request without a turn
+        // snapshot may have returned pages via `PrefixCache::release` with `dirty == false` while
+        // an asynchronous GPU BMS commit seal is still queued on the family's CUDA stream.
+        // Unconditionally drain the family stream BEFORE allocating destination pages and queueing
+        // any unordered RDMA/host restore copy onto them so a late seal can never overwrite
+        // restored KV bytes.
+        family
+            .drain()
+            .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+
         // Snapshot `Room` strictly BEFORE allocating destination card pages so `KvReserve::admit`
         // inside `KvTierCoordinator::admit_returning_restore` never double-subtracts them.
         let room_before_alloc = cache.room(family);
