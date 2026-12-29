@@ -117,6 +117,8 @@ pub struct RestoringConversation {
     /// (`native_unit_rows / cache_page_rows`), derived from geometry rather than dividing
     /// `destination_frames.len() / total_units`.
     pub pages_per_unit: usize,
+    /// Shared placement pages preceding the DMA destinations.
+    pub shared_prefix_pages: usize,
     pub destination_frames: Vec<(u32, u64)>,
     pub total_units: usize,
     pub restored_units: usize,
@@ -1102,6 +1104,23 @@ impl KvTierCoordinator {
         Ok((report, ready_cache_items))
     }
 
+    /// Shared card pages are never transport destinations. Drop our references independently
+    /// of suffix transport fences, including on a pending or unproven cancellation. A sibling
+    /// reader holds its own reference. A quarantined page must never return to the free list.
+    pub(crate) fn release_restore_prefix<E, M, F>(
+        &mut self, cache: &mut PrefixCache<E, M>, family: &F, prefix: &[u32], tier: BackingTier,
+    ) -> Result<(), KvPagingError>
+    where
+        E: CopyEngine,
+        M: Clone + Default,
+        F: PrefixFamily<M>,
+    {
+        let pages = prefix.iter().copied().filter(|&p| {
+            !self.fences.is_quarantined(p, u64::from(cache.pool().generation(p)))
+        }).collect();
+        self.release_or_park_cache_pages(cache, family, pages, Vec::new(), tier)
+    }
+
     /// Releases `pages` back to `cache` via `release_dma_pages`, or — if `PrefixCache::release`
     /// fails a dirty `family.drain()` before decrementing pool refs — parks ownership of `pages`
     /// and `held_frames` in `self.pending_cleanup` for later retry (`poll_cleanup`) or explicit
@@ -1590,7 +1609,7 @@ impl KvTierCoordinator {
                 complete_units,
                 shared_prefix,
                 next_unit_idx: first / pages_per_unit,
-                moved_units: Vec::with_capacity(complete_units),
+                moved_units: Vec::with_capacity(complete_units - first / pages_per_unit),
                 inflight_tx: None,
                 held_cache_pages: Vec::new(),
                 expected_mark_slot,
@@ -1666,6 +1685,9 @@ impl KvTierCoordinator {
             });
         }
 
+        // Vault handles borrow the cache during submission. Snapshot the small retained
+        // entry index once per step so full-vault retries can prefer dead bindings.
+        let live_entries: Vec<_> = cache.retained_entry_ids().collect();
         let mut units_moved_this_step = 0usize;
         let mut lru_dropped_this_step = 0usize;
 
@@ -1721,7 +1743,14 @@ impl KvTierCoordinator {
                         ) {
                             Ok(tx) => break tx,
                             Err(KvPagingError::VaultFull { .. }) => {
-                                match self.drop_lru_vault_snapshot(v) {
+                                let orphan = |s: &VaultedSnapshot| s.shared_prefix
+                                    .is_some_and(|(owner, _)| live_entries.binary_search(&owner).is_err());
+                                let dropped = self.drop_lru_vault_snapshot_matching(v, orphan)
+                                    .and_then(|id| match id {
+                                        Some(_) => Ok(id),
+                                        None => self.drop_lru_vault_snapshot(v),
+                                    });
+                                match dropped {
                                     Ok(Some(_)) => {
                                         lru_dropped += 1;
                                         continue;
@@ -2016,12 +2045,14 @@ impl KvTierCoordinator {
         } else if !active.superseded_prompts.is_empty() {
             let current = cache.superseded_prompt_entries_for_turn(
                 active.entry_id,
-                &active.unit_pages,
+                &active.unit_pages[first..],
                 active.tokens.len(),
                 keep,
                 &[],
             );
-            (!current.is_empty()).then_some(current)
+            (!current.is_empty()
+                && active.shared_prefix.is_none_or(|(id, _)| !current.contains(&id)))
+                .then_some(current)
         } else {
             None
         };
@@ -2340,6 +2371,7 @@ impl KvTierCoordinator {
                 lease: *lease,
                 admitted_pages,
                 pages_per_unit,
+                shared_prefix_pages: shared_prefix.map_or(0, |(_, n)| n),
                 destination_frames,
                 total_units,
                 restored_units: 0,
@@ -2391,9 +2423,27 @@ impl KvTierCoordinator {
         F: PrefixFamily<M>,
         V: VaultHandle<E, M>,
     {
-        let (outcome, release_item) = vault.with_vault(cache, |v| {
-            self.cancel_restore_inner(conversation_id, held_cache_pages, v, max_poll_rounds)
-        })?;
+        let mut suffix = held_cache_pages;
+        let mut prefix = None;
+        let result = vault.with_vault(cache, |v| {
+            if let Some(conv) = self.restoring.get(&conversation_id) {
+                if conv.state == RestoreState::Restoring && conv.tier == v.tier()
+                    && conv.shared_prefix_pages > 0
+                {
+                    if suffix.len() < conv.shared_prefix_pages {
+                        return Err(KvPagingError::InvalidConfig("short restore placement".into()));
+                    }
+                    prefix = Some((suffix.drain(..conv.shared_prefix_pages).collect::<Vec<_>>(), conv.tier));
+                }
+            }
+            self.cancel_restore_inner(conversation_id, suffix, v, max_poll_rounds)
+        });
+        // Even a polling error may have transferred the suffix to pending_cleanup.
+        let prefix_result = match prefix {
+            Some((pages, tier)) => self.release_restore_prefix(cache, family, &pages, tier),
+            None => Ok(()),
+        };
+        let (outcome, release_item) = result?;
         if let Some(item) = release_item {
             match cache.release(family, &item.held_cache_pages) {
                 Ok(()) => {
@@ -2411,6 +2461,7 @@ impl KvTierCoordinator {
                 }
             }
         }
+        prefix_result?;
         Ok(outcome)
     }
 
@@ -2977,7 +3028,9 @@ impl KvTierCoordinator {
         let native_rows = usize::from(self.config.native_unit_rows);
         let shared_prefix = self.vaulted[&snapshot_id].shared_prefix;
         let first = shared_prefix.map_or(0, |(_, count)| count);
-        if shared_prefix.is_some_and(|(id, n)| !cache.has_vault_prefix(id, n)) {
+        if shared_prefix.is_some_and(|(id, n)| !cache.has_vault_prefix(id, n)
+            || n > cache.pool().full_pages(family.write_frontier(self.vaulted[&snapshot_id].tokens.len())))
+        {
             return Ok(None);
         }
         let logical_units = snap_units.checked_add(first / pages_per_unit)
@@ -3014,6 +3067,15 @@ impl KvTierCoordinator {
         let alloc_tokens = required_pages
             .checked_mul(page_rows)
             .ok_or(KvPagingError::Overflow("fork_restore_alloc_tokens"))?;
+        if let Some((owner, count)) = shared_prefix {
+            let need = cache.pool().need_for(count..required_pages);
+            if !cache.make_room_for(family, need, Some(owner))
+                .map_err(|e| KvPagingError::Prefix(e.to_string()))?
+                || !cache.has_vault_prefix(owner, count)
+            {
+                return Ok(None);
+            }
+        }
         let admitted = cache
             .admit_vault_restore(family, alloc_tokens, alloc_tokens, shared_prefix, &mut build_placement)
             .map_err(|e| KvPagingError::Prefix(e.to_string()))?;
@@ -3042,6 +3104,7 @@ impl KvTierCoordinator {
                 lease: *lease,
                 admitted_pages: card_pages.len(),
                 pages_per_unit,
+                shared_prefix_pages: first,
                 destination_frames: dest_frames.clone(),
                 total_units: snap_units,
                 restored_units: 0,
@@ -3062,9 +3125,13 @@ impl KvTierCoordinator {
                 }
                 Ok(RestoreState::Restoring) => continue,
                 Ok(RestoreState::Failed { quiescent, reason }) => {
+                    // No fork will run. Separate the card-only references before parking
+                    // or quarantining suffix destinations.
+                    let mut card_pages = card_pages;
+                    let prefix: Vec<_> = card_pages.drain(..first).collect();
+                    let _ = self.release_restore_prefix(cache, family, &prefix, tier);
                     if !quiescent {
-                        // Unproven DMA: permanently quarantine ALL destination frames and NEVER
-                        // return `card_pages` to `PrefixCache`!
+                        // Unproven DMA: only the suffix is a transport destination.
                         self.fences.quarantine_permanently(&dest_frames, &[]);
                         self.restoring.remove(&conversation_id);
                         return Err(KvPagingError::Transport {
@@ -3333,7 +3400,7 @@ impl KvTierCoordinator {
                     if quiescent { &[] } else { &tx.landing_buffers },
                 );
             }
-            if !quiescent {
+            if !quiescent && !item.held_frames.is_empty() {
                 self.fences
                     .quarantine_permanently(&item.held_frames, affected_buffers);
                 // Permanently quarantined: drop item WITHOUT returning `held_cache_pages`!

@@ -6642,7 +6642,7 @@ mod mark_side_payload_tests {
                 "glm54",
                 KvTierPageKind::MlaHybridWithMarks,
                 PAGE_ROWS as u16,
-                false,
+                self.layout.page_owners == PageOwners::Parity,
                 false,
             )
         }
@@ -6690,6 +6690,9 @@ mod mark_side_payload_tests {
         }
         fn drain(&self) -> Result<(), BoxError> {
             Ok(())
+        }
+        fn page_device(&self, page: u32) -> Option<u8> {
+            (self.layout.page_owners == PageOwners::Parity).then_some((page & 1) as u8)
         }
         fn page_segments(&self, page: u32) -> Vec<DeviceRange> {
             vec![DeviceRange {
@@ -6931,12 +6934,18 @@ mod mark_side_payload_tests {
     #[test]
     fn shared_system_prompt_vaults_only_private_units_and_restores_exact_marks() -> anyhow::Result<()> {
         // Drop the anchor during the store, before admission, or after admission.
-        for drop_at in ["store", "match", "fetch", "cancel"] {
-            let family = MarkSimFamily::new(8, 3, 2, OpenPageRows::CarriedByMark);
+        for drop_at in ["store", "match", "fetch", "cancel", "parity", "pinned", "unproven", "pending"] {
+            let mut family = MarkSimFamily::new(8, 3, 2, OpenPageRows::CarriedByMark);
+            let need = if drop_at == "parity" {
+                family.layout.page_owners = PageOwners::Parity;
+                [3, 4]
+            } else {
+                [7, 0]
+            };
             let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
                 family.layout(),
                 PrefixConfig {
-                    entries: 4,
+                    entries: 1,
                     mark_slots: 3,
                     keep_logits: true,
                     min_tokens: 64,
@@ -6981,7 +6990,7 @@ mod mark_side_payload_tests {
 
             // Four transfers per step. No publication, early release or prefix copy.
             assert_eq!(
-                rt.ensure_free_halves_step(&mut cache, &family, [7, 0], Some(anchor))?,
+                rt.ensure_free_halves_step(&mut cache, &family, need, Some(anchor))?,
                 EvictStepResult::InProgress
             );
             let active = rt.coordinator().active_eviction().unwrap();
@@ -6989,10 +6998,15 @@ mod mark_side_payload_tests {
             assert_eq!(active.moved_units[0].logical_unit_idx, 1);
             assert!(active.unit_frames.iter().all(|&(page, _)| page != root));
             assert_eq!(cache.pool().free(), 2);
+            // Cache pressure cannot remove either side of an active store. An explicit
+            // invalidation still has to roll back the store, tested below.
+            assert!(!rt.bank_victim_is_unvaultable(&cache, SnapshotKind::Prompt));
+            assert!(!cache.make_room(&family, 8, None)?);
+            assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
             if drop_at == "store" {
                 assert!(cache.evict_snapshot(&family, anchor)?);
                 assert!(matches!(
-                    rt.ensure_free_halves_step(&mut cache, &family, [7, 0], None)?,
+                    rt.ensure_free_halves_step(&mut cache, &family, need, None)?,
                     EvictStepResult::RolledBack { .. }
                 ));
                 assert!(rt.coordinator().vaulted_snapshots().is_empty());
@@ -7002,7 +7016,7 @@ mod mark_side_payload_tests {
                 continue;
             }
             assert_eq!(
-                rt.ensure_free_halves_step(&mut cache, &family, [7, 0], Some(anchor))?,
+                rt.ensure_free_halves_step(&mut cache, &family, need, Some(anchor))?,
                 EvictStepResult::Sufficient
             );
             assert_eq!((cache.pool().refs(root), cache.pool().free()), (1, 7));
@@ -7071,6 +7085,43 @@ mod mark_side_payload_tests {
                 panic!("expected admitted suffix restore")
             };
             assert_eq!(card_pages[0], root);
+            if drop_at == "parity" {
+                assert!(card_pages.iter().enumerate().all(|(pos, &page)| pos % 2 == page as usize % 2));
+            }
+            if matches!(drop_at, "pinned" | "unproven" | "pending") {
+                let frame = |page| (page, u64::from(cache.pool().generation(page)));
+                let root_frame = frame(root);
+                let suffix = frame(card_pages[1]);
+                let event = rt.pin_gpu_step(0, vec![if drop_at == "pending" { suffix } else { root_frame }])?;
+                if drop_at != "pending" {
+                    rt.handle_tier_failure(&mut cache, &family, BackingTier::HostDdr5,
+                        drop_at == "pinned", "injected tier failure", &[], &[]);
+                }
+                let outcome = rt.cancel_restore(conversation_id, 1, card_pages, &mut cache, &family)?;
+                assert_eq!(cache.pool().refs(root), 1, "prefix release must not wait for suffix cleanup");
+                assert!(!rt.coordinator().fences().is_quarantined(root_frame.0, root_frame.1));
+                match drop_at {
+                    "pinned" => {
+                        assert!(matches!(outcome, CancelOutcome::DrainedClean));
+                        assert_eq!(cache.pool().free(), 7);
+                    }
+                    "pending" => {
+                        assert!(matches!(outcome, CancelOutcome::PendingCleanup { .. }));
+                        rt.handle_tier_failure(&mut cache, &family, BackingTier::HostDdr5,
+                            false, "lost transport during cleanup", &[], &[]);
+                        assert!(rt.coordinator().fences().is_quarantined(suffix.0, suffix.1));
+                    }
+                    _ => {
+                        let CancelOutcome::Quarantined { frames } = outcome else { panic!("expected quarantine") };
+                        assert!(frames.contains(&suffix));
+                        assert!(!frames.contains(&root_frame));
+                    }
+                }
+                rt.retire_gpu_step(event);
+                assert_eq!(cache.peek(&tokens, false), PAGE_ROWS);
+                rt.shutdown(&mut cache, &family, Vec::new())?;
+                continue;
+            }
             assert_eq!(cache.pool().refs(root), 2);
             assert!(cache.evict_snapshot(&family, anchor)?);
             assert_eq!(cache.pool().refs(root), 1);
@@ -7118,6 +7169,51 @@ mod mark_side_payload_tests {
             assert_eq!(cache.pool().free(), 8);
             rt.shutdown(&mut cache, &family, Vec::new())?;
             assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn shared_system_prompt_orphans_go_first_under_mark_and_kv_pressure() -> anyhow::Result<()> {
+        for (kv_slots, mark_slots) in [(2, 3), (3, 2)] {
+            let family = MarkSimFamily::new(8, 3, 2, OpenPageRows::NoBmsPages);
+            let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+                family.layout(), PrefixConfig { entries: 4, mark_slots: 3, keep_logits: true, min_tokens: 64 },
+                None,
+            )?;
+            let marks = family.make_mark_vault((mark_slots * MARK_BYTES) as u64)?;
+            let mut rt = build_mark_runtime(&family, kv_slots, marks);
+            let mut ids = Vec::new();
+            for tag in [1, 2, 3] {
+                let len = if tag == 2 { 128 } else { 64 };
+                let tokens: Vec<_> = (0..len as u32).map(|i| 1000 * tag + i).collect();
+                let mut p = cache.admit_cold(&family, len, len, |pages| ServingPlacement {
+                    len: 64, slot: 0, pages, verified_tokens: Vec::new(),
+                })?.placement;
+                let mut anchor = None;
+                if tag == 2 {
+                    family.write_live_snapshot(0, &p.pages, &tokens[..64]);
+                    assert!(cache.capture(&family, SnapshotKind::Prompt, &tokens[..64], &p, After::default())?);
+                    anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None);
+                }
+                p.len = len;
+                family.write_live_snapshot(0, &p.pages, &tokens);
+                assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())?);
+                cache.release(&family, &p.pages)?;
+                assert_eq!(rt.ensure_free_pages(&mut cache, &family, 8 - usize::from(anchor.is_some()), anchor)?,
+                    EvictStepResult::Sufficient);
+                let hit = rt.match_available_vaulted_prefix(Some(&cache), &extend_query(&tokens),
+                    &[], false, &family.record_format(), None).unwrap();
+                ids.push(hit.snapshot_id);
+                if let Some(id) = anchor {
+                    assert!(cache.evict_snapshot(&family, id)?);
+                }
+            }
+            let vault = rt.coordinator().vaulted_snapshots();
+            assert!(vault.contains_key(&ids[0]) && vault.contains_key(&ids[2]));
+            assert!(!vault.contains_key(&ids[1]), "orphan must precede older live snapshot");
+            assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 2);
+            rt.shutdown(&mut cache, &family, Vec::new())?;
         }
         Ok(())
     }

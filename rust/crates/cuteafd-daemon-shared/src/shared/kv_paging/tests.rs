@@ -8500,6 +8500,86 @@ fn superseded_prompt_respects_reuse_rule_and_retires_only_at_final_flip() -> Res
         assert_eq!(coord.drop_lru_vault_snapshot(&mut vault)?, Some(snapshot_id));
         assert_eq!(vault.vault_free_slots(0)?, 8);
         assert_eq!(cache.peek(&branch, false), 64, "dropping the Turn cannot retire its Prompt");
+
+        // Without a private page, an exact Turn cannot be vaulted or replace its Prompt.
+        family.override_commit = Some(64);
+        let p = cache.admit(&family, &branch, 128, false, |pages| CpuPlacement { pages }).unwrap().placement;
+        assert!(cache.capture(&family, SnapshotKind::Turn, &prompt, &p, After::default()).unwrap());
+        cache.release(&family, &p.pages).unwrap();
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache, &family, &mut vault, Some(SnapshotKind::Turn), None, &leg_specs, mk_store, 8,
+        )?;
+        assert!(matches!(ev, EvictOutcome::DroppedCleanly { .. }));
+        assert_eq!(cache.oldest_entry_in_bank(SnapshotKind::Prompt, None), Some(anchor));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Turn), 0);
+        assert_eq!(vault.total_writes_submitted, 1);
+        assert_eq!(cache.peek(&branch, false), 64);
+    }
+
+    // The system Prompt is protected, the private Prompt is supersedable, and only
+    // the latter may retire at commit. A subsequent fork has to reclaim card room.
+    {
+        let mut family = CpuTestFamily::new(64, 6);
+        family.layout.rule = cuteafd_core::prefix::ReuseRule::paged(64);
+        let mut cache: PrefixCache<NoopCopy> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, min_tokens: 64, mark_slots: 0, keep_logits: false },
+            None,
+        ).unwrap();
+        let layouts = [KvVaultLayout::new(2, 1, plain_page(64, 64), 1).unwrap()];
+        let mem = Arc::new(Mutex::new(vec![0xA5; 6 * 4096]));
+        let mut vault = HostDdr5Vault::new(&layouts, true, Some(mem))?;
+        let mut coord = KvTierCoordinator::new(KvTierConfig {
+            mode: KvTierMode::HostDdr5, native_unit_rows: 64, max_evict_units_per_step: 1,
+            ..Default::default()
+        });
+        let turn = seq_tokens(150, 192);
+        let build = |pages| CpuPlacement { pages };
+        let p = cache.admit_cold(&family, 192, 192, build).unwrap().placement;
+        for (len, kind) in [(64, SnapshotKind::Prompt), (128, SnapshotKind::Prompt), (192, SnapshotKind::Turn)] {
+            family.override_commit = Some(len);
+            assert!(cache.capture(&family, kind, &turn[..len], &p, After::default()).unwrap());
+        }
+        let anchor = cache.oldest_entry_in_bank(SnapshotKind::Prompt, None).unwrap();
+        cache.release(&family, &p.pages).unwrap();
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache, &family, &mut vault, Some(SnapshotKind::Turn), Some(anchor), &leg_specs, mk_store, 8,
+        )?;
+        assert!(matches!(ev, EvictOutcome::InProgress { units_moved_total: 1, total_units: 2, .. }));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 2);
+        let ev = coord.evict_inactive_snapshot_to_vault_in_bank(
+            &mut cache, &family, &mut vault, Some(SnapshotKind::Turn), Some(anchor), &leg_specs, mk_store, 8,
+        )?;
+        let EvictOutcome::MovedToVault { snapshot_id, units_moved: 2, .. } = ev else { panic!("{ev:?}") };
+        assert_eq!(coord.vaulted_snapshots()[&snapshot_id].shared_prefix, Some((anchor, 1)));
+        assert_eq!(cache.retained_bank_entries(SnapshotKind::Prompt), 1);
+        assert_eq!(cache.pool().free(), 5);
+
+        let fill = seq_tokens(900, 320);
+        let p2 = cache.admit_cold(&family, 320, 320, build).unwrap().placement;
+        family.override_commit = Some(320);
+        assert!(cache.capture(&family, SnapshotKind::Prompt, &fill, &p2, After::default()).unwrap());
+        cache.release(&family, &p2.pages).unwrap();
+        assert_eq!(cache.pool().free(), 0);
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 512).unwrap(), 64);
+        let lease = reserve.lease(192, 64, 1, 384).unwrap();
+        let forked = coord.restore_then_fork_step(
+            &mut cache, &family, &mut reserve, &[], &lease, false, 212, snapshot_id,
+            192, 256, &mut vault, build,
+            |logical, frames, legs| {
+                assert!((1..=2).contains(&logical));
+                vec![VaultFetchReq {
+                    vault_id: legs[0].vault_id, slot: legs[0].slot, generation: legs[0].generation,
+                    dst_ranges: vec![(0, DeviceRange { addr: u64::from(frames[0].0) * 4096, bytes: 4096 })],
+                    device_id: 0,
+                }]
+            }, 8,
+        )?.expect("reclaim filler for suffix");
+        assert_eq!(forked[0], p.pages[0]);
+        assert_eq!(forked.len(), 4);
+        assert_eq!(cache.oldest_entry_in_bank(SnapshotKind::Prompt, None), Some(anchor));
+        cache.release(&family, &forked).unwrap();
+        assert_eq!(cache.pool().free(), 5);
     }
 
     // Case 2: `ReuseRule::paged(64)` — full vault (0 free slots) fails Turn store: Prompt MUST NOT

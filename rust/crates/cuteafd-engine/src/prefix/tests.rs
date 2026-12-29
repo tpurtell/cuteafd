@@ -4249,6 +4249,19 @@ fn shared_system_prompt_move_requires_retained_owner_and_whole_private_suffix() 
     pc.retain_pages_for_dma(&victim.pages[3..4]).unwrap();
     assert!(plan(&pc, 2).is_none(), "DMA pins the private suffix");
     pc.release_dma_pages(&fake, &victim.pages[3..4]).unwrap();
+    // Equal-sized siblings compete by recency, including traffic through the vault.
+    let third = [a[..2 * ROWS].to_vec(), seq(300, 2 * ROWS)].concat();
+    let (_, _, third_p) = serve(&mut pc, &fake, 2, &third, &[], third.len());
+    pc.release(&fake, &third_p.pages).unwrap();
+    let third_id = pc.retained_entry_ids().find(|&id| id != sibling && id != owner).unwrap();
+    assert_eq!(plan(&pc, 2), Some((vec![], Some((third_id, 2)))));
+    assert!(!pc.has_vault_prefix(third_id, 5));
+    let restored = pc.admit_vault_restore(&fake, a.len(), a.len(), Some((sibling, 2)), |pages| Placement {
+        pages, ring: 3, len: 0, ring_from: 0,
+    }).unwrap().placement;
+    pc.release(&fake, &restored.pages).unwrap();
+    assert_eq!(plan(&pc, 2), Some((vec![], Some((sibling, 2)))));
+    assert!(pc.evict_snapshot(&fake, third_id).unwrap());
     assert!(pc.evict_snapshot(&fake, sibling).unwrap());
     assert!(plan(&pc, 2).is_none(), "a running placement alone cannot anchor a restore");
     pc.release(&fake, &pb.pages).unwrap();
