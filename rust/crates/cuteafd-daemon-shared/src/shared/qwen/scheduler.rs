@@ -5823,7 +5823,7 @@ mod probed_decode_tests {
             cuteafd_core::HeadScore::None));
         let lanes = crate::shared::serve::lanes::LaneSet::default();
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+        let mut lane = DecodeLane { steps: 0, trace_round: 0, verify_s: 0.0, timing: DraftTiming::default(),
             stats: VerifyStats::new(geometry.decode_rows) };
         let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
         let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
