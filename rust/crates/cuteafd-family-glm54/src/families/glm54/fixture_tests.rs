@@ -1027,10 +1027,11 @@ fn an_output_projection_in_bf16_runs_on_one_and_two_cards() -> Result<()> {
     let exact: fn(&str) -> bool = |name| name.ends_with("self_attn.o_proj.weight");
     for gpus in [1, 2] {
         let deployment = Deployment::with(gpus, MediaMode::Off, exact, &[])?;
-        on_fixture(&deployment, true, |_, _, engine, mut host| {
+        on_fixture(&deployment, true, |fixture, _, engine, mut host| {
             let window = Rc::new(RefCell::new(engine.window_pool(4)?));
             step(&engine, &mut host, &window, 0, 65, false)?;
             step(&engine, &mut host, &window, 65, 3, true)?;
+            ensure!(!fixture.events()?.contains('+'), "BF16 O used the FP32 partial add");
             if gpus == 2 {
                 let planned = &deployment.planned;
                 let ids = deployment.args.devices();
@@ -1393,11 +1394,19 @@ fn graphs_launch_what_eager_steps_do() -> Result<()> {
             // Buckets of 1, 8 and 64 rows with a table of 64 pages, then with one of 128.
             let steps = [(1, true), (5, true), (7, true), (1, true), (64, true), (60, true)].into_iter().chain([(256, false); 16])
                 .chain([(6, true), (1, true), (8, true)]).collect::<Vec<_>>();
+            // The fixture records the native FP32 add as '+'. Joins run outside the local graphs,
+            // once per rank and logical O projection, including on a replay.
+            let expected = if gpus == 2 { steps.len() * gpus * LayerPlan::new(&engine.cfg).layers.len() } else { 0 };
+            let adds = || fixture.events().map(|events| events.matches('+').count());
+            let before = adds()?;
             let eager = arm(&engine, &mut host, &mut trace, &steps)?;
+            assert_eq!(adds()? - before, expected, "TP{gpus} eager O joins");
             ensure!(eager.iter().all(|(launches, recorded)| *recorded == 0 && launches[..gpus].iter().all(|launches| !launches.is_empty())));
             let reserves = (0..gpus).map(|gpu| graph_reserve::current_envelope_bytes(gpu, GIB)).collect::<Result<Vec<_>, _>>()?;
             engine.record_graphs(&reserves, None)?;
+            let before = adds()?;
             let graphs = arm(&engine, &mut host, &mut trace, &steps)?;
+            assert_eq!(adds()? - before, expected, "TP{gpus} O joins with graphs");
             let recorded = graphs.iter().map(|(_, recorded)| *recorded).collect::<Vec<_>>();
             println!("{gpus} GPUs, graphs recorded by step: {recorded:?}");
             for (n, (graph, eager)) in graphs.iter().zip(&eager).enumerate() { ensure!(graph.0 == eager.0, "{gpus} GPUs: step {n} launches something else"); }
