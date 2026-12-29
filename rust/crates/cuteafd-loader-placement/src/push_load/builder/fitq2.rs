@@ -58,9 +58,19 @@ impl<'a> Fitq2RoutedSigns<'a> {
         };
         let mut records = HashMap::<_, Range<usize>>::new();
         for layer in layers {
+            ensure!(
+                !layer.is_ragged(),
+                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until #1615)",
+                layer.layer_prefix
+            );
             let mut coverage = HashMap::<&str, Vec<Range<usize>>>::new();
             let first = plan.writes.len();
             for p in &layer.projections {
+                ensure!(
+                    !p.has_trailing_zero_fill(),
+                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until #1615)",
+                    p.record_name
+                );
                 for (part, total, selected, bytes, targets) in [
                     (
                         &p.in_signs_part,
@@ -286,6 +296,20 @@ impl Builder {
                         .is_some_and(|end| end <= capacity)),
             "FITQ routed arena size mismatch"
         );
+        for layer in layers {
+            ensure!(
+                !layer.is_ragged(),
+                "{}: SparkNest push does not yet support ragged FITQ 2.0 layers (use mounted loading until #1615)",
+                layer.layer_prefix
+            );
+            for p in &layer.projections {
+                ensure!(
+                    !p.has_trailing_zero_fill(),
+                    "{}: SparkNest push does not yet support ragged FITQ 2.0 trailing zero-fill (use mounted loading until #1615)",
+                    p.record_name
+                );
+            }
+        }
         let mut source = self.fitq2_sources(snapshot)?;
         for layer in layers {
             let destination = |name: &str, offset: usize, bytes: usize| -> Result<Destination> {

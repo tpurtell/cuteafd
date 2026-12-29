@@ -1082,13 +1082,72 @@ impl Family for NemoChonk {
         })?;
         let sparks = ctx.options.placement.spark_ranks();
         let tile_order = ExpertTileOrder::InputMajor;
+        let routed_backend = catalog.routed_backend();
+        let tiers = catalog.routed_manifest.decoder_tiers();
+        let spark_worlds = cuteafd_core::tp_units::FITQ_SPARK_WORLDS.to_vec();
+        let fitq2_experts = spark_exl3_package_key(&cfg, Exl3Codebook::FitqF32, tiers).map(
+            |package| ExpertContract {
+                package,
+                block: 128,
+                spark_worlds,
+                local: Ok(format!(
+                    "RTX FITQ 2.0 K{} ungated clamped-ReLU^2 LatentMoE",
+                    tier_tag(tiers)
+                )),
+            },
+        );
+        let moe_sublayers: Vec<u32> = cfg
+            .moe_blocks()
+            .into_iter()
+            .map(|b| cfg.blocks[b].mixer_sublayer as u32)
+            .collect();
+        let base_deployment = |mtp: bool| ExecutableDeployment {
+            experts: fitq2_experts.clone(),
+            spec: Some(build_spec(
+                &cfg,
+                mtp,
+                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
+                catalog.core_mode,
+                true,
+                Some(Exl3Codebook::FitqF32),
+                tiers,
+            )),
+            ..Default::default()
+        };
+        let default_mtp = catalog.has_mtp && !catalog.mtp_has_quantized_pair_proj;
+        if sparks > 0 && catalog.is_ragged {
+            let accounting = resident_accounting(&exact, &dense, &[])?;
+            return Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
+                memory_layout: None,
+                placement_supported: false,
+                fits: false,
+                hints: vec![Hint {
+                    what: format!(
+                        "NemoChonk FITQ 2.0 ragged Spark offload ({sparks} Sparks) is not yet supported (scoped to #1615)"
+                    ),
+                    how: "Serve locally on 2x RTX (0 Sparks) until #1615 adds ragged Spark mount and SparkNest push.".into(),
+                }],
+                deployment: base_deployment(default_mtp),
+            }));
+        }
         let routed_world = if sparks == 0 { ctx.inventory.routed_tp } else { sparks };
         let routed_ep = ctx.inventory.routed_ep;
         let routed_tp = ctx.inventory.routed_tp;
+        let staging_ranks: Vec<usize> = if sparks > 0 {
+            (0..routed_ep).map(|ep_rank| ep_rank * routed_tp).collect()
+        } else if catalog.is_ragged && routed_tp > 1 {
+            (0..routed_tp).collect()
+        } else {
+            vec![0]
+        };
         let mut widest_by_sub: BTreeMap<usize, MatrixBytes> = BTreeMap::new();
         let mut accounting_opt = None;
-        for ep_rank in 0..routed_ep {
-            let rank = ep_rank * routed_tp;
+        for rank in staging_ranks {
             let routed_by_sub = fitq2::plan_trunk_routed_staging(
                 &cfg,
                 &catalog,
@@ -1169,39 +1228,6 @@ impl Family for NemoChonk {
             inv_routed == widest_routed,
             "NemoChonk FITQ 2.0 routed staging matrix bytes differ from inventory routed_per_rank"
         );
-
-        let routed_backend = catalog.routed_backend();
-        let tiers = catalog.routed_manifest.decoder_tiers();
-        let spark_worlds = cuteafd_core::tp_units::FITQ_SPARK_WORLDS.to_vec();
-        let fitq2_experts = spark_exl3_package_key(&cfg, Exl3Codebook::FitqF32, tiers).map(
-            |package| ExpertContract {
-                package,
-                block: 128,
-                spark_worlds,
-                local: Ok(format!(
-                    "RTX FITQ 2.0 K{} ungated clamped-ReLU^2 LatentMoE",
-                    tier_tag(tiers)
-                )),
-            },
-        );
-        let moe_sublayers: Vec<u32> = cfg
-            .moe_blocks()
-            .into_iter()
-            .map(|b| cfg.blocks[b].mixer_sublayer as u32)
-            .collect();
-        let base_deployment = |mtp: bool| ExecutableDeployment {
-            experts: fitq2_experts.clone(),
-            spec: Some(build_spec(
-                &cfg,
-                mtp,
-                catalog.has_vision,
-                catalog.core_mode,
-                true,
-                Some(Exl3Codebook::FitqF32),
-                tiers,
-            )),
-            ..Default::default()
-        };
         let layout_prefill = ctx.options.layout.as_ref().map(|l| l.fitq_prefill);
         for req in [Some(ctx.options.fitq_prefill), layout_prefill]
             .into_iter()
@@ -1225,7 +1251,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 prefill refused: {err}"),
                         how: "Set EXL3_PREFILL=auto, EXL3_PREFILL=rtx:int8 (routed experts on RTX and Sparks; the package needs a8_block_size 128) or EXL3_PREFILL=exact. Use EXL3_PREFILL=core:exact for 16-bit dense prefill.".into(),
                     }],
-                    deployment: base_deployment(catalog.has_mtp),
+                    deployment: base_deployment(default_mtp),
                 }));
             }
         }
@@ -1249,7 +1275,41 @@ impl Family for NemoChonk {
             .options
             .layout
             .as_ref()
-            .map_or(catalog.has_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
+            .map_or(default_mtp, |l| l.native_mtp_layers > 0 && catalog.has_mtp);
+        if planned_mtp && catalog.mtp_has_quantized_pair_proj {
+            return Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
+                memory_layout: None,
+                placement_supported: false,
+                fits: false,
+                hints: vec![Hint {
+                    what: "NemoChonk FITQ 2.0 MTP quantizes indexer.wk / routed_expert_down_proj, whose sibling BF16 pair kernels (weights_proj/gate) are fused-only today".into(),
+                    how: "Pass --mtp 0 until unfused BF16 pair projections are exported for quantized MTP core.".into(),
+                }],
+                deployment: base_deployment(false),
+            }));
+        }
+        if catalog.vision_is_fitq2_fq6 && !matches!(ctx.options.vision, MediaMode::Off | MediaMode::Auto) {
+            return Ok(Some(ExecutablePlan {
+                runtime: RuntimeStatus::Planned,
+                accounting,
+                expert_tile_order: tile_order,
+                host_ledger: None,
+                unqualified_work_warnings: Vec::new(),
+                memory_layout: None,
+                placement_supported: false,
+                fits: false,
+                hints: vec![Hint {
+                    what: "NemoChonk FITQ 2.0 mixed-BF16+fq6 Pixtral vision tower is not yet supported (pending #1616)".into(),
+                    how: "Pass --vision off (or --vision auto) to serve text-only until #1616 adds FITQ 2.0 vision execution.".into(),
+                }],
+                deployment: base_deployment(planned_mtp),
+            }));
+        }
         let manifest_path = decode_manifest(ctx.options.layout.as_ref());
         let decision = match catalog.resolve_decode(
             &cfg, ctx.input, requested_decode, manifest_path.filter(|path| path.is_file()), ctx.rtx_gpus, sparks,
@@ -1270,7 +1330,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 decode refused: {err}"),
                         how: "Set EXL3_DECODE=core:int8 (dense core INT8, 1x/2x RTX with or without Sparks, DECODE_ROWS<=128), EXL3_DECODE=rtx:int8 (routed experts on RTX and Sparks, DECODE_ROWS<=128), EXL3_DECODE=int8 (both, DECODE_ROWS<=128), or EXL3_DECODE=exact.".into(),
                     }],
-                    deployment: base_deployment(catalog.has_mtp),
+                    deployment: base_deployment(planned_mtp),
                 }));
             }
         };
@@ -1290,7 +1350,7 @@ impl Family for NemoChonk {
                     what: "NemoChonk FITQ 2.0 inventory: pass --layout for the joint owner solve".into(),
                     how: "Run cuteafd plan --layout with RTX and optional Spark budgets.".into(),
                 }],
-                deployment: base_deployment(catalog.has_mtp),
+                deployment: base_deployment(planned_mtp),
             }));
         };
 
@@ -1317,7 +1377,7 @@ impl Family for NemoChonk {
                         what: format!("NemoChonk FITQ 2.0 placement refused: {error:#}"),
                         how: "Use 0 or 1 to 8 Spark ranks, automatic RTX onboarding, a smaller KV format, or more device memory.".into(),
                     }],
-                    deployment: base_deployment(catalog.has_mtp),
+                    deployment: base_deployment(planned_mtp),
                 }));
             }
         };
@@ -1412,7 +1472,7 @@ impl Family for NemoChonk {
             spec: Some(build_spec(
                 &cfg,
                 outcome.mtp,
-                catalog.has_vision,
+                catalog.has_vision && !catalog.vision_is_fitq2_fq6,
                 catalog.core_mode,
                 true,
                 Some(Exl3Codebook::FitqF32),
@@ -1568,17 +1628,18 @@ impl Family for NemoChonk {
             if let Some(rest) = name.strip_prefix("mtp_layers.0.") {
                 if let Some((e_str, member)) = rest.strip_prefix("experts.").and_then(|s| s.split_once('.')) {
                     if let Ok(expert) = e_str.parse::<usize>() {
-                        if let Some((proj, suffix)) = member.split_once('.') {
-                            if matches!(proj, "w1" | "w2")
-                                && (matches!(suffix, "weight" | "weight_scale")
-                                    || weights::is_exl3_member(suffix))
-                            {
-                                return Some(TensorRole::expert(
-                                    Component::SpeculatorExpert,
-                                    spec.layers.len(),
-                                    expert,
-                                ));
-                            }
+                        let valid = matches!(member, "gate_up" | "up" | "down")
+                            || member.split_once('.').is_some_and(|(proj, suffix)| {
+                                (matches!(proj, "w1" | "w2" | "gate_up" | "up" | "down")
+                                    && matches!(suffix, "weight" | "weight_scale"))
+                                    || (matches!(proj, "w1" | "w2") && weights::is_exl3_member(suffix))
+                            });
+                        if valid {
+                            return Some(TensorRole::expert(
+                                Component::SpeculatorExpert,
+                                spec.layers.len(),
+                                expert,
+                            ));
                         }
                     }
                     return None;
@@ -1624,11 +1685,13 @@ impl Family for NemoChonk {
         }
         if let Some((e_str, member)) = tail.strip_prefix("experts.").and_then(|s| s.split_once('.')) {
             let expert: usize = e_str.parse().ok()?;
-            let (proj, suffix) = member.split_once('.')?;
-            return (matches!(proj, "w1" | "w2")
-                && (matches!(suffix, "weight" | "weight_scale")
-                    || weights::is_exl3_member(suffix)))
-            .then(|| TensorRole::expert(Component::RoutedExpert, block_idx, expert));
+            let valid = matches!(member, "gate_up" | "up" | "down")
+                || member.split_once('.').is_some_and(|(proj, suffix)| {
+                    (matches!(proj, "w1" | "w2" | "gate_up" | "up" | "down")
+                        && matches!(suffix, "weight" | "weight_scale"))
+                        || (matches!(proj, "w1" | "w2") && weights::is_exl3_member(suffix))
+                });
+            return valid.then(|| TensorRole::expert(Component::RoutedExpert, block_idx, expert));
         }
         let component = if tail == "ffn_norm.weight" || tail == "shortcut_moe_pre_norm.weight" {
             Component::Norm
@@ -1713,11 +1776,10 @@ impl Family for NemoChonk {
 
     fn has_native_mtp_weights(&self, snapshot: &std::path::Path) -> anyhow::Result<bool> {
         let config_name = cuteafd_loader_placement::plan::checkpoint::plain_config_name(snapshot);
-        let config_path = snapshot.join(config_name);
-        if !config_path.is_file() {
+        if !snapshot.join(config_name).is_file() {
             return Ok(false);
         }
-        let config = cuteafd_loader_io::read_json_file::<serde_json::Value>(&config_path)?;
+        let config = cuteafd_loader_placement::plan::checkpoint::read_plain_config(snapshot)?;
         if config.get("mtp").is_none_or(serde_json::Value::is_null) {
             return Ok(false);
         }

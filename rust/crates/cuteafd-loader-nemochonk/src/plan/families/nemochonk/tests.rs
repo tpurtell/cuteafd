@@ -4423,6 +4423,9 @@ pub struct Fitq2BankFixtureOpts {
     /// Option-C `fitq2_routed_layout` tag on routed `v41_exl3.json` manifests
     /// (`Some("option_c_input_major")` or `Some("option_c_n64_major")`, `None` for pre-C6).
     pub routed_layout: Option<&'static str>,
+    /// Whether to emit `-ragged` sibling exports (`m{cap}-ragged`) on RTX layouts (`None` follows
+    /// `catalog.has_ragged_trunk_layers()`, `Some(false)` tests fail-closed missing ragged bank).
+    pub include_ragged: Option<bool>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -4436,6 +4439,7 @@ impl Default for Fitq2BankFixtureOpts {
             dense_program_abi: Some(1),
             routed_abi: Some(1),
             routed_layout: Some("option_c_input_major"),
+            include_ragged: None,
         }
     }
 }
@@ -4688,16 +4692,22 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     let lut_sha256 = cuteafd_core::reply_ref_table::table_sha256_hex(&lut_bytes);
 
     // The exports are `#1053` slot-class binaries (native info version 4).
-    let write_routed_layout = |class: SlotClass, layout_name: &str, width: usize, compiled_experts: usize, compute: [u64; 2]| {
+    let emit_ragged = opts
+        .include_ragged
+        .unwrap_or_else(|| catalog.has_ragged_trunk_layers());
+    let write_routed_layout = |class: SlotClass, layout_name: &str, width: usize, compiled_experts: usize, compute: [u64; 2], with_ragged: bool| {
         let pkg_tiers = class.menu();
         let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
         let pkg_root = share.join("exl3").join(&pkg_name);
         let elf_bytes =
             synthetic_elf64_shared_object(if compute == [12, 1] { 183 } else { HOST_ELF_MACHINE });
+        let ragged_modes: &[bool] = if with_ragged { &[false, true] } else { &[false] };
+        for &is_ragged in ragged_modes {
         for &cap in &cuteafd_core::EXL3_CAPACITIES {
             let cap_usize = cap as usize;
             let routed = cap_usize * topk;
-            let dir = pkg_root.join(layout_name).join(format!("m{cap}"));
+            let export_name = if is_ragged { format!("m{cap}-ragged") } else { format!("m{cap}") };
+            let dir = pkg_root.join(layout_name).join(export_name);
             let routes_dir = dir.join("routes");
             std::fs::create_dir_all(&routes_dir).unwrap();
             std::fs::write(dir.join("libcuteafd_exl3.so"), &elf_bytes).unwrap();
@@ -4838,10 +4848,22 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 scalars.extend((0..4).map(|slot| format!("tier{slot}_{name}")));
             }
             scalars.push("route_num_experts".into());
-            let tile_order = match opts.routed_layout {
-                Some("option_c_n64_major") => "n64_major",
-                _ => "input_major",
+            let tile_order = if is_ragged {
+                "input_major"
+            } else {
+                match opts.routed_layout {
+                    Some("option_c_n64_major") => "n64_major",
+                    _ => "input_major",
+                }
             };
+            if is_ragged {
+                doc["ragged"] = json!(true);
+                doc["fitq2_routed_layout"] = json!("option_c_input_major");
+                if cap <= 128 {
+                    doc["tile"] = json!([64, 128, 64, 128]);
+                }
+                pointers.push("ragged_map_ptr".into());
+            }
             doc["route_block"] = json!(if cap > 128 { 64 } else { 8 });
             doc["warp_specialized"] = json!(cap > 128);
             doc["native_info_version"] = json!(4);
@@ -4854,14 +4876,15 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
             )
             .unwrap();
         }
+        }
     };
 
     let trunk = catalog.routed.class;
     for &rtx in &opts.rtx_worlds {
-        write_routed_layout(trunk, &format!("rtx-tp{rtx}"), inter / rtx, experts, [12, 0]);
+        write_routed_layout(trunk, &format!("rtx-tp{rtx}"), inter / rtx, experts, [12, 0], emit_ragged);
     }
     if opts.include_mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
-        write_routed_layout(draft_slot_class(catalog), "rtx-tp1", inter, experts, [12, 0]);
+        write_routed_layout(draft_slot_class(catalog), "rtx-tp1", inter, experts, [12, 0], catalog.mtp_is_ragged);
     }
     for &sparks in &opts.spark_worlds {
         if sparks == 0 {
@@ -4879,6 +4902,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 split.width,
                 compiled_experts,
                 [12, 1],
+                false,
             );
         }
     }
@@ -4918,10 +4942,16 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
         let lut_bytes = std::fs::read(base_dir.join("trellis_lut.bin")).unwrap();
         let route_elf_bytes = std::fs::read(base_dir.join("routes/libv41_exl3_routes.so")).unwrap();
 
+        let modes: &[bool] = if layout_dir.join("m1-ragged").is_dir() { &[false, true] } else { &[false] };
+        for &is_ragged in modes {
         for cap in fitq_decode::ROUTED_CAPACITIES {
             let cap_usize = cap as usize;
             let routed = cap_usize * topk;
-            let dir = layout_dir.join(format!("m{cap}-a8-decode"));
+            let dir = layout_dir.join(if is_ragged {
+                format!("m{cap}-a8-decode-ragged")
+            } else {
+                format!("m{cap}-a8-decode")
+            });
             let routes_dir = dir.join("routes");
             std::fs::create_dir_all(&routes_dir).unwrap();
             std::fs::write(dir.join("libcuteafd_exl3.so"), &elf_bytes).unwrap();
@@ -4945,7 +4975,19 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
             doc["decode_capacity"] = json!(true);
             doc["activations"] = json!("a8");
             doc["a8_decode"] = json!(true);
-            let tile_order = doc["fitq2_slots"]["tile_order"].as_str().unwrap().to_owned();
+            let tile_order = if is_ragged {
+                "input_major".to_owned()
+            } else {
+                doc["fitq2_slots"]["tile_order"].as_str().unwrap().to_owned()
+            };
+            if is_ragged {
+                doc["ragged"] = json!(true);
+                doc["fitq2_routed_layout"] = json!("option_c_input_major");
+                doc["objects"][0]["pointer_slots"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("ragged_map_ptr"));
+            }
             doc["fitq2_slots"] = slot_record(class, SlotKernel::A8Decode, &tile_order);
             doc.as_object_mut().unwrap().remove("route_block");
             doc["route_preparation"]["sha256"] = json!(route_sha256);
@@ -4965,6 +5007,7 @@ pub fn add_synthetic_nemochonk_fitq2_a8_decode_exports(
                 serde_json::to_vec_pretty(&doc).unwrap(),
             )
             .unwrap();
+        }
         }
     };
 
@@ -5004,26 +5047,47 @@ pub fn add_synthetic_nemochonk_fitq2_a8_prefill_exports(
         for layout in layouts {
             let layout = layout.unwrap().path();
             let spark = !layout.file_name().unwrap().to_str().unwrap().starts_with("rtx-");
+            let modes: &[bool] = if layout.join("m1-ragged").is_dir() { &[false, true] } else { &[false] };
+            for &is_ragged in modes {
             for capacity in cuteafd_core::EXL3_CAPACITIES.into_iter().filter(|&capacity| capacity > 128) {
-                let (base, dir) = (layout.join(format!("m{capacity}")), layout.join(format!("m{capacity}-a8")));
+                let (base, dir) = (
+                    layout.join(format!("m{capacity}")),
+                    layout.join(if is_ragged {
+                        format!("m{capacity}-a8-ragged")
+                    } else {
+                        format!("m{capacity}-a8")
+                    }),
+                );
                 std::fs::create_dir_all(dir.join("routes")).unwrap();
                 for file in ["libcuteafd_exl3.so", "trellis_lut.bin", "routes/v41_exl3_routes.json", "routes/libv41_exl3_routes.so"] {
                     std::fs::copy(base.join(file), dir.join(file)).unwrap();
                 }
                 let mut doc: Value = serde_json::from_slice(&std::fs::read(base.join("v41_exl3.json")).unwrap()).unwrap();
                 let width = doc["intermediate"].as_u64().unwrap();
-                let tile_order = doc["fitq2_slots"]["tile_order"].as_str().unwrap().to_owned();
+                let tile_order = if is_ragged {
+                    "input_major".to_owned()
+                } else {
+                    doc["fitq2_slots"]["tile_order"].as_str().unwrap().to_owned()
+                };
                 doc["activations"] = json!("a8");
                 doc["fitq2_slots"] = slot_record(class, SlotKernel::A8Prefill, &tile_order);
                 let [buffers, contract] =
                     crate::families::nemochonk::workspace::a8_prefill_export_records(cfg, width, capacity, spark).unwrap();
                 doc["buffers"] = buffers;
                 doc["fitq_ws_a8"] = contract;
+                if is_ragged {
+                    doc["ragged"] = json!(true);
+                    doc["fitq2_routed_layout"] = json!("option_c_input_major");
+                }
                 // The core writes the token sums itself, with the layer's `down_svh` and the certified shift.
                 let core = &mut doc["objects"][0];
                 core["pointer_slots"].as_array_mut().unwrap().extend([json!("down_svh_ptr"), json!("output_ptr")]);
+                if is_ragged {
+                    core["pointer_slots"].as_array_mut().unwrap().push(json!("ragged_map_ptr"));
+                }
                 core["scalar_slots"].as_array_mut().unwrap().push(json!("accum_shift"));
                 std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            }
             }
         }
     }
@@ -10950,4 +11014,1551 @@ fn nemochonk_kv_tier_plan_admission_zero_other_bytes_and_fail_closed_guards() {
             "0 Sparks under {mode:?} must fail closed"
         );
     }
+}
+
+/// Write a faithful synthetic NemoChonk FITQ 2.0 ragged package mirroring every real-package
+/// form of the `kakapo` `level4/out` & `out-empirical` packages (`#1537` / `#1612` PR 1):
+/// - Companion `params.json` + HF `config.json` (`model_type: "nemochonk"`, `sublayer_types`,
+///   `quantization_config.version: "2.0"`)
+/// - `tok_embeddings.weight`: `Kind::Int8Row` (`Bf16Rows`)
+/// - `output.weight`: `Kind::InputRotated` (`fq6`, `rot_in=128, rot_out=1`, `Bf16Rows`)
+/// - Trunk DSA `wk`/`wv`: `Kind::Exact` BF16; mixed core codes (`fq4p5`, `fq5`, `fq5p5`, `fq6`, `plain8`)
+/// - Stock bare ungated `gate_up` & `down` (`halves == 1`, NO `.weight` suffix) across all MoE
+///   layers + `mtp_layers.0` (`rec.layer == -1`, `fq6`, summary key `"mtp.0"`)
+/// - Optional quantized `fq6` MTP `indexer.{wk,wq_b}` & `routed_expert_{down_proj,up_proj}`
+/// - Mixed Pixtral vision tower: `Kind::NativeVisionFq6` (`fq6`, `rot_out=1`) + `Kind::Exact` BF16
+///   (including `layers.{1,2}.feed_forward.w1.weight`, `patch_conv`, norms).
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_arguments)]
+pub fn write_real_package_ragged_nemochonk_snapshot(
+    dir: &Path,
+    base_params: &Value,
+    ragged_blocks_fn: &dyn Fn(Option<usize>, usize, usize) -> usize,
+    include_mtp: bool,
+    quantize_mtp_pair_proj: bool,
+    include_vision: bool,
+    mutate_manifest: &dyn Fn(&mut Value),
+) -> NemoChonkConfig {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+
+    std::fs::create_dir_all(dir).unwrap();
+    let mut params_json = base_params.clone();
+    if let Some(obj) = params_json.as_object_mut() {
+        obj.remove("quantization");
+        obj.remove("converted");
+        if !include_mtp {
+            obj.remove("mtp");
+        }
+        if !include_vision {
+            obj.remove("vision_encoder");
+        }
+    }
+    let cfg = NemoChonkConfig::from_params(&params_json).expect("valid NemoChonk params.json");
+    std::fs::write(
+        dir.join("params.json"),
+        serde_json::to_vec(&params_json).unwrap(),
+    )
+    .unwrap();
+
+    // Synthesize exact matching HF `config.json` with `sublayer_types` + `quantization_config`.
+    let sublayer_types: Vec<&str> = cfg
+        .hybrid_layer_pattern
+        .chars()
+        .map(|c| match c {
+            'M' => "linear_attention",
+            '*' => "indexed_attention",
+            '-' => "feed_forward",
+            'E' => "merged_experts",
+            other => panic!("unexpected pattern char {other}"),
+        })
+        .collect();
+    let mut hf_cfg = json!({
+        "architectures": ["NemoChonkForCausalLM"],
+        "model_type": "nemochonk",
+        "torch_dtype": "bfloat16",
+        "num_hidden_layers": cfg.n_layers,
+        "sublayer_types": sublayer_types,
+        "hidden_size": cfg.dim,
+        "intermediate_size": cfg.hidden_dim,
+        "hidden_act": "clamped_relu2",
+        "activation_clamp": cfg.squared_relu_tanh_clamp_scale,
+        "vocab_size": cfg.vocab_size,
+        "rms_norm_eps": cfg.norm_eps,
+        "tie_word_embeddings": cfg.tied_embeddings,
+        "max_position_embeddings": cfg.max_position_embeddings,
+        "num_attention_heads": cfg.n_heads,
+        "num_key_value_heads": cfg.n_kv_heads,
+        "head_dim": cfg.head_dim,
+        "index_topk": cfg.dsa.topk,
+        "index_n_heads": cfg.dsa.n_heads,
+        "index_head_dim": cfg.dsa.head_dim,
+        "index_norm_eps": cfg.dsa.norm_eps,
+        "gdp_heads": cfg.gdp.n_qk_heads,
+        "gdp_key_dim": cfg.gdp.qk_head_dim,
+        "gdp_value_dim": cfg.gdp.v_head_dim,
+        "gdp_rank": cfg.gdp.num_householder,
+        "linear_conv_kernel_dim": cfg.gdp.conv_kernel_size,
+        "num_residual_streams": cfg.wide_residual.num_residuals,
+        "residual_max_forget": cfg.wide_residual.retention_max_forget,
+        "num_experts": cfg.moe.num_experts,
+        "num_experts_per_tok": cfg.moe.num_experts_per_tok,
+        "moe_intermediate_size": cfg.moe.expert_hidden_dim,
+        "expert_hidden_size": cfg.moe.expert_latent_dim,
+        "routed_scaling_factor": cfg.moe.routed_scale,
+        "num_nextn_predict_layers": cfg.mtp.as_ref().map_or(0, |m| m.n_layers),
+        "quantization_config": {
+            "quant_method": "fitq",
+            "version": "2.0",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        },
+    });
+    if let Some(lb) = cfg.gdp.decay_lower_bound {
+        hf_cfg["gdp_decay_lower_bound"] = json!(lb);
+    }
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec(&hf_cfg).unwrap(),
+    )
+    .unwrap();
+
+    let keep_list = crate::families::nemochonk::core::expected(
+        &cfg,
+        include_mtp.then_some(crate::families::nemochonk::core::MtpLinear::Bf16),
+    );
+    let keep_names: BTreeSet<&str> = keep_list.keys().map(String::as_str).collect();
+    let dsa_sublayers: BTreeSet<usize> = cfg
+        .blocks
+        .iter()
+        .filter(|b| b.is_dsa())
+        .map(|b| b.mixer_sublayer)
+        .collect();
+    let all_tensors = tensors_for_config(&cfg);
+
+    #[derive(Clone)]
+    struct PlannedPart {
+        key: String,
+        field: &'static str,
+        dtype: &'static str,
+        shape: Vec<usize>,
+        len: u64,
+    }
+    struct PlannedRec {
+        name: String,
+        json_base: Value,
+        parts: Vec<PlannedPart>,
+    }
+
+    let mut recs: Vec<PlannedRec> = Vec::new();
+    let mut next_part_id: u32 = 0;
+    let mut next_part = |field: &'static str, dtype: &'static str, shape: Vec<usize>| -> PlannedPart {
+        let id = next_part_id;
+        next_part_id += 1;
+        let elems: u64 = shape.iter().map(|&d| d as u64).product();
+        PlannedPart {
+            key: format!("p{id}"),
+            field,
+            dtype,
+            shape,
+            len: elems * fitq2_item_bytes(dtype),
+        }
+    };
+
+    let mut sign_groups: BTreeMap<String, ()> = BTreeMap::new();
+    let mut ensure_sign = |recs: &mut Vec<PlannedRec>,
+                           next_part: &mut dyn FnMut(&'static str, &'static str, Vec<usize>) -> PlannedPart,
+                           sign_name: String,
+                           layer: i64,
+                           k: usize|
+     -> String {
+        if sign_groups.contains_key(&sign_name) {
+            return sign_name;
+        }
+        let bits = next_part("bits", "U32", vec![k / 32]);
+        let json_base = json!({
+            "kind": "signs",
+            "n": k,
+            "block": 128,
+            "shape": [k],
+            "layer": layer,
+            "role": "signs",
+            "parts": { "bits": bits.key },
+        });
+        recs.push(PlannedRec {
+            name: sign_name.clone(),
+            json_base,
+            parts: vec![bits],
+        });
+        sign_groups.insert(sign_name.clone(), ());
+        sign_name
+    };
+
+    let push_packed = |recs: &mut Vec<PlannedRec>,
+                       next_part: &mut dyn FnMut(&'static str, &'static str, Vec<usize>) -> PlannedPart,
+                       name: String,
+                       layer: i64,
+                       role: &str,
+                       code: &str,
+                       shape: [usize; 2],
+                       sign_in: String,
+                       rot_out: u64| {
+        let [n, k] = shape;
+        let s_row = next_part("s_row", "F32", vec![n]);
+        let mut parts_obj = serde_json::Map::new();
+        let mut parts = Vec::new();
+        if code == "plain8" {
+            let u8_part = next_part("u8", "U8", vec![n, k]);
+            parts_obj.insert("u8".into(), json!(u8_part.key));
+            parts_obj.insert("s_row".into(), json!(s_row.key));
+            parts.push(u8_part);
+            parts.push(s_row);
+            if rot_out > 1 {
+                let out_signs = next_part("out_signs", "U32", vec![n / 32]);
+                parts_obj.insert("out_signs".into(), json!(out_signs.key));
+                parts.push(out_signs);
+            }
+            let json_base = json!({
+                "kind": "plain8",
+                "shape": [n, k],
+                "layer": layer,
+                "role": role,
+                "rot_in": 128,
+                "rot_out": rot_out,
+                "sign_in": sign_in,
+                "parts": Value::Object(parts_obj),
+            });
+            recs.push(PlannedRec { name, json_base, parts });
+        } else {
+            let (words, unit_bits) = fitq2_code_meta(code);
+            let streams = next_part("streams", "U32", vec![k / 16, n / 16, words]);
+            parts_obj.insert("streams".into(), json!(streams.key));
+            parts_obj.insert("s_row".into(), json!(s_row.key));
+            parts.push(streams);
+            parts.push(s_row);
+            if rot_out > 1 {
+                let out_signs = next_part("out_signs", "U32", vec![n / 32]);
+                parts_obj.insert("out_signs".into(), json!(out_signs.key));
+                parts.push(out_signs);
+            }
+            let json_base = json!({
+                "kind": "packed",
+                "shape": [n, k],
+                "layer": layer,
+                "role": role,
+                "rot_in": 128,
+                "rot_out": rot_out,
+                "sign_in": sign_in,
+                "tile_order": "input_major",
+                "effort": "default",
+                "code": code,
+                "unit": f32::from_bits(unit_bits) as f64,
+                "parts": Value::Object(parts_obj),
+            });
+            recs.push(PlannedRec { name, json_base, parts });
+        }
+    };
+
+    let full_blocks = cfg.moe.expert_hidden_dim / 128;
+    let latent = cfg.moe.expert_latent_dim;
+    let mut ragged_layers_json = serde_json::Map::new();
+    let mut routed_seen: BTreeSet<(Option<usize>, usize)> = BTreeSet::new();
+    let trunk_routed_codes = ["fq1p25", "fq2p5", "fq4p5"];
+    let gdp_codes = ["fq4p5", "fq5", "fq5p5", "fq6"];
+
+    let extra_mtp_quant: BTreeSet<&str> = if include_mtp && quantize_mtp_pair_proj {
+        BTreeSet::from([
+            "mtp_layers.0.attention.indexer.wk.weight",
+            "mtp_layers.0.attention.indexer.wq_b.weight",
+            "mtp_layers.0.routed_expert_down_proj.weight",
+            "mtp_layers.0.routed_expert_up_proj.weight",
+        ])
+    } else {
+        BTreeSet::new()
+    };
+
+    for (name, dtype, shape) in &all_tensors {
+        if name.ends_with(".qscale_weight") || name.ends_with(".weight_scale") {
+            continue;
+        }
+        // Routed experts: emit bare `gate_up` & `down` with ragged per-expert width.
+        let is_mtp_routed = name.starts_with("mtp_layers.0.experts.");
+        let is_trunk_routed = name.starts_with("layers.") && name.contains(".experts.");
+        if is_trunk_routed || is_mtp_routed {
+            let (sub_opt, expert_idx) = if is_mtp_routed {
+                let tail = name.strip_prefix("mtp_layers.0.experts.").unwrap();
+                let (e_str, _) = tail.split_once('.').unwrap();
+                (None, e_str.parse::<usize>().unwrap())
+            } else {
+                let tail = name.strip_prefix("layers.").unwrap();
+                let (sub_str, rest) = tail.split_once(".experts.").unwrap();
+                let (e_str, _) = rest.split_once('.').unwrap();
+                (Some(sub_str.parse::<usize>().unwrap()), e_str.parse::<usize>().unwrap())
+            };
+            if !routed_seen.insert((sub_opt, expert_idx)) {
+                continue;
+            }
+            let n_e = ragged_blocks_fn(sub_opt, expert_idx, full_blocks);
+            let inter_e = n_e * 128;
+            let (layer_prefix, layer_field, role, code, gu_sign_name, down_sign_name) =
+                match sub_opt {
+                    Some(sub) => (
+                        format!("layers.{sub}"),
+                        sub as i64,
+                        "experts",
+                        trunk_routed_codes[expert_idx % trunk_routed_codes.len()],
+                        format!("L{sub}.in.experts.gate_up"),
+                        format!("L{sub}.in.experts.{expert_idx}.down"),
+                    ),
+                    None => (
+                        "mtp_layers.0".to_owned(),
+                        -1i64,
+                        "mtp",
+                        "fq6",
+                        "MTP.in.layers.0.experts.gate_up".to_owned(),
+                        format!("MTP.in.layers.0.experts.{expert_idx}.down"),
+                    ),
+                };
+            let gu_sign = ensure_sign(&mut recs, &mut next_part, gu_sign_name, layer_field, latent);
+            let dn_sign = ensure_sign(&mut recs, &mut next_part, down_sign_name, layer_field, inter_e);
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                format!("{layer_prefix}.experts.{expert_idx}.gate_up"),
+                layer_field,
+                role,
+                code,
+                [inter_e, latent],
+                gu_sign,
+                128,
+            );
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                format!("{layer_prefix}.experts.{expert_idx}.down"),
+                layer_field,
+                role,
+                code,
+                [latent, inter_e],
+                dn_sign,
+                128,
+            );
+            continue;
+        }
+
+        // `tok_embeddings.weight`: Kind::Int8Row (`scale` F16 + `u8` U8).
+        if name == "tok_embeddings.weight" {
+            let scale = next_part("scale", "F16", vec![shape[0]]);
+            let u8_part = next_part("u8", "U8", shape.clone());
+            let json_base = json!({
+                "kind": "int8row",
+                "shape": shape,
+                "layer": -1,
+                "role": "embedding",
+                "parts": { "scale": scale.key, "u8": u8_part.key },
+            });
+            recs.push(PlannedRec {
+                name: name.clone(),
+                json_base,
+                parts: vec![scale, u8_part],
+            });
+            continue;
+        }
+
+        // `output.weight`: Kind::InputRotated (`fq6`, `rot_in=128, rot_out=1`, no `out_signs`).
+        if name == "output.weight" {
+            let sign = ensure_sign(&mut recs, &mut next_part, "HEAD.in".into(), -1, shape[1]);
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                name.clone(),
+                -1,
+                "head",
+                "fq6",
+                [shape[0], shape[1]],
+                sign,
+                1,
+            );
+            continue;
+        }
+
+        // Trunk DSA `wk`/`wv`: keep as Kind::Exact BF16 (matching real kakapo package).
+        let is_trunk_dsa_kv = name.strip_prefix("layers.").is_some_and(|rest| {
+            rest.split_once('.').is_some_and(|(sub, tail)| {
+                matches!(tail, "attention.wk.weight" | "attention.wv.weight")
+                    && sub.parse::<usize>().ok().is_some_and(|s| dsa_sublayers.contains(&s))
+            })
+        });
+        if is_trunk_dsa_kv {
+            let sub: usize = name.strip_prefix("layers.").unwrap().split('.').next().unwrap().parse().unwrap();
+            let data = next_part("data", "BF16", shape.clone());
+            recs.push(PlannedRec {
+                name: name.clone(),
+                json_base: json!({
+                    "kind": "exact",
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "layer": sub as i64,
+                    "role": "attn",
+                    "parts": { "data": data.key },
+                }),
+                parts: vec![data],
+            });
+            continue;
+        }
+
+        // Keep-list core linears + optional quantized MTP linears.
+        if keep_names.contains(name.as_str()) || extra_mtp_quant.contains(name.as_str()) {
+            let is_mtp = name.starts_with("mtp_");
+            let layer_id = if is_mtp {
+                -1i64
+            } else {
+                name.strip_prefix("layers.")
+                    .and_then(|r| r.split('.').next())
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(-1)
+            };
+            let code = if is_mtp {
+                "fq6"
+            } else if name.ends_with(".attention.wo.weight") {
+                if layer_id % 2 == 0 { "plain8" } else { "fq6" }
+            } else if name.contains(".attention.") && !dsa_sublayers.contains(&(layer_id as usize)) {
+                // GDP (wq, wk, wv, wo_gate): homogeneous per layer across fq4p5..fq6.
+                gdp_codes[(layer_id as usize) % gdp_codes.len()]
+            } else if name.contains(".shared_experts.") || name.contains(".ffn.ffn.") {
+                match (layer_id as usize) % 4 {
+                    0 => "fq5",
+                    1 => "fq5p5",
+                    2 => "fq6",
+                    _ => "plain8",
+                }
+            } else {
+                if layer_id % 2 == 0 { "fq6" } else { "plain8" }
+            };
+            let sign_name = if is_mtp {
+                format!("MTP.in.k{}", shape[1])
+            } else {
+                format!("L{layer_id}.in.core.k{}", shape[1])
+            };
+            let sign = ensure_sign(&mut recs, &mut next_part, sign_name, layer_id, shape[1]);
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                name.clone(),
+                layer_id,
+                if is_mtp { "mtp" } else { "core" },
+                code,
+                [shape[0], shape[1]],
+                sign,
+                128,
+            );
+            continue;
+        }
+
+        // Mixed Pixtral vision tower: 2D weights as NativeVisionFq6 EXCEPT layers.{1,2}.feed_forward.w1.
+        if crate::families::nemochonk::weights::is_vision_tensor(name)
+            && shape.len() == 2
+            && name.ends_with(".weight")
+            && name != "vision_encoder.transformer.layers.1.feed_forward.w1.weight"
+            && name != "vision_encoder.transformer.layers.2.feed_forward.w1.weight"
+        {
+            let sign = ensure_sign(
+                &mut recs,
+                &mut next_part,
+                format!("VISION.in.k{}", shape[1]),
+                -1,
+                shape[1],
+            );
+            push_packed(
+                &mut recs,
+                &mut next_part,
+                name.clone(),
+                -1,
+                "vision",
+                "fq6",
+                [shape[0], shape[1]],
+                sign,
+                1,
+            );
+            continue;
+        }
+
+        // Remaining exact native tensors (norms, router, conv1d, MTP exact, exact vision).
+        let dtype_static: &'static str = match &**dtype {
+            "BF16" => "BF16",
+            "F32" => "F32",
+            "F16" => "F16",
+            "U8" => "U8",
+            "I32" => "I32",
+            "U32" => "U32",
+            other => panic!("unexpected fixture exact dtype {other}"),
+        };
+        let layer_id = if name.starts_with("mtp_") || crate::families::nemochonk::weights::is_vision_tensor(name) {
+            -1i64
+        } else if let Some(rest) = name.strip_prefix("layers.") {
+            rest.split('.').next().unwrap().parse::<i64>().unwrap()
+        } else {
+            -1i64
+        };
+        let role = if crate::families::nemochonk::weights::is_vision_tensor(name) {
+            "vision"
+        } else if name.starts_with("mtp_") {
+            "mtp"
+        } else {
+            "exact"
+        };
+        let data = next_part("data", dtype_static, shape.clone());
+        recs.push(PlannedRec {
+            name: name.clone(),
+            json_base: json!({
+                "kind": "exact",
+                "dtype": dtype_static,
+                "shape": shape,
+                "layer": layer_id,
+                "role": role,
+                "parts": { "data": data.key },
+            }),
+            parts: vec![data],
+        });
+    }
+
+    // Build `meta.ragged_expert_intermediate.layers` for every layer that has at least one n_e < full_blocks.
+    for b in cfg.moe_blocks() {
+        let sub = cfg.blocks[b].mixer_sublayer;
+        let blocks: Vec<usize> = (0..cfg.moe.num_experts)
+            .map(|e| ragged_blocks_fn(Some(sub), e, full_blocks))
+            .collect();
+        if blocks.iter().any(|&n| n < full_blocks) {
+            ragged_layers_json.insert(
+                sub.to_string(),
+                json!({ "full_blocks": full_blocks, "blocks": blocks }),
+            );
+        }
+    }
+    if include_mtp && cfg.mtp.as_ref().is_some_and(|m| m.is_moe) {
+        let blocks: Vec<usize> = (0..cfg.moe.num_experts)
+            .map(|e| ragged_blocks_fn(None, e, full_blocks))
+            .collect();
+        if blocks.iter().any(|&n| n < full_blocks) {
+            ragged_layers_json.insert(
+                "mtp.0".to_owned(),
+                json!({ "full_blocks": full_blocks, "blocks": blocks }),
+            );
+        }
+    }
+
+    let shard_count = if recs.len() > 4000 { 8 } else { 1 };
+    let chunk_len = recs.len().div_ceil(shard_count);
+    let mut shards_meta = Vec::with_capacity(shard_count);
+    let mut weight_map = serde_json::Map::new();
+    let mut tensors_manifest = serde_json::Map::new();
+
+    for (shard_idx, chunk) in recs.chunks(chunk_len).enumerate() {
+        let file_name = if shard_count == 1 {
+            "model.safetensors".to_owned()
+        } else {
+            format!("model-{:05}-of-{:05}.safetensors", shard_idx + 1, shard_count)
+        };
+        let mut header_map = serde_json::Map::new();
+        header_map.insert(
+            "__metadata__".into(),
+            json!({
+                "format": "fitq",
+                "version": "2.0",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json",
+            }),
+        );
+        let mut cursor = 0u64;
+        let mut pad_idx = 0usize;
+        for rec in chunk {
+            let mut rec_json = rec.json_base.clone();
+            rec_json["shard"] = json!(shard_idx);
+            tensors_manifest.insert(rec.name.clone(), rec_json);
+            for part in &rec.parts {
+                let needs_align =
+                    part.len >= 256 || matches!(part.field, "streams" | "u8" | "s_row");
+                if needs_align && cursor % 256 != 0 {
+                    let pad_len = 256 - (cursor % 256);
+                    header_map.insert(
+                        format!("__fitq_pad_{pad_idx}"),
+                        json!({
+                            "dtype": "U8",
+                            "shape": [pad_len],
+                            "data_offsets": [cursor, cursor + pad_len],
+                        }),
+                    );
+                    pad_idx += 1;
+                    cursor += pad_len;
+                }
+                let start = cursor;
+                let end = cursor + part.len;
+                header_map.insert(
+                    part.key.clone(),
+                    json!({
+                        "dtype": part.dtype,
+                        "shape": part.shape,
+                        "data_offsets": [start, end],
+                    }),
+                );
+                weight_map.insert(part.key.clone(), json!(file_name));
+                cursor = end;
+            }
+        }
+        let base_json = serde_json::to_vec(&header_map).unwrap();
+        let mut offset = ((base_json.len() + 8) as u64).next_multiple_of(256);
+        let (final_raw, total_bytes) = loop {
+            let total = (cursor + offset).next_multiple_of(16384);
+            let pad_len = total - offset - cursor;
+            let mut raw = if pad_len > 0 {
+                let mut v = Vec::with_capacity(base_json.len() + 96);
+                v.extend_from_slice(&base_json[..base_json.len() - 1]);
+                let suffix = format!(
+                    ",\"__fitq_shard_pad\":{{\"data_offsets\":[{cursor},{}],\"dtype\":\"U8\",\"shape\":[{pad_len}]}}}}",
+                    cursor + pad_len
+                );
+                v.extend_from_slice(suffix.as_bytes());
+                v
+            } else {
+                base_json.clone()
+            };
+            let needed = ((raw.len() + 8) as u64).next_multiple_of(256);
+            if needed == offset {
+                raw.resize((offset - 8) as usize, b' ');
+                break (raw, total);
+            }
+            offset = needed;
+        };
+        let mut f = std::fs::File::create(dir.join(&file_name)).unwrap();
+        f.write_all(&(final_raw.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(&final_raw).unwrap();
+        f.set_len(total_bytes).unwrap();
+        shards_meta.push(json!({
+            "file": file_name,
+            "bytes": total_bytes,
+            "data_offset": offset,
+            "sha256": "0".repeat(64),
+        }));
+    }
+
+    let mut meta = json!({
+        "snapshot": "2.0",
+        "partial": null,
+        "a8_block_size": 128,
+        "names": {
+            "embedding": "tok_embeddings.weight",
+            "experts": "experts",
+            "head": "output.weight",
+            "layers": "layers.",
+        },
+        "shards": shards_meta,
+        "weights_sha256": "fixture-nemochonk-ragged-real-forms",
+    });
+    if !ragged_layers_json.is_empty() {
+        meta["required_features"] = json!([cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE]);
+        meta[cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE] = json!({
+            "block": 128,
+            "align_blocks": 1,
+            "layers": Value::Object(ragged_layers_json),
+        });
+    }
+    let mut manifest_root = json!({
+        "format": "FITQ",
+        "version": 2,
+        "tile_order": "input_major",
+        "meta": meta,
+        "tensors": tensors_manifest,
+    });
+    mutate_manifest(&mut manifest_root);
+    std::fs::write(
+        dir.join("fitq_manifest.json"),
+        serde_json::to_vec(&manifest_root).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({ "metadata": {}, "weight_map": weight_map })).unwrap(),
+    )
+    .unwrap();
+    cfg
+}
+
+/// `#1612` PR 1 end-to-end offline planner & catalog verification mirroring every real-package
+/// form of the `kakapo` NemoChonk-Flash FITQ 2.0 ragged checkpoints (`-no-zeros` / `-empirically-alive`):
+/// - Opens 92-layer / 512-expert Flash package with companion `params.json` + HF `config.json`,
+///   `Int8Row` embedding, `InputRotated` head (`Bf16Rows`), exact BF16 trunk DSA `wk`/`wv`,
+///   mixed core codes (`fq4p5..fq6`, `plain8`), stock ungated bare `gate_up`/`down`, ragged
+///   intermediate widths (`13..=56` blocks across 36 MoE layers + `mtp.0` `rec.layer == -1`),
+///   quantized `fq6` MTP pair projections, and mixed 211-`NativeVisionFq6` + 65-`Exact` vision;
+/// - Plans 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, `--mtp 0`, `VISION=off` & `VISION=auto`
+///   cleanly (`fits == true`, `executable() == true`, **`other_bytes == 0`**);
+/// - Fails closed on `VISION=rtx|spark` (`#1616`), `--mtp 3`, `EXPERT_SWAP_BOUNDARY=static|on`,
+///   mismatched `128 * full_blocks != expert_hidden_dim`, and unlisted uniformly shrunk layers.
+#[test]
+fn real_package_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other() {
+    use crate::families::nemochonk::fitq2::{
+        plan_core_exact_staging, plan_trunk_routed_staging, Fitq2Catalog,
+    };
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_plan::plan::{PlanInput, RuntimeStatus};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &flash_params_json(),
+        &|sub_opt, e, full_blocks| match sub_opt {
+            // Trunk: mirror real 13..=56 block distribution across 512 experts.
+            Some(sub) => 13 + ((sub * 7 + e * 11) % (full_blocks - 12)),
+            // MTP: mirror real 50..=56 block distribution.
+            None => 50 + (e % (full_blocks - 49)),
+        },
+        true,
+        true,
+        true,
+        &|_| {},
+    );
+
+    // 1. Open via CheckpointView + NemoChonkConfig::read + Fitq2Catalog::open (TP1 & TP2).
+    let cfg_disk = NemoChonkConfig::read(dir.path()).unwrap();
+    assert_eq!(cfg_disk.n_layers, 92);
+    assert_eq!(cfg_disk.moe.num_experts, 512);
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    assert!(view.metadata_files().iter().any(|f| f == "params.json"));
+    assert!(view.metadata_files().iter().any(|f| f == "config.json"));
+    let manifest = view.fitq2().expect("FITQ 2.0 ragged manifest");
+    assert_eq!(manifest.ragged.as_ref().unwrap().layers.len(), 37);
+
+    // Verify exact 211 NativeVisionFq6 + 65 Exact = 276 vision records.
+    let vis_fq6 = manifest
+        .records
+        .values()
+        .filter(|r| matches!(r.kind, cuteafd_loader_io::formats::fitq2::Kind::NativeVisionFq6 { .. }))
+        .count();
+    let vis_exact = manifest
+        .records
+        .iter()
+        .filter(|(k, r)| weights::is_vision_tensor(k) && r.kind == cuteafd_loader_io::formats::fitq2::Kind::Exact)
+        .count();
+    assert_eq!((vis_fq6, vis_exact), (211, 65));
+
+    let cat_tp2 = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+    assert!(cat_tp2.is_ragged);
+    assert!(cat_tp2.embedding_is_int8row);
+    assert!(cat_tp2.head_is_input_rotated);
+    assert!(cat_tp2.vision_is_fitq2_fq6);
+    assert!(cat_tp2.mtp_has_quantized_pair_proj);
+    assert!(cat_tp2.has_mtp && cat_tp2.mtp_routed_is_fitq2 && cat_tp2.has_vision);
+    assert!(cat_tp2.vision_inventory(&cfg, &view.config().unwrap()).unwrap().is_none());
+    assert!(!cat_tp2.core_projections.contains_key("output"));
+
+    // Verify core exact staging routes Int8Row embedding & InputRotated head through Bf16Rows,
+    // and keeps trunk DSA wk/wv in verbatim BF16 on their owning rank.
+    let exact_r0 = plan_core_exact_staging(&cfg, &cat_tp2, manifest, 0, 2, false).unwrap();
+    let exact_r1 = plan_core_exact_staging(&cfg, &cat_tp2, manifest, 1, 2, false).unwrap();
+    assert!(
+        exact_r0.decoded_embedding.is_some() && exact_r1.decoded_embedding.is_none(),
+        "rank 0 owns Whole(0) Int8Row tok_embeddings.weight"
+    );
+    assert!(exact_r0.decoded_verbatim.is_empty(), "head_rank=1 owns InputRotated output.weight");
+    assert_eq!(exact_r1.decoded_verbatim.len(), 1);
+    assert_eq!(exact_r1.decoded_verbatim[0].record_name, "output.weight");
+    assert!(
+        exact_r0.verbatim.iter().any(|e| e.record_name == "layers.5.attention.wk.weight")
+            && exact_r1.verbatim.iter().any(|e| e.record_name == "layers.12.attention.wk.weight"),
+        "exact BF16 trunk DSA wk/wv must be staged on their alternating DSA owning ranks"
+    );
+
+    // Verify trunk routed staging plans all 36 MoE layers on TP2 rank 0 & rank 1 with exact accounting.
+    let routed_r0 = plan_trunk_routed_staging(&cfg, &cat_tp2, &view, 2, 0, false, ExpertTileOrder::InputMajor).unwrap();
+    assert_eq!(routed_r0.len(), 36);
+    assert!(routed_r0.values().all(|p| p.verify_accounting().is_ok()));
+
+    // 2. Full PlanInput::open_with_families + 2× RTX PRO 6000 (95.59 GiB each), 0 Sparks, --mtp 0.
+    let bank_dir = tempfile::tempdir().unwrap();
+    let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        bank_dir.path(),
+        &cfg,
+        &cat_tp2,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![],
+            include_mtp: false,
+            ..Default::default()
+        },
+    );
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let make_opts = |mtp: usize, vision: MediaMode, swap: ExpertSwapBoundary| {
+        let mut opts = plan_options(2, 0, 16, 64);
+        opts.vision = vision;
+        let layout = opts.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+        layout.native_mtp_layers = mtp;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.expert_swap_boundary = swap;
+        layout.workspace_manifest = Some(bank_manifest.clone());
+        opts
+    };
+
+    for vision_mode in [MediaMode::Off, MediaMode::Auto] {
+        let report = input
+            .plan(&make_opts(0, vision_mode, ExpertSwapBoundary::Off))
+            .unwrap();
+        assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "vision={vision_mode:?}: {:?}", report.hints);
+        assert!(
+            report.fits && report.placement_supported && report.executable(),
+            "2x RTX PRO 6000 --mtp 0 vision={vision_mode:?} must fit and execute: {:?}",
+            report.hints
+        );
+        assert!(report.encoder.as_ref().is_none_or(|e| !e.vision_on()));
+        let acc = report
+            .fitq2
+            .as_ref()
+            .and_then(|f| f.resident_accounting.as_ref())
+            .expect("FITQ 2.0 resident_accounting");
+        assert_eq!(acc.other_bytes, 0, "FITQ 2.0 resident accounting other_bytes must be 0");
+        let mem = report.memory_layout.as_ref().unwrap();
+        for dev in &mem.devices {
+            assert!(
+                dev.items
+                    .iter()
+                    .all(|i| !i.group.trim().is_empty() && !i.group.eq_ignore_ascii_case("other")),
+                "vision={vision_mode:?} {}: unnamed/other item in {:?}",
+                dev.name(),
+                dev.items
+            );
+            assert!(
+                dev.used_bytes() <= dev.capacity_bytes,
+                "vision={vision_mode:?} {}: used {} > capacity {}",
+                dev.name(),
+                dev.used_bytes(),
+                dev.capacity_bytes
+            );
+        }
+        let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").expect("rtx1");
+        assert!(
+            rtx1.items
+                .iter()
+                .any(|i| i.group == "target vocabulary head cuBLAS workspace"),
+            "InputRotated BF16 head must charge target vocabulary head cuBLAS workspace on head rank rtx1: {:?}",
+            rtx1.items
+        );
+        assert!(
+            !rtx1.items.iter().any(|i| {
+                i.group.contains("vocabulary head projection scratch")
+                    || i.group.contains("half of the target vocabulary")
+            }),
+            "InputRotated BF16 head must not charge split-head or trellis head scratch: {:?}",
+            rtx1.items
+        );
+    }
+
+    // 3. Fail-closed checks: explicit VISION=rtx|spark (#1616), --mtp 3, EXPERT_SWAP_BOUNDARY=static|on.
+    for bad_vision in [MediaMode::Rtx(None), MediaMode::Spark(None)] {
+        let r = input
+            .plan(&make_opts(0, bad_vision, ExpertSwapBoundary::Off))
+            .unwrap();
+        assert!(!r.placement_supported, "explicit vision={bad_vision:?} must fail closed");
+        assert!(
+            r.hints.iter().any(|h| h.what.contains("#1616")),
+            "vision={bad_vision:?} refusal should cite #1616: {:?}",
+            r.hints
+        );
+    }
+    let bad_mtp = input
+        .plan(&make_opts(3, MediaMode::Off, ExpertSwapBoundary::Off))
+        .unwrap();
+    assert!(!bad_mtp.placement_supported, "--mtp 3 with quantized MTP pair projections must fail closed");
+    assert!(
+        bad_mtp
+            .hints
+            .iter()
+            .any(|h| h.what.contains("--mtp 0") || h.how.contains("--mtp 0")),
+        "MTP refusal should direct user to --mtp 0: {:?}",
+        bad_mtp.hints
+    );
+    for bad_swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let r = input
+            .plan(&make_opts(0, MediaMode::Off, bad_swap))
+            .unwrap();
+        assert!(!r.placement_supported, "EXPERT_SWAP_BOUNDARY={bad_swap} on ragged must fail closed");
+    }
+
+    // 3b. Missing `-ragged` AOT exports must fail closed cleanly with `--fitq-ragged` hint,
+    //     and Spark offload on ragged layers must fail closed cleanly citing PR 4 (#1615).
+    let no_ragged_bank_dir = tempfile::tempdir().unwrap();
+    let no_ragged_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        no_ragged_bank_dir.path(),
+        &cfg,
+        &cat_tp2,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![],
+            include_mtp: false,
+            include_ragged: Some(false),
+            ..Default::default()
+        },
+    );
+    let mut missing_ragged_opts = make_opts(0, MediaMode::Off, ExpertSwapBoundary::Off);
+    missing_ragged_opts.layout.as_mut().unwrap().workspace_manifest = Some(no_ragged_manifest);
+    let missing_ragged_report = input.plan(&missing_ragged_opts).unwrap();
+    assert!(
+        !missing_ragged_report.placement_supported && !missing_ragged_report.executable(),
+        "missing -ragged AOT exports must fail closed"
+    );
+    assert!(
+        missing_ragged_report.hints.iter().any(|h| {
+            h.what.contains("m1-ragged") || h.what.contains("fitq-ragged")
+        }),
+        "missing -ragged refusal must mention -ragged / --fitq-ragged: {:?}",
+        missing_ragged_report.hints
+    );
+
+    let mut spark_opts = plan_options(2, 2, 16, 64);
+    spark_opts.vision = MediaMode::Off;
+    {
+        let layout = spark_opts.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+        layout.native_mtp_layers = 0;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.workspace_manifest = Some(bank_manifest.clone());
+    }
+    let spark_refusal = input.plan(&spark_opts).unwrap();
+    assert!(
+        !spark_refusal.placement_supported && !spark_refusal.executable(),
+        "ragged Spark offload must fail closed until PR 4 (#1615)"
+    );
+    assert!(
+        spark_refusal.hints.iter().any(|h| h.what.contains("#1615")),
+        "ragged Spark refusal must cite #1615: {:?}",
+        spark_refusal.hints
+    );
+
+    // 4. Structural catalog fail-closed checks on tiny ragged NemoChonk fixture:
+    //    (a) 128 * full_blocks != cfg.moe.expert_hidden_dim fails closed;
+    //    (b) unlisted MoE sublayer uniformly shrunk below cfg.moe.expert_hidden_dim fails closed!
+    let bad_full = tempfile::tempdir().unwrap();
+    let tiny_cfg = write_real_package_ragged_nemochonk_snapshot(
+        bad_full.path(),
+        &tiny_params_json(),
+        &|_sub_opt, e, full_blocks| if e == 0 { full_blocks - 1 } else { full_blocks },
+        false,
+        false,
+        false,
+        &|root| {
+            // Shrink every expert of layer 3 to 3 blocks and claim full_blocks=5 != 4 (512/128).
+            root["meta"][cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE]["layers"]["3"]["full_blocks"] = json!(5);
+        },
+    );
+    let bad_full_view = CheckpointView::select(bad_full.path(), CoreView::Original).unwrap();
+    let bad_full_err = format!("{:#}", Fitq2Catalog::open(&tiny_cfg, &bad_full_view, 1).unwrap_err());
+    assert!(bad_full_err.contains("full_blocks=5"), "{bad_full_err}");
+
+    let unlisted_shrunk = tempfile::tempdir().unwrap();
+    let tiny_cfg2 = write_real_package_ragged_nemochonk_snapshot(
+        unlisted_shrunk.path(),
+        &tiny_params_json(),
+        &|_sub_opt, _e, full_blocks| full_blocks - 1, // ALL experts shrunk uniformly to 3 blocks!
+        false,
+        false,
+        false,
+        &|root| {
+            // Remove ragged feature & summary so layer 3 is unlisted with uniform shrunk width 384 != 512.
+            let meta = root["meta"].as_object_mut().unwrap();
+            meta.remove("required_features");
+            meta.remove(cuteafd_loader_io::formats::fitq2::RAGGED_FEATURE);
+        },
+    );
+    let unlisted_view = CheckpointView::select(unlisted_shrunk.path(), CoreView::Original).unwrap();
+    let unlisted_err = format!("{:#}", Fitq2Catalog::open(&tiny_cfg2, &unlisted_view, 1).unwrap_err());
+    assert!(
+        unlisted_err.contains("differs from expected [512, 256]")
+            || unlisted_err.contains("differs from expected [256, 512]"),
+        "unlisted uniformly shrunk MoE layer must fail against config expert_hidden_dim=512: {unlisted_err}"
+    );
+}
+
+/// `#5572` `[IMPORTANT #2]` + `[NIT #2]` regression tests:
+/// 1. Non-ragged NemoChonk `{gate_up [I_e, H], down [H, I_e]}` packages classify as `!spec.gated`
+///    in BOTH `fitq2_startup_layer_specs` and `fitq2::startup_fill_specs`, pricing ONLY `Up` + `Down`
+///    slots (no nonexistent `Gate` slot).
+/// 2. Duplicate keys in companion `params.json` are rejected by BOTH `CheckpointView::select` AND
+///    `NemoChonkConfig::read` (via the single shared companion-`params.json` resolver).
+#[test]
+fn non_ragged_ungated_gate_up_startup_fill_specs_and_duplicate_params_rejection() {
+    use crate::families::nemochonk::fitq2;
+    use cuteafd_core::expert_cache::{PlanarProjectionKind, PRIORITY_TIER_STANDARD};
+    use cuteafd_loader_io::formats::fitq2::fitq2_marker_tile_bytes;
+    use cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs;
+    use std::collections::BTreeSet;
+
+    // 1. Non-ragged NemoChonk fixture using bare `gate_up` [I_e, H] + `down` [H, I_e].
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &tiny_params_json(),
+        &|_sub_opt, _e, full_blocks| full_blocks, // non-ragged!
+        false,
+        false,
+        false,
+        &|_| {},
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    assert!(view.fitq2().unwrap().ragged.is_none());
+
+    let moe_sublayers: Vec<usize> = cfg
+        .moe_blocks()
+        .into_iter()
+        .map(|b| cfg.blocks[b].mixer_sublayer)
+        .collect();
+    let raw_layers: Vec<(usize, String, u8, bool)> = moe_sublayers
+        .iter()
+        .map(|&sub| (sub, format!("layers.{sub}"), PRIORITY_TIER_STANDARD, false))
+        .collect();
+
+    let direct_specs = fitq2_startup_layer_specs(&view, &raw_layers, 1, 0).unwrap();
+    let nemochonk_specs = fitq2::startup_fill_specs(&cfg, &view, &BTreeSet::new(), 1, 0).unwrap();
+    assert_eq!(direct_specs, nemochonk_specs);
+    assert_eq!(nemochonk_specs.len(), moe_sublayers.len());
+
+    let hidden = cfg.moe.expert_latent_dim;
+    let inter = cfg.moe.expert_hidden_dim;
+    let tiles_per_proj = ((hidden / 16) * (inter / 16)) as u64;
+    let expected_rot =
+        (cfg.moe.num_experts as u64) * ((hidden as u64) * 2 * 2 + (inter as u64) * 2 * 2);
+    for spec in &nemochonk_specs {
+        assert!(!spec.gated, "layer {} must be ungated", spec.layer_id);
+        assert_eq!(spec.rotation_bytes, expected_rot);
+        assert_eq!(spec.experts.len(), cfg.moe.num_experts);
+        for exp in &spec.experts {
+            assert_eq!(
+                exp.projections.len(),
+                2,
+                "ungated gate_up expert must price exactly 2 projections (Up + Down), not 3"
+            );
+            assert_eq!(exp.projections[0].projection, PlanarProjectionKind::Up);
+            assert_eq!(exp.projections[1].projection, PlanarProjectionKind::Down);
+            let want_up = tiles_per_proj
+                * fitq2_marker_tile_bytes(exp.projections[0].code_marker).unwrap() as u64
+                + (inter as u64) * 4;
+            let want_down = tiles_per_proj
+                * fitq2_marker_tile_bytes(exp.projections[1].code_marker).unwrap() as u64
+                + (hidden as u64) * 4;
+            assert_eq!(exp.projections[0].slot_bytes, want_up);
+            assert_eq!(exp.projections[1].slot_bytes, want_down);
+        }
+    }
+
+    // 2. Inject a duplicate key into companion `params.json`: BOTH `CheckpointView::select` AND
+    //    `NemoChonkConfig::read` must reject it with `duplicate key`.
+    let raw_params = std::fs::read_to_string(dir.path().join("params.json")).unwrap();
+    let dup_params = raw_params.replacen(
+        "\"dim\":",
+        &format!("\"dim\":{},\"dim\":", cfg.dim),
+        1,
+    );
+    assert_ne!(dup_params, raw_params);
+    std::fs::write(dir.path().join("params.json"), dup_params).unwrap();
+
+    let view_err = format!(
+        "{:#}",
+        CheckpointView::select(dir.path(), CoreView::Original).unwrap_err()
+    );
+    let cfg_err = format!("{:#}", NemoChonkConfig::read(dir.path()).unwrap_err());
+    assert!(
+        view_err.contains("duplicate key"),
+        "CheckpointView::select must reject duplicate keys in params.json: {view_err}"
+    );
+    assert!(
+        cfg_err.contains("duplicate key"),
+        "NemoChonkConfig::read must reject duplicate keys in params.json: {cfg_err}"
+    );
+}
+
+/// `#1614` PR 3 real-package verification against BOTH local SparkNest ragged NemoChonk-Flash
+/// `3.4bpw` packages (`3.4bpw-no-zeros @ a659b478` and `3.4bpw-empirically-alive @ b9e1e1c3`):
+/// - Exact `>=95%` (`RAGGED_FILLED_THRESHOLD_PCT`) hybrid split: **21 filled** + **15 ragged**
+///   trunk MoE layers + **filled `mtp.0`** (`mtp_is_ragged == false`);
+/// - Rank-asymmetric TP2 routed arenas (`rtx[0] != rtx[1]`, `other_bytes == 0`);
+/// - End-to-end `2x RTX PRO 6000` (0 Sparks, `--mtp 0`) `PlanInput::plan` -> `Serving` with
+///   exact KV pool tokens & per-rank VRAM;
+/// - Fail-closed on `--mtp 3` (Option 1: quantized MTP pair projections), `EXPERT_SWAP_BOUNDARY != off`,
+///   `sparks > 0` (PR 4 `#1615`), and missing `-ragged` AOT exports.
+#[test]
+fn real_sparknest_ragged_nemochonk_3p4bpw_both_packages_2x_rtx_hybrid_dispatch_and_kv_pool() {
+    use crate::families::nemochonk::fitq2::{plan_trunk_routed_staging, Fitq2Catalog};
+    use cuteafd_core::expert_cache::ExpertSwapBoundary;
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_plan::plan::{PlanInput, RuntimeStatus};
+
+    let packages = [
+        (
+            "3.4bpw-no-zeros",
+            "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-no-zeros/snapshots/a659b4786b26c18dcf028e117ac506f8d60a574d",
+        ),
+        (
+            "3.4bpw-empirically-alive",
+            "/mnt/sparknest/hf-home/hub/models--wrldsuksgo2mars--NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.4bpw-empirically-alive/snapshots/b9e1e1c3deb8c1a2b7ccd795caa35d3beba4ecb6",
+        ),
+    ];
+
+    for (label, raw_path) in packages {
+        let path = Path::new(raw_path);
+        if !path.join("fitq_manifest.json").is_file() {
+            eprintln!("skipping {label}: SparkNest snapshot not mounted at {raw_path}");
+            continue;
+        }
+        let cfg = NemoChonkConfig::read(path).unwrap();
+        let view = CheckpointView::select(path, CoreView::Original).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+
+        assert!(cat.is_ragged, "{label}: expected ragged manifest");
+        assert!(cat.mtp_has_quantized_pair_proj, "{label}: expected quantized MTP pair projections");
+        assert!(!cat.mtp_is_ragged, "{label}: mtp.0 keeps >=95% width and must stay ZeroFilledFull");
+
+        let moe_sublayers: Vec<usize> = cfg
+            .moe_blocks()
+            .into_iter()
+            .map(|b| cfg.blocks[b].mixer_sublayer)
+            .collect();
+        assert_eq!(moe_sublayers.len(), 36);
+        let ragged_count = moe_sublayers.iter().filter(|&&s| cat.sublayer_is_ragged(s)).count();
+        let filled_count = moe_sublayers.len() - ragged_count;
+        assert_eq!(
+            (filled_count, ragged_count),
+            (21, 15),
+            "{label}: expected exact 21 filled + 15 ragged trunk layers at 95% threshold"
+        );
+        assert_eq!(cat.trunk_ragged_modes(&cfg, 36), vec![false, true]);
+
+        // Verify rank-asymmetric TP2 arenas & exact accounting on both ranks.
+        let r0_plans = plan_trunk_routed_staging(&cfg, &cat, &view, 2, 0, false, ExpertTileOrder::InputMajor).unwrap();
+        let r1_plans = plan_trunk_routed_staging(&cfg, &cat, &view, 2, 1, false, ExpertTileOrder::InputMajor).unwrap();
+        let mut r0_ragged_bytes = 0u64;
+        let mut r1_ragged_bytes = 0u64;
+        let mut asymmetric_layers = 0usize;
+        for &sub in &moe_sublayers {
+            let p0 = &r0_plans[&sub];
+            let p1 = &r1_plans[&sub];
+            p0.verify_accounting().unwrap();
+            p1.verify_accounting().unwrap();
+            assert_eq!(p0.is_ragged(), cat.sublayer_is_ragged(sub));
+            assert_eq!(p1.is_ragged(), cat.sublayer_is_ragged(sub));
+            if p0.is_ragged() {
+                assert!(p0.ragged_map.is_some() && p1.ragged_map.is_some());
+                r0_ragged_bytes += p0.arena_bytes;
+                r1_ragged_bytes += p1.arena_bytes;
+                if p0.arena_bytes != p1.arena_bytes {
+                    asymmetric_layers += 1;
+                }
+            } else {
+                assert!(p0.ragged_map.is_none() && p1.ragged_map.is_none());
+                assert_eq!(p0.arena_bytes, p1.arena_bytes);
+            }
+        }
+        assert!(asymmetric_layers > 0, "{label}: expected rank-asymmetric TP2 ragged layers");
+
+        let inv_routed = weights::routed_layers_fitq2(&cfg, &cat, &view, 2, 0).unwrap();
+        let r0_total: u64 = inv_routed.iter().map(|l| l.rtx[0].bytes()).sum();
+        let r1_total: u64 = inv_routed.iter().map(|l| l.rtx[1].bytes()).sum();
+        assert_ne!(r0_total, r1_total, "{label}: expected asymmetric TP2 total routed bytes");
+
+        // Full 2x RTX PRO 6000 (95.59 GiB each), 0 Sparks, --mtp 0 planning.
+        let bank_dir = tempfile::tempdir().unwrap();
+        let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![2],
+                spark_worlds: vec![],
+                include_mtp: false,
+                ..Default::default()
+            },
+        );
+        let input = PlanInput::open_with_families(path, crate::FAMILIES).unwrap();
+        let mut opts = plan_options(2, 0, 16, 64);
+        opts.vision = MediaMode::Off;
+        {
+            let layout = opts.layout.as_mut().unwrap();
+            layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+            layout.native_mtp_layers = 0;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.workspace_manifest = Some(bank_manifest.clone());
+        }
+        for decode_graphs in [true, false] {
+            let mut run_opts = opts.clone();
+            run_opts.layout.as_mut().unwrap().decode_graphs = decode_graphs;
+            let report = input.plan(&run_opts).unwrap();
+            assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label} graphs={decode_graphs}: {:?}", report.hints);
+            assert!(report.fits && report.placement_supported && report.executable(), "{label} graphs={decode_graphs}: {:?}", report.hints);
+            let acc = report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap();
+            assert_eq!(acc.other_bytes, 0, "{label}: other_bytes must be 0");
+            let mem = report.memory_layout.as_ref().unwrap();
+            let rtx0 = mem.devices.iter().find(|d| d.name() == "rtx0").unwrap();
+            let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").unwrap();
+            for dev in &mem.devices {
+                assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+                assert!(dev.used_bytes() <= dev.capacity_bytes);
+            }
+            let gib = (1u64 << 30) as f64;
+            eprintln!(
+                "REAL_SPARKNEST {label} (decode_graphs={decode_graphs}): filled={filled_count} ragged={ragged_count} mtp_ragged={} \
+                 asymmetric_layers={asymmetric_layers} pool_tokens={} \
+                 rtx0_used={:.2}GiB/{:.2}GiB rtx1_used={:.2}GiB/{:.2}GiB \
+                 rtx0_routed={:.3}GiB rtx1_routed={:.3}GiB r0_ragged={:.3}GiB r1_ragged={:.3}GiB other_bytes={}",
+                cat.mtp_is_ragged,
+                mem.pool_tokens,
+                rtx0.used_bytes() as f64 / gib,
+                rtx0.capacity_bytes as f64 / gib,
+                rtx1.used_bytes() as f64 / gib,
+                rtx1.capacity_bytes as f64 / gib,
+                r0_total as f64 / gib,
+                r1_total as f64 / gib,
+                r0_ragged_bytes as f64 / gib,
+                r1_ragged_bytes as f64 / gib,
+                acc.other_bytes,
+            );
+        }
+
+        // Fail-closed checks on real package: --mtp 3, EXPERT_SWAP_BOUNDARY=static|on, 2 Sparks, missing -ragged.
+        let mut mtp_opts = opts.clone();
+        mtp_opts.layout.as_mut().unwrap().native_mtp_layers = 3;
+        assert!(!input.plan(&mtp_opts).unwrap().placement_supported, "{label}: --mtp 3 must fail closed");
+        for swap in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+            let mut swap_opts = opts.clone();
+            swap_opts.layout.as_mut().unwrap().expert_swap_boundary = swap;
+            assert!(!input.plan(&swap_opts).unwrap().placement_supported, "{label}: swap={swap} must fail closed");
+        }
+        let mut spark_opts = plan_options(2, 2, 16, 64);
+        spark_opts.vision = MediaMode::Off;
+        {
+            let layout = spark_opts.layout.as_mut().unwrap();
+            layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+            layout.native_mtp_layers = 0;
+            layout.decode_graphs = false;
+            layout.host_cache_bytes = Some(0);
+            layout.workspace_manifest = Some(bank_manifest.clone());
+        }
+        let spark_r = input.plan(&spark_opts).unwrap();
+        assert!(!spark_r.placement_supported && spark_r.hints.iter().any(|h| h.what.contains("#1615")));
+
+        let no_ragged_dir = tempfile::tempdir().unwrap();
+        let no_ragged_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            no_ragged_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![2],
+                spark_worlds: vec![],
+                include_mtp: false,
+                include_ragged: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut no_ragged_opts = opts.clone();
+        no_ragged_opts.layout.as_mut().unwrap().workspace_manifest = Some(no_ragged_manifest);
+        assert!(!input.plan(&no_ragged_opts).unwrap().executable(), "{label}: missing -ragged must fail closed");
+    }
+}
+
+/// `#1614` PR 3 `MTP=on` (`--mtp 3`) on `2x RTX PRO 6000` (0 Sparks) with a real-block-distribution
+/// ragged NemoChonk-Flash fixture carrying BF16 MTP pair projections (matching `2.75bpw`):
+/// - Exact **21 filled** (`>=95%`) + **15 ragged** (`<95%`, 13..=56 blocks) trunk layers + **filled `mtp.0`** (`>=95%`);
+/// - Proves filled `mtp.0` coexists seamlessly with hybrid uniform + ragged trunk layers,
+///   rank-asymmetric TP2 arenas, multi-package shared scratch, and `other_bytes == 0`.
+#[test]
+fn ragged_nemochonk_flash_real_block_distribution_mtp_on_2x_rtx_zero_other() {
+    use crate::families::nemochonk::fitq2::Fitq2Catalog;
+    use cuteafd_loader_plan::plan::{PlanInput, RuntimeStatus};
+
+    // Real 15 ragged trunk sublayers on NemoChonk-Flash 3.4bpw (`<95%` kept width);
+    // the remaining 21 trunk sublayers + mtp.0 keep `>=95%` width (`ZeroFilledFull`).
+    const RAGGED_SUBLAYERS: [usize; 15] = [5, 7, 9, 12, 14, 16, 19, 21, 23, 26, 28, 30, 33, 35, 37];
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &flash_params_json(),
+        &|sub_opt, e, full_blocks| match sub_opt {
+            Some(sub) if RAGGED_SUBLAYERS.contains(&sub) => {
+                // ~55-75% kept width with odd block counts to create rank-0/rank-1 TP2 asymmetry.
+                13 + ((sub * 7 + e * 11) % (full_blocks - 12))
+            }
+            Some(_) => {
+                // >= 95% kept width (54..=56 blocks -> ~98.2% kept) -> ZeroFilledFull.
+                if e % 4 == 0 { full_blocks - 2 } else { full_blocks }
+            }
+            None => {
+                // mtp.0: ~99.9% kept width -> ZeroFilledFull.
+                if e == 0 { full_blocks - 1 } else { full_blocks }
+            }
+        },
+        true,  // include_mtp
+        false, // quantize_mtp_pair_proj = false (BF16 MTP pair projections matching 2.75bpw, enabling MTP=on!)
+        true,  // include_vision
+        &|_| {},
+    );
+
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+    assert!(cat.is_ragged);
+    assert!(!cat.mtp_has_quantized_pair_proj);
+    assert!(!cat.mtp_is_ragged);
+    assert_eq!(cat.trunk_ragged_sublayers.len(), 15);
+    assert_eq!(cfg.moe_blocks().len() - cat.trunk_ragged_sublayers.len(), 21);
+    assert_eq!(cat.trunk_ragged_modes(&cfg, 36), vec![false, true]);
+
+    let bank_dir = tempfile::tempdir().unwrap();
+    let bank_manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        bank_dir.path(),
+        &cfg,
+        &cat,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![],
+            include_mtp: true,
+            ..Default::default()
+        },
+    );
+
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let mut opts = plan_options(2, 0, 16, 64);
+    opts.vision = MediaMode::Off;
+    {
+        let layout = opts.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+        layout.native_mtp_layers = 3;
+        layout.decode_graphs = true;
+        layout.host_cache_bytes = Some(0);
+        layout.workspace_manifest = Some(bank_manifest);
+    }
+    let report = input.plan(&opts).unwrap();
+    assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "MTP=on 2x RTX: {:?}", report.hints);
+    assert!(report.fits && report.placement_supported && report.executable(), "MTP=on 2x RTX: {:?}", report.hints);
+    assert_eq!(report.speculator, Some("mtp"));
+    let acc = report.fitq2.as_ref().unwrap().resident_accounting.as_ref().unwrap();
+    assert_eq!(acc.other_bytes, 0);
+    let mem = report.memory_layout.as_ref().unwrap();
+    for dev in &mem.devices {
+        assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+        assert!(dev.used_bytes() <= dev.capacity_bytes);
+    }
+    let rtx0 = mem.devices.iter().find(|d| d.name() == "rtx0").unwrap();
+    let rtx1 = mem.devices.iter().find(|d| d.name() == "rtx1").unwrap();
+    assert!(
+        rtx1.items.iter().any(|i| i.group.to_ascii_lowercase().contains("mtp")),
+        "MTP=on must admit MTP owners on head rank rtx1: {:?}",
+        rtx1.items
+    );
+    let gib = (1u64 << 30) as f64;
+    eprintln!(
+        "MTP_ON_2X_RTX_RAGGED: filled=21 ragged=15 mtp_ragged=false pool_tokens={} \
+         rtx0_used={:.2}GiB/{:.2}GiB rtx1_used={:.2}GiB/{:.2}GiB other_bytes={}",
+        mem.pool_tokens,
+        rtx0.used_bytes() as f64 / gib,
+        rtx0.capacity_bytes as f64 / gib,
+        rtx1.used_bytes() as f64 / gib,
+        rtx1.capacity_bytes as f64 / gib,
+        acc.other_bytes,
+    );
+}
+
+/// OCR #5596 `[IMPORTANT #1]` regression test:
+/// `Fitq2Catalog::resolve_decode` (`check_routed_decode_bank`) must track INT8 decode programs
+/// per active ragged mode, return `NoInt8` (falling back to 16-bit under `EXL3_DECODE=auto`)
+/// whenever ANY required mode lacks programs, fail closed on a partial ragged set, and NEVER
+/// fall through to uniform-only `bank_a8_decode` for a mode requiring `-a8-decode-ragged`:
+/// 1. Hybrid checkpoint (`modes == [false, true]`) with uniform `-a8-decode` only -> `Exact`.
+/// 2. All-ragged checkpoint (`modes == [true]`) with uniform `-a8-decode` only -> `Exact`.
+/// 3. Partial `-a8-decode-ragged` (e.g. `m1` only) -> hard error (not `NoInt8` fallback).
+/// 4. Complete required modes -> `Int8`.
+#[test]
+fn ragged_routed_decode_auto_requires_each_active_mode_and_never_falls_through() {
+    use crate::families::nemochonk::fitq2::Fitq2Catalog;
+    use cuteafd_loader_io::Exl3Codebook;
+    use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill::Policy};
+    use cuteafd_loader_plan::plan::PlanInput;
+
+    let nano = nano_params_json();
+    let base_cfg = NemoChonkConfig::from_params(&nano).unwrap();
+    let first_moe_sub = base_cfg.blocks[base_cfg.moe_blocks()[0]].mixer_sublayer;
+
+    for (label, is_hybrid) in [("hybrid", true), ("all_ragged", false)] {
+        let snap_dir = tempfile::tempdir().unwrap();
+        let cfg = write_real_package_ragged_nemochonk_snapshot(
+            snap_dir.path(),
+            &nano,
+            &|sub_opt, _e, full_blocks| match sub_opt {
+                Some(sub) if is_hybrid && sub == first_moe_sub => full_blocks,
+                Some(_) => full_blocks / 2,
+                None => full_blocks,
+            },
+            false,
+            false,
+            false,
+            &|_| {},
+        );
+        let view = CheckpointView::select(snap_dir.path(), CoreView::Original).unwrap();
+        let input = PlanInput::open_view_with_families(&view, crate::FAMILIES).unwrap();
+        let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+        let expected_modes = if is_hybrid { vec![false, true] } else { vec![true] };
+        assert_eq!(cat.trunk_ragged_modes(&cfg, cfg.moe_blocks().len()), expected_modes, "{label}");
+
+        // Build a program bank containing BOTH uniform and ragged A8 decode exports, then remove
+        // all `-a8-decode-ragged` dirs so ONLY uniform `m{1,16,64}-a8-decode` exist.
+        let bank_dir = tempfile::tempdir().unwrap();
+        let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+            bank_dir.path(),
+            &cfg,
+            &cat,
+            &Fitq2BankFixtureOpts {
+                rtx_worlds: vec![2],
+                spark_worlds: vec![],
+                include_mtp: false,
+                ..Default::default()
+            },
+        );
+        add_synthetic_nemochonk_fitq2_a8_decode_exports(bank_dir.path(), &cfg, &cat);
+        let pkg_name = Exl3Codebook::FitqF32.package_name(
+            "nemochonk_nano",
+            cat.routed_manifest.decoder_tiers(),
+        );
+        let rtx_layout = bank_dir.path().join("share/exl3").join(&pkg_name).join("rtx-tp2");
+
+        // Complete bank resolves routed decode to INT8.
+        let complete = cat
+            .resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+            .unwrap();
+        assert_eq!(complete.decode.routed, Policy::Int8, "{label}: complete bank should select Int8");
+
+        // Save ragged A8 decode manifests, then remove all `-a8-decode-ragged` exports.
+        let mut saved_ragged = Vec::new();
+        for cap in fitq_decode::ROUTED_CAPACITIES {
+            let p = rtx_layout.join(format!("m{cap}-a8-decode-ragged/v41_exl3.json"));
+            saved_ragged.push((p.clone(), std::fs::read(&p).unwrap()));
+            std::fs::remove_file(&p).unwrap();
+        }
+
+        // Uniform `-a8-decode` alone MUST return NoInt8 -> AUTO falls back to Exact (16-bit).
+        let uniform_only = cat
+            .resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+            .unwrap();
+        assert_eq!(
+            uniform_only.decode.routed,
+            Policy::Exact,
+            "{label}: missing -a8-decode-ragged must fall back to Exact under AUTO, got {:?}",
+            uniform_only
+        );
+        assert!(
+            uniform_only.why_exact.as_deref().is_some_and(|w| w.contains("-a8-decode-ragged")),
+            "{label}: why_exact should name missing -a8-decode-ragged: {:?}",
+            uniform_only.why_exact
+        );
+
+        // Partial `-a8-decode-ragged` (only m1 present) MUST fail closed (NOT silently fall back).
+        std::fs::write(&saved_ragged[0].0, &saved_ragged[0].1).unwrap();
+        let partial_err = format!(
+            "{:#}",
+            cat.resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+                .unwrap_err()
+        );
+        assert!(
+            partial_err.contains("only some of the INT8 decode programs"),
+            "{label}: partial ragged A8 decode bank must fail closed, got: {partial_err}"
+        );
+
+        // Restore all `-a8-decode-ragged` exports.
+        for (p, bytes) in &saved_ragged[1..] {
+            std::fs::write(p, bytes).unwrap();
+        }
+        // For all-ragged checkpoints, deleting uniform `-a8-decode` still resolves to INT8
+        // (only ragged mode is active); for hybrid checkpoints, deleting uniform `-a8-decode`
+        // cleanly falls back to Exact.
+        for cap in fitq_decode::ROUTED_CAPACITIES {
+            std::fs::remove_file(rtx_layout.join(format!("m{cap}-a8-decode/v41_exl3.json"))).unwrap();
+        }
+        let ragged_only = cat
+            .resolve_decode(&cfg, &input, fitq_decode::Request::AUTO, Some(&manifest), 2, 0, 64, false)
+            .unwrap();
+        if is_hybrid {
+            assert_eq!(
+                ragged_only.decode.routed,
+                Policy::Exact,
+                "hybrid checkpoint missing uniform -a8-decode must fall back to Exact"
+            );
+        } else {
+            assert_eq!(
+                ragged_only.decode.routed,
+                Policy::Int8,
+                "all-ragged checkpoint with complete -a8-decode-ragged must select Int8"
+            );
+        }
+    }
+}
+
+/// Claude `#53535` PR 1 finding: even when EVERY trunk layer of a ragged FITQ 2.0 package stays
+/// `>=95%` filled (`ZeroFilledFull`, so `catalog.is_ragged && !catalog.has_ragged_trunk_layers()`),
+/// `solve_fitq2` / `fitq2_executable_plan` MUST still refuse `sparks > 0` naming `#1615` because
+/// Spark mount and SparkNest push do not support ragged trailing zero-fill until PR 4 (`#1615`).
+#[test]
+fn ragged_all_filled_layers_still_refuse_sparks_naming_1615() {
+    use crate::families::nemochonk::fitq2::Fitq2Catalog;
+    use cuteafd_loader_plan::plan::PlanInput;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_real_package_ragged_nemochonk_snapshot(
+        dir.path(),
+        &nano_params_json(),
+        &|_sub_opt, e, full_blocks| {
+            // Narrow only expert 0 by 1 block -> >99% filled (ZeroFilledFull), still ragged manifest!
+            if e == 0 { full_blocks - 1 } else { full_blocks }
+        },
+        false,
+        false,
+        false,
+        &|_| {},
+    );
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let cat = Fitq2Catalog::open(&cfg, &view, 2).unwrap();
+    assert!(cat.is_ragged);
+    assert!(!cat.has_ragged_trunk_layers());
+
+    let bank_dir = tempfile::tempdir().unwrap();
+    let manifest = write_synthetic_nemochonk_fitq2_program_bank(
+        bank_dir.path(),
+        &cfg,
+        &cat,
+        &Fitq2BankFixtureOpts {
+            rtx_worlds: vec![2],
+            spark_worlds: vec![2],
+            include_mtp: false,
+            ..Default::default()
+        },
+    );
+    let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES).unwrap();
+    let mut opts = plan_options(2, 2, 16, 64);
+    opts.vision = MediaMode::Off;
+    {
+        let layout = opts.layout.as_mut().unwrap();
+        layout.rtx_bytes = vec![PRO_TOTAL_BYTES; 2];
+        layout.native_mtp_layers = 0;
+        layout.decode_graphs = false;
+        layout.host_cache_bytes = Some(0);
+        layout.workspace_manifest = Some(manifest);
+    }
+    let report = input.plan(&opts).unwrap();
+    assert!(
+        !report.placement_supported && !report.executable(),
+        "ragged >=95%-filled package with sparks > 0 must fail closed: {:?}",
+        report.hints
+    );
+    assert!(
+        report.hints.iter().any(|h| h.what.contains("#1615")),
+        "ragged Spark refusal must name #1615: {:?}",
+        report.hints
+    );
 }

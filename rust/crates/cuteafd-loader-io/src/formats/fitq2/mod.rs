@@ -61,6 +61,27 @@ pub const INDEX: &str = "model.safetensors.index.json";
 /// Dense-only byte weights have their own manifest kind outside the routed code ladder.
 pub const FITQ2_PLAIN8_KIND: &str = "plain8";
 pub const FITQ2_PLAIN8_MARKER: u32 = 8;
+/// Feature flag required in `meta.required_features` iff `meta.ragged_expert_intermediate` is present (`FORMAT-3b.md` §1).
+pub const RAGGED_FEATURE: &str = "ragged_expert_intermediate";
+/// Kernel `ragged_map` 12-bit block-count ceiling (`n_e <= 4095`).
+pub const RAGGED_MAX_BLOCKS: usize = 4095;
+/// Kernel `ragged_map` 19-bit prefix-sum block-offset ceiling (`offset <= 2^19 - 1`, `KERNEL-DESIGN.md` §2).
+pub const RAGGED_MAX_OFFSET: usize = (1 << 19) - 1;
+/// Minimum kept-width percentage (`sum(blocks) / (E * full_blocks) >= 95%`) at which a ragged
+/// routed layer stays `ZeroFilledFull` on uniform Program A (`ragged=False`); layers strictly
+/// below this threshold dispatch through ragged programs (`ragged=True`) (`#1537`, Claude `#53306`).
+pub const RAGGED_FILLED_THRESHOLD_PCT: usize = 95;
+
+/// Storage and dispatch mode for one routed layer listed in `meta.ragged_expert_intermediate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaggedLayerMode {
+    /// Layer keeps `>= RAGGED_FILLED_THRESHOLD_PCT`% of its full width: split-first, trailing
+    /// zero-filled full width (MUST 1 + MUST 2) on uniform (`ragged=False`) Program A.
+    ZeroFilledFull,
+    /// Layer keeps `< RAGGED_FILLED_THRESHOLD_PCT`% of its full width: compact prefix-sum
+    /// ragged storage + `ragged_map` dispatched through ragged (`ragged=True`) programs.
+    Ragged,
+}
 
 pub fn detected(config: &Value) -> bool {
     config["quantization_config"]["quant_method"] == "fitq"
@@ -182,6 +203,10 @@ pub struct Forms {
     /// Native `#1405` packed `plain8` (`rot_in=128, rot_out=64`, e.g. `kv_a_proj_with_mqa`),
     /// read as [`Kind::Plain8Rot64`] and never expanded to a persistent BF16 cache.
     pub native_plain8_rot64: bool,
+    /// Per-expert ragged intermediate widths (`meta.required_features` includes
+    /// `"ragged_expert_intermediate"` and `meta.ragged_expert_intermediate` summary, `FORMAT-3b.md` §1).
+    /// Fail-closed (`false`) for every family that has not opted in.
+    pub ragged_experts: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
     /// When paired with `native_fq6_vision`, packed `fq6` `rot_out=1` vision matrices still take
     /// the native `fq6` path while non-`fq6` (e.g. `fq4`, `plain8`) or legacy `rot_out > 1`
@@ -268,6 +293,141 @@ pub struct Record {
     pub shard: String,
     pub parts: BTreeMap<String, SafetensorsTensorMetadata>,
 }
+/// Validated `meta.ragged_expert_intermediate.layers.<key>` summary (`FORMAT-3b.md` §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaggedLayerSummary {
+    /// Full (config) intermediate width in 128-neuron blocks (`1..=RAGGED_MAX_BLOCKS`).
+    pub full_blocks: usize,
+    /// Kept 128-neuron block count `n_e` per expert `0..E` (`1 <= n_e <= full_blocks`).
+    pub blocks: Vec<usize>,
+}
+
+impl RaggedLayerSummary {
+    pub const fn full_intermediate(&self) -> usize {
+        self.full_blocks * 128
+    }
+
+    pub fn expert_blocks(&self, expert: usize) -> Option<usize> {
+        self.blocks.get(expert).copied()
+    }
+
+    pub fn expert_intermediate(&self, expert: usize) -> Option<usize> {
+        self.expert_blocks(expert).map(|n| n * 128)
+    }
+
+    /// Total kept 128-neuron blocks across all experts in this layer (`sum(blocks)`).
+    pub fn kept_blocks(&self) -> usize {
+        self.blocks.iter().copied().sum()
+    }
+
+    /// Total full-width 128-neuron blocks across all experts in this layer (`E * full_blocks`).
+    pub fn total_blocks(&self) -> usize {
+        self.blocks.len().saturating_mul(self.full_blocks)
+    }
+
+    /// Kept-width fraction (`sum(blocks) / (E * full_blocks)`).
+    pub fn kept_ratio(&self) -> f64 {
+        let total = self.total_blocks();
+        if total == 0 {
+            1.0
+        } else {
+            self.kept_blocks() as f64 / total as f64
+        }
+    }
+
+    /// Hybrid dispatch decision using exact integer comparison against [`RAGGED_FILLED_THRESHOLD_PCT`]:
+    /// `sum(blocks) * 100 >= E * full_blocks * RAGGED_FILLED_THRESHOLD_PCT` -> `ZeroFilledFull`,
+    /// strictly below -> `Ragged`.
+    pub fn dispatch_mode(&self) -> RaggedLayerMode {
+        let kept = self.kept_blocks() as u128;
+        let total = self.total_blocks() as u128;
+        if kept * 100 >= total * (RAGGED_FILLED_THRESHOLD_PCT as u128) {
+            RaggedLayerMode::ZeroFilledFull
+        } else {
+            RaggedLayerMode::Ragged
+        }
+    }
+
+    /// True iff this layer dispatches through compact ragged storage + ragged programs (`< 95%` kept width).
+    pub fn uses_ragged_storage(&self) -> bool {
+        self.dispatch_mode() == RaggedLayerMode::Ragged
+    }
+}
+
+/// Validated `meta.ragged_expert_intermediate` header summary (`FORMAT-3b.md` §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RaggedExpertIntermediate {
+    pub block: usize,
+    pub align_blocks: usize,
+    pub layers: BTreeMap<String, RaggedLayerSummary>,
+}
+
+impl RaggedExpertIntermediate {
+    /// True iff at least one listed layer falls strictly below [`RAGGED_FILLED_THRESHOLD_PCT`]%
+    /// and therefore requires compact ragged storage and ragged programs.
+    pub fn has_ragged_layers(&self) -> bool {
+        self.layers.values().any(RaggedLayerSummary::uses_ragged_storage)
+    }
+}
+
+/// Per-rank contiguous 128-neuron block slice of one ragged expert (`FORMAT-3b.md` §4, MUST 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RaggedExpertShard {
+    pub start_blocks: usize,
+    pub count_blocks: usize,
+}
+
+impl RaggedExpertShard {
+    /// Compute rank `rank`'s contiguous 128-neuron block slice of expert `global_e` (original
+    /// expert index in the layer, before EP/cache/slot remapping) with `n_e` total blocks across
+    /// `world` TP ranks:
+    ///
+    /// `q = n_e / world`, `m = n_e % world`,
+    /// `count(e, r) = q + usize::from((r + world - (e % world)) % world < m)`,
+    /// `start(e, r) = sum_{s < r} count(e, s)`.
+    pub fn for_expert(n_e: usize, global_e: usize, world: usize, rank: usize) -> Result<Self> {
+        ensure!(
+            world > 0 && rank < world,
+            "invalid ragged TP rank {rank} for world {world}"
+        );
+        ensure!(n_e > 0, "ragged expert {global_e} has zero intermediate blocks");
+        let q = n_e / world;
+        let m = n_e % world;
+        let e_mod = global_e % world;
+        let count_at = |r: usize| -> usize {
+            let rotated = (r + world - e_mod) % world;
+            q + usize::from(rotated < m)
+        };
+        let mut start_blocks = 0usize;
+        for s in 0..rank {
+            start_blocks += count_at(s);
+        }
+        let count_blocks = count_at(rank);
+        Ok(Self {
+            start_blocks,
+            count_blocks,
+        })
+    }
+
+    pub const fn start_neurons(self) -> usize {
+        self.start_blocks * 128
+    }
+
+    pub const fn count_neurons(self) -> usize {
+        self.count_blocks * 128
+    }
+
+    pub const fn neuron_range(self) -> std::ops::Range<usize> {
+        let start = self.start_neurons();
+        start..start + self.count_neurons()
+    }
+
+    pub const fn tile_range(self) -> std::ops::Range<usize> {
+        let start = self.start_blocks * 8;
+        start..start + self.count_blocks * 8
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Manifest {
     pub records: BTreeMap<String, Record>,
@@ -276,6 +436,13 @@ pub struct Manifest {
     pub a8: A8Block,
     pub weights_sha256: String,
     pub addendum: Option<Value>,
+    /// Validated `meta.names.layers` prefix (e.g. `"layers."`, `"model.layers."`).
+    pub names_layers: String,
+    /// Validated `meta.names.experts` segment (e.g. `"experts"`, `"mlp.experts"`).
+    pub names_experts: String,
+    /// Validated `meta.ragged_expert_intermediate` summary when `"ragged_expert_intermediate"`
+    /// is declared in `meta.required_features`.
+    pub ragged: Option<RaggedExpertIntermediate>,
 }
 
 #[derive(Deserialize)]
@@ -510,14 +677,148 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
     Ok((kind, parts))
 }
 
-fn features(meta: &Value) -> Result<()> {
-    if let Some(v) = meta.get("required_features") {
-        ensure!(
-            v.as_array().is_some_and(Vec::is_empty),
-            "unsupported required_features {v}"
-        );
+fn is_canonical_decimal(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+}
+
+fn is_valid_ragged_layer_key(key: &str) -> bool {
+    if is_canonical_decimal(key) {
+        return true;
     }
-    Ok(())
+    key.strip_prefix("mtp.")
+        .is_some_and(is_canonical_decimal)
+}
+
+fn parse_ragged_summary(val: &Value) -> Result<RaggedExpertIntermediate> {
+    let obj = val
+        .as_object()
+        .with_context(|| format!("meta.{RAGGED_FEATURE} must be a JSON object"))?;
+    ensure!(
+        obj.len() == 3
+            && obj.contains_key("block")
+            && obj.contains_key("align_blocks")
+            && obj.contains_key("layers"),
+        "meta.{RAGGED_FEATURE} must have exact keys [\"block\", \"align_blocks\", \"layers\"]"
+    );
+    let block = obj["block"]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .with_context(|| format!("meta.{RAGGED_FEATURE}.block must be an integer"))?;
+    ensure!(
+        block == 128,
+        "meta.{RAGGED_FEATURE}.block must be 128, found {block}"
+    );
+    let align_blocks = obj["align_blocks"]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .with_context(|| format!("meta.{RAGGED_FEATURE}.align_blocks must be an integer"))?;
+    ensure!(
+        align_blocks >= 1,
+        "meta.{RAGGED_FEATURE}.align_blocks must be >= 1, found {align_blocks}"
+    );
+    let raw_layers = obj["layers"]
+        .as_object()
+        .with_context(|| format!("meta.{RAGGED_FEATURE}.layers must be a JSON object"))?;
+    ensure!(
+        !raw_layers.is_empty(),
+        "meta.{RAGGED_FEATURE}.layers must be non-empty"
+    );
+    let mut layers = BTreeMap::new();
+    for (key, entry) in raw_layers {
+        ensure!(
+            is_valid_ragged_layer_key(key),
+            "meta.{RAGGED_FEATURE}.layers key {key:?} must be canonical \"<l>\" or \"mtp.<i>\""
+        );
+        let lobj = entry.as_object().with_context(|| {
+            format!("meta.{RAGGED_FEATURE}.layers.{key} must be a JSON object")
+        })?;
+        ensure!(
+            lobj.len() == 2 && lobj.contains_key("full_blocks") && lobj.contains_key("blocks"),
+            "meta.{RAGGED_FEATURE}.layers.{key} must have exact keys [\"full_blocks\", \"blocks\"]"
+        );
+        let full_blocks = lobj["full_blocks"]
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .with_context(|| {
+                format!("meta.{RAGGED_FEATURE}.layers.{key}.full_blocks must be an integer")
+            })?;
+        ensure!(
+            (1..=RAGGED_MAX_BLOCKS).contains(&full_blocks),
+            "meta.{RAGGED_FEATURE}.layers.{key}.full_blocks={full_blocks} outside 1..={RAGGED_MAX_BLOCKS}"
+        );
+        let raw_blocks = lobj["blocks"].as_array().with_context(|| {
+            format!("meta.{RAGGED_FEATURE}.layers.{key}.blocks must be an array")
+        })?;
+        ensure!(
+            !raw_blocks.is_empty(),
+            "meta.{RAGGED_FEATURE}.layers.{key}.blocks must be non-empty"
+        );
+        let mut blocks = Vec::with_capacity(raw_blocks.len());
+        let mut has_shrunk = false;
+        for (e, v) in raw_blocks.iter().enumerate() {
+            let n_e = v
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .with_context(|| {
+                    format!(
+                        "meta.{RAGGED_FEATURE}.layers.{key}.blocks[{e}] must be a non-negative integer"
+                    )
+                })?;
+            ensure!(
+                (1..=RAGGED_MAX_BLOCKS).contains(&n_e) && n_e <= full_blocks,
+                "meta.{RAGGED_FEATURE}.layers.{key}.blocks[{e}]={n_e} outside 1..=min(full_blocks={full_blocks}, {RAGGED_MAX_BLOCKS})"
+            );
+            ensure!(
+                n_e % align_blocks == 0,
+                "meta.{RAGGED_FEATURE}.layers.{key}.blocks[{e}]={n_e} is not a multiple of align_blocks={align_blocks}"
+            );
+            if n_e < full_blocks {
+                has_shrunk = true;
+            }
+            blocks.push(n_e);
+        }
+        ensure!(
+            has_shrunk,
+            "meta.{RAGGED_FEATURE}.layers.{key} has no expert narrower than full_blocks={full_blocks}"
+        );
+        layers.insert(key.clone(), RaggedLayerSummary { full_blocks, blocks });
+    }
+    Ok(RaggedExpertIntermediate {
+        block,
+        align_blocks,
+        layers,
+    })
+}
+
+fn features(meta: &Value, forms: Forms) -> Result<bool> {
+    let Some(v) = meta.get("required_features") else {
+        return Ok(false);
+    };
+    let arr = v
+        .as_array()
+        .with_context(|| format!("unsupported required_features {v}"))?;
+    let mut seen = BTreeSet::new();
+    let mut has_ragged = false;
+    for item in arr {
+        let Some(name) = item.as_str() else {
+            bail!("unsupported required_features {v}");
+        };
+        ensure!(
+            seen.insert(name),
+            "duplicate entry {name:?} in required_features"
+        );
+        match name {
+            RAGGED_FEATURE => {
+                ensure!(
+                    forms.ragged_experts,
+                    "unsupported required_features {v}"
+                );
+                has_ragged = true;
+            }
+            _ => bail!("unsupported required_features {v}"),
+        }
+    }
+    Ok(has_ragged)
 }
 
 fn check_addendum(bytes: &[u8], weights: &str) -> Result<Value> {
@@ -527,7 +828,7 @@ fn check_addendum(bytes: &[u8], weights: &str) -> Result<Value> {
         v["schema"] == "cuteafd-fitq-v1" && base["weights_sha256"] == weights,
         "invalid FITQ addendum or base identity"
     );
-    features(&v)?;
+    let _ = features(&v, Forms::default())?;
     let source = &v["source"];
     for k in ["repo", "revision"] {
         ensure!(
@@ -544,10 +845,21 @@ fn check_addendum(bytes: &[u8], weights: &str) -> Result<Value> {
     Ok(v)
 }
 
+struct ParsedManifestHeader {
+    root: Value,
+    a8: A8Block,
+    weights_sha256: String,
+    addendum: Option<Value>,
+    names_layers: String,
+    names_experts: String,
+    ragged: Option<RaggedExpertIntermediate>,
+}
+
 fn parse_manifest_header(
     manifest: &[u8],
     addendum: Option<&[u8]>,
-) -> Result<(Value, A8Block, String, Option<Value>)> {
+    forms: Forms,
+) -> Result<ParsedManifestHeader> {
     let root = unique_json(manifest)?;
     let meta = &root["meta"];
     ensure!(
@@ -557,7 +869,17 @@ fn parse_manifest_header(
             && meta["snapshot"].is_string(),
         "invalid FITQ 2.0 manifest"
     );
-    features(meta)?;
+    let has_ragged_feature = features(meta, forms)?;
+    let ragged = match (has_ragged_feature, meta.get(RAGGED_FEATURE)) {
+        (true, Some(val)) if !val.is_null() => Some(parse_ragged_summary(val)?),
+        (true, _) => bail!(
+            "required_features includes \"{RAGGED_FEATURE}\" but meta.{RAGGED_FEATURE} is missing"
+        ),
+        (false, Some(_)) => bail!(
+            "meta.{RAGGED_FEATURE} is present without \"{RAGGED_FEATURE}\" in required_features"
+        ),
+        (false, None) => None,
+    };
     ensure!(
         meta.get("partial") == Some(&Value::Null) && meta["trim"].is_null(),
         "partial or trimmed FITQ checkpoint"
@@ -577,6 +899,8 @@ fn parse_manifest_header(
                     .is_some_and(|s| !s.is_empty())),
         "invalid meta.names"
     );
+    let names_layers = names["layers"].as_str().unwrap().to_owned();
+    let names_experts = names["experts"].as_str().unwrap().to_owned();
     let a8 = A8Block::parse(meta)?;
     let weights_sha256 = meta["weights_sha256"]
         .as_str()
@@ -585,10 +909,144 @@ fn parse_manifest_header(
     let addendum = addendum
         .map(|b| check_addendum(b, &weights_sha256))
         .transpose()?;
-    Ok((root, a8, weights_sha256, addendum))
+    Ok(ParsedManifestHeader {
+        root,
+        a8,
+        weights_sha256,
+        addendum,
+        names_layers,
+        names_experts,
+        ragged,
+    })
+}
+
+fn strip_layers_prefix<'a>(s: &'a str, names_layers: &str) -> Option<(&'a str, usize)> {
+    let base = names_layers.trim_end_matches('.');
+    let rest = s.strip_prefix(base)?.strip_prefix('.')?;
+    Some((rest, base.len() + 1))
+}
+
+fn match_experts_segment<'a>(after_idx: &'a str, names_experts: &str) -> Option<&'a str> {
+    let exact_prefix = format!("{names_experts}.");
+    if let Some(rest) = after_idx.strip_prefix(&exact_prefix) {
+        return Some(rest);
+    }
+    if names_experts == "experts" {
+        for mid in ["mlp.experts.", "ffn.experts.", "block_sparse_moe.experts."] {
+            if let Some(rest) = after_idx.strip_prefix(mid) {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+/// Extract `(summary_key, record_layer_prefix, expert_index, projection_stem)` from a routed
+/// expert record name using the manifest's `meta.names.{layers,experts}` grammar (`FORMAT-3b.md` §1).
+///
+/// Accepts:
+/// - `<names_layers><l>.<names_experts>.<e>.<proj>[.weight]` -> key `"<l>"`
+/// - `mtp.layers.<i>.<names_experts>.<e>.<proj>[.weight]` -> key `"mtp.<i>"`
+/// - `mtp_layers.<i>.<names_experts>.<e>.<proj>[.weight]` -> key `"mtp.<i>"`
+pub(super) fn parse_routed_record_key<'a>(
+    name: &'a str,
+    names_layers: &str,
+    names_experts: &str,
+) -> Option<(String, &'a str, usize, &'a str)> {
+    let parse_rest =
+        |rest: &'a str, is_mtp: bool, head_len: usize| -> Option<(String, &'a str, usize, &'a str)> {
+            let (idx_str, after_idx) = rest.split_once('.')?;
+            if !is_canonical_decimal(idx_str) {
+                return None;
+            }
+            let after_experts = match_experts_segment(after_idx, names_experts)?;
+            let (exp_str, proj_raw) = after_experts.split_once('.')?;
+            if !is_canonical_decimal(exp_str) {
+                return None;
+            }
+            let expert: usize = exp_str.parse().ok()?;
+            let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
+            if !matches!(
+                proj,
+                "gate_up"
+                    | "gate_up_proj"
+                    | "gate"
+                    | "gate_proj"
+                    | "up"
+                    | "up_proj"
+                    | "w1"
+                    | "w3"
+                    | "down"
+                    | "down_proj"
+                    | "w2"
+            ) {
+                return None;
+            }
+            let key = if is_mtp {
+                format!("mtp.{idx_str}")
+            } else {
+                idx_str.to_owned()
+            };
+            let layer_prefix_len = head_len + idx_str.len();
+            Some((key, &name[..layer_prefix_len], expert, proj))
+        };
+    if let Some((rest, head_len)) = strip_layers_prefix(name, names_layers) {
+        return parse_rest(rest, false, head_len);
+    }
+    if let Some(rest) = name.strip_prefix("mtp.layers.") {
+        return parse_rest(rest, true, "mtp.layers.".len());
+    }
+    if let Some(rest) = name.strip_prefix("mtp_layers.") {
+        return parse_rest(rest, true, "mtp_layers.".len());
+    }
+    None
 }
 
 impl Manifest {
+    /// Resolve a routed layer prefix (the prefix before `.experts.`, e.g. `"layers.5"`,
+    /// `"model.layers.5.mlp"`, `"mtp_layers.0"`, `"mtp.layers.0"`) to its `FORMAT-3b.md` §1
+    /// summary key (`"<l>"` or `"mtp.<i>"`).
+    pub fn ragged_summary_key(&self, layer_prefix: &str) -> Option<String> {
+        let check_suffix = |suffix: Option<&str>| -> bool {
+            match suffix {
+                None => self.names_experts == "experts",
+                Some(s) => {
+                    format!("{s}.experts") == self.names_experts
+                        || (self.names_experts == "experts"
+                            && matches!(s, "mlp" | "ffn" | "block_sparse_moe"))
+                }
+            }
+        };
+        if let Some((rest, _)) = strip_layers_prefix(layer_prefix, &self.names_layers) {
+            let (idx, suffix) = match rest.split_once('.') {
+                Some((i, s)) => (i, Some(s)),
+                None => (rest, None),
+            };
+            if is_canonical_decimal(idx) && check_suffix(suffix) {
+                return Some(idx.to_owned());
+            }
+        }
+        for mtp_head in ["mtp.layers.", "mtp_layers."] {
+            if let Some(rest) = layer_prefix.strip_prefix(mtp_head) {
+                let (idx, suffix) = match rest.split_once('.') {
+                    Some((i, s)) => (i, Some(s)),
+                    None => (rest, None),
+                };
+                if is_canonical_decimal(idx) && check_suffix(suffix) {
+                    return Some(format!("mtp.{idx}"));
+                }
+            }
+        }
+        None
+    }
+
+    /// Look up the validated `FORMAT-3b.md` §1 ragged summary for routed layer `layer_prefix`, if listed.
+    pub fn ragged_layer(&self, layer_prefix: &str) -> Option<&RaggedLayerSummary> {
+        let ragged = self.ragged.as_ref()?;
+        let key = self.ragged_summary_key(layer_prefix)?;
+        ragged.layers.get(&key)
+    }
+
     /// The caller binds the same metadata buffers to the checkpoint identity. `forms` is what the
     /// engine of this package's model takes.
     pub fn read(
@@ -598,14 +1056,25 @@ impl Manifest {
         index: &[u8],
         addendum: Option<&[u8]>,
     ) -> Result<Self> {
-        let (root, a8, weights_sha256, addendum) = parse_manifest_header(manifest, addendum)?;
-        let (records, shards) = storage::read(snapshot, &root, &unique_json(index)?, forms)?;
+        let hdr = parse_manifest_header(manifest, addendum, forms)?;
+        let (records, shards) = storage::read(
+            snapshot,
+            &hdr.root,
+            &unique_json(index)?,
+            forms,
+            &hdr.names_layers,
+            &hdr.names_experts,
+            hdr.ragged.as_ref(),
+        )?;
         Ok(Self {
             records,
             shards,
-            a8,
-            weights_sha256,
-            addendum,
+            a8: hdr.a8,
+            weights_sha256: hdr.weights_sha256,
+            addendum: hdr.addendum,
+            names_layers: hdr.names_layers,
+            names_experts: hdr.names_experts,
+            ragged: hdr.ragged,
         })
     }
 
@@ -621,15 +1090,26 @@ impl Manifest {
         addendum: Option<&[u8]>,
         needed: impl Fn(&str) -> bool,
     ) -> Result<Self> {
-        let (root, a8, weights_sha256, addendum) = parse_manifest_header(manifest, addendum)?;
-        let (records, shards) =
-            storage::read_role(snapshot, &root, &unique_json(index)?, forms, needed)?;
+        let hdr = parse_manifest_header(manifest, addendum, forms)?;
+        let (records, shards) = storage::read_role(
+            snapshot,
+            &hdr.root,
+            &unique_json(index)?,
+            forms,
+            &hdr.names_layers,
+            &hdr.names_experts,
+            hdr.ragged.as_ref(),
+            needed,
+        )?;
         Ok(Self {
             records,
             shards,
-            a8,
-            weights_sha256,
-            addendum,
+            a8: hdr.a8,
+            weights_sha256: hdr.weights_sha256,
+            addendum: hdr.addendum,
+            names_layers: hdr.names_layers,
+            names_experts: hdr.names_experts,
+            ragged: hdr.ragged,
         })
     }
 

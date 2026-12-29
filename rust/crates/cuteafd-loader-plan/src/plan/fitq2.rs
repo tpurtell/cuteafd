@@ -19,10 +19,17 @@ pub use cuteafd_loader_placement::formats::fitq2::{
 };
 use cuteafd_loader_placement::{
     formats::fitq2::{
-        fitq2_layer_codes, fitq2_routed_programs_of, routed_slices, DenseSlice, MatrixBytes,
+        fitq2_layer_codes, fitq2_routed_programs_of, local_routed_slice, routed_record_halves,
+        routed_slices, DenseSlice, MatrixBytes,
     },
     placement::AttentionPlacement,
-    plan::{checkpoint::CheckpointView, fitq_prefill::Request},
+    plan::{
+        checkpoint::{
+            header_policy::{detect_header_family, HeaderFamily},
+            CheckpointView,
+        },
+        fitq_prefill::Request,
+    },
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -239,63 +246,15 @@ fn accumulate_matrix_bytes(dst: &mut MatrixBytes, src: &MatrixBytes) -> anyhow::
     add_bytes(&mut dst.output_signs, src.output_signs)
 }
 
-fn local_routed_matrix_bytes(
-    record: &Record,
-    projection: &str,
-    routed_tp: usize,
-) -> anyhow::Result<MatrixBytes> {
-    ensure!(routed_tp != 0, "zero FITQ routed_tp");
-    let [n, k] = record.shape.as_slice() else {
-        anyhow::bail!("expected routed matrix")
-    };
-    let down = match projection {
-        "down_proj" | "down" | "w2" => true,
-        "gate_proj" | "up_proj" | "gate_up_proj" | "gate" | "up" | "gate_up" | "w1" | "w3" => {
-            false
-        }
-        _ => anyhow::bail!("unknown routed projection {projection}"),
-    };
-    let halves = if matches!(projection, "gate_up_proj" | "gate_up") {
-        2
-    } else {
-        1
-    };
-    let divisor = routed_tp
-        .checked_mul(halves)
-        .context("invalid FITQ routed_tp")?;
-    let (rows, columns) = if down {
-        ensure!(k % routed_tp == 0, "uneven routed K split");
-        (*n, k / routed_tp)
-    } else {
-        ensure!(n % divisor == 0, "uneven routed N split");
-        (n / divisor, *k)
-    };
-    check_slice(rows, columns)?;
-    let matrix = record
-        .parts
-        .get("streams")
-        .context("routed FITQ requires packed streams")?;
-    let count = |extent: usize, bytes: u64| {
-        (extent as u64)
-            .checked_mul(halves as u64)
-            .and_then(|v| v.checked_mul(bytes))
-            .context("FITQ local vector bytes overflow")
-    };
-    Ok(MatrixBytes {
-        tiles: matrix.byte_length / routed_tp as u64,
-        row_scales: count(rows, 4)?,
-        input_signs: count(columns, 2)?,
-        output_signs: count(rows, 2)?,
-    })
-}
-
 fn ep_routed_per_rank(
     manifest: &Manifest,
     layers: usize,
     routed_tp: usize,
+    tp_rank: Option<usize>,
     routed_ep: usize,
     sparks: usize,
     rtx: usize,
+    family_gated: Option<bool>,
     all_routed_slices: &BTreeMap<String, MatrixBytes>,
 ) -> anyhow::Result<BTreeMap<String, MatrixBytes>> {
     ensure!(routed_ep > 1, "ep_routed_per_rank expects routed_ep > 1");
@@ -314,8 +273,8 @@ fn ep_routed_per_rank(
             format!("{name}: invalid FITQ routed expert index {expert_str:?}")
         })?;
         let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
-        let slice =
-            local_routed_matrix_bytes(r, proj, routed_tp).with_context(|| name.clone())?;
+        let slice = local_routed_slice(manifest, layer, expert_str, proj, r, routed_tp, tp_rank, family_gated)
+            .with_context(|| name.clone())?;
         accumulate_matrix_bytes(
             by_layer
                 .entry(layer.to_owned())
@@ -394,6 +353,7 @@ fn resolve_spark_routed_split(
     manifest: &Manifest,
     layers: usize,
     sparks: usize,
+    family_gated: Option<bool>,
 ) -> anyhow::Result<(usize, usize, Option<String>)> {
     let mut experts_per_layer: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
     let mut expected_intermediate: Option<usize> = None;
@@ -418,14 +378,23 @@ fn resolve_spark_routed_split(
             format!("{name}: invalid FITQ routed expert index {expert_str:?}")
         })?;
         let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
-        let intermediate = match proj {
-            "down_proj" | "down" | "w2" => *k,
-            "gate_proj" | "up_proj" | "gate" | "up" | "w1" | "w3" => *n,
-            "gate_up_proj" | "gate_up" => {
-                ensure!(*n % 2 == 0, "{name}: fused gate_up N={n} must be even");
-                *n / 2
+        let halves = routed_record_halves(manifest, layer, expert_str, proj, &r.shape, family_gated)
+            .with_context(|| name.clone())?;
+        let intermediate = if let Some(summary) = manifest.ragged_layer(layer) {
+            let _ = summary.expert_blocks(expert).with_context(|| {
+                format!("{name}: missing ragged block count for expert {expert}")
+            })?;
+            summary.full_intermediate()
+        } else {
+            match proj {
+                "down_proj" | "down" | "w2" => *k,
+                "gate_proj" | "up_proj" | "gate" | "up" | "w1" | "w3" => *n,
+                "gate_up_proj" | "gate_up" => {
+                    ensure!(*n % halves == 0, "{name}: gate_up N={n} must divide halves={halves}");
+                    *n / halves
+                }
+                _ => anyhow::bail!("{name}: unknown routed projection {proj}"),
             }
-            _ => anyhow::bail!("{name}: unknown routed projection {proj}"),
         };
         ensure!(
             intermediate > 0 && intermediate % 128 == 0,
@@ -496,12 +465,18 @@ pub(super) fn routed_intermediate(view: &CheckpointView) -> Option<usize> {
         let [n, k] = r.shape.as_slice() else {
             continue;
         };
-        let Some((_, tail)) = name.split_once(".experts.") else {
+        let Some((layer, tail)) = name.split_once(".experts.") else {
             continue;
         };
         let Some((_, proj_raw)) = tail.split_once('.') else {
             continue;
         };
+        if let Some(summary) = manifest.ragged_layer(layer) {
+            let full = summary.full_intermediate();
+            if full > 0 && full % 128 == 0 {
+                return Some(full);
+            }
+        }
         let proj = proj_raw.strip_suffix(".weight").unwrap_or(proj_raw);
         let intermediate = match proj {
             "down_proj" | "down" | "w2" => *k,
@@ -538,12 +513,15 @@ fn inventory(
     );
     let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
     let uneven = sparks > 0 && family.is_some_and(|f| f.fitq2_uneven_tp());
+    let family_gated =
+        detect_header_family(&view.config()?).map(HeaderFamily::routed_experts_are_gated);
     let (routed_tp, routed_ep) = if sparks == 0 {
         (rtx, 1)
     } else if uneven {
         (sparks, 1)
     } else {
-        let (tp, ep, infeasible) = resolve_spark_routed_split(manifest, count, sparks)?;
+        let (tp, ep, infeasible) =
+            resolve_spark_routed_split(manifest, count, sparks, family_gated)?;
         if let Some(reason) = infeasible {
             // Validate full checkpoint integrity independently of the Spark world split
             // (including dense core codes, gate/up code+sign matching, fused halves,
@@ -556,26 +534,75 @@ fn inventory(
     // First, so that a package no routed program decodes is refused by the name the family gives it.
     let codes = fitq2_layer_codes(view)?;
     if !codes.is_empty() {
-        fitq2_routed_programs_of(&codes, true).context(UnsupportedRoutedCodes)?;
+        fitq2_routed_programs_of(&codes, family_gated.unwrap_or(true)).context(UnsupportedRoutedCodes)?;
     }
-    let (routed_layers, all_routed_slices) = if uneven {
-        cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
-            view, routed_tp, 0, sparks != 0, prefill == Request::Int8)?
+    let ragged_asymmetric = routed_tp > 1
+        && manifest
+            .ragged
+            .as_ref()
+            .is_some_and(cuteafd_loader_io::formats::fitq2::RaggedExpertIntermediate::has_ragged_layers);
+    let (routed_layers, routed_per_rank) = if ragged_asymmetric {
+        let mut layers_map = BTreeMap::new();
+        let mut widest_per_layer: BTreeMap<String, MatrixBytes> = BTreeMap::new();
+        for tp_rank in 0..routed_tp {
+            let (l, rank_slices) = cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
+                view,
+                routed_tp,
+                tp_rank,
+                sparks != 0,
+                prefill == Request::Int8,
+            )?;
+            let rank_per = if routed_ep == 1 {
+                rank_slices
+            } else {
+                ep_routed_per_rank(
+                    manifest,
+                    count,
+                    routed_tp,
+                    Some(tp_rank),
+                    routed_ep,
+                    sparks,
+                    rtx,
+                    family_gated,
+                    &rank_slices,
+                )?
+            };
+            if tp_rank == 0 {
+                layers_map = l;
+                widest_per_layer = rank_per;
+            } else {
+                for (layer, mb) in rank_per {
+                    let cur = widest_per_layer.entry(layer).or_default();
+                    if mb.total()? > cur.total()? {
+                        *cur = mb;
+                    }
+                }
+            }
+        }
+        (layers_map, widest_per_layer)
     } else {
-        routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?
-    };
-    let routed_per_rank = if routed_ep == 1 {
-        all_routed_slices
-    } else {
-        ep_routed_per_rank(
-            manifest,
-            count,
-            routed_tp,
-            routed_ep,
-            sparks,
-            rtx,
-            &all_routed_slices,
-        )?
+        let (routed_layers, all_routed_slices) = if uneven {
+            cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
+                view, routed_tp, 0, sparks != 0, prefill == Request::Int8)?
+        } else {
+            routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?
+        };
+        let routed_per_rank = if routed_ep == 1 {
+            all_routed_slices
+        } else {
+            ep_routed_per_rank(
+                manifest,
+                count,
+                routed_tp,
+                None,
+                routed_ep,
+                sparks,
+                rtx,
+                family_gated,
+                &all_routed_slices,
+            )?
+        };
+        (routed_layers, routed_per_rank)
     };
     let mut inventory = Inventory {
         routed_tp,
@@ -2569,6 +2596,131 @@ mod tests {
         let explicit_report = input.plan_spark_count(&opts, 1, Some(1))?;
         assert!(explicit_report.wip_launchable(), "{:?}", explicit_report.hints);
 
+        Ok(())
+    }
+
+    /// OCR #5596 `[IMPORTANT #2]`:
+    /// For ragged FITQ 2.0 packages, `routed_intermediate` must return `summary.full_intermediate()`
+    /// (e.g. `7168`) rather than expert 0's narrowed `128 * n_e` width so `fitq_auto_spark_worlds`
+    /// keeps 7 Sparks for NemoChonk Flash without spurious `[UNQUALIFIED_WORK]` warnings.
+    #[test]
+    fn routed_intermediate_returns_full_width_for_ragged_package_with_narrowed_first_expert()
+        -> anyhow::Result<()>
+    {
+        use cuteafd_loader_io::formats::fitq2::{
+            fixture::{linear_record, signs_record, write_package},
+            RAGGED_FEATURE,
+        };
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+
+        let params = json!({
+            "dim": 256,
+            "n_layers": 2,
+            "head_dim": 64,
+            "hidden_dim": 512,
+            "n_heads": 4,
+            "n_kv_heads": 2,
+            "vocab_size": 1024,
+            "hybrid_layer_pattern": "M*",
+            "gdp": {
+                "n_qk_heads": 4,
+                "n_v_heads": 4,
+                "qk_head_dim": 64,
+                "v_head_dim": 64,
+                "num_householder": 3
+            },
+            "residual": { "wide_residual": { "num_residuals": 3 } },
+            "moe": {
+                "num_experts": 2,
+                "num_experts_per_tok": 1,
+                "expert_latent_dim": 256,
+                "expert_hidden_dim": 7168
+            }
+        });
+        let config = json!({
+            "model_type": "nemochonk",
+            "architectures": ["NemoChonkForCausalLM"],
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "quantization_config": {
+                "quant_method": "fitq",
+                "version": "2.0",
+                "tile_order": "input_major",
+                "manifest": "fitq_manifest.json"
+            }
+        });
+
+        // Expert 0 narrowed to 13 blocks (1664), expert 1 kept at full 56 blocks (7168).
+        let e0_w = 13usize * 128;
+        let e1_w = 56usize * 128;
+        let h = 256usize;
+        write_package(
+            root,
+            config,
+            vec![
+                ("L1.in.gu", 1, signs_record(h, 128, 1)),
+                ("L1.in.e0.d", 1, signs_record(e0_w, 128, 2)),
+                ("L1.in.e1.d", 1, signs_record(e1_w, 128, 3)),
+                (
+                    "layers.1.experts.0.gate_up",
+                    1,
+                    linear_record("fq4", [e0_w, h], [128, 128], "L1.in.gu", 4),
+                ),
+                (
+                    "layers.1.experts.0.down",
+                    1,
+                    linear_record("fq4", [h, e0_w], [128, 128], "L1.in.e0.d", 5),
+                ),
+                (
+                    "layers.1.experts.1.gate_up",
+                    1,
+                    linear_record("fq4", [e1_w, h], [128, 128], "L1.in.gu", 6),
+                ),
+                (
+                    "layers.1.experts.1.down",
+                    1,
+                    linear_record("fq4", [h, e1_w], [128, 128], "L1.in.e1.d", 7),
+                ),
+            ],
+            |manifest| {
+                manifest["meta"]["names"] = json!({
+                    "embedding": "tok_embeddings.weight",
+                    "head": "output.weight",
+                    "layers": "layers.",
+                    "experts": "experts",
+                });
+                manifest["meta"]["required_features"] = json!([RAGGED_FEATURE]);
+                manifest["meta"][RAGGED_FEATURE] = json!({
+                    "block": 128,
+                    "align_blocks": 1,
+                    "layers": {
+                        "1": { "full_blocks": 56, "blocks": [13, 56] }
+                    }
+                });
+            },
+        );
+        std::fs::write(root.join("params.json"), serde_json::to_vec(&params)?)?;
+
+        let view = CheckpointView::select(root, CoreView::Original)?;
+        let width = super::routed_intermediate(&view);
+        assert_eq!(
+            width,
+            Some(7168),
+            "ragged package with narrowed expert 0 (1664) must report full intermediate 7168"
+        );
+        assert_eq!(
+            cuteafd_core::tp_units::fitq_auto_spark_worlds("nemochonk", width),
+            Some(&[1, 2, 4, 7, 8][..])
+        );
+        assert!(
+            cuteafd_core::tp_units::fitq_unqualified_spark_world_warning("nemochonk", width.unwrap(), 7)
+                .is_none(),
+            "7 Sparks must not trigger a spurious [UNQUALIFIED_WORK] warning for NemoChonk Flash 7168"
+        );
         Ok(())
     }
 }

@@ -69,6 +69,8 @@ impl RtxSet {
         Ok(())
     }
 
+    /// Validate that two TP2 RTX sets cover the same layers in order with matching geometry and
+    /// ragged mode. Per-rank arena byte sizes may legitimately differ on ragged layers (`#1537`).
     pub(crate) fn check_pair(&self, right: &Self) -> Result<()> {
         self.check_rank(0)?;
         right.check(&self.snapshot, 1)?;
@@ -84,6 +86,7 @@ impl RtxSet {
                         && a.experts == b.experts
                         && a.hidden == b.hidden
                         && a.global_intermediate == b.global_intermediate
+                        && a.is_ragged() == b.is_ragged()
                         && a.intermediate_start == 0
                         && b.intermediate_start == a.local_intermediate
                         && b.intermediate_start.checked_add(b.local_intermediate)

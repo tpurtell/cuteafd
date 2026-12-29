@@ -87,22 +87,93 @@ pub fn routed_units(projections: &[RoutedProjectionSource]) -> Result<Vec<Stagin
         for p in shared {
             let (rows, tiles, tile) = (&p.k_tile_range, &p.n_tile_range, p.tile_bytes);
             let stride = p.global_shape[0] / 16;
-            ensure!(!rows.is_empty() && !tiles.is_empty() && tiles.end <= stride && rows.end <= p.global_shape[1] / 16
-                && rows.len().checked_mul(tiles.len()).and_then(|n| n.checked_mul(tile)) == Some(p.tiles_bytes),
-                "{}: invalid routed tile extent", p.record_name);
+            let local_k_tiles = p.local_shape[1] / 16;
+            let local_n_tiles = p.local_shape[0] / 16;
+            ensure!(
+                tiles.end <= stride
+                    && rows.end <= p.global_shape[1] / 16
+                    && rows.len() <= local_k_tiles
+                    && tiles.len() <= local_n_tiles
+                    && (rows.len() == local_k_tiles || tiles.len() == local_n_tiles)
+                    && local_k_tiles
+                        .checked_mul(local_n_tiles)
+                        .and_then(|n| n.checked_mul(tile))
+                        == Some(p.tiles_bytes),
+                "{}: invalid routed tile extent",
+                p.record_name
+            );
+            if p.tiles_bytes == 0 {
+                ensure!(
+                    rows.is_empty() || tiles.is_empty(),
+                    "{}: zero tiles_bytes with non-empty tile ranges",
+                    p.record_name
+                );
+                continue;
+            }
+            ensure!(
+                !rows.is_empty() && !tiles.is_empty(),
+                "{}: non-zero tiles_bytes with empty tile range",
+                p.record_name
+            );
             let start = rows.start * stride + tiles.start;
             let end = (rows.end - 1) * stride + tiles.end;
-            let as_stored = p.tile_order == ExpertTileOrder::InputMajor && p.word_transform == RoutedWordTransform::Planar
+            let as_stored = !p.has_trailing_zero_fill()
+                && p.tile_order == ExpertTileOrder::InputMajor
+                && p.word_transform == RoutedWordTransform::Planar
                 && tiles.len() == stride;
-            units.push(StagingUnit::new(&p.weights_part, start * tile, (end - start) * tile,
-                if as_stored { 0 } else { p.tiles_bytes }, StagingOp::RoutedTiles(p))?);
+            units.push(StagingUnit::new(
+                &p.weights_part,
+                start * tile,
+                (end - start) * tile,
+                if as_stored { 0 } else { p.tiles_bytes },
+                StagingOp::RoutedTiles(p),
+            )?);
         }
         for p in shared {
-            units.push(StagingUnit::new(&p.s_row_part, p.s_row_range.start * 4, p.row_scales_bytes, 0, StagingOp::RoutedScales(p))?);
-            units.push(StagingUnit::new(&p.in_signs_part, 0, usize::try_from(p.in_signs_part.byte_length)?, p.input_signs_bytes,
-                StagingOp::RoutedInputSigns(p))?);
-            units.push(StagingUnit::new(&p.out_signs_part, 0, usize::try_from(p.out_signs_part.byte_length)?, p.output_signs_bytes,
-                StagingOp::RoutedOutputSigns(p))?);
+            let real_scale_bytes = p
+                .s_row_range
+                .len()
+                .checked_mul(4)
+                .context("FITQ routed s_row extent overflow")?;
+            ensure!(
+                real_scale_bytes <= p.row_scales_bytes
+                    && p.s_row_range.end <= p.global_shape[0],
+                "{}: invalid routed s_row extent",
+                p.record_name
+            );
+            if p.row_scales_bytes > 0 {
+                ensure!(real_scale_bytes > 0, "{}: empty s_row range for non-zero scale region", p.record_name);
+                let scale_out = if real_scale_bytes < p.row_scales_bytes {
+                    p.row_scales_bytes
+                } else {
+                    0
+                };
+                units.push(StagingUnit::new(
+                    &p.s_row_part,
+                    p.s_row_range.start * 4,
+                    real_scale_bytes,
+                    scale_out,
+                    StagingOp::RoutedScales(p),
+                )?);
+            }
+            if !p.in_sign_range.is_empty() {
+                units.push(StagingUnit::new(
+                    &p.in_signs_part,
+                    0,
+                    usize::try_from(p.in_signs_part.byte_length)?,
+                    p.input_signs_bytes,
+                    StagingOp::RoutedInputSigns(p),
+                )?);
+            }
+            if !p.out_sign_range.is_empty() {
+                units.push(StagingUnit::new(
+                    &p.out_signs_part,
+                    0,
+                    usize::try_from(p.out_signs_part.byte_length)?,
+                    p.output_signs_bytes,
+                    StagingOp::RoutedOutputSigns(p),
+                )?);
+            }
         }
     }
     Ok(units)

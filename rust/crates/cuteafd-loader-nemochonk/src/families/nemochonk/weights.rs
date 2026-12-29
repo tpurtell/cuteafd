@@ -145,9 +145,13 @@ fn parse_routed_expert(tail: &str, num_experts: usize) -> Option<usize> {
     if expert >= num_experts {
         return None;
     }
+    if matches!(member, "gate_up" | "up" | "down") {
+        return Some(expert);
+    }
     let (proj, suffix) = member.split_once('.')?;
-    (matches!(proj, "w1" | "w2")
-        && (matches!(suffix, "weight" | "weight_scale") || is_exl3_member(suffix)))
+    ((matches!(proj, "w1" | "w2" | "gate_up" | "up" | "down")
+        && matches!(suffix, "weight" | "weight_scale"))
+        || (matches!(proj, "w1" | "w2") && is_exl3_member(suffix)))
     .then_some(expert)
 }
 
@@ -417,19 +421,25 @@ pub fn share(cfg: &NemoChonkConfig, p: Part, ranks: usize) -> Option<Share> {
     })
 }
 
-/// Mode-aware TP1/TP2 coordinator weight distribution:
-/// matches [`share`] everywhere except at TP2, where
-/// - a trellis LM head whose halves are whole H128 blocks is split by outputs: both cards then work
-///   on one head pass, which reads 1.1 GB of weights on Flash, four times per step with the drafter;
-/// - `SharedExpert` under H128-aligned `Exl3Compact` / `Fitq2Native` / `Fp8Block128` cores alternates
-///   whole blocks across ranks (`block % ranks`) when `shared_w / ranks` is not divisible by 128.
-pub fn share_for_mode(
+/// Mode-aware TP1/TP2 coordinator weight distribution with explicit control over whether the
+/// vocabulary head (`output`) is stored as a trellis projection (`head_is_trellis`).
+///
+/// When `output.weight` is decoded BF16 (e.g. FITQ 2.0 `Kind::InputRotated` via `Bf16Rows`),
+/// `head_is_trellis` is `false`, so the head stays whole on `head_rank(ranks)` rather than
+/// attempting a TP2 trellis split.
+pub fn share_for_compact(
     cfg: &NemoChonkConfig,
     p: Part,
     ranks: usize,
     mode: CoreNumericsMode,
+    head_is_trellis: bool,
 ) -> Option<Share> {
-    if ranks > 1 && p == Part::Head && mode.is_trellis() && core::head_splits_h128(cfg, ranks) {
+    if ranks > 1
+        && p == Part::Head
+        && head_is_trellis
+        && mode.is_trellis()
+        && core::head_splits_h128(cfg, ranks)
+    {
         return Some(Share::Split);
     }
     if ranks > 1 && (mode.is_trellis() || mode.is_block_fp8()) {
@@ -442,9 +452,30 @@ pub fn share_for_mode(
     share(cfg, p, ranks)
 }
 
+/// Mode-aware TP1/TP2 coordinator weight distribution assuming a trellis head under trellis modes.
+pub fn share_for_mode(
+    cfg: &NemoChonkConfig,
+    p: Part,
+    ranks: usize,
+    mode: CoreNumericsMode,
+) -> Option<Share> {
+    share_for_compact(cfg, p, ranks, mode, true)
+}
+
+/// Whether the vocabulary head runs as one half per card given whether `output` is trellis-stored.
+pub fn splits_head_with(
+    cfg: &NemoChonkConfig,
+    ranks: usize,
+    mode: CoreNumericsMode,
+    head_is_trellis: bool,
+) -> bool {
+    share_for_compact(cfg, Part::Head, ranks, mode, head_is_trellis) == Some(Share::Split)
+}
+
 /// Whether the vocabulary head runs as one half per card ([`share_for_mode`]).
+#[cfg(test)]
 pub fn splits_head(cfg: &NemoChonkConfig, ranks: usize, mode: CoreNumericsMode) -> bool {
-    share_for_mode(cfg, Part::Head, ranks, mode) == Some(Share::Split)
+    splits_head_with(cfg, ranks, mode, true)
 }
 
 /// Owner name of a vocabulary head allocation: plain on the card that selects, with the rank on the other.
@@ -639,6 +670,7 @@ pub fn trunk_core_regions_with_compact(
         return trunk_core_regions(cfg, tensors, mode, rank, ranks);
     }
     let stems = qscale_stems(tensors);
+    let head_is_trellis = mode.is_trellis() && compact_core.contains_key("output");
     let mut gdp_conv: BTreeMap<usize, u64> = BTreeMap::new();
     let mut regions = Vec::new();
     for (name, _, raw_bytes) in tensors {
@@ -652,7 +684,7 @@ pub fn trunk_core_regions_with_compact(
         {
             continue;
         }
-        let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+        let Some(sh) = share_for_compact(cfg, p, ranks, mode, head_is_trellis) else { continue };
         if let Part::Gdp { block } = p {
             let sub = cfg.blocks[block].mixer_sublayer;
             if let Some(tail) = name.strip_prefix(&format!("layers.{sub}.attention.")) {
@@ -711,7 +743,7 @@ pub fn trunk_core_regions_with_compact(
             if !is_trunk_core(p) {
                 continue;
             }
-            let Some(sh) = share_for_mode(cfg, p, ranks, mode) else { continue };
+            let Some(sh) = share_for_compact(cfg, p, ranks, mode, head_is_trellis) else { continue };
             let layout = match sh {
                 Share::Whole(owner) => {
                     if owner != rank {
@@ -944,14 +976,16 @@ pub fn slice_mxfp4_expert_bytes(
     Ok((kept / (intermediate as u128)) as u64)
 }
 
-/// One routed MoE block's exact MXFP4 expert bytes: whole on 1 RTX, TP2 halves on 2 RTX,
+/// One routed MoE block's exact expert bytes: whole on 1 RTX, per-rank TP2 slices on 2 RTX
+/// (symmetric for uniform checkpoints, rank-asymmetric for ragged FITQ 2.0 layers),
 /// and balanced `LayerShard` slices on each Spark rank.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutedLayer {
     pub block: usize,
     pub sublayer: usize,
     pub whole: Packed,
-    pub halves: Packed,
+    pub rtx: [Packed; 2],
+    pub is_ragged: bool,
     pub spark: Vec<Packed>,
 }
 
@@ -980,7 +1014,8 @@ pub fn routed_layers(
                 block,
                 sublayer: cfg.blocks[block].mixer_sublayer,
                 whole: Packed::default(),
-                halves: Packed::default(),
+                rtx: [Packed::default(), Packed::default()],
+                is_ragged: false,
                 spark: vec![Packed::default(); world],
             }
         })
@@ -1025,7 +1060,9 @@ pub fn routed_layers(
         let entry = &mut layers[ord];
         found += 1;
         entry.whole.push(*bytes);
-        entry.halves.push(slice_mxfp4_expert_bytes(name, *bytes, intermediate, half, block_unit.min(32))?);
+        let half_bytes = slice_mxfp4_expert_bytes(name, *bytes, intermediate, half, block_unit.min(32))?;
+        entry.rtx[0].push(half_bytes);
+        entry.rtx[1].push(half_bytes);
         if world > 0 {
             for &width in &spark_widths[ord] {
                 // Validate that every checkpoint tensor slices cleanly at each Spark rank's logical width.
@@ -1101,7 +1138,8 @@ pub fn routed_layers_exl3(
             block,
             sublayer,
             whole,
-            halves,
+            rtx: [halves, halves],
+            is_ragged: false,
             spark,
         });
     }
@@ -1162,7 +1200,12 @@ pub fn routed_layers_fitq2(
     } else {
         None
     };
-    let halves_plans = if gpus == 2 {
+    ensure!(
+        world == 0 || !catalog.is_ragged,
+        "NemoChonk FITQ 2.0 ragged Spark offload ({world} Sparks) is not yet supported (scoped to #1615); \
+         serve locally on 2x RTX (0 Sparks)"
+    );
+    let rtx_tp2_plans = if gpus == 2 {
         let r0 = super::fitq2::plan_trunk_routed_staging(
             cfg,
             catalog,
@@ -1186,11 +1229,27 @@ pub fn routed_layers_fitq2(
                 .get(&sub)
                 .with_context(|| format!("NemoChonk FITQ 2.0 TP2 rank 1 missing sublayer {sub}"))?;
             ensure!(
-                p0.arena_regions == p1.arena_regions,
-                "NemoChonk FITQ 2.0 TP2 sublayer {sub} rank 0/1 arena regions disagree"
+                p0.layer_prefix == p1.layer_prefix
+                    && p0.world == 2
+                    && p1.world == 2
+                    && p0.rank == 0
+                    && p1.rank == 1
+                    && p0.experts == p1.experts
+                    && p0.hidden == p1.hidden
+                    && p0.global_intermediate == p1.global_intermediate
+                    && p0.gated == p1.gated
+                    && p0.tile_order == p1.tile_order
+                    && p0.is_ragged() == p1.is_ragged(),
+                "NemoChonk FITQ 2.0 TP2 sublayer {sub} rank 0/1 staging metadata disagree"
             );
+            if !p0.is_ragged() {
+                ensure!(
+                    p0.arena_regions == p1.arena_regions,
+                    "NemoChonk FITQ 2.0 TP2 uniform sublayer {sub} rank 0/1 arena regions disagree"
+                );
+            }
         }
-        Some(r0)
+        Some([r0, r1])
     } else {
         None
     };
@@ -1219,12 +1278,18 @@ pub fn routed_layers_fitq2(
             ),
             None => Packed::default(),
         };
-        let halves = match &halves_plans {
-            Some(map) => pack_plan(
-                map.get(&sublayer)
-                    .with_context(|| format!("NemoChonk FITQ 2.0 TP2 missing sublayer {sublayer}"))?,
-            ),
-            None => Packed::default(),
+        let rtx = match &rtx_tp2_plans {
+            Some([m0, m1]) => [
+                pack_plan(
+                    m0.get(&sublayer)
+                        .with_context(|| format!("NemoChonk FITQ 2.0 TP2 rank 0 missing sublayer {sublayer}"))?,
+                ),
+                pack_plan(
+                    m1.get(&sublayer)
+                        .with_context(|| format!("NemoChonk FITQ 2.0 TP2 rank 1 missing sublayer {sublayer}"))?,
+                ),
+            ],
+            None => [Packed::default(), Packed::default()],
         };
         let mut spark = Vec::with_capacity(world);
         for (rank, map) in spark_plans.iter().enumerate() {
@@ -1237,7 +1302,8 @@ pub fn routed_layers_fitq2(
             block,
             sublayer,
             whole,
-            halves,
+            rtx,
+            is_ragged: catalog.sublayer_is_ragged(sublayer),
             spark,
         });
     }

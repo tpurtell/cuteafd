@@ -11,6 +11,8 @@ pub struct ExpertPackage {
     pub package: PathBuf,
     /// Layers of the model, in any order.
     pub layers: Vec<usize>,
+    /// Whether these layers bind the ragged (`-ragged`) sibling exports inside `package` (`#1537`).
+    pub ragged: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -85,7 +87,7 @@ mod tests {
     use super::*;
 
     fn entry(geometry: ExpertGeometry, name: &str, layers: std::ops::Range<usize>) -> ExpertPackage {
-        ExpertPackage { geometry, package: name.into(), layers: layers.collect() }
+        ExpertPackage { geometry, package: name.into(), layers: layers.collect(), ragged: false }
     }
 
     #[test]
@@ -140,5 +142,30 @@ mod tests {
         }
         // The entries are checked first.
         assert_eq!(ExpertPackage::check_process(&[], ExpertGeometry::LING33_UNCLAMPED), Err(ExpertPackageError::Empty));
+    }
+
+    #[test]
+    fn uniform_and_ragged_entries_can_share_directory_and_geometry() {
+        let uniform = ExpertPackage {
+            geometry: ExpertGeometry::NEMOCHONK_FLASH,
+            package: "rtx-tp2".into(),
+            layers: vec![40, 42, 44],
+            ragged: false,
+        };
+        let ragged = ExpertPackage {
+            geometry: ExpertGeometry::NEMOCHONK_FLASH,
+            package: "rtx-tp2".into(),
+            layers: vec![5, 7, 9],
+            ragged: true,
+        };
+        let both = [uniform, ragged];
+        ExpertPackage::check_process(&both, ExpertGeometry::NEMOCHONK_FLASH).unwrap();
+        ExpertPackage::check_cover(&both, &[5, 7, 9, 40, 42, 44]).unwrap();
+        assert!(ExpertPackage::of(&both, 5).unwrap().ragged);
+        assert!(!ExpertPackage::of(&both, 40).unwrap().ragged);
+        let held = ExpertPackage::held(&both, &[5, 9, 40]);
+        assert_eq!(held.len(), 2);
+        assert!(!held[0].0.ragged && held[0].1 == vec![2]);
+        assert!(held[1].0.ragged && held[1].1 == vec![0, 1]);
     }
 }
