@@ -5463,7 +5463,12 @@ mod tests {
         }
         // The plan takes the pinned drafter from the HF home, opens it, and says how to go on without it.
         plan(request("", &installed)).unwrap();
-        assert!(plan(request("", &foreign)).unwrap_err().contains("not for LiquidAI/LFM3-1.7B"));
+        // The same for every number of requests that is served; a draft pass takes at most 32 of them.
+        for requests in [1, 16, 32, 33, 64] {
+            let keys = format!("CONCURRENCY={requests}\n");
+            plan(request(&keys, &installed)).unwrap_or_else(|error| panic!("{keys}{error}"));
+            assert!(plan(request(&keys, &foreign)).unwrap_err().contains("not for LiquidAI/LFM3-1.7B"), "{keys}");
+        }
         let missing = plan(request("", &empty)).unwrap_err();
         assert!(missing.contains(&format!("run `nest hf download {} --revision {}` or set SPECULATOR=off", draft::MODEL, draft::REVISION)), "{missing}");
         // Where it does not run, nothing of it is looked for; asked for by name, it is refused as before.
