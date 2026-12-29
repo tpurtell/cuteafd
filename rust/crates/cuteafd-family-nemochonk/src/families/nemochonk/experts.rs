@@ -14,6 +14,10 @@
 use crate::shared::{
     dense_trellis::retain_partial,
     experts::{
+        cache::{
+            Fitq2LayerDeviceTarget, OnlineCacheTelemetry, OnlineStepDriver, RepackDestOwner,
+            SwapEpoch, WaveRouteObserver,
+        },
         exl3::{
             self,
             execution::{Exl3Modules, Exl3Prefill},
@@ -31,8 +35,9 @@ use crate::shared::{
         StagingStats,
     },
     latent_moe::{
-        abort_latent_wave, land_and_reduce_latent_wave, row_view, send_latent_wave,
-        LatentExpertRoute, LatentMoeGeometry, LatentNormMode, LatentSparkSource,
+        abort_latent_wave, land_and_reduce_latent_wave_with_residual, row_view, send_latent_wave,
+        send_latent_wave_masked, LatentExpertRoute, LatentMoeGeometry, LatentNormMode,
+        LatentSparkSource,
     },
     memory::{
         device::{copy_device_ordered, Allocation, Device, DeviceOwner},
@@ -40,6 +45,7 @@ use crate::shared::{
         Tag,
     },
     prefill_pipeline::ReplyOrigins,
+    prefix::view,
     spark_intake::SparkLink,
     spark_waves::{single_reply_eligible, RequestPlane, WaveTicket, IN_PLACE_MIN_BYTES},
 };
@@ -56,9 +62,10 @@ use cuteafd_loader_nemochonk::{
 };
 use cuteafd_loader_placement::{
     formats::{
-        fitq2::{ExpertTileOrder, RtxWorkspace},
+        fitq2::{ExpertTileOrder, Fitq2RoutedAbi, RtxWorkspace},
         fp8_experts::{ExpertFormat, Fp8ExpertTensors},
     },
+    placement::expert_cache::Fitq2PartialCacheAdmission,
     plan::{
         checkpoint::CheckpointView,
         fitq_decode::{self, RoutedPrograms},
@@ -68,9 +75,12 @@ use cuteafd_loader_placement::{
 };
 use cuteafd_transport::ExpertV2SourceKind;
 use std::{
+    collections::BTreeMap,
     ffi::c_void,
+    net::SocketAddr,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Resolve `<libdir>/fp8/fp8-nemochonk_{nano,flash}/tp<tp>` for the process expert geometry.
@@ -620,6 +630,90 @@ impl<'a> SparkExperts<'a> {
         origins: Option<ReplyOrigins>,
         stream: *mut c_void,
     ) -> Result<SparkWave> {
+        // SAFETY: forwarded from caller's buffer/stream contract with no cold-route masks.
+        unsafe {
+            self.send_slice_inner(
+                quant,
+                sm_count,
+                layer,
+                rows,
+                kind,
+                slot,
+                latent_in,
+                (ids, weights),
+                None,
+                wire_scratch,
+                origins,
+                stream,
+            )
+        }
+    }
+
+    /// Masked decode/verify variant of [`Self::send_slice`] (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`,
+    /// `#1520` §5.4 / `#1574`). Prefill is forbidden on this path (stays 100% unmasked on Sparks).
+    ///
+    /// # Safety
+    /// As [`Self::send_slice`], plus `cold_masks` is a live `rows * 4`-byte device buffer on
+    /// `stream`'s device populated by `split_routes_by_bitset` earlier on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn send_slice_masked(
+        &mut self,
+        quant: &NemoChonkExpertInputQuant<'_>,
+        sm_count: usize,
+        layer: usize,
+        rows: usize,
+        kind: ExpertV2SourceKind,
+        latent_in: Buffer,
+        routes: (Buffer, Buffer),
+        cold_masks: Buffer,
+        wire_scratch: Buffer,
+        stream: *mut c_void,
+    ) -> Result<SparkWave> {
+        ensure!(
+            kind != ExpertV2SourceKind::Prefill,
+            "NemoChonk masked Spark waves are decode/verify-only (prefill must stay unmasked)"
+        );
+        // SAFETY: forwarded from caller's buffer/stream contract with live `cold_masks`.
+        unsafe {
+            self.send_slice_inner(
+                quant,
+                sm_count,
+                layer,
+                rows,
+                kind,
+                None,
+                latent_in,
+                routes,
+                Some(cold_masks),
+                wire_scratch,
+                None,
+                stream,
+            )
+        }
+    }
+
+    /// Shared staged / in-place / masked Spark latent wave dispatch implementation.
+    ///
+    /// # Safety
+    /// All operand device buffers (`latent_in`, `ids`, `weights`, optional `cold_masks`, and
+    /// `wire_scratch`) must be live on `stream`'s device, bounds-checked for `rows`, and ordered
+    /// on `stream` through completion of the queued send.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn send_slice_inner(
+        &mut self,
+        quant: &NemoChonkExpertInputQuant<'_>,
+        sm_count: usize,
+        layer: usize,
+        rows: usize,
+        kind: ExpertV2SourceKind,
+        slot: Option<usize>,
+        latent_in: Buffer,
+        (ids, weights): (Buffer, Buffer),
+        cold_masks: Option<Buffer>,
+        wire_scratch: Buffer,
+        origins: Option<ReplyOrigins>,
+        stream: *mut c_void,
+    ) -> Result<SparkWave> {
         let dtype = self.geometry.wire_dtype(rows, kind)?;
         let bf16_stride = self.geometry.bf16_latent_row_bytes()?;
         let route_stride = self.geometry.topk * 4;
@@ -631,10 +725,16 @@ impl<'a> SparkExperts<'a> {
         let src = row_view(latent_in, 0, rows, bf16_stride)?;
         let ids_slice = row_view(ids, 0, rows, route_stride)?;
         let weights_slice = row_view(weights, 0, rows, route_stride)?;
+        let masks_slice = cold_masks
+            .map(|masks| view(masks, 0, rows.checked_mul(4).context("NemoChonk mask bytes overflow")?))
+            .transpose()?;
 
-        let plane_len = slot
-            .and_then(|idx| self.request_planes.get(idx))
-            .map(|plane| plane.slice().bytes);
+        let plane_len = if masks_slice.is_some() {
+            None
+        } else {
+            slot.and_then(|idx| self.request_planes.get(idx))
+                .map(|plane| plane.slice().bytes)
+        };
         let dispatch = select_wire_dispatch(
             kind,
             slot,
@@ -672,7 +772,11 @@ impl<'a> SparkExperts<'a> {
             .sequence
             .checked_add(1)
             .context("NemoChonk Spark request sequence overflow")?;
-        let layout = self.geometry.route_staging(rows, dtype)?;
+        let layout = if masks_slice.is_some() {
+            self.geometry.route_staging_masked(rows, dtype)?
+        } else {
+            self.geometry.route_staging(rows, dtype)?
+        };
         let geom = self.geometry;
         let version = self.placement_version;
         let range = self.layer_range.clone();
@@ -707,8 +811,8 @@ impl<'a> SparkExperts<'a> {
         });
         let exchange = self.link.exchange()?;
         let link_in_place = exchange.in_place_requests();
-        let (ticket, active_slot) = match dispatch {
-            WireDispatch::InPlaceSlot { slot, expected_zero_copy } => {
+        let (ticket, active_slot) = match (dispatch, masks_slice) {
+            (WireDispatch::InPlaceSlot { slot, expected_zero_copy }, None) => {
                 let plane = &self.request_planes[slot];
                 let plane_offset = plane.offset();
                 let region_bytes = plane.region().bytes;
@@ -742,8 +846,26 @@ impl<'a> SparkExperts<'a> {
                 }
                 (ticket, Some(slot))
             }
-            WireDispatch::StagedScratch => {
-                // SAFETY: `wire_out`, `ids_slice`, and `weights_slice` are bounds-checked views on
+            (_, Some(masks)) => {
+                // SAFETY: `staged_source`, `ids_slice`, `weights_slice`, and `masks` are
+                // bounds-checked device views populated earlier on `stream`.
+                let ticket = unsafe {
+                    send_latent_wave_masked(
+                        exchange,
+                        rows,
+                        combined_reply,
+                        layout,
+                        [ids_slice, weights_slice],
+                        masks,
+                        LatentSparkSource::Staged(staged_source),
+                        stream,
+                        build,
+                    )?
+                };
+                (ticket, None)
+            }
+            (WireDispatch::StagedScratch, None) => {
+                // SAFETY: `staged_source`, `ids_slice`, and `weights_slice` are bounds-checked views on
                 // `stream`'s device populated earlier on `stream`; `Staged` copies into the send ring on `stream`.
                 let ticket = unsafe {
                     send_latent_wave(
@@ -781,12 +903,33 @@ impl<'a> SparkExperts<'a> {
         latent_out: Buffer,
         stream: *mut c_void,
     ) -> Result<()> {
+        // SAFETY: forwarded from caller's `latent_out`/stream contract with no latent residual.
+        unsafe { self.land_slice_with_residual(wave, None, latent_out, stream) }
+    }
+
+    /// Like [`Self::land_slice`], optionally folding a BF16 latent-space `residual` (e.g.
+    /// RTX partial-cache hot-expert sum, `#1574`) into the FP32 Spark rank reduction with
+    /// a single final BF16 rounding into `latent_out`.
+    ///
+    /// # Safety
+    /// As [`Self::land_slice`], plus any `Some(residual)` buffer is live on `stream`'s device
+    /// covering at least `wave.rows * latent * 2` bytes and populated earlier on `stream`.
+    pub unsafe fn land_slice_with_residual(
+        &mut self,
+        wave: SparkWave,
+        residual: Option<Buffer>,
+        latent_out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
         let bf16_stride = self.geometry.bf16_latent_row_bytes()?;
         let dst = row_view(latent_out, 0, wave.rows, bf16_stride)?;
+        let res = residual
+            .map(|buf| row_view(buf, 0, wave.rows, bf16_stride))
+            .transpose()?;
         let exchange = self.link.exchange()?;
-        // SAFETY: `dst` is a bounds-checked `[wave.rows, bf16_stride]` view of caller's disjoint
-        // `latent_out` on `stream`'s device retained through completion, and `wave.ticket` came from `exchange`.
-        unsafe { land_and_reduce_latent_wave(exchange, wave.ticket, dst, stream)? };
+        // SAFETY: `dst` (and optional `res`) are bounds-checked `[wave.rows, bf16_stride]` views on
+        // `stream`'s device retained through completion, and `wave.ticket` came from `exchange`.
+        unsafe { land_and_reduce_latent_wave_with_residual(exchange, wave.ticket, res, dst, stream)? };
         if let Some(slot) = wave.slot {
             if let Some(in_flight) = self.slot_in_flight.get_mut(slot) {
                 *in_flight = false;
@@ -832,6 +975,20 @@ impl<'a> TrunkExperts<'a> {
             Self::Tp2(pair) => pair[0].workspace_bytes(),
             Self::Exl3 { exec, .. } => exec.workspace_bytes(),
             Self::Exl3Tp2(pair) => pair[0].workspace_bytes(),
+        }
+    }
+
+    pub fn exl3_fitq2_swap_target(&self, sublayer: usize) -> Result<Option<Fitq2LayerDeviceTarget>> {
+        match self {
+            Self::Exl3 { exec, .. } => exec.fitq2_swap_target(sublayer),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn exl3_immutable_weights(&self) -> Result<Exl3Tp2Weights<'a>> {
+        match self {
+            Self::Exl3 { exec, .. } => Ok(exec.immutable_weights()),
+            _ => bail!("NemoChonk partial expert cache requires single-GPU TrunkExperts::Exl3"),
         }
     }
 
@@ -1152,9 +1309,209 @@ impl<'a> MtpExpertsBackend<'a> {
     }
 }
 
-/// Routed expert owners: optional onboarded RTX trunk prefix (`TrunkExperts`),
-/// optional Spark-hosted trunk suffix (`SparkExperts`), and optional RTX MTP layer 0 (`MtpExpertsBackend`).
+/// `#1574` partial/online expert cache runtime state on single GPU 0 (ungated `ClampedRelu2`
+/// latent-space FITQ 2.0 slots; decode overlapped with masked Spark waves while prefill stays
+/// 100% unmasked on Sparks).
+pub struct PartialExpertCache<'a> {
+    /// Per-partial-layer `u64` residency bitsets (`OWNER_LANE_META`).
+    bitsets: Allocation<'a>,
+    /// Consolidated MoE sublayer ID -> `(bitset_byte_offset, skip_spark)`.
+    layers: BTreeMap<usize, (usize, bool)>,
+    max_rows: usize,
+    num_experts: usize,
+    topk: usize,
+    latent_dim: usize,
+    rtx_ids: Allocation<'a>,
+    cold_masks: Allocation<'a>,
+    /// Independent BF16 `[decode_rows, expert_latent_dim]` buffer holding RTX hot-expert
+    /// latent output across mixer/shared execution until `SparkLand` reduces Spark cold partials.
+    hot_latent: Allocation<'a>,
+    /// Step 3 online step-boundary driver (`None` in `static` mode or all-complete starts).
+    online: Option<OnlineStepDriver<'a>>,
+}
+
+impl<'a> PartialExpertCache<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        library_arc: &'a Arc<NativeLibrary>,
+        device: Device<'a>,
+        cfg: &NemoChonkConfig,
+        decode_rows: usize,
+        cache: &Fitq2PartialCacheAdmission,
+        spark_peers: &[SocketAddr],
+        get_target: impl FnMut(usize) -> Result<Option<Fitq2LayerDeviceTarget>>,
+        dest_owners: Vec<Box<dyn RepackDestOwner + 'a>>,
+    ) -> Result<Self> {
+        ensure!(
+            !cache.partial_layer_ids.is_empty(),
+            "NemoChonk partial expert cache requires nonempty partial_layer_ids"
+        );
+        let bitset_bytes = usize::try_from(cache.split.bitset_bytes)?;
+        let expected_words = cuteafd_core::expert_cache::resident_bitset_words(cfg.moe.num_experts);
+        ensure!(
+            cache.split.bitset_stride_bytes == expected_words * 8,
+            "NemoChonk partial expert cache bitset stride {} != expected {}",
+            cache.split.bitset_stride_bytes,
+            expected_words * 8
+        );
+        let expected_hot_bytes = decode_rows
+            .checked_mul(cfg.moe.expert_latent_dim)
+            .and_then(|n| n.checked_mul(2))
+            .context("NemoChonk partial hot_latent bytes overflow")?;
+        ensure!(
+            cache.split.split_hot_shared_bytes == expected_hot_bytes as u64,
+            "NemoChonk partial hot_latent split bytes {} != decode_rows * latent * 2 ({expected_hot_bytes})",
+            cache.split.split_hot_shared_bytes
+        );
+
+        let mut host_bitsets = vec![0u8; bitset_bytes];
+        let mut layers = BTreeMap::new();
+        let mut partial_entries = Vec::with_capacity(cache.partial_layer_ids.len());
+        let mut partial_idx = 0usize;
+        for &(sublayer, ref staging) in &cache.rtx_layers {
+            ensure!(
+                !staging.gated,
+                "NemoChonk partial expert cache sublayer {sublayer} must be ungated ClampedRelu2"
+            );
+            if cache.partial_layer_ids.binary_search(&sublayer).is_err() {
+                continue;
+            }
+            let offset = partial_idx
+                .checked_mul(cache.split.bitset_stride_bytes)
+                .context("NemoChonk partial bitset offset overflow")?;
+            let end = offset
+                .checked_add(cache.split.bitset_stride_bytes)
+                .context("NemoChonk partial bitset end overflow")?;
+            ensure!(
+                end <= host_bitsets.len(),
+                "NemoChonk partial bitset exceeds admitted table"
+            );
+            let mask = staging.resident_bitset();
+            ensure!(
+                mask.len() == expected_words,
+                "NemoChonk sublayer {sublayer} bitset word count mismatch"
+            );
+            for (word_idx, &word) in mask.iter().enumerate() {
+                let dst = offset + word_idx * 8;
+                host_bitsets[dst..dst + 8].copy_from_slice(&word.to_le_bytes());
+            }
+            let resident_count: usize = mask.iter().map(|w| w.count_ones() as usize).sum();
+            let all_resident = resident_count == cfg.moe.num_experts;
+            layers.insert(sublayer, (offset, all_resident));
+            partial_entries.push((sublayer, staging, offset));
+            partial_idx += 1;
+        }
+        ensure!(
+            layers.len() == cache.partial_layer_ids.len(),
+            "NemoChonk partial bitset count {} != partial layer count {}",
+            layers.len(),
+            cache.partial_layer_ids.len()
+        );
+
+        let bitsets = Allocation::new(
+            device,
+            bitset_bytes,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_LANE_META),
+        )?;
+        let rtx_ids = Allocation::new(
+            device,
+            usize::try_from(cache.split.split_rtx_ids_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+        let cold_masks = Allocation::new(
+            device,
+            usize::try_from(cache.split.split_cold_masks_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+        let hot_latent = Allocation::new(
+            device,
+            usize::try_from(cache.split.split_hot_shared_bytes)?,
+            Tag::workspace(cuteafd_core::expert_cache::OWNER_SPLIT_WORK),
+        )?;
+
+        let online = if let Some(online_cfg) = &cache.online {
+            OnlineStepDriver::start(
+                "NemoChonk",
+                library_arc,
+                device.id,
+                cfg.moe.num_experts,
+                &partial_entries,
+                online_cfg,
+                spark_peers,
+                get_target,
+                dest_owners,
+                &mut host_bitsets,
+                &mut layers,
+            )?
+        } else {
+            None
+        };
+        device.run(|| device.library.copy_h2d(bitsets.buffer, &host_bitsets))?;
+
+        tracing::info!(
+            boundary = %cache.plan.boundary,
+            partial_layers = layers.len(),
+            cached_experts = cache.plan.cached_expert_count,
+            arena_bytes = cache.arena_layout.bytes(),
+            online = online.is_some(),
+            online_transport_live = online.as_ref().is_some_and(|o| !o.is_transport_down()),
+            ref_off_onboard_layers = cache.reference_off_onboard_layers,
+            ref_off_arena_bytes = cache.reference_off_arena_bytes,
+            "NemoChonk EXPERT_SWAP_BOUNDARY partial cache installed on GPU 0"
+        );
+        Ok(Self {
+            bitsets,
+            layers,
+            max_rows: decode_rows,
+            num_experts: cfg.moe.num_experts,
+            topk: cfg.moe.num_experts_per_tok,
+            latent_dim: cfg.moe.expert_latent_dim,
+            rtx_ids,
+            cold_masks,
+            hot_latent,
+            online,
+        })
+    }
+
+    pub fn observer(&self) -> Option<Arc<WaveRouteObserver>> {
+        self.online.as_ref().map(OnlineStepDriver::observer)
+    }
+
+    pub fn has_online(&self) -> bool {
+        self.online.is_some()
+    }
+
+    pub fn telemetry(&self) -> Option<OnlineCacheTelemetry> {
+        self.online.as_ref().map(OnlineStepDriver::telemetry)
+    }
+
+    pub fn is_partial_layer(&self, sublayer: usize) -> bool {
+        self.layers.contains_key(&sublayer)
+    }
+
+    pub fn layer_state(&self, sublayer: usize) -> Option<(usize, bool)> {
+        self.layers.get(&sublayer).copied()
+    }
+
+    pub fn drain_repack_shutdown(&self) -> Result<()> {
+        let Some(online) = &self.online else {
+            return Ok(());
+        };
+        online.drain_repack_shutdown()
+    }
+
+    fn bitset_ptr(&self, offset: usize) -> *mut c_void {
+        self.bitsets.buffer.ptr.wrapping_byte_add(offset)
+    }
+}
+
+/// Routed expert owners: optional `#1574` GPU-0 partial/online expert cache (declared FIRST so
+/// `OnlineStepDriver`/`GpuRepackExecutor` drops before `trunk`'s arena), optional onboarded RTX
+/// trunk prefix (`TrunkExperts`), optional Spark-hosted trunk suffix (`SparkExperts`), and
+/// optional RTX MTP layer 0 (`MtpExpertsBackend`).
 pub struct RoutedExperts<'a> {
+    /// Declared FIRST before `trunk` so `OnlineStepDriver` drops before `TrunkExperts` arena!
+    pub partial: Option<PartialExpertCache<'a>>,
     pub trunk: Option<TrunkExperts<'a>>,
     pub spark: Option<SparkExperts<'a>>,
     pub mtp: Option<MtpExpertsBackend<'a>>,
@@ -1466,6 +1823,75 @@ impl<'a> RoutedExperts<'a> {
         })
     }
 
+    /// Mount preplanned `#1574` unified whole-pinned + partial-cached ungated `ClampedRelu2`
+    /// FITQ 2.0 trunk layers onto single coordinator GPU 0 into ONE `DeviceWeightArena`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_trunk_fitq2_partial(
+        device: Device<'a>,
+        cfg: &NemoChonkConfig,
+        catalog: &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
+        view: &CheckpointView,
+        geometry: ExpertGeometry,
+        package: &Path,
+        cache: &Fitq2PartialCacheAdmission,
+        workspace: RtxWorkspace,
+        budget: usize,
+        preloaded: Option<Vec<Exl3Modules<'a>>>,
+    ) -> Result<TrunkExperts<'a>> {
+        ensure!(
+            !cache.rtx_layers.is_empty(),
+            "NemoChonk FITQ 2.0 partial expert cache requires at least one RTX layer"
+        );
+        ensure!(
+            catalog.routed.abi() == Fitq2RoutedAbi::Slots,
+            "NemoChonk FITQ 2.0 partial expert cache requires slot-ABI routed experts (got {:?})",
+            catalog.routed.abi()
+        );
+        ensure!(
+            workspace.rows == cache.workspace_rows,
+            "NemoChonk FITQ 2.0 partial workspace rows {} != admitted {}",
+            workspace.rows,
+            cache.workspace_rows
+        );
+        let policy = workspace.policy;
+        ensure!(
+            policy.prefill == fitq_prefill::Policy::Exact
+                && policy.decode == fitq_prefill::Policy::Exact
+                && !policy.c6_decode,
+            "NemoChonk FITQ 2.0 partial slot experts run A16 only (got {})",
+            policy.label()
+        );
+        let mut selected = Vec::with_capacity(cache.rtx_layers.len());
+        for &(sublayer, ref staging) in &cache.rtx_layers {
+            ensure!(
+                !staging.gated,
+                "NemoChonk FITQ 2.0 partial sublayer {sublayer} must be ungated ClampedRelu2"
+            );
+            selected.push((V41Exl3Layer::Backbone(sublayer), staging.clone()));
+        }
+        let weights = Exl3Tp2Weights::load_fitq2(
+            device,
+            geometry,
+            view,
+            package,
+            RtxShard::Whole,
+            selected,
+            workspace,
+            budget,
+        )?;
+        let exec = weights.execution_with_modules(preloaded)?;
+        ensure!(
+            !exec.uses_fp8_input(),
+            "NemoChonk coordinator RTX FITQ 2.0 partial package must accept BF16 latent activations"
+        );
+        let narrow = device.library.f32_bf16_narrow()?;
+        Ok(TrunkExperts::Exl3 {
+            exec,
+            narrow,
+            latent_dim: cfg.moe.expert_latent_dim,
+        })
+    }
+
     /// Prime 1×RTX `Whole` MXFP4 modules before CUDA graph capture so lazy CUDA module
     /// initialization cannot run inside `cudaStreamBeginCapture`.
     ///
@@ -1586,9 +2012,267 @@ impl<'a> RoutedExperts<'a> {
     }
 
     pub fn has_trunk(&self, sublayer: usize) -> bool {
+        if self
+            .partial
+            .as_ref()
+            .is_some_and(|p| p.is_partial_layer(sublayer))
+        {
+            return false;
+        }
         self.trunk
             .as_ref()
             .is_some_and(|w| w.layers().binary_search(&sublayer).is_ok())
+    }
+
+    pub fn partial_layer_state(&self, sublayer: usize) -> Option<(usize, bool)> {
+        self.partial.as_ref().and_then(|p| p.layer_state(sublayer))
+    }
+
+    pub fn has_online_expert_cache(&self) -> bool {
+        self.partial
+            .as_ref()
+            .is_some_and(PartialExpertCache::has_online)
+    }
+
+    pub fn online_expert_cache_telemetry(&self) -> Option<OnlineCacheTelemetry> {
+        self.partial
+            .as_ref()
+            .and_then(PartialExpertCache::telemetry)
+    }
+
+    /// Before layer 0 / CUDA graph replay of a decode step: sync any changed `(descriptor_map,
+    /// resident_bitset)` tables via ring-framed stream-ordered `sm_copy_regions` (zero `stream.drain()`).
+    ///
+    /// # Safety
+    /// `stream` is GPU 0's permanent lane stream; callers must pair `Some(token)` with
+    /// [`Self::end_online_expert_step`] on the same `stream` and drain `stream` before dropping `self`.
+    pub unsafe fn begin_online_expert_step(
+        &mut self,
+        stream: *mut c_void,
+    ) -> Result<Option<(SwapEpoch, usize)>> {
+        let Some(partial) = &mut self.partial else {
+            return Ok(None);
+        };
+        let bitsets_base = partial.bitsets.buffer.ptr;
+        let Some(online) = &mut partial.online else {
+            return Ok(None);
+        };
+        // SAFETY: `partial.bitsets` is owned by `partial` on GPU 0 and covers all swappable
+        // layers' `bitset_device_offset..+bitset_bytes`; stream pairing/drain invariants are
+        // forwarded from caller.
+        unsafe { online.begin_step(bitsets_base, stream).map(Some) }
+    }
+
+    /// After decode step submission: record a non-blocking GPU completion event on `stream`.
+    ///
+    /// # Safety
+    /// `stream` must match the paired [`Self::begin_online_expert_step`] call and remain live until
+    /// completion/drain before dropping `self`.
+    pub unsafe fn end_online_expert_step(
+        &mut self,
+        token: Option<(SwapEpoch, usize)>,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let Some(token) = token else {
+            return Ok(());
+        };
+        let Some(partial) = &mut self.partial else {
+            return Ok(());
+        };
+        let Some(online) = &mut partial.online else {
+            return Ok(());
+        };
+        // SAFETY: forwarded from caller's pairing/stream contract.
+        unsafe { online.end_step(token, stream) }
+    }
+
+    /// Legal step-boundary hook: drains route deltas, polls fences, commits ready swaps, and
+    /// schedules new `#1518` pulls without stalling.
+    pub fn tick_online_expert_cache(&mut self) -> Result<()> {
+        let Some(partial) = &mut self.partial else {
+            return Ok(());
+        };
+        let Some(online) = &mut partial.online else {
+            return Ok(());
+        };
+        online.tick()?;
+        Ok(())
+    }
+
+    /// Split decode `route_ids` for partial `sublayer` into `(rtx_ids, cold_masks)` via
+    /// `split_routes_by_bitset` on GPU 0's stream.
+    ///
+    /// # Safety
+    /// `ids` is a live `[rows, topk]` `i32`/`u32` device buffer on GPU 0 populated earlier on `stream`.
+    pub unsafe fn split_partial_routes(
+        &self,
+        library: &NativeLibrary,
+        sublayer: usize,
+        rows: usize,
+        ids: Buffer,
+        stream: *mut c_void,
+    ) -> Result<(Buffer, Buffer)> {
+        let partial = self
+            .partial
+            .as_ref()
+            .with_context(|| format!("NemoChonk sublayer {sublayer} lacks partial expert cache"))?;
+        let (bitset_off, skip_spark) = partial.layer_state(sublayer).with_context(|| {
+            format!("NemoChonk sublayer {sublayer} is not in partial expert cache")
+        })?;
+        ensure!(
+            !skip_spark,
+            "NemoChonk complete cached sublayer {sublayer} must not split cold routes"
+        );
+        ensure!(
+            rows > 0 && rows <= partial.max_rows,
+            "NemoChonk partial decode rows {rows} outside 1..={}",
+            partial.max_rows
+        );
+        let route_bytes = rows
+            .checked_mul(partial.topk * 4)
+            .context("NemoChonk partial route bytes overflow")?;
+        let mask_bytes = rows
+            .checked_mul(4)
+            .context("NemoChonk partial cold-mask bytes overflow")?;
+        let rtx_ids = view(partial.rtx_ids.buffer, 0, route_bytes)?;
+        let cold_masks = view(partial.cold_masks.buffer, 0, mask_bytes)?;
+        let bitset_ptr = partial.bitset_ptr(bitset_off);
+        // SAFETY: `ids`, `bitset_ptr`, `rtx_ids`, and `cold_masks` are live device buffers on GPU 0
+        // covering `rows` decode rows ordered on `stream`.
+        unsafe {
+            library.split_routes_by_bitset(
+                ids.ptr,
+                bitset_ptr,
+                rtx_ids.ptr,
+                cold_masks.ptr,
+                rows,
+                partial.topk,
+                partial.num_experts,
+                stream,
+            )?;
+        }
+        Ok((rtx_ids, cold_masks))
+    }
+
+    /// Run RTX partial/complete cached experts for `sublayer` into the independent BF16
+    /// `partial.hot_latent` buffer (outside `ws.plane("stage")` so it survives mixer/shared
+    /// execution until `SparkLand`).
+    ///
+    /// # Safety
+    /// `latent_in`, `rtx_ids`, and `weights` are live device buffers on GPU 0 ordered on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_partial_rtx_into_hot_latent(
+        &mut self,
+        sublayer: usize,
+        rows: usize,
+        latent_in: Buffer,
+        rtx_ids: Buffer,
+        weights: Buffer,
+        stream: *mut c_void,
+    ) -> Result<Buffer> {
+        let hot_slice = self.hot_latent_slice(rows)?;
+        let trunk = self
+            .trunk
+            .as_mut()
+            .with_context(|| format!("NemoChonk partial sublayer {sublayer} lacks RTX trunk lane"))?;
+        // SAFETY: `hot_slice` is owned by `self.partial` on GPU 0 and disjoint from `latent_in`,
+        // `rtx_ids`, and `weights`; caller guarantees operand liveness on `stream`.
+        unsafe {
+            trunk.enqueue_routed(
+                UsagePhase::Decode,
+                sublayer,
+                rows,
+                latent_in,
+                rtx_ids,
+                weights,
+                hot_slice,
+                stream,
+            )?;
+        }
+        Ok(hot_slice)
+    }
+
+    pub fn hot_latent_slice(&self, rows: usize) -> Result<Buffer> {
+        let partial = self
+            .partial
+            .as_ref()
+            .context("NemoChonk hot_latent_slice without partial expert cache")?;
+        ensure!(
+            rows > 0 && rows <= partial.max_rows,
+            "NemoChonk partial hot_latent rows {rows} outside 1..={}",
+            partial.max_rows
+        );
+        let bytes = rows
+            .checked_mul(partial.latent_dim)
+            .and_then(|n| n.checked_mul(2))
+            .context("NemoChonk partial hot_latent extent overflow")?;
+        view(partial.hot_latent.buffer, 0, bytes)
+    }
+
+    /// Send one masked decode/verify Spark wave carrying `cold_masks` (`#1520` §5.4 / `#1574`).
+    ///
+    /// # Safety
+    /// All operand buffers (including `cold_masks`) are live on GPU 0 and ordered on `stream`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dispatch_spark_masked(
+        &mut self,
+        quant: &NemoChonkExpertInputQuant<'_>,
+        sm_count: usize,
+        sublayer: usize,
+        rows: usize,
+        kind: ExpertV2SourceKind,
+        latent_in: Buffer,
+        routes: (Buffer, Buffer),
+        cold_masks: Buffer,
+        wire_scratch: Buffer,
+        stream: *mut c_void,
+    ) -> Result<SparkWave> {
+        let spark = self
+            .spark
+            .as_mut()
+            .with_context(|| format!("NemoChonk partial sublayer {sublayer} requires Spark link"))?;
+        ensure!(
+            kind != ExpertV2SourceKind::Prefill && rows > 0 && rows <= spark.decode_rows,
+            "NemoChonk masked Spark {kind:?} rows {rows} outside decode 1..={}",
+            spark.decode_rows
+        );
+        // SAFETY: `rows` and non-prefill `kind` checked above; caller guarantees buffer liveness on `stream`.
+        unsafe {
+            spark.send_slice_masked(
+                quant,
+                sm_count,
+                sublayer,
+                rows,
+                kind,
+                latent_in,
+                routes,
+                cold_masks,
+                wire_scratch,
+                stream,
+            )
+        }
+    }
+
+    /// Land a masked partial Spark decode wave and reduce Spark cold partials + GPU 0's BF16
+    /// `partial.hot_latent` residual in FP32 with a single BF16 round into `latent_out`.
+    ///
+    /// # Safety
+    /// `latent_out` is a disjoint BF16 latent buffer on GPU 0 retained through completion, and
+    /// `partial.hot_latent` was populated earlier on `stream` by [`Self::run_partial_rtx_into_hot_latent`].
+    pub unsafe fn land_spark_with_hot_latent(
+        &mut self,
+        wave: SparkWave,
+        rows: usize,
+        latent_out: Buffer,
+        stream: *mut c_void,
+    ) -> Result<()> {
+        let hot = self.hot_latent_slice(rows)?;
+        let spark = self
+            .spark
+            .as_mut()
+            .context("NemoChonk land_spark_with_hot_latent without Spark link")?;
+        // SAFETY: `hot` and `latent_out` are live disjoint BF16 latent buffers on GPU 0 ordered on `stream`.
+        unsafe { spark.land_slice_with_residual(wave, Some(hot), latent_out, stream) }
     }
 
     pub fn has_spark(&self) -> bool {
@@ -1620,6 +2304,19 @@ impl<'a> RoutedExperts<'a> {
     pub fn validate_trunk(&self, required_sublayers: &[usize]) -> Result<()> {
         for &sublayer in required_sublayers {
             let _ = self.route_sublayer(sublayer)?;
+        }
+        if let Some(partial) = &self.partial {
+            let trunk_layers = self
+                .trunk
+                .as_ref()
+                .context("NemoChonk partial expert cache requires mounted RTX trunk lane")?
+                .layers();
+            for &sublayer in partial.layers.keys() {
+                ensure!(
+                    trunk_layers.binary_search(&sublayer).is_ok(),
+                    "NemoChonk partial sublayer {sublayer} missing from mounted RTX trunk lane"
+                );
+            }
         }
         Ok(())
     }

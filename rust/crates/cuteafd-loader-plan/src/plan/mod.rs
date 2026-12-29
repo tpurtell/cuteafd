@@ -1207,7 +1207,7 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
     }
     if options.expert_swap_boundary.is_enabled() && !matches!(family, "glm5_flash" | "glm54") {
         let reason = format!(
-            "{family}: EXPERT_SWAP_BOUNDARY={} is currently supported only for GLM-5.3-Flash and GLM-5.4 FITQ 2.0 single-GPU + Spark launches",
+            "{family}: EXPERT_SWAP_BOUNDARY={} is currently supported only for GLM-5.3-Flash, GLM-5.4, and NemoChonk FITQ 2.0 single-GPU + Spark launches",
             options.expert_swap_boundary
         );
         report.refuse_placement(reason.clone(), "Set EXPERT_SWAP_BOUNDARY=off for this model family.");
@@ -1668,6 +1668,21 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             report.placement_supported = true;
             report.fits = true;
         } else {
+            if let Some(boundary) = resolved
+                .layout
+                .as_ref()
+                .map(|l| l.expert_swap_boundary)
+                .filter(|b| b.is_enabled())
+            {
+                if !matches!(family.id(), "glm5_flash" | "glm54" | "nemochonk") {
+                    let reason = format!(
+                        "{}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, and NemoChonk FITQ 2.0 single-GPU + Spark launches",
+                        family.id()
+                    );
+                    report.refuse_placement(reason, "Set EXPERT_SWAP_BOUNDARY=off for this model family.");
+                    return Ok(report);
+                }
+            }
             if let Some(executable) = family.fitq2_executable_plan(&ctx)? {
                 fitq2::apply_executable(&mut report, executable)?;
             }

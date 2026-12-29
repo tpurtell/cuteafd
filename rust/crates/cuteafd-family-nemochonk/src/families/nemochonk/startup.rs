@@ -343,6 +343,7 @@ fn settings(
             .as_ref()
             .and_then(|plans| plans.iter().map(|t| t.mtp).max()),
         spark_exl3_workspaces,
+        partial_expert_cache: None,
     }
 }
 
@@ -568,8 +569,9 @@ fn gate_fitq2_native_before_mount(
     fitq2_cat: &fitq2::Fitq2Catalog,
     req: &fitq2::Fitq2ProgramBankRequest<'_>,
     placement: Fitq2RoutedPlacementCheck,
+    partial_rtx_rows: Option<usize>,
 ) -> Result<fitq2::Fitq2ProgramBankReport> {
-    let report = fitq2::verify_fitq2_program_bank(cfg, fitq2_cat, req)?;
+    let report = fitq2::verify_fitq2_program_bank_with_partial(cfg, fitq2_cat, req, partial_rtx_rows)?;
     if !placement.has_legacy_expert_catalog && placement.drafting && !placement.mtp_is_exl3 {
         bail!(
             "NemoChonk native FITQ 2.0 C5/C6 program bank verified, but startup refused \
@@ -621,6 +623,7 @@ fn run_gated_startup_mounts<W, M, E, P, A, FAdmit, FTrunk, FVision, FExperts, FM
         &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2Catalog,
         &cuteafd_loader_nemochonk::families::nemochonk::fitq2::Fitq2ProgramBankRequest<'_>,
         Fitq2RoutedPlacementCheck,
+        Option<usize>,
     )>,
     admit_sparks: FAdmit,
     mount_trunk: FTrunk,
@@ -635,8 +638,8 @@ where
     FExperts: FnOnce() -> Result<E>,
     FMtp: FnOnce() -> Result<P>,
 {
-    let bank_report = if let Some((cfg, fitq2, req, placement)) = gate {
-        Some(gate_fitq2_native_before_mount(cfg, fitq2, req, placement)?)
+    let bank_report = if let Some((cfg, fitq2, req, placement, partial_rtx_rows)) = gate {
+        Some(gate_fitq2_native_before_mount(cfg, fitq2, req, placement, partial_rtx_rows)?)
     } else {
         None
     };
@@ -973,8 +976,17 @@ pub(super) fn with_runtime<T>(
         .map(|&b| cfg.blocks[b].mixer_sublayer)
         .collect();
     let max_expert_rows = usize::try_from(resolved.prefill.unit_rows)?.max(resolved.decode_rows);
-    let onboard_may_run =
-        peers.is_empty() || !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
+    let onboard_may_run = peers.is_empty()
+        || !matches!(args.rtx_expert_layers, OnboardSetting::Layers(0))
+        || resolved.expert_swap_boundary.is_enabled();
+    let partial_only_zero_pin = resolved.expert_swap_boundary.is_enabled()
+        && !peers.is_empty()
+        && matches!(args.rtx_expert_layers, OnboardSetting::Layers(0));
+    let trunk_preload_rows = if partial_only_zero_pin {
+        resolved.decode_rows
+    } else {
+        max_expert_rows
+    };
     // Legacy MC hybrid (EXL3 trunk, MXFP4 MTP) reads MTP MXFP4 tensors up front; native
     // FITQ 2.0 hybrid MXFP4 MTP skips `Fp8ExpertTensors` so startup reaches
     // `gate_fitq2_native_before_mount`, verifies the C5/C6 bank first, and fires the single
@@ -1063,7 +1075,7 @@ pub(super) fn with_runtime<T>(
             geom,
             ranks,
             onboard_may_run.then(|| trunk_exl3_pkg.as_deref().expect("resolved trunk exl3 package")),
-            max_expert_rows,
+            trunk_preload_rows,
             (drafting && mtp_is_exl3)
                 .then(|| mtp_exl3_pkg.as_deref().expect("resolved mtp exl3 package")),
         )?)
@@ -1218,7 +1230,7 @@ pub(super) fn with_runtime<T>(
         &routed_backend,
         drafting,
         mtp_is_exl3,
-        max_expert_rows,
+        trunk_preload_rows,
         resolved.decode_rows,
     );
     let mut preloaded_trunk_fp8: Vec<Option<Fp8Modules>> = (0..ranks).map(|_| None).collect();
@@ -1317,19 +1329,87 @@ pub(super) fn with_runtime<T>(
         peers.len(),
     )?;
     let refused = |r: p::Refusal| anyhow::anyhow!("NemoChonk placement refused: {r}");
-    let (solved, no_onboard, vision_placement) = recipe::solve(
-        cfg,
-        &inv,
-        &settings,
-        budgets(
-            &inventory.gpus,
-            &spark_bytes,
-            host,
-            prefix.host_cache_headroom_bytes,
-        ),
-    )
-    .map_err(refused)?;
-    let placed = recipe::execution(cfg, &inv, &settings, &solved, no_onboard).map_err(refused)?;
+    let solve_budgets = budgets(
+        &inventory.gpus,
+        &spark_bytes,
+        host,
+        prefix.host_cache_headroom_bytes,
+    );
+    let (settings, solved, no_onboard, vision_placement, placed, partial_cache) =
+        if let Some(fitq2_cat) = fitq2_catalog
+            .as_ref()
+            .filter(|_| resolved.expert_swap_boundary.is_enabled())
+        {
+            let view = checkpoint
+                .view
+                .as_ref()
+                .context("NemoChonk FITQ 2.0 expert paging requires CheckpointView")?;
+            let (tile_order, _) = trunk_fitq2_plan.as_ref().context(
+                "NemoChonk FITQ 2.0 expert paging requires RTX trunk tile order",
+            )?;
+            let tile_order = *tile_order;
+            if resolved.expert_swap_boundary.is_online() {
+                ensure!(
+                    tile_order == cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor,
+                    "NemoChonk EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {tile_order:?}"
+                );
+            }
+            let pkg = trunk_exl3_pkg
+                .as_deref()
+                .context("NemoChonk FITQ 2.0 expert paging requires RTX package directory")?;
+            let routed_progs = routed_programs(&resolved);
+            let swap = recipe::ExpertSwapOptions {
+                boundary: resolved.expert_swap_boundary,
+                budget_bytes: args.engine.expert_static_budget_bytes,
+                ranking: args.engine.load_expert_static_ranking()?,
+            };
+            let admitted = recipe::admit_with_boundary(
+                cfg,
+                fitq2_cat,
+                view,
+                &inv,
+                settings,
+                solve_budgets,
+                tile_order,
+                &swap,
+                |ws_rows| {
+                    let ws = RoutedExperts::plan_trunk_fitq2_workspace(
+                        pkg,
+                        geom,
+                        1,
+                        ws_rows,
+                        routed_progs,
+                        tile_order,
+                    )?;
+                    Ok(workspace::RtxExpertWorkspace {
+                        scratch: u64::try_from(ws.requests[0])?,
+                        output: u64::try_from(ws.requests[1])?,
+                    })
+                },
+            )?;
+            if let Some(fallback) = &admitted.partial_cache_fallback {
+                tracing::warn!(
+                    boundary = %resolved.expert_swap_boundary,
+                    fallback = ?fallback,
+                    "NemoChonk EXPERT_SWAP_BOUNDARY fell back to whole-layer off placement"
+                );
+            }
+            (
+                admitted.settings,
+                admitted.solved,
+                admitted.no_onboard,
+                admitted.encoder,
+                admitted.placement,
+                admitted.partial_expert_cache,
+            )
+        } else {
+            let (solved, no_onboard, vision_placement) =
+                recipe::solve(cfg, &inv, &settings, solve_budgets).map_err(refused)?;
+            let placed =
+                recipe::execution(cfg, &inv, &settings, &solved, no_onboard).map_err(refused)?;
+            (settings, solved, no_onboard, vision_placement, placed, None)
+        };
+    let _ = no_onboard;
 
     resolved.context = usize::try_from(solved.served_context())?;
     let shape = scheduler::Shape::new(&resolved, budget.host_prefix.map_or(0, |(quota, _)| quota))?;
@@ -1429,6 +1509,7 @@ pub(super) fn with_runtime<T>(
                 drafting,
                 mtp_is_exl3,
             },
+            partial_cache.as_ref().map(|c| c.workspace_rows),
         )
     });
     let StartupMountResult {
@@ -1439,7 +1520,9 @@ pub(super) fn with_runtime<T>(
     } = run_gated_startup_mounts(
         fitq2_gate_req
             .as_ref()
-            .map(|(gate_cfg, fitq2, req, placement)| (*gate_cfg, *fitq2, req, *placement)),
+            .map(|(gate_cfg, fitq2, req, placement, partial_rows)| {
+                (*gate_cfg, *fitq2, req, *placement, *partial_rows)
+            }),
         |bank_report| -> Result<_> {
             if let Some(layout) = &spark_link_layout {
                 let view = checkpoint
@@ -1589,8 +1672,69 @@ pub(super) fn with_runtime<T>(
             Ok(media)
         },
         || -> Result<_> {
-            // Mount optional onboarded RTX trunk prefix (`Whole`/`Fp8MoeTp2` for MXFP4 or `Exl3Tp2` for EXL3/FITQ).
-            if rtx_sublayers.is_empty() {
+            // Mount optional onboarded RTX trunk prefix (or unified whole-pinned + partial-cached
+            // GPU 0 arena when `EXPERT_SWAP_BOUNDARY=static|on`).
+            if let Some(cache) = partial_cache.as_ref() {
+                let pkg = trunk_exl3_pkg
+                    .as_deref()
+                    .context("NemoChonk FITQ 2.0 partial cache requires RTX package directory")?;
+                let fitq2_cat = fitq2_catalog
+                    .as_ref()
+                    .context("NemoChonk FITQ 2.0 partial cache requires Fitq2Catalog")?;
+                let view = checkpoint
+                    .view
+                    .as_ref()
+                    .context("NemoChonk FITQ 2.0 partial cache requires CheckpointView")?;
+                let (tile_order, _) = trunk_fitq2_plan.context(
+                    "NemoChonk FITQ 2.0 partial cache requires Option-C tile order",
+                )?;
+                let workspace = RoutedExperts::plan_trunk_fitq2_workspace(
+                    pkg,
+                    geom,
+                    1,
+                    cache.workspace_rows,
+                    routed_programs(&resolved),
+                    tile_order,
+                )?;
+                let budget0 = devices[0].run(|| library.cuda_allocatable_memory_info())?.0;
+                let selected_preloaded = preloaded_trunk_exl3[0]
+                    .take()
+                    .map(|mods| {
+                        Exl3Tp2::select_preloaded_modules(
+                            mods,
+                            pkg,
+                            cache.workspace_rows,
+                            geom,
+                            rtx_selection,
+                            Exl3Prefill::A16,
+                        )
+                    })
+                    .transpose()?;
+                drop(preloaded_trunk_fp8);
+                drop(preloaded_trunk_exl3);
+                let loaded = RoutedExperts::load_trunk_fitq2_partial(
+                    devices[0],
+                    cfg,
+                    fitq2_cat,
+                    view,
+                    geom,
+                    pkg,
+                    cache,
+                    workspace,
+                    budget0,
+                    selected_preloaded,
+                )?;
+                let charged_total = cache
+                    .card_workspace[0]
+                    .checked_add(cache.card_workspace[1])
+                    .context("NemoChonk partial RTX workspace charge overflow")?;
+                ensure!(
+                    loaded.workspace_bytes() as u64 == charged_total,
+                    "NemoChonk partial RTX routed-expert workspace {} B differs from charged {charged_total} B",
+                    loaded.workspace_bytes(),
+                );
+                Ok(Some(loaded))
+            } else if rtx_sublayers.is_empty() {
                 drop(preloaded_trunk_fp8);
                 drop(preloaded_trunk_exl3);
                 Ok(None)
@@ -1771,6 +1915,29 @@ pub(super) fn with_runtime<T>(
         .collect();
 
     let device0 = devices[0];
+    let partial_expert_cache = if let Some(cache) = partial_cache.as_ref() {
+        ensure!(
+            cache.online.is_none() || !drafting,
+            "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting"
+        );
+        let trunk_ref = trunk_experts.as_ref().context(
+            "NemoChonk partial expert cache requires mounted RTX trunk expert lane on GPU 0",
+        )?;
+        let weights_owner = trunk_ref.exl3_immutable_weights()?;
+        Some(experts::PartialExpertCache::new(
+            &library,
+            device0,
+            cfg,
+            resolved.decode_rows,
+            cache,
+            peers,
+            |sublayer| trunk_ref.exl3_fitq2_swap_target(sublayer),
+            vec![Box::new(weights_owner)],
+        )?)
+    } else {
+        None
+    };
+
     let spark_experts = if let Some(layout) = spark_link_layout {
         let ingress = inv.spark_ingress();
         let link_rows = usize::try_from(layout.geometry().endpoints.endpoint.capacity)?;
@@ -1784,6 +1951,12 @@ pub(super) fn with_runtime<T>(
             )
         })?;
         link.enable_terminal_ownership(Arc::clone(&library))?;
+        if let Some(partial) = partial_expert_cache.as_ref() {
+            link.enable_masked_routes()?;
+            if let Some(observer) = partial.observer() {
+                link.set_route_observer(observer)?;
+            }
+        }
         let unit_rows = usize::try_from(resolved.prefill.unit_rows)?;
         let waves = usize::try_from(resolved.prefill.waves)?;
         let boot_rows = unit_rows.max(resolved.decode_rows);
@@ -1874,6 +2047,7 @@ pub(super) fn with_runtime<T>(
         &resolved,
         mounts,
         RoutedExperts {
+            partial: partial_expert_cache,
             trunk: trunk_experts,
             spark: spark_experts,
             mtp: mtp_experts,
@@ -1999,6 +2173,13 @@ pub(super) fn serve(
                 (runtime.check_usage)()?;
                 for warning in cell.unmeasured() {
                     warning.emit();
+                }
+                if runtime.resolved.expert_swap_boundary.is_enabled() {
+                    fitq2::expert_swap_unqualified_warning(
+                        runtime.resolved.expert_swap_boundary,
+                        args.peers.len(),
+                    )
+                    .emit();
                 }
                 initialized(
                     runtime.resolved,
@@ -2351,6 +2532,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
+            partial_expert_cache: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),
@@ -2641,6 +2823,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: Some(spark_exl3_ws.clone()),
+            partial_expert_cache: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),
@@ -3223,7 +3406,7 @@ mod tests {
          -> (Result<()>, Vec<&'static str>) {
             let events = RefCell::new(Vec::<&'static str>::new());
             let outcome = run_gated_startup_mounts(
-                gate,
+                gate.map(|(cfg, fitq2, req, placement)| (cfg, fitq2, req, placement, None)),
                 |_bank_report| {
                     events.borrow_mut().push("admit_sparks");
                     Ok(())
@@ -3487,7 +3670,7 @@ mod tests {
                     drafting,
                     mtp_is_exl3: cat.mtp_routed_is_fitq2,
                 };
-                let report = gate_fitq2_native_before_mount(cfg, &cat, &req, placement)?;
+                let report = gate_fitq2_native_before_mount(cfg, &cat, &req, placement, None)?;
                 assert_eq!(report.rtx_routed_manifests_verified > 0, onboard > 0, "{label} {layout_tag}");
                 assert_eq!(report.mtp_routed_manifests_verified > 0, drafting, "{label} {layout_tag}");
                 assert_eq!(
@@ -3820,6 +4003,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: Some(spark_exl3_ws),
+            partial_expert_cache: None,
         };
         let working = SparkWorkingSet {
             rtx_layers: Vec::new(),
@@ -3986,6 +4170,7 @@ mod tests {
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
                 spark_exl3_workspaces: Some(spark_exl3_ws),
+                partial_expert_cache: None,
             };
             let spark_cap = 120u64 << 30;
             let mut b = Vec::new();
@@ -4273,6 +4458,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
+            partial_expert_cache: None,
         };
         let link = recipe::spark_link_for(&nano_cfg, 2, &dummy_settings, SparkIngress::Bf16)
             .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -4638,6 +4824,7 @@ mod tests {
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
                 spark_exl3_workspaces: None,
+                partial_expert_cache: None,
             };
             let real_link =
                 recipe::spark_link_for(&real_cfg, 2, &real_settings, cuteafd_core::SparkIngress::Bf16)
@@ -4994,6 +5181,7 @@ mod tests {
                 drafting: false,
                 mtp_is_exl3: false,
             },
+            None,
         )?;
         assert!(!report_tp2.spark_bank_verified_locally);
         let input = PlanInput::open_view_with_families(&view, cuteafd_loader_nemochonk::FAMILIES)?;
@@ -5028,6 +5216,7 @@ mod tests {
             head_trellis_scratch: None,
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
+            partial_expert_cache: None,
         };
         let link4 = recipe::spark_link_for(&cfg, 4, &solve_settings4, inv4.spark_ingress())
             .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -5130,6 +5319,7 @@ mod tests {
                 drafting: false,
                 mtp_is_exl3: false,
             },
+            None,
         )?;
         assert!(!report_4.spark_bank_verified_locally);
         let adm_4 = plan_fitq2_spark_admission(
@@ -5163,6 +5353,7 @@ mod tests {
                     drafting: false,
                     mtp_is_exl3: false,
                 },
+                None,
             )
             .is_err(),
             "incomplete local tp2-rank0 must fail closed when requesting 2 Sparks"
@@ -5197,6 +5388,7 @@ mod tests {
                         drafting: false,
                         mtp_is_exl3: false,
                     },
+                    None,
                 )
                 .is_err());
             }
@@ -5528,6 +5720,7 @@ mod tests {
                 head_trellis_scratch: None,
                 mtp_trellis_scratch: None,
                 spark_exl3_workspaces: None,
+                partial_expert_cache: None,
             };
             let link = recipe::spark_link_for(&cfg, world, &solve_settings, inv.spark_ingress())
                 .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -5568,6 +5761,7 @@ mod tests {
                     drafting: false,
                     mtp_is_exl3: false,
                 },
+                None,
             )?;
             assert!(!gate_report.spark_bank_verified_locally);
 
@@ -5800,7 +5994,7 @@ mod tests {
             drafting: true,
             mtp_is_exl3: true,
         };
-        gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement)?;
+        gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement, None)?;
 
         // 4. Settings propagation carries rtx:int8.
         let s = settings(
@@ -5837,7 +6031,7 @@ mod tests {
             "startup routed planning under rtx:int8 must fail when m16-a8-decode is missing"
         );
         assert!(
-            gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement).is_err(),
+            gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement, None).is_err(),
             "pre-mount bank gate under rtx:int8 must fail when m16-a8-decode is missing"
         );
         // Exact startup planning still succeeds on the same directory.
@@ -5868,7 +6062,7 @@ mod tests {
             .is_err(),
             "startup routed planning under rtx:int8 must reject 16-bit manifest under m16-a8-decode"
         );
-        let gate_err = gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement)
+        let gate_err = gate_fitq2_native_before_mount(&cfg, &cat, &gate_req, placement, None)
             .expect_err("bank gate under rtx:int8 must reject disguised 16-bit m16-a8-decode");
         assert!(
             format!("{gate_err:#}").contains("is not an int8 decode program"),

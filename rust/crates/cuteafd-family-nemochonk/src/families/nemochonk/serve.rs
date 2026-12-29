@@ -12,7 +12,7 @@ use cuteafd_api::openai::{
 };
 use cuteafd_loader_nemochonk::families::nemochonk::{config::NemoChonkConfig, weights::RoutedBackend};
 use cuteafd_loader_placement::{
-    formats::fp8_experts::ExpertFormat,
+    formats::{fitq2::Fitq2RoutedAbi, fp8_experts::ExpertFormat},
     placement::OnboardSetting,
     plan::{checkpoint::CheckpointView, fitq_decode},
 };
@@ -91,6 +91,25 @@ pub(super) fn checked(
                 args.peers.len(),
                 &backend,
             )?;
+            if resolved.expert_swap_boundary.is_enabled() {
+                let mode = resolved.expert_swap_boundary;
+                anyhow::ensure!(
+                    catalog.routed.abi() == Fitq2RoutedAbi::Slots,
+                    "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires a FITQ 2.0 slot-ABI checkpoint (got {:?})",
+                    catalog.routed.abi()
+                );
+                let routed_layers = cfg.moe_blocks().len();
+                anyhow::ensure!(
+                    !matches!(args.rtx_expert_layers, OnboardSetting::All),
+                    "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
+                );
+                if let OnboardSetting::Layers(p) = args.rtx_expert_layers {
+                    anyhow::ensure!(
+                        p < routed_layers,
+                        "NemoChonk EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (--rtx-expert-layers {p} pins all {routed_layers} routed layers)"
+                    );
+                }
+            }
             let path = args.manifest.try_exists()?.then_some(args.manifest.as_path());
             let resolve = |request| catalog.resolve_decode(
                 cfg, input, request, path, resolved.devices.len(), args.peers.len(),
@@ -240,6 +259,7 @@ fn console_layout(
         "dsa_kv_cache": resolved.kv.dsa.label(),
         "draft_kv_cache": resolved.kv.draft.label(),
         "exl3_decode": resolved.fitq_decode.to_string(),
+        "expert_swap_boundary": resolved.expert_swap_boundary.to_string(),
         "vision": vision_label(vision),
     });
     layout.lanes = 1;
@@ -665,5 +685,170 @@ mod tests {
         .unwrap();
         assert_eq!(res_both_no_mtp.mtp, 0);
         assert_eq!(res_both_no_mtp.fitq_decode.to_string(), "int8");
+    }
+
+    #[test]
+    fn fitq2_expert_swap_boundary_serve_checked_enforces_slots_abi_onboard_and_unqualified_warning() {
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+        use cuteafd_core::unqualified_work::{UNQUALIFIED_WORK_MARKER, UNQUALIFIED_WORK_TARGET};
+        use cuteafd_loader_nemochonk::families::nemochonk::fitq2;
+        use std::collections::BTreeMap;
+
+        // 1. Slot-ABI FITQ 2.0 snapshot accepts `static` (+ MTP) and `on` (`--mtp 0`),
+        //    refuses `--rtx-expert-layers all` and `--rtx-expert-layers <routed_layers>`.
+        let slot_dir = tempfile::tempdir().unwrap();
+        let slot_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            slot_dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq1p25", "fq1p75", "fq2"],
+                include_mtp: true,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let slot_view = CheckpointView::select(slot_dir.path(), CoreView::Original).unwrap();
+        let slot_input =
+            PlanInput::open_view_with_families(&slot_view, cuteafd_loader_nemochonk::FAMILIES)
+                .unwrap();
+
+        let (res_static, _) = checked(
+            &parse_serve(
+                slot_dir.path(),
+                &[
+                    "--peers", "127.0.0.1:19000,127.0.0.1:19001",
+                    "--expert-swap-boundary", "static",
+                ],
+            ),
+            &slot_input,
+            &slot_cfg,
+        )
+        .unwrap();
+        assert_eq!(res_static.expert_swap_boundary, ExpertSwapBoundary::Static);
+
+        let (res_on, _) = checked(
+            &parse_serve(
+                slot_dir.path(),
+                &[
+                    "--peers", "127.0.0.1:19000,127.0.0.1:19001",
+                    "--expert-swap-boundary", "on",
+                    "--mtp", "0",
+                ],
+            ),
+            &slot_input,
+            &slot_cfg,
+        )
+        .unwrap();
+        assert_eq!(res_on.expert_swap_boundary, ExpertSwapBoundary::On);
+
+        let all_routed = slot_cfg.moe_blocks().len().to_string();
+        for bad_onboard in ["all", all_routed.as_str()] {
+            let err = checked(
+                &parse_serve(
+                    slot_dir.path(),
+                    &[
+                        "--peers", "127.0.0.1:19000,127.0.0.1:19001",
+                        "--expert-swap-boundary", "static",
+                        "--rtx-expert-layers", bad_onboard,
+                    ],
+                ),
+                &slot_input,
+                &slot_cfg,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("remote layer"),
+                "expected remote-layer refusal for --rtx-expert-layers {bad_onboard}, got {err}"
+            );
+        }
+
+        // 2. Paired-ABI FITQ 2.0 snapshot refuses `static` and `on` fail-closed in `serve::checked`.
+        let paired_dir = tempfile::tempdir().unwrap();
+        let paired_cfg = write_fitq2_nemochonk_snapshot_with_sha(
+            paired_dir.path(),
+            &flash_params_json(),
+            &Fitq2FixtureOpts {
+                core_code: "fq6",
+                routed_codes: vec!["fq2p5", "fq3p5"],
+                include_mtp: false,
+                ..Default::default()
+            },
+            &sha,
+        );
+        let paired_view = CheckpointView::select(paired_dir.path(), CoreView::Original).unwrap();
+        let paired_input =
+            PlanInput::open_view_with_families(&paired_view, cuteafd_loader_nemochonk::FAMILIES)
+                .unwrap();
+        for mode in ["static", "on"] {
+            let err = checked(
+                &parse_serve(
+                    paired_dir.path(),
+                    &[
+                        "--peers", "127.0.0.1:19000,127.0.0.1:19001",
+                        "--expert-swap-boundary", mode,
+                        "--mtp", "0",
+                    ],
+                ),
+                &paired_input,
+                &paired_cfg,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("slot-ABI"),
+                "paired-ABI {mode} must refuse with slot-ABI error, got {err}"
+            );
+        }
+
+        // 3. Structured `[UNQUALIFIED_WORK]` warning emitted on startup readiness cites `#1575`.
+        let events: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+        struct Capture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, meta: &tracing::Metadata<'_>) -> bool {
+                meta.target() == UNQUALIFIED_WORK_TARGET
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() != UNQUALIFIED_WORK_TARGET {
+                    return;
+                }
+                struct V(BTreeMap<String, String>);
+                impl tracing::field::Visit for V {
+                    fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+                        self.0.insert(f.name().to_owned(), v.to_owned());
+                    }
+                    fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                        self.0.insert(f.name().to_owned(), format!("{v:?}"));
+                    }
+                }
+                let mut v = V(BTreeMap::new());
+                event.record(&mut v);
+                self.0.lock().unwrap().push(v.0);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+        tracing::subscriber::with_default(Capture(Arc::clone(&events)), || {
+            for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+                fitq2::expert_swap_unqualified_warning(mode, 2).emit();
+            }
+        });
+        let captured = events.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        for ev in captured.iter() {
+            assert_eq!(ev.get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
+            assert_eq!(ev.get("area").map(String::as_str), Some("expert_swap_boundary"));
+            assert_eq!(ev.get("family").map(String::as_str), Some("nemochonk"));
+            assert!(
+                ev.get("detail").is_some_and(|d| d.contains("#1575")),
+                "startup [UNQUALIFIED_WORK] warning must cite #1575: {ev:?}"
+            );
+        }
     }
 }

@@ -201,6 +201,13 @@ impl LatentMoeGeometry {
         RouteStaging::new(rows, self.topk, row_bytes)
     }
 
+    /// Build a masked [`RouteStaging`] descriptor reserving per-row `u32` cold-route mask bytes
+    /// (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4) for `rows` latent rows under `dtype`.
+    pub fn route_staging_masked(self, rows: usize, dtype: ExpertV2Dtype) -> Result<RouteStaging> {
+        let row_bytes = self.wire_row_bytes_for(dtype)?;
+        RouteStaging::with_masks(rows, self.topk, row_bytes)
+    }
+
     /// Control bootstrap shape sized for the widest `rows`-row latent wave.
     pub fn bootstrap_shape(
         self,
@@ -403,6 +410,61 @@ pub unsafe fn send_latent_wave(
     }
 }
 
+/// Queue a masked latent-dim Spark expert wave on `exchange` carrying per-row `u32[rows]`
+/// cold-route masks (`EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES`, `#1520` §5.4).
+/// `layout` must be constructed with [`LatentMoeGeometry::route_staging_masked`].
+///
+/// # Safety
+/// As [`send_latent_wave`], plus `masks` is a live `rows * 4`-byte device buffer on `stream`'s
+/// device written in `stream` order before this call.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn send_latent_wave_masked(
+    exchange: &mut Waves<'_>,
+    rows: usize,
+    combined_reply: bool,
+    layout: RouteStaging,
+    routes: [CuteafdDeviceBuffer; 2],
+    masks: CuteafdDeviceBuffer,
+    source: LatentSparkSource<'_>,
+    stream: *mut c_void,
+    build: BuildRequest,
+) -> Result<WaveTicket> {
+    let payload_bytes = exchange.compact_payload(rows);
+    match source {
+        LatentSparkSource::Staged(wire) => {
+            // SAFETY: caller upholds `Waves::send_masked` buffer lifetime & stream ordering.
+            unsafe {
+                exchange.send_masked(
+                    rows,
+                    payload_bytes,
+                    layout,
+                    [routes[0], routes[1], wire],
+                    masks,
+                    stream,
+                    combined_reply,
+                    build,
+                )
+            }
+        }
+        LatentSparkSource::InPlace(plane) => {
+            // SAFETY: caller upholds `Waves::send_from_masked` plane contract & stream ordering.
+            unsafe {
+                exchange.send_from_masked(
+                    rows,
+                    payload_bytes,
+                    layout,
+                    routes,
+                    masks,
+                    plane,
+                    stream,
+                    combined_reply,
+                    build,
+                )
+            }
+        }
+    }
+}
+
 /// Land an in-flight latent Spark wave on `stream` and reduce all rank partials
 /// into `output` in latent space with FP32 accumulation and a single BF16
 /// rounding.
@@ -421,6 +483,25 @@ pub unsafe fn land_and_reduce_latent_wave(
     output: CuteafdDeviceBuffer,
     stream: *mut c_void,
 ) -> Result<()> {
+    // SAFETY: forwarded from caller's `output`/stream contract with null residual.
+    unsafe { land_and_reduce_latent_wave_with_residual(exchange, wave, None, output, stream) }
+}
+
+/// Like [`land_and_reduce_latent_wave`], optionally folding a BF16 latent-space `residual`
+/// (e.g. partial-cached RTX hot-expert latent sum, `#1520` §5.4) into the FP32 Spark rank
+/// reduction with a single final BF16 rounding into `output`.
+///
+/// # Safety
+/// As [`land_and_reduce_latent_wave`], plus if `residual` is `Some(buf)`, `buf` must be a live
+/// latent BF16 buffer of at least `wave.rows() * latent * 2` bytes on `stream`'s device populated
+/// earlier on `stream` and retained through stream completion.
+pub unsafe fn land_and_reduce_latent_wave_with_residual(
+    exchange: &mut Waves<'_>,
+    wave: WaveTicket,
+    residual: Option<CuteafdDeviceBuffer>,
+    output: CuteafdDeviceBuffer,
+    stream: *mut c_void,
+) -> Result<()> {
     struct ReleaseWaitsOnDrop<'a, 'b> {
         exchange: &'a mut Waves<'b>,
         armed: bool,
@@ -435,9 +516,10 @@ pub unsafe fn land_and_reduce_latent_wave(
     let (slot, rows) = (wave.slot(), wave.rows());
     let mut guard = ReleaseWaitsOnDrop { exchange, armed: true };
     guard.exchange.land(wave, stream)?;
-    // SAFETY: `land` ordered every rank plane before `stream`; `output` is a
-    // disjoint admitted latent allocation and residual is null (no hidden add).
-    unsafe { guard.exchange.reduce(slot, std::ptr::null(), output.ptr.cast(), rows, stream) }?;
+    let shared_ptr = residual.map_or(std::ptr::null(), |buf| buf.ptr.cast());
+    // SAFETY: `land` ordered every rank plane before `stream`; `output` is a disjoint admitted
+    // latent allocation and `shared_ptr` is either null or a live latent BF16 residual on `stream`.
+    unsafe { guard.exchange.reduce(slot, shared_ptr, output.ptr.cast(), rows, stream) }?;
     guard.armed = false;
     Ok(())
 }

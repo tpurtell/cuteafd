@@ -1329,7 +1329,7 @@ impl Family for NemoChonk {
         }
 
         let bank_check = match manifest_path {
-            Some(path) => fitq2::verify_fitq2_program_bank(
+            Some(path) => fitq2::verify_fitq2_program_bank_with_partial(
                 &cfg,
                 &catalog,
                 &fitq2::Fitq2ProgramBankRequest {
@@ -1344,7 +1344,25 @@ impl Family for NemoChonk {
                     fitq_prefill: effective_prefill,
                     fitq_decode: effective_decode,
                 },
-            ),
+                outcome.partial_rtx_workspace_rows,
+            )
+            .and_then(|report| {
+                if layout_opts.expert_swap_boundary.is_online() {
+                    if let Some(order) = report.rtx_tile_order {
+                        ensure!(
+                            order == ExpertTileOrder::InputMajor,
+                            "NemoChonk EXPERT_SWAP_BOUNDARY=on requires InputMajor RTX tile order, got {order:?}"
+                        );
+                    }
+                    if let Some(order) = report.spark_tile_order {
+                        ensure!(
+                            order == ExpertTileOrder::InputMajor,
+                            "NemoChonk EXPERT_SWAP_BOUNDARY=on requires InputMajor Spark tile order, got {order:?}"
+                        );
+                    }
+                }
+                Ok(report)
+            }),
             None => Err(anyhow::anyhow!(
                 "no verified FITQ 2.0 C5/C6 PROGRAMS.json program bank found \
                  (requires fitq_abi == 1 dense policies and ungated clamped_relu2 routed packages)"
