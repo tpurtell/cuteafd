@@ -5,8 +5,8 @@
 
 **Status, 2026-12-29.** It needs a [development build](#start-it); no release has this family yet.
 
-- **2 bits per weight on two RTX without Sparks, and 4 bits on one or two RTX with 2 Sparks**, have run with every option at its
-  default: drafter, image tower, prefix cache and automatic KV pool. [What has run](#what-has-run-on-hardware) lists the layouts.
+- **2 bits per weight on two RTX, alone or with 2 Sparks, and 4 bits on one or two RTX with 2 or 4 Sparks**, have run with every option at
+  its default: drafter, image tower, prefix cache and automatic KV pool. [What has run](#what-has-run-on-hardware) lists the layouts.
 - **[Quality](#quality-against-the-original):** both packages stayed within the limits, against a provisional reference. The test
   against the family's own reference has not run.
 - **The original FP8 checkpoint** has run on [2 RTX + 4 Sparks](#the-original-checkpoint-on-2-rtx-and-4-sparks).
@@ -68,10 +68,10 @@ default (29 December 2026, commit `f7a9eff61b`). **Calculated, not measured**; "
 | 4 bits | 2 RTX + 2 Sparks | 35, 2,534,144 | 39, 2,540,800 |
 | 4 bits | 2 RTX + 4 Sparks | 35, 2,534,144 | 39, 2,500,352 |
 
-- Three of these have [started with these defaults](#starts-with-every-option-at-its-default): 2 bits on 2 RTX, 4 bits on 1 or 2 RTX
-  with 2 Sparks. A server measures its cards before it plans, so its pool was up to 0.3% larger than here.
-- **Not started yet with a published package:** 4 bits with 4 Sparks, and 2 bits on two RTX with Sparks. The example configs
-  `ling33-fitq2-4bpw-min`, `ling33-fitq2-4bpw-max` and `ling33-fitq2-2bpw-max` are among them.
+- Six of these have [started with these defaults](#starts-with-every-option-at-its-default): 2 bits on 2 RTX alone and with 2 Sparks, 4 bits
+  on 1 or 2 RTX with 2 or 4 Sparks. The four example configs are among them. A server measures its cards before it plans, so its pool was
+  up to 0.3% larger than here.
+- **Not started yet with a published package:** 2 bits on 1 RTX + 1 Spark and on 2 RTX with 1 or 4 Sparks, and 4 bits on 2 RTX + 1 Spark.
 - Other numbers of Sparks are refused. With 6, neither the 512 experts nor their 1,280 rows can be divided evenly.
 - 4 Sparks work as two groups with half of the experts each, and the two Sparks of a group have half of every expert. 2 Sparks
   have half of every expert each.
@@ -158,7 +158,7 @@ nest hf download inclusionAI/Ling-3.3-flash-dspark --revision 75169994ab632375fe
 | --- | --- |
 | `SPECULATOR` | `dspark`, also for `auto`: [the drafter](#the-drafter). `off` serves without it |
 | `DRAFT_KV_CACHE` | `fp8` (default), `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
-| `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: [measured](#decode-graphs) on two RTX without Sparks, where they gain 1 to 2%. Not yet run on one RTX or with Sparks |
+| `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: [measured](#decode-graphs) on two RTX, where they gained 1 to 2% without Sparks and nothing visible with 4. Not yet run on one RTX |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
 | `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, `i4m`, `i4m:i8`. The block formats `i4m` and `i4m:i8` have [run on two RTX](#block-formats-for-the-kv-records); their quality and speed were not measured. They need `DECODE_GRAPHS=off` or `auto`, `PREFILL_WAVES=1` and at most 64 `DECODE_ROWS` |
 | `--kda-state` | `f32` (default) or `bf16`, for the recurrent states |
@@ -215,8 +215,25 @@ answers, so the difference is only a hint. The 40 requests were one batch of sho
 and faster without it. With this package a queue that stays full was not measured; `SPECULATOR=off` is worth a try there.
 These answers are shorter than those of the 4-bit package above and to other questions, so the tables don't compare the packages.
 
-**Not measured with the drafter:** the 2-bit package with Sparks, a FITQ package with 4 Sparks, the 4-bit package with more than 16 requests at once, the 2-bit
-package with more than 40, and the 2-bit package with a queue that stays full.
+The three example configs with Sparks were measured with the same questions and settings on 29 December 2026, commit `d05d777358`, 425 W per card:
+every option at its default, `CONCURRENCY=16`, and one start with and one without the drafter right after each other in each job. Answers of up
+to 300 tokens, one run each, while the machine was busy with other work (load average 29 to 57 before the jobs). All requests together, in
+tokens per second:
+
+| Config, job | Requests at once | Without drafter | With drafter | Expert layers on the cards, without / with |
+| --- | --- | --- | --- | --- |
+| `ling33-fitq2-4bpw-min`, 1 RTX + 4 Sparks, #41608 | 1: maths / code / chat | 34.8 / 35.6 / 36.8 | 100.6 / 112.1 / 61.7 | 17 / 14 |
+| | 16 | 189.9 | 236.5 (+25%) | 17 / 14 |
+| `ling33-fitq2-4bpw-max`, 2 RTX + 4 Sparks, #41610 | 1: maths / code / chat | 43.8 / 47.1 / 46.8 | 124.9 / 155.7 / 85.3 | 39 / 35 |
+| | 16 | 269.8 | 319.2 (+18%) | 39 / 35 |
+| `ling33-fitq2-2bpw-max`, 2 RTX + 2 Sparks, #41611 | 1: maths / code / chat | 49.2 / 51.2 / 60.8 | 209.2 / 242.2 / 114.2 | 67 / 67 |
+| | 16 | 532.4 | 568.9 (+7%) | 67 / 67 |
+
+At 16 requests the numbers of tokens differed by at most 2% between the two starts, but the answers were not the same, so the gain there is
+from one pair of runs and approximate. Each row compares only its own two starts, not the configs with each other.
+
+**Not measured with the drafter:** the 2-bit package on one RTX with Sparks, the 4-bit package with more than 16 requests at once, the 2-bit
+package with more than 40, or with more than 16 with Sparks, and the 2-bit package with a queue that stays full.
 
 What it costs in expert layers and KV pool is in the table under [Layouts](#layouts). With the 2-bit package on two RTX without Sparks,
 the drafter takes the pool from about 4.6 to 2.9 million tokens. `SPECULATOR=off` brings it back. That is for 16 requests at once; with 48
@@ -319,17 +336,20 @@ Layouts that have run. "Defaults" means through `run.sh` with every option at it
 | Checkpoint | Layout | What ran |
 | --- | --- | --- |
 | 2 bits | 2 RTX | defaults, quality, self-test, speed |
+| 2 bits | 2 RTX + 2 Sparks | defaults, drafter |
 | 2 bits | 1 RTX + 2 Sparks | self-test, speed and loading, without the drafter |
 | 2 bits | 1 RTX + 4 Sparks | loading, eight requests and the prefix cache, without the drafter |
 | 4 bits | 1 RTX + 2 Sparks | defaults, loading, drafter |
+| 4 bits | 1 RTX + 4 Sparks | defaults, loading, drafter |
 | 4 bits | 2 RTX + 2 Sparks | defaults, quality, drafter |
+| 4 bits | 2 RTX + 4 Sparks | defaults, drafter, graphs |
 | Original FP8 | 2 RTX + 4 Sparks | [see below](#the-original-checkpoint-on-2-rtx-and-4-sparks) |
 | 2-bit test package | 2 RTX; 1 RTX + 1, 2 or 4 Sparks; 2 RTX + 4 Sparks | [with Sparks](#with-sparks), [graphs](#decode-graphs), [block formats](#block-formats-for-the-kv-records) |
 
 ### Starts with every option at its default
 
-Three starts through `run.sh` on 29 December 2026, commit `d05d777358`, 16 requests at once: drafter, `VISION=auto`, prefix cache and automatic pool. All
-passed their checks: text answers, a picture, a repeated question and memory within the plan.
+Six starts through `run.sh` on 29 December 2026, commit `d05d777358`, 16 requests at once: drafter, `VISION=auto`, prefix cache and automatic pool. All
+answered text questions and a question about a picture correctly, took a repeated question from the prefix cache, and kept the cards within the plan.
 
 | | 2 bits, 2 RTX (#41528) | 4 bits, 1 RTX + 2 Sparks (#41531) | 4 bits, 2 RTX + 2 Sparks (#41536) |
 | --- | --- | --- | --- |
@@ -340,9 +360,38 @@ passed their checks: text answers, a picture, a repeated question and memory wit
 | Proposed tokens accepted | 453 of 715 | 549 of 813 | 400 of 605 |
 | Cards when ready, used of allowed | 94.84 of 94.87 and 93.25 of 93.35 GiB | 94.86 of 94.87 GiB | 86.94 of 86.98 and 94.76 of 94.87 GiB |
 
-- On 1 RTX + 2 Sparks with 4 bits, the Sparks used 106.20 and 105.78 of the 106.52 GiB that the plan allows them. 4.6 and 7.4 GiB of
-  their memory were still free. It is the tightest of the three layouts.
+The three example configs with Sparks, unchanged except for hosts, addresses, card numbers, port and names:
+
+| | `ling33-fitq2-4bpw-min`, 1 RTX + 4 Sparks (#41608) | `ling33-fitq2-4bpw-max`, 2 RTX + 4 Sparks (#41610) | `ling33-fitq2-2bpw-max`, 2 RTX + 2 Sparks (#41611) |
+| --- | --- | --- | --- |
+| Expert layers on the cards | 14 | 35 | 67 |
+| KV pool, tokens | 2,127,872 | 2,540,544 | 2,505,472 |
+| Time until ready, with push | 100 s | 85 s | 63 s |
+| Image tower | a Spark | a Spark | a Spark |
+| Proposed tokens accepted | 635 of 911 | 532 of 844 | 452 of 709 |
+| Cards when ready, used of allowed | 94.86 of 94.87 GiB | 87.07 of 87.11 and 94.77 of 94.87 GiB | 86.90 of 86.94 and 94.77 of 94.87 GiB |
+| Free on each Spark after the first request | 59.2 to 61.3 GiB | 80.1 to 81.7 GiB | 110.4 and 112.1 GiB |
+
+- On 1 RTX + 2 Sparks with 4 bits, 4.6 and 7.4 GiB of the Sparks' memory were still free. It is the tightest of the six layouts.
 - It was not checked whether the weights were already in a sender's memory, so the times until ready are no cold loading times.
+- **A Spark's reading at the start is no exact check of the plan.** It is how far the free main memory fell while the experts were loaded, and
+  is compared with the bytes of the experts and their buffers. It leaves out the 2.0 GiB of display memory that a Spark lends to its
+  experts, and it includes program code and the driver's tables, for which the plan keeps a separate reserve. The start of #41531 reported
+  106.20 and 105.78 of 106.52 GiB, which is 2.0 GiB too low for that reason. In #41611 the single expert layer was too small to use the
+  display memory, and one Spark read 1.03 of 0.99 GiB with and 1.10 without the drafter, the other 0.90 and 0.69 with the same buffers.
+
+### When texts repeat
+
+- **One request at a time is repeatable with the same expert layers on the cards.** The three single answers of the speed test were identical with and
+  without the drafter on 2 RTX + 2 Sparks with 2 bits (67 layers both times, #41611), between two identical starts on 2 RTX + 4 Sparks with 4 bits,
+  and with and without decode graphs there (35 layers, #41610).
+- **With other layers on the cards the texts can differ.** With Sparks the drafter's memory can move expert layers from the cards to the
+  Sparks. With 4 bits and 4 Sparks none of the three answers was the same with the drafter as without it (14 and 17 layers in #41608, 35 and 39 in
+  #41610). A start without the drafter but with `RTX_EXPERT_LAYERS=14` and the same pool gave all three texts of the start with it (#41612).
+- **Answers to requests that run at the same time can differ even between identical starts.** INT8 prefill packs the prompts that are waiting
+  at that moment into one unit, and a prompt's logits depend on [what else is in its unit](#check-of-a-launch). Each prompt still reads only its
+  own text and KV records. Of 16 parallel answers, none was the same in two identical starts (#41610), none with and without the drafter at 67
+  layers (#41611), and all 16 in #41612 against #41608.
 
 ### Speed of the 2-bit package without the drafter
 
@@ -360,7 +409,7 @@ The numbers under [the drafter](#the-drafter) come from other questions and othe
 ### Loading the published packages
 
 For each Spark, or for each card if there are no Sparks. Files in one copy, spread over an NVMe drive of the machine with the cards and six Sparks, SparkNest
-0.11.1, caches emptied before the start, 28 December 2026, one start for each number. How fast a push is depends on what else the sending machine
+0.11.1, caches emptied before the start, 28 December 2026 (#41609: 29 December), one start for each number. How fast a push is depends on what else the sending machine
 does, so the load average before the start is given where it was recorded:
 
 | Package and layout | Way | Kept | Speed | Ready after | Job, commit |
@@ -372,12 +421,15 @@ does, so the load average before the start is given where it was recorded:
 | 2 bits, 1 RTX + 4 Sparks | mount | 19 GB, 31 GB read | 1.2 GB/s | not recorded | #39805, `34ea7de688` |
 | 4 bits, 1 RTX + 2 Sparks | push | 105 GB | 4.4 and 4.6 GB/s | 70 and 59 s | #40445 and #41151, `e316867da2` |
 | 4 bits, 1 RTX + 2 Sparks | mount | 105 GB, 172 GB read | 1.8 GB/s | 106 s | #40445, `e316867da2` |
+| 4 bits, 1 RTX + 4 Sparks | push | 52 GB | 3.6 GB/s, load 55 | 65 s | #41609, `d05d777358` |
+| 4 bits, 1 RTX + 4 Sparks | mount | 52 GB, 86 GB read | 1.6 to 1.7 GB/s, load 45 | 81 s | #41609, `d05d777358` |
 
-- The goals are 3 GB/s for each Spark with push and 2 GB/s from the mount. Push reaches its goal with 2 Sparks and just misses it with 4. The mount
-  just misses its goal with 2 Sparks and clearly with 4.
-- During one of these starts (#40445, push), one memory reading of a Spark was above what the plan charges: 97.94 of 97.67 GiB. The repeat
-  (#41151) stayed below it.
-- 4 bits with 4 Sparks has never been loaded.
+- The goals are 3 GB/s for each Spark with push and 2 GB/s from the mount. Push reaches its goal with 2 Sparks, and with 4 Sparks for the
+  4-bit package; the 2-bit package just misses it there. The mount just misses its goal with 2 Sparks
+  and clearly with 4.
+- During one of these starts (#40445, push), one memory reading of a Spark was above what the start compares it with: 97.94 of 97.67 GiB. The repeat
+  (#41151) stayed below it. [What such a reading leaves out](#starts-with-every-option-at-its-default).
+- #41609 ran without the drafter and without images, with a KV pool of 1,048,576 tokens and 19 expert layers on the card.
 
 ### Decode graphs
 
@@ -392,8 +444,21 @@ does, so the load average before the start is given where it was recorded:
 | Memory with the drafter | 212 and 210 of 576 MiB for 1,491 and 1,470 graphs. None was recorded while serving (#39314) |
 | With images, video and the shared start | works (#41049, `e316867da2`) |
 
-The gain is small, for 16 requests within what one pair of starts can show, and comes from a single pair, so graphs stay off by default. **Not measured:** graphs on one RTX, with Sparks, with a published package, or with
-more than 64 decode rows.
+The gain is small, for 16 requests within what one pair of starts can show, and comes from a single pair.
+
+With Sparks: the published 4-bit package on 2 RTX + 4 Sparks, every other option at its default and so with the drafter, 35 expert layers on the
+cards both times, 29 December 2026, commit `d05d777358`, 425 W per card, #41610. One start with and one without graphs, right after each other:
+
+| | Graphs off | Graphs on |
+| --- | --- | --- |
+| 1 request: maths / code / chat, tokens/s | 124.2 / 153.5 / 86.8 | 124.3 / 151.4 / 87.1 |
+| 16 requests at once, together | 311.5 tokens/s | 313.1 tokens/s |
+| KV pool, tokens | 2,540,544 | 2,320,640 (-9%) |
+| Time until ready | 100 s | 118 s |
+| Memory of the 3,423 graphs | none | 236 and 230 of the 576 MiB reserved on each card |
+
+So with Sparks they gained nothing visible and cost KV pool and start time. Graphs stay off by default. **Not measured:** graphs on one RTX, with the
+published 2-bit package, or with more than 64 decode rows.
 
 The start can warn that a card's graph limit was lowered. It is harmless: #41049 showed it and ran clean.
 
@@ -414,8 +479,8 @@ RTX, Sparks and long contexts.
 ### Images and video
 
 With the 2-bit test package on two RTX (#38753, #41049): a number in a picture was read correctly, the same picture again came from the cache, and a
-question about the colour in a video was answered correctly. Pictures with the tower on a Spark were answered correctly too, among them both
-4-bit starts with every option at its default (#41531, #41536). Video with the tower on a Spark has not run.
+question about the colour in a video was answered correctly. Pictures with the tower on a Spark were answered correctly too, among them all
+five starts with Sparks and every option at its default (#41531, #41536, #41608, #41610, #41611). Video with the tower on a Spark has not run.
 
 ### With Sparks
 
@@ -520,7 +585,7 @@ As of 2026-12-29:
 | Part | Tested on the CPU | On hardware |
 | --- | --- | --- |
 | Engine on 1 and 2 RTX, with stand-in kernels | order of the programs, buffers, rows and states | 2 RTX: yes. 1 RTX: yes, with Sparks. See above |
-| Memory plan | every layout above, against what the engine allocates | yes, the cards and the Sparks stayed within the plan, with one exception: a Spark at 97.94 of 97.67 GiB in one reading (#40445). The repeat stayed within it (#41151) |
+| Memory plan | every layout above, against what the engine allocates | the cards stayed within the plan. The Sparks had memory to spare in every start, but [their reading is no exact check](#starts-with-every-option-at-its-default): it was above the compared value in #40445 (97.94 of 97.67 GiB, not in the repeat #41151) and in both starts of #41611 (1.03 and 1.10 of 0.99 GiB) |
 | Loading | the 2-bit package from the mount: experts in all of its 8 codes, core matrices in all 10, the head, the embedding, one `kv_a` and three vision matrices arrive as the converter's own reader decodes them | by push and from the mount: yes |
 | The original FP8 checkpoint | with small weights: what every card gets, by mount and by push, byte for byte; the order of the programs, their inputs and the sum of two cards. With the real sizes: plan, admission, and what a push sends to the cards and to 4 and 5 Sparks | 2 RTX + 4 Sparks: yes, by push and from the mount, see above. No other layout |
 | Experts on Sparks | plan, admission and start against stand-in workers; the worker's own plan of the 2-bit package for 1, 2 and 4 Sparks | yes, with 1, 2 and 4 Sparks, see above. Layers 64 to 71, whose activation is limited, ran on cards (2 bits, #39776) and on Sparks (4 bits, #40476), each compared with the FP32 reference, not with each other |
@@ -529,5 +594,5 @@ As of 2026-12-29:
 | Rows scored for the quality test, in decode and prefill | every row once, at its position, by the right programs | both published packages with a provisional reference |
 | Text answers | the chat format | yes, see above |
 | Images and video | The server accepts still images and video with the tower loaded. CPU tests compared a paired clip against the original processor and vision tower | pictures: yes, with the tower on a card and on a Spark. Video: yes, with the tower on a card, see above |
-| Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | 2 RTX without Sparks: yes, [see above](#decode-graphs). Off by default |
-| Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | 2 RTX with the 2-bit package, 1 and 2 RTX with two Sparks and the 4-bit package, 2 RTX + 4 Sparks with the original checkpoint: [the drafter](#the-drafter) |
+| Decode graphs | every row bucket against steps without graphs, on one card and on two, with the programs of the CPU stand-in | 2 RTX without Sparks and with 4: yes, [see above](#decode-graphs). Off by default |
+| Drafter | rings and positions, rejected proposals, a request at the end of its context, snapshots that keep the rings, and the plan against what the server allocates on 1 and 2 RTX; all with stand-in kernels | 2 RTX alone and with 2 Sparks with the 2-bit package, 1 and 2 RTX with 2 or 4 Sparks and the 4-bit package, 2 RTX + 4 Sparks with the original checkpoint: [the drafter](#the-drafter) |

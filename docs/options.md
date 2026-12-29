@@ -1130,14 +1130,14 @@ The [qualification examples](../examples/configs/README.md#families-under-qualif
 2 and 4 bpw FITQ 2.0 checkpoints. Use a [development build](models/ling33.md#start-it) with the matching snapshot.
 Build the local example with `./wip.sh --slot SLOT --role coordinator --config FILE`.
 For a Spark example, fill in the hosts and RoCE addresses and use `--role both`.
-Start either with `./run.sh --config FILE --wip SLOT`. Of the four examples only `ling33-fitq2-2bpw-min` (two RTX) has started
-so far. The other three are planned to fit and have not been started. None is qualified yet.
+Start either with `./run.sh --config FILE --wip SLOT`. All four examples
+[have started](models/ling33.md#starts-with-every-option-at-its-default) with every option at its default. None is qualified yet.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1, 2 or 4 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
 The server also accepts still images and video with the vision tower loaded.
-With every option at its default, the published 2 bpw package has run on two RTX alone, and the 4 bpw package on one and on two RTX
-with two Sparks ([all layouts that have run](models/ling33.md#what-has-run-on-hardware)). The 4 bpw package has not run with four Sparks.
+With every option at its default, the published 2 bpw package has run on two RTX alone and with two Sparks, and the 4 bpw package on one and
+on two RTX with two and with four Sparks ([all layouts that have run](models/ling33.md#what-has-run-on-hardware)).
 Both packages were [compared with a provisional reference](models/ling33.md#quality-against-the-original) and still need the check
 against the family's own.
 The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-and-4-sparks) has run on two RTX with 4 Sparks, pushed and mounted; its other layouts are only planned.
@@ -1183,14 +1183,15 @@ There is no cumulative timeout across all pair encodes.
 The prompt must fit the context and the uncached grids must fit the embedding budget.
 
 Decode graphs are off by default, because on two RTX without Sparks they gained only 1 to 2% in one
-pair of starts ([measured](models/ling33.md#decode-graphs); not measured on one RTX or with Sparks). With `true`, every decode step runs as CUDA graphs
+pair of starts, and with four Sparks nothing visible in another, while the KV pool was 9% smaller
+([measured](models/ling33.md#decode-graphs); not measured on one RTX). With `true`, every decode step runs as CUDA graphs
 of the launches between two points at which the experts, the Sparks or the other card take part: 77 graphs a step on one
 card that holds its experts, up to 213 on two cards with the experts on Sparks, where there are about 1,000 launches
 without. They are made at the start for every row bucket (`GRAPH_PREWARM=off` makes each at its first step), and none
 depends on how long a request is, so no request waits for one. `auto` is `true` wherever the KV records have programs
 for row buckets, which is every format but `i4m` and `i4m:i8`: with those it is `false`, and `true` is refused. The plan charges a graph reserve (`GPU_GRAPH_RESERVE`) and
 52 MiB a card for the driver (without graphs 16 MiB on one RTX, 52 on each of two). The reserve is an estimate from Ling-3.2, and so far it was ample: on two RTX the graphs
-took at most 218 of 576 MiB. If the
+took at most 236 of 576 MiB. If the
 reserve has no room for the graphs of a bucket, the start says so and those steps run as single launches, with the same
 results.
 
@@ -1204,7 +1205,10 @@ original checkpoint only with `SPECULATOR=off`. Two RTX without Sparks hold the 
 requests at once, as planned with every other option at its default. From `CONCURRENCY=53` on they need `SPECULATOR=off`, and the
 refusal says so.
 With two Sparks, the published 4 bpw package answered 1.5 to 2.2 times as fast with it for one request at a time (one RTX), and 34% (two
-RTX) and 44% (one RTX) faster for 16 at once: [measurements](models/ling33.md#the-drafter).
+RTX) and 44% (one RTX) faster for 16 at once. With four Sparks it was 1.7 to 3.3 times as fast for one request at a time, and 18% (two RTX)
+and 25% (one RTX) faster for 16 at once, with other questions and settings: [measurements](models/ling33.md#the-drafter).
+With Sparks the drafter's memory can move expert layers from the cards to the Sparks, and then
+[the texts can differ](models/ling33.md#when-texts-repeat) from those without it.
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
