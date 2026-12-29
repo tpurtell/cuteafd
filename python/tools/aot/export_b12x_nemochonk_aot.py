@@ -428,9 +428,10 @@ def bf16_projection_shapes(geometry: str) -> tuple[tuple[int, int, str], ...]:
             shapes.add((q_dim, d, "f32"))
     shapes.add((d, MQA_KV_HEADS * MQA_HEAD_DIM, "bf16"))  # wk, wv
 
-    # DSA FP8 indexer projections: wq_b, and wk alone for the KV-only unit.
+    # DSA FP8 indexer projections: wq_b, wk (KV-only unit), and standalone weights_proj (quantized wk).
     shapes.add((d, spec.index_heads * INDEX_HEAD_DIM, "bf16"))
     shapes.add((d, INDEX_HEAD_DIM, "bf16"))
+    shapes.add((d, spec.index_heads, "bf16"))
 
     # Dense & shared FFN projections (rank-local; TP2 adds F32 partial on w2 and keeps full MTP shared).
     shapes.add((d, spec.dense_inter, "bf16"))
@@ -443,7 +444,8 @@ def bf16_projection_shapes(geometry: str) -> tuple[tuple[int, int, str], ...]:
         shapes.add((d, spec.full_shared_inter, "bf16"))
         shapes.add((spec.full_shared_inter, d, "bf16"))
 
-    # LatentMoE up projection (replicated on TP2).
+    # Standalone router gate (FP32 logits, quantized routed_expert_down_proj) and LatentMoE up projection.
+    shapes.add((d, NUM_EXPERTS, "f32"))
     shapes.add((spec.latent_dim, d, "bf16"))
 
     # LM head (FP32 logits, unemb_logits_in_fp32=true).
