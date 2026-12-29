@@ -1108,7 +1108,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             0,
         ]))
     }
-    fn packed_table_entries(&self, p: &Placement) -> [usize; 2] {
+    fn packed_table_entries(&self, p: &Placement, _: usize) -> [usize; 2] {
         [p.pages.len().min(self.shape.context.div_ceil(PAGE_ROWS)), 0]
     }
     fn prefill_packed(
@@ -1125,7 +1125,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             .packed_table_budget()
             .context("NemoChonk packed tables are not admitted")?;
         ensure!(
-            budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement))),
+            budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement, s.start + s.tokens.len()))),
             "NemoChonk packed member count exceeds admitted table budget"
         );
         let drafter = self.execution.borrow().drafter();

@@ -581,7 +581,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         let pages = self.engine.layout.context.div_ceil(PAGE_ROWS);
         (self.engine.gpus.len() == 2).then_some(prefill_packing::TableBudget([pages.div_ceil(2), pages / 2]))
     }
-    fn packed_table_entries(&self, placement: &Placement) -> [usize; 2] {
+    fn packed_table_entries(&self, placement: &Placement, _: usize) -> [usize; 2] {
         let pages = placement.pages.len();
         [pages.div_ceil(2), pages / 2]
     }
@@ -594,7 +594,7 @@ impl<'a, M: Media> scheduler::Backend<'a> for Backend<'a, M> {
         on_logits: &mut dyn FnMut(usize, DeviceLogits) -> MemberOutcome) -> Result<Vec<Result<()>>> {
         let limits = self.checked_packed_limits()?.context("GLM-5.4 packing is disabled")?;
         ensure!(sequences.iter().all(|seq| seq.start == seq.placement.len), "a packed GLM-5.4 prompt does not start at its end");
-        ensure!(self.packed_table_budget().is_none_or(|budget| budget.fits(sequences.iter().map(|seq| self.packed_table_entries(seq.placement)))),
+        ensure!(self.packed_table_budget().is_none_or(|budget| budget.fits(sequences.iter().map(|seq| self.packed_table_entries(seq.placement, seq.start + seq.tokens.len())))),
             "packed GLM-5.4 histories exceed staging");
         let segments = prefill_packing::plan(&sequences.iter().map(|seq| (seq.start, seq.tokens.len())).collect::<Vec<_>>(), &limits)?;
         let (taps, updates) = packed_taps(&segments, |n| sequences[n].neural.then_some(sequences[n].placement.slot));

@@ -27,7 +27,7 @@ def load_script(name):
 @pytest.mark.parametrize("family", ["mimo_v2", "glm5_flash", "qwen4"])
 def test_scoring_launch_admission_precedes_media_work(family):
     adapter = (family_dir(ROOT, family) / "serve.rs").read_text()
-    if family == "qwen4":
+    if family in ("qwen4", "glm5_flash"):
         full_source = (shared_dir(ROOT) / "qwen/scheduler.rs").read_text()
         source = full_source[full_source.index("fn schedule_inner"):]
         assert "super::media::prepare(" in adapter

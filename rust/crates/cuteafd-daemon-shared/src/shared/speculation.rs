@@ -136,9 +136,9 @@ mod tests {
             assert_eq!(full, candidate, "origin={origin} chunk={chunk} tap_offset={tap_offset}");
         }
         let flash = crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs");
-        assert!(flash.contains("prefill_packed_draft_ends(&mut sequences, &draft_ends"));
+        assert!(flash.contains("prefill_packed_draft_ends(&mut packed, &draft_ends"));
         assert!(flash.contains("drafter.retain_context_chunk(first..first + n, draft_end)"));
-        assert!(flash.contains("drafter.retain_context_chunk(end - n..end, draft_context_end(p, p.done))"));
+        assert!(flash.contains("drafter.retain_context_chunk(end - n..end, draft_end)"));
         let replay = include_str!("speculation/dflash.rs");
         assert!(replay.contains("retain_context_chunk(drafter.context_window(), done..done + n, p)"));
     }

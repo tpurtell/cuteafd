@@ -70,6 +70,11 @@ impl Segment {
     }
 }
 
+/// Page-table columns (`[record_pages, pool_pages]`) staged for a packed chunk ending at `end`.
+pub fn table_entries(end: usize) -> [usize; 2] {
+    [end.div_ceil(PAGE_ROWS), end.div_ceil(POOL_PAGE_TOKENS)]
+}
+
 /// The pass over `chunks` (each sequence's length before the pass and the rows it adds, in step
 /// order), or why it does not fit.
 pub fn plan(chunks: &[(usize, usize)], limits: &Limits) -> Result<Vec<Segment>> {
@@ -77,8 +82,7 @@ pub fn plan(chunks: &[(usize, usize)], limits: &Limits) -> Result<Vec<Segment>> 
         rows: limits.rows, chunk_rows: limits.chunk_rows, max_context: limits.max_context, taps: limits.taps,
     })?;
     let columns = |segment: &crate::shared::prefill_packing::Segment| {
-        let end = segment.start + segment.rows;
-        [end.div_ceil(PAGE_ROWS), end.div_ceil(POOL_PAGE_TOKENS)]
+        table_entries(segment.start + segment.rows)
     };
     let offsets = crate::shared::prefill_packing::TableBudget([limits.table_pages, limits.table_pool_pages])
         .offsets(layout.iter().map(columns))?;
@@ -190,5 +194,13 @@ mod tests {
         assert_eq!((segments[0].start, segments[0].page_columns, segments[0].pool_columns), (4096, 66, 17));
         assert!(segments[0].long && !segments[1].long);
         assert_eq!((segments[1].first, segments[1].page_offset, segments[1].pool_offset), (100, 66, 17));
+    }
+
+    #[test]
+    fn table_entries_matches_plan_segment_columns() {
+        for (start, rows) in [(0, 1), (0, 64), (0, 65), (192, 64), (192, 65), (4096, 100), (100_000, 8)] {
+            let segment = plan(&[(start, rows)], &limits()).unwrap()[0];
+            assert_eq!(table_entries(start + rows), [segment.page_columns, segment.pool_columns]);
+        }
     }
 }
