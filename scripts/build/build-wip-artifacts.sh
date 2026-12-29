@@ -72,6 +72,17 @@ v41_coordinator_aot=OFF
 # Flash, Muse, ML4; derived per card unless VISION=off). V4.1 and MiMo towers need none.
 vision_attention_aot="${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}"
 case "$vision_attention_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_VISION_ATTENTION_AOT must be ON or OFF, got: $vision_attention_aot" >&2; exit 2 ;; esac
+# Opt-in #1405 native packed FITQ 2.0 AOT exports (default OFF):
+# - CUTEAFD_WIP_FITQ2_NON128_AOT (coordinator-only): plain8 rot_out=64 kv_a + V4.1 fq6 vision.
+# - CUTEAFD_WIP_FITQ2_VISION_AOT (coordinator + Spark expert): Ling-3.3 & GLM-5.4 fq6 vision (requires vision_attention_aot=ON).
+fitq2_non128_aot="${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}"
+case "$fitq2_non128_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_FITQ2_NON128_AOT must be ON or OFF, got: $fitq2_non128_aot" >&2; exit 2 ;; esac
+fitq2_vision_aot="${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}"
+case "$fitq2_vision_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_FITQ2_VISION_AOT must be ON or OFF, got: $fitq2_vision_aot" >&2; exit 2 ;; esac
+if [[ "$fitq2_vision_aot" == ON && "$vision_attention_aot" != ON ]]; then
+  echo "CUTEAFD_WIP_FITQ2_VISION_AOT=ON requires CUTEAFD_WIP_VISION_ATTENTION_AOT=ON" >&2
+  exit 2
+fi
 # Optional Spark siblings retain unquantized BF16 expert inputs. Empty keeps
 # the existing artifact set; requesting one also requires its main FP8 family.
 bf16_families="${CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES:-}"
@@ -382,6 +393,8 @@ wip_native_key() {
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
+    [[ "${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq2-non128-aot ON\n'
+    [[ "${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}" != ON || "$vision_attention_aot" != ON ]] || printf 'fitq2-vision-aot ON\n'
     [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
     [[ -z "${fitq_dense_codes:-}" || "$role" != coordinator ]] || printf 'fitq-dense-codes %s\n' "$(_wip_sorted_tokens "$fitq_dense_codes")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
@@ -480,6 +493,8 @@ cmake \
   -DCUTEAFD_BUILD_KIND=development \
   -DCUTEAFD_ENABLE_CUDA=ON \
   -DCUTEAFD_ENABLE_VISION_ATTENTION_AOT="$vision_attention_aot" \
+  -DCUTEAFD_ENABLE_FITQ2_NON128_AOT="$( [[ "$role" == coordinator ]] && echo "$fitq2_non128_aot" || echo OFF)" \
+  -DCUTEAFD_ENABLE_FITQ2_VISION_AOT="$fitq2_vision_aot" \
   -DCUTEAFD_ENABLE_AUDIO_AOT="$audio_aot" \
   -DCUTEAFD_ENABLE_V41_EXPERT_AOT="$v41_expert_aot" \
   -DCUTEAFD_SPARK_TP_ROLES="$spark_tp_roles" \

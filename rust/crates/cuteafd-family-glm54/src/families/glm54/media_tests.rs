@@ -751,3 +751,45 @@ fn reference_scoring_skips_the_encoder_and_keeps_live_keys_cold() -> Result<()> 
     assert_eq!(chunk.features, payload[9 * 2 * HIDDEN..]);
     Ok(())
 }
+
+#[test]
+fn glm54_native_non128_vision_view_matches_admission_and_legacy_differs() -> Result<()> {
+    use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+
+    let dir = tempfile::tempdir()?;
+    let full = GlmLoopConfig::from_hf(&testing::config())?;
+    testing::write_stock_fitq2(
+        &full,
+        dir.path(),
+        |_| false,
+        |name| if name.ends_with(".self_attn.kv_a_proj_with_mqa.weight") { "plain8" } else { "fq6" },
+        testing::expert_code,
+        false,
+        |_| {},
+    );
+    let legacy_view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let native_view = CheckpointView::select_with_native_non128(dir.path(), CoreView::Original, true)?;
+    assert!(!legacy_view.native_non128());
+    assert!(native_view.native_non128());
+    assert_ne!(legacy_view.fingerprint(), native_view.fingerprint());
+
+    let native_ckpt = cuteafd_loader_placement::plan::Checkpoint::open_view(&native_view)?;
+    let native_inv = StillTowerInventory::from_checkpoint(&native_ckpt, 8000)?;
+    assert_eq!(native_inv.decoded_host_bytes, 0);
+
+    // `glm54::media::start` must construct the tower from `view` (`Ready::load_view`), not `view.snapshot()`
+    // (`Ready::load`), otherwise the legacy Bf16Rows ledger disagrees with the native fq6 admission.
+    let native_spec = crate::shared::vision::TowerSpec::from_view(&native_view, 8000)?;
+    let legacy_spec = crate::shared::vision::TowerSpec::from_snapshot(dir.path(), 8000)?;
+    assert_eq!(native_spec.native.weight_bytes, native_inv.arena.bytes() as u64);
+    assert!(
+        legacy_spec.native.weight_bytes > native_spec.native.weight_bytes + (700 << 20),
+        "legacy Bf16Rows tower ({}) must exceed native fq6 tower ({}) by >700 MiB",
+        legacy_spec.native.weight_bytes,
+        native_spec.native.weight_bytes,
+    );
+    let media_src = include_str!("media.rs");
+    assert!(media_src.contains("Ready::load_view("), "glm54::media::start must call Ready::load_view");
+    assert!(!media_src.contains("Ready::load("), "glm54::media::start must not call Ready::load");
+    Ok(())
+}

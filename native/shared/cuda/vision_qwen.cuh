@@ -44,6 +44,11 @@ bool valid_qwen(const cuteafd_vision_spec& s) {
      !s.weight_bytes || s.weight_bytes>(2ULL<<30)) return false;
   if(ling33_has_fq6(s)) {
     if((s.merger_extra[1] >> 46)!=0 || (s.merger_extra[0] | s.merger_extra[1])==0)return false;
+#ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
+    if(!cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33"))return false;
+#else
+    return false;
+#endif
   }
   const uint64_t offsets[]={s.patch,s.patch_bias,s.pos_embed,s.merger_norm,s.merger_norm_bias,
     s.merger_fc1,s.merger_fc1_bias,s.merger_fc2,s.merger_fc2_bias,s.inv_freq};

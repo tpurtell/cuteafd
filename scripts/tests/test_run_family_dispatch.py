@@ -8216,3 +8216,71 @@ def test_dry_run_card_memory_sample_forwarding_host_label_and_planning_default(t
     assert no_dry.returncode != 0 and "--card-memory-sample requires --dry-run" in no_dry.stderr
     missing, _, _ = run_dry("missing", "--dry-run", "--card-memory-sample", str(tmp_path / "absent.log"))
     assert missing.returncode != 0 and "not found or unreadable" in missing.stderr
+
+
+def test_fitq2_native_non128_forwards_to_plan_serve_and_spark_workers_for_ling33_and_glm54(tmp_path):
+    """#1405: FITQ2_NATIVE_NON128=on forwards --fitq2-native-non128 to plan, serve, and Spark expertd-native; off omits it; invalid/other families fail closed."""
+    spark_vision_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 2,
+        "max_image_tokens": 4096,
+        "encoder_plan_hash": "ab" * 32,
+        "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": []},
+    }
+    for fam, cfg_dict, model_id, serve_cmd, extra_kwargs in (
+        ("glm54", _glm54_config(), "test/glm54-fitq2", "serve-glm54", {}),
+        ("ling33", _ling33_config(), "test/ling33-fitq2", "serve-ling33", {"stage_ling33_dspark": True}),
+    ):
+        base_keys = "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=auto\n"
+        on_res = _family_launch_result(
+            tmp_path / f"{fam}-on",
+            cfg_dict,
+            model_id,
+            base_keys + "FITQ2_NATIVE_NON128=on\n",
+            extra_args=("--wip", f"{fam}-1405"),
+            encoder_plan=spark_vision_plan,
+            **extra_kwargs,
+        )
+        assert on_res.returncode == 0, on_res.stderr
+        plans = _deployment_plans(on_res)
+        assert plans and all("--fitq2-native-non128" in plan for plan in plans), plans
+        lines = on_res.stderr.splitlines()
+        serve_line = next(l for l in lines if f"{serve_cmd} --snapshot" in l)
+        worker_lines = [l for l in lines if "expertd-native --snapshot" in l]
+        assert "--fitq2-native-non128" in serve_line, serve_line
+        assert len(worker_lines) == 2 and all("--fitq2-native-non128" in w for w in worker_lines), worker_lines
+        assert any("--encoder " in w and "--fitq2-native-non128" in w for w in worker_lines), worker_lines
+
+        off_res = _family_launch_result(
+            tmp_path / f"{fam}-off",
+            cfg_dict,
+            model_id,
+            base_keys + "FITQ2_NATIVE_NON128=off\n",
+            extra_args=("--wip", f"{fam}-1405"),
+            encoder_plan=spark_vision_plan,
+            **extra_kwargs,
+        )
+        assert off_res.returncode == 0, off_res.stderr
+        assert "--fitq2-native-non128" not in off_res.stderr, off_res.stderr
+
+        bad_res = _family_launch_result(
+            tmp_path / f"{fam}-bad",
+            cfg_dict,
+            model_id,
+            base_keys + "FITQ2_NATIVE_NON128=bogus\n",
+            extra_args=("--wip", f"{fam}-1405"),
+            encoder_plan=spark_vision_plan,
+            **extra_kwargs,
+        )
+        assert bad_res.returncode != 0 and "FITQ2_NATIVE_NON128 must be on or off" in bad_res.stderr, bad_res.stderr
+
+    # Unsupported family rejects FITQ2_NATIVE_NON128 as an unused key / unsupported family.
+    other = _family_launch_result(
+        tmp_path / "glmf-refuse",
+        GLMF_FITQ_CONFIG,
+        "test/glmf-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\nFITQ2_NATIVE_NON128=on\n",
+    )
+    assert other.returncode != 0, other.stderr
+    assert "FITQ2_NATIVE_NON128" in other.stderr, other.stderr

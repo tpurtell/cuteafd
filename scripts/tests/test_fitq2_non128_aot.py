@@ -206,3 +206,68 @@ def test_wip_aot_scopes_accepts_glm54_kva_and_vision_and_rejects_bad_rot_out(tmp
     write_glm54_pkg(bad_vis, vision_rot_out=64)
     with pytest.raises(ValueError, match="rot_out=1"):
         scopes.fitq2_native_scope("glm54", {"MODEL_ID": str(bad_vis)})
+
+
+def test_native_vision_required_fails_closed_when_fitq2_vision_aot_entry_absent():
+    """valid_qwen and valid_glm check cuteafd_vision_attention_has_entry before returning OK from cuteafd_vision_required."""
+    header = (ROOT / "native" / "shared" / "include" / "cuteafd_vision_attention_internal.h").read_text(encoding="utf-8")
+    aot_cc = (ROOT / "native" / "shared" / "src" / "vision_attention_aot.cc").read_text(encoding="utf-8")
+    qwen_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_qwen.cuh").read_text(encoding="utf-8")
+    glm_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_glm.cuh").read_text(encoding="utf-8")
+
+    assert "int32_t cuteafd_vision_attention_has_entry(" in header
+    assert 'extern "C" int32_t cuteafd_vision_attention_has_entry(' in aot_cc
+    assert 'cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33")' in qwen_cuh
+    assert 'cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54")' in glm_cuh
+
+
+def test_wip_build_wires_fitq2_non128_and_vision_aot_preserving_default_keys(tmp_path: Path):
+    """CUTEAFD_WIP_FITQ2_{NON128,VISION}_AOT default OFF with zero key drift and route to exact roles."""
+    sys.path.insert(0, str(ROOT / "scripts" / "tests"))
+    import test_export_cache_narrowing as narrowing
+
+    wip_sh = (ROOT / "wip.sh").read_text(encoding="utf-8")
+    build_sh = (ROOT / "scripts" / "build" / "build-wip-artifacts.sh").read_text(encoding="utf-8")
+    assert 'CUTEAFD_WIP_FITQ2_NON128_AOT=${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}' in wip_sh
+    assert 'CUTEAFD_WIP_FITQ2_VISION_AOT=${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}' in wip_sh
+    assert "CUTEAFD_WIP_FITQ2_NON128_AOT=OFF" in wip_sh
+    assert '-DCUTEAFD_ENABLE_FITQ2_NON128_AOT=' in build_sh
+    assert '-DCUTEAFD_ENABLE_FITQ2_VISION_AOT="$fitq2_vision_aot"' in build_sh
+
+    base_env = {"CUTEAFD_WIP_LING33_AOT": "ON", "CUTEAFD_WIP_VISION_ATTENTION_AOT": "ON"}
+    coord_default = narrowing._eval_wip_native_key(ROOT, "coordinator", base_env)
+    expert_default = narrowing._eval_wip_native_key(ROOT, "expert", base_env)
+
+    # Explicit OFF matches unset byte-for-byte on both roles.
+    assert coord_default == narrowing._eval_wip_native_key(
+        ROOT, "coordinator", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "OFF", "CUTEAFD_WIP_FITQ2_VISION_AOT": "OFF"}
+    )
+    assert expert_default == narrowing._eval_wip_native_key(
+        ROOT, "expert", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "OFF", "CUTEAFD_WIP_FITQ2_VISION_AOT": "OFF"}
+    )
+
+    # CUTEAFD_WIP_FITQ2_NON128_AOT=ON affects coordinator only (SM120 kv_a + V4.1 vision), never Spark expert.
+    assert coord_default != narrowing._eval_wip_native_key(
+        ROOT, "coordinator", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "ON"}
+    )
+    assert expert_default == narrowing._eval_wip_native_key(
+        ROOT, "expert", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "ON"}
+    )
+
+    # CUTEAFD_WIP_FITQ2_VISION_AOT=ON affects BOTH coordinator (SM120) and Spark expert (SM121).
+    assert coord_default != narrowing._eval_wip_native_key(
+        ROOT, "coordinator", {**base_env, "CUTEAFD_WIP_FITQ2_VISION_AOT": "ON"}
+    )
+    assert expert_default != narrowing._eval_wip_native_key(
+        ROOT, "expert", {**base_env, "CUTEAFD_WIP_FITQ2_VISION_AOT": "ON"}
+    )
+
+    # build-wip-artifacts.sh fails closed when FITQ2_VISION_AOT=ON without VISION_ATTENTION_AOT=ON.
+    bad = subprocess.run(
+        ["bash", str(ROOT / "scripts/build/build-wip-artifacts.sh"), str(ROOT), "coordinator", "120", str(tmp_path / "b"), str(tmp_path / "o"), "rust"],
+        env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(tmp_path), "CUTEAFD_WIP_FITQ2_VISION_AOT": "ON", "CUTEAFD_WIP_VISION_ATTENTION_AOT": "OFF"},
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode == 2
+    assert "CUTEAFD_WIP_FITQ2_VISION_AOT=ON requires CUTEAFD_WIP_VISION_ATTENTION_AOT=ON" in bad.stderr

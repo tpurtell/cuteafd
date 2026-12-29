@@ -3032,6 +3032,22 @@ case "$family" in
   glm5|glm5_flash|glm54|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash|ergo|qwen4_moe|nemochonk) serve_core_view_args=("${core_view_args[@]}") ;;
   *) [[ "$core_view" == original ]] || release_die "CORE_VIEW=$core_view is unsupported for $family" ;;
 esac
+# Opt-in #1405 native packed GPU execution for FITQ 2.0 kv_a (plain8 rot_out=64)
+# and fq6 vision GEMMs on Ling-3.3 and GLM-5.4 (off by default; forwarded to plan,
+# coordinator serve, and Spark expertd-native vision workers).
+fitq2_native_non128="$(get FITQ2_NATIVE_NON128 off)"
+case "$fitq2_native_non128" in
+  off|on) ;;
+  *) release_die "FITQ2_NATIVE_NON128 must be on or off" ;;
+esac
+fitq2_native_non128_args=()
+fitq2_native_non128_worker_args=""
+if [[ "$fitq2_native_non128" == on ]]; then
+  [[ "$family" == ling33 || "$family" == glm54 ]] ||
+    release_die "FITQ2_NATIVE_NON128=on is unsupported for $family (supported: ling33, glm54)"
+  fitq2_native_non128_args=(--fitq2-native-non128)
+  fitq2_native_non128_worker_args=" --fitq2-native-non128"
+fi
 
 # Only for explicit transport diagnostics. Keep the Docker plan, coordinator
 # and remote workers on the same geometry, including the dry deployment plan.
@@ -3927,7 +3943,7 @@ case "$family" in
   ergo) [[ -z "${cfg_file[EMBEDDING]:-}" ]] || embedding_args=(--embedding-placement "$embedding") ;;
   *) embedding_args=(--embedding-placement "$embedding") ;;
 esac
-family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${serve_core_view_args[@]}")
+family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${serve_core_view_args[@]}" "${fitq2_native_non128_args[@]}")
 case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
@@ -5343,7 +5359,7 @@ audio_encoder_hash=""
   deployment_plan() {
     docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
       "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
+      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${fitq2_native_non128_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
   if ((check_restart_layout)); then
@@ -6090,7 +6106,7 @@ for rank in "${spark_worker_ranks[@]}"; do
   ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); PRIMARY_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; WORKER_MOUNTS=(\"\${RELEASE_HUB_MOUNTS[@]}\"); _append_unique_mount() { local _s=\"\$1\" _d _e _ed; _d=\"\${_s#*:}\"; _d=\"\${_d%%:*}\"; for _e in \"\${WORKER_MOUNTS[@]}\"; do [[ \"\$_e\" != -v ]] || continue; _ed=\"\${_e#*:}\"; _ed=\"\${_ed%%:*}\"; [[ \"\$_ed\" != \"\$_d\" ]] || return 0; done; WORKER_MOUNTS+=(-v \"\$_s\"); }; ${sidecar_worker_prep}release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; _rm_cid() { if [[ -s \"\$_cid_file\" ]]; then local _c; _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; }; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap '_rm_cid; exit 143' HUP INT TERM; trap '_rm_cid; exit 141' PIPE; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
     --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
     \"\${WORKER_MOUNTS[@]}\" '$spark_image' \
-    ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$PRIMARY_SNAP\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
+    ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$PRIMARY_SNAP\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so${fitq2_native_non128_worker_args} \
     $expert_args $encoder_args $sidecar_worker_args >/dev/null || _run_rc=\$?; if [[ -s \"\$_cid_file\" ]]; then if ! printf 'CUTEAFD_CID=%s\\n' \"\$(tr -d '[:space:]' <\"\$_cid_file\")\"; then _rm_cid; exit 141; fi; fi; exit \"\$_run_rc\"" >"$generic_started_dir/rank-${rank}-${host}.cid" &
   generic_worker_start_pids+=("$!")
 done

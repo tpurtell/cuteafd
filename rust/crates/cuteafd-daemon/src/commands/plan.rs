@@ -1078,6 +1078,15 @@ fn resolve_config(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<String, 
     if !args.explicit_settings.contains("core_view") {
         if let Some(value) = get("CORE_VIEW") { args.attention.core_view = value.parse()?; }
     }
+    if !args.explicit_settings.contains("fitq2_native_non128") {
+        if let Some(value) = get("FITQ2_NATIVE_NON128") {
+            anyhow::ensure!(
+                matches!(value.as_str(), "on" | "off"),
+                "FITQ2_NATIVE_NON128 must be on or off"
+            );
+            args.attention.fitq2_native_non128 = value == "on";
+        }
+    }
     if !args.explicit_settings.contains("vision") { if let Some(value) = get("VISION") { args.vision = value.parse().map_err(anyhow::Error::msg)?; } }
     resolve_plan_audio_config(args, cfg)?;
     if !args.explicit_settings.contains("prefix_draft") {
@@ -11001,5 +11010,42 @@ mod tests {
             assert!(validate_plan_kv_tier(&arg, "deepseek_v4").is_err());
             assert!(validate_plan_kv_tier(&arg, "deepseek_v41").is_err());
         }
+    }
+
+    #[test]
+    fn resolve_config_honors_fitq2_native_non128_and_cli_precedence() {
+        use clap::CommandFactory;
+        use std::collections::BTreeMap;
+        let parse_with_explicit = |extra: &[&str]| {
+            let mut argv = vec!["cuteafd", "plan", "/tmp/snap"];
+            argv.extend_from_slice(extra);
+            let matches = crate::cli::Cli::command().try_get_matches_from(argv).unwrap();
+            let (_, sub) = matches.subcommand().unwrap();
+            let explicit = crate::cli::explicit_settings(sub);
+            let cli = <crate::cli::Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap();
+            let crate::cli::Commands::Plan(mut args) = cli.command else { unreachable!() };
+            args.explicit_settings = explicit;
+            args
+        };
+
+        let mut on = parse_with_explicit(&[]);
+        resolve_config(&mut on, &BTreeMap::from([("FITQ2_NATIVE_NON128".into(), "on".into())])).unwrap();
+        assert!(on.attention.fitq2_native_non128);
+
+        let mut off = parse_with_explicit(&[]);
+        resolve_config(&mut off, &BTreeMap::from([("FITQ2_NATIVE_NON128".into(), "off".into())])).unwrap();
+        assert!(!off.attention.fitq2_native_non128);
+
+        // Explicit CLI `--fitq2-native-non128` wins over `FITQ2_NATIVE_NON128=off` in config.
+        let mut cli_wins = parse_with_explicit(&["--fitq2-native-non128"]);
+        resolve_config(&mut cli_wins, &BTreeMap::from([("FITQ2_NATIVE_NON128".into(), "off".into())])).unwrap();
+        assert!(cli_wins.attention.fitq2_native_non128);
+
+        // Invalid value fails closed.
+        let mut bad = parse_with_explicit(&[]);
+        let err = resolve_config(&mut bad, &BTreeMap::from([("FITQ2_NATIVE_NON128".into(), "maybe".into())]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FITQ2_NATIVE_NON128 must be on or off"), "{err}");
     }
 }

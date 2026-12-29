@@ -131,12 +131,16 @@ fn select_command_attention(command: &mut Commands,
         let view = match selected {
             Some(view) => {
                 anyhow::ensure!(
-                    view.snapshot() == snapshot && view.mode() == attention.mode(),
-                    "pre-selected checkpoint view ({}, {}) disagrees with parsed CLI arguments ({}, {})",
+                    view.snapshot() == snapshot
+                        && view.mode() == attention.mode()
+                        && view.native_non128() == attention.fitq2_native_non128,
+                    "pre-selected checkpoint view ({}, {}, native_non128={}) disagrees with parsed CLI arguments ({}, {}, native_non128={})",
                     view.snapshot().display(),
                     view.mode(),
+                    view.native_non128(),
                     snapshot.display(),
-                    attention.mode()
+                    attention.mode(),
+                    attention.fitq2_native_non128
                 );
                 view
             }

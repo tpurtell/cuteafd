@@ -164,6 +164,10 @@ fn is_detection_long(name: &str) -> bool {
     matches!(name, "snapshot" | "core-view")
 }
 
+fn is_detection_flag(name: &str) -> bool {
+    name == "fitq2-native-non128"
+}
+
 /// Clap treats bare `"-"` as a value, whereas tokens starting with `'-'` of
 /// length >= 2 (`"--"`, `"-h"`, `"--snapshot"`, ...) are option-like unless
 /// consumed as a value of a value-taking option.
@@ -212,9 +216,14 @@ fn extract_detection_argv_with_schema<'a>(
         if let Some(rest) = arg.strip_prefix("--") {
             if let Some((name, _value)) = rest.split_once('=') {
                 // Attached `=` values always finish the option in clap (`ParseResult::ValuesDone`).
-                if is_detection_long(name) {
+                if is_detection_long(name) || is_detection_flag(name) {
                     out.push(arg);
                 }
+                i += 1;
+                continue;
+            }
+            if is_detection_flag(rest) {
+                out.push(arg);
                 i += 1;
                 continue;
             }
@@ -802,8 +811,54 @@ mod tests {
                         "{sub_name} --{opt} must not add an alias without updating detection"
                     );
                 }
+                if let Some(arg) = sub.get_arguments().find(|a| a.get_long() == Some("fitq2-native-non128")) {
+                    let spec = OptionValueSpec::from_arg(arg);
+                    assert_eq!(
+                        spec,
+                        OptionValueSpec {
+                            min_separate_values: 0,
+                            max_separate_values: 0,
+                            allow_hyphen_values: false,
+                        },
+                        "{sub_name} --fitq2-native-non128 must keep boolean flag detection contract"
+                    );
+                    assert!(arg.get_short().is_none(), "{sub_name} --fitq2-native-non128 must not add a short flag without updating detection");
+                }
             }
         }
+    }
+
+    #[test]
+    fn fitq2_native_non128_detection_flag_propagates_without_consuming_following_tokens() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("config.json"),
+            serde_json::to_vec(&cuteafd_loader_placement::plan::testing::kimi_k3_config())?,
+        )?;
+        std::fs::write(dir.path().join("model.safetensors.index.json"), br#"{"weight_map":{}}"#)?;
+        let snap = dir.path().to_str().unwrap();
+
+        for (kind, expected_cmd) in [(Kind::Serve, "serve-kimi"), (Kind::Golden, "kimi-golden")] {
+            let resolved = resolve_with_env(
+                kind,
+                args(None, &["--fitq2-native-non128", "--snapshot", snap]),
+                None,
+            )?
+            .expect("resolved command");
+            assert_eq!(resolved.argv[1], expected_cmd);
+            let view = resolved.view.as_ref().expect("pre-selected view");
+            assert!(view.native_non128(), "{kind:?} must preserve fitq2_native_non128 on pre-selected view");
+
+            // Value-taking option whose value is literally `--fitq2-native-non128` must not enable the flag.
+            let literal_value_args: &[&str] = match kind {
+                Kind::Serve => &["--model-id", "--fitq2-native-non128", "--snapshot", snap],
+                Kind::Golden => &["--golden", "--fitq2-native-non128", "--snapshot", snap],
+            };
+            let plain = resolve_with_env(kind, args(None, literal_value_args), None)?
+                .expect("resolved command");
+            assert!(!plain.view.as_ref().expect("pre-selected view").native_non128());
+        }
+        Ok(())
     }
 
     #[test]
