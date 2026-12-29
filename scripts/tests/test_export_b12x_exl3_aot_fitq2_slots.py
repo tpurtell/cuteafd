@@ -191,6 +191,7 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, compute=(12, 0), *, pin_has_
         cls = kwargs["slot_class"]
         tile = kwargs["tile_order"]
         a8, prefill = kwargs["activations"] == "a8", kwargs.get("warp_specialized", False)
+        ragged = bool(kwargs.get("ragged", False))
         menu, mask = (_EXL3[cls], 0) if cls in _EXL3 else (_MENUS[cls], _MASKS[cls])
         if kwargs.get("slot_kernel") == "c6":
             menu, mask = menu[:7], mask & 0x7F
@@ -198,9 +199,13 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, compute=(12, 0), *, pin_has_
         contract = SimpleNamespace(
             abi_version=315, schedule="fused", accum_bits=32, workspace_words=4096, tok_exp_off=64,
             activated_stride_bytes=1024, zero_initialized=True, exclusive_owner=True) if reduce else None
+        core_ptrs = (
+            pointers
+            + (("down_svh_ptr", "output_ptr") if reduce else ())
+            + (("ragged_map_ptr",) if ragged else ())
+        )
         return SimpleNamespace(
-            compiled=_SlotCompiled(pointers + (("down_svh_ptr", "output_ptr") if reduce else ()),
-                                   _SLOT_SCALARS + (("accum_shift",) if reduce else ())),
+            compiled=_SlotCompiled(core_ptrs, _SLOT_SCALARS + (("accum_shift",) if reduce else ())),
             topk_sum=SimpleNamespace(compiled=_SlotCompiled(
                 ("fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"),
                 ("weight_num_experts", "route_num_experts", "active_m") + (("accum_shift",) if reduce else ()))),
@@ -209,7 +214,7 @@ def _slot_exporter(monkeypatch: pytest.MonkeyPatch, compute=(12, 0), *, pin_has_
             path=("a8_" if a8 else "a16_") + ("prefill" if prefill else "decode"),
             slot_kernel=kwargs.get("slot_kernel", "a8"),
             total_experts=kwargs["route_num_experts"], route_num_experts=kwargs["route_num_experts"],
-            tile_order=tile, code_menu=menu, fitq_code_menu=mask, ragged=False,
+            tile_order=tile, code_menu=menu, fitq_code_menu=mask, ragged=ragged,
             trellis_codebook=kwargs["trellis_codebook"],
             fitq2_routed_layout=None if cls in _EXL3 else (
                 "option_c_input_major" if tile == "input_major" else "option_c_n64_major"),
@@ -458,3 +463,147 @@ def test_native_slots_reject_partial_compiler_menu(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="full native mul1 menu"):
         exporter.export_slots(out, 512, 256, 16, "mul1", "a16_decode", slot_kernel="generic")
     assert not out.exists()
+
+
+@pytest.mark.parametrize("compute,cls,path,tile_order,capacity,extra", [
+    ((12, 0), "M", "a8_decode", "input_major", 16, dict(output_dtype="fp32")),
+    ((12, 0), "X", "a8_decode", "n64_major", 64, dict(output_dtype="fp32")),
+    ((12, 1), "M", "a8_decode", "input_major", 1, dict(output_dtype="bf16")),
+    ((12, 1), "X", "a8_decode", "n64_major", 64, dict(output_dtype="bf16")),
+    ((12, 0), "M", "a8_prefill", "input_major", 1024, dict(output_dtype="fp32", ws_dynamic_tiles=True)),
+    ((12, 0), "X", "a8_prefill", "n64_major", 256, dict(output_dtype="fp32", ws_dynamic_tiles=True)),
+    ((12, 1), "M", "a8_prefill", "input_major", 1024, dict(output_dtype="bf16", shared_fc1_rotation=True)),
+    ((12, 0), "M", "a16_prefill", "input_major", 1024, dict(output_dtype="fp32", ws_dynamic_tiles=True)),
+    ((12, 1), "X", "a16_prefill", "n64_major", 256, dict(output_dtype="bf16")),
+    ((12, 0), "M", "a16_decode", "input_major", 16, dict(output_dtype="fp32", slot_kernel="generic")),
+    ((12, 1), "X", "a16_decode", "input_major", 80, dict(output_dtype="bf16", slot_kernel="generic")),
+])
+def test_ragged_slot_export_records_flag_and_extra_pointer(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch, compute, cls, path, tile_order, capacity, extra) -> None:
+    exporter, calls = _slot_exporter(monkeypatch, compute)
+    # Exercise a wide-tile default policy (e.g. NemoChonk hidden=1536, intermediate=3584):
+    # ragged A16 decode must coerce the default FC1 N tile back to 128.
+    sys.modules["b12x.moe.fused_moe._impl"]._projection_mixed_tile_config = (
+        lambda tile, **k: (64, 256, 64, 256) if tile is None else tuple(int(x) for x in tile)
+    )
+    out_uniform = tmp_path / "uniform"
+    out_ragged = tmp_path / "ragged"
+    base = dict(topk=10, hidden=1536, activation="clamped_relu2", swiglu_limit=16.0)
+    if path == "a8_prefill" and extra.get("shared_fc1_rotation"):
+        base = dict(topk=8, hidden=2048)
+
+    uniform = exporter.export_slots(out_uniform, 3584, 512, capacity, cls, path, tile_order=tile_order, **base, **extra)
+    ragged = exporter.export_slots(
+        out_ragged, 3584, 512, capacity, cls, path, tile_order=tile_order, ragged=True, **base, **extra
+    )
+    uniform_call, ragged_call = calls
+    assert "ragged" not in uniform_call
+    assert ragged_call["ragged"] is True
+    assert "ragged" not in uniform
+    assert ragged["ragged"] is True
+
+    is_a8_prefill = path == "a8_prefill"
+    base_ptrs = 46 if is_a8_prefill else 44
+    base_scalars = 21 if is_a8_prefill else 20
+    sum_scalars = 4 if is_a8_prefill else 3
+    assert len(uniform["objects"][0]["pointer_slots"]) == base_ptrs
+    assert "ragged_map_ptr" not in uniform["objects"][0]["pointer_slots"]
+    assert len(ragged["objects"][0]["pointer_slots"]) == base_ptrs + 1
+    assert ragged["objects"][0]["pointer_slots"][-1] == "ragged_map_ptr"
+    assert ragged["objects"][0]["pointer_slots"][:-1] == uniform["objects"][0]["pointer_slots"]
+    assert ragged["objects"][0]["scalar_slots"] == uniform["objects"][0]["scalar_slots"]
+    assert ragged["objects"][1]["pointer_slots"] == uniform["objects"][1]["pointer_slots"]
+    assert ragged["objects"][1]["scalar_slots"] == uniform["objects"][1]["scalar_slots"]
+    assert _info_words(out_uniform)[7:11] == [base_ptrs, base_scalars, 6, sum_scalars]
+    assert _info_words(out_ragged)[7:11] == [base_ptrs + 1, base_scalars, 6, sum_scalars]
+    if path == "a16_decode":
+        assert ragged["tile"] == [64, 128, 64, 128]
+        assert ragged_call["force_tile_config"] == (64, 128, 64, 128)
+
+
+def test_ragged_slot_export_refuses_unsupported_modes_and_mismatches(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    exporter, calls = _slot_exporter(monkeypatch)
+    base = dict(topk=8, hidden=2048)
+    for args, kwargs, message in [
+        ((512, 256, 16, "M", "a16_decode"), dict(slot_kernel="c6", ragged=True), "generic kernel, not C6"),
+        ((512, 256, 16, "X", "a16_decode"), dict(slot_kernel="generic", tile_order="n64_major", ragged=True),
+         "requires input_major"),
+        ((512, 256, 16, "X", "a16_decode"), dict(slot_kernel="generic", tile=(64, 256, 64, 256), ragged=True),
+         "128-neuron FC1 N tiles"),
+        ((512, 256, 16, "mul1", "a8_decode"), dict(ragged=True), "FITQ 2.0 slot classes only"),
+        ((512, 256, 16, "mul1", "a16_decode"), dict(slot_kernel="generic", ragged=True), "FITQ 2.0 slot classes only"),
+        ((512, 256, 256, "mcg", "a16_prefill"), dict(ragged=True), "FITQ 2.0 slot classes only"),
+        ((4096 * 128, 256, 16, "M", "a8_decode"), dict(ragged=True), "4095 blocks"),
+        ((512, 256, 16, "M", "a8_decode"), dict(ragged="yes"), "must be a boolean"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            exporter.export_slots(tmp_path / "bad", *args, **base, **kwargs)
+    assert not calls
+
+    # Compiler disagreeing on launch.ragged must fail closed before writing a manifest.
+    slots_mod = sys.modules["b12x.moe._shared.kernels.w4a16.fitq2_slots"]
+    orig_compile = slots_mod.compile_fitq2_slots
+    monkeypatch.setattr(
+        slots_mod, "compile_fitq2_slots",
+        lambda **kw: SimpleNamespace(**{**orig_compile(**kw).__dict__, "ragged": False}),
+    )
+    with pytest.raises(ValueError, match="bound ragged=False, expected True"):
+        exporter.export_slots(tmp_path / "mismatch", 512, 256, 16, "M", "a8_decode", ragged=True, **base)
+    monkeypatch.setattr(slots_mod, "compile_fitq2_slots", orig_compile)
+
+    # write_bridge fail-closed checks on ragged manifest/object mismatches.
+    out_ragged = tmp_path / "good_ragged"
+    manifest_ragged = exporter.export_slots(out_ragged, 512, 256, 16, "M", "a8_decode", ragged=True, **base)
+    with pytest.raises(ValueError, match="unexpectedly takes ragged_map_ptr"):
+        exporter.write_bridge(out_ragged, {k: v for k, v in manifest_ragged.items() if k != "ragged"})
+    with pytest.raises(ValueError, match="must be a boolean"):
+        exporter.write_bridge(out_ragged, {**manifest_ragged, "ragged": "true"})
+
+    out_uniform = tmp_path / "good_uniform"
+    manifest_uniform = exporter.export_slots(out_uniform, 512, 256, 16, "M", "a8_decode", **base)
+    with pytest.raises(ValueError, match="final pointer argument"):
+        exporter.write_bridge(out_uniform, {**manifest_uniform, "ragged": True})
+
+    out_c6 = tmp_path / "good_c6"
+    manifest_c6 = exporter.export_slots(out_c6, 512, 256, 16, "M", "a16_decode", slot_kernel="c6", **base)
+    with pytest.raises(ValueError, match="generic kernel with input_major"):
+        exporter.write_bridge(out_c6, {**manifest_c6, "ragged": True})
+
+
+def test_ragged_slot_arguments_match_pinned_sparkinfer_signatures(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lockstep check against pinned SparkInfer (d928a8ed / fe4ce5154) __call__ signatures."""
+    import ast
+    import os
+
+    source = Path(os.environ.get("CUTEAFD_SPARKINFER_SOURCE_DIR", ROOT / "third_party/sparkinfer")).expanduser()
+    w4a16 = source / "b12x/moe/_shared/kernels/w4a16"
+    if not (w4a16 / "fitq2_slots.py").is_file():
+        pytest.skip("pinned SparkInfer tree is absent")
+    monkeypatch.syspath_prepend(str(ROOT / "python/tools/lib"))
+    from _fitq_aot import fitq_slot_arguments
+
+    cases = (
+        ("fitq2_slots_a8_decode.py", "W4A16MixedTrellisFitqA8DecodeSlots", False),
+        ("fitq2_slots_ws_a8.py", "_WsA8SlotsMixin", True),
+        ("fitq2_slots_ws_a16.py", "_WsA16SlotsMixin", False),
+        ("fitq2_slots_a16_decode.py", "W4A16MixedTrellisSlotsKernel", False),
+    )
+    for filename, cls_name, int8_prefill in cases:
+        tree = ast.parse((w4a16 / filename).read_text(encoding="utf-8"))
+        cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == cls_name)
+        call_node = next(n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name == "__call__")
+        params = [arg.arg for arg in call_node.args.args[1:]]
+        assert params[-1] == "ragged_map_ptr", (filename, params[-3:])
+
+        (uniform_ptrs, uniform_scalars), _ = fitq_slot_arguments(int8_prefill, ragged=False)
+        (ragged_ptrs, ragged_scalars), _ = fitq_slot_arguments(int8_prefill, ragged=True)
+        assert ragged_ptrs == [*uniform_ptrs, "ragged_map_ptr"]
+        assert ragged_scalars == uniform_scalars
+        # Every expected pointer & scalar appears in exact __call__ parameter order.
+        expected_set = set(ragged_ptrs) | set(ragged_scalars)
+        filtered = [p for p in params if p in expected_set]
+        expected_ptrs_in_call = [p for p in filtered if p in set(ragged_ptrs)]
+        expected_scalars_in_call = [p for p in filtered if p in set(ragged_scalars)]
+        assert expected_ptrs_in_call == ragged_ptrs, filename
+        assert expected_scalars_in_call == ragged_scalars, filename

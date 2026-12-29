@@ -79,10 +79,11 @@ def fitq_slot_class(codebook, bits):
                  if codebook == "fitq" and tuple(bits) == menu), None)
 
 
-def fitq_slot_arguments(int8_prefill):
+def fitq_slot_arguments(int8_prefill, *, ragged: bool = False):
     """The runtime arguments of a slot program's core and of its top-k sum, (pointers, scalars) each, in call order.
-    All slot kernels share them; only the INT8 prefill also reduces inside the core. The engine passes values in the
-    order a manifest lists them, so the exporter and the packager both compare the whole lists with these."""
+    All slot kernels share them; only the INT8 prefill also reduces inside the core. Ragged programs (#1537) append
+    ``ragged_map_ptr`` as the core's final pointer argument. The engine passes values in the order a manifest lists
+    them, so the exporter and the packager both compare the whole lists with these."""
     slots = range(4)
     pointers = ["rotation_input_ptr", "rotation_gate", "rotation_up",
                 *(f"t{s}_{part}_ptr" for s in slots
@@ -99,6 +100,8 @@ def fitq_slot_arguments(int8_prefill):
         pointers += ["down_svh_ptr", "output_ptr"]
         scalars.append("accum_shift")
         total[1].append("accum_shift")
+    if ragged:
+        pointers.append("ragged_map_ptr")
     return [(pointers, scalars), total]
 
 
