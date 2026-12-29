@@ -463,3 +463,43 @@ async fn streaming_mp4_from_live_m2cp_companion_over_unix_socket() {
 
     srv_handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn production_cuda_backend_preflight_fails_closed_cleanly() {
+    let tmp = tempfile::tempdir().unwrap();
+    let topo = ClusterTopology::rtx2_spark6_4plus12(AttentionPrecision::Fp8E4m3, 0);
+    let backend = Arc::new(ProductionMagi2Backend::with_cuda_backend(
+        tmp.path().join("missing-checkpoint"),
+        tmp.path().join("missing-programs"),
+        None,
+        vec![0, 1],
+        (0..6).map(|s| format!("127.0.0.1:{}", 9100 + s)).collect(),
+        topo,
+        120,
+    ));
+    let state = AppState::new(
+        ServeConfig {
+            storage_dir: tmp.path().join("store"),
+            max_queued_jobs: 4,
+            default_attention_precision: AttentionPrecision::Fp8E4m3,
+        },
+        backend,
+    );
+    let router = build_router(state);
+
+    let (st, body, _) = send_json(&router, Method::GET, "/healthz", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let health: HealthResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health.backend, "production_magi2_cuda_afd");
+    assert!(!health.ready);
+    assert!(health.detail.unwrap().contains("CudaMagi2Backend preflight failed"));
+
+    let (st_post, _, _) = send_json(
+        &router,
+        Method::POST,
+        "/v1/videos",
+        Some(json!({ "prompt": "fail closed check" })),
+    )
+    .await;
+    assert_eq!(st_post, StatusCode::SERVICE_UNAVAILABLE);
+}

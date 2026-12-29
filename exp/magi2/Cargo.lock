@@ -1147,10 +1147,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "magi2-core",
  "magi2-dit",
  "magi2-fabric",
  "magi2-serve",
+ "magi2-transport",
  "serde",
  "serde_json",
  "tempfile",
@@ -1194,8 +1196,10 @@ name = "magi2-fabric"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "magi2-core",
  "magi2-dit",
+ "magi2-transport",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+cuda-ops = ["magi2-dit/cuda-ops", "magi2-fabric/cuda-ops"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

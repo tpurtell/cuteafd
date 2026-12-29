@@ -9,6 +9,7 @@
 pub mod attention;
 pub mod chunk_cache;
 pub mod cuda_ops;
+pub mod cuda_runtime;
 pub mod engine;
 pub mod grouped;
 pub mod mhc;
@@ -17,6 +18,9 @@ pub mod ode;
 pub mod sequence;
 pub mod shard1_arena;
 pub mod transport_moe;
+pub mod weight_arena;
+
+pub use weight_arena as loader;
 
 use magi2_core::config::{
     AUDIO_IN_CHANNELS, EXPERTS_PER_HEAD, EXPERT_INTERMEDIATE_SIZE, HEAD_DIM, HIDDEN_SIZE,

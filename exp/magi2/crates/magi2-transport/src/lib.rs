@@ -1,12 +1,17 @@
 //! Experimental one-request M2AF transport. There is no LLM protocol fallback.
 mod driver;
 mod loader;
+pub mod tcp_m2af;
 mod wire;
 
 use anyhow::{ensure, Result};
 use cuteafd_core::unqualified_work::warn_unqualified_work;
 pub use driver::Driver;
 pub use loader::{Load, Weights};
+pub use tcp_m2af::{
+    M2afSparkHandler, M2afTransportMode, MoeWaveReply, MoeWaveRequest, SparkAttentionRequest,
+    SparkWorkerInfo, TcpM2afClient, TcpM2afWorkerServer, WorkerServerStats,
+};
 use magi2_core::{
     memory_ledger::plan_waves, DeviceRank, HeadAssignment, M2afFrameKind as Kind,
     M2afHeader as Header, WaveSchedule,

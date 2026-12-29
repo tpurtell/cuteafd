@@ -9,9 +9,11 @@ use crate::protocol::{
     parse_audio_noise_mask, parse_video_noise_mask, validate_common_video_params,
     CreateVideoEditRequest, CreateVideoRequest, StreamEditResultSummary,
 };
+use magi2_core::memory_ledger::{AspectRatio, ResolutionPreset, WorkloadSpec};
 use magi2_core::quant_attn::AttentionPrecision;
 use magi2_core::safetensors_meta::validate_checkpoint_dir;
 use magi2_dit::attention::SinkMode;
+use magi2_dit::cuda_runtime::{CudaMagi2Backend, CudaMagi2BackendConfig};
 use magi2_dit::engine::{DenoiseRequest, Magi2DitEngine, MultiChunkDenoiseRequest};
 use magi2_dit::moe::ReferenceCpuMoEExecutor;
 use magi2_dit::ode::StreamEditState;
@@ -97,14 +99,16 @@ pub trait ServeBackend: Send + Sync {
 }
 
 /// Strictly fail-closed production backend: verifies all 37 `RBA-MAGI-2-NVFP4` shards,
-/// live `M2CP` companion reachability, and GPU/RDMA executor readiness before accepting work.
-/// NEVER silently falls back to CPU mock weights!
+/// single-arena `other_bytes == 0` memory ledger fit, `MAGI2_PROGRAMS.json` SM120/SM121 cubins,
+/// live `M2CP` companion reachability, and attached `CudaMagi2Backend` (`--features cuda-ops`)
+/// before accepting work. NEVER silently falls back to CPU mock weights!
 #[derive(Debug, Clone)]
 pub struct ProductionMagi2Backend {
     pub model_dir: Option<PathBuf>,
     pub companion_endpoint: Option<String>,
     pub gpu_executor_ready: bool,
     pub topology: ClusterTopology,
+    pub cuda_backend: Option<Arc<CudaMagi2Backend>>,
 }
 
 impl ProductionMagi2Backend {
@@ -119,10 +123,66 @@ impl ProductionMagi2Backend {
             companion_endpoint,
             gpu_executor_ready,
             topology,
+            cuda_backend: None,
         }
     }
 
-    fn verify_all_prerequisites(&self) -> Result<(), ServeError> {
+    /// Attaches a real `CudaMagi2Backend` (`--features cuda-ops`) configured with `programs_dir`,
+    /// RTX device ordinals, and 6× `magi2-sparkd` endpoints.
+    pub fn with_cuda_backend(
+        model_dir: PathBuf,
+        programs_dir: PathBuf,
+        companion_endpoint: Option<String>,
+        rtx_devices: Vec<i32>,
+        spark_endpoints: Vec<String>,
+        topology: ClusterTopology,
+        target_sm: i32,
+    ) -> Self {
+        let cfg = CudaMagi2BackendConfig {
+            model_dir: model_dir.clone(),
+            programs_dir,
+            rtx_devices,
+            spark_endpoints,
+            rtx_count: topology.rtx_count,
+            spark_count: topology.spark_count,
+            heads_rtx: topology.heads_rtx,
+            spark_attn_heads: topology.spark_attn_heads,
+            attention_precision: topology.attention_precision,
+            wave_cap: topology.wave_cap,
+            target_sm,
+        };
+        let cuda_backend = Arc::new(CudaMagi2Backend::new(cfg));
+        let gpu_ready = cuda_backend.is_cuda_ops_linked();
+        Self {
+            model_dir: Some(model_dir),
+            companion_endpoint,
+            gpu_executor_ready: gpu_ready,
+            topology,
+            cuda_backend: Some(cuda_backend),
+        }
+    }
+
+    fn verify_all_prerequisites(&self, workload: WorkloadSpec) -> Result<(), ServeError> {
+        if let Some(cuda) = &self.cuda_backend {
+            let _report = cuda.preflight_check(workload).map_err(|e| {
+                ServeError::BackendUnavailable(format!("CudaMagi2Backend preflight failed: {e}"))
+            })?;
+            let endpoint = self.companion_endpoint.as_deref().ok_or_else(|| {
+                ServeError::BackendUnavailable(
+                    "M2CP companion_endpoint is not configured; refusing silent fallback".into(),
+                )
+            })?;
+            let mut client = M2cpClient::connect(endpoint).map_err(|e| {
+                ServeError::BackendUnavailable(format!(
+                    "M2CP companion unreachable at {endpoint}: {e}"
+                ))
+            })?;
+            client.ping().map_err(|e| {
+                ServeError::BackendUnavailable(format!("M2CP companion ping failed: {e}"))
+            })?;
+            return Ok(());
+        }
+
         let model_dir = self.model_dir.as_ref().ok_or_else(|| {
             ServeError::BackendUnavailable(
                 "checkpoint model_dir is not configured; refusing silent fallback".into(),
@@ -160,11 +220,27 @@ impl ProductionMagi2Backend {
         }
         Ok(())
     }
+
+    fn default_workload() -> WorkloadSpec {
+        WorkloadSpec {
+            resolution: ResolutionPreset::P720,
+            aspect_ratio: AspectRatio::R16x9,
+            fps: 25.0,
+            seconds: 10.0,
+            text_tokens: 512,
+            ref_tokens: 0,
+            steps: 16,
+        }
+    }
 }
 
 impl ServeBackend for ProductionMagi2Backend {
     fn backend_name(&self) -> &'static str {
-        "production_magi2_afd"
+        if self.cuda_backend.is_some() {
+            "production_magi2_cuda_afd"
+        } else {
+            "production_magi2_afd"
+        }
     }
 
     fn topology_label(&self) -> String {
@@ -179,32 +255,82 @@ impl ServeBackend for ProductionMagi2Backend {
     }
 
     fn check_ready(&self) -> Result<(), ServeError> {
-        self.verify_all_prerequisites()
+        self.verify_all_prerequisites(Self::default_workload())
     }
 
     fn execute_generate(
         &self,
         _job_id: &str,
-        _req: &CreateVideoRequest,
+        req: &CreateVideoRequest,
         _output_mp4_path: &Path,
         _ctx: &JobProgressContext,
     ) -> Result<JobExecutionOutput, ServeError> {
-        self.verify_all_prerequisites()?;
+        let (res_preset, aspect, _, _) = validate_common_video_params(
+            &req.prompt,
+            &req.resolution,
+            &req.aspect_ratio,
+            req.fps,
+            req.seconds,
+            req.steps,
+            req.guidance_scale,
+        )
+        .map_err(ServeError::BadRequest)?;
+        let workload = WorkloadSpec {
+            resolution: res_preset,
+            aspect_ratio: aspect,
+            fps: req.fps,
+            seconds: req.seconds,
+            text_tokens: 512,
+            ref_tokens: 0,
+            steps: req.steps as u32,
+        };
+        self.verify_all_prerequisites(workload)?;
+        #[cfg(feature = "cuda-ops")]
+        if let Some(cuda) = &self.cuda_backend {
+            let (_rt, _arena, _cubin) = cuda
+                .initialize_rank_runtime(0, workload)
+                .map_err(|e| ServeError::BackendUnavailable(format!("CUDA runtime init: {e}")))?;
+        }
         Err(ServeError::BackendUnavailable(
-            "live 482B GPU denoising runner requires attached CUDA/RDMA runtime handle".into(),
+            "live 482B GPU denoising requires active RTX + 6x magi2-sparkd cluster session".into(),
         ))
     }
 
     fn execute_edit(
         &self,
         _job_id: &str,
-        _req: &CreateVideoEditRequest,
+        req: &CreateVideoEditRequest,
         _output_mp4_path: &Path,
         _ctx: &JobProgressContext,
     ) -> Result<JobExecutionOutput, ServeError> {
-        self.verify_all_prerequisites()?;
+        let (res_preset, aspect, _, _) = validate_common_video_params(
+            &req.prompt,
+            &req.resolution,
+            &req.aspect_ratio,
+            req.fps,
+            req.seconds,
+            req.steps,
+            req.guidance_scale,
+        )
+        .map_err(ServeError::BadRequest)?;
+        let workload = WorkloadSpec {
+            resolution: res_preset,
+            aspect_ratio: aspect,
+            fps: req.fps,
+            seconds: req.seconds,
+            text_tokens: 512,
+            ref_tokens: 0,
+            steps: req.steps as u32,
+        };
+        self.verify_all_prerequisites(workload)?;
+        #[cfg(feature = "cuda-ops")]
+        if let Some(cuda) = &self.cuda_backend {
+            let (_rt, _arena, _cubin) = cuda
+                .initialize_rank_runtime(0, workload)
+                .map_err(|e| ServeError::BackendUnavailable(format!("CUDA runtime init: {e}")))?;
+        }
         Err(ServeError::BackendUnavailable(
-            "live 482B GPU StreamEdit runner requires attached CUDA/RDMA runtime handle".into(),
+            "live 482B GPU StreamEdit requires active RTX + 6x magi2-sparkd cluster session".into(),
         ))
     }
 }

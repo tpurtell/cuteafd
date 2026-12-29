@@ -1,11 +1,13 @@
 mod commands;
 mod companion_client;
+mod spark_worker;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use commands::{
     run_generate, run_plan, run_verify_checkpoint, GenerateCliArgs, PlanCliArgs,
 };
+use spark_worker::{run_spark_worker, SparkWorkerArgs};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -153,10 +155,18 @@ enum Commands {
         /// Default attention transport/compute precision (`bf16`, `fp8_e4m3`, `nvfp4`).
         #[arg(long, default_value = "fp8_e4m3")]
         attention_precision: String,
+        /// Optional path to `MAGI2_PROGRAMS.json` SM120a/SM121a NVFP4 MoE cubin directory.
+        #[arg(long)]
+        programs: Option<String>,
+        /// Comma-separated `magi2-sparkd` worker addresses (e.g. `spark0:9100,...,spark5:9105`).
+        #[arg(long)]
+        spark_endpoints: Option<String>,
         /// Explicit opt-in mock CPU/fabric backend for dev/smoke testing (NEVER enabled silently!).
         #[arg(long, default_value_t = false)]
         mock_fabric_backend: bool,
     },
+    /// Run a resident GB10 Spark worker (`magi2-sparkd`) serving `M2AF` MoE & `M2AT` attention requests.
+    SparkWorker(SparkWorkerArgs),
 }
 
 fn main() -> Result<()> {
@@ -258,6 +268,8 @@ fn main() -> Result<()> {
             heads_rtx,
             spark_attn_heads,
             attention_precision,
+            programs,
+            spark_endpoints,
             mock_fabric_backend,
         } => {
             let addr: std::net::SocketAddr = bind.parse()?;
@@ -275,6 +287,25 @@ fn main() -> Result<()> {
                     topo,
                     companion_endpoint,
                 ))
+            } else if let (Some(model_dir), Some(programs_dir)) = (&model, &programs) {
+                let eps: Vec<String> = spark_endpoints
+                    .as_deref()
+                    .unwrap_or("")
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                let rtx_devices: Vec<i32> = (0..i32::from(rtx)).collect();
+                std::sync::Arc::new(magi2_serve::ProductionMagi2Backend::with_cuda_backend(
+                    std::path::PathBuf::from(model_dir),
+                    std::path::PathBuf::from(programs_dir),
+                    companion_endpoint,
+                    rtx_devices,
+                    eps,
+                    topo,
+                    120,
+                ))
             } else {
                 std::sync::Arc::new(magi2_serve::ProductionMagi2Backend::new(
                     model.map(std::path::PathBuf::from),
@@ -290,6 +321,10 @@ fn main() -> Result<()> {
             };
             let rt = tokio::runtime::Runtime::new()?;
             rt.block_on(magi2_serve::serve_tcp(addr, cfg, backend))?;
+            return Ok(());
+        }
+        Commands::SparkWorker(args) => {
+            run_spark_worker(&args)?;
             return Ok(());
         }
     };

@@ -5,10 +5,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+cuda-ops = ["magi2-dit/cuda-ops"]
+
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 magi2-core = { path = "../magi2-core" }
 magi2-dit = { path = "../magi2-dit" }
+magi2-transport = { path = "../magi2-transport" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
