@@ -3,6 +3,7 @@
 use super::*;
 use crate::shared::placement::preweight::PreweightRankWitness;
 use anyhow::{ensure, Result};
+use cuteafd_loader_placement::placement::sampled_baseline::{self, SIDECAR_GRAPH_GROWTH};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -69,6 +70,20 @@ pub struct SidecarOwnerAccounting {
 }
 
 impl SidecarOwnerAccounting {
+    /// Freeze the credit at the same prewarm level transferred out of the
+    /// primary sample. Later captures and transient high-water marks cannot
+    /// change the amount that admission had to keep free.
+    fn static_graph_growth(&self) -> u64 {
+        if self.elastic_vmm || self.pre_primary_baseline_bytes == 0 {
+            return 0;
+        }
+        let resident = self.pre_primary_baseline_bytes
+            .saturating_sub(self.weights_bytes)
+            .saturating_sub(self.kv_bytes)
+            .saturating_sub(self.workspace_bytes);
+        self.graphs_bytes.saturating_sub(resident)
+    }
+
     /// Checked sum of active borrowed slab bytes (excluding permanently quarantined slabs).
     pub fn borrowed_active_bytes(&self) -> Option<u64> {
         self.borrowed_weights_bytes
@@ -150,6 +165,16 @@ struct RegisteredSidecarOwners {
 fn sidecar_owners() -> &'static Mutex<BTreeMap<(i32, String), RegisteredSidecarOwners>> {
     static SIDECARS: OnceLock<Mutex<BTreeMap<(i32, String), RegisteredSidecarOwners>>> = OnceLock::new();
     SIDECARS.get_or_init(Default::default)
+}
+
+/// Snapshot after static sidecar warmup, before the primary sizes its KV pool.
+pub fn install_static_sidecar_graph_growth(devices: &[i32]) -> Result<()> {
+    let map = sidecar_owners().lock().unwrap_or_else(|e| e.into_inner());
+    sampled_baseline::install_sidecar_graph_growth(devices, map.values().map(|entry| {
+        let owner = &entry.accounting;
+        (owner.device, owner.static_graph_growth())
+    }))?;
+    Ok(())
 }
 
 /// RAII handle keeping an in-process sidecar's admitted owners visible in
@@ -594,14 +619,19 @@ fn fold_sidecar_owners_for_balance(
             effective.workspace_bytes = effective.workspace_bytes.saturating_add(a.workspace_bytes);
             effective.other_bytes = effective.other_bytes.saturating_add(a.other_bytes);
             if a.pre_primary_baseline_bytes > 0 {
-                let mut remaining = a.pre_primary_baseline_bytes;
-                for owner in effective.reserve.iter_mut() {
-                    if owner.name == "sampled baseline" && remaining > 0 {
-                        let take = owner.bytes.min(remaining);
-                        owner.bytes -= take;
-                        remaining -= take;
+                // The full graph reserve below replaces both the prewarmed
+                // part of the sample and the separately admitted remainder.
+                for (name, mut remaining) in [
+                    ("sampled baseline", a.pre_primary_baseline_bytes),
+                    (SIDECAR_GRAPH_GROWTH, a.static_graph_growth()),
+                ] {
+                    for owner in effective.reserve.iter_mut().filter(|owner| owner.name == name) {
+                        let taken = owner.bytes.min(remaining);
+                        owner.bytes -= taken;
+                        remaining -= taken;
                     }
                 }
+                effective.reserve.retain(|owner| owner.name != SIDECAR_GRAPH_GROWTH || owner.bytes > 0);
             }
             if a.graphs_bytes > 0 {
                 effective.reserve.push(cuteafd_core::memory_policy::ReserveComponent {
@@ -4650,6 +4680,7 @@ mod tests {
     #[test]
     fn static_pre_primary_sidecar_deducts_already_sampled_bytes_from_sampled_baseline() {
         let mib = 1u64 << 20;
+        let device = 1643;
         let total = 96_000 * mib;
         let cuda_ctx = 680 * mib;
         let primary_weights = 40_000 * mib;
@@ -4663,18 +4694,25 @@ mod tests {
         let sidecar_graph_reserve = 122 * mib;
         let sidecar_graph_resident = 20 * mib;
         let pre_primary_sidecar = sidecar_weights + sidecar_kv + sidecar_ws + sidecar_graph_resident;
+        let growth = sidecar_graph_reserve - sidecar_graph_resident;
+        let cap = cuda_ctx + pre_primary_sidecar + growth + primary_weights + primary_kv
+            + primary_ws + primary_graph_reserve + 100 * mib;
 
         // Static sidecar spawned BEFORE primary sampled `cuda_allocatable_memory_info`, so
         // primary's `"sampled baseline"` contains both CUDA context and the static sidecar.
         let primary_breakdown = cuteafd_core::memory_policy::DeviceBreakdown {
             device: "rtx0".into(),
-            cap_bytes: total,
+            cap_bytes: cap,
             weights_bytes: primary_weights,
             workspace_bytes: primary_ws,
             reserve: vec![
                 cuteafd_core::memory_policy::ReserveComponent {
                     name: "sampled baseline".into(),
                     bytes: cuda_ctx + pre_primary_sidecar,
+                },
+                cuteafd_core::memory_policy::ReserveComponent {
+                    name: SIDECAR_GRAPH_GROWTH.into(),
+                    bytes: growth,
                 },
                 cuteafd_core::memory_policy::ReserveComponent {
                     name: "graph reserve".into(),
@@ -4691,7 +4729,7 @@ mod tests {
         };
         let inputs = json!({
             "device.rtx0": primary_breakdown,
-            "memory_reconciliation_provenance": { "devices": [{"device": 43}] }
+            "memory_reconciliation_provenance": { "devices": [{"device": device}] }
         });
         let used = cuda_ctx
             + primary_weights
@@ -4701,9 +4739,9 @@ mod tests {
             + pre_primary_sidecar;
         let free = total - used;
 
-        let guard = record_sidecar_owners(SidecarOwnerAccounting {
+        let mut sidecar = SidecarOwnerAccounting {
             sidecar: "lfm3".into(),
-            device: 43,
+            device,
             weights_bytes: sidecar_weights,
             kv_bytes: sidecar_kv,
             workspace_bytes: sidecar_ws,
@@ -4715,22 +4753,29 @@ mod tests {
             served_context: 131_072,
             pre_primary_baseline_bytes: pre_primary_sidecar,
             ..Default::default()
-        })
-        .unwrap();
-
-        let snap = capture_with(
-            "ready",
-            &inputs,
-            &BTreeMap::new(),
-            &|dev| Ok((dev == 43).then_some((free as usize, total as usize, 0))),
-            &|dev, _| (dev == 43).then_some((primary_graph_resident, primary_graph_resident)),
-        )
-        .unwrap();
-        let row = &snap["devices"][0];
-        assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
-        assert_eq!(row["beyond_half_padding"], json!(false));
-        assert_eq!(row["owners"]["other_bytes"], json!(0));
-        drop(guard);
+        };
+        let guard = record_sidecar_owners(sidecar.clone()).unwrap();
+        for (stage, captured) in [("ready", 0), ("first_request", growth)] {
+            let live = sidecar_graph_resident + captured;
+            sidecar.graphs_resident_bytes = Some((live, live));
+            update_sidecar_owners(&guard, sidecar.clone()).unwrap();
+            let snap = capture_with(
+                stage,
+                &inputs,
+                &BTreeMap::new(),
+                &|dev| Ok((dev == device).then_some(((free - captured) as usize, total as usize, 0))),
+                &|dev, _| (dev == device).then_some((primary_graph_resident, primary_graph_resident)),
+            )
+            .unwrap();
+            let row = &snap["devices"][0];
+            let slack = primary_graph_reserve - primary_graph_resident + growth - captured;
+            assert_eq!(row["delta_vs_admitted"].as_i64(), Some(-(slack as i64)));
+            assert_eq!(row["delta_vs_measured"].as_i64(), Some(0));
+            assert_eq!(row["graph_reserve_bytes"], primary_graph_reserve + sidecar_graph_reserve);
+            assert_eq!(row["charged_bytes"].as_u64().unwrap() + row["padding_bytes"].as_u64().unwrap(), cap);
+            assert_eq!(row["beyond_half_padding"], json!(false));
+            assert_eq!(row["owners"]["other_bytes"], json!(0));
+        }
     }
 
     #[test]

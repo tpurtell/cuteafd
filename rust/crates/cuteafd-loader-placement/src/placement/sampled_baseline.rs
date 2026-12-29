@@ -1,12 +1,75 @@
 //! Already-held physical occupancy moved from a sampled budget into a named owner.
 //! Reserve overrides must preserve these bytes rather than treating them as headroom.
 use super::planner::{Activation, Allowance, Baseline, Budget, ByteCurve, Component, ComponentKind,
-    Contract, Device, Domain, Lifetime, Pin, Recipe, Refusal, Request, ResolvedPlan};
+    Contract, CoordinatorDevices, Device, Domain, Lifetime, Pin, Recipe, Refusal, Request, ResolvedPlan};
+use cuteafd_core::memory_layout::{Basis, Category, Item, ItemLifetime};
+use std::sync::OnceLock;
 
 const SOURCE: &str = "sampled baseline: ";
 
 pub fn source(family_detail: &str) -> String { format!("{SOURCE}{family_detail}") }
 pub fn is_source(source: &str) -> bool { source.starts_with(SOURCE) }
+
+/// A static sidecar can still grow its own graph arena after the primary samples
+/// CUDA. Keep this separate from both the sample and the primary graph controller.
+pub const SIDECAR_GRAPH_GROWTH: &str = "static sidecar graph growth";
+static SIDECAR_GROWTH_BY_RANK: OnceLock<Vec<u64>> = OnceLock::new();
+
+/// Translate physical sidecar ordinals once at coordinator startup. Sidecars
+/// on devices outside the primary ranks do not consume any primary budget.
+pub fn install_sidecar_graph_growth(devices: &[i32], owners: impl Iterator<Item = (i32, u64)>)
+    -> Result<(), Refusal> {
+    let ranks = CoordinatorDevices::new(devices)?;
+    let mut per_rank = vec![0u64; devices.len()];
+    for (device, bytes) in owners {
+        if let Ok(rank) = ranks.logical_rank(device) {
+            let total = &mut per_rank[usize::from(rank)];
+            *total = total.checked_add(bytes).ok_or(Refusal::Overflow(SIDECAR_GRAPH_GROWTH))?;
+        }
+    }
+    if let Err(requested) = SIDECAR_GROWTH_BY_RANK.set(per_rank) {
+        if SIDECAR_GROWTH_BY_RANK.get() != Some(&requested) {
+            return Err(Refusal::InvalidFact("conflicting static sidecar graph growth".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Named runtime items for an allocating layout with a live coordinator sample.
+pub fn items(rank: usize, occupied: u64, detail: &str) -> impl Iterator<Item> {
+    let sample = Item::new(Category::Runtime, "sampled baseline", detail, occupied, Basis::Exact);
+    let growth = SIDECAR_GROWTH_BY_RANK.get().and_then(|ranks| ranks.get(rank)).copied().unwrap_or(0);
+    std::iter::once(sample).chain((growth > 0).then(|| {
+        Item::new(Category::Runtime, SIDECAR_GRAPH_GROWTH, "", growth, Basis::Exact)
+            .with_lifetime(ItemLifetime::PostReadyReserve)
+    }))
+}
+
+/// Match named live samples, including recipes which convert their own sample.
+/// A replay of already solved facts can contain this allowance as well.
+pub(super) fn charge_sidecar_graph_growth(contract: &mut Contract) {
+    let Some(ranks) = SIDECAR_GROWTH_BY_RANK.get() else { return };
+    for (rank, &bytes) in ranks.iter().enumerate() {
+        if bytes == 0 { continue; }
+        let location = super::planner::Location::coordinator(rank as u8);
+        let mut sampled = false;
+        let mut charged = false;
+        for component in &contract.components {
+            if let ComponentKind::Allowance(owner) | ComponentKind::PhysicalAllowance(owner) = &component.kind {
+                if owner.location == location {
+                    sampled |= is_source(&owner.source);
+                    charged |= owner.source == SIDECAR_GRAPH_GROWTH;
+                }
+            }
+        }
+        if sampled && !charged {
+            contract.components.push(Component { activation: Activation::always(),
+                bytes: ByteCurve::fixed(bytes, contract.maximum_pages),
+                kind: ComponentKind::PhysicalAllowance(Allowance { location, bytes,
+                    lifetime: Lifetime::RESIDENT, assumed: false, source: SIDECAR_GRAPH_GROWTH.into() }) });
+        }
+    }
+}
 
 /// Charge each coordinator GPU's pre-weight sample exactly once. Every
 /// single-location coordinator device budget whose baseline is

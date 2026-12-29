@@ -3035,14 +3035,8 @@ pub(super) fn solve_fitq2_memory_layout_inner(
                 arch.context_bytes.saturating_add(module_only),
                 arch.context_bytes,
             );
-            items.push(MemoryItem::new(
-                Category::Runtime,
-                // Reconciliation moves pre-primary static sidecars out of this
-                // shared owner before charging their named weights, KV and workspace.
-                "sampled baseline",
-                "post-program-load sample",
-                occupied,
-                Basis::Exact,
+            items.extend(cuteafd_loader_placement::placement::sampled_baseline::items(
+                rank, occupied, "post-program-load sample",
             ));
             if pending_code > 0 {
                 items.push(MemoryItem::new(
