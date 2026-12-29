@@ -4670,9 +4670,35 @@ mod media_bypass_tests {
         (req, ev)
     }
 
-    fn drain_success(ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>) -> (bool, usize, bool) {
+    const TEST_EVENT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn recv_event_before(
+        ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>,
+        deadline: Instant,
+        label: &str,
+    ) -> Option<std::result::Result<InferenceChunk, NativeFailure>> {
+        loop {
+            match ev.try_recv() {
+                Ok(item) => return Some(item),
+                Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                Err(mpsc::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for event ({label})"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+
+    fn drain_success(
+        ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>,
+        label: &str,
+    ) -> (bool, usize, bool) {
+        let deadline = Instant::now() + TEST_EVENT_TIMEOUT;
         let (mut saw_ready, mut emitted, mut saw_finish) = (false, 0usize, false);
-        while let Some(item) = ev.blocking_recv() {
+        while let Some(item) = recv_event_before(ev, deadline, label) {
             match item.expect("expected request success, got failure") {
                 InferenceChunk::Ready { .. } => saw_ready = true,
                 InferenceChunk::Token { .. } => emitted += 1,
@@ -4752,7 +4778,7 @@ mod media_bypass_tests {
                 // 2. A 17th media request MUST still fail closed with 503 QueueFull.
                 let (req17, mut ev17) = make_media_request("m", 99, 1);
                 tx.blocking_send(req17)?;
-                match ev17.blocking_recv() {
+                match recv_event_before(&mut ev17, Instant::now() + TEST_EVENT_TIMEOUT, "media 17 QueueFull") {
                     Some(Err(NativeFailure::Unavailable(msg))) => {
                         assert!(
                             msg.contains("media pending queue is full"),
@@ -4770,10 +4796,11 @@ mod media_bypass_tests {
                         "media requests must still be queued waiting for encoder"
                     );
                 }
-                for _ in 0..4 {
+                for idx in 0..4 {
                     let (req, mut ev) = super::testing::native_request("hello", 2);
                     tx.blocking_send(req)?;
-                    let (saw_ready, emitted, saw_finish) = drain_success(&mut ev);
+                    let (saw_ready, emitted, saw_finish) =
+                        drain_success(&mut ev, &format!("plain-text #{idx} while media queue full"));
                     assert!(saw_ready && saw_finish, "plain-text request must finish cleanly");
                     assert_eq!(emitted, 2, "plain-text request must emit requested tokens");
                 }
@@ -4792,8 +4819,9 @@ mod media_bypass_tests {
 
                 // 4. Release the encoder: all 16 queued media requests now drain and finish cleanly.
                 release_d.store(true, Ordering::Release);
-                for mut ev in media_evs {
-                    let (saw_ready, emitted, saw_finish) = drain_success(&mut ev);
+                for (idx, mut ev) in media_evs.into_iter().enumerate() {
+                    let (saw_ready, emitted, saw_finish) =
+                        drain_success(&mut ev, &format!("queued media #{idx}"));
                     assert!(saw_ready && saw_finish && emitted == 1);
                 }
                 drop(tx);
@@ -4901,14 +4929,22 @@ mod media_bypass_tests {
                     // 2. Mid-decode cancelled plain-text request: drop receiver after Ready.
                     let (req_midcancel, mut ev_midcancel) = super::testing::native_request("Y", 32);
                     tx.blocking_send(req_midcancel)?;
-                    assert!(matches!(ev_midcancel.blocking_recv(), Some(Ok(InferenceChunk::Ready { .. }))));
+                    assert!(matches!(
+                        recv_event_before(
+                            &mut ev_midcancel,
+                            Instant::now() + TEST_EVENT_TIMEOUT,
+                            "mid-decode cancel Ready",
+                        ),
+                        Some(Ok(InferenceChunk::Ready { .. }))
+                    ));
                     drop(ev_midcancel);
 
                     // 3. Subsequent plain-text requests still get slots cleanly (zero leaked slots!).
                     for prompt in ["A", "B", "C"] {
                         let (req, mut ev) = super::testing::native_request(prompt, 2);
                         tx.blocking_send(req)?;
-                        let (saw_ready, emitted, saw_finish) = drain_success(&mut ev);
+                        let (saw_ready, emitted, saw_finish) =
+                            drain_success(&mut ev, &format!("post-cancel plain-text {prompt}"));
                         assert!(saw_ready && saw_finish && emitted == 2);
                     }
 
@@ -5103,7 +5139,7 @@ mod media_bypass_tests {
         );
         let (tx, mut rx) = mpsc::channel(16);
         let (req_late_text, mut ev_late_text) = super::testing::native_request("Z", 1);
-        let late_text_slot = Mutex::new(Some((tx.clone(), req_late_text)));
+        let late_text_slot = Mutex::new(Some((tx.downgrade(), req_late_text)));
         let release_hook = Arc::clone(&release);
         let admission_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
         let order_hook = Arc::clone(&admission_order);
@@ -5132,7 +5168,9 @@ mod media_bypass_tests {
                 // dropping the cloned sender immediately so `driver` controls shutdown.
                 release_hook.store(true, Ordering::Release);
                 if let Some((tx_hook, late)) = late_text_slot.lock().unwrap().take() {
-                    tx_hook.try_send(late).unwrap();
+                    if let Some(tx_hook) = tx_hook.upgrade() {
+                        tx_hook.try_send(late).unwrap();
+                    }
                 }
                 Ok(())
             }),
@@ -5158,9 +5196,9 @@ mod media_bypass_tests {
                 // 2. Enqueue `first_text` (max_tokens=2: 1 prefill + 1 decode step).
                 let (req_first_text, mut ev_first_text) = super::testing::native_request("A", 2);
                 tx.blocking_send(req_first_text)?;
-                assert_eq!(drain_success(&mut ev_first_text), (true, 2, true));
-                assert_eq!(drain_success(&mut ev_media), (true, 1, true));
-                assert_eq!(drain_success(&mut ev_late_text), (true, 1, true));
+                assert_eq!(drain_success(&mut ev_first_text, "first_text"), (true, 2, true));
+                assert_eq!(drain_success(&mut ev_media, "ready media"), (true, 1, true));
+                assert_eq!(drain_success(&mut ev_late_text, "late_text"), (true, 1, true));
                 drop(tx);
                 Ok(())
             });
@@ -5289,10 +5327,11 @@ mod media_bypass_tests {
                 tx.blocking_send(req2)?;
                 let _ = sent_both_tx.send(());
 
-                let read_hit = |ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| -> usize {
+                let read_hit = |ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>, label: &str| -> usize {
+                    let deadline = Instant::now() + TEST_EVENT_TIMEOUT;
                     let mut hit = None;
                     let mut finished = false;
-                    while let Some(item) = ev.blocking_recv() {
+                    while let Some(item) = recv_event_before(ev, deadline, label) {
                         match item.expect("plain-text follower test request must succeed") {
                             InferenceChunk::Ready { prompt_usage, .. } => {
                                 hit = Some(prompt_usage.prompt_cache_hit_tokens);
@@ -5307,8 +5346,8 @@ mod media_bypass_tests {
                     assert!(finished);
                     hit.expect("Ready chunk must carry prompt_cache_hit_tokens")
                 };
-                let hit1 = read_hit(&mut ev1);
-                let hit2 = read_hit(&mut ev2);
+                let hit1 = read_hit(&mut ev1, "shared-start producer");
+                let hit2 = read_hit(&mut ev2, "shared-start follower");
                 drop(media_evs);
                 drop(tx);
                 Ok((hit1, hit2))
