@@ -876,6 +876,10 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         Some(self.opened.view.fingerprint().to_owned())
     }
 
+    fn media_failure(&self, error: cuteafd_engine::media::MediaError) -> cuteafd_api::openai::NativeFailure {
+        super::media::failure(error)
+    }
+
     fn extend_stats(&self, stats: &mut serde_json::Value, idle: bool) {
         stats["draft_ring_misses"] = self.ring_misses.get().into();
         // Idle checkpoints only: never sample the process ledger on the decode hot path.
@@ -1629,6 +1633,48 @@ mod scheduler_contract_tests {
         assert!(!prod.contains(concat!("engine.", "configure_graph_cache(")), "serving must not own a second graph attachment");
         assert_eq!(prod.matches(concat!("memory_report::log", "(")).count(), 1);
         assert!(!prod.contains(concat!("system_fingerprint: ", "None")));
+    }
+
+    #[test]
+    fn glmf_backend_media_failure_sanitizes_encoder_errors() {
+        use super::super::media;
+        use cuteafd_api::openai::NativeFailure;
+        use cuteafd_engine::media::MediaError;
+
+        fn check_backend_hook<'e, 'a>(backend: &GlmfBackend<'e, 'a>, error: MediaError) -> NativeFailure {
+            scheduler::Backend::media_failure(backend, error)
+        }
+        let _ = check_backend_hook;
+        let prod = include_str!("serve.rs").split("\n#[cfg(test)]").next().unwrap();
+        let backend_impl = prod
+            .split_once("impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a>")
+            .expect("GlmfBackend scheduler::Backend impl")
+            .1;
+        let hook = backend_impl
+            .split_once("fn media_failure(")
+            .expect("GlmfBackend must override Backend::media_failure")
+            .1
+            .split_once("\n    fn ")
+            .map_or(backend_impl, |(body, _)| body);
+        assert!(
+            hook.contains("super::media::failure(error)"),
+            "GlmfBackend::media_failure must delegate to sanitized super::media::failure"
+        );
+        // Verify sanitized client-facing message strips internal encoder / remote-transport details.
+        assert!(matches!(
+            media::failure(MediaError::Encoder("internal remote transport 10.0.0.4:9999 reset".into())),
+            NativeFailure::Unavailable(ref msg) if msg == "vision encoder unavailable"
+        ));
+        assert!(matches!(media::failure(MediaError::QueueFull), NativeFailure::Unavailable(_)));
+        assert!(matches!(
+            media::failure(MediaError::CacheFull { needed: 16, free: 0, capacity: 32 }),
+            NativeFailure::Unavailable(_)
+        ));
+        assert!(matches!(media::failure(MediaError::Features), NativeFailure::BadRequest(_)));
+        assert!(matches!(
+            media::failure(MediaError::ImageTooLarge { needed: 64, capacity: 32 }),
+            NativeFailure::BadRequest(_)
+        ));
     }
 
     #[test]

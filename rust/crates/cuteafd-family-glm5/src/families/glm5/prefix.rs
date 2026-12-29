@@ -117,6 +117,10 @@ pub struct NativePrefix<'e, 'a> {
     draft_marks: Option<DraftMarks<'a>>,
     /// On BMS pages, every mark's open-page staging (one request slot's), on the attention GPU.
     bms_marks: Option<BmsMarks<'a>>,
+    /// Optional serving drafter ring-slot pool shared with [`super::backend::GlmBackend`],
+    /// so failed admission rollbacks return (`discard`) or permanently quarantine (`quarantine`)
+    /// ring slots even when the scheduler never calls `Backend::cancel`.
+    draft_slots: Option<std::rc::Rc<std::cell::RefCell<super::backend::DraftSlotPool>>>,
 }
 
 /// The open-page staging of every mark slot: `slots` segments end to end.
@@ -186,7 +190,7 @@ impl<'e, 'a> NativePrefix<'e, 'a> {
             }
             _ => None,
         };
-        let built = Self { engine, paged, partial, copies, draft_marks, bms_marks,
+        let built = Self { engine, paged, partial, copies, draft_marks, bms_marks, draft_slots: None,
             scratch: DeviceAllocation::dmabuf_exportable(engine.library, 256, Tag::prefix("glm/prefix-tail"))? };
         built.copies.check_layout(&built.layout())?;
         Ok(built)
@@ -295,6 +299,14 @@ impl<'e, 'a> Prefix<NativePrefix<'e, 'a>> {
     pub fn new(engine: &'e GlmEngine<'a>, partial: bool, mark_slots: usize) -> Result<Self> {
         Ok(Self { device: NativePrefix::new(engine, partial, mark_slots)? })
     }
+
+    pub(super) fn with_draft_slots(
+        mut self,
+        slots: std::rc::Rc<std::cell::RefCell<super::backend::DraftSlotPool>>,
+    ) -> Self {
+        self.device.draft_slots = Some(slots);
+        self
+    }
 }
 
 pub trait PrefixDevice {
@@ -307,6 +319,9 @@ pub trait PrefixDevice {
     fn quarantine_draft_pages(&self, placement: &GlmPlacement) {
         let _ = placement;
         debug_assert_eq!(self.draft_page_bytes(), 0, "pooled GLM drafter requires quarantine");
+    }
+    fn quarantine(&self, placement: &mut GlmPlacement) {
+        let _ = placement;
     }
     fn draft_page_bytes(&self) -> usize;
     fn admit_draft_pages(&self, placement: &mut GlmPlacement, capacity: usize) -> Result<(), BoxError>;
@@ -376,6 +391,7 @@ impl<D: PrefixDevice> PrefixFamily for Prefix<D> {
     fn bind(&self, placement: &mut GlmPlacement) -> Result<(), BoxError>{ self.device.bind(placement) }
     fn discard(&self, placement: &mut GlmPlacement) -> Result<(), BoxError>{ self.device.discard(placement) }
     fn quarantine_draft_pages(&self, placement: &GlmPlacement) { self.device.quarantine_draft_pages(placement) }
+    fn quarantine(&self, placement: &mut GlmPlacement) { self.device.quarantine(placement) }
     fn admit_draft_pages(&self, placement: &mut GlmPlacement, capacity: usize) -> Result<(), BoxError>{ self.device.admit_draft_pages(placement, capacity) }
     fn draft_pages_valid(&self, attachment: &cuteafd_engine::prefix::DraftPageAttachment) -> bool{ self.device.draft_pages_valid(attachment) }
     fn draft_pages_revocable(&self, attachment: &cuteafd_engine::prefix::DraftPageAttachment) -> bool{ self.device.draft_pages_revocable(attachment) }
@@ -479,8 +495,20 @@ impl PrefixDevice for NativePrefix<'_, '_> {
     fn quarantine_draft_pages(&self, placement: &GlmPlacement) {
         if let Some((drafter, slot)) = self.draft_of(placement) { drafter.quarantine_mla_pages(slot); }
     }
+    fn quarantine(&self, placement: &mut GlmPlacement) {
+        if let Some(pool) = &self.draft_slots {
+            if let (Ok(state_slot), Some(ring)) = (usize::try_from(placement.state_slot), placement.draft_slot.take()) {
+                pool.borrow_mut().quarantine(state_slot, ring);
+            }
+        }
+    }
     fn discard(&self, placement: &mut GlmPlacement) -> Result<(), BoxError> {
         if let Some((drafter, draft_slot)) = self.draft_of(placement) { drafter.discard_context(draft_slot)?; }
+        if let Some(pool) = &self.draft_slots {
+            if let (Ok(state_slot), Some(ring)) = (usize::try_from(placement.state_slot), placement.draft_slot.take()) {
+                pool.borrow_mut().release(state_slot, ring);
+            }
+        }
         Ok(())
     }
 

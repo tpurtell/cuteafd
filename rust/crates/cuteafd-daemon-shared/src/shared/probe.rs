@@ -109,28 +109,21 @@ mod first_request_tests {
             super::first_request(&once, completed, || calls.set(calls.get() + 1));
             assert_eq!(calls.get(), usize::from(completed > 0));
         }
-        for (name, source) in [
-            ("qwen", include_str!("qwen/scheduler.rs").to_owned()),
-        ] {
-            let publish = source.split_once("\nfn publish").unwrap().1.split_once("\n}\n").unwrap().0;
-            assert!(publish.contains("first_request(&FIRST, requests"), "{name}");
-            assert!(!publish.contains("graph_capture_stats"), "{name}");
-            if name == "qwen" {
-                assert!(
-                    source.contains("seen != counts"),
-                    "qwen PublishGate must always fire when completed request count increments"
-                );
-                assert!(
-                    source.contains("cache.tick();\n        if kv_tier.is_some() {")
-                        && source.contains(
-                            "let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty()\n            && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());\n        if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],\n            Instant::now()) {\n            publish(stats, requests"
-                        ),
-                    "qwen scheduler loop must gate publish behind PublishGate at the completed-request boundary"
-                );
-            } else {
-                assert!(source.contains("cache.tick();\n        publish(stats, requests"), "{name}");
-            }
-        }
+        let source = include_str!("qwen/scheduler.rs");
+        let publish = source.split_once("\nfn publish").unwrap().1.split_once("\n}\n").unwrap().0;
+        assert!(publish.contains("first_request(&FIRST, requests"), "qwen");
+        assert!(!publish.contains("graph_capture_stats"), "qwen");
+        assert!(
+            source.contains("seen != counts"),
+            "qwen PublishGate must always fire when completed request count increments"
+        );
+        assert!(
+            source.contains("cache.tick();\n        if kv_tier.is_some() {")
+                && source.contains(
+                    "let idle = active.is_empty() && prefills.is_empty() && stalled.is_empty() && in_flight_restores.is_empty()\n            && !kv_tier.as_ref().is_some_and(|t| t.has_blocking_work());\n        if gate.due(idle, [requests, generated_total, active.len() as u64, prefills.len() as u64, stalled.len() as u64],\n            Instant::now()) {\n            publish(stats, requests"
+                ),
+            "qwen scheduler loop must gate publish behind PublishGate at the completed-request boundary"
+        );
     }
 }
 
