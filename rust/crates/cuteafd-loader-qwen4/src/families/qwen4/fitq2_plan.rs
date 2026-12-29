@@ -4088,12 +4088,14 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         // The worker loads its tower before the experts. The live baseline is
         // reconciled to before media, so price it once at every peak.
         let vision_bytes = if let Some(tower) = tower.filter(|tower| tower.spark_ranks().contains(&rank)) {
-            let (buffers, blas) = spark_vision_owners(tower, rank)?;
+            let (buffers, blas, page_tables) = spark_vision_owners(tower, rank)?;
             let start = items.len();
             items.extend(buffers.into_iter().map(|buffer|
                 MemoryItem::new(buffer.category, buffer.group, "vision", buffer.bytes, Basis::Exact)));
             items.extend(blas.into_iter().map(|owner|
                 MemoryItem::new(Category::Runtime, owner.source, "vision", owner.bytes, Basis::Calibrated)));
+            items.extend(page_tables.into_iter().map(|table|
+                MemoryItem::new(Category::Runtime, DRIVER_PAGE_TABLES_GROUP, "vision", table.bytes(), Basis::Calibrated)));
             items[start..].iter().map(|item| item.bytes).sum::<u64>()
         } else { 0 };
         let live_spark_sample = live.spark.map(|samples| samples[rank]);
@@ -9507,7 +9509,14 @@ mod tests {
         let caps = [128 << 30; 2];
         let off = plan(MediaMode::Off, 1, caps, false)?;
         let text = off.memory_layout.as_ref().unwrap();
-        let owners = [893_960_264u64, 438_340_864, 67_508_224, 158_674_944];
+        let owners = [
+            893_960_264u64,
+            438_340_864,
+            67_508_224,
+            158_674_944,
+            cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(893_960_264),
+            cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(438_340_864),
+        ];
         let pin = |rank| MediaMode::Spark(Some(rank));
         for (vision, copies, ranks) in [(MediaMode::Auto, 1, vec![0]), (MediaMode::Spark(None), 1, vec![0]),
             (pin(1), 1, vec![1]), (pin(1), 2, vec![1, 0])] {

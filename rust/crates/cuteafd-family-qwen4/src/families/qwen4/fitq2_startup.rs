@@ -4598,6 +4598,7 @@ pub(super) mod tests {
                         "physical_sample": {
                             "cuda_used_bytes": gb10 - ready_free,
                             "baseline_allocatable_free_bytes": spark_free,
+                            "after_expert_modules_allocatable_free_bytes": spark_free,
                             "endpoint_rings_allocated": true,
                             "worker_session_id": sids[rank as usize],
                         },

@@ -1227,17 +1227,22 @@ fn spark_row(
         value["physical_sample"]["carveout_bytes"].as_u64());
     let ready_free = admission.and_then(|sample| sample["free_bytes"].as_u64());
     // Reconcile on the same physical owner set as `spark_owners`:
-    // - Use `after_expert_modules_allocatable_free_bytes` when reported so
-    //   expert program code (`WarmModules::load*`) is excluded from both sides,
-    //   while preserving `baseline_allocatable_free_bytes` for Interval 2
-    //   pre-weight witness verification.
+    // - Require `after_expert_modules_allocatable_free_bytes` for a comparable
+    //   `measured_bytes` / `delta_vs_measured` residual so expert program code
+    //   (`WarmModules::load*`) is excluded from both sides. Never fall back to
+    //   `baseline_allocatable_free_bytes` (which includes expert modules), or
+    //   missing post-module telemetry would emit a bogus comparable residual.
+    // - Keep `baseline_allocatable_free_bytes` for Interval 2 pre-weight
+    //   witness verification and expose `pre_module_allocatable_drop_bytes`
+    //   separately as a non-comparable diagnostic.
     // - Add lent `carveout_bytes` (which sits outside `MemAvailable` yet is
     //   included inside `owners.weights_bytes`) so reading and charge cover
     //   the exact same resident weights, workspace, and Sm121Arena page tables.
-    let measurement_baseline = after_modules.or(baseline);
-    let allocatable_drop = (stage == "ready").then(|| measurement_baseline.zip(ready_free)
+    let allocatable_drop = (stage == "ready").then(|| after_modules.zip(ready_free)
         .map(|(base, ready)| i128::from(base) - i128::from(ready))).flatten();
     let measured = allocatable_drop.map(|drop| drop + i128::from(carveout.unwrap_or(0)));
+    let pre_module_allocatable_drop = (stage == "ready").then(|| baseline.zip(ready_free)
+        .map(|(base, ready)| i128::from(base) - i128::from(ready))).flatten();
     let expert_modules_drop = (stage == "ready").then(|| baseline.zip(after_modules)
         .map(|(before, after)| i128::from(before) - i128::from(after))).flatten();
     let absolute = (stage == "ready").then(|| admission.and_then(|sample|
@@ -1253,9 +1258,19 @@ fn spark_row(
         value["physical_sample"]["preweight_to_baseline_pinned_delta_bytes"].as_i64())).flatten();
     let preweight_rss_delta = (stage == "ready").then(|| worker.and_then(|value|
         value["physical_sample"]["preweight_to_baseline_rss_delta_bytes"].as_i64())).flatten();
-    let reason = if stage != "ready" { Some("post-request Spark control-plane telemetry unavailable; see #1631; worker logs its own samples") }
-        else if measurement_baseline.is_none() { Some("worker omitted pre-weight allocatable baseline; no absolute-occupancy fallback") }
-        else if ready_free.is_none() { Some("worker omitted allocatable admission sample") } else { None };
+    let reason = if stage != "ready" {
+        Some("post-request Spark control-plane telemetry unavailable; see #1631; worker logs its own samples")
+    } else if after_modules.is_none() {
+        if baseline.is_some() {
+            Some("worker omitted post-module pre-weight allocatable baseline (after_expert_modules_allocatable_free_bytes); pre_module_allocatable_drop_bytes includes expert modules and is not comparable to post-module owners")
+        } else {
+            Some("worker omitted pre-weight allocatable baseline; no absolute-occupancy fallback")
+        }
+    } else if ready_free.is_none() {
+        Some("worker omitted allocatable admission sample")
+    } else {
+        None
+    };
     let mut owners: Option<cuteafd_core::memory_policy::DeviceBreakdown> = worker
         .and_then(|value| value.get("owners"))
         .and_then(|value| serde_json::from_value(value.clone()).ok());
@@ -1274,12 +1289,10 @@ fn spark_row(
         json!({"coordinator": provenance,
             "worker": worker.and_then(|value| value.get("physical_sample")),
             "owner_ledger": owner_ledger}), reason);
-    record["measurement_method"] = if after_modules.is_some() {
-        "post-module pre-weight allocatable free minus retained-owner allocatable free plus lent display carveout; GB10 MemAvailable/cgroup-bounded + carveout".into()
-    } else {
-        "launch-relative pre-weight allocatable free minus retained-owner allocatable free plus lent display carveout; GB10 MemAvailable/cgroup-bounded + carveout".into()
-    };
+    record["measurement_method"] =
+        "post-module pre-weight allocatable free minus retained-owner allocatable free plus lent display carveout; GB10 MemAvailable/cgroup-bounded + carveout".into();
     record["allocatable_drop_bytes"] = json!(allocatable_drop);
+    record["pre_module_allocatable_drop_bytes"] = json!(pre_module_allocatable_drop);
     record["carveout_bytes"] = json!((stage == "ready").then_some(carveout).flatten());
     record["after_expert_modules_allocatable_free_bytes"] = json!((stage == "ready").then_some(after_modules).flatten());
     record["expert_modules_allocatable_drop_bytes"] = json!(expert_modules_drop);
@@ -2399,7 +2412,9 @@ pub fn qualify_snapshot(
                     && !(planned_vision > 0
                         && planned_native > 0
                         && planned_blas > 0
-                        && planned_native.checked_add(planned_blas) == Some(planned_vision))
+                        && planned_native
+                            .checked_add(planned_blas)
+                            .is_some_and(|min_tot| planned_vision >= min_tot))
                 {
                     violations.push(format!(
                         "{name} post-media planned owners invalid (native={planned_native}, blas={planned_blas}, total={planned_vision})"
@@ -2773,11 +2788,14 @@ mod tests {
         let mut worker = json!({"owners": owners, "owner_ledger": {"mapped_ring_bytes": 50},
             "admission_sample": {"total_bytes": 100_000, "free_bytes": 19_300},
             "physical_sample": {"cuda_used_bytes": 95_000,
-                "baseline_allocatable_free_bytes": 20_000, "endpoint_rings_allocated": false}});
+                "baseline_allocatable_free_bytes": 20_000,
+                "after_expert_modules_allocatable_free_bytes": 20_000,
+                "endpoint_rings_allocated": false}});
         let sample = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
         assert_eq!(sample["raw_used_bytes"], 95_000);
         assert_eq!(sample["absolute_allocatable_used_bytes"], 80_700);
         assert_eq!(sample["measured_bytes"], 700);
+        assert_eq!(sample["pre_module_allocatable_drop_bytes"], 700);
         assert_eq!(sample["charged_bytes"], 700);
         assert_eq!(sample["admitted_future_ring_bytes"], 50);
         assert_eq!(sample["delta_vs_measured"], 0);
@@ -2792,11 +2810,19 @@ mod tests {
         worker["admission_sample"]["free_bytes"] = json!(20_100);
         let reclaimed = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
         assert_eq!(reclaimed["measured_bytes"], -100);
+        worker["physical_sample"]["after_expert_modules_allocatable_free_bytes"] = Value::Null;
+        let missing_post_module = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
+        assert!(missing_post_module["measured_bytes"].is_null());
+        assert!(missing_post_module["delta_vs_measured"].is_null());
+        assert!(missing_post_module["beyond_half_padding"].is_null());
+        assert_eq!(missing_post_module["pre_module_allocatable_drop_bytes"], -100);
+        assert!(missing_post_module["unavailable_reason"].as_str().unwrap().contains("post-module"));
         worker["physical_sample"]["baseline_allocatable_free_bytes"] = Value::Null;
         let missing = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
         assert!(missing["measured_bytes"].is_null());
         assert!(missing["delta_vs_measured"].is_null());
         assert!(missing["beyond_half_padding"].is_null());
+        assert!(missing["pre_module_allocatable_drop_bytes"].is_null());
         assert!(missing["unavailable_reason"].as_str().unwrap().contains("pre-weight"));
         let post = spark_row("spark0", 0, "first_request", Some(&worker), &owners, &json!({}), None);
         assert!(post["raw_used_bytes"].is_null());
@@ -3143,6 +3169,7 @@ mod tests {
             assert_eq!(row["delta_vs_admitted"], 0, "{label}");
             assert_eq!(row["delta_vs_measured"], 0, "{label}");
             assert_eq!(row["allocatable_drop_bytes"], expected_avail_drop, "{label}");
+            assert_eq!(row["pre_module_allocatable_drop_bytes"], expected_avail_drop + module_drop, "{label}");
             assert_eq!(row["carveout_bytes"], carveout, "{label}");
             assert_eq!(row["baseline_allocatable_free_bytes"], baseline_t0, "{label}");
             assert_eq!(row["after_expert_modules_allocatable_free_bytes"], after_modules_t1, "{label}");
@@ -3154,10 +3181,190 @@ mod tests {
             let post = spark_row("spark0", 0, "first_request", Some(&worker), &owners, &json!({}), None);
             assert!(post["measured_bytes"].is_null(), "{label}");
             assert!(post["allocatable_drop_bytes"].is_null(), "{label}");
+            assert!(post["pre_module_allocatable_drop_bytes"].is_null(), "{label}");
             assert!(post["carveout_bytes"].is_null(), "{label}");
             assert!(post["after_expert_modules_allocatable_free_bytes"].is_null(), "{label}");
             assert!(post["expert_modules_allocatable_drop_bytes"].is_null(), "{label}");
             assert!(post["delta_vs_measured"].is_null(), "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn spark_row_missing_post_module_sample_preserves_pre_module_diagnostic_without_bogus_residual() -> Result<()> {
+        use cuteafd_core::{ModelAdmissionResponse, RuntimeSample, SparkRuntimeInventory};
+        use cuteafd_core::expert_geometry::SparkRuntimeDetail;
+        use cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes;
+        use cuteafd_core::memory_policy::{DeviceBreakdown, ReserveComponent};
+
+        let gb10 = 130_594_156_544u64;
+        let baseline_t0 = 120u64 << 30;
+        // Expert module load larger than DEFAULT_SPARK_QUALIFICATION_BOUND_BYTES (50 MiB):
+        // falling back to `baseline_t0` would fabricate a bogus +80 MiB Interval 2 regression!
+        let module_drop = 80u64 << 20;
+        let resident = 35_278_159_872u64;
+        let carveout = 2_143_289_344u64;
+        let steady_ws = 154u64 << 20;
+        let future_rings = 64u64 << 20;
+        let page_tables = spark_arena_driver_overhead_bytes(resident);
+        let post_module_drop = (resident - carveout) + steady_ws + page_tables;
+        let pre_module_drop = module_drop + post_module_drop;
+        let ready_free = baseline_t0 - pre_module_drop;
+
+        for (label, phys_sample) in [
+            (
+                "omitted-key-older-worker",
+                json!({
+                    "cuda_used_bytes": gb10 - ready_free,
+                    "carveout_bytes": carveout,
+                    "carveout_pad_bytes": 0u64,
+                    "baseline_allocatable_free_bytes": baseline_t0,
+                    "endpoint_rings_allocated": false,
+                    "worker_session_id": 0x6201u64,
+                    "preweight_to_baseline_device_delta_bytes": 0i64,
+                    "preweight_to_baseline_pinned_delta_bytes": 0i64,
+                    "preweight_to_baseline_rss_delta_bytes": 0i64,
+                }),
+            ),
+            (
+                "null-failed-post-module-probe",
+                json!({
+                    "cuda_used_bytes": gb10 - ready_free,
+                    "carveout_bytes": carveout,
+                    "carveout_pad_bytes": 0u64,
+                    "baseline_allocatable_free_bytes": baseline_t0,
+                    "after_expert_modules_allocatable_free_bytes": Value::Null,
+                    "endpoint_rings_allocated": false,
+                    "worker_session_id": 0x6201u64,
+                    "preweight_to_baseline_device_delta_bytes": 0i64,
+                    "preweight_to_baseline_pinned_delta_bytes": 0i64,
+                    "preweight_to_baseline_rss_delta_bytes": 0i64,
+                }),
+            ),
+        ] {
+            let report = ModelAdmissionResponse {
+                rank: 0,
+                resident_bytes: resident,
+                slices: vec![],
+                runtime: SparkRuntimeInventory {
+                    detail: SparkRuntimeDetail {
+                        memory_reconciliation: Some(phys_sample),
+                        ..Default::default()
+                    },
+                    sample: RuntimeSample {
+                        device: 0, total_bytes: gb10, free_bytes: ready_free,
+                        context_bytes: 1 << 30, module_bytes: 0, sms: 48,
+                        arch: "sm_121".into(), driver: "test".into(),
+                    },
+                    workspace_bytes: steady_ws,
+                    pinned_workspace_bytes: 0,
+                },
+                mapped_ring_bytes: future_rings,
+                host_exchange_bytes: 0,
+                row_indices_bytes: 0,
+                remote_engram: cuteafd_core::RemoteEngramAdmissionOutcome::NotRequested,
+            };
+            let owners = spark_owners(&report);
+            let worker = json!({
+                "admission_sample": report.runtime.sample,
+                "owners": owners,
+                "owner_ledger": report,
+                "physical_sample": report.runtime.detail.memory_reconciliation,
+            });
+
+            // 1. `spark_row` MUST NOT emit a bogus comparable residual, while preserving
+            //    `pre_module_allocatable_drop_bytes` as a separately labeled diagnostic.
+            let row = spark_row("spark0", 0, "ready", Some(&worker), &owners, &json!({}), None);
+            assert!(row["measured_bytes"].is_null(), "{label}: must not fabricate measured_bytes");
+            assert!(row["allocatable_drop_bytes"].is_null(), "{label}: must not fabricate allocatable_drop_bytes");
+            assert!(row["delta_vs_admitted"].is_null(), "{label}: must not fabricate delta_vs_admitted");
+            assert!(row["delta_vs_measured"].is_null(), "{label}: must not fabricate delta_vs_measured");
+            assert!(row["beyond_half_padding"].is_null(), "{label}");
+            assert!(row["after_expert_modules_allocatable_free_bytes"].is_null(), "{label}");
+            assert!(row["expert_modules_allocatable_drop_bytes"].is_null(), "{label}");
+            assert_eq!(row["pre_module_allocatable_drop_bytes"], pre_module_drop, "{label}");
+            assert_eq!(row["baseline_allocatable_free_bytes"], baseline_t0, "{label}");
+            assert_eq!(row["carveout_bytes"], carveout, "{label}");
+            assert_eq!(row["charged_bytes"], resident + steady_ws + page_tables, "{label}");
+            let reason = row["unavailable_reason"].as_str().expect("unavailable_reason string");
+            assert!(
+                reason.contains("after_expert_modules_allocatable_free_bytes")
+                    && reason.contains("pre_module_allocatable_drop_bytes"),
+                "{label}: unexpected unavailable_reason: {reason}"
+            );
+
+            // Post-request stage keeps `pre_module_allocatable_drop_bytes` null too.
+            let post = spark_row("spark0", 0, "first_request", Some(&worker), &owners, &json!({}), None);
+            assert!(post["pre_module_allocatable_drop_bytes"].is_null(), "{label}");
+
+            // 2. Under strict Interval 2 qualification (`enforce_spark_delta_vs_measured: true`),
+            //    missing post-module telemetry fails closed as missing telemetry (never as a
+            //    bogus expert-delta regression from expert module bytes!).
+            let witnesses = vec![PreweightRankWitness {
+                rank: 0, session_id: 0x6201, arch: "sm_121".into(),
+                physical_bytes: gb10, logical_bytes: gb10, reserve_bytes: 0,
+                phase: "pre_media_preweight".into(),
+                admitted_free_bytes: baseline_t0, sampled_free_bytes: baseline_t0,
+                pre_media_free_bytes: None, media_reserved_bytes: 0,
+                planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
+                source: "spark0".into(),
+            }];
+            let rtx_owners = DeviceBreakdown {
+                device: "rtx0".into(), cap_bytes: 96 << 30, weights_bytes: 12 << 30,
+                workspace_bytes: 2 << 30, kv_bytes: 8 << 30, other_bytes: 0,
+                reserve_overridden: false,
+                reserve: vec![ReserveComponent { name: "release padding".into(), bytes: 512 << 20 }],
+            };
+            let inputs = json!({
+                "memory_reconciliation_provenance": {
+                    "schema_version": 1,
+                    "family": "qwen4_moe",
+                    "devices": [{"device": 0, "total_bytes": 96u64 << 30}],
+                    "spark_world": 1,
+                    "bound_spark_sessions": [0x6201u64],
+                    "spark_preweight": witnesses,
+                    "serving_encoder": Value::Null,
+                },
+                "device.rtx0": rtx_owners,
+                "device.spark0": owners,
+            });
+            let mut worker_samples = BTreeMap::new();
+            worker_samples.insert(0u32, worker);
+            let rtx_free = ((96u64 << 30) - (22u64 << 30)) as usize;
+            let ready = capture_with(
+                "ready",
+                &inputs,
+                &worker_samples,
+                &|_| Ok(Some((rtx_free, (96u64 << 30) as usize, 0))),
+                &|_, _| Some((0, 0)),
+            )
+            .unwrap();
+            let snap = json!({"schema_version": 1, "ready": ready, "first_request": null});
+            let mut expect = expectation_from_provenance(
+                &snap["ready"]["devices"][1]["provenance"]["coordinator"],
+                false,
+            )
+            .unwrap();
+            expect.enforce_spark_delta_vs_measured = true;
+            let err = qualify_snapshot(&snap, &expect)
+                .expect_err("missing post-module telemetry must fail closed in strict qualification");
+            let failure = err.downcast::<QualificationFailure>().expect("QualificationFailure");
+            assert!(
+                failure.0.violations.iter().any(|v| v.contains("after_expert_modules_allocatable_free_bytes")),
+                "{label}: expected missing post-module telemetry violation, got {:?}",
+                failure.0.violations
+            );
+            assert!(
+                failure.0.violations.iter().any(|v| v.contains("missing delta_vs_measured")),
+                "{label}: expected missing delta_vs_measured violation, got {:?}",
+                failure.0.violations
+            );
+            assert!(
+                !failure.0.violations.iter().any(|v| v.contains("launch-relative expert delta")),
+                "{label}: must NOT report a bogus expert-delta regression from missing telemetry: {:?}",
+                failure.0.violations
+            );
         }
         Ok(())
     }
@@ -3344,8 +3551,10 @@ mod tests {
         let planned = encoder::spark_planned_vision(&placement, 2)?;
         let native = planned.native_ledger_bytes();
         let blas = planned.blas_bytes;
+        let dpt = planned.driver_page_tables_bytes;
         let m_plan = planned.total_resident_bytes();
-        assert_eq!(native + blas, m_plan);
+        assert!(dpt > 0);
+        assert_eq!(native + blas + dpt, m_plan);
 
         let build_snapshot = |post_media_drop: u64, worker_baseline_override: Option<u64>,
                               spark2_expert_drift: i64, media_reserved: u64,
@@ -3440,6 +3649,7 @@ mod tests {
                     "physical_sample": {
                         "cuda_used_bytes": gb10 - ready_free,
                         "baseline_allocatable_free_bytes": base,
+                        "after_expert_modules_allocatable_free_bytes": base,
                         "endpoint_rings_allocated": true,
                         "worker_session_id": 0x1001u64 + (rank as u64),
                     }
@@ -3867,6 +4077,7 @@ mod tests {
                     "physical_sample": {
                         "cuda_used_bytes": gb10 - ready_free,
                         "baseline_allocatable_free_bytes": base,
+                        "after_expert_modules_allocatable_free_bytes": base,
                         "endpoint_rings_allocated": true,
                         "worker_session_id": 0x2001u64 + (rank as u64),
                     }
@@ -4185,6 +4396,7 @@ mod tests {
                 let mut phys = json!({
                     "cuda_used_bytes": gb10 - ready_free,
                     "baseline_allocatable_free_bytes": base,
+                    "after_expert_modules_allocatable_free_bytes": base,
                     "endpoint_rings_allocated": true,
                 });
                 if let Some(sid) = sessions[rank as usize] {
@@ -4458,6 +4670,7 @@ mod tests {
                 "owner_ledger": report,
                 "physical_sample": {
                     "baseline_allocatable_free_bytes": 126u64 << 30,
+                    "after_expert_modules_allocatable_free_bytes": 126u64 << 30,
                     "cuda_used_bytes": 62u64 << 30,
                     "endpoint_rings_allocated": false,
                 }
@@ -5403,6 +5616,7 @@ mod tests {
                     "physical_sample": {
                         "cuda_used_bytes": gb10 - ready_free,
                         "baseline_allocatable_free_bytes": base,
+                        "after_expert_modules_allocatable_free_bytes": base,
                         "endpoint_rings_allocated": true,
                         "worker_session_id": 0x7001u64 + (rank as u64),
                     }
@@ -5522,6 +5736,7 @@ mod tests {
                 "physical_sample": {
                     "cuda_used_bytes": gb10 - ready_free,
                     "baseline_allocatable_free_bytes": base,
+                    "after_expert_modules_allocatable_free_bytes": base,
                     "endpoint_rings_allocated": true,
                     "worker_session_id": 0x7101u64 + (rank as u64),
                 }

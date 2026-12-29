@@ -1253,6 +1253,7 @@ mod tests {
                 let mut phys = serde_json::json!({
                     "cuda_used_bytes": gb10 - ready_free,
                     "baseline_allocatable_free_bytes": base,
+                    "after_expert_modules_allocatable_free_bytes": base,
                     "endpoint_rings_allocated": true,
                 });
                 if let Some(sid) = live_sessions[rank as usize] {

@@ -30,8 +30,8 @@ pub struct PostMedia {
 #[derive(Clone, Copy)]
 pub struct MediaOwner<'a> {
     pub rank: usize,
-    /// Exact `Phase::Load`-live planned Spark vision bytes (`weights + scratch + SM121 BLAS`),
-    /// published for two-interval qualification reconciliation.
+    /// Exact `Phase::Load`-live planned Spark vision bytes (`weights + scratch + SM121 BLAS +
+    /// SM121 driver page tables`), published for two-interval qualification reconciliation.
     pub planned_vision_bytes: Option<u64>,
     /// Exact native vision ledger (`weights + scratch`) minimum reservation.
     pub planned_native_ledger_bytes: Option<u64>,
