@@ -1,6 +1,6 @@
 //! The launch entry point against the call sequences it replaces, on the published programs. The
 //! expected manifests always come from the old calls, never from the entry point's own output.
-use super::glm5_flash::recipe_program;
+use super::glm5_flash::{recipe_program, target_attention_plan};
 use crate::families::glm5_flash::GlmNextConfig;
 use crate::{serving_capacity::glmf_core_step_scratch, serving_capacity::glmf_manifest_scratch, serving_capacity::GlmfCoreScratch, serving_capacity::GlmfMissingProgram, serving_capacity::GlmfScratch, serving_capacity::GlmfScratchOptions};
 use cuteafd_core::attention::{select_sparse_mla_manifest, AttentionPrecision};
@@ -450,11 +450,12 @@ fn a_selected_record_takes_exactly_its_constructed_programs() {
             let selected = launch_manifest(&raw_manifest, LaunchPrograms { family: "glm5_flash", record, precision }).unwrap();
             assert_same(&without_marker(selected.manifest(), record), &expected, &format!("{record} {precision}"));
             for sms in [170, 188] {
-                for plan in [AttentionReductionPlan::new(64, Some(5), None).unwrap()] {
+                let drafted = AttentionReductionPlan::new(64, Some(7), None).unwrap();
+                for plan in [target_attention_plan(None, None).unwrap(), target_attention_plan(Some(15), None).unwrap()] {
                     let keep = |name: &str| recipe_program(name, true, true);
                     let case = format!("{record} {sms} {plan:?}");
                     let result = assert_same_result(new_calls(&selected, sms, plan, keep),
-                        cards_and_plan(expected.clone(), sms, plan, keep), Some(record), &case);
+                        cards_and_plan(expected.clone(), sms, drafted, keep), Some(record), &case);
                     assert_eq!(result, None, "{case}");
                 }
             }

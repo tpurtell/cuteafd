@@ -153,8 +153,8 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
             let capacity = cuteafd_loader_plan::draft_representation::flash_draft_capacity(&config, slots, batch)?;
             Some((config, capacity, path))
         };
-        let attention_plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
-            64, draft_config.as_ref().map(|(_, capacity, _)| capacity.block_rows / capacity.max_batch_sequences - 1),
+        let attention_plan = glmf::target_attention_plan(
+            draft_config.as_ref().map(|(_, capacity, _)| capacity.block_rows / capacity.max_batch_sequences - 1),
             options.glm5_attention_plan_rows)?;
         let sms = options.physical_sms.unwrap_or(placement::ArchContext::coordinator(options.rtx_bytes[0], None).sms);
         // The same selection as the daemon's: this launch's record first, then the card's plans.
@@ -710,7 +710,7 @@ fn charge_worker_io(device: &mut DeviceLayout, working: &placement::SparkWorking
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_core::coordinator_programs::{AttentionReductionPlan, select_core_view_plans, select_card_plans};
+    use cuteafd_core::coordinator_programs::{select_core_view_plans, select_card_plans};
     use crate::{serving_capacity::GlmfCoreScratch, serving_capacity::GlmfScratchOptions, serving_capacity::GlmfStepShape, serving_capacity::glmf_core_step_scratch, serving_capacity::glmf_manifest_scratch, serving_capacity::glmf_step_workspaces, serving_capacity::glmf_table_pages};
 
     #[test]
@@ -870,8 +870,14 @@ mod tests {
         let raw = serde_json::json!({"programs":programs});
         let native = GlmfCoreScratch { kda: true, mla: true, ffn: true };
         for sms in [170, 188] {
-            for (drafts, expected_context) in [(Some(7), 4096), (None, 4096), (Some(15), 65_536)] {
-                let plan = AttentionReductionPlan::new(64, drafts, None).unwrap();
+            for (drafts, override_rows, expected_context) in [
+                (Some(7), None, 4096), (None, None, 4096), (Some(15), None, 4096),
+                (None, Some(1), 4096), (Some(15), Some(16), 65_536),
+            ] {
+                let plan = glmf::target_attention_plan(drafts, override_rows).unwrap();
+                assert_eq!(plan.rows(), override_rows.unwrap_or(8));
+                assert_eq!(plan.validate_loaded(drafts).unwrap(), plan);
+                assert!(plan.validate_loaded(Some(3)).is_err());
                 let mut selected = raw.clone();
                 select_card_plans(&mut selected, sms).unwrap();
                 select_core_view_plans(&mut selected, plan, |name| name.starts_with("glmf")).unwrap();

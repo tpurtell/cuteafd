@@ -8,6 +8,18 @@ use cuteafd_core::memory_layout::{Basis, Category};
 
 pub mod admission;
 
+const DEFAULT_ATTENTION_PLAN_ROWS: usize = 8;
+
+/// Keep the target's sparse MLA reduction tree fixed across drafter configurations.
+/// Preserve the eight-row DFlash2 recipe even for serial decode. Both m64 and
+/// m128 select scratch from this same 64-row numerical domain before admission.
+pub fn target_attention_plan(active_drafts: Option<usize>, override_rows: Option<usize>)
+    -> Result<cuteafd_core::coordinator_programs::AttentionReductionPlan,
+        cuteafd_core::coordinator_programs::AttentionPlanError> {
+    cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
+        cache::GLMF_DECODE_ROWS as usize, active_drafts, Some(override_rows.unwrap_or(DEFAULT_ATTENTION_PLAN_ROWS)))
+}
+
 /// Two-GPU attention placement of GLM Flash's MLA layers and the `context` programs' scratch.
 /// `context` (PLAN.md "v3 attention placement without latent replication", GLM Flash DSA):
 /// projections head-split, every 256-token allocation unit of the MLA records and pool keys on
