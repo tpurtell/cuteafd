@@ -195,66 +195,6 @@
       }
     },
     {
-      "name": "glmf-mc-fp8-compact-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "ADDR": "0.0.0.0:8865",
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
-        "MODEL_REVISION": "558931fe149f59b49d19b2376a692bd7a12fb8b7",
-        "CORE_VIEW": "fp8-compact",
-        "EXPERT_BACKEND": "local"
-      }
-    },
-    {
-      "name": "glmf-mc-k6-compact-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "ADDR": "0.0.0.0:8864",
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
-        "MODEL_REVISION": "558931fe149f59b49d19b2376a692bd7a12fb8b7",
-        "CORE_VIEW": "k6-compact",
-        "EXPERT_BACKEND": "local"
-      }
-    },
-    {
-      "name": "glmf-mc-k8-compact-max",
-      "family": "glm5_flash",
-      "config": "examples/configs/glm53-flash-exl3-k4-mc-max.config",
-      "gpus": [
-        0,
-        1
-      ],
-      "sparks": [],
-      "set": {
-        "ADDR": "0.0.0.0:8863",
-        "RTX_GPUS": "2",
-        "COORDINATOR_GPUS": "0,1",
-        "SPARK_COUNT": "0",
-        "MODEL_ID": "wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC",
-        "MODEL_REVISION": "558931fe149f59b49d19b2376a692bd7a12fb8b7",
-        "CORE_VIEW": "k8-compact",
-        "EXPERT_BACKEND": "local"
-      }
-    },
-    {
       "name": "inkling2-mc-fp8-compact-max",
       "family": "inkling2",
       "config": "examples/configs/inkling2-exl3-max.config",

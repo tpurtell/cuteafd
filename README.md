@@ -121,10 +121,9 @@ cards labelled "simulated 5090" ran on an RTX PRO 6000 capped at
 31.8 GiB (memory only, not SM count or clocks). Earlier releases and every other
 report: [benchmarks](benchmarks/README.md).
 
-V4.1 also supports [StridedPLE](https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE),
-a byte-preserving Engram storage repack of the earlier 1017 checkpoint; its
-example configs were retired alongside 1017 in favor of official 1214 while
-engine serving support remains. When serving StridedPLE from SparkNest, mark
+V4.1 also supports the StridedPLE byte-preserving Engram storage layout; the
+earlier 1017 StridedPLE checkpoint and example configs were retired in favor of
+official 1214 while engine serving support remains. When serving StridedPLE from SparkNest, mark
 its Engram parts `nest passthrough … always`; through the FUSE daemon, decode
 loses a few percent per Engram read.
 

@@ -29,7 +29,7 @@ def engine_family(profile):
 # cuteafd-transport's installed_spark_ring_controls when advancing a config.
 CARDS = {
     "glm5_flash": ("glmf-mc-original-min", 2, 19867, [4096, 288, 8, 2048, 45],
-                   "7a73ca09d9d6218003722052e1b8389445c984cfaef832f7b1a1115a69eb0634"),
+                   "353ff478f44de5a47c72bd3202cd36051504aa289a2572e4a9653ce1b0580b60"),
     "glm5": ("glm53-mc-original-min", 4, 19869, [6144, 256, 8, 2048, 78],
              "a873790c273414f6fcee04a0b3fc104bd4ab8e7f0b4f77b8dfb01feed2576739"),
     "mimo_v2": ("mimo26-flash-min", 2, 19861, [4096, 256, 8, 2048, 48],
@@ -43,7 +43,7 @@ CARDS = {
 # Bind each CheckpointIdentity above to its selected release before any WIP
 # action. A refreshed config and gate matrix alone must not reuse old controls.
 PINS = {
-    "glm5_flash": ("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC", "558931fe149f59b49d19b2376a692bd7a12fb8b7", "original"),
+    "glm5_flash": ("wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1", "1bca67feffab2747e0e489e571185bc06336ee26", "original"),
     "glm5": ("wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC", "2e42b53e61f0f59f664c915fe2424ce9c9fa5f8e", "original"),
     "mimo_v2": ("XiaomiMiMo/MiMo-V2.6-Flash-MOPD", "2479e2d0029eca9a34cc7e7f55a121925f81908e", "original"),
     "step5": ("wrldsuksgo2mars/Step-5-Preview-EXL3-K4-MC", "aedda90d25bd02bb6520bcaf88e06e6c9bc932c4", "original"),
@@ -278,7 +278,7 @@ def installed_inputs(root, family, index):
                 and [model[k] for k in ("hidden", "routed_experts", "top_k", "moe_inter")] == CARDS[family][3][:4],
                 "wrong coordinator MiMo geometry")
         return dict(pin=pin, engine=index["engine_commit"], hashes=hashes)
-    package = {"glm5": "exl3-glm-k45", "glm5_flash": "exl3-glmf-k34", "step5": "exl3-step5-k46"}[family]
+    package = {"glm5": "exl3-glm-k45", "glm5_flash": "exl3-glmf-k34-mul1", "step5": "exl3-step5-k46"}[family]
     for capacity in (80, 2752):
         record = checked(f"share/exl3/{package}/rtx-tp1/m{capacity}/v41_exl3.json")
         require(record["gpu"] == "sm120" and record["capacity"] == capacity

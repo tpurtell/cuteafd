@@ -665,7 +665,7 @@ For ERNIE 5.5 Flash qualification, the six MLA-DSA layers accept
 Stored `k8-compact` and `k6-compact` views are offered by
 `wrldsuksgo2mars/Kimi-K3.1-Pro-EXL3-K2-MC`,
 `wrldsuksgo2mars/Muse-Spark-Open-EXL3-K4-MC`,
-`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC`,
+`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1`,
 `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC`,
 `wrldsuksgo2mars/GLM-5.3-EXL3-K4-MC`,
 `wrldsuksgo2mars/Inkling-2-Small-EXL3-K4-MC`,

@@ -297,13 +297,15 @@ checks only the selected view's manifest/index contract during discovery;
 normal inventory validates selected shard headers afterward.
 
 Publish only after this format specification has been reviewed.
-[`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC`](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC)
-is published at `558931fe149f59b49d19b2376a692bd7a12fb8b7`, with BF16
-`original` (default), `k8-compact` and `k6-compact`. The runtime-derived
+[`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1`](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1)
+is published at `1bca67feffab2747e0e489e571185bc06336ee26`, with BF16
+`original` (default), `k8-compact` and `k6-compact` (the earlier MCG
+`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC` checkpoint and its configs were
+retired on 2026-12-29, `#1618`). The runtime-derived
 `fp8-compact` view converts the selected original core to block FP8;
 the family inventory supports its attention, dense/shared FFN and head roles.
-See its [min](../examples/configs/glm53-flash-exl3-k4-mc-min.config) and
-[max](../examples/configs/glm53-flash-exl3-k4-mc-max.config) configs.
+See its [min](../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) and
+[max](../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config) configs.
 Max K8/K6/FP8 supplementary comparisons live in
 `scripts/bench/release-smoke-v51-mc-core-comparison.json`, separate from
 the original-view release row. The original max baseline still uses FP8-QK
