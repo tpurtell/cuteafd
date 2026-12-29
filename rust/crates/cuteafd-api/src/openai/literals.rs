@@ -2629,8 +2629,8 @@ mod tests {
             },
             FamilyCase {
                 name: "hy4_flash",
-                snapshot: "models--tencent--Hy4-flash/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959",
-                profile: |s| ModelProfile::new("tencent/Hy4-flash", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(s).unwrap()))),
+                snapshot: "models--tencent--Hy4.1-flash/snapshots/0db369642c550cab91645d0c4a6bc1739da2ac0c",
+                profile: |s| ModelProfile::new("tencent/Hy4.1-flash", ModelEncoding::Hy4Flash(Arc::new(hy4_flash::Hy4Encoding::from_snapshot(s).unwrap()))),
                 tokens: &["<｜hy_end:opensource｜>", "<｜hy_start:opensource｜>", "<｜hy_middle:opensource｜>", "<tool_calls:opensource>"],
                 output_grammar: &["<think:opensource>", "</think:opensource>", "<tool_calls:opensource>", "</tool_calls:opensource>", "<tool_call:opensource>", "</tool_call:opensource>", "<arg_key:opensource>", "</arg_key:opensource>", "<arg_value:opensource>", "</arg_value:opensource>"],
                 schema_grammar: false,
@@ -2656,8 +2656,8 @@ mod tests {
             },
             FamilyCase {
                 name: "ling3",
-                snapshot: "models--inclusionAI--Ling-3.2-flash/snapshots/e3042e5f03c61d012b1574a0956bb03b16f464fc",
-                profile: |s| ModelProfile::new("inclusionAI/Ling-3.2-flash", ModelEncoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(s).unwrap()))),
+                snapshot: "models--inclusionAI--Ling-3.3-flash/snapshots/dc830a57e4d00d675978946b7a48f33115a6af6c",
+                profile: |s| ModelProfile::new("inclusionAI/Ling-3.3-flash", ModelEncoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(s).unwrap()))),
                 tokens: &["<|role_end|>", "<|endoftext|>", "<role>", "<tool_call>"],
                 output_grammar: &["<think>", "</think>", "<tool_call>", "</tool_call>", "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"],
                 schema_grammar: true,

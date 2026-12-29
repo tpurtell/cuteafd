@@ -258,7 +258,7 @@ def test_v4_admits_tables_and_frozen_prefix_quota_before_first_reservation():
     assert ".host_config(" not in cache
     assert ".host_tier(" not in cache
     assert "resolve_host_config(" not in cache
-    assert "prefix_cache(engine, prefix, host_config)?" in serve
+    assert "prefix_cache(self.engine, args, self.host_config.take())" in serve
 
 
 def test_glmf_kda_only_pool_backing_has_a_prefix_kind():

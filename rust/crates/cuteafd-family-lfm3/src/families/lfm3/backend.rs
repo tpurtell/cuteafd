@@ -4,7 +4,7 @@ use super::{
     draft,
     bms::PreparedStep,
     engine::{BmsRunner, Engine},
-    prefix::{Placement, Prefix},
+    prefix::{Placement, Prefix, Snapshots},
     storage::CacheLayout,
     weights::{PinnedWeightMirror, ELASTIC_H2D_CHUNK_BYTES},
 };
@@ -25,7 +25,7 @@ use crate::shared::{
     speculation_trace::Deferred,
     token_io::{DeviceLogits, TokenSelector},
 };
-use crate::shared::{draft::state::DraftState, speculation::dflash::TAP_ROWS};
+use crate::shared::{draft::state::DraftState, speculation::dflash::{RingSpan, TAP_ROWS}};
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_api::openai::NativeRequest;
 use cuteafd_engine::{
@@ -281,7 +281,7 @@ impl<'a> ElasticLfm3Controller<'a> {
     pub fn ensure_resident(
         &self,
         engine: &Engine<'a>,
-        cache: &mut PrefixCache<HostCopyEngine<'a>>,
+        cache: &mut Snapshots<'a>,
     ) -> std::result::Result<(), String> {
         if self.stop_flag.load(Ordering::Acquire) {
             return Err("LFM3 elastic sidecar shutting down".into());
@@ -1292,7 +1292,8 @@ impl<'a> Backend<'a> for Runtime<'a> {
     type History = ();
     type Coordinates = ();
     type Encoder = Encoder;
-    type Meta = ();
+    /// What the drafter's rings in a snapshot's mark hold.
+    type Meta = RingSpan;
     type Prefix = Prefix<'a>;
     fn geometry(&self) -> scheduler::Geometry {
         let r = &self.engine.ranks[0];
@@ -1321,7 +1322,7 @@ impl<'a> Backend<'a> for Runtime<'a> {
         &self,
         args: &PrefixArgs,
         _lanes: usize,
-    ) -> Result<(Self::Prefix, PrefixCache<HostCopyEngine<'a>>)> {
+    ) -> Result<(Self::Prefix, Snapshots<'a>)> {
         ensure!(
             args.prefix_partial == Toggle::Off,
             "LFM3 convolution requires exact prefix marks"
@@ -1435,6 +1436,13 @@ impl<'a> Backend<'a> for Runtime<'a> {
         Ok(())
     }
     fn history(&self, _: &Placement) {}
+    /// The request goes on with the drafter's context that its snapshot kept, or without any. It drafts once a row of
+    /// its own has come in.
+    fn restore_draft(&self, p: &Placement, frontier: usize, _: &[u32], draft: &mut DraftState) -> Result<()> {
+        let kept = self.spec().map_or(Ok(None), |spec| spec.drafter.context_span(p.slot, frontier))?;
+        draft::restored(draft, frontier, kept);
+        Ok(())
+    }
     fn require_live(&self) -> Result<()> {
         self.engine.require_live()
     }
@@ -1640,6 +1648,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
         }
         timing.seconds += started.elapsed().as_secs_f64();
         Ok(output)
+    }
+    fn has_draft_block(&self, placement: &Placement) -> bool {
+        self.spec().is_some_and(|spec| draft::has_block(placement, spec.block(), spec.positions))
     }
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         self.spec().map_or(cuteafd_core::HeadScore::None, |spec| spec.drafter.score_source())

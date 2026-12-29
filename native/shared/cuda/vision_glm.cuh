@@ -76,6 +76,11 @@ bool valid_glm(const cuteafd_vision_spec& s) {
               : s.merger_width!=4096 || s.geometry_reserved || s.max_tokens>4096)return false;
   if(glm54_has_fq6(s)) {
     if((s.merger_extra[7] >> 60)!=0 || (s.merger_extra[5] | s.merger_extra[7])==0)return false;
+#ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
+    if(!cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54"))return false;
+#else
+    return false;
+#endif
   }
   const size_t width=s.merger_width;
   if(!extent(s,s.patch,1024*1176*2) || !extent(s,s.patch_bias,1024*4) ||

@@ -216,7 +216,7 @@ def test_every_pooled_draft_family_overrides_live_binding_quarantine():
             pooled.add(f"{fam_dir.name}/{source.relative_to(fam_dir).as_posix()}")
             assert "fn quarantine_draft_pages(&self" in text, source
     assert pooled == {"glm5/prefix.rs", "kimi_k3/prefix.rs", "qwen3_5/prefix.rs", "inkling2/cache.rs", "inkling2_mini/cache.rs",
-                      "ergo/prefix.rs", "ling3/prefix.rs"}
+                      "ergo/prefix.rs"}
     # Fixed draft rings/arrays are not DraftPagePool owners. A new owner must extend this audit.
     owners = set()
     for src_root in daemon_src_roots(root):

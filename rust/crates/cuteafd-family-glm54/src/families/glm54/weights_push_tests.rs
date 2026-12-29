@@ -119,6 +119,7 @@ fn check<const N: usize>(view: &CheckpointView, catalog: &Catalog, programs: &Pa
             let plan = fills(catalog, view, card, rank, N)?;
             stage(view, &catalog.cfg, &plan, context, &mut sink)?;
             stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
+            stage_plain8_rot64(view.snapshot(), &card.plain8_rot64, &mut sink)?;
             Ok(sink)
         },
     )
@@ -234,7 +235,135 @@ fn check_stock<const N: usize>(view: &CheckpointView, catalog: &Catalog, program
             let plan = fills(catalog, view, card, rank, N)?;
             stage(view, &catalog.cfg, &plan, context, &mut sink)?;
             stage_dense_projections(view.snapshot(), &card.staging, &mut sink)?;
+            stage_plain8_rot64(view.snapshot(), &card.plain8_rot64, &mut sink)?;
             Ok(sink)
         },
     )
+}
+
+#[test]
+fn pushed_native_non128_stock_package_matches_mounted() -> Result<()> {
+    use cuteafd_ffi::fitq2_plain8::{
+        program_name, scratch_bytes, Fitq2Plain8Phase as Phase, Fitq2Plain8Rot64Spec as Spec,
+    };
+
+    let model = tempfile::tempdir()?;
+    let installed = tempfile::tempdir()?;
+    let cfg = GlmLoopConfig {
+        hidden: 512,
+        heads: 4,
+        q_lora_rank: 256,
+        kv_lora_rank: 256,
+        index_heads: 16,
+        dense_intermediate: 512,
+        moe_intermediate: 512,
+        experts: 16,
+        ..testing::small()
+    };
+    let root = model.path();
+    let keep = |name: &str| {
+        name.ends_with(".self_attn.q_a_proj.weight")
+            || name.ends_with(".self_attn.kv_b_proj.weight")
+            || name.contains(".mlp.shared_experts.")
+            || name.ends_with(".layers.0.mlp.down_proj.weight")
+            || name.ends_with(".layers.1.self_attn.o_proj.weight")
+            || name.ends_with(".layers.0.self_attn.indexer.wk.weight")
+            || name.ends_with(".layers.0.self_attn.indexer.wq_b.weight")
+    };
+    testing::write_stock_fitq2_with(
+        &cfg,
+        root,
+        keep,
+        |name| if name.ends_with(".self_attn.kv_a_proj_with_mqa.weight") { "plain8" } else { "fq6" },
+        testing::expert_code,
+        true,
+        true,
+        |_| {},
+    );
+    let view = CheckpointView::select_with_native_non128(root, CoreView::Original, true)?;
+    let file = std::fs::OpenOptions::new().write(true).open(root.join("model.safetensors"))?;
+    for (name, record) in &view.fitq2().unwrap().records {
+        if name == catalog::HEAD
+            || name.starts_with("HEAD.in.")
+            || name.starts_with(catalog::VISION)
+            || name.starts_with("VISION.in.")
+        {
+            continue;
+        }
+        for (field, part) in &record.parts {
+            if matches!(field.as_str(), "data" | "u8" | "streams" | "s_row" | "out_signs" | "bits") {
+                let dtype = match part.dtype {
+                    cuteafd_core::DType::F32 => "F32",
+                    cuteafd_core::DType::Bf16 => "BF16",
+                    _ => "U8",
+                };
+                let data = patterned_bytes(part.byte_offset, dtype, part.byte_length as usize);
+                file.write_all_at(&data, part.byte_offset)?;
+            }
+        }
+    }
+    setxattr(root, "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty())?;
+    setxattr(root.join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty())?;
+    let view = CheckpointView::select_with_native_non128(root, CoreView::Original, true)?;
+    let catalog = testing::open(cfg, &view)?;
+    ensure!(catalog.has_native_non128(), "expected native plain8_rot64 kv_a in GLM-5.4 stock package");
+    let programs = testing::install(
+        installed.path(),
+        &catalog.cfg,
+        catalog.routed_programs(&view)?,
+        |_| 1 << 20,
+    );
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&programs)?)?;
+    let (k, n) = (catalog.cfg.hidden, catalog.cfg.kv_lora_rank + catalog.cfg.qk_rope_head_dim);
+    let arr = manifest["programs"].as_array_mut().unwrap();
+    for (phase, precision, live_rows, max_rows) in [
+        (Phase::Decode, "a16", false, 128usize),
+        (Phase::Decode, "a16", true, 128),
+        (Phase::Prefill, "a8", false, 2048),
+        (Phase::Prefill, "a16", false, 2048),
+    ] {
+        let spec = Spec {
+            k,
+            n,
+            phase,
+            min_rows: max_rows,
+            precision,
+            output_dtype: "bf16",
+            prerotated: false,
+            live_rows,
+        };
+        let mut ptrs = vec!["x", "payload", "suh", "svh", "scratch", "output"];
+        if live_rows {
+            ptrs.push("live_rows_ptr");
+        }
+        let scratch = scratch_bytes(max_rows, k, n, phase, precision, false)?;
+        let mut geom = serde_json::json!({
+            "abi_version": 1,
+            "kind": "plain8",
+            "rot_in": 128,
+            "rot_out": 64,
+            "phase": phase.as_str(),
+            "precision": precision,
+            "input_features": k,
+            "output_features": n,
+            "max_rows": max_rows,
+            "output_dtype": "bf16",
+            "prerotated": false,
+            "exact_row_cap": max_rows,
+        });
+        if live_rows {
+            geom["live_rows"] = serde_json::json!(true);
+        }
+        arr.push(serde_json::json!({
+            "name": program_name(spec),
+            "capacity_rows": max_rows,
+            "geometry": geom,
+            "pointers": ptrs.into_iter().map(|p| serde_json::json!({"name": p})).collect::<Vec<_>>(),
+            "scalars": [serde_json::json!({"type": "int32"}), serde_json::json!({"type": "int32"})],
+            "scratch_bytes_at_capacity": {"scratch": scratch},
+        }));
+    }
+    std::fs::write(&programs, serde_json::to_vec(&manifest)?)?;
+    check_stock::<1>(&view, &catalog, &programs)?;
+    check_stock::<2>(&view, &catalog, &programs)
 }

@@ -249,6 +249,8 @@ fn a_request_without_room_for_a_block_goes_on_without_drafts() -> Result<()> {
             let rows = END - left - last.len;
             bench.prefill(&bench.rig.pages, &mut last, &mut draft, rows)?;
             assert_eq!(ask(&mut bench, &mut [(&last, &mut draft, left - 1)])?, [drafts], "alone, {left} rows before the end");
+            // The scheduler gives it no turn where the drafter would give it nothing.
+            assert_eq!([&last, &roomy].map(|placement| bench.rig.backend.has_draft_block(placement)), [drafts > 0, true]);
             assert_eq!(ask(&mut bench, &mut [(&last, &mut draft, left - 1), (&roomy, &mut roomy_draft, 5)])?, [drafts, 5], "{left} rows before the end, beside another");
             assert_eq!(ask(&mut bench, &mut [(&roomy, &mut roomy_draft, 5), (&last, &mut draft, left - 1)])?, [5, drafts], "{left} rows before the end, behind another");
             assert_eq!(bench.frontier(1)?, (0, END - left));

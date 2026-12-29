@@ -16,6 +16,9 @@ pub enum Vit {
     Encoded,
     /// Encoded, and a text matrix uses the same input signs.
     SharedSigns,
+    /// Native packed FITQ 2.0 `fq6` (`rot_out=1`, `role="vision"`) vision tower (#1619):
+    /// 279 exact BF16 + 162 native `fq6` matrices + 162 `VISION.in.*` input signs.
+    NativeFq6,
     Plain,
 }
 
@@ -80,10 +83,51 @@ fn name_parts(dir: &Path, shard: usize, named: impl Fn(&str) -> bool) {
 
 /// A FITQ 2.0 package with BF16 Engram tables in a shard of their own.
 pub fn package(dir: &Path, vit: Vit) {
+    use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
     std::fs::create_dir_all(dir).unwrap();
     let layers = [1i64, 11, 21, 31];
     let lookups = layers.map(|layer| format!("model.layers.{layer}.engram_layer.lookup_table"));
     let tables = layers.map(|layer| format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"));
+    if vit == Vit::NativeFq6 {
+        let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
+        let exact = |dtype: &'static str, role: &'static str, shape: Vec<usize>| {
+            (json!({"kind":"exact","dtype":dtype,"role":role,"shape":shape}), vec![PartSpec("data", dtype, shape, Vec::new())])
+        };
+        records.push(("model.norm.weight".into(), -1, exact("BF16", "norm", vec![3072])));
+        for i in 0..4 {
+            records.push((lookups[i].clone(), layers[i], exact("I32", "lookup_table", vec![120_818])));
+            records.push((tables[i].clone(), layers[i], exact("BF16", "engram", vec![ROWS[i], 96])));
+        }
+        for (name, shape) in tower_shapes() {
+            let record = match shape[..] {
+                [n, k] if VisionContract::is_native_fq6_matrix(&name) => {
+                    let rot_in = VisionContract::expected_native_fq6_rot_in(&name).unwrap();
+                    let sign = format!("VISION.in.{name}");
+                    let (srec, mut sparts) = signs_record(k, rot_in, 1);
+                    sparts[0].3.clear();
+                    records.push((sign.clone(), -1, (srec, sparts)));
+                    let (mut rec, parts) = linear_extents("fq6", [n, k], [rot_in, 1], &sign);
+                    rec["role"] = json!("vision");
+                    (rec, parts)
+                }
+                _ => exact("BF16", "vision", shape),
+            };
+            records.push((name, -1, record));
+        }
+        let mut full = config();
+        full["quantization_config"] = json!({"quant_method":"fitq","version":"2.0.3","tile_order":"input_major","manifest":"fitq_manifest.json"});
+        write_package(dir, full, records, |_| {});
+        let ids: Vec<u8> = (0..120_818i32).flat_map(i32::to_le_bytes).collect();
+        let view = select(dir);
+        for name in &lookups {
+            let record = &view.fitq2().unwrap().records[name];
+            let part = &record.parts["data"];
+            File::options().write(true).open(dir.join(&record.shard)).unwrap().write_all_at(&ids, part.byte_offset).unwrap();
+        }
+        for (index, name) in tables.iter().enumerate() { write_own_rows(dir, name, ROWS[index], |row| row); }
+        encoded_from(dir, "synthetic/hy4-flash", &"a".repeat(40));
+        return;
+    }
     let tower = if vit == Vit::Plain { tower_shapes() } else { vec![("vit.layers.0.self_attn.q_proj.bias".into(), vec![1152])] };
     let mut exacts = vec![("model.norm.weight", "BF16", vec![3072], -1, "norm", 0)];
     for i in 0..4 {
@@ -99,6 +143,7 @@ pub fn package(dir: &Path, vit: Vit) {
         Vit::Encoded => (vec![("vision_signs", 1152, 0, 2)], vec![encoded]),
         Vit::SharedSigns => (vec![("vision_signs", 1152, 0, 2)], vec![encoded, text]),
         Vit::Plain => (vec![], vec![]),
+        Vit::NativeFq6 => unreachable!(),
     };
     generate_sparse_checkpoint(dir, 3, 42, None, &signs, &linears, &exacts);
     name_parts(dir, 0, lookup_table);
@@ -125,9 +170,10 @@ pub fn unrounded(dir: &Path) -> Vec<Vec<u8>> {
     config["text_config"]["engram_fp8_embedding"] = json!(false);
     std::fs::write(dir.join("config.json"), config.to_string()).unwrap();
     let view = select(dir);
-    let shard = File::options().write(true).open(dir.join(TABLE_SHARD)).unwrap();
     [1u32, 11, 21, 31].into_iter().zip(ROWS).map(|(layer, rows)| {
-        let part = &view.fitq2().unwrap().records[&format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight")].parts["data"];
+        let record = &view.fitq2().unwrap().records[&format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight")];
+        let shard = File::options().write(true).open(dir.join(&record.shard)).unwrap();
+        let part = &record.parts["data"];
         // Finite values of both signs, with more digits than FP8 keeps.
         let bytes: Vec<u8> = (0..rows as u32 * 96).flat_map(|at| {
             let mixed = (at + layer * 1_000_003).wrapping_mul(2_654_435_761);

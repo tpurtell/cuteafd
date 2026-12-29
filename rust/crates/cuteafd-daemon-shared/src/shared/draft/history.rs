@@ -4,7 +4,9 @@
 //! holds policy code.
 //!
 //! A serve loop's round:
-//! 1. [`Policy::plan`] before the draft pass: drafts to ask for per request;
+//! 1. [`Policy::plan`] before the draft pass: drafts to ask for per request, 0 for one that is
+//!    left out. Its accepted rows still go into the drafter's context every round, so it
+//!    drafts from its whole context when its turn comes;
 //! 2. [`Policy::shape`] after it: each proposal cut to its keep prefix and one
 //!    explore, extended by an agreeing history copy, and
 //!    fitted to the verify-row budget;
@@ -114,6 +116,9 @@ impl Policy {
         policy
     }
 
+    /// See [`DraftHistory::with_batch`].
+    pub fn with_batch(mut self, batch: usize) -> Self { self.history = self.history.with_batch(batch); self }
+
     pub fn block(&self) -> usize { self.history.spec().block }
     /// History estimate before a neural confidence score exists.
     pub fn probability(&self, id: u64, position: usize) -> f64 { self.history.probability(id, position) }
@@ -124,10 +129,15 @@ impl Policy {
     /// Drafts to ask the drafter for, per request. `requests` are (identity,
     /// room) in verifier order; `rows` is the round's verify-row budget.
     pub fn plan(&mut self, requests: &[(u64, usize)], rows: usize) -> Vec<usize> {
+        self.plan_where(requests, rows, |_| true)
+    }
+
+    /// See [`DraftHistory::plan_where`].
+    pub fn plan_where(&mut self, requests: &[(u64, usize)], rows: usize, has_block: impl Fn(usize) -> bool) -> Vec<usize> {
         let known: Vec<usize> = requests.iter().filter_map(|(id, _)| self.contexts.get(id).copied()).collect();
         let context = if known.is_empty() { 0 } else { known.iter().sum::<usize>() / known.len() };
         self.history.begin_round(context, requests.len());
-        self.history.plan(requests, rows)
+        self.history.plan_where(requests, rows, has_block)
     }
 
     /// Atomically trim `id`'s pending plan (`keep`, `granted`, `planned`, `head`,
@@ -587,9 +597,6 @@ mod tests {
         for (family, source, call) in [
             ("shared scheduler", include_str!("../qwen/scheduler.rs").to_owned(), "round_us: cycle.elapsed().as_micros() as u64"),
             ("GLM 5.3", crate::shared::source_paths::read_family_source("glm5", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
-            ("GLM Flash", crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
-            ("MiMo", crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs"), "policy.observe_timed(&outcomes, Some(history::RoundTiming::since("),
-            ("DeepSeek V4", crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs"), "round_us: round_started.elapsed().as_micros() as u64"),
             ("V4.1", crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs"), "draft.observe_round(&requests, Some(timing()));"),
         ] {
             assert!(source.contains(call), "{family}");
@@ -610,8 +617,6 @@ mod tests {
         for source in [
             include_str!("../qwen/scheduler.rs").to_owned(),
             crate::shared::source_paths::read_family_source("glm5", "serve.rs"),
-            crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs"),
-            crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs"),
         ] {
             assert!(source.contains("history::score_readback("));
             assert!(!source.contains("set_selector_readback(trace.is_some(), policy.length.control() == "));
@@ -686,10 +691,8 @@ mod tests {
         assert!(qwen.contains("constraint: a.constraint.as_ref()"), "shared qwen decode_round must pass constraint");
 
         let dsv4_src = crate::shared::source_paths::read_family_source("deepseek_v4", "serve.rs");
-        let dsv4_step = decode_body(&dsv4_src, "\nfn speculative_step(");
-        assert!(dsv4_step.contains("constraint: a.constraint.as_ref()"), "deepseek_v4 speculative_step must pass constraint");
-        let dsv4_prod = dsv4_src.split("\n#[cfg(test)]").next().unwrap();
-        assert!(dsv4_prod.contains("Compiler::with_vocab(") && !dsv4_prod.contains("Compiler::new("), "deepseek_v4 must use Compiler::with_vocab");
+        assert!(dsv4_src.contains("scheduler::schedule("));
+        assert!(include_str!("../qwen/scheduler.rs").contains("Compiler::with_vocab("));
 
         let v41_src = crate::shared::source_paths::read_family_source("deepseek_v41", "v41_native_serve/scheduler.rs");
         let v41_shape = v41_src.split_once("\npub(super) fn shape_inputs<").unwrap().1
@@ -700,13 +703,5 @@ mod tests {
         let glm5_src = crate::shared::source_paths::read_family_source("glm5", "serve.rs");
         let glm5 = decode_body(&glm5_src, "\nasync fn decode_round");
         assert!(glm5.contains("constraint: a.constraint.as_ref()"), "glm5 decode_round must pass constraint");
-
-        let glm5_flash_src = crate::shared::source_paths::read_family_source("glm5_flash", "serve.rs");
-        let glm5_flash = decode_body(&glm5_flash_src, "\nasync fn decode_round");
-        assert!(glm5_flash.contains("constraint: a.constraint.as_ref()"), "glm5_flash decode_round must pass constraint");
-
-        let mimo_src = crate::shared::source_paths::read_family_source("mimo_v2", "serve.rs");
-        let mimo = decode_body(&mimo_src, "\nasync fn decode_round");
-        assert!(mimo.contains("constraint: a.constraint.as_ref()"), "mimo_v2 decode_round must pass constraint");
     }
 }

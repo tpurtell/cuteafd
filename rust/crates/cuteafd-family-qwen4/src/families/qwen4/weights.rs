@@ -360,20 +360,27 @@ pub enum MtpFeedback<'a> {
 }
 
 impl MtpFeedback<'_> {
-    /// Residency validates that both projections have the same representation.
+    /// Format of the hidden and embedding feedback pair alone. A uniform pair
+    /// reports its code even when [`MtpWeights::residency`] reports a mixed draft.
     pub fn format(&self) -> &'static str {
         match self {
             Self::Fused(_) => "bf16",
             Self::Split([SplitWeights::Fp8 { .. }, _]) => "block-fp8",
+            Self::Split([SplitWeights::Trellis(a), SplitWeights::Trellis(b)])
+                if a.codebook.is_fitq() && a.codebook == b.codebook && a.bits != b.bits => "fitq2-dense",
             Self::Split([SplitWeights::Trellis(w), _]) => trellis_format(w),
         }
     }
 }
 
 fn trellis_format(w: &CoreWeights<'_>) -> &'static str {
-    use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q4K6};
+    use cuteafd_loader_io::formats::{
+        exl3_storage::Exl3Codebook,
+        fitq2::{FITQ2_PLAIN8_KIND, FITQ2_PLAIN8_MARKER, slots::code_kind},
+    };
     match (w.codebook, w.bits) {
-        (Exl3Codebook::FitqF32, FITQ_Q4K6) => "fq6",
+        (Exl3Codebook::FitqF32, marker) if marker == FITQ2_PLAIN8_MARKER as usize => FITQ2_PLAIN8_KIND,
+        (Exl3Codebook::FitqF32, marker) => code_kind(marker).unwrap_or("unsupported"),
         (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 6) => "k6",
         (Exl3Codebook::Mcg | Exl3Codebook::Mul1, 8) => "k8",
         _ => "unsupported",
@@ -407,6 +414,9 @@ impl<'a> MtpWeights<'a> {
         self.layer.bytes() + self.envelope().into_iter().map(|(_, t)| t.buffer.bytes).sum::<usize>()
     }
 
+    /// Validate the draft and report its dense core format. For FITQ, any
+    /// difference among the layer and split feedback codes yields `fitq2-dense`.
+    /// Fused BF16 feedback is reported separately by [`MtpFeedback::format`].
     pub fn residency(&self, hidden: usize) -> Result<&'static str> {
         if !self.layer.compact() {
             ensure!(matches!(self.feedback, MtpFeedback::Fused(_)), "split MTP feedback requires a compact layer");
@@ -415,11 +425,17 @@ impl<'a> MtpWeights<'a> {
         self.layer.check_compact_residency()?;
         let fp8 = self.layer.fp8_split();
         let trellis = self.layer.trellis_projections().next().map(|(_, w)| w);
+        let mut mixed = false;
         for (name, weight) in self.split_projections() {
             match weight {
                 SplitWeights::Fp8 { .. } if fp8 => (),
-                SplitWeights::Trellis(w) if trellis.is_some_and(|first|
-                    first.codebook == w.codebook && first.bits == w.bits && trellis_format(w) != "unsupported") => (),
+                SplitWeights::Trellis(w) => {
+                    let first = trellis.context("trellis MTP feedback requires a trellis layer")?;
+                    ensure!(first.codebook == w.codebook && trellis_format(w) != "unsupported"
+                        && (first.bits == w.bits || w.codebook.is_fitq()),
+                        "{name}: inconsistent MTP projection representation");
+                    mixed |= first.bits != w.bits;
+                }
                 _ => anyhow::bail!("{name}: inconsistent MTP projection representation"),
             }
         }
@@ -438,7 +454,7 @@ impl<'a> MtpWeights<'a> {
                 }
             }
         }
-        Ok(trellis.map_or("block-fp8", trellis_format))
+        Ok(if mixed { "fitq2-dense" } else { trellis.map_or("block-fp8", trellis_format) })
     }
 }
 

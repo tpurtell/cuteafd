@@ -2521,31 +2521,6 @@ def test_wip_sh_explicit_card_scopes_allow_multi_card_union_and_multi_family_sta
     assert 'WIP AOT scopes (ergo):' in res_ergo.stdout
     assert 'CUTEAFD_WIP_GENERIC_SPARK_COUNTS=ergo:exl3=6' in res_ergo.stdout
 
-    # 4. Ling3 config with 4 staging hosts + explicit card scopes (e.g. 0-Spark Ling3 + 4-Spark GLM5):
-    #    must NOT spuriously populate CUTEAFD_WIP_LING3_SPARK_WORLD=4.
-    ling_cfg = tmp_path / 'ling3-staged4.config'
-    ling_cfg.write_text(
-        'FAMILY=ling3\nMODEL_ID=inclusionAI/Ling-3.2-flash\nRTX_GPUS=1\nCOORDINATOR_GPUS=0\nSPARK_COUNT=4\n'
-        + ''.join(f'SPARK_{i}_HOST={cards.HOSTS[i]}\nSPARK_{i}_LANE_A=10.55.0.{i + 1}\n' for i in range(4)),
-        encoding='utf-8',
-    )
-    ling_scopes = {
-        'CUTEAFD_WIP_LING3_AOT': 'ON',
-        'CUTEAFD_WIP_GLM_AOT': 'ON',
-        'CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES': 'glm:fp8',
-        'CUTEAFD_WIP_EXPERT_FAMILIES': 'glm:fp8',
-        'CUTEAFD_WIP_GENERIC_SPARK_COUNTS': 'glm=4',
-        'CUTEAFD_WIP_SPARK_TP_ROLES': '',
-    }
-    res_ling = subprocess.run(
-        ['bash', str(ROOT / 'wip.sh'), '--slot', 'dry-ling', '--role', 'both', '--config', str(ling_cfg), '--dry-run'],
-        env=_make_wip_sh_stub_env(tmp_path / 'run-ling', hf_home, ling_scopes),
-        capture_output=True, text=True, timeout=30,
-    )
-    assert res_ling.returncode == 0, res_ling.stderr
-    assert 'WIP AOT scopes (ling3):' in res_ling.stdout
-    assert 'CUTEAFD_WIP_LING3_SPARK_WORLD' not in res_ling.stdout
-
 
 def test_wip_sh_direct_invalid_scopes_fail_closed_with_safe_actionable_diagnostics(tmp_path):
     """#845: genuine scope refusals surface clear, fixed, secret-free diagnostics (not

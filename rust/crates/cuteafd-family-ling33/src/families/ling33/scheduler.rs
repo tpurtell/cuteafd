@@ -714,11 +714,6 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     }
 
     fn verify_device(&self, sequences: &mut [(&mut Placement, &[u32])], speculative: bool, pool: &RefPagePool) -> Result<Option<DeviceLogits>> {
-        ensure!(
-            !(speculative && self.host.borrow().has_online_expert_cache()),
-            "Ling-3.3 EXPERT_SWAP_BOUNDARY=on refuses speculative verify steps until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance"
-        );
         ensure!(!speculative || self.drafts(), "Ling-3.3 has no drafter");
         // Without a drafter a row is final as soon as it has run; the scheduler accepts every one of them.
         self.step(sequences, pool, speculative, false).map(Some)
@@ -745,6 +740,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn draft(&self, sequences: &mut [DraftSeq<'_, Placement, DraftState>], timing: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
         self.drafter()?.draft(&self.engine, &self.host.borrow(), sequences, timing)
     }
+    fn has_draft_block(&self, placement: &Placement) -> bool { self.drafter.as_ref().is_some_and(|drafter| drafter.has_block(placement)) }
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         self.drafter.as_ref().map_or(cuteafd_core::HeadScore::None, |drafter| drafter.common.score_source())
     }
@@ -771,6 +767,22 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
         // `#1518` pull scheduling (zero `stream.drain()`). Routed through `self.guarded` so a
         // CUDA completion-event query failure terminates and drains the backend cleanly.
         self.guarded(|host| host.tick_online_expert_cache())
+    }
+
+    fn begin_expert_round(&self) -> Result<()> {
+        // Validate live + spark_waves health BEFORE acquiring the map pin so a guarded postcheck
+        // failure can never leak a pin before the caller constructs `ExpertRoundGuard`.
+        self.guarded(|_| Ok(()))?;
+        self.host.borrow_mut().begin_online_expert_round();
+        Ok(())
+    }
+
+    fn pump_expert_transfers(&self) -> Result<()> {
+        self.guarded(|host| host.pump_online_expert_transfers())
+    }
+
+    fn end_expert_round(&self) {
+        self.host.borrow_mut().end_online_expert_round();
     }
 }
 

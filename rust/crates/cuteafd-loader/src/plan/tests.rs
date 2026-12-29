@@ -1079,10 +1079,6 @@ fn boot_concurrency_full_plan_matrix() {
             Case { family: "ernie55_flash", label: "ernie55_flash", dir, topologies: &[(2, 0), (1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: Some(manifest), base_options: Some(options) }
         }),
         Box::new(|| {
-            let (dir, options) = cuteafd_loader_ling3::plan::families::ling3::tests::concurrency_matrix_case();
-            Case { family: "ling3", label: "ling3", dir, topologies: &[(1, 2)], concurrencies: ALL_CONCURRENCIES, manifest: None, base_options: Some(options) }
-        }),
-        Box::new(|| {
             let dir = tempfile::tempdir().unwrap();
             let options = ling33_plan_options(
                 dir.path(),
@@ -1195,7 +1191,7 @@ fn boot_concurrency_full_plan_matrix() {
     seen.insert("qwen4_moe");
     for family in ["deepseek_v41", "deepseek_v4", "glm5", "glm5_flash", "glm54", "mimo_v2",
         "qwen4", "qwen4_moe", "qwen3_5", "kimi_k3", "step5", "muse_spark", "ergo", "mistral_large4", "minimax_m3",
-        "ernie55_flash", "ling3", "ling33", "nemochonk"] {
+        "ernie55_flash", "ling33", "nemochonk"] {
         assert!(seen.contains(family), "missing concurrency family {family}");
     }
     for entry in family_registry::registry() {
@@ -2319,7 +2315,7 @@ fn native_mtp_selection_preserves_checkpoint_ownership() {
     for family in family_registry::registry().iter().filter(|family| family.id() != "step5") {
         for selected in ["off", "mtp", "dspark", "dflash2", "unknown"] {
             let previous = match (family.id(), selected) {
-                ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "ling3" | "nemochonk", "mtp") => DraftOwnership::NativeMtp,
+                ("mimo_v2" | "qwen4" | "qwen4_moe" | "qwen3_5" | "nemochonk", "mtp") => DraftOwnership::NativeMtp,
                 // Mistral Large 4's mtp_dspark ships in its own checkpoint.
                 ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini"
                     | "ernie55_flash", "dspark") => DraftOwnership::BundledDspark,
@@ -2686,7 +2682,7 @@ fn v41_tp3_tp6_layout_charges_packed_residency_and_bf16_rings() {
                             &catalog, &dir.path().join("share/PROGRAMS.json"),
                             report.prefill_unit_rows.unwrap(), gpus, 188, report.prefill_waves.unwrap() as usize,
                             report.prefill_waves.unwrap() * report.prefill_unit_rows.unwrap(),
-                            u64::from(report.decode_rows), report.decode_lanes, Default::default()).unwrap();
+                            u64::from(report.decode_rows), report.decode_lanes, Default::default(), Default::default()).unwrap();
                         let cost = if gpus == 1 { costs[0].whole } else { costs[0].half[device.index as usize] };
                         assert_eq!(cost.resident, packed(gpus as u64));
                         assert_eq!(local.bytes, cost.resident + cost.staging + workspace.iter().sum::<u64>());
@@ -4994,11 +4990,11 @@ fn glm5_flash_index_layout_pool_matches_runtime_geometry() {
                         }), attention_placement: Some(AttentionPlacement::Heads), ..sparks(2) };
                         let report = plan(dir.path(), &options).unwrap();
                         // Heads is requested: two GPUs with no programs manifest refuse `context`
-                        // (the default there, #202). Heads keeps the token keys, as the runtime's
-                        // served index cache; shared replay is single-GPU.
+                        // (the default there, #202). Heads honors the requested index cache (`keys`
+                        // or `compact`), matching the runtime's served index cache; shared replay is single-GPU.
                         if gpus == 2 && shared { assert!(!report.placement_supported); continue; }
                         let memory = report.memory_layout.unwrap();
-                        let served_index = if gpus == 2 { GlmfIndexCache::Keys } else { index };
+                        let served_index = index;
                         let geometry = glm_flash_rank_cache_geometry_rows(&cfg, cfg.layers, gpus,
                             served_index, 4, rows).unwrap();
                         let unit = geometry.logical_unit_rows;
@@ -8768,13 +8764,6 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
             }
         }),
         Box::new(|| {
-            let (dir, options) = cuteafd_loader_ling3::plan::families::ling3::tests::concurrency_matrix_case();
-            Case {
-                family: "ling3", label: "ling3", dir, gpus: 1, ranks: 2,
-                manifest: None, base_options: Some(options), expected_min_bytes: 768 * MIB,
-            }
-        }),
-        Box::new(|| {
             let dir = tempfile::tempdir().unwrap();
             let mut options = ling33_plan_options(
                 dir.path(),
@@ -8856,8 +8845,6 @@ fn every_serving_family_plan_refuses_undersized_host_cache_and_accepts_zero_and_
                     } else if family == "step5" {
                         layout.context_tokens = 262_144;
                         layout.pool_tokens = Some(262_144);
-                    } else if family == "ling3" {
-                        layout.native_mtp_layers = 1;
                     } else if family == "nemochonk" {
                         layout.native_mtp_layers = 0;
                     }

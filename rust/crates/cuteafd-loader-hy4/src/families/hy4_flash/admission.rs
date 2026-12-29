@@ -1046,12 +1046,6 @@ pub fn admit_with_boundary(
             "Hy4-flash EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {:?}",
             launch.bank.tile_order
         );
-        ensure!(
-            inputs.draft.is_none(),
-            "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (DFly2) until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable DFly2 (--dfly2=false / SPECULATOR=off) or use EXPERT_SWAP_BOUNDARY=static"
-        );
     }
     if let Onboard::Layers(p) = onboard {
         ensure!(
@@ -1197,13 +1191,26 @@ pub fn admit_with_boundary(
                 remote_count,
             )?;
             let online_sizing = if include_online {
-                Some(OnlinePullPlanSizing::compute(
+                let spark_split = cuteafd_core::tp_units::fitq_spark_split(
+                    inputs.spark_ranks,
+                    cfg.moe_intermediate,
+                )
+                .map_err(|err| {
+                    anyhow::anyhow!(
+                        "Hy4-flash EXPERT_SWAP_BOUNDARY=on invalid FITQ 2.0 Spark split \
+                         (sparks={}, intermediate={}): {err}",
+                        inputs.spark_ranks,
+                        cfg.moe_intermediate
+                    )
+                })?;
+                Some(OnlinePullPlanSizing::compute_with_tp(
                     &launch.view,
                     cfg.routed_expert_hidden,
                     cfg.moe_intermediate,
                     cfg.experts,
                     true,
                     inputs.spark_ranks,
+                    spark_split.tp,
                     remote_count,
                 )?)
             } else {

@@ -139,8 +139,8 @@ impl Exl3Exports {
             else if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" }
             else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
-        let manifest = serde_json::from_slice(&bytes)?;
-        if self.int8_decode {
+        let manifest: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if self.int8_decode || !manifest["exl3_slots"].is_null() {
             self.programs().check_export(capacity, &manifest)
         } else {
             self.prefill.check_export(capacity, &manifest)
@@ -247,6 +247,7 @@ impl Exl3ReductionPlan {
                 .with_context(|| format!("EXL3 reduction manifest {}", path.display()))?)
                 .with_context(|| format!("invalid EXL3 reduction manifest {}", path.display()))
         }).collect::<Result<Vec<_>>>()?;
+        cuteafd_loader_placement::plan::fitq_decode::native_a16_package(&manifests)?;
         let signature = |meta: &serde_json::Value| -> Result<Vec<serde_json::Value>> {
             let tile = meta["tile"].as_array().context("EXL3 export lacks reduction tile")?;
             ensure!(tile.len() == 4 && tile.iter().all(|v| v.as_u64().is_some_and(|n| n > 0)),
@@ -269,12 +270,7 @@ impl Exl3ReductionPlan {
             };
             ensure!(route_block == 8 || (route_block > 0 && route_block % 16 == 0),
                 "EXL3 export has unsupported route block");
-            let codebook = match meta.get("codebook") {
-                None => "mcg",
-                Some(value) if value.as_str() == Some("mul1") => "mul1",
-                Some(value) if value.as_str() == Some("fitq") => "fitq",
-                Some(other) => anyhow::bail!("EXL3 export has invalid codebook {other}"),
-            };
+            let codebook = cuteafd_loader_io::Exl3Codebook::manifest_codebook(meta)?.marker();
             let mut result = vec![meta["tile"].clone(), serde_json::Value::Array(threads),
                 route_block.into(),
                 meta["input_format"].as_str().unwrap_or("bf16").into(),
@@ -283,7 +279,7 @@ impl Exl3ReductionPlan {
                 meta.get("fc2_dtype").and_then(|v| v.as_str()).unwrap_or("fp16").into(),
                 meta.get("descriptor_rows").and_then(|v| v.as_u64()).unwrap_or(3).into()];
             for key in ["direct", "warp_specialized", "fused_input_rotation", "token_major_rotation", "mul1_routed_decode",
-                "a8_decode"] {
+                "a8_decode", "ragged"] {
                 result.push(meta[key].as_bool().unwrap_or(false).into());
             }
             for key in ["bits", "fitq_abi", "swiglu_limit", "output_dtype",
@@ -350,7 +346,7 @@ struct Manifest {
     capacity: usize,
     top_k: usize,
     bits: Vec<usize>,
-    /// Absent for default MCG; `"mul1"` or `"fitq"` for MUL1 or FITQ exports.
+    /// Absent for paired MCG. Native slots always carry the codebook marker.
     #[serde(default)]
     codebook: Option<String>,
     fitq_abi: Option<u64>,
@@ -407,15 +403,35 @@ struct Manifest {
     a8_decode: bool,
     #[serde(default)]
     warp_specialized: bool,
+    /// Ragged per-expert intermediate widths (#1537): binds `ragged_map_ptr` (`int32[3 * E]`).
+    #[serde(default)]
+    ragged: bool,
     /// A FITQ 2.0 slot-class binary (#1053, `native_info_version` 4): a general kernel serving every
     /// layer whose codes lie in its class menu, on the routed path the record names.
     #[serde(default)]
     fitq2_slots: Option<cuteafd_loader_placement::formats::fitq2::Fitq2SlotsRecord>,
-    /// Native MUL1 decode slots accept ordinary two-tier weights.
+    /// Native classes bind ordinary MCG/MUL1 tiers with the slot ABI.
     exl3_slots: Option<serde_json::Value>,
+    #[serde(default)]
+    token_major_rotation: bool,
+    #[serde(default)]
+    mul1_routed_decode: bool,
+    decode_schedule: Option<String>,
+    requires_route_preparation: Option<bool>,
+    descriptor_bits: Option<u32>,
 }
 
 use cuteafd_loader_placement::formats::fitq2::SlotExport;
+
+/// Ragged map encoding constants (`KERNEL-DESIGN.md` §2, SparkInfer `fitq2_routed_a8_decode`).
+pub(super) const RAGGED_MAX_BLOCKS: usize = 0xfff;
+const RAGGED_OFFSET_SHIFT: u32 = 12;
+const RAGGED_MAX_OFFSET: usize = (1 << 19) - 1;
+
+/// Whether a resident FITQ 2.0 slot layer carries a ragged per-expert width map (`"ragged_map"`).
+pub(super) fn residency_is_ragged(layout: &cuteafd_loader_placement::V41Exl3Residency) -> bool {
+    layout.buffers.iter().any(|buffer| buffer.name == "ragged_map")
+}
 
 /// The bridge info's `tile_order` word.
 fn tile_order_word(order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder) -> u32 {
@@ -516,13 +532,10 @@ impl Manifest {
         }
     }
     fn codebook(&self) -> Result<cuteafd_loader_io::Exl3Codebook> {
-        match self.codebook.as_deref() {
-            None => Ok(cuteafd_loader_io::Exl3Codebook::Mcg),
-            Some("mul1") => Ok(cuteafd_loader_io::Exl3Codebook::Mul1),
-            Some("fitq") => cuteafd_loader_io::Exl3Codebook::fitq_export(self.fitq_abi),
-            Some("mcg") => anyhow::bail!("EXL3 export must omit default mcg codebook"),
-            Some(other) => anyhow::bail!("unknown EXL3 codebook {other}"),
-        }
+        use cuteafd_loader_io::Exl3Codebook;
+        let book = Exl3Codebook::aot_codebook(self.codebook.as_deref(), self.exl3_slots.is_some())?;
+        if book.is_fitq() { Exl3Codebook::fitq_export(self.fitq_abi)?; }
+        Ok(book)
     }
     fn is_gated(&self) -> bool {
         !matches!(self.activation.as_deref(), Some("relu2" | "clamped_relu2"))
@@ -631,7 +644,9 @@ impl Manifest {
     /// against the rest of the export; `None` for an export without the record.
     fn slots(&self) -> Result<Option<SlotExport>> {
         use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, C6_MAX_ROWS};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
         let Some(record) = &self.fitq2_slots else {
+            ensure!(!self.ragged, "ragged expert width (#1537) requires a FITQ 2.0 slot-class export");
             ensure!(self.exl3_slots.is_some() || self.native_info_version != Some(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION),
                 "EXL3 native_info_version {} is the FITQ 2.0 slot ABI, but the export lacks its fitq2_slots record",
                 cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
@@ -657,36 +672,71 @@ impl Manifest {
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
         ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"],
             "a FITQ 2.0 slot export ships its core and a separate top-k sum, got {labels:?}");
+        let core_ptrs = &self.objects[0].pointer_slots;
+        if self.ragged {
+            ensure!(kernel != SlotKernel::C6Decode,
+                "ragged expert width (#1537) runs the generic A16 decode kernel, not C6");
+            ensure!(kernel != SlotKernel::A16Decode || export.tile_order == ExpertTileOrder::InputMajor,
+                "ragged A16 decode (#1537) requires input_major tiles");
+            ensure!(kernel != SlotKernel::A16Decode
+                || self.tile.as_deref().is_some_and(|tile| tile.len() == 4 && tile[1] == 128),
+                "ragged A16 decode (#1537) requires 128-neuron FC1 N tiles (tile[1] == 128)");
+            ensure!(self.intermediate % 128 == 0 && (1..=RAGGED_MAX_BLOCKS).contains(&(self.intermediate / 128)),
+                "ragged FITQ 2.0 slot export requires intermediate in 1..={RAGGED_MAX_BLOCKS} blocks of 128");
+            let expected_ptrs = if kernel == SlotKernel::A8Prefill {
+                cuteafd_ffi::SLOT_A8_PREFILL_CORE_POINTERS
+            } else {
+                cuteafd_ffi::SLOT_CORE_POINTERS
+            } + cuteafd_ffi::SLOT_RAGGED_EXTRA_POINTERS;
+            ensure!(
+                core_ptrs.len() == expected_ptrs
+                    && core_ptrs.iter().filter(|slot| slot.as_str() == "ragged_map_ptr").count() == 1
+                    && core_ptrs.last().map(String::as_str) == Some("ragged_map_ptr"),
+                "ragged FITQ 2.0 slot core must declare {expected_ptrs} pointer slots ending with ragged_map_ptr"
+            );
+        } else {
+            ensure!(
+                !core_ptrs.iter().any(|slot| slot.as_str() == "ragged_map_ptr"),
+                "non-ragged FITQ 2.0 slot core unexpectedly declares ragged_map_ptr"
+            );
+        }
         Ok(Some(export))
     }
 
-    /// A routed INT8 decode export is of the one form the engine runs, so that it binds, sizes and replies like its
-    /// 16-bit sibling.
-    fn check_a8_decode(&self) -> Result<()> {
+    /// Native A16 slots and routed INT8 decode both leave FC2 rows for a separate sum.
+    fn check_slot_program(&self) -> Result<()> {
+        if !self.a8_decode && self.exl3_slots.is_none() { return Ok(()); }
         if self.exl3_slots.is_some() {
-            ensure!(self.a8_decode && self.is_gated() && self.a8_form.is_none()
-                && matches!(self.compute, Some([12, 0 | 1])) && self.swiglu_limit == Some(10.0),
-                "native EXL3 slots support only V4.1 MUL1 INT8 decode");
+            ensure!(self.a8_form.is_none() && self.fc2_dtype.is_none() && self.segment_geometry.is_none()
+                && self.header_core.is_none() && self.header_sum.is_none()
+                && self.descriptor_bits.unwrap_or(9) == (if self.experts > 512 { 10 } else { 9 })
+                && matches!((self.compute, self.output_dtype.as_str()), (Some([12, 0]), "fp32") | (Some([12, 1]), "bf16"))
+                && (!self.a8_decode || self.is_gated() && self.swiglu_limit == Some(10.0)),
+                "native EXL3 slots require ordinary SM120 FP32 or SM121 BF16 programs");
         }
-        if !self.a8_decode { return Ok(()); }
-        ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&serde_json::json!({
-            "a8_decode": true, "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
+        let mut manifest = serde_json::json!({
+            "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
             "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_abi": self.fitq_abi,
             "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses,
             "fitq2_slots": self.fitq2_slots, "exl3_slots": self.exl3_slots, "native_info_version": self.native_info_version,
-            "fitq2_routed_layout": self.fitq2_routed_layout}))?
-            && self.fitq_ws_a8.is_none()
-            && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
-            "an EXL3 int8 decode export carries another program's contract");
+            "fitq2_routed_layout": self.fitq2_routed_layout, "token_major_rotation": self.token_major_rotation,
+            "decode_schedule": self.decode_schedule, "mul1_routed_decode": self.mul1_routed_decode,
+            "requires_route_preparation": self.requires_route_preparation,
+        });
+        if self.a8_decode { manifest["a8_decode"] = true.into(); }
+        if self.route_block != 8 { manifest["route_block"] = self.route_block.into(); }
+        ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&manifest)? == self.a8_decode
+            && self.fitq_ws_a8.is_none() && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
+            "an EXL3 slot export carries another program's contract");
         let labels = self.objects.iter().map(|object| object.label.as_str()).collect::<Vec<_>>();
         ensure!(labels == ["v41_exl3_core", "v41_exl3_sum"],
-            "an EXL3 int8 decode export ships its core and a separate top-k sum, got {labels:?}");
+            "an EXL3 slot export ships its core and a separate top-k sum, got {labels:?}");
         Ok(())
     }
 
     /// The FITQ WS A8 scratch contract of a FITQ `a8` export, validated against its
     /// own buffers; `None` for A16, for MUL1's A8 ([`Self::check_mul1_a8`]) and for the
-    /// routed INT8 decode ([`Self::check_a8_decode`]).
+    /// routed INT8 decode ([`Self::check_slot_program`]).
     fn fitq_ws_a8(&self) -> Result<Option<&super::fitq_ws_a8::Contract>> {
         match (self.activations.as_deref(), &self.fitq_ws_a8) {
             (None | Some("a16"), None) => Ok(None),
@@ -807,7 +857,7 @@ impl Manifest {
             self.bits);
         self.check_mul1_k2p5_kernel()?;
         self.check_mul1_a8()?;
-        self.check_a8_decode()?;
+        self.check_slot_program()?;
         self.fitq_ws_a8()?;
         self.fc2_dtype()?;
         let legacy = self.descriptor_rows.is_none_or(|rows| rows == 3)
@@ -823,9 +873,6 @@ impl Manifest {
     }
     fn tier_binding(&self, layout: &cuteafd_loader_placement::V41Exl3Residency, tier: usize)
         -> Result<(usize, usize, [usize; 3])> {
-        if layout.ling_slice.is_some() && tier == 1 {
-            return Ok((0, 0, [0; 3]));
-        }
         Ok((tier, self.experts, *layout.projection_counts.get(tier).context("missing EXL3 projection counts")?))
     }
 
@@ -917,29 +964,52 @@ impl Manifest {
             "EXL3 compact storage/native contract mismatch");
         let descriptor = layout.buffers.iter().find(|buffer| buffer.name == "descriptor_map")
             .context("EXL3 residency lacks descriptor map")?;
-        if layout.ling_slice.is_some() {
-            ensure!(self.bits == [4, 5] && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
-                && layout.tiers == [4] && layout.projection_counts == [[layout.experts; 3]],
-                "Ling K45 banks require exactly one resident K4 MUL1 tier");
-        } else if self.exl3_slots.is_some() {
-            ensure!(geometry.family() == Some("v41") && !layout.partial_residency
-                && layout.tiers.len() == 2 && layout.tiers[0] != layout.tiers[1]
-                && layout.tiers.iter().all(|code| self.bits.contains(code)),
-                "native MUL1 decode requires ordinary V4.1 tiers in the slot menu");
+        if self.exl3_slots.is_some() {
+            ensure!(!layout.partial_residency
+                && layout.projection_counts.len() == layout.tiers.len()
+                && codebook.accepts_native_tiers(&layout.tiers),
+                "native {} slots require distinct ordinary tiers in the slot menu", codebook.marker());
+            ensure!(!self.a8_decode || geometry.family() == Some("v41") && layout.tiers.len() == 2,
+                "native MUL1 INT8 decode requires ordinary V4.1 tiers");
         } else if slots.is_none() {
             ensure!(self.bits == layout.tiers, "EXL3 export/residency geometry mismatch");
         }
-        // The slot ABI strides descriptors by E (D10); the legacy path by E x T.
+        // Native slots keep the ordinary residency's E x T descriptor and rotation stride.
+        // FITQ slot weights use one copy per expert (strided by real `layout.experts`, D10) and
+        // allow a short EP group (`layout.experts + 1 == self.experts`) to bind against a program
+        // compiled for the upper-limit count `self.experts`, while keeping `global_to_combined` at
+        // `self.experts` entries with trailing `-1` for `route_pack`.
+        let valid_experts = if slots.is_some() {
+            (layout.experts == self.experts || layout.experts + 1 == self.experts)
+                && (layout.experts <= 512) == (self.experts <= 512)
+        } else {
+            self.experts == layout.experts
+        };
         let copies = if slots.is_some() { 1 } else { layout.tiers.len() };
-        let bytes = rows.checked_mul(self.experts).and_then(|n| n.checked_mul(copies))
+        let desc_experts = if slots.is_some() { layout.experts } else { self.experts };
+        let bytes = rows.checked_mul(desc_experts).and_then(|n| n.checked_mul(copies))
             .and_then(|n| n.checked_mul(4)).context("EXL3 descriptor extent overflow")?;
         ensure!(descriptor.bytes == bytes && descriptor.initial_words.len() == bytes / 4,
             "EXL3 resident descriptor extent mismatch");
         ensure!(self.hidden == geometry.hidden as usize
                 && self.intermediate == layout.intermediate
-                && self.experts == layout.experts
+                && valid_experts
                 && self.swiglu_limit == geometry.swiglu_limit(),
             "EXL3 export/residency geometry mismatch");
+        if slots.is_some() {
+            let g2c = layout.buffers.iter().find(|buffer| buffer.name == "global_to_combined")
+                .context("EXL3 slot residency lacks global_to_combined map")?;
+            let g2c_bytes = self.experts.checked_mul(4).context("EXL3 global_to_combined extent overflow")?;
+            ensure!(
+                g2c.bytes == g2c_bytes
+                    && g2c.initial_words.len() == self.experts
+                    && g2c.initial_words[..layout.experts].iter().copied().eq(0..layout.experts as i32)
+                    && g2c.initial_words[layout.experts..].iter().all(|&v| v == -1),
+                "EXL3 slot residency global_to_combined disagrees with compiled={} real={}",
+                self.experts,
+                layout.experts
+            );
+        }
         ensure!(self.activation.as_deref().unwrap_or("silu") == geometry.activation().exl3_manifest_name(),
             "EXL3 export activation {:?} differs from the checkpoint's {:?}", self.activation, geometry.activation());
         if !self.is_gated() {
@@ -952,7 +1022,7 @@ impl Manifest {
         let topk = if matches!(layout.layer, cuteafd_loader_placement::V41Exl3Layer::Dspark(_))
             && geometry.family() == Some("v41") { 3 } else { geometry.topk as usize };
         ensure!(self.top_k == topk, "EXL3 expert top-k mismatch");
-        if slots.is_some() {
+        if slots.is_some() || self.exl3_slots.is_some() {
             let words = &descriptor.initial_words;
             validate_slot_layer(
                 layout,
@@ -961,14 +1031,23 @@ impl Manifest {
                 layout.partial_residency,
                 layout.resident_bitset.as_deref(),
             )?;
+            if self.ragged {
+                ensure!(
+                    !layout.partial_residency,
+                    "FITQ 2.0 ragged slot layer {:?} does not support partial_residency",
+                    layout.layer
+                );
+                validate_ragged_map(layout, self.is_gated(), self.hidden, words)?;
+            }
         }
         Ok(())
     }
 
     /// One resident layer's pointer and scalar bindings over the shared `workspace` pointers: its
     /// descriptor, rotation and sign tables, the epilogue's FC2 and output, and its tiers (the four
-    /// ABI slots over `sentinel` for a slot-class binary, else the paired tiers). The FITQ WS A8
-    /// prefill adds its accumulator shift and FC2 input on top.
+    /// ABI slots over `sentinel` for a slot-class binary, else the paired tiers). Ragged slot
+    /// exports (#1537) additionally bind `"ragged_map_ptr"` from the resident `"ragged_map"` buffer.
+    /// The FITQ WS A8 prefill adds its accumulator shift and FC2 input on top.
     fn layer_bindings(
         &self,
         epilogue: Exl3Epilogue,
@@ -987,6 +1066,21 @@ impl Manifest {
             ("svh_ptr", "down_svh"),
         ] {
             pointers.insert(target.into(), buffer(source)?);
+        }
+        if self.ragged {
+            pointers.insert("ragged_map_ptr".into(), buffer("ragged_map")?);
+        } else {
+            ensure!(
+                !residency_is_ragged(layout) && buffer("ragged_map").is_err(),
+                "non-ragged EXL3 export cannot bind layer {:?} carrying ragged_map",
+                layout.layer
+            );
+            ensure!(
+                self.objects
+                    .iter()
+                    .all(|object| !object.pointer_slots.iter().any(|slot| slot == "ragged_map_ptr")),
+                "non-ragged EXL3 export unexpectedly declares ragged_map_ptr"
+            );
         }
         bind_suh_pointers(self.is_gated(), &self.objects, &mut pointers, buffer("up_suh")?, buffer("gate_suh").ok())?;
         let mut pointers = layer_pointers(epilogue, &pointers)?;
@@ -1008,17 +1102,34 @@ impl Manifest {
     }
 
     /// Which form binds this layer (DESIGN-1053 1.4): a slot-class binary binds only slot-ABI
-    /// residencies whose codes all lie in its class menu; every other export binds only
-    /// two-tier residencies. Refused by name before any other check.
+    /// residencies whose codes all lie in its class menu and whose ragged mode matches; every
+    /// other export binds only uniform two-tier residencies. Refused by name before any other check.
     fn check_fitq2_abi(&self, layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<Option<SlotExport>> {
         use cuteafd_loader_io::formats::exl3_storage::bits_tag;
         use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi;
         let codes = || layout.tiers.iter().map(|&code| bits_tag(code)).collect::<Vec<_>>().join(" + ");
         let slots = self.slots()?;
+        let layout_ragged = residency_is_ragged(layout);
         match (slots, layout.fitq2_abi) {
             (Some(contract), Fitq2RoutedAbi::Slots) => {
                 ensure!(layout.codebook == cuteafd_loader_io::Exl3Codebook::FitqF32,
                     "FITQ 2.0 slot exports bind FP32 row-scale FITQ weights");
+                ensure!(
+                    layout_ragged == self.ragged,
+                    "{}",
+                    if self.ragged {
+                        format!(
+                            "FITQ 2.0 ragged slot export cannot bind uniform layer {:?} (residency lacks ragged_map)",
+                            layout.layer
+                        )
+                    } else {
+                        format!(
+                            "FITQ 2.0 uniform slot export cannot bind ragged layer {:?} \
+                             (residency carries ragged_map; bind a ragged=true export)",
+                            layout.layer
+                        )
+                    }
+                );
                 let menu = contract.kernel.menu(contract.class);
                 ensure!((1..=cuteafd_loader_io::formats::fitq2::slots::SLOT_COUNT).contains(&layout.tiers.len())
                     && layout.tiers.iter().all(|code| menu.contains(code)),
@@ -1034,7 +1145,14 @@ impl Manifest {
             (None, Fitq2RoutedAbi::Slots) => anyhow::bail!(
                 "FITQ 2.0 layer {:?} ({}) is laid out for the slot ABI (3 x E descriptors); only a slot-class \
                  export binds it", layout.layer, codes()),
-            (None, Fitq2RoutedAbi::Paired) => Ok(None),
+            (None, Fitq2RoutedAbi::Paired) => {
+                ensure!(
+                    !self.ragged && !layout_ragged,
+                    "ragged expert width (#1537) is supported only on the FITQ 2.0 slot ABI (layer {:?})",
+                    layout.layer
+                );
+                Ok(None)
+            }
         }
     }
 
@@ -1211,16 +1329,6 @@ impl<'a> Exl3Workspace<'a> {
                 align,
             )?,
         )?)
-    }
-
-    /// Class banks over one arena: every shared buffer once at its widest bank's bytes, plus each bank's private
-    /// storage ([`Exl3WorkspaceLayout::from_packages_with_align`], each bank a package of one capacity).
-    ///
-    /// [`Exl3WorkspaceLayout::from_packages_with_align`]: cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align
-    pub fn plan_banks(banks: &[serde_json::Value], format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<usize> {
-        let packages: Vec<&[serde_json::Value]> = banks.iter().map(std::slice::from_ref).collect();
-        Ok(usize::try_from(cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout::from_packages_with_align(
-            &packages, format == Exl3InputFormat::Fp8K32, epilogue, Exl3WorkspaceAlign::Standard)?.bytes()?)?)
     }
 
     pub fn new(library: &'a NativeLibrary, directories: &[PathBuf],
@@ -1508,12 +1616,19 @@ fn slot_sentinel(library: &NativeLibrary) -> Result<DeviceAllocation<'_>> {
     Ok(guard)
 }
 
+fn slot_stride(layout: &cuteafd_loader_placement::V41Exl3Residency) -> Result<usize> {
+    let copies = if layout.codebook.is_fitq() { 1 } else { layout.tiers.len() };
+    layout.experts.checked_mul(copies).context("EXL3 slot stride overflow")
+}
+
 /// Bind all four ABI slots of one slot-ABI layer (DESIGN-1053 1.4(i)): resident slots `0..k` take
 /// the layer's tier regions, counts and marker; absent slots `k..4` take the shared `sentinel`
 /// (row-scale pointers past its header), code 0 and zero counts. Descriptors, rotations and the
-/// top-k sum are strided by one `total_experts = E`.
+/// top-k sum share the residency's stride (`layout.experts` for FITQ slots — either equal to
+/// `compiled_experts` or `compiled_experts - 1` for a short EP group — and `layout.experts x T`
+/// for ordinary tiers).
 fn bind_slot_tiers(
-    experts: usize,
+    compiled_experts: usize,
     layout: &cuteafd_loader_placement::V41Exl3Residency,
     buffer: impl Fn(&str) -> Result<CuteafdDeviceBuffer>,
     sentinel: CuteafdDeviceBuffer,
@@ -1522,9 +1637,11 @@ fn bind_slot_tiers(
 ) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::slots::{SLOT_ABSENT_CODE, SLOT_COUNT};
     let k = layout.tiers.len();
-    ensure!((1..=SLOT_COUNT).contains(&k) && layout.projection_counts.len() == k && layout.experts == experts,
-        "FITQ 2.0 slot layer {:?} binds 1..={SLOT_COUNT} slots over {experts} experts, got {k} tiers, {} count \
-         triples and {} experts", layout.layer, layout.projection_counts.len(), layout.experts);
+    let valid_experts = (layout.experts == compiled_experts || layout.experts + 1 == compiled_experts)
+        && (layout.experts <= 512) == (compiled_experts <= 512);
+    ensure!((1..=SLOT_COUNT).contains(&k) && layout.projection_counts.len() == k && valid_experts,
+        "FITQ 2.0 slot layer {:?} binds 1..={SLOT_COUNT} slots over {compiled_experts} (or short {}) experts, got {k} tiers, {} count \
+         triples and {} experts", layout.layer, compiled_experts.saturating_sub(1), layout.projection_counts.len(), layout.experts);
     let header = cuteafd_loader_io::formats::exl3_storage::FITQ_Q_SROW_HEADER_BYTES;
     let rows = CuteafdDeviceBuffer {
         ptr: sentinel.ptr.cast::<u8>().wrapping_add(header).cast(),
@@ -1533,9 +1650,13 @@ fn bind_slot_tiers(
     };
     // The decode core indexes descriptors and rotations by total_experts. The sum uses
     // weight_num_experts for that same stride. Only the route map always has E entries.
-    let stride = if layout.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 { experts * k } else { experts };
-    let stride = i32::try_from(stride)?;
-    for (name, value) in [("total_experts", stride), ("route_num_experts", i32::try_from(experts)?), ("weight_num_experts", stride)] {
+    let stride = i32::try_from(slot_stride(layout)?)?;
+    let route_experts = i32::try_from(layout.experts)?;
+    for (name, value) in [
+        ("total_experts", stride),
+        ("route_num_experts", route_experts),
+        ("weight_num_experts", stride),
+    ] {
         values.insert(name.into(), value);
     }
     for slot in 0..SLOT_COUNT {
@@ -1543,7 +1664,7 @@ fn bind_slot_tiers(
             Some(&code) => {
                 for (field, source) in tier_weight_sources(layout.codebook, slot) {
                     let mut bound = buffer(&source)?;
-                    if field.ends_with("_global") {
+                    if layout.codebook.is_fitq() && field.ends_with("_global") {
                         bound = fitq_row_scale_rows(code, bound)?;
                     }
                     pointers.insert(format!("t{slot}_{field}_ptr"), bound);
@@ -1604,19 +1725,18 @@ pub(crate) fn validate_slot_layer(
         );
         ensure!(
             counts.iter().all(|&count| count <= pool_cap_limit)
-                && counts.iter().any(|&count| count > 0)
+                // A uniform native checkpoint retains an empty adjacent tier.
+                && (!layout.codebook.is_fitq() || counts.iter().any(|&count| count > 0))
                 && (gated || counts[0] == 0),
             "FITQ 2.0 slot layer {:?}: slot {slot} counts {counts:?} (gated {gated}, limit {pool_cap_limit})",
             layout.layer
         );
     }
-    ensure!(
-        descriptor.len() == 3 * experts,
-        "FITQ 2.0 slot layer {:?}: descriptor holds {} words, expected 3 x E = {}",
-        layout.layer,
-        descriptor.len(),
-        3 * experts
-    );
+    let stride = slot_stride(layout)?;
+    let words = stride.checked_mul(3).context("EXL3 slot descriptor size overflow")?;
+    ensure!(stride >= experts && descriptor.len() == words,
+        "EXL3 slot layer {:?}: descriptor holds {} words, expected 3 x {} = {words}",
+        layout.layer, descriptor.len(), if layout.codebook.is_fitq() { "E" } else { "E x T" });
 
     if partial_residency {
         let mask = resident_mask.with_context(|| {
@@ -1712,7 +1832,7 @@ pub(crate) fn validate_slot_layer(
     };
 
     for (row, name) in ["gate", "up", "down"].into_iter().enumerate() {
-        let entries = &descriptor[row * experts..(row + 1) * experts];
+        let entries = &descriptor[row * stride..row * stride + experts];
         if row == 0 && !gated {
             if let Some(expert) = entries.iter().position(|&word| word != -1) {
                 anyhow::bail!(
@@ -1787,6 +1907,234 @@ pub(crate) fn validate_slot_layer(
                     layout.projection_counts[slot][row]
                 );
             }
+        }
+    }
+    Ok(())
+}
+
+/// Host validation of a ragged slot layer's `ragged_map` (`int32[3 * E]`, `KERNEL-DESIGN.md` §2
+/// & SparkInfer `fitq2_slots.py::ragged_map_words` / `_validate_ragged_tier_storage`) and its
+/// resident per-slot storage extents (`tierN_{w13,w2,w13_srow,w2_srow}`).
+/// `descriptor` must already have passed [`validate_slot_layer`] with `partial_residency == false`.
+pub(crate) fn validate_ragged_map(
+    layout: &cuteafd_loader_placement::V41Exl3Residency,
+    gated: bool,
+    hidden: usize,
+    descriptor: &[i32],
+) -> Result<()> {
+    use cuteafd_loader_io::formats::exl3_storage::{fitq_routed_code, fitq_srow_header_bytes, tile_bytes};
+    const EMPTY_REGION_STUB_BYTES: usize = 16;
+
+    let experts = layout.experts;
+    let k = layout.tiers.len();
+    let bits = if experts <= 512 { 9 } else { 10 };
+    let local_mask = (1usize << bits) - 1;
+    ensure!(
+        hidden > 0 && hidden % 16 == 0,
+        "FITQ 2.0 ragged slot layer {:?}: invalid hidden {hidden} (expected positive multiple of 16)",
+        layout.layer
+    );
+    ensure!(
+        layout.projection_counts.len() == k,
+        "FITQ 2.0 ragged slot layer {:?}: {k} tiers but {} count triples",
+        layout.layer,
+        layout.projection_counts.len()
+    );
+    ensure!(
+        layout.intermediate % 128 == 0 && (1..=RAGGED_MAX_BLOCKS).contains(&(layout.intermediate / 128)),
+        "FITQ 2.0 ragged slot layer {:?}: invalid intermediate {} (expected 1..={RAGGED_MAX_BLOCKS} blocks of 128)",
+        layout.layer,
+        layout.intermediate
+    );
+    let max_blocks = layout.intermediate / 128;
+    let map = layout
+        .buffers
+        .iter()
+        .find(|buffer| buffer.name == "ragged_map")
+        .with_context(|| format!("FITQ 2.0 ragged slot layer {:?}: lacks ragged_map buffer", layout.layer))?;
+    let expected_words = 3usize.checked_mul(experts).context("FITQ 2.0 ragged_map extent overflow")?;
+    let expected_bytes = expected_words.checked_mul(4).context("FITQ 2.0 ragged_map byte overflow")?;
+    ensure!(
+        map.bytes == expected_bytes && map.initial_words.len() == expected_words,
+        "FITQ 2.0 ragged slot layer {:?}: ragged_map holds {} bytes / {} words, expected {expected_bytes} bytes / {expected_words} words",
+        layout.layer,
+        map.bytes,
+        map.initial_words.len()
+    );
+    let words = &map.initial_words;
+    if !gated {
+        if let Some(expert) = words[..experts].iter().position(|&word| word != 0) {
+            anyhow::bail!(
+                "FITQ 2.0 ragged slot layer {:?}: ungated ragged_map gate row must be 0, expert {expert} holds {}",
+                layout.layer,
+                words[expert]
+            );
+        }
+    }
+    let mut n_blocks = vec![0usize; experts];
+    for expert in 0..experts {
+        let up_word = words[experts + expert];
+        let down_word = words[2 * experts + expert];
+        ensure!(
+            up_word >= 0 && down_word >= 0,
+            "FITQ 2.0 ragged slot layer {:?}: negative ragged_map word for expert {expert}",
+            layout.layer
+        );
+        let up_n = (up_word as usize) & RAGGED_MAX_BLOCKS;
+        let down_n = (down_word as usize) & RAGGED_MAX_BLOCKS;
+        ensure!(
+            up_n <= max_blocks && up_n == down_n,
+            "FITQ 2.0 ragged slot layer {:?}: expert {expert} ragged_map block counts disagree (up {up_n}, down {down_n}, max {max_blocks})",
+            layout.layer
+        );
+        if gated {
+            let gate_word = words[expert];
+            ensure!(
+                gate_word >= 0,
+                "FITQ 2.0 ragged slot layer {:?}: negative ragged_map gate word for expert {expert}",
+                layout.layer
+            );
+            let gate_n = (gate_word as usize) & RAGGED_MAX_BLOCKS;
+            ensure!(
+                gate_n == up_n,
+                "FITQ 2.0 ragged slot layer {:?}: expert {expert} gate block count {gate_n} != up {up_n}",
+                layout.layer
+            );
+        }
+        n_blocks[expert] = up_n;
+    }
+    let mut slot_gate_totals = vec![0usize; k];
+    let mut slot_w13_blocks = vec![0usize; k];
+    let mut slot_w2_blocks = vec![0usize; k];
+    for row in 0..3 {
+        if row == 0 && !gated {
+            continue;
+        }
+        let mut members: Vec<Vec<(usize, usize)>> = vec![Vec::new(); k];
+        for (expert, &desc) in descriptor[row * experts..(row + 1) * experts].iter().enumerate() {
+            ensure!(
+                desc >= 0,
+                "FITQ 2.0 ragged slot layer {:?}: negative descriptor for expert {expert} row {row}",
+                layout.layer
+            );
+            let slot = (desc as usize) >> bits;
+            ensure!(
+                slot < k,
+                "FITQ 2.0 ragged slot layer {:?}: descriptor slot {slot} >= {k} for expert {expert} row {row}",
+                layout.layer
+            );
+            let local = (desc as usize) & local_mask;
+            members[slot].push((local, expert));
+        }
+        for (slot, slot_members) in members.iter_mut().enumerate() {
+            slot_members.sort_unstable();
+            let base = if row == 1 && gated { slot_gate_totals[slot] } else { 0 };
+            let mut offset = 0usize;
+            for &(_, expert) in slot_members.iter() {
+                let expected_offset = base + offset;
+                ensure!(
+                    expected_offset <= RAGGED_MAX_OFFSET,
+                    "FITQ 2.0 ragged slot layer {:?}: expert {expert} row {row} offset {expected_offset} exceeds {RAGGED_MAX_OFFSET}",
+                    layout.layer
+                );
+                let actual_offset = (words[row * experts + expert] as usize) >> RAGGED_OFFSET_SHIFT;
+                ensure!(
+                    actual_offset == expected_offset,
+                    "FITQ 2.0 ragged slot layer {:?}: expert {expert} row {row} ragged_map offset {actual_offset} != expected {expected_offset}",
+                    layout.layer
+                );
+                offset += n_blocks[expert];
+            }
+            match row {
+                0 => slot_gate_totals[slot] = offset,
+                1 => slot_w13_blocks[slot] = base + offset,
+                2 => slot_w2_blocks[slot] = offset,
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    // Match SparkInfer `fitq2_slots.py::_validate_ragged_tier_storage` and `KERNEL-DESIGN.md` §2:
+    // per resident slot, w13/w2 hold exact compact blocks (`8 * (H/16) * tile_bytes` per 128-block,
+    // or a 16-byte stub when 0 blocks), w13_srow holds `header + w13_blocks * 128 * 4` (or `header + 16`),
+    // and w2_srow holds `header + down_experts * H * 4` (one row per down expert in the slot, including
+    // 0-block experts since FC2 scales remain indexed by `local * H`, or `header + 16` when `down == 0`).
+    for (slot, &code) in layout.tiers.iter().enumerate() {
+        ensure!(
+            fitq_routed_code(code),
+            "FITQ 2.0 ragged slot layer {:?}: unsupported FITQ routed code {code} in slot {slot}",
+            layout.layer
+        );
+        let block_bytes = (hidden / 16)
+            .checked_mul(8)
+            .and_then(|tiles| tiles.checked_mul(tile_bytes(code)))
+            .context("FITQ 2.0 ragged slot block byte extent overflow")?;
+        let w13_blocks = slot_w13_blocks[slot];
+        let w2_blocks = slot_w2_blocks[slot];
+        let down_experts = layout.projection_counts[slot][2];
+        let header = fitq_srow_header_bytes(code);
+
+        let expected_w13 = if w13_blocks == 0 {
+            EMPTY_REGION_STUB_BYTES
+        } else {
+            w13_blocks
+                .checked_mul(block_bytes)
+                .context("FITQ 2.0 ragged slot w13 byte extent overflow")?
+        };
+        let expected_w2 = if w2_blocks == 0 {
+            EMPTY_REGION_STUB_BYTES
+        } else {
+            w2_blocks
+                .checked_mul(block_bytes)
+                .context("FITQ 2.0 ragged slot w2 byte extent overflow")?
+        };
+        let expected_w13_srow_payload = if w13_blocks == 0 {
+            EMPTY_REGION_STUB_BYTES
+        } else {
+            w13_blocks
+                .checked_mul(128)
+                .and_then(|neurons| neurons.checked_mul(4))
+                .context("FITQ 2.0 ragged slot w13_srow byte extent overflow")?
+        };
+        let expected_w13_srow = header
+            .checked_add(expected_w13_srow_payload)
+            .context("FITQ 2.0 ragged slot w13_srow header overflow")?;
+        let expected_w2_srow_payload = if down_experts == 0 {
+            EMPTY_REGION_STUB_BYTES
+        } else {
+            down_experts
+                .checked_mul(hidden)
+                .and_then(|elems| elems.checked_mul(4))
+                .context("FITQ 2.0 ragged slot w2_srow byte extent overflow")?
+        };
+        let expected_w2_srow = header
+            .checked_add(expected_w2_srow_payload)
+            .context("FITQ 2.0 ragged slot w2_srow header overflow")?;
+
+        for (suffix, expected_bytes) in [
+            ("w13", expected_w13),
+            ("w2", expected_w2),
+            ("w13_srow", expected_w13_srow),
+            ("w2_srow", expected_w2_srow),
+        ] {
+            let name = format!("tier{slot}_{suffix}");
+            let buf = layout
+                .buffers
+                .iter()
+                .find(|buffer| buffer.name == name)
+                .with_context(|| {
+                    format!(
+                        "FITQ 2.0 ragged slot layer {:?}: lacks resident buffer {name}",
+                        layout.layer
+                    )
+                })?;
+            ensure!(
+                buf.bytes == expected_bytes,
+                "FITQ 2.0 ragged slot layer {:?}: {name} holds {} bytes, expected {expected_bytes} bytes \
+                 (w13_blocks={w13_blocks}, w2_blocks={w2_blocks}, down_experts={down_experts}, hidden={hidden}, code={code})",
+                layout.layer,
+                buf.bytes
+            );
         }
     }
     Ok(())
@@ -1967,14 +2315,16 @@ impl<'a> Exl3Modules<'a> {
     pub unsafe fn load(
         library: &'a NativeLibrary, directory: &Path, format: Exl3InputFormat,
     ) -> Result<Self> {
-        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
+        let raw_manifest: serde_json::Value =
+            serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
+        let meta: Manifest = serde_json::from_value(raw_manifest.clone())?;
         let paths = Exl3ModulePaths {
             core: directory.join(EXL3_CORE_LIBRARY),
             routes: meta.route_preparation.as_ref().map(|route| directory.join(&route.manifest)
                 .parent().unwrap().join(EXL3_ROUTES_LIBRARY)),
         };
         // SAFETY: same trusted-package contract, with its installed library paths.
-        unsafe { Self::load_manifest(library, directory, format, ModuleSource::Paths(paths), meta) }
+        unsafe { Self::load_manifest(library, directory, format, ModuleSource::Paths(paths), meta, &raw_manifest) }
     }
 
     /// The authenticated export these modules were loaded from, if sealed.
@@ -1995,10 +2345,12 @@ impl<'a> Exl3Modules<'a> {
     /// As [`Self::load`], for the export's trusted native images.
     pub unsafe fn load_sealed(library: &'a NativeLibrary, export: &dyn Exl3SealedExport,
         format: Exl3InputFormat) -> Result<Self> {
-        let meta: Manifest = serde_json::from_slice(&export.read(EXL3_MANIFEST)?)
+        let raw_manifest: serde_json::Value = serde_json::from_slice(&export.read(EXL3_MANIFEST)?)
+            .with_context(|| format!("EXL3 export {}", export.label().display()))?;
+        let meta: Manifest = serde_json::from_value(raw_manifest.clone())
             .with_context(|| format!("EXL3 export {}", export.label().display()))?;
         // SAFETY: forwarded trusted-export contract.
-        unsafe { Self::load_manifest(library, export.label(), format, ModuleSource::Sealed(export), meta) }
+        unsafe { Self::load_manifest(library, export.label(), format, ModuleSource::Sealed(export), meta, &raw_manifest) }
     }
 
     /// # Safety
@@ -2006,13 +2358,16 @@ impl<'a> Exl3Modules<'a> {
     /// are trusted for the current device. Assets always come from `directory`.
     pub unsafe fn load_from(library: &'a NativeLibrary, directory: &Path,
         format: Exl3InputFormat, paths: Exl3ModulePaths) -> Result<Self> {
-        let meta: Manifest = serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
+        let raw_manifest: serde_json::Value =
+            serde_json::from_slice(&super::read_export_manifest_bytes(directory, None)?)?;
+        let meta: Manifest = serde_json::from_value(raw_manifest.clone())?;
         // SAFETY: caller supplies the trusted module ABI; only parsing is factored out.
-        unsafe { Self::load_manifest(library, directory, format, ModuleSource::Paths(paths), meta) }
+        unsafe { Self::load_manifest(library, directory, format, ModuleSource::Paths(paths), meta, &raw_manifest) }
     }
 
     unsafe fn load_manifest(library: &'a NativeLibrary, directory: &Path,
-        format: Exl3InputFormat, source: ModuleSource<'_>, meta: Manifest) -> Result<Self> {
+        format: Exl3InputFormat, source: ModuleSource<'_>, meta: Manifest,
+        raw_manifest: &serde_json::Value) -> Result<Self> {
         let device = crate::shared::memory::device::Device { library, id: library.cuda_get_device()? };
         let owner = device.own(|| {
             meta.group_rows()?;
@@ -2027,6 +2382,11 @@ impl<'a> Exl3Modules<'a> {
             );
 
             meta.validate_native_contract()?;
+            if meta.exl3_slots.is_some() {
+                let gpu = library.cuda_device_info(device.id)?;
+                let compute = [gpu.compute_capability_major, gpu.compute_capability_minor];
+                ensure!(meta.compute == Some(compute), "native EXL3 slot target {:?} differs from device {compute:?}", meta.compute);
+            }
             let sealed = match &source {
                 ModuleSource::Paths(_) => None,
                 ModuleSource::Sealed(export) => {
@@ -2041,6 +2401,7 @@ impl<'a> Exl3Modules<'a> {
                     V41Exl3Kernel::from_sealed_library(export.open(EXL3_CORE_LIBRARY)?, export.geometry())?,
             } };
             let info = kernel.info();
+            info.validate_manifest_ragged(raw_manifest)?;
             ensure!(
                 info.version == meta.native_info_version.unwrap_or(2)
                     && info.hidden == meta.hidden
@@ -2057,7 +2418,11 @@ impl<'a> Exl3Modules<'a> {
                             tile_order: tile_order_word(contract.tile_order),
                             abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
                         },
-                        (Some(native), None) if meta.exl3_slots.is_some() => native == cuteafd_ffi::V41Exl3SlotInfo::MUL1,
+                        (Some(native), None) if meta.exl3_slots.is_some() => match meta.codebook()? {
+                            cuteafd_loader_io::Exl3Codebook::Mul1 => native == cuteafd_ffi::V41Exl3SlotInfo::MUL1,
+                            cuteafd_loader_io::Exl3Codebook::Mcg => native == cuteafd_ffi::V41Exl3SlotInfo::MCG,
+                            cuteafd_loader_io::Exl3Codebook::FitqF32 => false,
+                        },
                         (None, None) if meta.exl3_slots.is_none() => info.bits[..info.tier_count]
                             .iter()
                             .map(|b| *b as usize)
@@ -2250,11 +2615,39 @@ impl<'a> Exl3Execution<'a> {
             "invalid FITQ 2.0 routed TP{routed_tp} for intermediate {}",
             geometry.intermediate
         );
-        ensure!(
-            ep_groups > 0 && (geometry.experts as usize) % ep_groups == 0,
-            "invalid FITQ 2.0 routed EP{ep_groups} for experts {}",
-            geometry.experts
-        );
+        Self::validate_fitq2_width(meta, geometry, capacity, routed_tp, ep_groups,
+            geometry.intermediate as usize / routed_tp, tile_order, expected_compute)
+    }
+
+    /// Contiguous Spark H128 partitions have rank-dependent widths. Check
+    /// against the actual rank, not the average or any width in the package.
+    pub(in crate::shared) fn validate_fitq2_spark_rank(
+        meta: &serde_json::Value, geometry: cuteafd_core::ExpertGeometry, capacity: u32,
+        world: usize, rank: usize,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    ) -> Result<()> {
+        let shard = cuteafd_loader_placement::formats::fitq2::routed_shard(
+            geometry.intermediate as usize, world, rank)?;
+        Self::validate_fitq2_width(meta, geometry, capacity, world, 1, shard.width, tile_order, [12, 1])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_fitq2_width(
+        meta: &serde_json::Value, geometry: cuteafd_core::ExpertGeometry, capacity: u32,
+        routed_tp: usize, ep_groups: usize, width: usize,
+        tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+        expected_compute: [i32; 2],
+    ) -> Result<()> {
+        let compiled_experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(
+            geometry.experts as usize,
+            ep_groups,
+        )
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "invalid FITQ 2.0 routed EP{ep_groups} for experts {}",
+                geometry.experts
+            )
+        })?;
         ensure!(
             meta.get("fitq_abi").and_then(|v| v.as_u64()) == Some(1),
             "native FITQ 2.0 routed export requires explicit fitq_abi == 1 (got {:?})",
@@ -2274,8 +2667,8 @@ impl<'a> Exl3Execution<'a> {
         ensure!(
             parsed.capacity == capacity as usize
                 && parsed.hidden == geometry.hidden as usize
-                && parsed.intermediate == geometry.intermediate as usize / routed_tp
-                && parsed.experts == geometry.experts as usize / ep_groups
+                && parsed.intermediate == width
+                && parsed.experts == compiled_experts
                 && parsed.top_k == geometry.topk as usize
                 && parsed.swiglu_limit == geometry.swiglu_limit()
                 && parsed.activation.as_deref().unwrap_or("silu") == expected_activation
@@ -3243,10 +3636,10 @@ mod tests {
         use cuteafd_core::spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS};
         use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
-        let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
+        let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0, ep_groups: 1, ep_rank: 0, total_experts: experts,
             codebook, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
             partial_residency: false, resident_bitset: None,
-            ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
+            intermediate_start: 0, experts, intermediate: 1024,
             tiers: vec![4, 5], projection_counts: vec![], loads: vec![], unit_map: None,
             buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 3 * experts * 2 * 4,
                 initial_words: vec![0; 3 * experts * 2] }],
@@ -3304,10 +3697,10 @@ mod tests {
         let root = tempfile::tempdir()?;
         for compact in [false, true] {
             let rows = if compact { 7 } else { 3 };
-            let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0, ep_groups: 1, ep_rank: 0,
+            let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0, ep_groups: 1, ep_rank: 0, total_experts: geometry.experts as usize,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
                 partial_residency: false, resident_bitset: None,
-                ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
+                intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
                 tiers: vec![4, 5], projection_counts: vec![], loads: vec![],
                 unit_map: compact.then(|| RankUnits::new(UnitRule::Rotated,
                     geometry.experts as usize, geometry.intermediate as usize, 128, 3, 6, 0)).transpose()?,
@@ -3475,9 +3868,10 @@ mod tests {
             rank: 0,
             ep_groups: 1,
             ep_rank: 0,
+            total_experts: geometry.experts as usize,
             codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
             partial_residency: false, resident_bitset: None,
-            ling_slice: None, intermediate_start: 0,
+            intermediate_start: 0,
             experts: geometry.experts as usize,
             intermediate: 384,
             tiers: tiers.to_vec(),
@@ -3761,28 +4155,6 @@ mod tests {
         assert_eq!(sum.get("scratch"), partial.get("scratch"));
         assert_eq!(Exl3Workspace::plan(&directories, Exl3InputFormat::Bf16, Exl3Epilogue::PartialReplies)? + 16 * 64,
             Exl3Workspace::plan(&directories, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?);
-        Ok(())
-    }
-
-    /// Ling class banks share one m80 arena: the scratch is planned once and
-    /// each bank adds only its private LUT.
-    #[test]
-    fn same_capacity_class_banks_plan_one_arena_and_each_banks_lut() -> Result<()> {
-        let bank = |activation: &str| serde_json::json!({
-            "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "activation": activation,
-            "sparkinfer_revision": "test", "hidden": 8, "intermediate": 16,
-            "experts": 1, "capacity": 80, "top_k": 1, "bits": [4, 5],
-            "swiglu_limit": serde_json::Value::Null, "direct": false, "sms": 48,
-            "blocks_per_sm": 1, "objects": [],
-            "trellis_lut": {"file": "lut", "bytes": 32, "sha256": "test"},
-            "buffers": {
-                "scratch": {"bytes": 4096, "allocation": "scratch", "dtype": "f16", "zero_on_create": false},
-                "output": {"bytes": 1280, "allocation": "output", "dtype": "bf16", "zero_on_create": false}}});
-        let banks = [bank("silu"), bank("silu_post_clamp")];
-        let one = Exl3Workspace::plan_manifests(&banks[..1], Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?;
-        assert_eq!(one, 4096 + 1280 + 32);
-        assert_eq!(Exl3Workspace::plan_banks(&banks, Exl3InputFormat::Bf16, Exl3Epilogue::Sum)?,
-            one + 32);
         Ok(())
     }
 
@@ -4127,51 +4499,6 @@ mod tests {
     }
 
     #[test]
-    fn ling_class_banks_validate_their_own_activation_not_the_process_geometry() -> Result<()> {
-        let cfg = crate::shared::experts::ling_banks::tests::official();
-        let once0 = cuteafd_core::ExpertGeometry::ling3("once0-v1").unwrap();
-        let post10 = cuteafd_core::ExpertGeometry::ling3("post10-v1").unwrap();
-        // The pre-SiLU clamp-10 contract a process-global geometry could carry.
-        let plain = cuteafd_core::ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..once0 };
-        let layout = |layer: usize| {
-            let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
-            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
-                codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
-                partial_residency: false, resident_bitset: None,
-                ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
-                tiers: vec![4], projection_counts: vec![[512; 3]], unit_map: None, loads: vec![],
-                buffers: vec![cuteafd_loader_placement::V41Exl3ResidentBuffer { name: "descriptor_map".into(),
-                    bytes: 3 * 512 * 4, initial_words: vec![0; 3 * 512] }] }
-        };
-        let manifest = |activation: &str, limit: Option<f32>| -> Result<Manifest> {
-            Ok(serde_json::from_value(serde_json::json!({
-                "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
-                "hidden": 4096, "intermediate": 640, "experts": 512, "capacity": 80, "top_k": 8, "bits": [4, 5],
-                "codebook": "mul1", "swiglu_limit": limit, "activation": activation, "direct": false, "sms": 48,
-                "blocks_per_sm": 1, "buffers": {}, "objects": [],
-                "trellis_lut": {"file": "lut", "bytes": 16, "sha256": "test"}
-            }))?)
-        };
-        let (once, post) = (manifest("silu", None)?, manifest("silu_post_clamp", Some(10.0))?);
-        once.validate_residency(&layout(63), once0)?;
-        assert_eq!(once.tier_binding(&layout(63), 0)?, (0, 512, [512; 3]));
-        assert_eq!(once.tier_binding(&layout(63), 1)?, (0, 0, [0; 3]));
-        let mut wrong = layout(63);
-        wrong.tiers.push(5);
-        assert!(once.validate_residency(&wrong, once0).is_err());
-        post.validate_residency(&layout(64), post10)?;
-        // Swapped classes and a plain-SiLU geometry refuse post10.
-        assert!(once.validate_residency(&layout(63), post10).is_err());
-        assert!(post.validate_residency(&layout(64), once0).is_err());
-        assert!(post.validate_residency(&layout(64), plain).is_err());
-        // A width alias (TP4's narrower window) is refused by the bank's export width.
-        let mut narrow = layout(63);
-        narrow.intermediate = 384;
-        assert!(once.validate_residency(&narrow, once0).is_err());
-        Ok(())
-    }
-
-    #[test]
     fn ungated_relu2_exl3_residency_and_execution_bind_without_gate_suh() -> Result<()> {
         use cuteafd_loader_ergo::plan::testing::write_ergo_mc_snapshot;
         use cuteafd_loader_placement::V41Exl3Layer;
@@ -4449,43 +4776,131 @@ mod tests {
     /// The pointer slots of a separate top-k sum.
     const SUM_SLOTS: [&str; 6] = ["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"];
 
+    // A uniform layer still has two resident tiers in the ordinary layout.
+    // Its empty second tier is distinct from the absent third and fourth slots.
+    fn check_native_binding(meta: &Manifest, geometry: cuteafd_core::ExpertGeometry, tiers: [usize; 2]) -> Result<()> {
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        let experts = meta.experts;
+        let mut layout = V41Exl3Residency {
+            layer: V41Exl3Layer::Backbone(0), world: geometry.intermediate as usize / meta.intermediate, rank: 0,
+            ep_groups: 1, ep_rank: 0, total_experts: experts, codebook: meta.codebook()?, ergo_unit_major: false,
+            ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
+            resident_bitset: None, intermediate_start: 0, experts,
+            intermediate: meta.intermediate, tiers: tiers.to_vec(),
+            projection_counts: vec![[experts; 3], [0; 3]], loads: vec![], unit_map: None,
+            buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 24 * experts,
+                initial_words: (0..experts as i32).chain(std::iter::repeat_n(-1, experts)).cycle()
+                    .take(6 * experts).collect() }],
+        };
+        meta.validate_residency(&layout, geometry)?;
+        let guard = fake(0x1000, 64);
+        let (mut pointers, mut values) = (BTreeMap::new(), BTreeMap::new());
+        bind_slot_tiers(experts, &layout, |name| {
+            ensure!(!name.contains("srow"), "ordinary weights have no FITQ row scales");
+            Ok(if name == "unit_scales" { fake(0x2000, experts * 4) } else { fake(0x3000, 16) })
+        }, guard, &mut pointers, &mut values)?;
+        assert_eq!(values["total_experts"], (2 * experts) as i32);
+        assert_eq!(values["weight_num_experts"], (2 * experts) as i32);
+        assert_eq!(values["route_num_experts"], experts as i32);
+        assert_eq!([values["tier0_code"], values["tier1_code"]], tiers.map(|t| t as i32));
+        assert_eq!((values["tier1_gate_experts"], values["tier2_code"], values["tier3_code"]), (0, 0, 0));
+        assert_eq!(pointers.len(), 24);
+        assert_eq!(pointers["t0_w13_global_ptr"].ptr as usize, 0x2000);
+        assert_eq!(pointers["t1_w2_global_ptr"].ptr as usize, 0x2000);
+        assert_eq!(pointers["t2_w13_ptr"].ptr, guard.ptr);
+        let (core, scalars) = slot_core_slots();
+        assert_eq!(meta.objects[0].pointer_slots, core);
+        assert_eq!(meta.objects[0].scalar_slots, scalars);
+        layout.buffers[0].initial_words[2 * experts] = 1 << 9;
+        assert!(meta.validate_residency(&layout, geometry).is_err(), "empty tier cannot own an up row");
+        layout.buffers[0].initial_words[2 * experts] = 0;
+        layout.tiers[1] = tiers[0];
+        assert!(meta.validate_residency(&layout, geometry).is_err(), "duplicate tiers");
+        Ok(())
+    }
+
     #[test]
     #[ignore = "set MUL1_DECODE_LAYOUTS to colon-separated packaged rank directories"]
     fn real_mul1_decode_slots_bind_ordinary_weights() -> Result<()> {
-        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let exports = Exl3Exports { int8_decode: true, ..Default::default() };
         for root in std::env::split_paths(&std::env::var_os("MUL1_DECODE_LAYOUTS").context("missing layouts")?) {
             for capacity in [1, 16, 64] {
                 exports.check_export(&root, capacity)?;
                 let path = exports.directory(&root, capacity).join("v41_exl3.json");
-                let raw = std::fs::read(path)?;
-                let meta: Manifest = serde_json::from_slice(&raw)?;
-                let experts = meta.experts;
-                let layout = V41Exl3Residency {
-                    layer: V41Exl3Layer::Backbone(0), world: 2304 / meta.intermediate, rank: 0,
-                    ep_groups: 1, ep_rank: 0,
-                    codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false,
-                    ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
-                    resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,
-                    intermediate: meta.intermediate, tiers: vec![25, 3],
-                    projection_counts: vec![[experts; 3], [0; 3]], loads: vec![], unit_map: None,
-                    buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 24 * experts,
-                        initial_words: (0..experts as i32).chain(std::iter::repeat_n(-1, experts)).cycle()
-                            .take(6 * experts).collect() }],
-                };
-                meta.validate_residency(&layout, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
-                let guard = CuteafdDeviceBuffer { bytes: 64, ..Default::default() };
-                let (mut pointers, mut values) = (BTreeMap::new(), BTreeMap::new());
-                bind_slot_tiers(experts, &layout, |_| Ok(guard), guard, &mut pointers, &mut values)?;
-                assert_eq!(values["total_experts"], 768);
-                assert_eq!(values["weight_num_experts"], 768);
-                assert_eq!(values["route_num_experts"], 384);
-                assert_eq!((values["tier0_code"], values["tier1_code"]), (25, 3));
-                assert_eq!(pointers.len(), 24);
-                let (core, scalars) = slot_core_slots();
-                assert_eq!(meta.objects[0].pointer_slots, core);
-                assert_eq!(meta.objects[0].scalar_slots, scalars);
+                let meta: Manifest = serde_json::from_slice(&std::fs::read(path)?)?;
+                check_native_binding(&meta, cuteafd_core::ExpertGeometry::DEEPSEEK_V41, [25, 3])?;
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "set EXL3_A16_LAYOUTS to colon-separated native m16/m256 package rank directories"]
+    fn real_native_a16_slots_bind_ordinary_weights() -> Result<()> {
+        use cuteafd_loader_io::Exl3Codebook;
+        let paths = std::env::var_os("EXL3_A16_LAYOUTS").context("missing native layouts")?;
+        let mut books = std::collections::BTreeSet::new();
+        for root in std::env::split_paths(&paths) {
+            let package: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("../manifest.json"))?)?;
+            let geometry = package["geometry"].as_str().and_then(cuteafd_core::ExpertGeometry::by_package_family)
+                .context("unknown EXL3 package geometry")?;
+            let mut manifests = Vec::new();
+            for cap in [16, 256] {
+                let exports = Exl3Exports::default();
+                exports.check_export(&root, cap)?;
+                let raw = std::fs::read(exports.directory(&root, cap).join("v41_exl3.json"))?;
+                let meta: Manifest = serde_json::from_slice(&raw)?;
+                let book = meta.codebook()?;
+                let tiers = if book == Exl3Codebook::Mul1 { [25, 3] } else { [4, 5] };
+                check_native_binding(&meta, geometry, tiers)?;
+                manifests.push(serde_json::from_slice(&raw)?);
+            }
+            books.insert(cuteafd_loader_placement::plan::fitq_decode::native_a16_package(&manifests)?
+                .context("missing native A16 package")?);
+        }
+        assert_eq!(books, [Exl3Codebook::Mcg, Exl3Codebook::Mul1].into_iter().collect());
+        Ok(())
+    }
+
+    #[test]
+    fn native_a16_slots_bind_both_codebooks_and_refuse_crossed_programs() -> Result<()> {
+        use cuteafd_loader_io::{Exl3Codebook, formats::fitq2::slots::{SlotClass, SlotKernel}};
+        use serde_json::json;
+        for (book, tiers) in [(Exl3Codebook::Mul1, [25, 3]), (Exl3Codebook::Mcg, [6, 2])] {
+            let menu = book.native_slot_menu().unwrap();
+            let mut programs = Vec::new();
+            for kernel in [SlotKernel::A16Decode, SlotKernel::A16Prefill] {
+                let mut doc = slot_program(SlotClass::M, kernel, 256);
+                for key in ["fitq_abi", "fitq2_routed_layout", "fitq2_slots"] { doc.as_object_mut().unwrap().remove(key); }
+                doc["codebook"] = book.marker().into();
+                doc["requires_route_preparation"] = true.into();
+                doc["bits"] = json!(menu);
+                doc["exl3_slots"] = json!({"abi_version": 1, "slot_count": 4, "slot_class": book.marker(),
+                    "menu": menu, "tile_order": "input_major", "path": kernel.path(), "kernel": kernel.kernel()});
+                if book == Exl3Codebook::Mcg {
+                    doc["compute"] = json!([12, 1]);
+                    doc["output_dtype"] = "bf16".into();
+                }
+                let meta: Manifest = serde_json::from_value(doc.clone())?;
+                let cap = meta.capacity as u32;
+                let exact = RoutedPrograms::from(Policy::Exact);
+                exact.check_export(cap, &doc)?;
+                check_native_binding(&meta, writer_geometry(), tiers)?;
+                for (path, bad) in [("/exl3_slots/menu", json!([2, 3])), ("/codebook", json!(null)),
+                    ("/exl3_slots/slot_class", json!("X")), ("/exl3_slots/tile_order", json!("n64_major")),
+                    ("/route_block", json!(32)), ("/warp_specialized", json!(!kernel.prefill())),
+                    ("/exl3_slots/path", json!("a8_prefill")), ("/bits", json!(tiers))] {
+                    let mut invalid = doc.clone();
+                    *invalid.pointer_mut(path).unwrap() = bad;
+                    assert!(exact.check_export(cap, &invalid).is_err(), "{path}");
+                    assert!(serde_json::from_value::<Manifest>(invalid)?.validate_native_contract().is_err(), "{path}");
+                }
+                programs.push(doc);
+            }
+            let package = cuteafd_loader_placement::plan::fitq_decode::native_a16_package;
+            assert_eq!(package(&programs)?, Some(book));
+            programs[1] = slot_manifest(SlotClass::M, 256);
+            assert!(package(&programs).is_err());
         }
         Ok(())
     }
@@ -5281,6 +5696,929 @@ mod tests {
         validate_slot_layer(&ungated, false, &ungated_words, true, Some(mask))?;
         ungated_words[0] = 0;
         check(&ungated, false, &ungated_words, Some(mask), "ungated gate row must be -1");
+        Ok(())
+    }
+
+    /// Build `ragged_map` words and per-slot `(w13_blocks, w2_blocks)` totals matching
+    /// SparkInfer `fitq2_slots.py::ragged_map_words`.
+    fn build_test_ragged_map(
+        descriptor: &[i32],
+        experts: usize,
+        slots_count: usize,
+        gated: bool,
+        n_blocks: &[usize],
+    ) -> (Vec<i32>, Vec<(usize, usize)>) {
+        let bits = if experts <= 512 { 9 } else { 10 };
+        let mask = (1usize << bits) - 1;
+        let mut words = vec![0i32; 3 * experts];
+        let mut gate_totals = vec![0usize; slots_count];
+        let mut w13_totals = vec![0usize; slots_count];
+        let mut w2_totals = vec![0usize; slots_count];
+        for row in 0..3 {
+            if row == 0 && !gated {
+                continue;
+            }
+            let mut members: Vec<Vec<(usize, usize)>> = vec![Vec::new(); slots_count];
+            for (expert, &desc) in descriptor[row * experts..(row + 1) * experts].iter().enumerate() {
+                members[(desc as usize) >> bits].push(((desc as usize) & mask, expert));
+            }
+            for (slot, slot_members) in members.iter_mut().enumerate() {
+                slot_members.sort_unstable();
+                let base = if row == 1 && gated { gate_totals[slot] } else { 0 };
+                let mut offset = 0usize;
+                for &(_, expert) in slot_members.iter() {
+                    words[row * experts + expert] = (((base + offset) << RAGGED_OFFSET_SHIFT) | n_blocks[expert]) as i32;
+                    offset += n_blocks[expert];
+                }
+                match row {
+                    0 => gate_totals[slot] = offset,
+                    1 => w13_totals[slot] = base + offset,
+                    2 => w2_totals[slot] = offset,
+                    _ => unreachable!(),
+                }
+            }
+        }
+        let regions = w13_totals.into_iter().zip(w2_totals).collect();
+        (words, regions)
+    }
+
+    /// Resize a residency's `tier{s}_{w13,w2,w13_srow,w2_srow}` buffers to exact compact ragged
+    /// byte counts and attach `ragged_map` matching `regions` (`(w13_blocks, w2_blocks)` per slot).
+    fn compact_ragged_residency(
+        layout: &mut cuteafd_loader_placement::V41Exl3Residency,
+        hidden: usize,
+        map_words: Vec<i32>,
+        regions: &[(usize, usize)],
+    ) {
+        use cuteafd_loader_io::formats::exl3_storage::{fitq_srow_header_bytes, tile_bytes};
+        for (slot, (&code, &(w13_blocks, w2_blocks))) in layout.tiers.iter().zip(regions).enumerate() {
+            let block_bytes = 8 * (hidden / 16) * tile_bytes(code);
+            let down_experts = layout.projection_counts[slot][2];
+            let header = fitq_srow_header_bytes(code);
+            let sizes = [
+                ("w13", if w13_blocks == 0 { 16 } else { w13_blocks * block_bytes }),
+                ("w2", if w2_blocks == 0 { 16 } else { w2_blocks * block_bytes }),
+                ("w13_srow", header + if w13_blocks == 0 { 16 } else { w13_blocks * 128 * 4 }),
+                ("w2_srow", header + if down_experts == 0 { 16 } else { down_experts * hidden * 4 }),
+            ];
+            for (suffix, bytes) in sizes {
+                let name = format!("tier{slot}_{suffix}");
+                layout
+                    .buffers
+                    .iter_mut()
+                    .find(|b| b.name == name)
+                    .unwrap_or_else(|| panic!("missing buffer {name}"))
+                    .bytes = bytes;
+            }
+        }
+        layout.buffers.retain(|b| b.name != "ragged_map");
+        layout.buffers.push(cuteafd_loader_placement::V41Exl3ResidentBuffer {
+            name: "ragged_map".into(),
+            bytes: map_words.len() * 4,
+            initial_words: map_words,
+        });
+    }
+
+    /// A ragged variant of `slot_program` appending `ragged_map_ptr` and `"ragged": true`.
+    fn ragged_slot_program(
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        kernel: cuteafd_loader_io::formats::fitq2::slots::SlotKernel,
+        intermediate: usize,
+    ) -> serde_json::Value {
+        let mut doc = slot_program(class, kernel, intermediate);
+        doc["ragged"] = true.into();
+        doc["objects"][0]["pointer_slots"]
+            .as_array_mut()
+            .unwrap()
+            .push("ragged_map_ptr".into());
+        if kernel == cuteafd_loader_io::formats::fitq2::slots::SlotKernel::A16Decode {
+            doc["tile"] = serde_json::json!([64, 128, 64, 128]);
+        }
+        doc
+    }
+
+    #[test]
+    fn ragged_slot_manifest_contract_enforces_supported_kernels_and_pointer_slots() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel};
+        let check = |value: serde_json::Value| -> Result<Manifest> {
+            let meta: Manifest = serde_json::from_value(value)?;
+            meta.validate_native_contract()?;
+            Ok(meta)
+        };
+
+        // Supported ragged kernels: A8Decode, A16Decode (generic + input_major + tile[1]==128),
+        // A8Prefill, A16Prefill across classes M and X.
+        for class in SlotClass::ALL {
+            for kernel in [
+                SlotKernel::A8Decode,
+                SlotKernel::A16Decode,
+                SlotKernel::A8Prefill,
+                SlotKernel::A16Prefill,
+            ] {
+                let doc = ragged_slot_program(class, kernel, 256);
+                let meta = check(doc.clone()).with_context(|| format!("{class:?} {kernel:?}"))?;
+                assert!(meta.ragged);
+                let is_a8p = kernel == SlotKernel::A8Prefill;
+                let expected_ptrs = if is_a8p { 47 } else { 45 };
+                assert_eq!(meta.objects[0].pointer_slots.len(), expected_ptrs);
+                assert_eq!(meta.objects[0].pointer_slots.last().map(String::as_str), Some("ragged_map_ptr"));
+
+                // Cross-check the FFI manifest validator used by Exl3Modules::load_manifest.
+                let info = cuteafd_ffi::V41Exl3Info {
+                    version: cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
+                    output_element_bytes: 4,
+                    hidden: 256,
+                    intermediate: 256,
+                    experts: 4,
+                    capacity: meta.capacity,
+                    topk: 2,
+                    tier_count: 0,
+                    bits: [0; 4],
+                    core_pointers: expected_ptrs,
+                    core_scalars: if is_a8p { cuteafd_ffi::SLOT_A8_PREFILL_CORE_SCALARS } else { cuteafd_ffi::SLOT_CORE_SCALARS },
+                    sum_pointers: cuteafd_ffi::SLOT_SUM_POINTERS,
+                    sum_scalars: if is_a8p { cuteafd_ffi::SLOT_A8_PREFILL_SUM_SCALARS } else { cuteafd_ffi::SLOT_SUM_SCALARS },
+                    slots: Some(cuteafd_ffi::V41Exl3SlotInfo {
+                        slot_count: cuteafd_loader_io::formats::fitq2::slots::SLOT_COUNT,
+                        class_id: class.id(),
+                        menu_mask: kernel.menu_mask(class),
+                        tile_order: 0,
+                        abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
+                    }),
+                    ragged: true,
+                };
+                assert!(info.validate_manifest_ragged(&doc)?);
+                let uniform_doc = slot_program(class, kernel, 256);
+                let mismatch = info.validate_manifest_ragged(&uniform_doc).unwrap_err().to_string();
+                assert!(mismatch.contains("ragged mismatch"), "{mismatch}");
+            }
+        }
+        // n64_major is accepted for A8Decode, A8Prefill, and A16Prefill, but refused for A16Decode.
+        for kernel in [SlotKernel::A8Decode, SlotKernel::A8Prefill, SlotKernel::A16Prefill] {
+            let mut n64 = ragged_slot_program(SlotClass::X, kernel, 256);
+            n64["fitq2_slots"]["tile_order"] = "n64_major".into();
+            n64["fitq2_routed_layout"] = "option_c_n64_major".into();
+            assert!(check(n64)?.ragged, "{kernel:?} n64_major");
+        }
+
+        let check_err = |value: serde_json::Value| -> String {
+            format!("{:#}", check(value).err().expect("expected invalid ragged manifest error"))
+        };
+
+        // Unsupported ragged forms fail closed.
+        let mut c6 = ragged_slot_program(SlotClass::M, SlotKernel::C6Decode, 256);
+        assert!(check_err(c6.clone()).contains("not C6"));
+        c6["ragged"] = false.into(); // still carries ragged_map_ptr -> refused!
+        assert!(check_err(c6).contains("unexpectedly declares ragged_map_ptr"));
+
+        let mut a16_n64 = ragged_slot_program(SlotClass::M, SlotKernel::A16Decode, 256);
+        a16_n64["fitq2_slots"]["tile_order"] = "n64_major".into();
+        a16_n64["fitq2_routed_layout"] = "option_c_n64_major".into();
+        assert!(check_err(a16_n64).contains("input_major"));
+
+        let mut a16_n256 = ragged_slot_program(SlotClass::M, SlotKernel::A16Decode, 256);
+        a16_n256["tile"] = serde_json::json!([64, 256, 64, 256]);
+        assert!(check_err(a16_n256).contains("128-neuron FC1 N tiles"));
+
+        // Ragged A16 decode manifest with missing `tile` must fail closed.
+        let mut a16_missing_tile = ragged_slot_program(SlotClass::M, SlotKernel::A16Decode, 256);
+        a16_missing_tile.as_object_mut().unwrap().remove("tile");
+        assert!(check_err(a16_missing_tile).contains("128-neuron FC1 N tiles"));
+
+        let mut missing_ptr = ragged_slot_program(SlotClass::M, SlotKernel::A8Decode, 256);
+        missing_ptr["objects"][0]["pointer_slots"].as_array_mut().unwrap().pop();
+        assert!(check_err(missing_ptr).contains("ending with ragged_map_ptr"));
+
+        // Non-slot (two-tier) export claiming ragged=true fails closed.
+        let mut two_tier = slot_manifest(SlotClass::M, 256);
+        for key in ["fitq2_slots", "fitq2_routed_layout", "native_info_version", "fitq_abi"] {
+            two_tier.as_object_mut().unwrap().remove(key);
+        }
+        two_tier["bits"] = serde_json::json!([3, 4]);
+        two_tier["codebook"] = "mul1".into();
+        two_tier["ragged"] = true.into();
+        assert!(check_err(two_tier).contains("FITQ 2.0 slot-class export"));
+
+        // Exl3ReductionPlan must refuse mixing uniform and ragged decode exports.
+        let dir = tempfile::tempdir()?;
+        let m1 = dir.path().join("m1");
+        let m16 = dir.path().join("m16");
+        std::fs::create_dir_all(&m1)?;
+        std::fs::create_dir_all(&m16)?;
+        let mut d1 = slot_program(SlotClass::M, SlotKernel::A16Decode, 256);
+        d1["capacity"] = 1.into();
+        d1["tile"] = serde_json::json!([64, 128, 64, 128]);
+        let mut d16 = ragged_slot_program(SlotClass::M, SlotKernel::A16Decode, 256);
+        d16["capacity"] = 16.into();
+        std::fs::write(m1.join("v41_exl3.json"), serde_json::to_vec(&d1)?)?;
+        std::fs::write(m16.join("v41_exl3.json"), serde_json::to_vec(&d16)?)?;
+        assert!(Exl3ReductionPlan::new(&[m1.clone(), m16.clone()]).is_err());
+        let mut d1_ragged = ragged_slot_program(SlotClass::M, SlotKernel::A16Decode, 256);
+        d1_ragged["capacity"] = 1.into();
+        std::fs::write(m1.join("v41_exl3.json"), serde_json::to_vec(&d1_ragged)?)?;
+        Exl3ReductionPlan::new(&[m1, m16])?;
+        Ok(())
+    }
+
+    /// Hardcoded golden vectors generated directly from SparkInfer `fitq2_slots.py::ragged_map_words`
+    /// (pin `fe4ce515`): E=5, k=2, out-of-order slot locals, zero-block expert `e=2`, distinct FC1/FC2
+    /// slot assignments, and `n_blocks = [3, 1, 0, 2, 4]` for both gated and ungated layers.
+    #[test]
+    fn ragged_map_matches_sparkinfer_golden_vectors() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{
+            fitq_fixed_factor, fitq_srow_header_bytes, tile_bytes, Exl3Codebook, FITQ_Q3K2P5,
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::Fitq2RoutedAbi, V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer,
+        };
+
+        const DESC_GATED: [i32; 15] = [1, 513, 2, 0, 512, 1, 513, 2, 0, 512, 0, 513, 1, 514, 512];
+        const GOLDEN_GATED_WORDS: [i32; 15] = [
+            0x2003, 0x4001, 0x5000, 0x0002, 0x0004,
+            0x7003, 0x9001, 0xa000, 0x5002, 0x5004,
+            0x0003, 0x4001, 0x3000, 0x5002, 0x0004,
+        ];
+        const GOLDEN_GATED_REGIONS: [(usize, usize); 2] = [(10, 3), (10, 7)];
+
+        const DESC_UNGATED: [i32; 15] = [-1, -1, -1, -1, -1, 1, 513, 2, 0, 512, 0, 513, 1, 514, 512];
+        const GOLDEN_UNGATED_WORDS: [i32; 15] = [
+            0x0000, 0x0000, 0x0000, 0x0000, 0x0000,
+            0x2003, 0x4001, 0x5000, 0x0002, 0x0004,
+            0x0003, 0x4001, 0x3000, 0x5002, 0x0004,
+        ];
+        const GOLDEN_UNGATED_REGIONS: [(usize, usize); 2] = [(5, 3), (5, 7)];
+
+        let (built_g, regions_g) = build_test_ragged_map(&DESC_GATED, 5, 2, true, &[3, 1, 0, 2, 4]);
+        assert_eq!(built_g.as_slice(), &GOLDEN_GATED_WORDS);
+        assert_eq!(regions_g.as_slice(), &GOLDEN_GATED_REGIONS);
+
+        let (built_u, regions_u) = build_test_ragged_map(&DESC_UNGATED, 5, 2, false, &[3, 1, 0, 2, 4]);
+        assert_eq!(built_u.as_slice(), &GOLDEN_UNGATED_WORDS);
+        assert_eq!(regions_u.as_slice(), &GOLDEN_UNGATED_REGIONS);
+
+        // Validate both hardcoded golden vectors directly through validate_ragged_map with exact compact
+        // storage (slot 0 = Q code FITQ_Q3K2P5 with 16-byte header, slot 1 = non-Q code fq4 with 0 header).
+        let hidden = 256usize;
+        let tiers = vec![FITQ_Q3K2P5, 4usize];
+        for (gated, desc, words, regions, counts) in [
+            (true, &DESC_GATED[..], &GOLDEN_GATED_WORDS[..], &GOLDEN_GATED_REGIONS[..], vec![[3, 3, 2], [2, 2, 3]]),
+            (false, &DESC_UNGATED[..], &GOLDEN_UNGATED_WORDS[..], &GOLDEN_UNGATED_REGIONS[..], vec![[0, 3, 2], [0, 2, 3]]),
+        ] {
+            let mut buffers = Vec::new();
+            for (slot, (&code, &(w13_b, w2_b))) in tiers.iter().zip(regions).enumerate() {
+                let block_bytes = 8 * (hidden / 16) * tile_bytes(code);
+                let header = fitq_srow_header_bytes(code);
+                let hdr_words = if header > 0 {
+                    vec![0i32, 0, 0, fitq_fixed_factor(code).unwrap() as i32]
+                } else {
+                    vec![]
+                };
+                buffers.push(V41Exl3ResidentBuffer {
+                    name: format!("tier{slot}_w13"),
+                    bytes: w13_b * block_bytes,
+                    initial_words: vec![],
+                });
+                buffers.push(V41Exl3ResidentBuffer {
+                    name: format!("tier{slot}_w2"),
+                    bytes: w2_b * block_bytes,
+                    initial_words: vec![],
+                });
+                buffers.push(V41Exl3ResidentBuffer {
+                    name: format!("tier{slot}_w13_srow"),
+                    bytes: header + w13_b * 128 * 4,
+                    initial_words: hdr_words.clone(),
+                });
+                buffers.push(V41Exl3ResidentBuffer {
+                    name: format!("tier{slot}_w2_srow"),
+                    bytes: header + counts[slot][2] * hidden * 4,
+                    initial_words: hdr_words,
+                });
+            }
+            buffers.push(V41Exl3ResidentBuffer {
+                name: "ragged_map".into(),
+                bytes: words.len() * 4,
+                initial_words: words.to_vec(),
+            });
+            let mut layout = V41Exl3Residency {
+                layer: V41Exl3Layer::Backbone(0),
+                world: 1,
+                rank: 0,
+                ep_groups: 1,
+                ep_rank: 0,
+                total_experts: 5,
+                codebook: Exl3Codebook::FitqF32,
+                ergo_unit_major: false,
+                ergo_spark_grouped: false,
+                fitq2_abi: Fitq2RoutedAbi::Slots,
+                partial_residency: false,
+                resident_bitset: None,
+                intermediate_start: 0,
+                experts: 5,
+                intermediate: 1024, // max_blocks = 8
+                tiers: tiers.clone(),
+                projection_counts: counts,
+                unit_map: None,
+                buffers,
+                loads: vec![],
+            };
+            validate_ragged_map(&layout, gated, hidden, desc)?;
+
+            // Perturbing any golden offset must fail closed.
+            layout.buffers.last_mut().unwrap().initial_words[5] += 1 << RAGGED_OFFSET_SHIFT;
+            assert!(validate_ragged_map(&layout, gated, hidden, desc).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ragged_slot_abi_check_map_validation_and_layer_bindings() -> Result<()> {
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{fitq_fixed_factor, fitq_srow_header_bytes, tile_bytes, Exl3Codebook, FITQ_Q3K2P5},
+            fitq2::slots::{SlotClass, SlotKernel},
+        };
+        use cuteafd_loader_placement::{
+            formats::{
+                fitq2::{plan_routed_staging, ExpertTileOrder, Fitq2RoutedAbi},
+                fitq2_writer_fixture::materialize_fitq2_writer_3code,
+            },
+            plan::checkpoint::{CheckpointView, CoreView},
+            V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer,
+        };
+        let root = tempfile::tempdir()?;
+        materialize_fitq2_writer_3code(root.path())?;
+        let view = CheckpointView::select(root.path(), CoreView::Original)?;
+        let plans = plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)?;
+        let uniform_layout = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"],
+        )?;
+        let desc_words = uniform_layout
+            .buffers
+            .iter()
+            .find(|b| b.name == "descriptor_map")
+            .unwrap()
+            .initial_words
+            .clone();
+        let hidden = writer_geometry().hidden as usize;
+
+        // Build truly compact ragged residency with per-expert block counts including a zero-block expert (`[2, 1, 0, 2]`).
+        let (map_words, regions) =
+            build_test_ragged_map(&desc_words, 4, uniform_layout.tiers.len(), true, &[2, 1, 0, 2]);
+        let mut ragged_layout = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"],
+        )?;
+        compact_ragged_residency(&mut ragged_layout, hidden, map_words.clone(), &regions);
+
+        let uniform_meta: Manifest = serde_json::from_value(slot_program(SlotClass::M, SlotKernel::A8Decode, 256))?;
+        let ragged_meta: Manifest = serde_json::from_value(ragged_slot_program(SlotClass::M, SlotKernel::A8Decode, 256))?;
+        let ragged_a8p: Manifest = serde_json::from_value(ragged_slot_program(SlotClass::M, SlotKernel::A8Prefill, 256))?;
+
+        // 1. check_fitq2_abi & validate_residency: exact compact match succeeds, mismatch fails closed both ways.
+        uniform_meta.validate_residency(&uniform_layout, writer_geometry())?;
+        ragged_meta.validate_residency(&ragged_layout, writer_geometry())?;
+        ragged_a8p.validate_residency(&ragged_layout, writer_geometry())?;
+
+        // Full-width storage paired with a compact ragged_map MUST fail closed!
+        let mut full_width_with_compact_map = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"],
+        )?;
+        full_width_with_compact_map.buffers.push(V41Exl3ResidentBuffer {
+            name: "ragged_map".into(),
+            bytes: map_words.len() * 4,
+            initial_words: map_words.clone(),
+        });
+        let err_fw = format!(
+            "{:#}",
+            ragged_meta
+                .validate_residency(&full_width_with_compact_map, writer_geometry())
+                .unwrap_err()
+        );
+        assert!(err_fw.contains("holds") && err_fw.contains("expected"), "{err_fw}");
+
+        // One block short on w13, w2, w13_srow, and one expert short on w2_srow MUST fail closed!
+        let live_slot = regions
+            .iter()
+            .position(|&(w13, w2)| w13 > 0 && w2 > 0)
+            .expect("fixture has at least one live slot");
+        let live_code = ragged_layout.tiers[live_slot];
+        let one_block_bytes = 8 * (hidden / 16) * tile_bytes(live_code);
+        for (suffix, delta) in [
+            ("w13", one_block_bytes),
+            ("w2", one_block_bytes),
+            ("w13_srow", 128 * 4),
+            ("w2_srow", hidden * 4),
+        ] {
+            let buf_name = format!("tier{live_slot}_{suffix}");
+            let orig = {
+                let buf = ragged_layout.buffers.iter_mut().find(|b| b.name == buf_name).unwrap();
+                let orig = buf.bytes;
+                buf.bytes = orig.saturating_sub(delta);
+                orig
+            };
+            let map_err = format!(
+                "{:#}",
+                validate_ragged_map(&ragged_layout, true, hidden, &desc_words).unwrap_err()
+            );
+            assert!(map_err.contains(&buf_name) && map_err.contains("expected"), "{buf_name}: {map_err}");
+            assert!(
+                ragged_meta.validate_residency(&ragged_layout, writer_geometry()).is_err(),
+                "{buf_name} short by {delta} must fail validate_residency"
+            );
+            // Also verify a partial shortage (still > Q header) reaches validate_ragged_map through validate_residency.
+            if suffix == "w2_srow" {
+                ragged_layout.buffers.iter_mut().find(|b| b.name == buf_name).unwrap().bytes = orig - 128 * 4;
+                let res_err = format!(
+                    "{:#}",
+                    ragged_meta.validate_residency(&ragged_layout, writer_geometry()).unwrap_err()
+                );
+                assert!(res_err.contains(&buf_name) && res_err.contains("expected"), "{buf_name}: {res_err}");
+            }
+            ragged_layout.buffers.iter_mut().find(|b| b.name == buf_name).unwrap().bytes = orig;
+        }
+
+        // Empty-region stub validation for BOTH Q code (header=16) and non-Q fq4 (header=0):
+        // 1) Slot 0 (FITQ_Q3K2P5): 1 up + 1 down expert, both with n_blocks=0 -> w13=16, w2=16,
+        //    w13_srow=16+16=32, w2_srow=16+1*H*4 (FC2 row scales stay indexed by local*H).
+        // 2) Slot 1 (fq4, header=0) with down_experts=0 -> w2=16, w2_srow=0+16=16.
+        {
+            let tiers = vec![FITQ_Q3K2P5, 4usize];
+            let desc_stub = [-1i32, -1, 0, 512, 0, 512]; // e0 -> slot 0 local 0 (n=0), e1 -> slot 1 local 0 (n=2)
+            let (stub_words, stub_regions) = build_test_ragged_map(&desc_stub, 2, 2, false, &[0, 2]);
+            assert_eq!(stub_regions, vec![(0, 0), (2, 2)]);
+            let q_hdr = fitq_srow_header_bytes(FITQ_Q3K2P5);
+            let q_words = vec![0i32, 0, 0, fitq_fixed_factor(FITQ_Q3K2P5).unwrap() as i32];
+            let fq4_block = 8 * (hidden / 16) * tile_bytes(4);
+            let make_stub_layout = |projection_counts: Vec<[usize; 3]>, buffers: Vec<V41Exl3ResidentBuffer>| {
+                V41Exl3Residency {
+                    layer: V41Exl3Layer::Backbone(0),
+                    world: 1,
+                    rank: 0,
+                    ep_groups: 1,
+                    ep_rank: 0,
+                    total_experts: 2,
+                    codebook: Exl3Codebook::FitqF32,
+                    ergo_unit_major: false,
+                    ergo_spark_grouped: false,
+                    fitq2_abi: Fitq2RoutedAbi::Slots,
+                    partial_residency: false,
+                    resident_bitset: None,
+                    intermediate_start: 0,
+                    experts: 2,
+                    intermediate: 256,
+                    tiers: tiers.clone(),
+                    projection_counts,
+                    unit_map: None,
+                    buffers,
+                    loads: vec![],
+                }
+            };
+            let mut base_stub = make_stub_layout(
+                vec![[0, 1, 1], [0, 1, 1]],
+                vec![
+                    V41Exl3ResidentBuffer { name: "tier0_w13".into(), bytes: 16, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier0_w2".into(), bytes: 16, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier0_w13_srow".into(), bytes: q_hdr + 16, initial_words: q_words.clone() },
+                    // down_experts=1 even though w2_blocks=0 -> w2_srow MUST hold header + 1 * H * 4!
+                    V41Exl3ResidentBuffer { name: "tier0_w2_srow".into(), bytes: q_hdr + hidden * 4, initial_words: q_words.clone() },
+                    V41Exl3ResidentBuffer { name: "tier1_w13".into(), bytes: 2 * fq4_block, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier1_w2".into(), bytes: 2 * fq4_block, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier1_w13_srow".into(), bytes: 2 * 128 * 4, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier1_w2_srow".into(), bytes: hidden * 4, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "ragged_map".into(), bytes: stub_words.len() * 4, initial_words: stub_words },
+                ],
+            );
+            validate_ragged_map(&base_stub, false, hidden, &desc_stub)?;
+            // Empty stub mismatches fail closed (0, 8, 32 on w13/w2; header, header+8, header+32 on w13_srow;
+            // and trying to shrink tier0_w2_srow to header+16 when down_experts=1 also fails closed!).
+            for (buf_name, bad_sizes) in [
+                ("tier0_w13", &[0usize, 8, 32][..]),
+                ("tier0_w2", &[0, 8, 32][..]),
+                ("tier0_w13_srow", &[q_hdr, q_hdr + 8, q_hdr + 32][..]),
+                ("tier0_w2_srow", &[q_hdr + 16, q_hdr + hidden * 4 - 4][..]),
+            ] {
+                let orig = base_stub.buffers.iter().find(|b| b.name == buf_name).unwrap().bytes;
+                for &bad_bytes in bad_sizes {
+                    base_stub.buffers.iter_mut().find(|b| b.name == buf_name).unwrap().bytes = bad_bytes;
+                    assert!(
+                        validate_ragged_map(&base_stub, false, hidden, &desc_stub).is_err(),
+                        "{buf_name} accepted bad bytes {bad_bytes}"
+                    );
+                }
+                base_stub.buffers.iter_mut().find(|b| b.name == buf_name).unwrap().bytes = orig;
+            }
+
+            // Non-Q (header=0) slot with down_experts == 0: w2 == 16 and w2_srow == 16.
+            let desc_no_down = [-1i32, -1, 0, 512, 0, 1]; // slot 1 (fq4) has up=1, down=0
+            let (nd_words, nd_regions) = build_test_ragged_map(&desc_no_down, 2, 2, false, &[1, 2]);
+            assert_eq!(nd_regions, vec![(1, 3), (2, 0)]);
+            let q_block = 8 * (hidden / 16) * tile_bytes(FITQ_Q3K2P5);
+            let mut no_down = make_stub_layout(
+                vec![[0, 1, 2], [0, 1, 0]],
+                vec![
+                    V41Exl3ResidentBuffer { name: "tier0_w13".into(), bytes: q_block, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier0_w2".into(), bytes: 3 * q_block, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier0_w13_srow".into(), bytes: q_hdr + 128 * 4, initial_words: q_words.clone() },
+                    V41Exl3ResidentBuffer { name: "tier0_w2_srow".into(), bytes: q_hdr + 2 * hidden * 4, initial_words: q_words },
+                    V41Exl3ResidentBuffer { name: "tier1_w13".into(), bytes: 2 * fq4_block, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier1_w2".into(), bytes: 16, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier1_w13_srow".into(), bytes: 2 * 128 * 4, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "tier1_w2_srow".into(), bytes: 16, initial_words: vec![] },
+                    V41Exl3ResidentBuffer { name: "ragged_map".into(), bytes: nd_words.len() * 4, initial_words: nd_words },
+                ],
+            );
+            validate_ragged_map(&no_down, false, hidden, &desc_no_down)?;
+            for &bad_bytes in &[0usize, 8, 32] {
+                no_down.buffers.iter_mut().find(|b| b.name == "tier1_w2_srow").unwrap().bytes = bad_bytes;
+                assert!(validate_ragged_map(&no_down, false, hidden, &desc_no_down).is_err());
+            }
+        }
+
+        let err_r_on_u = format!("{:#}", ragged_meta.validate_residency(&uniform_layout, writer_geometry()).unwrap_err());
+        assert!(err_r_on_u.contains("cannot bind uniform layer") && err_r_on_u.contains("ragged_map"), "{err_r_on_u}");
+        let err_u_on_r = format!("{:#}", uniform_meta.validate_residency(&ragged_layout, writer_geometry()).unwrap_err());
+        assert!(err_u_on_r.contains("cannot bind ragged layer") && err_u_on_r.contains("ragged=true"), "{err_u_on_r}");
+
+        // 2. layer_bindings: binds ragged_map_ptr for ragged exports and fails closed if missing or unexpected.
+        const WORKSPACE: [&str; 13] = [
+            "rotation_gate", "rotation_up", "fc1", "activated", "fc2", "packed_route_indices",
+            "block_expert_ids", "packed_route_count", "fc1_scratch", "fc2_scratch", "workspace",
+            "output", "trellis_lut_ptr",
+        ];
+        let workspace: BTreeMap<String, CuteafdDeviceBuffer> = WORKSPACE
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name.to_owned(), fake(0x2000_0000 + 0x1000 * i, 16)))
+            .collect();
+        let sentinel = fake(0x10_0000, 64);
+
+        fn address_of(layout: &cuteafd_loader_placement::V41Exl3Residency, name: &str) -> Result<CuteafdDeviceBuffer> {
+            let idx = layout
+                .buffers
+                .iter()
+                .position(|b| b.name == name)
+                .with_context(|| format!("missing buffer {name}"))?;
+            Ok(fake(0x1000 * (idx + 1), layout.buffers[idx].bytes))
+        }
+
+        let (ptrs, vals) = ragged_meta.layer_bindings(
+            Exl3Epilogue::Sum, false, &workspace, &ragged_layout, |name| address_of(&ragged_layout, name), Some(sentinel),
+        )?;
+        let expected_ragged_addr = address_of(&ragged_layout, "ragged_map")?.ptr as usize;
+        assert_eq!(ptrs["ragged_map_ptr"].ptr as usize, expected_ragged_addr);
+        let core = Table::build(&ragged_meta.objects[0], &ptrs, &vals)?;
+        assert_eq!(core.pointers.len(), 45);
+        assert_eq!(*core.pointers.last().unwrap() as usize, expected_ragged_addr);
+
+        // Ragged A8 prefill binds both down_svh_ptr and ragged_map_ptr (47 pointers).
+        let (ptrs_a8p, mut vals_a8p) = ragged_a8p.layer_bindings(
+            Exl3Epilogue::Sum, true, &workspace, &ragged_layout, |name| address_of(&ragged_layout, name), Some(sentinel),
+        )?;
+        vals_a8p.insert("accum_shift".into(), 7);
+        let core_a8p = Table::build(&ragged_a8p.objects[0], &ptrs_a8p, &vals_a8p)?;
+        assert_eq!(core_a8p.pointers.len(), 47);
+        assert_eq!(*core_a8p.pointers.last().unwrap() as usize, expected_ragged_addr);
+
+        // Ragged export with missing ragged_map device buffer fails closed in layer_bindings.
+        let missing_err = ragged_meta
+            .layer_bindings(Exl3Epilogue::Sum, false, &workspace, &uniform_layout, |name| address_of(&uniform_layout, name), Some(sentinel))
+            .unwrap_err()
+            .to_string();
+        assert!(missing_err.contains("ragged_map"), "{missing_err}");
+
+        // Non-ragged export with residency carrying ragged_map fails closed in layer_bindings.
+        let stray_err = uniform_meta
+            .layer_bindings(Exl3Epilogue::Sum, false, &workspace, &ragged_layout, |name| address_of(&ragged_layout, name), Some(sentinel))
+            .unwrap_err()
+            .to_string();
+        assert!(stray_err.contains("ragged_map"), "{stray_err}");
+
+        // Non-ragged export over uniform residency keeps exact 44 pointers with no ragged_map_ptr.
+        let (u_ptrs, u_vals) = uniform_meta.layer_bindings(
+            Exl3Epilogue::Sum, false, &workspace, &uniform_layout, |name| address_of(&uniform_layout, name), Some(sentinel),
+        )?;
+        assert!(!u_ptrs.contains_key("ragged_map_ptr"));
+        assert_eq!(Table::build(&uniform_meta.objects[0], &u_ptrs, &u_vals)?.pointers.len(), 44);
+
+        // 3. Corrupted ragged_map cases all fail closed in validate_ragged_map.
+        let check_bad_map = |edit: fn(&mut Vec<i32>), needle: &str| {
+            let mut bad = super::super::fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(0),
+                &plans["model.layers.0.mlp"],
+            ).unwrap();
+            let mut words = map_words.clone();
+            edit(&mut words);
+            compact_ragged_residency(&mut bad, hidden, words, &regions);
+            let err = format!("{:#}", validate_ragged_map(&bad, true, hidden, &desc_words).unwrap_err());
+            assert!(err.contains(needle), "{needle}: {err}");
+        };
+        check_bad_map(|w| { w.pop(); }, "expected 48 bytes / 12 words");
+        check_bad_map(|w| { w[4] = -1; }, "negative ragged_map word");
+        check_bad_map(|w| { w[0] = (w[0] & !0xfff) | 1; }, "gate block count");
+        check_bad_map(|w| { w[4] = (w[4] & !0xfff) | 1; }, "block counts disagree");
+        check_bad_map(|w| { w[4] += 1 << RAGGED_OFFSET_SHIFT; }, "ragged_map offset");
+        check_bad_map(|w| {
+            for r in [0, 4, 8] { w[r] = (w[r] & !0xfff) | 3; } // > max_blocks = 2
+        }, "block counts disagree");
+
+        // Ungated ragged_map: gate row must be all 0.
+        let mut ungated_desc = desc_words.clone();
+        ungated_desc[..4].fill(-1);
+        let (ungated_words, ungated_regions) =
+            build_test_ragged_map(&ungated_desc, 4, uniform_layout.tiers.len(), false, &[2, 1, 0, 2]);
+        let mut ungated_layout = super::super::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &plans["model.layers.0.mlp"],
+        )?;
+        ungated_layout.buffers.retain(|b| b.name != "gate_suh");
+        ungated_layout.projection_counts.iter_mut().for_each(|c| c[0] = 0);
+        compact_ragged_residency(&mut ungated_layout, hidden, ungated_words, &ungated_regions);
+        validate_ragged_map(&ungated_layout, false, hidden, &ungated_desc)?;
+        ungated_layout.buffers.last_mut().unwrap().initial_words[0] = 1;
+        assert!(validate_ragged_map(&ungated_layout, false, hidden, &ungated_desc)
+            .unwrap_err()
+            .to_string()
+            .contains("gate row must be 0"));
+        Ok(())
+    }
+
+    /// End-to-end NemoChonk Flash ragged bind contract (`ungated`, `clamped_relu2`, `swiglu_limit = 16.0`,
+    /// H=1536, E=512, topk=10, TP2 local intermediate=3584 / max_blocks=28) across manifest validation,
+    /// `validate_ragged_map` + compact storage sizing, `effective_w2_bound_slots_ragged` + `accum_shift`,
+    /// and `layer_bindings` / `Table::build` for both A8Decode (45 ptrs) and A8Prefill (47 ptrs).
+    #[test]
+    fn nemochonk_ragged_ungated_clamped_relu2_end_to_end_bind() -> Result<()> {
+        use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+        use cuteafd_core::ExpertGeometry;
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{
+                fitq_fixed_factor, fitq_srow_header_bytes, tile_bytes, Exl3Codebook, FITQ_FQ1P25, FITQ_Q3K2P5,
+            },
+            fitq2::slots::{SlotClass, SlotKernel},
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::{ExpertTileOrder, Fitq2RoutedAbi},
+            V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer,
+        };
+
+        let geom = ExpertGeometry::NEMOCHONK_FLASH;
+        let hidden = geom.hidden as usize; // 1536
+        let width = 3584usize; // TP2: 7168 / 2 = 28 blocks of 128
+        let experts = geom.experts as usize; // 512
+        let tiers = vec![FITQ_FQ1P25, FITQ_Q3K2P5, 4usize]; // low-bit Q, half-step Q, and non-Q fq4
+
+        // Build ungated descriptor (gate row all -1, distinct up/down slot assignments across 3 slots).
+        let mut descriptor = vec![-1i32; 3 * experts];
+        let mut counts = [[0usize; 3]; 3];
+        let mut n_blocks = vec![0usize; experts];
+        for e in 0..experts {
+            let up_slot = e % 3;
+            let down_slot = (e + 1) % 3;
+            let up_local = counts[up_slot][1];
+            let down_local = counts[down_slot][2];
+            counts[up_slot][1] += 1;
+            counts[down_slot][2] += 1;
+            descriptor[experts + e] = ((up_slot << 9) | up_local) as i32;
+            descriptor[2 * experts + e] = ((down_slot << 9) | down_local) as i32;
+            // Include 0-block experts alongside ragged widths up to max_blocks=28.
+            n_blocks[e] = if e % 32 == 0 { 0 } else { 1 + (e * 7) % 28 };
+        }
+        let (map_words, regions) = build_test_ragged_map(&descriptor, experts, tiers.len(), false, &n_blocks);
+
+        let buf = |name: &str, bytes: usize, initial_words: Vec<i32>| V41Exl3ResidentBuffer {
+            name: name.into(),
+            bytes,
+            initial_words,
+        };
+        let mut buffers = vec![
+            buf("up_suh", experts * hidden * 2, vec![]),
+            buf("down_svh", experts * hidden * 2, vec![]),
+            buf("intermediate_rotations", experts * width * 2 * 2, vec![]),
+            buf("descriptor_map", descriptor.len() * 4, descriptor.clone()),
+            buf("global_to_combined", experts * 4, (0..experts as i32).collect()),
+            buf("dummy_scales", 4, vec![0]),
+            buf("unit_scales", experts * 4, vec![0x3f80_0000; experts]),
+        ];
+        for (slot, (&code, &(w13_b, w2_b))) in tiers.iter().zip(&regions).enumerate() {
+            let block_bytes = 8 * (hidden / 16) * tile_bytes(code);
+            let header = fitq_srow_header_bytes(code);
+            let hdr_words = if header > 0 {
+                vec![0i32, 0, 0, fitq_fixed_factor(code).unwrap() as i32]
+            } else {
+                vec![]
+            };
+            buffers.push(buf(
+                &format!("tier{slot}_w13"),
+                if w13_b == 0 { 16 } else { w13_b * block_bytes },
+                vec![],
+            ));
+            buffers.push(buf(
+                &format!("tier{slot}_w2"),
+                if w2_b == 0 { 16 } else { w2_b * block_bytes },
+                vec![],
+            ));
+            buffers.push(buf(
+                &format!("tier{slot}_w13_srow"),
+                header + if w13_b == 0 { 16 } else { w13_b * 128 * 4 },
+                hdr_words.clone(),
+            ));
+            buffers.push(buf(
+                &format!("tier{slot}_w2_srow"),
+                header + if counts[slot][2] == 0 { 16 } else { counts[slot][2] * hidden * 4 },
+                hdr_words,
+            ));
+        }
+        buffers.push(buf("ragged_map", map_words.len() * 4, map_words.clone()));
+
+        let mut residency = V41Exl3Residency {
+            layer: V41Exl3Layer::Backbone(16),
+            world: 2,
+            rank: 0,
+            ep_groups: 1,
+            ep_rank: 0,
+            total_experts: experts,
+            codebook: Exl3Codebook::FitqF32,
+            ergo_unit_major: false,
+            ergo_spark_grouped: false,
+            fitq2_abi: Fitq2RoutedAbi::Slots,
+            partial_residency: false,
+            resident_bitset: None,
+            intermediate_start: 0,
+            experts,
+            intermediate: width,
+            tiers: tiers.clone(),
+            projection_counts: counts.to_vec(),
+            unit_map: None,
+            buffers,
+            loads: vec![],
+        };
+
+        let make_nemochonk_ragged = |kernel: SlotKernel, compute: [u32; 2], out: &str, cap: u32| -> serde_json::Value {
+            let mut doc = slot_export_manifest(geom, 2, 1, SlotClass::X, kernel, ExpertTileOrder::InputMajor, compute, out, cap);
+            doc["ragged"] = true.into();
+            doc["objects"][0]["pointer_slots"]
+                .as_array_mut()
+                .unwrap()
+                .push("ragged_map_ptr".into());
+            if kernel == SlotKernel::A16Decode {
+                doc["tile"] = serde_json::json!([64, 128, 64, 128]);
+            }
+            doc
+        };
+
+        // 1. Validate NemoChonk ragged manifests (ungated, clamped_relu2, clamp=16.0) across all 4 kernels.
+        let a8d_doc = make_nemochonk_ragged(SlotKernel::A8Decode, [12, 0], "fp32", 16);
+        let a8p_rtx_doc = make_nemochonk_ragged(SlotKernel::A8Prefill, [12, 0], "fp32", 256);
+        let a8p_spark_doc = make_nemochonk_ragged(SlotKernel::A8Prefill, [12, 1], "bf16", 256);
+        let a16d_doc = make_nemochonk_ragged(SlotKernel::A16Decode, [12, 0], "fp32", 16);
+        let a16p_doc = make_nemochonk_ragged(SlotKernel::A16Prefill, [12, 1], "bf16", 256);
+        for doc in [&a8d_doc, &a8p_rtx_doc, &a8p_spark_doc, &a16d_doc, &a16p_doc] {
+            assert_eq!(doc["activation"], "clamped_relu2");
+            assert_eq!(doc["swiglu_limit"], 16.0);
+            let meta: Manifest = serde_json::from_value(doc.clone())?;
+            assert!(!meta.is_gated());
+            assert!(meta.ragged);
+            meta.validate_residency(&residency, geom)?;
+        }
+
+        // Verify FFI validate_manifest_ragged accepts NemoChonk ragged manifests and rejects uniform/ragged drift.
+        let a8d_info = cuteafd_ffi::V41Exl3Info {
+            version: cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,
+            output_element_bytes: 4,
+            hidden,
+            intermediate: width,
+            experts,
+            capacity: 16,
+            topk: geom.topk as usize,
+            tier_count: 0,
+            bits: [0; 4],
+            core_pointers: cuteafd_ffi::SLOT_CORE_POINTERS + cuteafd_ffi::SLOT_RAGGED_EXTRA_POINTERS,
+            core_scalars: cuteafd_ffi::SLOT_CORE_SCALARS,
+            sum_pointers: cuteafd_ffi::SLOT_SUM_POINTERS,
+            sum_scalars: cuteafd_ffi::SLOT_SUM_SCALARS,
+            slots: Some(cuteafd_ffi::V41Exl3SlotInfo {
+                slot_count: cuteafd_loader_io::formats::fitq2::slots::SLOT_COUNT,
+                class_id: SlotClass::X.id(),
+                menu_mask: SlotKernel::A8Decode.menu_mask(SlotClass::X),
+                tile_order: 0,
+                abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
+            }),
+            ragged: true,
+        };
+        assert!(a8d_info.validate_manifest_ragged(&a8d_doc)?);
+
+        // 2. Fail-closed checks on NemoChonk form: wrong clamp, stray gate_suh, full-width storage, 1 block short.
+        let mut bad_clamp = a8d_doc.clone();
+        bad_clamp["swiglu_limit"] = 10.0.into();
+        let bad_clamp_meta: Manifest = serde_json::from_value(bad_clamp)?;
+        assert!(bad_clamp_meta.validate_residency(&residency, geom).is_err());
+
+        let a8d_meta: Manifest = serde_json::from_value(a8d_doc)?;
+        let a8p_meta: Manifest = serde_json::from_value(a8p_rtx_doc)?;
+
+        let full_w13_bytes = counts[0][1] * (width / 128) * 8 * (hidden / 16) * tile_bytes(tiers[0]);
+        let orig_w13 = {
+            let b = residency.buffers.iter_mut().find(|b| b.name == "tier0_w13").unwrap();
+            let orig = b.bytes;
+            b.bytes = full_w13_bytes;
+            orig
+        };
+        assert!(a8d_meta.validate_residency(&residency, geom).is_err());
+        residency.buffers.iter_mut().find(|b| b.name == "tier0_w13").unwrap().bytes = orig_w13;
+
+        let orig_srow = {
+            let b = residency.buffers.iter_mut().find(|b| b.name == "tier2_w13_srow").unwrap();
+            let orig = b.bytes;
+            b.bytes -= 128 * 4;
+            orig
+        };
+        assert!(a8d_meta.validate_residency(&residency, geom).is_err());
+        residency.buffers.iter_mut().find(|b| b.name == "tier2_w13_srow").unwrap().bytes = orig_srow;
+
+        residency.buffers.push(buf("gate_suh", experts * hidden * 2, vec![]));
+        assert!(a8d_meta.validate_residency(&residency, geom).is_err());
+        residency.buffers.retain(|b| b.name != "gate_suh");
+
+        // 3. FITQ WS A8 ragged W2 bound & accum_shift certification: poison 0-block experts with NaN
+        //    to verify they are excluded from B_eff while live experts certify a valid shift at I_max=3584.
+        let parsed_blocks = super::super::fitq_ws_a8::expert_blocks_from_ragged_map(&map_words, experts)?;
+        assert_eq!(parsed_blocks.len(), experts);
+        assert!(parsed_blocks.iter().enumerate().all(|(e, &b)| b as usize == n_blocks[e]));
+
+        let mut slot_srows: Vec<Vec<f32>> = (0..3).map(|s| vec![0.25f32; counts[s][2] * hidden]).collect();
+        for e in 0..experts {
+            let d = descriptor[2 * experts + e] as usize;
+            let slot = d >> 9;
+            let local = d & 0x1ff;
+            if n_blocks[e] == 0 {
+                slot_srows[slot][local * hidden..(local + 1) * hidden].fill(f32::NAN);
+            }
+        }
+        let svh = vec![0x3c00u16; experts * hidden]; // +1.0 in F16
+        let tables = super::super::fitq_ws_a8::ScaleTables {
+            hidden,
+            bits: [tiers[0], tiers[1], tiers[2], super::super::fitq_ws_a8::ABSENT_CODE],
+            q_factors: [
+                fitq_fixed_factor(tiers[0]).map(f32::from_bits),
+                fitq_fixed_factor(tiers[1]).map(f32::from_bits),
+                None,
+                None,
+            ],
+            w2_srow: [&slot_srows[0], &slot_srows[1], &slot_srows[2], &[]],
+            down_svh: &svh,
+            descriptor: &descriptor,
+            total_experts: experts,
+            descriptor_bits: 9,
+        };
+        assert!(super::super::fitq_ws_a8::effective_w2_bound_slots(&tables).is_err());
+        let b_eff = super::super::fitq_ws_a8::effective_w2_bound_slots_ragged(&tables, &parsed_blocks)?;
+        assert!(b_eff.is_finite() && b_eff > 0.0, "b_eff={b_eff}");
+        let shift = super::super::fitq_ws_a8::accum_shift(width, geom.topk as usize, b_eff)?;
+
+        // 4. End-to-end layer_bindings + Table::build for A8Decode (45 ptrs) and A8Prefill (47 ptrs).
+        const WORKSPACE: [&str; 13] = [
+            "rotation_gate", "rotation_up", "fc1", "activated", "fc2", "packed_route_indices",
+            "block_expert_ids", "packed_route_count", "fc1_scratch", "fc2_scratch", "workspace",
+            "output", "trellis_lut_ptr",
+        ];
+        let workspace: BTreeMap<String, CuteafdDeviceBuffer> = WORKSPACE
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| (name.to_owned(), fake(0x3000_0000 + 0x1000 * i, 16)))
+            .collect();
+        let sentinel = fake(0x10_0000, 64);
+        let address = |name: &str| -> Result<CuteafdDeviceBuffer> {
+            let idx = residency
+                .buffers
+                .iter()
+                .position(|b| b.name == name)
+                .with_context(|| format!("missing buffer {name}"))?;
+            Ok(fake(0x1000 * (idx + 1), residency.buffers[idx].bytes))
+        };
+        let expected_ragged_addr = address("ragged_map")?.ptr as usize;
+        let expected_up_suh_addr = address("up_suh")?.ptr as usize;
+
+        let (ptrs_a8d, vals_a8d) = a8d_meta.layer_bindings(
+            Exl3Epilogue::Sum, false, &workspace, &residency, &address, Some(sentinel),
+        )?;
+        assert_eq!(ptrs_a8d["ragged_map_ptr"].ptr as usize, expected_ragged_addr);
+        assert_eq!(ptrs_a8d["gate_suh_ptr"].ptr as usize, expected_up_suh_addr);
+        assert_eq!(ptrs_a8d["up_suh_ptr"].ptr as usize, expected_up_suh_addr);
+        let core_a8d = Table::build(&a8d_meta.objects[0], &ptrs_a8d, &vals_a8d)?;
+        assert_eq!(core_a8d.pointers.len(), 45);
+        assert_eq!(*core_a8d.pointers.last().unwrap() as usize, expected_ragged_addr);
+
+        let (ptrs_a8p, mut vals_a8p) = a8p_meta.layer_bindings(
+            Exl3Epilogue::Sum, true, &workspace, &residency, &address, Some(sentinel),
+        )?;
+        vals_a8p.insert("accum_shift".into(), shift);
+        let core_a8p = Table::build(&a8p_meta.objects[0], &ptrs_a8p, &vals_a8p)?;
+        let sum_a8p = Table::build(&a8p_meta.objects[1], &ptrs_a8p, &vals_a8p)?;
+        assert_eq!(core_a8p.pointers.len(), 47);
+        assert_eq!(*core_a8p.pointers.last().unwrap() as usize, expected_ragged_addr);
+        assert_eq!(sum_a8p.scalars.len(), 4);
+        assert_eq!(*sum_a8p.scalars.last().unwrap(), shift);
         Ok(())
     }
 }

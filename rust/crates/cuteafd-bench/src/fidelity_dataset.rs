@@ -98,9 +98,6 @@ pub const ERGO_MANIFEST_SHA256: &str = "1683c7089de430a5d53afab5f52d6317698e9274
 const ERGO_SET_SHA256: &str = "2f794ce3b1a3ecab2a9e72ac373bbb8d49283c5697b38e1b3d1180db49128a63";
 const ERGO_QUALIFICATION_SHA256: &str = "67e9fd2e023b62e8055d12be8feb0e52d5a00678c91aa40079fd83f2bab95a1f";
 pub const ERGO_ROOT: &str = "Amazon-FMR/Ergo-bf16";
-pub const LING3_REVISION: &str = "06565229a684157187bb4ecef3d545bae52d4d0d";
-pub const LING3_CONFIG: &str = "ling3-flash-v2_20261209_own-text-fp8-f32";
-pub const LING3_MANIFEST_SHA256: &str = "7f1386b3dc57f75dc270095806d2d3e807cd503e5575af352b1112c92bfaa331";
 
 /// Sealed bench subset v1: agentic A at three context lengths, human code C,
 /// structured/tool D, plain E and the frozen context anchor. Never resample.
@@ -434,7 +431,6 @@ fn pinned_manifest_sha256(repo: &str, commit: &str, config: &str) -> Option<&'st
         (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG) => Some(ERNIE55_FLASH_MANIFEST_SHA256),
         (LFM3_REVISION, LFM3_CONFIG) => Some(LFM3_MANIFEST_SHA256),
         (ERGO_REVISION, ERGO_CONFIG) => Some(ERGO_MANIFEST_SHA256),
-        (LING3_REVISION, LING3_CONFIG) => Some(LING3_MANIFEST_SHA256),
         (MIMO_PRO_MEDIA_REVISION, MIMO_PRO_MEDIA_CONFIG) => Some(MIMO_PRO_MEDIA_MANIFEST_SHA256),
         (GLM_REVISION, GLM_CONFIG) => Some("cc973cec8df82119ccd53367d014c73b271808a561f81d3629b06093de3b00e0"),
         (V4PRO_REVISION, V4PRO_CONFIG) => Some("7b4fd7b51670ff03fbfab6a21b72d999163ddee9bd3eec34c89f1d6c2f83488f"),
@@ -1158,50 +1154,6 @@ fn glm54_reference_sources(provenance: &Value, manifest: &Value) -> bool {
         && ["cast_ledger_sha256", "reference_adapter_sha256", "golden_sha256", "layer_major_sha256",
             "shape_invariant_sha256", "checkpoint_reader_sha256", "fixed_geometry_sha256"]
             .iter().all(|key| source[*key].as_str().is_some_and(cuteafd_api::openai::probe::sha256_hex))
-}
-
-pub(crate) const LING3_ROOT: &str = "inclusionAI/Ling-3.2-flash";
-const LING3_ROOT_REVISION: &str = "e3042e5f03c61d012b1574a0956bb03b16f464fc";
-const LING3_VLLM_FILES: [(&str, &str); 5] = [
-    ("vllm/model_executor/layers/activation.py", "ad0c12977ac901c38bffd94b0068236a639647e5f65e9c1b78d97e30d27d590a"),
-    ("vllm/model_executor/layers/rotary_embedding/bailing_mrope.py", "074e1b9e8add2f6a36a3fa6b9b5d1536316475723af67993e856aab47123526e"),
-    ("vllm/model_executor/models/bailing_moe_v3.py", "11ea2e14af3e4c82653e82e933c0364cf90ec9e2eb6e218f218cab8b75d7bc9f"),
-    ("vllm/model_executor/models/bailing_moe_v3_mtp.py", "8bf94e7632729208830f16602bc04954e3c1ad5907ee99742aeed008c86f04d7"),
-    ("vllm/model_executor/models/bailing_moe_v3_vl.py", "973c862e4833fb145def7f0bd40bf3e5c7d8fafd10106b452b74b7108075b270"),
-];
-const LING3_SGLANG_FILES: [(&str, &str); 1] = [
-    ("python/sglang/srt/models/bailing_moe_v3.py", "4658f12c696ad1e106d8df2f597c49d629fe86aaff313dfcc16d0cc9e9233808"),
-];
-/// The official BF16 runtime's rounding points, which this reference deliberately keeps in F32.
-const LING3_ROUNDING_POINTS: [&str; 4] = ["kda_conv_round", "kda_qk_round", "mla_gate_round", "rope_phase_round"];
-
-/// The official FP8 release computed in F32 with no BF16 rounding points: pinned upstream
-/// sources, the F32 reference definition and the strict official-forward self-check.
-fn ling3_reference_sources(provenance: &Value, manifest: &Value) -> bool {
-    let source = &provenance["source_pin"];
-    let definition = &provenance["reference_definition"];
-    let sha256 = |value: &Value| value.as_str().is_some_and(|s| s.len() == 64 &&
-        s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-    manifest["root_checkpoint"]["id"] == LING3_ROOT
-        && manifest["root_checkpoint"]["revision"] == LING3_ROOT_REVISION
-        && manifest["vocab"] == 157184
-        && provenance["source_identity_provider"] == "families.ling3.golden"
-        && source["checkpoint"] == LING3_ROOT && source["revision"] == LING3_ROOT_REVISION
-        && source["vllm_revision"] == "3e8d2867b46a52e75c5191c151ace1bb01d3ecfd"
-        && source["sglang_revision"] == "aa754655a936ff17a0efe2b256303fa7f1604ae5"
-        && source["config_sha256"] == provenance["snapshot_identity"]["config_sha256"]
-        && source["index_sha256"] == "46a6a6a82accec4ee1e84ee0297d5af8aa3ba042056c5d9528672d6f184d71d1"
-        && source["modeling_sha256"] == "7f6599cc435175ec768569d638fe9b75c0fe1cf6641e6f58eda6bcd3c1fab69d"
-        && ["config_sha256", "numerics_source_sha256", "common_sha256", "shape_invariant_sha256", "kda_math_sha256",
-            "model_sha256", "vision_sha256", "sources_sha256", "golden_sha256", "layer_major_sha256"]
-            .iter().all(|key| sha256(&source[*key]))
-        && source["vllm_files"].as_object().is_some_and(|files| files.len() == LING3_VLLM_FILES.len())
-        && LING3_VLLM_FILES.iter().all(|(path, digest)| source["vllm_files"][*path] == *digest)
-        && source["sglang_files"].as_object().is_some_and(|files| files.len() == LING3_SGLANG_FILES.len())
-        && LING3_SGLANG_FILES.iter().all(|(path, digest)| source["sglang_files"][*path] == *digest)
-        && LING3_ROUNDING_POINTS.iter().all(|name| definition["rounding_points"][*name] == "f32")
-        && definition["bf16_rounding_points"] == json!([])
-        && ling_forward_passes(provenance)
 }
 
 pub(crate) const LING33_ROOT: &str = "inclusionAI/Ling-3.3-flash";
@@ -2233,8 +2185,6 @@ fn qualification_label_with_equivalence(qualification: &Value, manifest: &Value,
             glm54_reference_sources(provenance, manifest)
         } else if manifest["family"] == "ling33" {
             ling33_reference_sources(provenance, manifest)
-        } else if manifest["family"] == "ling3" {
-            ling3_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2" {
             inkling_reference_sources(provenance, manifest)
         } else if manifest["family"] == "inkling2_mini" {
@@ -3550,6 +3500,11 @@ mod tests {
                         let root = &sets[idx];
                         let manifest: Value = serde_json::from_slice(&std::fs::read(root.join("manifest.json")).unwrap()).unwrap();
                         let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
+                        if manifest["family"] == "ling3" {
+                            // Retired Ling-3.2-flash dataset may still sit in local fidelity caches.
+                            assert!(qualification_label(&qualification, &manifest).is_err());
+                            continue;
+                        }
                         let label = qualification_label(&qualification, &manifest)
                             .unwrap_or_else(|e| panic!("{}: {e}", manifest["config"]));
                         let reference = load(root, &manifest)
@@ -3746,50 +3701,14 @@ mod tests {
         assert!(qualification_label(&qualification, &other).is_err());
     }
 
-    fn ling3_reference_qualification() -> (Value, Value) {
-        let (mut qualification, mut manifest) = kimi_reference_qualification();
-        manifest["family"] = json!("ling3");
-        manifest["vocab"] = json!(157184);
-        manifest["root_checkpoint"] = json!({"id": LING3_ROOT, "revision": LING3_ROOT_REVISION});
-        for path in ["reference_provenance", "prefix_qualification"] {
-            qualification[path]["snapshot_identity"]["checkpoint"] = json!(LING3_ROOT);
-            qualification[path]["snapshot_identity"]["snapshot_revision"] = json!(LING3_ROOT_REVISION);
-        }
-        qualification["prefix_qualification"]["vocab"] = json!(157184);
-        let provenance = &mut qualification["reference_provenance"];
-        provenance["source_identity_provider"] = json!("families.ling3.golden");
-        provenance["harness_commit"] = json!("a".repeat(40));
-        let mut source = json!({
-            "checkpoint": LING3_ROOT,
-            "revision": LING3_ROOT_REVISION,
-            "vllm_revision": "3e8d2867b46a52e75c5191c151ace1bb01d3ecfd",
-            "sglang_revision": "aa754655a936ff17a0efe2b256303fa7f1604ae5",
-            "config_sha256": provenance["snapshot_identity"]["config_sha256"],
-            "index_sha256": "46a6a6a82accec4ee1e84ee0297d5af8aa3ba042056c5d9528672d6f184d71d1",
-            "modeling_sha256": "7f6599cc435175ec768569d638fe9b75c0fe1cf6641e6f58eda6bcd3c1fab69d",
-            "vllm_files": LING3_VLLM_FILES.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
-            "sglang_files": LING3_SGLANG_FILES.into_iter().collect::<std::collections::BTreeMap<_, _>>(),
-        });
-        for key in ["numerics_source_sha256", "common_sha256", "shape_invariant_sha256", "kda_math_sha256",
-            "model_sha256", "vision_sha256", "sources_sha256", "golden_sha256", "layer_major_sha256"] {
-            source[key] = json!("d".repeat(64));
-        }
-        provenance["source_pin"] = source;
-        provenance["reference_definition"] = json!({
-            "rounding_points": {"kda_conv_round": "f32", "kda_qk_round": "f32", "mla_gate_round": "f32", "rope_phase_round": "f32"},
-            "bf16_rounding_points": [], "tile_geometry": {"linear_rows": 128}, "harness_commit": "a".repeat(40)});
-        provenance["official_forward"] = json!({"passed": true, "top1": 1.0, "kl": 6.1e-11, "relative_logit_l2": 2.85e-6,
-            "limits": {"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01}});
-        (qualification, manifest)
-    }
-
     #[test]
     fn ling33_reference_requires_upstream_pins_phase_rounding_and_official_forward() {
-        let (mut qualification, mut manifest) = ling3_reference_qualification();
+        let (mut qualification, mut manifest) = kimi_reference_qualification();
         let root = LING33_ROOT;
         let revision = "dc830a57e4d00d675978946b7a48f33115a6af6c";
         let config = "07e5ab0eed549ee4bb9187ab0abb7e16e205b9ceb536d321abd2f97995095d11";
         manifest["family"] = json!("ling33");
+        manifest["vocab"] = json!(157184);
         manifest["root_checkpoint"] = json!({"id": root, "revision": revision});
         for path in ["reference_provenance", "prefix_qualification"] {
             let identity = &mut qualification[path]["snapshot_identity"];
@@ -3797,28 +3716,34 @@ mod tests {
             identity["snapshot_revision"] = json!(revision);
             identity["config_sha256"] = json!(config);
         }
+        qualification["prefix_qualification"]["vocab"] = json!(157184);
         let provenance = &mut qualification["reference_provenance"];
         provenance["source_identity_provider"] = json!("families.ling33.golden");
-        let source = &mut provenance["source_pin"];
-        for key in ["vllm_revision", "sglang_revision", "config_sha256", "index_sha256", "modeling_sha256",
-            "vllm_files", "sglang_files"] {
-            source.as_object_mut().unwrap().remove(key);
-        }
-        source["checkpoint"] = json!(root);
-        source["revision"] = json!(revision);
-        source["ling33_model_sha256"] = json!("7ef4a45b20a6d5417496c32b8bcde4e452cc61c9dee5a9e1a3803504cfeb9e14");
-        source["ling33_golden_sha256"] = json!("2d6106a555b537b2f9ebe577c1cc2e28eb8b62337b3629004b69dc6ff953e102");
-        source["upstream"] = json!({
-            "config.json": config,
-            "model.safetensors.index.json": "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca",
-            "modeling_bailing_moe_v3_3.py": "48b95205f01ce0e95516b6abfc31b387f2d5b99b2d506c8fc0a3f1a4fa10ffa2"
+        provenance["harness_commit"] = json!("a".repeat(40));
+        let mut source = json!({
+            "checkpoint": root,
+            "revision": revision,
+            "ling33_model_sha256": "7ef4a45b20a6d5417496c32b8bcde4e452cc61c9dee5a9e1a3803504cfeb9e14",
+            "ling33_golden_sha256": "2d6106a555b537b2f9ebe577c1cc2e28eb8b62337b3629004b69dc6ff953e102",
+            "upstream": {
+                "config.json": config,
+                "model.safetensors.index.json": "5b10da79a7bea529433bccc164672f62c4e92c66900ded3cbcba74ceb140a7ca",
+                "modeling_bailing_moe_v3_3.py": "48b95205f01ce0e95516b6abfc31b387f2d5b99b2d506c8fc0a3f1a4fa10ffa2"
+            }
         });
-        let definition = &mut provenance["reference_definition"];
-        definition["rounding_points"]["rope_phase_round"] = json!("bf16");
-        definition["bf16_rounding_points"] = json!(["rope_phase_round"]);
+        for key in ["numerics_source_sha256", "common_sha256", "shape_invariant_sha256", "kda_math_sha256",
+            "model_sha256", "vision_sha256", "sources_sha256", "golden_sha256", "layer_major_sha256"] {
+            source[key] = json!("d".repeat(64));
+        }
+        provenance["source_pin"] = source;
+        provenance["reference_definition"] = json!({
+            "rounding_points": {"kda_conv_round": "f32", "kda_qk_round": "f32", "mla_gate_round": "f32", "rope_phase_round": "bf16"},
+            "bf16_rounding_points": ["rope_phase_round"], "tile_geometry": {"linear_rows": 128}, "harness_commit": "a".repeat(40)});
+        provenance["official_forward"] = json!({"passed": true, "top1": 1.0, "kl": 6.1e-11, "relative_logit_l2": 2.85e-6,
+            "limits": {"top1_min": 0.99, "kl_max": 0.0001, "relative_logit_l2_max": 0.01}});
         assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
         for (path, value) in [
-            ("/source_pin/revision", json!(LING3_ROOT_REVISION)),
+            ("/source_pin/revision", json!("e3042e5f03c61d012b1574a0956bb03b16f464fc")),
             ("/source_pin/upstream/config.json", json!("a".repeat(64))),
             ("/source_pin/upstream/model.safetensors.index.json", json!("a".repeat(64))),
             ("/source_pin/upstream/modeling_bailing_moe_v3_3.py", json!("a".repeat(64))),
@@ -3833,39 +3758,6 @@ mod tests {
         }
         qualification["reference_provenance"]["source_pin"].as_object_mut().unwrap().remove("ling33_model_sha256");
         assert!(qualification_label(&qualification, &manifest).is_err());
-    }
-
-    #[test]
-    fn ling3_reference_requires_vendor_pins_f32_rounding_and_strict_official_forward() {
-        let (qualification, manifest) = ling3_reference_qualification();
-        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
-        for key in ["vllm_revision", "sglang_revision", "index_sha256", "modeling_sha256", "numerics_source_sha256"] {
-            let mut changed = qualification.clone();
-            changed["reference_provenance"]["source_pin"][key] = Value::Null;
-            assert!(qualification_label(&changed, &manifest).is_err(), "{key}");
-        }
-        for (path, value) in [
-            ("/reference_definition/rounding_points/mla_gate_round", json!("bf16")),
-            ("/reference_definition/bf16_rounding_points", json!(["mla_gate_round"])),
-            ("/reference_definition/harness_commit", json!("b".repeat(40))),
-            ("/official_forward/passed", json!(false)),
-            ("/official_forward/kl", json!(0.0952)),
-            ("/official_forward/kl", json!(-1e-12)),
-            ("/official_forward/kl", json!("6.1e-11")),
-            ("/official_forward/top1", json!(1.01)),
-            ("/official_forward/top1", json!(0.98)),
-            ("/official_forward/relative_logit_l2", json!(-1e-6)),
-            ("/official_forward/relative_logit_l2", json!(0.02)),
-            ("/official_forward/limits/kl_max", json!(1.0)),
-            ("/source_pin/vllm_files/vllm~1model_executor~1models~1bailing_moe_v3.py", json!("f".repeat(64))),
-        ] {
-            let mut changed = qualification.clone();
-            *changed["reference_provenance"].pointer_mut(path).unwrap() = value;
-            assert!(qualification_label(&changed, &manifest).is_err(), "{path}");
-        }
-        let mut other = manifest.clone();
-        other["vocab"] = json!(157185);
-        assert!(qualification_label(&qualification, &other).is_err());
     }
 
     #[test]
@@ -3928,33 +3820,6 @@ mod tests {
             *broken.pointer_mut(&format!("/reference_provenance/{field}")).unwrap() = Value::Null;
             assert!(qualification_label(&broken, &manifest).is_err(), "{field}");
         }
-    }
-
-    #[test]
-    #[ignore = "requires locally staged sealed Ling-3.2-flash F32 reference"]
-    fn prepared_ling3_reference() {
-        let root = PathBuf::from(std::env::var_os("CUTEAFD_LING3_REFERENCE_CONFIG").unwrap());
-        let bytes = std::fs::read(root.join("manifest.json")).unwrap();
-        assert_eq!(digest(&bytes), LING3_MANIFEST_SHA256);
-        let manifest: Value = serde_json::from_slice(&bytes).unwrap();
-        let qualification: Value = serde_json::from_slice(&std::fs::read(root.join("qualification.json")).unwrap()).unwrap();
-        assert_eq!(pinned_manifest_sha256(REPOSITORY, LING3_REVISION, LING3_CONFIG), Some(LING3_MANIFEST_SHA256));
-        assert_eq!(qualification_label(&qualification, &manifest).unwrap(), "reference");
-        let reference = load(&root, &manifest).unwrap();
-        assert_eq!(reference.windows.len(), 64);
-        assert_eq!(reference.windows.iter().map(|w| w.positions.len()).sum::<usize>(), 32768);
-        for path in ["/reference_provenance/reference_definition/rounding_points/kda_qk_round",
-            "/reference_provenance/official_forward/passed", "/prefix_qualification/argmax_disagreements"] {
-            let mut bad = qualification.clone();
-            *bad.pointer_mut(path).unwrap() = json!("bf16");
-            assert!(qualification_label(&bad, &manifest).is_err(), "{path}");
-        }
-        let mut paired = qualification.clone();
-        paired["kind"] = json!("paired");
-        assert!(qualification_label(&paired, &manifest).is_err());
-        let mut renamed = manifest.clone();
-        renamed["root_checkpoint"]["id"] = json!("other/Ling-3.2-flash");
-        assert!(qualification_label(&qualification, &renamed).is_err());
     }
 
     #[test]
@@ -4441,7 +4306,7 @@ mod tests {
             (MINIMAX_M3_REVISION, MINIMAX_M3_CONFIG), (INKLING2_REVISION, INKLING2_CONFIG),
             (INKLING2_MINI_REVISION, INKLING2_MINI_CONFIG),
             (HY4_REVISION, HY4_CONFIG), (HY41_FLASH_REVISION, HY41_FLASH_CONFIG), (HY4_FULL_REVISION, HY4_FULL_CONFIG),
-            (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG), (LING3_REVISION, LING3_CONFIG)] {
+            (ERNIE55_FLASH_REVISION, ERNIE55_FLASH_CONFIG)] {
             let root = temporary.path().join("wrldsuksgo2mars--cuteafd-fidelity").join(revision);
             std::fs::create_dir_all(root.join(config)).unwrap();
             let manifest = b"{}";

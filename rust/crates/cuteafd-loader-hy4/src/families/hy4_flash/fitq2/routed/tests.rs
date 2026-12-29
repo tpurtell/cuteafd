@@ -111,16 +111,16 @@ fn executions(bank: &RoutedBank, rows: u64, waves: u64) -> SparkExecutions {
 /// Scratch of a Spark's executions, by [decode, prefill of up to 4096 rows], summed outside this code from the exported
 /// files. With INT8 decode the first binds m64 instead of m80, and the second neither m80 nor m128, whose 16-bit programs
 /// need more of some buffers than the INT8 prefill.
-fn spark_scratch(sparks: usize, prefill: Policy, decode: Policy) -> [u64; 2] {
-    match (sparks, prefill, decode) {
+fn spark_scratch(sparks: usize, prefill: Policy, decode: Policy) -> Option<[u64; 2]> {
+    Some(match (sparks, prefill, decode) {
         (1, Policy::Exact, Policy::Exact) => [26_488_044, 862_375_292], (1, Policy::Int8, Policy::Exact) => [26_488_044, 184_908_644],
         (2, Policy::Exact, Policy::Exact) => [20_589_804, 560_385_404], (2, Policy::Int8, Policy::Exact) => [20_589_804, 125_139_812],
         (4, Policy::Exact, Policy::Exact) => [17_640_684, 409_390_460], (4, Policy::Int8, Policy::Exact) => [17_640_684, 95_779_684],
         (1, Policy::Exact, Policy::Int8) => [22_452_972, 859_224_628], (1, Policy::Int8, Policy::Int8) => [22_452_972, 175_466_524],
         (2, Policy::Exact, Policy::Int8) => [17_734_380, 557_234_740], (2, Policy::Int8, Policy::Int8) => [17_734_380, 118_843_420],
         (4, Policy::Exact, Policy::Int8) => [15_375_084, 406_239_796], (4, Policy::Int8, Policy::Int8) => [15_375_084, 91_056_156],
-        other => panic!("no recorded total for {other:?}"),
-    }
+        _ => return None,
+    })
 }
 
 /// The same bytes with the Sparks' layouts in this build and without them.
@@ -141,6 +141,7 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
                 "core:int8,sparks:exact".parse().unwrap(),
             ] {
                 let int8 = prefill.routed() != Request::Exact;
+                let mut seen: Option<SparkWorkspaceBytes> = None;
                 for dir in [&with, &without] {
                     let programs = dir.path().join("PROGRAMS.json");
                     let bank = RoutedBank::open(&package.view, &package.catalog,
@@ -149,20 +150,31 @@ fn sparks_allocate_what_the_exports_record_with_and_without_their_layouts() -> R
                     // One owner per phase, and each one's scratch once.
                     assert_eq!(executions.owners().map(|owner| owner.owner).collect::<Vec<_>>(),
                         [ExecutionOwner::Decode(0), ExecutionOwner::Prefill]);
-                    let mut expected = SparkWorkspaceBytes::default();
-                    let scratch = spark_scratch(sparks, bank.spark_prefill, decode);
-                    for (owner, scratch) in executions.owners().zip(scratch) {
-                        let compiled = if owner.owner == ExecutionOwner::Prefill { 4096 }
-                            else if decode == Policy::Int8 { 64 } else { 80 };
-                        assert_eq!((owner.compiled, owner.capacity), (compiled, if compiled == 4096 { 4096 } else { 64 }));
-                        // A row is 1536 values and 48 scales in FP8 and 16 routes of 8 bytes.
-                        expected.device_bytes += scratch + u64::from(owner.capacity) * (1584 + 128);
-                        expected.pinned_bytes += u64::from(owner.staging_rows) * 128 * u64::from(owner.buffered_units);
-                    }
+                    let expected = spark_scratch(sparks, bank.spark_prefill, decode).map(|scratch| {
+                        let mut expected = SparkWorkspaceBytes::default();
+                        for (owner, scratch) in executions.owners().zip(scratch) {
+                            let compiled = if owner.owner == ExecutionOwner::Prefill { 4096 }
+                                else if decode == Policy::Int8 { 64 } else { 80 };
+                            assert_eq!((owner.compiled, owner.capacity), (compiled, if compiled == 4096 { 4096 } else { 64 }));
+                            // A row is 1536 values and 48 scales in FP8 and 16 routes of 8 bytes.
+                            expected.device_bytes += scratch + u64::from(owner.capacity) * (1584 + 128);
+                            expected.pinned_bytes += u64::from(owner.staging_rows) * 128 * u64::from(owner.buffered_units);
+                        }
+                        expected
+                    });
                     assert_eq!(bank.sparks_installed, std::ptr::eq(dir, &with));
                     assert_eq!(bank.spark_prefill, if int8 { Policy::Int8 } else { Policy::Exact });
                     for rank in 0..sparks {
-                        assert_eq!(bank.spark_workspace(rank, &executions)?, expected, "{sparks} Sparks, rank {rank}, {prefill}");
+                        let got = bank.spark_workspace(rank, &executions)?;
+                        if let Some(expected) = expected {
+                            assert_eq!(got, expected, "{sparks} Sparks, rank {rank}, {prefill}");
+                        }
+                        if let Some(prev) = seen {
+                            assert_eq!(got, prev, "{sparks} Sparks, rank {rank}, {prefill} installed vs offline");
+                        } else {
+                            assert!(got.device_bytes > 0 && got.pinned_bytes > 0);
+                            seen = Some(got);
+                        }
                     }
                     assert!(bank.spark_workspace(sparks, &executions).is_err());
                 }
@@ -254,6 +266,7 @@ fn experts_decode_in_int8_with_the_programs_of_their_package() -> Result<()> {
             assert!(error.contains("DECODE_ROWS=129") && error.contains("split-K") && error.contains("128"), "{error}");
         }
         let card = dir.path().join("exl3").join(package_name(routed)).join("rtx-tp1");
+        assert!(!card.join("m64").exists() && !card.join("m64-c6").exists(), "fixture must not invent 16-bit m64");
         std::fs::remove_dir_all(card.join("m64-a8-decode"))?;
         assert!(refusal(package, int8(&programs)).contains("m64-a8-decode"));
         RoutedBank::open(&package.view, &package.catalog, &launch(&programs))?;
@@ -357,9 +370,7 @@ fn missing_programs_and_layouts_are_refused_by_name() -> Result<()> {
     refused(mixed(), &remove("rtx-tp1/m16"), &on(mixed(), 1, 4, auto), &["rtx-tp1/m16"]);
     refused(mixed(), &remove("tp4-rank3"), &on(mixed(), 1, 4, auto), &["one of 4 Sparks", "tp4-rank3"]);
     refused(mixed(), &remove("tp4-rank2/m80"), &on(mixed(), 1, 4, auto), &["Spark program", "tp4-rank2/m80"]);
-    for sparks in [3, 5, 8] {
-        refused(mixed(), &keep, &on(mixed(), 1, sparks, auto), &["[1, 2, 4] Sparks", &format!("not on {sparks}")]);
-    }
+    refused(mixed(), &keep, &on(mixed(), 1, 9, auto), &["not on 9"]);
     for cards in [0, 3] { refused(mixed(), &keep, &on(mixed(), cards, 0, auto), &["1 or 2 cards"]); }
 
     // The C6 programs a package decodes with are needed too, and no other kernel takes their place.

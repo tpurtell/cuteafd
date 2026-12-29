@@ -718,7 +718,8 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                     activation: activation.clone() });
                 for (part, bytes, category) in [("weights", encoder.weights, Category::Weights),
                     ("scratch", encoder.scratch, Category::Workspace)] {
-                    let owner = p::Allocation::buffer(format!("glmf.encoder.{option}.{copy}.{part}"),
+                    let id = format!("glmf.encoder.{option}.{copy}.{part}");
+                    let owner = p::Allocation::buffer(id.clone(),
                         location, bytes, p::Lifetime::RESIDENT, category, format!("vision {part}"));
                     let mut component = p::Component::allocation(owner.clone(), p::ByteCurve::fixed(bytes, maximum), false, maximum);
                     component.activation = activation.clone();
@@ -728,6 +729,18 @@ fn prepare_fixed<'a>(i: &'a GlmfInputs<'a>, sms: usize, rtx_experts: bool, proce
                             &owner, ResidentWeights(bytes)), p::ByteCurve::fixed(bytes, maximum));
                         component.activation = activation.clone();
                         contract.components.push(component);
+                    }
+                    if matches!(location.device, p::Device::Spark(_)) && bytes > 0 {
+                        contract.components.push(p::Component {
+                            activation: activation.clone(),
+                            bytes: p::ByteCurve::fixed(bytes, maximum),
+                            kind: p::ComponentKind::DriverPageTables {
+                                model: p::DriverPageTableModel::Sm121Arena,
+                                location,
+                                lifetime: p::Lifetime::RESIDENT,
+                                backing: id,
+                            },
+                        });
                     }
                 }
             }

@@ -33,6 +33,7 @@ mod context;
 mod dspark;
 mod tp2;
 mod prefill;
+use prefill::PrefillOutput;
 mod packing;
 pub use packing::validate_manifest_packing_inventory;
 #[cfg(test)]
@@ -144,7 +145,7 @@ pub struct Engine<'a> {
     packed_row_cap: Cell<Option<usize>>,
     packed_programs: crate::shared::prefill_packing::ProgramInventory,
     decode_workspace: RefCell<Option<Workspace<'a>>>,
-    pub profile: RefCell<Profile>,
+    pub profile: Profile,
     /// Decode segments on this rank, owned by the device-wide bounded cache.
     graphs: RefCell<crate::shared::decode_graph::GraphBank<GraphKey, GraphExec<'a>>>,
     /// The checked-in prewarm set's pinned geometries for this layout.
@@ -400,28 +401,24 @@ impl Drop for LiveScope<'_> {
 /// Host-visible phases of a step, for profiling.
 #[derive(Debug, Clone, Copy)]
 pub enum Phase {
-    /// Waiting for the GPU through the router and input quantizer.
-    RouterSync,
     Routing,
     /// Dispatch, remote compute and partials landing in device planes.
     Experts,
-    /// Waiting for the head and downloading logits.
-    Head,
 }
 
 #[derive(Debug, Default)]
 pub struct Profile {
-    pub seconds: [f64; 4],
+    pub seconds: RefCell<[f64; 2]>,
 }
 
 impl Profile {
-    fn add(&mut self, phase: Phase, since: Instant) {
-        self.seconds[phase as usize] += since.elapsed().as_secs_f64();
+    fn add(&self, phase: Phase, since: Instant) {
+        self.seconds.borrow_mut()[phase as usize] += since.elapsed().as_secs_f64();
     }
 
     pub fn report(&self) -> String {
-        let names = ["router_sync", "routing", "experts", "head"];
-        names.iter().zip(self.seconds).map(|(n, s)| format!("{n} {:.1} ms", s * 1e3)).collect::<Vec<_>>().join(", ")
+        let names = ["routing", "experts"];
+        names.iter().zip(*self.seconds.borrow()).map(|(n, s)| format!("{n} {:.1} ms", s * 1e3)).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -682,7 +679,7 @@ impl<'a> Engine<'a> {
 
     /// The rows a decode segment of `rows` live rows is captured, keyed, replayed and
     /// launched at: the single key function for capture and lookup alike.
-    fn segment_rows(&self, rows: usize) -> usize {
+    pub(super) fn segment_rows(&self, rows: usize) -> usize {
         live_rows::segment_rows(self.decode_buckets.get(), rows, self.decode_rows)
     }
 
@@ -866,7 +863,7 @@ impl<'a> Engine<'a> {
             packed_row_cap: Cell::new(None),
             packed_programs: Default::default(),
             decode_workspace: RefCell::new(None),
-            profile: RefCell::new(Profile::default()),
+            profile: Profile::default(),
             graphs: RefCell::new(crate::shared::decode_graph::GraphBank::new()),
             graph_cycles: RefCell::new(None),
             graph_pinned: RefCell::new(Vec::new()),
@@ -1131,7 +1128,7 @@ impl<'a> Engine<'a> {
         logit_rows: usize,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
     ) -> Result<Vec<f32>> {
-        match self.prefill_step(placement, tokens, transports, runtime, logit_rows, on_layer, true)? {
+        match self.prefill_step(placement, tokens, transports, runtime, logit_rows, on_layer, PrefillOutput::Host)? {
             Logits::Host(logits) => Ok(logits),
             Logits::Device(_) => unreachable!("a downloading prefill"),
         }
@@ -1141,7 +1138,17 @@ impl<'a> Engine<'a> {
     /// logit rows); the rows must lie in one workspace's worth.
     pub fn prefill_device(&self, placement: &mut Placement, tokens: &[u32], transports: &mut [SparkLink<'_>],
         runtime: &tokio::runtime::Runtime, logit_rows: usize) -> Result<Option<DeviceLogits>> {
-        match self.prefill_step(placement, tokens, transports, runtime, logit_rows, None, false)? {
+        match self.prefill_step(placement, tokens, transports, runtime, logit_rows, None, PrefillOutput::Device)? {
+            Logits::Device(logits) => Ok(logits),
+            Logits::Host(_) => unreachable!("a device prefill"),
+        }
+    }
+
+    /// The shared scheduler requests logits even on intermediate chunks. Complete
+    /// their writes before it can commit a chunk without consuming those logits.
+    pub fn prefill_device_completed(&self, placement: &mut Placement, tokens: &[u32], transports: &mut [SparkLink<'_>],
+        runtime: &tokio::runtime::Runtime, logit_rows: usize) -> Result<Option<DeviceLogits>> {
+        match self.prefill_step(placement, tokens, transports, runtime, logit_rows, None, PrefillOutput::CompletedDevice)? {
             Logits::Device(logits) => Ok(logits),
             Logits::Host(_) => unreachable!("a device prefill"),
         }
@@ -1162,7 +1169,7 @@ impl<'a> Engine<'a> {
         ensure!(t > 0 && t <= self.prefill_capacity() && start + t <= self.max_context,
             "prefill span of {t} tokens at {start} exceeds the span or context capacity");
         self.cache_cycle(crate::shared::decode_graph::device::Cycle::Prefill);
-        self.prefill_units_with(placement, tokens, transports, 0, on_layer, false, Some(scoring))?;
+        self.prefill_units_with(placement, tokens, transports, 0, on_layer, PrefillOutput::Device, Some(scoring))?;
         placement.len += t;
         Ok(crate::shared::probe::ScoreLogits::Recorded)
     }
@@ -1176,7 +1183,7 @@ impl<'a> Engine<'a> {
         runtime: &tokio::runtime::Runtime,
         logit_rows: usize,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
-        download: bool,
+        output: PrefillOutput,
     ) -> Result<Logits> {
         let _coverage_step = self.graph_coverage.step("prefill", 1, tokens.len());
         let start = placement.len;
@@ -1185,7 +1192,7 @@ impl<'a> Engine<'a> {
             "prefill span of {t} tokens at {start} exceeds the span or context capacity");
         let _ = runtime; // Prefill waves run on the link's transport worker.
         self.cache_cycle(crate::shared::decode_graph::device::Cycle::Prefill);
-        let logits = self.prefill_units(placement, tokens, transports, logit_rows, on_layer, download)?;
+        let logits = self.prefill_units_with(placement, tokens, transports, logit_rows, on_layer, output, None)?;
         placement.len += t;
         Ok(logits)
     }
@@ -2247,7 +2254,7 @@ impl<'a> Engine<'a> {
             let key = if self.tp2_layer(layer) { self.tp2_key(layer, t, index) } else { Self::expert_key(layer, t, index) };
             self.replay(key, run)?;
         } else { run()?; }
-        self.profile.borrow_mut().add(Phase::Experts, timer);
+        self.profile.add(Phase::Experts, timer);
         Ok(())
     }
 
@@ -2601,7 +2608,7 @@ impl<'a> Engine<'a> {
                     Ok(request)
                 }))?
         };
-        self.profile.borrow_mut().add(Phase::Routing, timer);
+        self.profile.add(Phase::Routing, timer);
         Ok(ticket)
     }
 
@@ -2611,7 +2618,7 @@ impl<'a> Engine<'a> {
         ticket: crate::shared::spark_waves::WaveTicket) -> Result<usize> {
         let timer = Instant::now();
         transport.land(ticket, self.stream)?;
-        self.profile.borrow_mut().add(Phase::Experts, timer);
+        self.profile.add(Phase::Experts, timer);
         Ok(transport.ranks())
     }
 
@@ -2701,7 +2708,7 @@ impl<'a> Engine<'a> {
                     exchange.send(chunk, exchange.compact_payload(chunk), layout, [ids, weights, wire], self.stream, false,
                         Box::new(move |routes, wire| spark_request(h, topk, layer, chunk, routes, wire, ExpertV2SourceKind::Decode)))?
                 };
-                self.profile.borrow_mut().add(Phase::Routing, timer);
+                self.profile.add(Phase::Routing, timer);
                 exchange.land(ticket, self.stream)?;
                 // SAFETY: landed chunk planes and sliced shared/delta views remain live on self.stream.
                 unsafe {
@@ -2727,7 +2734,7 @@ impl<'a> Engine<'a> {
             exchange.send(t, exchange.compact_payload(t), layout, [w.route_ids.buffer, w.route_weights.buffer, w.wire.buffer], self.stream, false,
                 Box::new(move |routes, wire| spark_request(h, topk, layer, t, routes, wire, ExpertV2SourceKind::Decode)))?
         };
-        self.profile.borrow_mut().add(Phase::Routing, timer);
+        self.profile.add(Phase::Routing, timer);
         // The shared expert runs on the GPU while the Sparks compute.
         self.coverage_launch("shared", 0, lane.index, t,
             crate::shared::decode_graph::census::Launch::Eager, "spark-host");

@@ -427,7 +427,7 @@ fn compared_rows_are_read_across_the_parts() {
 
 /// Real rows: a Hy4-flash package takes Hy4-flash's FP8 tables, and Hy4.1-flash's own rows do not fit them.
 #[test]
-#[ignore = "reads downloaded checkpoints under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "manual archive check, install retired Hy4-flash checkpoints (EXL3-K4-MC, FITQ2-4bpw, tencent/Hy4-flash) under CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn real_tables_fit_their_own_model_only() {
     let hub = Path::new(&std::env::var_os("CUTEAFD_DEPLOYMENT_TEST_HF_HOME").unwrap()).join("hub");
     let snapshot = |model: &str| std::fs::read_dir(hub.join(model).join("snapshots")).unwrap().next().unwrap().unwrap().path();
@@ -550,4 +550,357 @@ fn input_signs_leave_with_the_encoded_tower_unless_a_kept_matrix_uses_them() {
         let opened = Checkpoint::open_view(&view).unwrap().tensors.iter().filter(|tensor| tensor.shard == TOWER_SHARD).count();
         assert_eq!(opened, left.len() / 3);
     }
+}
+
+/// #1619: Native packed FITQ 2.0 `fq6` vision tower (`vit.*`) stays in the main checkpoint for both
+/// Hy4.1-flash (BF16 Engram, no companion) and Hy4-flash (with `ENGRAM_MODEL_ID` FP8 tables),
+/// supports `VISION=auto`, `VISION=rtx`, and `VISION=spark`, and prices exact packed ~0.42 GB VRAM
+/// with zero decoded BF16 weight cache.
+#[test]
+fn native_fq6_vision_tower_serves_from_main_checkpoint_on_hy41_and_with_engram_source() {
+    use cuteafd_loader_io::formats::fitq2::{fq6_vision_region_bytes, hy4_flash_vision_fq6_scratch_bytes};
+
+    // 1. Hy4.1-flash (`engram_fp8_embedding = false`, no companion): native fq6 vit.* from main checkpoint.
+    let hy41 = tempfile::tempdir().unwrap();
+    package(hy41.path(), Vit::NativeFq6);
+    unrounded(hy41.path());
+    let alone = select(hy41.path());
+    assert!(!needs_source(&alone).unwrap());
+    let view = with_source(alone, None, MediaMode::Auto).unwrap();
+    assert!(view.companion().is_none() && view.replaced().is_empty());
+    assert_eq!(tower(&view).unwrap(), Tower::Checkpoint);
+    assert_eq!(tower_snapshot(&view).unwrap(), hy41.path());
+    for mode in [MediaMode::Auto, MediaMode::Off, MediaMode::Rtx(None), MediaMode::Spark(None)] {
+        assert_eq!(vision_mode(&view, mode).unwrap(), (mode, None));
+    }
+    let ckpt = Checkpoint::open_view(&view).unwrap();
+    let inv = StillTowerInventory::from_checkpoint(&ckpt, 4096).unwrap();
+    assert_eq!(inv.decoded_host_bytes, 0, "native fq6 vision must keep zero BF16 host decode buffer");
+    // 162 packed fq6 matrices + 279 exact BF16 tensors: ~0.42 GB (~421 MB), ~488 MiB below full BF16 (~934 MB).
+    let expected_fq6: usize = 108 * fq6_vision_region_bytes(1152, 1152).unwrap()
+        + 27 * fq6_vision_region_bytes(1152, 4304).unwrap()
+        + 27 * fq6_vision_region_bytes(4304, 1152).unwrap();
+    assert_eq!(expected_fq6, 309_940_992);
+    assert!(inv.arena.bytes() > 410_000_000 && inv.arena.bytes() < 435_000_000,
+        "unexpected Hy4.1-flash native fq6 vision arena bytes: {}", inv.arena.bytes());
+    let bf16_scratch = cuteafd_loader_placement::media::still_tower::scratch_bytes(
+        cuteafd_loader_placement::media::still_tower::StillTowerKind::Hy4Flash, 4096,
+    ).unwrap();
+    let fq6_scratch = hy4_flash_vision_fq6_scratch_bytes(4096, true).unwrap().next_multiple_of(256) as u64;
+    assert_eq!(inv.scratch, bf16_scratch + fq6_scratch);
+
+    // 2. Hy4-flash (`engram_fp8_embedding = true`, paired with `ENGRAM_MODEL_ID`): companion supplies
+    //    ONLY FP8 Engram tables + lookup tables; native fq6 vit.* stays in main checkpoint so
+    //    VISION=spark and Spark vision budgets remain enabled.
+    let (hy4, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    package(hy4.path(), Vit::NativeFq6);
+    source(other.path(), &tower_shapes());
+    let view = with_source(select(hy4.path()), Some(other.path()), MediaMode::Auto).unwrap();
+    assert_eq!(tower(&view).unwrap(), Tower::Checkpoint);
+    assert_eq!(tower_snapshot(&view).unwrap(), hy4.path());
+    assert!(!view.companion().unwrap().tensors().keys().any(|name| VisionContract::is_tensor(name)));
+    assert_eq!(vision_mode(&view, MediaMode::Spark(None)).unwrap(), (MediaMode::Spark(None), None));
+    let budget = |id: &str, location| Budget { id: id.into(), locations: vec![location], physical_bytes: 1, logical_bytes: 1,
+        baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false },
+        headroom: cuteafd_loader_placement::placement::reserve::spark() };
+    let budgets = vec![
+        budget("rtx0", Location::coordinator(0)),
+        budget("spark0", Location { device: Device::Spark(0), domain: Domain::Managed }),
+        budget("host", Location::HOST),
+    ];
+    let ids: Vec<_> = vision_budgets(&view, budgets).unwrap().into_iter().map(|b| b.id).collect();
+    assert_eq!(ids, ["rtx0", "spark0", "host"]);
+}
+
+/// Helper to build a custom Hy4-flash FITQ 2.0 package (with valid Engram rows/lookups)
+/// from arbitrary `vit.*` records so malformed-tower and legacy-encoding tests share one writer.
+fn write_custom_hy4_fitq_package(
+    dir: &Path,
+    vit_records: Vec<(String, i64, (Value, Vec<cuteafd_loader_io::formats::fitq2::fixture::PartSpec>))>,
+) {
+    use cuteafd_loader_io::formats::fitq2::fixture::{write_package, PartSpec};
+    use std::os::unix::fs::FileExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let layers = [1i64, 11, 21, 31];
+    let lookups = layers.map(|layer| format!("model.layers.{layer}.engram_layer.lookup_table"));
+    let tables = layers.map(|layer| format!("model.layers.{layer}.engram_layer.multi_head_embedding.embedding.weight"));
+    let exact = |dtype: &'static str, role: &'static str, shape: Vec<usize>| {
+        (json!({"kind":"exact","dtype":dtype,"role":role,"shape":shape}), vec![PartSpec("data", dtype, shape, Vec::new())])
+    };
+    let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
+    records.push(("model.norm.weight".into(), -1, exact("BF16", "norm", vec![3072])));
+    for i in 0..4 {
+        records.push((lookups[i].clone(), layers[i], exact("I32", "lookup_table", vec![120_818])));
+        records.push((tables[i].clone(), layers[i], exact("BF16", "engram", vec![ROWS[i], 96])));
+    }
+    records.extend(vit_records);
+    let mut full = config();
+    full["quantization_config"] = json!({"quant_method":"fitq","version":"2.0.3","tile_order":"input_major","manifest":"fitq_manifest.json"});
+    write_package(dir, full, records, |_| {});
+    let ids: Vec<u8> = (0..120_818i32).flat_map(i32::to_le_bytes).collect();
+    let view = select(dir);
+    for name in &lookups {
+        let record = &view.fitq2().unwrap().records[name];
+        let part = &record.parts["data"];
+        File::options().write(true).open(dir.join(&record.shard)).unwrap().write_all_at(&ids, part.byte_offset).unwrap();
+    }
+    for (index, name) in tables.iter().enumerate() { write_own_rows(dir, name, ROWS[index], |row| row); }
+    encoded_from(dir, "synthetic/hy4-flash", &"a".repeat(40));
+}
+
+/// OCR #5571 Finding #6: `tower()` must verify every expected `vit.*` name, shape, and BF16 dtype
+/// (and native fq6 contract), never relying on record count alone — so malformed `vit.*` records
+/// fall back cleanly to a valid companion tower instead of skipping it and failing placement,
+/// and fail closed (`Tower::Missing`) when no companion supplies a tower.
+#[test]
+fn malformed_own_vit_records_never_return_checkpoint_and_fall_back_or_fail_closed() {
+    use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, PartSpec};
+
+    enum Fault {
+        WrongName,
+        WrongExactShape,
+        WrongExactDtype,
+        WrongNativeFq6Shape,
+    }
+
+    let companion = tempfile::tempdir().unwrap();
+    source(companion.path(), &tower_shapes());
+
+    for (label, fault) in [
+        ("wrong_name", Fault::WrongName),
+        ("wrong_exact_shape", Fault::WrongExactShape),
+        ("wrong_exact_dtype", Fault::WrongExactDtype),
+        ("wrong_native_fq6_shape", Fault::WrongNativeFq6Shape),
+    ] {
+        let mut vit_records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
+        for (idx, (name, shape)) in tower_shapes().into_iter().enumerate() {
+            match fault {
+                Fault::WrongName if idx == 1 => {
+                    // Same record count (441), but replaces `vit.embeddings.patch_embedding.bias`
+                    // with an unexpected `vit.*` name of valid BF16 shape.
+                    vit_records.push((
+                        "vit.unexpected.extra.bias".into(),
+                        -1,
+                        (
+                            json!({"kind":"exact","dtype":"BF16","role":"vision","shape":shape}),
+                            vec![PartSpec("data", "BF16", shape, Vec::new())],
+                        ),
+                    ));
+                    continue;
+                }
+                Fault::WrongExactShape if name == "vit.embeddings.patch_embedding.bias" => {
+                    let bad_shape = vec![1153];
+                    vit_records.push((
+                        name,
+                        -1,
+                        (
+                            json!({"kind":"exact","dtype":"BF16","role":"vision","shape":bad_shape}),
+                            vec![PartSpec("data", "BF16", bad_shape, Vec::new())],
+                        ),
+                    ));
+                    continue;
+                }
+                Fault::WrongExactDtype if name == "vit.embeddings.patch_embedding.bias" => {
+                    vit_records.push((
+                        name,
+                        -1,
+                        (
+                            json!({"kind":"exact","dtype":"F32","role":"vision","shape":shape}),
+                            vec![PartSpec("data", "F32", shape, Vec::new())],
+                        ),
+                    ));
+                    continue;
+                }
+                Fault::WrongNativeFq6Shape if name == "vit.layers.0.self_attn.q_proj.weight" => {
+                    // Valid native fq6 geometry (1152x1280, rot_in=128) with exact count 441,
+                    // but wrong shape vs contract [1152, 1152].
+                    let sign = format!("VISION.in.{name}");
+                    let (srec, mut sparts) = signs_record(1280, 128, 1);
+                    sparts[0].3.clear();
+                    vit_records.push((sign.clone(), -1, (srec, sparts)));
+                    let (mut rec, parts) = linear_extents("fq6", [1152, 1280], [128, 1], &sign);
+                    rec["role"] = json!("vision");
+                    vit_records.push((name, -1, (rec, parts)));
+                    continue;
+                }
+                _ => {}
+            }
+            let record = match shape[..] {
+                [n, k] if VisionContract::is_native_fq6_matrix(&name) => {
+                    let rot_in = VisionContract::expected_native_fq6_rot_in(&name).unwrap();
+                    let sign = format!("VISION.in.{name}");
+                    let (srec, mut sparts) = signs_record(k, rot_in, 1);
+                    sparts[0].3.clear();
+                    vit_records.push((sign.clone(), -1, (srec, sparts)));
+                    let (mut rec, parts) = linear_extents("fq6", [n, k], [rot_in, 1], &sign);
+                    rec["role"] = json!("vision");
+                    (rec, parts)
+                }
+                _ => (
+                    json!({"kind":"exact","dtype":"BF16","role":"vision","shape":shape}),
+                    vec![PartSpec("data", "BF16", shape, Vec::new())],
+                ),
+            };
+            vit_records.push((name, -1, record));
+        }
+
+        // 1. With a valid companion tower: falls back cleanly to Tower::Source and passes placement inventory.
+        let with_comp = tempfile::tempdir().unwrap();
+        write_custom_hy4_fitq_package(with_comp.path(), vit_records);
+        let alone = select(with_comp.path());
+        assert_eq!(tower(&alone).unwrap(), Tower::Missing, "{label}: alone must be Tower::Missing");
+        let fallback = with_source(alone, Some(companion.path()), MediaMode::Auto).unwrap();
+        assert_eq!(tower(&fallback).unwrap(), Tower::Source, "{label}: must fall back to companion Tower::Source");
+        assert_eq!(tower_snapshot(&fallback).unwrap(), companion.path(), "{label}");
+        let ckpt = Checkpoint::open_view(&fallback).unwrap();
+        let inv = StillTowerInventory::from_checkpoint(&ckpt, 4096).unwrap();
+        assert!(inv.arena.bytes() > 900_000_000, "{label}: companion BF16 tower must pass placement inventory");
+
+        // 2. Without a companion (Hy4.1-flash BF16 Engram): fails closed as Tower::Missing.
+        unrounded(with_comp.path());
+        let no_comp = with_source(select(with_comp.path()), None, MediaMode::Auto).unwrap();
+        assert_eq!(tower(&no_comp).unwrap(), Tower::Missing, "{label}: no companion must stay Tower::Missing");
+        assert_eq!(vision_mode(&no_comp, MediaMode::Auto).unwrap(), (MediaMode::Off, Some(NO_TOWER)), "{label}");
+        assert!(vision_mode(&no_comp, MediaMode::Rtx(None)).is_err(), "{label}: explicit VISION=rtx must fail closed");
+    }
+}
+
+/// OCR #5571 Finding #7: Legacy Hy4-flash FITQ 2.0 checkpoints whose `vit.*` matrices use
+/// non-128 dimensions with 16-wide rotations and `rot_out > 1` (e.g. `[4304, 1152]` `[128, 16]`
+/// and `[1152, 4304]` `[16, 128]`) still parse as `Kind::Unused` and fall back cleanly to the
+/// companion `Tower::Source` via `with_source`.
+#[test]
+fn legacy_non128_rot_out_gt_1_vit_package_parses_and_falls_back_to_companion_source() {
+    use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, PartSpec};
+
+    let (dir, companion) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    source(companion.path(), &tower_shapes());
+
+    let (s128, mut p128) = signs_record(1152, 128, 11);
+    p128[0].3.clear();
+    let (s16, mut p16) = signs_record(4304, 16, 12);
+    p16[0].3.clear();
+    let (mut fc1, pfc1) = linear_extents("fq6", [4304, 1152], [128, 16], "VIT.in.fc1");
+    fc1["role"] = json!("vision");
+    let (mut fc2, pfc2) = linear_extents("fq6", [1152, 4304], [16, 128], "VIT.in.fc2");
+    fc2["role"] = json!("vision");
+
+    write_custom_hy4_fitq_package(
+        dir.path(),
+        vec![
+            ("VIT.in.fc1".into(), -1, (s128, p128)),
+            ("VIT.in.fc2".into(), -1, (s16, p16)),
+            ("vit.layers.0.mlp.dense_h_to_4h.weight".into(), -1, (fc1, pfc1)),
+            ("vit.layers.0.mlp.dense_4h_to_h.weight".into(), -1, (fc2, pfc2)),
+            (
+                "vit.layers.0.self_attn.q_proj.bias".into(),
+                -1,
+                (
+                    json!({"kind":"exact","dtype":"BF16","role":"vision","shape":[1152]}),
+                    vec![PartSpec("data", "BF16", vec![1152], Vec::new())],
+                ),
+            ),
+        ],
+    );
+
+    let alone = select(dir.path());
+    let manifest = alone.fitq2().unwrap();
+    for name in [
+        "VIT.in.fc1",
+        "VIT.in.fc2",
+        "vit.layers.0.mlp.dense_h_to_4h.weight",
+        "vit.layers.0.mlp.dense_4h_to_h.weight",
+    ] {
+        assert_eq!(manifest.records[name].kind, Kind::Unused, "{name}");
+    }
+    assert_eq!(tower(&alone).unwrap(), Tower::Missing);
+
+    let view = with_source(alone, Some(companion.path()), MediaMode::Auto).unwrap();
+    assert_eq!(tower(&view).unwrap(), Tower::Source);
+    assert_eq!(tower_snapshot(&view).unwrap(), companion.path());
+    assert_eq!(view.fitq2().unwrap().records.keys().collect::<Vec<_>>(), ["model.norm.weight"]);
+    let ckpt = Checkpoint::open_view(&view).unwrap();
+    let inv = StillTowerInventory::from_checkpoint(&ckpt, 4096).unwrap();
+    assert_eq!(inv.decoded_host_bytes, 0);
+    assert!(inv.arena.bytes() > 900_000_000);
+}
+
+/// OCR #5580 Finding #1: Structurally valid `vit.*` matrices encoded as `fq4` with `rot_out == 1`
+/// and native-compatible geometry must classify as `Kind::Unused` (along with their unshared
+/// signs) so checkpoint opening succeeds and `with_source` falls back cleanly to the companion
+/// `Tower::Source`, while malformed native `fq6` data still fails closed at open.
+#[test]
+fn valid_rot_out_1_fq4_vit_package_classifies_unused_and_falls_back_to_companion_source() {
+    use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, PartSpec};
+
+    let (dir, companion) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    source(companion.path(), &tower_shapes());
+
+    let (s128, mut p128) = signs_record(1152, 128, 21);
+    p128[0].3.clear();
+    let (s16, mut p16) = signs_record(4304, 16, 22);
+    p16[0].3.clear();
+    let (mut q4, pq4) = linear_extents("fq4", [1152, 1152], [128, 1], "VIT.in.q4");
+    q4["role"] = json!("vision");
+    let (mut fc2_4, pfc2_4) = linear_extents("fq4", [1152, 4304], [16, 1], "VIT.in.fc2_4");
+    fc2_4["role"] = json!("vision");
+
+    write_custom_hy4_fitq_package(
+        dir.path(),
+        vec![
+            ("VIT.in.q4".into(), -1, (s128, p128)),
+            ("VIT.in.fc2_4".into(), -1, (s16, p16)),
+            ("vit.layers.0.self_attn.q_proj.weight".into(), -1, (q4, pq4)),
+            ("vit.layers.0.mlp.dense_4h_to_h.weight".into(), -1, (fc2_4, pfc2_4)),
+            (
+                "vit.layers.0.self_attn.q_proj.bias".into(),
+                -1,
+                (
+                    json!({"kind":"exact","dtype":"BF16","role":"vision","shape":[1152]}),
+                    vec![PartSpec("data", "BF16", vec![1152], Vec::new())],
+                ),
+            ),
+        ],
+    );
+
+    let alone = select(dir.path());
+    let manifest = alone.fitq2().unwrap();
+    for name in [
+        "VIT.in.q4",
+        "VIT.in.fc2_4",
+        "vit.layers.0.self_attn.q_proj.weight",
+        "vit.layers.0.mlp.dense_4h_to_h.weight",
+    ] {
+        assert_eq!(manifest.records[name].kind, Kind::Unused, "{name}");
+    }
+    assert_eq!(tower(&alone).unwrap(), Tower::Missing);
+
+    let view = with_source(alone, Some(companion.path()), MediaMode::Auto).unwrap();
+    assert_eq!(tower(&view).unwrap(), Tower::Source);
+    assert_eq!(tower_snapshot(&view).unwrap(), companion.path());
+    assert_eq!(view.fitq2().unwrap().records.keys().collect::<Vec<_>>(), ["model.norm.weight"]);
+    let ckpt = Checkpoint::open_view(&view).unwrap();
+    let inv = StillTowerInventory::from_checkpoint(&ckpt, 4096).unwrap();
+    assert_eq!(inv.decoded_host_bytes, 0);
+    assert!(inv.arena.bytes() > 900_000_000);
+
+    // Malformed native `fq6` (`rot_out == 1`, invalid `rot_in == 32`) still fails closed at open.
+    let bad = tempfile::tempdir().unwrap();
+    let (s32, mut p32) = signs_record(1152, 32, 23);
+    p32[0].3.clear();
+    let (mut q32, pq32) = linear_extents("fq6", [1152, 1152], [32, 1], "VISION.in.bad32");
+    q32["role"] = json!("vision");
+    let mut full = config();
+    full["quantization_config"] = json!({"quant_method":"fitq","version":"2.0.3","tile_order":"input_major","manifest":"fitq_manifest.json"});
+    cuteafd_loader_io::formats::fitq2::fixture::write_package(
+        bad.path(),
+        full,
+        vec![
+            ("VISION.in.bad32", -1, (s32, p32)),
+            ("vit.layers.0.self_attn.q_proj.weight", -1, (q32, pq32)),
+        ],
+        |_| {},
+    );
+    let err = format!("{:#}", CheckpointView::select(bad.path(), CoreView::Original).unwrap_err());
+    assert!(err.contains("native fq6 vision requires rot_in in {16, 128}"), "{err}");
 }

@@ -25,7 +25,7 @@ pub struct Settings<'a> {
     pub weight_limit: placement::ResidentWeights,
     pub host_prefix: Option<(u64, u64)>,
     pub graphs: &'a [placement::graph_reserve::Resolved],
-    /// The DFlash2 drafter on the one card, or none: the target alone.
+    /// The DFlash2 drafter on the one card, or none: the target alone. Its `mark_rings` are part of every mark.
     pub drafter: Option<&'a crate::families::lfm3::draft::Drafter>,
 }
 struct Prepared(p::Contract);
@@ -140,7 +140,7 @@ fn solve_inner(
         let geometry = cfg.cache_geometry(s.formats, world, s.rows as u64)?;
         let record = &geometry.ranks[0];
         (usize::try_from(record.persistent_unit_bytes)?,
-         usize::try_from(record.retained_mark_bytes)?,
+         usize::try_from(record.retained_mark_bytes)? + s.drafter.map_or(0, |drafter| drafter.mark_rings),
          usize::try_from(record.active_state_per_sequence_bytes)?
             .checked_mul(s.slots).context("active state size overflow")?)
     };

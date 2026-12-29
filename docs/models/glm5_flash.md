@@ -1,7 +1,7 @@
 # GLM 5.3 Flash
 
 The v9 card set carries `GLM-5.3-Flash-EXL3-K4-MC-MUL1` (`k6-compact` for v9,
-1 RTX + 2 Sparks min and 2 RTX max; pre-v9 dev cards used `k8-compact`). The MCG K4 (`GLM-5.3-Flash-EXL3-K4-MC`) and K3.25 MC
+1 RTX + 2 Sparks min and 2 RTX max; pre-v9 dev cards used `k8-compact`). The MCG K4 (`GLM-5.3-Flash-EXL3-K4-MC`; checkpoint and configs retired 2026-12-29, `#1618`) and K3.25 MC
 (`GLM-5.3-Flash-EXL3-K3.25-MC`) cards retire for v9 (TJ 2026-12-13; moved to
 Retired, serving support unchanged), and so does FITQ format 1.0
 (`GLM-5.3-Flash-EXL3-K4-MC-FITQ`, #875). Its checkpoint and configs are
@@ -20,17 +20,18 @@ limits. `KV_MAX_TOKENS` is unset by default and can explicitly cap growth.
 See [memory policy](../options.md#memory-and-pools).
 
 A hybrid-attention sibling of GLM 5.3: most layers run linear Kimi Delta
-Attention (KDA), a minority run MLA + DSA. Alongside the existing checkpoints,
-[`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC`](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC)
-is published at revision `558931fe149f59b49d19b2376a692bd7a12fb8b7`, with
-a BF16 original core (default), `k8-compact` and `k6-compact` views. New WIP
-configs preserve the existing layouts:
-[min, 1 RTX + 2 Sparks](../../examples/configs/glm53-flash-exl3-k4-mc-min.config)
-and [max, 2 RTX, no Sparks](../../examples/configs/glm53-flash-exl3-k4-mc-max.config).
-They explicitly select `CORE_VIEW=original`; the current
+Attention (KDA), a minority run MLA + DSA. Alongside the official FP8 and
+K3.25 checkpoints,
+[`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1`](https://huggingface.co/wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1)
+is published at revision `1bca67feffab2747e0e489e571185bc06336ee26`, with
+a BF16 original core (default), `k8-compact` and `k6-compact` views:
+[min, 1 RTX + 2 Sparks](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config)
+and [max, 2 RTX, no Sparks](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config).
+They explicitly select `CORE_VIEW=original`; the historical
 [Release smoke cards and supplementary modes comparison](../../benchmarks/README.md#v51-mc-modes-comparison)
-cover both layouts and max K8/K6/FP8 modes. The standalone K4-Core-K6 cards
-are retired from regular evaluation; their recipes and historical reports remain.
+cover prior MCG K4 and K4-Core-K6 layouts and max K8/K6/FP8 modes. Both the
+standalone K4-Core-K6 and MCG K4 (`GLM-5.3-Flash-EXL3-K4-MC`, `#1618`)
+checkpoints and configs are retired; their historical reports remain.
 They require an engine with MC `CORE_VIEW` support (dev after #1778; first
 release after v5.0.0); v5.0.0 and the retained image tags cannot run these recipes.
 
@@ -40,11 +41,12 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
 - `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-Core-FP8`: unchanged EXL3
   routed experts with official native FP8 MLA/dense/shared projections bundled
   in the same checkpoint. No second weight checkpoint is read at runtime.
-- `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC`: EXL3 K4 experts with the original BF16 core
-  and optional compact core views, read directly from `config.json` + tensor headers.
 - `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1` (rev `1bca67feffab2747e0e489e571185bc06336ee26`):
   EXL3 K4 MUL1 routed experts with the original BF16 core and optional MUL1 `k8-compact` / `k6-compact`
   core views, read directly from `config.json` + tensor headers.
+- `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC` (**retired 2026-12-29**, `#1618`;
+  checkpoint deleted from HF and configs removed; last cards kept in Retired):
+  MCG EXL3 K4 experts with the original BF16 core and optional compact core views.
 - `wrldsuksgo2mars/GLM-5.3-Flash-FITQp-K4-MC` (rev `a89b9716f433f7df715f2a107cea2e9901468307`, #875;
   **retired 2026-12-20**, #1033, #1030, Ask #327: 4096-wide input rotation; CuteAFD runs 128-wide
   FITQ input rotations only; configs deleted, last cards kept in Retired):
@@ -58,11 +60,11 @@ release after v5.0.0); v5.0.0 and the retained image tags cannot run these recip
   dense MLPs both run natively in NVFP4.
 
 **Starting configs** (current primary-only recipes, natural minimum and maximum; replace the
-placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC K6 compact core [min](../../examples/configs/glm53-flash-exl3-k4-mc-k6-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-k6-max.config); EXL3 K4 MC [min](../../examples/configs/glm53-flash-exl3-k4-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
+placeholder Spark hosts and addresses): Official FP8 [min](../../examples/configs/glm53-flash-fp8-min.config) · [max](../../examples/configs/glm53-flash-fp8-max.config); EXL3 K4 MC MUL1 [min](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config) · [max](../../examples/configs/glm53-flash-exl3-k4-mc-mul1-max.config); EXL3 K3.25 MC [min](../../examples/configs/glm53-flash-exl3-k325-mc-min.config) · [max](../../examples/configs/glm53-flash-exl3-k325-mc-max.config).
 
 ## Core views
 
-`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC` follows the
+`wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K4-MC-MUL1` and `wrldsuksgo2mars/GLM-5.3-Flash-EXL3-K3.25-MC` follow the
 [MC contract](../mc-checkpoints.md): `CORE_VIEW=original` retains every
 source-native BF16 core projection; `k8-compact` and `k6-compact` select
 complete trellis cores. Repaired revisions include BF16 MTP core in `original`,
@@ -102,7 +104,7 @@ cards and leaves the Sparks idle, because the KV pool there is already above 2,0
 Sparks help when that pool is too small, for many long contexts: set `RTX_EXPERT_LAYERS` to fewer layers.
 With `RTX_EXPERT_LAYERS=0` the cards run no expert, so a named `EXL3_DECODE=int8` needs only the Sparks' expert programs beside the core's.
 One RTX needs Sparks, because the experts alone take 150 GB; `auto` then puts as many layers on the card as fit.
-Plans for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` with 16 requests, the DFlash2 drafter and the vision tower:
+Historical plans for `GLM-5.3-Flash-FITQ2-4bpw-cal-v5` (retired from local storage, #1621; engine FITQ 2.0 support remains) with 16 requests, the DFlash2 drafter and the vision tower:
 
 | Layout | Expert layers on the cards | Memory per Spark | KV pool, tokens | Prefill waves | Started on hardware |
 | --- | --- | --- | --- | --- | --- |
@@ -148,7 +150,7 @@ with `int8`) programs by default (`glmf` in `CUTEAFD_FITQ_A8_DECODE`, `#1221`). 
 runtime, `EXL3_DECODE=auto` decodes the dense core and the experts in INT8. If the build has none of a part's INT8
 programs, or they lack one of the experts' codes, that part runs at 16 bits and the log says why. A build with only
 some of a part's programs is refused. `exact` keeps 16-bit decode, and `core:exact,rtx:int8` keeps it for the core.
-Measured on two RTX PRO 6000 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, no drafter):
+Measured on two RTX PRO 6000 (`GLM-5.3-Flash-FITQ2-4bpw-cal-v5`, retired from local storage #1621, no drafter):
 
 | INT8 against 16 bits | Generated positions | KL | First choice | Decode step |
 | --- | --- | --- | --- | --- |
@@ -338,8 +340,9 @@ Each automatic decision logs its resolved value and reason. Encoder placement
 uses the same index storage, replay storage, decode rows and mark store as
 serving. `cuteafd plan --layout --index-cache compact` uses the engine's exact
 compact geometry: 6,172 bytes per token (including the pool-page entry) plus
-per-sequence open-pool state; keys use 11,804 bytes per token. A head split
-plans keys even when compact is explicitly requested, matching serving.
+per-sequence open-pool state; keys use 11,804 bytes per token. Under a two-GPU
+head split (`ATTENTION_PLACEMENT=heads`), `auto` keeps `keys` and explicit
+`compact` uses the replicated compact index cache in both planning and serving.
 128-row own replay records double the 64-row allocation (321,421,312 to
 642,842,624 bytes); shared records occupy prefill scratch instead. Pool marks
 reserve unit 0 outside the admitted token count and enable

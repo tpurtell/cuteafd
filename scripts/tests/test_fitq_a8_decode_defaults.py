@@ -69,8 +69,8 @@ def test_every_fitq_a8_decode_family_is_in_exporter_and_cmake_defaults(monkeypat
         f"dense FITQ INT8 decode families missing from CUTEAFD_FITQ_A8_DECODE default: "
         f"{sorted(set(dense.FITQ_A8_DECODE_DEFAULT_FAMILIES) - set(cmake_default))}"
     )
-    # GLM-5.4 and Ling-3.3 slot packages always hold INT8 decode (native/cmake/shared/exl3.cmake).
-    gated = set(fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["spark"]) - {"glm", *fitq_aot.LING33_EXPERTS}
+    # GLM-5.4, V4.1 and Ling-3.3 slot packages always hold INT8 decode (native/cmake/shared/exl3.cmake).
+    gated = set(fitq_aot.FITQ_SLOT_A8_DECODE_GEOMETRIES["spark"]) - {"glm", "v41", *fitq_aot.LING33_EXPERTS}
     assert gated <= set(cmake_default), (
         f"routed FITQ INT8 decode geometries missing from CUTEAFD_FITQ_A8_DECODE default: "
         f"{sorted(gated - set(cmake_default))}"
@@ -166,7 +166,7 @@ eval_line() {{
   [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" || "$role" != coordinator ]] || printf 'fitq-a8-decode %s\\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
 }}
 printf 'default=[%s]\\n' "$(eval_line coordinator "{expected_str}")"
-printf 'reordered=[%s]\\n' "$(eval_line coordinator "glimmer,glm54,ling33,hy4f,glmf;qwen4moe;nemochonk_flash,nemochonk_nano;nemochonk")"
+printf 'reordered=[%s]\\n' "$(eval_line coordinator "v41_fitq,glimmer,glm54,ling33,hy4f,glmf;qwen4moe;nemochonk_flash,nemochonk_nano;nemochonk")"
 printf 'qwen_only=[%s]\\n' "$(eval_line coordinator "qwen4moe")"
 printf 'empty=[%s]\\n' "$(eval_line coordinator "")"
 printf 'expert=[%s]\\n' "$(eval_line expert "")"
@@ -216,15 +216,32 @@ include("{DSV4_CMAKE}")
     fams_default = argv_default[argv_default.index("--fitq-a8-decode-families") + 1].split(",")
     assert set(fams_default) == {"qwen4moe", "glimmer", "glmf", "nemochonk", "hy4f", "glm54"}
 
-    # Narrowing to qwen4moe alone must pass --fitq-a8-decode-families qwen4moe explicitly (no leak to glmf/glimmer/nemochonk).
-    build_narrow = dense_src / "build_narrow"
-    subprocess.run([
-        "cmake", "-S", str(dense_src), "-B", str(build_narrow), "-G", "Ninja",
-        "-DCUTEAFD_FITQ_A8_DECODE=qwen4moe",
-    ], check=True, timeout=60)
-    argv_narrow = (build_narrow / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
-    assert "--fitq-a8-decode" in argv_narrow
-    assert argv_narrow[argv_narrow.index("--fitq-a8-decode-families") + 1] == "qwen4moe"
+    # The slot package selects V4.1 FITQ independently of the other dense families.
+    registry = _load_module("v41_a8_defaults", ROOT / "python/tools/lib/_fitq_aot.py")
+    for cls in ("M", "X"):
+        tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[cls]]
+        build = dense_src / f"v41_{cls}"
+        subprocess.run(["cmake", "-S", str(dense_src), "-B", str(build), "-G", "Ninja",
+                        f"-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k{tag}-fitq"], check=True, timeout=60)
+        args = (build / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+        assert set(args[args.index("--fitq-a8-decode-families") + 1].split(",")) == {*fams_default, "v41_fitq"}
+        assert "--fitq-dense-codes" not in args
+
+        # Narrowing to qwen4moe alone must pass --fitq-a8-decode-families qwen4moe explicitly (no leak to glmf/glimmer/nemochonk).
+        build_narrow = dense_src / f"narrow_{cls}"
+        subprocess.run([
+            "cmake", "-S", str(dense_src), "-B", str(build_narrow), "-G", "Ninja",
+            "-DCUTEAFD_FITQ_A8_DECODE=qwen4moe", f"-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k{tag}-fitq",
+        ], check=True, timeout=60)
+        argv_narrow = (build_narrow / "dsv4_programs.stamp").read_text().strip().split("|", 1)[1].split(";")
+        assert "v41_fitq" in argv_narrow[argv_narrow.index("--dense-trellis-families") + 1].split(",")
+        assert "--fitq-a8-decode" in argv_narrow
+        assert argv_narrow[argv_narrow.index("--fitq-a8-decode-families") + 1] == "qwen4moe"
+
+    mul1 = dense_src / "v41_mul1"
+    subprocess.run(["cmake", "-S", str(dense_src), "-B", str(mul1), "-G", "Ninja",
+                    "-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k2p53-mul1"], check=True, timeout=60)
+    assert "v41_fitq" not in (mul1 / "dsv4_programs.stamp").read_text()
 
     # 2. Routed EXL3 coordinator build with default CUTEAFD_FITQ_A8_DECODE activates --fitq-a8-decode
     #    on the glmf, qwen4moe and NemoChonk slot packages.
@@ -257,7 +274,7 @@ include("{EXL3_CMAKE}")
     assert {name for name, text in stamps.items() if "|fitq-a8-decode" in text} == set(stamps)
 
 
-@pytest.mark.parametrize("arch,counts", [(120, ""), (121, ""), (121, "4"), (121, "6")])
+@pytest.mark.parametrize("arch,counts", [(120, ""), (121, ""), (121, "4"), (121, "6"), (121, "9")])
 def test_ling33_expert_cmake_and_release_union(tmp_path, arch, counts):
     registry = _load_module("ling33_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     release = _load_module("ling33_release", RELEASE_SCOPE)
@@ -266,7 +283,7 @@ def test_ling33_expert_cmake_and_release_union(tmp_path, arch, counts):
     contracts = release.fitq_slot_packages(ROOT, entries)
     assert set(contracts) == set(entries)
     for contract in contracts.values():
-        assert release.fitq_worlds(None, contract["geometry"]) == [1, 2, 4]
+        assert release.fitq_worlds(None, contract["geometry"]) == list(range(1, 9))
         for programs in contract["programs"].values():
             assert {name for name in programs if name.endswith("-a8-decode")} == {
                 "m1-a8-decode", "m16-a8-decode", "m64-a8-decode"}
@@ -292,8 +309,8 @@ include("{EXL3_CMAKE}")
     build = tmp_path / "build"
     result = subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build), "-G", "Ninja"],
                             text=True, capture_output=True, timeout=60)
-    if counts == "6":
-        assert result.returncode and "1, 2 or 4 Sparks" in result.stderr
+    if counts == "9":
+        assert result.returncode and "1..8 Sparks" in result.stderr
         return
     assert result.returncode == 0, result.stderr
     commands = (build / "build.ninja").read_text().splitlines()
@@ -303,9 +320,11 @@ include("{EXL3_CMAKE}")
         if arch == 120:
             assert "--require-layout rtx-tp1,rtx-tp2" in command
         else:
-            profiles = ["tp4-width640"] if counts else ["tp1-width1280", "tp2-width640", "tp4-width640"]
+            all_profiles = [f"tp{w}-width{registry.fitq_spark_split(w, 1280)[2]}" for w in range(1, 9)]
+            profiles = [f"tp{counts}-width{registry.fitq_spark_split(int(counts), 1280)[2]}"] if counts else all_profiles
             assert re.findall(r"--profile (\S+)", command) == profiles
-            assert "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3" in command
+            check_world = int(counts) if counts else 6
+            assert ",".join(f"tp{check_world}-rank{r}" for r in range(check_world)) in command
 
 
 def test_release_scope_wants_the_routed_int8_decode_of_every_slot_class():
@@ -430,13 +449,15 @@ def test_release_check_wants_the_int8_decode_programs_of_every_family_of_the_bui
     needs = release.fitq_dense_int8_decode(ROOT)
     assert sys.modules.get("_pinned_sparkinfer") is before.get("_pinned_sparkinfer")
     dense = _load_module("fitq_a8_release_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
-    families = ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33")
+    families = ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33", "v41_fitq")
     assert set(needs) == set(families) == set(dense.FITQ_A8_DECODE_FAMILIES)
     listed = dense.fitq_a8_decode_needs()
     assert {name: {**need, "codes": needs[name]["codes"]} for name, need in listed.items()} == needs, \
         "the pinned SparkInfer has every code of the table"
     assert {name: (len(need["matrices"]), len(need["stacks"])) for name, need in needs.items()} == {
-        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (13, 4), "nemochonk": (76, 8), "glimmer": (20, 0), "glm54": (28, 8), "ling33": (28, 12)}
+        "glmf": (36, 12), "hy4f": (38, 8), "qwen4moe": (14, 4), "nemochonk": (76, 8), "glimmer": (20, 0), "glm54": (28, 8), "ling33": (28, 12), "v41_fitq": (24, 0)}
+    for bits, book in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
+        assert [2048, 2048, 1, bits, book] in needs["qwen4moe"]["matrices"]
     entry = dict(name="decode", family="fitq_dense_int8_decode", programs=[], experts=[], spark_experts=[], spark_count=0,
                  context_split=False, audio=False, fitq_dense_int8_decode=needs)
     (tmp_path / "share").mkdir()
@@ -493,7 +514,7 @@ def test_no_int8_decode_program_that_the_engine_needs_can_go_missing(monkeypatch
     dense = _load_module("fitq_a8_removal_dense", ROOT / "python/tools/aot/export_b12x_dense_trellis_k6_aot.py")
     needs, families = release.fitq_dense_int8_decode(ROOT), ("glm54", "glmf", "hy4f", "qwen4moe", "nemochonk", "glimmer", "ling33")
     alone = {name: family for family, name in release.FITQ_DENSE_A8_DECODE_INVENTORY.items()}
-    assert set(alone) == set(families)
+    assert set(alone) == set(families) == set(needs) - {"v41_fitq"}
     # The engine finds the programs of a matrix and of a stack in the header, and the companions by fixed names.
     companions = {name for names in dense.A8_DECODE_STACK_COMPANIONS.values() for name in names}
     assert _engine_program_constants() == companions == {name for need in needs.values() for name in need["companions"]}
@@ -695,7 +716,10 @@ def test_a_release_has_the_dense_codes_of_every_fitq_checkpoint(monkeypatch):
     assert program[2][program[2].index("--fitq-dense-codes") + 1] == ",".join(codes)
 
     key, switches = "CUTEAFD_RELEASE_FITQ_DENSE_CODES", release.FITQ_DENSE_CODE_SWITCHES
-    assert {switch.removeprefix("MUSE_").removesuffix("_AOT").replace("_", "").lower() for switch in switches} == set(dense.FITQ_EXTRA_FAMILIES)
+    assert {switch.removeprefix("MUSE_").removesuffix("_AOT").replace("_", "").lower() for switch in switches} == (
+        set(dense.FITQ_EXTRA_FAMILIES) - {"v41_fitq"})
+    # V4.1 selects its own codes via the routed package, without a release switch.
+    assert set(dense.fitq_extra_codes("v41_fitq")) == {"fq2p5", "fq3", "fq4", "fq5", "fq5p5"}
     matrix = ROOT / release.DEFAULT_MATRIX
     derived = lambda scope, **environ: release.derive(ROOT, matrix, scope, {"HF_HUB_OFFLINE": "1", **environ})[0]
     assert derived("all")[key] == ";".join(codes)
@@ -771,7 +795,9 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
         experts = release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
         assert {p for p in experts if p.startswith("glm:") and p.endswith("-fitq")} == packages
         counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
-        expected = {"glm:fitq=2", "glm:fitq=4"}
+        expected = {
+            f"glm:fitq={world}" for world in range(1, 9)
+        } if scope == "all" else {"glm:fitq=2", "glm:fitq=4"}
         assert {count for count in counts if count.startswith("glm:fitq=")} == expected
 
 

@@ -21,7 +21,6 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 [dev-dependencies]
 cuteafd-ffi = { path = "../cuteafd-ffi", features = ["test-support"] }
 cuteafd-loader-io = { path = "../cuteafd-loader-io", features = ["test-support"] }
-cuteafd-loader-ling3 = { path = "../cuteafd-loader-ling3" }
 cuteafd-loader-placement = { path = "../cuteafd-loader-placement", features = ["test-support"] }
 cuteafd-loader-plan = { path = "../cuteafd-loader-plan", features = ["test-support"] }
 tempfile.workspace = true

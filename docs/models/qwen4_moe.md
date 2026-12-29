@@ -8,9 +8,10 @@ The official `Qwen/Qwen4-35B-A3B-FP8` release uses a BF16 core and native FP8
 experts (W8A8). It runs on one or two RTX GPUs, alone or with Sparks that hold
 the routed experts. Without Sparks, DFlash2 drafts by default.
 
-The [FITQ 2.0 K3-cal-v5 example](../../examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
-pins `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5` for qualification on
-one RTX with local experts. Use a build with the FITQ 2.0 programs.
+The examples for [one RTX](../../examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
+and [two RTX GPUs](../../examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-max.config)
+pin `wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3-cal-v5` for qualification with
+local experts. Use a build with the FITQ 2.0 programs.
 
 MCG K4 and MCG or MUL1 K2/K3 checkpoints need a `./wip.sh` build with the corresponding expert package.
 
@@ -216,9 +217,14 @@ Spark layout).
 The RTX coordinator keeps the core, attention and any onboarded prefix. The Spark
 workers read the same catalog and run the `exl3-qwen4moe` Spark package
 (BF16 rows in, BF16 replies; FITQ adds the `m<capacity>-a8` prefill siblings,
-with the #622 shared FC1 rotation and dynamic tile claims). Only the worlds that split the four H128
-blocks evenly serve (1, 2 or 4 Sparks): no codebook has compact Spark storage,
-and 3 Sparks is refused by name. The `QwenMoe` contract prices every Spark
+with the #622 shared FC1 rotation and dynamic tile claims). For MCG and MUL1
+codebooks only worlds that split the four H128 blocks evenly serve (1, 2 or 4
+Sparks), and 3 Sparks is refused by name; FITQ 2.0 packages serve 1 to 8 Sparks
+via `tp = gcd(N, 4), ep = N / tp` (automatic selection keeps the default
+even-split counts 1, 2, 4 and 8, with 8 Sparks remaining contiguous EP2xTP4 —
+note that 8 Sparks has not run on hardware yet; explicit
+`SPARK_COUNT=3|5|6|7` runs interleaved EPxTP with an `[UNQUALIFIED_WORK]`
+warning). The `QwenMoe` contract prices every Spark
 rank's packed EXL3 weight arena over the routed suffix, arena driver overhead,
 load-phase mount/push staging, SM121 decode/prefill execution owners (including
 A8 siblings under `EXL3_PREFILL=auto`), and RDMA/exchange transport, reconciling

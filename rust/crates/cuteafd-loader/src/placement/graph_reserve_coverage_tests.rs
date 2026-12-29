@@ -604,7 +604,8 @@ fn six_newly_wired_families_shipping_cards_match_pre_change_reserves_on_and_zero
         }
     }
     for family in targets {
-        // Hy4-flash EXL3 left current-matrix.json (#1347) while keeping its release-smoke-v7 cards.
+        // Hy4-flash EXL3 left current-matrix.json (#1347) and active v7 smoke entries (#1621);
+        // release-smoke-v7.json keeps export_only_entries for Hy4.1-flash FITQ2 and Hy4-flash EXL3.
         if family != "hy4_flash" {
             assert!(matrix_cells.iter().any(|(f, _)| f == family), "missing {family} in current-matrix.json");
         }

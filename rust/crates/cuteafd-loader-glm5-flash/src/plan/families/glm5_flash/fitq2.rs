@@ -39,6 +39,65 @@ pub fn serving_warning(
     )
 }
 
+/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
+/// GLM-5.3-Flash for unmeasured cells.
+///
+/// `1×RTX + 2×Sparks` (`sparks == 2`) without drafting passed live GPU qualification in `#1520`
+/// Steps 2–3 (`static` and `on` without drafting), returning `None`. Untested Spark counts
+/// (`sparks != 2`) and drafting combinations (`static + draft` pending post-`#1533` verification
+/// and `on + draft` pending `#1520` Step 4 fixed-snapshot `R_t` verify-vs-serial-decode bitwise
+/// qualification) continue emitting `[UNQUALIFIED_WORK]`.
+pub fn expert_swap_unqualified_warning(
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    sparks: usize,
+    drafting: bool,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    if !boundary.is_enabled() {
+        return None;
+    }
+    if sparks == 2 && !drafting {
+        return None;
+    }
+    let suffix = if drafting { "+draft" } else { "" };
+    let detail = if boundary.is_online() && drafting {
+        if sparks == 2 {
+            "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY=on + drafting (DFlash2/dSpark) is implemented under #1520 Step 4 (Option C3) and pending live GPU fixed-snapshot R_t verify-vs-serial-decode qualification (#1520 Steps 2-3 qualified static and on without drafting on 1xRTX+2xSpark)"
+        } else {
+            "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without drafting (#1520 Steps 2-3); this Spark topology and on+draft combination await live GPU fixed-snapshot R_t qualification (#1520 Step 4)"
+        }
+    } else if drafting {
+        "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY=static + drafting is pending live GPU post-#1533 bitwise spec==decode qualification (#1520 Steps 2-3 qualified static and on without drafting on 1xRTX+2xSpark)"
+    } else {
+        "GLM-5.3-Flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without drafting (#1520 Steps 2-3); this Spark topology is unmeasured"
+    };
+    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "expert_swap_boundary",
+        "glm5_flash",
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark{suffix}"),
+        detail,
+    ))
+}
+
+/// Shared gate for GLM Flash `EXPERT_SWAP_BOUNDARY=on`: online expert pull requires EP == 1
+/// (every Spark holds a TP slice of every expert). Called by CLI option checks, layout planning,
+/// and Spark admission so all three agree on the exact error and rule.
+pub fn ensure_online_swap_world(
+    sparks: usize,
+    intermediate: usize,
+) -> Result<cuteafd_core::tp_units::FitqSparkSplit> {
+    let split = cuteafd_core::tp_units::fitq_spark_split(sparks, intermediate)
+        .map_err(|_| anyhow::anyhow!("invalid GLM Flash FITQ Spark world {sparks}"))?;
+    ensure!(
+        split.ep == 1,
+        "EXPERT_SWAP_BOUNDARY=on does not support {sparks} Sparks (EP{}xTP{}): \
+         online expert pull needs a share of every expert on every Spark; \
+         use EXPERT_SWAP_BOUNDARY=static",
+        split.ep,
+        split.tp
+    );
+    Ok(split)
+}
+
 pub fn validate_geometry(cfg: &GlmNextConfig) -> Result<()> {
     let g = cuteafd_core::ExpertGeometry::GLM5_FLASH;
     ensure!(
@@ -68,7 +127,16 @@ fn rtx_package(programs: SlotPrograms, installed: &Path, cards: usize) -> Result
 /// One of `world` cards or Sparks that share each expert layer.
 fn rank_layout(routed: SlotPrograms, world: usize, spark: bool) -> Result<fitq_bank::RoutedLayout> {
     let geometry = cuteafd_core::ExpertGeometry::GLM5_FLASH;
-    ensure!(SPARK_WORLDS.contains(&world), "GLM Flash FITQ experts are shared by 1, 2, 4 or 8 ranks, not by {world}");
+    if spark {
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)
+            .map_err(|_| anyhow::anyhow!("GLM Flash FITQ experts run on 1..=8 Sparks, not on {world}"))?;
+        let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(geometry.experts as usize, split.ep)
+            .map_err(|_| anyhow::anyhow!("invalid GLM Flash FITQ EP group count {}", split.ep))?;
+        return Ok(fitq_bank::RoutedLayout {
+            geometry, width: split.width, experts, routed, spark,
+        });
+    }
+    ensure!(matches!(world, 1 | 2), "GLM Flash FITQ experts run on 1 or 2 cards, not on {world}");
     Ok(fitq_bank::RoutedLayout {
         geometry, width: geometry.intermediate as usize / world, experts: geometry.experts as usize, routed, spark,
     })
@@ -111,8 +179,8 @@ pub fn spark_workspace(routed: SlotPrograms, world: usize, executions: &cuteafd_
     })
 }
 
-/// The Spark counts the experts run on.
-pub const SPARK_WORLDS: [usize; 4] = [1, 2, 4, 8];
+/// The Spark counts the experts run on (`1..=8`, via the universal `tp = gcd(N, U)` rule).
+pub const SPARK_WORLDS: [usize; 8] = cuteafd_core::tp_units::FITQ_SPARK_WORLDS;
 
 /// The Spark and card programs of a package's experts, for a launch on `cards`.
 pub fn expert_contract(view: &CheckpointView, cards: usize) -> Result<cuteafd_loader_plan::plan::family::ExpertContract> {
@@ -1085,11 +1153,15 @@ pub(crate) fn routed_layers<'a>(
     routed: &'a BTreeMap<String, RoutedLayerStaging>,
     inventory: &BTreeMap<String, MatrixBytes>,
     programs: SlotPrograms,
+    ep_groups: usize,
+    ep_rank: usize,
 ) -> Result<Option<Vec<&'a RoutedLayerStaging>>> {
     ensure!(
         routed.keys().eq(inventory.keys()),
         "GLM Flash FITQ routed layer mismatch"
     );
+    let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(cfg.experts, ep_groups, ep_rank)
+        .map_err(|_| anyhow::anyhow!("invalid GLM Flash FITQ EP group {ep_rank}/{ep_groups}"))?;
     let mut layers = Vec::new();
     for (i, &is_dense) in cfg.dense.iter().enumerate() {
         if is_dense {
@@ -1102,7 +1174,7 @@ pub(crate) fn routed_layers<'a>(
         };
         ensure!(
             layer.hidden == cfg.hidden
-                && layer.experts == cfg.experts
+                && layer.experts == expected_experts
                 && layer.global_intermediate == cfg.moe_intermediate
                 && layer.gated,
             "invalid GLM Flash FITQ expert geometry at layer {i}"
@@ -1115,11 +1187,13 @@ pub(crate) fn routed_layers<'a>(
         if markers != expected {
             return Ok(None);
         }
-        ensure!(
-            inventory.get(&layer.layer_prefix) == Some(&layer.matrix_bytes),
-            "GLM Flash FITQ routed staging disagrees with inventory at {}",
-            layer.layer_prefix
-        );
+        if ep_groups == 1 {
+            ensure!(
+                inventory.get(&layer.layer_prefix) == Some(&layer.matrix_bytes),
+                "GLM Flash FITQ routed staging disagrees with inventory at {}",
+                layer.layer_prefix
+            );
+        }
         layers.push(layer);
     }
     ensure!(
@@ -1232,35 +1306,59 @@ pub(super) fn plan(ctx: &Fitq2PlanContext<'_>) -> Result<Option<ExecutablePlan>>
     }
     use crate::placement::families::glm5_flash::admission::fitq2::routed_arena;
 
-    // The inventory reports one shard. Check every rank against admission
-    // before publishing that representative extent, including inter-layer gaps.
+    // The inventory reports one shard (widest EP group when EP > 1). Check every rank against
+    // admission before publishing the widest rank's representative extent, including inter-layer gaps.
     let spark = ctx.options.placement.spark_ranks() != 0;
+    let world = inv.routed_tp * inv.routed_ep;
+    let mut group_arena: Vec<Option<(usize, usize)>> = vec![None; inv.routed_ep];
+    let mut widest_layer_matrix: BTreeMap<String, MatrixBytes> = BTreeMap::new();
     let mut representative = None;
-    for rank in 0..inv.routed_tp {
-        let routed = plan_routed_staging(
+    for rank in 0..world {
+        let ep_rank = rank / inv.routed_tp;
+        let tp_rank = rank % inv.routed_tp;
+        let routed = cuteafd_loader_placement::formats::fitq2::plan_routed_staging_ep(
             ctx.view,
             inv.routed_tp,
-            rank,
+            tp_rank,
+            inv.routed_ep,
+            ep_rank,
             spark,
             prefill.routed() == Request::Int8,
             order,
         )?;
-        let Some(layers) = routed_layers(&cfg, &routed, &inv.routed_per_rank, programs)? else {
+        let Some(layers) = routed_layers(&cfg, &routed, &inv.routed_per_rank, programs, inv.routed_ep, ep_rank)? else {
             return Ok(None);
         };
-        let arena = routed_arena(&layers, cfg.experts, spark, inv.routed_tp, rank, 0)?;
-        if let Some((_, bytes, padding)) = &representative {
+        let arena = routed_arena(&layers, cfg.experts, spark, world, rank, 0)?;
+        if let Some((bytes, padding)) = group_arena[ep_rank] {
             ensure!(
-                *bytes == arena.bytes() && *padding == arena.padding_bytes(),
-                "GLM Flash FITQ routed arena differs at rank {rank}"
+                bytes == arena.bytes() && padding == arena.padding_bytes(),
+                "GLM Flash FITQ routed arena differs at rank {rank} inside EP group {ep_rank}"
             );
         } else {
-            representative = Some((
-                resident_accounting(&exact, &dense, &layers)?,
-                arena.bytes(),
-                arena.padding_bytes(),
-            ));
+            group_arena[ep_rank] = Some((arena.bytes(), arena.padding_bytes()));
+            for layer in &layers {
+                let entry = widest_layer_matrix
+                    .entry(layer.layer_prefix.clone())
+                    .or_insert_with(|| layer.matrix_bytes.clone());
+                if layer.matrix_bytes.total()? > entry.total()? {
+                    *entry = layer.matrix_bytes.clone();
+                }
+            }
+            let acc = resident_accounting(&exact, &dense, &layers)?;
+            let replace = representative
+                .as_ref()
+                .is_none_or(|(_, prev_bytes, _)| arena.bytes() > *prev_bytes);
+            if replace {
+                representative = Some((acc, arena.bytes(), arena.padding_bytes()));
+            }
         }
+    }
+    if inv.routed_ep > 1 {
+        ensure!(
+            widest_layer_matrix == inv.routed_per_rank,
+            "GLM Flash FITQ EP-group widest routed staging disagrees with inventory"
+        );
     }
     let (mut accounting, _, padding) = representative.context("missing FITQ routed rank")?;
     ensure!(
@@ -1979,8 +2077,92 @@ mod tests {
             assert!(!report.executable() && !report.wip_launchable());
             assert!(report.hints.iter().any(|hint| hint.what.contains("GLM Flash FITQ requires two RTX cards")), "{:?}", report.hints);
             assert!(report.unqualified_work_warnings.is_empty());
-            let error = plan(target, ExpertPlacement::from_spark_ranks(3)).err().context("planned three Sparks")?;
-            assert!(error.to_string().contains("uneven routed K split for 3 Sparks"), "{error}");
+            let error = plan(target.clone(), ExpertPlacement::from_spark_ranks(3)).err().context("planned 3 Sparks on 2-expert fixture")?;
+            assert!(error.to_string().contains("smaller than routed_ep 3 for 3 Sparks"), "{error}");
+            let error9 = plan(target, ExpertPlacement::from_spark_ranks(9)).err().context("planned 9 Sparks")?;
+            assert!(error9.to_string().contains("invalid spark ranks: 9"), "{error9}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glmf_fitq2_public_plan_accepts_uneven_ep_groups_with_mixed_codes() -> Result<()> {
+        use cuteafd_loader_plan::plan::{ExpertPlacement, spec::DraftOwnership};
+        // 7 routed experts with mixed codes across both layers (`moe_intermediate_size = 256`, U = 2):
+        // 3 Sparks -> EP3xTP1 (group sizes 3, 2, 2), 5 Sparks -> EP5xTP1 (2, 2, 1, 1, 1),
+        // 6 Sparks -> EP3xTP2 (3, 2, 2 with TP2), 7 Sparks -> EP7xTP1 (1 each).
+        let dir = tempfile::tempdir()?;
+        generate_fixture_with_codes(
+            dir.path(),
+            512,
+            8192,
+            0,
+            None,
+            &[
+                &["fq2", "fq2p5", "fq3", "fq3p5", "fq2", "fq3", "fq2p5"],
+                &["fq3p5", "fq2", "fq3", "fq2p5", "fq3", "fq3p5", "fq2"],
+            ],
+            &[],
+        )?;
+        let input = PlanInput::open_with_families(dir.path(), crate::FAMILIES)?;
+        for (sparks, expected_ep, expected_tp) in [
+            (3usize, 3usize, 1usize),
+            (5, 5, 1),
+            (6, 3, 2),
+            (7, 7, 1),
+        ] {
+            let options = PlanOptions {
+                placement: ExpertPlacement::from_spark_ranks(sparks),
+                draft_ownership: Some(DraftOwnership::None),
+                spark_budget_bytes: Some(1 << 30),
+                inventory_host_memory: Some((16 << 30, 8 << 30)),
+                ..Default::default()
+            };
+            let report = input
+                .plan(&options)
+                .with_context(|| format!("GLM Flash 7-expert mixed-code plan failed on {sparks} Sparks"))?;
+            assert_eq!(report.runtime, Some(RuntimeStatus::Planned), "{sparks} Sparks");
+            let inv = report.fitq2.as_ref().context("missing fitq2 inventory")?;
+            assert_eq!(
+                (inv.routed_ep, inv.routed_tp),
+                (expected_ep, expected_tp),
+                "{sparks} Sparks"
+            );
+            let acc = inv
+                .resident_accounting
+                .as_ref()
+                .context("missing resident_accounting")?;
+            assert_eq!(acc.other_bytes, 0, "{sparks} Sparks");
+            assert!(acc.total_resident_bytes > 0 && inv.routed_bytes > 0, "{sparks} Sparks");
+            // Verify `inv.routed_per_rank` matches the exact widest EP group's per-layer MatrixBytes
+            // computed independently via `plan_routed_layer_staging_ep` (and exact conservation across groups).
+            let view = CheckpointView::select(dir.path(), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+            let mut layer_widest = BTreeMap::<String, MatrixBytes>::new();
+            let mut layer_sum = BTreeMap::<String, MatrixBytes>::new();
+            for ep_rank in 0..expected_ep {
+                let expected_group_len = cuteafd_core::tp_units::fitq_ep_group_size(7, expected_ep, ep_rank)?;
+                let staged = cuteafd_loader_placement::formats::fitq2::plan_routed_staging_ep(
+                    &view, expected_tp, 0, expected_ep, ep_rank, true, false, ExpertTileOrder::InputMajor,
+                )?;
+                assert_eq!(staged.len(), 2, "{sparks} Sparks EP{ep_rank}");
+                for (_, layer) in &staged {
+                    assert_eq!(layer.experts, expected_group_len, "{sparks} Sparks EP{ep_rank} {}", layer.layer_prefix);
+                    let entry = layer_widest
+                        .entry(layer.layer_prefix.clone())
+                        .or_insert_with(|| layer.matrix_bytes.clone());
+                    if layer.matrix_bytes.total()? > entry.total()? {
+                        *entry = layer.matrix_bytes.clone();
+                    }
+                    let sum = layer_sum.entry(layer.layer_prefix.clone()).or_default();
+                    sum.tiles += layer.matrix_bytes.tiles;
+                    sum.row_scales += layer.matrix_bytes.row_scales;
+                    sum.input_signs += layer.matrix_bytes.input_signs;
+                    sum.output_signs += layer.matrix_bytes.output_signs;
+                }
+            }
+            assert_eq!(inv.routed_per_rank, layer_widest, "{sparks} Sparks widest EP group mismatch");
+            let (_, all_slices) = cuteafd_loader_placement::formats::fitq2::routed_slices(&view, expected_tp, true, false)?;
+            assert_eq!(layer_sum, all_slices, "{sparks} Sparks EP group byte conservation mismatch");
         }
         Ok(())
     }
@@ -2612,5 +2794,59 @@ mod tests {
             assert!(bad_input.plan_spark_count(&opts, 2, Some(0)).is_err(), "{label}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn glmf_expert_swap_unqualified_warning_keeps_unmeasured_draft_and_spark_cells() {
+        use cuteafd_core::expert_cache::ExpertSwapBoundary;
+
+        // `off` and `#1520` Steps 2-3 qualified `1xRTX + 2xSpark` without drafting are silent.
+        for (mode, sparks, drafting) in [
+            (ExpertSwapBoundary::Off, 2, false),
+            (ExpertSwapBoundary::Off, 2, true),
+            (ExpertSwapBoundary::Off, 4, true),
+            (ExpertSwapBoundary::Static, 2, false),
+            (ExpertSwapBoundary::On, 2, false),
+        ] {
+            assert!(
+                expert_swap_unqualified_warning(mode, sparks, drafting).is_none(),
+                "expected no expert_swap_boundary warning for ({mode}, sparks={sparks}, drafting={drafting})"
+            );
+        }
+
+        // `1xRTX + 2xSpark` `on + draft` emits `[UNQUALIFIED_WORK]` citing `#1520` Step 4 `R_t`.
+        let on_draft = expert_swap_unqualified_warning(ExpertSwapBoundary::On, 2, true)
+            .expect("on + draft on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK]");
+        assert_eq!(on_draft.area, "expert_swap_boundary");
+        assert_eq!(on_draft.family, "glm5_flash");
+        assert_eq!(on_draft.cell, "boundary=on/1xRTX+2xSpark+draft");
+        assert!(on_draft.detail.contains("#1520") && on_draft.detail.contains("R_t"), "{}", on_draft.detail);
+
+        // `1xRTX + 2xSpark` `static + draft` and untested Spark counts emit `[UNQUALIFIED_WORK]`.
+        let static_draft = expert_swap_unqualified_warning(ExpertSwapBoundary::Static, 2, true)
+            .expect("static + draft on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK]");
+        assert_eq!(static_draft.area, "expert_swap_boundary");
+        assert_eq!(static_draft.family, "glm5_flash");
+        assert_eq!(static_draft.cell, "boundary=static/1xRTX+2xSpark+draft");
+        assert!(static_draft.detail.contains("#1533"), "{}", static_draft.detail);
+
+        for (mode, sparks, drafting) in [
+            (ExpertSwapBoundary::Static, 1, false),
+            (ExpertSwapBoundary::Static, 4, false),
+            (ExpertSwapBoundary::On, 1, false),
+            (ExpertSwapBoundary::On, 4, false),
+            (ExpertSwapBoundary::On, 4, true),
+        ] {
+            let w = expert_swap_unqualified_warning(mode, sparks, drafting)
+                .expect("unmeasured Spark topology must emit [UNQUALIFIED_WORK]");
+            assert_eq!(w.area, "expert_swap_boundary");
+            assert_eq!(w.family, "glm5_flash");
+            assert!(w.cell.contains(&format!("{sparks}xSpark")));
+            assert_eq!(w.cell.contains("+draft"), drafting);
+            assert!(w.detail.contains("#1520"), "{}", w.detail);
+            if mode.is_online() && drafting {
+                assert!(w.detail.contains("R_t"), "{}", w.detail);
+            }
+        }
     }
 }

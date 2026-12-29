@@ -147,16 +147,6 @@ impl Family for Ling33 {
     fn fitq2_family_layout(&self) -> bool {
         true
     }
-    /// 4 Sparks run `EP2 x TP2` (`routed_tp = 2`, `routed_ep = 2`); 6 Sparks return `6` so
-    /// `plan::fitq2::inspect` refuses `1280 % 6 != 0` fail-closed.
-    fn fitq2_routed_tp(&self, sparks: usize, rtx: usize) -> usize {
-        match sparks {
-            0 => rtx,
-            1 => 1,
-            2 | 4 => 2,
-            other => other,
-        }
-    }
     fn fitq2_dense_slices(
         &self,
         view: &CheckpointView,
@@ -198,7 +188,9 @@ impl Family for Ling33 {
         config: &Value,
         checkpoint: Option<&Checkpoint>,
     ) -> Option<Result<cuteafd_loader_placement::ExpertCatalog>> {
-        if checkpoint.is_some_and(|cp| cp.view.as_ref().is_some_and(|v| v.fitq2().is_some())) {
+        if checkpoint.is_some_and(|cp| cp.view.as_ref().is_some_and(|v| v.fitq2().is_some()))
+            || cuteafd_loader_io::formats::fitq2::detected(config)
+        {
             return None;
         }
         Some(Ling33Config::from_hf(config).and_then(|cfg| {

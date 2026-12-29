@@ -166,10 +166,13 @@ def test_a_fitq2_config_selects_its_slot_class_without_the_package(tmp_path, mon
     with pytest.raises(ValueError, match=r'config\.json .*is missing|config\.json is missing'):
         scope.entry_scopes(ROOT, {'config': config, 'set': {'MODEL_REVISION': 'a' * 40}})
     if sparks:
-        worlds = scope.FITQ_ENGINE_WORLDS[geometry]
-        assert sparks in worlds and 3 not in worlds
+        worlds = scope.FITQ_SPARK_WORLDS
+        assert sparks in worlds and 3 in worlds and 5 in worlds
+        for world in (3, 5, 7, 8):
+            _, _, odd = scope.entry_scopes(ROOT, {'config': config, 'set': {'SPARK_COUNT': str(world)}})
+            assert odd['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] == f'{geometry}:fitq={world}'
         with pytest.raises(ValueError, match=re.escape(f'require Spark TP in {worlds}')):
-            scope.entry_scopes(ROOT, {'config': config, 'set': {'SPARK_COUNT': '3'}})
+            scope.entry_scopes(ROOT, {'config': config, 'set': {'SPARK_COUNT': '9'}})
 
 
 def test_ernie55f_ordinary_and_target_candidate_placement_are_exact():

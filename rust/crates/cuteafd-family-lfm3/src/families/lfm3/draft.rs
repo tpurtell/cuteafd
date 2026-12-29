@@ -21,7 +21,7 @@ use anyhow::{ensure, Context, Result};
 use cuteafd_core::memory_layout::{ArenaTag, Tag};
 use cuteafd_ffi::{programs::{Programs, Scalar}, CuteafdDeviceBuffer as B};
 use cuteafd_loader_lfm3::families::lfm3::draft::{self as plan, Drafter};
-use std::{cell::{Cell, RefCell}, ops::Range};
+use std::{cell::{Cell, RefCell}, ops::Range, rc::Rc};
 
 /// Rows of a unit's `hidden` that go to the drafter's tap rows `to..`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +166,14 @@ pub fn packed_context(members: impl IntoIterator<Item = (bool, usize, crate::sha
     }).collect()
 }
 
+/// A request goes on at `frontier` with the rows of `kept` in its rings, or with none. The proposal of whoever wrote its
+/// snapshot is not part of it.
+pub fn restored(seq: &mut DraftState, frontier: usize, kept: dflash::RingSpan) {
+    use scheduler::DraftState as _;
+    seq.restored(frontier);
+    if let Some((first, _)) = kept { seq.valid_from = first; }
+}
+
 /// After the launches of [`accept`] succeeded: every drafting request that kept rows continues from its next token.
 pub fn continue_drafts(verified: &mut [scheduler::Verified<'_, Placement, DraftState, ()>]) {
     for sequence in verified.iter_mut() {
@@ -175,12 +183,17 @@ pub fn continue_drafts(verified: &mut [scheduler::Verified<'_, Placement, DraftS
     }
 }
 
+/// Whether a whole block is left behind `placement` before the drafter's last position.
+pub fn has_block(placement: &Placement, block: usize, positions: usize) -> bool {
+    plan::drafts_at(placement.len, block, positions) > 0
+}
+
 /// The sequences of a draft round that get a block, by their place: asked for a draft, with a context, and with a
-/// whole block left before the drafter's last position.
+/// block ([`has_block`]).
 pub fn drafting(sequences: &[scheduler::DraftSeq<'_, Placement, DraftState>], block: usize, positions: usize)
     -> Result<Vec<(usize, dflash::DraftSeq, usize)>> {
     sequences.iter().enumerate()
-        .filter(|(_, seq)| seq.depth > 0 && plan::drafts_at(seq.placement.len, block, positions) > 0)
+        .filter(|(_, seq)| seq.depth > 0 && has_block(seq.placement, block, positions))
         .map(|(index, seq)| {
             ensure!(seq.seq.ready && seq.depth < block, "LFM3 draft continuation is cold or deeper than its block");
             Ok((index, dflash::DraftSeq { slot: seq.placement.slot, anchor: seq.seq.anchor.context("LFM3 draft anchor absent")?,
@@ -190,7 +203,8 @@ pub fn drafting(sequences: &[scheduler::DraftSeq<'_, Placement, DraftState>], bl
 
 /// The drafter and the recording convolution of the card.
 pub struct Speculation<'a> {
-    pub drafter: GlmDrafter<'a>,
+    /// Shared with the prefix cache, which copies its rings ([`super::prefix::Prefix`]).
+    pub drafter: Rc<GlmDrafter<'a>>,
     pub programs: SpecPrograms<Twin<'a>>,
     /// `[conv layers][rows][2048]` BF16.
     replay: Allocation<'a>,
@@ -254,7 +268,7 @@ impl<'a> Speculation<'a> {
             unsafe { library.reserve_h2d_ordered(table.buffer, stream.raw)? };
             let mut ordinal = 0;
             let conv = conv.iter().map(|&is| is.then(|| { ordinal += 1; ordinal - 1 })).collect();
-            Ok(Self { drafter: GlmDrafter::Local(drafter), programs: pair, replay, table, conv, rows, slots,
+            Ok(Self { drafter: Rc::new(GlmDrafter::Local(drafter)), programs: pair, replay, table, conv, rows, slots,
                 positions: admitted.positions, recording: Cell::new(false), taps: RefCell::new(Vec::new()),
                 pending: Pending::default() })
         })
@@ -571,6 +585,30 @@ mod tests {
         assert!(draft(100, true, 0)?.is_empty());
         assert!(draft(100, false, 4).is_err() && draft(100, true, 16).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn requests_past_the_last_block_take_no_turn_from_the_others() {
+        use cuteafd_core::{DraftControl, DraftHistory, DrafterSpec};
+        // 40 requests, 64 rows: 12 blocks. The 12 oldest are past the drafter's last block, the others at it or far before it.
+        let lens: Vec<usize> = (0..40).map(|i| if i < 12 { 127_985 + 1000 * i } else { [127_984, 300][i % 2] }).collect();
+        let placements: Vec<_> = lens.iter().enumerate().map(|(slot, &len)| placement(slot, len)).collect();
+        let mut policy = DraftHistory::new(DrafterSpec { block: 15, head: cuteafd_core::HeadScore::CandidateProbability, copy: 0 }, DraftControl::History);
+        let requests: Vec<_> = (0..40).map(|id| (id, 24)).collect();
+        policy.plan_where(&requests[..12], 64, |i| has_block(&placements[i], 16, 128_000));
+        let mut drafts = [0; 40];
+        for _ in 0..28 {
+            let depths = policy.plan_where(&requests, 64, |i| has_block(&placements[i], 16, 128_000));
+            let mut states: Vec<_> = placements.iter().map(|_| DraftState { anchor: Some(5), ready: true, valid_from: 0, confidence: Vec::new() }).collect();
+            let sequences: Vec<_> = placements.iter().zip(&mut states).zip(&depths)
+                .map(|((placement, seq), &depth)| scheduler::DraftSeq { placement, seq, depth }).collect();
+            // Every turn becomes a block.
+            let selected = drafting(&sequences, 16, 128_000).unwrap();
+            assert_eq!(selected.len(), 12);
+            for (index, ..) in selected { drafts[index] += 1; }
+        }
+        assert_eq!(drafts[..12], [0; 12]);
+        assert_eq!(drafts[12..], [12; 28]);
     }
 
     #[test]

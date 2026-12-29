@@ -117,9 +117,20 @@ def test_package_exl3_aot_qwen4moe_geometry_codebooks_and_worlds(fitq_aot, exl3_
     for bits in ((2020, 2030), (4, 1046)):
         with pytest.raises(ValueError, match="FITQ 2.0 slot packages"):
             exl3_packager.check_codebook("qwen4moe", "fitq", bits, "spark")
-    # Pure intermediate TP over I=512 (4 H128 blocks) divides evenly only for 1, 2, 4;
-    # 8 Sparks therefore MUST use EP2xTP4 (width=128, experts=128) rather than width=64.
-    assert [w for w in range(1, 9) if exl3_packager.even_world("qwen4moe", w)] == [1, 2, 4]
+    # Universal FITQ 2.0 Spark rule (#1505): every count 1..8 has ep = N / gcd(N, 4),
+    # tp = gcd(N, 4), width = 512 / tp, compiled_experts = ceil(256 / ep).
+    expected = {
+        1: (1, 1, 512, 256), 2: (1, 2, 256, 256), 3: (3, 1, 512, 86), 4: (1, 4, 128, 256),
+        5: (5, 1, 512, 52), 6: (3, 2, 256, 86), 7: (7, 1, 512, 37), 8: (2, 4, 128, 128),
+    }
+    for world, (ep, tp, width, compiled_experts) in expected.items():
+        assert fitq_aot.fitq_spark_split(world, 512) == (ep, tp, width)
+        assert fitq_aot.fitq_ep_compiled_experts(256, ep) == compiled_experts
+    profiles = exl3_packager.profiles_for_role("spark", "qwen4moe", codebook="fitq")
+    assert [(p, w, e) for p, w, e, *_ in profiles] == [
+        (f"tp{w}-width{width}", width, compiled_experts)
+        for w, (_ep, _tp, width, compiled_experts) in expected.items()
+    ]
 
 
 def test_program_kit_compact_core_verification_preserves_default_and_gates_fitq2(

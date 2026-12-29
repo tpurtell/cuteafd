@@ -81,6 +81,8 @@ pub struct DraftRequest<'a> {
     /// `DRAFT_FP8`: FP8 unless it says no.
     pub fp8: Option<bool>,
     pub kv_cache: WindowedPlaneKvLayout,
+    /// Prefix marks hold a request's rings (`--prefix-draft`).
+    pub prefix_rings: bool,
     /// SMs of the card.
     pub sms: usize,
 }
@@ -99,6 +101,8 @@ pub struct Drafter {
     pub capacity: GlmDraftCapacity,
     pub representation: GlmDraftRepresentation,
     pub kv_cache: WindowedPlaneKvLayout,
+    /// Bytes that every prefix mark also holds: the rings of its request, or none.
+    pub mark_rings: usize,
     /// On the target's card. The target's embedding and head are not in it.
     pub layout: GlmDflashPhysicalLayout,
     /// The one arena of its weights.
@@ -143,8 +147,9 @@ impl Drafter {
         let layout = GlmDflashPhysicalLayout::read_tp_with_config(request.snapshot, &config, representation, capacity,
             request.sms, FP8_ROWS, request.kv_cache, 0, 1)?;
         let weights = gqa_checkpoint_arena_requests_with_config(request.snapshot, &config, representation, 0, 1)?;
+        let mark_rings = if request.prefix_rings { usize::try_from(config.ring_bytes(request.kv_cache))? } else { 0 };
         Ok(Self { snapshot: request.snapshot.into(), config, positions, capacity, representation,
-            kv_cache: request.kv_cache, layout, weights })
+            kv_cache: request.kv_cache, mark_rings, layout, weights })
     }
 
     /// Tokens the drafter proposes after an anchor at `position`: a whole block within its positions, or none.
@@ -180,7 +185,8 @@ mod tests {
     }
 
     fn request(snapshot: &Path, ranks: usize, fp8: Option<bool>) -> DraftRequest<'_> {
-        DraftRequest { snapshot, ranks, context_slots: 16, sequences: 16, fp8, kv_cache: WindowedPlaneKvLayout::Bf16, sms: 188 }
+        DraftRequest { snapshot, ranks, context_slots: 16, sequences: 16, fp8, kv_cache: WindowedPlaneKvLayout::Bf16,
+            prefix_rings: false, sms: 188 }
     }
 
     #[test]
@@ -311,6 +317,43 @@ mod tests {
         let drafter = Drafter::open(&target, &raw, &request(dir.path(), 1, None))?;
         let error = format!("{:#}", solve(2, Some(&drafter)).unwrap_err());
         assert!(error.contains("split by vocabulary rows"), "{error}");
+        Ok(())
+    }
+
+    /// Rings in the marks change the marks and nothing else (#1583).
+    #[test]
+    fn only_the_marks_grow_by_the_rings_they_hold() -> Result<()> {
+        use crate::placement::families::lfm3 as placement;
+        use cuteafd_loader_placement::{placement::graph_reserve, placement::planner as p};
+        let checkpoint = crate::families::lfm3::tests::synthetic_checkpoint();
+        let (target, raw) = target();
+        let dir = snapshot(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        let budget = |id: &str, locations: Vec<p::Location>| p::Budget {
+            id: id.into(), locations, physical_bytes: 32 << 30, logical_bytes: 32 << 30, headroom: 1 << 30,
+            baseline: p::Baseline::Sampled { free: 30 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
+        };
+        for (kv_cache, rings) in [(WindowedPlaneKvLayout::Fp8, 10_813_440), (WindowedPlaneKvLayout::Bf16, 20_971_520),
+            (WindowedPlaneKvLayout::I8, 11_141_120)] {
+            let owners = |prefix_rings: bool| -> Result<_> {
+                let drafter = Drafter::open(&target, &raw, &DraftRequest { context_slots: 4, sequences: 4, kv_cache, prefix_rings,
+                    ..request(dir.path(), 1, None) })?;
+                assert_eq!(drafter.mark_rings, if prefix_rings { rings as usize } else { 0 });
+                let plan = cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| placement::solve(&checkpoint, placement::Settings {
+                    formats: crate::families::lfm3::cache::KvFormats::default(), context: p::Context::pinned(8192),
+                    pool: Some(32768), target: None, slots: 4, rows: 4096, head_rows: 64, mark_slots: 3,
+                    device_sampling: true, peer_diagnostics: false,
+                    weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
+                    graphs: &[graph_reserve::disabled(0)], drafter: Some(&drafter) },
+                    vec![budget("rtx0", vec![p::Location::coordinator(0)]), budget("host", vec![p::Location::HOST, p::Location::PINNED])],
+                    64 << 20))?;
+                Ok(plan.facts.allocations.iter().map(|owner| (owner.id.clone(), owner.location, owner.bytes)).collect::<Vec<_>>())
+            };
+            let (without, with) = (owners(false)?, owners(true)?);
+            assert_eq!(without.len(), with.len());
+            let changed: Vec<_> = without.iter().zip(&with).filter(|(a, b)| a != b).collect();
+            assert!(matches!(&changed[..], [(a, b)] if a.0 == "lfm3.r0.marks" && (&a.0, a.1) == (&b.0, b.1) && b.2 == a.2 + 3 * rings),
+                "{kv_cache:?}: {changed:?}");
+        }
         Ok(())
     }
 

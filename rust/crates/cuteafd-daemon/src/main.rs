@@ -131,12 +131,16 @@ fn select_command_attention(command: &mut Commands,
         let view = match selected {
             Some(view) => {
                 anyhow::ensure!(
-                    view.snapshot() == snapshot && view.mode() == attention.mode(),
-                    "pre-selected checkpoint view ({}, {}) disagrees with parsed CLI arguments ({}, {})",
+                    view.snapshot() == snapshot
+                        && view.mode() == attention.mode()
+                        && view.native_non128() == attention.fitq2_native_non128,
+                    "pre-selected checkpoint view ({}, {}, native_non128={}) disagrees with parsed CLI arguments ({}, {}, native_non128={})",
                     view.snapshot().display(),
                     view.mode(),
+                    view.native_non128(),
                     snapshot.display(),
-                    attention.mode()
+                    attention.mode(),
+                    attention.fitq2_native_non128
                 );
                 view
             }
@@ -229,8 +233,6 @@ fn validate_command_host_cache_placement(command: &Commands) -> Result<()> {
         Commands::ServeMuse(args) => Some(("muse_spark", &args.prefix)),
         Commands::MuseGolden(args) => Some(("muse_spark", &args.engine.prefix)),
         Commands::ServeErgo(args) => Some(("ergo", &args.prefix)),
-        Commands::ServeLing3(args) => Some(("ling3", &args.engine.prefix)),
-        Commands::Ling3Golden(args) => Some(("ling3", &args.serve.engine.prefix)),
         Commands::ServeNemoChonk(args) => Some(("nemochonk", &args.engine.prefix)),
         Commands::NemoChonkGolden(args) => Some(("nemochonk", &args.serve.engine.prefix)),
         Commands::ServeErnie55f(args) => Some(("ernie55_flash", &args.prefix)),
@@ -389,7 +391,6 @@ fn command_api_args(
         Commands::ServeMuseGlimmer(args) => Some((&args.api, "muse_glimmer", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeMuse(args) => Some((&args.api, "muse_spark", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeErgo(args) => Some((&args.api, "ergo", args.prefix.host_cache_placement.into_mode())),
-        Commands::ServeLing3(args) => Some((&args.api, "ling3", args.engine.prefix.host_cache_placement.into_mode())),
         Commands::ServeNemoChonk(args) => Some((&args.api, "nemochonk", args.engine.prefix.host_cache_placement.into_mode())),
         Commands::ServeErnie55f(args) => Some((&args.api, "ernie55_flash", args.prefix.host_cache_placement.into_mode())),
         Commands::ServeInkling2(args) => Some((&args.api, "inkling2", args.prefix.host_cache_placement.into_mode())),
@@ -423,7 +424,6 @@ fn command_api_args(
         | Commands::Hy4fGolden(_)
         | Commands::Hy4Golden(_)
         | Commands::ErgoGolden(_)
-        | Commands::Ling3Golden(_)
         | Commands::NemoChonkGolden(_)
         | Commands::MuseGlimmerGolden(_)
         | Commands::MuseGolden(_)
@@ -457,7 +457,6 @@ fn command_is_paired_rtx(command: &Commands) -> bool {
         Commands::ServeMuseGlimmer(args) => args.split_device.is_some(),
         Commands::ServeMuse(args) => args.split_device.is_some(),
         Commands::ServeErgo(args) => args.split_device.is_some(),
-        Commands::ServeLing3(args) => args.engine.split_device.is_some(),
         Commands::ServeNemoChonk(args) => args.engine.split_device.is_some(),
         Commands::ServeErnie55f(args) => args.split_device.is_some(),
         Commands::ServeInkling2(args) => args.split_device.is_some(),
@@ -491,7 +490,6 @@ fn command_is_paired_rtx(command: &Commands) -> bool {
         | Commands::Hy4fGolden(_)
         | Commands::Hy4Golden(_)
         | Commands::ErgoGolden(_)
-        | Commands::Ling3Golden(_)
         | Commands::NemoChonkGolden(_)
         | Commands::MuseGlimmerGolden(_)
         | Commands::MuseGolden(_)
@@ -969,7 +967,7 @@ mod media_defaults_tests {
             super::validate_command_host_cache_placement(&command)
         };
         for (sub, family, takes) in [("serve-glmf", "glm5_flash", true), ("serve-mimo", "mimo_v2", true), ("serve-qwen4", "qwen4", true),
-            ("serve-lfm3", "lfm3", false), ("serve-ergo", "ergo", false), ("serve-glm", "glm5", false), ("serve-kimi", "kimi_k3", false)] {
+            ("serve-lfm3", "lfm3", true), ("serve-ergo", "ergo", false), ("serve-glm", "glm5", false), ("serve-kimi", "kimi_k3", false)] {
             for value in ["auto", "off"] { check(sub, value)?; }
             match check(sub, "on") {
                 Ok(()) => assert!(takes, "{sub}"),
@@ -998,7 +996,6 @@ mod media_defaults_tests {
             ("serve-inkling2-mini", "inkling2_mini", vec![]),
             ("serve-kimi", "kimi_k3", vec![]),
             ("serve-lfm3", "lfm3", vec![]),
-            ("serve-ling3", "ling3", vec![]),
             ("serve-ling33", "ling33", vec![]),
             ("serve-mimo", "mimo_v2", vec![]),
             ("serve-minimax", "minimax_m3", vec![]),
@@ -1353,7 +1350,6 @@ mod media_defaults_tests {
             "serve-muse-glimmer",
             "serve-muse",
             "serve-ergo",
-            "serve-ling3",
             "serve-nemochonk",
             "serve-ernie55f",
             "serve-inkling2",
@@ -1502,10 +1498,7 @@ mod media_defaults_tests {
         let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let custom_loops = [
             "cuteafd-family-deepseek-v41/src/families/deepseek_v41/v41_native_serve/scheduler.rs",
-            "cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs",
             "cuteafd-family-glm5/src/families/glm5/serve.rs",
-            "cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs",
-            "cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs",
             "cuteafd-daemon-shared/src/shared/qwen/scheduler.rs",
         ];
         let strip_line_comments = |block: &str| -> String {
@@ -1528,11 +1521,10 @@ mod media_defaults_tests {
                 "{rel} must attach process_paired_turn even on 1-card P2P fallback"
             );
             // Review #4813 #1 + Review #4844: structural single-offer contract across all
-            // 6 scheduler loops (top-of-loop idle/prefill gating, prefill round, pre-decode).
+            // scheduler loops (top-of-loop idle/prefill gating, prefill round, pre-decode).
             // Anchor directly on `crate::shared::api::run_scheduler(||` (never blind
             // `split("\n#[cfg(test)]")`, which truncates files with helper tests above `serve`).
             let is_v41 = rel.contains("deepseek_v41");
-            let is_glmf = rel.contains("glm5_flash");
             assert_eq!(
                 src.matches("crate::shared::api::run_scheduler(||").count(),
                 1,
@@ -1596,30 +1588,6 @@ mod media_defaults_tests {
                     0,
                     "{rel} V4.1 prefill round must not issue outer wrapper offer() calls on top of unit-level offers: {prefill_block}"
                 );
-            } else if is_glmf {
-                assert_eq!(
-                    prefill_block.matches("offer(").count(),
-                    0,
-                    "{rel} prefill round delegates chunk/group offers to prefill_chunk/prefill_group"
-                );
-                let chunk_fn = strip_line_comments(
-                    src.split_once("\nfn prefill_chunk")
-                        .expect("glmf prefill_chunk")
-                        .1
-                        .split_once("\nfn draft_context_end")
-                        .expect("glmf prefill_chunk end")
-                        .0,
-                );
-                assert_eq!(chunk_fn.matches("offer()?").count(), 1, "{rel} prefill_chunk must offer once");
-                let group_fn = strip_line_comments(
-                    src.split_once("\nfn prefill_group")
-                        .expect("glmf prefill_group")
-                        .1
-                        .split_once("\n/// Each member's outcome")
-                        .expect("glmf prefill_group end")
-                        .0,
-                );
-                assert_eq!(group_fn.matches("(cx.offer)()").count(), 1, "{rel} prefill_group must offer once");
             } else {
                 let before_round_call = prefill_block
                     .split("turn.prefill_excluded()")
@@ -1759,9 +1727,11 @@ mod media_defaults_tests {
             "cuteafd-sidecar-tts/src/serve.rs must acquire piece turns via acquire_sidecar_turn"
         );
         let shared_delegates = [
+            ("cuteafd-family-deepseek-v4/src/families/deepseek_v4/serve.rs", "scheduler::schedule("),
             ("cuteafd-family-ergo/src/families/ergo/scheduler.rs", "common::schedule("),
-            ("cuteafd-family-ling3/src/families/ling3/scheduler.rs", "common::schedule("),
             ("cuteafd-family-nemochonk/src/families/nemochonk/scheduler.rs", "common::schedule("),
+            ("cuteafd-family-glm5-flash/src/families/glm5_flash/serve.rs", "scheduler::schedule("),
+            ("cuteafd-family-mimo-v2/src/families/mimo_v2/serve.rs", "shared::qwen::scheduler::schedule("),
             ("cuteafd-family-glm54/src/families/glm54/serve.rs", "schedule(&backend,"),
             ("cuteafd-family-ling33/src/families/ling33/serve.rs", "schedule(backend,"),
             ("cuteafd-family-qwen4/src/families/qwen4/serve.rs", "scheduler::schedule("),
@@ -1891,6 +1861,18 @@ mod media_defaults_tests {
     }
 
     #[test]
+    fn coordinator_devices_preserve_nonzero_lead_and_split_order() -> anyhow::Result<()> {
+        let args = ["cuteafd", "serve-step5", "--snapshot", "/model", "--native-lib", "/native.so",
+            "--device", "7"];
+        let single = super::commands::family::command().try_get_matches_from(args)?;
+        assert_eq!(super::coordinator_devices(&single), [7]);
+        let pair = super::commands::family::command()
+            .try_get_matches_from(args.into_iter().chain(["--split-device", "2"]))?;
+        assert_eq!(super::coordinator_devices(&pair), [7, 2]);
+        Ok(())
+    }
+
+    #[test]
     fn sidecar_asr_allows_tp2_across_all_22_multi_rtx_commands_and_refuses_unsupported_topologies() -> anyhow::Result<()> {
         use clap::{FromArgMatches, Parser};
         let multi_rtx_cases: Vec<(&str, Vec<&str>)> = vec![
@@ -1909,7 +1891,6 @@ mod media_defaults_tests {
             ("serve-muse-glimmer", vec!["--split-device", "1"]),
             ("serve-muse", vec!["--split-device", "1"]),
             ("serve-ergo", vec!["--split-device", "1"]),
-            ("serve-ling3", vec!["--split-device", "1"]),
             ("serve-nemochonk", vec!["--split-device", "1"]),
             ("serve-ernie55f", vec!["--split-device", "1"]),
             ("serve-inkling2", vec!["--split-device", "1"]),
@@ -1932,6 +1913,7 @@ mod media_defaults_tests {
             ];
             argv.extend_from_slice(&tp2_flags);
             let matches = super::commands::family::command().try_get_matches_from(argv)?;
+            assert_eq!(super::coordinator_devices(&matches), [0, 1], "{sub}");
             let cli = super::Cli::from_arg_matches(&matches)?;
             let (api, family, host_placement) =
                 super::command_api_args(&cli.command).expect("serve command has api args");
@@ -3017,20 +2999,21 @@ fn configure_sidecar_cuda_module_loading(command: &Commands) -> Result<Option<&'
     )
 }
 
-fn command_is_multi_rtx(matches: &clap::ArgMatches) -> bool {
+/// CUDA ordinals in primary planner rank order. Count-based launches use
+/// contiguous ordinals, while explicit device pairs can be reversed.
+fn coordinator_devices(matches: &clap::ArgMatches) -> Vec<i32> {
     let Some((_, sub)) = matches.subcommand() else {
-        return false;
+        return vec![0];
     };
-    sub.try_get_one::<i32>("split_device")
-        .ok()
-        .flatten()
-        .is_some()
-        || sub
-            .try_get_one::<u32>("rtx_gpus")
-            .ok()
-            .flatten()
-            .copied()
-            .is_some_and(|n| n > 1)
+    if let Ok(Some(&count)) = sub.try_get_one::<u32>("rtx_gpus") {
+        return (0..count as i32).collect();
+    }
+    let device = |key: &str| sub.try_get_one::<i32>(key).ok().flatten().copied();
+    std::iter::once(device("device").unwrap_or(0)).chain(device("split_device")).collect()
+}
+
+fn command_is_multi_rtx(matches: &clap::ArgMatches) -> bool {
+    coordinator_devices(matches).len() > 1
 }
 
 fn validate_sidecar_topology(
@@ -3105,7 +3088,6 @@ fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
         | Commands::ServeMuseGlimmer(_)
         | Commands::ServeMuse(_)
         | Commands::ServeErgo(_)
-        | Commands::ServeLing3(_)
         | Commands::ServeNemoChonk(_)
         | Commands::ServeErnie55f(_)
         | Commands::ServeInkling2(_)
@@ -3139,7 +3121,6 @@ fn validate_sidecar_asr_tp2_support(command: &Commands) -> Result<()> {
         | Commands::Hy4fGolden(_)
         | Commands::Hy4Golden(_)
         | Commands::ErgoGolden(_)
-        | Commands::Ling3Golden(_)
         | Commands::NemoChonkGolden(_)
         | Commands::MuseGlimmerGolden(_)
         | Commands::MuseGolden(_)
@@ -3354,9 +3335,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         policy.unsampled_cards = args.card_memory_sample.is_none();
     } else if let Some(cap) = policy.gpu_cap {
         anyhow::ensure!(matches!(&command, Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_)
-            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_) | Commands::ServeGlm(_)
+            | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_) | Commands::ServeGlm(_)
             | Commands::ServeDsv4(_) | Commands::V41Golden(_) | Commands::Dsv4Golden(_) | Commands::GlmGolden(_)
-            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Glm54Golden(_) | Commands::Ling33Golden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::Ling3Golden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
+            | Commands::Lfm3Golden(_) | Commands::MimoGolden(_) | Commands::GlmfGolden(_) | Commands::Glm54Golden(_) | Commands::Ling33Golden(_) | Commands::Qwen4Golden(_) | Commands::Qwen35Golden(_) | Commands::Step5Golden(_) | Commands::KimiGolden(_) | Commands::MinimaxGolden(_) | Commands::Inkling2Golden(_) | Commands::Inkling2MiniGolden(_) | Commands::Hy4fGolden(_) | Commands::Hy4Golden(_) | Commands::ErgoGolden(_) | Commands::NemoChonkGolden(_) | Commands::MuseGolden(_)),
             "--gpu-memory-cap applies only to coordinator serve/golden and plan commands");
         cuteafd_ffi::set_coordinator_gpu_budget(cap)?;
         tracing::info!(bytes = cap, "installed per-GPU memory cap; SM count and L2 unchanged");
@@ -3382,7 +3363,7 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             shared::memory_report::monitor("expertd", std::time::Duration::from_secs(10));
             shared::thermal::monitor("expertd");
         }
-        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeLing3(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_)
+        Commands::ServeNative(_) | Commands::ServeLfm3(_) | Commands::ServeMimo(_) | Commands::ServeQwen4(_) | Commands::ServeQwen35(_) | Commands::ServeKimi(_) | Commands::ServeMinimax(_) | Commands::ServeErgo(_) | Commands::ServeNemoChonk(_) | Commands::ServeErnie55f(_) | Commands::ServeInkling2(_) | Commands::ServeInkling2Mini(_) | Commands::ServeHy4f(_) | Commands::ServeHy4(_) | Commands::ServeStep5(_) | Commands::ServeMuseGlimmer(_) | Commands::ServeMuse(_) | Commands::ServeGlmf(_) | Commands::ServeGlm54(_) | Commands::ServeLing33(_)
         | Commands::ServeGlm(_) | Commands::ServeDsv4(_) => {
             shared::host_heap::start();
             tracing::info!(target: "cuteafd::fabric", source = "sparknest", status = cuteafd_transport::traffic::storage_status(), "local storage traffic source");
@@ -3433,9 +3414,8 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
             let manifest = sub_matches
                 .and_then(|sub| sub.try_get_one::<std::path::PathBuf>("manifest").ok().flatten().cloned())
                 .unwrap_or_else(|| std::path::PathBuf::from("/opt/cuteafd/share/PROGRAMS.json"));
-            let default_device = sub_matches
-                .and_then(|sub| sub.try_get_one::<i32>("device").ok().flatten().copied())
-                .unwrap_or(0);
+            let devices = coordinator_devices(&matches);
+            let default_device = devices[0];
             // Only allocate/install coordinator GpuTurn when an IN-PROCESS RTX sidecar is active
             // on a paired TP2 coordinator; remote Spark sidecars never contend on RTX GpuTurn.
             let gpu_turn = (sidecar.in_process_enabled() && command_is_paired_rtx(&command))
@@ -3527,6 +3507,9 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
                 _elastic_plan_guard =
                     Some(shared::elastic_vmm::install_elastic_sidecar_plans(elastic_plans));
             }
+            if sidecar.in_process_enabled() && !sidecar.elastic_vmm_enabled() {
+                shared::memory_report::reconcile::install_static_sidecar_graph_growth(&devices)?;
+            }
             {
                 let mut remote_connected = Vec::new();
                 if let Some(asr) = _sidecar_asr_remote_runtime.as_ref() {
@@ -3570,8 +3553,6 @@ async fn run(parsed: ParsedStartup) -> Result<()> {
         Commands::Hy4Golden(args) => families::hy4::golden::run_golden(args).await,
         Commands::ServeHy4(args) => families::hy4::serve::run(args, loading()?).await,
         Commands::ServeErgo(args) => families::ergo::serve::run(args, loading()?).await,
-        Commands::ServeLing3(args) => families::ling3::serve::run(args, loading()?).await,
-        Commands::Ling3Golden(args) => families::ling3::golden::run_golden(args).await,
         Commands::ServeNemoChonk(args) => families::nemochonk::serve::run(args, loading()?).await,
         Commands::NemoChonkGolden(args) => families::nemochonk::golden::run_golden(args).await,
         Commands::ErgoGolden(args) => families::ergo::golden::run_golden(args).await,

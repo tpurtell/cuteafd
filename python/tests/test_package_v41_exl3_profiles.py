@@ -159,9 +159,10 @@ class PackageProfileTests(unittest.TestCase):
                       codebook='mcg', loopback=False,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
                       ml4_compact_pin=True, qualify_mul1_a8=False,
-                      fitq_a8_decode=False, mul1_a8_decode=False):
+                      fitq_a8_decode=False, mul1_a8_decode=False, fitq_ragged=False):
         args = argparse.Namespace(
             qualify_mul1_a8=qualify_mul1_a8, fitq_a8_decode=fitq_a8_decode, mul1_a8_decode=mul1_a8_decode,
+            fitq_ragged=fitq_ragged,
             hy4f_live_core=hy4f_live_core, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
@@ -317,7 +318,8 @@ class PackageProfileTests(unittest.TestCase):
             return meta
 
         def export_slots(raw, width, experts, capacity, slot_class, path, *, topk, output_dtype, hidden, swiglu_limit,
-                         tile=None, activation='silu', slot_kernel=None, ws_dynamic_tiles=False, shared_fc1_rotation=False):
+                         tile=None, activation='silu', slot_kernel=None, ws_dynamic_tiles=False,
+                         shared_fc1_rotation=False, ragged=False):
             prefill = path.endswith('_prefill')
             raw.mkdir(parents=True)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
@@ -328,7 +330,7 @@ class PackageProfileTests(unittest.TestCase):
                 menu, mask = caps.routed_fitq2_slot_menus()[path, slot_kernel][slot_class]
             reduce = path == 'a8_prefill'
             objects = [dict(label=label, pointer_slots=pointers, scalar_slots=scalars) for label, (pointers, scalars) in zip(
-                ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce))]
+                ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce, ragged=ragged))]
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
                         bits=menu if slot_class in package.EXL3_SLOT_MENUS else list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
                         sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
@@ -337,6 +339,8 @@ class PackageProfileTests(unittest.TestCase):
                         fitq2_routed_layout='option_c_input_major',
                         fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
                                          tile_order='input_major', path=path))
+            if ragged:
+                meta['ragged'] = True
             if slot_kernel:
                 meta['fitq2_slots']['kernel'] = slot_kernel
             if slot_class in package.EXL3_SLOT_MENUS:
@@ -2084,32 +2088,47 @@ class PackageProfileTests(unittest.TestCase):
         for role, width in (('coordinator', 2048), ('spark', 1024)):
             self.assertIsNone(package.segment_export_options('glmf', role, width, codebook='fitq'))
 
-    def test_glmf_fitq_spark_package_carries_the_even_worlds_without_compact_forms(self):
-        even = ('tp1-width2048', 'tp2-width1024', 'tp4-width512', 'tp8-width256')
+    def test_glmf_fitq_spark_package_carries_all_worlds_without_compact_forms(self):
+        all_profiles = tuple(f'tp{w}-width{package.fitq_spark_split(w, 2048)[2]}' for w in range(1, 9))
         bits = package.FITQ_SLOT_CLASSES['X']
         with tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(
                 Path(root), 'spark', bits, geometry='glmf', capacities=(1, 80, 256, 2048), codebook='fitq',
-                profiles=even, require=('tp2-rank0,tp2-rank1,tp4-rank3,tp8-rank7',))
+                profiles=all_profiles, require=('tp2-rank0,tp2-rank1,tp3-rank2,tp4-rank3,tp5-rank4,tp8-rank7',))
             self.assertFalse(calls, 'no two-tier program')
             self.assertEqual(manifest['codebook'], 'fitq')
             self.assertEqual(manifest['compute'], [12, 1])
             layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
-            self.assertEqual(layouts, {'tp1-rank0', *(f'tp2-rank{r}' for r in range(2)),
-                                       *(f'tp4-rank{r}' for r in range(4)), *(f'tp8-rank{r}' for r in range(8))})
+            self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 9) for r in range(w)})
+            # Compiled expert counts follow ceil(288 / ep) with ep = N / gcd(N, 16).
+            experts_by_world = {
+                int(v['directory'].split('-')[0][2:]): (v['intermediate'], v['experts'])
+                for v in manifest['variants']
+            }
+            self.assertEqual(experts_by_world, {
+                1: (2048, 288), 2: (1024, 288), 3: (2048, 96), 4: (512, 288),
+                5: (2048, 58), 6: (1024, 96), 7: (2048, 42), 8: (256, 288),
+            })
             # Ordinary capacities and their INT8 prefill programs only: no row-address segments.
             self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']},
                              {'m1', 'm80', 'm256', 'm2048', 'm256-a8', 'm2048-a8'})
             self.assertFalse(any(v.get('row_addresses') or v.get('descriptor_rows') for v in manifest['variants']))
             with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
-        # Uneven worlds need compact storage, which FITQ does not have.
+        # An old even-world FITQ package (1, 2, 4, 8 only) verifies completely unchanged (DESIGN.md §6 (j)).
+        even = ('tp1-width2048', 'tp2-width1024', 'tp4-width512', 'tp8-width256')
+        with tempfile.TemporaryDirectory() as root:
+            out, manifest, _, _ = self.build_fixture(
+                Path(root), 'spark', bits, geometry='glmf', capacities=(1, 256), codebook='fitq',
+                profiles=even, require=('tp2-rank0,tp2-rank1,tp4-rank3,tp8-rank7',))
+            with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
+                self.assertEqual(package.verify(out)['codebook'], 'fitq')
+        # Non-rule widths (like tp3-width768) and --compact-companions remain refused.
         for options in (dict(profiles=('tp3-width768',)), dict(profiles=even, compact=True)):
             with self.subTest(**options), tempfile.TemporaryDirectory() as root:
-                with self.assertRaisesRegex(ValueError, 'FITQ has no compact|--compact-companions requires two-tier'):
+                with self.assertRaisesRegex(ValueError, 'unknown EXL3 profiles|--compact-companions requires two-tier'):
                     self.build_fixture(Path(root), 'spark', bits, geometry='glmf', capacities=(1,),
                                        codebook='fitq', **options)
-        self.assertTrue(package.even_world('glmf', 8) and not package.even_world('glmf', 6))
 
     def test_hy4f_geometry_profiles_and_mul1_only_contract(self):
         self.assertEqual(package.GEOMETRIES['hy4f'], (1536, 1536, 512, 16))
@@ -2145,13 +2164,43 @@ class PackageProfileTests(unittest.TestCase):
                 self.build_fixture(Path(d), role, (4, 5), geometry=geometry, capacities=caps,
                                    codebook='mul1', hy4f_live_core=True)
 
+    def test_v41_fitq_slots_use_exact_rank_widths(self):
+        for cls, menu in package.FITQ_SLOT_CLASSES.items():
+            for role, profiles, widths in (
+                ('coordinator', (), {'rtx-tp1': 2304, 'rtx-tp2': 1152}),
+                ('spark', ('tp4-width640', 'tp4-width512'),
+                 {f'tp4-rank{rank}': width for rank, width in enumerate((640, 640, 512, 512))}),
+            ):
+                with self.subTest(cls=cls, role=role), tempfile.TemporaryDirectory() as root:
+                    out, manifest, _, _ = self.build_fixture(
+                        Path(root), role, menu, geometry='v41', capacities=(1, 256),
+                        codebook='fitq', profiles=profiles, require=tuple(widths), fitq_a8_decode=True)
+                    self.assertEqual(self.verify_slots(out)['geometry'], 'v41')
+                    self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, set(widths))
+                    for variant in manifest['variants']:
+                        layout, _ = variant['directory'].split('/')
+                        meta = json.loads((out / variant['directory'] / 'v41_exl3.json').read_text())
+                        self.assertEqual(meta['fitq2_slots']['slot_class'], cls)
+                        self.assertEqual((meta.get('activation', 'silu'), meta['swiglu_limit']), ('silu', 10.0))
+                        self.assertEqual((meta['hidden'], meta['intermediate'], meta['experts'], meta['top_k']),
+                                         (5120, widths[layout], 384, 6))
+            with self.assertRaises(ValueError):
+                package.check_codebook('v41_dspark', 'fitq', menu, 'coordinator')
+
     def test_hy4f_fitq_packages_are_clamped_and_hold_int8_prefill(self):
         for role, widths in (('coordinator', {1536, 768}), ('spark', {1536, 768, 512, 384, 256})):
             with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
                 out, manifest, _, _ = self.build_fixture(Path(root), role, package.FITQ_SLOT_CLASSES['M'], geometry='hy4f',
                                                          capacities=(1, 16, 256), codebook='fitq')
-                self.assertLessEqual({v['intermediate'] for v in manifest['variants']}, widths)
-                self.assertTrue(all((v['experts'], v['top_k']) == (512, 16) for v in manifest['variants']))
+                self.assertEqual({v['intermediate'] for v in manifest['variants']}, widths)
+                for v in manifest['variants']:
+                    if role == 'coordinator':
+                        expected_experts = 512
+                    else:
+                        world = int(v['directory'].split('-')[0][2:])
+                        ep, _, _ = package.fitq_spark_split(world, 1536)
+                        expected_experts = package.fitq_ep_compiled_experts(512, ep)
+                    self.assertEqual((v['experts'], v['top_k']), (expected_experts, 16))
                 self.assertEqual({json.loads((out / v['directory'] / 'v41_exl3.json').read_text())['swiglu_limit']
                                   for v in manifest['variants']}, {10.0})
                 self.assertEqual({v['directory'].split('/')[1] for v in manifest['variants']},
@@ -2185,7 +2234,12 @@ class PackageProfileTests(unittest.TestCase):
             with self.subTest(geometry=geometry, bits=bits):
                 with self.assertRaisesRegex(ValueError, 'FITQ 2.0 slot packages'):
                     package.check_codebook(geometry, 'fitq', bits, 'coordinator')
-        self.assertEqual([package.even_world('qwen4moe', world) for world in range(1, 5)], [True, True, False, True])
+        self.assertEqual(
+            [(p, w, e) for p, w, e, *_ in package.profiles_for_role('spark', 'qwen4moe', codebook='fitq')],
+            [('tp1-width512', 512, 256), ('tp2-width256', 256, 256), ('tp3-width512', 512, 86),
+             ('tp4-width128', 128, 256), ('tp5-width512', 512, 52), ('tp6-width256', 256, 86),
+             ('tp7-width512', 512, 37), ('tp8-width128', 128, 128)],
+        )
 
     def test_qwen4moe_coordinator_packages_keep_bf16_input_and_a8_siblings(self):
         capacities = (1, 80, 128, 256, 1024, 4096)
@@ -2360,17 +2414,19 @@ class PackageProfileTests(unittest.TestCase):
                     self.assertFalse((Path(root) / 'package').exists())
 
     def test_ling33_slot_packages_keep_activation_and_ep_stride(self):
+        expected_spark = [
+            (1280, 512), (640, 512), (1280, 171), (640, 256),
+            (256, 512), (640, 171), (1280, 74), (640, 128),
+        ]
         for geometry, (activation, limit) in {
             'ling33_unclamped': ('silu', None), 'ling33_clamp10': ('silu_post_clamp', 10.0),
         }.items():
             for wrong in ('mcg', 'mul1', 'fitq'):
                 with self.assertRaisesRegex(ValueError, 'slot packages'):
                     package.check_codebook(geometry, wrong, [4, 1046])
-            self.assertEqual([w for w in range(1, 9) if package.even_world(geometry, w)], [1, 2, 4])
             for role in ('coordinator', 'spark'):
-                profiles = package.build_profiles(role, geometry)
-                expected = ([(1280, 512), (640, 512), (640, 256)] if role == 'spark'
-                            else [(1280, 512), (640, 512)])
+                profiles = package.build_profiles(role, geometry, codebook='fitq')
+                expected = expected_spark if role == 'spark' else [(1280, 512), (640, 512)]
                 self.assertEqual([p[1:3] for p in profiles], expected)
                 for menu in package.FITQ_SLOT_CLASSES.values():
                     package.check_codebook(geometry, 'fitq', menu, role)
@@ -2386,8 +2442,12 @@ class PackageProfileTests(unittest.TestCase):
                         meta = json.loads((out / variant['directory'] / 'v41_exl3.json').read_text())
                         self.assertEqual((meta.get('activation', 'silu'), meta['swiglu_limit']), (activation, limit))
                         self.assertEqual((meta['hidden'], meta['top_k']), (4096, 8))
-                        self.assertEqual(meta['experts'], 256 if rank.startswith('tp4-') else 512)
-                        self.assertEqual(meta['intermediate'], 1280 if 'tp1' in rank else 640)
+                        if role == 'coordinator':
+                            exp_w, exp_e = (1280, 512) if rank == 'rtx-tp1' else (640, 512)
+                        else:
+                            world = int(rank.split('-')[0][2:])
+                            exp_w, exp_e = expected_spark[world - 1]
+                        self.assertEqual((meta['intermediate'], meta['experts']), (exp_w, exp_e))
                         self.assertIn(name, ('m1', 'm128', 'm2048', 'm2048-a8',
                                              'm1-a8-decode', 'm16-a8-decode', 'm64-a8-decode'))
                         if name.endswith('-a8-decode'):
@@ -2438,18 +2498,19 @@ class PackageProfileTests(unittest.TestCase):
         """#1053: a slot package needs no other package, and verify refuses one that lacks a program."""
         capacities = (1, 16, 80, 128, 256, 1024)
         decode, prefill = (1, 16, 80, 128), (256, 1024)
+        all_spark = tuple(f'tp{w}-rank{r}' for w in range(1, 9) for r in range(w))
         for geometry, role, slot_class, layouts in (
                 ('glmf', 'coordinator', 'M', ('rtx-tp1', 'rtx-tp2')),
-                ('glmf', 'spark', 'X', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
+                ('glmf', 'spark', 'X', all_spark),
                 ('hy4f', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
                 ('glm', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
-                ('glm', 'spark', 'X', tuple(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))),
+                ('glm', 'spark', 'X', all_spark),
                 ('qwen4moe', 'coordinator', 'M', ('rtx-tp1', 'rtx-tp2')),
                 ('qwen4moe', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
-                ('qwen4moe', 'spark', 'M', ('tp1-rank0', 'tp2-rank0', 'tp2-rank1', *(f'tp4-rank{r}' for r in range(4)))),
+                ('qwen4moe', 'spark', 'M', all_spark),
                 ('nemochonk_nano', 'coordinator', 'X', ('rtx-tp1', 'rtx-tp2')),
                 ('nemochonk_flash', 'coordinator', 'M', ('rtx-tp1', 'rtx-tp2')),
-                ('nemochonk_nano', 'spark', 'M', None), ('nemochonk_nano', 'spark', 'X', None)):
+                ('nemochonk_nano', 'spark', 'M', all_spark), ('nemochonk_nano', 'spark', 'X', all_spark)):
             gated = geometry in ('qwen4moe', 'glmf', 'hy4f', 'glm')
             menu = package.FITQ_SLOT_CLASSES[slot_class]
             for a8_decode in (False, True):
@@ -2691,28 +2752,36 @@ class PackageProfileTests(unittest.TestCase):
                 layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
                 self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 5) for r in range(w)})
         even = ('tp1-width512', 'tp2-width256', 'tp4-width128')
-        # The default Spark selection (#614) takes the package range's even worlds only, for
-        # every codebook, so MCG/MUL1 builds carry no compact companion.
+        # The default Spark selection (#614) takes the package range's even worlds only for
+        # MCG/MUL1, so MCG/MUL1 builds carry no compact companion.
         self.assertEqual([p for p, *_ in package.build_profiles('spark', 'qwen4moe')], list(even))
         self.assertEqual(package.compact_profiles('qwen4moe', package.build_profiles('spark', 'qwen4moe')), [])
-        # FITQ Spark layouts require even worlds, SM121 and no compact storage.
+        # FITQ Spark layouts cover all 1..=8 worlds under tp=gcd(N, 4), SM121 and no compact storage.
+        fitq_all = (
+            'tp1-width512', 'tp2-width256', 'tp3-width512', 'tp4-width128',
+            'tp5-width512', 'tp6-width256', 'tp7-width512', 'tp8-width128',
+        )
+        self.assertEqual([p for p, *_ in package.build_profiles('spark', 'qwen4moe', codebook='fitq')], list(fitq_all))
         bits = package.FITQ_SLOT_CLASSES['X']
         with self.subTest(bits=bits), tempfile.TemporaryDirectory() as root:
             out, manifest, calls, _ = self.build_fixture(
                 Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1, 80, 256, 2048),
-                codebook='fitq', profiles=even)
+                codebook='fitq', profiles=fitq_all)
             self.assertFalse(calls, 'no two-tier program')
             self.assertEqual((manifest['role'], manifest['compute']), ('spark', [12, 1]))
             self.assertTrue(all(v['bits'] == list(bits) for v in manifest['variants']))
             layouts = {v['directory'].split('/')[0] for v in manifest['variants']}
-            self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w)})
+            self.assertEqual(layouts, {f'tp{w}-rank{r}' for w in range(1, 9) for r in range(w)})
             self.assertEqual({v['directory'] for v in manifest['variants'] if v.get('activations') == 'a8'},
                              {f'{layout}/m{c}-a8' for layout in layouts for c in (256, 2048)})
             with patch.dict(sys.modules, {'_sparkinfer_capabilities': self.caps}):
                 self.assertEqual(package.verify(out)['codebook'], 'fitq')
-        for options in (dict(profiles=('tp3-width256',)), dict(profiles=even, compact=True)):
+        for options, pattern in (
+            (dict(profiles=('tp3-width256',)), 'unknown EXL3 profiles'),
+            (dict(profiles=even, compact=True), '--compact-companions requires two-tier'),
+        ):
             with self.subTest(bits=bits, **options), tempfile.TemporaryDirectory() as root:
-                with self.assertRaisesRegex(ValueError, 'FITQ has no compact|--compact-companions requires two-tier'):
+                with self.assertRaisesRegex(ValueError, pattern):
                     self.build_fixture(Path(root), 'spark', bits, geometry='qwen4moe', capacities=(1,),
                                        codebook='fitq', **options)
 
@@ -3266,8 +3335,8 @@ class PackageProfileTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'width differs from its coordinator profile'):
                 self.verify_slots(out)
 
-        # 3. Uneven FITQ Spark layout (tp3-rank0 on Nano, 32 H128 blocks) is also rejected
-        #    even if its intermediate matches the non-compact shard width (1408).
+        # 3. FITQ Spark tp3-rank0 on Nano (32 H128 blocks -> EP3xTP1, width 4096, compiled experts 171):
+        #    forging non-EP intermediate 1408 with matching compiled experts 171 must fail closed on width.
         with tempfile.TemporaryDirectory() as root:
             out, manifest, _, _ = self.build_fixture(
                 Path(root), 'spark', package.FITQ_SLOT_CLASSES['M'], geometry='nemochonk_nano',
@@ -3279,6 +3348,7 @@ class PackageProfileTests(unittest.TestCase):
             meta_path = dst_dir / 'm1' / 'v41_exl3.json'
             meta = json.loads(meta_path.read_text())
             meta['intermediate'] = 1408
+            meta['experts'] = 171
             # The program a slot export of that width would be.
             tile = next(options.get('tile') for _, schedule, options in package.slot_exports(
                 'nemochonk_nano', 'spark', 1408, 'M', [1]) if schedule is None and options.get('slot_kernel') != 'c6')
@@ -3289,6 +3359,7 @@ class PackageProfileTests(unittest.TestCase):
             v = json.loads(json.dumps(next(v for v in forged['variants'] if v['directory'] == 'tp2-rank0/m1')))
             v['directory'] = 'tp3-rank0/m1'
             v['intermediate'] = 1408
+            v['experts'] = 171
             v['tile'] = meta['tile']
             forged['variants'].append(v)
             for p in dst_dir.rglob('*'):
@@ -3296,8 +3367,81 @@ class PackageProfileTests(unittest.TestCase):
                     rel = str(p.relative_to(out))
                     forged['files'][rel] = {'bytes': p.stat().st_size, 'sha256': package.digest(p)}
             (out / 'manifest.json').write_text(json.dumps(forged))
-            with self.assertRaisesRegex(ValueError, 'FITQ Spark packages require even non-compact worlds'):
+            with self.assertRaisesRegex(ValueError, 'width differs from its Spark profile'):
                 self.verify_slots(out)
+
+    def test_fitq_ragged_slot_siblings_build_and_verify_fail_closed(self):
+        # Default slot_exports omits ragged siblings; opt-in ragged=True adds all supported paths,
+        # skips C6, and forces 128-neuron FC1 N tiles on generic A16 decode.
+        for slot_class in ('M', 'X'):
+            uniform = package.slot_exports('nemochonk_flash', 'coordinator', 3584, slot_class, (1, 16, 256), a8_decode=True)
+            with_ragged = package.slot_exports(
+                'nemochonk_flash', 'coordinator', 3584, slot_class, (1, 16, 256), a8_decode=True, ragged=True
+            )
+            uniform_part = [entry for entry in with_ragged if not entry[2].get('ragged')]
+            self.assertEqual(uniform_part, uniform)
+            ragged_only = [entry for entry in with_ragged if entry[2].get('ragged')]
+            self.assertEqual(
+                [(c, s, o['path'], o.get('slot_kernel'), o.get('tile')) for c, s, o in ragged_only],
+                [
+                    (1, 'ragged', 'a16_decode', 'generic', (64, 128, 64, 128)),
+                    (16, 'ragged', 'a16_decode', 'generic', (64, 128, 64, 128)),
+                    (256, 'ragged', 'a16_prefill', None, None),
+                    (256, 'a8-ragged', 'a8_prefill', None, None),
+                    (1, 'a8-decode-ragged', 'a8_decode', None, (64, 256, 64, 256)),
+                    (16, 'a8-decode-ragged', 'a8_decode', None, (64, 256, 64, 256)),
+                    (64, 'a8-decode-ragged', 'a8_decode', None, (64, 256, 64, 256)),
+                ],
+            )
+        # Gated coordinator class M still emits uniform C6, never a ragged C6 sibling.
+        gated_ragged = [
+            entry for entry in package.slot_exports('glmf', 'coordinator', 1024, 'M', (16,), a8_decode=True, ragged=True)
+            if entry[2].get('ragged')
+        ]
+        self.assertTrue(all(o.get('slot_kernel') != 'c6' for _, _, o in gated_ragged))
+        with self.assertRaisesRegex(ValueError, 'FITQ 2.0 slot classes only'):
+            package.slot_exports('v41', 'coordinator', 2304, 'mul1', (16,), ragged=True)
+
+        # End-to-end build + verify for coordinator and Spark FITQ ragged slot packages.
+        for role, profiles in (('coordinator', ()), ('spark', ('tp2-width3584',))):
+            with tempfile.TemporaryDirectory() as root:
+                out, manifest, _, _ = self.build_fixture(
+                    Path(root), role, package.FITQ_SLOT_CLASSES['X'], geometry='nemochonk_flash',
+                    capacities=(1, 256), codebook='fitq', profiles=profiles,
+                    fitq_a8_decode=True, fitq_ragged=True,
+                )
+                self.assertIs(manifest.get('fitq_ragged'), True)
+                ragged_variants = [v for v in manifest['variants'] if v.get('ragged')]
+                uniform_variants = [v for v in manifest['variants'] if not v.get('ragged')]
+                self.assertEqual(len(ragged_variants), len(uniform_variants))
+                for v in uniform_variants:
+                    self.assertNotIn('ragged', v)
+                for v in ragged_variants:
+                    self.assertIs(v['ragged'], True)
+                    meta = json.loads((out / v['directory'] / 'v41_exl3.json').read_text())
+                    self.assertIs(meta['ragged'], True)
+                    self.assertEqual(meta['objects'][0]['pointer_slots'][-1], 'ragged_map_ptr')
+
+                # Tampering: stripping ragged_map_ptr from a ragged variant must fail verify().
+                target = ragged_variants[0]['directory']
+                meta_path = out / target / 'v41_exl3.json'
+                tampered = json.loads(meta_path.read_text())
+                tampered['objects'][0]['pointer_slots'].pop()
+                meta_path.write_text(json.dumps(tampered))
+                repacked = json.loads((out / 'manifest.json').read_text())
+                rel = f'{target}/v41_exl3.json'
+                repacked['files'][rel] = {'bytes': meta_path.stat().st_size, 'sha256': package.digest(meta_path)}
+                (out / 'manifest.json').write_text(json.dumps(repacked))
+                with self.assertRaisesRegex(ValueError, 'program arguments'):
+                    self.verify_slots(out)
+
+        # Non-FITQ or loopback packages reject --fitq-ragged before compiling.
+        with tempfile.TemporaryDirectory() as root:
+            with self.assertRaisesRegex(ValueError, '--fitq-ragged requires a FITQ 2.0 slot package'):
+                self.build_fixture(
+                    Path(root), 'coordinator', (4, 5), geometry='hy4f', capacities=(1,),
+                    codebook='mul1', fitq_ragged=True,
+                )
 
 
 if __name__ == '__main__':

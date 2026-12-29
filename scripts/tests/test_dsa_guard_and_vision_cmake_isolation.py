@@ -1093,6 +1093,14 @@ class _StubModule(types.ModuleType):
         if attr in ("rope_attention", "nope_attention", "mhc_geometry"):
             return lambda g: g
         if attr == "qwen4_tp2_half": return lambda: _Geom(name="qwen38_flash_next_tp2")
+        if attr == "head_split_program_inventory":
+            def _hs_inv(include_live=False):
+                names = list(sys.modules["export_b12x_dsv4_aot"].QWEN4MOE_HEAD_SPLIT_NAMES)
+                if include_live:
+                    import live_programs.qwen4moe as _qm
+                    names += list(_qm.HEAD_SPLIT_LIVE_NAMES)
+                return {{name: (64, None) for name in names}}
+            return _hs_inv
         if attr == "sparse_mla_partial_split_plan": return lambda *a, **kw: 4
         if attr == "record_bytes": return lambda *a, **kw: 128
         if attr == "kimi_context_heads_per_tile": return lambda *a, **kw: 8

@@ -144,7 +144,7 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
         ExpertSwapBoundary::Off
     );
 
-    // Static and On parse and pass check on 1xRTX + 1, 2, or 4 Sparks.
+    // Static and On parse and pass check on 1xRTX + 1 to 8 Sparks.
     for peers in [
         "127.0.0.1:19441",
         "127.0.0.1:19441,127.0.0.1:19442",
@@ -156,31 +156,29 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
         }
     }
 
-    // Static allows `--draft`; On refuses `--draft` fail-closed.
-    assert!(parse_checked(&[
-        "--expert-swap-boundary",
-        "static",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--draft",
-        "/tmp/ling33-dspark",
-    ])
-    .is_ok());
-    let draft_err = parse_checked(&[
-        "--expert-swap-boundary",
-        "on",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--draft",
-        "/tmp/ling33-dspark",
-    ])
-    .unwrap_err()
-    .to_string();
-    assert!(draft_err.contains("refuses speculative drafting"), "{draft_err}");
-
-    // Both Static and On refuse 0 Sparks, TP2, invalid Spark counts (3, 6), and `--rtx-expert-layers all`.
+    // Both Static and On allow `--draft` (`#1520` Step 4 Option C3, Decision #455).
     for mode in ["static", "on"] {
-        assert!(parse_checked(&["--expert-swap-boundary", mode]).is_err(), "{mode} without peers");
+        assert!(
+            parse_checked(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--draft",
+                "/tmp/ling33-dspark",
+            ])
+            .is_ok(),
+            "{mode} must permit --draft"
+        );
+    }
+
+    // Both Static and On refuse 0 Sparks, TP2, > 8 Sparks, and `--rtx-expert-layers all`.
+    for mode in ["static", "on"] {
+        let no_peers_err = parse_checked(&["--expert-swap-boundary", mode]).unwrap_err().to_string();
+        assert!(
+            no_peers_err.contains("requires Spark --peers (1 to 8 Sparks)"),
+            "{mode} without peers: {no_peers_err}"
+        );
         assert!(
             parse_checked(&[
                 "--expert-swap-boundary",
@@ -205,6 +203,7 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
             .is_err(),
             "{mode} with rtx-expert-layers all"
         );
+        // #1505: 3, 6, and 8 Sparks are valid on Ling-3.3 FITQ 2.0 (interleaved EPxTP); > 8 fails closed.
         assert!(
             parse_checked(&[
                 "--expert-swap-boundary",
@@ -212,8 +211,8 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
                 "--peers",
                 "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443",
             ])
-            .is_err(),
-            "{mode} with 3 Sparks"
+            .is_ok(),
+            "{mode} with 3 Sparks must succeed under #1505"
         );
         assert!(
             parse_checked(&[
@@ -222,8 +221,18 @@ fn cli_and_option_validation_for_ling33_expert_swap_boundary() {
                 "--peers",
                 "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444,127.0.0.1:19445,127.0.0.1:19446",
             ])
+            .is_ok(),
+            "{mode} with 6 Sparks must succeed under #1505"
+        );
+        assert!(
+            parse_checked(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444,127.0.0.1:19445,127.0.0.1:19446,127.0.0.1:19447,127.0.0.1:19448,127.0.0.1:19449",
+            ])
             .is_err(),
-            "{mode} with 6 Sparks"
+            "{mode} with 9 Sparks must fail closed"
         );
     }
 
@@ -1076,14 +1085,18 @@ fn ling33_cpu_fixture_partial_decode_masked_waves_spec_refusal_and_guarded_tick(
                 assert_eq!(masks.as_slice(), &[expected_row0_mask, 0xFFu32], "{mode}: exact hot/cold split masks");
             }
 
-            // C) `verify_device(..., speculative=true)` fails closed in `on` mode!
+            // C) Option C3 (`#1520` Step 4): `on` mode no longer refuses speculative verify because
+            //    of online paging (only missing drafter refuses here), and round pin/pump/unpin work cleanly.
             if mode == "on" {
+                rig.backend.begin_expert_round()?;
+                rig.backend.pump_expert_transfers()?;
+                rig.backend.end_expert_round();
                 let err = rig
                     .backend
                     .verify_device(&mut [(&mut req, &[13])], true, &pages)
                     .unwrap_err()
                     .to_string();
-                assert!(err.contains("refuses speculative"), "{mode}: unexpected error {err}");
+                assert!(err.contains("has no drafter"), "{mode}: unexpected error {err}");
             }
 
             rig.backend.host().test_exchange = None;

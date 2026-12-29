@@ -50,7 +50,7 @@ PROGRAM_SWITCHES = dict(deepseek_v4='DSV4', glm5='GLM', glm54='GLM54', glm5_flas
                         qwen4_moe='QWEN4_MOE', qwen3_5='QWEN_DENSE', step5='STEP5', kimi_k3='KIMIK3',
                         muse_spark='MUSE', muse_glimmer='MUSE_GLIMMER', mistral_large4='ML4', minimax_m3='MINIMAX',
                         inkling2='INKLING2', inkling2_mini='INKLING2_MINI', hy4_flash='HY4F', hy4='HY4',
-                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling3='LING3', ling33='LING33', ergo='ERGO',
+                        ernie55_flash='ERNIE55F', lfm3='LFM3', ling33='LING33', ergo='ERGO',
                         nemochonk='NEMOCHONK')
 # Families whose bundled vision tower runs the shared BF16 attention exports
 # (native/shared/cuda/vision_runtime.cu shared-runtime towers, including PE and
@@ -509,7 +509,7 @@ def exl3_codebook_suffix(family, values):
 _FITQ2_MANIFEST = 'fitq_manifest.json'
 _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
-_FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
+_FITQ2_FAMILIES = frozenset({'deepseek_v41', 'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # Stock fitq v2.0.1 Forms::decoded / native #1405 non-128x128 patterns for Ling-3.3-flash
 # (#1404/#1405) and GLM-5.4 (#1405):
@@ -774,7 +774,7 @@ def fitq2_native_scope(family, values) -> str:
     """The suffix of the FITQ 2.0 slot package that holds the checkpoint's routed experts."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
-            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Ling-3.3-flash only, not {family}'
+            f'FITQ 2.0 AOT scopes support DeepSeek V4.1, GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Ling-3.3-flash only, not {family}'
         )
     if 'EXPERT_CODEBOOK' in values:
         raise ValueError(
@@ -935,8 +935,13 @@ def fitq2_native_scope(family, values) -> str:
                         raise ValueError(f'GLM-5.4 decoded vision matrix {name} in {manifest_path} has unsupported host-decoded code {record.get("code")!r}')
                 continue
         # These loaders decode input-only rotated heads to BF16 at load time.
-        plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33') and name == names['head']
-                        and record.get('rot_out') == 1)
+        plain_output = (family in ('hy4_flash', 'glm5_flash', 'glm54', 'ling33', 'deepseek_v41')
+                        and name == names['head'] and record.get('rot_out') == 1)
+        # V4.1's native vision tower uses input-rotated fq6 with no output signs.
+        if family == 'deepseek_v41' and name.startswith(('vision.', 'aligner.', 'image_')) and kind == 'packed':
+            if record.get('code') != 'fq6' or record.get('rot_out') != 1:
+                raise ValueError(f'V4.1 vision matrix {name} requires fq6 with rot_out=1')
+            plain_output = True
         if kind in ('packed', 'plain8'):
             shape = record.get('shape')
             if (not isinstance(shape, list) or len(shape) != 2
@@ -1051,16 +1056,9 @@ def dense_switch(values):
 def exl3_spark_layouts(scope, tp):
     if not 1 <= tp <= 8:
         raise ValueError(f'invalid Spark TP {tp}')
-    family, _ = scope.split(':', 1)
-    if family in ('ling33_unclamped', 'ling33_clamp10'):
-        if tp == 6:
-            raise ValueError(
-                'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
-                '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
-            )
-        if tp not in (1, 2, 4):
-            raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {tp}')
-        # EP1xTP1 (I=1280), EP1xTP2 (I=640), EP2xTP2 (E=256, I=640): all even 128-col blocks (no -compact).
+    family, kind = scope.split(':', 1)
+    if kind.endswith('-fitq') or family in ('ling33_unclamped', 'ling33_clamp10'):
+        # FITQ 2.0 serves every world 1..8 with even H128 slices per EP group (no -compact, #1505).
         return [f'tp{tp}-rank{rank}/m1' for rank in range(tp)]
     try:
         intermediate = spark_packages.package_entry(family, 'exl3')['intermediate']
@@ -1071,7 +1069,7 @@ def exl3_spark_layouts(scope, tp):
             intermediate = 7168
         else:
             raise
-    compact = '-compact' if intermediate // 128 % tp else ''
+    compact = '-compact' if intermediate // 128 % tp and not scope.endswith('-fitq') else ''
     return [f'tp{tp}{compact}-rank{rank}/m1' for rank in range(tp)]
 
 
@@ -1080,7 +1078,6 @@ def family_scopes(cards, config_reader):
     # coordinator scopes, and a Spark card's TP count is keyed to its own family
     # (FAMILY=COUNT, read by native/cmake/shared/{exl3,fp8_moe}.cmake), so one
     # card's geometry is never exported at another card's TP.
-    ling_worlds = set()
     scopes, spark_scopes, roles, counts, env = set(), set(), set(), set(), {}
     for card in cards:
         family = card.get('family')
@@ -1096,7 +1093,7 @@ def family_scopes(cards, config_reader):
         )
         if is_fitq2_card and family not in (_FITQ2_FAMILIES | _FITQ2_DENSE_FAMILIES):
             raise ValueError(
-                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash, Ling-3.3-flash and Muse-Glimmer only, '
+                f'FITQ 2.0 AOT scopes support DeepSeek V4.1, GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash, Ling-3.3-flash and Muse-Glimmer only, '
                 f'not {family}'
             )
         if family == 'qwen3_5':
@@ -1112,12 +1109,6 @@ def family_scopes(cards, config_reader):
                 raise ValueError('Muse-Glimmer is a 0-Spark dense model and has no Spark expert layout')
             env['CUTEAFD_WIP_MUSE_GLIMMER_AOT'] = 'ON'
             _validate_dense_fitq2(family, values)
-        if family == 'ling3':
-            env['CUTEAFD_WIP_LING3_AOT'] = 'ON'
-            if not 0 <= count <= 8:
-                raise ValueError(f'invalid Ling Spark TP {count}')
-            if count:
-                ling_worlds.add(count)
         scopes_before = set(scopes)
         scopes = set()
         if family == 'deepseek_v41':
@@ -1129,7 +1120,13 @@ def family_scopes(cards, config_reader):
                 model_fmt == 'exl3' if model_fmt is not None
                 else config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3'
             )
-            if is_exl3:
+            if is_fitq2_card:
+                scopes.add('v41' + fitq2_native_scope(family, values))
+                if not 0 <= count <= 8:
+                    raise ValueError(f'invalid DeepSeek V4.1 FITQ Spark count {count}')
+                if count:
+                    counts.add(f'v41:fitq={count}')
+            elif is_exl3:
                 if exl3_codebook_suffix(family, values) != '-mul1':
                     raise ValueError('deepseek_v41 routed EXL3 checkpoints ship MUL1 only')
                 scopes.update(('v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1'))
@@ -1198,11 +1195,11 @@ def family_scopes(cards, config_reader):
         if family == 'hy4_flash':
             env['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
             if is_fitq2_card:
+                if not 0 <= count <= 8:
+                    raise ValueError(f'invalid Spark TP {count}')
                 native = fitq2_native_scope(family, values)
                 scopes.add('hy4f' + native)
                 if count:
-                    if count not in (1, 2, 4):
-                        raise ValueError(f'Hy4-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {count}')
                     counts.add(f'hy4f:fitq={count}')
             else:
                 suffix = exl3_codebook_suffix(family, values)
@@ -1216,25 +1213,20 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_GLM54_AOT'] = 'ON'
             if not is_fitq2_card:
                 raise ValueError('GLM-5.4 runs FITQ 2.0 checkpoints only')
+            if not 0 <= count <= 8:
+                raise ValueError(f'invalid Spark TP {count}')
             native = fitq2_native_scope(family, values)
             scopes.add('glm' + native)
             if count:
-                if count not in (2, 4):
-                    raise ValueError(f'GLM-5.4 Spark experts need 2 or 4 Sparks, not {count}')
                 counts.add(f'glm:fitq={count}')
         if family == 'ling33':
             env['CUTEAFD_WIP_LING33_AOT'] = 'ON'
             if is_fitq2_card:
+                if not 0 <= count <= 8:
+                    raise ValueError(f'invalid Spark TP {count}')
                 native = fitq2_native_scope(family, values)
                 scopes.update(('ling33_unclamped' + native, 'ling33_clamp10' + native))
                 if count:
-                    if count == 6:
-                        raise ValueError(
-                            'Ling-3.3-flash FITQ 2.0 Spark experts cannot run on 6 Sparks '
-                            '(1280 % 6 != 0 && 512 % 6 != 0); use 2 or 4 Sparks'
-                        )
-                    if count not in (1, 2, 4):
-                        raise ValueError(f'Ling-3.3-flash FITQ 2.0 Spark experts need 0, 1, 2 or 4 Sparks, not {count}')
                     counts.update((f'ling33_unclamped:fitq={count}', f'ling33_clamp10:fitq={count}'))
             else:
                 fmt = config_quant_format(card_config) if card_config is not None else model_id_format(card_model)
@@ -1332,12 +1324,6 @@ def family_scopes(cards, config_reader):
                 native = fitq2_native_scope(family, values)
                 scopes.add(geom + native)
                 if count:
-                    blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
-                    if blocks % count != 0:
-                        raise ValueError(
-                            f'NemoChonk {geom} FITQ Spark experts require an even H128 world '
-                            f'(dividing {blocks} blocks), not {count}'
-                        )
                     counts.add(f'{geom}:fitq={count}')
             elif fmt == 'exl3':
                 raise ValueError('NemoChonk EXL3 WIP AOT scopes require FITQ 2.0 checkpoints')
@@ -1362,9 +1348,7 @@ def family_scopes(cards, config_reader):
                 native = fitq2_native_scope(family, values)
                 scopes.add('qwen4moe' + native)
                 if count:
-                    if count not in (1, 2, 4):
-                        raise ValueError(f'Qwen4 MoE FITQ 2.0 Spark experts need 1, 2 or 4 Sparks, not {count}')
-                    counts.add(f'qwen4moe={count}')
+                    counts.add(f'qwen4moe:fitq={count}')
             elif fmt == 'exl3':
                 suffix = exl3_codebook_suffix(family, values)
                 package = qwen4_moe_exl3_package(values, suffix)
@@ -1386,12 +1370,6 @@ def family_scopes(cards, config_reader):
                         raise ValueError(f'invalid Spark TP {count}')
                     scopes.add('glmf' + fitq2_native_scope(family, values))
                     if count:
-                        blocks = 2048 // 128
-                        if blocks % count != 0:
-                            raise ValueError(
-                                f'GLM 5.3 Flash FITQ 2.0 Spark experts require an even H128 world '
-                                f'(dividing {blocks} blocks), not {count}'
-                            )
                         counts.add(f'glmf:fitq={count}')
                     continue
                 if fam == 'mimo_v2' and fmt == 'exl3':
@@ -1435,8 +1413,6 @@ def family_scopes(cards, config_reader):
         card_scopes, scopes = scopes, scopes_before | scopes
         if count:
             spark_scopes |= {scope for scope in card_scopes if not scope.startswith(('glmfdense:', 'inkling2_mini:', 'v41_dspark:'))}
-    if ling_worlds:
-        env['CUTEAFD_WIP_LING3_SPARK_WORLDS'] = ','.join(map(str, sorted(ling_worlds)))
     env.update(CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES=';'.join(sorted(scopes)),
                CUTEAFD_WIP_GENERIC_SPARK_COUNTS=';'.join(sorted(counts)),
                CUTEAFD_WIP_EXPERT_FAMILIES=';'.join(sorted(spark_scopes)),
@@ -1496,15 +1472,63 @@ def config_family(values):
                      'download its metadata or set FAMILY in the build config')
 
 
-def config_scopes(values):
+def _fitq2_auto_spark_count(family: str, values: dict, available: int) -> int:
+    """Resolve an automatic (unset SPARK_COUNT) Spark count for FITQ 2.0 configs.
+
+    Mirrors ``cuteafd_loader_plan::plan::plan_spark_count`` so WIP slot builds
+    and launches pick the exact same Spark world when SPARK_COUNT is unset
+    (e.g. 6 available hosts -> 4 Sparks on GLM-5.4 / Ling-3.3 / Qwen4 MoE).
+    """
+    if available <= 0 or family not in _FITQ2_FAMILIES:
+        return max(available, 0)
+    config = _local_checkpoint_config(values)
+    model = str(values.get('MODEL_ID') or values.get('MODEL') or '').strip()
+    is_fitq2 = (
+        _validate_fitq2_config(config) is not None
+        if config is not None
+        else bool(model) and not Path(model).expanduser().is_dir() and model_id_format(model) == 'fitq'
+    )
+    if not is_fitq2:
+        return available
+    intermediate = None
+    if family == 'nemochonk':
+        moe = config.get('moe') if isinstance(config, dict) and isinstance(config.get('moe'), dict) else {}
+        raw_inter = moe.get('expert_hidden_dim')
+        if type(raw_inter) is int:
+            intermediate = raw_inter
+        else:
+            slug = model.rsplit('/', 1)[-1].lower()
+            if 'flash' in slug:
+                intermediate = 7168
+            elif 'nano' in slug:
+                intermediate = 4096
+    allowed = _load_fitq_aot_registry().fitq_auto_spark_worlds(family, intermediate)
+    if allowed is None:
+        return available
+    return max((w for w in allowed if w <= available), default=0)
+
+
+def config_scopes(values, *, available_sparks: int | None = None):
     family = config_family(values)
     resolved = dict(values)
     # Auto exports both coordinator shapes without probing a GPU. Explicit 1/2
     # stays narrow, as on cards; the launcher chooses placement at run time.
     if resolved.get('RTX_GPUS') == 'auto':
         resolved['RTX_GPUS'] = '2'
-    if 'SPARK_COUNT' not in resolved:
-        resolved['SPARK_COUNT'] = str(sum(bool(values.get(f'SPARK_{i}_HOST')) for i in range(8)))
+    explicit_count = str(resolved.get('SPARK_COUNT', '')).strip()
+    explicit_hosts = [h.strip() for h in str(resolved.get('SPARK_HOSTS', '')).split(',') if h.strip()]
+    if explicit_count:
+        resolved['SPARK_COUNT'] = explicit_count
+    elif explicit_hosts:
+        resolved['SPARK_COUNT'] = str(len(explicit_hosts))
+    else:
+        if available_sparks is not None:
+            if type(available_sparks) is not int or available_sparks < 0:
+                raise ValueError(f'invalid available Spark count {available_sparks!r}')
+            available = available_sparks
+        else:
+            available = sum(bool(values.get(f'SPARK_{i}_HOST')) for i in range(8))
+        resolved['SPARK_COUNT'] = str(_fitq2_auto_spark_count(family, resolved, available))
     card = dict(family=family, name='', config=None)
     scopes = family_scopes([card], lambda _: resolved)
     if family in ('glm5', 'glm54', 'glm5_flash'):
@@ -1989,20 +2013,6 @@ def check_programs(family, path, role='coordinator', *,
     except (OSError, ValueError, AttributeError):
         programs = None
     slot_label = 'Spark expert' if role in ('spark', 'expert', 'spark-expert') else 'coordinator'
-    if family == 'ling3' and slot_label == 'Spark expert':
-        # A Ling-only Spark union can have an empty native program table.
-        if not isinstance(programs, list):
-            raise ValueError(f'cannot seal Ling Spark slot: invalid manifest {path}')
-        try:
-            worlds = os.environ.get('CUTEAFD_WIP_LING3_SPARK_WORLDS')
-            if not worlds:
-                worlds = ','.join(sorted({str(b['key']['world']) for b in manifest['ling3_spark']['banks']}))
-            tool = Path(__file__).resolve().parents[1] / 'build/package-ling3-spark.py'
-            subprocess.run([sys.executable, str(tool), '--verify', '--worlds', worlds,
-                            '--manifest', str(path)], check=True)
-        except (KeyError, TypeError, subprocess.CalledProcessError) as error:
-            raise ValueError(f'cannot seal Ling Spark slot: missing or invalid banks in {path}') from error
-        return
     if not isinstance(programs, list) or not programs:
         raise ValueError(f'cannot seal {slot_label} slot for {family}: {path} has no programs; '
                          f'enable CUTEAFD_WIP_{switch}_AOT=ON (or remove its OFF override) and rebuild')
@@ -2033,17 +2043,6 @@ def check_programs(family, path, role='coordinator', *,
         missing = ling33_missing_fp8_programs(manifest)
         if missing:
             raise ValueError(f'cannot seal coordinator slot for {family}: {path} lacks FP8 programs {missing}')
-    if family == 'ling3':
-        present = {p.get('family') for p in programs if isinstance(p, dict)}
-        missing = {'ling3', 'ling32'} - present
-        if missing:
-            raise ValueError(
-                f'cannot seal coordinator slot for {family}: {path} lacks Ling-3.2-flash program families '
-                f'{sorted(missing)}; enable CUTEAFD_WIP_LING3_AOT=ON and rebuild'
-            )
-        tool = Path(__file__).resolve().parents[1] / 'build/package-ling3-spark.py'
-        if subprocess.run([sys.executable, str(tool), '--verify', '--rtx', '--manifest', str(path)]).returncode:
-            raise ValueError(f'cannot seal coordinator slot for {family}: missing or invalid RTX kit beside {path}')
     if family == 'ergo':
         present = {p.get('family') for p in programs if isinstance(p, dict)}
         missing = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'} - present
@@ -2072,6 +2071,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path)
     parser.add_argument('--set', action='append', default=[])
+    parser.add_argument('--available-sparks', type=int)
     family_choices = sorted(set(getattr(checkpoint_family, 'FAMILIES', {}).values()) | {'ernie55_flash', 'qwen4_moe', 'nemochonk', 'muse_glimmer', 'ling33'}) or None
     parser.add_argument('--family', choices=family_choices)
     parser.add_argument('--role', choices=('coordinator', 'spark'), default='coordinator')
@@ -2111,7 +2111,7 @@ def main():
                 parser.error('--config is required')
             values = read_config(args.config)
             values.update(setting.split('=', 1) for setting in args.set)
-            family, scopes = config_scopes(values)
+            family, scopes = config_scopes(values, available_sparks=args.available_sparks)
             print('CUTEAFD_WIP_PROGRAM_FAMILY=' + family)
             for key, value in sorted(scopes.items()):
                 print(key + '=' + value)

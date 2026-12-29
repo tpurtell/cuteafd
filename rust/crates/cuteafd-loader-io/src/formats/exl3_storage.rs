@@ -91,7 +91,23 @@ impl Exl3Codebook {
         (2..=6).contains(&bits) || (self == Self::Mul1 && bits == EXL3_K2P5)
     }
 
+    /// Native slot classes advertise the whole menu in increasing bitrate order.
+    /// FITQ uses its own per-kernel menus.
+    pub fn native_slot_menu(self) -> Option<&'static [usize]> {
+        match self {
+            Self::Mul1 => Some(&[2, EXL3_K2P5, 3, 4, 5, 6]),
+            Self::Mcg => Some(&[2, 3, 4, 5, 6]),
+            Self::FitqF32 => None,
+        }
+    }
 
+    /// Resident tiers occupy the leading slots. An ordinary uniform layer may
+    /// have an empty second tier, which still contributes to its table stride.
+    pub fn accepts_native_tiers(self, tiers: &[usize]) -> bool {
+        (1..=crate::formats::fitq2::slots::SLOT_COUNT).contains(&tiers.len())
+            && self.native_slot_menu().is_some_and(|menu| tiers.iter().enumerate()
+                .all(|(i, code)| menu.contains(code) && !tiers[..i].contains(code)))
+    }
     pub fn fitq_export(abi: Option<u64>) -> anyhow::Result<Self> {
         anyhow::ensure!(abi == Some(1), "expected FitqF32 export fitq_abi=1, got {abi:?}");
         Ok(Self::FitqF32)
@@ -114,14 +130,26 @@ impl Exl3Codebook {
         Ok(())
     }
 
+    /// The paired MCG exporter omits its default marker. A native slot
+    /// export always names its class explicitly, including MCG.
+    pub fn aot_codebook(marker: Option<&str>, native_slots: bool) -> anyhow::Result<Self> {
+        match marker {
+            Some("fitq") if !native_slots => Ok(Self::FitqF32),
+            Some("mul1") => Ok(Self::Mul1),
+            Some("mcg") if native_slots => Ok(Self::Mcg),
+            None if !native_slots => Ok(Self::Mcg),
+            Some("mcg") => anyhow::bail!("EXL3 export must omit default mcg codebook"),
+            other => anyhow::bail!("invalid EXL3 AOT manifest codebook {other:?} (native slots: {native_slots})"),
+        }
+    }
+    pub fn manifest_codebook(manifest: &Value) -> anyhow::Result<Self> {
+        let marker = manifest.get("codebook").map(|v| v.as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid EXL3 AOT manifest codebook {v}"))).transpose()?;
+        Self::aot_codebook(marker, !manifest["exl3_slots"].is_null())
+    }
     /// Scratch census rows carry the codebook identity but are never loaded as kernels.
     pub fn check_aot_codebook(self, manifest: &Value) -> anyhow::Result<()> {
-        let actual = match manifest.get("codebook") {
-            Some(Value::String(s)) if s == "fitq" => Self::FitqF32,
-            Some(Value::String(s)) if s == "mul1" => Self::Mul1,
-            None => Self::Mcg,
-            Some(other) => anyhow::bail!("invalid EXL3 AOT manifest codebook {other}"),
-        };
+        let actual = Self::manifest_codebook(manifest)?;
         anyhow::ensure!(
             actual == self,
             "EXL3 AOT manifest codebook ({actual:?}) differs from checkpoint ({self:?})"

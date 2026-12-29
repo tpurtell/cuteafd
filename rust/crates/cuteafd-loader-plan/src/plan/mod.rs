@@ -1096,6 +1096,9 @@ impl PlanInput {
         -> anyhow::Result<Option<u64>> {
         use anyhow::Context;
         let catalog = self.expert_catalog()?;
+        if catalog.fitq2().is_some() {
+            return Ok(Some(catalog.fitq2_spark_arena_bytes(&working.spark_layers, working.spark_ranks, rank)?));
+        }
         if !spark_executions::SparkBackend::for_catalog(catalog)?.is_native_census()
             || catalog.nvfp4().is_some() { return Ok(None); }
         if !working.selected_ranks().contains(&rank) { return Ok(Some(0)); }
@@ -1231,14 +1234,15 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         report.refuse_placement(reason.clone(), "Use a supported boot-time concurrency or add the named program capacity.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
-    if let Err(error) = options.fitq_prefill.check_checkpoint(&input.checkpoint().snapshot, family,
-        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&input.checkpoint().config)) {
+    let checkpoint = input.checkpoint();
+    let codebook = cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&checkpoint.config);
+    if let Err(error) = options.fitq_prefill.check_selected(&checkpoint.snapshot, family, codebook,
+        checkpoint.view.as_ref().and_then(|view| view.declared_view())) {
         let reason = error.to_string();
         report.refuse_placement(reason.clone(), "Leave EXL3_PREFILL at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
-    if let Err(error) = options.fitq_decode.check_checkpoint(&input.checkpoint().snapshot, family,
-        cuteafd_loader_placement::plan::fitq_prefill::declared_codebook(&input.checkpoint().config)) {
+    if let Err(error) = options.fitq_decode.check_checkpoint(&checkpoint.snapshot, family, codebook) {
         let reason = error.to_string();
         report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
@@ -1725,10 +1729,20 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             if let Some(spec) = report.spec.clone() {
                 finalize_media_report(&mut report, checkpoint, family, &spec)?;
             }
+            attach_fitq2_unqualified_spark_world_warning(&mut report, family.id(), native_fitq);
             return Ok(report);
         }
     }
-    report.runtime = Some(family.runtime());
+    let sizing_only = fitq2_layout && family.id() == "deepseek_v41";
+    if sizing_only {
+        report.runtime = Some(RuntimeStatus::Planned);
+        report.hints.push(Hint {
+            what: "DeepSeek V4.1 FITQ 2.0 routed expert placement is sizing only".into(),
+            how: "Serving remains disabled pending runtime verification. Use a supported V4.1 checkpoint to serve.".into(),
+        });
+    } else {
+        report.runtime = Some(family.runtime());
+    }
     let model = match input.family_model() {
         Ok(model) => model,
         Err(error) => {
@@ -1920,7 +1934,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             if (part.component == Component::Vision && report.vision == MediaMode::Off) || !ownership.includes(part.component) {
                 if part.component == Component::Vision { report.disabled_media_bytes += part.bytes; }
                 (part.status, part.bytes) = (Status::Disabled, 0);
-            } else if part.status == Status::Planned {
+            } else if part.status == Status::Planned && !sizing_only {
                 part.status = Status::Ready;
             }
         }
@@ -2038,7 +2052,44 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             how: "The component bytes are a checkpoint inventory, not a serving-fit result; implement and gate the runtime first.".into(),
         });
     }
+    attach_fitq2_unqualified_spark_world_warning(&mut report, family.id(), native_fitq);
     Ok(report)
+}
+
+/// Attach a structured `[UNQUALIFIED_WORK]` warning whenever an admitted FITQ 2.0 plan places
+/// routed experts on a Spark count outside [`cuteafd_core::tp_units::fitq_auto_spark_worlds`].
+fn attach_fitq2_unqualified_spark_world_warning(
+    report: &mut PlanReport,
+    family_id: &'static str,
+    native_fitq: Option<&cuteafd_loader_placement::plan::checkpoint::CheckpointView>,
+) {
+    let (Some(view), Some(inv)) = (native_fitq, report.fitq2.as_ref()) else {
+        return;
+    };
+    if !report.placement_supported || inv.routed_bytes == 0 {
+        return;
+    }
+    let sparks = if report.memory_layout.is_some()
+        || report.solved_spark_expert_layers.is_some()
+        || report.solver_placement.is_some()
+    {
+        report.spark_expert_world()
+    } else {
+        report.spark_ranks
+    };
+    if sparks == 0 {
+        return;
+    }
+    let Some(intermediate) = fitq2::routed_intermediate(view) else {
+        return;
+    };
+    if let Some(warning) =
+        cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(family_id, intermediate, sparks)
+    {
+        if !report.unqualified_work_warnings.contains(&warning) {
+            report.unqualified_work_warnings.push(warning);
+        }
+    }
 }
 
 /// Publish media ownership and the shared encoder handshake for every storage format.
@@ -2170,9 +2221,6 @@ fn place(report: &mut PlanReport, options: &PlanOptions, spec: &ModelSpec, model
             let i = intermediate?;
             let recipe = match cuteafd_loader_placement::plan::experts_core::spark_package_recipe(&contract.package, i, ranks) {
                 Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::FixedWidth(recipe)) => recipe,
-                Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::LingBanks { widest }) => {
-                    return Some(widest as f64 / i as f64)
-                }
                 Ok(cuteafd_loader_placement::plan::experts_core::SparkPackageRecipe::UnitLookup(recipe)) => return Some(recipe.widest_share()),
                 Err(_) => return cuteafd_loader_placement::plan::experts_core::stored_slice(i, contract.block, ranks)
                     .map(|slice| slice as f64 / i as f64),
@@ -2361,42 +2409,78 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
                     .any(|cause| cause.is::<fitq2::InfeasibleFitq2SparkWorld>())
         )
     };
-    let requested = match candidate(count) {
-        Ok(mut requested) => {
-            if count > available {
-                requested.placement_supported = false;
-                requested.hints.push(Hint {
-                    what: format!("requested {count} Sparks but only {available} are available"),
-                    how: "Choose a count within the available inventory.".into(),
-                });
+    // Without explicit SPARK_COUNT, keep automatic FITQ 2.0 selection within the family's
+    // default auto-selected Spark counts so launches do not silently pick newly added uneven/EP
+    // layouts. An explicit SPARK_COUNT=1..=8 always proceeds (emitting [UNQUALIFIED_WORK] outside
+    // the auto table).
+    let fitq2_auto_worlds: Option<&'static [usize]> = if explicit.is_none() {
+        let native_fitq = input
+            .checkpoint()
+            .view
+            .as_ref()
+            .filter(|view| view.fitq2().is_some());
+        match (native_fitq, input.family()) {
+            (Some(view), Some(family)) => {
+                let intermediate = fitq2::routed_intermediate(view);
+                cuteafd_core::tp_units::fitq_auto_spark_worlds(family.id(), intermediate)
             }
-            // An inventory-only FITQ plan cannot become executable by retrying other Spark counts.
-            let inventory_only = requested.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_none())
-                && !input.family().is_some_and(|family| family.fitq2_family_layout());
-            if inventory_only || requested.wip_launchable() {
-                return Ok(requested);
-            }
-            Ok(requested)
+            _ => None,
         }
-        Err(error) if explicit.is_none() && is_infeasible_fitq2_spark_world(&error) => Err(error),
-        Err(error) => return Err(error),
+    } else {
+        None
     };
-    let reason = match &requested {
-        Ok(report) => {
-            let joined = report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; ");
-            if joined.is_empty() {
-                report.config_error.clone().unwrap_or_else(||
-                    "checkpoint tensors or required package artifacts unavailable".into())
-            } else {
-                joined
+    let auto_allowed = |ranks: usize| -> bool {
+        ranks == 0 || fitq2_auto_worlds.is_none_or(|allowed| allowed.contains(&ranks))
+    };
+    let mut skipped_auto_reason: Option<String> = None;
+    let requested = if explicit.is_none() && !auto_allowed(count) {
+        let allowed = fitq2_auto_worlds.unwrap_or(&[]);
+        skipped_auto_reason = Some(format!(
+            "{count} Sparks is outside the default auto-selected FITQ 2.0 Spark counts {allowed:?} (set SPARK_COUNT={count} explicitly to use it)"
+        ));
+        None
+    } else {
+        match candidate(count) {
+            Ok(mut requested) => {
+                if count > available {
+                    requested.placement_supported = false;
+                    requested.hints.push(Hint {
+                        what: format!("requested {count} Sparks but only {available} are available"),
+                        how: "Choose a count within the available inventory.".into(),
+                    });
+                }
+                // An inventory-only FITQ plan cannot become executable by retrying other Spark counts.
+                let inventory_only = requested.fitq2.as_ref().is_some_and(|f| f.resident_accounting.is_none())
+                    && !input.family().is_some_and(|family| family.fitq2_family_layout());
+                if inventory_only || requested.wip_launchable() {
+                    return Ok(requested);
+                }
+                Some(Ok(requested))
             }
+            Err(error) if explicit.is_none() && is_infeasible_fitq2_spark_world(&error) => Some(Err(error)),
+            Err(error) => return Err(error),
         }
-        Err(error) => error.to_string(),
+    };
+    let reason = if let Some(ref skipped) = skipped_auto_reason {
+        skipped.clone()
+    } else {
+        match requested.as_ref().unwrap() {
+            Ok(report) => {
+                let joined = report.hints.iter().map(|hint| hint.what.as_str()).collect::<Vec<_>>().join("; ");
+                if joined.is_empty() {
+                    report.config_error.clone().unwrap_or_else(||
+                        "checkpoint tensors or required package artifacts unavailable".into())
+                } else {
+                    joined
+                }
+            }
+            Err(error) => error.to_string(),
+        }
     };
     let mut working = Vec::new();
     let mut best = None;
     let mut first_valid = None;
-    for ranks in (0..=available).rev().filter(|&ranks| ranks != count) {
+    for ranks in (0..=available).rev().filter(|&ranks| ranks != count && auto_allowed(ranks)) {
         let report = match candidate(ranks) {
             Ok(report) => report,
             Err(error) if is_infeasible_fitq2_spark_world(&error) => continue,
@@ -2409,7 +2493,12 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
         }
         if report.wip_launchable() {
             working.push(ranks);
-            if best.is_none() { best = Some(report); }
+            if best.is_none() {
+                best = Some(report);
+                if explicit.is_none() {
+                    break;
+                }
+            }
         }
     }
     if explicit.is_none() {
@@ -2418,7 +2507,7 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
                 "requested all {available} available Sparks: {reason}; using {} Sparks", report.spark_ranks));
             return Ok(report);
         }
-        if requested.is_err() {
+        if skipped_auto_reason.is_some() || requested.as_ref().is_some_and(Result::is_err) {
             if let Some(mut report) = first_valid {
                 report.spark_count_warning = Some(format!(
                     "requested all {available} available Sparks: {reason}; no Spark count is launchable (reporting {} Sparks candidate for diagnostics)",
@@ -2428,7 +2517,19 @@ pub fn plan_spark_count_with(input: &PlanInput, options: &PlanOptions, available
             }
         }
     }
-    let mut requested = requested?;
+    let mut requested = match requested {
+        Some(result) => result?,
+        None => {
+            let mut report = candidate(count)?;
+            if let Some(ref skipped) = skipped_auto_reason {
+                report.refuse_placement(
+                    skipped.clone(),
+                    "Set SPARK_COUNT explicitly to run a FITQ 2.0 Spark count outside the default auto-selected set.",
+                );
+            }
+            report
+        }
+    };
     working.sort_unstable();
     requested.hints.push(Hint {
         what: format!("Spark count {count} refused: {reason}; counts that work: {working:?}"),

@@ -48,17 +48,6 @@ pub fn prefill_limits(local: bool) -> cuteafd_loader_placement::serving_capacity
 }
 
 impl Family for Qwen4Moe {
-    fn fitq2_routed_tp(&self, sparks: usize, rtx: usize) -> usize {
-        match sparks {
-            0 => rtx,
-            // 8 Sparks run EP2 x TP4 (width = 512 / 4 = 128, preserving rot_in = rot_out = 128).
-            8 => 4,
-            // 1/2/4 Sparks run pure intermediate TP (`sparks`); uneven Spark counts (3, 5, 6, 7)
-            // return `sparks` so `routed_slices` fails closed on uneven K splits.
-            n => n,
-        }
-    }
-
     fn fitq2_dense_slices(&self, view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
         ranks: usize, _attention: cuteafd_loader_placement::placement::AttentionPlacement)
         -> anyhow::Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {
@@ -341,6 +330,10 @@ impl FamilyModel for Model {
                     what: if error.to_string().contains("kv") { "unsupported Qwen4 MoE KV format" } else { "invalid Qwen4 MoE cache geometry" },
                 })
                 .map(Some)
+        } else if options.attention_placement == Some(cuteafd_loader_placement::placement::AttentionPlacement::Heads) {
+            crate::serving_capacity::qwen_cache_geometry_heads_rows(
+                &self.cfg, self.cfg.layers, mtp, options.qwen_kv, 64,
+            ).map(Some)
         } else {
             // Illustrative balanced midpoint split for budget-free shape reporting;
             // the placement solver searches all contiguous cuts `1..self.cfg.layers`.

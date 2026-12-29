@@ -6499,6 +6499,343 @@ fn prefix_family_page_mapper_rejects_interior_page_gpu_mismatch() -> anyhow::Res
     Ok(())
 }
 
+/// Review #5492 Findings 1 & 2: when a vaulted KV restore is in flight while `active`,
+/// `prefilling`, and `stalled` are all zero, `scheduler::schedule` MUST pass `idle == false`
+/// to `Backend::extend_stats` AND run `extend_stats` outside the `/v1/stats` mutex so readers
+/// never block on family memory-ledger/CUDA queries.
+#[test]
+fn extend_stats_receives_idle_false_and_nonblocking_stats_lock_while_restore_is_in_flight()
+-> anyhow::Result<()> {
+    struct ExtendStatsProbeBackend<'a> {
+        inner: KvTierServingBackend<'a>,
+        stats: Arc<Mutex<serde_json::Value>>,
+        restoring_calls: Arc<AtomicUsize>,
+        restoring_idle_true_calls: Arc<AtomicUsize>,
+        idle_true_after_restore: Arc<AtomicUsize>,
+        lock_blocked_calls: Arc<AtomicUsize>,
+    }
+
+    impl<'a> Backend<'a> for ExtendStatsProbeBackend<'a> {
+        type Placement = ServingPlacement;
+        type Draft = NoopDraft;
+        type History = ();
+        type Coordinates = ();
+        type Encoder = crate::shared::qwen::Encoder;
+        type Meta = ();
+        type Prefix = SimulatedKvFamily;
+
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+        fn extend_stats(&self, snapshot: &mut serde_json::Value, idle: bool) {
+            if self.stats.try_lock().is_err() {
+                self.lock_blocked_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            let restoring = snapshot["kv_tier"]["restoring_conversations"]
+                .as_u64()
+                .unwrap_or(0);
+            let active = snapshot["active"].as_u64().unwrap_or(0);
+            let prefilling = snapshot["prefilling"].as_u64().unwrap_or(0);
+            let stalled = snapshot["kv_reserve"]["stalled"].as_u64().unwrap_or(0);
+            if restoring > 0 && active == 0 && prefilling == 0 && stalled == 0 {
+                self.restoring_calls.fetch_add(1, Ordering::SeqCst);
+                if idle {
+                    self.restoring_idle_true_calls.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            if restoring == 0 && idle {
+                self.idle_true_after_restore.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        fn library(&self) -> &'a NativeLibrary {
+            self.inner.library()
+        }
+        fn profile(&self) -> &RefCell<[f64; 2]> {
+            self.inner.profile()
+        }
+        fn prefix_cache(
+            &self,
+            args: &PrefixArgs,
+            lanes: usize,
+        ) -> anyhow::Result<(SimulatedKvFamily, PrefixCache<HostCopyEngine<'a>, ()>)> {
+            self.inner.prefix_cache(args, lanes)
+        }
+        fn build_kv_tier_runtime(
+            &self,
+            args: &PrefixArgs,
+            family: &SimulatedKvFamily,
+            cache: &mut PrefixCache<HostCopyEngine<'a>, ()>,
+        ) -> anyhow::Result<Option<KvTierRuntime<'a, HostCopyEngine<'a>, ()>>> {
+            self.inner.build_kv_tier_runtime(args, family, cache)
+        }
+        fn prepare(
+            &self,
+            job: NativeRequest,
+            tokens: Vec<u32>,
+        ) -> anyhow::Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+            self.inner.prepare(job, tokens)
+        }
+        fn probe_features(
+            &self,
+            prompt: &Prompt,
+            media: &mut RequestMedia,
+            cache: &mut cuteafd_engine::media::EmbeddingCache,
+            snapshot: &Path,
+        ) -> anyhow::Result<()> {
+            self.inner.probe_features(prompt, media, cache, snapshot)
+        }
+        fn coordinates(
+            &self,
+            tokens: &[u32],
+            job: &NativeRequest,
+            media: &RequestMedia,
+        ) -> anyhow::Result<()> {
+            self.inner.coordinates(tokens, job, media)
+        }
+        fn placement(&self, pages: Vec<u32>, slot: i32) -> ServingPlacement {
+            self.inner.placement(pages, slot)
+        }
+        fn bind_request(
+            &self,
+            placement: &mut ServingPlacement,
+            coords: (),
+            media: RequestMedia,
+            tokens: &[u32],
+            resume: usize,
+        ) -> anyhow::Result<()> {
+            self.inner.bind_request(placement, coords, media, tokens, resume)
+        }
+        fn history(&self, placement: &ServingPlacement) {
+            self.inner.history(placement)
+        }
+        fn require_live(&self) -> anyhow::Result<()> {
+            self.inner.require_live()
+        }
+        fn prefill_device(
+            &self,
+            placement: &mut ServingPlacement,
+            tokens: &[u32],
+            logit_rows: usize,
+            pool: &RefPagePool,
+        ) -> anyhow::Result<Option<DeviceLogits>> {
+            self.inner.prefill_device(placement, tokens, logit_rows, pool)
+        }
+        fn verify_device(
+            &self,
+            sequences: &mut [(&mut ServingPlacement, &[u32])],
+            speculative: bool,
+            pool: &RefPagePool,
+        ) -> anyhow::Result<Option<DeviceLogits>> {
+            self.inner.verify_device(sequences, speculative, pool)
+        }
+        fn score_device(
+            &self,
+            sequences: &mut [(&mut ServingPlacement, &[u32])],
+            pool: &RefPagePool,
+        ) -> anyhow::Result<Option<DeviceLogits>> {
+            self.inner.score_device(sequences, pool)
+        }
+        fn verify_bucket_rows(&self, rows: usize, speculative: bool) -> usize {
+            self.inner.verify_bucket_rows(rows, speculative)
+        }
+        fn verify_attention_trace(
+            &self,
+            contexts: &[Vec<usize>],
+            rows: usize,
+        ) -> crate::shared::speculation_trace::Deferred {
+            self.inner.verify_attention_trace(contexts, rows)
+        }
+        fn prefill_draft(
+            &self,
+            placement: &ServingPlacement,
+            start: usize,
+            chunk: &[u32],
+            next: Option<u32>,
+            draft: &mut NoopDraft,
+        ) -> anyhow::Result<()> {
+            self.inner.prefill_draft(placement, start, chunk, next, draft)
+        }
+        fn draft(
+            &self,
+            sequences: &mut [DraftSeq<'_, ServingPlacement, NoopDraft>],
+            timing: &mut DraftTiming,
+            selector: &mut TokenSelector<'_>,
+        ) -> anyhow::Result<Vec<Vec<u32>>> {
+            self.inner.draft(sequences, timing, selector)
+        }
+        fn accept(
+            &self,
+            verified: &mut [Verified<'_, ServingPlacement, NoopDraft, ()>],
+            speculative: bool,
+        ) -> anyhow::Result<()> {
+            self.inner.accept(verified, speculative)
+        }
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.configure_memory(&library, 0, 1 << 30)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = DeviceStream::new(device)?;
+    let head = Allocation::new(device, 8 * TEST_VOCAB * 4, Tag::workspace("test/kv-idle-head"))?;
+    let dir = exact_byte_tokenizer();
+
+    let pool_pages = 5;
+    let dev_mem = Arc::new(Mutex::new(vec![0u8; pool_pages * PAGE_STRIDE]));
+    let layouts = [
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, LATENT_ROW_BYTES as u64), 1)?,
+        KvVaultLayout::new(8, 1, plain_page(PAGE_ROWS as u64, INDEX_ROW_BYTES as u64), 1)?,
+    ];
+    let ddr5 = SharedHostDdr5Vault::new(HostDdr5Vault::new(
+        &layouts,
+        true,
+        Some(Arc::clone(&dev_mem)),
+    )?);
+    let ddr5_ctrl = ddr5.shared();
+    let ddr5_cell = RefCell::new(Some(ddr5));
+    let stats = Arc::new(Mutex::new(serde_json::Value::Null));
+    let restoring_calls = Arc::new(AtomicUsize::new(0));
+    let restoring_idle_true_calls = Arc::new(AtomicUsize::new(0));
+    let idle_true_after_restore = Arc::new(AtomicUsize::new(0));
+    let lock_blocked_calls = Arc::new(AtomicUsize::new(0));
+
+    let backend = ExtendStatsProbeBackend {
+        inner: KvTierServingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            pool_pages,
+            max_context: 320,
+            slots: 2,
+            device_mem: TestDeviceMem::Vec(Arc::clone(&dev_mem)),
+            profile: RefCell::new([0.0; 2]),
+            runtime_builder: Box::new(move |_, _, _| {
+                let vault = ddr5_cell.borrow_mut().take().expect("single ddr5");
+                let wake = WakeSignal::new();
+                let sched_wake = Arc::new(tokio::sync::Notify::new());
+                let pending = Arc::new(AtomicBool::new(false));
+                let part = vault.progress_participant("ddr5-idle-probe", Arc::clone(&sched_wake));
+                let driver = ProgressDriverHandle::spawn_with_shutdown_timeout(
+                    wake.clone(),
+                    vec![Box::new(part)],
+                    HostWait::Block,
+                    Duration::from_millis(5),
+                    Duration::from_secs(2),
+                )?;
+                let runtime = KvTierRuntime::new(
+                    KvTierConfig {
+                        mode: KvTierMode::HostDdr5,
+                        native_unit_rows: PAGE_ROWS as u16,
+                        max_restore_units_per_step: 1,
+                        max_evict_units_per_step: 4,
+                    },
+                    Box::new(vault),
+                    None,
+                    Box::new(DualBankMapper::new(0, 0)),
+                    Some(driver),
+                    wake,
+                    sched_wake,
+                    pending,
+                )?;
+                Ok(Some(runtime))
+            }),
+            build_calls: Arc::new(AtomicUsize::new(0)),
+            verified_prefill_bytes: Arc::new(AtomicUsize::new(0)),
+            verified_decode_bytes: Arc::new(AtomicUsize::new(0)),
+            decode_steps: Arc::new(AtomicUsize::new(0)),
+            on_decode_step: None,
+        },
+        stats: Arc::clone(&stats),
+        restoring_calls: Arc::clone(&restoring_calls),
+        restoring_idle_true_calls: Arc::clone(&restoring_idle_true_calls),
+        idle_true_after_restore: Arc::clone(&idle_true_after_restore),
+        lock_blocked_calls: Arc::clone(&lock_blocked_calls),
+    };
+
+    let (tx, rx) = mpsc::channel(8);
+    let prefix = make_prefix_args(8, KvTierModeArg::HostDdr5);
+    let prompt_a = make_prompt(61, 128);
+    let prompt_b = make_prompt(62, 256);
+    let prompt_c = make_prompt(65, 64);
+    let prompt_a2 = format!("{prompt_a}{}", make_prompt(63, 8));
+
+    std::thread::scope(|scope| {
+        let mut rx = rx;
+        let client = scope.spawn(move || {
+            for p in [&prompt_a, &prompt_b, &prompt_c] {
+                let (req, ev) = native_request(p, 1);
+                tx.blocking_send(req).unwrap();
+                let o = collect_request(ev);
+                assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+            }
+            // Wait past `PUBLISH_INTERVAL` (200 ms) while the scheduler is parked idle, then
+            // delay the returning restore so the very next `while`-loop iteration publishes with
+            // `in_flight_restores.len() == 1` and `active == 0 && prefilling == 0 && stalled == 0`.
+            std::thread::sleep(Duration::from_millis(250));
+            {
+                let mut v = ddr5_ctrl.lock().unwrap();
+                v.push_fault(HostVaultFault::DelayNextTicket {
+                    vault_id: 0,
+                    drives: 40,
+                });
+            }
+            let (ra2, eva2) = native_request(&prompt_a2, 2);
+            tx.blocking_send(ra2).unwrap();
+            let o = collect_request(eva2);
+            assert!(o.finished && o.error.is_none(), "{:?}", o.error);
+            assert_eq!(o.prompt_cache_hit_tokens, 128);
+            drop(tx);
+        });
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+        let res = schedule(
+            &backend,
+            dir.path(),
+            &mut rx,
+            &stats,
+            2,
+            Drafts::None,
+            Default::default(),
+            Vec::new(),
+            DecodeShareArgs { decode_share: 0.2 },
+            &prefix,
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+            || Ok(()),
+        );
+        drop(rx);
+        client.join().unwrap();
+        res.unwrap();
+    });
+
+    assert!(
+        restoring_calls.load(Ordering::SeqCst) >= 1,
+        "expected at least one publish while KV restore was in flight with zero active/prefill/stalled"
+    );
+    assert_eq!(
+        restoring_idle_true_calls.load(Ordering::SeqCst),
+        0,
+        "extend_stats must NEVER receive idle=true while a KV restore is in flight"
+    );
+    assert_eq!(
+        lock_blocked_calls.load(Ordering::SeqCst),
+        0,
+        "stats mutex must NEVER be held while extend_stats runs"
+    );
+    assert!(
+        idle_true_after_restore.load(Ordering::SeqCst) >= 1,
+        "scheduler must still pass idle=true once restores and requests finish"
+    );
+    Ok(())
+}
+
 // =================================================================================================
 // `#1521` PR 7: Vaulted Positional-Mark Side-Payload Tests (byte-identical KV + marks + BMS
 // `OpenPageRows::CarriedByMark`, host budget cap + LRU drop + no-jam, fail-closed half-restore

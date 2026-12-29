@@ -1978,11 +1978,11 @@ namespace_mount_args=("${RELEASE_HUB_MOUNTS[@]}")
 # planner and the coordinator get the same path.
 v41_snapshot="$RELEASE_HUB_SNAPSHOT"
 nest_snapshots_available "$v41_snapshot"
-v41_exl3="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
-  jq -r '.quantization_config.quant_method == "exl3"' "$v41_snapshot/config.json")" ||
+v41_quant_method="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+  jq -r '.quantization_config.quant_method // empty' "$v41_snapshot/config.json")" ||
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
 # An EXL3 checkpoint has no Engram tables. Spark workers read no Engram tensor.
-if [[ "$v41_exl3" == true ]]; then
+if [[ "$v41_quant_method" == exl3 ]]; then
   # The planner's refusal (v41_catalog/exl3.rs), before --restart stops anything.
   [[ "$v41_engram_placement" != spark ]] ||
     release_die "ENGRAM_PLACEMENT=spark is unsupported for an EXL3 checkpoint: its Engram tables come from a companion checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
@@ -1998,7 +1998,7 @@ RELEASE_RECLAIM_ARGS=()
 ((restart == 0)) || release_coordinator_reclaim_args "$coordinator"
 minimum_expert_layers=1
 # The card check knows the sizes of native layers only; the plan admits a requested EXL3 count exactly.
-[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_exl3" == true ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
+[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_quant_method" == exl3 ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
 expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
@@ -2156,13 +2156,16 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
+# FITQ serving is gated even with default modes. Check it before stopping the old instance.
 # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
 # rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
 # workers gone, refuses a package without the programs.
-if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then
+if ((restart)) && [[ "$v41_quant_method" == fitq || "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then
+  v41_check_label="${exl3_request[*]}"
+  if [[ "$v41_quant_method" == fitq ]]; then v41_check_label="V4.1 FITQ checkpoint"; fi
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
     --resolve-settings-only --speculator off "${exl3_plan_args[@]}" >/dev/null ||
-    release_die "${exl3_request[*]}: refused by the plan above; nothing was stopped"
+    release_die "$v41_check_label: refused by the plan above; nothing was stopped"
 fi
 if ((restart && !dry_run)); then
   if ((restart_all && !RELEASE_MANAGED_LEASE)); then
@@ -3032,6 +3035,22 @@ case "$family" in
   glm5|glm5_flash|glm54|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash|ergo|qwen4_moe|nemochonk) serve_core_view_args=("${core_view_args[@]}") ;;
   *) [[ "$core_view" == original ]] || release_die "CORE_VIEW=$core_view is unsupported for $family" ;;
 esac
+# Opt-in #1405 native packed GPU execution for FITQ 2.0 kv_a (plain8 rot_out=64)
+# and fq6 vision GEMMs on Ling-3.3 and GLM-5.4 (off by default; forwarded to plan,
+# coordinator serve, and Spark expertd-native vision workers).
+fitq2_native_non128="$(get FITQ2_NATIVE_NON128 off)"
+case "$fitq2_native_non128" in
+  off|on) ;;
+  *) release_die "FITQ2_NATIVE_NON128 must be on or off" ;;
+esac
+fitq2_native_non128_args=()
+fitq2_native_non128_worker_args=""
+if [[ "$fitq2_native_non128" == on ]]; then
+  [[ "$family" == ling33 || "$family" == glm54 ]] ||
+    release_die "FITQ2_NATIVE_NON128=on is unsupported for $family (supported: ling33, glm54)"
+  fitq2_native_non128_args=(--fitq2-native-non128)
+  fitq2_native_non128_worker_args=" --fitq2-native-non128"
+fi
 
 # Only for explicit transport diagnostics. Keep the Docker plan, coordinator
 # and remote workers on the same geometry, including the dry deployment plan.
@@ -3227,7 +3246,6 @@ case "$family" in
   ernie55_flash) serve=serve-ernie55f ;;
   lfm3) serve=serve-lfm3 ;;
   ergo) serve=serve-ergo ;;
-  ling3) serve=serve-ling3 ;;
   ling33) serve=serve-ling33 ;;
   nemochonk) serve=serve-nemochonk ;;
   step5) serve=serve-step5 ;;
@@ -3237,7 +3255,7 @@ case "$family" in
 esac
 # These commands own automatic context, pool and Spark budgets independently of media.
 standalone_family=0
-[[ "$family" != minimax_m3 && "$family" != kimi_k3 && "$family" != inkling2 && "$family" != inkling2_mini && "$family" != hy4_flash && "$family" != hy4 && "$family" != step5 && "$family" != muse_spark && "$family" != ernie55_flash && "$family" != lfm3 && "$family" != muse_glimmer && "$family" != ergo && "$family" != ling3 && "$family" != ling33 && "$family" != nemochonk && "$family" != glm54 ]] || standalone_family=1
+[[ "$family" != minimax_m3 && "$family" != kimi_k3 && "$family" != inkling2 && "$family" != inkling2_mini && "$family" != hy4_flash && "$family" != hy4 && "$family" != step5 && "$family" != muse_spark && "$family" != ernie55_flash && "$family" != lfm3 && "$family" != muse_glimmer && "$family" != ergo && "$family" != ling33 && "$family" != nemochonk && "$family" != glm54 ]] || standalone_family=1
 if [[ "$family" == kimi_k3 || "$family" == muse_glimmer || "$family" == minimax_m3 || "$family" == inkling2 || "$family" == inkling2_mini || "$family" == step5 || "$family" == glm54 || "$family" == ling33 ]]; then
   case "$audio" in auto|off) audio=off ;; *) release_die "$family has no bundled audio execution owner" ;; esac
 fi
@@ -3298,16 +3316,6 @@ if [[ "$family" == lfm3 ]]; then
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
     release_die "LFM3 has no FP8 attention tier (ATTENTION_PRECISION=bf16)"
 fi
-if [[ "$family" == ling3 ]]; then
-  case "$vision:$audio" in
-    auto:auto|auto:off|off:auto|off:off) vision=off; audio=off ;;
-    *) release_die "Ling has no bundled media execution owner" ;;
-  esac
-  # The Ling attention programs have one BF16 tier; serve has no precision flag to forward.
-  [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
-    release_die "Ling has no FP8 attention tier (ATTENTION_PRECISION=bf16)"
-  attention_precision_args=()
-fi
 if [[ "$family" == ling33 ]]; then
   [[ -z "$attention_precision" || "$attention_precision" == bf16 ]] ||
     release_die "Ling-3.3 attention requires ATTENTION_PRECISION=bf16"
@@ -3326,7 +3334,6 @@ fi
 # 0–8 Spark ranks. Keep their KV and drafter choices independent.
 case "$family" in
   ergo) exact_routed_name=Ergo ;;
-  ling3) exact_routed_name=Ling ;;
   ling33) exact_routed_name=Ling-3.3 ;;
   nemochonk) exact_routed_name=NemoChonk ;;
   *) exact_routed_name="" ;;
@@ -3428,8 +3435,16 @@ if [[ "$family" == lfm3 ]]; then
 fi
 if [[ -n "$exact_routed_name" ]]; then
   [[ "$ranks" =~ ^[0-8]$ ]] || release_die "$exact_routed_name supports 0–8 Spark ranks"
-  # Ling-3.3 FITQ must let the planner try smaller worlds for an implicit inventory.
-  [[ "$family" == ling33 ]] || count_explicit=1
+  # Ling-3.3 FITQ and NemoChonk FITQ 2.0 must let the planner resolve automatic Spark
+  # counts for an implicit inventory (matching wip.sh's auto table and plan_spark_count).
+  if [[ "$family" == nemochonk ]]; then
+    nemochonk_fitq="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+      jq -r '.quantization_config.quant_method == "fitq"' "$snapshot/$selected_config")" ||
+      release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/$selected_config failed or did not answer in time"
+    [[ "$nemochonk_fitq" == true ]] || count_explicit=1
+  elif [[ "$family" != ling33 ]]; then
+    count_explicit=1
+  fi
 fi
 if [[ "$family" == qwen4_moe ]]; then
   [[ "$ranks" =~ ^[0-8]$ ]] || release_die "Qwen4 MoE supports 0–8 Spark ranks"
@@ -3659,10 +3674,6 @@ if [[ "$family" == glm54 && ( -z "$speculator" || "$speculator" == auto ) ]]; th
 fi
 # LFM3 resolves auto after the coordinator GPUs are known: its DFlash2 drafter needs one RTX (#1581).
 if [[ "$family" == lfm3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
-# Ling-3.2-flash resolves SPECULATOR=auto after coordinator GPUs are known:
-# 1 RTX defaults to native MTP when layer-N eh_proj weights exist (#516);
-# 2 RTX defaults to off (NextN MTP is single-GPU only; explicit SPECULATOR=mtp refuses).
-if [[ "$family" == ling3 && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
 if [[ "$family" == nemochonk && ( -z "$speculator" || "$speculator" == auto ) ]]; then speculator=auto; fi
 # Qwen resolves auto in the planner: dense Qwen4 after expert admission, Qwen4 MoE to
 # native MTP on qualified non-BMS FP8 layouts unless the launcher selects DFlash2 below.
@@ -3734,7 +3745,7 @@ case "$family:$speculator" in
   qwen4:mtp|qwen4:auto|qwen4_moe:mtp|qwen4_moe:auto|qwen4_moe:dflash2) ;;
   glm5:dspark) [[ "$checkpoint_family" == mistral_large4 ]] ||
     { echo "SPECULATOR=dspark does not apply to $family" >&2; exit 2; } ;; # The MTP layer's experts stay local even with Spark backbone experts.
-  *:off|ling33:dspark|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|ling3:auto|ling3:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm54:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|muse_glimmer:dflash2|deepseek_v4:dspark|lfm3:auto|lfm3:dflash2) ;;
+  *:off|ling33:dspark|ergo:dspark|qwen3_5:dspark|qwen3_5:mtp|nemochonk:auto|nemochonk:mtp|glm5:dflash2|glm54:dflash2|glm5_flash:dflash2|glm5_flash:dspark|mimo_v2:dflash2|mimo_v2:mtp|kimi_k3:dflash2|kimi_k3:dspark|step5:mtp|muse_spark:dflash2|muse_glimmer:dflash2|deepseek_v4:dspark|lfm3:auto|lfm3:dflash2) ;;
   *) echo "SPECULATOR=$speculator does not apply to $family" >&2; exit 2 ;;
 esac
 draft_args=()
@@ -3790,18 +3801,12 @@ if [[ "$rtx_gpus" == 2 || "$operator_coordinator_gpus" == *,* || "$split" == hea
   explicit_split=1
 fi
 split_hint=""
-split_opt_in=""
 case "$family:$model_type" in
   deepseek_v4:*|glm5:*|glm5_flash:*|glm54:*|mimo_v2:mimo_v2|mimo_v2:mimo_v2_flash|kimi_k3:*|step5:*|muse_spark:*|minimax_m3:*|inkling2:*|hy4_flash:*|hy4:*|ernie55_flash:*|lfm3:*|muse_glimmer:*|ergo:*|ling33:*|nemochonk:*) ;;
-  ling3:*) split_opt_in="TP2 is not yet hardware-qualified (#768); pass RTX_GPUS=2 to opt in" ;;
   qwen4:*|qwen4_moe:*|qwen3_5:*) ;; # Shared admission selects contiguous whole-layer owners, or Flash Next's halves.
   mimo_v2:*) split_hint="add MiMo head-split attention/projection kernels for $model_type" ;;
   *) split_hint="add coordinator head-split kernels for $model_type" ;;
 esac
-if [[ -n "$second" && -n "$split_opt_in" && "$split" == auto && "$explicit_split" == 0 && -z "$split_hint" ]]; then
-  echo "note: $family head split is opt-in ($split_opt_in); auto selected GPU $gpu alone" >&2
-  second=""
-fi
 if [[ "$split" != off && "$explicit_split" == 1 ]]; then
   [[ -z "$split_hint" ]] ||
     echo "note: $family ($model_type) has no head split yet ($split_hint); serving from GPU $gpu alone" >&2
@@ -3851,20 +3856,6 @@ if [[ "$family" == qwen4_moe && "$speculator" == auto && "$ranks" == 0 ]]; then
     echo "note: Qwen4 MoE on $plan_rtx RTX with no Spark experts and BMS $kv_cache drafts with DFlash2 ($qwen4_bms_drafter); SPECULATOR=off overrides it" >&2
   else
     echo "note: Qwen4 MoE on $plan_rtx RTX with no Spark experts drafts with DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2); SPECULATOR=mtp or off overrides it" >&2
-  fi
-fi
-if [[ "$family" == ling3 && "$speculator" == auto ]]; then
-  speculator=off
-  if ((plan_rtx == 1)); then
-    # The planner owns NextN discovery. Resolve before --restart so depth
-    # validation can reject a bad override without stopping the service.
-    ling_defaults="$(release_plan_settings_only --rtx "$plan_rtx" --speculator auto)" ||
-      release_die "Ling could not resolve the checkpoint speculator"
-    speculator="$(jq -er '.speculator | select(. == "mtp" or . == "off")' <<<"$ling_defaults")" ||
-      release_die "Ling planner did not resolve SPECULATOR=auto"
-  fi
-  if [[ "$speculator" == mtp ]]; then
-    echo "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" >&2
   fi
 fi
 # Check KEY=VALUE settings this build may not serve with the launch plan's own Rust resolver
@@ -3923,11 +3914,11 @@ if [[ -n "$decode_rows" ]]; then
 fi
 embedding_args=()
 case "$family" in
-  ling3|ling33|nemochonk) ;;
+  ling33|nemochonk) ;;
   ergo) [[ -z "${cfg_file[EMBEDDING]:-}" ]] || embedding_args=(--embedding-placement "$embedding") ;;
   *) embedding_args=(--embedding-placement "$embedding") ;;
 esac
-family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${serve_core_view_args[@]}")
+family_args=("${attention_precision_args[@]}" "${embedding_args[@]}" "${serve_core_view_args[@]}" "${fitq2_native_non128_args[@]}")
 case "$(get EXPERT_USAGE on)" in
   on|off) ;;
   *) release_die "EXPERT_USAGE must be on or off" ;;
@@ -4036,7 +4027,7 @@ qwen4_moe_dflash2_args() {
   draft_args+=(--draft "$draft_snapshot" --draft-kv-cache "$qwen4_draft_kv")
 }
 mtp_depth=1
-[[ "$family" != step5 && "$family" != ling3 && "$family" != nemochonk ]] || mtp_depth=3
+[[ "$family" != step5 && "$family" != nemochonk ]] || mtp_depth=3
 case "$speculator" in
   off)
     [[ "$family" != step5 ]] || family_args+=(--mtp 0) ;;
@@ -4144,7 +4135,7 @@ kv_reserve_args=()
 [[ -z "$(get KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS)" ]] ||
   kv_reserve_args+=(--kv-early-termination-min-output-tokens "$(get KV_EARLY_TERMINATION_MIN_OUTPUT_TOKENS)")
 case $family in
-  mimo_v2|glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|deepseek_v4|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|lfm3|muse_glimmer|ernie55_flash|ergo|ling3|ling33|nemochonk)
+  mimo_v2|glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|deepseek_v4|kimi_k3|step5|muse_spark|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|lfm3|muse_glimmer|ernie55_flash|ergo|ling33|nemochonk)
     # DeepSeek V4.1 validates and forwards HOST_CACHE_PLACEMENT (including `spark`) in
     # `launch_deepseek_v41` above; every other family is local-only and fails closed on `spark`.
     family_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
@@ -4173,7 +4164,7 @@ esac
 family_args+=("${prefix_draft_args[@]}")
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
-  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk|qwen4_moe|glm54)
+  minimax_m3|inkling2|inkling2_mini|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling33|nemochonk|qwen4_moe|glm54)
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || family_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)") ;;
 esac
 if [[ $family == mimo_v2 || $family == glm5 ]]; then
@@ -4208,7 +4199,7 @@ case $family in
   ling33)
     if [[ -n "$decode_graphs_flag" ]]; then family_args+=(--decode-graphs "$decode_graphs_flag")
     elif [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
-  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|nemochonk)
+  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|mimo_v2|step5|muse_spark|inkling2|inkling2_mini|deepseek_v4|kimi_k3|minimax_m3|hy4|hy4_flash|ernie55_flash|lfm3|muse_glimmer|ergo|nemochonk)
     if [[ $decode_graphs == on ]]; then family_args+=(--decode-graphs true); else family_args+=(--decode-graphs false); fi ;;
 esac
 decode_graph_buckets="$(get DECODE_GRAPH_BUCKETS)"
@@ -4227,8 +4218,6 @@ if [[ ( $family == mimo_v2 || $family == qwen4 || $family == qwen4_moe || $famil
   [[ -z "$(get MEDIA_CACHE_BYTES)" ]] || family_args+=(--media-cache-bytes "$(get MEDIA_CACHE_BYTES)")
 fi
 if [[ $family == mimo_v2 ]]; then
-  [[ "$(get MIMO_SNAPSHOT_WAIT off)" != on ]] || family_args+=(--mimo-snapshot-wait)
-  [[ -z "$(get MIMO_PREFILL_CHUNK_S)" ]] || family_args+=(--prefill-chunk-s "$(get MIMO_PREFILL_CHUNK_S)")
   # POOL_TOKENS=auto: the largest pool every GPU admits after all fixed costs (up to 2M tokens).
   # Default auto (measured 2026-10-03, MiMo V2.6 Pro 2 RTX + 6: 131072 -> 2,097,152 tokens, C1/C4/8K
   # prefill unchanged); a number pins the pool.
@@ -4446,10 +4435,10 @@ if [[ $family == ergo ]]; then
     echo "note: DRAFT_KV_CACHE=$ergo_draft_kv is ignored with SPECULATOR=off" >&2
   fi
 fi
-if [[ $family == ling3 || $family == ling33 ]]; then
+if [[ $family == ling33 ]]; then
   release_kv_cache ling_kv MLA_KV_CACHE
   family_args+=(--mla-kv-cache "$ling_kv")
-  if [[ "$family" == ling33 && "$speculator" != dspark && -n "$(get DRAFT_KV_CACHE)" ]]; then
+  if [[ "$speculator" != dspark && -n "$(get DRAFT_KV_CACHE)" ]]; then
     echo "note: DRAFT_KV_CACHE=$ling_draft_kv is ignored with SPECULATOR=off" >&2
   fi
 fi
@@ -4613,7 +4602,7 @@ if ((head_split)); then
   elif [[ "$family" == qwen4 || "$family" == qwen4_moe ]]; then
     attention_placement=layers
   fi
-  if [[ "$family" == ling3 || "$family" == ling33 ]]; then
+  if [[ "$family" == ling33 ]]; then
     [[ "$attention_placement" != heads ]] || release_die "Ling on two RTX places MLA in alternating whole layers; ATTENTION_PLACEMENT=heads is unsupported (leave auto or use layers)"
     attention_placement=layers
   fi
@@ -4639,12 +4628,9 @@ if [[ "$family" == lfm3 ]]; then
     echo "note: DRAFT_KV_CACHE=$lfm3_draft_kv is ignored with SPECULATOR=off" >&2
   fi
 fi
-if [[ "$family" == ling3 || "$family" == ling33 ]]; then
+if [[ "$family" == ling33 ]]; then
   [[ "$attention_placement" != layers || "$head_split" == 1 ]] ||
     release_die "Ling ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs (use auto or heads on one RTX)"
-  [[ "$speculator" != mtp || "$head_split" == 0 ]] ||
-    release_die "Ling native MTP requires one coordinator GPU (set SPECULATOR=off on two RTX)"
-  [[ "$speculator" != mtp || "$(get SPECULATOR_DEPTH "$mtp_depth")" =~ ^[1-3]$ ]] || release_die "Ling SPECULATOR_DEPTH must be 1 to 3"
   [[ -z "$decode_lanes" || "$decode_lanes" == 1 ]] || release_die "Ling supports one decode lane"
 fi
 if [[ "$family" == nemochonk ]]; then
@@ -4906,7 +4892,7 @@ case "$family" in
   deepseek_v4)
     [[ -z "$(get PREFILL_SPAN_ROWS)" ]] || lane_env_args+=(-e "CUTEAFD_PREFILL_SPAN_ROWS=$(get PREFILL_SPAN_ROWS)")
     ;;
-  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|kimi_k3|step5|muse_spark|mimo_v2|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk) ;;
+  glm5|glm5_flash|glm54|qwen4|qwen4_moe|qwen3_5|kimi_k3|step5|muse_spark|mimo_v2|minimax_m3|inkling2|inkling2_mini|hy4_flash|hy4|ernie55_flash|lfm3|muse_glimmer|ergo|ling33|nemochonk) ;;
   *) echo "missing worker endpoint geometry for $family" >&2; exit 2 ;;
 esac
 if [[ -n "$expert_input" && "$expert_input" != fp8 && "$ranks" == 0 ]]; then
@@ -5063,15 +5049,6 @@ audio_encoder_hash=""
     plan_draft_args+=(--gqa-kv-cache "$dense_gqa_kv" --swa-kv-cache "$dense_swa_kv"
       --prefix-cache-entries "$effective_prefix_entries")
     [[ "$family:$speculator" != muse_glimmer:dflash2 ]] || plan_draft_args+=(--draft-kv-cache "$muse_draft_kv")
-    [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
-    [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
-    [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
-  fi
-  if [[ "$family" == ling3 ]]; then
-    plan_mtp_depth=0
-    [[ "$speculator" != mtp ]] || plan_mtp_depth="$(get SPECULATOR_DEPTH "$mtp_depth")"
-    plan_draft_args+=(--native-mtp-layers "$plan_mtp_depth")
-    plan_draft_args+=(--mla-kv-cache "$ling_kv" --prefix-cache-entries "$effective_prefix_entries")
     [[ -z "$(get PREFIX_CACHE_MARK_MIB)" ]] || plan_draft_args+=(--prefix-cache-mark-mib "$(get PREFIX_CACHE_MARK_MIB)")
     [[ -z "$(get PREFILL_ROWS)" ]] || plan_draft_args+=(--prefill-rows "$(get PREFILL_ROWS)")
     [[ -z "$(get PREFILL_WAVES)" ]] || plan_draft_args+=(--prefill-waves "$(get PREFILL_WAVES)")
@@ -5262,11 +5239,10 @@ audio_encoder_hash=""
       family_args+=(--spark-memory-samples "$spark_memory_samples")
     fi
   }
-  # Only the layout knows whether Sparks will actually host experts. Check routed
-  # INT8 programs with cold budgets before stopping a working deployment (#912).
+  # Only the deployment plan sees the selected MC view, dense programs and
+  # actual expert layout. Check those before stopping a working deployment (#912).
   check_restart_layout=0
-  if ((restart && !dry_run)) && [[ "$family" == glm5_flash || "$family" == qwen4_moe ]] &&
-      [[ "$fitq_prefill" == int8 || "$fitq_prefill" == *rtx:int8* || "$fitq_prefill" == *sparks:int8* ]]; then
+  if ((restart && !dry_run)) && [[ "$family" == glm5_flash || "$family" == qwen4_moe ]] && [[ "$fitq_prefill" == *int8* ]]; then
     check_restart_layout=1
   else
     if ((restart && !dry_run)); then restart_generic_services; fi
@@ -5343,7 +5319,7 @@ audio_encoder_hash=""
   deployment_plan() {
     docker run --rm --network none ${plan_profile_env[@]+"${plan_profile_env[@]}"} "${lane_env_args[@]}" -e "HF_HOME=$container_hf_home" "${generic_worker_mounts[@]}" "${chat_template_mounts[@]}" "${wip_mount_args[@]}" "${plan_config_mounts[@]}" \
       "$coordinator_image" cuteafd plan "$snapshot" --fp8-prefill "$(get FP8_PREFILL auto)" --attention-placement "$attention_placement" --vision "$vision" --audio "$audio" --deployment "${readiness_args[@]}" \
-      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${plan_memory_args[@]}" \
+      "${deployment_args[@]}" "${count_args[@]}" "${exl3_plan_args[@]}" "${core_view_args[@]}" "${fitq2_native_non128_args[@]}" "${plan_memory_args[@]}" \
       --checkpoint-model-id "$model" --rtx "$plan_rtx" ${generic_cap_args[@]+"${generic_cap_args[@]}"} --pool-tokens "$plan_pool" --vision-replicas "$vision_replicas" "${plan_draft_args[@]}"
   }
   if ((check_restart_layout)); then
@@ -5358,6 +5334,8 @@ audio_encoder_hash=""
     rm -f "$preflight_err"
     [[ -z "$preflight_stderr" ]] || printf '%s\n' "$preflight_stderr" >&2
     if refusal="$(grep -F -e 'EXL3_PREFILL=int8 needs int8 prefill programs' \
+        -e 'needs an int8 dense core' \
+        -e 'MUL1 dense INT8 prefill requires CORE_VIEW=' -e 'the dense trellis package has no MUL1 A8 prefill programs' \
         -e 'int8 prefill needs this export' -e 'only some of the INT8 prefill programs' \
         -e 'MUL1 int8 prefill runs programs of the form' -e 'export activations differ from routed prefill int8' \
         <<<"$preflight_hints"$'\n'"$preflight_stderr")"; then
@@ -5525,7 +5503,7 @@ audio_encoder_hash=""
     release_die "deployment does not name a supported verify-row budget"
   if [[ ( -n "$decode_rows" && "$decode_rows" != auto ) || "$resolved_decode_rows" != 64 ]]; then
     case "$family" in
-      glm5_flash|glm5|glm54|mistral_large4|deepseek_v4|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|qwen4_moe|muse_spark|mimo_v2|ernie55_flash|lfm3|muse_glimmer|ergo|ling3|ling33|nemochonk|step5|qwen3_5) family_args+=(--decode-rows "$resolved_decode_rows") ;;
+      glm5_flash|glm5|glm54|mistral_large4|deepseek_v4|hy4_flash|hy4|minimax_m3|inkling2|inkling2_mini|kimi_k3|qwen4|qwen4_moe|muse_spark|mimo_v2|ernie55_flash|lfm3|muse_glimmer|ergo|ling33|nemochonk|step5|qwen3_5) family_args+=(--decode-rows "$resolved_decode_rows") ;;
     esac
   fi
   case "$(family_prefill_mode "$family")" in
@@ -5596,7 +5574,7 @@ else: raise ValueError("idle-host launch needs an explicit inventory")
       vision_peers+=("$(get "SPARK_${encoder_rank}_LANE_A"):$encoder_port")
     done
     family_args+=(--vision-peers "$(IFS=,; printf '%s' "${vision_peers[*]}")" --encoder-plan-hash "$encoder_hash" --encoder-revision "$revision")
-    if [[ "$family" == glm5_flash || "$family" == qwen4_moe || "$family" == qwen4 || "$family" == nemochonk ]]; then
+    if [[ "$family" == glm5_flash || "$family" == glm54 || "$family" == qwen4_moe || "$family" == qwen4 || "$family" == nemochonk ]]; then
       # Internal plan-derived physical identities, never a user configuration key.
       family_args+=(--vision-peer-ranks "$(IFS=,; printf '%s' "${encoder_ranks[*]}")")
     fi
@@ -6090,7 +6068,7 @@ for rank in "${spark_worker_ranks[@]}"; do
   ssh "$host" "$(declare -f release_die release_hub_mounts release_serving_docker_args release_require_writable_state cuteafd_cdi_require cuteafd_cdi_gpu_args); set -euo pipefail; export HF_HOME=$(printf %q "$hf_home"); release_hub_mounts $(printf '%q ' "$namespace_root" "$site_hub" "$hf_home" "$snapshot_rel"); PRIMARY_SNAP=\"\$RELEASE_HUB_SNAPSHOT\"; WORKER_MOUNTS=(\"\${RELEASE_HUB_MOUNTS[@]}\"); _append_unique_mount() { local _s=\"\$1\" _d _e _ed; _d=\"\${_s#*:}\"; _d=\"\${_d%%:*}\"; for _e in \"\${WORKER_MOUNTS[@]}\"; do [[ \"\$_e\" != -v ]] || continue; _ed=\"\${_e#*:}\"; _ed=\"\${_ed%%:*}\"; [[ \"\$_ed\" != \"\$_d\" ]] || return 0; done; WORKER_MOUNTS+=(-v \"\$_s\"); }; ${sidecar_worker_prep}release_serving_docker_args; cuteafd_cdi_gpu_args all || exit 2; _cid_dir=\$(mktemp -d \"\${TMPDIR:-/tmp}/cuteafd-worker-cid-XXXXXX\"); _cid_file=\"\$_cid_dir/cid\"; _rm_cid() { if [[ -s \"\$_cid_file\" ]]; then local _c; _c=\$(tr -d \"[:space:]\" <\"\$_cid_file\" 2>/dev/null || true); [[ -z \"\$_c\" ]] || docker rm -f \"\$_c\" >/dev/null 2>&1 || true; fi; rm -rf \"\$_cid_dir\"; }; trap 'rm -rf \"\$_cid_dir\"' EXIT; trap '_rm_cid; exit 143' HUP INT TERM; trap '_rm_cid; exit 141' PIPE; _run_rc=0; ${worker_prep}docker run -d --cidfile \"\$_cid_file\" --name cuteafd-spark-expert-$host-$port --restart no${worker_managed_labels_str} \"\${CUTEAFD_CDI_ARGS[@]}\" --network host \
     --ipc host --ulimit memlock=-1:-1 --device=/dev/infiniband \"\${RELEASE_SERVING_ARGS[@]}\" -e $(printf '%q' "RUST_LOG=${RUST_LOG:-info}") $(printf '%q ' "${shared_worker_env_args[@]}")$spark_worker_env $rank_wip_worker_args $device_map_env$worker_profile \
     \"\${WORKER_MOUNTS[@]}\" '$spark_image' \
-    ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$PRIMARY_SNAP\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so \
+    ${worker_wrapper}cuteafd ${worker_memory_args}expertd-native --snapshot \"\$PRIMARY_SNAP\" --native-lib /opt/cuteafd/lib/libcuteafd_native.so${fitq2_native_non128_worker_args} \
     $expert_args $encoder_args $sidecar_worker_args >/dev/null || _run_rc=\$?; if [[ -s \"\$_cid_file\" ]]; then if ! printf 'CUTEAFD_CID=%s\\n' \"\$(tr -d '[:space:]' <\"\$_cid_file\")\"; then _rm_cid; exit 141; fi; fi; exit \"\$_run_rc\"" >"$generic_started_dir/rank-${rank}-${host}.cid" &
   generic_worker_start_pids+=("$!")
 done

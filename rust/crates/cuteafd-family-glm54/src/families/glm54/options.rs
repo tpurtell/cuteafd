@@ -44,7 +44,7 @@ pub struct EngineArgs {
     /// `auto` is `context` on two cards, the only placement there.
     #[arg(long, env = "CUTEAFD_ATTENTION_PLACEMENT", default_value = "auto")]
     pub attention_placement: String,
-    /// The 2 or 4 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
+    /// The 1 to 8 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
     #[arg(long, value_delimiter = ',')]
     pub peers: Vec<SocketAddr>,
     /// Served context: `auto` fits the pool, a number pins it.
@@ -68,9 +68,8 @@ pub struct EngineArgs {
     /// Partial-layer expert cache swap boundary (`#1520` / `#1567`): `off` (default, v10 whole-layer
     /// placement), `static` (balanced static partial startup fill prioritizing looped layers,
     /// overlapped with masked Spark decode waves; prefill stays unmasked on Sparks), or `on`
-    /// (step-boundary lossless online expert swapping over `#1518` pull; non-speculative only until
-    /// Step 4 residency-independent combine preserves strict bitwise `spec == decode` invariance).
-    /// Unknown values fail closed.
+    /// (step-boundary lossless online expert swapping over `#1518` pull with Option C3 pinned-map
+    /// speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
@@ -106,7 +105,8 @@ pub struct EngineArgs {
     #[arg(long)]
     pub draft: Option<PathBuf>,
     /// Requests that draft in one batch.
-    #[arg(long, default_value_t = draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    #[arg(long, default_value_t = draft_representation::DEFAULT_DRAFT_SEQUENCES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub draft_sequences: usize,
     #[arg(long)]
     pub draft_context_slots: Option<usize>,
@@ -117,6 +117,9 @@ pub struct EngineArgs {
     pub draft_kv_cache: WindowedPlaneKvLayout,
     #[command(flatten)]
     pub media: still::Options,
+    /// Physical Spark ranks in the deployment's vision peer order.
+    #[arg(long, value_delimiter = ',', hide = true)]
+    pub vision_peer_ranks: Vec<usize>,
     #[command(flatten)]
     pub prefix: PrefixArgs,
     #[command(flatten)]
@@ -147,19 +150,16 @@ impl EngineArgs {
             );
             ensure!(
                 !self.peers.is_empty(),
-                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers (2 or 4 Sparks)"
+                "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers ({} to {} Sparks)",
+                routed::SPARK_WORLDS[0],
+                routed::SPARK_WORLDS[routed::SPARK_WORLDS.len() - 1]
             );
             ensure!(
                 !matches!(self.rtx_expert_layers, OnboardSetting::All),
                 "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
             );
             if mode.is_online() {
-                ensure!(
-                    self.draft.is_none(),
-                    "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft) until \
-                     Step 4 residency-independent combine preserves strict bitwise spec == decode \
-                     invariance; drop --draft or use EXPERT_SWAP_BOUNDARY=static"
-                );
+                routed::check_online_swap_sparks(self.peers.len())?;
             }
         } else {
             ensure!(

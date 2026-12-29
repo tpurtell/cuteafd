@@ -298,20 +298,17 @@ pub fn admit_with_boundary(
     );
     ensure!(
         inputs.sparks > 0,
-        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (2 or 4 Sparks)"
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks ({} to {} Sparks)",
+        super::routed::SPARK_WORLDS[0],
+        super::routed::SPARK_WORLDS[super::routed::SPARK_WORLDS.len() - 1]
     );
     // GLM-5.4 `bank.routed` is unconditionally `SlotPrograms` (slot-ABI).
     if online_mode {
+        super::routed::check_online_swap_sparks(inputs.sparks)?;
         ensure!(
             launch.bank.tile_order == ExpertTileOrder::InputMajor,
             "GLM-5.4 EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {:?}",
             launch.bank.tile_order
-        );
-        ensure!(
-            inputs.draft.is_none(),
-            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
         );
     }
     if let Onboard::Layers(p) = onboard {
@@ -556,30 +553,7 @@ pub fn admit_with_boundary(
     };
 
     let target_pool_tokens = dry_admitted.placement.pool_tokens;
-    let mut slack = dry_admitted
-        .solved
-        .phases
-        .iter()
-        .filter(|pb| pb.budget == "rtx0")
-        .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
-        .min()
-        .unwrap_or(0);
-    if let Some(limit) = inputs.resident_weight_limit {
-        let current_rw: u64 = dry_admitted
-            .solved
-            .facts
-            .resident_weights
-            .iter()
-            .filter(|rw| rw.location == Location::coordinator(0))
-            .map(|rw| rw.weights.0)
-            .sum();
-        slack = slack.min(limit.0.saturating_sub(current_rw));
-    }
-    // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
-    let mut cache_budget = slack.saturating_mul(995) / 1000;
-    if let Some(cap_bytes) = swap.budget_bytes {
-        cache_budget = cache_budget.min(cap_bytes);
-    }
+    let mut cache_budget = swap.partial_cache_budget(&dry_admitted.solved, inputs.resident_weight_limit);
 
     let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
 

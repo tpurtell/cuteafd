@@ -9,7 +9,24 @@ impl TowerSpec {
         Self::qwen_from_config(snapshot, &cfg, max_tokens)
     }
 
+    pub fn qwen_view(
+        view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+        max_tokens: usize,
+    ) -> Result<Self> {
+        let cfg = view.config().map_err(|error| VisionError::Unsupported(error.to_string()))?;
+        Self::qwen_from_config_with_manifest(view.snapshot(), &cfg, view.fitq2(), max_tokens)
+    }
+
     pub fn qwen_from_config(snapshot: &Path, cfg: &serde_json::Value, max_tokens: usize) -> Result<Self> {
+        Self::qwen_from_config_with_manifest(snapshot, cfg, None, max_tokens)
+    }
+
+    fn qwen_from_config_with_manifest(
+        snapshot: &Path,
+        cfg: &serde_json::Value,
+        manifest: Option<&cuteafd_loader_io::formats::fitq2::Manifest>,
+        max_tokens: usize,
+    ) -> Result<Self> {
         let v = &cfg["vision_config"];
         let output_width = match cfg["model_type"].as_str() {
             Some("qwen4_exp") => encoder::QWEN4_FLASH_NEXT_VISION_OUTPUT_WIDTH,
@@ -45,7 +62,10 @@ impl TowerSpec {
         }
         let depth = v["depth"].as_u64().unwrap() as usize;
         let tensors = if cuteafd_loader_io::formats::fitq2::detected(cfg) {
-            fitq_tower_catalog(snapshot, "model.visual.")?
+            match manifest {
+                Some(m) => fitq_tower_catalog_from_manifest(snapshot, m, "model.visual.")?,
+                None => fitq_tower_catalog(snapshot, "model.visual.")?,
+            }
         } else {
             tower_catalog(snapshot, "model.visual.")?
         };
@@ -272,6 +292,29 @@ mod tests {
             let error = TowerSpec::from_snapshot(package(tensors).path(), 1024).unwrap_err().to_string();
             assert!(error.contains(&format!("missing {missing}")), "{error}");
         }
+    }
+
+    #[test]
+    fn qwen_from_view_reuses_opened_fitq_manifest_and_release_upload_sources_drops_metadata() {
+        use cuteafd_loader_placement::plan::checkpoint::{CheckpointView, CoreView};
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{QWEN4_FITQ2_3BPW_PAIR,
+            test_fixture::{write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec}};
+        let dir = tempfile::tempdir().unwrap();
+        write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec {
+            vision_tensors: 333, ..Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR) }).unwrap();
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let expected = TowerSpec::from_snapshot(dir.path(), 1024).unwrap();
+        // Removing fitq_manifest.json after selecting `view` proves `TowerSpec::from_view`
+        // uses `view.fitq2()` directly and never re-opens or re-parses the manifest from disk.
+        std::fs::remove_file(dir.path().join("fitq_manifest.json")).unwrap();
+        let mut from_view = TowerSpec::from_view(&view, 1024).unwrap();
+        assert_eq!(from_view.native.weight_bytes, expected.native.weight_bytes);
+        assert_eq!(from_view.reads.len(), expected.reads.len());
+        let expected_weight_bytes = from_view.native.weight_bytes;
+        from_view.release_upload_sources();
+        assert!(from_view.reads.is_empty());
+        assert!(from_view.constant_regions().is_empty());
+        assert_eq!(from_view.native.weight_bytes, expected_weight_bytes);
     }
 
     #[test]

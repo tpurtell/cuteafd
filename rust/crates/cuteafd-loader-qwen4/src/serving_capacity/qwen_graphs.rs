@@ -362,6 +362,52 @@ pub fn qwen4_moe_b15_resolve_reserve(key: QwenGraphShapeKey, rank: usize, live: 
         .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
 }
 
+/// The head split's working set for Qwen4 MoE, calculated until its own live 2x RTX census:
+/// 82 per-rank graphs (40 layers x 2 halves + PLE + exit on rank 0; 80 on rank 1) against
+/// the measured 40-layer single-rank `MOE_SINGLE_WORKING_SET` (exact) or
+/// `MOE_LIVE_SINGLE_WORKING_SET` (live, 41 segments), scaled 2x with 4 MiB capture headroom.
+pub fn qwen4_moe_heads_working_set(
+    rank: usize,
+    live: bool,
+) -> Option<cuteafd_loader_placement::placement::graph_reserve::WorkingSet> {
+    if rank >= crate::families::qwen4::head_split::RANKS {
+        return None;
+    }
+    let measured = if live { MOE_LIVE_SINGLE_WORKING_SET } else { MOE_SINGLE_WORKING_SET };
+    let scale = |bytes: u64| (bytes * 82).div_ceil(41);
+    Some(cuteafd_loader_placement::placement::graph_reserve::WorkingSet {
+        w1: scale(measured.w1),
+        step_growth: scale(measured.step_growth),
+        capture_growth: 4 << 20,
+    })
+}
+
+fn qwen4_moe_heads_resolve_reserve_with(
+    key: QwenGraphShapeKey,
+    rank: usize,
+    live: bool,
+    resolve: impl FnOnce(cuteafd_loader_placement::placement::graph_reserve::WorkingSet)
+        -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, cuteafd_loader_placement::placement::graph_reserve::Error>,
+) -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, GraphCensusError> {
+    if !key.is_dual() {
+        return Err(GraphCensusError::Uncalibrated { key, rank });
+    }
+    let calculated = qwen4_moe_heads_working_set(rank, live)
+        .ok_or(GraphCensusError::Uncalibrated { key, rank })?;
+    resolve(calculated)
+        .map_err(|error| GraphCensusError::Reserve { key, rank, detail: error.to_string() })
+}
+
+pub fn qwen4_moe_heads_resolve_reserve(
+    key: QwenGraphShapeKey,
+    rank: usize,
+    live: bool,
+) -> Result<cuteafd_loader_placement::placement::graph_reserve::Resolved, GraphCensusError> {
+    qwen4_moe_heads_resolve_reserve_with(key, rank, live, |calculated| {
+        cuteafd_loader_placement::placement::graph_reserve::current_working_set(rank, calculated)
+    })
+}
+
 /// Cut-unaware fail-closed working-set resolver for `qwen4_moe` (uses the
 /// cut-safe upper bound for `Dual0Spark` and `DualSparks`).
 pub fn qwen4_moe_resolve_reserve(key: QwenGraphShapeKey, rank: usize)
@@ -489,6 +535,54 @@ mod owner_graph_tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn qwen4_moe_heads_reserve_prices_exact_and_live_and_refuses_rank2() -> anyhow::Result<()> {
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| {
+            for key in [QwenGraphShapeKey::Dual0Spark, QwenGraphShapeKey::DualSparks] {
+                for rank in 0..2 {
+                    let exact = qwen4_moe_heads_resolve_reserve(key, rank, false)?;
+                    let live = qwen4_moe_heads_resolve_reserve(key, rank, true)?;
+                    assert!(exact.bytes > live.bytes, "{key:?} rank={rank}: exact {} must exceed live {}", exact.bytes, live.bytes);
+                    assert_eq!(exact.growth_headroom, Some(8 << 20), "{key:?} rank={rank} exact headroom");
+                    assert_eq!(live.growth_headroom, Some(8 << 20), "{key:?} rank={rank} live headroom");
+                    assert_eq!(exact.bytes, exact.base_bytes + (8 << 20));
+                    assert_eq!(live.bytes, live.base_bytes + (8 << 20));
+                    assert_eq!(exact.bytes, 180 << 20, "{key:?} rank={rank} exact hard cap");
+                    assert_eq!(live.bytes, 140 << 20, "{key:?} rank={rank} live hard cap");
+                }
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(key, 2, false),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 2 }) if err_key == key
+                ));
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(key, 2, true),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 2 }) if err_key == key
+                ));
+            }
+            assert!(qwen4_moe_heads_working_set(2, false).is_none());
+            for single in [QwenGraphShapeKey::Single0Spark, QwenGraphShapeKey::SingleSparks] {
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(single, 0, false),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 0 }) if err_key == single
+                ));
+                assert!(matches!(
+                    qwen4_moe_heads_resolve_reserve(single, 0, true),
+                    Err(GraphCensusError::Uncalibrated { key: err_key, rank: 0 }) if err_key == single
+                ));
+            }
+            Ok::<(), anyhow::Error>(())
+        })?;
+        assert!(matches!(
+            qwen4_moe_heads_resolve_reserve_with(QwenGraphShapeKey::DualSparks, 0, false, |calculated| {
+                cuteafd_loader_placement::placement::graph_reserve::resolve_working_set(
+                    Some("not-a-size"), None, None, 0, calculated,
+                )
+            }),
+            Err(GraphCensusError::Reserve { key: QwenGraphShapeKey::DualSparks, rank: 0, .. })
+        ));
+        Ok(())
     }
 
     #[test]
@@ -1018,6 +1112,14 @@ pub fn qwen_unit_workspace_bytes(cfg: &crate::families::qwen4::Qwen4Config, shap
 pub fn qwen_step_workspace_requests(cfg: &crate::families::qwen4::Qwen4Config, rows: u64, waves: u64,
     decode: bool, terminal_rows: u64, mapped: Option<u64>, scratch: u64, topk: u64) -> QwenWorkspaceRequests {
     step_workspace_requests(cfg, rows, waves, decode, terminal_rows, mapped, scratch, topk, false)
+}
+
+/// [`qwen_step_workspace_requests`] for one GPU of `ATTENTION_PLACEMENT=heads`: widens `shared`
+/// to FP32 and adds the FP32 attention partial and BF16 MoE payload planes.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen_step_workspace_requests_heads(cfg: &crate::families::qwen4::Qwen4Config, rows: u64, waves: u64,
+    decode: bool, terminal_rows: u64, mapped: Option<u64>, scratch: u64, topk: u64) -> QwenWorkspaceRequests {
+    step_workspace_requests(cfg, rows, waves, decode, terminal_rows, mapped, scratch, topk, true)
 }
 
 #[allow(clippy::too_many_arguments)]

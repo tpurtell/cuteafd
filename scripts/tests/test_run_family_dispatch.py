@@ -1514,13 +1514,16 @@ if "--exl3-decode" in args:
     check_exl3_decode(args[args.index("--exl3-decode") + 1])
 if "--resolve-settings-only" in args:
     from pathlib import Path
+    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if checkpoint.get("model_type") == "deepseek_v41" and checkpoint.get("quantization_config", {}).get("quant_method") == "fitq":
+        print("DeepSeek V4.1 FITQ 2.0 serving remains disabled", file=sys.stderr)
+        sys.exit(2)
     if "--exl3-prefill" in args or "--exl3-decode" in args:
         if "--exl3-prefill" in args:
             check_exl3_prefill(args[args.index("--exl3-prefill") + 1])
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     hf = Path(os.environ["HF_HOME"])
-    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     if "STUB_LING_SPECULATOR" in os.environ and args[args.index("--speculator") + 1] == "auto":
         if not os.environ["STUB_LING_SPECULATOR"]:
             sys.exit(2)
@@ -2406,7 +2409,7 @@ def capture_glm_flash_real_planner_launch(snapshot: Path, example: Path, binary:
     assert deployment["prefill_unit_rows"] == (4096 if local else 2752), deployment
     assert deployment["prefill_waves"] == (1 if local else 3), deployment
     assert deployment["report"]["phase_ledger"], deployment
-    if example.name == "glm53-flash-exl3-k4-mc-k6-max.config":
+    if example.name == "glm53-flash-exl3-k4-mc-mul1-max.config":
         assert deployment["report"]["encoder"]["kind"]["kind"] != "off", deployment
         strict_dir = temporary / "vision-on"
         strict_dir.mkdir()
@@ -3558,6 +3561,16 @@ def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codeboo
     assert f"CUTEAFD_EXL3_PREFILL={value or 'auto'}" in serve, serve
 
 
+def test_v41_fitq_restart_checks_serving_support_with_default_modes(tmp_path):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", "SPARK_COUNT=2\nVISION=off\n",
+                                   restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
+    assert result.returncode != 0 and "FITQ 2.0 serving remains disabled" in result.stderr, result.stderr
+    assert "V4.1 FITQ checkpoint: refused" in result.stderr
+    assert "nothing was stopped" in result.stderr and not _deployment_plans(result)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
+
+
 @pytest.mark.parametrize("exl3", [False, True])
 def test_v41_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, exl3):
     _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
@@ -3600,12 +3613,27 @@ def test_parts_the_plan_refuses_are_refused_before_a_restart_stops_anything(tmp_
     assert "rm -f" not in result.stderr and not _deployment_plans(result), result.stderr
 
 
-@pytest.mark.parametrize("value", ["int8", "rtx:int8"])
-def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, value):
+def test_restart_preserves_workers_when_checkpoint_lacks_int8_dense_core(tmp_path):
+    config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4}}
+    refusal = "test/glmf: EXL3_PREFILL=core:int8 needs an int8 dense core"
+    result = _family_launch_result(tmp_path, config, "test/glmf", EXL3_PREFILL_KEYS + "EXL3_PREFILL=core:int8\n",
+                                   restart=True, extra_env={"STUB_COLD_PLAN": json.dumps({"error": refusal})})
+    assert result.returncode != 0 and refusal in result.stderr, result.stderr
+    _nothing_stopped(result)
+    assert len(_deployment_plans(result)) == 1
+
+
+@pytest.mark.parametrize("value,view,why", [
+    ("int8", "original", "EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"),
+    ("rtx:int8", "original", "EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"),
+    ("core:int8", "original", "MUL1 dense INT8 prefill requires CORE_VIEW=k6-compact or k8-compact"),
+    ("core:int8,rtx:exact", "k6-compact", "int8 prefill: the dense trellis package has no MUL1 A8 prefill programs"),
+])
+def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, value, view, why):
     config = {**GLMF_CONFIG, "quantization_config": {"quant_method": "exl3", "bits": 4, "codebook": "mul1"}}
-    keys = EXL3_PREFILL_KEYS + f"RTX_EXPERT_LAYERS=0\nEXL3_PREFILL={value}\n"
-    refusal = "test/glmf: EXL3_PREFILL=int8 needs int8 prefill programs, and the MUL1 expert package this layout runs has none"
-    cold = {"error": refusal} if value == "int8" else {"fits": False, "hints": [{"what": refusal}]}
+    keys = EXL3_PREFILL_KEYS + f"RTX_EXPERT_LAYERS=0\nEXL3_PREFILL={value}\nCORE_VIEW={view}\n"
+    refusal = f"test/glmf: {why}"
+    cold = {"error": refusal} if value in ("int8", "core:int8") else {"fits": False, "hints": [{"what": refusal}]}
     result = _family_launch_result(tmp_path, config, "test/glmf", keys, restart=True,
         extra_env={"STUB_COLD_PLAN": json.dumps(cold)})
     assert result.returncode != 0 and refusal in result.stderr, result.stderr
@@ -3613,6 +3641,7 @@ def test_int8_prefill_is_refused_before_a_restart_stops_anything(tmp_path, value
     assert "cuteafd-phase0-tcp-expertd-h0" not in result.stderr
     plan, = _deployment_plans(result)
     assert plan[plan.index("--spark-ranks") + 1] == "2" and plan[plan.index("--exl3-prefill") + 1] == value
+    assert plan[plan.index("--core-view") + 1] == view
     probe = next(line for line in result.stderr.splitlines() if "--resolve-settings-only" in line)
     assert _kv_flag(probe, "--speculator") == "off"
     assert _kv_flag(probe, "--config") == "/run/cuteafd-kv-check.config"
@@ -4853,195 +4882,6 @@ def test_ling33_refuses_unsupported_settings(tmp_path, setting, message):
     assert "serve-ling33 --snapshot" not in result.stderr
 
 
-LING_MODEL = "wrldsuksgo2mars/Ling-3.2-flash-EXL3-K4"
-LING_KEYS = "RTX_GPUS=1\nSPARK_COUNT=4\n"
-
-
-def _ling_launch(tmp_path, extra="", *, planned="mtp", base_keys=LING_KEYS, restart=False, physical_gpus=None):
-    config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ling3/fixtures/config.json").read_text())
-    return _family_launch_result(
-        tmp_path, config, LING_MODEL, base_keys + extra, extra_args=("--wip", "ling-test"),
-        extra_env={"STUB_LING_SPECULATOR": planned}, restart=restart, physical_gpus=physical_gpus,
-    )
-
-
-def test_ling_dispatches_with_auto_onboarding_and_sparks(tmp_path):
-    result = _ling_launch(tmp_path, "PREFILL_ROWS=64\nPREFILL_WAVES=3\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    for command in (plan, serve):
-        assert "CUTEAFD_GPU_GRAPH_RESERVE" not in command and "CUTEAFD_GRAPH_TRACE" not in command
-    for flag, value in {"--mla-kv-cache": "fp8", "--prefill-rows": "64", "--prefill-waves": "3"}.items():
-        assert _kv_flag(serve, flag) == _kv_flag(plan, flag) == value, flag
-    assert _kv_flag(serve, "--rtx-expert-layers") == "auto"
-    assert "--rtx-expert-layers" not in plan
-    assert "--speculator mtp" in plan and "--spark-ranks 4" in plan and "--rtx 1" in plan
-    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
-    assert "note: Ling drafts with native MTP (default depth 3); SPECULATOR=off disables it" in result.stderr
-    assert _kv_flag(serve, "--peers").count(",") == 3
-    assert "--decode-graphs true" in serve and "--prefix-partial off" in serve
-    # serve-ling3 has no such options on 1 RTX.
-    for flag in ("--embedding-placement", "--attention-precision", "--core-view", "--split-device", "--prefill-packing"):
-        assert flag not in serve, flag
-    assert sum("cuteafd expertd-native" in line for line in lines) == 4
-
-
-def test_ling_launch_overrides_forward_to_plan_and_serve(tmp_path):
-    result = _ling_launch(tmp_path, "SPECULATOR=off\nMLA_KV_CACHE=i8:i8\nPREFIX_CACHE_MARK_MIB=256\nDECODE_GRAPH_BUCKETS=on\n"
-                          "ATTENTION_PRECISION=bf16\nRTX_EXPERT_LAYERS=12\nGPU_GRAPH_RESERVE=512MiB\nDRAFT_POLICY=off\nDRAFT_LENGTH=2\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    for token in ("--mla-kv-cache i8:i8", "--prefix-cache-mark-mib 256", "--decode-graph-buckets on",
-                  "--rtx-expert-layers 12", "CUTEAFD_GPU_GRAPH_RESERVE=512MiB"):
-        assert token in serve and token in plan, token
-    assert "--speculator off" in plan and _kv_flag(plan, "--native-mtp-layers") == "0"
-    assert "--draft-policy off" in serve and "--draft-length 2" in serve and "--mtp" not in serve
-
-
-@pytest.mark.parametrize("planned,extra,want_spec,want_depth", [
-    ("mtp", "", "mtp", "3"),
-    ("mtp", "SPECULATOR=auto\n", "mtp", "3"),
-    ("mtp", "SPECULATOR_DEPTH=2\n", "mtp", "2"),
-    ("off", "SPECULATOR=mtp\nSPECULATOR_DEPTH=2\n", "mtp", "2"),
-    ("mtp", "SPECULATOR=off\n", "off", "0"),
-    ("mtp", "RTX_GPUS=2\n", "off", "0"),
-    ("mtp", "RTX_GPUS=2\nSPECULATOR=auto\n", "off", "0"),
-    ("mtp", "RTX_GPUS=2\nCOORDINATOR_SPLIT=off\n", "mtp", "3"),
-    ("off", "", "off", "0"),
-    ("off", "SPECULATOR=auto\n", "off", "0"),
-])
-def test_ling_native_mtp_default_and_overrides_reach_plan_and_serve(tmp_path, planned, extra, want_spec, want_depth):
-    result = _ling_launch(tmp_path, extra, planned=planned)
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    probes = [line for line in lines if "--resolve-settings-only" in line]
-    auto = "SPECULATOR=off" not in extra and "SPECULATOR=mtp" not in extra
-    assert len(probes) == int(auto and "--split-device" not in serve)
-    if probes:
-        probe = probes[0]
-        assert _kv_flag(probe, "--network") == "none"
-        assert _kv_flag(probe, "--checkpoint-model-id") == LING_MODEL
-        assert _kv_flag(probe, "--speculator") == "auto"
-        assert _kv_flag(probe, "--rtx") == _kv_flag(plan, "--rtx") == "1"
-        assert "--config" not in probe and "--deployment" not in probe
-    assert f"--speculator {want_spec}" in plan
-    assert _kv_flag(plan, "--native-mtp-layers") == want_depth
-    if want_spec == "mtp":
-        assert _kv_flag(serve, "--mtp") == want_depth
-    else:
-        assert "--mtp" not in serve
-
-
-@pytest.mark.parametrize("planned,message", [
-    ("auto", "Ling planner did not resolve SPECULATOR=auto"),
-    ("", "Ling could not resolve the checkpoint speculator"),
-])
-def test_ling_refuses_unresolved_auto_before_restart(tmp_path, planned, message):
-    result = _ling_launch(tmp_path, planned=planned, restart=True)
-    assert result.returncode != 0 and message in result.stderr, result.stderr
-    assert "--deployment" not in result.stderr
-    _nothing_stopped(result)
-
-
-def test_ling_unavailable_second_gpu_fails_before_auto_probe(tmp_path):
-    result = _ling_launch(tmp_path, "RTX_GPUS=2\n", physical_gpus=(0,), restart=True)
-    assert result.returncode == 2 and "requires two physical coordinator GPUs" in result.stderr
-    assert "--resolve-settings-only" not in result.stderr and "--deployment" not in result.stderr
-    _nothing_stopped(result)
-
-
-def test_ling_unset_rtx_gpus_on_two_gpu_host_keeps_one_rtx_and_mtp(tmp_path):
-    """Until TP2 is hardware-qualified, leaving RTX_GPUS unset on a 2-GPU host stays on 1 RTX + MTP."""
-    result = _ling_launch(tmp_path, "", base_keys="SPARK_COUNT=4\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "note: ling3 head split is opt-in" in result.stderr
-    assert "--split-device" not in serve
-    assert "--rtx 1" in plan and "--speculator mtp" in plan
-    assert _kv_flag(serve, "--mtp") == _kv_flag(plan, "--native-mtp-layers") == "3"
-
-
-@pytest.mark.parametrize("request_key,placement", [
-    ("RTX_GPUS=2", "auto"),
-    ("COORDINATOR_GPUS=1,0", "layers"),
-    ("COORDINATOR_SPLIT=heads", "auto"),
-])
-def test_ling_two_rtx_tp2_uses_layers_attention_and_split_device(tmp_path, request_key, placement):
-    result = _ling_launch(tmp_path, f"{request_key}\nATTENTION_PLACEMENT={placement}\nRTX_EXPERT_LAYERS=auto\n",
-                          base_keys="SPARK_COUNT=4\n")
-    assert result.returncode == 0, result.stderr
-    assert "--resolve-settings-only" not in result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "--device 0 --split-device 1" in serve
-    assert "--rtx 2" in plan and "--attention-placement layers" in plan
-    assert "--rtx-expert-layers auto" in serve and "--rtx-expert-layers" not in plan
-    assert "CUTEAFD_ATTENTION_PLACEMENT=layers" in serve
-    assert "--speculator off" in plan and "--mtp" not in serve
-
-
-def test_ling_zero_spark_local_all_onboard_dispatches_without_workers(tmp_path):
-    """Launcher plumbing for zero-Spark local routing (synthetic/tiny checkpoints only; full K4/FP8
-    routed experts ~277/~550 GB exceed 2x96 GB and are refused on memory by the planner)."""
-    result = _ling_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nRTX_EXPERT_LAYERS=all\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "--device 0 --split-device 1" in serve
-    assert "--peers" not in serve
-    assert "--rtx-expert-layers all" in serve and "--rtx-expert-layers all" in plan
-    assert "--spark-ranks 0" in plan and "--rtx 2" in plan
-    assert sum("cuteafd expertd-native" in line for line in lines) == 0
-
-
-@pytest.mark.parametrize("placement", ["auto", "heads"])
-def test_ling_one_rtx_accepts_auto_and_heads_attention(tmp_path, placement):
-    result = _ling_launch(tmp_path, f"RTX_GPUS=1\nATTENTION_PLACEMENT={placement}\n")
-    assert result.returncode == 0, result.stderr
-    lines = result.stderr.splitlines()
-    serve = next(line for line in lines if "serve-ling3 --snapshot" in line)
-    plan = next(line for line in lines if "cuteafd plan" in line and "--deployment" in line)
-    assert "--split-device" not in serve
-    assert "--rtx 1" in plan and f"--attention-placement {placement}" in plan
-
-
-@pytest.mark.parametrize("extra,message", [
-    ("EXPERT_BACKEND=local\n", "conflicts with exact SPARK_COUNT"),
-    ("RTX_GPUS=1\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
-    ("RTX_GPUS=2\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
-    ("COORDINATOR_GPUS=0,1\nCOORDINATOR_SPLIT=off\nATTENTION_PLACEMENT=layers\n", "ATTENTION_PLACEMENT=layers requires two RTX coordinator GPUs"),
-    ("RTX_GPUS=2\nATTENTION_PLACEMENT=heads\n", "ATTENTION_PLACEMENT=heads is unsupported"),
-    ("RTX_GPUS=2\nSPECULATOR=mtp\n", "Ling native MTP requires one coordinator GPU"),
-    ("ATTENTION_PLACEMENT=context\n", "context is not implemented"),
-    ("RTX_EXPERT_LAYERS=bogus\n", "RTX_EXPERT_LAYERS"),
-    ("ATTENTION_PRECISION=fp8\n", "Ling has no FP8 attention tier"),
-    ("MLA_KV_CACHE=i4m\n", "is not a ling3 KV cache format"),
-    ("GQA_KV_CACHE=fp8\n", "GQA_KV_CACHE does not apply to ling3"),
-    ("DECODE_LANES=2\n", "Ling supports one decode lane"),
-    ("SPECULATOR=dspark\n", "SPECULATOR=dspark does not apply to ling3"),
-    ("SPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
-    ("SPECULATOR=mtp\nSPECULATOR_DEPTH=4\n", "Ling SPECULATOR_DEPTH must be 1 to 3"),
-    ("VISION=spark\n", "Ling has no bundled media execution owner"),
-    ("EMBEDDING=host\n", "ling3 serves GPU token embeddings only"),
-    ("CORE_VIEW=k8-compact\n", "CORE_VIEW=k8-compact is unsupported for ling3"),
-    ("PREFILL_PACKING=exact\n", "PREFILL_PACKING is unsupported for ling3"),
-])
-def test_ling_launch_refuses_unsupported_settings(tmp_path, extra, message):
-    result = _ling_launch(tmp_path, extra)
-    assert result.returncode == 2 and message in result.stderr, result.stderr
-    assert "serve-ling3 --snapshot" not in result.stderr
-
-
 ERGO_FIXTURE_CONFIG = {
     "model_type": "ergo",
     "architectures": ["ErgoForCausalLM"],
@@ -5702,15 +5542,13 @@ def test_v41_exl3_engram_source_on_a_hung_mount_fails_after_one_bound(tmp_path: 
     assert result.stderr.count("hung ") == 1, result.stderr
 
 
-@pytest.mark.parametrize("family", ["ling3", "kimi_k3", "qwen4_moe"])
+@pytest.mark.parametrize("family", ["kimi_k3", "qwen4_moe"])
 def test_graph_reserves_follow_device_owners(tmp_path, family):
     gpu = ["GPU_GRAPH_RESERVE=gpu0=512MiB", "GPU_GRAPH_RESERVE_EXTRA=64MiB",
            "GPU_GRAPH_RESERVE_EXTRA_CAP=128MiB"]
     keys = "\n".join(gpu) + f"\nGRAPH_TRACE={tmp_path}/trace.json\n"
     spark = "SPARK_GRAPH_RESERVE=32MiB"
-    if family == "ling3":
-        result = _ling_launch(tmp_path, keys)
-    elif family == "kimi_k3":
+    if family == "kimi_k3":
         result = _kimi_card_launch(tmp_path, "kimi-k3-bf16-max", keys)
     else:
         result = _family_launch_result(
@@ -5736,16 +5574,13 @@ def test_graph_reserves_follow_device_owners(tmp_path, family):
 
 
 @pytest.mark.parametrize("family,key", [
-    ("ling3", "SPARK_GRAPH_RESERVE"),
     ("kimi_k3", "SPARK_GRAPH_RESERVE"),
     ("ernie55_flash", "GPU_GRAPH_RESERVE_EXTRA"),
     ("ernie55_flash", "GPU_GRAPH_RESERVE_EXTRA_CAP"),
 ])
 def test_unsupported_graph_reserve_refused_before_deployment(tmp_path, family, key):
     setting = f"{key}=32MiB\n"
-    if family == "ling3":
-        result = _ling_launch(tmp_path, setting, restart=True)
-    elif family == "kimi_k3":
+    if family == "kimi_k3":
         result = _kimi_card_launch(tmp_path, "kimi-k3-bf16-max", setting, restart=True)
     else:
         config = json.loads((ROOT / "rust/crates/cuteafd-loader/src/families/ernie55_flash/fixtures/config.json").read_text())
@@ -6291,6 +6126,23 @@ def test_plan_and_server_get_the_same_prefix_draft(tmp_path, family):
         for command in commands:
             assert _kv_flag(command, "--prefix-draft") == (value if value in ("on", "off") else None), command
     refused = _family_launch_result(tmp_path / "bad", config, f"test/{family}", "SPARK_COUNT=2\nPREFIX_DRAFT=yes\n")
+    assert refused.returncode != 0 and "PREFIX_DRAFT must be auto, on or off" in refused.stderr
+
+
+def test_lfm3_plan_and_server_get_the_same_prefix_draft(tmp_path):
+    """#1583: LFM3 takes PREFIX_DRAFT, with and without a drafter, and hands it to the plan and the server alike."""
+    for speculator in ("", "SPECULATOR=off\n"):
+        for value in (None, "auto", "on", "off"):
+            keys = "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + speculator + (f"PREFIX_DRAFT={value}\n" if value else "")
+            result = _family_launch_result(tmp_path / f"{len(speculator)}-{value}", LFM3_FIXTURE_CONFIG,
+                                           "LiquidAI/LFM3-1.7B-NVFP4", keys, extra_args=("--wip", "lfm3-test"))
+            assert result.returncode == 0, result.stderr
+            serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+            plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+            for command in (serve, plan):
+                assert _kv_flag(command, "--prefix-draft") == (value if value in ("on", "off") else None), command
+    refused = _family_launch_result(tmp_path / "bad", LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+                                    "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\nPREFIX_DRAFT=yes\n", extra_args=("--wip", "lfm3-test"))
     assert refused.returncode != 0 and "PREFIX_DRAFT must be auto, on or off" in refused.stderr
 
 
@@ -7521,7 +7373,7 @@ def test_nemochonk_refuses_invalid_speculator_and_depth(tmp_path, extra, message
     assert "serve-nemochonk --snapshot" not in result.stderr
 
 
-@pytest.mark.parametrize("launch,name", [(_ling_launch, "Ling"), (_nemochonk_launch, "NemoChonk"), (_ergo_launch, "Ergo")])
+@pytest.mark.parametrize("launch,name", [(_nemochonk_launch, "NemoChonk"), (_ergo_launch, "Ergo")])
 @pytest.mark.parametrize("setting,message", [
     ("PREFIX_PARTIAL=on", "requires exact prefix frontiers"),
     ("PREFILL_WAVES=4", "PREFILL_WAVES must be 1 to 3"),
@@ -7996,6 +7848,114 @@ def test_nemochonk_params_json_only_snapshot_resolves_without_config_json(tmp_pa
     assert any("serve-nemochonk --snapshot" in line for line in result.stderr.splitlines()), result.stderr
 
 
+@pytest.mark.parametrize("variant,intermediate,available,expected_auto", [
+    ("nano", 4096, 6, 4),
+    ("nano", 4096, 7, 4),
+    ("flash", 7168, 6, 4),
+    ("flash", 7168, 7, 7),
+])
+def test_nemochonk_fitq2_implicit_inventory_uses_auto_spark_table_and_honors_explicit(
+    tmp_path, variant, intermediate, available, expected_auto
+):
+    """#1505: NemoChonk FITQ 2.0 with unset SPARK_COUNT/SPARK_HOSTS omits --spark-ranks so the
+    planner resolves the automatic Spark table matching wip.sh (Nano 6/7->4, Flash 6->4, 7->7),
+    while explicit SPARK_COUNT/SPARK_HOSTS overrides it and MXFP4 retains explicit inventory."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("wip_aot_scopes_nemo_auto", ROOT / "scripts/lib/wip_aot_scopes.py")
+    wip_scopes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wip_scopes)
+
+    cfg = _nemochonk_config(with_mtp=True)
+    if variant == "flash":
+        cfg["dim"] = 5632
+        cfg["hidden_dim"] = 22528
+        cfg["n_heads"] = 32
+        cfg["gdp"]["n_qk_heads"] = 40
+        cfg["gdp"]["n_v_heads"] = 40
+        cfg["moe"]["expert_latent_dim"] = 1536
+    cfg["moe"]["expert_hidden_dim"] = intermediate
+    cfg["quantization_config"] = {
+        "quant_method": "fitq",
+        "version": "2.0.1",
+        "tile_order": "input_major",
+        "manifest": "fitq_manifest.json",
+    }
+
+    ckpt = tmp_path / f"nemochonk_{variant}_fitq2"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+
+    # Matches wip.sh's auto Spark resolution for the same checkpoint and available host count.
+    model_id = (
+        "wrldsuksgo2mars/NemoChonk-Flash-422B-A24B-Preview-FITQ-2.0"
+        if variant == "flash"
+        else "wrldsuksgo2mars/NemoChonk-Nano-95B-A7B-Preview-FITQ-2.0"
+    )
+    assert wip_scopes._fitq2_auto_spark_count("nemochonk", {"MODEL_ID": str(ckpt)}, available) == expected_auto
+
+    # 1) Implicit inventory (no SPARK_COUNT / SPARK_HOSTS): planner gets --available-sparks only.
+    auto_res = _family_launch_result(
+        tmp_path / "auto", cfg, model_id,
+        "RTX_GPUS=1\nEXPERT_BACKEND=spark\nVISION=off\n",
+        extra_args=("--wip", "nemochonk-fitq2-auto"),
+        checkpoint_source=ckpt,
+        spark_inventory=available,
+        preferred_ranks=expected_auto,
+    )
+    assert auto_res.returncode == 0, auto_res.stderr
+    lines = auto_res.stderr.splitlines()
+    plan = next(line for line in lines if "cuteafd plan " in line and "--deployment" in line)
+    serve = next(line for line in lines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(plan, "--available-sparks") == str(available), plan
+    assert "--spark-ranks" not in shlex.split(plan), plan
+    assert sum("cuteafd expertd-native" in line for line in lines) == expected_auto
+    peers = _kv_flag(serve, "--peers")
+    assert peers is not None and len(peers.split(",")) == expected_auto, serve
+
+    # 2) Explicit SPARK_COUNT=6 overrides automatic table (forwards --spark-ranks 6).
+    explicit_res = _family_launch_result(
+        tmp_path / "explicit", cfg, model_id,
+        "RTX_GPUS=1\nSPARK_COUNT=6\nEXPERT_BACKEND=spark\nVISION=off\n",
+        extra_args=("--wip", "nemochonk-fitq2-explicit"),
+        checkpoint_source=ckpt,
+        spark_inventory=available,
+    )
+    assert explicit_res.returncode == 0, explicit_res.stderr
+    elines = explicit_res.stderr.splitlines()
+    eplan = next(line for line in elines if "cuteafd plan " in line and "--deployment" in line)
+    eserve = next(line for line in elines if "serve-nemochonk --snapshot" in line)
+    assert _kv_flag(eplan, "--spark-ranks") == "6", eplan
+    assert sum("cuteafd expertd-native" in line for line in elines) == 6
+    epeers = _kv_flag(eserve, "--peers")
+    assert epeers is not None and len(epeers.split(",")) == 6, eserve
+
+
+def test_nemochonk_mxfp4_implicit_inventory_keeps_explicit_spark_ranks(tmp_path):
+    """Non-FITQ (MXFP4) NemoChonk keeps its historical explicit-inventory launcher behavior."""
+    cfg = _nemochonk_config(with_mtp=True)
+    ckpt = tmp_path / "nemochonk_mxfp4"
+    ckpt.mkdir(parents=True)
+    (ckpt / "config.json").write_text(json.dumps(cfg))
+    (ckpt / "consolidated.safetensors.index.json").write_text(json.dumps(
+        {"weight_map": {"mtp_linear.weight": "consolidated-0001-of-0001.safetensors"}}
+    ))
+    result = _family_launch_result(
+        tmp_path / "mxfp4", cfg, NEMOCHONK_MODEL,
+        "RTX_GPUS=1\nEXPERT_BACKEND=spark\nVISION=off\n",
+        extra_args=("--wip", "nemochonk-mxfp4-auto"),
+        checkpoint_source=ckpt,
+        spark_inventory=6,
+        preferred_ranks=4,
+    )
+    assert result.returncode == 0, result.stderr
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan " in line and "--deployment" in line)
+    assert _kv_flag(plan, "--spark-ranks") == "6", plan
+
+
 def test_spark_hosts_without_numbered_spark_host_keys_updates_available_sparks(tmp_path):
     """SPARK_HOSTS alone (without SPARK_0_HOST..SPARK_N_HOST) must populate available_sparks,
     --deployment-peers, and Spark worker launches."""
@@ -8095,6 +8055,16 @@ def test_glm54_serves_images_where_the_plan_says(tmp_path):
     result, serve, plan = _glm54_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=4\n", encoder_plan=planned)
     assert result.returncode == 0, result.stderr
     assert _kv_flag(plan, "--vision") == "auto" and _kv_flag(serve, "--vision") == "rtx:1"
+
+
+def test_glm54_passes_physical_tower_ranks_to_worker_admission(tmp_path):
+    planned = {"placement_supported": True, "fits": True, "encoder_plan_hash": "ab" * 32,
+               "encoder": {"kind": {"kind": "spark", "rank": 1}, "replicas": [3]}}
+    result, serve, _ = _glm54_launch(tmp_path, "RTX_GPUS=2\nSPARK_COUNT=4\nVISION_REPLICAS=2\n", encoder_plan=planned)
+    assert result.returncode == 0, result.stderr
+    assert _kv_flag(serve, "--vision") == "spark:1"
+    assert _kv_flag(serve, "--vision-peer-ranks") == "1,3"
+    assert _kv_flag(serve, "--vision-replicas") == "2"
 
 
 @pytest.mark.parametrize("record", ["i4m", "i4m:i8"])
@@ -8216,3 +8186,71 @@ def test_dry_run_card_memory_sample_forwarding_host_label_and_planning_default(t
     assert no_dry.returncode != 0 and "--card-memory-sample requires --dry-run" in no_dry.stderr
     missing, _, _ = run_dry("missing", "--dry-run", "--card-memory-sample", str(tmp_path / "absent.log"))
     assert missing.returncode != 0 and "not found or unreadable" in missing.stderr
+
+
+def test_fitq2_native_non128_forwards_to_plan_serve_and_spark_workers_for_ling33_and_glm54(tmp_path):
+    """#1405: FITQ2_NATIVE_NON128=on forwards --fitq2-native-non128 to plan, serve, and Spark expertd-native; off omits it; invalid/other families fail closed."""
+    spark_vision_plan = {
+        "placement_supported": True,
+        "fits": True,
+        "spark_ranks": 2,
+        "max_image_tokens": 4096,
+        "encoder_plan_hash": "ab" * 32,
+        "encoder": {"kind": {"kind": "spark", "rank": 0}, "replicas": []},
+    }
+    for fam, cfg_dict, model_id, serve_cmd, extra_kwargs in (
+        ("glm54", _glm54_config(), "test/glm54-fitq2", "serve-glm54", {}),
+        ("ling33", _ling33_config(), "test/ling33-fitq2", "serve-ling33", {"stage_ling33_dspark": True}),
+    ):
+        base_keys = "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=auto\n"
+        on_res = _family_launch_result(
+            tmp_path / f"{fam}-on",
+            cfg_dict,
+            model_id,
+            base_keys + "FITQ2_NATIVE_NON128=on\n",
+            extra_args=("--wip", f"{fam}-1405"),
+            encoder_plan=spark_vision_plan,
+            **extra_kwargs,
+        )
+        assert on_res.returncode == 0, on_res.stderr
+        plans = _deployment_plans(on_res)
+        assert plans and all("--fitq2-native-non128" in plan for plan in plans), plans
+        lines = on_res.stderr.splitlines()
+        serve_line = next(l for l in lines if f"{serve_cmd} --snapshot" in l)
+        worker_lines = [l for l in lines if "expertd-native --snapshot" in l]
+        assert "--fitq2-native-non128" in serve_line, serve_line
+        assert len(worker_lines) == 2 and all("--fitq2-native-non128" in w for w in worker_lines), worker_lines
+        assert any("--encoder " in w and "--fitq2-native-non128" in w for w in worker_lines), worker_lines
+
+        off_res = _family_launch_result(
+            tmp_path / f"{fam}-off",
+            cfg_dict,
+            model_id,
+            base_keys + "FITQ2_NATIVE_NON128=off\n",
+            extra_args=("--wip", f"{fam}-1405"),
+            encoder_plan=spark_vision_plan,
+            **extra_kwargs,
+        )
+        assert off_res.returncode == 0, off_res.stderr
+        assert "--fitq2-native-non128" not in off_res.stderr, off_res.stderr
+
+        bad_res = _family_launch_result(
+            tmp_path / f"{fam}-bad",
+            cfg_dict,
+            model_id,
+            base_keys + "FITQ2_NATIVE_NON128=bogus\n",
+            extra_args=("--wip", f"{fam}-1405"),
+            encoder_plan=spark_vision_plan,
+            **extra_kwargs,
+        )
+        assert bad_res.returncode != 0 and "FITQ2_NATIVE_NON128 must be on or off" in bad_res.stderr, bad_res.stderr
+
+    # Unsupported family rejects FITQ2_NATIVE_NON128 as an unused key / unsupported family.
+    other = _family_launch_result(
+        tmp_path / "glmf-refuse",
+        GLMF_FITQ_CONFIG,
+        "test/glmf-fitq2",
+        "RTX_GPUS=1\nSPARK_COUNT=2\nVISION=off\nFITQ2_NATIVE_NON128=on\n",
+    )
+    assert other.returncode != 0, other.stderr
+    assert "FITQ2_NATIVE_NON128" in other.stderr, other.stderr

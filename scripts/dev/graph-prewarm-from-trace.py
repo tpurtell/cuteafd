@@ -2315,56 +2315,6 @@ def generate_step5(traces, layout):
     return {"schema_version": 1, "family": "step5", "layout": layout, "ranks": ranks}
 
 
-LING_KEY = re.compile(
-    r"Key \{ layer: (\d+), op: (\d+), rows: (\d+), "
-    r"route: (Shared|Decode|Verify|Head|DraftRecords|DraftBlock|DraftTail), "
-    r"geometry: GraphGeometry \{ pool_width: (\d+), page_stride: (\d+), pool_stride: 0, long: false \} \}")
-
-
-def generate_ling3(traces, ranks):
-    """Inventory one settled trace per rank. Physical charge includes cold
-    startup siblings and allocator reuse. It cannot be inferred from hits or
-    by summing capture shares. Never promote this census to a shipping W1."""
-    if ranks not in (1, 2) or len(traces) != ranks:
-        raise ValueError("Ling needs --ranks 1 or 2 and one trace per rank")
-    devices = {}
-    for trace in traces:
-        cache = trace["cache"]
-        device = int(cache["device"])
-        if trace.get("schema_version") != 2 or device in devices or device < 0:
-            raise ValueError("Ling needs schema_version=2 and distinct devices")
-        charged = int(cache["charged"])
-        if charged <= 0 or cache["pending_capture"]:
-            raise ValueError("Ling needs a settled graph arena")
-        entries = {}
-        for graph in trace["graphs"]:
-            if graph["site"] != "ling3.segment" or graph["device"] != device or graph["spans_devices"]:
-                raise ValueError("Ling census requires an isolated rank-local arena")
-            match = LING_KEY.fullmatch(graph["shape"])
-            if not match:
-                raise ValueError(f"cannot parse Ling identity: {graph['shape']!r}")
-            layer, op, rows, route, width, stride = match.groups()
-            key = (route, int(rows), int(width), int(layer), int(op))
-            if (not key[1] or width != stride or key in entries
-                    or (route in ("Head", "DraftRecords", "DraftTail") and key[2])
-                    or (route == "DraftBlock" and not key[2])):
-                raise ValueError(f"invalid or duplicate Ling identity {key}")
-            captures, hits = int(graph["captures"]), int(graph["hits"])
-            observed = graph["capture_bytes"]
-            if (min(captures, hits) < 0 or (hits and not captures)
-                    or (captures and (observed is None or int(observed) < 0 or int(graph["nodes"]) <= 2))):
-                raise ValueError(f"invalid Ling measurement {key}")
-            entries[key] = dict(route=route, rows=key[1], table_width=key[2], layer=key[3], op=key[4],
-                                captures=captures, replay_hits=hits, capture_bytes=observed,
-                                evictions=graph["evictions"], recaptures=graph["recaptures"])
-        if not any(entry["replay_hits"] and entry["route"] in ("Decode", "Verify", "Shared")
-                   for entry in entries.values()):
-            raise ValueError("Ling trace has no replayed target sections")
-        devices[device] = dict(device=device, charged_bytes=charged, hard_stopped=cache["hard_stopped"],
-                               entries=[entries[key] for key in sorted(entries)])
-    return {"schema_version": 1, "family": "ling3", "ranks": [devices[d] for d in sorted(devices)]}
-
-
 LING33_KEY = re.compile(r"Key \{ first: (\d+), rows: (\d+), spec: (true|false) \}")
 
 
@@ -2404,7 +2354,7 @@ def generate_ling33(traces, ranks):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--family", required=True,
-                        choices=sorted((*SITE_PREFIX, "glm54", "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash", "ling3", "ling33")))
+                        choices=sorted((*SITE_PREFIX, "glm54", "glm5_flash", "qwen4", "qwen4_moe", "deepseek_v41", "mimo_v2", "kimi_k3", "qwen3_5", "muse_spark", "step5", "hy4_flash", "inkling2", "ernie55_flash", "ling33")))
     parser.add_argument("--layout",
                         help="coordinator layout the trace was recorded on (glm5, mistral_large4, deepseek_v41), "
                              "or the deepseek_v4 layout key to replace in --list")
@@ -2471,9 +2421,7 @@ def main():
             merge_glm54_layout(args.output, result)
             print(f"GLM-5.4 {len(result['entries'])} geometries, per-device arenas {result['arenas']}")
             return
-        if args.family == "ling3":
-            result = generate_ling3([json.loads(Path(path).read_text()) for path in args.trace], args.ranks)
-        elif args.family == "ling33":
+        if args.family == "ling33":
             result = generate_ling33([json.loads(Path(path).read_text()) for path in args.trace], args.ranks)
         elif args.family == "qwen3_5":
             result = generate_qwen35([json.loads(Path(path).read_text()) for path in args.trace], args.variant, summary)
@@ -2521,10 +2469,9 @@ def main():
         args.merge.write_text(json.dumps(document, indent=2) + "\n")
     else:
         args.output.write_text(json.dumps(result, indent=2) + "\n")
-    if args.family in ("ling3", "ling33"):
-        entries = "identities" if args.family == "ling3" else "buckets"
+    if args.family == "ling33":
         for rank in result["ranks"]:
-            print(f"Ling device {rank['device']}: {len(rank['entries'])} {entries}, "
+            print(f"Ling device {rank['device']}: {len(rank['entries'])} buckets, "
                   f"charged={rank['charged_bytes']} bytes, hard_stopped={rank['hard_stopped']}")
         return
     if args.family == "muse_spark":

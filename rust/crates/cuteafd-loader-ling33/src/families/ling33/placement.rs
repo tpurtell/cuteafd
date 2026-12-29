@@ -224,6 +224,7 @@ impl Ling33Vision {
         variables.push(Variable::Encoder(encoder::solver_options(
             self.candidates.iter().map(|tower| [tower]),
         )));
+        let mut spark_blas = Vec::new();
         for (option, placement) in self.candidates.iter().enumerate() {
             let locations = match placement.kind {
                 EncoderKind::Off => Vec::new(),
@@ -295,10 +296,22 @@ impl Ling33Vision {
                     )? {
                         owners.push(tail);
                     }
+                } else if matches!(location.device, Device::Spark(_)) && bytes > 0 {
+                    owners.push(Component {
+                        activation: Activation::always(),
+                        bytes: ByteCurve::fixed(bytes, maximum),
+                        kind: ComponentKind::DriverPageTables {
+                            model: DriverPageTableModel::Sm121Arena,
+                            location,
+                            lifetime: Lifetime::RESIDENT,
+                            backing: backing.clone(),
+                        },
+                    });
                 }
                 let scratch_bytes = self.scratch.bytes() as u64;
+                let scratch_id = format!("{backing}.scratch");
                 let scratch = Allocation::buffer(
-                    format!("{backing}.scratch"),
+                    scratch_id.clone(),
                     location,
                     scratch_bytes,
                     Lifetime::RESIDENT,
@@ -314,7 +327,7 @@ impl Ling33Vision {
                 if matches!(location.device, Device::Coordinator(_)) {
                     if let Some(tail) = exact_owner_tail(
                         format!("{backing}.scratch.tail"),
-                        format!("{backing}.scratch"),
+                        scratch_id,
                         location,
                         Lifetime::RESIDENT,
                         vec![scratch_bytes],
@@ -322,6 +335,31 @@ impl Ling33Vision {
                     )? {
                         owners.push(tail);
                     }
+                } else if let Device::Spark(rank) = location.device {
+                    if scratch_bytes > 0 {
+                        owners.push(Component {
+                            activation: Activation::always(),
+                            bytes: ByteCurve::fixed(scratch_bytes, maximum),
+                            kind: ComponentKind::DriverPageTables {
+                                model: DriverPageTableModel::Sm121Arena,
+                                location,
+                                lifetime: Lifetime::RESIDENT,
+                                backing: scratch_id,
+                            },
+                        });
+                    }
+                    // `vision_runtime.cu` borrows the media cuBLAS GEMM handle for
+                    // `LING_STILL` (including `patch_embed` on FITQ 2.0 `fq6`).
+                    spark_blas.push(serving::BlasOwners {
+                        name: format!("Ling-3.3 vision {option}/worker{rank}"),
+                        process: format!("ling33-media-worker-{rank}"),
+                        thread: "shared/blas/media".into(),
+                        location,
+                        gemm: true,
+                        lt: false,
+                        lifetime: Lifetime::RESIDENT,
+                        activation: Activation::choice(variable, option),
+                    });
                 }
                 if matches!(location.device, Device::Spark(_)) && self.decoded_host_bytes > 0 {
                     // Remote Spark vision workers run `TowerSpec::from_snapshot` and decode `fq6`
@@ -391,6 +429,14 @@ impl Ling33Vision {
                 owner.activation = Activation::choice(variable, option);
                 components.push(owner);
             }
+        }
+        if !spark_blas.is_empty() {
+            components.extend(serving::blas_components(
+                "sm_121",
+                &spark_blas,
+                maximum,
+                PhaseOrder::TARGET_THEN_DRAFT,
+            )?);
         }
         Ok(())
     }
@@ -1446,11 +1492,6 @@ impl Ling33Inputs {
                     self.routed.len()
                 )));
             }
-            if pc.online.is_some() && self.draft.is_some() {
-                return Err(invalid(
-                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
-                ));
-            }
             if pc.workspace_rows == 0 || pc.workspace_rows > self.shape.most_rows() {
                 return Err(invalid(format!(
                     "partial expert cache workspace_rows {} outside 1..={}",
@@ -1564,37 +1605,10 @@ impl Recipe for Ling33Inputs {
                 if self.sparks > 0 {
                     components.extend(when(self.held_on_sparks(held, maximum)?, &activation));
                     if let Some(online) = &pc.online {
-                        let mut export_comps = Vec::new();
-                        for rank in 0..self.sparks {
-                            let location = spark_location(rank);
-                            for (name, group, bytes, category) in [
-                                (
-                                    "expert_export",
-                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
-                                    online.spark_export_arena_bytes,
-                                    Category::Experts,
-                                ),
-                                (
-                                    "expert_export_reg",
-                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
-                                    online.spark_export_reg_bytes,
-                                    Category::Transport,
-                                ),
-                            ] {
-                                if bytes > 0 {
-                                    export_comps.extend(buffer(
-                                        format!("ling33.spark.{rank}.{name}.{held}"),
-                                        location,
-                                        bytes,
-                                        Lifetime::TARGET,
-                                        category,
-                                        group,
-                                        maximum,
-                                    ));
-                                }
-                            }
-                        }
-                        components.extend(when(export_comps, &activation));
+                        components.extend(when(
+                            online.spark_export_components("ling33", self.sparks, held, maximum),
+                            &activation,
+                        ));
                     }
                 }
                 continue;

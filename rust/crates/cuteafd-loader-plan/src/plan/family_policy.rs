@@ -17,7 +17,7 @@ pub struct FamilyPolicy {
 
 const ONE_DRAFTER: LaneSupport = LaneSupport::One { reason: DRAFTER };
 
-pub const FAMILY_POLICIES: &[FamilyPolicy; 27] = &[
+pub const FAMILY_POLICIES: &[FamilyPolicy; 26] = &[
     FamilyPolicy {
         id: "deepseek_v41",
         decode_lanes: LaneSupport::OneOrTwo { single_rtx: 1, dual_rtx: 2 },
@@ -282,22 +282,9 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 27] = &[
         spark_decode: Some(SparkDecode { rows: 64 }),
     },
     FamilyPolicy {
-        id: "ling3",
-        decode_lanes: LaneSupport::One {
-            reason: "the ling3 engine (#506) starts with one decode lane; a second lane needs its own KDA \
-                state lanes, workspaces and a two-lane A/B (#744)",
-        },
-        decode_rows: DecodeRowSupport::fixed(
-            128,
-            3,
-            "ling3 decode programs cover up to 128 rows (missing ling3_*_m256 export, #503)",
-        ),
-        spark_decode: Some(SparkDecode { rows: 64 }),
-    },
-    FamilyPolicy {
         id: "ling33",
         decode_lanes: LaneSupport::One {
-            reason: "Ling-3.3-flash starts with one decode lane like Ling-3.2-flash; a second lane needs its own KDA \
+            reason: "Ling-3.3-flash starts with one decode lane; a second lane needs its own KDA \
                 state lanes, workspaces and a two-lane A/B (#1398, #744)",
         },
         // Its drafter proposes 5 tokens a step (`dspark_config.block_size`).

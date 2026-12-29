@@ -2,7 +2,7 @@
 //! experts in one committed group. Namespace launches require push; planning or
 //! delivery failure never permits a mounted reread. Host embeddings land in
 //! their resident pinned owner; random-access Engram tables stay mapped.
-use crate::shared::experts::rtx::{dense::{self, Records}, push::{CoordinatorPush, PushedExperts, PushPolicy}};
+use crate::shared::experts::rtx::{dense::{self, Records}, push::{CoordinatorExperts, CoordinatorPush, PushedExperts, PushPolicy}};
 use crate::shared::memory::device::Device;
 use anyhow::{Context, Result};
 use cuteafd_loader_placement::OfficialV41Catalog;
@@ -24,17 +24,19 @@ pub(super) struct Planned<'a> {
 
 #[allow(clippy::type_complexity)]
 pub(super) fn plan<'a>(snapshot: &std::path::Path, catalog: &OfficialV41Catalog, devices: [Device<'a>; 2],
-    records: &Records, tp2_layers: usize, tp2_budgets: [usize; 2], draft_expert_bytes: usize, sparks: usize)
+    records: &Records, tp2_layers: usize, tp2_budgets: [usize; 2], draft_expert_bytes: usize, sparks: usize, fitq: Option<CoordinatorExperts>)
     -> Result<(Planned<'a>, Option<(Vec<std::net::TcpStream>, crate::shared::memory::push_exl3::CoordinatorRanks)>)> {
     let dense = dense::plan_records(snapshot, records.clone(), &devices, sparks)?;
-    use crate::shared::experts::{layer::ExpertLayer, rtx::push::{CoordinatorExperts, WholeOwner}};
+    use crate::shared::experts::{layer::ExpertLayer, rtx::push::WholeOwner};
     let owners = (0..2).map(|rank| {
         let mut selections = (0..tp2_layers).map(|layer| ExpertLayer::BackboneTp2 { layer, rank }).collect::<Vec<_>>();
         if draft_expert_bytes > 0 { selections.extend((0..3).map(|stage| ExpertLayer::DsparkTp2 { stage, rank })); }
         Ok(WholeOwner { rank, selections, budget: tp2_budgets[rank].checked_add(draft_expert_bytes)
             .context("V4.1 mixed expert admission overflow")? })
     }).collect::<Result<Vec<_>>>()?;
-    let experts = if draft_expert_bytes > 0 { Some(CoordinatorExperts::Native { owners }) }
+    anyhow::ensure!(fitq.is_none() || (tp2_layers == 0 && draft_expert_bytes == 0),
+        "V4.1 FITQ and native TP2 experts cannot share a rank");
+    let experts = if fitq.is_some() { fitq } else if draft_expert_bytes > 0 { Some(CoordinatorExperts::Native { owners }) }
         else if tp2_layers > 0 { Some(CoordinatorExperts::Tp2 {
             layers: (0..tp2_layers).collect(), budgets: tp2_budgets.to_vec(),
         }) } else { None };
@@ -49,8 +51,7 @@ pub(super) fn plan<'a>(snapshot: &std::path::Path, catalog: &OfficialV41Catalog,
 
 impl<'a> Planned<'a> {
     /// Receives both GPUs' ranks (dense and TP2 halves) while the Sparks load.
-    /// `Ok(None)`: the whole group fell back; the caller fills `records` and
-    /// loads its TP2 halves through the mount.
+    /// A namespace launch only publishes after the whole group commits.
     pub(super) fn receive(self, devices: [Device<'a>; 2], catalog: &OfficialV41Catalog)
         -> Result<Option<[PushedExperts<'a>; 2]>> {
         let Self { push, dense, sparks } = self;
@@ -73,15 +74,16 @@ pub(super) struct Whole<'a> {
 #[allow(clippy::type_complexity)]
 pub(super) fn plan_whole<'a>(snapshot: &std::path::Path, catalog: &OfficialV41Catalog,
     device: Device<'a>, records: &Records,
-    selected: &[(crate::shared::experts::layer::ExpertLayer, usize)], sparks: usize)
+    selected: &[(crate::shared::experts::layer::ExpertLayer, usize)], sparks: usize, fitq: Option<CoordinatorExperts>)
     -> Result<(Whole<'a>, Option<(Vec<std::net::TcpStream>, crate::shared::memory::push_exl3::CoordinatorRanks)>)> {
     let dense = dense::plan_records(snapshot, records.clone(), &[device], sparks)?;
     let budget = selected.iter().try_fold(0usize, |sum, (_, bytes)| sum.checked_add(*bytes))
         .context("V4.1 whole expert resident bytes overflow")?;
-    let experts = (!selected.is_empty()).then(|| crate::shared::experts::rtx::push::CoordinatorExperts::Whole {
+    anyhow::ensure!(fitq.is_none() || selected.is_empty(), "V4.1 FITQ and native whole experts cannot share a rank");
+    let experts = fitq.or_else(|| (!selected.is_empty()).then(|| CoordinatorExperts::Whole {
         owners: vec![crate::shared::experts::rtx::push::WholeOwner { rank: 0,
             selections: selected.iter().map(|(selection, _)| *selection).collect(), budget }],
-    });
+    }));
     let (push, ranks) = if sparks == 0 {
         (CoordinatorPush::prepare_alone(snapshot, Some(catalog), 1, experts)?, None)
     } else {
@@ -92,15 +94,13 @@ pub(super) fn plan_whole<'a>(snapshot: &std::path::Path, catalog: &OfficialV41Ca
 }
 
 impl<'a> Whole<'a> {
-    pub(super) fn receive(self, device: Device<'a>, catalog: &OfficialV41Catalog,
-        selected: &[(crate::shared::experts::layer::ExpertLayer, usize)], admitted: usize)
-        -> Result<Vec<crate::shared::experts::layer::ExpertWeights<'a>>> {
+    pub(super) fn receive(self, device: Device<'a>, catalog: &OfficialV41Catalog) -> Result<PushedExperts<'a>> {
         let Self { push, dense, sparks } = self;
         let (received, ()) = push.receive_with(vec![device], Some(catalog), sparks, Some(Ok(dense)), || ());
         let mut ranks = PushPolicy::Required.committed(received)?
             .context("V4.1 required whole payload")?;
         anyhow::ensure!(ranks.len() == 1, "V4.1 whole payload requires one coordinator rank");
-        ranks.remove(0).whole_native(selected, admitted)
+        Ok(ranks.remove(0))
     }
 }
 

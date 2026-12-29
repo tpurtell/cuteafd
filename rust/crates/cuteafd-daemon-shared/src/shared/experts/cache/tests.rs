@@ -172,9 +172,9 @@ fn make_synthetic_layer_init(
         rank: 0,
         ep_groups: 1,
         ep_rank: 0,
+        total_experts: 4,
         codebook: Exl3Codebook::FitqF32,
         ergo_unit_major: false,
-        ling_slice: None,
         ergo_spark_grouped: false,
         fitq2_abi: Default::default(),
         partial_residency: true,
@@ -388,6 +388,7 @@ impl ExpertPullClient for MockPullClient {
 struct MockRepack {
     next_fence: u64,
     ready: BTreeMap<u64, Result<bool>>,
+    poll_counts: BTreeMap<u64, usize>,
     drain_ok: bool,
     fail_start: Option<bool>, // Some(true) = PostEnqueue, Some(false) = PreEnqueue
     started: Vec<(usize, u64, usize, usize)>,
@@ -398,6 +399,7 @@ impl MockRepack {
         Self {
             next_fence: 1,
             ready: BTreeMap::new(),
+            poll_counts: BTreeMap::new(),
             drain_ok: true,
             fail_start: None,
             started: Vec::new(),
@@ -406,6 +408,10 @@ impl MockRepack {
 
     fn set_ready(&mut self, fence: u64, val: Result<bool>) {
         self.ready.insert(fence, val);
+    }
+
+    fn poll_count(&self, fence: u64) -> usize {
+        self.poll_counts.get(&fence).copied().unwrap_or(0)
     }
 }
 
@@ -431,15 +437,23 @@ impl RepackExecutor for MockRepack {
     }
 
     fn poll_repack(&mut self, fence_id: u64) -> Result<bool> {
+        *self.poll_counts.entry(fence_id).or_default() += 1;
+        // Mirror `GpuRepackExecutor::poll_repack`: consuming an `Ok(true)` fence removes it from
+        // `active_fences`, so any accidental re-poll of the same `fence_id` fails with unknown fence.
         match self.ready.get(&fence_id) {
-            Some(Ok(val)) => Ok(*val),
+            Some(Ok(true)) => {
+                self.ready.remove(&fence_id);
+                Ok(true)
+            }
+            Some(Ok(false)) => Ok(false),
             Some(Err(e)) => bail!("{e}"),
-            None => bail!("unknown fence {fence_id}"),
+            None => bail!("unknown repack fence_id {fence_id}"),
         }
     }
 
-    fn drain_repack_fallback(&mut self, _fence_id: u64) -> Result<()> {
+    fn drain_repack_fallback(&mut self, fence_id: u64) -> Result<()> {
         if self.drain_ok {
+            self.ready.remove(&fence_id);
             Ok(())
         } else {
             bail!("injected repack drain failure")
@@ -2143,5 +2157,1368 @@ fn fitq2_ep2_tp2_four_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() ->
     let s3 = coord.tick(22_000_000, None, |_| Ok(true))?; // Repacking -> Committed
     assert_eq!(s3.swaps_committed, 1);
     assert!(coord.master().layer(2).unwrap().is_resident(3));
+    Ok(())
+}
+
+/// `#1520` Step 4 Option C3 (Decision #455, Codex #52344):
+/// Pinned-map verify-vs-decode invariance — even when `#1518` RDMA pulls AND async GPU repacks
+/// complete mid-round (between draft and verify), `MasterResidentTable` and `global_epoch` stay
+/// byte-identical so verify and sequential plain decode observe the exact same resident map `R_E`.
+#[test]
+fn option_c3_pinned_map_verify_vs_decode_invariance_under_concurrent_repack() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    let l3_desc_before = coord.master().layer(3).unwrap().descriptor_map.clone();
+    let l3_bits_before = coord.master().layer(3).unwrap().resident_bitset.clone();
+    let l4_desc_before = coord.master().layer(4).unwrap().descriptor_map.clone();
+    let l4_bits_before = coord.master().layer(4).unwrap().resident_bitset.clone();
+
+    // Begin speculative round: pin active map at epoch 0.
+    let (pin, pinned_ep) = coord.begin_spec_round();
+    assert_eq!(pinned_ep, SwapEpoch(0));
+    assert!(coord.is_map_pinned());
+    assert_eq!(coord.pinned_epoch(), Some(SwapEpoch(0)));
+    assert_eq!(coord.telemetry().active_map_pins, 1);
+    assert_eq!(coord.telemetry().pinned_rounds_started, 1);
+
+    // Hot signal arrives and pull #1 starts during the pinned round.
+    let d1 = RouteDeltaBatch {
+        layers: vec![(3, 5, vec![(5, 25)])],
+        hot_routes: 2,
+        cold_routes: 25,
+        observed_waves: 5,
+    };
+    let s1 = coord.pump_transfers(1_000, Some(&d1), |_| Ok(true))?;
+    assert_eq!(s1.swaps_requested, 1);
+    assert_eq!(s1.swaps_committed, 0);
+    assert!(s1.map_pinned);
+
+    // Pull #1 completes mid-round (during draft) -> pump submits async GPU repack immediately!
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    let s2 = coord.pump_transfers(2_000, None, |_| Ok(true))?;
+    assert_eq!(s2.swaps_committed, 0);
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 3, promote_expert: 5, .. })
+    ));
+
+    // Async GPU repack finishes BEFORE verify even runs!
+    // Even if a mid-round `tick()` runs (e.g., NemoChonk `mtp_draft` -> `complete()`), the map
+    // MUST stay strictly frozen at `SwapEpoch(0)` and defer commit to `ready_commits`!
+    coord.repack_mut().set_ready(1, Ok(true));
+    let s3 = coord.tick(3_000, None, |_| Ok(true))?;
+    assert_eq!(s3.swaps_committed, 0, "pinned round MUST NOT commit swap mid-round");
+    assert_eq!(s3.swaps_deferred, 1);
+    assert_eq!(s3.ready_commits_pending, 1);
+    assert_eq!(s3.epoch, SwapEpoch(0));
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(coord.telemetry().swaps_deferred_by_pin, 1);
+    // Staging slot 0 was freed immediately once GPU repack completed!
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+    // Explicit `commit_ready_swaps` while pinned also refuses to mutate the map.
+    assert_eq!(coord.commit_ready_swaps(3_500)?, 0);
+
+    // Verify (lane 0) and sequential plain decode oracle (lane 1) observe byte-identical maps!
+    let (ep_verify, changed_verify) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    let (ep_decode, changed_decode) = coord.begin_lane_step(1, SwapEpoch(0))?;
+    assert_eq!(ep_verify, SwapEpoch(0));
+    assert_eq!(ep_decode, SwapEpoch(0));
+    assert!(changed_verify.is_empty());
+    assert!(changed_decode.is_empty());
+    assert_eq!(coord.master().layer(3).unwrap().descriptor_map, l3_desc_before);
+    assert_eq!(coord.master().layer(3).unwrap().resident_bitset, l3_bits_before);
+    assert_eq!(coord.master().layer(4).unwrap().descriptor_map, l4_desc_before);
+    assert_eq!(coord.master().layer(4).unwrap().resident_bitset, l4_bits_before);
+    coord.end_lane_step(0, ep_verify, 10)?;
+    coord.end_lane_step(1, ep_decode, 11)?;
+
+    // Release pin at verified boundary and tick -> deferred swap commits atomically (`0 -> 1`).
+    assert_eq!(coord.end_spec_round(pin)?, SwapEpoch(0));
+    assert!(!coord.is_map_pinned());
+    let s4 = coord.tick(4_000, None, |_| Ok(true))?;
+    assert_eq!(s4.swaps_committed, 1);
+    assert_eq!(s4.ready_commits_pending, 0);
+    assert_eq!(s4.epoch, SwapEpoch(1));
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    assert_eq!(coord.telemetry().active_map_pins, 0);
+    assert_eq!(coord.telemetry().pinned_rounds_released, 1);
+    Ok(())
+}
+
+/// `#1520` Step 4 Option C3 (Operator/Codex #52471):
+/// Continuous async `#1518` RDMA staging & repack overlap while the snapshot is pinned:
+/// with ONLY 1 staging slot (`staging_slots = 1`), completing Repack #1 mid-round frees staging
+/// slot 0 IMMEDIATELY and launches Pull #2 into slot 0 while the draft+verify round is STILL
+/// pinned; at the round boundary, Swap #1 commits with reader-fenced eviction while Repack #2
+/// stays cleanly in flight (never stalled or cancelled!).
+#[test]
+fn option_c3_continuous_async_swap_overlap_frees_staging_and_launches_next_pull_while_pinned() -> Result<()> {
+    // Tight `staging_slots = 1` proves zero staging-slot saturation across pinned rounds!
+    let mut coord = make_coordinator(2, 1)?;
+    let (pin, ep0) = coord.begin_spec_round();
+    assert_eq!(ep0, SwapEpoch(0));
+
+    // Seed demand for BOTH layer 3 (expert 5) and layer 4 (expert 6).
+    let demand = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(5, 30)]), (4, 4, vec![(6, 20)])],
+        hot_routes: 0,
+        cold_routes: 50,
+        observed_waves: 8,
+    };
+    let s1 = coord.pump_transfers(1_000, Some(&demand), |_| Ok(false))?;
+    assert_eq!(s1.swaps_requested, 1, "single staging slot launches highest-gain L3 pull first");
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Pulling { layer_id: 3, promote_expert: 5, .. })
+    ));
+
+    // Pull #1 finishes during draft -> pump immediately closes ticket & starts Repack #1 on slot 0.
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    let _ = coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    assert_eq!(coord.pull_client().unwrap().close_calls(t1), 1);
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 3, promote_expert: 5, repack_fence_id: 1, .. })
+    ));
+
+    // Repack #1 finishes while STILL pinned!
+    // Pump MUST:
+    //  1) defer Swap #1 into `ready_commits` (map frozen at epoch 0),
+    //  2) free staging slot 0 IMMEDIATELY, AND
+    //  3) launch Pull #2 (L4 expert 6) into the freed staging slot 0 in the SAME call!
+    coord.repack_mut().set_ready(1, Ok(true));
+    let s2 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    assert_eq!(s2.swaps_committed, 0);
+    assert_eq!(s2.swaps_deferred, 1);
+    assert_eq!(s2.swaps_requested, 1, "freed staging slot 0 must immediately launch L4 pull while pinned");
+    assert_eq!(s2.ready_commits_pending, 1);
+    assert_eq!(coord.global_epoch(), SwapEpoch(0));
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Pulling { layer_id: 4, promote_expert: 6, .. })
+    ));
+
+    // Pull #2 ALSO lands during verify -> starts Repack #2 (fence 2, still running on GPU).
+    let t2 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t2, State::Complete);
+    let _ = coord.pump_transfers(4_000, None, |_| Ok(false))?;
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 4, promote_expert: 6, repack_fence_id: 2, .. })
+    ));
+
+    // Verify executes on pinned epoch 0 and submits GPU completion fence 100 (still in flight).
+    let (verify_ep, changed) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(verify_ep, SwapEpoch(0));
+    assert!(changed.is_empty());
+    coord.end_lane_step(0, verify_ep, 100)?;
+
+    // Round boundary: release pin and tick while verify fence 100 AND Repack #2 are STILL running!
+    coord.end_spec_round(pin)?;
+    let s3 = coord.tick(5_000, None, |_| Ok(false))?;
+    assert_eq!(s3.swaps_committed, 1, "Swap #1 commits atomically at round boundary");
+    assert_eq!(s3.epoch, SwapEpoch(1));
+    assert_eq!(s3.ready_commits_pending, 0);
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    // Verify fence 100 is still running -> evicted L3 bundle MUST stay fenced in `retiring`!
+    assert_eq!(coord.master().retiring_count(), 1);
+    assert!(coord.policy().is_retiring(3, 1).unwrap());
+    // Incomplete Repack #2 MUST stay cleanly in flight (NOT stalled or cancelled!).
+    assert!(matches!(
+        coord.staging().state(0),
+        Some(StagingSlotState::Repacking { layer_id: 4, promote_expert: 6, repack_fence_id: 2, .. })
+    ));
+
+    // Next tick: verify fence 100 completes AND Repack #2 finishes -> retired L3 slot reclaims and
+    // Swap #2 commits cleanly!
+    coord.repack_mut().set_ready(2, Ok(true));
+    let s4 = coord.tick(6_000, None, |fid| Ok(fid == 100))?;
+    assert_eq!(s4.steps_retired, 1);
+    assert_eq!(s4.bundles_reclaimed, 1);
+    assert_eq!(s4.swaps_committed, 1);
+    assert_eq!(s4.epoch, SwapEpoch(2));
+    assert!(coord.master().layer(4).unwrap().is_resident(6));
+    assert_eq!(coord.master().retiring_count(), 0);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+    Ok(())
+}
+
+/// `#1520` Step 4 Option C3 (Codex #52344):
+/// Rejected-tail rollback, multi-swap FIFO ordering, nested-pin fail-closed release, and exact
+/// physical slot conservation across partial & full draft rejections (zero leaked pins or slots!).
+#[test]
+fn option_c3_rejected_tail_rollback_fifo_commit_nested_pins_and_slot_conservation() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    let check_slot_conservation = |c: &OnlineSwapCoordinator<MockPullClient, MockRepack>| {
+        for (&lid, layer) in c.master().layers() {
+            layer.validate().unwrap();
+            let resident = layer.resident_experts().len();
+            let free_fc1 = layer.fc1_free[0].len();
+            let free_fc2 = layer.fc2_free[0].len();
+            assert_eq!(
+                resident + free_fc1,
+                layer.fc1_caps[0],
+                "layer {lid} FC1 physical slot leak (resident={resident}, free={free_fc1}, cap={})",
+                layer.fc1_caps[0]
+            );
+            assert_eq!(
+                resident + free_fc2,
+                layer.fc2_caps[0],
+                "layer {lid} FC2 physical slot leak (resident={resident}, free={free_fc2}, cap={})",
+                layer.fc2_caps[0]
+            );
+        }
+    };
+
+    // Round 1 (partial draft tail rejection & rollback):
+    // Queue TWO completed repacks (L3 expert 5, then L4 expert 6) while pinned!
+    let (pin1, ep1) = coord.begin_spec_round();
+    assert_eq!(ep1, SwapEpoch(0));
+    let d = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(5, 30)]), (4, 4, vec![(6, 20)])],
+        hot_routes: 0,
+        cold_routes: 50,
+        observed_waves: 8,
+    };
+    let s = coord.pump_transfers(1_000, Some(&d), |_| Ok(false))?;
+    assert_eq!(s.swaps_requested, 2);
+    let (t_l3, t_l4) = match (
+        coord.staging().state(0).unwrap().clone(),
+        coord.staging().state(1).unwrap().clone(),
+    ) {
+        (
+            StagingSlotState::Pulling { ticket: a, layer_id: 3, .. },
+            StagingSlotState::Pulling { ticket: b, layer_id: 4, .. },
+        ) => (a, b),
+        other => panic!("unexpected pulling slots: {other:?}"),
+    };
+    coord.pull_client().unwrap().set_state(t_l3, State::Complete);
+    coord.pull_client().unwrap().set_state(t_l4, State::Complete);
+    coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    // Finish L4 repack (fence 2) BEFORE L3 repack (fence 1) to prove exact FIFO completion order!
+    coord.repack_mut().set_ready(2, Ok(true));
+    let sd1 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    assert_eq!(sd1.swaps_deferred, 1);
+    coord.repack_mut().set_ready(1, Ok(true));
+    let sd2 = coord.pump_transfers(4_000, None, |_| Ok(false))?;
+    assert_eq!(sd2.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 2);
+    assert_eq!(coord.ready_commits()[0].layer_id, 4);
+    assert_eq!(coord.ready_commits()[1].layer_id, 3);
+
+    // Verify runs on pinned epoch 0 (submits GPU fence 201), then rejects draft tail tokens.
+    let (vep, _) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(vep, SwapEpoch(0));
+    coord.end_lane_step(0, vep, 201)?;
+
+    // Also test nested pin: a nested pin MUST keep commits blocked until EVERY pin releases!
+    let (nested_pin, nested_ep) = coord.begin_spec_round();
+    assert_eq!(nested_ep, SwapEpoch(0));
+    assert_eq!(coord.telemetry().active_map_pins, 2);
+    coord.end_spec_round(nested_pin)?;
+    assert!(coord.is_map_pinned(), "outer pin1 still active");
+    assert_eq!(coord.tick(4_500, None, |_| Ok(false))?.swaps_committed, 0);
+
+    // Double-unpin and unknown pin fail closed!
+    assert!(coord.end_spec_round(nested_pin).is_err());
+    assert!(coord.end_spec_round(MapPinId(9999)).is_err());
+
+    // After rejected-tail rollback finishes, outer pin1 releases and boundary tick commits BOTH
+    // swaps atomically in exact FIFO order (`L4 -> epoch 1`, `L3 -> epoch 2`) while keeping BOTH
+    // evicted bundles fenced on verify fence 201!
+    coord.end_spec_round(pin1)?;
+    assert!(!coord.is_map_pinned());
+    let sb = coord.tick(5_000, None, |_| Ok(false))?;
+    assert_eq!(sb.swaps_committed, 2);
+    assert_eq!(sb.epoch, SwapEpoch(2));
+    assert_eq!(coord.master().layer(4).unwrap().layer_epoch, SwapEpoch(1));
+    assert_eq!(coord.master().layer(3).unwrap().layer_epoch, SwapEpoch(2));
+    assert_eq!(coord.master().retiring_count(), 2);
+
+    // Round 2 (next step from exact rolled-back frontier, full draft rejection):
+    // Lane 0 synced at epoch 0 now receives complete tables for BOTH changed layers `[3, 4]` at
+    // pinned epoch 2!
+    let (pin2, ep2) = coord.begin_spec_round();
+    assert_eq!(ep2, SwapEpoch(2));
+    let (vep2, changed2) = coord.begin_lane_step(0, SwapEpoch(0))?;
+    assert_eq!(vep2, SwapEpoch(2));
+    assert_eq!(changed2, vec![3, 4]);
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    assert!(coord.master().layer(4).unwrap().is_resident(6));
+    coord.end_lane_step(0, vep2, 202)?;
+    coord.end_spec_round(pin2)?;
+
+    // Fence 201 completes while fence 202 is still running -> Round 1's 2 retired bundles reclaim!
+    let sr1 = coord.tick(6_000, None, |fid| Ok(fid == 201))?;
+    assert_eq!(sr1.steps_retired, 1);
+    assert_eq!(sr1.bundles_reclaimed, 2);
+    assert_eq!(coord.master().retiring_count(), 0);
+
+    // Fence 202 completes -> completely quiescent, zero leaked pins/slots/bundles!
+    let sr2 = coord.tick(7_000, None, |fid| Ok(fid == 202))?;
+    assert_eq!(sr2.steps_retired, 1);
+    assert_eq!(coord.telemetry().active_map_pins, 0);
+    assert_eq!(coord.ready_commit_count(), 0);
+    assert_eq!(coord.master().retiring_count(), 0);
+    check_slot_conservation(&coord);
+    Ok(())
+}
+
+/// `#1520` Step 4 Option C3 (Decision `#455`, Review `#5530` `[IMPORTANT 2]`):
+/// Execution-level deterministic multi-round same-snapshot `R_t` verify vs serial-decode parity
+/// test under `EXPERT_SWAP_BOUNDARY=on` with real mid-round async `#1518` swaps completing into
+/// `ready_commits`, covering:
+/// 1. Full acceptance (`K = 3`, all 3 drafts accepted -> 4 rows kept),
+/// 2. Partial acceptance + draft rejection + KV/recurrent state rollback (`1` of `3` accepted),
+/// 3. Full rejection + rollback (`0` of `3` accepted) + next-step continuity across FIFO swap
+///    promotion (`R_0 -> R_1 -> R_2`), AND
+/// 4. Negative control proving the toy MoE combine has genuine 1-ULP RTX-TP1 vs Spark-TP2
+///    sensitivity that catches any mid-round map mutation or cross-snapshot comparison!
+#[test]
+fn option_c3_same_snapshot_verify_vs_serial_decode_parity_with_rollback_and_negative_control(
+) -> Result<()> {
+    const VOCAB: usize = 8;
+    const LAYERS: [usize; 2] = [3, 4];
+    const NUM_EXPERTS: usize = 8;
+
+    /// Round-to-nearest-even BF16 emulation (exact IEEE-754 BF16 ULP behavior).
+    fn bf16(x: f32) -> f32 {
+        let bits = x.to_bits();
+        let lsb = (bits >> 16) & 1;
+        let rounded = bits.wrapping_add(0x7FFF + lsb) & 0xFFFF_0000;
+        f32::from_bits(rounded)
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct FrozenResidencySnapshot {
+        epoch: SwapEpoch,
+        layers: BTreeMap<usize, (Vec<i32>, Vec<u64>)>,
+    }
+
+    impl FrozenResidencySnapshot {
+        fn capture(master: &MasterResidentTable) -> Self {
+            let layers = master
+                .layers()
+                .map(|(&lid, st)| (lid, (st.descriptor_map.clone(), st.resident_bitset.clone())))
+                .collect();
+            Self {
+                epoch: master.global_epoch(),
+                layers,
+            }
+        }
+
+        fn is_resident(&self, layer_id: usize, expert_id: usize) -> bool {
+            let (desc, bits) = &self.layers[&layer_id];
+            let bit_set = (bits[expert_id / 64] & (1u64 << (expert_id % 64))) != 0;
+            // Planar descriptor_map layout: [gate[E], up[E], down[E]].
+            let desc_resident = desc[expert_id] >= 0
+                && desc[NUM_EXPERTS + expert_id] >= 0
+                && desc[2 * NUM_EXPERTS + expert_id] >= 0;
+            assert_eq!(
+                bit_set, desc_resident,
+                "layer {layer_id} expert {expert_id} descriptor/bitset mismatch"
+            );
+            bit_set
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ToyModelState {
+        kv_cache: Vec<[u32; VOCAB]>,
+        recurrent: [u32; VOCAB],
+    }
+
+    impl ToyModelState {
+        fn initial(prompt_tokens: &[u32]) -> Self {
+            let mut st = Self {
+                kv_cache: Vec::new(),
+                recurrent: [0u32; VOCAB],
+            };
+            for (pos, &tok) in prompt_tokens.iter().enumerate() {
+                let mut kv = [0u32; VOCAB];
+                for (d, slot) in kv.iter_mut().enumerate() {
+                    let v = bf16(0.125 * ((tok as usize + pos * 3 + d) % 7 + 1) as f32);
+                    *slot = v.to_bits();
+                    st.recurrent[d] = bf16(f32::from_bits(st.recurrent[d]) + v * 0.25).to_bits();
+                }
+                st.kv_cache.push(kv);
+            }
+            st
+        }
+    }
+
+    /// Deterministic top-2 expert router hitting all experts `0..8` including swap targets `5, 6, 7`.
+    fn route_top2(layer_id: usize, token: u32, pos: usize) -> [usize; 2] {
+        let e0 = if layer_id == 3 {
+            // Ensure layer 3 regularly routes to expert 5 (swapped after R0) and expert 7 (after R1).
+            match (token as usize + pos) % 3 {
+                0 => 5,
+                1 => 7,
+                _ => 0,
+            }
+        } else {
+            // Ensure layer 4 regularly routes to expert 6 (swapped after R1).
+            match (token as usize + pos) % 3 {
+                0 => 6,
+                1 => 1,
+                _ => 4,
+            }
+        };
+        let e1 = (e0 + 1 + ((token as usize + pos * 5 + layer_id) % (NUM_EXPERTS - 1))) % NUM_EXPERTS;
+        [e0, e1]
+    }
+
+    /// Execute one token through the 2-layer MoE + KV/recurrent state model against `snapshot`.
+    ///
+    /// RTX-resident experts execute a TP1 accumulation `bf16(a + b)` while Spark-remote experts
+    /// execute a TP2 split reduction `bf16(bf16(a) + bf16(b))` with `a ≈ 1.003` and `b ≈ 0.003`
+    /// (genuine 1-ULP BF16 divergence near `1.0`, matching real RTX TP1 vs 2xSpark TP2 physics!).
+    fn step_one_token(
+        state: &mut ToyModelState,
+        token: u32,
+        snapshot: &FrozenResidencySnapshot,
+    ) -> ([u32; VOCAB], u32) {
+        let pos = state.kv_cache.len();
+        let mut hidden = [0.0f32; VOCAB];
+        // Attend over every committed KV row + recurrent state (so any un-rolled-back suffix
+        // immediately corrupts subsequent steps).
+        for (d, h) in hidden.iter_mut().enumerate() {
+            let mut acc = f32::from_bits(state.recurrent[d]);
+            for (k_pos, kv) in state.kv_cache.iter().enumerate() {
+                let w = 1.0 / ((pos - k_pos + 2) as f32);
+                acc = bf16(acc + f32::from_bits(kv[d]) * w);
+            }
+            let emb = bf16(0.25 * (((token as usize * 5 + pos * 3 + d) % 11) as f32 - 5.0));
+            *h = bf16(acc + emb);
+        }
+
+        for layer_id in LAYERS {
+            let routed = route_top2(layer_id, token, pos);
+            for (d, h) in hidden.iter_mut().enumerate() {
+                let mut layer_acc = *h;
+                for &expert in &routed {
+                    let sign = if (expert + d + pos + token as usize) % 2 == 0 { 1.0 } else { -1.0 };
+                    // Choose (a, b) near 1.0 whose TP1 sum `bf16(a + b)` differs by 1 BF16 ULP from
+                    // TP2 split `bf16(bf16(a) + bf16(b))` (`1.003 + 0.003 = 1.006 -> 1.0078125` vs
+                    // `bf16(1.003) + bf16(0.003) = 1.0 + 0.00299 -> 1.0`).
+                    let a = sign * (1.0 + 0.003 + 0.0001 * ((expert + d) % 3) as f32);
+                    let b = sign * (0.003 + 0.0001 * ((layer_id + pos) % 3) as f32);
+                    let expert_out = if snapshot.is_resident(layer_id, expert) {
+                        bf16(a + b)
+                    } else {
+                        bf16(bf16(a) + bf16(b))
+                    };
+                    layer_acc = bf16(layer_acc + expert_out * 0.5);
+                }
+                *h = layer_acc;
+            }
+        }
+
+        let mut logits_bits = [0u32; VOCAB];
+        let mut kv_entry = [0u32; VOCAB];
+        let mut best_tok = 0usize;
+        let mut best_val = f32::NEG_INFINITY;
+        for d in 0..VOCAB {
+            let logit = bf16(hidden[d] + 0.03125 * (((d * 7 + token as usize + pos) % 9) as f32));
+            logits_bits[d] = logit.to_bits();
+            kv_entry[d] = hidden[d].to_bits();
+            state.recurrent[d] =
+                bf16(f32::from_bits(state.recurrent[d]) * 0.5 + hidden[d] * 0.25).to_bits();
+            if logit > best_val || (logit == best_val && d < best_tok) {
+                best_val = logit;
+                best_tok = d;
+            }
+        }
+        state.kv_cache.push(kv_entry);
+        (logits_bits, best_tok as u32)
+    }
+
+    /// Multi-token speculative verify + rejection/rollback executing against live `master`.
+    fn verify_spec_round(
+        state: &mut ToyModelState,
+        anchor: u32,
+        drafts: &[u32],
+        live_master: &MasterResidentTable,
+    ) -> (Vec<[u32; VOCAB]>, Vec<u32>, usize) {
+        let base_len = state.kv_cache.len();
+        let mut working = state.clone();
+        let mut row_logits = Vec::with_capacity(drafts.len() + 1);
+        let mut target_tokens = Vec::with_capacity(drafts.len() + 1);
+        let mut post_row_states = Vec::with_capacity(drafts.len() + 1);
+
+        let inputs: Vec<u32> = std::iter::once(anchor).chain(drafts.iter().copied()).collect();
+        for tok in inputs {
+            let snap = FrozenResidencySnapshot::capture(live_master);
+            let (logits, target) = step_one_token(&mut working, tok, &snap);
+            row_logits.push(logits);
+            target_tokens.push(target);
+            post_row_states.push(working.clone());
+        }
+
+        // Speculative acceptance scan: count consecutive matching draft tokens.
+        let mut accepted_drafts = 0usize;
+        while accepted_drafts < drafts.len() && drafts[accepted_drafts] == target_tokens[accepted_drafts] {
+            accepted_drafts += 1;
+        }
+        let kept_rows = accepted_drafts + 1;
+        // Roll back the rejected draft suffix so KV and recurrent state match the exact accepted frontier!
+        *state = post_row_states[accepted_drafts].clone();
+        assert_eq!(state.kv_cache.len(), base_len + kept_rows);
+        (
+            row_logits[..kept_rows].to_vec(),
+            target_tokens[..kept_rows].to_vec(),
+            accepted_drafts,
+        )
+    }
+
+    /// Plain serial 1-token-at-a-time decode on the frozen snapshot `R_t`.
+    fn serial_decode_on_snapshot(
+        state_before: &ToyModelState,
+        anchor: u32,
+        steps: usize,
+        frozen: &FrozenResidencySnapshot,
+    ) -> (Vec<[u32; VOCAB]>, Vec<u32>, ToyModelState) {
+        let mut st = state_before.clone();
+        let mut logits = Vec::with_capacity(steps);
+        let mut emitted = Vec::with_capacity(steps);
+        let mut cur = anchor;
+        for _ in 0..steps {
+            let (l, next) = step_one_token(&mut st, cur, frozen);
+            logits.push(l);
+            emitted.push(next);
+            cur = next;
+        }
+        (logits, emitted, st)
+    }
+
+    let mut coord = make_coordinator(2, 4)?;
+    let init_ready_cap = coord.ready_commits.capacity();
+    assert!(
+        init_ready_cap >= 4,
+        "ready_commits must be pre-sized at coordinator init (got {init_ready_cap})"
+    );
+    let mut spec_state = ToyModelState::initial(&[1, 4, 2]);
+    let mut serial_state = spec_state.clone();
+    let mut anchor = 3u32;
+    let mut lane_synced_epoch = SwapEpoch(0);
+    let mut next_fence = 100u64;
+
+    // -------------------------------------------------------------------------
+    // ROUND 1: Full acceptance (K = 3, all 3 drafts accepted -> 4 verified rows)
+    // while async Pull #1 + Repack #1 (`L3 expert 5`) COMPLETE mid-round while pinned!
+    // -------------------------------------------------------------------------
+    let (pin1, ep_r1) = coord.begin_spec_round();
+    assert_eq!(ep_r1, SwapEpoch(0));
+    let snapshot_r0 = FrozenResidencySnapshot::capture(coord.master());
+
+    // Build a 3-token draft proposal matching target on R_0 (full acceptance scenario).
+    let (_, r1_perfect_targets, _) = serial_decode_on_snapshot(&spec_state, anchor, 3, &snapshot_r0);
+    let r1_drafts = r1_perfect_targets;
+
+    // Mid-round async `#1518` transfer completes BEFORE verify runs!
+    let demand_r1 = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(5, 40)])],
+        hot_routes: 0,
+        cold_routes: 40,
+        observed_waves: 4,
+    };
+    assert_eq!(coord.pump_transfers(1_000, Some(&demand_r1), |_| Ok(false))?.swaps_requested, 1);
+    let t1 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t1, State::Complete);
+    coord.pump_transfers(2_000, None, |_| Ok(false))?;
+    coord.repack_mut().set_ready(1, Ok(true));
+    let p1 = coord.pump_transfers(3_000, None, |_| Ok(false))?;
+    assert_eq!(p1.swaps_committed, 0, "pinned Round 1 must NOT commit L3 expert 5 mid-round");
+    assert_eq!(p1.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(coord.global_epoch(), SwapEpoch(0));
+
+    // Verify runs on pinned R_0 while `ready_commits` holds completed Swap #1!
+    let (vep1, changed1) = coord.begin_lane_step(0, lane_synced_epoch)?;
+    assert_eq!(vep1, SwapEpoch(0));
+    assert!(changed1.is_empty());
+    let r1_state_before = spec_state.clone();
+    let (r1_verify_logits, r1_verify_tokens, r1_acc) =
+        verify_spec_round(&mut spec_state, anchor, &r1_drafts, coord.master());
+    assert_eq!(r1_acc, 3, "Round 1 must exercise full 3/3 draft acceptance");
+    let f1 = next_fence;
+    next_fence += 1;
+    coord.end_lane_step(0, vep1, f1)?;
+    lane_synced_epoch = vep1;
+
+    // Compare against serial plain decode on frozen R_0 -> 100% bit-identical!
+    let (r1_serial_logits, r1_serial_tokens, r1_serial_after) =
+        serial_decode_on_snapshot(&serial_state, anchor, r1_acc + 1, &snapshot_r0);
+    assert_eq!(r1_verify_tokens, r1_serial_tokens, "Round 1 emitted tokens diverged");
+    assert_eq!(r1_verify_logits, r1_serial_logits, "Round 1 logits raw bits diverged on R_0");
+    assert_eq!(spec_state, r1_serial_after, "Round 1 post-accept KV/recurrent state diverged");
+    serial_state = r1_serial_after;
+    let r1_anchor_for_neg = anchor;
+    anchor = *r1_verify_tokens.last().unwrap();
+
+    // Unpin Round 1 -> boundary tick commits L3 expert 5 atomically (`R_0 -> R_1`)!
+    coord.end_spec_round(pin1)?;
+    let b1 = coord.tick(4_000, None, |_| Ok(false))?;
+    assert_eq!(b1.swaps_committed, 1);
+    assert_eq!(b1.epoch, SwapEpoch(1));
+    assert!(coord.master().layer(3).unwrap().is_resident(5));
+    let snapshot_r1 = FrozenResidencySnapshot::capture(coord.master());
+
+    // NEGATIVE CONTROL (proves non-vacuity of the 1-ULP residency-sensitivity check!):
+    // If L3 expert 5 had committed mid-round (between row 0 and row 1 without Option C3 pinning),
+    // verify row 1+ would run on R_1 while serial decode ran on R_0, producing DIFFERENT raw bits!
+    let mut unpinned_state = r1_state_before.clone();
+    let mut unpinned_logits = Vec::new();
+    let mut neg_tok = r1_anchor_for_neg;
+    for (idx, next_in) in std::iter::once(r1_anchor_for_neg)
+        .chain(r1_drafts.iter().copied())
+        .enumerate()
+    {
+        let snap = if idx == 0 { &snapshot_r0 } else { &snapshot_r1 };
+        let (l, t) = step_one_token(&mut unpinned_state, next_in, snap);
+        unpinned_logits.push(l);
+        neg_tok = t;
+    }
+    let _ = neg_tok;
+    assert_ne!(
+        unpinned_logits, r1_serial_logits,
+        "NEGATIVE CONTROL FAILED: mid-round R_0 -> R_1 mutation MUST change 1-ULP BF16 output bits!"
+    );
+
+    // -------------------------------------------------------------------------
+    // ROUND 2: Partial acceptance + draft rejection + KV/recurrent rollback (1 of 3 accepted,
+    // 2 drafts rejected & rolled back) while TWO async swaps (`L4 expert 6` then `L3 expert 7`)
+    // finish out-of-order mid-round into `ready_commits`!
+    // -------------------------------------------------------------------------
+    let (pin2, ep_r2) = coord.begin_spec_round();
+    assert_eq!(ep_r2, SwapEpoch(1));
+    assert_eq!(FrozenResidencySnapshot::capture(coord.master()), snapshot_r1);
+
+    // Construct a partial-accept draft proposal on R_1: draft[0] matches, draft[1] mismatches!
+    let (_, r2_oracle_targets, _) = serial_decode_on_snapshot(&spec_state, anchor, 3, &snapshot_r1);
+    let wrong_d1 = (r2_oracle_targets[1] + 1) % (VOCAB as u32);
+    let wrong_d2 = (r2_oracle_targets[2] + 2) % (VOCAB as u32);
+    let r2_drafts = vec![r2_oracle_targets[0], wrong_d1, wrong_d2];
+
+    // Queue TWO mid-round async swaps (`L3 expert 7`, `L4 expert 6`) finishing out of order (L4 first!).
+    let demand_r2 = RouteDeltaBatch {
+        layers: vec![(3, 4, vec![(7, 50)]), (4, 4, vec![(6, 35)])],
+        hot_routes: 0,
+        cold_routes: 85,
+        observed_waves: 6,
+    };
+    assert_eq!(coord.pump_transfers(5_000, Some(&demand_r2), |_| Ok(false))?.swaps_requested, 2);
+    let (t_l3, t_l4) = match (
+        coord.staging().state(0).unwrap().clone(),
+        coord.staging().state(1).unwrap().clone(),
+    ) {
+        (
+            StagingSlotState::Pulling { ticket: a, layer_id: 3, .. },
+            StagingSlotState::Pulling { ticket: b, layer_id: 4, .. },
+        ) => (a, b),
+        other => panic!("unexpected pulling slots in Round 2: {other:?}"),
+    };
+    coord.pull_client().unwrap().set_state(t_l3, State::Complete);
+    coord.pull_client().unwrap().set_state(t_l4, State::Complete);
+    coord.pump_transfers(6_000, None, |_| Ok(false))?;
+    // Finish L4 repack (fence 3) BEFORE L3 repack (fence 2) to verify FIFO order!
+    coord.repack_mut().set_ready(3, Ok(true));
+    assert_eq!(coord.pump_transfers(7_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    coord.repack_mut().set_ready(2, Ok(true));
+    assert_eq!(coord.pump_transfers(8_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 2);
+    assert_eq!(coord.ready_commits()[0].layer_id, 4);
+    assert_eq!(coord.ready_commits()[1].layer_id, 3);
+    assert_eq!(coord.global_epoch(), SwapEpoch(1), "Round 2 map must remain frozen at R_1");
+
+    // Lane sync sees only `[3]` changed from Round 1!
+    let (vep2, changed2) = coord.begin_lane_step(0, lane_synced_epoch)?;
+    assert_eq!(vep2, SwapEpoch(1));
+    assert_eq!(changed2, vec![3]);
+    let (r2_verify_logits, r2_verify_tokens, r2_acc) =
+        verify_spec_round(&mut spec_state, anchor, &r2_drafts, coord.master());
+    assert_eq!(r2_acc, 1, "Round 2 must exercise partial 1/3 acceptance + 2-row rollback");
+    let f2 = next_fence;
+    next_fence += 1;
+    coord.end_lane_step(0, vep2, f2)?;
+    lane_synced_epoch = vep2;
+
+    // Compare against serial plain decode on frozen R_1 -> 100% bit-identical including rollback!
+    let (r2_serial_logits, r2_serial_tokens, r2_serial_after) =
+        serial_decode_on_snapshot(&serial_state, anchor, r2_acc + 1, &snapshot_r1);
+    assert_eq!(r2_verify_tokens, r2_serial_tokens, "Round 2 accepted+correction tokens diverged");
+    assert_eq!(r2_verify_logits, r2_serial_logits, "Round 2 logits raw bits diverged on R_1");
+    assert_eq!(spec_state, r2_serial_after, "Round 2 rolled-back KV/recurrent state diverged");
+
+    // Cross-snapshot check: confirm Round 2 on R_1 genuinely differs in raw bits from R_0!
+    let (r2_on_r0_logits, _, _) =
+        serial_decode_on_snapshot(&serial_state, anchor, r2_acc + 1, &snapshot_r0);
+    assert_ne!(
+        r2_verify_logits, r2_on_r0_logits,
+        "Round 2 on R_1 must genuinely differ from R_0 (proving residency-sensitive execution)"
+    );
+
+    serial_state = r2_serial_after;
+    anchor = *r2_verify_tokens.last().unwrap();
+
+    // Unpin Round 2 -> boundary tick commits BOTH swaps in exact FIFO order (`L4 -> ep 2`, `L3 -> ep 3`)!
+    coord.end_spec_round(pin2)?;
+    let b2 = coord.tick(9_000, None, |fid| Ok(fid == f1))?;
+    assert_eq!(b2.swaps_committed, 2);
+    assert_eq!(b2.epoch, SwapEpoch(3));
+    assert_eq!(coord.master().layer(4).unwrap().layer_epoch, SwapEpoch(2));
+    assert_eq!(coord.master().layer(3).unwrap().layer_epoch, SwapEpoch(3));
+    assert!(coord.master().layer(4).unwrap().is_resident(6));
+    assert!(coord.master().layer(3).unwrap().is_resident(7));
+    let snapshot_r2 = FrozenResidencySnapshot::capture(coord.master());
+
+    // -------------------------------------------------------------------------
+    // ROUND 3: Full rejection + rollback (0 of 3 accepted, all 3 drafts rolled back)
+    // starting from Round 2's rolled-back frontier on newly promoted `R_2` (`epoch 3`),
+    // while another async swap completes mid-round into `ready_commits`!
+    // -------------------------------------------------------------------------
+    let (pin3, ep_r3) = coord.begin_spec_round();
+    assert_eq!(ep_r3, SwapEpoch(3));
+
+    let (_, r3_oracle_targets, _) = serial_decode_on_snapshot(&spec_state, anchor, 1, &snapshot_r2);
+    let r3_drafts = vec![
+        (r3_oracle_targets[0] + 1) % (VOCAB as u32),
+        (r3_oracle_targets[0] + 2) % (VOCAB as u32),
+        (r3_oracle_targets[0] + 3) % (VOCAB as u32),
+    ];
+
+    // Queue another mid-round swap (`L4 expert 4`) into `ready_commits` while Round 3 is pinned!
+    let demand_r3 = RouteDeltaBatch {
+        layers: vec![(4, 4, vec![(4, 90)])],
+        hot_routes: 0,
+        cold_routes: 90,
+        observed_waves: 4,
+    };
+    assert_eq!(coord.pump_transfers(10_000, Some(&demand_r3), |fid| Ok(fid <= f2))?.swaps_requested, 1);
+    let t4 = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(t4, State::Complete);
+    coord.pump_transfers(11_000, None, |_| Ok(false))?;
+    coord.repack_mut().set_ready(4, Ok(true));
+    assert_eq!(coord.pump_transfers(12_000, None, |_| Ok(false))?.swaps_deferred, 1);
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(coord.global_epoch(), SwapEpoch(3));
+
+    // Lane sync picks up BOTH changed layers `[3, 4]` from Round 2's boundary commits!
+    let (vep3, changed3) = coord.begin_lane_step(0, lane_synced_epoch)?;
+    assert_eq!(vep3, SwapEpoch(3));
+    assert_eq!(changed3, vec![3, 4]);
+    let (r3_verify_logits, r3_verify_tokens, r3_acc) =
+        verify_spec_round(&mut spec_state, anchor, &r3_drafts, coord.master());
+    assert_eq!(r3_acc, 0, "Round 3 must exercise full 0/3 rejection + 3-row rollback");
+    let f3 = next_fence;
+    coord.end_lane_step(0, vep3, f3)?;
+
+    let (r3_serial_logits, r3_serial_tokens, r3_serial_after) =
+        serial_decode_on_snapshot(&serial_state, anchor, 1, &snapshot_r2);
+    assert_eq!(r3_verify_tokens, r3_serial_tokens, "Round 3 correction token diverged");
+    assert_eq!(r3_verify_logits, r3_serial_logits, "Round 3 logits raw bits diverged on R_2");
+    assert_eq!(spec_state, r3_serial_after, "Round 3 full-rollback KV/recurrent state diverged");
+
+    // Unpin Round 3, commit queued swap, and drain final verify fence -> zero leaks!
+    coord.end_spec_round(pin3)?;
+    let b3 = coord.tick(13_000, None, |fid| Ok(fid <= f3))?;
+    assert_eq!(b3.swaps_committed, 1);
+    assert_eq!(b3.epoch, SwapEpoch(4));
+    assert!(coord.master().layer(4).unwrap().is_resident(4));
+    assert_eq!(coord.telemetry().active_map_pins, 0);
+    assert_eq!(coord.ready_commit_count(), 0);
+    assert_eq!(
+        coord.ready_commits.capacity(),
+        init_ready_cap,
+        "ready_commits must never reallocate on the serving path across pinned/unpinned rounds"
+    );
+    assert_eq!(coord.master().retiring_count(), 0);
+    for (_, layer) in coord.master().layers() {
+        layer.validate()?;
+        assert_eq!(layer.resident_experts().len() + layer.fc1_free[0].len(), layer.fc1_caps[0]);
+        assert_eq!(layer.resident_experts().len() + layer.fc2_free[0].len(), layer.fc2_caps[0]);
+    }
+    Ok(())
+}
+
+/// Review `#5530` + `#5541` `[IMPORTANT 2]`:
+/// Fallible `commit_swap` errors must preserve destination bundle ownership without re-polling a
+/// consumed repack fence:
+/// 1. `commit_ready_swaps` retains the front `ReadySwapCommit` on error.
+/// 2. After `Repacking -> poll_repack == Ok(true)` followed by a transient `commit_swap` error,
+///    the staging slot is immediately freed (NEVER left in `Repacking` and NEVER quarantined), the
+///    completed swap + `dst_bundle` are retained in `ready_commits`, and the next `tick` publishes
+///    the retained swap without calling `poll_repack` again on the consumed fence (`slots_quarantined == 0`).
+#[test]
+fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<()> {
+    let mut coord = make_coordinator(2, 4)?;
+    let fq4 = ExpertCodePair { fc1_marker: CODE_FQ4, fc2_marker: CODE_FQ4 };
+    let bogus_bundle = SlotBundle {
+        fc1_tier: 0,
+        fc1_local: 2,
+        fc2_tier: 0,
+        fc2_local: 2,
+    };
+
+    // 1) `commit_ready_swaps`: promote_expert=0 is ALREADY resident -> `commit_swap` fails and
+    //    `ready_commits` MUST retain the entry (never popped & dropped!).
+    coord.ready_commits.push_back(ReadySwapCommit {
+        promotion_id: PromotionId(77),
+        layer_id: 3,
+        promote_expert: 0,
+        evict_expert: 1,
+        dst_bundle: bogus_bundle,
+        completed_ns: 1_000,
+    });
+    assert!(coord.commit_ready_swaps(2_000).is_err());
+    assert_eq!(
+        coord.ready_commit_count(),
+        1,
+        "failed commit_swap must NOT pop ReadySwapCommit before commit succeeds"
+    );
+    assert_eq!(coord.ready_commits()[0].promotion_id, PromotionId(77));
+    coord.ready_commits.clear();
+
+    // 2) Drive a real promotion on layer 3 (promote cold expert 5, evict resident expert 1) into
+    //    `StagingSlotState::Repacking` with fence 1.
+    let deltas = RouteDeltaBatch {
+        layers: vec![(3, 5, vec![(5, 10)])],
+        hot_routes: 0,
+        cold_routes: 10,
+        observed_waves: 5,
+    };
+    let s_req = coord.tick(1_000, Some(&deltas), |_| Ok(true))?;
+    assert_eq!(s_req.swaps_requested, 1);
+    let ticket = coord.pull_client().unwrap().last_ticket();
+    coord.pull_client().unwrap().set_state(ticket, State::Complete);
+    let _ = coord.tick(2_000, None, |_| Ok(true))?;
+    let (promo_id, reserved_bundle, fence_id) = match coord.staging().state(0) {
+        Some(StagingSlotState::Repacking {
+            promotion_id,
+            layer_id: 3,
+            promote_expert: 5,
+            evict_expert: 1,
+            dst_bundle,
+            repack_fence_id,
+            ..
+        }) => (*promotion_id, *dst_bundle, *repack_fence_id),
+        other => panic!("expected slot 0 in Repacking for L3 5->1, got {other:?}"),
+    };
+
+    // Inject a transient `commit_swap` failure by temporarily swapping expert 1 out (so `commit_swap`
+    // rejects `evict_expert == 1` as not resident when fence 1 completes).
+    let tmp_bundle = coord
+        .master
+        .reserve_dest_bundle(3, fq4)?
+        .expect("second k_stage slot must be free");
+    coord.master.commit_swap(3, 6, 1, tmp_bundle, &coord.epochs)?;
+    assert!(!coord.master().layer(3).unwrap().is_resident(1));
+
+    // Complete fence 1: `poll_repack(fence_id)` returns `Ok(true)` and consumes `fence_id` (just
+    // like `GpuRepackExecutor::active_fences.remove`), then `commit_swap` fails transiently.
+    coord.repack_mut().set_ready(fence_id, Ok(true));
+    assert!(
+        coord.tick(3_000, None, |_| Ok(true)).is_err(),
+        "transient commit_swap failure must propagate error"
+    );
+
+    // Verify all 3 post-failure invariants:
+    // (a) staging slot is cleanly Freed (NOT left in Repacking and NOT Quarantined),
+    assert!(
+        matches!(coord.staging().state(0), Some(StagingSlotState::Free)),
+        "completed repack must free staging slot even when commit_swap fails: {:?}",
+        coord.staging().state(0)
+    );
+    assert_eq!(coord.staging().quarantined_count(), 0);
+    assert_eq!(coord.telemetry().slots_quarantined, 0);
+    // (b) pending swap + reserved `dst_bundle` are safely retained in `ready_commits`,
+    assert_eq!(coord.ready_commit_count(), 1);
+    assert_eq!(
+        coord.ready_commits()[0],
+        ReadySwapCommit {
+            promotion_id: promo_id,
+            layer_id: 3,
+            promote_expert: 5,
+            evict_expert: 1,
+            dst_bundle: reserved_bundle,
+            completed_ns: 3_000,
+        }
+    );
+    // (c) `poll_repack` was called exactly once on the consumed fence, and not miscounted as pin-deferred.
+    assert_eq!(coord.repack().poll_count(fence_id), 1);
+    assert_eq!(coord.telemetry().swaps_deferred_by_pin, 0);
+    assert_eq!(coord.telemetry().swaps_committed, 0);
+
+    // Clear the transient `commit_swap` failure condition (restore expert 1 as resident).
+    let restore_bundle = coord
+        .master
+        .reserve_dest_bundle(3, fq4)?
+        .expect("retired expert 1 slot must be free");
+    coord.master.commit_swap(3, 1, 6, restore_bundle, &coord.epochs)?;
+    assert!(coord.master().layer(3).unwrap().is_resident(1));
+
+    // Next `tick` MUST NOT re-poll the consumed fence (which would fail with unknown repack fence_id
+    // and quarantine the slot!), and MUST publish the retained swap cleanly with zero quarantines!
+    let retry = coord.tick(4_000, None, |_| Ok(true))?;
+    assert_eq!(retry.swaps_committed, 1);
+    assert_eq!(retry.slots_quarantined, 0);
+    assert_eq!(coord.telemetry().slots_quarantined, 0);
+    assert_eq!(coord.staging().quarantined_count(), 0);
+    assert_eq!(coord.telemetry().swaps_committed, 1);
+    assert_eq!(coord.telemetry().swaps_deferred_by_pin, 0);
+    assert_eq!(
+        coord.repack().poll_count(fence_id),
+        1,
+        "next tick must NEVER re-poll an already-consumed repack fence"
+    );
+    assert_eq!(coord.ready_commit_count(), 0);
+    assert!(matches!(coord.staging().state(0), Some(StagingSlotState::Free)));
+    let layer3 = coord.master().layer(3).unwrap();
+    layer3.validate()?;
+    assert!(layer3.is_resident(5), "retained swap must promote expert 5 on retry");
+    assert!(!layer3.is_resident(1), "retained swap must evict expert 1 on retry");
+    assert_eq!(layer3.decode_bundle(5)?, Some(reserved_bundle));
+    assert_eq!(layer3.resident_experts().len() + layer3.fc1_free[0].len(), layer3.fc1_caps[0]);
+    assert_eq!(layer3.resident_experts().len() + layer3.fc2_free[0].len(), layer3.fc2_caps[0]);
+    assert!(
+        coord.ready_commits.capacity() >= 4,
+        "ready_commits must be pre-sized at init without growing on the serving path"
+    );
+    Ok(())
+}
+
+/// `#1505` R4 (`#52554` BLOCKER B1): interleaved EP (`ep == 3` with uneven `E = 7`, and `ep == 4`
+/// Ling-3.3 8S `EP4 x TP2` with `E = 8`). Proves:
+/// - `build_fitq2_spark_export_spec` emits exact `spec.total_experts == E` on every Spark rank
+///   (including short EP groups where `e * ep_groups != E`) and exact interleaved global expert IDs
+///   via `fitq_ep_global_expert` (e.g. group 1 local 0 -> global expert 1, NEVER contiguous `e`),
+/// - `Fitq2RepackPlan::execute_cpu` reconstructs EVERY expert `0..E` byte-for-byte identically to
+///   the RTX TP1 ground truth,
+/// - `OnlineSwapCoordinator::with_routed_tp` accepts uneven `E % ep != 0` and validates pre-DMA
+///   Spark shares via `fitq_expert_group` (rejecting contiguous-block rank pairs without issuing
+///   DMA, and committing exact interleaved rank pairs!).
+#[test]
+fn fitq2_ep3_and_ep4_interleaved_export_repack_and_coordinator_reject_contiguous_misload()
+-> Result<()> {
+    use crate::shared::experts::pull::{Board, Failure, PullError, Share};
+    use crate::shared::experts::pull_ring::Catalog;
+    use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
+    use std::sync::Mutex;
+
+    struct EpPull {
+        world: usize,
+        shares: Mutex<BTreeMap<(u32, u32), Vec<Share>>>,
+        board: Board,
+        serial: Mutex<u64>,
+        requests: Mutex<Vec<ExpertKey>>,
+    }
+    impl ExpertPullClient for EpPull {
+        fn spark_world(&self) -> usize {
+            self.world
+        }
+        fn shares(&self, key: ExpertKey) -> std::result::Result<Vec<Share>, PullError> {
+            self.shares
+                .lock()
+                .unwrap()
+                .get(&(key.layer, key.expert))
+                .cloned()
+                .ok_or(PullError::Unknown(key))
+        }
+        fn request(&self, key: ExpertKey, _offset: u64) -> std::result::Result<Ticket, PullError> {
+            self.requests.lock().unwrap().push(key);
+            let mut s = self.serial.lock().unwrap();
+            *s += 1;
+            self.board.open(*s).ok_or(PullError::Full)
+        }
+        fn state(&self, _ticket: Ticket) -> State {
+            State::Complete
+        }
+        fn cancel(&self, _ticket: Ticket) {}
+        fn close(&self, ticket: Ticket) {
+            self.board.close(ticket);
+        }
+    }
+    struct ReadyRepack {
+        expected_tp: usize,
+        seq: u64,
+    }
+    impl RepackExecutor for ReadyRepack {
+        fn start_repack(
+            &mut self,
+            _: usize,
+            _: u64,
+            plan: &Fitq2RepackPlan,
+        ) -> std::result::Result<u64, RepackStartError> {
+            assert_eq!(plan.spark_world, self.expected_tp);
+            self.seq += 1;
+            Ok(self.seq)
+        }
+        fn poll_repack(&mut self, _: u64) -> Result<bool> {
+            Ok(true)
+        }
+        fn drain_repack_fallback(&mut self, _: u64) -> Result<()> {
+            Ok(Failure::Link).map(|_| ())
+        }
+    }
+
+    // (label, total_experts, ep_groups, routed_tp, resident_init, cold_target, wrong_contiguous_ranks)
+    let cases: &[(&str, usize, usize, usize, &[usize], usize, &[u8])] = &[
+        // Ling-3.3 8S EP4xTP2 (even E=8): expert 1 belongs to interleaved ep_rank=1 (ranks [2,3]),
+        // whereas buggy contiguous `expert / ep_block` mapped expert 1 to ep_rank=0 (ranks [0,1]).
+        ("EP4xTP2_E8", 8, 4, 2, &[0, 4], 1, &[0, 1]),
+        // 6S EP3xTP2 with UNEVEN E=7 (group sizes 3, 2, 2): expert 2 belongs to interleaved
+        // ep_rank=2 (ranks [4,5]), NOT contiguous ep_rank=0 (ranks [0,1]).
+        ("EP3xTP2_E7_uneven", 7, 3, 2, &[0, 3], 2, &[0, 1]),
+        // 3S EP3xTP1 with UNEVEN E=5 (group sizes 2, 2, 1): expert 1 belongs to interleaved
+        // ep_rank=1 (rank [1]), NOT contiguous ep_rank=0 (rank [0]).
+        ("EP3xTP1_E5_uneven", 5, 3, 1, &[0, 3], 1, &[0]),
+    ];
+
+    for &(label, total_e, ep_groups, routed_tp, resident_init, cold_target, wrong_ranks) in cases {
+        let spark_world = ep_groups * routed_tp;
+        let dir = tempfile::tempdir()?;
+        // Layer 0: mixed codes (verifying byte-exact repack across code tiers);
+        // Layer 1: uniform `fq4` (so any cold expert shares the code pool with resident experts).
+        let mixed_codes: Vec<(&str, &str)> = (0..total_e)
+            .map(|e| match e % 3 {
+                0 => ("fq4", "fq4"),
+                1 => ("fq2", "fq4"),
+                _ => ("fq4", "fq2"),
+            })
+            .collect();
+        let uniform_codes: Vec<(&str, &str)> = vec![("fq4", "fq4"); total_e];
+        write_routed_code_fixture(dir.path(), 256, 256, &[&mixed_codes, &uniform_codes])?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let prefix0 = "model.layers.0.mlp";
+
+        // 1. Ground-truth RTX TP1 layer 0.
+        let rtx_full_plan = plan_routed_layer_staging_ep(
+            &view,
+            prefix0,
+            1,
+            0,
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!((rtx_full_plan.total_experts, rtx_full_plan.experts), (total_e, total_e));
+        let mut rtx_full_sink = HostArenaSink::new(
+            cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                format!("rtx-full-{label}"),
+                rtx_full_plan.arena_regions.clone(),
+            )?,
+        );
+        stage_routed_layer(view.snapshot(), &rtx_full_plan, &mut rtx_full_sink)?;
+        let rtx_full_residency = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &rtx_full_plan,
+        )?;
+
+        // 2. Stage all `spark_world` Spark ranks and check exact interleaved global expert IDs.
+        let mut spark_sinks = Vec::with_capacity(spark_world);
+        let mut spark_specs = Vec::with_capacity(spark_world);
+        let mut catalogs = Vec::with_capacity(spark_world);
+        for rank in 0..spark_world {
+            let ep_rank = rank / routed_tp;
+            let tp_rank = rank % routed_tp;
+            let want_local =
+                cuteafd_core::tp_units::fitq_ep_group_size(total_e, ep_groups, ep_rank).unwrap();
+            let sp_plan = plan_routed_layer_staging_ep(
+                &view,
+                prefix0,
+                routed_tp,
+                tp_rank,
+                ep_groups,
+                ep_rank,
+                true,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            assert_eq!(
+                (sp_plan.ep_groups, sp_plan.ep_rank, sp_plan.total_experts, sp_plan.experts),
+                (ep_groups, ep_rank, total_e, want_local),
+                "{label} rank {rank}"
+            );
+            let mut sink = HostArenaSink::new(
+                cuteafd_loader_placement::serving_capacity::WeightArenaLayout::new(
+                    format!("spark-{label}-r{rank}"),
+                    sp_plan.arena_regions.clone(),
+                )?,
+            );
+            stage_routed_layer(view.snapshot(), &sp_plan, &mut sink)?;
+            let sp_residency = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(0),
+                &sp_plan,
+            )?;
+            assert_eq!(sp_residency.total_experts, total_e, "{label} rank {rank}");
+            let spec = build_fitq2_spark_export_spec(&sp_residency, ExpertTileOrder::InputMajor)?;
+            assert_eq!(
+                (spec.total_experts, spec.ep_groups, spec.ep_rank),
+                (total_e, ep_groups, ep_rank),
+                "{label} rank {rank}"
+            );
+            let exported_ids: Vec<usize> = spec.experts.iter().map(|ex| ex.expert_id).collect();
+            let expected_ids: Vec<usize> = (0..want_local)
+                .map(|local| {
+                    cuteafd_core::tp_units::fitq_ep_global_expert(
+                        total_e, ep_groups, ep_rank, local,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                exported_ids, expected_ids,
+                "{label} rank {rank} (ep_rank={ep_rank}) must export exact interleaved global IDs"
+            );
+            let mut sizes = vec![0u32; spec.total_experts];
+            for exp in &spec.experts {
+                sizes[exp.expert_id] = exp.total_bytes as u32;
+            }
+            catalogs.push(Catalog::new([(0u32, sizes)]));
+            spark_sinks.push(sink);
+            spark_specs.push(spec);
+        }
+
+        // Build `shares[(layer, global_expert)]` identically to `PullTransport::start`.
+        let mut shares_map = BTreeMap::<(u32, u32), Vec<Share>>::new();
+        for (rank, catalog) in catalogs.iter().enumerate() {
+            for (layer, experts) in catalog.layers() {
+                for (expert, &bytes) in experts.iter().enumerate().filter(|(_, &b)| b > 0) {
+                    shares_map
+                        .entry((layer, expert as u32))
+                        .or_default()
+                        .push(Share { rank: rank as u8, bytes });
+                }
+            }
+        }
+        for eid in 0..total_e {
+            let slot = cuteafd_core::tp_units::fitq_expert_group(eid, total_e, ep_groups).unwrap();
+            let want_ranks: Vec<u8> = (0..routed_tp)
+                .map(|tp| (slot.ep_rank * routed_tp + tp) as u8)
+                .collect();
+            let got_ranks: Vec<u8> = shares_map[&(0u32, eid as u32)]
+                .iter()
+                .map(|s| s.rank)
+                .collect();
+            assert_eq!(got_ranks, want_ranks, "{label} expert {eid} owning Spark ranks");
+        }
+
+        // 3. Reconstruct EVERY expert `0..total_e` via `Fitq2RepackPlan::execute_cpu` and verify
+        //    100% byte-for-byte parity with the RTX TP1 ground truth!
+        let mut dst_buffers: BTreeMap<String, Vec<u8>> = rtx_full_plan
+            .arena_regions
+            .iter()
+            .map(|(name, bytes)| (name.clone(), vec![0u8; *bytes]))
+            .collect();
+        for spec_buf in &rtx_full_residency.buffers {
+            if !spec_buf.initial_words.is_empty() {
+                let dst = dst_buffers.get_mut(&spec_buf.name).unwrap();
+                for (chunk, &w) in dst.chunks_exact_mut(4).zip(&spec_buf.initial_words) {
+                    chunk.copy_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        let target_geom = Fitq2TargetGeometry {
+            layer_id: 0,
+            hidden: rtx_full_plan.hidden,
+            global_intermediate: rtx_full_plan.global_intermediate,
+            experts: total_e,
+            gated: rtx_full_plan.gated,
+            tile_order: rtx_full_plan.tile_order,
+            tiers: rtx_full_residency.tiers.clone(),
+            projection_counts: rtx_full_residency.projection_counts.clone(),
+        };
+        let local_mask = (1i32 << 9) - 1;
+        for eid in 0..total_e {
+            let expert_shares = &shares_map[&(0u32, eid as u32)];
+            let mut pull_slot = Vec::new();
+            let mut share_lens = Vec::with_capacity(routed_tp);
+            let mut codes = None;
+            for sh in expert_shares {
+                let rank = usize::from(sh.rank);
+                let exp_spec = spark_specs[rank]
+                    .experts
+                    .iter()
+                    .find(|ex| ex.expert_id == eid)
+                    .expect("expert present on its interleaved EP rank");
+                codes = Some(ExpertCodePair {
+                    fc1_marker: exp_spec.fc1_marker,
+                    fc2_marker: exp_spec.fc2_marker,
+                });
+                share_lens.push(exp_spec.total_bytes);
+                for ext in &exp_spec.extents {
+                    let src_buf = spark_sinks[rank].view_bytes(&ext.buffer_name)?;
+                    pull_slot.extend_from_slice(&src_buf[ext.offset..ext.offset + ext.bytes]);
+                }
+            }
+            let up_word = rtx_full_plan.descriptor_map[total_e + eid];
+            let down_word = rtx_full_plan.descriptor_map[2 * total_e + eid];
+            let dst_bundle = SlotBundle {
+                fc1_tier: (up_word >> 9) as usize,
+                fc1_local: (up_word & local_mask) as usize,
+                fc2_tier: (down_word >> 9) as usize,
+                fc2_local: (down_word & local_mask) as usize,
+            };
+            let plan = Fitq2RepackPlan::build(
+                &target_geom,
+                routed_tp,
+                eid,
+                codes.unwrap(),
+                dst_bundle,
+                &share_lens,
+            )?;
+            plan.execute_cpu(&pull_slot, &mut dst_buffers)?;
+        }
+        for (name, _) in &rtx_full_plan.arena_regions {
+            assert_eq!(
+                dst_buffers[name].as_slice(),
+                rtx_full_sink.view_bytes(name)?,
+                "{label}: interleaved EP repack mismatch on buffer {name}"
+            );
+        }
+
+        // 4. Coordinator pre-DMA rank check on layer 1: MUST reject contiguous ranks and commit
+        //    exact interleaved ranks for `cold_target`.
+        let prefix1 = "model.layers.1.mlp";
+        let l1_partial = plan_partial_routed_layer_staging(
+            &view,
+            prefix1,
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+            resident_init,
+        )?;
+        let l1_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(1),
+            &l1_partial,
+        )?;
+        let cold_slot =
+            cuteafd_core::tp_units::fitq_expert_group(cold_target, total_e, ep_groups).unwrap();
+        let l1_sp = plan_routed_layer_staging_ep(
+            &view,
+            prefix1,
+            routed_tp,
+            0,
+            ep_groups,
+            cold_slot.ep_rank,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let l1_sp_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(1),
+            &l1_sp,
+        )?;
+        let l1_spec = build_fitq2_spark_export_spec(&l1_sp_res, ExpertTileOrder::InputMajor)?;
+        let cold_spec = l1_spec
+            .experts
+            .iter()
+            .find(|ex| ex.expert_id == cold_target)
+            .expect("cold target exported by its interleaved EP group");
+        let code = ExpertCodePair {
+            fc1_marker: cold_spec.fc1_marker,
+            fc2_marker: cold_spec.fc2_marker,
+        };
+        let share_b = cold_spec.total_bytes as u32;
+        let max_pull = (share_b as u64) * (routed_tp as u64);
+        let (slot_stride, _) =
+            cuteafd_core::expert_cache::online_pull_area_logical_bytes(max_pull, 2)?;
+        let l1_geom = Fitq2TargetGeometry {
+            layer_id: 1,
+            hidden: l1_partial.hidden,
+            global_intermediate: l1_partial.global_intermediate,
+            experts: total_e,
+            gated: true,
+            tile_order: ExpertTileOrder::InputMajor,
+            tiers: l1_res.tiers.clone(),
+            projection_counts: l1_res.projection_counts.clone(),
+        };
+        let master = MasterResidentTable::new(
+            vec![MasterLayerInit {
+                layer_id: 1,
+                layout: l1_res,
+                gated: true,
+                expert_codes: vec![code; total_e],
+                descriptor_map: l1_partial.descriptor_map.clone(),
+                resident_bitset: l1_partial.resident_bitset(),
+                bitset_device_offset: 0,
+            }],
+            1,
+        )?;
+        let bad_shares = BTreeMap::from([(
+            (1u32, cold_target as u32),
+            wrong_ranks
+                .iter()
+                .map(|&rank| Share { rank, bytes: share_b })
+                .collect::<Vec<_>>(),
+        )]);
+        let policy_cfg = OnlinePolicyConfig {
+            max_in_flight: 1,
+            max_swaps_per_step: 1,
+            min_hold_ns: 0,
+            retry_cooldown_ns: 1_000,
+            base_hysteresis: 1.0,
+            max_hysteresis: 1.0,
+            ..Default::default()
+        };
+        let mut coord = OnlineSwapCoordinator::new(
+            policy_cfg,
+            master,
+            BTreeMap::from([(1, l1_geom)]),
+            1,
+            2,
+            slot_stride,
+            spark_world,
+            Some(EpPull {
+                world: spark_world,
+                shares: Mutex::new(bad_shares),
+                board: Board::default(),
+                serial: Mutex::new(0),
+                requests: Mutex::new(Vec::new()),
+            }),
+            ReadyRepack { expected_tp: routed_tp, seq: 0 },
+            1_000,
+        )?
+        .with_routed_tp(routed_tp)?;
+
+        let hot_cold = RouteDeltaBatch {
+            hot_routes: 0,
+            cold_routes: 50,
+            observed_waves: 5,
+            layers: vec![(1, 5, vec![(cold_target, 50)])],
+        };
+        let s_bad = coord.tick(10_000_000, Some(&hot_cold), |_| Ok(true))?;
+        assert_eq!(
+            s_bad.swaps_requested, 0,
+            "{label}: contiguous ranks {wrong_ranks:?} for interleaved expert {cold_target} must fail pre-DMA"
+        );
+        assert_eq!(coord.telemetry().pull_failed_mismatch, 1, "{label}");
+        assert!(coord.pull_client().unwrap().requests.lock().unwrap().is_empty(), "{label}");
+
+        let good_ranks: Vec<Share> = (0..routed_tp)
+            .map(|tp| Share {
+                rank: (cold_slot.ep_rank * routed_tp + tp) as u8,
+                bytes: share_b,
+            })
+            .collect();
+        coord
+            .pull_client()
+            .unwrap()
+            .shares
+            .lock()
+            .unwrap()
+            .insert((1u32, cold_target as u32), good_ranks);
+        let s1 = coord.tick(20_000_000, Some(&hot_cold), |_| Ok(true))?;
+        assert_eq!(s1.swaps_requested, 1, "{label}");
+        let _ = coord.tick(21_000_000, None, |_| Ok(true))?;
+        let s3 = coord.tick(22_000_000, None, |_| Ok(true))?;
+        assert_eq!(s3.swaps_committed, 1, "{label}");
+        assert!(coord.master().layer(1).unwrap().is_resident(cold_target), "{label}");
+    }
     Ok(())
 }

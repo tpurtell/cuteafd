@@ -74,8 +74,9 @@ typedef struct {
   uint32_t hidden, depth, heads, kv_heads, head_dim, intermediate, patch_size, merger_width;
   float norm_eps; /* Muse: public feature RMS epsilon, internal LayerNorm stays 1e-5. */
   uint32_t geometry_reserved; /* Muse bit 0: raster (1) vs transposed (0) position interpolation.
-                               * Ling bit 0: Ling-3.3 learned position interpolation.
-                               * GLM bit 0: SwiGLU without a clamp (GLM-5.4). */
+                               * Ling bit 0: Ling-3.3 learned position interpolation; bit 1: native fq6 GEMMs.
+                               * GLM bit 0: SwiGLU without a clamp (GLM-5.4); bit 1: native fq6 GEMMs.
+                               * Hy4-flash ABI v4 bit 0: native #1619 packed fq6 vision GEMMs (162-bit mask in merger_extra[1..=3]). */
   uint64_t patch_bias, pos_embed, merger_norm_bias, merger_fc1_bias, merger_fc2_bias;
   uint64_t merger_extra[8];
   const uint64_t *norm1_bias, *norm2_bias, *q_norm, *k_norm;

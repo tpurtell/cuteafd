@@ -1091,6 +1091,7 @@ pub fn solve_prepared(
     contract.resident_weight_limit = request.resident_weight_limit;
     let mut budgets = budgets;
     apply_reserve_override(&mut contract, &mut budgets);
+    crate::placement::sampled_baseline::charge_sidecar_graph_growth(&mut contract);
     let requested = request.spark_reply_formats;
     let resolved = contract.spark_reply_formats;
     if [(requested.prefill, resolved.and_then(|formats| formats.prefill)),

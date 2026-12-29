@@ -88,8 +88,8 @@ async fn native_fragmented_json_history() -> Result<()> {
             Family::Hy4,
         ),
         (
-            "wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC",
-            "cc72179113573d751ed3245e3e58d3640694378d",
+            "wrldsuksgo2mars--Hy4.1-flash-FITQ2-4bpw",
+            "7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779",
             Family::Hy4,
         ),
         (
@@ -98,8 +98,8 @@ async fn native_fragmented_json_history() -> Result<()> {
             Family::Glm,
         ),
         (
-            "inclusionAI--Ling-3.2-flash",
-            "e3042e5f03c61d012b1574a0956bb03b16f464fc",
+            "inclusionAI--Ling-3.3-flash",
+            "dc830a57e4d00d675978946b7a48f33115a6af6c",
             Family::Ling,
         ),
     ] {

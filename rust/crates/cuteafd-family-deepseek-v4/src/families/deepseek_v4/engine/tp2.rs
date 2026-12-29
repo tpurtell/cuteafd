@@ -6,7 +6,28 @@ use crate::shared::experts::rtx::{Combine, ExchangeDtype, ExpertInput, FusedComb
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ops::Range;
-use crate::shared::peer_split::order::{self, Schedule};
+use crate::shared::peer_split::{order::{self, Schedule}, TerminalPeerError, TerminalState};
+
+fn require_active(state: TerminalState) -> Result<()> {
+    if state != TerminalState::Active { return Err(TerminalPeerError::Closed(state).into()); }
+    Ok(())
+}
+
+/// Selection outlives the verifier's submission guard. Only an engine already
+/// in teardown may bypass this guard. A peer timeout or Spark failure noticed
+/// before drainage must publish abort and quiesce links before waiting on ranks.
+fn cancel_with_guard(state: TerminalState, require_live: impl Fn() -> Result<()>,
+    healthy: impl Fn() -> Result<()>, drain: impl FnOnce() -> Result<()>,
+    shutdown: impl FnOnce() -> Result<()>) -> Result<()> {
+    crate::shared::experts::rtx::pair::submit(|| require_active(state), shutdown, || {
+        require_live()?;
+        healthy()?;
+        drain()?;
+        // A skipped peer wait or a failed wire can still let both streams drain.
+        require_live()?;
+        healthy()
+    })
+}
 
 /// Pinned host landings for the TP2 route diagnostic's device downloads.
 const ROUTE_CHECK: Tag = Tag::staging("v4/tp2/route-check");
@@ -255,16 +276,19 @@ impl<'a> Engine<'a> {
     }
 
     pub fn require_live(&self) -> Result<()> {
-        use crate::shared::peer_split::{TerminalPeerError, TerminalState};
-        let state = self.terminal.get();
-        if state != TerminalState::Active { return Err(TerminalPeerError::Closed(state).into()); }
+        require_active(self.terminal.get())?;
         if let Some(exchange) = &self.exchange { exchange.require_live()?; }
         if let Some(tp2) = &self.tp2 { tp2.routes.require_live()?; }
         Ok(())
     }
 
+    pub(crate) fn cancel_submission(&self, transports: &mut [SparkLink<'_>]) -> Result<()> {
+        cancel_with_guard(self.terminal.get(), || self.require_live(), crate::shared::spark_waves::healthy,
+            || self.drain_state(), || self.shutdown_submission(transports))
+    }
+
     pub fn shutdown_submission(&self, transports: &mut [SparkLink<'_>]) -> Result<()> {
-        use crate::shared::{experts::rtx::pair::{teardown, Teardown}, peer_split::TerminalState};
+        use crate::shared::experts::rtx::pair::{teardown, Teardown};
         if self.terminal.get() == TerminalState::Drained { return Ok(()); }
         self.terminal.set(TerminalState::Aborting);
         let transports = RefCell::new(transports);
@@ -673,6 +697,59 @@ impl<'a> Engine<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shared::experts::rtx::pair::{teardown, StepFailure, TestSubmission};
+
+    #[test]
+    fn cancel_guards_peer_and_spark_failures_before_and_after_drain() -> Result<()> {
+        use crate::shared::spark_waves::WaveError;
+        use cuteafd_ffi::peer_exchange::PeerWaitTimeout;
+
+        for after_drain in [false, true] {
+            for peer_timeout in [false, true] {
+                let drained = Cell::new(false);
+                let mut owners = TestSubmission::new(None);
+                let error = cancel_with_guard(TerminalState::Active, || {
+                    if peer_timeout && drained.get() == after_drain {
+                        return Err(PeerWaitTimeout { expected: 2, observed: 1, flag: 0 }.into());
+                    }
+                    Ok(())
+                }, || {
+                    if !peer_timeout && drained.get() == after_drain {
+                        return Err(WaveError::Failed("lost link".into()).into());
+                    }
+                    Ok(())
+                }, || { drained.set(true); Ok(()) }, || teardown(&mut owners)).unwrap_err();
+                assert_eq!(drained.get(), after_drain, "a known failure must abort before a normal drain");
+                let Some(StepFailure::Terminal { cause, .. }) = error.downcast_ref::<StepFailure>() else {
+                    panic!("cancellation bypassed terminal teardown: {error:#}");
+                };
+                assert!(if peer_timeout { cause.is::<PeerWaitTimeout>() } else { cause.is::<WaveError>() });
+                owners.verify_retired()?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_retires_on_drain_fault_but_never_restarts_teardown() -> Result<()> {
+        let mut owners = TestSubmission::new(None);
+        let mut drains = 0;
+        cancel_with_guard(TerminalState::Active, || Ok(()), || Ok(()),
+            || { drains += 1; Ok(()) }, || panic!("healthy engine retired"))?;
+        assert_eq!(drains, 1);
+        let error = cancel_with_guard(TerminalState::Active, || Ok(()), || Ok(()),
+            || anyhow::bail!("rank 0 drain failed"), || teardown(&mut owners)).unwrap_err();
+        assert!(StepFailure::is_terminal(&error));
+        owners.verify_retired()?;
+        for state in [TerminalState::Aborting, TerminalState::Drained, TerminalState::Retained] {
+            let error = cancel_with_guard(state, || panic!("peer check after shutdown"),
+                || panic!("Spark check after shutdown"), || panic!("drained twice"),
+                || panic!("aborted twice")).unwrap_err();
+            assert!(matches!(error.downcast_ref::<TerminalPeerError>(),
+                Some(TerminalPeerError::Closed(closed)) if *closed == state));
+        }
+        Ok(())
+    }
 
     fn schedule(layers: usize, local: usize, lanes: usize, decode: bool, broadcast: bool) -> Schedule {
         let mut s = Schedule::default();

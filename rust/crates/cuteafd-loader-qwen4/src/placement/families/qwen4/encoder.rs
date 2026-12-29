@@ -2,7 +2,7 @@
 //! one option of a `Variable::Encoder`, so the shared solve admits the tower
 //! beside the pool it chooses instead of a pre-solve guess at the KV target.
 use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::encoder::EncoderPlacement};
-use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::Allocation, placement::planner::Allowance, placement::planner::Budget, placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind, placement::planner::Device, placement::planner::Domain, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::PhaseOrder, placement::planner::Refusal, placement::planner::Requires, placement::planner::ResidentWeight, placement::planner::Variable, placement::planner::serving::BlasHead};
+use cuteafd_loader_placement::{placement::planner::Activation, placement::planner::Allocation, placement::planner::Allowance, placement::planner::Budget, placement::planner::ByteCurve, placement::planner::Component, placement::planner::ComponentKind, placement::planner::Device, placement::planner::Domain, placement::planner::DriverPageTable, placement::planner::Lifetime, placement::planner::Location, placement::planner::Phase, placement::planner::PhaseOrder, placement::planner::Refusal, placement::planner::Requires, placement::planner::ResidentWeight, placement::planner::Variable, placement::planner::serving::BlasHead};
 use anyhow::{ensure, Context as _, Result};
 use cuteafd_core::memory_layout::Category;
 
@@ -27,26 +27,31 @@ pub fn validate_tower_home(encoder: &EncoderPlacement, rtx: usize, sparks: usize
 }
 
 /// Exact `RESIDENT` Spark media owners derived directly from [`QwenEncoders::extend`] for one
-/// selected physical Spark rank (weights arena + scratch arena + SM121 cuBLAS handle/first-use).
+/// selected physical Spark rank (weights arena + scratch arena + SM121 cuBLAS handle/first-use
+/// + SM121 driver page tables).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SparkPlannedVision {
     pub rank: usize,
     pub weights_bytes: u64,
     pub scratch_bytes: u64,
     pub blas_bytes: u64,
+    pub driver_page_tables_bytes: u64,
 }
 
 impl SparkPlannedVision {
     /// Minimum native device reservation returned by `start_encoders` (`weights + scratch`).
+    /// Excludes lazy SM121 cuBLAS and kernel/driver page tables.
     pub fn native_ledger_bytes(&self) -> u64 {
         self.weights_bytes.saturating_add(self.scratch_bytes)
     }
 
-    /// Total `Phase::Load`-live planned Spark vision bytes (`weights + scratch + SM121 BLAS`).
+    /// Total `Phase::Load`-live planned Spark vision bytes
+    /// (`weights + scratch + SM121 BLAS + SM121 driver page tables`).
     pub fn total_resident_bytes(&self) -> u64 {
         self.weights_bytes
             .saturating_add(self.scratch_bytes)
             .saturating_add(self.blas_bytes)
+            .saturating_add(self.driver_page_tables_bytes)
     }
 }
 
@@ -59,15 +64,15 @@ pub struct SparkPostMediaReconcile {
     pub remaining_after_vision: u64,
 }
 
-/// What the tower owns at `target` in `phase`, from the shared [`QwenEncoders::extend`] contract: its buffers (one
-/// request each) and its BLAS allowances.
+/// What the tower owns at `target` in `phase`, from the shared [`QwenEncoders::extend`] contract:
+/// its buffers (one request each), its BLAS allowances, and its driver page tables.
 fn planned_owners(placement: &EncoderPlacement, gpus: usize, target: Location, phase: Phase)
-    -> Result<(Vec<Allocation>, Vec<Allowance>)> {
+    -> Result<(Vec<Allocation>, Vec<Allowance>, Vec<DriverPageTable>)> {
     let encoders = QwenEncoders { candidates: vec![placement.clone()], ..Default::default() };
     let mut components = Vec::new();
     encoders.extend(&mut Vec::new(), &mut components, gpus, BlasHead::Native, false, 1)
         .map_err(|e| anyhow::anyhow!("QwenEncoders::extend failed for {:?}: {e}", placement.kind))?;
-    let (mut buffers, mut blas) = (Vec::new(), Vec::new());
+    let (mut buffers, mut blas, mut page_tables) = (Vec::new(), Vec::new(), Vec::new());
     for component in components {
         match component.kind {
             ComponentKind::Allocation { template, .. }
@@ -76,19 +81,38 @@ fn planned_owners(placement: &EncoderPlacement, gpus: usize, target: Location, p
             ComponentKind::Allowance(allowance) | ComponentKind::PhysicalAllowance(allowance)
                 if allowance.location == target && allowance.lifetime.contains(phase, PhaseOrder::TARGET_THEN_DRAFT) =>
                     blas.push(allowance),
+            ComponentKind::DriverPageTables { model, location, lifetime, backing }
+                if location == target && lifetime.contains(phase, PhaseOrder::TARGET_THEN_DRAFT) => {
+                    let mapped_bytes = component.bytes.at(1)
+                        .map_err(|e| anyhow::anyhow!("QwenEncoders DriverPageTables curve failed for {backing}: {e}"))?;
+                    page_tables.push(DriverPageTable {
+                        model,
+                        location,
+                        lifetime,
+                        backing,
+                        mapped_bytes,
+                    });
+                }
             _ => {}
         }
     }
-    Ok((buffers, blas))
+    Ok((buffers, blas, page_tables))
 }
 
 /// What an RTX tower owns on its card `gpu` of `gpus` while serving.
 pub fn rtx_planned_vision(placement: &EncoderPlacement, gpu: usize, gpus: usize) -> Result<(Vec<Allocation>, Vec<Allowance>)> {
-    planned_owners(placement, gpus, Location::coordinator(u8::try_from(gpu)?), Phase::Ready)
+    let (buffers, blas, page_tables) =
+        planned_owners(placement, gpus, Location::coordinator(u8::try_from(gpu)?), Phase::Ready)?;
+    debug_assert!(page_tables.is_empty(), "RTX vision tower emits no Spark DriverPageTables");
+    Ok((buffers, blas))
 }
 
-/// Keep the individual buffer names and SM121 handle and first-use charges for memory reports.
-pub(crate) fn spark_vision_owners(placement: &EncoderPlacement, rank: usize) -> Result<(Vec<Allocation>, Vec<Allowance>)> {
+/// Keep the individual buffer names, SM121 handle/first-use charges, and SM121 driver page tables
+/// for memory reports and post-media baseline reconciliation.
+pub(crate) fn spark_vision_owners(
+    placement: &EncoderPlacement,
+    rank: usize,
+) -> Result<(Vec<Allocation>, Vec<Allowance>, Vec<DriverPageTable>)> {
     ensure!(
         placement.spark_ranks().contains(&rank),
         "Spark rank {rank} is not selected by encoder placement {:?}",
@@ -102,21 +126,22 @@ pub(crate) fn spark_vision_owners(placement: &EncoderPlacement, rank: usize) -> 
 /// Derive exact `Phase::Load`-live Spark vision owner bytes for `rank` from the shared
 /// [`QwenEncoders::extend`] contract (never a parallel formula).
 pub fn spark_planned_vision(placement: &EncoderPlacement, rank: usize) -> Result<SparkPlannedVision> {
-    let (buffers, blas) = spark_vision_owners(placement, rank)?;
+    let (buffers, blas, page_tables) = spark_vision_owners(placement, rank)?;
     let bytes = |category| buffers.iter().filter(|owner| owner.category == category).map(|owner| owner.bytes).sum::<u64>();
     let (weights_bytes, scratch_bytes) = (bytes(Category::Weights), bytes(Category::Workspace));
     let blas_bytes = blas.iter().map(|owner| owner.bytes).sum::<u64>();
+    let driver_page_tables_bytes = page_tables.iter().map(DriverPageTable::bytes).sum::<u64>();
     ensure!(
-        weights_bytes > 0 && scratch_bytes > 0 && blas_bytes > 0,
-        "Spark rank {rank} selected encoder must price nonzero weights ({weights_bytes}), scratch ({scratch_bytes}), and SM121 BLAS ({blas_bytes})"
+        weights_bytes > 0 && scratch_bytes > 0 && blas_bytes > 0 && driver_page_tables_bytes > 0,
+        "Spark rank {rank} selected encoder must price nonzero weights ({weights_bytes}), scratch ({scratch_bytes}), SM121 BLAS ({blas_bytes}), and SM121 driver page tables ({driver_page_tables_bytes})"
     );
-    Ok(SparkPlannedVision { rank, weights_bytes, scratch_bytes, blas_bytes })
+    Ok(SparkPlannedVision { rank, weights_bytes, scratch_bytes, blas_bytes, driver_page_tables_bytes })
 }
 
 /// Reconcile a `PostMediaPreweight` Spark rank sample against the exact common [`QwenEncoders`]
-/// owners (`weights + scratch + SM121 BLAS`), yielding the pre-media `Phase::Load` effective
-/// free baseline without double-charging already-resident media bytes and without ever
-/// over-admitting past live post-media free memory:
+/// owners (`weights + scratch + SM121 BLAS + SM121 driver page tables`), yielding the pre-media
+/// `Phase::Load` effective free baseline without double-charging already-resident media bytes
+/// (including `DriverPageTables`) and without ever over-admitting past live post-media free memory:
 ///
 /// - `remaining = reconciled - M_plan <= pre_media_free - M_plan` (preserves unmaterialized
 ///   lazy SM121 cuBLAS first-use bytes), AND
@@ -245,9 +270,22 @@ impl QwenEncoders {
                             activation: Activation::choice(variable, option) });
                         for (part, bytes, category) in [("tower", encoder.weights, Category::Weights),
                             ("scratch", encoder.scratch, Category::Workspace)] {
-                            let owner = Allocation::buffer(format!("qwen.encoder.{option}.spark{rank}.{part}"),
+                            let id = format!("qwen.encoder.{option}.spark{rank}.{part}");
+                            let owner = Allocation::buffer(id.clone(),
                                 location, bytes, Lifetime::RESIDENT, category, if part == "tower" { cuteafd_loader_placement::media::still_tower::vision_weight_arena_label() } else { "vision scratch" });
                             owners.push(Component::allocation(owner, ByteCurve::fixed(bytes, maximum_pages), false, maximum_pages));
+                            if bytes > 0 {
+                                owners.push(Component {
+                                    activation: Activation::always(),
+                                    bytes: ByteCurve::fixed(bytes, maximum_pages),
+                                    kind: ComponentKind::DriverPageTables {
+                                        model: cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena,
+                                        location,
+                                        lifetime: Lifetime::RESIDENT,
+                                        backing: id,
+                                    },
+                                });
+                            }
                         }
                     }
                 }
@@ -430,6 +468,15 @@ mod tests {
         assert_eq!(planned.weights_bytes, 893_960_264);
         assert_eq!(planned.scratch_bytes, 438_340_864);
         assert!(planned.blas_bytes > 0);
+        let expected_dpt = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(planned.weights_bytes)
+            + cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(planned.scratch_bytes);
+        assert_eq!(planned.driver_page_tables_bytes, expected_dpt);
+        assert!(planned.driver_page_tables_bytes > 0);
+        assert_eq!(planned.native_ledger_bytes(), planned.weights_bytes + planned.scratch_bytes);
+        assert_eq!(
+            planned.total_resident_bytes(),
+            planned.native_ledger_bytes() + planned.blas_bytes + planned.driver_page_tables_bytes
+        );
         // Non-selected rank must fail closed.
         assert!(spark_planned_vision(&placement, 0).is_err());
 
@@ -472,6 +519,175 @@ mod tests {
         assert!(reconcile_spark_post_media_preweight_free(
             &placement, 2, physical, pre_media_free, 0, min_reserved,
         ).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_spark_post_media_adds_back_driver_page_tables_without_changing_native_ledger() -> Result<()> {
+        use cuteafd_core::memory_layout::DriverPageTableModel;
+        use cuteafd_loader_placement::placement::planner::{
+            solve, Baseline, Contract, Facts, Operation, Pin, PrefillShape, Recipe, Request,
+        };
+
+        let weights = qwen_vision_weight_bytes(QWEN4_MOE_VISION_OUTPUT_WIDTH);
+        let scratch = qwen_vision_scratch_bytes(
+            cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS as u64,
+            QWEN4_MOE_VISION_OUTPUT_WIDTH,
+        );
+        let placement = EncoderPlacement {
+            kind: EncoderKind::Spark { rank: 2 },
+            weights,
+            scratch,
+            replicas: vec![],
+            reason: "test".into(),
+            shortfall: 0,
+        };
+        let planned = spark_planned_vision(&placement, 2)?;
+        let expected_dpt = DriverPageTableModel::Sm121Arena.bytes(weights)
+            + DriverPageTableModel::Sm121Arena.bytes(scratch);
+        assert_eq!(planned.driver_page_tables_bytes, expected_dpt);
+        assert!(expected_dpt > 0);
+        // `native_ledger_bytes` MUST validate only the worker's native weights+scratch reservation
+        // and MUST NOT include `DriverPageTables` (or lazy BLAS).
+        assert_eq!(planned.native_ledger_bytes(), weights + scratch);
+        assert_eq!(
+            planned.total_resident_bytes(),
+            weights + scratch + planned.blas_bytes + expected_dpt
+        );
+
+        let physical = 121u64 << 30;
+        let pre_media_free = 100u64 << 30;
+        // Simulate a post-media sample that is strictly the tighter bound (already reflecting
+        // weights + scratch + BLAS + DriverPageTables + 32 MiB of extra external host occupancy).
+        let extra_pressure = 32u64 << 20;
+        let post_media_free = pre_media_free - planned.total_resident_bytes() - extra_pressure;
+        let worker_native_reserved = planned.native_ledger_bytes();
+
+        let rec = reconcile_spark_post_media_preweight_free(
+            &placement,
+            2,
+            physical,
+            pre_media_free,
+            post_media_free,
+            worker_native_reserved,
+        )?;
+        // Must add back `weights + scratch + BLAS + DriverPageTables` so the solver does not
+        // deduct `DriverPageTables` a second time, while still rejecting under-reported native reservation.
+        assert_eq!(
+            rec.reconciled_pre_media_free,
+            post_media_free + weights + scratch + planned.blas_bytes + expected_dpt
+        );
+        assert_eq!(rec.remaining_after_vision, post_media_free);
+        assert!(reconcile_spark_post_media_preweight_free(
+            &placement,
+            2,
+            physical,
+            pre_media_free,
+            post_media_free,
+            worker_native_reserved - 1,
+        )
+        .is_err());
+
+        // End-to-end solver verification: feed `rec.reconciled_pre_media_free` into `solve(...)`
+        // with `QwenEncoders::extend` and an exact `post_media_free` expert demand — if
+        // `DriverPageTables` were omitted from reconciliation, the solver would double-deduct
+        // `expected_dpt` and reject a layout that actually fits!
+        struct VisionPlusTightExpert {
+            placement: EncoderPlacement,
+            expert_bytes: u64,
+        }
+        impl Recipe for VisionPlusTightExpert {
+            fn prepare(&self, _: &Request) -> Result<Contract, Refusal> {
+                let spark2 = Location { device: Device::Spark(2), domain: Domain::Managed };
+                let mut contract = Contract::fixed(
+                    64,
+                    1,
+                    1,
+                    Facts {
+                        phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                        allocations: vec![Allocation::buffer(
+                            "spark2.tight.expert",
+                            spark2,
+                            self.expert_bytes,
+                            Lifetime::RESIDENT,
+                            Category::Experts,
+                            "tight expert arena",
+                        )],
+                        deferred: vec![],
+                        sequential: vec![],
+                        reservations: vec![],
+                        allowances: vec![],
+                        resident_weights: vec![],
+                        allocation_granularity: vec![],
+                        driver_page_tables: vec![],
+                    },
+                );
+                contract.variables.extend([
+                    Variable::Prefill(vec![PrefillShape { rows: 64, waves: 1 }]),
+                    Variable::Lanes(vec![1]),
+                ]);
+                let encoders = QwenEncoders {
+                    candidates: vec![self.placement.clone()],
+                    ..Default::default()
+                };
+                encoders.extend(
+                    &mut contract.variables,
+                    &mut contract.components,
+                    1,
+                    BlasHead::Native,
+                    false,
+                    1,
+                )?;
+                Ok(contract)
+            }
+        }
+        let spark2 = Location { device: Device::Spark(2), domain: Domain::Managed };
+        let budgets = vec![
+            Budget {
+                id: "rtx0".into(),
+                locations: vec![Location::coordinator(0)],
+                physical_bytes: 96 << 30,
+                logical_bytes: 96 << 30,
+                headroom: 0,
+                baseline: Baseline::Forecast { occupied: 0, source: "test".into(), assumed: false },
+            },
+            Budget {
+                id: "spark2".into(),
+                locations: vec![spark2],
+                physical_bytes: physical,
+                logical_bytes: physical,
+                headroom: 0,
+                baseline: Baseline::Sampled {
+                    free: rec.reconciled_pre_media_free,
+                    phase: Phase::Load,
+                    source: "reconciled post-media".into(),
+                },
+            },
+        ];
+        let request = Request {
+            context: 64.into(),
+            pool: Pin::Exact(64),
+            onboard: Pin::Auto,
+            prefill: Pin::Auto,
+            operation: Operation::Serving,
+            resident_weight_limit: None,
+            spark_reply_formats: Default::default(),
+        };
+        let solved = solve(
+            request.clone(),
+            budgets.clone(),
+            &VisionPlusTightExpert { placement: placement.clone(), expert_bytes: post_media_free },
+        )
+        .expect("exact post_media_free expert payload must fit with zero double-deduction of DriverPageTables");
+        assert_eq!(solved.remaining("spark2", Phase::Load), Some(0));
+        assert!(matches!(
+            solve(
+                request,
+                budgets,
+                &VisionPlusTightExpert { placement, expert_bytes: post_media_free + 1 },
+            ),
+            Err(Refusal::Capacity { .. })
+        ));
         Ok(())
     }
 }

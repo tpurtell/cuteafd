@@ -51,6 +51,11 @@ impl Request {
     }
 }
 
+/// Whether a full block is left behind `placement` in the phase table.
+pub(super) fn has_block(placement: &Placement, phase_rows: usize) -> bool {
+    placement.len.checked_add(WIDTH).is_some_and(|end| end <= phase_rows)
+}
+
 /// The trained head scores each returned ID with a probability. The shared
 /// policy determines depth for every member. A full block needs seven phase
 /// positions; the final context tail continues through ordinary target rows.
@@ -65,7 +70,7 @@ pub(super) fn propose(sequences: &mut [DraftSeq<'_, Placement, Request>], timing
         let bit = 1u64 << seq.placement.slot;
         ensure!(seen & bit == 0, "ERNIE repeated scheduler draft slot");
         seen |= bit;
-        if seq.depth == 0 || seq.placement.len.checked_add(WIDTH).is_none_or(|end| end > phase_rows) { continue; }
+        if seq.depth == 0 || !has_block(seq.placement, phase_rows) { continue; }
         ensure!(!seq.placement.pending && seq.placement.state_len == seq.placement.len && seq.seq.end == seq.placement.len,
             "ERNIE target and draft frontiers differ");
         eligible.push((index, Member { slot: seq.placement.slot, end: seq.seq.end as u64,
@@ -308,6 +313,8 @@ mod tests {
             Ok(members.iter().map(|m| Prediction { ids:[m.anchor;WIDTH], probabilities:[0.5;WIDTH], valid: WIDTH }).collect())
         })?;
         assert!(ids[0].is_empty() && inputs[0].seq.scores().is_none());
+        // The scheduler gives exactly the member without a block no turn.
+        assert!(placements.iter().enumerate().all(|(i, placement)| has_block(placement, 1024) == (i > 0)));
         for (i,result) in ids.iter().enumerate().skip(1) {
             assert_eq!(result, &vec![placements[i].slot as u32; inputs[i].depth]);
             assert_eq!(inputs[i].seq.scores().unwrap().len(), inputs[i].depth);

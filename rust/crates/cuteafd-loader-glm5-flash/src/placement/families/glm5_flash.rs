@@ -2188,6 +2188,43 @@ pub mod tests {
             let heads = contract(&input).map(|a| a.placement).unwrap();
             let heads_bytes = replicated_mla_bytes(&cfg, input.index, &heads).unwrap();
             assert_eq!(heads_bytes, 11 * (256 * (528 + 512) + 64 * 132) * (2 << 20) / 256);
+            // Two-GPU heads with compact index cache: cuts replicated MLA KV by 47.72% while
+            // accounting for every compact tail, replay buffer, and paged KV granule on both GPUs.
+            input.index = cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact;
+            input.attention.mode = AttentionPlacement::Heads;
+            let heads_compact_admitted = contract(&input).unwrap();
+            let heads_compact = &heads_compact_admitted.placement;
+            assert_eq!(heads_compact.attention_placement, AttentionPlacement::Heads);
+            assert_eq!(heads_compact.pool_tokens, 2 << 20);
+            assert!(heads_compact.layers.iter().all(|layer| layer.mode == LayerMode::HeadSplit));
+            let heads_compact_replicated = replicated_mla_bytes(&cfg, input.index, heads_compact).unwrap();
+            assert_eq!(heads_compact_replicated, 11 * (256 * 528 + 64 * 132) * (2 << 20) / 256);
+            assert_eq!(heads_bytes - heads_compact_replicated, 11 * 256 * 512 * (2 << 20) / 256);
+            for gpu in 0..2 {
+                let tails_replay: u64 = heads_compact.items[gpu].iter()
+                    .filter(|item| item.group == "DSA index tails and replay")
+                    .map(|item| item.bytes).sum();
+                assert_eq!(tails_replay,
+                    11 * cuteafd_loader_placement::serving_capacity::GLMF_INDEX_TAIL_BYTES * input.state_slots
+                        + 11 * input.decode_rows * 512);
+            }
+            // Exact named admission: zero `index-keys` pool backing, named `records`/`pool-keys`/
+            // `metadata` backings and zero `"other"` items on both GPUs, with every phase in budget.
+            for gpu in 0..2 {
+                let ids: std::collections::BTreeSet<&str> = heads_compact_admitted.solved.facts.allocations.iter()
+                    .filter(|a| a.location == cuteafd_loader_placement::placement::planner::Location::coordinator(gpu as u8))
+                    .map(|a| a.id.as_str()).collect();
+                assert!(ids.contains(format!("glmf.pool.{gpu}.records").as_str()));
+                assert!(ids.contains(format!("glmf.pool.{gpu}.pool-keys").as_str()));
+                assert!(ids.contains(format!("glmf.pool.{gpu}.metadata").as_str()));
+                assert!(!ids.contains(format!("glmf.pool.{gpu}.index-keys").as_str()));
+                assert!(heads_compact.items[gpu].iter().all(|item| item.group != "other"));
+            }
+            for phase in &heads_compact_admitted.solved.phases {
+                assert!(phase.owned + phase.opaque <= phase.available, "phase exceeded budget: {phase:?}");
+            }
+            let heads_compact_runtime = contract(&sampled(&input)).unwrap().placement;
+            assert_sampled_parity(heads_compact, &heads_compact_runtime);
             for mode in [AttentionPlacement::Context, AttentionPlacement::Layers] {
                 input.index = cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact;
                 input.attention.mode = mode;

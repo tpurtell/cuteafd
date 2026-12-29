@@ -439,11 +439,19 @@ fn fitq2_rank_plan_seals_exact_arena_and_rejects_tampering_or_oversize() -> Resu
         assert_eq!(rp.residencies[0].intermediate, 128);
         assert_eq!(rp.residencies[0].intermediate_start, tp_rank * 128);
         ep_fingerprints.push(rp.placement[0].fingerprint.clone());
-        // Review #3804 NIT: EP x TP cross-check rejects mismatched or non-divisible expected_total_experts!
-        for bad_total in [0usize, 2, 3, 5, 6, 8] {
+        // Review #3804 NIT + #1505: EP x TP cross-check rejects mismatched expected_total_experts!
+        // Note: under contiguous EP2, group 0 holds {0, 1} with compiled=2, which is identical to
+        // total=3's group 0 (`div_ceil(3, 2) = 2`); group 1 ({2, 3}) rejects total=3 because
+        // group_size(3, 2, 1) == 1 != 2.
+        let bad_totals: &[usize] = if ep_rank == 0 {
+            &[0, 1, 2, 5, 6, 8]
+        } else {
+            &[0, 1, 2, 3, 5, 6, 8]
+        };
+        for &bad_total in bad_totals {
             assert!(
                 Fitq2RankPlan::new(&[(0, &p_ep)], 8, spark_rank, bad_total, usize::MAX).is_err(),
-                "Fitq2RankPlan::new EP2xTP4 must reject expected_total_experts={bad_total} (actual 2 * 2 = 4)"
+                "Fitq2RankPlan::new EP2xTP4 ep_rank={ep_rank} must reject expected_total_experts={bad_total}"
             );
         }
         // Non-divisor world (world=6 with routed_tp=4) fails closed!
@@ -502,5 +510,113 @@ fn fitq2_rank_plan_prices_per_layer_slots() -> Result<()> {
         assert_eq!(rank.resident_bytes, rank.arena.bytes() as u64);
         assert_eq!(s.routed_replicated_rotation_bytes, 0);
     }
+    Ok(())
+}
+
+/// #1505 DESIGN §6 (f): uneven EP5 rank plan on 7 experts (sizes 2, 2, 1, 1, 1; compiled = 2)
+/// proves exact zero-other accounting, Method C short-group descriptors (no repeated entry,
+/// trailing -1 in global_to_combined), bijective global-expert coverage across all 5 ranks,
+/// distinct seals, and fail-closed rejection on swapped groups / tampered global_to_combined / bad totals.
+#[test]
+fn fitq2_rank_plan_uneven_ep5_and_short_group_accounting_and_refusals() -> Result<()> {
+    use cuteafd_core::tp_units;
+    use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_custom_checkpoint};
+    use cuteafd_loader_placement::{
+        formats::fitq2::{
+            fitq2_plan_global_experts, plan_routed_layer_staging_ep, ExpertTileOrder,
+            Fitq2RoutedAbi,
+        },
+        plan::checkpoint::{CheckpointView, CoreView},
+    };
+    use std::collections::BTreeSet;
+
+    let dir = tempfile::tempdir()?;
+    let total_experts = 7usize;
+    let mut signs: Vec<(String, usize, i64, usize)> = vec![("L0.in".into(), 256, 0, 0)];
+    let mut linears = Vec::new();
+    for e in 0..total_experts {
+        let code = if e % 2 == 0 { "fq2p5" } else { "fq3p5" };
+        let down_sign = format!("L0.e{e}.d");
+        signs.push((down_sign.clone(), 256, 0, 0));
+        linears.push(FixtureLinearSpec {
+            record_name: format!("model.layers.0.mlp.experts.{e}.gate_proj.weight"),
+            layer: 0,
+            role: "gate".into(),
+            shape: [256, 256],
+            code: code.into(),
+            sign_in: "L0.in".into(),
+            shard: 0,
+        });
+        linears.push(FixtureLinearSpec {
+            record_name: format!("model.layers.0.mlp.experts.{e}.up_proj.weight"),
+            layer: 0,
+            role: "up".into(),
+            shape: [256, 256],
+            code: code.into(),
+            sign_in: "L0.in".into(),
+            shard: 0,
+        });
+        linears.push(FixtureLinearSpec {
+            record_name: format!("model.layers.0.mlp.experts.{e}.down_proj.weight"),
+            layer: 0,
+            role: "down".into(),
+            shape: [256, 256],
+            code: code.into(),
+            sign_in: down_sign,
+            shard: 0,
+        });
+    }
+    let sign_refs: Vec<(&str, usize, i64, usize)> =
+        signs.iter().map(|(n, l, ly, s)| (n.as_str(), *l, *ly, *s)).collect();
+    generate_custom_checkpoint(dir.path(), 1, 1, Some(Some(128)), &sign_refs, &linears, &[]);
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+    let compiled = tp_units::fitq_ep_compiled_experts(total_experts, 5)?;
+    assert_eq!(compiled, 2);
+    let mut all_globals = BTreeSet::new();
+    let mut seals = BTreeSet::new();
+    let mut plans = Vec::new();
+    for rank in 0..5usize {
+        let real = tp_units::fitq_ep_group_size(total_experts, 5, rank)?;
+        assert_eq!(real, if rank < 2 { 2 } else { 1 });
+        let staged = plan_routed_layer_staging_ep(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            5,
+            rank,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(staged.experts, real);
+        assert_eq!(staged.descriptor_map.len(), 3 * real);
+        assert_eq!(staged.global_to_combined.len(), compiled);
+        if real < compiled {
+            assert_eq!(staged.global_to_combined, vec![0, -1]);
+        } else {
+            assert_eq!(staged.global_to_combined, vec![0, 1]);
+        }
+        let rp = Fitq2RankPlan::new(&[(0, &staged)], 5, rank, total_experts, usize::MAX)?;
+        assert_eq!((rp.routed_tp, rp.ep_groups), (1, 5));
+        assert_eq!(rp.residencies[0].experts, real);
+        assert_eq!(rp.residencies[0].fitq2_abi, Fitq2RoutedAbi::Slots);
+        let globals = fitq2_plan_global_experts(&staged)?;
+        for g in globals {
+            assert!(all_globals.insert(g), "duplicate global expert {g} on EP5 rank {rank}");
+        }
+        assert!(seals.insert(rp.placement[0].fingerprint.clone()), "duplicate seal on rank {rank}");
+        plans.push(staged);
+    }
+    assert_eq!(all_globals, (0..total_experts).collect::<BTreeSet<_>>());
+    // Fail-closed: swapped full vs short EP group, wrong expected total, tampered short trailing -1.
+    assert!(Fitq2RankPlan::new(&[(0, &plans[0])], 5, 2, total_experts, usize::MAX).is_err());
+    assert!(Fitq2RankPlan::new(&[(0, &plans[2])], 5, 0, total_experts, usize::MAX).is_err());
+    assert!(Fitq2RankPlan::new(&[(0, &plans[1])], 5, 1, 6, usize::MAX).is_err());
+    assert!(Fitq2RankPlan::new(&[(0, &plans[2])], 5, 2, 8, usize::MAX).is_err());
+    let mut bad_short = plans[2].clone();
+    bad_short.global_to_combined = vec![0, 0];
+    assert!(Fitq2RankPlan::new(&[(0, &bad_short)], 5, 2, total_experts, usize::MAX).is_err());
     Ok(())
 }

@@ -20,14 +20,45 @@ bool generic_projector_extent(const cuteafd_vision_spec& s,const cuteafd_vision_
     (p.fc2_bias==UINT64_MAX || generic_extent(s,p.fc2_bias,size_t(p.output_width)*2));
 }
 
+constexpr uint32_t HY4_FITQ2_FQ6 = 1;  // geometry_reserved bit 0 on Hy4-flash ABI v4: native #1619 packed fq6 GEMMs
+bool hy4_has_fq6(const cuteafd_vision_spec& s) {
+  return s.tower && s.abi_version==4 && s.tower->absolute_kind==2 && s.tower->projection_order==3 &&
+         s.head_dim==72 && (s.geometry_reserved & HY4_FITQ2_FQ6)!=0;
+}
+bool hy4_fq6_bit(const cuteafd_vision_spec& s, int idx) {
+  if(!hy4_has_fq6(s) || idx<0 || idx>=162)return false;
+  const uint64_t word = idx<64 ? s.merger_extra[1] : (idx<128 ? s.merger_extra[2] : s.merger_extra[3]);
+  const int shift = idx<64 ? idx : (idx<128 ? idx-64 : idx-128);
+  return ((word >> shift) & 1ULL)!=0;
+}
+size_t hy4_fq6_scratch_bytes(size_t max_tokens) {
+  const size_t block_rows = std::min(max_tokens * 4, size_t(CHUNK));
+  size_t peak = 0;
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(block_rows, 1152, 1152));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(block_rows, 1152, 4304));
+  peak = std::max(peak, fq6_vision_scratch_bytes_a8(block_rows, 4304, 1152));
+  return peak;
+}
+
 bool valid_generic_tower(const cuteafd_vision_spec& s) {
-  if(!s.tower || s.perception || s.abi_version!=4 || s.geometry_reserved || !s.weight_bytes || s.weight_bytes>(5ULL<<30) ||
+  if(!s.tower || s.perception || s.abi_version!=4 || !s.weight_bytes || s.weight_bytes>(5ULL<<30) ||
      !s.max_tokens || s.max_tokens>16698 || !s.blocks || !s.norm1_bias || !s.norm2_bias || !s.q_norm || !s.k_norm)return false;
   const auto& t=*s.tower;
   // Hy4-flash: patch-16 raster, separate biased Q/K/V, scale-factor positions,
   // channel-major conv grouping and checkpoint newline rows. Others stay patch 14.
   const bool hy4=t.absolute_kind==2;
   if(hy4!=(t.projection_order==3) || s.patch_size!=(hy4?16u:14u))return false;
+  const bool hy4_fq6=hy4_has_fq6(s);
+  if(s.geometry_reserved && (!hy4_fq6 || s.geometry_reserved!=HY4_FITQ2_FQ6 || s.depth!=27 ||
+     s.hidden!=1152 || s.intermediate!=4304 || s.heads!=16 || s.output_width!=3072))return false;
+  if(hy4_fq6) {
+    if((s.merger_extra[3] >> 34)!=0 || (s.merger_extra[1] | s.merger_extra[2] | s.merger_extra[3])==0)return false;
+#ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
+    if(!cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f"))return false;
+#else
+    return false;
+#endif
+  }
   if(hy4 && ((s.head_dim!=72 && s.head_dim!=96) || t.rotary_kind || t.pixel_layout!=1 || t.temporal_patch!=1 || t.pre_norm.kind ||
      t.block_norm_kind!=1 || t.activation!=1 || t.final_norm.kind!=2 || t.projectors[0].activation!=1 ||
      t.post_norm.kind || s.max_tokens>4096 || !generic_extent(s,s.merger_extra[0],size_t(s.output_width)*2)))return false;
@@ -67,12 +98,22 @@ bool valid_generic_tower(const cuteafd_vision_spec& s) {
      (s.patch_bias!=UINT64_MAX && !generic_extent(s,s.patch_bias,size_t(s.hidden)*2)))return false;
   for(uint32_t layer=0;layer<s.depth;++layer) {
     const auto& b=s.blocks[layer];
-    // Hy4 Q/K/V are adjacent checkpoint tensors: the same 3x extent, read as three projections.
+    // Hy4 Q/K/V are adjacent checkpoint tensors: the same 3x extent (or packed fq6 regions), read as three projections.
     if(hy4 && (b.qkv_bias==UINT64_MAX || s.norm1_bias[layer]==UINT64_MAX || s.norm2_bias[layer]==UINT64_MAX))return false;
+    if(hy4_fq6 && (b.proj_bias==UINT64_MAX || b.gate_up_bias==UINT64_MAX || b.down_bias==UINT64_MAX))return false;
+    const int base_bit=6*int(layer);
+    const size_t q_bytes=hy4_fq6_bit(s,base_bit+0)?fq6_vision_region_bytes(1152,1152):size_t(t.attention_width)*s.hidden*2;
+    const size_t k_bytes=hy4_fq6_bit(s,base_bit+1)?fq6_vision_region_bytes(1152,1152):size_t(t.attention_width)*s.hidden*2;
+    const size_t v_bytes=hy4_fq6_bit(s,base_bit+2)?fq6_vision_region_bytes(1152,1152):size_t(t.attention_width)*s.hidden*2;
+    const size_t proj_bytes=hy4_fq6_bit(s,base_bit+3)?fq6_vision_region_bytes(1152,1152):size_t(t.attention_width)*s.hidden*2;
+    const size_t fc1_bytes=hy4_fq6_bit(s,base_bit+4)?fq6_vision_region_bytes(1152,4304):size_t(s.intermediate)*s.hidden*2;
+    const size_t fc2_bytes=hy4_fq6_bit(s,base_bit+5)?fq6_vision_region_bytes(4304,1152):size_t(s.hidden)*s.intermediate*2;
+    const size_t qkv_align=(hy4_fq6_bit(s,base_bit+0)||hy4_fq6_bit(s,base_bit+1)||hy4_fq6_bit(s,base_bit+2))?256u:2u;
     const uint64_t offsets[]={b.qkv,b.proj,b.gate_up,b.down,b.norm1,b.norm2};
-    const size_t sizes[]={size_t(3)*t.attention_width*s.hidden*2,size_t(t.attention_width)*s.hidden*2,
-      size_t(s.intermediate)*s.hidden*2,size_t(s.hidden)*s.intermediate*2,size_t(s.hidden)*2,size_t(s.hidden)*2};
-    for(int field=0;field<6;++field)if(!generic_extent(s,offsets[field],sizes[field]))return false;
+    const size_t sizes[]={q_bytes+k_bytes+v_bytes,proj_bytes,fc1_bytes,fc2_bytes,size_t(s.hidden)*2,size_t(s.hidden)*2};
+    const size_t aligns[]={qkv_align,hy4_fq6_bit(s,base_bit+3)?256u:2u,
+      hy4_fq6_bit(s,base_bit+4)?256u:2u,hy4_fq6_bit(s,base_bit+5)?256u:2u,2u,2u};
+    for(int field=0;field<6;++field)if(!generic_extent(s,offsets[field],sizes[field],aligns[field]))return false;
     const uint64_t biases[]={b.qkv_bias,b.proj_bias,b.gate_up_bias,b.down_bias,s.norm1_bias[layer],s.norm2_bias[layer]};
     const size_t widths[]={size_t(3)*t.attention_width,s.hidden,s.intermediate,s.hidden,s.hidden,s.hidden};
     for(int field=0;field<6;++field)if(biases[field]!=UINT64_MAX && !generic_extent(s,biases[field],widths[field]*2))return false;

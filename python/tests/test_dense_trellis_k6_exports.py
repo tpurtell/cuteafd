@@ -475,9 +475,9 @@ def test_glmf_fitq_plain8_takes_the_fused_k8_and_live_programs_on_a_tree_that_fu
 
 
 def _glmf_build(monkeypatch):
-    """Every dense family but Ergo (static) and the other FITQ core families (GLM-5.4, Qwen4 MoE, NemoChonk, Glimmer, Hy4-flash, Ling-3.3)."""
+    """Every dense family but Ergo (static) and the other FITQ core families (GLM-5.4, Qwen4 MoE, NemoChonk, Glimmer, Hy4-flash, Ling-3.3, V4.1)."""
     return tuple(f for f in load_exporter(monkeypatch)["FAMILY_SHAPES"]
-                 if f not in ("ergo", "glm54", "qwen4moe", "nemochonk", "glimmer", "hy4f", "ling33"))
+                 if f not in ("ergo", "glm54", "qwen4moe", "nemochonk", "glimmer", "hy4f", "ling33", "v41_fitq"))
 
 
 def _fitq_exporter(monkeypatch, supported, fused=False, a8=False, q4k6=True):
@@ -625,6 +625,7 @@ def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
         (("hy4f",), ("fq5p5", "fq6"),
          "no extra dense FITQ code fq6; takes fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
         (("muse",), ("fq5",), "need one of the dense families"),
+        (("v41_fitq",), ("fq3", "fq1"), "extra dense FITQ codes fq1 have no program in the dense families v41_fitq"),
     ):
         work, manifest = [], {"row_policies": []}
         with pytest.raises(ValueError, match=message):
@@ -632,7 +633,7 @@ def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
         assert not work and not manifest["row_policies"]
 
 
-@pytest.mark.parametrize("families", [("qwen4moe", "glmf"), ("glmf", "qwen4moe")])
+@pytest.mark.parametrize("families", [("qwen4moe", "glmf"), ("glmf", "qwen4moe"), ("v41_fitq", "qwen4moe", "glmf")])
 def test_extra_fitq_union_respects_family_code_ownership(monkeypatch, families):
     module = _fitq_exporter(monkeypatch, True, a8=True)
     work, manifest = [], {"row_policies": []}
@@ -640,6 +641,7 @@ def test_extra_fitq_union_respects_family_code_ownership(monkeypatch, families):
     rows = manifest["row_policies"]
     assert {row["codebook"] for row in rows if row["shape"] == "qwen4moe_lm_head"} == {"fitq_fq1", "fitq_q3k4p5"}
     assert {row["codebook"] for row in rows if row["shape"] == "glmf_lm_head"} == {"fitq_fq1", "fitq_q3k4p5"}
+    assert not any(row["shape"].startswith("v41_fitq_") for row in rows)
     assert len({(r["input_features"], r["output_features"], r["sharded_side"], r["codebook"]) for r in rows}) == len(rows)
 
 
@@ -949,7 +951,7 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
     assert not any(stem.endswith("_live") for _, stem, *_ in work_old)
 
     # 2. #1147 SparkInfer pin (supports_fitq_a8_decode_live=True): exact prefix unchanged,
-    #    all 28 Qwen4 MoE dense INT8 decode *_live twins appended (6 inputs + 13 cores + 2 own
+    #    all 29 Qwen4 MoE dense INT8 decode *_live twins appended (6 inputs + 14 cores + 2 own
     #    stacked inputs + 4 stacked cores + 2 stacked outputs + 1 joined shared_act).
     caps.supports_fitq_a8_decode_live = lambda source=None: True
     work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
@@ -959,8 +961,8 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
         (f, s, o, p) for f, s, o, p, _ in work_old
     ], "exact entries and indices must stay byte-identical"
     added_live = work[len(work_old):]
-    assert len(added_live) == 28
-    assert len({s for _, s, *_ in added_live}) == 28
+    assert len(added_live) == 29
+    assert len({s for _, s, *_ in added_live}) == 29
     assert all(s.endswith("_live") and p.get("live_rows") is True for _, s, _, p, _ in added_live)
     exact_by_stem = {s: (o, p) for _, s, o, p, _ in work_old}
     for _, stem, op, params, compile_fn in added_live:
@@ -976,7 +978,7 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
     live_linears = [
         (s, p) for _, s, o, p, _ in work[len(work_old):] if o.startswith("trellis_linear")
     ]
-    assert len(live_linears) == 17  # 13 prequant + 4 stacked
+    assert len(live_linears) == 18  # 14 prequant + 4 stacked
     assert all(p.get("fitq_abi") == 1 for _, p in live_linears)
 
     # 3. Combined qwen4moe + glimmer build with live_families=("glimmer",):
@@ -1026,7 +1028,7 @@ def test_a_build_of_all_families_has_the_int8_decode_programs_of_each(monkeypatc
         return matrices, stacks
 
     # The order of `CUTEAFD_DENSE_TRELLIS_FAMILIES`, and the reverse.
-    order = ("glm54", "glmf", "hy4f", "ling33", "qwen4moe", "nemochonk", "glimmer")
+    order = ("glm54", "glmf", "hy4f", "ling33", "qwen4moe", "nemochonk", "glimmer", "v41_fitq")
     assert set(order) == set(module["FITQ_A8_DECODE_FAMILIES"])
     alone = {family: decode((family,)) for family in order}
     for families in (order, order[::-1]):
@@ -1217,11 +1219,15 @@ def test_qwen4moe_fitq_cores_cover_every_geometry_in_any_build(monkeypatch, fuse
             assert all(p["shape"].startswith("qwen4moe_") or p["codebook"].startswith("fitq")
                        and (p["input_features"], p["output_features"], p["sharded_side"]) in QWEN4MOE_GEOMETRIES
                        for p in policies if p not in base_policies)
-        (fc,) = [p for p in policies if p["shape"] == "qwen4moe_mtp_fc"]
-        assert (fc["input_features"], fc["output_features"], fc["sharded_side"]) == (2048, 2048, 1)
-        assert fc["codebook"] == "fitq_q4k6" and fc["native_program"] in names
-        assert ("a8_program" in fc) == a8
-        assert not a8 or fc["a8_program"] in names
+        feedback = [p for p in policies if p["shape"] == "qwen4moe_mtp_fc"]
+        assert [(p.get("bits", 6), p["codebook"]) for p in feedback] == [(6, "fitq_q4k6"), (8, "fitq_plain8")]
+        for fc in feedback:
+            assert (fc["input_features"], fc["output_features"], fc["sharded_side"]) == (2048, 2048, 1)
+            assert fc["native_program"] in names
+            assert ("a8_program" in fc) == a8
+            assert not a8 or fc["a8_program"] in names
+            assert ("fused_program" in fc) == (fused and fc["codebook"] == "fitq_plain8")
+            assert "fused_program" not in fc or fc["fused_program"] in names
         for geometry in QWEN4MOE_GEOMETRIES:
             for bits, code in ((6, "fitq_q4k6"), (8, "fitq_plain8")):
                 rows = [p for p in policies if (p["input_features"], p["output_features"], p["sharded_side"]) == geometry
@@ -1400,7 +1406,7 @@ def test_v41_dense_trellis_shapes_mul1_only_and_zero_existing_drift(monkeypatch)
     assert all(len(f"dense_trellis_k6_{name}".encode("utf-8")) < 128 for name in prog_names)
     # Ling-3.3 and V4.1 share one geometry. Whichever family comes first
     # names the added codebook and the other family's policies stay intact.
-    existing = tuple(f for f in module["FAMILY_SHAPES"] if f not in ("v41", "ling33"))
+    existing = tuple(f for f in module["FAMILY_SHAPES"] if f not in ("v41", "ling33", "v41_fitq"))
     before_policies = module["row_policies"](existing)
     after_policies = module["row_policies"]((*existing, "v41"))
     assert after_policies[:len(before_policies)] == before_policies

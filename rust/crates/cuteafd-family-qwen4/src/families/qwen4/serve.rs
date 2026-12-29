@@ -677,7 +677,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     fn packed_table_budget(&self) -> Option<crate::shared::prefill_packing::TableBudget> {
         Some(self.engine.packed_table_budget())
     }
-    fn packed_table_entries(&self, placement: &Self::Placement) -> [usize; 2] {
+    fn packed_table_entries(&self, placement: &Self::Placement, _end: usize) -> [usize; 2] {
         placement.packed_table_entries()
     }
     fn prefill_packed(&self, sequences: &mut [scheduler::PrefillSeq<'_, Self::Placement, Self::Draft>],
@@ -742,6 +742,15 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
             super::speculate::accept(self.engine, verified, speculative)?;
         }
         self.engine.tick_online_expert_cache_guarded()
+    }
+    fn begin_expert_round(&self) -> Result<()> {
+        self.engine.begin_online_expert_round()
+    }
+    fn pump_expert_transfers(&self) -> Result<()> {
+        self.engine.pump_online_expert_transfers_guarded()
+    }
+    fn end_expert_round(&self) {
+        self.engine.end_online_expert_round();
     }
     fn bms_sealer(&self) -> Option<&dyn crate::shared::bms_seal::BmsPageSealer> {
         self.engine.bms_sealer()

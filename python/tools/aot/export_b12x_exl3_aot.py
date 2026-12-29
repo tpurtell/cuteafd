@@ -44,6 +44,8 @@ FITQ2_SLOT_CLASS_IDS = {"M": 2, "X": 4}
 SLOT_CLASS_IDS = {**FITQ2_SLOT_CLASS_IDS, "mul1": 5, "mcg": 6}
 FITQ2_SLOT_TILE_ORDERS = ("input_major", "n64_major")
 FITQ2_SLOT_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
+# Ragged map word layout (#1537): (offset << 12) | n_blocks, 12-bit block count.
+FITQ2_RAGGED_MAX_BLOCKS = 4095
 
 
 def _native_slot_form(cls: str, path: str, kernel: str | None) -> bool:
@@ -181,6 +183,16 @@ def write_bridge(output: Path, manifest: dict) -> None:
                 or (native['slot_count'], native['abi_version']) != (4, 1)):
             raise ValueError('EXL3 slots require the full native menu and four-slot ABI')
         slots = native
+    ragged = manifest.get('ragged', False)
+    if not isinstance(ragged, bool):
+        raise ValueError('EXL3 manifest ragged flag must be a boolean')
+    if ragged:
+        if 'fitq2_slots' not in manifest:
+            raise ValueError('ragged EXL3 export requires a FITQ 2.0 slot-class manifest')
+        if (manifest['fitq2_slots'].get('path') == 'a16_decode'
+                and (manifest['fitq2_slots'].get('kernel') != 'generic'
+                     or manifest['fitq2_slots'].get('tile_order') != 'input_major')):
+            raise ValueError('ragged A16 decode requires the generic kernel with input_major tiles')
     if slots is None and len(manifest['bits']) != 2:
         raise ValueError('EXL3 export requires two decoder tiers')
     if (manifest['blocks_per_sm'] not in (1, 2)
@@ -287,6 +299,12 @@ def write_bridge(output: Path, manifest: dict) -> None:
             'int device = -1; if (cudaGetDevice(&device) != cudaSuccess || device != ctx->device) return int(cudaErrorInvalidDevice);',
             *checks, *declarations, f'return {entry["wrapper"]}({", ".join(args)});', '}']
     core, epilogue = manifest['objects']
+    if ragged:
+        if (core['pointer_slots'].count('ragged_map_ptr') != 1
+                or core['pointer_slots'][-1] != 'ragged_map_ptr'):
+            raise ValueError('ragged EXL3 core must take ragged_map_ptr as its final pointer argument')
+    elif 'ragged_map_ptr' in core['pointer_slots']:
+        raise ValueError('non-ragged EXL3 core unexpectedly takes ragged_map_ptr')
     # Slot-class binaries (native info version 4) carry their slot count, class, code menu mask,
     # tile order and slot ABI version where the two-tier programs carry their tier count and bits.
     tiers = ([len(manifest['bits']), *([0] * 4)] if slots is None
@@ -876,13 +894,19 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
                  topk: int = 6, hidden: int = 5120, output_dtype: str = "fp32", activation: str = "silu",
                  swiglu_limit: float | None = None, tile_order: str = "input_major",
                  tile: tuple[int, ...] | None = None, slot_kernel: str | None = None,
-                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False) -> dict:
+                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False,
+                 ragged: bool = False) -> dict:
     """Export one FITQ 2.0 or EXL3 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
     class menu, over ``total_experts = experts`` descriptor and rotation strides, with its top-k sum and native route
     preparation (native info version 4).
 
     ``slot_kernel`` names the A16 decode kernel: ``c6`` (SM120, up to 80 rows, fewer codes) or ``generic``. The INT8
-    prefill reads one SUH row for every expert; ``shared_fc1_rotation`` is its Spark form."""
+    prefill reads one SUH row for every expert; ``shared_fc1_rotation`` is its Spark form. ``ragged=True`` (#1537)
+    compiles the ragged per-expert intermediate-width kernel taking ``ragged_map_ptr`` (FITQ 2.0 only; INT8 prefill
+    and decode with either tile order, A16 prefill with either tile order, or generic A16 decode with ``input_major``
+    tiles and 128-neuron FC1 N tiles; never C6)."""
+    if not isinstance(ragged, bool):
+        raise ValueError("FITQ 2.0 slot ragged option must be a boolean")
     if slot_class not in SLOT_CLASS_IDS:
         raise ValueError(f"trellis slot class must be one of {sorted(SLOT_CLASS_IDS)}")
     if path not in FITQ2_SLOT_PATHS:
@@ -895,6 +919,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     exl3 = slot_class in EXL3_SLOT_MENUS
     codebook = slot_class if exl3 else "fitq"
     if exl3:
+        if ragged:
+            raise ValueError("ragged expert width (#1537) is supported for FITQ 2.0 slot classes only, not native EXL3")
         if tile_order != "input_major" or not _native_slot_form(slot_class, path, slot_kernel):
             raise ValueError("EXL3 slots require input_major and generic A16 or MUL1 INT8 decode")
         bits = EXL3_SLOT_MENUS[slot_class]
@@ -911,6 +937,14 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         raise ValueError("the FITQ 2.0 A16 decode slot export, and no other, names its kernel (c6 or generic)")
     if (ws_dynamic_tiles and not prefill) or (shared_fc1_rotation and path != "a8_prefill"):
         raise ValueError("dynamic tiles are a prefill option, the shared FC1 rotation an INT8 prefill option")
+    if ragged:
+        if intermediate // 128 > FITQ2_RAGGED_MAX_BLOCKS:
+            raise ValueError(f"ragged FITQ 2.0 slot exports hold at most {FITQ2_RAGGED_MAX_BLOCKS} blocks of 128 neurons")
+        if path == "a16_decode":
+            if slot_kernel == "c6":
+                raise ValueError("ragged A16 decode (#1537) runs the generic kernel, not C6")
+            if tile_order != "input_major":
+                raise ValueError("ragged A16 decode (#1537) requires input_major tiles")
     import _sparkinfer_capabilities as caps
     caps.require_routed_fitq2_slots()
     os.environ["B12X_COMPILE_DISK_CACHE"] = "0"
@@ -932,6 +966,12 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     route_blocks = (route_slots + block_m - 1) // block_m
     force_tile = _projection_mixed_tile_config(tile, hidden_size=hidden, intermediate_size=intermediate,
                                                token_count=capacity, direct_topk_routes=False)
+    if ragged and path == "a16_decode":
+        if tile is None and force_tile[1] != 128:
+            # Generic ragged A16 decode requires 128-neuron FC1 N tiles (KERNEL-DESIGN.md §3d).
+            force_tile = (64, 128, 64, 128)
+        if force_tile[1] != 128:
+            raise ValueError(f"ragged A16 decode (#1537) requires 128-neuron FC1 N tiles (tile[1] == 128), got {force_tile}")
     form = {"activations": "a8" if a8 else "a16", "a8_decode": path == "a8_decode"}
     if prefill:
         form.update(warp_specialized=True, ws_dynamic_tiles=ws_dynamic_tiles)
@@ -939,6 +979,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         form.update({"slot_kernel": slot_kernel} if slot_kernel else {})
     if path == "a8_prefill":
         form.update(a8_schedule="fused", broadcast_suh=True, ws_shared_fc1_rotation=shared_fc1_rotation)
+    if ragged:
+        form["ragged"] = True
     launch = compile_fitq2_slots(
         size_m=capacity, hidden_size=hidden, intermediate_size=intermediate, top_k=topk, route_num_experts=experts,
         max_m_blocks=route_blocks, sms=workspace_sms, workspace_sms=workspace_sms,
@@ -951,6 +993,8 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if exl3 and (launch.trellis_codebook != codebook or tuple(launch.code_menu) != bits
                  or launch.fitq_code_menu != 0 or launch.fitq2_routed_layout is not None or launch.ragged):
         raise ValueError(f"slot compiler did not bind the full native {codebook} menu")
+    if bool(getattr(launch, "ragged", False)) != ragged:
+        raise ValueError(f"FITQ 2.0 slot compiler bound ragged={getattr(launch, 'ragged', None)!r}, expected {ragged}")
     bound = (launch.slot_class, launch.slot_count, launch.slot_abi_version, launch.path, launch.activations,
              launch.total_experts, launch.route_num_experts, launch.tile_order)
     if bound != (slot_class, 4, 1, path, form["activations"], experts, experts, tile_order):
@@ -1008,8 +1052,11 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
         manifest["activation"] = activation
     if experts > 512:
         manifest["descriptor_bits"] = 10
+    if ragged:
+        manifest["ragged"] = True
     write_bridge(output, manifest)
-    if [(entry["pointer_slots"], entry["scalar_slots"]) for entry in objects] != fitq_slot_arguments(path == "a8_prefill"):
+    if [(entry["pointer_slots"], entry["scalar_slots"]) for entry in objects] != fitq_slot_arguments(
+            path == "a8_prefill", ragged=ragged):
         raise ValueError(f"the FITQ 2.0 slot {path} program of this SparkInfer pin takes other runtime arguments")
     attach_route_preparation(output, manifest, layouts, block_m)
     (output / "v41_exl3.json").write_text(json.dumps(manifest, indent=2) + "\n")
@@ -1079,6 +1126,8 @@ def main() -> None:
                         help="A16 decode kernel of a slot-class binary (default: generic)")
     parser.add_argument("--tile-order", choices=FITQ2_SLOT_TILE_ORDERS, default="input_major",
                         help="FITQ 2.0 slot export expert tile order (default: input_major)")
+    parser.add_argument("--ragged", action="store_true",
+                        help="FITQ 2.0 slot binary for ragged per-expert intermediate widths (#1537)")
     args = parser.parse_args()
     from b12x._lib.aot_target import describe_target
     import torch
@@ -1090,10 +1139,13 @@ def main() -> None:
                      ws_dynamic_tiles=args.ws_dynamic_tiles, shared_fc1_rotation=args.shared_fc1_rotation, topk=args.topk,
                      hidden=args.hidden, output_dtype=args.output_dtype, activation=args.activation,
                      swiglu_limit=None if args.swiglu_limit.lower() == "none" else float(args.swiglu_limit),
-                     tile_order=args.tile_order, tile=None if args.tile is None else tuple(args.tile.split(",")))
+                     tile_order=args.tile_order, tile=None if args.tile is None else tuple(args.tile.split(",")),
+                     ragged=args.ragged)
         if torch.cuda.is_initialized():
             raise RuntimeError("offline EXL3 export initialized CUDA")
         return
+    if args.ragged:
+        raise ValueError("--ragged applies to FITQ 2.0 slot exports (--slot-class M|X) only")
     export(args.output, args.intermediate, args.experts, args.capacity, tuple(args.bits), args.routing, args.topk, args.output_dtype, args.blocks_per_sm,
            tile=None if args.tile is None else tuple(args.tile.split(",")), hidden=args.hidden,
            route_block=args.route_block, token_major_rotation=args.token_major_rotation,

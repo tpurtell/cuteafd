@@ -15,8 +15,6 @@ from test_mcq_panel_corpus import _require_snapshot
 
 # repo directory, revision, tokenizer subfolder, header with reasoning, header without reasoning
 OFFICIAL = {
-    "hy4_flash": ("models--tencent--Hy4-flash", "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959", "",
-                  "reasoning_effort:high", "reasoning_effort:no_think"),
     "hy4_1_flash": ("models--tencent--Hy4.1-flash", "0db369642c550cab91645d0c4a6bc1739da2ac0c", "",
                     "reasoning_effort:high", "reasoning_effort:no_think"),
     "hy4": ("models--tencent--Hy4", "c10c0de5b6f850703fb0a90e65d1c32b558b9167", "",

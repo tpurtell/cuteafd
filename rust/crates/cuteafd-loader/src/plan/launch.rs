@@ -123,11 +123,7 @@ pub fn describe(config: &Value) -> Result<LaunchDescription> {
         "bailing_moe_v3_vl" if ling_model(config) == Some(LingModel::Drafter33) => bail!(LING33_DRAFTER),
         "bailing_moe_v3_vl" if ling_model(config) == Some(LingModel::Flash33) =>
             return cuteafd_loader_plan::plan::Family::launch_description(&cuteafd_loader_ling33::plan::LING33, config),
-        // Ling-3.2-flash: dense prefix (layers 0-3), then routed layers 4..=71; the NextN layer stays off the Sparks.
-        "bailing_moe_v3_vl" => {
-            let cfg = cuteafd_loader_ling3::families::ling3::Ling3Config::from_hf(config)?;
-            ("ling3", cfg.first_dense, Some(cfg.layers - 1))
-        }
+        "bailing_moe_v3_vl" => bail!("Ling-3.2-flash is no longer supported; serve inclusionAI/Ling-3.3-flash"),
         // LFM3: dense RTX-only hybrid (short conv + full/sliding GQA); no routed Spark layers.
         "lfm3" => {
             let layers = lfm3_layers(text_config(config))?;

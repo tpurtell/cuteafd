@@ -57,7 +57,7 @@ pub struct EngineArgs {
     /// `auto` is `layers` on two cards, the only placement there.
     #[arg(long, env = "CUTEAFD_ATTENTION_PLACEMENT", default_value = "auto")]
     pub attention_placement: String,
-    /// The 1, 2 or 4 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
+    /// The 1 to 8 Sparks that hold the experts the cards have no room for (HOST:PORT,...).
     #[arg(long, value_delimiter = ',')]
     pub peers: Vec<SocketAddr>,
     /// Served context: `auto` fits the pool, a number pins it.
@@ -84,9 +84,8 @@ pub struct EngineArgs {
     /// Partial-layer expert cache swap boundary (`#1520` / `#1570`): `off` (default, v10 whole-layer
     /// placement), `static` (balanced static partial startup fill across non-pinned remote layers,
     /// overlapped with masked Spark decode waves; prefill stays unmasked on Sparks), or `on`
-    /// (step-boundary lossless online expert swapping over `#1518` pull; non-speculative only until
-    /// Step 4 residency-independent combine preserves strict bitwise `spec == decode` invariance).
-    /// Unknown values fail closed.
+    /// (step-boundary lossless online expert swapping over `#1518` pull with Option C3 pinned-map
+    /// speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Diagnostic test-only byte cap on the `EXPERT_SWAP_BOUNDARY=static|on` partial expert cache arena.
@@ -177,21 +176,13 @@ impl EngineArgs {
             );
             ensure!(
                 !self.peers.is_empty(),
-                "Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers (1, 2, or 4 Sparks)"
+                "Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers (1 to 8 Sparks)"
             );
             routed::check_sparks(self.peers.len())?;
             ensure!(
                 !matches!(self.rtx_expert_layers, OnboardSetting::All),
                 "Ling-3.3 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (drop --rtx-expert-layers all)"
             );
-            if mode.is_online() {
-                ensure!(
-                    self.draft.is_none(),
-                    "Ling-3.3 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft) until \
-                     Step 4 residency-independent combine preserves strict bitwise spec == decode \
-                     invariance; drop --draft or use EXPERT_SWAP_BOUNDARY=static"
-                );
-            }
         } else {
             ensure!(
                 self.expert_static_budget_bytes.is_none() && self.expert_static_ranking_json.is_none(),

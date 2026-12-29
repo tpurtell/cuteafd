@@ -69,16 +69,85 @@ def test_ling33_routed_placement_matches_slot_packages():
             assert decode == [(c, cls) for c in (1, 16, 64)] * 2
 
 
+def test_v41_fitq_placement_jobs_cover_both_slot_classes():
+    from scripts.lib.placement_groups import native_packages
+
+    package = _module("v41_placement", "python/tools/aot/package_exl3_aot.py")
+    jobs = {name: (exporter, args) for name, exporter, args in JOBS["all"] if name.startswith("exl3/exl3-v41-kfq")}
+    assert set(package.FITQ_SLOT_CLASSES) == {"M", "X"}
+    for cls, bits in package.FITQ_SLOT_CLASSES.items():
+        exporter, args = jobs.pop("exl3/" + package.package_name("v41", bits, "fitq"))
+        options = native_packages.package_options({"exporter": exporter, "args": args})
+        assert options["--geometry"] == "v41"
+        variants = list(native_packages.exl3_variants(package, "v41", options))
+        assert {(p, width, experts, topk, opts["slot_class"]) for p, _, _, width, experts, topk, _, _, opts
+                in variants} == {("rtx-tp1", 2304, 384, 6, cls), ("rtx-tp2", 1152, 384, 6, cls)}
+        assert {rows for _, rows, suffix, *_ in variants if suffix == "-a8-decode"} == {1, 16, 64}
+    assert not jobs
+
+
+@pytest.mark.parametrize("repo,revision", [
+    ("Morrowmake--DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw", "7909f6e2e8aa5b920d9f03551bc8bcfdba15b4d1"),
+    ("AdrienBrault--DeepSeek-V4.1-Flash-1214-FITQ2-3.25bpw", "4deced772d8aba18858917de3540c6965f528b1a"),
+])
+def test_v41_fitq_placement_covers_mounted_checkpoint(repo, revision, monkeypatch):
+    path = Path("/mnt/sparknest/hf-home/hub") / ("models--" + repo) / "snapshots" / revision / "fitq_manifest.json"
+    if not path.is_file():
+        pytest.skip(f"snapshot not mounted: {repo}")
+    tensors = json.loads(path.read_bytes())["tensors"]
+    dense, families = _dense()
+    required, vision = set(), set()
+    for name, entry in tensors.items():
+        if entry["kind"] not in ("packed", "plain8") or ".experts." in name:
+            continue
+        n, k = entry["shape"]
+        code = entry.get("code", entry["kind"])
+        if name.startswith(("vision.", "aligner.")):
+            assert (code, entry["rot_in"], entry["rot_out"]) == ("fq6", 128, 1)
+            vision.add((k, n, 1024 if name.startswith("aligner.") else 9216, name.removesuffix("weight") + "bias" in tensors))
+        if not name.startswith("layers."):
+            continue
+        if name.endswith(".attn.wo_a.weight"):
+            n //= 8
+        required.add((k, n, 1, code))
+        if name.endswith((".shared_experts.w1.weight", ".shared_experts.w3.weight")):
+            required.add((k, n // 2, 1, code))
+        elif name.endswith(".shared_experts.w2.weight"):
+            required.add((k // 2, n, 2, code))
+    dsv4 = _module("v41_dsv4_vision", "python/tools/aot/export_b12x_dsv4_aot.py")
+    assert required and vision == set(dsv4.FITQ2_V41_VISION_SPECS)
+    for module in ("trellis_linear", "trellis_transform", "qwen4moe_split"):
+        monkeypatch.setitem(sys.modules, "b12x.integration.cuteafd." + module, MagicMock())
+    for selected in (("v41_fitq",), families):
+        standalone = selected == ("v41_fitq",)
+        codes = dense.V41_FITQ_CODES if standalone else declarations.fitq_dense_codes(PROGRAM_ARGS)
+        decode = selected if standalone else declarations.a8_decode_families(PROGRAM_ARGS)
+        recipe = catalog.dense_recipe(dense, selected, decode, codes)
+        books = {"fitq_q4k6": "fq6", "fitq_plain8": "plain8"}
+        books.update({dense.FITQ_EXTRA_CODES[code][0]: code for code in codes})
+        rows = {}
+        for row in recipe["row_policies"]:
+            if row["codebook"] in books:
+                key = (row["input_features"], row["output_features"], row["sharded_side"], books[row["codebook"]])
+                assert key not in rows
+                rows[key] = row
+        assert required <= rows.keys()
+        for key in required:
+            assert all(rows[key].get(field) for field in (
+                "native_program", "native_input", "output_program", "a8_program", "a8_decode_input", "a8_decode_program"
+            )), key
+
+
 def test_dense_union_and_package_owners():
     dense, families = _dense()
     dsv4 = _module("grouped_dsv4_scopes", "python/tools/aot/export_b12x_dsv4_aot.py")
     assert dsv4.dense_family_scopes(",".join(families)) == tuple(families)
     recipe = catalog.dense_recipe(dense, families)
-    assert len(families) == 16 and len(dense.shapes_for(families)) == 392
+    assert len(families) == 17 and len(dense.shapes_for(families)) == 411
     assert len(recipe["static_row_policies"]) == 20
     assert {p["codebook"] for p in recipe["static_row_policies"]} == {"mul1"}
     assert set(catalog.FAMILIES["ergo"]) <= set(PROGRAM_GEOMETRIES)
-    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 132
+    assert sum(len(dense.shapes_for([f])) for f in families) - len(dense.shapes_for(families)) == 138
     assert dense.output_dtype(2048, 248320, 1) == "f32"
     assert dense.output_dtype(5632, 262144, 1) == "f32"
     assert dense.output_dtype(3072, 262144, 1) == "f32"
@@ -109,7 +178,10 @@ def test_dense_union_and_package_owners():
     # NemoChonk's: slot classes M and X of Nano and of Flash, no cap on the codes (#1477).
     nemo = [name for name in assigned if name.startswith("exl3/exl3-nemochonk_") and name.endswith("-fitq")]
     assert [assigned[name] for name in nemo] == ["nemochonk"] * 4
-    slots = hy4f + glm + ling + qwen + glmf + nemo
+    v41 = [name for name in assigned if name.startswith("exl3/exl3-v41-kfq")]
+    assert [assigned[name] for name in v41] == ["v41", "v41"]
+    assert "fitq2_fq6_vision" in PROGRAM_GEOMETRIES and catalog.OWNERS["fitq2_fq6_vision"] == "v41"
+    slots = hy4f + glm + ling + qwen + glmf + nemo + v41
     ling_fp8 = {"fp8/fp8-ling33", "fp8/fp8-ling33_post10"}
     assert {name: assigned[name] for name in ling_fp8} == dict.fromkeys(ling_fp8, "ling33")
     assert len(assigned) == 29 + len(packages) + len(slots) + len(ling_fp8)
@@ -164,7 +236,7 @@ def test_dense_recipe_has_all_int8_decode_programs_of_every_family(monkeypatch):
     stacks = {stack["core_program"] for stack in recipe["a8_decode_stacks"]}
     # Families with a stack of equal sizes share the first one's (GLM Flash's Q+K is Ling-3.3's too).
     assert {(stack["input_features"], tuple(stack["output_widths"])) for stack in recipe["a8_decode_stacks"]} == {
-        (k, widths) for family in decode for _, k, widths, _ in dense.A8_DECODE_STACKS[family]}
+        (k, widths) for family in decode for _, k, widths, _ in dense.A8_DECODE_STACKS.get(family, ())}
     assert len(stacks) == len(recipe["a8_decode_stacks"])
     # NemoChonk without Hy4-flash: 10 of Hy4-flash's 38 programs, a build that it refuses.
     without = catalog.dense_recipe(dense, families, tuple(family for family in decode if family != "hy4f"))

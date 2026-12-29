@@ -2,17 +2,43 @@
 use super::*;
 use crate::shared::prefill_pipeline::{self, FfnRoute, PrefillHooks, Unit};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PrefillOutput {
+    Host,
+    Device,
+    CompletedDevice,
+}
+
+impl PrefillOutput {
+    fn finish(self, logit_rows: usize, routes_synced: bool, sync: impl FnOnce() -> Result<()>,
+        require_live: impl FnOnce() -> Result<()>, healthy: impl FnOnce() -> Result<()>) -> Result<()> {
+        // Without a head there is no consumer to wait for the writes. TP2
+        // route diagnostics already drain both streams after the last unit.
+        if logit_rows == 0 || self == Self::CompletedDevice {
+            if !routes_synced { sync()?; }
+            // A timed-out abortable wait can leave a successful CUDA sync.
+            require_live()?;
+            healthy()?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Engine<'a> {
-    pub(super) fn prefill_units(
-        &self, placement: &Placement, tokens: &[u32], transports: &mut [SparkLink<'_>], logit_rows: usize,
-        on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>, download: bool,
-    ) -> Result<Logits> {
-        self.prefill_units_with(placement, tokens, transports, logit_rows, on_layer, download, None)
+    /// Called inside the submission guard before advancing any placement.
+    pub(super) fn finish_prefill(&self, output: PrefillOutput, logit_rows: usize) -> Result<()> {
+        let routes_synced = self.tp2.as_ref().is_some_and(|tp2| tp2.checking.get());
+        self.finish_route_step()?;
+        output.finish(logit_rows, routes_synced, || self.sync(), || self.require_live(),
+            crate::shared::spark_waves::healthy)?;
+        // No unit cursor survives into decode/verify.
+        self.context_units.borrow_mut().clear();
+        Ok(())
     }
 
     pub(super) fn prefill_units_with(
         &self, placement: &Placement, tokens: &[u32], transports: &mut [SparkLink<'_>], logit_rows: usize,
-        on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>, download: bool,
+        on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>, output: PrefillOutput,
         scoring: Option<crate::shared::probe::ScoringRows<'_>>,
     ) -> Result<Logits> {
         let transports = RefCell::new(transports);
@@ -53,18 +79,14 @@ impl<'a> Engine<'a> {
                     }
                     None => None,
                 };
+                let download = output == PrefillOutput::Host;
                 let (logits, landed) = self.run_units(placement, tokens, &tables, w, w1, transport, logit_rows,
                     download, on_layer, &units, waves, scoring)?;
-                self.finish_route_step()?;
-                // No unit cursor survives into decode/verify: all geometry is selected by hook.
-                self.context_units.borrow_mut().clear();
-                if logit_rows == 0 {
-                    self.sync()?;
-                    Ok(if download { Logits::Host(Vec::new()) } else { Logits::Device(None) })
-                } else if download {
+                self.finish_prefill(output, logit_rows)?;
+                if download {
                     Ok(Logits::Host(logits))
                 } else {
-                    Ok(Logits::Device(Some(self.device_logits(w, landed))))
+                    Ok(Logits::Device((logit_rows > 0).then(|| self.device_logits(w, landed))))
                 }
             })
     }
@@ -303,6 +325,38 @@ impl PrefillHooks for UnitHooks<'_, '_, '_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefill_completes_once_before_checking_peers_and_sparks() -> Result<()> {
+        for (output, rows) in [
+            (PrefillOutput::CompletedDevice, 1), (PrefillOutput::CompletedDevice, 0),
+            (PrefillOutput::Device, 0), (PrefillOutput::Host, 0),
+        ] {
+            let events = RefCell::new(Vec::new());
+            output.finish(rows, false, || { events.borrow_mut().push("sync"); Ok(()) },
+                || { events.borrow_mut().push("peer"); Ok(()) },
+                || { events.borrow_mut().push("spark"); Ok(()) })?;
+            assert_eq!(events.into_inner(), ["sync", "peer", "spark"]);
+            let result = output.finish(rows, true, || panic!("route checks already drained"),
+                || anyhow::bail!("peer wait timeout"), || panic!("peer failed"));
+            assert_eq!(result.unwrap_err().to_string(), "peer wait timeout");
+        }
+        for output in [PrefillOutput::Device, PrefillOutput::Host] {
+            output.finish(1, false, || panic!("consumer handles completion"), || Ok(()), || Ok(()))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn completed_prefill_propagates_stream_and_transport_failures() {
+        let output = PrefillOutput::CompletedDevice;
+        let result = output.finish(1, false, || anyhow::bail!("intermediate stream fault"),
+            || panic!("drain failed"), || panic!("drain failed"));
+        assert_eq!(result.unwrap_err().to_string(), "intermediate stream fault");
+        let result = output.finish(0, true, || panic!("route checks already drained"),
+            || Ok(()), || anyhow::bail!("Spark failure"));
+        assert_eq!(result.unwrap_err().to_string(), "Spark failure");
+    }
 
     #[test]
     fn scoring_consumes_bounded_heads_before_unit_commit() -> Result<()> {

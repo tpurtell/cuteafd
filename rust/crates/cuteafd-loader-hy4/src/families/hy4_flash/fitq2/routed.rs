@@ -26,8 +26,8 @@ use super::{Catalog, ExpertRank};
 
 pub const GEOMETRY: ExpertGeometry = ExpertGeometry::HY4_FLASH;
 
-/// Sparks that can share the experts: every rank holds whole 128-row blocks and has exported programs.
-pub const SPARK_WORLDS: [usize; 3] = [1, 2, 4];
+/// Sparks that can share the experts (`1..=8`, via the universal `tp = gcd(N, U)` rule).
+pub const SPARK_WORLDS: [usize; 8] = cuteafd_core::tp_units::FITQ_SPARK_WORLDS;
 
 /// What a launch asks of the installed programs.
 #[derive(Debug, Clone, Copy)]
@@ -379,17 +379,39 @@ pub fn startup_fill_specs(
 }
 
 /// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
-/// Hy4-flash until `#1573` live GPU qualification clears it.
+/// Hy4-flash for unmeasured cells.
+///
+/// `1×RTX + 2×Sparks` (`sparks == 2`) passed all 5 live GPU qualification gates in `#1573` for
+/// `static` (with or without DFly2) and `on` (without DFly2), returning `None`. Untested Spark
+/// counts (`sparks != 2`) and `on + DFly2` continue emitting `[UNQUALIFIED_WORK]` until `#1520`
+/// Step 4 live GPU fixed-snapshot `R_t` verify-vs-serial-decode qualification clears them.
 pub fn expert_swap_unqualified_warning(
     boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     sparks: usize,
-) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
-    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+    dfly2: bool,
+) -> Option<cuteafd_core::unqualified_work::UnqualifiedWorkWarning> {
+    if !boundary.is_enabled() {
+        return None;
+    }
+    if sparks == 2 && !(boundary.is_online() && dfly2) {
+        return None;
+    }
+    let suffix = if dfly2 { "+dfly2" } else { "" };
+    let detail = if boundary.is_online() && dfly2 {
+        if sparks == 2 {
+            "Hy4-flash EXPERT_SWAP_BOUNDARY=on + DFly2 is implemented under #1520 Step 4 (Option C3) and pending live GPU fixed-snapshot R_t verify-vs-serial-decode qualification (#1573 qualified static with/without DFly2 and on without DFly2 on 1xRTX+2xSpark)"
+        } else {
+            "Hy4-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark without on+DFly2 (#1573); this Spark topology and on+DFly2 combination await live GPU fixed-snapshot R_t qualification (#1520 Step 4)"
+        }
+    } else {
+        "Hy4-flash EXPERT_SWAP_BOUNDARY is qualified on 1xRTX+2xSpark (#1573); this Spark topology is unmeasured"
+    };
+    Some(cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
         "expert_swap_boundary",
         "hy4_flash",
-        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
-        "Hy4-flash EXPERT_SWAP_BOUNDARY is implemented under #1572 and pending live GPU qualification (#1573)",
-    )
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark{suffix}"),
+        detail,
+    ))
 }
 /// The directory of the routed package that `routed` runs.
 pub fn package_name(routed: SlotPrograms) -> String {
@@ -401,6 +423,19 @@ fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
 fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
 
 fn layout(routed: SlotPrograms, world: usize, spark: bool) -> RoutedLayout {
+    if spark {
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, GEOMETRY.intermediate as usize)
+            .expect("validated Hy4-flash Spark world");
+        let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(GEOMETRY.experts as usize, split.ep)
+            .expect("validated Hy4-flash EP group count");
+        return RoutedLayout {
+            geometry: GEOMETRY,
+            width: split.width,
+            experts,
+            routed,
+            spark,
+        };
+    }
     RoutedLayout {
         geometry: GEOMETRY,
         width: GEOMETRY.intermediate as usize / world,

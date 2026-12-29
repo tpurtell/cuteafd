@@ -45,8 +45,8 @@ CHAT_TEMPLATE_VERIFY_TOKENIZERS: dict[str, str] = {
     "glm_53": REFERENCE_TOKENIZERS["glm_53"],
     "qwen_38": REFERENCE_TOKENIZERS["qwen_38"],
     "hy4_flash": (
-        "/mnt/sparknest/hf-home/hub/models--tencent--Hy4-flash"
-        "/snapshots/d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959"
+        "/mnt/sparknest/hf-home/hub/models--tencent--Hy4.1-flash"
+        "/snapshots/0db369642c550cab91645d0c4a6bc1739da2ac0c"
     ),
 }
 

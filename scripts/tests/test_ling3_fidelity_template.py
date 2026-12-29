@@ -36,8 +36,8 @@ def test_family_key_and_template_pins():
     spec = importlib.util.spec_from_file_location("fidelity_set_ling3", ROOT / "scripts/bench/fidelity-set.py")
     builder = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(builder)
-    assert "ling3" in builder.FAMILIES
-    assert builder.TEMPLATE_KWARGS["ling3"] == {"enable_thinking": True, "preserve_thinking": True}
+    assert "ling33" in builder.FAMILIES
+    assert builder.TEMPLATE_KWARGS["ling33"] == {"enable_thinking": True, "preserve_thinking": True}
 
 
 class Recorder:
@@ -170,7 +170,7 @@ def test_provenance_labels_pinned_template_variables_as_local(tmp_path):
     pinned.decode = lambda ids, **kw: bytes(ids).decode()
     pinned.apply_chat_template = lambda messages, tools=None, tokenize=False, add_generation_prompt=False, **kw: (
         "".join(m["role"] + ":" + (m.get("content") or "") for m in messages) + ("assistant:" if add_generation_prompt else ""))
-    client = APIClient(ChatRenderer(pinned, template_kwargs=KWARGS), tmp_path / "cache", checkpoint="m", family="ling3",
+    client = APIClient(ChatRenderer(pinned, template_kwargs=KWARGS), tmp_path / "cache", checkpoint="m", family="ling33",
                        base="http://127.0.0.1:1", model="m", key_file=key)
     request = {"model": "m", "messages": [{"role": "user", "content": "x"}], "max_tokens": 8}
     raw = {"id": "r", "model": "m", "provider": "DeepInfra", "choices": [{"finish_reason": "stop",

@@ -1209,6 +1209,7 @@ impl Exl3Recipe {
 fn ungated_exl3_scratch_bytes(
     cfg: &NemoChonkConfig,
     width: u64,
+    experts: u64,
     capacities: &[u32],
     sms: u64,
     output_elem_bytes: u64,
@@ -1226,7 +1227,6 @@ fn ungated_exl3_scratch_bytes(
     );
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let hidden = u64::from(geometry.hidden);
-    let experts = u64::from(geometry.experts);
     let topk = u64::from(geometry.topk);
     let lut_bytes =
         cuteafd_core::spark_executions::Exl3SegmentGeometry::LUT_BYTES.max(EXL3_MIN_OWNER_BYTES);
@@ -1325,6 +1325,7 @@ fn rtx_exl3_workspace_parts_with_recipe(
     let scratch = ungated_exl3_scratch_bytes(
         cfg,
         expert_width,
+        u64::from(geometry.experts),
         &capacities,
         SM120_EXL3_AOT_MAX_SMS,
         4,
@@ -1658,24 +1659,39 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     let Some(family) = crate::plan::families::nemochonk::exl3_package_family(cfg) else {
         return Ok(None);
     };
-    let Some(package_key) =
-        crate::plan::families::nemochonk::spark_exl3_package_key(cfg, codebook, tiers)
-    else {
-        return Ok(None);
-    };
-    let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
-        &package_key,
-        cfg.moe.expert_hidden_dim,
-        sparks,
-    )
-    .map_err(|err| anyhow::anyhow!("NemoChonk Spark FITQ 2.0 recipe: {err}"))?;
+    let (required_layouts, stored_widths, compiled_experts): (Vec<String>, Vec<usize>, usize) =
+        if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
+            let split = cuteafd_core::tp_units::fitq_spark_split(sparks, cfg.moe.expert_hidden_dim)
+                .map_err(|_| anyhow::anyhow!(
+                    "NemoChonk Spark FITQ 2.0 supports 1..=8 Sparks (got {sparks})"
+                ))?;
+            let compiled = cuteafd_core::tp_units::fitq_ep_compiled_experts(cfg.moe.num_experts, split.ep)
+                .map_err(|_| anyhow::anyhow!("invalid NemoChonk Spark FITQ 2.0 EP world {}", split.ep))?;
+            (
+                (0..sparks).map(|rank| format!("tp{sparks}-rank{rank}")).collect(),
+                vec![split.width; sparks],
+                compiled,
+            )
+        } else {
+            let Some(package_key) =
+                crate::plan::families::nemochonk::spark_exl3_package_key(cfg, codebook, tiers)
+            else {
+                return Ok(None);
+            };
+            let recipe = cuteafd_loader_placement::plan::experts_core::spark_recipe(
+                &package_key,
+                cfg.moe.expert_hidden_dim,
+                sparks,
+            )
+            .map_err(|err| anyhow::anyhow!("NemoChonk Spark EXL3 recipe: {err}"))?;
+            (recipe.required_layouts, recipe.stored_widths, cfg.moe.num_experts)
+        };
     let pkg_name = codebook.package_name(family, tiers);
     let root = manifest
         .and_then(|p| p.parent())
         .unwrap_or_else(|| std::path::Path::new("/opt/cuteafd/share"));
     let pkg_dir = super::fitq2::resolve_exl3_package_dir(root, &pkg_name);
-    let any_installed = recipe
-        .required_layouts
+    let any_installed = required_layouts
         .iter()
         .any(|layout| pkg_dir.join(layout).is_dir());
     if !any_installed {
@@ -1686,8 +1702,7 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
     let caps = programs.capacities(row_policy, executions.capacity() as usize)?;
     let mut workspaces = Vec::with_capacity(sparks);
     for rank in 0..sparks {
-        let layout = recipe
-            .required_layouts
+        let layout = required_layouts
             .get(rank)
             .with_context(|| format!("NemoChonk Spark FITQ 2.0 recipe lacks rank {rank}"))?;
         let layout_dir = pkg_dir.join(layout);
@@ -1697,8 +1712,7 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
             layout_dir.display()
         );
         let width = u32::try_from(
-            *recipe
-                .stored_widths
+            *stored_widths
                 .get(rank)
                 .with_context(|| format!("NemoChonk Spark FITQ 2.0 recipe lacks width for rank {rank}"))?,
         )
@@ -1711,11 +1725,12 @@ pub fn spark_exl3_workspaces_from_fitq2_if_installed(
             let doc: serde_json::Value = cuteafd_loader_io::read_json_file(&path)
                 .with_context(|| format!("reading NemoChonk SM121 FITQ 2.0 manifest {}", path.display()))?;
             if codebook == cuteafd_loader_io::Exl3Codebook::FitqF32 {
-                super::fitq2::verify_fitq2_routed_manifest_for(
+                super::fitq2::verify_fitq2_routed_manifest_with_experts(
                     &doc,
                     cfg,
                     tiers,
                     Some(width as usize),
+                    compiled_experts,
                     Some([12, 1]),
                     a8_block,
                     requested,
@@ -1778,17 +1793,39 @@ pub fn spark_exl3_workspace(
     backend: &super::weights::RoutedBackend,
     programs: fitq_decode::RoutedPrograms,
 ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
+    spark_exl3_workspace_with_experts(
+        cfg,
+        spark_width,
+        cfg.moe.num_experts,
+        executions,
+        backend,
+        programs,
+    )
+}
+
+/// Like [`spark_exl3_workspace`] for an EP-sharded FITQ 2.0 Spark rank whose compiled programs
+/// hold `compiled_experts` experts (`ceil(num_experts / ep)`).
+pub fn spark_exl3_workspace_with_experts(
+    cfg: &NemoChonkConfig,
+    spark_width: u32,
+    compiled_experts: usize,
+    executions: &cuteafd_core::SparkExecutions,
+    backend: &super::weights::RoutedBackend,
+    programs: fitq_decode::RoutedPrograms,
+) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
     programs.check_spark_executions(executions)?;
     let recipe = Exl3Recipe::of(backend)?;
     let geometry = crate::placement::families::nemochonk::geometry(cfg);
     let policy = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
     let width = u64::from(spark_width);
+    let experts = u64::try_from(compiled_experts).context("compiled_experts overflows u64")?;
     executions
         .workspace_bytes(|extent| {
             let capacities = programs.capacities(policy, extent.capacity as usize)?;
             let scratch = ungated_exl3_scratch_bytes(
                 cfg,
                 width,
+                experts,
                 &capacities,
                 SM121_EXL3_AOT_MAX_SMS,
                 2,
@@ -2144,7 +2181,8 @@ mod tests {
                             }
                         }).collect();
                         let layout = Exl3WorkspaceLayout::from_manifests(&manifests, false, Exl3Epilogue::Sum).unwrap().bytes().unwrap();
-                        let scratch = |programs: fitq_decode::RoutedPrograms| ungated_exl3_scratch_bytes(&cfg, width, &capacities,
+                        let scratch = |programs: fitq_decode::RoutedPrograms| ungated_exl3_scratch_bytes(&cfg, width,
+                            cfg.moe.num_experts as u64, &capacities,
                             sms, element, Exl3Recipe::Slots, programs.prefill,
                             |capacity| if spark { spark_exl3_route_block(capacity) } else { rtx_exl3_route_block(capacity, Exl3Recipe::Slots) }).unwrap();
                         assert_eq!(scratch(programs), layout, "{label}");
@@ -2155,6 +2193,167 @@ mod tests {
                             assert_eq!((parts.scratch, parts.output), (layout, rows as u64 * hidden * 4), "{label}");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// EP-sharded Spark worlds (`compiled_experts = ceil(E / ep) < E`) price identically between
+    /// the offline formula (`spark_exl3_workspace_with_experts`) and the manifest-derived path
+    /// (`spark_exl3_workspace_from_manifests`), across Nano (3 and 6 Sparks) and Flash (5 and 6 Sparks)
+    /// for both 16-bit and INT8 prefill/decode.
+    #[test]
+    fn spark_exl3_workspace_with_experts_matches_ep_manifests() {
+        let class_x = cuteafd_loader_io::formats::fitq2::slots::SlotClass::X.menu();
+        let backend = super::super::weights::RoutedBackend::Exl3 {
+            codebook: cuteafd_loader_io::Exl3Codebook::FitqF32,
+            tiers: class_x.to_vec(),
+        };
+        let manifest_for = |capacity: u32, buffers: Vec<(&str, &str, &str, u64)>| {
+            let buffers: serde_json::Map<String, serde_json::Value> = buffers
+                .into_iter()
+                .map(|(name, dtype, owner, bytes)| {
+                    (
+                        name.to_owned(),
+                        serde_json::json!({
+                            "bytes": bytes,
+                            "dtype": dtype,
+                            "allocation": owner,
+                            "zero_on_create": name == "workspace",
+                        }),
+                    )
+                })
+                .collect();
+            serde_json::json!({
+                "capacity": capacity,
+                "buffers": buffers,
+                "trellis_lut": {"bytes": 4096},
+                "fitq2_slots": true,
+            })
+        };
+        let cases = [
+            ("Nano 3S EP3xTP1", crate::plan::families::nemochonk::tests::nano_params_json(), 3usize),
+            ("Nano 6S EP3xTP2", crate::plan::families::nemochonk::tests::nano_params_json(), 6usize),
+            ("Flash 5S EP5xTP1", flash_params_json(), 5usize),
+            ("Flash 6S EP3xTP2", flash_params_json(), 6usize),
+        ];
+        for (name, params, sparks) in cases {
+            let cfg = NemoChonkConfig::from_params(&params).unwrap();
+            let geometry = crate::placement::families::nemochonk::geometry(&cfg);
+            let split = cuteafd_core::tp_units::fitq_spark_split(sparks, cfg.moe.expert_hidden_dim).unwrap();
+            assert!(split.ep > 1, "{name} must be EP > 1");
+            let compiled_experts =
+                cuteafd_core::tp_units::fitq_ep_compiled_experts(cfg.moe.num_experts, split.ep).unwrap();
+            assert!(compiled_experts < cfg.moe.num_experts, "{name}");
+            let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+            let hidden = u64::from(geometry.hidden);
+            let width = split.width as u64;
+            for prefill in [fitq_decode::Policy::Exact, fitq_decode::Policy::Int8] {
+                for decode in [fitq_decode::Policy::Exact, fitq_decode::Policy::Int8] {
+                    let programs = fitq_decode::RoutedPrograms { prefill, decode, c6_decode: false };
+                    let executions = crate::placement::families::nemochonk::spark_executions_for(
+                        &cfg, &backend, 64, 2752, 3, decode,
+                    )
+                    .unwrap();
+                    let caps = programs.capacities(ladder, executions.capacity() as usize).unwrap();
+                    let manifests: Vec<_> = caps
+                        .iter()
+                        .map(|&cap| {
+                            let is_a8_prefill = prefill.routed_a8(cap);
+                            if is_a8_prefill {
+                                let b = UngatedExl3CapacityBuffers::compute_a8_prefill(
+                                    hidden,
+                                    width,
+                                    compiled_experts as u64,
+                                    u64::from(geometry.topk),
+                                    u64::from(cap),
+                                    true,
+                                )
+                                .unwrap();
+                                let bytes = [
+                                    b.rotation_gate, b.fc1, b.activated, b.fc2, b.output,
+                                    b.packed_route_indices, b.block_expert_ids, b.packed_route_count,
+                                    b.expert_offsets, b.expert_counts, b.fc1_scratch, b.fc2_scratch,
+                                    b.workspace,
+                                ];
+                                let mut buffers: Vec<_> = A8_PREFILL_BUFFERS
+                                    .iter()
+                                    .zip(bytes)
+                                    .map(|(&(buf, dtype), sz)| {
+                                        (buf, if buf == "output" { "torch.bfloat16" } else { dtype }, buf, sz)
+                                    })
+                                    .collect();
+                                buffers.push(("rotation_up", "torch.float16", "rotation_gate", b.rotation_gate));
+                                manifest_for(cap, buffers)
+                            } else {
+                                let block = spark_exl3_route_block(cap);
+                                let b = UngatedExl3CapacityBuffers::compute(
+                                    hidden,
+                                    width,
+                                    compiled_experts as u64,
+                                    u64::from(geometry.topk),
+                                    u64::from(cap),
+                                    block,
+                                    SM121_EXL3_AOT_MAX_SMS,
+                                    2,
+                                )
+                                .unwrap();
+                                manifest_for(
+                                    cap,
+                                    vec![
+                                        ("rotation_gate", "torch.float16", "rotation_gate", b.rotation_gate),
+                                        ("rotation_up", "torch.float16", "rotation_gate", b.rotation_gate),
+                                        ("fc2", "torch.float16", "rotation_gate", b.rotation_gate),
+                                        ("fc1", "torch.float16", "fc1", b.fc1),
+                                        ("activated", "torch.float16", "activated", b.activated),
+                                        ("output", "torch.bfloat16", "output", b.output),
+                                        ("packed_route_indices", "torch.int32", "packed_route_indices", b.packed_route_indices),
+                                        ("block_expert_ids", "torch.int32", "block_expert_ids", b.block_expert_ids),
+                                        ("packed_route_count", "torch.int32", "packed_route_count", b.packed_route_count),
+                                        ("expert_offsets", "torch.int32", "expert_offsets", b.expert_offsets),
+                                        ("expert_counts", "torch.int32", "expert_counts", b.expert_counts),
+                                        ("fc1_scratch", "torch.float32", "fc1_scratch", b.fc1_scratch),
+                                        ("fc2_scratch", "torch.float32", "fc2_scratch", b.fc2_scratch),
+                                        ("workspace", "torch.int32", "workspace", b.workspace),
+                                    ],
+                                )
+                            }
+                        })
+                        .collect();
+                    let offline = spark_exl3_workspace_with_experts(
+                        &cfg,
+                        split.width as u32,
+                        compiled_experts,
+                        &executions,
+                        &backend,
+                        programs,
+                    )
+                    .unwrap();
+                    let from_manifests = spark_exl3_workspace_from_manifests(
+                        &cfg,
+                        &manifests,
+                        split.width as u32,
+                        sparks,
+                        false,
+                        &executions,
+                        programs,
+                    )
+                    .unwrap();
+                    let label = format!("{name} prefill={prefill:?} decode={decode:?}");
+                    assert_eq!(offline, from_manifests, "{label}");
+                    let full_e = spark_exl3_workspace(
+                        &cfg,
+                        split.width as u32,
+                        &executions,
+                        &backend,
+                        programs,
+                    )
+                    .unwrap();
+                    assert!(
+                        offline.device_bytes < full_e.device_bytes,
+                        "{label}: EP compiled_experts={compiled_experts} should save expert table bytes vs full E={}",
+                        cfg.moe.num_experts
+                    );
                 }
             }
         }

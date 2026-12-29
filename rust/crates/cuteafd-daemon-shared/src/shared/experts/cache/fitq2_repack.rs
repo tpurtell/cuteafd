@@ -50,11 +50,11 @@ pub struct Fitq2SparkLayerExportSpec {
     pub layer_id: u32,
     pub world: usize,
     pub rank: usize,
-    /// Number of expert-parallel groups (`1` for pure TP; `2` for `EP2 x TP2` on 4 Sparks).
+    /// Number of expert-parallel groups (`1` for pure TP; e.g. `2` for `EP2 x TP2` on 4 Sparks).
     pub ep_groups: usize,
     /// Expert-parallel group index (`0..ep_groups`).
     pub ep_rank: usize,
-    /// Total global experts across all EP groups (`ep_groups * local_experts`).
+    /// Total global experts across all EP groups (sum of `fitq_ep_group_size` across `0..ep_groups`).
     pub total_experts: usize,
     pub hidden: usize,
     pub local_intermediate: usize,
@@ -199,12 +199,26 @@ pub fn build_fitq2_spark_export_spec(
         ep_rank < ep_groups,
         "FITQ 2.0 Spark layer {layer_id} invalid ep_rank {ep_rank} for ep_groups {ep_groups}"
     );
-    let total_experts = e
-        .checked_mul(ep_groups)
-        .context("FITQ 2.0 Spark total_experts overflow")?;
-    let expert_start = ep_rank
-        .checked_mul(e)
-        .context("FITQ 2.0 Spark expert_start overflow")?;
+    let total_experts = if layout.total_experts > 0 {
+        layout.total_experts
+    } else {
+        e.checked_mul(ep_groups)
+            .context("FITQ 2.0 Spark total_experts overflow")?
+    };
+    let expected_group_size =
+        cuteafd_core::tp_units::fitq_ep_group_size(total_experts, ep_groups, ep_rank).map_err(
+            |err| {
+                anyhow::anyhow!(
+                    "FITQ 2.0 Spark layer {layer_id} invalid EP geometry \
+                     (total_experts={total_experts}, ep_groups={ep_groups}, ep_rank={ep_rank}): {err}"
+                )
+            },
+        )?;
+    ensure!(
+        e == expected_group_size,
+        "FITQ 2.0 Spark layer {layer_id} local experts {e} != expected EP group size \
+         {expected_group_size} (total_experts={total_experts}, ep_groups={ep_groups}, ep_rank={ep_rank})"
+    );
     let local_i = layout.intermediate;
     let hidden = fitq2_residency_hidden(layout)?;
     let gated = layout.buffers.iter().any(|b| b.name == "gate_suh");
@@ -348,8 +362,20 @@ pub fn build_fitq2_spark_export_spec(
             total_bytes == expected_bytes,
             "FITQ 2.0 Spark layer {layer_id} expert {eid} extent sum {total_bytes} != expected {expected_bytes}"
         );
+        let expert_id = cuteafd_core::tp_units::fitq_ep_global_expert(
+            total_experts,
+            ep_groups,
+            ep_rank,
+            eid,
+        )
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "FITQ 2.0 Spark layer {layer_id} invalid EP global expert mapping \
+                 (total_experts={total_experts}, ep_groups={ep_groups}, ep_rank={ep_rank}, local={eid}): {err}"
+            )
+        })?;
         experts.push(Fitq2ExpertExportSpec {
-            expert_id: expert_start + eid,
+            expert_id,
             fc1_marker,
             fc2_marker,
             total_bytes,
@@ -410,6 +436,12 @@ pub(crate) fn spark_export_layer_for_exl3(
                 exp.expert_id, spec.total_experts
             )
         })?;
+        ensure!(
+            slot.is_empty(),
+            "Spark FITQ 2.0 export duplicate global expert {} in layer {}",
+            exp.expert_id,
+            spec.layer_id
+        );
         *slot = slices;
     }
     Ok(Some(

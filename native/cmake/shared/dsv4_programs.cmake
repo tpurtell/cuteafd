@@ -11,7 +11,7 @@
 # in CUTEAFD_PARTIAL_REPLY_FAMILIES, plus enabled Spark expert programs).
 set(CUTEAFD_FAMILY_PROGRAMS OFF)
 if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR
-   CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_LING33_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
+   CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING33_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR
    CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR
    CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT)
   set(CUTEAFD_FAMILY_PROGRAMS ON)
@@ -240,11 +240,6 @@ if(CUTEAFD_ENABLE_LING33_AOT)
   endif()
   string(REGEX REPLACE "^," "" CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY}")
 endif()
-if(CUTEAFD_ENABLE_LING3_AOT)
-  # ling3 = Ling-3.2-flash on one GPU; ling32 = TP2 coordinator (half KDA/FFN + F32 partials).
-  string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",ling3,ling32")
-  string(REGEX REPLACE "^," "" CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY}")
-endif()
 if(CUTEAFD_ENABLE_ERNIE55F_AOT)
   # Explicit staging scope: only target programs and native K6/K8 core.
   list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES ernie55f)
@@ -284,6 +279,9 @@ if(CUTEAFD_ENABLE_QWEN4_MOE_AOT)
     # SM120 coordinator: 46 BF16 core templates + 32 widened coordinator routed W8A8 programs,
     # plus the MC compact views' K6/K8 dense trellis core shapes (#610).
     set(qwen4_moe_geometries "qwen4moe,qwen4moe_fp8")
+    if(CUTEAFD_ENABLE_QWEN4_MOE_HEAD_SPLIT_AOT)
+      set(qwen4_moe_geometries "${qwen4_moe_geometries},qwen4moe2")
+    endif()
     list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES qwen4moe)
     if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
       set(qwen4_moe_geometries "${qwen4_moe_geometries},dense_trellis_k6")
@@ -302,7 +300,12 @@ if(CUTEAFD_PROGRAM_ROLE STREQUAL "coordinator" AND CUTEAFD_EXPERT_FAMILIES MATCH
   # DeepSeek V4.1 EXL3 (Mia, #887) runs its K6/K5 backbone and K4/K3 MTP dense
   # MUL1 projections through the shared dense_trellis_k6 program table; official
   # non-EXL3 V4.1 builds omit v41:exl3-k* and keep their PROGRAMS.json unchanged.
-  list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES v41)
+  if(CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-k[^;]*-mul1(;|$)")
+    list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES v41)
+  endif()
+  if(CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-kfq[^;]*-fitq(;|$)")
+    list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES v41_fitq)
+  endif()
   if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
     if(CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
       set(CUTEAFD_PROGRAM_GEOMETRY "dense_trellis_k6")
@@ -310,6 +313,13 @@ if(CUTEAFD_PROGRAM_ROLE STREQUAL "coordinator" AND CUTEAFD_EXPERT_FAMILIES MATCH
       set(CUTEAFD_PROGRAM_GEOMETRY "${CUTEAFD_PROGRAM_GEOMETRY},dense_trellis_k6")
     endif()
   endif()
+endif()
+# The packed vision tower can be placed on a Spark or on the coordinator.
+if(CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-kfq[^;]*-fitq(;|$)")
+  if(NOT CUTEAFD_PROGRAM_GEOMETRY STREQUAL "")
+    string(APPEND CUTEAFD_PROGRAM_GEOMETRY ",")
+  endif()
+  string(APPEND CUTEAFD_PROGRAM_GEOMETRY "fitq2_fq6_vision")
 endif()
 if(CUTEAFD_ENABLE_NEMOCHONK_AOT)
   # NemoChonk MC compact core views (k8-compact, k6-compact, fp8-compact, #993):
@@ -352,7 +362,7 @@ if(context_split_aot STREQUAL "only")
   if(CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT)
     message(FATAL_ERROR "LFM3 and ERNIE target programs cannot be exported with context-split ONLY")
   endif()
-  if(CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_LING33_AOT)
+  if(CUTEAFD_ENABLE_LING33_AOT)
     message(FATAL_ERROR "Ling programs cannot be exported with context-split ONLY")
   endif()
   if(CUTEAFD_ENABLE_ERGO_AOT)
@@ -458,7 +468,7 @@ if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
         if(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)nemochonk_(nano|flash2?)(,|$)")
           set(_ns_active ON)
         endif()
-      elseif(_ns STREQUAL "qwen4moe" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen4moe|qwen4moe_fp8)(,|$)")
+      elseif(_ns STREQUAL "qwen4moe" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen4moe|qwen4moe2|qwen4moe_fp8)(,|$)")
         set(_ns_active ON)
       elseif(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(${_ns}|${_ns}2|${_ns}_stage|${_ns}2_stage)(,|$)"
              OR (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)" AND "${_ns}" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES))
@@ -482,7 +492,7 @@ if(CUTEAFD_DENSE_TRELLIS_FAMILIES)
   string(REPLACE ";" "," dense_trellis_families "${CUTEAFD_DENSE_TRELLIS_FAMILIES}")
   list(APPEND CUTEAFD_DSV4_EXPORT_ARGS --dense-trellis-families "${dense_trellis_families}")
   set(_fitq_a8_dense_families "")
-  foreach(_f IN ITEMS qwen4moe glimmer glmf hy4f glm54 ling33)
+  foreach(_f IN ITEMS qwen4moe glimmer glmf hy4f glm54 ling33 v41_fitq)
     if("${_f}" IN_LIST CUTEAFD_FITQ_A8_DECODE AND "${_f}" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES)
       list(APPEND _fitq_a8_dense_families "${_f}")
     endif()

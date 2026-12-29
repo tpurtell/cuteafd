@@ -13,10 +13,7 @@ pub mod fp8;
 pub mod host;
 pub mod qwen4_moe;
 pub mod layer;
-pub mod ling_banks;
 pub(crate) mod load_watch;
-#[cfg(any(test, feature = "test-support"))]
-pub mod ling_hw;
 pub mod local;
 pub mod paired_load;
 pub mod pull;
@@ -57,7 +54,7 @@ mod load_order_tests {
     use std::{collections::BTreeSet, fs::OpenOptions, os::unix::fs::FileExt};
     use cuteafd_loader::plan::testing as fixture;
     use cuteafd_loader_io::RoutedExpertShape;
-    use cuteafd_loader_placement::{formats::fp8_experts::ExpertFormat, formats::fp8_experts::Fp8ExpertTensors, formats::fp8_experts::Fp8Projection, formats::fp8_experts::Slicing};
+    use cuteafd_loader_placement::formats::fp8_experts::{ExpertFormat, Fp8ExpertTensors, Slicing};
 
     #[test]
     fn rank_permutations_are_reproducible_and_preserve_sparse_layer_slots() -> Result<()> {

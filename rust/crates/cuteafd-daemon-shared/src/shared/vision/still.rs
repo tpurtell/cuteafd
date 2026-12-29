@@ -78,7 +78,7 @@ impl Ready {
             Some(v) => TowerSpec::from_view(v, rows)?,
             None => TowerSpec::from_snapshot(snapshot, rows)?,
         };
-        let ledger=cuteafd_ffi::vision::NativeVision::required(library_path,&spec.native)?;
+        let ledger = super::required_ledger(library_path, &spec)?;
         ensure!(ledger.total_bytes()==placement.admitted_bytes(),"still tower ledger differs from admission");
         let width=spec.native.output_width as usize;
         let mut push=super::push::Contribution::default();

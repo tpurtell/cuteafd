@@ -104,7 +104,8 @@ pub(super) fn layout(
         crate::families::lfm3::draft::Drafter::open_at(&model.config, &input.checkpoint().snapshot,
             &crate::families::lfm3::draft::DraftRequest { snapshot, ranks, context_slots: slots,
                 sequences: crate::families::lfm3::draft::batch_sequences(slots),
-                fp8: opts.lfm3_draft_fp8, kv_cache: opts.windowed_draft_kv.unwrap_or(cuteafd_core::WindowedPlaneKvLayout::Fp8), sms: opts.coordinator_sms(0) as usize })
+                fp8: opts.lfm3_draft_fp8, kv_cache: opts.windowed_draft_kv.unwrap_or(cuteafd_core::WindowedPlaneKvLayout::Fp8),
+                prefix_rings: opts.keeps_draft("lfm3"), sms: opts.coordinator_sms(0) as usize })
     }).transpose()?;
     let graph_selection = lfm3_graphs::select(&launch, &input.checkpoint().snapshot, &manifest)?;
     let geometry = model
@@ -113,7 +114,8 @@ pub(super) fn layout(
     let host_geom = HostCacheGeometry {
         unit_rows: geometry.logical_unit_rows,
         page_bytes: geometry.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
-        mark_bytes: geometry.ranks.iter().map(|r| r.retained_mark_bytes).sum(),
+        mark_bytes: geometry.ranks.iter().map(|r| r.retained_mark_bytes).sum::<u64>()
+            + drafter.as_ref().map_or(0, |drafter| drafter.mark_rings as u64),
         draft_bytes: 0,
         draft_page_bytes: 0,
     };

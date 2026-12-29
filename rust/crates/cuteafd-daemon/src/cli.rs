@@ -240,12 +240,6 @@ pub(crate) enum Commands {
     /// Qualify Ergo coordinator + expert forward, NLL/KL fidelity verdict, decode, and prefix restore.
     #[command(name = "ergo-golden", hide = true)]
     ErgoGolden(crate::families::ergo::golden::GoldenArgs),
-    /// Ling-3.2-flash text serving through the shared scheduler (refuses until its routed-expert owners exist).
-    #[command(name = "serve-ling3", hide = true)]
-    ServeLing3(crate::families::ling3::serve::ServeArgs),
-    /// Qualify a served Ling launch: byte identity of its shapes and prefix restores, and the fidelity verdict.
-    #[command(name = "ling3-golden", hide = true)]
-    Ling3Golden(crate::families::ling3::golden::GoldenArgs),
     /// Serve Mistral 5 NemoChonk text + native 3-step MoE MTP through the shared scheduler.
     #[command(name = "serve-nemochonk", hide = true)]
     ServeNemoChonk(crate::families::nemochonk::serve::ServeArgs),
@@ -553,11 +547,10 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
-    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3, `#1567`, `#1570`, `#1572`, `#1574`, `#1576`):
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3/Step 4, `#1567`, `#1570`, `#1572`, `#1574`, `#1576`):
     /// `off` (default), `static`, or `on` (GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash,
-    /// and Qwen4 MoE FITQ 2.0 1×RTX + pure-TP Sparks only; `on` requires non-speculative decoding until
-    /// Step 4 residency-independent combine preserves strict `spec == decode` bitwise invariance; other
-    /// families and unknown values fail closed).
+    /// and Qwen4 MoE FITQ 2.0 1×RTX + pure-TP Sparks only; `on` supports speculative drafting under
+    /// Option C3 per-step lossless pinned-map invariance; other families and unknown values fail closed).
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_plan_expert_swap_boundary)]
     pub(crate) expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Removed whole-layer GPU1 placement flag.
@@ -593,7 +586,7 @@ pub(crate) struct PlanArgs {
     /// Fixed draft length cap (`DRAFT_LENGTH`) for validating `DECODE_ROWS` demand in --layout.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
     pub(crate) draft_length: Option<u32>,
-    /// GLM 5.3 Flash's DSA index storage for --layout (compact is single-GPU only).
+    /// GLM 5.3 Flash's DSA index storage for --layout (`keys` or `compact`).
     #[arg(long, value_enum)]
     pub(crate) index_cache: Option<crate::families::glm5_flash::engine::IndexCache>,
     /// GLM 5.3 Flash's replay records for --layout (`shared`: in the prefill scratch, one GPU;
@@ -673,7 +666,7 @@ pub(crate) struct PlanArgs {
     #[arg(long, value_enum, default_value = "fp8")]
     pub(crate) expert_input: crate::families::mimo_v2::engine::ExpertInput,
     /// Drafter batch sequences for --layout (defaults to the family serving value).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) draft_sequences: Option<u64>,
     /// Drafter cache precision. The detected family resolves its physical ring layout.
     #[arg(long = "draft-kv-cache", id = "draft_kv_cache")]

@@ -598,6 +598,42 @@ pub struct OnlinePullPlanSizing {
 }
 
 impl OnlinePullPlanSizing {
+    /// Charge each Spark's export arena followed by its registration.
+    pub fn spark_export_components(
+        &self,
+        family: &str,
+        sparks: usize,
+        held: usize,
+        maximum: u64,
+    ) -> Vec<Component> {
+        use super::planner::serving::{buffer, spark_location};
+        use cuteafd_core::remote_arena::{OWNER_REMOTE_ARENA_EXPERT_EXPORT, OWNER_REMOTE_ARENA_REGISTRATION};
+
+        let mut out = Vec::new();
+        for rank in 0..sparks {
+            let location = spark_location(rank);
+            out.extend(buffer(
+                format!("{family}.spark.{rank}.expert_export.{held}"),
+                location,
+                self.spark_export_arena_bytes,
+                Lifetime::TARGET,
+                Category::Experts,
+                OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                maximum,
+            ));
+            out.extend(buffer(
+                format!("{family}.spark.{rank}.expert_export_reg.{held}"),
+                location,
+                self.spark_export_reg_bytes,
+                Lifetime::TARGET,
+                Category::Transport,
+                OWNER_REMOTE_ARENA_REGISTRATION,
+                maximum,
+            ));
+        }
+        out
+    }
+
     /// Pure-TP convenience constructor (`routed_tp == spark_world`, `ep_groups == 1`).
     pub fn compute(
         view: &CheckpointView,
@@ -644,7 +680,7 @@ impl OnlinePullPlanSizing {
         );
         let ep_groups = spark_world / routed_tp;
         ensure!(
-            experts > 0 && experts % ep_groups == 0,
+            cuteafd_core::tp_units::fitq_ep_group_size(experts, ep_groups, 0).is_ok(),
             "invalid online pull EP split (experts={experts}, ep_groups={ep_groups})"
         );
         let codes_by_layer = crate::formats::fitq2::fitq2_layer_codes(view)?;
@@ -714,6 +750,39 @@ pub struct ExpertSwapOptions {
     pub budget_bytes: Option<u64>,
     /// Optional diagnostic per-layer expert preference permutation.
     pub ranking: Option<BTreeMap<usize, Vec<usize>>>,
+}
+
+impl ExpertSwapOptions {
+    /// Initial RTX0 fill budget before exact arena and workspace admission.
+    pub fn partial_cache_budget(
+        &self,
+        solved: &super::planner::ResolvedPlan,
+        resident_weight_limit: Option<super::ResidentWeights>,
+    ) -> u64 {
+        let mut slack = solved
+            .phases
+            .iter()
+            .filter(|pb| pb.budget == "rtx0")
+            .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+            .min()
+            .unwrap_or(0);
+        if let Some(limit) = resident_weight_limit {
+            let current_rw: u64 = solved
+                .facts
+                .resident_weights
+                .iter()
+                .filter(|rw| rw.location == Location::coordinator(0))
+                .map(|rw| rw.weights.0)
+                .sum();
+            slack = slack.min(limit.0.saturating_sub(current_rw));
+        }
+        // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
+        let mut cache_budget = slack.saturating_mul(995) / 1000;
+        if let Some(cap_bytes) = self.budget_bytes {
+            cache_budget = cache_budget.min(cap_bytes);
+        }
+        cache_budget
+    }
 }
 
 /// Load a diagnostic `--expert-static-ranking-json` map (`{"<layer_id>": [<expert_id>, ...]}`),
@@ -839,6 +908,34 @@ pub fn classify_partial_cache_shortfall(err: &anyhow::Error) -> PartialCacheFall
         }
     }
     PartialCacheFallback::CardVramShortfall { detail }
+}
+
+/// Describe admitted partial residency or the enabled mode's whole-layer fallback.
+pub fn partial_cache_note(
+    cache: Option<&Fitq2PartialCacheAdmission>,
+    mode: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    fallback: Option<&PartialCacheFallback>,
+    pool_tokens: u64,
+    held: usize,
+) -> Option<String> {
+    if let Some(cache) = cache {
+        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
+            format!(
+                ", pull_area_bytes={}, k_stage={}",
+                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
+            )
+        });
+        Some(format!(
+            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
+            cache.plan.boundary,
+            held,
+            cache.partial_layer_ids.len(),
+            cache.plan.cached_expert_count,
+            cache.arena_layout.bytes(),
+        ))
+    } else {
+        mode.is_enabled().then(|| format_partial_cache_fallback_note(mode, fallback, pool_tokens, held))
+    }
 }
 
 /// Render a human-readable `cuteafd plan --layout` note explaining why `EXPERT_SWAP_BOUNDARY`

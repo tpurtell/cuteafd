@@ -9,6 +9,29 @@ pub const fn vision_weight_arena_label() -> &'static str { "vision packed weight
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StillTowerKind { Kimi, MiniMax, Inkling2, Step5, Hy4Flash, Hy4, Pixtral, Glm54 }
 
+impl StillTowerKind {
+    /// Whether this tower borrows the shared media cuBLAS GEMM handle in
+    /// `native/shared/cuda/vision_runtime.cu` (`blas_bytes != 0`).
+    /// Native generic (`s->tower`) and perception (`s->perception`) towers use
+    /// zero cuBLAS workspace and never create a cuBLAS handle.
+    pub const fn uses_blas(self) -> bool {
+        matches!(self, Self::Glm54 | Self::Pixtral)
+    }
+
+    pub const fn worker_prefix(self) -> &'static str {
+        match self {
+            Self::Kimi => "kimi",
+            Self::MiniMax => "minimax",
+            Self::Inkling2 => "inkling2",
+            Self::Step5 => "step5",
+            Self::Hy4Flash => "hy4_flash",
+            Self::Hy4 => "hy4",
+            Self::Pixtral => "nemochonk",
+            Self::Glm54 => "glm54",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StillTowerInventory {
     pub kind: StillTowerKind,
@@ -153,13 +176,78 @@ impl StillTowerInventory {
                     cuteafd_loader_io::media::vision_contracts::minimax::MAX_IMAGE_TOKENS)
             },
             Some("hy_v4_flash")=>{
-                let contract=cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract::from_config(&checkpoint.config)?;
+                use cuteafd_loader_io::media::vision_contracts::hy4_flash::{VisionContract, MAX_MERGED_ROWS};
+                let contract=VisionContract::from_config(&checkpoint.config)?;
+                ensure!((1..=MAX_MERGED_ROWS).contains(&max_output_rows),"still tower output rows outside 1..={MAX_MERGED_ROWS}");
+                if let Some(manifest) = checkpoint.view.as_ref().and_then(|v| v.fitq2())
+                    .filter(|m| m.records.iter().any(|(name, rec)| {
+                        VisionContract::is_tensor(name)
+                            && rec.kind != cuteafd_loader_io::formats::fitq2::Kind::Signs
+                    }))
+                {
+                    use cuteafd_core::DType;
+                    use cuteafd_loader_io::formats::fitq2::{
+                        fq6_vision_region_bytes, hy4_flash_vision_fq6_scratch_bytes,
+                        validate_fq6_vision_geometry, FITQ2_FQ6_MARKER, Kind,
+                    };
+                    let expected = contract.tensor_shapes();
+                    let vision_count = manifest.records.iter()
+                        .filter(|(name, rec)| VisionContract::is_tensor(name) && rec.kind != Kind::Signs)
+                        .count();
+                    ensure!(vision_count == expected.len(),
+                        "Hy4-flash vision tower needs {} vit.* tensors, found {}", expected.len(), vision_count);
+                    let mut regions = Vec::with_capacity(expected.len());
+                    let mut any_native_fq6 = false;
+                    for (name, shape) in expected {
+                        let record = manifest.records.get(&name)
+                            .with_context(|| format!("missing Hy4-flash vision tensor {name}"))?;
+                        ensure!(record.shape == shape, "{name}: expected shape {shape:?}, found {:?}", record.shape);
+                        let resident_bytes = match &record.kind {
+                            Kind::Exact => {
+                                let bytes = shape.iter().try_fold(2usize, |n, &d| n.checked_mul(d))
+                                    .context("Hy4-flash vision extent overflow")?;
+                                let data = record.parts.get("data")
+                                    .with_context(|| format!("{name}: missing exact vision data"))?;
+                                ensure!(data.dtype == DType::Bf16 && data.byte_length == bytes as u64,
+                                    "{name} needs BF16 {shape:?}");
+                                bytes
+                            }
+                            Kind::NativeVisionFq6 { marker, rot_in, sign_in } => {
+                                let expected_rot = VisionContract::expected_native_fq6_rot_in(&name)
+                                    .with_context(|| format!("{name}: not an eligible Hy4-flash native fq6 vision GEMM"))?;
+                                ensure!(*marker == FITQ2_FQ6_MARKER,
+                                    "{name}: unsupported native vision code marker {marker} (expected fq6)");
+                                ensure!(*rot_in == expected_rot,
+                                    "{name}: native fq6 vision rotation mismatch (expected rot_in={expected_rot}, got rot_in={rot_in})");
+                                let &[rows, cols] = shape.as_slice() else {
+                                    anyhow::bail!("{name}: native fq6 vision tensor is not 2D");
+                                };
+                                validate_fq6_vision_geometry(cols, rows, *rot_in)?;
+                                let signs = manifest.records.get(sign_in)
+                                    .with_context(|| format!("{name}: missing vision signs {sign_in}"))?;
+                                ensure!(signs.kind == Kind::Signs && signs.shape == [cols],
+                                    "{name}: invalid vision input signs {sign_in}");
+                                any_native_fq6 = true;
+                                fq6_vision_region_bytes(cols, rows)?
+                            }
+                            other => anyhow::bail!("{name}: unsupported Hy4-flash vision record kind {other:?}"),
+                        };
+                        regions.push((name, resident_bytes));
+                    }
+                    let arena = WeightArenaLayout::new("hy4_flash/vision", regions)?;
+                    let mut scratch = scratch_bytes(StillTowerKind::Hy4Flash, max_output_rows)?;
+                    if any_native_fq6 {
+                        let extra = hy4_flash_vision_fq6_scratch_bytes(max_output_rows, true)?;
+                        scratch = scratch
+                            .checked_add(extra.next_multiple_of(256) as u64)
+                            .context("Hy4-flash native fq6 vision scratch overflow")?;
+                    }
+                    return Ok(Self { kind: StillTowerKind::Hy4Flash, arena, scratch, max_output_rows, decoded_host_bytes: 0 });
+                }
                 let packed=contract.pack(tensors)?;
                 let regions=packed.tensors.into_iter().map(|tensor| {
                     Ok((tensor.metadata.name,usize::try_from(tensor.metadata.byte_length)?))
                 }).collect::<Result<Vec<_>>>()?;
-                let limit=cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS;
-                ensure!((1..=limit).contains(&max_output_rows),"still tower output rows outside 1..={limit}");
                 let arena=WeightArenaLayout::new("hy4_flash/vision",regions)?;
                 ensure!(arena.bytes() as u64==packed.arena_bytes,"Hy4-flash packed vision arena differs from header pack");
                 let scratch=scratch_bytes(StillTowerKind::Hy4Flash,max_output_rows)?;

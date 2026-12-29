@@ -160,27 +160,23 @@ fn cli_and_option_validation_for_hy4_flash_expert_swap_boundary() -> Result<()> 
         }
     }
 
-    // Static allows `--dfly2=true`; On refuses `--dfly2=true` fail-closed.
-    assert!(parse_serve(&[
-        "--expert-swap-boundary",
-        "static",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--dfly2=true",
-    ])
-    .is_ok());
-    let draft_err = parse_serve(&[
-        "--expert-swap-boundary",
-        "on",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--dfly2=true",
-    ])
-    .unwrap_err()
-    .to_string();
-    assert!(draft_err.contains("refuses speculative drafting"), "{draft_err}");
+    // Both Static and On allow `--dfly2=true` (`#1520` Step 4 Option C3, Decision #455).
+    for mode in ["static", "on"] {
+        assert!(
+            parse_serve(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--dfly2=true",
+            ])
+            .is_ok(),
+            "{mode} must permit --dfly2=true"
+        );
+    }
 
-    // Both Static and On refuse 0 Sparks, 3 Sparks, TP2 (`--split-device`), and `--rtx-expert-layers all`.
+    // Both Static and On accept 1..=8 Sparks (#1505, e.g. 3 peers = EP1xTP3) and refuse
+    // 0 Sparks, > 8 Sparks (9 peers), TP2 (`--split-device`), and `--rtx-expert-layers all`.
     for mode in ["static", "on"] {
         assert!(parse_serve(&["--expert-swap-boundary", mode]).is_err(), "{mode} without peers");
         assert!(
@@ -190,8 +186,18 @@ fn cli_and_option_validation_for_hy4_flash_expert_swap_boundary() -> Result<()> 
                 "--peers",
                 "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443",
             ])
+            .is_ok(),
+            "{mode} with 3 peers must succeed under #1505 1..=8 Spark support"
+        );
+        assert!(
+            parse_serve(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442,127.0.0.1:19443,127.0.0.1:19444,127.0.0.1:19445,127.0.0.1:19446,127.0.0.1:19447,127.0.0.1:19448,127.0.0.1:19449",
+            ])
             .is_err(),
-            "{mode} with 3 peers"
+            "{mode} with 9 peers must fail closed"
         );
         assert!(
             parse_serve(&[
@@ -261,28 +267,54 @@ fn cli_and_option_validation_for_hy4_flash_expert_swap_boundary() -> Result<()> 
 }
 
 #[test]
-fn unqualified_work_warning_emits_structured_event_with_1573_only_when_enabled() {
+fn unqualified_work_warning_drops_qualified_1x2_and_keeps_unmeasured_cells() {
     let cap = UnqualifiedCapture::default();
+    // Off and qualified 1xRTX+2xSpark cells (`#1573`: static with/without DFly2, on without DFly2)
+    // must emit ZERO `[UNQUALIFIED_WORK]` warnings.
     tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
-        // Off emits nothing (mirrors serve.rs guard `if worker_args.expert_swap_boundary.is_enabled()`).
-        let off = ExpertSwapBoundary::Off;
-        if off.is_enabled() {
-            expert_swap_unqualified_warning(off, 2).emit();
+        for (mode, sparks, dfly2) in [
+            (ExpertSwapBoundary::Off, 2, false),
+            (ExpertSwapBoundary::Off, 4, true),
+            (ExpertSwapBoundary::Static, 2, false),
+            (ExpertSwapBoundary::Static, 2, true),
+            (ExpertSwapBoundary::On, 2, false),
+        ] {
+            if let Some(w) = expert_swap_unqualified_warning(mode, sparks, dfly2) {
+                w.emit();
+            }
         }
     });
-    assert!(cap.take().is_empty(), "off mode must not emit [UNQUALIFIED_WORK]");
+    assert!(
+        cap.take().is_empty(),
+        "off and qualified 1xRTX+2xSpark (#1573) cells must not emit [UNQUALIFIED_WORK]"
+    );
 
-    for (mode, sparks) in [(ExpertSwapBoundary::Static, 2), (ExpertSwapBoundary::On, 4)] {
+    // Untested Spark counts (1, 4) and `on + DFly2` continue emitting `[UNQUALIFIED_WORK]`.
+    for (mode, sparks, dfly2) in [
+        (ExpertSwapBoundary::Static, 1, false),
+        (ExpertSwapBoundary::Static, 4, false),
+        (ExpertSwapBoundary::On, 1, false),
+        (ExpertSwapBoundary::On, 4, false),
+        (ExpertSwapBoundary::On, 2, true),
+    ] {
         tracing::subscriber::with_default(CaptureSubscriber(Arc::clone(&cap.events)), || {
-            expert_swap_unqualified_warning(mode, sparks).emit();
+            expert_swap_unqualified_warning(mode, sparks, dfly2)
+                .expect("unmeasured cell must emit [UNQUALIFIED_WORK]")
+                .emit();
         });
         let events = cap.take();
-        assert_eq!(events.len(), 1, "mode={mode} must emit exactly 1 [UNQUALIFIED_WORK] event");
+        assert_eq!(events.len(), 1, "mode={mode} sparks={sparks} dfly2={dfly2} must emit 1 event");
         assert_eq!(events[0].get("marker").map(String::as_str), Some(UNQUALIFIED_WORK_MARKER));
         assert_eq!(events[0].get("area").map(String::as_str), Some("expert_swap_boundary"));
         assert_eq!(events[0].get("family").map(String::as_str), Some("hy4_flash"));
         let detail = events[0].get("detail").map(String::as_str).unwrap_or("");
-        assert!(detail.contains("#1573") && detail.contains("#1572"), "missing #1573/#1572: {detail}");
+        assert!(detail.contains("#1573"), "missing #1573: {detail}");
+        if mode.is_online() && dfly2 {
+            assert!(
+                detail.contains("#1520") && detail.contains("R_t"),
+                "on + DFly2 must cite #1520 Step 4 fixed-snapshot R_t gate: {detail}"
+            );
+        }
     }
 }
 

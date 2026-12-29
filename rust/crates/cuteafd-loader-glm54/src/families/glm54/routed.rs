@@ -35,8 +35,8 @@ use super::{catalog, Catalog, LayerPlan};
 
 pub const GEOMETRY: ExpertGeometry = ExpertGeometry::GLM5;
 
-/// Sparks that can share the experts.
-pub const SPARK_WORLDS: [usize; 2] = [2, 4];
+/// Sparks that can share the experts (`1..=8`, via the universal `tp = gcd(N, U)` rule; memory alone sets the minimum).
+pub const SPARK_WORLDS: [usize; 8] = cuteafd_core::tp_units::FITQ_SPARK_WORLDS;
 
 /// What the experts run.
 pub const PROGRAMS: RoutedPrograms = RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false };
@@ -192,8 +192,18 @@ impl RoutedBank {
 
     fn staged(&self, view: &CheckpointView, rank: usize, world: usize, spark: bool, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        layers.iter().map(|&layer| Ok((layer, plan_routed_layer_staging_ep(view, &catalog::routed_prefix(layer), world,
-            rank, 1, 0, spark, true, self.tile_order)?))).collect()
+        let (routed_tp, tp_rank, ep_groups, ep_rank) = if spark {
+            let split = cuteafd_core::tp_units::fitq_spark_split(world, GEOMETRY.intermediate as usize)
+                .map_err(|_| anyhow::anyhow!("invalid GLM-5.4 FITQ 2.0 Spark world {world}"))?;
+            let (ep_rank, tp_rank) = split
+                .rank_coords(rank)
+                .map_err(|_| anyhow::anyhow!("invalid GLM-5.4 FITQ 2.0 Spark rank {rank}/{world}"))?;
+            (split.tp, tp_rank, split.ep, ep_rank)
+        } else {
+            (world, rank, 1, 0)
+        };
+        layers.iter().map(|&layer| Ok((layer, plan_routed_layer_staging_ep(view, &catalog::routed_prefix(layer),
+            routed_tp, tp_rank, ep_groups, ep_rank, spark, true, self.tile_order)?))).collect()
     }
 }
 
@@ -206,15 +216,61 @@ pub fn spark_executions(rows: usize, decode_rows: usize, waves: usize) -> Result
     Ok(executions)
 }
 
-/// Refuses a number of Sparks that can't hold the experts or has no programs. The coordinator and every Spark check it.
+/// Refuses a number of Sparks outside `0..=8`. Memory admission determines the minimum Spark count.
 pub fn check_sparks(sparks: usize) -> Result<()> {
-    match sparks {
-        0 | 2 | 4 => Ok(()),
-        1 => bail!("GLM-5.4's experts do not fit on 1 Spark; they run on {SPARK_WORLDS:?} Sparks"),
-        3 => bail!("GLM-5.4's experts do not run on 3 Sparks: 2048 columns make 16 blocks of 128, which 3 Sparks can't \
-            share evenly, and FITQ 2.0 packages are only split evenly; they run on {SPARK_WORLDS:?} Sparks"),
-        _ => bail!("GLM-5.4's experts run on {SPARK_WORLDS:?} Sparks, not on {sparks}"),
+    if sparks == 0 || SPARK_WORLDS.contains(&sparks) {
+        Ok(())
+    } else {
+        bail!(
+            "GLM-5.4's experts run on 0 or {}..={} Sparks, not on {sparks}",
+            SPARK_WORLDS[0],
+            SPARK_WORLDS[SPARK_WORLDS.len() - 1]
+        )
     }
+}
+
+/// Typed refusal when `EXPERT_SWAP_BOUNDARY=on` is requested on an EP>1 Spark world, carrying
+/// its own actionable operator remedy so `plan/layout.rs` does not fall back to the generic hint.
+#[derive(Debug)]
+pub struct UnsupportedOnlineSwapWorld {
+    pub message: String,
+    pub remedy: String,
+}
+
+impl std::fmt::Display for UnsupportedOnlineSwapWorld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+impl std::error::Error for UnsupportedOnlineSwapWorld {}
+
+/// Refuses `EXPERT_SWAP_BOUNDARY=on` on EP>1 Spark worlds (`fitq_spark_split(sparks, 2048).ep > 1`):
+/// online expert pull (`Fitq2RepackPlan`) currently requires a TP share of every expert on every Spark.
+pub fn check_online_swap_sparks(sparks: usize) -> Result<()> {
+    let split = cuteafd_core::tp_units::fitq_spark_split(sparks, GEOMETRY.intermediate as usize)
+        .map_err(|_| {
+            anyhow::Error::new(UnsupportedOnlineSwapWorld {
+                message: format!(
+                    "GLM-5.4 EXPERT_SWAP_BOUNDARY=on requires active Sparks ({} to {} Sparks, got {sparks})",
+                    SPARK_WORLDS[0],
+                    SPARK_WORLDS[SPARK_WORLDS.len() - 1]
+                ),
+                remedy: "Use EXPERT_SWAP_BOUNDARY=static or an EP1 Spark world (1, 2, 4, or 8).".into(),
+            })
+        })?;
+    if split.ep != 1 {
+        return Err(anyhow::Error::new(UnsupportedOnlineSwapWorld {
+            message: format!(
+                "GLM-5.4 EXPERT_SWAP_BOUNDARY=on does not support {sparks} Sparks (EP{}xTP{}): \
+                 online expert pull requires a share of every expert on every Spark; \
+                 use EXPERT_SWAP_BOUNDARY=static or an EP1 Spark world (1, 2, 4, or 8)",
+                split.ep, split.tp
+            ),
+            remedy: "Use EXPERT_SWAP_BOUNDARY=static, or an EP1 Spark world (1, 2, 4, or 8).".into(),
+        }));
+    }
+    Ok(())
 }
 
 /// Refuses a compressed prefill reply of the Sparks: the INT8 prefill adds the experts in its core, so nothing is left to
@@ -314,6 +370,19 @@ fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
 fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
 
 fn layout(routed: SlotPrograms, world: usize, spark: bool) -> RoutedLayout {
+    if spark {
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, GEOMETRY.intermediate as usize)
+            .expect("validated GLM-5.4 Spark world");
+        let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(GEOMETRY.experts as usize, split.ep)
+            .expect("validated GLM-5.4 EP group count");
+        return RoutedLayout {
+            geometry: GEOMETRY,
+            width: split.width,
+            experts,
+            routed,
+            spark,
+        };
+    }
     RoutedLayout {
         geometry: GEOMETRY,
         width: GEOMETRY.intermediate as usize / world,

@@ -287,16 +287,20 @@ cuteafd_vision_owner_entry(tower_glm54 HEAD_DIM 64 POINTWISE_GROUP tower_glm54
   PROGRAMS vision_dynamic_attention_h16_d64 ARGS --group tower --tower glm54
   EXTRA_DEPENDS "${tower_inventory}")
 if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)
-  # Opt-in native #1405 packed fq6 vision GEMMs for Ling-3.3 and GLM-5.4.
-  foreach(family ling33 glm54)
+  # Opt-in native #1405/#1619 packed fq6 vision GEMMs for Ling-3.3, GLM-5.4, and Hy4-flash.
+  foreach(family ling33 glm54 hy4f)
     if(family STREQUAL "ling33")
       set(dim 72)
       set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}")
       set(attn_prog vision_attention_d72)
-    else()
+    elseif(family STREQUAL "glm54")
       set(dim 64)
       set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}/tower_glm54")
       set(attn_prog vision_dynamic_attention_h16_d64)
+    else()
+      set(dim 72)
+      set(attn_dir "${CUTEAFD_VISION_ATTENTION_DIR}/tower_hy4f")
+      set(attn_prog vision_dynamic_attention_h16_d72)
     endif()
     execute_process(COMMAND "${Python3_EXECUTABLE}" "${muse_exporter}" --list-fitq2-vision-programs --fitq2-vision ${family}
       RESULT_VARIABLE fitq2_vision_status OUTPUT_VARIABLE fitq2_vision_programs OUTPUT_STRIP_TRAILING_WHITESPACE)

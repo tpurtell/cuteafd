@@ -7,6 +7,10 @@
 //! server prior fading over the first three request rounds. History copies keep
 //! their per-position rule.
 //!
+//! A scored drafter's pass covers at most half as many requests as rows are free
+//! to verify drafts ([`ROWS_PER_BLOCK`], #1589), and any drafter's as many as it
+//! holds; above that they draft in turn, the longest waiting first.
+//!
 //! Plan before drafting, refine from the actual scores, optionally extend with
 //! an agreeing copy, then settle the verify-row budget by highest next score
 //! while preserving each request's prefix. Learn only from target-judged rows.
@@ -58,6 +62,14 @@ pub mod clamped {
     // The fit's x: (N / requests) / e, with (N, e) the OLS line of round time
     // against verify rows through the band's per-row-count medians.
 }
+
+/// Free verify rows for each request in a scored drafter's pass (#1589). The scores
+/// come out of the pass, so a pass over everybody drafts blocks that no row is left
+/// for. A drafted request fills about two rows with every row it wants (LFM3 2.4,
+/// Ling-3.3 1.9 at 16 requests), and a longer pass costs more than its choice of
+/// better drafts gains. With 64 decode rows every request drafts up to 21 at once,
+/// with 128 up to 42.
+pub const ROWS_PER_BLOCK: usize = 2;
 
 /// Server rate of a neural position nobody has reached yet.
 pub const NEURAL_COLD_RATE: f64 = 1.;
@@ -233,6 +245,8 @@ pub struct DraftHistoryStats {
     pub explore_accepted: u64,
     /// Positions the row budget removed from plans.
     pub budget_cut: u64,
+    /// Request rounds that waited for a later draft pass because rows were short.
+    pub waited: u64,
     /// Request rounds by verified draft count.
     pub length_histogram: Vec<u64>,
     pub position_reached: Vec<u64>,
@@ -373,6 +387,9 @@ struct Pending {
 #[derive(Clone, Debug, Default)]
 struct Request {
     completed_rounds: u64,
+    /// Its place in the queue for a draft pass, taken in the first round in which it could draft
+    /// and again, at the end, with each pass. 0 before the first.
+    place: u64,
     rounds: VecDeque<Round>,
     pending: Option<Pending>,
 }
@@ -509,6 +526,10 @@ pub struct DraftHistory {
     round_cut: f64,
     calibration_round: u64,
     last_judged: Vec<[u64; SCORE_BINS]>,
+    /// The most requests one draft pass holds.
+    batch: usize,
+    /// The last place given out in the queue for a draft pass.
+    last_place: u64,
 }
 
 impl DraftHistory {
@@ -523,7 +544,7 @@ impl DraftHistory {
             platt: if spec.head.scored() { vec![Platt::new(); spec.block] } else { Vec::new() },
             requests: HashMap::new(),
             rule: CutRule::Fixed, cost: RoundCost::default(), round_cut: KEEP_CUT,
-            calibration_round: 0,
+            calibration_round: 0, batch: usize::MAX, last_place: 0,
             last_judged: if control == DraftControl::History && spec.head.scored() {
                 vec![[0; SCORE_BINS]; spec.block]
             } else { Vec::new() },
@@ -541,6 +562,14 @@ impl DraftHistory {
     /// `DRAFT_POLICY=clamped`: the per-round cut follows the online round cost.
     pub fn with_cut_rule(mut self, rule: CutRule) -> Self { self.rule = rule; self }
     pub fn cut_rule(&self) -> CutRule { self.rule }
+
+    /// The drafter's pass holds at most `batch` requests. More than that draft in turn, with any drafter.
+    /// A batch of none is a mistake: [`DraftControl::Off`] turns drafting off.
+    pub fn with_batch(mut self, batch: usize) -> Self {
+        assert!(batch > 0, "a draft pass holds at least one request");
+        self.batch = batch;
+        self
+    }
 
     /// The neural keep cut the last planned round used.
     pub fn round_cut(&self) -> f64 { self.round_cut }
@@ -607,17 +636,54 @@ impl DraftHistory {
         (planned, keep)
     }
 
+    /// Whose turn the draft pass is, of the requests with room and a possible block: the
+    /// first in the queue, as many as the pass holds and, with a scored drafter, the free
+    /// rows are enough for. Whoever arrives or drafts goes to its end, so with `n` such
+    /// requests and `k` blocks everybody drafts within `n / k` passes, rounded up.
+    fn turns(&mut self, requests: &[(u64, usize)], max_rows: usize, scored: bool, has_block: impl Fn(usize) -> bool) -> Vec<bool> {
+        let free = if scored { max_rows.saturating_sub(requests.len()) / ROWS_PER_BLOCK } else { usize::MAX };
+        let blocks = free.min(self.batch);
+        let mut order = Vec::with_capacity(requests.len());
+        for (i, &(id, room)) in requests.iter().enumerate() {
+            if room == 0 || !has_block(i) { continue; }
+            let request = self.requests.entry(id).or_default();
+            if request.place == 0 {
+                self.last_place += 1;
+                request.place = self.last_place;
+            }
+            order.push((request.place, i));
+        }
+        order.sort_unstable();
+        self.stats.waited += order.len().saturating_sub(blocks) as u64;
+        order.truncate(blocks);
+        let mut turns = vec![false; requests.len()];
+        for (_, i) in order {
+            turns[i] = true;
+            self.last_place += 1;
+            self.requests.entry(requests[i].0).or_default().place = self.last_place;
+        }
+        turns
+    }
+
     /// Plan each request's neural draft before the draft pass. `requests` are
     /// (identity, room): the most drafts the request may verify this round.
     /// `max_rows` is the round's verify-row budget, anchors included. Returns
     /// the drafts to ask the drafter for, in request order. With per-token
-    /// scores the verify budget is applied only after the draft pass.
+    /// scores the budget decides here who drafts, and after the pass how much of it is verified.
     pub fn plan(&mut self, requests: &[(u64, usize)], max_rows: usize) -> Vec<usize> {
+        self.plan_where(requests, max_rows, |_| true)
+    }
+
+    /// [`Self::plan`] with a drafter that has no block for some requests, e.g. at the end of
+    /// its positions: `has_block(i)` says whether request `i` can get one. Without one it
+    /// takes no turn from the others, but keeps its room for a history copy.
+    pub fn plan_where(&mut self, requests: &[(u64, usize)], max_rows: usize, has_block: impl Fn(usize) -> bool) -> Vec<usize> {
         let scored = self.control == DraftControl::History && self.spec.head.scored();
         let mut depths = Vec::with_capacity(if scored { requests.len() } else { 0 });
-        for &(id, room) in requests {
+        let turns = self.turns(requests, max_rows, scored, has_block);
+        for (&(id, room), turn) in requests.iter().zip(turns) {
             let request = self.requests.remove(&id).unwrap_or_default();
-            let limit = room.min(self.spec.block);
+            let limit = if turn { room.min(self.spec.block) } else { 0 };
             let (planned, keep) = match self.control {
                 DraftControl::Off => (Vec::new(), 0),
                 DraftControl::History if scored => {
@@ -942,7 +1008,7 @@ impl DraftHistory {
             "accepted_drafts": self.stats.accepted_drafts, "short_rounds": self.stats.short_rounds,
             "short_share": self.stats.short_share(),
             "explored": self.stats.explored, "explore_accepted": self.stats.explore_accepted,
-            "budget_cut": self.stats.budget_cut,
+            "budget_cut": self.stats.budget_cut, "waited": self.stats.waited,
             "length_histogram": self.stats.length_histogram,
             "positions": track(NEURAL, &self.stats.position_reached, &self.stats.position_accepted),
             "copy": track(COPY, &self.stats.copy_reached, &self.stats.copy_accepted),
@@ -1300,11 +1366,179 @@ mod tests {
         for (head, a, b) in [(HeadScore::CandidateProbability, [0.6, 0.99], [0.9, 0.8]),
             (HeadScore::Logit, [0., 4.], [2., 1.])] {
             let mut policy = DraftHistory::new(DrafterSpec { block: 2, head, copy: 0 }, DraftControl::History);
-            assert_eq!(policy.plan(&[(1, 2), (2, 2)], 4), [2, 2]);
+            assert_eq!(policy.plan(&[(1, 2), (2, 2)], 64), [2, 2]);
             assert_eq!(policy.refine(1, 2, Some(&a)), 2);
             assert_eq!(policy.refine(2, 2, Some(&b)), 2);
             assert_eq!(policy.settle(&[1, 2], 4), [0, 2]);
         }
+    }
+
+    /// One round of a scored drafter as a serve loop runs it: plan, scores, settle, verify, observe.
+    /// Returns what the pass drafted and what was verified.
+    fn scored_round(policy: &mut DraftHistory, rng: &mut Rng, requests: &[(u64, usize)], rows: usize)
+        -> (Vec<usize>, Vec<usize>) {
+        let depths = policy.plan(requests, rows);
+        for (&(id, _), &depth) in requests.iter().zip(&depths) {
+            let scores: Vec<f32> = (0..depth).map(|_| (0.3 + 0.7 * rng.next()) as f32).collect();
+            policy.refine(id, depth, Some(&scores));
+        }
+        let ids: Vec<u64> = requests.iter().map(|&(id, _)| id).collect();
+        let granted = policy.settle_with_padding(&ids, rows, |_| None);
+        assert!(ids.len() + granted.iter().sum::<usize>() <= rows.max(ids.len()));
+        assert!(granted.iter().zip(&depths).all(|(granted, depth)| granted <= depth));
+        let outcomes: Vec<_> = ids.iter().zip(&granted).map(|(&id, &n)| outcome(id, n, rng.accepted(n, 0.7))).collect();
+        policy.observe(&outcomes, false);
+        (depths, granted)
+    }
+
+    fn scored(block: usize) -> DraftHistory {
+        DraftHistory::new(DrafterSpec { block, head: HeadScore::CandidateProbability, copy: 0 }, DraftControl::History)
+    }
+
+    #[test]
+    fn everybody_drafts_a_whole_block_while_two_rows_are_free_for_each() {
+        for (rows, most) in [(64, 21), (128, 42)] {
+            let (mut policy, mut rng) = (scored(15), Rng(7));
+            for round in 0..200 {
+                for requests in [1, 8, 16, most] {
+                    // Rooms differ, and one request has none.
+                    let requests: Vec<_> = (0..requests).map(|id| (id as u64, if id == 5 { 0 } else { 1 + (id + round) % 20 })).collect();
+                    let (depths, _) = scored_round(&mut policy, &mut rng, &requests, rows);
+                    assert_eq!(depths, requests.iter().map(|&(_, room)| room.min(15)).collect::<Vec<_>>());
+                }
+            }
+            assert_eq!(policy.stats().waited, 0);
+            assert!(policy.plan(&(0..=most).map(|id| (id as u64, 15)).collect::<Vec<_>>(), rows).contains(&0));
+        }
+    }
+
+    #[test]
+    fn a_pass_covers_half_as_many_requests_as_free_rows_and_nobody_starves() {
+        // At one free row for two or more requests no pass is worth its time.
+        for (rows, requests, blocks) in [(64, 24, 20), (64, 32, 16), (64, 40, 12), (64, 62, 1), (64, 63, 0), (64, 64, 0), (64, 80, 0),
+            (128, 40, 40), (128, 48, 40), (128, 64, 32), (128, 128, 0)] {
+            let (mut policy, mut rng) = (scored(5), Rng(11));
+            let active: Vec<_> = (0..requests as u64).map(|id| (id, 5)).collect();
+            let (mut last, mut drafts, mut turns) = (vec![0; requests], vec![0; requests], vec![0; requests]);
+            for round in 1..=1000 {
+                let (depths, granted) = scored_round(&mut policy, &mut rng, &active, rows);
+                assert_eq!(depths.iter().filter(|&&depth| depth == 5).count(), blocks, "{rows} rows, {requests} requests");
+                assert_eq!(depths.iter().filter(|&&depth| depth == 0).count(), requests - blocks);
+                for i in 0..requests {
+                    if depths[i] > 0 { last[i] = round; turns[i] += 1; }
+                    drafts[i] += granted[i];
+                    if blocks > 0 { assert!(round - last[i] < requests.div_ceil(blocks), "request {i} waits since round {}", last[i]); }
+                }
+            }
+            assert_eq!(policy.stats().waited, 1000 * (requests - blocks) as u64);
+            if blocks > 0 {
+                let (first, last) = (turns.iter().min().unwrap(), turns.iter().max().unwrap());
+                assert!(last - first <= 1, "{rows} rows, {requests} requests: {first} to {last} turns");
+                let (least, most) = (drafts.iter().min().unwrap(), drafts.iter().max().unwrap());
+                assert!(*least > 0 && *most < 3 * least, "{rows} rows, {requests} requests: {least} to {most} drafts");
+            }
+        }
+    }
+
+    #[test]
+    fn a_turn_follows_the_wait_through_arrivals_and_requests_without_room() {
+        let mut policy = scored(4);
+        // Two blocks for three requests with room. The fourth never drafts and takes no turn.
+        let mut requests = vec![(1, 4), (2, 4), (3, 4), (4, 0)];
+        assert_eq!(policy.plan(&requests, 8), [4, 4, 0, 0]);
+        assert_eq!(policy.plan(&requests, 8), [4, 0, 4, 0]);
+        assert_eq!(policy.plan(&requests, 8), [0, 4, 4, 0]);
+        // The first in the queue finishes. A new request takes its slot, not its place.
+        policy.release(1);
+        requests[0] = (9, 4);
+        assert_eq!(policy.plan(&requests, 8), [0, 4, 4, 0]);
+        assert_eq!(policy.plan(&requests, 8), [4, 4, 0, 0]);
+        // With enough rows everybody drafts again.
+        assert_eq!(policy.plan(&requests, 64), [4, 4, 4, 0]);
+        // A pass that holds one request gives each its turn.
+        let mut narrow = scored(4).with_batch(1);
+        assert_eq!([(); 3].map(|()| narrow.plan(&requests, 64)), [[4, 0, 0, 0], [0, 4, 0, 0], [0, 0, 4, 0]]);
+        // A fixed length measures what it says: only the budget and the pass's size cut it.
+        let mut fixed = DraftHistory::new(policy.spec(), DraftControl::Fixed(1));
+        assert_eq!(fixed.plan(&requests, 7), [1, 1, 1, 0]);
+        let mut fixed = fixed.with_batch(2);
+        assert_eq!([(); 2].map(|()| fixed.plan(&requests, 64)), [[1, 1, 0, 0], [1, 0, 1, 0]]);
+    }
+
+    #[test]
+    #[should_panic(expected = "a draft pass holds at least one request")]
+    fn a_batch_of_none_is_refused() { let _ = scored(4).with_batch(0); }
+
+    #[test]
+    fn newcomers_never_overtake_a_waiting_request() {
+        // One block, and every round the other request is a new one, before or after the old one in the list.
+        for old in [0, 1] {
+            let mut policy = scored(4);
+            let mut waited = 0;
+            for round in 0..1000 {
+                let mut requests = [(1, 4); 2];
+                requests[1 - old].0 = 1000 + round;
+                let depths = policy.plan(&requests, 4);
+                assert_eq!(depths.iter().filter(|&&depth| depth > 0).count(), 1);
+                waited = if depths[old] > 0 { 0 } else { waited + 1 };
+                assert!(waited < 2, "round {round}: the old request waits for {waited} rounds");
+                policy.release(1000 + round);
+            }
+        }
+        // Any churn: whoever stays drafts within `requests / blocks` rounds from its first one on.
+        for (rows, count, churn) in [(64, 24, 20), (64, 40, 12), (64, 40, 39), (64, 60, 30), (128, 64, 40)] {
+            let (mut policy, mut rng) = (scored(5), Rng(5));
+            let blocks: usize = (rows - count) / ROWS_PER_BLOCK;
+            let (mut next, mut longest) = (count as u64, 0);
+            let mut active: Vec<(u64, usize)> = (0..count as u64).map(|id| (id, 0)).collect();
+            for round in 0..1000 {
+                let depths = policy.plan(&active.iter().map(|&(id, _)| (id, 5)).collect::<Vec<_>>(), rows);
+                assert_eq!(depths.iter().filter(|&&depth| depth > 0).count(), blocks);
+                for ((_, waited), &depth) in active.iter_mut().zip(&depths) {
+                    *waited = if depth > 0 { 0 } else { *waited + 1 };
+                    longest = longest.max(*waited);
+                    assert!(*waited < count.div_ceil(blocks), "{rows} rows, {count} requests, round {round}");
+                }
+                for _ in 0..churn {
+                    // The first request always stays. A new one takes a random place in the list.
+                    let gone = 1 + (rng.next() * (count - 1) as f64) as usize;
+                    if active[gone].0 == 0 { continue; }
+                    policy.release(active.remove(gone).0);
+                    active.insert((rng.next() * count as f64) as usize, (next, 0));
+                    next += 1;
+                }
+            }
+            assert!(longest > 0);
+        }
+    }
+
+    #[test]
+    fn a_request_without_a_block_takes_no_turn_and_keeps_its_copies() {
+        // 40 requests, 64 rows, 12 blocks. The 12 oldest are past the drafter's last position.
+        let spec = DrafterSpec { block: 5, head: HeadScore::Probability, copy: 8 };
+        let mut policy = DraftHistory::new(spec, DraftControl::History);
+        let requests: Vec<_> = (0..40).map(|id| (id, 5)).collect();
+        policy.plan_where(&requests[..12], 64, |_| false);
+        let mut waited = [0; 40];
+        for _ in 0..1000 {
+            let depths = policy.plan_where(&requests, 64, |i| i >= 12);
+            assert_eq!(depths[..12], [0; 12]);
+            assert_eq!(depths[12..].iter().filter(|&&depth| depth == 5).count(), 12);
+            for i in 12..40 {
+                waited[i] = if depths[i] > 0 { 0 } else { waited[i] + 1 };
+                assert!(waited[i] < 28_usize.div_ceil(12), "request {i}");
+            }
+            assert_eq!(policy.extend_copy(0, 8), 1, "its room is still there for a copy");
+        }
+        assert_eq!(policy.stats().waited, 1000 * 16);
+        // 21 of them no longer wait although more are active.
+        assert_eq!(policy.plan_where(&requests, 82, |i| i >= 19).iter().filter(|&&depth| depth > 0).count(), 21);
+        // A block becomes possible later: the request queues up there, behind the one that waits already.
+        let mut policy = scored(4);
+        let two = [(1, 4), (2, 4)];
+        assert_eq!(policy.plan_where(&two, 4, |i| i == 1), [0, 4]);
+        assert_eq!(policy.plan_where(&two, 4, |i| i == 1), [0, 4]);
+        assert_eq!([(); 3].map(|()| policy.plan(&two, 4)), [[0, 4], [4, 0], [0, 4]]);
     }
 
     #[test]

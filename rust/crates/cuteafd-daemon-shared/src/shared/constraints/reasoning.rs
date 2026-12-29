@@ -59,8 +59,8 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
             "eb9eb208eb0d988989d07a6a12d0fdeb5f52574a",
         ),
         (
-            "inclusionAI--Ling-3.2-flash",
-            "e3042e5f03c61d012b1574a0956bb03b16f464fc",
+            "inclusionAI--Ling-3.3-flash",
+            "dc830a57e4d00d675978946b7a48f33115a6af6c",
         ),
         (
             "Qwen--Qwen3.8-Flash-Next",
@@ -100,7 +100,7 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
                 Encoding::Glm(Arc::new(glm5::GlmEncoding::from_snapshot(p)?)),
                 "</think>",
             ),
-            "inclusionAI--Ling-3.2-flash" => (
+            "inclusionAI--Ling-3.3-flash" => (
                 Encoding::Ling3(Arc::new(ling3::LingEncoding::from_snapshot(p)?)),
                 "</think>",
             ),
@@ -205,9 +205,18 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
         }
         let spec = job.constraint.context("missing grammar")?;
         let mut state = compiler.matcher(&spec)?;
+        assert_eq!(
+            state.grammar_kind(),
+            GrammarKind::JsonSchema,
+            "{name}: non-tool response_format with thinking must classify as JsonSchema"
+        );
+        assert!(
+            state.in_reasoning(),
+            "{name}: thinking-enabled constraint must start in reasoning phase"
+        );
         if matches!(
             name,
-            "zai-org--GLM-5.3-Flash" | "inclusionAI--Ling-3.2-flash"
+            "zai-org--GLM-5.3-Flash" | "inclusionAI--Ling-3.3-flash"
         ) {
             for stop in ["<tool_call>", "</tool_call>", "<tool_response>"] {
                 check_marker(&state, &tokenizer, stop, false)?;
@@ -230,7 +239,9 @@ async fn native_reasoning_close_matches_parser() -> Result<()> {
         for id in tokenizer.encode_ids("x>")? {
             state.accept(id)?;
         }
+        assert!(state.in_reasoning(), "{name}: still in reasoning before close token");
         state.accept(ids[0])?;
+        assert!(!state.in_reasoning(), "{name}: close token must transition to answer phase");
         for id in tokenizer.encode_ids("4")? {
             state.accept(id)?;
         }

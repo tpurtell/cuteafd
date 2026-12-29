@@ -26,7 +26,6 @@ FAMILY_CRATES: dict[str, str] = {
     "inkling2_mini": "cuteafd-loader-inkling2",
     "kimi_k3": "cuteafd-loader-kimi-k3",
     "lfm3": "cuteafd-loader-lfm3",
-    "ling3": "cuteafd-loader-ling3",
     "ling33": "cuteafd-loader-ling33",
     "mimo_v2": "cuteafd-loader-mimo-v2",
     "minimax_m3": "cuteafd-loader-minimax-m3",

@@ -41,7 +41,7 @@ pub fn start(options: &Options, view: &CheckpointView, native_lib: &Path, librar
     // First what needs no card.
     let images = images(view, inputs.cfg.vocab_size)?;
     let tower = inputs.vision.as_ref();
-    let ready = Ready::load(options, view.snapshot(), native_lib, library, devices, tower.and_then(|tower| tower.admitted(solved)),
+    let ready = Ready::load_view(options, view, native_lib, library, devices, tower.and_then(|tower| tower.admitted(solved)),
         ImageFamily::Glm54, tower.map_or(0, |tower| tower.media_cache))?;
     Ok(Vision::new(images, ready))
 }

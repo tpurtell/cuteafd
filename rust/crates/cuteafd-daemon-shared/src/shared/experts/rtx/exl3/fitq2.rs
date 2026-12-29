@@ -613,7 +613,11 @@ pub mod fixture {
         let sms: u64 = if spark { 48 } else { 188 };
         let hidden = geometry.hidden as u64;
         let width = (geometry.intermediate as usize / routed_tp) as u64;
-        let experts = (geometry.experts as usize / ep_groups) as u64;
+        let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(
+            geometry.experts as usize,
+            ep_groups,
+        )
+        .expect("valid EP group count") as u64;
         let topk = geometry.topk as u64;
         let gated = geometry.activation.is_gated();
         let activation = match geometry.activation() {
@@ -972,11 +976,24 @@ pub mod fixture {
         tile_order: ExpertTileOrder,
         spark: bool,
     ) -> Result<()> {
+        write_slot_a8_decode_ep(root, geometry, tp, 1, class, tile_order, spark)
+    }
+
+    /// Add the INT8 decode programs (`m<c>-a8-decode`) for an `(routed_tp, ep_groups)` layout of `class`.
+    pub fn write_slot_a8_decode_ep(
+        root: &Path,
+        geometry: ExpertGeometry,
+        tp: usize,
+        ep_groups: usize,
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+        tile_order: ExpertTileOrder,
+        spark: bool,
+    ) -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
         let (compute, output) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
         for cap in cuteafd_loader_placement::plan::fitq_decode::ROUTED_CAPACITIES {
             let doc = slot_export_manifest(
-                geometry, tp, 1, class, SlotKernel::A8Decode, tile_order, compute, output, cap,
+                geometry, tp, ep_groups, class, SlotKernel::A8Decode, tile_order, compute, output, cap,
             );
             let dir = root.join(format!("m{cap}-a8-decode"));
             std::fs::create_dir_all(&dir)?;
@@ -1192,6 +1209,34 @@ mod tests {
                 let short = decode == Policy::Int8 && prefill == Policy::Exact && rows <= 64;
                 assert_eq!(export(UsagePhase::Prefill, rows)?, if short { "m256".into() } else { by_rows.clone() }, "{launch}: {rows} rows");
                 assert_eq!(export(UsagePhase::Decode, rows)?, by_rows, "{launch}: {rows} rows");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn v41_tp1_and_tp2_short_prefill_uses_one_launch_and_decode_stripes() -> Result<()> {
+        use super::super::launch_index;
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let ladder = Exl3RowPolicy::for_geometry(geometry);
+        for tp in [1, 2] {
+            for prefill in [Policy::Exact, Policy::Int8] {
+                let programs = RoutedPrograms { prefill, decode: Policy::Int8, c6_decode: false };
+                let tmp = tempfile::tempdir()?;
+                write_slot_programs(tmp.path(), geometry, tp, SlotClass::M, ExpertTileOrder::InputMajor, programs, false, 256)?;
+                let caps = programs.capacities(ladder, 256)?;
+                let dirs = caps.iter().map(|&cap| tmp.path().join(programs.export(cap))).collect::<Vec<_>>();
+                let plan = Exl3ReductionPlan::new(&dirs)?;
+                let exports = |phase, rows| programs.launches(phase == UsagePhase::Prefill, rows).map(|launch| {
+                    launch_index(caps.iter().map(|&cap| cap as usize), Some(&plan), selection(programs),
+                        Exl3Prefill::from(prefill), ladder, phase, launch.len()).map(|index| programs.export(caps[index]))
+                }).collect::<Result<Vec<_>>>();
+                let (one, tail) = if prefill == Policy::Exact { ("m256", "m256") } else { ("m1-a8-decode", "m256-a8") };
+                assert_eq!(exports(UsagePhase::Prefill, 1)?, [one], "TP{tp}");
+                assert_eq!(exports(UsagePhase::Prefill, 65)?, [tail], "TP{tp}");
+                assert_eq!(exports(UsagePhase::Decode, 1)?, ["m1-a8-decode"], "TP{tp}");
+                assert_eq!(exports(UsagePhase::Decode, 65)?, ["m64-a8-decode", "m1-a8-decode"], "TP{tp}");
             }
         }
         Ok(())

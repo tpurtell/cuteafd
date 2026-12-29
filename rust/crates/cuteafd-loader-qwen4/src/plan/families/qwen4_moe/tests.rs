@@ -185,11 +185,11 @@ fn offline_layout_threads_all_five_kv_formats_and_keeps_forecast_budgets() {
         let mut opts = LayoutOptions::default();
         opts.qwen_kv = kv;
         opts.rtx_bytes = vec![96 << 30, 96 << 30];
-        let shape = placement::build_shape(&cfg, &opts, 4, 2752, 3);
+        let shape = placement::build_shape(&cfg, &opts, 4, 2752, 3, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
         assert_eq!(shape.kv_format, kv);
         assert_eq!(shape.decode_rows, 64);
         assert!(shape.separate_prefill_slot);
-        let narrow = placement::build_shape(&cfg, &opts, 4, 64, 1);
+        let narrow = placement::build_shape(&cfg, &opts, 4, 64, 1, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
         assert_eq!(narrow.prefill_rows, narrow.decode_rows);
         assert_eq!(narrow.prefill_waves, 1);
         assert!(narrow.separate_prefill_slot);
@@ -220,7 +220,7 @@ fn planned_concurrency_matrix_preserves_qwen_owner_state_slots() {
         opts.concurrency = c;
         opts.state_slots = None;
         opts.native_mtp_layers = 0;
-        let shape = placement::build_shape(&cfg, &opts, 0, 128, 1);
+        let shape = placement::build_shape(&cfg, &opts, 0, 128, 1, cuteafd_loader_placement::placement::AttentionPlacement::Layers);
         assert_eq!(u64::from(shape.sequences), cuteafd_core::concurrency::state_slots(c));
         assert_eq!((shape.rtx, shape.sparks, shape.prefill_rows, shape.prefill_waves, shape.decode_rows), (1, 0, 128, 1, 64));
         assert!(shape.separate_prefill_slot && !shape.mtp);
@@ -513,6 +513,7 @@ fn serving_admission_needs_a_solved_layout_and_the_sealed_kit() {
                 .unwrap().open(true).unwrap();
             let auto_engine_shape = crate::placement::families::qwen4::moe_plan::Shape {
                 embedding_home: cuteafd_loader_placement::placement::planner::EmbeddingHome::Device(0),
+                attention: cuteafd_loader_placement::placement::AttentionPlacement::Layers,
                 rtx: rtx_gpus, sparks: 4, onboard: None, mtp: false, mtp_on_sparks: false,
                 graphs: true, live_core: false, prefill_rows: 2752, prefill_waves: 3,
                 decode_rows: 64, separate_prefill_slot: true, context_pin: None,
@@ -1266,5 +1267,173 @@ fn fitq2_native_plan_reports_stored_weights_without_authorizing_launch() -> anyh
         options.layout.as_mut().unwrap().fitq_prefill = Request::Int8;
         assert!(input.plan_spark_count(&options, 6, Some(2)).unwrap_err().to_string().contains("a8_block_size"));
     }
+    Ok(())
+}
+
+#[test]
+fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refuses_without() -> anyhow::Result<()> {
+    use crate::placement::families::qwen4::moe_plan::tests::{
+        build_union_program_kit, build_union_program_kit_with_head_split, synthetic_qwen4_moe_checkpoint,
+    };
+    use crate::plan::testing;
+    use cuteafd_core::DType;
+    use cuteafd_loader_placement::{
+        placement::AttentionPlacement,
+        serving_capacity::{CacheOptions, KvPlacement},
+    };
+    use cuteafd_loader_plan::plan::{layout::LayoutOptions, spec::DraftOwnership, ExpertPlacement, MediaMode, PlanInput, PlanOptions};
+
+    // 1. Model::cache_geometry keeps PartitionedLayers by default and switches to PartitionedHeads only on Heads.
+    let model = QWEN4_MOE.open(&checkpoint(official()))?;
+    let default_geom = model
+        .cache_geometry(CacheOptions { coordinator_ranks: 2, ..Default::default() })?
+        .expect("2-RTX default geometry");
+    assert_eq!(default_geom.placement, KvPlacement::PartitionedLayers);
+    let heads_geom = model
+        .cache_geometry(CacheOptions {
+            coordinator_ranks: 2,
+            attention_placement: Some(AttentionPlacement::Heads),
+            ..Default::default()
+        })?
+        .expect("2-RTX heads geometry");
+    assert_eq!(heads_geom.placement, KvPlacement::PartitionedHeads);
+
+    // 2. Build the official snapshot once and test PlanInput::plan with and without qwen4moe2 exports.
+    let ckpt = synthetic_qwen4_moe_checkpoint()?;
+    let tensors: Vec<_> = ckpt
+        .tensors
+        .iter()
+        .map(|entry| {
+            let dtype = match &entry.meta.dtype {
+                DType::Bf16 => "BF16",
+                DType::F32 => "F32",
+                DType::F8E4M3 => "F8_E4M3",
+                DType::I64 => "I64",
+                other => panic!("unexpected Qwen4 MoE dtype {other:?}"),
+            };
+            testing::t(entry.meta.name.clone(), dtype, &entry.meta.shape)
+        })
+        .collect();
+    let snap_dir = tempfile::tempdir()?;
+    testing::write_snapshot(snap_dir.path(), &ckpt.config, &tensors, None);
+    let input = PlanInput::open_with_families(snap_dir.path(), crate::FAMILIES)?;
+
+    let base_kit_dir = tempfile::tempdir()?;
+    let (base_manifest, _) = build_union_program_kit(base_kit_dir.path(), true)?;
+    let heads_kit_dir = tempfile::tempdir()?;
+    let (heads_manifest, _) = build_union_program_kit_with_head_split(heads_kit_dir.path(), true, true)?;
+
+    let make_opts = |manifest: std::path::PathBuf, placement: ExpertPlacement, attention: Option<AttentionPlacement>| {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![cuteafd_loader_placement::placement::inventory::PRO_TOTAL_BYTES; 2];
+        layout.head_split = true;
+        layout.host_memory = Some(testing::SimulatedHost::raptor().host_ram);
+        layout.native_mtp_layers = 0;
+        layout.concurrency = 16;
+        layout.prefill_rows = 2048;
+        layout.decode_graphs = true;
+        layout.workspace_manifest = Some(manifest);
+        PlanOptions {
+            placement,
+            vision: MediaMode::Off,
+            audio: MediaMode::Off,
+            draft_ownership: Some(DraftOwnership::None),
+            attention_placement: attention,
+            layout: Some(layout),
+            ..Default::default()
+        }
+    };
+
+    // Without qwen4moe2 in PROGRAMS.json: default (None -> Layers) admits, explicit Heads fails closed naming qwen4moe2_*.
+    let default_report = input.plan(&make_opts(base_manifest.clone(), ExpertPlacement::Local, None))?;
+    assert!(default_report.fits && default_report.placement_supported && default_report.native_serving_admitted);
+    let missing_report = input.plan(&make_opts(base_manifest, ExpertPlacement::Local, Some(AttentionPlacement::Heads)))?;
+    assert!(!missing_report.native_serving_admitted);
+    assert!(
+        missing_report.hints.iter().any(|h| h.what.contains("qwen4moe2_")),
+        "expected missing qwen4moe2_* refusal hint, got: {:?}",
+        missing_report.hints
+    );
+
+    // With qwen4moe2 in PROGRAMS.json: admits 2x RTX-only AND 2x RTX + 4 Sparks (onboard=0 and onboard=20).
+    let local_heads = input.plan(&make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads)))?;
+    assert!(
+        local_heads.fits && local_heads.placement_supported && local_heads.native_serving_admitted,
+        "2x RTX local heads should admit: {:?}",
+        local_heads.hints
+    );
+    let local_layout = local_heads.memory_layout.as_ref().expect("2x RTX local heads layout");
+    assert_eq!(local_layout.devices.len(), 2);
+
+    for onboard in [0usize, 20] {
+        let mut opts = make_opts(heads_manifest.clone(), ExpertPlacement::Sparks { ranks: 4 }, Some(AttentionPlacement::Heads));
+        opts.layout.as_mut().unwrap().spark_bytes = 128 << 30;
+        opts.layout.as_mut().unwrap().prefill_waves = 2;
+        opts.layout.as_mut().unwrap().onboard = Some(cuteafd_loader_placement::placement::OnboardSetting::Layers(onboard));
+        let hybrid = input.plan(&opts)?;
+        assert!(
+            hybrid.fits && hybrid.placement_supported && hybrid.native_serving_admitted,
+            "2x RTX + 4 Sparks onboard={onboard} heads should admit: {:?}",
+            hybrid.hints
+        );
+        assert_eq!(hybrid.onboard_layers, Some(onboard));
+    }
+
+    // 3. Explicit DECODE_ROWS=32 normalizes through decode_capacity() to 64 in build_shape and
+    //    admits identically to DECODE_ROWS=64 under ATTENTION_PLACEMENT=heads (matching serving).
+    let cfg = Qwen4MoeFp8::configuration(&ckpt.config)?;
+    for attention in [AttentionPlacement::Layers, AttentionPlacement::Heads] {
+        let mut narrow_layout = cuteafd_loader_plan::plan::layout::LayoutOptions::default();
+        narrow_layout.rtx_bytes = vec![96 << 30, 96 << 30];
+        narrow_layout.decode_rows = 32;
+        let shape = placement::build_shape(&cfg, &narrow_layout, 0, 2048, 1, attention);
+        assert_eq!(shape.decode_rows, 64, "DECODE_ROWS=32 must normalize to decode_capacity 64 ({attention})");
+
+        narrow_layout.decode_rows = 128;
+        let wide_shape = placement::build_shape(&cfg, &narrow_layout, 0, 2048, 1, attention);
+        assert_eq!(wide_shape.decode_rows, 128, "DECODE_ROWS=128 must remain 128 for fail-closed refusal ({attention})");
+    }
+    let mut narrow_opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
+    narrow_opts.decode_rows = Some(32);
+    let narrow_heads = input.plan(&narrow_opts)?;
+    assert!(
+        narrow_heads.fits && narrow_heads.placement_supported && narrow_heads.native_serving_admitted,
+        "2x RTX local heads with DECODE_ROWS=32 should admit via decode_capacity(32)==64: {:?}",
+        narrow_heads.hints
+    );
+    assert_eq!(
+        narrow_heads.memory_layout.as_ref().map(|m| m.pool_tokens),
+        local_heads.memory_layout.as_ref().map(|m| m.pool_tokens),
+        "DECODE_ROWS=32 must price the same 64-row decode capacity as DECODE_ROWS=64"
+    );
+
+    // 4. DECODE_ROWS=128 with ATTENTION_PLACEMENT=heads refuses cleanly via PlanInput::plan
+    //    AND when passed directly into placement::layout (no unreachable dead check).
+    let mut wide_opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
+    wide_opts.decode_rows = Some(128);
+    let wide_err = input.plan(&wide_opts).unwrap_err();
+    let wide_msg = wide_err.to_string();
+    assert!(
+        wide_msg.contains("--decode-rows=128") && wide_msg.contains("supported up to 64")
+            && !wide_msg.contains("Step 2") && !wide_msg.contains("#1595"),
+        "expected clear 128-row plan refusal, got: {wide_msg}"
+    );
+
+    let mut direct_layout = wide_opts.layout.unwrap();
+    direct_layout.decode_rows = 128;
+    let mut direct_report = local_heads.clone();
+    direct_report.hints.clear();
+    direct_report.placement_supported = true;
+    direct_report.requested_attention = Some(AttentionPlacement::Heads);
+    let _ = placement::layout(&cfg, &input, &mut direct_report, &mut direct_layout, ExpertPlacement::Local);
+    assert!(
+        !direct_report.placement_supported
+            && direct_report.hints.iter().any(|h| h.what.contains("ATTENTION_PLACEMENT=heads")
+                && h.what.contains("DECODE_ROWS > 64")
+                && !h.what.contains("Step 2")
+                && !h.what.contains("#1595")),
+        "expected MoeLaunch DECODE_ROWS=128 refusal from placement::layout, got: {:?}",
+        direct_report.hints
+    );
     Ok(())
 }

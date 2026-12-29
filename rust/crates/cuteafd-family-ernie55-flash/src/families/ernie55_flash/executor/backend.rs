@@ -628,6 +628,9 @@ impl<'a> Backend<'a> for TargetBackend<'_, '_, 'a> {
             },
         )
     }
+    fn has_draft_block(&self, placement: &Placement) -> bool {
+        self.target.borrow().ranks().iter().next().is_some_and(|rank| super::dspark::has_block(placement, rank.phases.mla.buffer.bytes / 256))
+    }
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         if self.fit.draft_ranks.is_empty() { cuteafd_core::HeadScore::None } else { cuteafd_core::HeadScore::Probability }
     }

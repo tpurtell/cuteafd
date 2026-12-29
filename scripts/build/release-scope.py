@@ -19,7 +19,7 @@ import tarfile
 import types
 
 PREFIX = 'CUTEAFD_RELEASE_'
-SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'MUSE_GLIMMER', 'NEMOCHONK', 'AUDIO', 'CONTEXT_SPLIT', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING3', 'LING33', 'ERGO')
+SWITCHES = ('DSV4', 'GLM', 'GLM54', 'GLMF', 'MIMO', 'QWEN4', 'QWEN4_MOE', 'QWEN_DENSE', 'STEP5', 'KIMIK3', 'MUSE', 'MUSE_GLIMMER', 'NEMOCHONK', 'AUDIO', 'CONTEXT_SPLIT', 'MINIMAX', 'INKLING2', 'HY4F', 'HY4', 'ERNIE55F', 'LFM3', 'LING33', 'ERGO')
 LISTS = ('EXPERT_FAMILIES', 'GENERIC_SPARK_COUNTS', 'SPARK_TP_ROLES', 'MIMO_GEOMETRIES',
          'FP8_MOE_BF16_FAMILIES', 'FITQ_DENSE_CODES')
 # The codes besides fq6 and plain8 that a release and the placement export (export-placement-inputs.py) have dense core
@@ -133,7 +133,7 @@ def entries_for(repo, matrix, scope):
             # The 4bpw cal-v5 and auto targets both use class X, on the cards and the Sparks.
             registry = scopes_module(repo)._load_fitq_aot_registry()
             target = f"glmf:exl3-k{registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES['X']]}-fitq"
-            for world in FITQ_ENGINE_WORLDS['glmf']:
+            for world in FITQ_SPARK_WORLDS:
                 entries.append(dict(name=f'glmf-fitq2-export-tp{world}', family='glm5_flash',
                                     coordinator_only=[target], spark_experts=target,
                                     set={'RTX_GPUS': '2', 'SPARK_COUNT': str(world)}))
@@ -192,6 +192,11 @@ ML4_OFFLINE_PACKAGES = {
     ('wrldsuksgo2mars/Mistral-Large-4-EXL3-K4', '9c354cee78cd6feddb057549b8edde6e3b319822'):
         'ml4:exl3-k45',
 }
+# Offline release inventories may lack the retired Hy4-flash EXL3-K4-MC snapshot (#1621).
+HY4_FLASH_OFFLINE_PACKAGES = {
+    ('wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC', 'cc72179113573d751ed3245e3e58d3640694378d'):
+        'hy4f:exl3-k45-mul1',
+}
 # Likewise the FITQ 2.0 packages of Hy4.1-flash and GLM-5.4: their family and the slot package of their experts
 # (python/tools/lib/_fitq_aot.py). Revision None: not published yet, the class is the one the encode plans.
 FITQ2_OFFLINE_PACKAGES = {
@@ -213,9 +218,8 @@ LING33_OFFLINE_SLOTS = {
     ('wrldsuksgo2mars/Ling-3.3-flash-FITQ2-4bpw', '1c0a68c9df5c4274242aeceb5a975e1be661dd67'): 'X',
 }
 LING33_EXPERTS = ('ling33_unclamped', 'ling33_clamp10')
-# The Spark counts that the engine runs a FITQ package on, where it takes fewer than the H128 blocks allow
-# (SPARK_WORLDS in routed.rs of Hy4-flash and GLM-5.4). GLM Flash also runs on eight, which no release ships.
-FITQ_ENGINE_WORLDS = {'hy4f': (1, 2, 4), 'glm': (2, 4), 'glmf': (1, 2, 4), **{g: (1, 2, 4) for g in LING33_EXPERTS}}
+# Every FITQ 2.0 family serves 1..8 Sparks by one rule (#1505): tp = gcd(N, U), ep = N // tp.
+FITQ_SPARK_WORLDS = (1, 2, 3, 4, 5, 6, 7, 8)
 
 
 def entry_scopes(repo, entry, environ=None):
@@ -249,8 +253,13 @@ def entry_scopes(repo, entry, environ=None):
             scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
-                require(count in (1, 2, 4), 'Qwen4 MoE expert packages require Spark TP 1, 2 or 4')
-                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
+                if package.endswith('-fitq'):
+                    require(count in FITQ_SPARK_WORLDS,
+                            f'Qwen4 MoE FITQ 2.0 packages require Spark TP in {FITQ_SPARK_WORLDS}')
+                    scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe:fitq={count}'
+                else:
+                    require(count in (1, 2, 4), 'Qwen4 MoE expert packages require Spark TP 1, 2 or 4')
+                    scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'qwen4moe={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'qwen4_moe', values, scopes
         package = ML4_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
@@ -266,6 +275,20 @@ def entry_scopes(repo, entry, environ=None):
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'ml4={count}'
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return 'mistral_large4', values, scopes
+        package = HY4_FLASH_OFFLINE_PACKAGES.get((values.get('MODEL_ID'), values.get('MODEL_REVISION')))
+        if package and wip.checkpoint_snapshot(values) is None:
+            require(values.get('FAMILY', 'hy4_flash') == 'hy4_flash', 'conflicting pinned Hy4-flash family')
+            scopes = wip.family_scopes([], wip.read_config)
+            scopes['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
+            if values.get('VISION', 'auto') != 'off':
+                scopes['CUTEAFD_WIP_VISION_ATTENTION_AOT'] = 'ON'
+            scopes['CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES'] = package
+            count = int(values.get('SPARK_COUNT', '0'))
+            if count:
+                require(count in (1, 2, 3, 4, 5, 6), 'Hy4-flash EXL3 expert packages require Spark TP in (1, 2, 3, 4, 5, 6)')
+                scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = f'hy4f={count}'
+                scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
+            return 'hy4_flash', values, scopes
         pin = values.get('MODEL_ID'), values.get('MODEL_REVISION')
         family, package = FITQ2_OFFLINE_PACKAGES.get(pin, (None, None))
         if pin in LING33_OFFLINE_SLOTS:
@@ -286,9 +309,8 @@ def entry_scopes(repo, entry, environ=None):
             count = int(values.get('SPARK_COUNT', '0'))
             if count:
                 geometries = sorted(pkg.split(':')[0] for pkg in tokens(package))
-                for geometry in geometries:
-                    worlds = FITQ_ENGINE_WORLDS[geometry]
-                    require(count in worlds, f'{family} FITQ 2.0 packages require Spark TP in {worlds}')
+                require(count in FITQ_SPARK_WORLDS,
+                        f'{family} FITQ 2.0 packages require Spark TP in {FITQ_SPARK_WORLDS}')
                 scopes['CUTEAFD_WIP_GENERIC_SPARK_COUNTS'] = ';'.join(f'{g}:fitq={count}' for g in geometries)
                 scopes['CUTEAFD_WIP_EXPERT_FAMILIES'] = package
             return family, values, scopes
@@ -328,14 +350,9 @@ def qwen4_fitq_packages(repo):
     return sorted(f'qwen4moe:exl3-k{tag}-fitq' for tag in registry.FITQ_SLOT_TAGS.values())
 
 
-def fitq_worlds(packages, family):
-    if family in LING33_EXPERTS:
-        # EP2 × TP2 on four Sparks, not a four-way split of ten H128 blocks.
-        return list(FITQ_ENGINE_WORLDS[family])
-    # FITQ has no compact storage. Only even splits of H128 blocks are legal.
-    blocks = packages.package_entry(family, 'exl3')['intermediate'] // 128
-    worlds = [world for world in packages.package_worlds(family, 'exl3') if blocks % world == 0]
-    return [world for world in worlds if world in FITQ_ENGINE_WORLDS.get(family, worlds)]
+def fitq_worlds(_packages, _family):
+    """FITQ 2.0 Spark worlds for any family (#1505): 1..8 via tp = gcd(N, U), ep = N // tp (or exact contiguous TP for V4.1)."""
+    return list(FITQ_SPARK_WORLDS)
 
 
 # The capacities of every EXL3 package of a regular build (CUTEAFD_EXL3_CAPACITIES in native/cmake/shared/exl3.cmake).
@@ -456,23 +473,7 @@ def derive(repo, matrix, scope='all', environ=None):
     return result, entries
 
 
-LING_WORLDS = (2, 3, 4, 6)
-LING_EXPORTER = 'python/tools/aot/ling3_decode_package.py'
 QWEN4_MOE_KIT = 'scripts/build/package-qwen4moe-program-kit.py'
-
-
-def ling_spark_contract(repo):
-    # Send only the digest of the exact bank layout at the build revision.
-    # The stdin-only Spark checker receives no checkout or Python dependencies.
-    ling = runpy.run_path(str(repo / LING_EXPORTER))
-    lock = read_json(repo / 'third_party/sparkinfer.lock.json')
-    banks = [ling['kit_entry'](bank, dict.fromkeys(ling['bank_files'](bank)))
-             for bank in ling['worklist']() if bank.role == 'spark'
-             and bank.format in ling['FORMATS'] and bank.world in LING_WORLDS]
-    kit = ling['kit_document']('spark', lock['revision'], lock['source_tree_sha256'], banks)
-    return ling['kit_digest'](kit)
-
-
 EXPERT_PACKAGER = 'python/tools/aot/package_exl3_aot.py'
 DENSE_EXPORTER = 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py'
 
@@ -480,10 +481,15 @@ DENSE_EXPORTER = 'python/tools/aot/export_b12x_dense_trellis_k6_aot.py'
 def expert_packager(repo):
     # Its CUDA-free tables, from the build revision, never from the image under test.
     search_path = sys.path[:]
+    cached_fitq_aot = sys.modules.pop('_fitq_aot', None)
     try:
         return runpy.run_path(str(repo / EXPERT_PACKAGER))
     finally:
         sys.path[:] = search_path
+        if cached_fitq_aot is None:
+            sys.modules.pop('_fitq_aot', None)
+        else:
+            sys.modules['_fitq_aot'] = cached_fitq_aot
 
 
 def flash_reply_geometry(repo):
@@ -598,11 +604,6 @@ def requirements(repo, matrix, scope):
                 require({p['geometry'] for p in slots.values()} == set(LING33_EXPERTS)
                         and len(slots) == 2 and len({tuple(p['bits']) for p in slots.values()}) == 1,
                         'Ling-3.3 requires both activation packages with the same FITQ 2.0 slot class')
-        elif family == 'ling3':
-            rtx_gpus = values.get('RTX_GPUS', '1')
-            require(rtx_gpus in ('1', '2', 'auto') and (count == 0 or count in LING_WORLDS),
-                    f'Ling release requires 1 or 2 RTX and Spark TP 0 or in {LING_WORLDS}')
-            programs = {'ling3', 'native_attention'} | ({'ling32'} if dual else set())
         elif family == 'ergo':
             programs = {'ergo_attention', 'ergo_mxfp4', 'ergo_exl3', 'ergo_tp', 'dense_trellis_k6'}
         elif family == 'muse_glimmer':
@@ -617,7 +618,7 @@ def requirements(repo, matrix, scope):
         spark_experts = sorted(tokens(scopes['CUTEAFD_WIP_EXPERT_FAMILIES']))
         if family == 'ling33' and count:
             require(set(spark_experts) == experts
-                    and ('ling33:fp8' in experts or count in FITQ_ENGINE_WORLDS['ling33_unclamped']),
+                    and ('ling33:fp8' in experts or count in FITQ_SPARK_WORLDS),
                     'Ling-3.3 Spark experts require both coordinator packages at a supported TP degree')
         spark_layouts = {item: [layout.removesuffix('/m1') for layout in scopes_module(repo).exl3_spark_layouts(item, tp)]
                          for item in spark_experts if ':exl3-' in item}
@@ -639,8 +640,6 @@ def requirements(repo, matrix, scope):
         if 'nemochonk_flash:mxfp4' in spark_experts:
             # The Spark inventory checker runs over stdin without a checkout.
             entry_record['flash_reply_geometry'] = flash_reply_geometry(repo)
-        if family == 'ling3':
-            entry_record['ling_spark_contract'] = ling_spark_contract(repo)
         if family == 'qwen4_moe':
             entry_record['qwen4_moe_kit'] = scopes_module(repo).qwen4_moe_kit_contract()
         if slots := fitq_slot_packages(repo, experts | set(spark_experts)):
@@ -797,143 +796,6 @@ def check_qwen4_moe_kit(root, role, contract):
     require(not missing, f'PROGRAMS.json missing Qwen4 MoE core programs {sorted(missing)}')
 
 
-def ling_coordinator_names(*, dual=False):
-    # Exact-row TP1 (and optional TP2 `ling32`) floor. Optional live twins may coexist with these entries.
-    names = {'mla_bms_latent', 'expert_input_quant', 'rmsnorm_h4096', 'post_silu_split_w1280_c10',
-             'swiglu_split_i10240', 'swiglu_split_i1280', 'bf16_projection_k8192_n4096',
-             'bf16_projection_k4096_n64', 'bf16_projection_k4096_n512_f32',
-             'bf16_projection_k4096_n512_f32_comp'}
-    kda = {f'kda_{op}_m{rows}{state}' for state in ('', '_bf16')
-           for op in ('core', 'commit') for rows in (64, 128, 4096)
-           if op != 'commit' or rows != 4096}
-    names.update(kda)
-    heads_list = (64, 32) if dual else (64,)
-    for heads in heads_list:
-        names.update(f'mla_{op}_fp8_h{heads}_{mode}' for op in ('q_absorb', 'uv', 'gate_uv')
-                     for mode in ('decode', 'prefill'))
-    for tag in ('bf16', 'fp8', 'i8', 'i8_i8', 'i4', 'i4_i8', 'i4m', 'i4m_i8'):
-        names.add(f'mla_rank_norm_pack_{tag}')
-        for heads in heads_list:
-            names.update((f'dense_mla_decode_h{heads}_{tag}_m64',
-                          f'dense_mla_extend_h{heads}_{tag}_m4096'))
-            if not tag.startswith('i4m'):
-                names.add(f'dense_mla_decode_h{heads}_{tag}_m128')
-        if tag.startswith('i4m'):
-            names.update(f'mla_bms_{op}_{tag}' for op in ('open_write', 'seal', 'seal_from'))
-    projections = [(2176, 4096, ''), (4096, 8192, ''), (12288, 1536, ''), (8192, 4096, ''),
-                   (10240, 4096, ''), (4096, 10240, ''), (1280, 4096, ''), (4096, 1280, ''),
-                   (64, 4096, '')]
-    result = {f'ling3_{name}' for name in names}
-    if dual:
-        tp2_names = {'expert_input_quant', 'rmsnorm_h4096', 'post_silu_split_w640_c10',
-                     'swiglu_split_i5120', 'swiglu_split_i640', 'bf16_projection_k4096_n32',
-                     'bf16_projection_k4096_n512_f32', 'bf16_projection_k4096_n512_f32_comp'} | kda
-        result.update(f'ling32_{name}' for name in tp2_names)
-        projections.extend([(4096, 4096, ''), (4096, 4096, '_f32'), (6144, 1536, ''),
-                            (5120, 4096, ''), (4096, 5120, '_f32'),
-                            (640, 4096, ''), (4096, 640, '_f32')])
-    # Decode stages keep the canonical GEMV; prefill binds the static W8A16 route at every unit
-    # size (#1023). The NextN gate (64, 4096) is decode only.
-    result.update(
-        f'native_attention_n{n}_k{k}_m{rows}{suffix}'
-        for n, k, suffix in projections for rows in (64, 128)
-    )
-    result.update(f'native_attention_n{n}_k{k}_m4096{suffix}_static'
-                  for n, k, suffix in projections if (n, k) != (64, 4096))
-    return result
-
-
-def ling_kernel_symbols(root):
-    # The kernels version script hides AOT stubs behind the program API.
-    # Inspect the shipped definitions without loading CUDA on the check host.
-    library = root / 'lib/libcuteafd_kernels.so'
-    expected = {f'cuteafd_kernels_program_{op}' for op in ('count', 'info', 'load', 'launch')}
-    require(library_symbols(library) == expected, 'wrong installed kernels program API')
-    symbols = library_symbols(library, dynamic=False)
-    require(symbols, f'{library} is stripped; release-scope needs the local symbol table (.symtab)')
-    return symbols
-
-
-def check_ling_coordinator(manifest, symbols, *, dual=False):
-    require(manifest.get('schema') == 1 and manifest.get('capability') == [12, 0],
-            'expected SM120 Ling coordinator')
-    missing = ling_coordinator_names(dual=dual)
-    ling_families = {'ling3', 'ling32'} if dual else {'ling3'}
-    for program in manifest['programs']:
-        name = program['name']
-        if name not in missing and program.get('family') not in ling_families:
-            continue
-        expected_family = ('ling32' if name.startswith('ling32_')
-                           else 'ling3' if name.startswith('ling3_')
-                           else 'native_attention')
-        require(program['family'] == expected_family, f'wrong family for {name}')
-        # Pre-#1023 cores have the same names and symbols but fail the Ling prefill bind.
-        if re.fullmatch(r'ling32?_kda_core_m4096(?:_bf16)?', name):
-            geometry = program.get('geometry')
-            require(isinstance(geometry, dict) and geometry.get('chunked_all_rows') is True
-                    and geometry.get('exact_row_cap') == 4096,
-                    f'{name} requires chunked_all_rows=true and exact_row_cap=4096')
-        missing.discard(name)
-        plans = program.get('card_plans', [program])
-        require(plans, f'empty card plans for {name}')
-        for plan in plans:
-            label = plan.get('label', name)
-            prefix = f'_mlir_cuteafd_{label}_'
-            symbol = plan['entry']
-            require((label == name or label == f"{name}_sm{plan.get('sm_count')}")
-                    and symbol.startswith(prefix + '_mlir_ciface_')
-                    and {symbol, prefix + 'cuda_init', prefix + 'cuda_load_to_device'} <= symbols,
-                    f'missing installed Ling symbols for {label}')
-    require(not missing, f'missing Ling programs {sorted(missing)}')
-
-
-def check_ling_spark(share, contract):
-    manifest = read_json(share / 'PROGRAMS.json')
-    kit = manifest['ling3_spark']
-    require(manifest.get('schema') == 1 and manifest.get('capability') == [12, 1]
-            and manifest.get('sparkinfer_revision') == kit['fork_revision'], 'wrong Ling Spark target')
-    # Authenticate every path and class before opening any bank files.
-    layout = dict(kit, banks=[dict(bank, files=dict.fromkeys(bank['files'])) for bank in kit['banks']])
-    encoded = json.dumps(layout, sort_keys=True, separators=(',', ':')).encode()
-    require(hashlib.sha256(encoded).hexdigest() == contract, 'wrong Ling Spark bank inventory')
-    root = share / 'ling3'
-    for bank in kit['banks']:
-        directory = root / bank['directory']
-        for name, digest in bank['files'].items():
-            path = directory / name
-            require(path.resolve() == path.absolute() and path.is_file()
-                    and hashlib.sha256(path.read_bytes()).hexdigest() == digest,
-                    f'missing or corrupt Ling Spark file {path}')
-        receipt = read_json(directory / 'LING-LINK-RECEIPT/LING-LINKED-CLASS.json')
-        require(receipt.get('identity') == bank['identity'] and receipt.get('native_words') == bank['native_words']
-                and receipt.get('fork_revision') == kit['fork_revision']
-                and receipt.get('source_tree_sha256') == kit['source_tree_sha256'],
-                f'wrong Ling Spark class receipt in {directory}')
-    check_ling_bank_symbols(root, kit, 'Spark')
-
-
-def check_ling_bank_symbols(root, kit, role):
-    # Both hosts load the same routed expert ABI, including FP8 segment and core
-    # entry points even when a particular bank only runs decode.
-    for bank in kit['banks']:
-        directory = root / bank['directory']
-        if bank['key']['format'] == 'exl3-k45-mul1':
-            required_libs = (
-                ('libcuteafd_exl3.so', 'cuteafd_exl3_', ('class_info_v1', 'info', 'create', 'core', 'sum', 'destroy')),
-                ('routes/libv41_exl3_routes.so', 'cuteafd_exl3_', ('routes_create', 'routes_launch', 'routes_destroy')),
-            )
-        else:
-            required_libs = (
-                ('libcuteafd_fp8moe.so', 'cuteafd_fp8moe_', (
-                    'info', 'scratch_bytes', 'decode_recipe', 'segment_info', 'segment_scratch_bytes',
-                    'create', 'launch', 'launch_segments', 'launch_core', 'launch_segments_core',
-                    'reply_layout', 'destroy')),
-            )
-        for library, prefix, suffixes in required_libs:
-            missing = {prefix + suffix for suffix in suffixes} - library_symbols(directory / library)
-            require(not missing, f'missing Ling {role} symbols in {directory / library}: {sorted(missing)}')
-
-
 # Release family -> its name in the dense exporter.
 FITQ_DENSE_A8_DECODE_INVENTORY = {'qwen4_moe': 'qwen4moe', 'glm5_flash': 'glmf', 'nemochonk': 'nemochonk',
                                   'muse_glimmer': 'glimmer', 'hy4_flash': 'hy4f', 'glm54': 'glm54', 'ling33': 'ling33'}
@@ -1075,7 +937,6 @@ def check_inventory(root, role, wanted, symbols=None):
     symbols = native_symbols(root) if symbols is None else symbols
     share = root / 'share'
     verified = set()
-    ling_symbols = None
     for entry in wanted:
         if role == 'expert' and not entry['spark_count']:
             continue
@@ -1109,13 +970,6 @@ def check_inventory(root, role, wanted, symbols=None):
                     # coordinator inventory, never the stdin-only Spark leg.
                     require(scopes_module(Path(__file__).resolve().parents[2]).ernie55_target_manifest_ok(manifest),
                             'PROGRAMS.json lacks the target-only ERNIE programs and dense scope')
-                if entry['family'] == 'ling3':
-                    if ling_symbols is None:
-                        ling_symbols = ling_kernel_symbols(root)
-                        packager = runpy.run_path(str(Path(__file__).with_name('package-ling3-spark.py')))
-                        kit = packager['verify_rtx'](share / 'PROGRAMS.json')
-                        check_ling_bank_symbols(share / 'ling3', kit, 'RTX')
-                    check_ling_coordinator(manifest, ling_symbols, dual=entry['dual'])
                 if entry['family'] == 'ling33':
                     scopes = scopes_module(Path(__file__).resolve().parents[2])
                     require(scopes.ling33_manifest_ok(manifest),
@@ -1134,11 +988,6 @@ def check_inventory(root, role, wanted, symbols=None):
                     require(any(p.get('op') == 'scored_index_topk'
                                 for p in programs if p.get('family') in context_families),
                             'PROGRAMS.json missing context-split programs')
-            if role == 'expert' and entry['family'] == 'ling3':
-                contract = entry['ling_spark_contract']
-                if contract not in verified:
-                    check_ling_spark(share, contract)
-                    verified.add(contract)
             # Flash uses the latent width on the wire. Both reply formats
             # need direct and row-addressed Spark epilogues, plus one RTX reducer.
             if 'nemochonk_flash:mxfp4' in entry.get('spark_experts', []):
@@ -1264,7 +1113,7 @@ def revision_requirements(repo, revision):
     require(matrices, 'build revision is missing its shipping matrix')
     family_inputs = subprocess.check_output([
         'git', '-C', str(repo), 'ls-tree', '--name-only', revision, '--',
-        LING_EXPORTER, QWEN4_MOE_KIT, EXPERT_PACKAGER, DENSE_EXPORTER,
+        QWEN4_MOE_KIT, EXPERT_PACKAGER, DENSE_EXPORTER,
         'python/tools/lib/_fitq_aot.py', 'third_party/sparkinfer.lock.json'], text=True).splitlines()
     archive = subprocess.check_output(['git', '-C', str(repo), 'archive', revision, '--',
                                        'scripts/lib', 'examples/configs', 'cuteafd.config', *matrices,

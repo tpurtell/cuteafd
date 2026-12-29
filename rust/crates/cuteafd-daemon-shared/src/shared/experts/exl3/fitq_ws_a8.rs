@@ -309,6 +309,91 @@ fn bound_of(tables: &ScaleTables<'_>, magnitudes: [Option<f64>; SLOTS]) -> Resul
     Ok(effective)
 }
 
+/// Extract per-expert local 128-neuron block counts from the down row (row 2) of a
+/// `ragged_map` (`int32[3 * E]`, `KERNEL-DESIGN.md` §2). Fails closed on length or negative words.
+pub(super) fn expert_blocks_from_ragged_map(ragged_map: &[i32], experts: usize) -> Result<Vec<u32>> {
+    ensure!(
+        experts > 0 && ragged_map.len() == 3 * experts,
+        "FITQ WS A8 ragged_map holds {} words, expected 3 x E = {}",
+        ragged_map.len(),
+        3 * experts
+    );
+    let mut blocks = Vec::with_capacity(experts);
+    for (expert, &word) in ragged_map[2 * experts..3 * experts].iter().enumerate() {
+        ensure!(
+            word >= 0,
+            "FITQ WS A8 ragged_map down entry for expert {expert} is negative ({word})"
+        );
+        blocks.push(((word as usize) & super::execution::RAGGED_MAX_BLOCKS) as u32);
+    }
+    Ok(blocks)
+}
+
+/// Ragged variant of [`effective_w2_bound_slots`] (`KERNEL-DESIGN.md` §3a, SparkInfer
+/// `fitq2_slots_ws_a8_host.py::bind_fitq2_slots_ws_a8`): an expert with `n_blocks[e] == 0`
+/// reads no weight or FC2 row scale on this rank and adds nothing to the fixed-point
+/// accumulator, so it is excluded from `B_eff` (its down descriptor is masked to `-1` and
+/// its FC2 row-scale slice is zeroed in a temporary copy before finite-value checks).
+/// Uniform callers continue using [`effective_w2_bound_slots`] directly; `accum_shift` still
+/// certifies with the layer's maximum width `I_max`, which bounds every `I_e <= I_max`.
+pub(super) fn effective_w2_bound_slots_ragged(tables: &ScaleTables<'_>, n_blocks: &[u32]) -> Result<f64> {
+    let total = tables.total_experts;
+    ensure!(
+        total > 0 && n_blocks.len() == total,
+        "FITQ WS A8 ragged block counts length {} differs from total_experts {total}",
+        n_blocks.len()
+    );
+    if !n_blocks.contains(&0) {
+        return effective_w2_bound_slots(tables);
+    }
+    ensure!(
+        tables.hidden > 0 && tables.hidden % 128 == 0,
+        "FITQ WS A8 hidden {} is not a multiple of 128",
+        tables.hidden
+    );
+    let Some(row2) = tables.descriptor.get(2 * total..3 * total) else {
+        bail!("FITQ WS A8 descriptor map lacks row 2 of {total} experts");
+    };
+    let mut descriptor = tables.descriptor.to_vec();
+    let mut w2_owned: [Vec<f32>; SLOTS] = std::array::from_fn(|s| tables.w2_srow[s].to_vec());
+    let local_mask = (1i64 << tables.descriptor_bits) - 1;
+    for (expert, &blocks) in n_blocks.iter().enumerate() {
+        if blocks != 0 {
+            continue;
+        }
+        let word = row2[expert];
+        if word >= 0 {
+            let slot = (i64::from(word) >> tables.descriptor_bits) as usize;
+            let local = (i64::from(word) & local_mask) as usize;
+            let srow = w2_owned
+                .get_mut(slot)
+                .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 descriptor names out-of-range slot {slot} for zero-block expert {expert}"))?;
+            let start = local
+                .checked_mul(tables.hidden)
+                .and_then(|start| start.checked_add(tables.hidden).map(|end| (start, end)))
+                .ok_or_else(|| anyhow::anyhow!("FITQ WS A8 zero-block row-scale slice overflow"))?;
+            ensure!(
+                start.1 <= srow.len(),
+                "FITQ WS A8 descriptor names slot {slot} FC2 expert {local}, but w2 row-scale table has {} rows",
+                srow.len() / tables.hidden
+            );
+            srow[start.0..start.1].fill(0.0);
+        }
+        descriptor[2 * total + expert] = -1;
+    }
+    let masked = ScaleTables {
+        hidden: tables.hidden,
+        bits: tables.bits,
+        q_factors: tables.q_factors,
+        w2_srow: std::array::from_fn(|s| w2_owned[s].as_slice()),
+        down_svh: tables.down_svh,
+        descriptor: &descriptor,
+        total_experts: tables.total_experts,
+        descriptor_bits: tables.descriptor_bits,
+    };
+    effective_w2_bound_slots(&masked)
+}
+
 /// The certified fixed-point shift: the largest `s` with
 /// `ldexp(top_k * 2 * sqrt(128) * I * 127 * B_eff * rho(I), s) + top_k` inside the
 /// signed accumulator (`compute_fitq_ws_a8_accum_shift`).
@@ -772,6 +857,63 @@ mod tests {
         // `block_maxima` accepts empty `&[]` only when `empty == true`.
         assert_eq!(block_maxima(&[] as &[f32], 2048, "tier1 w2 row scale", true)?, (0, vec![]));
         assert!(block_maxima(&[] as &[f32], 2048, "down_svh", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn ragged_w2_bound_excludes_zero_block_experts_and_preserves_uniform() -> Result<()> {
+        let hidden = 128usize;
+        // Two experts in slot 0 (fq4, marker 4): expert 0 has row scale 1.0, expert 1 has
+        // huge/non-finite row scales that would inflate or break B_eff if included.
+        let svh = vec![0x3c00u16; 2 * hidden]; // +1.0 in F16
+        let descriptor = [0i32, 1, 0, 1, 0, 1]; // gate/up/down -> slot 0, local 0 and 1
+        let mut srow_finite = vec![1.0f32; hidden];
+        srow_finite.extend(vec![100.0f32; hidden]);
+        let tables_finite = ScaleTables {
+            hidden,
+            bits: [4, 0, 0, 0],
+            q_factors: [None; SLOTS],
+            w2_srow: [&srow_finite, &[], &[], &[]],
+            down_svh: &svh,
+            descriptor: &descriptor,
+            total_experts: 2,
+            descriptor_bits: 9,
+        };
+        let uniform_bound = effective_w2_bound_slots(&tables_finite)?;
+        assert_eq!(effective_w2_bound_slots_ragged(&tables_finite, &[4, 2])?, uniform_bound);
+
+        // When expert 1 has 0 blocks on this rank, its down row scale is excluded (KERNEL-DESIGN.md §3a).
+        let live_only = effective_w2_bound_slots_ragged(&tables_finite, &[4, 0])?;
+        assert!((uniform_bound / live_only - 100.0).abs() < 1e-6, "uniform={uniform_bound} live={live_only}");
+
+        // Even NaN/Inf in an excluded zero-block expert's row scales must not taint B_eff.
+        let mut srow_poison = vec![1.0f32; hidden];
+        srow_poison.extend(vec![f32::NAN; hidden]);
+        let tables_poison = ScaleTables {
+            w2_srow: [&srow_poison, &[], &[], &[]],
+            ..tables_finite
+        };
+        assert!(effective_w2_bound_slots(&tables_poison).is_err());
+        assert_eq!(effective_w2_bound_slots_ragged(&tables_poison, &[4, 0])?, live_only);
+        assert!(accum_shift(512, 8, live_only)? > accum_shift(512, 8, uniform_bound)?);
+
+        // All experts at 0 blocks -> B_eff == 0.0 and shift == 0.
+        let all_zero = effective_w2_bound_slots_ragged(&tables_poison, &[0, 0])?;
+        assert_eq!(all_zero, 0.0);
+        assert_eq!(accum_shift(512, 8, all_zero)?, 0);
+
+        // `expert_blocks_from_ragged_map` parses row 2's low 12 bits and rejects invalid inputs.
+        let map = [
+            (0 << 12) | 4, (4 << 12) | 0, // gate
+            (4 << 12) | 4, (8 << 12) | 0, // up
+            (0 << 12) | 4, (4 << 12) | 0, // down
+        ];
+        assert_eq!(expert_blocks_from_ragged_map(&map, 2)?, vec![4, 0]);
+        assert!(expert_blocks_from_ragged_map(&map[..5], 2).is_err());
+        let mut neg_map = map;
+        neg_map[5] = -1;
+        assert!(expert_blocks_from_ragged_map(&neg_map, 2).is_err());
+        assert!(effective_w2_bound_slots_ragged(&tables_finite, &[4]).is_err());
         Ok(())
     }
 }

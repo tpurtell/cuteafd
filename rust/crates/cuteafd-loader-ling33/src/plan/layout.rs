@@ -81,7 +81,7 @@ pub(super) fn layout(
                 .downcast_ref::<TooSmall>()
                 .map_or(
                     match catalog.format {
-                        Format::Fitq2 => "Ling-3.3-flash FITQ 2.0 runs on 1 or 2 RTX cards with 0 (2bpw on 2x RTX), 1, 2, or 4 Sparks.",
+                        Format::Fitq2 => "Ling-3.3-flash FITQ 2.0 runs on 1 or 2 RTX cards with 0 (2bpw on 2x RTX) or up to 8 Sparks.",
                         Format::Fp8 => "The official Ling-3.3-flash checkpoint runs on 1 or 2 RTX cards with up to 8 Sparks.",
                     },
                     |err| &err.remedy,
@@ -128,13 +128,7 @@ fn with_sparks(
         }
         ensure!(
             sparks > 0,
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (1, 2, or 4 Sparks)"
-        );
-        ensure!(
-            !mode.is_online() || options.ling33_drafter_snapshot.is_none(),
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter (--no-speculator / --speculator off) or use EXPERT_SWAP_BOUNDARY=static"
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (1 to 8 Sparks)"
         );
     }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
@@ -299,31 +293,13 @@ fn fill(
     if let Some(note) = untested(launch.catalog.format, &inputs, held, report.encoder.as_ref(), options.decode_graphs) {
         notes.push(note);
     }
-    if let Some(cache) = &admitted.partial_expert_cache {
-        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
-            format!(
-                ", pull_area_bytes={}, k_stage={}",
-                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
-            )
-        });
-        notes.push(format!(
-            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
-            cache.plan.boundary,
-            held,
-            cache.partial_layer_ids.len(),
-            cache.plan.cached_expert_count,
-            cache.arena_layout.bytes(),
-        ));
-    } else if options.expert_swap_boundary.is_enabled() {
-        notes.push(
-            cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(
-                options.expert_swap_boundary,
-                admitted.partial_cache_fallback.as_ref(),
-                placed.pool_tokens,
-                held,
-            ),
-        );
-    }
+    notes.extend(cuteafd_loader_placement::placement::expert_cache::partial_cache_note(
+        admitted.partial_expert_cache.as_ref(),
+        options.expert_swap_boundary,
+        admitted.partial_cache_fallback.as_ref(),
+        placed.pool_tokens,
+        held,
+    ));
     if options.decode_graphs {
         notes.push("Ling-3.3-flash: the memory of decode graphs and what the driver takes with them are not measured yet; the reserve is \
             Ling-3.2's, the driver's 20 MiB a card GLM-5.4's".into());

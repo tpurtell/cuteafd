@@ -15,6 +15,7 @@ pub struct CheckpointView {
     snapshot: PathBuf,
     fitq2: Option<Arc<fitq2::Manifest>>,
     mode: CoreView,
+    native_non128: bool,
     original_core_dtype: Option<String>,
     config_name: String,
     index_name: String,
@@ -92,9 +93,45 @@ fn check_references(value: &Value, quant_names: &[String], index: &str) -> Resul
 /// `manifest` without the records `replaced` names and those nothing reads (the input signs of encoded matrices
 /// that leave), and the stored parts of both: name -> shard.
 fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) -> (fitq2::Manifest, BTreeMap<String, String>) {
+    fn sign_of(kind: &fitq2::Kind) -> Option<&str> {
+        match kind {
+            fitq2::Kind::Linear { sign_in, .. }
+            | fitq2::Kind::InputRotated { sign_in, .. }
+            | fitq2::Kind::Decoded { sign_in, .. }
+            | fitq2::Kind::NativeVisionFq6 { sign_in, .. }
+            | fitq2::Kind::Plain8Rot64 { sign_in }
+                if !sign_in.is_empty() =>
+            {
+                Some(sign_in.as_str())
+            }
+            _ => None,
+        }
+    }
+    let mut dropped_signs = std::collections::BTreeSet::new();
+    let mut kept_signs = std::collections::BTreeSet::new();
+    for (name, record) in &manifest.records {
+        if let Some(sign) = sign_of(&record.kind) {
+            if replaced(name) || record.kind == fitq2::Kind::Unused {
+                dropped_signs.insert(sign);
+            } else {
+                kept_signs.insert(sign);
+            }
+        }
+    }
+    dropped_signs.retain(|sign| !kept_signs.contains(sign));
     let (mut records, mut parts) = (BTreeMap::new(), BTreeMap::new());
     for (name, record) in &manifest.records {
-        if replaced(name) || record.kind == fitq2::Kind::Unused {
+        // Never strip a `Kind::Signs` record still referenced by any retained matrix,
+        // even if `replaced(name)` matches its name (e.g. a `vit.*`-named shared sign record).
+        let drop_record = match &record.kind {
+            fitq2::Kind::Unused => true,
+            fitq2::Kind::Signs => {
+                !kept_signs.contains(name.as_str())
+                    && (replaced(name) || dropped_signs.contains(name.as_str()))
+            }
+            _ => replaced(name),
+        };
+        if drop_record {
             parts.extend(record.parts.values().map(|part| (part.name.clone(), record.shard.clone())));
         } else {
             records.insert(name.clone(), fitq2::Record { kind: record.kind.clone(), shape: record.shape.clone(),
@@ -168,15 +205,22 @@ impl CheckpointView {
     /// Select `snapshot` with opt-in `#1405` native packed `plain8` (`rot_out=64`) and `fq6`
     /// vision (`rot_in in {16, 128}, rot_out=1`) forms for Ling-3.3 and GLM-5.4.
     pub fn select_with_native_non128(snapshot: &Path, mode: CoreView, native_non128: bool) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, |config| {
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, native_non128, |config| {
             super::header_policy::fitq2_forms_with_native_non128(config, native_non128)
-        })
+        }, None)
+    }
+
+    /// Keep the coordinator's metadata fingerprint, but verify and expose
+    /// only the selected FITQ records and the signs they reference.
+    pub fn select_fitq2_role(snapshot: &Path, needed: impl Fn(&str) -> bool) -> Result<Self> {
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, false, super::header_policy::fitq2_forms, Some(&needed))
     }
 
     /// The view of an engine that takes `forms`, for tests of what no family has yet.
     #[cfg(any(test, feature = "test-support"))]
     pub fn select_with_forms(snapshot: &Path, forms: fitq2::Forms) -> Result<Self> {
-        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, |_| forms)
+        let native_non128 = forms.native_plain8_rot64 || forms.native_fq6_vision;
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, native_non128, |_| forms, None)
     }
 
     /// Read only the selected view's config metadata (`cuteafd-mc.json` when present, plus the
@@ -187,13 +231,14 @@ impl CheckpointView {
         Ok(config)
     }
 
-    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str,
-        forms: impl Fn(&Value) -> fitq2::Forms) -> Result<Self> {
+    fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str, native_non128: bool,
+        forms: impl Fn(&Value) -> fitq2::Forms, role: Option<&dyn Fn(&str) -> bool>) -> Result<Self> {
         let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_for_config(snapshot, &config_name, &config))?;
         let native_fitq = fitq2::detected(&config);
+        ensure!(role.is_none() || native_fitq, "a FITQ role requires a standalone FITQ checkpoint");
         if native_fitq {
             ensure!(index_name == fitq2::INDEX, "FITQ 2.0 requires its standard safetensors index");
         }
@@ -218,6 +263,7 @@ impl CheckpointView {
         hash.update(b"cuteafd-core-view-v1\0");
         hash.update(mode.name());
         if mode == CoreView::Fp8Compact { hash.update(recipe.as_bytes()); }
+        if native_fitq && native_non128 { hash.update(b"fitq2-native-non128\0"); }
         let mut metadata_digests = BTreeMap::new();
         let mut metadata_files = Vec::new();
         let mut bind = |name: &str, bytes: &[u8]| {
@@ -248,6 +294,7 @@ impl CheckpointView {
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }
         }
         let mut fitq2 = None;
+        let mut full_index = None;
         let weight_map = if native_fitq {
             let manifest = metadata_bytes(&snapshot.join(fitq2::MANIFEST))?;
             let index = metadata_bytes(&snapshot.join(fitq2::INDEX))?;
@@ -261,7 +308,18 @@ impl CheckpointView {
                 bind(fitq2::ADDENDUM, bytes);
                 metadata_files.push(fitq2::ADDENDUM.to_owned());
             }
-            let parsed = fitq2::Manifest::read(snapshot, forms(&config), &manifest, &index, extra.as_deref())?;
+            let parsed = if let Some(needed) = role {
+                let mut parsed = fitq2::Manifest::read_role(snapshot, forms(&config), &manifest, &index, extra.as_deref(), needed)?;
+                let opened = parsed.records.values().map(|r| r.shard.as_str()).collect::<std::collections::BTreeSet<_>>();
+                parsed.shards.retain(|file| opened.contains(file.as_str()));
+                // Addenda must still be checked against every indexed name.
+                if extra.is_some() {
+                    full_index = Some(serde_json::from_value(fitq2::unique_json(&index)?["weight_map"].clone())?);
+                }
+                parsed
+            } else {
+                fitq2::Manifest::read(snapshot, forms(&config), &manifest, &index, extra.as_deref())?
+            };
             let weights = parsed.records.values().flat_map(|r| r.parts.values()
                 .map(|part| (part.name.clone(), r.shard.clone()))).collect();
             fitq2 = Some(Arc::new(parsed));
@@ -310,14 +368,15 @@ impl CheckpointView {
         }
         metadata_files.sort();
         metadata_files.dedup();
+        let addendum_index = full_index.as_ref().or(weight_map.as_deref());
         let engram_fp8 = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
-            super::mc::EngramFp8::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?
+            super::mc::EngramFp8::from_fitq(extra, addendum_index.context("missing FITQ index")?)?
         } else { mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()) }.map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
         let reply_ref = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
-            ReplyRef::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?.map(Arc::new)
+            ReplyRef::from_fitq(extra, addendum_index.context("missing FITQ index")?)?.map(Arc::new)
         } else { mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new) };
-        Ok(Self { snapshot: snapshot.into(), fitq2, mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
+        Ok(Self { snapshot: snapshot.into(), fitq2, mode, native_non128, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, metadata_files, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
             quantize_config, weight_map, fp8_tensors: Arc::new(fp8_tensors), engram_fp8, exl3_codebook,
             reply_ref, metadata_digests, companion: None, replaced: Arc::default(),
@@ -390,6 +449,7 @@ impl CheckpointView {
 
     pub fn snapshot(&self) -> &Path { &self.snapshot }
     pub fn mode(&self) -> CoreView { self.mode }
+    pub fn native_non128(&self) -> bool { self.native_non128 }
     pub fn original_core_dtype(&self) -> Option<&str> { self.original_core_dtype.as_deref() }
     pub fn is_mc(&self) -> bool { self.metadata_digests.contains_key(MC_MANIFEST) }
     /// The core view this checkpoint serves, when it declares views at all (an MC checkpoint
@@ -410,7 +470,7 @@ impl CheckpointView {
     pub fn open_required_files(&self) -> Vec<String> {
         let mut files = self.metadata_files.clone();
         if let Some(fitq2) = &self.fitq2 {
-            // `fitq2::Manifest::read` opens and verifies every shard header in `meta.shards`.
+            // A role view retains only the shards whose headers it verified.
             files.extend(fitq2.shards.iter().cloned());
         }
         files.sort();
@@ -473,6 +533,25 @@ impl CheckpointView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitq2_role_view_keeps_identity_and_opens_only_required_shards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_io::formats::fitq2::fixture::generate(dir.path(), true);
+        let full = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let selected = "model.layers.0.q_proj.weight";
+        let absent = "model-00002-of-00002.safetensors";
+        std::fs::remove_file(dir.path().join(absent))?;
+        let role = CheckpointView::select_fitq2_role(dir.path(), |name| name == selected)?;
+        assert_eq!(role.fingerprint(), full.fingerprint());
+        assert_eq!(role.metadata_files(), full.metadata_files());
+        assert!(!role.open_required_files().iter().any(|name| name == absent));
+        let records = &role.fitq2().unwrap().records;
+        assert_eq!(records.len(), 2);
+        assert!(records.contains_key(selected) && records.contains_key("input"));
+        assert!(CheckpointView::select_fitq2_role(dir.path(), |name| name == "model.norm.weight").is_err());
+        Ok(())
+    }
 
     #[test]
     fn legacy_fitq_is_refused_in_top_and_nested_configs() -> Result<()> {
@@ -578,6 +657,63 @@ mod tests {
             err.to_string().contains("consolidated.safetensors"),
             "unexpected error for config-only fp8-compact: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn without_records_preserves_retained_vit_named_signs_and_strips_unreferenced_ones() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let (s_shared, p_shared) = signs_record(256, 128, 1);
+        let (s_vit_only, p_vit_only) = signs_record(256, 128, 2);
+        let (s_vision_only, p_vision_only) = signs_record(256, 128, 3);
+        let (text_w, p_text) = linear_record("fq6", [128, 256], [128, 128], "vit.shared_signs", 4);
+        let (mut vit_q, p_vit_q) = linear_record("fq6", [128, 256], [128, 1], "vit.shared_signs", 5);
+        vit_q["role"] = json!("vision");
+        let (mut vit_k, p_vit_k) = linear_record("fq6", [128, 256], [128, 1], "vit.only_signs", 6);
+        vit_k["role"] = json!("vision");
+        let (mut vit_v, p_vit_v) = linear_record("fq6", [128, 256], [128, 1], "VISION.only_signs", 7);
+        vit_v["role"] = json!("vision");
+
+        write_package(
+            dir.path(),
+            json!({"model_type": "hy_v4_flash"}),
+            vec![
+                ("vit.shared_signs", -1, (s_shared, p_shared)),
+                ("vit.only_signs", -1, (s_vit_only, p_vit_only)),
+                ("VISION.only_signs", -1, (s_vision_only, p_vision_only)),
+                ("model.layers.0.mlp.down_proj.weight", 0, (text_w, p_text)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (vit_q, p_vit_q)),
+                ("vit.layers.0.self_attn.k_proj.weight", -1, (vit_k, p_vit_k)),
+                ("vit.layers.0.self_attn.v_proj.weight", -1, (vit_v, p_vit_v)),
+            ],
+            |_| {},
+        );
+
+        let alone = CheckpointView::select(dir.path(), CoreView::Original)?;
+        assert_eq!(alone.fitq2().unwrap().records["vit.shared_signs"].kind, fitq2::Kind::Signs);
+
+        let stripped = alone.without(|name| name.starts_with("vit."))?;
+        let kept_records = &stripped.fitq2().unwrap().records;
+        assert_eq!(
+            kept_records.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["model.layers.0.mlp.down_proj.weight", "vit.shared_signs"],
+            "retained matrix's vit.*-named sign_in must never be stripped or left dangling"
+        );
+        assert_eq!(kept_records["vit.shared_signs"].kind, fitq2::Kind::Signs);
+        let shared_part = &kept_records["vit.shared_signs"].parts["bits"].name;
+        assert!(stripped.weight_map().unwrap().contains_key(shared_part));
+        assert!(!stripped.replaced().contains_key(shared_part));
+        // Unreferenced vit.* and VISION.* sign records leave with their replaced matrices.
+        for dropped in ["vit.only_signs.signs", "VISION.only_signs.signs"] {
+            assert!(!stripped.weight_map().unwrap().contains_key(dropped), "{dropped}");
+            assert!(stripped.replaced().contains_key(dropped), "{dropped}");
+        }
+        // Retained checkpoint still opens cleanly with the shared sign part intact.
+        let ckpt = super::super::Checkpoint::open_view(&stripped)?;
+        assert!(ckpt.tensors.iter().any(|t| t.meta.name == *shared_part));
         Ok(())
     }
 }

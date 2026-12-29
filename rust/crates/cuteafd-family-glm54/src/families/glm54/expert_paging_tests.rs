@@ -125,27 +125,47 @@ fn cli_and_option_validation_for_glm54_expert_swap_boundary() {
     .unwrap();
     assert_eq!(o.expert_swap_boundary, ExpertSwapBoundary::On);
 
-    // Static allows `--draft`; On refuses `--draft` fail-closed.
-    assert!(options(base(&[
-        "--expert-swap-boundary",
-        "static",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--draft",
-        "/tmp/draft",
-    ]))
-    .is_ok());
-    let draft_err = options(base(&[
-        "--expert-swap-boundary",
-        "on",
-        "--peers",
-        "127.0.0.1:19441,127.0.0.1:19442",
-        "--draft",
-        "/tmp/draft",
-    ]))
-    .unwrap_err()
-    .to_string();
-    assert!(draft_err.contains("refuses speculative drafting"), "{draft_err}");
+    // Both Static and On allow `--draft` (`#1520` Step 4 Option C3, Decision #455).
+    for mode in ["static", "on"] {
+        assert!(
+            options(base(&[
+                "--expert-swap-boundary",
+                mode,
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--draft",
+                "/tmp/draft",
+            ]))
+            .is_ok(),
+            "{mode} must permit --draft"
+        );
+    }
+
+    // On refuses EP>1 Spark worlds (3, 5, 6, 7) fail-closed; Static accepts them, and On accepts EP1 (1, 2, 4, 8).
+    let peers_for = |n: usize| -> String {
+        (0..n).map(|i| format!("127.0.0.1:{}", 19441 + i)).collect::<Vec<_>>().join(",")
+    };
+    for (sparks, split_tag) in [(3usize, "EP3xTP1"), (5, "EP5xTP1"), (6, "EP3xTP2"), (7, "EP7xTP1")] {
+        let peers = peers_for(sparks);
+        let err = options(base(&["--expert-swap-boundary", "on", "--peers", &peers]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("EXPERT_SWAP_BOUNDARY=on") && err.contains(split_tag),
+            "{sparks} Sparks on unexpected error: {err}"
+        );
+        assert!(
+            options(base(&["--expert-swap-boundary", "static", "--peers", &peers])).is_ok(),
+            "{sparks} Sparks static should pass EngineArgs::check"
+        );
+    }
+    for sparks in [1usize, 2, 4, 8] {
+        let peers = peers_for(sparks);
+        assert!(
+            options(base(&["--expert-swap-boundary", "on", "--peers", &peers])).is_ok(),
+            "{sparks} Sparks (EP1) on should pass EngineArgs::check"
+        );
+    }
 
     // Both Static and On refuse 0 Sparks, TP2, and `--rtx-expert-layers all`.
     for mode in ["static", "on"] {
@@ -549,13 +569,18 @@ fn glm54_static_and_online_partial_decode_masked_waves_reconcile_owners_and_warn
                 assert_eq!(count, 2, "{mode}: looped layer {loop_layer} must run twice per decode step");
             }
         }
-        // Verify `verify_device(..., speculative=true)` fails closed in `on` mode!
+        // Option C3 (`#1520` Step 4): `on` mode no longer refuses speculative verify because of
+        // online paging — only missing drafter refuses speculative verify here, and round pin/pump/
+        // unpin hooks execute cleanly with zero leaked pins.
         if mode == "on" && cache.online.is_some() {
+            backend.begin_expert_round()?;
+            backend.pump_expert_transfers()?;
+            backend.end_expert_round();
             let err = backend
                 .verify_device(&mut [(&mut req, &[13])], true, &pool)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("refuses speculative"), "{err}");
+            assert!(err.contains("has no drafter"), "{err}");
         }
 
         backend.host().test_exchange = None;

@@ -112,9 +112,9 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
                for menu in registry.FITQ_SLOT_CLASSES.values()}
     assert changed == {
         "EXPERT_FAMILIES": (experts, set()),
-        "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in (1, 2, 4)}, set()),
+        "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in range(1, 9)}, set()),
     }
-    assert {e["spark_tp"] for e in added.values()} == {1, 2, 4}
+    assert {e["spark_tp"] for e in added.values()} == set(range(1, 9))
     for entry in added.values():
         assert entry["dual"] and entry["experts"] == entry["spark_experts"] == sorted(experts)
         assert entry["qwen4_moe_kit"] == release.scopes_module(ROOT).qwen4_moe_kit_contract()
@@ -515,10 +515,11 @@ def test_dense_glimmer_fitq_requires_abi_without_experts(release, tmp_path):
         release.check_inventory(tmp_path, "coordinator", [fitq], symbols=set())
 
 
-def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile", ["min", "max"])
+def test_cal_v5_offline_placement_matches_release_registry(release, tmp_path, monkeypatch, profile):
     monkeypatch.setenv("HF_HOME", str(tmp_path))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
-    config = "examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config"
+    config = f"examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-{profile}.config"
     family, _, scopes = release.entry_scopes(ROOT, {"config": config, "set": {}})
     assert family == "qwen4_moe"
     package = scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"]

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Score DFlash2 draft-count policies offline from a serve-glm trace.
 
-Read the shared per-round CUTEAFD_SPECULATION_TRACE schema. At temperature 0,
+Requires full seven-token DFlash2 proposals in CUTEAFD_SPECULATION_TRACE.
+A shared scheduler trace truncated to the requested depth cannot price longer
+drafts, even if it contains every verified token. At temperature 0,
 the tokens emitted after each verify anchor are the target's greedy continuation,
 so counterfactual acceptance from the full neural proposal can be priced
 with a verify-step table:
@@ -36,7 +38,7 @@ def main():
     table = K4_TP4 if not args.table else [tuple(map(float, p.split(':'))) for p in args.table.split(',')]
     rounds, generated, done = defaultdict(list), defaultdict(dict), set()
     with open(args.trace) as source:
-        for line in source:
+        for line_number, line in enumerate(source, 1):
             record = json.loads(line)
             if 'neural_tokens' not in record:
                 continue  # shared draft-policy observations are separate records
@@ -44,6 +46,11 @@ def main():
                     record['request_ids'], record['starts'], record['neural_tokens'],
                     record['verify_tokens'], record['committed_tokens'], record['accepted'], record['finished'],
                     strict=True):
+                if draft and len(draft) != 7:
+                    raise SystemExit(
+                        f'line {line_number}, request {rid}: expected a full 7-token DFlash2 proposal, '
+                        f'got {len(draft)}. Cannot score fixed depths 0..7 from truncated shared scheduler traces.'
+                    )
                 if not emitted:
                     continue
                 generated[rid][start] = verify[0]

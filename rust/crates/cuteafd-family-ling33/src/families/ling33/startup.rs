@@ -317,6 +317,15 @@ impl Planned {
                 "opt-in #1405 native packed plain8 rot_out=64 kv_a + fq6 vision path awaiting live end-to-end serving verification",
             );
         }
+        if self.launch.catalog.format == Format::Fitq2 && !self.on_sparks().is_empty() {
+            if let Some(warning) = cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(
+                ID,
+                routed::GEOMETRY.intermediate as usize,
+                self.inputs.sparks,
+            ) {
+                warning.emit();
+            }
+        }
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)
@@ -598,10 +607,6 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     };
     let preparer = still.as_ref().map(|processor| processor.preparer());
     let partial = if let Some(cache) = &planned.admitted.partial_expert_cache {
-        ensure!(
-            cache.online.is_none() || planned.inputs.draft.is_none(),
-            "Ling-3.3 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting"
-        );
         let OnCards::Fitq(ref lanes) = experts else {
             anyhow::bail!("Ling-3.3 partial expert cache requires FITQ 2.0 experts on GPU 0");
         };

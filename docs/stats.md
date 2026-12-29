@@ -73,7 +73,8 @@ Every recording point uses relaxed atomic `fetch_add` only — no allocation, no
 - `shared/decode_graph/bank.rs` (`CaptureTicket::complete_source`): 1 relaxed add on cold capture instantiation only; zero cost on steady-state graph replay.
 - `shared/spark_waves.rs` (`run_worker`): 6 relaxed adds per landed wave plus 3 per reporting Spark rank; reuses the worker's existing `WaveTimes` clocks (zero new clock reads).
 - `shared/prefill_share.rs` (`PrefillQueue::round_*`): 3 relaxed adds per prefill round; reuses `started` / `started.elapsed()` already taken for `last_round` (zero new clock reads).
-- Single-lane serve loops (`shared/qwen/scheduler.rs`, `families/glm5/serve.rs`, `families/glm5_flash/serve.rs`, `families/mimo_v2/serve.rs`, `families/deepseek_v4/serve.rs`):
+- DeepSeek V4 uses the shared scheduler. Console profile slot 0 (`gpu`) measures host time for route packing and slot 1 (`experts`) measures expert exchange. The `v4_runtime` object reports engine counters.
+- Single-lane serve loops (`shared/qwen/scheduler.rs`, `families/glm5/serve.rs`):
   - `record_decode_call`: 3–4 relaxed adds per decode call; reuses the existing `cycle = Instant::now()` and `cycle.elapsed()` passed to `prefills.stepped(...)` (zero new clock reads on the hot path).
   - `record_first_chunk_wait`: 1 relaxed add once per prompt (`chunks == 0`); reuses `p.started` and the chunk's existing `timer = Instant::now()` (zero new clock reads).
   - `time_idle_wait`: runs only when blocked idle (`!busy && media.is_empty()`), never on the active path.

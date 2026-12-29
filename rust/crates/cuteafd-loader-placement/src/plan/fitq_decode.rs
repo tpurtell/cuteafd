@@ -59,6 +59,9 @@ impl Request {
         Decode { core: policy(self.core), routed: policy(self.routed) }
     }
 
+    /// V4.1 FITQ requires INT8 programs for every auto part.
+    pub fn v41_fitq2(self) -> Decode { self.with_auto(Policy::Int8) }
+
     /// What a family decodes with whose INT8 is opt-in: `auto` is 16 bits.
     pub fn opt_in(self) -> Decode { self.with_auto(Policy::Exact) }
 
@@ -109,13 +112,13 @@ impl Request {
             );
             return Ok(());
         }
-        if matches!(family, "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33") && codebook == Some(Exl3Codebook::FitqF32) {
+        if matches!(family, "deepseek_v41" | "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33") && codebook == Some(Exl3Codebook::FitqF32) {
             return Ok(());
         }
         ensure!(family == "qwen4_moe" && codebook == Some(Exl3Codebook::FitqF32),
             "{model}: {KEY}={self} needs int8 decode programs, and CuteAFD has them for the FITQ 2.0 checkpoints of \
              qwen4_moe (core and routed), nemochonk (core and/or routed via {KEY}=core:int8, rtx:int8, or int8), \
-             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash, hy4_flash, glm54 and ling33 (core and/or routed), \
+             muse_glimmer (core-only via {KEY}=int8 or core:int8), and glm5_flash, hy4_flash, glm54, ling33 and deepseek_v41 FITQ (core and/or routed), \
              plus deepseek_v41 MUL1 (routed only via {KEY}=rtx:int8), not for this {} checkpoint of {family}; set {KEY} to exact to decode at 16 bits",
             codebook.map_or("non-EXL3".into(), |book| book.marker().to_uppercase()));
         Ok(())
@@ -418,21 +421,69 @@ pub fn check_capacity(capacity: u32, manifest: &serde_json::Value) -> Result<()>
     Ok(())
 }
 
+/// One class covers all of its native widths. Only the activation path changes
+/// between a generic decode, a warp-specialized prefill and a MUL1 INT8 decode.
+fn native_slot_kernel(manifest: &serde_json::Value) -> Result<Option<SlotKernel>> {
+    use cuteafd_loader_io::formats::fitq2::slots::{SLOT_ABI_VERSION, SLOT_COUNT};
+    let record = &manifest["exl3_slots"];
+    if record.is_null() { return Ok(None); }
+    let book = Exl3Codebook::manifest_codebook(manifest)?;
+    let menu = book.native_slot_menu().ok_or_else(|| anyhow::anyhow!("invalid native EXL3 slot class"))?;
+    let rows = manifest["capacity"].as_u64().unwrap_or_default();
+    let kernel = if manifest["a8_decode"] == true {
+        ensure!(book == Exl3Codebook::Mul1, "native int8 decode requires MUL1");
+        SlotKernel::A8Decode
+    } else if rows > u64::from(ROUTED_DECODE_ROWS) {
+        SlotKernel::A16Prefill
+    } else {
+        SlotKernel::A16Decode
+    };
+    ensure!(manifest["fitq2_slots"].is_null() && manifest["fitq_abi"].is_null()
+        && manifest["fitq2_routed_layout"].is_null()
+        && manifest["native_info_version"] == cuteafd_ffi::SLOT_NATIVE_INFO_VERSION
+        && manifest["bits"] == serde_json::json!(menu)
+        && record["abi_version"] == SLOT_ABI_VERSION && record["slot_count"] == SLOT_COUNT
+        && record["slot_class"] == book.marker() && record["menu"] == manifest["bits"]
+        && record["tile_order"] == "input_major" && record["path"] == kernel.path()
+        && record["kernel"] == serde_json::json!(kernel.kernel()) && record["fitq_code_menu"].is_null(),
+        "invalid native {} {kernel:?} slot contract", book.marker());
+    if !kernel.a8() {
+        let prefill = kernel.prefill();
+        let block = if prefill { 64 } else { 8 };
+        ensure!(rows > 0 && manifest["decode_capacity"] == !prefill && manifest["direct"] == false
+            && manifest["requires_route_preparation"] == true
+            && (manifest["activations"].is_null() || manifest["activations"] == "a16")
+            && (manifest["input_format"].is_null() || manifest["input_format"] == "bf16")
+            && (manifest["descriptor_rows"].is_null() || manifest["descriptor_rows"] == 3)
+            && (manifest["warp_specialized"] == prefill || !prefill && manifest["warp_specialized"].is_null())
+            && (manifest["route_block"] == block || !prefill && manifest["route_block"].is_null())
+            && ["fitq_ws_a8", "a8_form", "row_addresses", "token_major_rotation", "decode_schedule",
+                "mul1_routed_decode", "segment_geometry", "fc2_dtype"].iter()
+                .all(|&key| manifest[key].is_null() || manifest[key] == false),
+            "native {} {kernel:?} needs packed BF16 input and ordinary A16 weights at m{rows}", book.marker());
+    }
+    Ok(Some(kernel))
+}
+
+/// An installed standalone A16 rank carries one native menu across decode and
+/// prefill. V4.1 INT8 siblings of paired packages remain independent.
+pub fn native_a16_package(manifests: &[serde_json::Value]) -> Result<Option<Exl3Codebook>> {
+    let native = |m: &serde_json::Value| !m["exl3_slots"].is_null() && m["a8_decode"] != true;
+    let Some(first) = manifests.iter().find(|m| native(m)) else { return Ok(None) };
+    let book = Exl3Codebook::manifest_codebook(first)?;
+    for m in manifests {
+        ensure!(native(m), "native EXL3 A16 package mixes slot and other programs");
+        book.check_aot_codebook(m)?;
+        native_slot_kernel(m)?;
+    }
+    Ok(Some(book))
+}
+
 /// Whether an EXL3 export is a routed INT8 decode program (`a8_decode`). A record that contradicts itself is an error,
 /// so placement never sizes an export the engine rejects at startup.
 pub fn manifest_a8_decode(manifest: &serde_json::Value) -> Result<bool> {
     let slots = Fitq2SlotsRecord::export_of(manifest)?.map(|slots| slots.kernel);
-    let mul1 = !manifest["exl3_slots"].is_null();
-    if mul1 {
-        let record = &manifest["exl3_slots"];
-        ensure!(slots.is_none() && manifest["fitq_abi"].is_null() && manifest["fitq2_routed_layout"].is_null()
-            && manifest["native_info_version"] == 4 && manifest["codebook"] == "mul1"
-            && manifest["a8_decode"] == true && manifest["bits"] == serde_json::json!([2, 25, 3, 4, 5, 6])
-            && record["abi_version"] == 1 && record["slot_count"] == 4 && record["slot_class"] == "mul1"
-            && record["menu"] == manifest["bits"] && record["tile_order"] == "input_major"
-            && record["path"] == "a8_decode" && record["kernel"].is_null(),
-            "invalid native MUL1 int8 decode slot contract");
-    }
+    let mul1 = native_slot_kernel(manifest)? == Some(SlotKernel::A8Decode);
     match manifest.get("a8_decode") {
         None => {
             ensure!(slots != Some(SlotKernel::A8Decode), "a FITQ 2.0 slot export of the int8 decode path records no a8_decode");
@@ -480,6 +531,17 @@ mod tests {
             let mut bad = manifest.clone();
             *bad.pointer_mut(path).unwrap() = json!(null);
             assert!(programs.check_export(16, &bad).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn v41_fitq2_decode_defaults_only_auto_parts() {
+        for (text, expected) in [
+            ("auto", INT8), ("exact", EXACT), ("core:auto", CORE), ("rtx:auto", ROUTED),
+            ("core:exact,sparks:auto", ROUTED), ("core:auto,rtx:exact", CORE),
+            ("core:int8", CORE), ("rtx:int8", ROUTED),
+        ] {
+            assert_eq!(text.parse::<Request>().unwrap().v41_fitq2(), expected.opt_in(), "{text}");
         }
     }
 
@@ -636,6 +698,7 @@ mod tests {
                     }
                     if codebook == Some(FitqF32)
                         && (matches!(family, "qwen4_moe" | "nemochonk" | "glm5_flash" | "hy4_flash" | "glm54" | "ling33")
+                            || family == "deepseek_v41"
                             || (family == "muse_glimmer" && matches!(request, INT8 | CORE)))
                     {
                         asked.unwrap();

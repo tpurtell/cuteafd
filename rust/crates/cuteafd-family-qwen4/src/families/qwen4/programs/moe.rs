@@ -120,7 +120,11 @@ pub(super) fn validate_abi(op: &str, spec: &ProgramSpec) -> Result<()> {
     ensure!(spec.scalar_kinds == scalars,
         "{}: expected launch scalars {:?}, got {:?}",
         spec.name, String::from_utf8_lossy(scalars), String::from_utf8_lossy(&spec.scalar_kinds));
-    ensure!(spec.capacity_rows == capacity, "{}: expected row capacity {capacity}", spec.name);
+    ensure!(
+        spec.capacity_rows == capacity,
+        "{}: expected row capacity {capacity}",
+        spec.name
+    );
     let scratch = pointers.split_ascii_whitespace().any(|p| p == "scratch");
     ensure!(spec.scratch.len() == usize::from(scratch)
         && (!scratch || spec.scratch.get("scratch").is_some_and(|&bytes| bytes > 0)),
@@ -593,6 +597,197 @@ mod tests {
             bind(&cfg, layout, &with_rht)?;
             assert!(!with_rht.keys().any(|name| selected(cfg.architecture, name, layout) && name.contains("i4mr")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn qwen4moe2_head_split_inventory_validates_all_22_stems_and_refuses_drift() -> Result<()> {
+        use super::super::validate_head_split_inventory;
+        let cfg = config()?;
+        let half = cfg.tp2_half()?;
+        let replay = crate::shared::qwen::GdnLayout::new(half.gdn_geometry())?.replay_layer_bytes;
+        assert_eq!(replay, 1_318_912);
+
+        let mut specs = BTreeMap::<String, ProgramSpec>::new();
+        let mut insert = |name: &str, ptrs: &str, scalars: &[u8], cap: u32, scratch: u64, geom: serde_json::Value, live: bool| {
+            let mut pointers: Vec<String> = ptrs.split_ascii_whitespace().map(str::to_owned).collect();
+            let scratch_map: std::collections::HashMap<String, u64> = if scratch > 0 {
+                [("scratch".to_owned(), scratch)].into()
+            } else {
+                Default::default()
+            };
+            specs.insert(name.to_owned(), ProgramSpec {
+                name: name.to_owned(),
+                pointers: pointers.clone(),
+                scalar_kinds: scalars.to_vec(),
+                capacity_rows: cap,
+                scratch: scratch_map.clone(),
+                geometry: geom.clone(),
+            });
+            if live {
+                let mut live_geom = geom;
+                live_geom["live_rows"] = serde_json::json!(true);
+                pointers.push("live_rows_ptr".into());
+                let live_name = format!("{name}_live");
+                specs.insert(live_name.clone(), ProgramSpec {
+                    name: live_name,
+                    pointers,
+                    scalar_kinds: scalars.to_vec(),
+                    capacity_rows: cap,
+                    scratch: scratch_map,
+                    geometry: live_geom,
+                });
+            }
+        };
+
+        insert(
+            "qwen4moe2_gdn_commit",
+            "state conv_state replay tables",
+            b"iii",
+            64,
+            0,
+            serde_json::json!({
+                "value_heads": 16, "key_heads": 8, "channels": 4096,
+                "replay_rows": 64, "replay_bytes": 1_318_912
+            }),
+            false,
+        );
+        for (cap, scratch, live, ptrs, scalars) in [
+            (64u32, 1_839_104u64, true, "x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out replay scratch", &b"ii"[..]),
+            (4096, 192_977_920, false, "x w_in conv_w a_log dt_bias norm_w w_out conv_state state slots seq_first out scratch", &b"i"[..]),
+        ] {
+            let decode = cap == 64;
+            insert(
+                &format!("qwen4moe2_gdn_m{cap}"),
+                ptrs,
+                scalars,
+                cap,
+                scratch,
+                serde_json::json!({
+                    "hidden": 2048, "key_heads": 8, "value_heads": 16, "head_dim": 128,
+                    "in_width": 6176, "eps": cfg.rms_norm_eps, "fp8_weights": false,
+                    "max_rows": cap,
+                    "replay_rows": if decode { serde_json::json!(64) } else { serde_json::Value::Null },
+                    "replay_bytes": if decode { serde_json::json!(1_318_912) } else { serde_json::Value::Null },
+                    "chunked_min_rows": if decode { serde_json::Value::Null } else { serde_json::json!(64) },
+                    "output_dtype": "float32",
+                }),
+                live,
+            );
+        }
+        for (cap, scratch, live) in [(64u32, 671_744u64, true), (4096, 42_991_616, false)] {
+            insert(
+                &format!("qwen4moe2_attn_projection_m{cap}"),
+                "x w_in scratch",
+                b"i",
+                cap,
+                scratch,
+                serde_json::json!({"hidden": 2048, "in_width": 5248, "fp8_weights": false, "max_rows": cap}),
+                live,
+            );
+        }
+        for (tag, kv, rec) in [("", "bf16", 1024u64), ("_kv_fp8", "fp8", 528)] {
+            insert(
+                &format!("qwen4moe2_attn_post_c{tag}"),
+                "proj q_norm k_norm iq_norm ik_norm rope_positions block_rope_positions positions kv_slots pool_slots state_slots seq_first kv_cache tails replay index_cache query gate index_q",
+                b"ii",
+                4096,
+                0,
+                serde_json::json!({
+                    "hidden": 2048, "heads": 8, "kv_heads": 1, "head_dim": 256, "index_heads": 4,
+                    "rope_dim": cfg.rope_dim, "rope_theta": cfg.rope_theta, "mrope_section": [11, 11, 10],
+                    "page_rows": 64, "eps": cfg.rms_norm_eps, "max_rows": 4096, "tail_bytes": 784,
+                    "kv_format": kv, "record_bytes": rec,
+                }),
+                true,
+            );
+            for (cap, scratch, live, route) in [(64u32, 2_048u64, true, "decode"), (4096, 32_768, false, "prefill")] {
+                insert(
+                    &format!("qwen4moe2_sparse_gqa{tag}_m{cap}"),
+                    "query kv_cache positions page_table indices out scratch",
+                    b"iiii",
+                    cap,
+                    scratch,
+                    serde_json::json!({
+                        "heads": 8, "kv_heads": 1, "head_dim": 256, "width": 2112,
+                        "softmax_scale": (256.0f64).sqrt().recip(),
+                        "max_rows": cap, "route": route, "kv_format": kv, "record_bytes": rec,
+                        "reduction": "direct",
+                    }),
+                    live,
+                );
+            }
+        }
+        for (cap, scratch, live) in [(64u32, 262_144u64, true), (4096, 16_777_216, false)] {
+            insert(
+                &format!("qwen4moe2_attn_o_m{cap}"),
+                "attn gate w_o out scratch",
+                b"i",
+                cap,
+                scratch,
+                serde_json::json!({
+                    "hidden": 2048, "width": 2048, "fp8_weights": false, "max_rows": cap,
+                    "output_dtype": "float32",
+                }),
+                live,
+            );
+        }
+        insert(
+            "qwen4moe2_shared",
+            "x w_gate_up w_down out scratch",
+            b"i",
+            4096,
+            6_299_648,
+            serde_json::json!({"hidden": 2048, "inter": 256, "rows": 513, "output_dtype": "float32"}),
+            true,
+        );
+        assert_eq!(specs.len(), 22);
+
+        let validate_map = |map: &BTreeMap<String, ProgramSpec>, kv: GqaRowServingLayout, live: bool| -> Result<()> {
+            let req = cuteafd_loader_qwen4::families::qwen4::head_split::programs_for(cfg.architecture, kv, live);
+            cuteafd_loader_qwen4::families::qwen4::head_split::check_programs_for(cfg.architecture, kv, live, |n| map.contains_key(n))?;
+            validate_head_split_inventory(&half, 1_048_576, req.iter().map(String::as_str), |name| {
+                map.get(name).ok_or_else(|| anyhow::anyhow!("missing {name}"))
+            })
+        };
+
+        for kv in [GqaRowServingLayout::Bf16, GqaRowServingLayout::Fp8] {
+            for live in [false, true] {
+                validate_map(&specs, kv, live)?;
+            }
+        }
+
+        // qwen4moe2_gdn_commit requires exact capacity_rows = 64 (4096 must be refused).
+        let mut commit4096 = specs.clone();
+        commit4096.get_mut("qwen4moe2_gdn_commit").unwrap().capacity_rows = 4096;
+        let err = validate_map(&commit4096, GqaRowServingLayout::Fp8, false).unwrap_err();
+        assert!(
+            err.to_string().contains("qwen4moe2_gdn_commit") && err.to_string().contains("expected row capacity 64"),
+            "{err:#}"
+        );
+
+        // Drift refusals: missing output_dtype="float32", unpadded fp8 record_bytes (520 vs 528),
+        // missing live_rows_ptr, live scratch > base scratch, missing any single stem.
+        for (stem, mutate) in [
+            ("qwen4moe2_gdn_m64", (|s: &mut ProgramSpec| { s.geometry["output_dtype"] = serde_json::json!("bfloat16"); }) as fn(&mut ProgramSpec)),
+            ("qwen4moe2_attn_o_m4096", |s| { s.geometry.as_object_mut().unwrap().remove("output_dtype"); }),
+            ("qwen4moe2_shared", |s| { s.geometry["output_dtype"] = serde_json::json!("bfloat16"); }),
+            ("qwen4moe2_attn_post_c_kv_fp8", |s| { s.geometry["record_bytes"] = serde_json::json!(520); }),
+            ("qwen4moe2_sparse_gqa_kv_fp8_m64", |s| { s.geometry["reduction"] = serde_json::json!("split"); }),
+            ("qwen4moe2_shared_live", |s| { s.pointers.pop(); }),
+            ("qwen4moe2_gdn_m64_live", |s| { *s.scratch.get_mut("scratch").unwrap() += 4096; }),
+        ] {
+            let mut broken = specs.clone();
+            mutate(broken.get_mut(stem).unwrap());
+            assert!(
+                validate_map(&broken, GqaRowServingLayout::Fp8, true).is_err(),
+                "expected drift refusal for {stem}"
+            );
+        }
+        let mut incomplete = specs.clone();
+        incomplete.remove("qwen4moe2_attn_o_m64_live");
+        let err = validate_map(&incomplete, GqaRowServingLayout::Fp8, true).unwrap_err();
+        assert!(err.to_string().contains("qwen4moe2_attn_o_m64_live"), "{err:#}");
         Ok(())
     }
 }

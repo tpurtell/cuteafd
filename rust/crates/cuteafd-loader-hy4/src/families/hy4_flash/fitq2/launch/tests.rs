@@ -377,26 +377,39 @@ fn a_sparks_int8_decode_scratch_is_charged_once() -> Result<()> {
     Ok(())
 }
 
-/// Without SPARK_COUNT the launcher offers every configured Spark, and the plan takes the most the package runs on.
+/// Without SPARK_COUNT the launcher offers every configured Spark, and automatic selection keeps
+/// today's hardware-qualified counts `[1, 2, 4]` (falling back from unmeasured uneven counts).
+/// An explicit `SPARK_COUNT=3|5|6|7|8` succeeds and emits a structured `[UNQUALIFIED_WORK]` warning.
 #[test]
 fn the_plan_takes_a_number_of_sparks_that_runs() -> Result<()> {
     let input = PlanInput::open_view_with_families(&installed().view, crate::FAMILIES)?;
-    let options = options([1, 0], |_, _| {});
+    let options = options([1, 0], |opts, _| opts.spark_budget_bytes = Some(128 << 30));
     let deployment = DeploymentOptions { rtx_gpus: 1, speculator: "dfly2".into(), ..Default::default() };
-    for (available, want) in [(6, 4), (5, 4), (4, 4), (3, 2), (1, 1)] {
+    for (available, want) in [(8usize, 4usize), (6, 4), (5, 4), (4, 4), (3, 2), (2, 2), (1, 1)] {
         let report = input.plan_spark_count(&options, available, None)?;
         assert!(report.executable(), "{available}: {:?}", report.hints);
         assert_eq!((report.spark_ranks, report.spark_expert_world()), (want, want), "{available}");
         assert_eq!(report.spark_count_warning.is_some(), available != want, "{available}");
+        assert!(
+            report.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+            "automatic qualified selection must not emit fitq2_spark_world warning: {:?}",
+            report.unqualified_work_warnings
+        );
         assert_eq!(DeploymentSpec::from_report(&report, &deployment)?.spark_expert_world, want);
     }
-    // A number that is asked for stays, and the launcher says which ones run.
-    for sparks in [3, 6] {
-        let report = input.plan_spark_count(&options, 6, Some(sparks))?;
-        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("1, 2 or 4 Sparks")), "{:?}", report.hints);
-        let error = format!("{:#}", DeploymentSpec::from_report(&report, &deployment).err().context("it has no programs")?);
-        assert!(error.contains(&format!("does not support {sparks} Spark ranks")) && error.contains("[1, 2, 4]"), "{error}");
+    // Every count 1..=8 runs explicitly; unmeasured counts emit [UNQUALIFIED_WORK] (warning only, never refusal).
+    for sparks in [3usize, 5, 6, 7, 8] {
+        let report = input.plan_spark_count(&options, 8, Some(sparks))?;
+        assert!(report.executable(), "{sparks}: {:?}", report.hints);
+        assert!(
+            report.unqualified_work_warnings.iter().any(|w| w.area == "fitq2_spark_world" && w.family == "hy4_flash"),
+            "explicit {sparks} Sparks must emit fitq2_spark_world warning: {:?}",
+            report.unqualified_work_warnings
+        );
+        assert_eq!(DeploymentSpec::from_report(&report, &deployment)?.spark_expert_world, sparks);
     }
+    assert!(input.plan_spark_count(&options, 9, None).is_err());
+    assert!(input.plan_spark_count(&options, 8, Some(9)).is_err());
     Ok(())
 }
 
@@ -405,7 +418,7 @@ fn a_launch_that_cannot_run_is_refused_by_name() -> Result<()> {
     let view = &installed().view;
     let same = |_: &mut PlanOptions, _: &mut LayoutOptions| {};
     // The layout.
-    for (layout, want) in [([1, 3], "on 1, 2 or 4 Sparks, not on 3"), ([3, 0], "one or two local RTX devices")] {
+    for (layout, want) in [([1, 9], "invalid spark ranks: 9"), ([3, 0], "one or two local RTX devices")] {
         let error = why(plan(view, layout, same));
         assert!(error.contains(want), "{layout:?}: {error}");
     }
@@ -513,11 +526,23 @@ fn activation_blocks_that_rule_out_int8_decode_are_respected() -> Result<()> {
     Ok(())
 }
 
-/// Without a tower in the second checkpoint `VISION=auto` serves text, and asking for images is refused.
+/// Without a runnable tower in the package or the second checkpoint `VISION=auto` serves text,
+/// and asking for images is refused.
 #[test]
 fn a_missing_vision_tower_leaves_text() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let view = package_with_source(dir.path(), codes, false);
+    // Create a package whose vision tower uses an unsupported rotation (rot_in=16 on q_proj) and
+    // whose companion checkpoint supplies no replacement tower.
+    let _ = package_with_source(dir.path(), codes, false);
+    let pkg = dir.path().join("package");
+    let source = dir.path().join("source");
+    let mpath = pkg.join("fitq_manifest.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&mpath)?)?;
+    manifest["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["rot_in"] = serde_json::json!(16);
+    manifest["tensors"]["in.vit.layers.0.self_attn.q_proj.weight"]["block"] = serde_json::json!(16);
+    std::fs::write(&mpath, manifest.to_string())?;
+    let alone = CheckpointView::select(&pkg, cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?;
+    let view = crate::families::hy4_flash::second_source::with_source(alone, Some(&source), MediaMode::Auto)?;
     let report = plan(&view, [1, 0], |_, _| {})?;
     assert!(report.fits && report.executable(), "{:?}", report.hints);
     let vision = |report: &PlanReport| report.memory_layout.as_ref().unwrap().devices[0].items.iter()

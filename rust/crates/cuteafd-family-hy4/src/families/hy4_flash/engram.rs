@@ -63,8 +63,9 @@ fn ensure_distinct_peers(peers: &[SocketAddr], flag: &str) -> Result<()> {
 /// checkpoint I/O, GPU allocation, or Spark RPC.
 pub(super) fn validate_engram_cli(args: &ServeArgs) -> Result<ValidatedEngramPeers> {
     ensure!(
-        args.peers.len() <= 6,
-        "Hy4-flash supports 0..=6 distinct Spark peer endpoints for routed experts, got {}",
+        args.peers.len() <= cuteafd_core::MAX_SPARK_WORLD,
+        "Hy4-flash supports 0..={} distinct Spark peer endpoints for routed experts, got {}",
+        cuteafd_core::MAX_SPARK_WORLD,
         args.peers.len()
     );
     ensure_distinct_peers(&args.peers, "--peers")?;
@@ -821,6 +822,31 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("at least one Spark peer")
+        );
+
+        // 6. FITQ 2.0 any-Sparks (#1505, OCR #5596): 7 and 8 routed-expert Spark peers pass,
+        //    while 9 (> MAX_SPARK_WORLD) fails closed.
+        for count in [7usize, 8] {
+            let peers = (1..=count)
+                .map(|i| format!("10.55.0.{i}:19441"))
+                .collect::<Vec<_>>()
+                .join(",");
+            let ok = parse_serve(&["--peers", &peers])?;
+            let v = validate_engram_cli(&ok)?;
+            assert!(!v.table_only);
+            assert_eq!(v.expert_peers.len(), count);
+            assert_eq!(v.engram_peers.len(), count);
+        }
+        let nine_peers = (1..=9)
+            .map(|i| format!("10.55.0.{i}:19441"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let too_many = parse_serve(&["--peers", &nine_peers])?;
+        let err = validate_engram_cli(&too_many)
+            .expect_err("9 routed-expert Spark peers must fail closed");
+        assert!(
+            err.to_string().contains(&format!("0..={}", cuteafd_core::MAX_SPARK_WORLD)),
+            "unexpected 9-peer error: {err:#}"
         );
         Ok(())
     }

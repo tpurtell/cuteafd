@@ -1,8 +1,10 @@
 """Contract tests for native #1405 FITQ 2.0 non-128x128 AOT export, CMake gating, and WIP scope validation."""
 from __future__ import annotations
 
+import ctypes
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -20,17 +22,27 @@ import wip_aot_scopes as scopes
 
 
 def test_fitq2_vision_inventory_matches_cuda_headers():
-    """Every Ling-3.3 and GLM-5.4 vision fq6 stem in vision_{qwen,glm}.cuh matches the exporter inventory."""
+    """Every Ling-3.3, GLM-5.4, and Hy4-flash vision fq6 stem in vision_{qwen,glm,hy4}.cuh matches the exporter inventory."""
     qwen_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_qwen.cuh").read_text(encoding="utf-8")
     glm_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_glm.cuh").read_text(encoding="utf-8")
+    hy4_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_hy4.cuh").read_text(encoding="utf-8")
+    tower_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_tower.cuh").read_text(encoding="utf-8")
+    aot_h = (ROOT / "native" / "shared" / "include" / "cuteafd_vision_attention_internal.h").read_text(encoding="utf-8")
+    aot_cc = (ROOT / "native" / "shared" / "src" / "vision_attention_aot.cc").read_text(encoding="utf-8")
 
     ling33_names = vision_aot.fitq2_vision_names("ling33")
     glm54_names = vision_aot.fitq2_vision_names("glm54")
+    hy4f_names = vision_aot.fitq2_vision_names("hy4f")
     assert len(ling33_names) == 6
     assert len(glm54_names) == 7
+    assert hy4f_names == [
+        "vision_fitq2_fq6_vision_k1152_n1152_r128_a8_bias",
+        "vision_fitq2_fq6_vision_k1152_n4304_r128_a8_bias",
+        "vision_fitq2_fq6_vision_k4304_n1152_r16_a8_bias",
+    ]
 
     # Exact CLI listing matches Python inventory (used by vision_attention.cmake).
-    for family, expected in (("ling33", ling33_names), ("glm54", glm54_names)):
+    for family, expected in (("ling33", ling33_names), ("glm54", glm54_names), ("hy4f", hy4f_names)):
         out = subprocess.check_output(
             [
                 sys.executable,
@@ -45,12 +57,21 @@ def test_fitq2_vision_inventory_matches_cuda_headers():
         builders = vision_aot.fitq2_vision_builders(family)
         assert [f"vision_{k}" for k in builders] == expected
 
-    # Every literal program name in vision_qwen.cuh and vision_glm.cuh is covered verbatim.
+    # Every literal program name in vision_qwen.cuh, vision_glm.cuh, and vision_hy4.cuh is covered verbatim.
     qwen_literals = set(re.findall(r'"(vision_fitq2_fq6_vision_[^"]+)"', qwen_cuh))
     glm_literals = set(re.findall(r'"(vision_fitq2_fq6_vision_[^"]+)"', glm_cuh))
+    hy4_literals = set(re.findall(r'"(vision_fitq2_fq6_vision_[^"]+)"', hy4_cuh))
     assert qwen_literals == set(ling33_names)
     assert glm_literals == set(glm54_names)
+    assert hy4_literals == set(hy4f_names)
     assert "vision_fitq2_fq6_vision_k4304_n1152_r16_a8_f32_nobias" in qwen_literals
+    assert "vision_fitq2_fq6_vision_k4304_n1152_r16_a8_bias" in hy4_literals
+
+    # Hy4-flash fail-closed entry check and 6-pointer fused-bias launcher are wired consistently.
+    assert 'cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f")' in tower_cuh
+    assert "cuteafd_vision_fitq2_fq6_bias_launch" in aot_h
+    assert "cuteafd_vision_fitq2_fq6_bias_launch" in aot_cc
+    assert "cuteafd_vision_fitq2_fq6_bias_launch" in hy4_cuh
 
 
 def test_fitq2_non128_dsv4_worklist_stems_and_default_off():
@@ -92,6 +113,13 @@ def test_fitq2_non128_dsv4_worklist_stems_and_default_off():
         "fitq2_fq6_vision_k5120_n5120_r128_a8_bias",
     ]
 
+    # The explicit V4.1 FITQ geometry and opt-in tail must never emit the same stem twice.
+    geometry = "fitq2_fq6_vision"
+    explicit = [(geometry, *item) for item in dsv4_aot.v41_fitq_vision_programs()]
+    assert [dsv4_aot.program_stem(*item[:3]) for item in explicit] == v41_stems
+    tail = dsv4_aot.fitq2_non128_work(("ling33", "v41", "v41_fitq"), ("dense_trellis_k6", geometry))
+    assert [dsv4_aot.program_stem(*item[:3]) for item in tail] == ling_stems
+
 
 def test_cmake_options_default_off_and_wired():
     cmakelists = (ROOT / "native" / "CMakeLists.txt").read_text(encoding="utf-8")
@@ -100,10 +128,107 @@ def test_cmake_options_default_off_and_wired():
 
     assert re.search(r"option\(CUTEAFD_ENABLE_FITQ2_VISION_AOT\s+\"[^\"]+\"\s+OFF\)", cmakelists)
     assert re.search(r"option\(CUTEAFD_ENABLE_FITQ2_NON128_AOT\s+\"[^\"]+\"\s+OFF\)", cmakelists)
+    assert "if(CUTEAFD_ENABLE_FITQ2_VISION_AOT AND NOT CUTEAFD_ENABLE_VISION_ATTENTION_AOT)" in cmakelists
+    assert "shared/src/vision_attention_stub.cc" in cmakelists
     assert "if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)" in vision_cmake
+    assert "foreach(family ling33 glm54 hy4f)" in vision_cmake
     assert "fitq2_${family}" in vision_cmake
     assert "if(CUTEAFD_ENABLE_FITQ2_NON128_AOT)" in dsv4_cmake
     assert "--fitq2-non128" in dsv4_cmake
+
+
+def test_cmake_vision_aot_disabled_build_exports_false_capability_and_rejects_partial_flag(tmp_path: Path):
+    """When CUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF, libcuteafd_native.so still exports
+    cuteafd_vision_attention_has_entry returning 0; enabling FITQ2_VISION_AOT alone fails configure."""
+    if shutil.which("cmake") is None:
+        pytest.skip("cmake not available")
+    generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
+
+    # 1. Partial flag (FITQ2_VISION_AOT=ON without VISION_ATTENTION_AOT=ON) fails fast at configure.
+    bad_build = tmp_path / "bad_cfg"
+    bad_res = subprocess.run(
+        [
+            "cmake",
+            "-G",
+            generator,
+            "-S",
+            str(ROOT / "native"),
+            "-B",
+            str(bad_build),
+            "-DCUTEAFD_ENABLE_CUDA=OFF",
+            "-DCUTEAFD_ENABLE_XGRAMMAR=OFF",
+            "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF",
+            "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert bad_res.returncode != 0
+    combined = bad_res.stdout + bad_res.stderr
+    assert "CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON" in combined, combined
+
+    # 2. AOT-disabled build compiles vision_attention_stub.cc into libcuteafd_native.so and
+    #    exports cuteafd_vision_attention_has_entry returning 0 for every entry.
+    off_build = tmp_path / "off_build"
+    cfg_res = subprocess.run(
+        [
+            "cmake",
+            "-G",
+            generator,
+            "-S",
+            str(ROOT / "native"),
+            "-B",
+            str(off_build),
+            "-DCUTEAFD_ENABLE_CUDA=OFF",
+            "-DCUTEAFD_ENABLE_XGRAMMAR=OFF",
+            "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF",
+            "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=OFF",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert cfg_res.returncode == 0, cfg_res.stdout + cfg_res.stderr
+
+    build_res = subprocess.run(
+        [
+            "cmake",
+            "--build",
+            str(off_build),
+            "--target",
+            "cuteafd_native",
+            "cuteafd_native_selftest",
+            "--parallel",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert build_res.returncode == 0, build_res.stdout + build_res.stderr
+
+    lib_path = off_build / "libcuteafd_native.so"
+    assert lib_path.is_file(), f"missing {lib_path}"
+    lib = ctypes.CDLL(str(lib_path))
+    has_entry = lib.cuteafd_vision_attention_has_entry
+    has_entry.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p]
+    has_entry.restype = ctypes.c_int32
+    for dim, windowed, group in (
+        (72, 0, b"fitq2_hy4f"),
+        (72, 0, b"tower_hy4f"),
+        (72, 0, b"fitq2_ling33"),
+        (64, 0, b"fitq2_glm54"),
+        (72, 0, None),
+    ):
+        assert has_entry(dim, windowed, group) == 0, (dim, windowed, group)
+
+    selftest_res = subprocess.run(
+        [str(off_build / "cuteafd_native_selftest")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert selftest_res.returncode == 0, selftest_res.stdout + selftest_res.stderr
 
 
 def test_wip_aot_scopes_accepts_glm54_kva_and_vision_and_rejects_bad_rot_out(tmp_path: Path):
@@ -206,3 +331,68 @@ def test_wip_aot_scopes_accepts_glm54_kva_and_vision_and_rejects_bad_rot_out(tmp
     write_glm54_pkg(bad_vis, vision_rot_out=64)
     with pytest.raises(ValueError, match="rot_out=1"):
         scopes.fitq2_native_scope("glm54", {"MODEL_ID": str(bad_vis)})
+
+
+def test_native_vision_required_fails_closed_when_fitq2_vision_aot_entry_absent():
+    """valid_qwen and valid_glm check cuteafd_vision_attention_has_entry before returning OK from cuteafd_vision_required."""
+    header = (ROOT / "native" / "shared" / "include" / "cuteafd_vision_attention_internal.h").read_text(encoding="utf-8")
+    aot_cc = (ROOT / "native" / "shared" / "src" / "vision_attention_aot.cc").read_text(encoding="utf-8")
+    qwen_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_qwen.cuh").read_text(encoding="utf-8")
+    glm_cuh = (ROOT / "native" / "shared" / "cuda" / "vision_glm.cuh").read_text(encoding="utf-8")
+
+    assert "int32_t cuteafd_vision_attention_has_entry(" in header
+    assert 'extern "C" int32_t cuteafd_vision_attention_has_entry(' in aot_cc
+    assert 'cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33")' in qwen_cuh
+    assert 'cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54")' in glm_cuh
+
+
+def test_wip_build_wires_fitq2_non128_and_vision_aot_preserving_default_keys(tmp_path: Path):
+    """CUTEAFD_WIP_FITQ2_{NON128,VISION}_AOT default OFF with zero key drift and route to exact roles."""
+    sys.path.insert(0, str(ROOT / "scripts" / "tests"))
+    import test_export_cache_narrowing as narrowing
+
+    wip_sh = (ROOT / "wip.sh").read_text(encoding="utf-8")
+    build_sh = (ROOT / "scripts" / "build" / "build-wip-artifacts.sh").read_text(encoding="utf-8")
+    assert 'CUTEAFD_WIP_FITQ2_NON128_AOT=${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}' in wip_sh
+    assert 'CUTEAFD_WIP_FITQ2_VISION_AOT=${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}' in wip_sh
+    assert "CUTEAFD_WIP_FITQ2_NON128_AOT=OFF" in wip_sh
+    assert '-DCUTEAFD_ENABLE_FITQ2_NON128_AOT=' in build_sh
+    assert '-DCUTEAFD_ENABLE_FITQ2_VISION_AOT="$fitq2_vision_aot"' in build_sh
+
+    base_env = {"CUTEAFD_WIP_LING33_AOT": "ON", "CUTEAFD_WIP_VISION_ATTENTION_AOT": "ON"}
+    coord_default = narrowing._eval_wip_native_key(ROOT, "coordinator", base_env)
+    expert_default = narrowing._eval_wip_native_key(ROOT, "expert", base_env)
+
+    # Explicit OFF matches unset byte-for-byte on both roles.
+    assert coord_default == narrowing._eval_wip_native_key(
+        ROOT, "coordinator", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "OFF", "CUTEAFD_WIP_FITQ2_VISION_AOT": "OFF"}
+    )
+    assert expert_default == narrowing._eval_wip_native_key(
+        ROOT, "expert", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "OFF", "CUTEAFD_WIP_FITQ2_VISION_AOT": "OFF"}
+    )
+
+    # CUTEAFD_WIP_FITQ2_NON128_AOT=ON affects coordinator only (SM120 kv_a + V4.1 vision), never Spark expert.
+    assert coord_default != narrowing._eval_wip_native_key(
+        ROOT, "coordinator", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "ON"}
+    )
+    assert expert_default == narrowing._eval_wip_native_key(
+        ROOT, "expert", {**base_env, "CUTEAFD_WIP_FITQ2_NON128_AOT": "ON"}
+    )
+
+    # CUTEAFD_WIP_FITQ2_VISION_AOT=ON affects BOTH coordinator (SM120) and Spark expert (SM121).
+    assert coord_default != narrowing._eval_wip_native_key(
+        ROOT, "coordinator", {**base_env, "CUTEAFD_WIP_FITQ2_VISION_AOT": "ON"}
+    )
+    assert expert_default != narrowing._eval_wip_native_key(
+        ROOT, "expert", {**base_env, "CUTEAFD_WIP_FITQ2_VISION_AOT": "ON"}
+    )
+
+    # build-wip-artifacts.sh fails closed when FITQ2_VISION_AOT=ON without VISION_ATTENTION_AOT=ON.
+    bad = subprocess.run(
+        ["bash", str(ROOT / "scripts/build/build-wip-artifacts.sh"), str(ROOT), "coordinator", "120", str(tmp_path / "b"), str(tmp_path / "o"), "rust"],
+        env={"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "HOME": str(tmp_path), "CUTEAFD_WIP_FITQ2_VISION_AOT": "ON", "CUTEAFD_WIP_VISION_ATTENTION_AOT": "OFF"},
+        capture_output=True,
+        text=True,
+    )
+    assert bad.returncode == 2
+    assert "CUTEAFD_WIP_FITQ2_VISION_AOT=ON requires CUTEAFD_WIP_VISION_ATTENTION_AOT=ON" in bad.stderr

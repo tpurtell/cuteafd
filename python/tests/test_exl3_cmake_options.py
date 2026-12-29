@@ -371,10 +371,11 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 stamp = (build / 'exl3_hy4f_k45_mul1_config.stamp').read_text()
                 self.assertTrue(stamp.endswith('|codebook=mul1\n'))
 
-    def test_glmf_fitq_configures_coordinator_and_even_spark_layouts_without_compact_companions(self):
+    def test_glmf_fitq_configures_coordinator_and_all_spark_layouts_without_compact_companions(self):
+        all_spark = [f'tp{world}-rank{rank}' for world in range(1, 9) for rank in range(world)]
         for architecture, layouts in (
             ('120', ['rtx-tp1', 'rtx-tp2']),
-            ('121', [f'tp{world}-rank{rank}' for world in (2, 4, 8) for rank in range(world)]),
+            ('121', all_spark),
         ):
             with self.subTest(architecture=architecture), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
@@ -390,23 +391,31 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                 self.assertIn(f'exl3-glmf-k{SLOT_X}-fitq/manifest.json', rules)
                 stamp = (build / f'exl3_glmf_k{SLOT_X}_fitq_config.stamp').read_text()
                 self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1\n'))
-        # Explicit Spark counts: even worlds build exactly those layouts; an uneven world fails.
-        for counts, layouts in (('glmf:exl3=4', [f'tp4-rank{rank}' for rank in range(4)]),
-                                ('glmf=2;glmf=8', [f'tp{world}-rank{rank}' for world in (2, 8) for rank in range(world)])):
+        # Explicit Spark counts: any world 1..8 configures its EP x TP profile cleanly; outside 1..8 fails.
+        for counts, layouts, profiles in (
+            ('glmf:exl3=4', [f'tp4-rank{rank}' for rank in range(4)], ['tp4-width512']),
+            ('glmf=2;glmf=8', [f'tp{w}-rank{r}' for w in (2, 8) for r in range(w)], ['tp2-width1024', 'tp8-width256']),
+            ('glmf:fitq=3;glmf:fitq=5;glmf:fitq=6;glmf:fitq=7',
+             [f'tp{w}-rank{r}' for w in (3, 5, 6, 7) for r in range(w)],
+             ['tp3-width2048', 'tp5-width2048', 'tp6-width1024', 'tp7-width2048']),
+        ):
             with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
                 (root / 'CMakeLists.txt').write_text(harness('121'))
                 result = self.cmake(root, build, [f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_X}-fitq',
                                                   f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                self.assertIn('--require-layout ' + ','.join(layouts), (build / 'build.ninja').read_text())
-        for counts in ('glmf:exl3=3', 'glmf=4;glmf=6', '5'):
+                ninja = (build / 'build.ninja').read_text()
+                self.assertIn('--require-layout ' + ','.join(layouts), ninja)
+                for profile in profiles:
+                    self.assertIn(f'--profile {profile}', ninja)
+        for counts in ('glmf:fitq=0', 'glmf:fitq=9'):
             with self.subTest(counts=counts), tempfile.TemporaryDirectory() as temporary:
                 (Path(temporary) / 'CMakeLists.txt').write_text(harness('121'))
                 result = self.cmake(Path(temporary), Path(temporary) / 'build', [
                     f'-DCUTEAFD_EXPERT_FAMILIES=glmf:exl3-k{SLOT_X}-fitq', f'-DCUTEAFD_GENERIC_SPARK_COUNTS={counts}'])
                 self.assertNotEqual(result.returncode, 0, counts)
-                self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
+                self.assertIn('FITQ 2.0 Spark layouts require 1..8 Sparks', ' '.join(result.stderr.split()))
 
     def test_fitq_counts_leave_the_other_packages_of_a_release_alone(self):
         # A release names every world of a family. Its compact-storage packages take them all, and
@@ -425,29 +434,27 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                                 if 'package_exl3_aot.py build' in line]
 
         _, (alone,) = commands('glmf:exl3-k34', shared)
-        result, both = commands(families, shared + ';glmf:fitq=2;glmf:fitq=4')
+        result, both = commands(families, shared + ';glmf:fitq=2;glmf:fitq=3;glmf:fitq=5')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         fitq, = [line for line in both if '--codebook fitq' in line]
         self.assertEqual([line for line in both if line != fitq], [alone])
         self.assertIn('--require-layout ' + ','.join(
-            f'tp{world}-rank{rank}' for world in (2, 4) for rank in range(world)), fitq)
-        for counts in (shared, shared + ';glmf:fitq=3'):
-            with self.subTest(counts=counts):
-                result, _ = commands(families, counts)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('unevenly; FITQ routed experts have no compact storage', ' '.join(result.stderr.split()))
+            f'tp{world}-rank{rank}' for world in (2, 3, 5) for rank in range(world)), fitq)
+        self.assertIn('--profile tp2-width1024 --profile tp3-width2048 --profile tp5-width2048', fitq)
+        result, _ = commands(families, shared + ';glmf:fitq=9')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('FITQ 2.0 Spark layouts require 1..8 Sparks', ' '.join(result.stderr.split()))
 
     def test_slot_packages_configure_by_class_where_a_loader_binds_them(self):
-        # #1053, #1106: the tag names every code of the class; the packager adds its INT8 prefill.
+        # #1053, #1106, #1505: the tag names every code of the class; Spark defaults cover 1..8 via gcd(N, U).
+        all_spark = ','.join(f'tp{w}-rank{r}' for w in range(1, 9) for r in range(w))
         for geometry, arch_layouts in (
-            ('qwen4moe', (('120', 'rtx-tp1,rtx-tp2'),
-                          ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w))))),
-            ('glmf', (('120', 'rtx-tp1,rtx-tp2'),
-                      ('121', ','.join(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))))),
-            ('hy4f', (('120', 'rtx-tp1,rtx-tp2'),
-                      ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 3, 4, 6) for r in range(w))))),
-            ('glm', (('120', 'rtx-tp1,rtx-tp2'),
-                     ('121', ','.join(f'tp{w}-rank{r}' for w in (2, 4, 8) for r in range(w))))),
+            ('v41', (('120', 'rtx-tp1,rtx-tp2'),
+                     ('121', ','.join(f'tp{w}-rank{r}' for w in range(2, 9) for r in range(w))))),
+            ('qwen4moe', (('120', 'rtx-tp1,rtx-tp2'), ('121', all_spark))),
+            ('glmf', (('120', 'rtx-tp1,rtx-tp2'), ('121', all_spark))),
+            ('hy4f', (('120', 'rtx-tp1,rtx-tp2'), ('121', all_spark))),
+            ('glm', (('120', 'rtx-tp1,rtx-tp2'), ('121', all_spark))),
         ):
             for architecture, layouts in arch_layouts:
                 for slot_class, menu in package.FITQ_SLOT_CLASSES.items():
@@ -465,11 +472,15 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertIn(f'--bits {" ".join(map(str, menu))} --codebook fitq', command)
                             self.assertIn(f'--require-layout {layouts}', command)
                             self.assertEqual('--fitq-a8-decode' in command,
-                                             geometry == 'glm' or a8_decode)
+                                             geometry in ('glm', 'v41') or a8_decode)
+                            if geometry == 'v41' and architecture == '121':
+                                self.assertIn('--profile tp4-width640', command)
+                                self.assertIn('--profile tp4-width512', command)
+                                self.assertNotIn('--compact-companions', command)
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (
-            ('kimik3', SLOT_M, 'FITQ 2.0 slot packages require'),
+            ('kimik3', SLOT_M, 'expected a FITQ 2.0 slot class tag of kimik3'),
             ('glmf', 'fq1fq1p5', 'expected a FITQ 2.0 slot class tag'),
             # A tag of two codes names no package.
             ('glm', 'fq2fq3', 'expected a FITQ 2.0 slot class tag of glm'),
@@ -592,7 +603,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             self.assertIn('--profile tp2-width1152', commands[0])
             self.assertIn('--require-layout tp2-rank0,tp2-rank1', commands[0])
             self.assertNotIn('--profile tp3-', commands[0])
-        # v41 and v41_dspark reject non-mul1 codebooks.
+        # The two-tier V4.1 and dSpark packages remain MUL1 only.
         for invalid in ('v41:exl3-k2p53', 'v41:exl3-k2p53-fitq', 'v41_dspark:exl3-k34', 'v41_dspark:exl3-k34-fitq'):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure('-DCUTEAFD_CUDA_ARCHITECTURES=120',
@@ -676,7 +687,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
     def test_the_int8_decode_exports_are_on_by_default_for_every_fitq_family(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33'
+        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq'
         for option, value in (([], default_all), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):
@@ -764,11 +775,11 @@ include("{dsv4_rules}")
                 stamp = (build / f'exl3_{geom}_k{SLOT_M}_fitq_config.stamp').read_text()
                 self.assertTrue(stamp.endswith('|codebook=fitq|fitq_abi=1\n'))
 
-        # SM121 Spark uses even H128 worlds by default (Flash: 1,2,4,7,8; Nano: 1,2,4,8),
-        # omits --compact-companions, honors explicit even worlds, and refuses uneven worlds.
-        for geom, even_worlds, bad_world, narrow_world, narrow_width in (
-            ('nemochonk_flash', (1, 2, 4, 7, 8), 3, 2, 3584),
-            ('nemochonk_nano', (1, 2, 4, 8), 3, 2, 2048),
+        # SM121 Spark covers 1..8 via gcd(N, U) by default, omits --compact-companions,
+        # honors explicit odd/even worlds (e.g. 3 -> EP3xTP1 full width), and refuses out-of-range counts.
+        for geom, odd_world, odd_width, narrow_world, narrow_width in (
+            ('nemochonk_flash', 3, 7168, 2, 3584),
+            ('nemochonk_nano', 3, 4096, 2, 2048),
         ):
             with self.subTest(sm121_default=geom), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
@@ -779,7 +790,7 @@ include("{dsv4_rules}")
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 rules = (build / 'build.ninja').read_text()
                 cmd = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
-                expected_layouts = [f'tp{w}-rank{r}' for w in even_worlds for r in range(w)]
+                expected_layouts = [f'tp{w}-rank{r}' for w in range(1, 9) for r in range(w)]
                 self.assertIn('--require-layout ' + ','.join(expected_layouts), cmd)
                 self.assertNotIn('--compact-companions', cmd)
                 self.assertNotIn('--fitq-srow-bytes', cmd)
@@ -789,23 +800,24 @@ include("{dsv4_rules}")
                 (root / 'CMakeLists.txt').write_text(harness('121'))
                 result = self.cmake(root, build, [
                     f'-DCUTEAFD_EXPERT_FAMILIES={geom}:exl3-k{SLOT_M}-fitq',
-                    f'-DCUTEAFD_GENERIC_SPARK_COUNTS={geom}:fitq={narrow_world}',
+                    f'-DCUTEAFD_GENERIC_SPARK_COUNTS={geom}:fitq={narrow_world};{geom}:fitq={odd_world}',
                 ])
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 rules = (build / 'build.ninja').read_text()
                 cmd = next(line for line in rules.splitlines() if 'package_exl3_aot.py build' in line)
                 self.assertIn(f'--profile tp{narrow_world}-width{narrow_width}', cmd)
-                self.assertIn(f'--require-layout tp{narrow_world}-rank0,tp{narrow_world}-rank1', cmd)
+                self.assertIn(f'--profile tp{odd_world}-width{odd_width}', cmd)
+                self.assertIn(f'--require-layout tp{narrow_world}-rank0,tp{narrow_world}-rank1,tp{odd_world}-rank0,tp{odd_world}-rank1,tp{odd_world}-rank2', cmd)
 
-            with self.subTest(sm121_uneven=geom), tempfile.TemporaryDirectory() as temporary:
+            with self.subTest(sm121_bad=geom), tempfile.TemporaryDirectory() as temporary:
                 root, build = Path(temporary), Path(temporary) / 'build'
                 (root / 'CMakeLists.txt').write_text(harness('121'))
                 result = self.cmake(root, build, [
                     f'-DCUTEAFD_EXPERT_FAMILIES={geom}:exl3-k{SLOT_M}-fitq',
-                    f'-DCUTEAFD_GENERIC_SPARK_COUNTS={geom}:fitq={bad_world}',
+                    f'-DCUTEAFD_GENERIC_SPARK_COUNTS={geom}:fitq=9',
                 ])
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('no compact storage', ' '.join(result.stderr.split()))
+                self.assertIn('1..8 Sparks', ' '.join(result.stderr.split()))
 
     def test_muse_glimmer_aot_uses_fitq_abi(self):
         with tempfile.TemporaryDirectory() as temporary:

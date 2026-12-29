@@ -304,6 +304,30 @@ pub fn route_check(gpu: usize, slot: usize, layer: usize, call: usize) -> String
 
 pub use serving::spark_location;
 
+// vision_runtime.cu borrows a GEMM handle on the encoder thread. Its explicit
+// workspace is already in the tower scratch, separate from library residency.
+fn vision_blas(location: Location, option: usize, activation: Activation) -> serving::BlasOwners {
+    serving::BlasOwners {
+        name: format!("GLM-5.4 vision candidate {option}"), thread: "shared/blas/media".into(),
+        process: match location.device {
+            Device::Spark(rank) => format!("expertd-{rank}"),
+            _ => "coordinator".into(),
+        },
+        location, gemm: true, lt: false, lifetime: Lifetime::RESIDENT, activation,
+    }
+}
+
+/// Worker media loads before expert admission. Reconcile its sample with the
+/// same resident SM121 owners that the joint solve charges on each replica.
+pub fn spark_vision_blas_bytes(rank: usize) -> Result<u64, Refusal> {
+    let owner = vision_blas(spark_location(rank), 0, Activation::always());
+    let order = PhaseOrder::TARGET_THEN_DRAFT;
+    Ok(serving::blas_components("sm_121", &[owner], 1, order)?.iter().filter_map(|component| match &component.kind {
+        ComponentKind::PhysicalAllowance(a) if a.lifetime.contains(Phase::Load, order) => Some(a.bytes),
+        _ => None,
+    }).sum())
+}
+
 /// What the Sparks and card 0 exchange.
 pub fn spark_links(sparks: usize, shape: &StepShape, replies: SparkReplyFormats) -> Result<Vec<PreparedSparkLink>, Refusal> {
     spark_links_with_masks(sparks, shape, replies, false)
@@ -698,11 +722,6 @@ impl Glm54Inputs {
                     self.routed.len()
                 )));
             }
-            if pc.online.is_some() && self.draft.is_some() {
-                return Err(invalid(
-                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
-                ));
-            }
             if pc.workspace_rows == 0 || pc.workspace_rows > self.shape.most_rows() {
                 return Err(invalid(format!(
                     "partial expert cache workspace_rows {} outside 1..={}",
@@ -828,37 +847,10 @@ impl Recipe for Glm54Inputs {
                 if self.sparks > 0 {
                     components.extend(when(self.held_on_sparks(held, maximum)?, &activation));
                     if let Some(online) = &pc.online {
-                        let mut export_comps = Vec::new();
-                        for rank in 0..self.sparks {
-                            let location = spark_location(rank);
-                            for (name, group, bytes, category) in [
-                                (
-                                    "expert_export",
-                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
-                                    online.spark_export_arena_bytes,
-                                    Category::Experts,
-                                ),
-                                (
-                                    "expert_export_reg",
-                                    cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
-                                    online.spark_export_reg_bytes,
-                                    Category::Transport,
-                                ),
-                            ] {
-                                if bytes > 0 {
-                                    export_comps.extend(buffer(
-                                        format!("glm54.spark.{rank}.{name}.{held}"),
-                                        location,
-                                        bytes,
-                                        Lifetime::TARGET,
-                                        category,
-                                        group,
-                                        maximum,
-                                    ));
-                                }
-                            }
-                        }
-                        components.extend(when(export_comps, &activation));
+                        components.extend(when(
+                            online.spark_export_components("glm54", self.sparks, held, maximum),
+                            &activation,
+                        ));
                     }
                 }
                 continue;
@@ -889,10 +881,35 @@ impl Recipe for Glm54Inputs {
             components.extend(serving::RouteCheckOwners { family: "glm54", rows: self.shape.most_rows(), topk: self.cfg.topk, waves: self.shape.waves }
                 .components(&self.routed, |layer| super::routed::calls(&self.plan, layer), onboard, maximum));
         }
+        let mut rtx_blas = Vec::new();
+        // Ordinary target rows use native vocab_head_rows or the encoded head.
+        // DFlash with a BF16 head retains a GEMM handle on card 0 even when
+        // the drafter body is on card 1 (RemoteDflash's target bridge).
+        if self.draft.is_some() && self.dense.cards[0].head_scratch.is_none() {
+            rtx_blas.push(serving::BlasOwners {
+                name: "GLM-5.4 DFlash vocabulary".into(), process: "coordinator".into(),
+                thread: "shared/blas/vocabulary".into(), location: Location::coordinator(0),
+                gemm: true, lt: false, lifetime: Lifetime { first: Phase::DraftLoad, last: Phase::Growth },
+                activation: Activation::always(),
+            });
+        }
         if let Some(vision) = &self.vision {
+            let variable = variables.len();
             vision.extend(&mut variables, &mut components, maximum)?;
             vision.require_spark_worker(&variables, &mut requires);
+            // Spark SM121 media cuBLAS owners are emitted by StillEncoder::extend
+            // (process glm54-media-worker-{rank}); only charge RTX here.
+            for (option, home) in vision.candidates.iter().enumerate() {
+                if let EncoderKind::Rtx { gpu } = home.kind {
+                    rtx_blas.push(vision_blas(
+                        Location::coordinator(gpu as u8),
+                        option,
+                        Activation::choice(variable, option),
+                    ));
+                }
+            }
         }
+        components.extend(serving::blas_components("sm_120", &rtx_blas, maximum, PhaseOrder::TARGET_THEN_DRAFT)?);
         fixed_request_tails(&mut components, maximum, &[])?;
         components.extend(pooled_small_request_selections(&components, &variables, PhaseOrder::TARGET_THEN_DRAFT, maximum)?);
         let mut contract = Contract {

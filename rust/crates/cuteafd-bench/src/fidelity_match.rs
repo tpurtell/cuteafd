@@ -35,8 +35,6 @@ pub const PUBLICATIONS: &[Publication] = &[
     Publication { root: dataset::ERGO_ROOT, siblings: &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"], revision: dataset::ERGO_REVISION, config: dataset::ERGO_CONFIG },
     Publication { root: dataset::INKLING2_MINI_ROOT, siblings: &[dataset::INKLING2_MINI_ROOT], revision: dataset::INKLING2_MINI_REVISION, config: dataset::INKLING2_MINI_CONFIG },
     Publication { root: "thinkingmachines/Inkling-2-Small-MXFP8", siblings: &["thinkingmachines/Inkling-2-Small-MXFP8", "thinkingmachines/Inkling-2-Small"], revision: dataset::INKLING2_REVISION, config: dataset::INKLING2_CONFIG },
-    // Official FP8 block-128 release; inclusionAI publishes no BF16 master.
-    Publication { root: dataset::LING3_ROOT, siblings: &[dataset::LING3_ROOT], revision: dataset::LING3_REVISION, config: dataset::LING3_CONFIG },
     Publication { root: dataset::NEMOCHONK_ROOT, siblings: &[dataset::NEMOCHONK_ROOT], revision: dataset::NEMOCHONK_REVISION, config: dataset::NEMOCHONK_CONFIG },
     Publication { root: dataset::GLM54_ROOT, siblings: &[dataset::GLM54_ROOT, "zai-org/GLM-5.4"], revision: dataset::GLM54_REVISION, config: dataset::GLM54_CONFIG },
     // Official FP8 block-128 release; Mistral publishes no BF16 master.
@@ -69,7 +67,6 @@ pub const OFFICIAL_ROOTS: &[(&str, &[&str])] = &[
     ("tencent/Hy4", &["tencent/Hy4", "tencent/Hy4-FP8"]),
     (dataset::ERNIE55_FLASH_ROOT, &[dataset::ERNIE55_FLASH_ROOT, "baidu/ERNIE-5.5-Flash-Preview-FP8", "baidu/ERNIE-5.5-Flash-Preview"]),
     (dataset::ERGO_ROOT, &[dataset::ERGO_ROOT, "Amazon-FMR/Ergo"]),
-    (dataset::LING3_ROOT, &[dataset::LING3_ROOT]),
     (dataset::LING33_ROOT, &[dataset::LING33_ROOT]),
     (dataset::GLM54_ROOT, &[dataset::GLM54_ROOT, "zai-org/GLM-5.4"]),
     (dataset::INKLING2_MINI_ROOT, &[dataset::INKLING2_MINI_ROOT]),
@@ -358,26 +355,9 @@ mod tests {
     }
 
     #[test]
-    fn ling3_pinned_publication_maps_official_root_and_its_quants() {
+    fn ling33_official_root_waits_for_its_own_published_reference() {
         let tmp = tempfile::tempdir().unwrap();
-        let root = dataset::LING3_ROOT;
-        let selection = resolve_in(root, None, tmp.path()).unwrap();
-        assert_eq!(selection.reference_match, "name");
-        assert_eq!((selection.reference_root.as_str(), selection.revision.as_str(), selection.config.as_str()),
-            (root, dataset::LING3_REVISION, dataset::LING3_CONFIG));
-        assert_eq!(official_root(root), Some(root));
-        assert_eq!(dataset::named_publication(root), Some((dataset::LING3_REVISION, dataset::LING3_CONFIG)));
-        let model = "test/ling3-exl3-k4";
-        let quant = add(tmp.path(), model, &format!("base_model: {root}\nbase_model_relation: quantized"));
-        let reference = resolve_in(model, Some(&quant), tmp.path()).unwrap();
-        assert_eq!(reference.reference_match, "base_model");
-        assert_eq!((reference.reference_root.as_str(), reference.revision.as_str(), reference.config.as_str()),
-            (root, dataset::LING3_REVISION, dataset::LING3_CONFIG));
-        assert_eq!(reference.resolved_chain, vec![vec![model.to_string(), root.to_string()]]);
-        // A name alone is not ancestry: an unpublished quant needs its quantized base_model card.
-        assert!(official_root("inclusionAI/Ling-3.2-flash-unverified").is_none());
-        assert!(resolve_in("someone/Ling-3.2-flash-EXL3-K4", None, tmp.path()).is_err());
-        // Packages of Ling-3.3-flash wait for their own reference and never take this one.
+        assert_eq!(official_root(dataset::LING33_ROOT), Some(dataset::LING33_ROOT));
         let quant = add(tmp.path(), "test/ling33-fitq2", &format!("base_model: {}\nbase_model_relation: quantized", dataset::LING33_ROOT));
         let error = resolve_in("test/ling33-fitq2", Some(&quant), tmp.path()).unwrap_err().to_string();
         assert!(error.contains("no published fidelity dataset for official root inclusionAI/Ling-3.3-flash"), "{error}");

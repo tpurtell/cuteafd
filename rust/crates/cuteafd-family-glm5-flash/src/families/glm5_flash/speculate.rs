@@ -526,10 +526,23 @@ struct ReplayRound {
     finished: Vec<bool>,
 }
 
+fn replay_neural_proposal(round: &ReplayRound) -> Option<&[u32]> {
+    round.neural_tokens[0].as_deref().filter(|tokens| !tokens.is_empty())
+}
+
 fn parse_replay_rounds(text: &str, vocab: usize, decode_rows: usize) -> Result<Vec<ReplayRound>> {
     let mut rounds = Vec::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let round: ReplayRound = serde_json::from_str(line).context("invalid speculation replay trace")?;
+        let value: serde_json::Value = serde_json::from_str(line).context("invalid speculation replay trace")?;
+        // Shared `CUTEAFD_SPECULATION_TRACE` files interleave typed companion records
+        // (`draft_round`, `constrained_round`) alongside the untyped per-cycle round records.
+        if matches!(
+            value.get("type").and_then(|kind| kind.as_str()),
+            Some("draft_round" | "constrained_round")
+        ) {
+            continue;
+        }
+        let round: ReplayRound = serde_json::from_value(value).context("invalid speculation replay trace")?;
         ensure!(round.request_ids.len() == 1 && round.starts.len() == 1 && round.verify_tokens.len() == 1
             && round.committed_tokens.len() == 1 && round.neural_tokens.len() == 1 && round.finished.len() == 1,
             "round {}: replay trace needs exactly one request", round.round);
@@ -614,12 +627,14 @@ fn replay_rounds(args: &GoldenArgs, engine: &GlmfEngine<'_>, sequence: &[u32], p
         ensure!(input[0] == anchor, "round {}: anchor does not continue the preceding emission", round.round);
         let start = target.len;
         if args.replay_draft_sync { engine.replay_device_sync()?; }
-        if round.neural_tokens[0].is_some() {
+        if let Some(expected_neural) = replay_neural_proposal(&round) {
             let drafter = engine.drafter.as_ref().context("neural trace replay needs --draft")?;
             let draft = drafter.draft_device_diagnostic(&[DraftSeq { slot: 0, anchor: input[0], position: start, valid_from: 0 }],
                 &engine.embedding, engine.draft_head())?.remove(0);
+            // The shared scheduler records only the requested depth. Diagnostic
+            // replay returns the entire proposal, including its unobserved tail.
             println!("round {}: neural proposal matches trace {}", round.round,
-                round.neural_tokens[0].as_ref().is_some_and(|tokens| *tokens == draft.tokens));
+                draft.tokens.starts_with(expected_neural));
         }
         let logits = engine.verify_device(&mut [(&mut target, input.len())], input, round.spec)?
             .context("trace replay needs every layer")?;
@@ -1009,6 +1024,32 @@ mod tests {
             "finished": [false]});
         let parsed = super::parse_replay_rounds(&round.to_string(), 8, 4).unwrap();
         assert_eq!(parsed[0].starts, [53]);
+        assert_eq!(super::replay_neural_proposal(&parsed[0]), Some(&[3u32, 4][..]));
+        // Empty neural proposals (from shared scheduler without drafter) and null both skip neural check.
+        for empty in [serde_json::json!([[]]), serde_json::json!([null])] {
+            let mut plain = round.clone();
+            plain["neural_tokens"] = empty;
+            let parsed_plain = super::parse_replay_rounds(&plain.to_string(), 8, 4).unwrap();
+            assert_eq!(super::replay_neural_proposal(&parsed_plain[0]), None);
+        }
+        // Companion typed records are skipped, while unknown types or companion-only files fail closed.
+        let companion = format!(
+            "{}\n{}\n{}",
+            serde_json::json!({"type": "draft_round", "round": 0, "requests": []}),
+            serde_json::json!({"type": "constrained_round", "family": "glm5_flash", "lane": 0, "requests": []}),
+            round
+        );
+        assert_eq!(super::parse_replay_rounds(&companion, 8, 4).unwrap().len(), 1);
+        assert!(super::parse_replay_rounds(
+            &serde_json::json!({"type": "constrained_round", "family": "glm5_flash", "lane": 0, "requests": []}).to_string(),
+            8,
+            4
+        ).is_err());
+        assert!(super::parse_replay_rounds(
+            &serde_json::json!({"type": "unknown_corrupt"}).to_string(),
+            8,
+            4
+        ).is_err());
         for (key, value) in [("committed_tokens", serde_json::json!([[5, 7]])),
             ("request_ids", serde_json::json!([9, 10])), ("verify_tokens", serde_json::json!([[2, 3, 8]])),
             ("committed_tokens", serde_json::json!([[]]))] {
@@ -1017,6 +1058,332 @@ mod tests {
             assert!(super::parse_replay_rounds(&bad.to_string(), 8, 4).is_err(), "{key}");
         }
         assert!(super::parse_replay_rounds("", 8, 4).is_err());
+    }
+
+    #[test]
+    fn shared_scheduler_trace_round_trips_through_replay_parser() -> anyhow::Result<()> {
+        let _health_guard =
+            crate::shared::api::scope_engine_health(crate::shared::api::EngineHealth::new());
+        use crate::shared::memory::device::{Allocation, Device, Stream};
+        use crate::shared::prefill_share::DecodeShareArgs;
+        use crate::shared::prefix::{HostCopyEngine, PrefixArgs};
+        use crate::shared::qwen::scheduler::{
+            self, Backend, DraftSeq, DraftState, DraftTiming, Drafts, Geometry, Placement,
+            Prompt, Verified,
+        };
+        use crate::shared::token_io::{DeviceLogits, SelectPlacement, TokenSelector};
+        use cuteafd_api::openai::{InferenceChunk, NativeRequest};
+        use cuteafd_engine::media::{EncodeJob, EmbeddingCache, MediaAdmission, MediaKeys, RequestMedia};
+        use cuteafd_engine::prefix::{
+            BoxError, FamilyKvTierSpec, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixCache,
+            PrefixConfig, PrefixFamily, RefPagePool, ReuseRule, TailCopy,
+        };
+        use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+        use cuteafd_hostcache::copy::DeviceRange;
+        use std::cell::RefCell;
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        const VOCAB: usize = 8;
+
+        #[derive(Clone)]
+        struct TestPlacement {
+            units: Vec<u32>,
+            slot: i32,
+            len: usize,
+        }
+        impl Placement for TestPlacement {
+            fn len(&self) -> usize { self.len }
+            fn set_len(&mut self, len: usize) { self.len = len; }
+            fn units(&self) -> &[u32] { &self.units }
+            fn slot(&self) -> i32 { self.slot }
+            fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+        }
+
+        #[derive(Default)]
+        struct TestDraft {
+            ready: bool,
+        }
+        impl DraftState for TestDraft {
+            fn pending_rows(&self) -> usize { usize::from(self.ready) }
+            fn close(&mut self, _: u32) { self.ready = true; }
+            fn restored(&mut self, _: usize) { self.ready = false; }
+        }
+
+        #[derive(Default)]
+        struct TestPrefix;
+        impl PrefixFamily for TestPrefix {
+            type Placement = TestPlacement;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 16,
+                    pages: 8,
+                    page_bytes: 64,
+                    mark_bytes: 0,
+                    draft_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                    draft_page_bytes: 0,
+                }
+            }
+            fn kv_tier_spec(&self) -> FamilyKvTierSpec {
+                FamilyKvTierSpec::test_only("glm5_flash_trace_test", 16, false, false, false)
+            }
+            fn pages<'p>(&self, p: &'p TestPlacement) -> &'p [u32] { &p.units }
+            fn commit_point(&self, p: &TestPlacement) -> usize { p.len }
+            fn capture(&self, _: MarkSlot, _: &TestPlacement, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut TestPlacement, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+            fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+        }
+
+        struct ScriptedBackend<'a> {
+            library: &'a cuteafd_ffi::NativeLibrary,
+            head: cuteafd_ffi::CuteafdDeviceBuffer,
+            stream: *mut std::ffi::c_void,
+            profile: RefCell<[f64; 2]>,
+            prompt_tokens: Vec<u32>,
+            // Target greedy emission per generated step (0-based after prompt):
+            // prefill emits target[0], then step i emits target[i+1].
+            target: Vec<u32>,
+            // Neural proposal returned for each draft round.
+            drafts: RefCell<std::collections::VecDeque<Vec<u32>>>,
+        }
+
+        impl<'a> ScriptedBackend<'a> {
+            fn write_logits(&self, winners: &[u32]) -> anyhow::Result<DeviceLogits> {
+                let mut host = vec![-10.0f32; winners.len() * VOCAB];
+                for (row, &tok) in winners.iter().enumerate() {
+                    host[row * VOCAB + tok as usize] = 10.0;
+                }
+                let bytes: Vec<u8> = host.iter().flat_map(|v| v.to_le_bytes()).collect();
+                self.library.copy_h2d(self.head, &bytes)?;
+                Ok(DeviceLogits {
+                    ptr: self.head.ptr.cast_const(),
+                    rows: winners.len(),
+                    vocab: VOCAB,
+                    stride: VOCAB,
+                    stream: self.stream,
+                    greedy: None,
+                })
+            }
+        }
+
+        impl<'a> Backend<'a> for ScriptedBackend<'a> {
+            type Placement = TestPlacement;
+            type Draft = TestDraft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = ();
+            type Prefix = TestPrefix;
+
+            fn geometry(&self) -> Geometry {
+                Geometry {
+                    family: "glm5_flash",
+                    vocab_size: VOCAB,
+                    max_context: 64,
+                    slots: 2,
+                    prefill_rows: 16,
+                    decode_rows: 8,
+                }
+            }
+            fn library(&self) -> &'a cuteafd_ffi::NativeLibrary { self.library }
+            fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> anyhow::Result<(TestPrefix, PrefixCache<HostCopyEngine<'a>>)> {
+                let family = TestPrefix;
+                let cache = PrefixCache::new(
+                    family.layout(),
+                    PrefixConfig { entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, _: Vec<u32>) -> anyhow::Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                let tokens = self.prompt_tokens.clone();
+                let media = RequestMedia::new(Vec::new(), 16, tokens.len())?;
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+            }
+            fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> anyhow::Result<()> { Ok(()) }
+            fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> anyhow::Result<()> { Ok(()) }
+            fn placement(&self, units: Vec<u32>, slot: i32) -> TestPlacement {
+                TestPlacement { units, slot, len: 0 }
+            }
+            fn bind_request(&self, _: &mut TestPlacement, _: (), _: RequestMedia, _: &[u32], _: usize) -> anyhow::Result<()> { Ok(()) }
+            fn history(&self, _: &TestPlacement) {}
+            fn require_live(&self) -> anyhow::Result<()> { Ok(()) }
+            fn prefill_device(&self, placement: &mut TestPlacement, tokens: &[u32], logit_rows: usize, _: &RefPagePool) -> anyhow::Result<Option<DeviceLogits>> {
+                placement.len += tokens.len();
+                Ok(if logit_rows > 0 { Some(self.write_logits(&[self.target[0]])?) } else { None })
+            }
+            fn verify_device(&self, seqs: &mut [(&mut TestPlacement, &[u32])], _: bool, _: &RefPagePool) -> anyhow::Result<Option<DeviceLogits>> {
+                let mut winners = Vec::new();
+                for (placement, rows) in seqs.iter_mut() {
+                    let start = placement.len;
+                    for j in 0..rows.len() {
+                        let gen_idx = (start + j).saturating_sub(self.prompt_tokens.len()) + 1;
+                        winners.push(*self.target.get(gen_idx).unwrap_or(&0));
+                    }
+                    placement.len += rows.len();
+                }
+                Ok(Some(self.write_logits(&winners)?))
+            }
+            fn score_device(&self, _: &mut [(&mut TestPlacement, &[u32])], _: &RefPagePool) -> anyhow::Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+            fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+                crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+            }
+            fn prefill_draft(&self, _: &TestPlacement, _: usize, _: &[u32], _: Option<u32>, draft: &mut TestDraft) -> anyhow::Result<()> {
+                draft.ready = true;
+                Ok(())
+            }
+            fn draft(&self, seqs: &mut [DraftSeq<'_, TestPlacement, TestDraft>], timing: &mut DraftTiming, _: &mut TokenSelector<'_>) -> anyhow::Result<Vec<Vec<u32>>> {
+                timing.steps += 1;
+                let next = self.drafts.borrow_mut().pop_front().unwrap_or_default();
+                Ok(seqs.iter().map(|s| next.iter().copied().take(s.depth).collect()).collect())
+            }
+            fn accept(&self, verified: &mut [Verified<'_, TestPlacement, TestDraft, ()>], _: bool) -> anyhow::Result<()> {
+                for v in verified.iter_mut() {
+                    if let Some((kept, _)) = v.kept {
+                        v.placement.len = v.start + kept;
+                    }
+                }
+                Ok(())
+            }
+            fn cancel(&self, _: &TestPlacement) -> anyhow::Result<()> { Ok(()) }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 16 * VOCAB * 4, crate::shared::memory::TEST)?;
+        let snapshot = tempfile::tempdir()?;
+        super::super::serve::auto_vision_tests::chat_files(
+            snapshot.path(),
+            super::super::serve::auto_vision_tests::TEXT_ONLY,
+            false,
+            None,
+        );
+
+        let run_traced = |drafts_mode: Drafts, scripted_drafts: Vec<Vec<u32>>| -> anyhow::Result<(String, Vec<super::ReplayRound>)> {
+            let trace_dir = tempfile::tempdir()?;
+            let trace_path = trace_dir.path().join("trace.jsonl");
+            let backend = ScriptedBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                prompt_tokens: vec![1, 2, 3],
+                // Prefill emits anchor 4; subsequent verify positions emit 5, 6, 7 (then stop on max_tokens=4).
+                target: vec![4, 5, 6, 7],
+                drafts: RefCell::new(scripted_drafts.into()),
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let (events, mut out_rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.try_send(NativeRequest {
+                prompt: "<boi>".into(),
+                max_tokens: 4,
+                sampling: cuteafd_core::TargetSamplingParams::greedy(),
+                stop_token_ids: vec![0],
+                ignore_eos: false,
+                min_tokens: 0,
+                prefill_timing: None,
+                image_groups: Vec::new(),
+                prefix_cache_source: Default::default(),
+                finish_detail: Default::default(),
+                literal_spans: Vec::new(),
+                constraint: None,
+                images: Vec::new(),
+                media: Vec::new(),
+                audio: Vec::new(),
+                events,
+                usage: None,
+                probe: None,
+            })?;
+            drop(tx);
+            let stats = Mutex::new(serde_json::Value::Null);
+            let mut media = MediaAdmission::new(EmbeddingCache::new(0), crate::shared::qwen::Encoder::Off, 4);
+            let mut length = crate::shared::draft::length::DraftLength::default();
+            if matches!(drafts_mode, Drafts::Neural { .. }) {
+                length.draft_length = Some(2);
+            }
+            let prefix = PrefixArgs::sidecar_device_only(0);
+            scheduler::schedule_with_trace_for_test(
+                &backend,
+                snapshot.path(),
+                &mut rx,
+                &stats,
+                1,
+                drafts_mode,
+                length,
+                vec![0],
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                crate::shared::loop_abort::LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(&trace_path),
+                || Ok(()),
+            )?;
+            let mut finished_ok = false;
+            while let Ok(chunk) = out_rx.try_recv() {
+                if matches!(chunk?, InferenceChunk::Finish { .. }) {
+                    finished_ok = true;
+                }
+            }
+            assert!(finished_ok, "request must finish cleanly");
+            let raw = std::fs::read_to_string(&trace_path)?;
+            let rounds = super::parse_replay_rounds(&raw, VOCAB, 8)?;
+            Ok((raw, rounds))
+        };
+
+        // 1) Speculative run: round 1 proposes [5, 2] -> accepts 5, rejects 2 -> emits [5, 6] (start 3 -> 5);
+        //    round 2 has 1 remaining token (draft limit 0) -> verifies [6] -> emits [7] and finishes.
+        let (spec_raw, spec_rounds) = run_traced(Drafts::Neural { depth: 2 }, vec![vec![5, 2]])?;
+        assert!(
+            spec_raw.lines().any(|l| l.contains("\"type\":\"constrained_round\"")),
+            "real trace must include interleaved constrained_round companion records: {spec_raw}"
+        );
+        assert_eq!(spec_rounds.len(), 2, "expected 2 verify rounds, got {spec_raw}");
+        assert_eq!(spec_rounds[0].round, 1);
+        assert!(spec_rounds[0].spec);
+        assert_eq!(spec_rounds[0].starts, [3]);
+        assert_eq!(spec_rounds[0].verify_tokens, [vec![4, 5, 2]]);
+        assert_eq!(spec_rounds[0].committed_tokens, [vec![5, 6]]);
+        assert_eq!(super::replay_neural_proposal(&spec_rounds[0]), Some(&[5u32, 2][..]));
+        assert_eq!(spec_rounds[0].finished, [false]);
+        assert_eq!(spec_rounds[1].round, 2);
+        assert!(!spec_rounds[1].spec);
+        assert_eq!(spec_rounds[1].request_ids, spec_rounds[0].request_ids);
+        assert_eq!(spec_rounds[1].starts, [5]);
+        assert_eq!(spec_rounds[1].verify_tokens, [vec![6]]);
+        assert_eq!(spec_rounds[1].committed_tokens, [vec![7]]);
+        assert_eq!(super::replay_neural_proposal(&spec_rounds[1]), None);
+        assert_eq!(spec_rounds[1].finished, [true]);
+
+        // 2) Non-speculative run (`Drafts::None`): 3 single-row decode rounds, empty neural_tokens.
+        let (_, plain_rounds) = run_traced(Drafts::None, vec![])?;
+        assert_eq!(plain_rounds.len(), 3);
+        for (idx, r) in plain_rounds.iter().enumerate() {
+            assert_eq!(r.round, idx as u64 + 1);
+            assert!(!r.spec);
+            assert_eq!(r.request_ids, plain_rounds[0].request_ids);
+            assert_eq!(r.starts, [3 + idx]);
+            assert_eq!(r.verify_tokens, [vec![4 + idx as u32]]);
+            assert_eq!(r.committed_tokens, [vec![5 + idx as u32]]);
+            assert_eq!(super::replay_neural_proposal(r), None);
+            assert_eq!(r.finished, [idx == 2]);
+        }
+        Ok(())
     }
 
     #[test]

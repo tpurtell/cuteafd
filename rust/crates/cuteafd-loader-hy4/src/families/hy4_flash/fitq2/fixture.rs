@@ -158,11 +158,13 @@ pub fn write_with(dir: &Path, code: impl Fn(&str) -> Option<&'static str>, edit:
     records.push((format!("{}proj.weight", draft::CONFIDENCE_HEAD), -1, exact("BF16", &[1, cfg.hidden])));
     for (name, shape) in VisionContract::from_config(&config).unwrap().tensor_shapes() {
         let record = match shape[..] {
-            [n, k] if name.starts_with("vit.layers.") => {
+            [n, k] if VisionContract::is_native_fq6_matrix(&name) => {
                 let sign = format!("in.{name}");
-                let block = |size: usize| if size % 128 == 0 { 128 } else { 16 };
-                records.push((sign.clone(), -1, signs(k, block(k))));
-                linear_extents("fq6", [n, k], [block(k), block(n)], &sign)
+                let rot_in = VisionContract::expected_native_fq6_rot_in(&name).unwrap();
+                records.push((sign.clone(), -1, signs(k, rot_in)));
+                let (mut rec, parts) = linear_extents("fq6", [n, k], [rot_in, 1], &sign);
+                rec["role"] = json!("vision");
+                (rec, parts)
             }
             _ => exact("BF16", &shape),
         };
@@ -352,13 +354,17 @@ pub fn write_programs(dir: &Path, routed: SlotPrograms, cards: &[usize], sparks:
     let programs = dir.join("PROGRAMS.json");
     std::fs::write(&programs, b"{\"programs\":[]}").unwrap();
     let package = dir.join("exl3").join(routed::package_name(routed));
-    let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), cards, false))
-        .chain(sparks.iter().flat_map(|&world| (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), world, true))));
-    for (layout, world, spark) in layouts {
+    let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), 1536 / cards, 512usize, false))
+        .chain(sparks.iter().flat_map(|&world| {
+            let split = cuteafd_core::tp_units::fitq_spark_split(world, 1536).unwrap();
+            let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(512, split.ep).unwrap();
+            (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), split.width, experts, true))
+        }));
+    for (layout, width, experts, spark) in layouts {
         for capacity in [1, 16, 64, 80, 128, 256, 1024, 2048, 2752, 4096] {
             for (suffix, kernel) in [("-a8-decode", SlotKernel::A8Decode), ("", if capacity <= 128 { SlotKernel::A16Decode } else { SlotKernel::A16Prefill }),
                 ("-c6", SlotKernel::C6Decode), ("-a8", SlotKernel::A8Prefill)] {
-                let Some(manifest) = export(routed, 1536 / world, spark, capacity, kernel) else { continue };
+                let Some(manifest) = export(routed, width, experts, spark, capacity, kernel) else { continue };
                 let dir = package.join(&layout).join(format!("m{capacity}{suffix}"));
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&manifest).unwrap()).unwrap();
@@ -369,7 +375,7 @@ pub fn write_programs(dir: &Path, routed: SlotPrograms, cards: &[usize], sparks:
 }
 
 /// The record of one export, or `None` where the exporter makes none.
-fn export(routed: SlotPrograms, width: usize, spark: bool, capacity: u32, kernel: SlotKernel) -> Option<Value> {
+fn export(routed: SlotPrograms, width: usize, experts: usize, spark: bool, capacity: u32, kernel: SlotKernel) -> Option<Value> {
     assert!(matches!(routed, _), "Hy4-flash has slot programs only");
     let c6 = kernel == SlotKernel::C6Decode;
     if kernel.prefill() != (capacity > 128) || c6 && (spark || capacity > 80) || !kernel.serves(routed.class) { return None; }
@@ -377,23 +383,31 @@ fn export(routed: SlotPrograms, width: usize, spark: bool, capacity: u32, kernel
     let recorded = RECORDED.get_or_init(recorded_exports);
     let a8_decode = kernel == SlotKernel::A8Decode;
     if a8_decode && capacity > 64 { return None; }
+    if !a8_decode && capacity == 64 { return None; }
     let dtype = |name: &str| if name.contains("scratch") { "torch.float32" } else { "torch.float16" };
+    let has_recorded_width = recorded.programs.iter().any(|row| (row.spark, row.width) == (spark, width));
     let buffers = if a8_decode {
         // The buffers of the 16-bit decode, which the recipe gives for every recorded capacity.
-        let mut buffers = offline_capacity_manifest(routed::GEOMETRY, spark, width, 512, capacity, false)
+        let mut buffers = offline_capacity_manifest(routed::GEOMETRY, spark, width, experts, capacity, false)
             ["buffers"].take();
         for (name, buffer) in buffers.as_object_mut().unwrap() { buffer["dtype"] = dtype(name).into(); }
         buffers
-    } else {
+    } else if experts == 512 && has_recorded_width {
         let row = recorded.programs.iter().find(|row| (row.spark, row.width, row.capacity, row.path.as_str())
             == (spark, width, capacity, kernel.path()))?;
         recorded.buffers.iter().zip(&row.bytes).map(|(name, bytes)| {
             (name.clone(), json!({"bytes":bytes,"dtype":dtype(name),
                 "allocation":if row.aliased.contains(name) { "rotation_gate" } else { name }, "zero_on_create":name == "workspace"}))
         }).collect::<serde_json::Map<_, _>>().into()
+    } else {
+        // Unrecorded Spark widths (512, 256) or EP-sharded expert counts (< 512) use the exporter recipe.
+        let mut buffers = offline_capacity_manifest(routed::GEOMETRY, spark, width, experts, capacity, kernel == SlotKernel::A8Prefill)
+            ["buffers"].take();
+        for (name, buffer) in buffers.as_object_mut().unwrap() { buffer["dtype"] = dtype(name).into(); }
+        buffers
     };
     let mut manifest = json!({
-        "capacity":capacity, "hidden":1536, "intermediate":width, "experts":512, "top_k":16, "swiglu_limit":10.0,
+        "capacity":capacity, "hidden":1536, "intermediate":width, "experts":experts, "top_k":16, "swiglu_limit":10.0,
         "compute":[12, u8::from(spark)], "sms":if spark { 48 } else { 188 }, "output_dtype":if spark { "bf16" } else { "fp32" },
         "codebook":"fitq", "fitq_abi":1, "fitq2_routed_layout":"option_c_input_major", "bits":routed.class.menu(),
         "decode_capacity":capacity <= 128, "direct":false, "trellis_lut":{"bytes":4096}, "buffers":buffers

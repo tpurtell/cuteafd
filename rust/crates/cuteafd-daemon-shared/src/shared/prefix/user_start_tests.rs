@@ -75,7 +75,6 @@ async fn the_first_user_message_is_found_in_every_rendered_prompt() -> Result<()
     let ergo: Load = |path| Ok(ModelEncoding::Ergo(Arc::new(ergo::ErgoEncoding::from_snapshot(path)?)));
     let checkpoints = [
         ("inclusionAI--Ling-3.3-flash", LING_USER, ling),
-        ("tencent--Hy4-flash", HY4_USER, hy4),
         ("tencent--Hy4.1-flash", HY4_USER, hy4),
         ("Qwen--Qwen3.5-9B", CHATML_USER, qwen),
         ("Qwen--Qwen3.6-27B-FP8", CHATML_USER, qwen),

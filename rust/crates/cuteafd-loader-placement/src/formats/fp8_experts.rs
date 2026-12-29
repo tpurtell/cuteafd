@@ -188,7 +188,6 @@ pub struct Fp8ExpertTensors {
     /// projection members are contiguous and absent from this map.
     source_pitches: Arc<HashMap<String, usize>>,
     activations: Vec<cuteafd_core::FfnActivation>,
-    ling3: Option<crate::family_options::LingRoutedMeta>,
     slice_layer: usize,
     coordinator: bool,
 }
@@ -684,12 +683,9 @@ impl Fp8ExpertTensors {
             }
         }
         let activations = crate::plan::checkpoint::header_policy::fp8_routed_activations(&checkpoint)?;
-        // Ling-3.3 has the same two activations and packages like every other family's, no class banks.
-        let ling3 = crate::plan::checkpoint::header_policy::ling_routed_meta(&checkpoint.config)?
-            .filter(|_| crate::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config) == Some("ling3"));
         let mut catalog = Self { reader: Default::default(), snapshot: snapshot.to_path_buf(), shape, prefix: prefix.to_string(), mtp_layers, compressed_nvfp4, consolidated_ungated_mxfp4, dynamic_nvfp4: false,
             format: ExpertFormat::Fp8Block128, package_family: crate::plan::checkpoint::header_policy::detect_family_id(&checkpoint.config),
-            tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations, ling3,
+            tensors: Arc::new(tensors), source_pitches: Arc::new(source_pitches), activations,
             slice_layer: first_selected_layer(shape, layers), coordinator: false };
         let first_layer = layers.and_then(|selected| selected.first().copied()).unwrap_or(shape.first_layer);
         let first = catalog.name(first_layer, 0, catalog.first_projection());
@@ -790,11 +786,6 @@ impl Fp8ExpertTensors {
         let activation = self.activation(layer).with_context(|| format!("layer {layer} of Ling-3.3 has no routed experts"))?;
         let found = cuteafd_core::ExpertGeometry::LING33_FP8_PACKAGES.iter().find(|(geometry, _)| geometry.activation() == activation);
         Ok(Some(found.with_context(|| format!("layer {layer}: no FP8 package has {activation:?}"))?.1))
-    }
-
-    /// The class banks of Ling-3.2-flash's experts.
-    pub fn ling3(&self) -> Option<&crate::family_options::LingRoutedMeta> {
-        self.ling3.as_ref()
     }
 
     pub fn dynamic_nvfp4(&self) -> bool { self.dynamic_nvfp4 }
@@ -1875,7 +1866,7 @@ mod tests {
     fn catalog(format: ExpertFormat, intermediate: usize) -> Fp8ExpertTensors {
         let shape = RoutedExpertShape { layers: 78, first_layer: 3, experts: 256, topk: 8, hidden: 6144, intermediate,
             draft_stages: 0, draft_experts: 0, activation: cuteafd_core::ExpertActivation::SiluUnclamped };
-        Fp8ExpertTensors { reader: Default::default(), snapshot: PathBuf::new(), shape, prefix: "model.".into(), mtp_layers: false, compressed_nvfp4: false, consolidated_ungated_mxfp4: false, dynamic_nvfp4: false, format, package_family: None, ling3: None,
+        Fp8ExpertTensors { reader: Default::default(), snapshot: PathBuf::new(), shape, prefix: "model.".into(), mtp_layers: false, compressed_nvfp4: false, consolidated_ungated_mxfp4: false, dynamic_nvfp4: false, format, package_family: None,
             tensors: Arc::new(HashMap::new()), source_pitches: Default::default(), activations: Vec::new(), slice_layer: 0, coordinator: false }
     }
 

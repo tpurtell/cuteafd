@@ -59,7 +59,7 @@ impl Family for GlmFlash {
 
     fn fitq2_staged_layout(&self, ctx: &cuteafd_loader_plan::plan::fitq2::Fitq2PlanContext<'_>) -> bool {
         ctx.options.layout.is_some() && matches!(ctx.rtx_gpus, 1 | 2)
-            && matches!(ctx.options.placement.spark_ranks(), 0 | 1 | 2 | 4 | 8)
+            && ctx.options.placement.spark_ranks() <= 8
             && ctx.options.draft_ownership.is_none_or(|d| d == cuteafd_loader_plan::plan::spec::DraftOwnership::None)
     }
 
@@ -147,8 +147,7 @@ impl Family for GlmFlash {
             let cfg = GlmNextConfig::from_hf(&checkpoint.config)?.with_kv_cache(options.mla_kv)?;
             let index = match attention {
                 AttentionPlacement::Context => cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Compact,
-                AttentionPlacement::Heads if ranks == 2 => cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys,
-                _ => options.glmf_index,
+                AttentionPlacement::Heads | AttentionPlacement::Layers => options.glmf_index,
             };
             let glmf_program_rows = if options.decode_rows > 64 { 128 } else { 64 };
             Ok(crate::serving_capacity::glm_flash_placed_cache_geometry_rows(

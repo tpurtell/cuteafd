@@ -65,8 +65,9 @@ Decode and agentic-session workloads are unchanged.
   default; full quality results are on the
   [Ergo page](docs/models/ergo.md#what-has-been-measured).
 - **Qwen4-35B-A3B:** The official FP8 checkpoint runs on one or two RTX
-  GPUs, alone or with Sparks. The [FITQ 2.0 K3-cal-v5 example](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config)
-  targets one RTX with local experts.
+  GPUs, alone or with Sparks. The FITQ 2.0 K3-cal-v5 examples use local experts on
+  [one RTX](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-min.config) or
+  [two RTX GPUs](examples/configs/qwen4-35b-a3b-fitq2-k3-cal-v5-max.config).
 - **FITQ codebook and INT8 prefill:** FITQ is a third EXL3 codebook next to
   MCG and MUL1 (128-wide input rotations only; the wide-rotation
   `GLM-5.3-Flash-FITQp-K4-MC` and `Qwen4-35B-A3B-FITQp-K4-MC` checkpoints
@@ -121,10 +122,9 @@ cards labelled "simulated 5090" ran on an RTX PRO 6000 capped at
 31.8 GiB (memory only, not SM count or clocks). Earlier releases and every other
 report: [benchmarks](benchmarks/README.md).
 
-V4.1 also supports [StridedPLE](https://huggingface.co/wrldsuksgo2mars/DeepSeek-V4.1-Flash-1017-StridedPLE),
-a byte-preserving Engram storage repack of the earlier 1017 checkpoint; its
-example configs were retired alongside 1017 in favor of official 1214 while
-engine serving support remains. When serving StridedPLE from SparkNest, mark
+V4.1 also supports the StridedPLE byte-preserving Engram storage layout; the
+earlier 1017 StridedPLE checkpoint and example configs were retired in favor of
+official 1214 while engine serving support remains. When serving StridedPLE from SparkNest, mark
 its Engram parts `nest passthrough … always`; through the FUSE daemon, decode
 loses a few percent per Engram read.
 
@@ -366,7 +366,7 @@ Family pages hold supported checkpoints, engineering notes and known limits:
 [DeepSeek V4 Flash/Pro](docs/models/deepseek_v4.md),
 [GLM 5.3](docs/models/glm5.md), [GLM 5.3 Flash](docs/models/glm5_flash.md),
 [GLM-5.4](docs/models/glm54.md),
-[Ling-3.3-flash](docs/models/ling33.md) (first answers on two cards, no published package yet),
+[Ling-3.3-flash](docs/models/ling33.md) (2 and 4 bits per weight, needs a development build),
 [MiMo V2 Flash / V2.6 Pro](docs/models/mimo_v2.md),
 [Qwen 3.8 Flash Next](docs/models/qwen4.md),
 [Qwen4-35B-A3B](docs/models/qwen4_moe.md), [dense Qwen](docs/models/qwen3_5.md),

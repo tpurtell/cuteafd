@@ -527,7 +527,7 @@ pub fn concurrency_matrix_snapshot() -> (tempfile::TempDir, std::path::PathBuf) 
 }
 
 #[test]
-#[ignore = "reads installed wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "manual archive check, install retired wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113 in CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_hy4_flash_plan_across_all_mc_views_and_two_cards() {
     let snap = hy4_snapshot().expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME missing Hy4-flash snapshot");
 
@@ -960,7 +960,7 @@ fn check_hy4_flash_cache_geometry_auto_and_records(model: &Model) -> anyhow::Res
 }
 
 #[test]
-#[ignore = "reads installed wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC snapshot via CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
+#[ignore = "manual archive check, install retired wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113 in CUTEAFD_DEPLOYMENT_TEST_HF_HOME"]
 fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_table() -> anyhow::Result<()> {
     use crate::{families::hy4_flash::admission, families::hy4_flash::admission::Coordinator, families::hy4_flash::admission::FactsRequest};
     use crate::families::hy4_flash::execution::hy4_peer_slot_sizes;
@@ -1169,7 +1169,7 @@ fn installed_hy4_flash_tp2_dfly2_per_rank_arenas_tails_peer_slots_and_burden_tab
 /// and without vision on the 0-Spark 1x/2x RTX cards (quiet raptor host, the
 /// `cuteafd plan` device-capacity weight budget).
 #[test]
-#[ignore = "reads installed wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC and PROGRAMS via CUTEAFD_DEPLOYMENT_TEST_HF_HOME/_PROGRAMS"]
+#[ignore = "manual archive check, install retired wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC@cc72179113 and PROGRAMS via CUTEAFD_DEPLOYMENT_TEST_HF_HOME/_PROGRAMS"]
 fn installed_hy4_flash_vision_memory_on_0_spark_cards() {
     use cuteafd_loader_plan::{plan::encoder::EncoderKind, plan::MediaMode};
     let snap = hy4_snapshot().expect("CUTEAFD_DEPLOYMENT_TEST_HF_HOME missing Hy4-flash snapshot");
@@ -2090,7 +2090,9 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         assert!(dev.items.iter().all(|i| i.group != OWNER_LANE_META && i.group != OWNER_SPLIT_WORK && i.group != OWNER_PULL_AREA));
     }
 
-    // 2) `static` and `on` plan across valid Spark worlds [1, 2, 4] with `other_bytes == 0` and `#1573` warning.
+    // 2) `static` and `on` plan across valid Spark worlds [1, 2, 4] with `other_bytes == 0`;
+    //    `sparks == 2` (`#1573` qualified) emits ZERO `expert_swap_boundary` warning while
+    //    unmeasured Spark counts (`1`, `4`) still emit `[UNQUALIFIED_WORK]` citing `#1573`.
     for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
         for sparks in [1usize, 2, 4] {
             let report = fitq_input.plan(&make_plan_opts(
@@ -2111,10 +2113,19 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
             let warn = report
                 .unqualified_work_warnings
                 .iter()
-                .find(|w| w.area == "expert_swap_boundary")
-                .with_context(|| format!("mode={mode} sparks={sparks} missing [UNQUALIFIED_WORK] warning"))?;
-            assert_eq!(warn.family, "hy4_flash");
-            assert!(warn.detail.contains("#1573"), "warning must cite #1573: {}", warn.detail);
+                .find(|w| w.area == "expert_swap_boundary");
+            if sparks == 2 {
+                assert!(
+                    warn.is_none(),
+                    "qualified 1xRTX+2xSpark (#1573) mode={mode} must emit ZERO expert_swap_boundary warning: {warn:?}"
+                );
+            } else {
+                let warn = warn.with_context(|| {
+                    format!("mode={mode} sparks={sparks} missing [UNQUALIFIED_WORK] warning")
+                })?;
+                assert_eq!(warn.family, "hy4_flash");
+                assert!(warn.detail.contains("#1573"), "warning must cite #1573: {}", warn.detail);
+            }
             let mem = report.memory_layout.as_ref().expect("memory layout");
             assert!(
                 mem.notes.iter().any(|n| n.contains(&format!("EXPERT_SWAP_BOUNDARY={mode}"))),
@@ -2198,33 +2209,56 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         spark0.items
     );
 
-    // 4) `static` + DFly2 is allowed; `on` + DFly2 fails closed.
-    let static_dfly = fitq_input.plan(&make_plan_opts(
-        1,
-        2,
-        ExpertSwapBoundary::Static,
-        Some(OnboardSetting::Layers(0)),
-        true,
-        EngramPlacementMode::Local,
-        120 << 30,
-        Some(512 * 1024),
-    ))?;
-    assert!(static_dfly.fits && static_dfly.placement_supported, "{:?}", static_dfly.hints);
-    let on_dfly = fitq_input.plan(&make_plan_opts(
-        1,
-        2,
-        ExpertSwapBoundary::On,
-        Some(OnboardSetting::Layers(0)),
-        true,
-        EngramPlacementMode::Local,
-        120 << 30,
-        Some(512 * 1024),
-    ))?;
-    assert!(
-        !on_dfly.placement_supported && on_dfly.hints.iter().any(|h| h.what.contains("DFly2")),
-        "on + DFly2 must fail closed: {:?}",
-        on_dfly.hints
-    );
+    // 4) Option C3 (`#1520` Step 4, Decision #455): BOTH `static` and `on` admit DFly2 cleanly.
+    for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
+        let dfly = fitq_input.plan(&make_plan_opts(
+            1,
+            2,
+            mode,
+            Some(OnboardSetting::Layers(0)),
+            true,
+            EngramPlacementMode::Local,
+            120 << 30,
+            Some(512 * 1024),
+        ))?;
+        assert!(
+            dfly.fits && dfly.placement_supported,
+            "mode={mode} + DFly2 must fit cleanly: {:?}",
+            dfly.hints
+        );
+        let warn = dfly
+            .unqualified_work_warnings
+            .iter()
+            .find(|w| w.area == "expert_swap_boundary");
+        if mode.is_online() {
+            assert!(
+                warn.is_some_and(|w| {
+                    w.cell.contains("+dfly2")
+                        && w.detail.contains("#1573")
+                        && w.detail.contains("#1520")
+                        && w.detail.contains("R_t")
+                }),
+                "on + DFly2 on 1xRTX+2xSpark must emit [UNQUALIFIED_WORK] citing #1520 fixed-snapshot R_t gate: {warn:?}"
+            );
+            let gpu0 = dfly
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .devices
+                .iter()
+                .find(|d| d.kind == DeviceKind::Rtx && d.index == 0)
+                .unwrap();
+            assert!(
+                gpu0.items.iter().any(|i| i.group == OWNER_PULL_AREA && i.bytes > 0),
+                "on + DFly2 must charge {OWNER_PULL_AREA} on GPU 0"
+            );
+        } else {
+            assert!(
+                warn.is_none(),
+                "static + DFly2 on qualified 1xRTX+2xSpark (#1573) must emit ZERO warning: {warn:?}"
+            );
+        }
+    }
 
     // 5) Fail-closed refusals: TP2, 0 Sparks, 3 Sparks, RTX_EXPERT_LAYERS=all / 41, and EXL3 checkpoint.
     for mode in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
@@ -2236,12 +2270,38 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         let no_sparks = fitq_input.plan(&make_plan_opts(
             1, 0, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
         ))?;
-        assert!(!no_sparks.placement_supported && no_sparks.hints.iter().any(|h| h.what.contains("Sparks")), "mode={mode} 0 sparks: {:?}", no_sparks.hints);
+        assert!(
+            !no_sparks.placement_supported
+                && no_sparks.hints.iter().any(|h| {
+                    h.what.contains("Sparks")
+                        && h.how.contains("Use 1 to 8 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.")
+                }),
+            "mode={mode} 0 sparks: {:?}",
+            no_sparks.hints
+        );
 
+        // #1505: 3 Sparks (EP1xTP3 for I=1536) is valid on Hy4-flash FITQ 2.0 and emits
+        // [UNQUALIFIED_WORK], while > 8 Sparks fails closed.
         let three_sparks = fitq_input.plan(&make_plan_opts(
             1, 3, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
         ))?;
-        assert!(!three_sparks.placement_supported, "mode={mode} 3 sparks must fail closed: {:?}", three_sparks.hints);
+        assert!(
+            three_sparks.placement_supported
+                && three_sparks
+                    .unqualified_work_warnings
+                    .iter()
+                    .any(|w| w.area == "fitq2_spark_world" && w.family == "hy4_flash"),
+            "mode={mode} 3 sparks must admit with fitq2_spark_world warning: hints={:?} warnings={:?}",
+            three_sparks.hints,
+            three_sparks.unqualified_work_warnings
+        );
+        let nine_sparks = fitq_input.plan(&make_plan_opts(
+            1, 9, mode, None, false, EngramPlacementMode::Local, 120 << 30, None,
+        ));
+        assert!(
+            nine_sparks.is_err() || !nine_sparks.as_ref().unwrap().placement_supported,
+            "mode={mode} 9 sparks must fail closed"
+        );
 
         for all_onboard in [OnboardSetting::All, OnboardSetting::Layers(41)] {
             let all = fitq_input.plan(&make_plan_opts(
@@ -2742,5 +2802,98 @@ fn hy4_flash_kv_tier_admission_spark_and_engram_coexistence_contracts() -> anyho
 
     let rep_ddr5 = plan_for(KvTierPlanMode::HostDdr5, 0, None)?;
     assert!(rep_ddr5.fits && rep_ddr5.placement_supported, "{:?}", rep_ddr5.hints);
+    Ok(())
+}
+
+/// #1619: Hy4.1-flash FITQ 2.0 package (`engram_fp8_embedding=false`, `--vision fq6`, ~0.42 GB)
+/// admits `VISION=auto` natively on both RTX (0 Sparks) and Spark (with Sparks) with `other_bytes == 0`
+/// and zero BF16 decoded host staging.
+#[test]
+fn hy41_flash_fitq2_native_fq6_vision_admits_rtx_and_spark_with_zero_other_bytes() -> anyhow::Result<()> {
+    use crate::families::hy4_flash::{fitq2::fixture, records::KvFormats, second_source};
+    use cuteafd_core::{memory_layout::DeviceKind, remote_arena::EngramPlacementMode, MlaKvLayout};
+    use cuteafd_loader_placement::placement::OnboardSetting;
+    use cuteafd_loader_plan::plan::{
+        encoder::EncoderKind,
+        layout::LayoutOptions,
+        MediaMode,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let installed = fixture::install(dir.path(), |_| None);
+    // Turn the installed FITQ 2.0 package into Hy4.1-flash (`engram_fp8_embedding = false`):
+    // no companion checkpoint needed, BF16 Engram tables mmap'd, native fq6 vit.* stays in checkpoint.
+    let pkg = dir.path().join("package");
+    let cfg_path = pkg.join("config.json");
+    let mut cfg: serde_json::Value = serde_json::from_slice(&std::fs::read(&cfg_path)?)?;
+    cfg["text_config"]["engram_fp8_embedding"] = serde_json::json!(false);
+    std::fs::write(&cfg_path, cfg.to_string())?;
+    let alone = CheckpointView::select(&pkg, CoreView::Original)?;
+    let view = second_source::with_source(alone, None, MediaMode::Auto)?;
+    assert!(view.companion().is_none());
+    assert_eq!(second_source::tower(&view)?, second_source::Tower::Checkpoint);
+
+    let input = PlanInput::open_view_with_families(&view, crate::FAMILIES)?;
+    let inv = cuteafd_loader_placement::media::still_tower::StillTowerInventory::from_checkpoint(
+        input.checkpoint(),
+        cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS,
+    )?;
+    assert_eq!(inv.decoded_host_bytes, 0);
+    let expected_arena = inv.arena.bytes() as u64;
+    assert!(
+        expected_arena > 410_000_000 && expected_arena < 435_000_000,
+        "expected ~0.42 GB packed fq6 vision arena, got {expected_arena}"
+    );
+
+    let plan_for = |gpus: usize, sparks: usize, onboard: Option<OnboardSetting>| -> anyhow::Result<cuteafd_loader_plan::plan::PlanReport> {
+        let mut layout = LayoutOptions::default();
+        layout.rtx_bytes = vec![96u64 << 30; gpus];
+        layout.spark_bytes = 120u64 << 30;
+        layout.host_memory = Some((512 << 30, 400 << 30));
+        layout.workspace_manifest = Some(installed.programs.clone());
+        layout.hy4_flash_kv = KvFormats { dsa: MlaKvLayout::Fp8, swa: MlaKvLayout::Fp8 };
+        layout.hy4_dfly2 = false;
+        layout.onboard = onboard;
+        layout.engram_placement = EngramPlacementMode::Local;
+        layout.pool_tokens = Some(512 * 1024);
+        Ok(input.plan(&PlanOptions {
+            coordinator_budget_bytes: 96u64 << 30,
+            placement: if sparks == 0 { ExpertPlacement::Local } else { ExpertPlacement::from_spark_ranks(sparks) },
+            draft_ownership: Some(DraftOwnership::None),
+            vision: MediaMode::Auto,
+            layout: Some(layout),
+            ..Default::default()
+        })?)
+    };
+
+    // 1. 2x RTX (0 Sparks): VISION=auto places native fq6 vision on an RTX card with exact packed arena and other_bytes == 0.
+    let rtx_rep = plan_for(2, 0, None)?;
+    assert!(rtx_rep.fits && rtx_rep.placement_supported, "{:?}", rtx_rep.hints);
+    let rtx_enc = rtx_rep.encoder.as_ref().expect("RTX encoder placement");
+    assert!(matches!(rtx_enc.kind, EncoderKind::Rtx { .. }), "expected RTX encoder, got {:?}", rtx_enc.kind);
+    assert_eq!(rtx_enc.weights, expected_arena);
+    assert_eq!(rtx_enc.scratch, inv.scratch);
+    let rtx_mem = rtx_rep.memory_layout.as_ref().unwrap();
+    for dev in &rtx_mem.devices {
+        assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")), "device {} has other_bytes", dev.name());
+    }
+    let rtx_host = rtx_rep.host_ledger.as_ref().unwrap();
+    assert!(rtx_host.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")));
+    assert!(rtx_host.items.iter().all(|i| i.group != "vision Bf16Rows host decode"));
+
+    // 2. 1x RTX + 2 Sparks: VISION=auto prefers Spark 0 with exact packed arena (~0.42 GB) and other_bytes == 0.
+    let spark_rep = plan_for(1, 2, Some(OnboardSetting::Layers(0)))?;
+    assert!(spark_rep.fits && spark_rep.placement_supported, "{:?}", spark_rep.hints);
+    let spark_enc = spark_rep.encoder.as_ref().expect("Spark encoder placement");
+    assert_eq!(spark_enc.kind, EncoderKind::Spark { rank: 0 });
+    assert_eq!(spark_enc.weights, expected_arena);
+    assert_eq!(spark_enc.scratch, inv.scratch);
+    let spark_mem = spark_rep.memory_layout.as_ref().unwrap();
+    for dev in &spark_mem.devices {
+        assert!(dev.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other")), "device {} has other_bytes", dev.name());
+        assert!(dev.items.iter().all(|i| i.group != "vision Bf16Rows host decode"), "device {} charged BF16 decode", dev.name());
+    }
+    let spark0 = spark_mem.devices.iter().find(|d| d.kind == DeviceKind::Spark && d.index == 0).unwrap();
+    assert!(spark0.items.iter().any(|i| i.bytes == expected_arena));
     Ok(())
 }

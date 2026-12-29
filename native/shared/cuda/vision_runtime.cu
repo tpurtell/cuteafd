@@ -61,7 +61,7 @@ struct Owner {
   int32_t *hw_row = nullptr, *hw_col = nullptr, *col = nullptr, *inverse = nullptr;
   int32_t *pos_indices = nullptr, *cu_seqlens = nullptr;
   float *pos_weights = nullptr, *lse = nullptr;
-  void *attention = nullptr, *workspace = nullptr, *window_attention = nullptr, *fitq2_scratch = nullptr;
+  void *attention = nullptr, *workspace = nullptr, *window_attention = nullptr, *fitq2_attention = nullptr, *fitq2_scratch = nullptr;
   uint16_t *muse_x = nullptr, *muse_xt = nullptr, *muse_qkv = nullptr;
   uint16_t *muse_proj = nullptr, *muse_cos = nullptr, *muse_sin = nullptr;
   uint16_t *muse_adapter = nullptr;
@@ -317,10 +317,11 @@ static int32_t release_owner(Owner* o, uint32_t* released) {
   int previous=-1; cudaGetDevice(&previous); cudaSetDevice(o->device);
   int first=o->stream ? drain(o,0) : 0;
 #ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
+  if(o->fitq2_attention) { int rc=cuteafd_vision_attention_destroy(o->fitq2_attention);if(!first)first=rc; }
   if(o->window_attention) { int rc=cuteafd_vision_attention_destroy(o->window_attention);if(!first)first=rc; }
   if(o->attention) { int rc=cuteafd_vision_attention_destroy(o->attention);if(!first)first=rc; }
 #endif
-  o->window_attention=nullptr; o->attention=nullptr;
+  o->fitq2_attention=nullptr; o->window_attention=nullptr; o->attention=nullptr;
   o->blas_owner.reset(); o->blas=nullptr;
   if(o->weights) { int rc=cudaFree(o->weights); if(rc==0){*released|=CUTEAFD_MEDIA_RELEASED_WEIGHTS;o->weights=nullptr;} else if(!first)first=rc; }
   if(o->arena) { int rc=cudaFree(o->arena); if(rc==0){*released|=CUTEAFD_MEDIA_RELEASED_WORKSPACE;o->arena=nullptr;} else if(!first)first=rc; }
@@ -361,6 +362,9 @@ static int32_t vision_create_impl(const cuteafd_vision_spec* s, int32_t device, 
   if(s->tower) {
     const char* group=s->tower->absolute_kind==2 ? (s->head_dim==96 ? "tower_hy4" : "tower_hy4f") : s->tower->temporal_patch==1 ? "tower_kimi" : "tower_minimax";
     e=cuteafd_vision_attention_create_entry(s->head_dim,0,group,&o->attention);if(e)return fail(e);
+    if(hy4_has_fq6(*s)) {
+      e=cuteafd_vision_attention_create_entry(72,0,"fitq2_hy4f",&o->fitq2_attention);if(e)return fail(e);
+    }
   } else if(s->abi_version==2 || s->perception) {
     const char* group=s->perception ? (s->reserved==6 ? (s->output_width==2304 ? "pe_inkling2_mini" : "pe_inkling2") : "pe_step5") :
       (s->reserved==5 ? "muse" : (s->reserved==4 ? "pixtral" :

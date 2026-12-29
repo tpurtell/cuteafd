@@ -1549,3 +1549,204 @@ def test_api_key_file_and_env_only_rejects_cli_value_flag(tmp_path: Path, monkey
     with _MockCuteAfdServer(expected_api_key="env-secret-token") as srv2:
         assert p0.main(["run", "--base-url", srv2.url, "--suites", "strict_json_schema", "--warmup", "0", "--json-out", str(tmp_path / "a2.json")]) == 0
         assert all(h == "Bearer env-secret-token" for h in srv2.auth_headers_seen)
+
+
+def test_parse_glm5_flash_and_mimo_custom_loop_trace_enables_replay_and_row_slope():
+    # Custom-loop families (`glm5`, `glm5_flash`, `mimo_v2`) emit a raw token line
+    # with `request_ids`, `lengths`, `neural_tokens` (nullable per member), and
+    # `committed_tokens`, WITHOUT `cycle_ms`; timings come from `draft_round`.
+    lines: list[str] = []
+    for r in range(12):
+        # Alternate 1-row violation round and 5-row uncut round across two requests so OLS slope > 0.
+        is_viol = (r % 2 == 0)
+        rid = 1 if r < 6 else 2
+        hid = f"http-{rid}"
+        round_us = 7000 if is_viol else 8600
+        verify_us = 5200 if is_viol else 6800
+        lines.append(
+            json.dumps(
+                {
+                    "type": "draft_round",
+                    "round": r,
+                    "lane": 0,
+                    "round_us": round_us,
+                    "draft_us": 1500,
+                    "verify_us": verify_us,
+                    "requests": [{"id": rid, "request_id": hid, "proposed": 0 if is_viol else 4, "accepted_drafts": 0 if is_viol else 3}],
+                }
+            )
+        )
+        lines.append(
+            json.dumps(
+                {
+                    "round": r + 1,
+                    "spec": not is_viol,
+                    "request_ids": [rid],
+                    "lengths": [0 if is_viol else 4],
+                    "accepted": [0 if is_viol else 3],
+                    "neural_tokens": [[999, 102, 103, 104]] if is_viol else [[102, 103, 104, 105]],
+                    "committed_tokens": [[101]] if is_viol else [[102, 103, 104, 106]],
+                    "finished": [False],
+                }
+            )
+        )
+        lines.append(
+            make_round_line(
+                [
+                    make_member(
+                        req_id=rid,
+                        grammar_kind="tool_call",
+                        phase="answer",
+                        raw_draft_len=4,
+                        verified_draft_len=0 if is_viol else 4,
+                        accepted_drafts=0 if is_viol else 3,
+                        truncation_reason="grammar_violation" if is_viol else "none",
+                        grammar_truncated_at=0 if is_viol else None,
+                        grammar_truncated_source="neural" if is_viol else "none",
+                    )
+                ],
+                family="glm5_flash",
+            )
+        )
+    # Also include one undrafted member (`neural_tokens: [None]`) to verify null-safe parsing.
+    lines.append(
+        json.dumps(
+            {
+                "type": "draft_round",
+                "round": 12,
+                "lane": 0,
+                "round_us": 7000,
+                "draft_us": 0,
+                "verify_us": 6500,
+                "requests": [{"id": 2, "request_id": "http-2", "proposed": 0, "accepted_drafts": 0}],
+            }
+        )
+    )
+    lines.append(
+        json.dumps(
+            {
+                "round": 13,
+                "spec": False,
+                "request_ids": [2],
+                "lengths": [0],
+                "accepted": [0],
+                "neural_tokens": [None],
+                "committed_tokens": [[200]],
+                "finished": [True],
+            }
+        )
+    )
+    lines.append(
+        make_round_line(
+            [
+                make_member(
+                    req_id=2,
+                    grammar_kind="tool_call",
+                    phase="answer",
+                    raw_draft_len=0,
+                    verified_draft_len=0,
+                    accepted_drafts=0,
+                    truncation_reason="none",
+                    grammar_truncated_at=None,
+                    grammar_truncated_source="none",
+                )
+            ],
+            family="glm5_flash",
+        )
+    )
+
+    parsed = p0.parse_trace_lines(lines)
+    assert parsed.families == ["glm5_flash"]
+    assert all(m.committed_tokens is not None for m in parsed.members)
+    assert all(m.neural_tokens is not None for m in parsed.members)
+    assert parsed.members[-1].neural_tokens == ()
+    assert all(t.rows is not None for t in parsed.timings)
+
+    rep = p0.analyze_trace_slice(
+        "tool_call_required_c1",
+        parsed,
+        expect_constrained=True,
+        min_rounds_per_suite=10,
+    )
+    assert rep["no_data_reasons"] == []
+    assert rep["phase2b"]["replay"]["available"] is True
+    assert rep["phase2a"]["replay"]["available"] is True
+    assert rep["timing"]["per_row_slope_detail"]["available"] is True
+    assert rep["timing"]["per_row_slope_detail"]["cycle_slope_ms_per_row"] == pytest.approx(0.4, abs=1e-6)
+
+
+def test_parse_partial_trace_never_backfills_rows_across_rounds():
+    # Regression for Review #5528: when round A's token record is missing and
+    # round B's `draft_round` is missing/skipped (`round_us == 0`), round B's
+    # raw token record must NEVER overwrite round A's verify width. Rows come
+    # strictly from the same `draft_round`'s per-request `proposed` counts
+    # when no `cycle_ms` records carry `rows`.
+    lines = [
+        # Round A: 1-row round (`proposed == 0`), token record missing.
+        json.dumps(
+            {
+                "type": "draft_round",
+                "round": 0,
+                "lane": 0,
+                "round_us": 7000,
+                "draft_us": 1500,
+                "verify_us": 5200,
+                "requests": [{"id": 1, "request_id": "http-1", "proposed": 0, "accepted_drafts": 0}],
+            }
+        ),
+        # Round B: `round_us == 0` (skipped by timing parser), 5-row token record emitted.
+        json.dumps(
+            {
+                "type": "draft_round",
+                "round": 1,
+                "lane": 0,
+                "round_us": 0,
+                "draft_us": 1500,
+                "verify_us": 0,
+                "requests": [{"id": 1, "request_id": "http-1", "proposed": 4, "accepted_drafts": 3}],
+            }
+        ),
+        json.dumps(
+            {
+                "round": 2,
+                "spec": True,
+                "request_ids": [1],
+                "lengths": [4],
+                "accepted": [3],
+                "neural_tokens": [[10, 11, 12, 13]],
+                "committed_tokens": [[10, 11, 12, 14]],
+                "finished": [False],
+            }
+        ),
+        # Round C: `draft_round` lacks `proposed` field -> rows must stay None (never borrowed from B).
+        json.dumps(
+            {
+                "type": "draft_round",
+                "round": 2,
+                "lane": 0,
+                "round_us": 8600,
+                "draft_us": 1500,
+                "verify_us": 6800,
+                "requests": [{"id": 1, "request_id": "http-1", "accepted_drafts": 3}],
+            }
+        ),
+        json.dumps(
+            {
+                "round": 3,
+                "spec": True,
+                "request_ids": [1],
+                "lengths": [4],
+                "accepted": [3],
+                "neural_tokens": [[20, 21, 22, 23]],
+                "committed_tokens": [[20, 21, 22, 24]],
+                "finished": [False],
+            }
+        ),
+    ]
+    parsed = p0.parse_trace_lines(lines)
+    assert len(parsed.timings) == 2
+    assert parsed.timings[0].round_ms == pytest.approx(7.0)
+    assert parsed.timings[0].rows == 1  # From round A's own proposed=0, NOT round B's 5!
+    assert parsed.timings[1].round_ms == pytest.approx(8.6)
+    assert parsed.timings[1].rows is None  # Missing proposed stays None, never borrowed!
+

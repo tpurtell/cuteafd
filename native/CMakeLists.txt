@@ -56,7 +56,11 @@ endif()
 
 option(CUTEAFD_ENABLE_CUDA "Build CUDA kernels and CUDA-backed ABI functions" OFF)
 option(CUTEAFD_ENABLE_VISION_ATTENTION_AOT "Build shared Qwen/GLM BF16 vision attention" OFF)
-option(CUTEAFD_ENABLE_FITQ2_VISION_AOT "Export native #1405 FITQ 2.0 fq6 vision AOT programs for Ling-3.3 and GLM-5.4" OFF)
+option(CUTEAFD_ENABLE_FITQ2_VISION_AOT "Export native #1405/#1619 FITQ 2.0 fq6 vision AOT programs for Ling-3.3, GLM-5.4, and Hy4-flash (requires CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON)" OFF)
+if(CUTEAFD_ENABLE_FITQ2_VISION_AOT AND NOT CUTEAFD_ENABLE_VISION_ATTENTION_AOT)
+  message(FATAL_ERROR
+    "CUTEAFD_ENABLE_FITQ2_VISION_AOT requires CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON")
+endif()
 option(CUTEAFD_ENABLE_FITQ2_NON128_AOT "Export native #1405 FITQ 2.0 plain8 rot_out=64 (Ling-3.3, GLM-5.4) and V4.1 fq6 vision AOT programs" OFF)
 option(CUTEAFD_ENABLE_AUDIO_AOT "Build bundled MiMo FP32 and Muse BF16 PCM audio towers" OFF)
 option(CUTEAFD_ENABLE_V41_LOCAL_EXPERT_AOT "Build full RTX backbone expert kernels alongside dSpark" OFF)
@@ -86,25 +90,26 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
   "Opt-in generic EXL3/FP8/NVFP4 Spark TP counts (1..6, semicolon list); empty preserves packaged defaults")
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
-set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33" CACHE STRING
-  "Families whose FITQ INT8 decode programs SM120 and SM121 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer, glm54, ling33 and nemochonk, and the dense core + routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
-set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54 ling33)
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq" CACHE STRING
+  "Families whose FITQ INT8 decode programs SM120 and SM121 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer, glm54, ling33, v41_fitq and nemochonk, and the dense core + routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
+set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54 ling33 v41_fitq)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   if(NOT family IN_LIST fitq_a8_decode_families)
     message(FATAL_ERROR "CUTEAFD_FITQ_A8_DECODE names ${family}, which has no FITQ INT8 decode programs; it takes ${fitq_a8_decode_families}")
   endif()
 endforeach()
 set(CUTEAFD_FITQ_DENSE_CODES "" CACHE STRING
-  "Extra FITQ codes (semicolon list of fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash, GLM Flash, GLM-5.4, Ling-3.3, Qwen4 MoE, NemoChonk and Muse-Glimmer export besides fq6 and plain8; empty adds none")
+  "Extra FITQ codes (semicolon list of fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash, GLM Flash, GLM-5.4, Ling-3.3, Qwen4 MoE, NemoChonk and Muse-Glimmer export besides fq6 and plain8; empty adds none. V4.1 FITQ includes fq2p5, fq3, fq4, fq5 and fq5p5")
 set(fitq_dense_codes fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5)
 foreach(code IN LISTS CUTEAFD_FITQ_DENSE_CODES)
   if(NOT code IN_LIST fitq_dense_codes)
     message(FATAL_ERROR "CUTEAFD_FITQ_DENSE_CODES names ${code}; it takes ${fitq_dense_codes} (fq6 and plain8 are always built)")
   endif()
 endforeach()
-if(CUTEAFD_FITQ_DENSE_CODES AND NOT (CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_LING33_AOT
+if(CUTEAFD_FITQ_DENSE_CODES AND NOT (CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-kfq[^;]*-fitq(;|$)"
+    OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_LING33_AOT
     OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT))
-  message(FATAL_ERROR "CUTEAFD_FITQ_DENSE_CODES needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT, CUTEAFD_ENABLE_GLM54_AOT, CUTEAFD_ENABLE_LING33_AOT, CUTEAFD_ENABLE_QWEN4_MOE_AOT, CUTEAFD_ENABLE_NEMOCHONK_AOT or CUTEAFD_ENABLE_MUSE_GLIMMER_AOT")
+  message(FATAL_ERROR "CUTEAFD_FITQ_DENSE_CODES needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT, CUTEAFD_ENABLE_GLM54_AOT, CUTEAFD_ENABLE_LING33_AOT, CUTEAFD_ENABLE_QWEN4_MOE_AOT, CUTEAFD_ENABLE_NEMOCHONK_AOT, CUTEAFD_ENABLE_MUSE_GLIMMER_AOT or V4.1 FITQ experts")
 endif()
 option(CUTEAFD_ENABLE_EXL3_PACKAGES "Build loadable mixed EXL3 expert packages" OFF)
 option(CUTEAFD_ENABLE_V41_NVFP4_AOT "Build W4A4 ModelOpt NVFP4 expert AOT kernels" OFF)
@@ -136,14 +141,13 @@ option(CUTEAFD_ENABLE_STEP5_AOT "Build Step-5 coordinator programs (same table a
 option(CUTEAFD_ENABLE_HY4F_AOT "Build Hy4-flash coordinator programs (same table as DeepSeek V4)" OFF)
 option(CUTEAFD_ENABLE_HY4_AOT "Build Hy4 coordinator programs (same table as DeepSeek V4)" OFF)
 option(CUTEAFD_ENABLE_LFM3_AOT "Build native SM120 LFM3 target coordinator programs" OFF)
-option(CUTEAFD_ENABLE_LING3_SPARK_AOT "Resolve the Spark class bank link toolchain" OFF)
 option(CUTEAFD_ENABLE_LING33_AOT "Build the Ling-3.3 KDA, CSA and dSpark coordinator union" OFF)
-option(CUTEAFD_ENABLE_LING3_AOT "Build native SM120 Ling-3.2-flash coordinator programs" OFF)
 # Private explicit role scope for Ergo qualification; no stock release role
 # selects it until the family has complete hardware/owner receipts.
 option(CUTEAFD_ENABLE_ERGO_AOT "Build native Ergo coordinator or Spark partial programs" OFF)
 option(CUTEAFD_ENABLE_ERNIE55F_AOT "Build ERNIE 5.5 Flash target-only coordinator programs" OFF)
 option(CUTEAFD_ENABLE_QWEN4_MOE_AOT "Build Qwen4-35B-A3B MoE coordinator and Spark programs (additive v9 opt-in)" OFF)
+option(CUTEAFD_ENABLE_QWEN4_MOE_HEAD_SPLIT_AOT "Build Qwen4 MoE two-GPU head-split BF16 AOT programs (qwen4moe2; opt-in)" OFF)
 option(CUTEAFD_ENABLE_NEMOCHONK_AOT "Build NemoChonk MC dense trellis K6/K8 and block-128 FP8 core programs (opt-in)" OFF)
 option(CUTEAFD_ENABLE_MUSE_GLIMMER_AOT "Build Muse-Glimmer FITQ 2.0 dense trellis K6 programs (opt-in)" OFF)
 option(CUTEAFD_ENABLE_KIMIK3_AOT "Build Kimi K3 coordinator programs (same table as DeepSeek V4)" OFF)
@@ -351,10 +355,7 @@ if(CUTEAFD_EXPERT_FAMILIES MATCHES ":(fp8|nvfp4|mxfp8)" OR "step5:bf16" IN_LIST 
 endif()
 if(CUTEAFD_ENABLE_AUDIO_AOT OR CUTEAFD_ENABLE_VISION_ATTENTION_AOT OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_LOCAL_EXPERT_AOT OR
    CUTEAFD_ENABLE_V41_TP2_EXPERT_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_V41_FP8_AOT OR CUTEAFD_ENABLE_V41_ATTENTION_AOT OR CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR
-   CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_LING33_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_FP8_EXPERT_FAMILIES)
-  set(CUTEAFD_BUILD_SPARKINFER_AOT ON)
-endif()
-if(CUTEAFD_ENABLE_LING3_SPARK_AOT)
+   CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING33_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_FP8_EXPERT_FAMILIES)
   set(CUTEAFD_BUILD_SPARKINFER_AOT ON)
 endif()
 if(CUTEAFD_BUILD_SPARKINFER_AOT)
@@ -572,11 +573,6 @@ if(CUTEAFD_BUILD_SPARKINFER_AOT)
     NO_DEFAULT_PATH
     REQUIRED
   )
-  if(CUTEAFD_ENABLE_CUDA AND (CUTEAFD_CUDA_ARCHITECTURES STREQUAL "121" OR CUTEAFD_ENABLE_LING3_AOT))
-    list(GET CUDAToolkit_INCLUDE_DIRS 0 ling3_cuda_include)
-    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/ling3-link.txt"
-      CONTENT "${CMAKE_CXX_COMPILER}\n${ling3_cuda_include}\n$<TARGET_FILE_DIR:CUDA::cudart>\n$<TARGET_FILE:CUDA::cuda_driver>\n${CUTEAFD_B12X_AOT_RUNTIME_LIBRARY}\n")
-  endif()
 endif()
 
 if(CUTEAFD_ENABLE_V41_EXPERT_AOT)
@@ -604,7 +600,7 @@ foreach(entry IN LISTS CUTEAFD_EXPERT_FAMILIES)
   endif()
 endforeach()
 set(CUTEAFD_BUILD_DSV4_PROGRAMS OFF)
-if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING3_AOT OR CUTEAFD_ENABLE_LING33_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
+if(CUTEAFD_ENABLE_DSV4_AOT OR CUTEAFD_ENABLE_GLM_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_MIMO_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_QWEN4_AOT OR CUTEAFD_ENABLE_QWEN_DENSE_AOT OR CUTEAFD_ENABLE_STEP5_AOT OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_HY4_AOT OR CUTEAFD_ENABLE_ERNIE55F_AOT OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT OR CUTEAFD_ENABLE_ERGO_AOT OR CUTEAFD_ENABLE_LFM3_AOT OR CUTEAFD_ENABLE_LING33_AOT OR CUTEAFD_ENABLE_INKLING2_MINI_AOT OR CUTEAFD_ENABLE_KIMIK3_AOT OR CUTEAFD_ENABLE_MUSE_AOT OR CUTEAFD_ENABLE_ML4_AOT OR CUTEAFD_ENABLE_MINIMAX_AOT OR CUTEAFD_ENABLE_INKLING2_AOT OR CUTEAFD_PARTIAL_REPLY_PROGRAMS OR CUTEAFD_EXPERT_FAMILIES OR CUTEAFD_FP8_EXPERT_FAMILIES OR CUTEAFD_ENABLE_V41_EXPERT_AOT OR CUTEAFD_ENABLE_V41_NVFP4_AOT OR CUTEAFD_ENABLE_EXL3_PACKAGES)
   set(CUTEAFD_BUILD_DSV4_PROGRAMS ON)
   include(cmake/shared/dsv4_programs.cmake)
 endif()
@@ -630,6 +626,8 @@ if(CUTEAFD_ENABLE_EXL3_PACKAGES)
 endif()
 if(CUTEAFD_ENABLE_VISION_ATTENTION_AOT)
   include(cmake/shared/vision_attention.cmake)
+else()
+  list(APPEND CUTEAFD_NATIVE_SOURCES shared/src/vision_attention_stub.cc)
 endif()
 if(CUTEAFD_ENABLE_AUDIO_AOT)
   include(cmake/shared/audio.cmake)
@@ -820,6 +818,12 @@ endif()
 
 add_executable(cuteafd_native_selftest tests/native_selftest.cc)
 target_link_libraries(cuteafd_native_selftest PRIVATE cuteafd_native)
+if(CUTEAFD_ENABLE_VISION_ATTENTION_AOT)
+  target_compile_definitions(cuteafd_native_selftest PRIVATE CUTEAFD_SELFTEST_HAVE_VISION_ATTENTION_AOT=1)
+endif()
+if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)
+  target_compile_definitions(cuteafd_native_selftest PRIVATE CUTEAFD_SELFTEST_HAVE_FITQ2_VISION_AOT=1)
+endif()
 # The self-test intentionally uses assertions for both the ABI call and its
 # result check. Keep those expressions live in Release builds; defining
 # NDEBUG would otherwise skip allocations and make the following copy probe

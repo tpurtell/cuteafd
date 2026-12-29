@@ -26,23 +26,20 @@ def load_script(name):
 
 @pytest.mark.parametrize("family", ["mimo_v2", "glm5_flash", "qwen4"])
 def test_scoring_launch_admission_precedes_media_work(family):
-    adapter = (family_dir(ROOT, family) / "serve.rs").read_text()
-    if family == "qwen4":
-        full_source = (shared_dir(ROOT) / "qwen/scheduler.rs").read_text()
-        source = full_source[full_source.index("fn schedule_inner"):]
-        assert "super::media::prepare(" in adapter
-        assert "super::media::probe_features(" in adapter
-        operations = ("engine.prepare(", "engine.probe_features(")
-    else:
-        source = adapter
-        operations = ("super::media::prepare(", "super::media::probe_features(")
+    adapter_file = "scheduler.rs" if family == "mimo_v2" else "serve.rs"
+    adapter = (family_dir(ROOT, family) / adapter_file).read_text()
+    full_source = (shared_dir(ROOT) / "qwen/scheduler.rs").read_text()
+    source = full_source[full_source.index("fn schedule_inner"):]
+    assert "super::media::prepare(" in adapter
+    assert "super::media::probe_features(" in adapter
+    operations = ("engine.prepare(", "engine.probe_features(")
     receipt = source.index("let job = if !busy && media.is_empty()")
     guard = source.index("probe::validate_scoring(&job.probe,", receipt)
     assert source.count("probe::validate_scoring(") == 1
     for operation in ("!job.media.is_empty()", "probe::prompt_ids(", *operations, "media.enqueue("):
         assert receipt < guard < source.index(operation, receipt)
     if family == "mimo_v2":
-        assert source.index("failures.watch(&job.events)", receipt) < guard
+        assert source.index("accepted_events.track(&job.events)", receipt) < guard
 
 
 def test_g6_additive_ui_question_contract(tmp_path, monkeypatch):

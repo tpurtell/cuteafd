@@ -125,6 +125,7 @@ impl Args {
             sequences: cuteafd_loader_lfm3::families::lfm3::draft::batch_sequences(self.max_sequences),
             fp8: self.draft_fp8,
             kv_cache: self.draft_kv_cache,
+            prefix_rings: self.prefix.keeps_draft(),
             sms,
         })
         .map(Some)
@@ -173,7 +174,7 @@ impl Args {
         );
         ensure!(
             self.prefix.prefix_partial == crate::shared::prefix::Toggle::Off,
-            "LFM3 requires exact prefix without neural draft state"
+            "LFM3 restores exact snapshots only (convolution state)"
         );
         ensure!(
             self.attention_precision == cuteafd_core::attention::AttentionPrecision::Bf16,
@@ -500,6 +501,8 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
                 formats,
                 library.sm_count()?,
             )?;
+            cuteafd_bench::context::set_resolved("prefix-draft",
+                if drafter.as_ref().is_some_and(|drafter| drafter.mark_rings > 0) { "on" } else { "off" });
             let metadata = programs.family_metadata("lfm3")?;
             let (compiled_rows, compiled_heads) = programs::capacities(metadata)?;
             ensure!(
@@ -1633,6 +1636,7 @@ pub fn prepare_elastic_sidecar_plan(
                         pages,
                         sequences: lanes,
                         marks: mark_slots,
+                        mark_rings: 0,
                         rows: unit_rows,
                         head_rows: decode_rows,
                         context: max_context,

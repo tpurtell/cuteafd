@@ -1,11 +1,14 @@
 # Hy4-flash
 
-Use [Hy4.1-flash](#hy41-flash) for new runs. The original Hy4-flash EXL3 and FITQ 2.0 packages
-are retired from qualification and remain available on Hugging Face. The results below are historical.
+> **Retired 2026-12-26 / 2026-12-29 (#1347, #1621):** Use [Hy4.1-flash](#hy41-flash)
+> for new runs. The original Hy4-flash checkpoints (`tencent/Hy4-flash`,
+> `wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC`, and `wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`)
+> are retired from active configs, release matrices, and local storage while engine
+> serving support remains intact. The Hy4-flash results below are historical.
 
-The v7/v8 Release-smoke checkpoint is `wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC`
-with EXL3 K4 MUL1 routed experts and host-resident FP8 Engram tables. The v9
-cards and starting configs use automatic KV sizing and `CORE_VIEW=k6-compact`
+The historical v7–v9 Release-smoke checkpoint was `wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC`
+with EXL3 K4 MUL1 routed experts and host-resident FP8 Engram tables. Its v9
+cards used automatic KV sizing and `CORE_VIEW=k6-compact`
 (v7/v8 cards used `k8-compact`). With bundled vision
 support, `VISION=auto` admits the tower whenever the KV pool still meets
 `KV_MIN_TOKENS`.
@@ -26,28 +29,21 @@ KV pool capacity) and head-split on the 30 SWA-512 layers. Explicit
 `ATTENTION_PLACEMENT=heads` opts into replicated-KV head-split across all
 layers for BF16/FP8 KV; single-GPU layouts keep whole layers.
 
-| Layout | Starting config |
-|---|---|
-| 1 RTX PRO 6000, no Sparks | [Min](../../examples/configs/hy4-flash-exl3-k4-mc-min.config) |
-| 2 RTX PRO 6000, no Sparks | [Max (K6)](../../examples/configs/hy4-flash-exl3-k4-mc-k6-max.config) · [Max (K8)](../../examples/configs/hy4-flash-exl3-k4-mc-k8-max.config) |
-| 1 RTX PRO 6000 + 1 Spark | [One Spark](../../examples/configs/hy4-flash-exl3-k4-mc-1rtx-1spark.config) |
-| 1 RTX PRO 6000 + 4 Sparks | [Four Sparks](../../examples/configs/hy4-flash-exl3-k4-mc-1rtx-4spark.config) |
-
-The v7 [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json)
+The historical v7 [MC comparison](../../scripts/bench/release-smoke-v7-mc-compact.json)
 ran `original`, `k6-compact` and `fp8-compact` on the same two-RTX layout as
 the K8 base. That comparison is retired (TJ 2026-12-05); its last cards stay in
 the [benchmarks index](../../benchmarks/README.md#hy4-flash). The
 `1 RTX + 1 Spark` and `1 RTX + 4 Sparks` supplemental matrix cards are retired
-from the active published matrix (#1008); Spark serving support, starting
-configs, and archived reports stay in the
-[benchmarks index](../../benchmarks/README.md#hy4-flash).
+from the active published matrix (#1008), and all seven Hy4-flash EXL3 starting
+configs were removed (#1621); Spark serving support and archived reports stay in
+the [benchmarks index](../../benchmarks/README.md#hy4-flash).
 
 ## FITQ 2.0 package
 
-[`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw) has
-native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its [speed](#speed) is measured on 1 RTX only.
+[`wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw`](https://huggingface.co/wrldsuksgo2mars/Hy4-flash-FITQ2-4bpw) (retired from local storage, #1621; use [Hy4.1-flash](#hy41-flash) for new runs) has
+native FITQ 2.0 experts and core (#1155). It needs CuteAFD newer than v9.0.0. Its historical [speed](#speed) was measured on 1 RTX only.
 Tested layouts: 1 RTX PRO 6000 alone, 2 RTX PRO 6000 without Sparks, and 1 RTX PRO 6000 with 2 Sparks. With 1 or
-4 Sparks, or with 2 RTX and Sparks, it is not tested yet.
+4 Sparks, or with 2 RTX and Sparks, it was not tested.
 
 For `Hy4-flash-FITQ2-4bpw` and `Hy4.1-flash-FITQ2-4bpw` in SparkNest, each RTX card receives its encoded core,
 vocabulary and assigned experts by push, and each Spark receives its assigned experts. From other folders both

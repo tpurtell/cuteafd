@@ -317,11 +317,12 @@ impl std::error::Error for TooSmall {}
 
 fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> String {
     let layout = match (gpus, sparks) {
-        (1, 0) => "One RTX card alone cannot hold Ling-3.3-flash's routed experts: use 2x RTX (for 2bpw) or add 2 or 4 Sparks.",
-        (_, 0) if expert_bits > SMALL_PACKAGE_BITS => "This 4bpw package does not fit on RTX cards alone: add 2 or 4 Sparks, or use the 2bpw package on 2x RTX.",
-        (_, 0) => "Lower MAX_CONTEXT, POOL_TOKENS, CONCURRENCY or add 2 Sparks.",
-        (1, 2) if expert_bits > SMALL_PACKAGE_BITS => "Use 4 Sparks (EP2xTP2), a second RTX card, or the 2bpw package.",
-        _ => "Lower MAX_CONTEXT, POOL_TOKENS, PREFILL_ROWS or concurrency, or add Sparks (2 or 4).",
+        (1, 0) => "One RTX card alone cannot hold Ling-3.3-flash's routed experts: use 2x RTX (for 2bpw) or add Sparks (up to 8; 4bpw needs at least 2).",
+        (_, 0) if expert_bits > SMALL_PACKAGE_BITS => "This 4bpw package does not fit on RTX cards alone: add up to 8 Sparks, or use the 2bpw package on 2x RTX.",
+        (_, 0) => "Lower MAX_CONTEXT, POOL_TOKENS, CONCURRENCY or add Sparks (up to 8).",
+        (1, 2) if expert_bits > SMALL_PACKAGE_BITS => "Use more Sparks (up to 8), a second RTX card, or the 2bpw package.",
+        (_, 8..) => "Lower MAX_CONTEXT, POOL_TOKENS, PREFILL_ROWS or concurrency.",
+        _ => "Lower MAX_CONTEXT, POOL_TOKENS, PREFILL_ROWS or concurrency, or add Sparks (up to 8).",
     };
     match onboard {
         Onboard::Auto => layout.into(),
@@ -423,7 +424,7 @@ pub fn admit_with_boundary(
     );
     ensure!(
         inputs.sparks > 0,
-        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (1, 2, or 4 Sparks)"
+        "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (1 to 8 Sparks)"
     );
     // Ling-3.3-flash `bank.routed` is unconditionally `SlotPrograms` (slot-ABI).
     ensure!(
@@ -431,14 +432,6 @@ pub fn admit_with_boundary(
         "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={boundary} requires InputMajor tile order, got {:?}",
         bank.tile_order
     );
-    if online_mode {
-        ensure!(
-            inputs.draft.is_none(),
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-             residency-independent combine preserves strict bitwise spec == decode invariance; \
-             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
-        );
-    }
     if let Onboard::Layers(p) = onboard {
         ensure!(
             p < inputs.routed.len(),
@@ -683,30 +676,7 @@ pub fn admit_with_boundary(
     };
 
     let target_pool_tokens = dry_admitted.placement.pool_tokens;
-    let mut slack = dry_admitted
-        .solved
-        .phases
-        .iter()
-        .filter(|pb| pb.budget == "rtx0")
-        .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
-        .min()
-        .unwrap_or(0);
-    if let Some(limit) = inputs.resident_weight_limit {
-        let current_rw: u64 = dry_admitted
-            .solved
-            .facts
-            .resident_weights
-            .iter()
-            .filter(|rw| rw.location == Location::coordinator(0))
-            .map(|rw| rw.weights.0)
-            .sum();
-        slack = slack.min(limit.0.saturating_sub(current_rw));
-    }
-    // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
-    let mut cache_budget = slack.saturating_mul(995) / 1000;
-    if let Some(cap_bytes) = swap.budget_bytes {
-        cache_budget = cache_budget.min(cap_bytes);
-    }
+    let mut cache_budget = swap.partial_cache_budget(&dry_admitted.solved, inputs.resident_weight_limit);
 
     let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
 

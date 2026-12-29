@@ -206,7 +206,8 @@ pub struct EngineArgs {
     #[arg(long, conflicts_with = "draft")]
     pub dspark: bool,
     /// Maximum members of one draft batch, independent of context slots.
-    #[arg(long, default_value_t = cuteafd_loader_plan::draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    #[arg(long, default_value_t = cuteafd_loader_plan::draft_representation::DEFAULT_DRAFT_SEQUENCES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub draft_sequences: usize,
     /// Context slots (default max(20, draft_sequences)); target head is shared.
     #[arg(long)]

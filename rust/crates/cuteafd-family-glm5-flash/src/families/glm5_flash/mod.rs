@@ -229,12 +229,11 @@ pub struct EngineArgs {
     /// layer of the target model), or an exact N.
     #[arg(long, env = "RTX_EXPERT_LAYERS", value_parser = parse_onboard)]
     pub rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
-    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3): `off` (default, v10
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3/Step 4): `off` (default, v10
     /// whole-layer placement), `static` (balanced static partial startup fill across remote layers
     /// overlapped with masked Spark decode waves; prefill remains unmasked on Sparks), or `on`
     /// (GLM-5.3-Flash FITQ 2.0 1×RTX + Sparks step-boundary online expert swapping over `#1518`
-    /// pull; currently non-speculative only until Step 4 residency-independent combine preserves
-    /// strict bitwise `spec == decode` invariance). Unknown values fail closed.
+    /// pull with Option C3 pinned-map speculative drafting). Unknown values fail closed.
     #[arg(long, env = "EXPERT_SWAP_BOUNDARY", default_value = "off", value_parser = parse_expert_swap_boundary)]
     pub expert_swap_boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
     /// Diagnostic test-only JSON map (`{"<layer_id>": [<expert_id>, ...]}`) supplying an independent
@@ -335,7 +334,8 @@ pub struct EngineArgs {
     #[arg(long)]
     pub draft: Option<PathBuf>,
     /// Maximum members of one draft batch, independent of context slots.
-    #[arg(long, default_value_t = cuteafd_loader_plan::draft_representation::DEFAULT_DRAFT_SEQUENCES)]
+    #[arg(long, default_value_t = cuteafd_loader_plan::draft_representation::DEFAULT_DRAFT_SEQUENCES,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pub draft_sequences: usize,
     /// Context slots: one ring per sequence under serve-glmf (--max-sequences; the draft batch
     /// then takes at most that many), max(20, draft_sequences) for glmf-golden. The target head
@@ -936,11 +936,11 @@ mod draft_cli_tests {
     }
 
     #[test]
-    fn served_index_cache_preserves_whole_owner_compact_state_without_changing_heads() {
+    fn served_index_cache_honors_requested_cache_on_heads_and_layers_and_forces_compact_on_context() {
         use cuteafd_loader_placement::{placement::AttentionPlacement::Context, placement::AttentionPlacement::Heads, placement::AttentionPlacement::Layers};
         use engine::IndexCache::{Compact, Keys};
         for requested in [Compact, Keys] {
-            assert_eq!(served_index_cache(requested, true, Heads), Keys);
+            assert_eq!(served_index_cache(requested, true, Heads), requested);
             assert_eq!(served_index_cache(requested, true, Context), Compact);
             assert_eq!(served_index_cache(requested, true, Layers), requested);
             assert_eq!(served_index_cache(requested, false, Heads), requested);
@@ -1192,6 +1192,17 @@ mod draft_cli_tests {
             "glmf2_ffn_i1024_m128", "glmf2_ffn_i6144_m128", "glmf2_kda_w8_m128", "glmf2_kda_commit_m128"] {
             assert!(split_wide.iter().any(|name| name == stem), "missing {stem} in {split_wide:?}");
         }
+        // Two-GPU wide decode with compact index cache requires the compact m128 producer and
+        // both rank-1/rank-2 compact commit stems so startup fails closed if any export is absent.
+        let split_wide_compact = wide_decode_programs(
+            &parse(&["--decode-rows", "128", "--split-device", "1", "--index-cache", "compact"]), &cfg);
+        for stem in ["glmf_index_producer_c_m128", "glmf_kda_commit_c_m128", "glmf2_kda_commit_c_m128"] {
+            assert!(split_wide_compact.iter().any(|name| name == stem), "missing {stem} in {split_wide_compact:?}");
+        }
+        assert!(glmf_startup_program("glmf2_kda_commit_c", true, false));
+        assert!(!glmf_startup_program("glmf2_kda_commit_c", false, false));
+        assert!(glmf_startup_program("glmf2_kda_commit_c_m128", true, true));
+        assert!(!glmf_startup_program("glmf2_kda_commit_c_m128", true, false));
         assert!(!glmf_startup_program("glmf_mla_producer_kvi8_m64_live", false, false));
         assert!(!glmf_startup_program("glmf_stage_rank_norm_kvbf16_m64_live", false, false));
         assert!(!glmf_startup_program("glmf_sparse_mla_decode_kvi4_m128_live", false, true));
@@ -1337,14 +1348,28 @@ mod draft_cli_tests {
             assert!(check_options(&parse(&["--expert-swap-boundary", flag, "--peers", "127.0.0.1:19441",
                 "--skip-experts"])).is_err());
         }
-        // `static` permits speculative drafting (fixed residency), whereas `on` fails closed with
-        // `--draft` until Step 4 residency-independent combine preserves strict `spec == decode`.
-        assert!(check_options(&parse(&[
-            "--expert-swap-boundary", "static", "--peers", "127.0.0.1:19441", "--draft", "/tmp/draft",
-        ])).is_ok());
-        assert!(check_options(&parse(&[
-            "--expert-swap-boundary", "on", "--peers", "127.0.0.1:19441", "--draft", "/tmp/draft",
-        ])).is_err());
+        // Both `static` and `on` permit speculative drafting (`#1520` Step 4 Option C3, Decision #455).
+        for mode in ["static", "on"] {
+            assert!(check_options(&parse(&[
+                "--expert-swap-boundary", mode, "--peers", "127.0.0.1:19441", "--draft", "/tmp/draft",
+            ])).is_ok(), "mode {mode} must permit --draft");
+        }
+        // `on` fails closed on EP>1 Spark worlds (3 -> EP3xTP1, 6 -> EP3xTP2); `static` accepts them.
+        for (sparks, split_tag) in [(3usize, "EP3xTP1"), (5, "EP5xTP1"), (6, "EP3xTP2"), (7, "EP7xTP1")] {
+            let peers = (0..sparks)
+                .map(|i| format!("127.0.0.1:{}", 19441 + i))
+                .collect::<Vec<_>>()
+                .join(",");
+            let err = check_options(&parse(&["--expert-swap-boundary", "on", "--peers", &peers]))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("EXPERT_SWAP_BOUNDARY=on") && err.contains(split_tag),
+                "{sparks} Sparks on unexpected error: {err}"
+            );
+            check_options(&parse(&["--expert-swap-boundary", "static", "--peers", &peers]))
+                .unwrap_or_else(|e| panic!("{sparks} Sparks static must pass check_options: {e}"));
+        }
         // `cohort` and unknown values fail closed.
         for bad in ["cohort", "auto", "dynamic", ""] {
             assert!(Parse::try_parse_from(["test", "--snapshot", "/checkpoint", "--native-lib", "/native",
@@ -2356,6 +2381,184 @@ mod prefill_plan_tests {
         assert_eq!((chosen.placement.onboard_layers, chosen.working.spark_ranks), (41, 2));
     }
 
+    /// Item #1595 Step 3b: 2-GPU `ATTENTION_PLACEMENT=heads` + `IndexCache::Compact` keeps
+    /// `ATTENTION_PLACEMENT=auto` -> `Context` unchanged, cuts replicated MLA KV by 47.72%
+    /// (23.05 -> 12.05 GiB/GPU @ 2M; +6.03 GiB/GPU vs Context @ 2M, +1.51 GiB/GPU @ 512K),
+    /// achieves exact Plan == Engine shared admission parity (`phase.opaque == 0`) on BOTH GPUs,
+    /// and fails closed when compact commit or wide `m128` compact exports are absent.
+    #[test]
+    fn heads_compact_index_cache_cuts_replicated_kv_with_plan_engine_parity_and_fail_closed_wide() {
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader_placement::placement::AttentionPlacement;
+        use cuteafd_loader_placement::serving_capacity::{GlmfIndexCache, GLMF_INDEX_TAIL_BYTES};
+
+        let (dir, manifest, manifest_json) = build_k4_glmf_fixture(4096 * 64);
+        let base_layout = LayoutOptions {
+            rtx_bytes: vec![placement::inventory::PRO_TOTAL_BYTES; 2],
+            head_split: true,
+            host_memory: Some(SimulatedHost::raptor().host_ram),
+            workspace_manifest: Some(manifest.clone()),
+            drafter_bytes: 0,
+            glmf_drafter_disabled: true,
+            context_tokens: 131_072,
+            pool_tokens: Some(2 << 20),
+            onboard: Some(OnboardSetting::Layers(0)),
+            ..Default::default()
+        };
+
+        // 1. Default `ATTENTION_PLACEMENT=auto` stays `Context` (unchanged default).
+        let auto_report = plan_glmf(dir.path(), &PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 2 },
+            vision: MediaMode::Off,
+            audio: MediaMode::Off,
+            layout: Some(base_layout.clone()),
+            ..Default::default()
+        });
+        assert!(auto_report.executable(), "{}", cuteafd_loader_plan::plan::render(&auto_report));
+        assert_eq!(auto_report.attention_placement, AttentionPlacement::Context);
+
+        // 2. Explicit 2-GPU `Heads` + `Keys` vs `Compact` at 2M tokens.
+        let plan_heads = |index: GlmfIndexCache, pool: u64, decode_rows: Option<u32>, manifest_path: &std::path::Path| {
+            let mut layout = base_layout.clone();
+            layout.glmf_index = index;
+            layout.pool_tokens = Some(pool);
+            layout.workspace_manifest = Some(manifest_path.to_path_buf());
+            plan_glmf(dir.path(), &PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: 2 },
+                attention_placement: Some(AttentionPlacement::Heads),
+                decode_rows,
+                vision: MediaMode::Off,
+                audio: MediaMode::Off,
+                layout: Some(layout),
+                ..Default::default()
+            })
+        };
+        let keys_report = plan_heads(GlmfIndexCache::Keys, 2 << 20, Some(64), &manifest);
+        let compact_report = plan_heads(GlmfIndexCache::Compact, 2 << 20, Some(64), &manifest);
+        assert!(keys_report.executable(), "{}", cuteafd_loader_plan::plan::render(&keys_report));
+        assert!(compact_report.executable(), "{}", cuteafd_loader_plan::plan::render(&compact_report));
+        assert_eq!(keys_report.attention_placement, AttentionPlacement::Heads);
+        assert_eq!(compact_report.attention_placement, AttentionPlacement::Heads);
+
+        let keys_mem = keys_report.memory_layout.as_ref().unwrap();
+        let compact_mem = compact_report.memory_layout.as_ref().unwrap();
+        assert_eq!((keys_mem.pool_tokens, compact_mem.pool_tokens), (2 << 20, 2 << 20));
+
+        // Exact replicated MLA KV bytes at 2M tokens (8,192 units):
+        // Keys = 24,752,685,056 B (23.05 GiB/GPU), Compact = 12,941,524,992 B (12.05 GiB/GPU).
+        let waste_bytes = |mem: &cuteafd_core::memory_layout::MemoryLayout| -> u64 {
+            mem.waste.iter().map(|w| w.bytes).sum()
+        };
+        let keys_replicated = waste_bytes(keys_mem);
+        let compact_replicated = waste_bytes(compact_mem);
+        assert_eq!(keys_replicated, 11 * (256 * (528 + 512) + 64 * 132) * 8_192);
+        assert_eq!(compact_replicated, 11 * (256 * 528 + 64 * 132) * 8_192);
+        assert_eq!(keys_replicated - compact_replicated, 11_811_160_064);
+
+        // Verify per-GPU KV pool & compact tail charges in Plan match Engine shared admission
+        // with zero opaque/unowned slack across every solved phase (`other_bytes == 0`).
+        let checkpoint = Checkpoint::open(dir.path()).unwrap();
+        let cfg = GlmNextConfig::from_hf(&checkpoint.config).unwrap();
+        let catalog = cuteafd_loader_plan::plan::expert_catalog::read_expert_catalog_with_families_snapshot(
+            dir.path(), cuteafd_loader_glm5_flash::FAMILIES).unwrap();
+        let lookup = glmf_manifest_scratch(&manifest_json);
+        let scratch = GlmfScratchOptions { split: true, index_compact: true, ..Default::default() };
+        let decode = glmf_step_scratch(&lookup, &cfg, scratch, 64, true).unwrap();
+        let prefill = glmf_step_scratch(&lookup, &cfg, scratch, 2752, false).unwrap();
+        let (table_pages, table_pool_pages) = glmf_table_pages(131_072);
+        let shape = GlmfStepShape {
+            lead: true, split: true, local_experts: false, tp2_experts: true,
+            spark: true, partial_bytes: 2, output_shard: false, table_pages, table_pool_pages,
+        };
+        let heads_attention = glmf::GlmfAttention { mode: AttentionPlacement::Heads, ..Default::default() };
+        let resident = resident::resident_weights_placed(
+            &checkpoint, &cfg, cfg.layers, 2, Default::default(), AttentionPlacement::Heads, 0,
+        ).unwrap();
+        let tp2_ws = glmf::expert_workspace(&catalog, Some(&manifest), 2752, 2).unwrap();
+        let mut engine_args = Parse::try_parse_from([
+            "test", "--snapshot", "/checkpoint", "--native-lib", "/native",
+            "--split-device", "1", "--peers", "127.0.0.1:19441,127.0.0.1:19442",
+            "--attention-placement", "heads", "--index-cache", "compact",
+            "--rtx-expert-layers", "0", "--prefill-rows", "2752", "--prefill-waves", "3",
+        ]).unwrap().engine;
+        engine_args.max_context = 131_072;
+        engine_args.slots = 16;
+        engine_args.pool_tokens = 2 << 20;
+        let served = super::served_index_cache(engine_args.index_cache, true, AttentionPlacement::Heads);
+        assert_eq!(served, engine::IndexCache::Compact);
+        let inputs = build_glmf_admission_inputs(
+            &engine_args, &cfg, None, cfg.layers, false,
+            placement::planner::Context::resolve(131_072, Some(131_072)), heads_attention,
+            served, 2,
+            vec![(placement::inventory::PRO_TOTAL_BYTES, Baseline::Planned {
+                context_bytes: placement::ArchContext::coordinator(placement::inventory::PRO_TOTAL_BYTES, None).context_bytes,
+                loaded_bytes: 0,
+            }); 2],
+            vec![0; 2], Default::default(), placement::planner::serving::BlasHead::TensorLt,
+            resident,
+            glmf::step_workspace_demands(&cfg, 3, 2752, 64, shape, decode, prefill),
+            glmf::step_workspace_demands(&cfg, 3, 2752, 64, GlmfStepShape { spark: false, ..shape }, decode, prefill),
+            glmf::expert_costs(&catalog, true).unwrap(),
+            0, [tp2_ws; 2], 0, Default::default(), vec![0; 2], None, None,
+        ).unwrap();
+        let mut process = glmf::admission::ProcessOwners::new(
+            SimulatedHost::raptor().host_ram, 8 << 30,
+        ).with_spark_capacities(cuteafd_loader_placement::serving_capacity::spark_memory::serving_bytes());
+        assert_eq!(glmf::admission::host_geometry_before_weights(&inputs).unwrap(),
+            glmf::admission::host_geometry(&inputs).unwrap());
+        process.target(&checkpoint, &inputs).unwrap();
+        process.serving(&inputs, 0, 0, 0, 0).unwrap();
+        process.spark_link(&inputs, checkpoint.spark_input_is_bf16()).unwrap();
+        let admitted = glmf::admission::prepare(&inputs, 188, true, process).unwrap().admit().unwrap();
+        assert_eq!(admitted.placement.attention_placement, AttentionPlacement::Heads);
+        assert_eq!(admitted.placement.pool_tokens, 2 << 20);
+        assert_eq!(admitted.placement.onboard_layers, 0);
+        for gpu in 0..2 {
+            let ids: std::collections::BTreeSet<&str> = admitted.solved.facts.allocations.iter()
+                .filter(|a| a.location == placement::planner::Location::coordinator(gpu as u8))
+                .map(|a| a.id.as_str()).collect();
+            assert!(ids.contains(format!("glmf.pool.{gpu}.records").as_str()));
+            assert!(ids.contains(format!("glmf.pool.{gpu}.pool-keys").as_str()));
+            assert!(ids.contains(format!("glmf.pool.{gpu}.metadata").as_str()));
+            assert!(!ids.contains(format!("glmf.pool.{gpu}.index-keys").as_str()));
+            assert!(admitted.placement.items[gpu].iter().all(|item| item.group != "other"));
+        }
+        for phase in &admitted.solved.phases {
+            assert!(phase.owned + phase.opaque <= phase.available, "phase exceeded budget: {phase:?}");
+        }
+        let expected_tails = 11 * GLMF_INDEX_TAIL_BYTES * 16 + 11 * 64 * 512;
+        for gpu in 0..2 {
+            let plan_rtx = &compact_mem.devices[gpu];
+            let plan_kv: u64 = plan_rtx.items.iter()
+                .filter(|i| i.category == Category::Kv && i.group == "KV pool").map(|i| i.bytes).sum();
+            let eng_kv: u64 = admitted.placement.items[gpu].iter()
+                .filter(|i| i.category == Category::Kv && i.group == "KV pool").map(|i| i.bytes).sum();
+            assert_eq!(plan_kv, eng_kv, "GPU {gpu} KV pool bytes must match between Plan and Engine");
+            let plan_tails: u64 = plan_rtx.items.iter()
+                .filter(|i| i.group == "DSA index tails and replay").map(|i| i.bytes).sum();
+            let eng_tails: u64 = admitted.placement.items[gpu].iter()
+                .filter(|i| i.group == "DSA index tails and replay").map(|i| i.bytes).sum();
+            assert_eq!((plan_tails, eng_tails), (expected_tails, expected_tails), "GPU {gpu} compact tails/replay");
+        }
+
+        // 3. Fail-closed checks:
+        //    (a) DECODE_ROWS=128 + Compact on a manifest without m128 compact exports refuses.
+        let wide_refused = plan_heads(GlmfIndexCache::Compact, 524_288, Some(128), &manifest);
+        assert!(!wide_refused.placement_supported && !wide_refused.executable(),
+            "DECODE_ROWS=128 + Compact without m128 exports must fail closed: {:?}", wide_refused.hints);
+        //    (b) DECODE_ROWS=64 + 2-GPU Heads + Compact without glmf2_kda_commit_c refuses.
+        let mut no_commit = manifest_json.clone();
+        no_commit["programs"].as_array_mut().unwrap()
+            .retain(|p| p["name"].as_str() != Some("glmf2_kda_commit_c"));
+        let no_commit_path = dir.path().join("share/PROGRAMS_no_commit_c.json");
+        std::fs::write(&no_commit_path, no_commit.to_string()).unwrap();
+        let no_commit_refused = plan_heads(GlmfIndexCache::Compact, 524_288, Some(64), &no_commit_path);
+        assert!(!no_commit_refused.placement_supported && !no_commit_refused.executable(),
+            "2-GPU Heads + Compact without glmf2_kda_commit_c must fail closed: {:?}", no_commit_refused.hints);
+        assert!(no_commit_refused.hints.iter().any(|h| h.what.contains("glmf2_kda_commit_c")),
+            "{:?}", no_commit_refused.hints);
+    }
+
     /// Review #3070 [IMPORTANT] parity: when `Auto` + Sparks + unset `PREFILL_WAVES` fails the
     /// remote Spark pass (e.g. tight valid `SPARK_MEMORY_CAP`), BOTH planner and direct-CLI engine
     /// attempt the local `1 x 4096` pass and adopt all-local; when BOTH fail, planner preserves
@@ -2587,6 +2790,12 @@ fn fp8_prefill_policy(args: &EngineArgs, kda: bool) -> engine::Fp8Prefill {
         kda_bits: i32::from(enabled("kda-in", kda)) | (i32::from(enabled("kda-o", kda)) << 1) }
 }
 
+/// Count non-empty comma-separated Spark peer addresses consistently across option checks,
+/// console layout, and runtime `[UNQUALIFIED_WORK]` warnings.
+pub(crate) fn peer_count(peers: Option<&str>) -> usize {
+    peers.map_or(0, |s| s.split(',').filter(|p| !p.trim().is_empty()).count())
+}
+
 /// Option combinations rejected before any checkpoint or native work.
 fn check_options(args: &EngineArgs) -> Result<()> {
     let requested = cuteafd_loader_placement::placement::attention::parse(&args.attention_placement)
@@ -2630,12 +2839,13 @@ fn check_options(args: &EngineArgs) -> Result<()> {
             "EXPERT_SWAP_BOUNDARY={mode} requires Spark --peers and active routed experts"
         );
         if mode.is_online() {
-            ensure!(
-                args.draft.is_none(),
-                "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft) until \
-                 Step 4 residency-independent combine preserves strict bitwise spec == decode \
-                 invariance; drop --draft or use EXPERT_SWAP_BOUNDARY=static"
-            );
+            let peer_count = peer_count(args.peers.as_deref());
+            if peer_count > 0 {
+                cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::ensure_online_swap_world(
+                    peer_count,
+                    cuteafd_core::ExpertGeometry::GLM5_FLASH.intermediate as usize,
+                )?;
+            }
         }
     } else {
         ensure!(
@@ -2686,7 +2896,7 @@ impl EngineArgs {
 }
 
 /// The step settings these arguments give the engine (its step plan's inputs besides layers and experts),
-/// with the DSA index cache `with_engine` resolved (a head split keeps `keys`).
+/// with the DSA index cache `with_engine` resolved.
 fn step_settings(args: &EngineArgs, index_cache: engine::IndexCache) -> engine::StepSettings {
     engine::StepSettings { target_head: args.resolved_target_head(), kda_fp32_partials: args.kda_fp32_partials, kda_output_shard: args.kda_output_shard,
         kda_prefill_expanded: args.kda_prefill_expanded, max_context: args.max_context, index_cache, kda_state: args.kda_state, replay_records: args.replay_records,
@@ -3108,7 +3318,7 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     };
     let codebook = if fitq2 { Some(cuteafd_loader_io::Exl3Codebook::FitqF32) }
         else { experts.as_ref().and_then(|catalog| catalog.exl3()).map(|exl3| exl3.codebook()) };
-    args.fitq_prefill.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
+    args.fitq_prefill.check_selected(&args.snapshot, cfg.family_id(), codebook, view.declared_view())?;
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
         check_decode(args.fitq_decode, args.resolved_decode_rows())?;
@@ -3122,15 +3332,15 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     Ok(Opened { view, expert_view, checkpoint, cfg, library, experts })
 }
 
-/// Heads on two GPUs needs token keys; context needs compact pools. Whole MLA
-/// owners can serve either cache, with compact tails only on the actual owner.
-pub fn served_index_cache(requested: engine::IndexCache, split: bool,
+/// Context requires compact pools; heads and whole MLA owners serve whichever
+/// index cache is requested (with compact tails replicated under heads and
+/// owner-local under layers).
+pub fn served_index_cache(requested: engine::IndexCache, _split: bool,
     attention: cuteafd_loader_placement::placement::AttentionPlacement) -> engine::IndexCache {
     use cuteafd_loader_placement::placement::AttentionPlacement;
     let cache = match attention {
         AttentionPlacement::Context => engine::IndexCache::Compact,
-        AttentionPlacement::Heads if split => engine::IndexCache::Keys,
-        _ => requested,
+        AttentionPlacement::Heads | AttentionPlacement::Layers => requested,
     };
     cuteafd_bench::context::set_resolved("index-cache", match cache {
         engine::IndexCache::Keys => "keys", engine::IndexCache::Compact => "compact" });
@@ -3445,9 +3655,9 @@ impl Opened {
     /// the engine serves (`engine.mark_slots`).
     pub fn with_engine<'s, T>(&'s self, args: &EngineArgs, body: impl FnOnce(&engine::GlmfEngine<'_>) -> Result<T>)
         -> Result<T> {
-        self.with_engine_media(args, |_| Ok(Default::default()), body)
+        self.with_engine_media(args, false, |_| Ok(Default::default()), body)
     }
-    pub(super) fn with_engine_media<'s, T>(&'s self, args: &EngineArgs,
+    pub(super) fn with_engine_media<'s, T>(&'s self, args: &EngineArgs, serving: bool,
         prepare_media: impl FnOnce(Option<i32>) -> Result<crate::shared::experts::rtx::dense::Records>,
         body: impl FnOnce(&engine::GlmfEngine<'_>) -> Result<T>) -> Result<T> {
         // A head split whose GPUs lack peer access serves from --device alone, decided before any load or
@@ -3643,6 +3853,12 @@ impl Opened {
             .then_some(available_manifest).flatten();
         let context_mode = (attention.mode == cuteafd_loader_placement::placement::AttentionPlacement::Context).then_some(attention);
         let index_cache = served_index_cache(args.index_cache, split_device.is_some(), attention.mode);
+        if split_device.is_some() && index_cache == engine::IndexCache::Compact {
+            let commit = args.kda_state.compact_commit_program();
+            let name = format!("glmf2_{commit}");
+            programs.spec(&name).with_context(|| format!(
+                "--split-device with compact index cache needs program {name}; this native library predates it"))?;
+        }
         if args.program_decode_rows() > engine::DECODE_ROWS && index_cache == engine::IndexCache::Compact {
             let cap = format!("m{}", engine::WIDE_DECODE_ROWS);
             let commit = args.kda_state.compact_commit_program();
@@ -3651,9 +3867,6 @@ impl Opened {
                 programs.spec(&name).with_context(|| format!(
                     "--decode-rows {} with compact index cache needs program {name}", args.resolved_decode_rows()))?;
             }
-        }
-        if let (Some(device), true, None) = (split_device, index_cache != args.index_cache, context_mode) {
-            tracing::warn!(device, "--index-cache compact is single-GPU under heads; the head split keeps the token keys");
         }
         cuteafd_bench::context::set_resolved("attention-placement", &attention.mode.to_string());
         cuteafd_bench::context::set_resolved("index-cache", match index_cache { engine::IndexCache::Compact => "compact", engine::IndexCache::Keys => "keys" });
@@ -4315,7 +4528,8 @@ impl Opened {
         if let Some(dump) = crate::shared::selection_dump::shared("glm5_flash")? {
             engine.attach_selection_dump(dump)?;
         }
-        let result = with_startup_graphs(engine.has_tp2(), args.serving_graph_policy.is_some(), || {
+        let run = |engine: &engine::GlmfEngine<'_>| {
+            let result = with_startup_graphs(engine.has_tp2(), args.serving_graph_policy.is_some(), || {
                 engine.configure_graph_cache(admitted_graphs)?;
                 for (rank, resolved) in admitted_graphs.policies.iter().enumerate() {
                     tracing::info!(rank, reserve = resolved.bytes, source = %resolved.source,
@@ -4324,9 +4538,20 @@ impl Opened {
                         bootstrap = admitted_graphs.bootstraps[rank], "GLM Flash graph reserve");
                 }
                 probe("graph-capture")
-            }, || engine.check_tp2_routes(), || body(&engine));
-        probe("post-checks")?;
-        drop(engine);
+            }, || engine.check_tp2_routes(), || body(engine));
+            if !self.library.is_quarantined_after_failed_drain() { probe("post-checks")?; }
+            result
+        };
+        let result = if serving {
+            engine.with_serving_owners(&self.library, run)
+        } else {
+            let result = run(&engine);
+            drop(engine);
+            result
+        };
+        // The retained engine still holds both Rc streams. Never try to
+        // reclaim them, or mask the client-visible failure with a refcount error.
+        if self.library.is_quarantined_after_failed_drain() { return result; }
         std::rc::Rc::into_inner(stream_owner).context("glm5_flash lead stream still referenced")?.destroy()?;
         if let Some((_, peer_owner)) = peer_stream_owner {
             std::rc::Rc::into_inner(peer_owner).context("glm5_flash peer stream still referenced")?.destroy()?;

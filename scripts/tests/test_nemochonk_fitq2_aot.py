@@ -41,17 +41,20 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
     wip = _load("nemochonk_fitq2_wip_scopes", ROOT / "scripts/lib/wip_aot_scopes.py")
     assert wip.PROGRAM_SWITCHES["nemochonk"] == "NEMOCHONK"
 
-    for variant, geom, even_tp, uneven_tp in (
-        ("flash", "nemochonk_flash", "2", "3"),
-        ("nano", "nemochonk_nano", "4", "3"),
+    for variant, geom, sample_tps in (
+        ("flash", "nemochonk_flash", ("2", "3", "5", "6", "7")),
+        ("nano", "nemochonk_nano", ("4", "3", "5", "6", "7")),
     ):
         snap = _make_nemochonk_fitq2_snapshot(tmp_path / f"ckpt-{variant}", variant=variant)
-        family, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": even_tp})
-        assert family == "nemochonk"
-        assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
-        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
-        assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
-        assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={even_tp}"
+        for tp in sample_tps:
+            family, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": tp})
+            assert family == "nemochonk"
+            assert scopes["CUTEAFD_WIP_NEMOCHONK_AOT"] == "ON"
+            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
+            assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq"
+            assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={tp}"
+            layouts = wip.exl3_spark_layouts(f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq", int(tp))
+            assert layouts == [f"tp{tp}-rank{r}/m1" for r in range(int(tp))]
 
         # 0-Spark local RTX layout emits coordinator package only.
         _, local_scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": "0"})
@@ -59,13 +62,9 @@ def test_wip_aot_scopes_nemochonk_flash_and_nano_fitq2_format3(tmp_path: Path) -
         assert local_scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local_scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
 
-        # Uneven Spark count fails closed for FITQ.
-        with pytest.raises(ValueError, match="even H128 world"):
-            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": uneven_tp})
-
-        # exl3_spark_layouts derives non-compact rank paths for even NemoChonk worlds.
-        layouts = wip.exl3_spark_layouts(f"{geom}:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5-fitq", int(even_tp))
-        assert layouts == [f"tp{even_tp}-rank{r}/m1" for r in range(int(even_tp))]
+        # Out-of-range Spark counts fail closed.
+        with pytest.raises(ValueError, match="invalid Spark TP"):
+            wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "9"})
 
 
     # Official MXFP4 NemoChonk params.json keeps MXFP4 scope with zero EXL3/FITQ drift.

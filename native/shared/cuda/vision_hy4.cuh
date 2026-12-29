@@ -32,7 +32,15 @@ size_t scratch_hy4_tower(const cuteafd_vision_spec& s,unsigned char* arena,Gener
   take(out.norm,n*h*2);take(out.mlp,n*i*2);phase();
   take(out.grouped,units*4*h*2);take(out.projector,units*m*2);take(out.projector_result,units*o*2);
   take(out.output,hy4_output_capacity(units)*o*2);phase();
-  return phase_base+peak;
+  size_t total=phase_base+peak;
+  if(hy4_has_fq6(s)) {
+    const size_t fq6=hy4_fq6_scratch_bytes(units);
+    out.fitq2_scratch=arena?static_cast<void*>(arena+total):nullptr;
+    total+=aligned(fq6);
+  } else {
+    out.fitq2_scratch=nullptr;
+  }
+  return total;
 }
 
 #ifdef CUTEAFD_HAVE_VISION_ATTENTION_AOT
@@ -73,6 +81,19 @@ int encode_hy4_batch(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float*
     return generic_program(o,"vision_biased_projection_h"+std::to_string(in)+"_o"+std::to_string(width),
       {x,at(w),at(bias),y},{uint64_t(count)});
   };
+  auto linear=[&](uint16_t* x,uint64_t w,uint64_t bias,uint16_t* y,int count,int in,int width,int bit,const char* fq6_prog) -> int {
+    if(!hy4_fq6_bit(s,bit))return biased(x,w,bias,y,count,in,width);
+    if(!o->fitq2_attention || !b.fitq2_scratch)return cudaErrorNotSupported;
+    const uint64_t suh_off=fq6_vision_suh_offset(size_t(in),size_t(width));
+    for(int r=0;r<count;r+=CHUNK) {
+      const int chunk_rows=std::min(CHUNK,count-r);
+      int rc=cuteafd_vision_fitq2_fq6_bias_launch(o->fitq2_attention,fq6_prog,
+        x+size_t(r)*size_t(in),at(w+suh_off),at(w),at(bias),
+        b.fitq2_scratch,y+size_t(r)*size_t(width),chunk_rows,stream);
+      if(rc)return rc;
+    }
+    return 0;
+  };
 #define HY4_RUN(expr) do { int rc=int(expr);if(rc)return drain(o,rc); } while(0)
   // One upload of every image and one download of every span, one sync.
   HY4_RUN(cudaMemcpyAsync(b.rgb,rgb,rgb_bytes,cudaMemcpyHostToDevice,stream));
@@ -111,14 +132,24 @@ int encode_hy4_batch(Owner* o,const uint8_t* rgb,uint64_t rgb_bytes,const float*
     cuteafd_vision_tower_norm norm2{1,t.block_norm_epsilon,block.norm2,s.norm2_bias[layer]};
     HY4_RUN(generic_norm(o,norm1,b.x,b.norm,n,h));
     uint16_t* qkv[3]={b.q,b.k,b.v};
-    for(int part=0;part<3;++part)HY4_RUN(biased(b.norm,block.qkv+part*matrix,block.qkv_bias+part*vector,qkv[part],n,h,h));
+    uint64_t qkv_off=block.qkv;
+    const int base_bit=6*int(layer);
+    for(int part=0;part<3;++part) {
+      const int bit=base_bit+part;
+      HY4_RUN(linear(b.norm,qkv_off,block.qkv_bias+part*vector,qkv[part],n,h,h,bit,
+        "vision_fitq2_fq6_vision_k1152_n1152_r128_a8_bias"));
+      qkv_off+=hy4_fq6_bit(s,bit)?fq6_vision_region_bytes(1152,1152):matrix;
+    }
     HY4_RUN(cuteafd_vision_dynamic_attention_launch(o->attention,b.q,b.k,b.v,b.attention,b.lse,b.lengths,n,scale,stream));
-    HY4_RUN(biased(b.attention,block.proj,block.proj_bias,b.next,n,h,h));
+    HY4_RUN(linear(b.attention,block.proj,block.proj_bias,b.next,n,h,h,base_bit+3,
+      "vision_fitq2_fq6_vision_k1152_n1152_r128_a8_bias"));
     HY4_RUN(generic_residual(o,b.x,b.next,n));
     HY4_RUN(generic_norm(o,norm2,b.x,b.norm,n,h));
-    HY4_RUN(biased(b.norm,block.gate_up,block.gate_up_bias,b.mlp,n,h,inter));
+    HY4_RUN(linear(b.norm,block.gate_up,block.gate_up_bias,b.mlp,n,h,inter,base_bit+4,
+      "vision_fitq2_fq6_vision_k1152_n4304_r128_a8_bias"));
     HY4_RUN(generic_activation(o,b.mlp,n,inter,t.activation));
-    HY4_RUN(biased(b.mlp,block.down,block.down_bias,b.next,n,inter,h));
+    HY4_RUN(linear(b.mlp,block.down,block.down_bias,b.next,n,inter,h,base_bit+5,
+      "vision_fitq2_fq6_vision_k4304_n1152_r16_a8_bias"));
     HY4_RUN(generic_residual(o,b.x,b.next,n));
     HY4_RUN(observe(o,cb,ctx,int(layer)+1,b.x,n,h,false));
     if(layer+1<s.depth)HY4_RUN(generic_teacher_boundary(o,int(layer)+1,b.x,n,h));

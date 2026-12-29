@@ -384,24 +384,14 @@ pub(super) fn layout(
             let what = format!(
                 "Hy4-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks ({SPARK_WORLDS:?}), got {remote_world}"
             );
-            report.refuse_placement(what.clone(), "Use 1, 2, or 4 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.");
-            return empty(vec![what]);
-        }
-        if mode.is_online() && opts.hy4_dfly2 {
-            let what = "Hy4-flash EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (DFly2) until \
-                 Step 4 residency-independent combine preserves strict bitwise spec == decode invariance"
-                .to_string();
-            report.refuse_placement(
-                what.clone(),
-                "Disable DFly2 (--speculator off / SPECULATOR=off) or use EXPERT_SWAP_BOUNDARY=static.",
-            );
+            report.refuse_placement(what.clone(), "Use 1 to 8 Sparks with --rtx 1, or set EXPERT_SWAP_BOUNDARY=off.");
             return empty(vec![what]);
         }
     }
     // Without this, the plan below would quietly leave the Sparks out.
     if model.fitq2.is_some() && remote_world > 0 && !SPARK_WORLDS.contains(&remote_world) {
-        let what = format!("a FITQ 2.0 package of Hy4-flash runs its experts on 1, 2 or 4 Sparks, not on {remote_world}");
-        report.refuse_placement(what.clone(), "Use 1, 2 or 4 Sparks (SPARK_COUNT), or none.");
+        let what = format!("a FITQ 2.0 package of Hy4-flash runs its experts on 1 to 8 Sparks, not on {remote_world}");
+        report.refuse_placement(what.clone(), "Use 1 to 8 Sparks (SPARK_COUNT), or none.");
         return empty(vec![what]);
     }
     let explicit_waves = cuteafd_loader_plan::plan::layout::requested_prefill_waves(opts);
@@ -673,7 +663,7 @@ fn layout_for_experts(
             report.refuse_placement(
                 detail,
                 if opts.expert_swap_boundary.is_enabled() {
-                    "Use 1×RTX + 1/2/4 Sparks on a FITQ 2.0 checkpoint (without DFly2 for EXPERT_SWAP_BOUNDARY=on), or set EXPERT_SWAP_BOUNDARY=off."
+                    "Use 1×RTX + 1/2/4 Sparks on a FITQ 2.0 checkpoint, or set EXPERT_SWAP_BOUNDARY=off."
                 } else if launch.is_some() {
                     "Add Spark ranks or a card, or lower POOL_TOKENS, PREFILL_ROWS or DECODE_ROWS."
                 } else {
@@ -822,11 +812,11 @@ fn layout_for_experts(
         }
     }
 
-    if opts.expert_swap_boundary.is_enabled() {
-        let warning = crate::families::hy4_flash::fitq2::routed::expert_swap_unqualified_warning(
-            opts.expert_swap_boundary,
-            ranks,
-        );
+    if let Some(warning) = crate::families::hy4_flash::fitq2::routed::expert_swap_unqualified_warning(
+        opts.expert_swap_boundary,
+        ranks,
+        inputs.draft.is_some(),
+    ) {
         notes.push(warning.format());
         report.unqualified_work_warnings.push(warning);
     }
@@ -995,8 +985,15 @@ fn layout_for_experts(
         widest as f64 / model.routed_bytes as f64
     };
     if ranks > 0 && onboarded < routed.len() {
+        let split_label = if launch.is_some() {
+            let split = cuteafd_core::tp_units::fitq_spark_split(ranks, cfg.moe_intermediate)
+                .expect("checked FITQ 2.0 Spark world");
+            format!("EP{}xTP{}", split.ep, split.tp)
+        } else {
+            format!("TP{ranks}")
+        };
         notes.push(format!(
-            "Spark: TP{ranks} slices of routed layers {}..={}; widest rank {:.2} GiB",
+            "Spark: {split_label} slices of routed layers {}..={}; widest rank {:.2} GiB",
             routed[onboarded],
             cfg.layers - 1,
             widest as f64 / GIB

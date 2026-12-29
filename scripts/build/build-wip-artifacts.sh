@@ -72,6 +72,17 @@ v41_coordinator_aot=OFF
 # Flash, Muse, ML4; derived per card unless VISION=off). V4.1 and MiMo towers need none.
 vision_attention_aot="${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}"
 case "$vision_attention_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_VISION_ATTENTION_AOT must be ON or OFF, got: $vision_attention_aot" >&2; exit 2 ;; esac
+# Opt-in #1405 native packed FITQ 2.0 AOT exports (default OFF):
+# - CUTEAFD_WIP_FITQ2_NON128_AOT (coordinator-only): plain8 rot_out=64 kv_a + V4.1 fq6 vision.
+# - CUTEAFD_WIP_FITQ2_VISION_AOT (coordinator + Spark expert): Ling-3.3 & GLM-5.4 fq6 vision (requires vision_attention_aot=ON).
+fitq2_non128_aot="${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}"
+case "$fitq2_non128_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_FITQ2_NON128_AOT must be ON or OFF, got: $fitq2_non128_aot" >&2; exit 2 ;; esac
+fitq2_vision_aot="${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}"
+case "$fitq2_vision_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_FITQ2_VISION_AOT must be ON or OFF, got: $fitq2_vision_aot" >&2; exit 2 ;; esac
+if [[ "$fitq2_vision_aot" == ON && "$vision_attention_aot" != ON ]]; then
+  echo "CUTEAFD_WIP_FITQ2_VISION_AOT=ON requires CUTEAFD_WIP_VISION_ATTENTION_AOT=ON" >&2
+  exit 2
+fi
 # Optional Spark siblings retain unquantized BF16 expert inputs. Empty keeps
 # the existing artifact set; requesting one also requires its main FP8 family.
 bf16_families="${CUTEAFD_WIP_FP8_MOE_BF16_FAMILIES:-}"
@@ -90,7 +101,7 @@ done
 hy4f_live_core="${CUTEAFD_WIP_HY4F_LIVE_CORE:-OFF}"
 case "$hy4f_live_core" in ON|OFF) ;; *) echo "CUTEAFD_WIP_HY4F_LIVE_CORE must be ON or OFF" >&2; exit 2 ;; esac
 # Families with FITQ INT8 decode programs in this build (default: every supported FITQ 2.0 family); empty for none.
-fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33}"
+fitq_a8_decode="${CUTEAFD_WIP_FITQ_A8_DECODE-qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq}"
 fitq_a8_decode="${fitq_a8_decode//,/;}"
 # FITQ codes besides fq6 and plain8 with dense core programs in this build; empty for none.
 fitq_dense_codes="${CUTEAFD_WIP_FITQ_DENSE_CODES:-}"
@@ -115,16 +126,6 @@ lfm3_aot="${CUTEAFD_WIP_LFM3_AOT:-OFF}"
 case "$lfm3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LFM3_AOT must be ON or OFF, got: $lfm3_aot" >&2; exit 2 ;; esac
 ling33_aot="${CUTEAFD_WIP_LING33_AOT:-OFF}"
 case "$ling33_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LING33_AOT must be ON or OFF" >&2; exit 2 ;; esac
-ling3_aot="${CUTEAFD_WIP_LING3_AOT:-OFF}"
-case "$ling3_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_LING3_AOT must be ON or OFF, got: $ling3_aot" >&2; exit 2 ;; esac
-ling3_spark_worlds="${CUTEAFD_WIP_LING3_SPARK_WORLDS:-}"
-[[ -z "$ling3_spark_worlds" || "$ling3_spark_worlds" =~ ^[1-8](,[1-8])*$ ]] ||
-  { echo "invalid CUTEAFD_WIP_LING3_SPARK_WORLDS: $ling3_spark_worlds" >&2; exit 2; }
-[[ "$role" == expert ]] || ling3_spark_worlds=""
-# The Ling class banks this role packages: its Spark worlds, or the coordinator's RTX onboarding + NextN experts.
-ling3_banks=()
-if [[ -n "$ling3_spark_worlds" ]]; then ling3_banks=(--worlds "$ling3_spark_worlds")
-elif [[ "$role" == coordinator && "$ling3_aot" == ON ]]; then ling3_banks=(--rtx); fi
 # Ergo programs (wip_aot_scopes.py derives ON for Ergo configs): coordinator
 # exports attention/MXFP4/EXL3/TP/dense-core programs; Spark exports MXFP4/EXL3.
 ergo_aot="${CUTEAFD_WIP_ERGO_AOT:-OFF}"
@@ -139,6 +140,8 @@ esac
 case "$ergo_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_ERGO_AOT must be ON or OFF, got: $ergo_aot" >&2; exit 2 ;; esac
 qwen4_moe_aot="${CUTEAFD_WIP_QWEN4_MOE_AOT:-OFF}"
 case "$qwen4_moe_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_AOT must be ON or OFF, got: $qwen4_moe_aot" >&2; exit 2 ;; esac
+qwen4_moe_head_split_aot="${CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT:-OFF}"
+case "$qwen4_moe_head_split_aot" in ON|OFF) ;; *) echo "CUTEAFD_WIP_QWEN4_MOE_HEAD_SPLIT_AOT must be ON or OFF, got: $qwen4_moe_head_split_aot" >&2; exit 2 ;; esac
 qwen4_moe_spark_role_receipt="${CUTEAFD_WIP_QWEN4_MOE_SPARK_ROLE_RECEIPT:-}"
 if [[ -n "$qwen4_moe_spark_role_receipt" ]]; then
   [[ "$role" == coordinator ]] ||
@@ -283,7 +286,6 @@ native_store_root="${CUTEAFD_WIP_NATIVE_STORE:-$(dirname "$build_dir")/../cache/
 native_store_root="$(realpath -m "$native_store_root")"
 native_items=(libcuteafd_native.so libcuteafd_kernels.so lib-variants PROGRAMS.json V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json V41_EXPERT_WORKSPACES exl3 fp8)
 [[ "$qwen4_moe_aot" != ON ]] || native_items+=(qwen4moe)
-((${#ling3_banks[@]} == 0)) || native_items+=(ling3)
 source "$source_dir/scripts/build/wip-native-store.sh"
 _wip_sorted_tokens() {
   local raw="${1//,/;}"
@@ -309,7 +311,7 @@ wip_native_key() {
   local context_split_effective=OFF mimo_geoms="" glmf_wide="" max_ctx="" live_rows_effective=""
   if [[ "$role" == coordinator ]]; then
     for family_var in \
-      DSV4 ERNIE55F GLM GLM54 GLMF HY4 HY4F INKLING2 INKLING2_MINI KIMIK3 LFM3 LING3 LING33 MIMO MINIMAX ML4 MUSE MUSE_GLIMMER NEMOCHONK QWEN4 QWEN_DENSE STEP5; do
+      DSV4 ERNIE55F GLM GLM54 GLMF HY4 HY4F INKLING2 INKLING2_MINI KIMIK3 LFM3 LING33 MIMO MINIMAX ML4 MUSE MUSE_GLIMMER NEMOCHONK QWEN4 QWEN_DENSE STEP5; do
       local var_name="CUTEAFD_WIP_${family_var}_AOT"
       [[ "${!var_name:-OFF}" != ON ]] || active_families+=("$family_var")
     done
@@ -353,7 +355,6 @@ wip_native_key() {
             hy4) [[ "${CUTEAFD_WIP_HY4_AOT:-OFF}" == ON ]] && active_ns=1 ;;
             ernie55f) [[ "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" == ON ]] && active_ns=1 ;;
             lfm3) [[ "${CUTEAFD_WIP_LFM3_AOT:-OFF}" == ON ]] && active_ns=1 ;;
-            ling3) [[ "${CUTEAFD_WIP_LING3_AOT:-OFF}" == ON ]] && active_ns=1 ;;
             ergo) [[ "$ergo_aot" == ON ]] && active_ns=1 ;;
             *) active_ns=1 ;;
           esac
@@ -365,7 +366,7 @@ wip_native_key() {
       fi
     fi
   fi
-  local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33"
+  local default_fitq_a8_decode="qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq"
   local effective_fitq_a8_decode="${fitq_a8_decode-$default_fitq_a8_decode}"
   effective_fitq_a8_decode="${effective_fitq_a8_decode//,/;}"
   {
@@ -382,15 +383,16 @@ wip_native_key() {
     printf 'host-isas %s\n' "${host_isas[*]}"
     [[ "${CUTEAFD_WIP_ERGO_BMS:-OFF}" != ON ]] || printf 'ergo-bms ON\n'
     [[ "${hy4f_live_core:-OFF}" != ON || "$role" != coordinator ]] || printf 'hy4f-live-core ON\n'
+    [[ "${CUTEAFD_WIP_FITQ2_NON128_AOT:-OFF}" != ON || "$role" != coordinator ]] || printf 'fitq2-non128-aot ON\n'
+    [[ "${CUTEAFD_WIP_FITQ2_VISION_AOT:-OFF}" != ON || "$vision_attention_aot" != ON ]] || printf 'fitq2-vision-aot ON\n'
     [[ "$(_wip_sorted_tokens "$effective_fitq_a8_decode")" == "$(_wip_sorted_tokens "$default_fitq_a8_decode")" ]] || printf 'fitq-a8-decode %s\n' "$(_wip_sorted_tokens "$effective_fitq_a8_decode")"
     [[ -z "${fitq_dense_codes:-}" || "$role" != coordinator ]] || printf 'fitq-dense-codes %s\n' "$(_wip_sorted_tokens "$fitq_dense_codes")"
     printf 'expert-families %s\n' "$(_wip_sorted_tokens "$expert_families")"
     if [[ "$role" == expert ]]; then
-      printf 'bf16-families %s\nspark-tp-roles %s\ngeneric-spark-counts %s\nling3-spark-worlds %s\n' \
+      printf 'bf16-families %s\nspark-tp-roles %s\ngeneric-spark-counts %s\n' \
         "$(_wip_sorted_tokens "$bf16_families")" \
         "$(_wip_sorted_tokens "$spark_tp_roles")" \
-        "$(_wip_sorted_tokens "${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}")" \
-        "${ling3_spark_worlds:-}"
+        "$(_wip_sorted_tokens "${CUTEAFD_WIP_GENERIC_SPARK_COUNTS:-}")"
     else
       printf 'coordinator-families %s\ncontext-split %s\nmimo-geometries %s\nglmf-wide %s\ndsv4-max-context %s\nlive-rows %s\n' \
         "${active_families[*]}" "$context_split_effective" "$mimo_geoms" "$glmf_wide" "$max_ctx" "$live_rows_effective"
@@ -399,11 +401,6 @@ wip_native_key() {
     env | { grep -E '^(CUTEAFD_EXL3_ROUTE_BLOCKS|CUTEAFD_EXPORT_NARROW_AOT|CUTEAFD_EXPORT_HC_LAGGED|B12X_DSA_TOPK_DETERMINISTIC|CUTE_DSL_|CUTLASS_|NVCC_|PTXAS_|TRITON_)' || true; } |
       { grep -vE '^(TRITON_CACHE_DIR|CUTE_DSL_CACHE_DIR)=' || true; } |
       LC_ALL=C sort
-    if [[ -n "${ling3_banks[*]:-}" ]]; then
-      # Class captures use the comparison worker and kernel recorder, which
-      # the normal native key excludes from unrelated family builds.
-      (cd "$source_dir" && sha256sum scripts/build/{compare-sm-exports,kernel-records}.py scripts/qualify/deepseek_v41/inspect-cute-object.py)
-    fi
     wip_native_required_items | LC_ALL=C sort
     # Only submodule locks consumed by the native phase (never Rust-only transformers
     # or host-only tools; xgrammar only when enabled).
@@ -458,7 +455,7 @@ native_started=$SECONDS
 # The output holds exactly this build's native files: no package from an earlier
 # build's scopes survives into the slot.
 for item in "${native_items[@]}"; do rm -rf "${output_dir:?}/$item"; done
-rm -rf "${output_dir:?}/qwen4moe" "${output_dir:?}/ling3"
+rm -rf "${output_dir:?}/qwen4moe"
 if ((native_hit)); then
   echo "WIP native outputs: reusing $native_entry (no CMake, no export)"
   # Only native files are restored: the daemon and its provenance come from Cargo.
@@ -480,6 +477,8 @@ cmake \
   -DCUTEAFD_BUILD_KIND=development \
   -DCUTEAFD_ENABLE_CUDA=ON \
   -DCUTEAFD_ENABLE_VISION_ATTENTION_AOT="$vision_attention_aot" \
+  -DCUTEAFD_ENABLE_FITQ2_NON128_AOT="$( [[ "$role" == coordinator ]] && echo "$fitq2_non128_aot" || echo OFF)" \
+  -DCUTEAFD_ENABLE_FITQ2_VISION_AOT="$fitq2_vision_aot" \
   -DCUTEAFD_ENABLE_AUDIO_AOT="$audio_aot" \
   -DCUTEAFD_ENABLE_V41_EXPERT_AOT="$v41_expert_aot" \
   -DCUTEAFD_SPARK_TP_ROLES="$spark_tp_roles" \
@@ -518,11 +517,10 @@ cmake \
   -DCUTEAFD_ENABLE_HY4_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_HY4_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERNIE55F_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_ERNIE55F_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_LFM3_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_LFM3_AOT:-OFF}" || echo OFF)" \
-  -DCUTEAFD_ENABLE_LING3_SPARK_AOT="$( [[ -n "$ling3_spark_worlds" ]] && echo ON || echo OFF)" \
-  -DCUTEAFD_ENABLE_LING3_AOT="$( [[ "$role" == coordinator ]] && echo "$ling3_aot" || echo OFF)" \
   -DCUTEAFD_ENABLE_ERGO_AOT="$ergo_aot" \
   -DCUTEAFD_WIP_ERGO_BMS="${CUTEAFD_WIP_ERGO_BMS:-OFF}" \
   -DCUTEAFD_ENABLE_QWEN4_MOE_AOT="$qwen4_moe_aot" \
+  -DCUTEAFD_ENABLE_QWEN4_MOE_HEAD_SPLIT_AOT="$( [[ "$role" == coordinator ]] && echo "$qwen4_moe_head_split_aot" || echo OFF)" \
   -DCUTEAFD_ENABLE_NEMOCHONK_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_MUSE_GLIMMER_AOT="$( [[ "$role" == coordinator ]] && echo "${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF}" || echo OFF)" \
   -DCUTEAFD_ENABLE_V41_ATTENTION_AOT="$v41_coordinator_aot" \
@@ -708,18 +706,11 @@ fi
 # optional package flags use that same codec table.
 if ((${native_hit:-0})); then
   :
-elif [[ "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_GLM54_AOT:-OFF};${CUTEAFD_WIP_LING33_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF};${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF};${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF};$ling3_aot" == *ON* ) || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
+elif [[ "${v41_expert_aot:-OFF}" == ON || ( "$role" == coordinator && "${CUTEAFD_WIP_DSV4_AOT:-OFF};${CUTEAFD_WIP_GLM_AOT:-OFF};${CUTEAFD_WIP_GLM54_AOT:-OFF};${CUTEAFD_WIP_LING33_AOT:-OFF};${CUTEAFD_WIP_MIMO_AOT:-OFF};${CUTEAFD_WIP_GLMF_AOT:-OFF};${CUTEAFD_WIP_QWEN4_AOT:-OFF};${CUTEAFD_WIP_QWEN_DENSE_AOT:-OFF};${CUTEAFD_WIP_STEP5_AOT:-OFF};${CUTEAFD_WIP_KIMIK3_AOT:-OFF};${CUTEAFD_WIP_MUSE_AOT:-OFF};${CUTEAFD_WIP_ML4_AOT:-OFF};${CUTEAFD_WIP_MINIMAX_AOT:-OFF};${CUTEAFD_WIP_INKLING2_AOT:-OFF};${CUTEAFD_WIP_INKLING2_MINI_AOT:-OFF};${CUTEAFD_WIP_HY4F_AOT:-OFF};${CUTEAFD_WIP_HY4_AOT:-OFF};${CUTEAFD_WIP_ERNIE55F_AOT:-OFF};${CUTEAFD_WIP_LFM3_AOT:-OFF};${CUTEAFD_WIP_NEMOCHONK_AOT:-OFF};${CUTEAFD_WIP_MUSE_GLIMMER_AOT:-OFF}" == *ON* ) || "${ergo_aot:-OFF}" == ON || "${qwen4_moe_aot:-OFF}" == ON \
     || ( "$role" == expert && ( -n "${expert_families:-}${bf16_families:-}" || "${exl3_aot:-OFF}" == ON || "${v41_nvfp4_aot:-OFF}" == ON || "${v41_expert_aot:-OFF}" == ON ) ) ]]; then
   install -m 0644 "$build_dir/native/dsv4_programs/dsv4_programs.json" "$output_dir/PROGRAMS.json"
 else
   printf '%s\n' '{"schema":1,"programs":[]}' >"$output_dir/PROGRAMS.json"
-fi
-# Finalize the union before other packages bind its digest.
-if ((${#ling3_banks[@]})); then
-  ling3_mode=(--build-dir "$build_dir/native")
-  ((${native_hit:-0} == 0)) || ling3_mode=(--verify)
-  python3 "$source_dir/scripts/build/package-ling3-spark.py" "${ling3_banks[@]}" \
-    --manifest "$output_dir/PROGRAMS.json" "${ling3_mode[@]}"
 fi
 if [[ "${qwen4_moe_aot:-OFF}" == ON ]]; then
   qwen4_moe_role="$([[ "$role" == coordinator ]] && echo coordinator || echo spark)"
@@ -798,13 +789,10 @@ fi
   cd "$output_dir"
   qwen4_moe_kit_files=()
   [[ ! -d qwen4moe ]] || mapfile -t qwen4_moe_kit_files < <(find qwen4moe -type f | LC_ALL=C sort)
-  ling3_kit_files=()
-  [[ ! -d ling3 ]] || mapfile -t ling3_kit_files < <(find ling3 -type f | LC_ALL=C sort)
   kernels_files=()
   [[ ! -f libcuteafd_kernels.so ]] || kernels_files+=(libcuteafd_kernels.so)
   sha256sum cuteafd libcuteafd_native.so ${kernels_files[@]+"${kernels_files[@]}"} V41_EXPERT_AOT.json V41_EXPERT_TP_AOT.json V41_FP8_AOT.json PROGRAMS.json \
     $(find bin-variants lib-variants V41_EXPERT_WORKSPACES -type f | LC_ALL=C sort) \
-    ${ling3_kit_files[@]+"${ling3_kit_files[@]}"} \
     ${qwen4_moe_kit_files[@]+"${qwen4_moe_kit_files[@]}"} >ARTIFACT_SHA256SUMS
   sha256sum -c ARTIFACT_SHA256SUMS
 )

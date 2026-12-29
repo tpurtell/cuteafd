@@ -181,36 +181,20 @@ impl SparkAdmission {
             // Ergo workers admit the source-locked native registry (see
             // service::validate_topology), not the generic package table,
             // which does not carry Ergo. Expect what the workers load.
-            // Ling ranks hold class banks over each layer's own slice: EXL3 K4
-            // uses BF16 endpoints and official FP8 uses FP8-K32 wire endpoints
-            // with whole 128-row exact LayerShard blocks.
-            let class_banks = cuteafd_loader_ling3::plan::experts::ling::LingRoutedCatalog::from_catalog(catalog);
-            let recipe = if let Some(routed) = class_banks {
-                routed.spark_banks(tp, &working.spark_layers)?;
-                let ingress = routed.format().spark_ingress();
-                ensure!(model.endpoints.iter().all(|endpoint| endpoint.ingress == ingress),
-                    "Ling {} Spark class banks require {ingress:?} endpoints", routed.format().tag());
-                None
-            } else if geometry.family() == Some("ergo") {
-                Some(cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &working.spark_layers)?)
+            let recipe = if geometry.family() == Some("ergo") {
+                cuteafd_loader::plan::experts::checkpoint_ergo_native_recipe(&headers, tp, &working.spark_layers)?
             } else {
-                Some(cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, &working.spark_layers)?)
+                cuteafd_loader::plan::experts::checkpoint_spark_recipe(&headers, tp, &working.spark_layers)?
             };
-            let recipe = || recipe.as_ref().context("Spark admission has no package recipe");
             (0..world).map(|rank| {
                 let shard = rank;
                 let layout = if catalog.exl3().is_some() {
                     SparkResidentLayout::Exl3 { world: tp, rank: shard }
                 } else if catalog.fp8().is_some() {
-                    let slicing = if class_banks.is_some() {
-                        cuteafd_loader_placement::formats::fp8_experts::Slicing::Blocks(128)
-                    } else {
-                        recipe()?.slicing
-                    };
-                    SparkResidentLayout::Fp8 { world: tp, rank: shard, slicing }
+                    SparkResidentLayout::Fp8 { world: tp, rank: shard, slicing: recipe.slicing }
                 } else if catalog.nvfp4().is_some() {
                     SparkResidentLayout::Nvfp4 { world: tp, rank: shard,
-                        stored_width: *recipe()?.widths.get(shard).context("Spark recipe has no rank width")? }
+                        stored_width: *recipe.widths.get(shard).context("Spark recipe has no rank width")? }
                 } else { SparkResidentLayout::Native { world: tp, rank: shard } };
                 SparkAssignment::from_catalog(catalog, working, rank, layout, &model.endpoints, model.rings)
                     .with_context(|| format!("Spark admission rank {rank} checkpoint assignment"))
@@ -477,19 +461,20 @@ impl SparkAdmission {
             "FITQ 2.0 Spark routed_tp {routed_tp} must evenly divide world {world}"
         );
         let ep_groups = world / routed_tp;
+        let v41 = geometry == ExpertGeometry::DEEPSEEK_V41;
+        ensure!(!v41 || ep_groups == 1, "V4.1 FITQ 2.0 Spark ranks require EP1");
         ensure!(
-            (geometry.intermediate as usize) % routed_tp == 0,
+            v41 || (geometry.intermediate as usize) % routed_tp == 0,
             "FITQ 2.0 Spark routed_tp {routed_tp} must evenly divide intermediate {}",
             geometry.intermediate
         );
         ensure!(
-            (geometry.experts as usize) % ep_groups == 0,
-            "FITQ 2.0 Spark ep_groups {ep_groups} must evenly divide experts {}",
+            ep_groups > 0 && ep_groups <= geometry.experts as usize,
+            "FITQ 2.0 Spark ep_groups {ep_groups} exceeds experts {}",
             geometry.experts
         );
 
-        let expected_width = geometry.intermediate as usize / routed_tp;
-        let expected_experts = geometry.experts as usize / ep_groups;
+        let _ = ep_groups;
         // Track global expert sets per (layer_idx, ep_rank) to prove exact disjoint coverage across EP groups.
         let mut ep_expert_sets: Vec<Vec<Option<BTreeSet<usize>>>> =
             vec![vec![None; ep_groups]; working.spark_layers.len()];
@@ -499,6 +484,17 @@ impl SparkAdmission {
         for (rank, input) in ranks.iter().enumerate() {
             let ep_rank = rank / routed_tp;
             let expected_tp_rank = rank % routed_tp;
+            // FITQ slots retain one contiguous H128 range for the whole rank.
+            // Layer rotation would move both fused halves and the down input signs.
+            let (expected_start, expected_width) = if v41 {
+                let shard = cuteafd_loader_placement::formats::fitq2::routed_shard(
+                    geometry.intermediate as usize, routed_tp, expected_tp_rank,
+                )?;
+                (shard.first, shard.width)
+            } else {
+                let width = geometry.intermediate as usize / routed_tp;
+                (expected_tp_rank * width, width)
+            };
             let mut layer_plans = Vec::with_capacity(input.plans.len());
             for (layer_idx, (&layer, plan)) in working
                 .spark_layers
@@ -507,6 +503,17 @@ impl SparkAdmission {
                 .enumerate()
             {
                 let layer_geom = ExpertPackage::of(entries, layer)?.geometry;
+                let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(
+                    layer_geom.experts as usize,
+                    ep_groups,
+                    ep_rank,
+                )
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "FITQ 2.0 Spark rank {rank} layer {layer}: invalid EP group {ep_rank}/{ep_groups} for {} experts",
+                        layer_geom.experts
+                    )
+                })?;
                 ensure!(
                     plan.spark,
                     "FITQ 2.0 Spark rank {rank} layer {layer} ({}) requires spark=true staging plan",
@@ -520,7 +527,7 @@ impl SparkAdmission {
                         && plan.experts == expected_experts
                         && plan.global_intermediate == layer_geom.intermediate as usize
                         && plan.local_intermediate == expected_width
-                        && plan.intermediate_start == expected_tp_rank * expected_width
+                        && plan.intermediate_start == expected_start
                         && plan.gated == layer_geom.activation.is_gated(),
                     "FITQ 2.0 Spark rank {rank} layer {layer} ({}) disagrees with {} EP{ep_groups}xTP{routed_tp} \
                      geometry/gatedness (got rank={}/{}, experts={}, width={}, start={})",
@@ -677,12 +684,17 @@ impl SparkAdmission {
     ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
         ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world, "invalid FITQ Spark rank");
         model.validate(geometry)?;
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)
+            .map_err(|_| anyhow::anyhow!(
+                "invalid FITQ Spark world {world} for intermediate {}",
+                geometry.intermediate
+            ))?;
         let entry = [ExpertPackage {
             geometry,
             package: package.to_path_buf(),
             layers: Vec::new(),
         }];
-        Self::fitq2_packages_workspace(model, &entry, &[], world, 1, rank, programs.into(), order, &[])
+        Self::fitq2_packages_workspace(model, &entry, &[], split.tp, split.ep, rank, programs.into(), order, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -806,15 +818,16 @@ impl SparkAdmission {
                     cap,
                     programs,
                 )?;
-                Exl3Execution::validate_fitq2_manifest(
-                    &meta,
-                    entry_geom,
-                    cap,
-                    routed_tp,
-                    ep_groups,
-                    tile_order,
-                    [12, 1],
-                )
+                if entry_geom == ExpertGeometry::DEEPSEEK_V41 {
+                    ensure!(ep_groups == 1, "V4.1 FITQ 2.0 Spark ranks require EP1");
+                    Exl3Execution::validate_fitq2_spark_rank(
+                        &meta, entry_geom, cap, routed_tp, rank, tile_order,
+                    )
+                } else {
+                    Exl3Execution::validate_fitq2_manifest(
+                        &meta, entry_geom, cap, routed_tp, ep_groups, tile_order, [12, 1],
+                    )
+                }
                 .with_context(|| {
                     format!(
                         "FITQ 2.0 Spark rank {rank} m{cap} routed program ({})",
@@ -3770,6 +3783,107 @@ mod tests {
     }
 
     #[test]
+    fn plan_fitq2_v41_tp4_keeps_fixed_h128_ranges_across_layers() -> Result<()> {
+        use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3};
+        use cuteafd_loader_placement::{
+            formats::fitq2::{ExpertTileOrder, RoutedLayerStaging, plan_routed_layer_staging},
+            plan::{checkpoint::{CheckpointView, CoreView}, fitq_prefill::Policy},
+        };
+
+        let geom = ExpertGeometry::DEEPSEEK_V41;
+        let ranges = [(0, 640), (640, 640), (1280, 512), (1792, 512)];
+        let world = ranges.len();
+        let working = SparkWorkingSet {
+            rtx_layers: vec![], spark_layers: vec![1, 39], spark_ranks: world, prefill_lanes: 1,
+        };
+        let model = fixture_model();
+        let order = ExpertTileOrder::InputMajor;
+        let caps = crate::shared::experts::exl3::execution::Exl3RowPolicy::for_geometry(geom)
+            .capacities(model.executions.compiled_capacity() as usize)?;
+        use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
+        let prefix = |layer: usize| format!("layers.{layer}.ffn");
+        let bits = [FITQ_FQ2, FITQ_FQ3];
+        let snap = tempfile::tempdir()?;
+        let (hidden, inter) = (geom.hidden as usize, geom.intermediate as usize);
+        let mut linears = Vec::new();
+        let mut signs = Vec::new();
+        for &layer in &working.spark_layers {
+            for (role, shape) in [("gate_up", [2 * inter, hidden]), ("down", [hidden, inter])] {
+                let sign_in = format!("L{layer}.{role}.in");
+                signs.push((sign_in.clone(), shape[1], layer as i64, 0));
+                for expert in 0..geom.experts {
+                    linears.push(FixtureLinearSpec {
+                        record_name: format!("{}.experts.{expert}.{role}", prefix(layer)),
+                        layer: layer as i64, role: role.into(), shape, shard: 0,
+                        code: (if expert % 2 == 0 { "fq2" } else { "fq3" }).into(),
+                        sign_in: sign_in.clone(),
+                    });
+                }
+            }
+        }
+        let refs: Vec<_> = signs.iter().map(|(name, n, layer, shard)|
+            (name.as_str(), *n, *layer, *shard)).collect();
+        generate_sparse_checkpoint(snap.path(), 1, geom.layers as usize, None, &refs, &linears, &[]);
+        let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        let mut packages = Vec::new();
+        let mut staged = Vec::new();
+        for (rank, &(_, width)) in ranges.iter().enumerate() {
+            let pkg = tempfile::tempdir()?;
+            write_spark_fitq2_slot_package(pkg.path(), ExpertGeometry { intermediate: width, ..geom },
+                1, 1, SlotClass::for_codes(bits)?, order, &caps, "bf16", false)?;
+            packages.push(pkg);
+            staged.push(working.spark_layers.iter().map(|&layer|
+                plan_routed_layer_staging(&view, &prefix(layer), world, rank, true, false, order)
+            ).collect::<Result<Vec<_>>>()?);
+        }
+        let mut inputs: Vec<_> = staged.iter().zip(&packages).map(|(plans, pkg)| Fitq2SparkRankInput {
+            plans, package: pkg.path(), device_budget: 64 << 30,
+        }).collect();
+        let installed = SparkAdmission::plan_fitq2(&view, geom, &working, world, model.clone(),
+            Policy::Exact, &inputs)?;
+        assert!(!installed.execution_owners_are_upper_bounds());
+        for (rank, &(first, width)) in ranges.iter().enumerate() {
+            let assignment = &installed.assignments[rank];
+            let local = ExpertGeometry { intermediate: width, ..geom };
+            assert_eq!(assignment.resident_bytes,
+                hand_computed_fitq2_rank_arena_bytes(local, 1, 1, bits, working.spark_layers.len()));
+            assert_eq!(assignment.slices.len(), working.spark_layers.len());
+            for (slice, &layer) in assignment.slices.iter().zip(&working.spark_layers) {
+                assert_eq!((slice.layer, slice.first, slice.width, slice.stored_width),
+                    (layer as u32, first, width, width));
+            }
+        }
+        inputs[0].package = packages[2].path();
+        let wrong_bank = SparkAdmission::plan_fitq2(&view, geom, &working, world, model.clone(),
+            Policy::Exact, &inputs).err().context("accepted rank 2 package on rank 0")?;
+        assert!(format!("{wrong_bank:#}").contains("geometry or Option-C contract"), "{wrong_bank:#}");
+
+        let owners = installed.execution_owners().context("missing installed owners")?;
+        let remote = |plans: &[Vec<RoutedLayerStaging>]| {
+            let ranks: Vec<_> = plans.iter().zip(owners).map(|(plans, &workspace_bound)|
+                Fitq2RemoteSparkRankInput { plans, workspace_bound, device_budget: 64 << 30 }
+            ).collect();
+            SparkAdmission::plan_fitq2_remote_workers(&view, geom, &working, world, model.clone(),
+                Policy::Exact, &ranks)
+        };
+        let admitted = remote(&staged)?;
+        assert!(admitted.execution_owners_are_upper_bounds());
+        assert_eq!(admitted.assignments, installed.assignments);
+        staged[2][1].intermediate_start = 2 * 512;
+        let bad_start = remote(&staged).err().context("accepted rank times local width")?;
+        assert!(format!("{bad_start:#}").contains("rank 2 layer 39"), "{bad_start:#}");
+        staged[2][1].intermediate_start = 1280;
+        staged[2][1].local_intermediate = 640;
+        let bad_width = remote(&staged).err().context("accepted wrong rank width")?;
+        assert!(format!("{bad_width:#}").contains("rank 2 layer 39"), "{bad_width:#}");
+        staged[2][1].local_intermediate = 512;
+        staged[0][0].world = 2;
+        let bad_ep = remote(&staged).err().context("accepted V4.1 EP2")?;
+        assert!(format!("{bad_ep:#}").contains("require EP1"), "{bad_ep:#}");
+        Ok(())
+    }
+
+    #[test]
     fn plan_fitq2_admits_qwen4_nemochonk_glmf_exact_accounting_and_fails_closed() -> Result<()> {
         use cuteafd_core::memory_policy::MemoryPolicy;
         use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
@@ -4632,7 +4746,7 @@ mod tests {
         .expect("swapped EP0/EP1 plans across ranks 0..3 and 4..7 must fail closed")
         .to_string();
         assert!(
-            swapped_err.contains("outside EP group 0 block 0..128"),
+            swapped_err.contains("belongs to EP group 1, not EP group 0"),
             "unexpected swapped-EP error: {swapped_err}"
         );
 

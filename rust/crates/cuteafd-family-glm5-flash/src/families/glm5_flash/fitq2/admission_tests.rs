@@ -6,10 +6,10 @@ use cuteafd_loader_glm5_flash::{
 };
 use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_sparse_checkpoint};
 use cuteafd_loader_placement::{
-    placement::{Baseline, inventory, planner::Location},
+    placement::{Baseline, OnboardSetting, inventory, planner::Location},
     plan::{checkpoint::CoreView, fitq_prefill::Policy},
 };
-use cuteafd_loader_plan::plan::{MediaMode, layout::LayoutOptions};
+use cuteafd_loader_plan::plan::{ExpertPlacement, MediaMode, PlanOptions, layout::LayoutOptions};
 use serde_json::json;
 use std::path::Path;
 
@@ -1203,13 +1203,216 @@ fn glmf_fitq2_slot_spark_worker_mount() -> Result<()> {
     Ok(())
 }
 
+/// Review #5436 `[IMPORTANT #7 & #8]`: `service::glmf_fitq2::mount` on an EP>1 Spark world
+/// (`3` Sparks = `EP3xTP1`, 96 interleaved experts per rank) chains `.for_rank(world, rank)?`,
+/// giving each rank its distinct `executor_id` and translating global expert IDs `0..288` into
+/// local `e / 3` (`-1` for foreign experts) on the uploaded `input.route_ids` device plane.
+#[test]
+fn glmf_fitq2_slot_spark_worker_mount_ep3_routes_and_executors() -> Result<()> {
+    use crate::shared::{
+        experts::{
+            execution::HostExpertExchange,
+            rtx::exl3::fitq2::fixture::install_cpu_slot_modules,
+            service::glmf_fitq2::mount,
+        },
+        placement::fitq2_fixture::write_spark_fitq2_slot_package,
+    };
+    use cuteafd_core::ExpertGeometry;
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
+    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, placement::Onboard};
+    use cuteafd_transport::{
+        expert::{
+            BackboneRequest, SparkWorld,
+            EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16,
+        },
+        ExpertProtocolV2Request, ExpertProtocolV2RouteEntry, ExpertProtocolV2RowDescriptor,
+        ExpertV2Dtype, ExpertV2SourceKind,
+    };
+
+    if receipt_child("glmf_fitq2_slot_spark_worker_mount_ep3_routes_and_executors")? {
+        return Ok(());
+    }
+    const GEOMETRY: ExpertGeometry = ExpertGeometry::GLM5_FLASH;
+    const SPARKS: usize = 3;
+    const TOPK: u32 = GEOMETRY.topk;
+    const ROWS: u32 = GEOMETRY.experts / TOPK; // 36 rows * 8 topk = 288 global experts
+    cuteafd_core::set_expert_geometry(GEOMETRY).map_err(|_| anyhow::anyhow!("geometry set"))?;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.strict_device_free(&library, true)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    fixture.configure_device_identity(&library, 48, 12, 1, "fixture")?;
+    library.cuda_set_device(0)?;
+    let device = Device {
+        library: &library,
+        id: 0,
+    };
+
+    let dir = tempfile::tempdir_in(fixture.directory())?;
+    checkpoint_with_routed_codes(
+        dir.path(),
+        &[(42, &["fq1p25", "fq1p75", "fq2"]), (44, &["fq1p25"])],
+    )?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let cfg = GlmNextConfig::from_hf(&view.config()?)?;
+    let split = cuteafd_core::tp_units::fitq_spark_split(SPARKS, GEOMETRY.intermediate as usize)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert_eq!((split.ep, split.tp), (3, 1));
+    let compiled = cuteafd_core::tp_units::fitq_ep_compiled_experts(GEOMETRY.experts as usize, split.ep)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let local_geom = ExpertGeometry {
+        experts: compiled as u32,
+        ..GEOMETRY
+    };
+    let package = tempfile::tempdir_in(fixture.directory())?;
+    let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(GEOMETRY).capacities(256)?;
+    write_spark_fitq2_slot_package(
+        package.path(),
+        GEOMETRY,
+        split.tp,
+        split.ep,
+        SlotClass::M,
+        ExpertTileOrder::InputMajor,
+        &capacities,
+        "bf16",
+        false,
+    )?;
+    let dirs: Vec<_> = capacities
+        .iter()
+        .map(|cap| package.path().join(format!("m{cap}")))
+        .collect();
+    let handles = install_cpu_slot_modules(&dirs, local_geom, split.tp, SlotClass::M, 2)?;
+    let programs = RoutedPrograms {
+        prefill: Policy::Exact,
+        decode: Policy::Exact,
+        c6_decode: false,
+    };
+    let mut input = inputs(&cfg, 2, inventory::PRO_TOTAL_BYTES);
+    input.spark_ranks = SPARKS;
+    input.onboard = Onboard::Layers(0);
+    input.prefill_lanes = 2;
+    input.prefill_rows = 256;
+    input.drafter_bytes = 0;
+    input.drafter_weights.0 = 0;
+    input.expert_workspace = 0;
+    input.tp2_workspace = [0; 2];
+    let process = ProcessOwners::new((512 << 30, 512 << 30), 8 << 30)
+        .with_spark_capacities(vec![96 << 30; SPARKS]);
+    let (_, _, admission) = admit_split(
+        &view,
+        input,
+        188,
+        &[1, 0],
+        None,
+        &[package.path(); SPARKS],
+        programs,
+        process,
+    )?;
+    let selection = admission.selection_for_test();
+    let model = selection.model().unwrap();
+    let world = SparkWorld::canonical(SPARKS)?;
+
+    let mut seen_executors = std::collections::BTreeSet::new();
+    for rank in 0..SPARKS {
+        let mut mounted = mount(device, &view, selection, world, rank, package.path(), 96 << 30)?;
+        assert_eq!(mounted.assignment, admission.admitted().1[rank]);
+        assert_eq!(mounted.workspace, admission.execution_owners().unwrap()[rank]);
+        assert_eq!(mounted.workers.len(), model.executions.owners().count());
+        let expected_executor = world.topology().executor_id(rank)?;
+        assert!(seen_executors.insert(expected_executor), "duplicate executor id for rank {rank}");
+        for (worker, extent) in mounted.workers.iter_mut().zip(model.executions.owners()) {
+            let kind = match extent.owner {
+                cuteafd_core::ExecutionOwner::Decode(_) => ExpertV2SourceKind::Decode,
+                cuteafd_core::ExecutionOwner::Prefill => ExpertV2SourceKind::Prefill,
+            };
+            let input_dtype = ExpertV2Dtype::Fp8E4m3Ue8m0K32;
+            let row_bytes = input_dtype.row_bytes(GEOMETRY.hidden as usize)?;
+            let mut request = ExpertProtocolV2Request::new(
+                1,
+                1,
+                42,
+                GEOMETRY.hidden,
+                input_dtype,
+                (0..ROWS)
+                    .map(|row| ExpertProtocolV2RowDescriptor {
+                        row_id: row.into(),
+                        source_kind: kind,
+                        source_request_id: 1,
+                        token_position: row.into(),
+                        route_offset: row * TOPK,
+                        route_count: TOPK,
+                    })
+                    .collect(),
+                (0..ROWS * TOPK)
+                    .map(|route| ExpertProtocolV2RouteEntry {
+                        row_index: route / TOPK,
+                        expert_id: route,
+                        gate_weight: 0.125,
+                    })
+                    .collect(),
+                vec![0; ROWS as usize * row_bytes],
+            )?;
+            request.header.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
+            let frame = request.encode()?;
+            let mut exchange = HostExpertExchange::new(extent.capacity)?;
+            worker.bind_layer(0)?;
+            let mut replies = Vec::new();
+            worker.execute_host_chunks(
+                &BackboneRequest::parse(&frame, extent.capacity)?,
+                expected_executor,
+                &mut exchange,
+                &mut vec![0; extent.capacity as usize],
+                1 << 20,
+                |reply| {
+                    replies.push((reply.header.executor_id, reply.header.row_count));
+                    Ok(())
+                },
+            )?;
+            worker.synchronize()?;
+            assert_eq!(replies, [(expected_executor, ROWS)], "rank {rank}, {kind:?}");
+            let mut launches = Vec::new();
+            for handle in &handles {
+                launches.extend(
+                    Fixture::take_exl3_launches(handle)?
+                        .into_iter()
+                        .filter(|l| l.kind == 'r'),
+                );
+            }
+            assert_eq!(launches.len(), 1, "rank {rank}, {kind:?}");
+            let (_, ids) = worker
+                .census_views()
+                .into_iter()
+                .find(|(name, _)| name == "input.route_ids")
+                .context("missing route ID plane")?;
+            let mut bytes = vec![0u8; (ROWS * TOPK) as usize * std::mem::size_of::<i32>()];
+            library.copy_d2h_quiescent(&mut bytes, ids)?;
+            for (global, chunk) in bytes.chunks_exact(4).enumerate() {
+                let actual = i32::from_ne_bytes(chunk.try_into().unwrap());
+                let expected = cuteafd_core::tp_units::fitq_ep_translate_route(
+                    global as i32,
+                    GEOMETRY.experts as usize,
+                    split.ep,
+                    rank,
+                );
+                assert_eq!(actual, expected, "rank {rank}, {kind:?}, expert {global}");
+            }
+        }
+        drop(mounted);
+        assert_eq!(fixture.device_free_mismatch(&library)?.0, 0);
+    }
+    assert_eq!(seen_executors.len(), SPARKS);
+    Ok(())
+}
+
 /// #1378: the experts on 1, 2 and 4 Sparks decode in INT8 beside those on the cards, fq5 among their codes. Plan and
 /// selection take the same programs, and the exporter's recipe has the bytes of the installed files. A build whose Sparks
 /// lack a program runs on the cards alone, down to the smallest cards that hold every layer, and refuses layers on the
 /// Sparks by name.
 #[test]
 fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
-    use crate::shared::{experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode},
+    use crate::shared::{experts::rtx::exl3::fitq2::fixture::{write_rtx_slot_package, write_slot_a8_decode, write_slot_a8_decode_ep},
         placement::fitq2_fixture::write_spark_fitq2_slot_package};
     use cuteafd_loader_io::formats::fitq2::slots::SlotClass::X;
     use cuteafd_loader_placement::placement::Onboard;
@@ -1221,12 +1424,14 @@ fn glmf_fitq2_slot_experts_decode_in_int8_on_sparks() -> Result<()> {
     let caps = [1, 80, 128, 256];
     write_rtx_slot_package(cards.path(), geometry, 2, X, INPUT_MAJOR, [12, 0], "fp32", &caps, true, true)?;
     write_slot_a8_decode(cards.path(), geometry, 2, X, INPUT_MAJOR, false)?;
-    for world in [1usize, 2, 4] {
+    for world in [1usize, 2, 3, 4, 6] {
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let sparks = tempfile::tempdir()?;
         let ranks: Vec<_> = (0..world).map(|rank| sparks.path().join(format!("tp{world}-rank{rank}"))).collect();
         for rank in &ranks {
-            write_spark_fitq2_slot_package(rank, geometry, world, 1, X, INPUT_MAJOR, &caps, "bf16", true)?;
-            write_slot_a8_decode(rank, geometry, world, X, INPUT_MAJOR, true)?;
+            write_spark_fitq2_slot_package(rank, geometry, split.tp, split.ep, X, INPUT_MAJOR, &caps, "bf16", true)?;
+            write_slot_a8_decode_ep(rank, geometry, split.tp, split.ep, X, INPUT_MAJOR, true)?;
         }
         let packages: Vec<_> = ranks.iter().map(|rank| rank.as_path()).collect();
         let admit_on = |gpu, waves, onboard, bank: SparkBank<'_>, prefill, decode| {
@@ -1897,7 +2102,7 @@ fn glmf_fitq2_plan_and_start_share_the_experts_with_sparks_alike() -> Result<()>
 }
 
 fn share_with_sparks_alike(kit: DecodeKit) -> Result<()> {
-    use crate::shared::{experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode, placement::fitq2_fixture::write_spark_fitq2_slot_package};
+    use crate::shared::{experts::rtx::exl3::fitq2::fixture::write_slot_a8_decode_ep, placement::fitq2_fixture::write_spark_fitq2_slot_package};
     use cuteafd_core::memory_layout::DeviceKind;
     use cuteafd_loader_io::formats::fitq2::slots::SlotClass::X;
     use cuteafd_loader_placement::placement::{Onboard, planner as p};
@@ -1963,6 +2168,10 @@ fn share_with_sparks_alike(kit: DecodeKit) -> Result<()> {
         assert_eq!(sparks > 0, report.spark_rank_share > 0.0, "{at}");
         assert!(report.spark_rank_share < 1.1, "{at}: a Spark holds {} of the experts", report.spark_rank_share);
         assert!(report.unqualified_work_warnings[0].cell.starts_with(&format!("{gpus}xRTX+{sparks}xSpark/")), "{at}");
+        let has_uneven_warning = report.unqualified_work_warnings.iter().any(|w| w.area == "fitq2_spark_world");
+        let expect_uneven_warning = sparks > 0
+            && !cuteafd_core::tp_units::fitq_spark_world_is_auto("glm5_flash", Some(geometry.intermediate as usize), sparks);
+        assert_eq!(has_uneven_warning, expect_uneven_warning, "{at}: {:?}", report.unqualified_work_warnings);
 
         // The plan's own choice of a split starts as that number of layers.
         let (admitted, workers, _) = started(&mut args, world, drafter, Onboard::Layers(cards), (waves, rows)).with_context(|| at.clone())?;
@@ -1973,8 +2182,57 @@ fn share_with_sparks_alike(kit: DecodeKit) -> Result<()> {
         }
         Ok((cards, waves, sparks))
     };
+    // #1505 R3 Point 2: automatic Spark count selection on GLM Flash keeps `[1, 2, 4, 8]`
+    // (preserving 8 Sparks without warning!), while explicit uneven worlds emit `[UNQUALIFIED_WORK]`.
+    let args0 = launch(8, "0", None, "exact");
+    let auto_opts = PlanOptions {
+        placement: ExpertPlacement::Local,
+        draft_ownership: Some(DraftOwnership::None),
+        decode_rows: Some(64),
+        layout: Some(LayoutOptions {
+            host_memory: Some(HOST),
+            rtx_bytes: vec![card.get(); gpus],
+            head_split: gpus == 2,
+            decode_graphs: true,
+            force_gpu_embedding: true,
+            glmf_drafter_disabled: true,
+            spark_bytes: capacity,
+            workspace_manifest: Some(kit.manifest()),
+            decode_rows: 64,
+            onboard: args0.rtx_expert_layers,
+            fitq_prefill: args0.fitq_prefill,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    for (available, want) in [(8usize, 8usize), (7, 4), (6, 4), (5, 4), (4, 4), (3, 2), (2, 2), (1, 1)] {
+        let report = kit.input.plan_spark_count(&auto_opts, available, None)?;
+        assert!(report.placement_supported, "GLM Flash auto {available}: {:?}", report.hints);
+        assert_eq!(report.spark_ranks, want, "GLM Flash auto {available}");
+        assert_eq!(report.spark_count_warning.is_some(), available != want, "GLM Flash auto {available}");
+        assert!(
+            report.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+            "GLM Flash auto {available} must not emit fitq2_spark_world: {:?}",
+            report.unqualified_work_warnings
+        );
+    }
+    for sparks in [3usize, 5, 6, 7] {
+        let report = kit.input.plan_spark_count(&auto_opts, 8, Some(sparks))?;
+        assert!(report.placement_supported, "GLM Flash explicit {sparks}: {:?}", report.hints);
+        assert_eq!(report.spark_ranks, sparks, "GLM Flash explicit {sparks}");
+        assert!(
+            report
+                .unqualified_work_warnings
+                .iter()
+                .any(|w| w.area == "fitq2_spark_world" && w.family == "glm5_flash"),
+            "GLM Flash explicit {sparks} must emit fitq2_spark_world: {:?}",
+            report.unqualified_work_warnings
+        );
+    }
     let both = |world, setting: &str| start(world, setting, None);
-    for world in [1usize, 2, 4] {
+    for world in [1usize, 2, 3, 4, 5, 6, 7] {
+        let split_info = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
         let remote = ["0", "1", "all", "auto"].map(|setting| both(world, setting));
         let remote = remote.into_iter().collect::<Result<Vec<_>>>()?;
         assert_eq!((remote[0].0, remote[1].0, remote[2]), (0, 1, (4, 1, 0)), "{world} Sparks");
@@ -1992,8 +2250,8 @@ fn share_with_sparks_alike(kit: DecodeKit) -> Result<()> {
 
         let ranks: Vec<_> = (0..world).map(|rank| kit.package.with_file_name(format!("tp{world}-rank{rank}"))).collect();
         for rank in &ranks {
-            write_spark_fitq2_slot_package(rank, geometry, world, 1, X, INPUT_MAJOR, &[1, 80, 128, 256, 1024, 2048, 2752, 4096], "bf16", true)?;
-            write_slot_a8_decode(rank, geometry, world, X, INPUT_MAJOR, true)?;
+            write_spark_fitq2_slot_package(rank, geometry, split_info.tp, split_info.ep, X, INPUT_MAJOR, &[1, 80, 128, 256, 1024, 2048, 2752, 4096], "bf16", true)?;
+            write_slot_a8_decode_ep(rank, geometry, split_info.tp, split_info.ep, X, INPUT_MAJOR, true)?;
         }
         for (setting, remote) in ["0", "1", "all", "auto"].iter().zip(&remote) {
             assert_eq!(both(world, setting)?, *remote, "{world} Sparks, RTX_EXPERT_LAYERS={setting}, with the Sparks' programs");
@@ -2057,7 +2315,7 @@ fn one_push_group(kit: DecodeKit) -> Result<()> {
         scratch: cuteafd_loader_glm5_flash::plan::layout::glm5_flash::GLM_FLASH_ENCODER_SCRATCH_BYTES,
         replicas: vec![], reason: "bundled tower".into(), shortfall: 0,
     };
-    for world in [1usize, 2, 4] {
+    for world in [1usize, 2, 3, 4, 6] {
         for (onboard, cards) in [(Onboard::Layers(0), 0), (Onboard::Layers(1), 1), (Onboard::Auto, 4)] {
             for drafter in [None, Some(gpus == 2)] {
                 let at = format!("{gpus} cards, {world} Sparks, {onboard:?}, drafter {drafter:?}");
@@ -2686,6 +2944,52 @@ fn glmf_fitq2_plan_layout_threads_expert_swap_boundary_static_and_rejects_invali
         rtx0.items.iter().any(|it| it.category == cuteafd_core::memory_layout::Category::Experts && it.bytes > 0),
         "expected partial expert arena on rtx0"
     );
+    assert!(
+        report
+            .unqualified_work_warnings
+            .iter()
+            .all(|w| w.area != "expert_swap_boundary"),
+        "qualified 1xRTX+2xSpark static without drafting (#1520 Step 2) must emit ZERO expert_swap_boundary warning: {:?}",
+        report.unqualified_work_warnings
+    );
+
+    // Option C3 (`#1520` Step 4, Decision #455): `EXPERT_SWAP_BOUNDARY=on` with active DFlash2
+    // drafter fits cleanly in `cuteafd plan` with online expert-cache owners accounted, AND retains
+    // `[UNQUALIFIED_WORK]` (`area="expert_swap_boundary"`) until live GPU fixed-snapshot `R_t`
+    // verify-vs-serial-decode qualification passes.
+    let mut on_draft_layout = base_layout(1);
+    on_draft_layout.glmf_drafter_disabled = false;
+    on_draft_layout.glmf_drafter_snapshot = Some(kit.draft.path().to_owned());
+    on_draft_layout.expert_swap_boundary = ExpertSwapBoundary::On;
+    let on_draft = kit.input.plan(&PlanOptions {
+        placement: ExpertPlacement::Sparks { ranks: 2 },
+        decode_rows: Some(64),
+        layout: Some(on_draft_layout),
+        ..Default::default()
+    })?;
+    assert!(
+        on_draft.placement_supported && on_draft.fits,
+        "online plan with active DFlash2 drafter must fit cleanly: {:?}",
+        on_draft.hints
+    );
+    let on_draft_memory = on_draft.memory_layout.as_ref().context("missing online+draft memory layout")?;
+    assert!(
+        on_draft_memory.notes.iter().any(|n| n.contains("EXPERT_SWAP_BOUNDARY=on:")),
+        "expected online summary note with active drafter, got: {:?}",
+        on_draft_memory.notes
+    );
+    let on_draft_warn = on_draft
+        .unqualified_work_warnings
+        .iter()
+        .find(|w| w.area == "expert_swap_boundary")
+        .context("1xRTX+2xSpark on + DFlash2 must emit [UNQUALIFIED_WORK] warning")?;
+    assert_eq!(on_draft_warn.family, "glm5_flash");
+    assert_eq!(on_draft_warn.cell, "boundary=on/1xRTX+2xSpark+draft");
+    assert!(
+        on_draft_warn.detail.contains("#1520") && on_draft_warn.detail.contains("R_t"),
+        "expected #1520 Step 4 fixed-snapshot R_t gate in detail: {}",
+        on_draft_warn.detail
+    );
 
     // Invalid: 2 coordinator GPUs must be rejected fail-closed.
     let two_gpu = kit.input.plan(&PlanOptions {
@@ -3108,56 +3412,134 @@ fn glmf_fitq2_expert_swap_boundary_on_admission_and_owners() -> Result<()> {
         assert_eq!(master.layers().count(), mixed_online.expert_codes.len());
     }
 
-    // Fail-closed strict `spec == decode` guard: `EXPERT_SWAP_BOUNDARY=on` must refuse
-    // speculative drafting in BOTH serving (`prepare_tp2` + `--draft`) and placement planning
-    // (`LayoutOptions` with active drafter), while `static` continues to allow fixed-residency drafts.
+    // Option C3 (`#1520` Step 4, Decision #455): `EXPERT_SWAP_BOUNDARY=on` admits speculative
+    // drafting cleanly in BOTH serving (`prepare_tp2` + `--draft`) and direct FITQ2 admission
+    // (`fitq2::admit`), preserving `other_bytes == 0`.
     let mut spec_args = args.clone();
-    spec_args.draft = Some(std::path::PathBuf::from("/tmp/dummy-draft"));
-    let (mut spec_on_input, spec_on_process) = make_input(ExpertSwapBoundary::On)?;
-    spec_on_input.speculation = true;
-    let err = runtime::prepare_tp2(&spec_args, view, spec_on_input, 188, spec_on_process)
-        .err()
-        .expect("EXPERT_SWAP_BOUNDARY=on with --draft must fail closed");
+    spec_args.draft = Some(kit.draft.path().to_owned());
+    let (spec_on_input, _) = make_input(ExpertSwapBoundary::On)?;
+    let (spec_on_input, spec_on_process) =
+        with_drafter(&spec_args, spec_on_input, kit.draft.path(), Some(false))?;
+    let spec_on_process = spec_on_process.with_spark_capacities(vec![spark_cap; world]);
+    let (spec_on_admitted, _spec_on_pending) = runtime::prepare_tp2(
+        &spec_args,
+        view,
+        spec_on_input.clone(),
+        188,
+        spec_on_process.clone(),
+    )?;
+    let spec_on_cache = spec_on_admitted
+        .static_expert_cache
+        .as_ref()
+        .context("EXPERT_SWAP_BOUNDARY=on with --draft must populate static_expert_cache")?;
+    assert_eq!(spec_on_cache.plan.ledger.other_bytes, 0);
     assert!(
-        err.to_string().contains("spec == decode"),
-        "unexpected refusal message: {err:#}"
+        spec_on_cache.online.is_some(),
+        "EXPERT_SWAP_BOUNDARY=on with --draft must populate OnlineExpertCacheAdmission"
     );
 
-    use cuteafd_loader_placement::placement::OnboardSetting;
-    use cuteafd_loader_plan::plan::{layout::LayoutOptions, ExpertPlacement, PlanOptions};
-    let report = kit.input.plan(&PlanOptions {
-        placement: ExpertPlacement::Sparks { ranks: world },
-        decode_rows: Some(64),
-        layout: Some(LayoutOptions {
-            host_memory: Some(HOST),
-            rtx_bytes: vec![16 << 30],
-            spark_bytes: spark_cap,
-            decode_graphs: true,
-            force_gpu_embedding: true,
-            glmf_drafter_disabled: false,
-            drafter_bytes: 64 << 20,
-            decode_rows: 64,
-            onboard: Some(OnboardSetting::Layers(0)),
-            pool_tokens: Some(65_536),
-            workspace_manifest: Some(kit.manifest()),
-            fitq_prefill: "exact".parse().unwrap(),
-            fitq_decode: "exact".parse().unwrap(),
-            expert_swap_boundary: ExpertSwapBoundary::On,
-            ..Default::default()
-        }),
+    runtime::resolve_activations(&mut spec_args, view)?;
+    let spec_plan_opts = cuteafd_loader_plan::plan::layout::LayoutOptions {
+        rtx_bytes: vec![inventory::PRO_TOTAL_BYTES],
+        head_split: false,
+        decode_graphs: true,
+        workspace_manifest: Some(kit.manifest()),
+        decode_rows: 64,
+        fitq_prefill: spec_args.fitq_prefill,
+        fitq_decode: spec_args.fitq_decode,
+        expert_swap_boundary: ExpertSwapBoundary::On,
         ..Default::default()
-    })?;
-    assert!(
-        !report.placement_supported,
-        "cuteafd plan with EXPERT_SWAP_BOUNDARY=on and active drafter must fail closed"
-    );
-    assert!(
-        report
-            .hints
-            .iter()
-            .any(|h| h.what.contains("spec == decode") || h.how.contains("spec == decode")),
-        "expected spec == decode refusal in plan hints, got: {:?}",
-        report.hints
-    );
+    };
+    let spec_planned = cuteafd_loader_glm5_flash::plan::families::glm5_flash::fitq2::admit(
+        view,
+        spec_on_input,
+        188,
+        &spec_plan_opts,
+        spec_on_process,
+    )?;
+    let spec_planned_cache = spec_planned
+        .static_expert_cache
+        .as_ref()
+        .context("fitq2::admit with EXPERT_SWAP_BOUNDARY=on and DFlash2 must populate static_expert_cache")?;
+    assert_eq!(spec_planned_cache.plan.ledger.other_bytes, 0);
+    assert!(spec_planned_cache.online.is_some());
+
+    // Review #5436 `[IMPORTANT #9]`: `EXPERT_SWAP_BOUNDARY=on` fails closed on EP>1 Spark worlds
+    // (3 Sparks = EP3xTP1, 6 Sparks = EP3xTP2) at both admission (`spark.rs`) and `cuteafd plan`,
+    // while `EXPERT_SWAP_BOUNDARY=static` still admits cleanly.
+    for (ep_world, expected_split) in [(3usize, "EP3xTP1"), (6, "EP3xTP2")] {
+        let mut ep_args = kit.launch(ep_world, &["--exl3-prefill", "exact", "--expert-swap-boundary", "on"]);
+        ep_args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+        ep_args.prefill_rows = 256;
+        let mut ep_in = inputs(&cfg, 1, inventory::PRO_TOTAL_BYTES);
+        ep_in.spark_ranks = ep_world;
+        ep_in.prefill_lanes = 1;
+        ep_in.prefill_rows = 256;
+        ep_in.decode_rows = ep_args.program_decode_rows() as u64;
+        ep_in.onboard = Onboard::Layers(0);
+        ep_in.requested_pool = Some(262_144);
+        ep_in.speculation = false;
+        ep_in.drafter_bytes = 0;
+        ep_in.drafter_weights.0 = 0;
+        ep_in.expert_workspace = 0;
+        ep_in.tp2_workspace = [0; 2];
+        ep_in.expert_swap_boundary = ExpertSwapBoundary::On;
+        ep_in.expert_static_budget_bytes = Some(partial_budget);
+        let ep_proc = ProcessOwners::new(HOST, 8 << 30)
+            .with_spark_capacities(vec![spark_cap; ep_world]);
+        let err = runtime::prepare_tp2(&ep_args, view, ep_in.clone(), 188, ep_proc.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{ep_world} Sparks EXPERT_SWAP_BOUNDARY=on must fail closed"));
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("EXPERT_SWAP_BOUNDARY=on") && msg.contains(expected_split),
+            "{ep_world} Sparks unexpected admission refusal: {msg}"
+        );
+
+        let ep_plan = kit.input.plan(&PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: ep_world },
+            decode_rows: Some(64),
+            layout: Some(LayoutOptions {
+                host_memory: Some(HOST),
+                rtx_bytes: vec![16 << 30],
+                spark_bytes: spark_cap,
+                decode_graphs: true,
+                force_gpu_embedding: true,
+                glmf_drafter_disabled: true,
+                decode_rows: 64,
+                onboard: Some(OnboardSetting::Layers(0)),
+                pool_tokens: Some(65_536),
+                workspace_manifest: Some(kit.manifest()),
+                fitq_prefill: "exact".parse().unwrap(),
+                fitq_decode: "exact".parse().unwrap(),
+                expert_swap_boundary: ExpertSwapBoundary::On,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
+        assert!(
+            !ep_plan.placement_supported,
+            "cuteafd plan with EXPERT_SWAP_BOUNDARY=on on {ep_world} Sparks must fail closed"
+        );
+        assert!(
+            ep_plan
+                .hints
+                .iter()
+                .any(|h| h.what.contains("EXPERT_SWAP_BOUNDARY=on") && h.what.contains(expected_split)),
+            "{ep_world} Sparks expected EP refusal in plan hints, got: {:?}",
+            ep_plan.hints
+        );
+
+        // `static` mode still admits cleanly on EP>1 Spark worlds!
+        let mut static_args = kit.launch(ep_world, &["--exl3-prefill", "exact", "--expert-swap-boundary", "static"]);
+        static_args.token_io.embed_placement = crate::shared::token_io::EmbedPlacement::Gpu;
+        static_args.prefill_rows = 256;
+        ep_in.expert_swap_boundary = ExpertSwapBoundary::Static;
+        let (static_admitted, _) = runtime::prepare_tp2(&static_args, view, ep_in, 188, ep_proc)?;
+        assert!(
+            static_admitted.static_expert_cache.is_some(),
+            "{ep_world} Sparks EXPERT_SWAP_BOUNDARY=static must admit"
+        );
+    }
     Ok(())
 }

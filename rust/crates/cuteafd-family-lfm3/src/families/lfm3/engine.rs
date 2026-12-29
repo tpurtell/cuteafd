@@ -38,6 +38,8 @@ pub struct Capacity {
     pub pages: usize,
     pub sequences: usize,
     pub marks: usize,
+    /// Bytes of the drafter's rings at the end of every mark, or none.
+    pub mark_rings: usize,
     pub rows: usize,
     pub head_rows: usize,
     pub context: usize,
@@ -427,7 +429,8 @@ impl<'a> Engine<'a> {
                 Ok((kernels, scratch))
             })?;
             let layout =
-                CacheLayout::new(&cfg, formats, world, cap.rows, cap.pages, cap.sequences)?;
+                CacheLayout::new(&cfg, formats, world, cap.rows, cap.pages, cap.sequences)?
+                    .with_mark_rings(cap.mark_rings)?;
             let stream = Rc::new(Stream::new(device)?);
             let cache = Rc::new(Cache::new(device, layout, cap.marks)?);
             let weights = Weights::load(device, checkpoint, index, world, &stream)?.target(&cfg)?;
@@ -848,6 +851,7 @@ impl<'a> Engine<'a> {
                 .iter()
                 .map(|r| vec![Rc::clone(&r.stream)])
                 .collect(),
+            self.ranks[0].spec.as_ref().map(|spec| Rc::clone(&spec.drafter)),
         )
     }
 

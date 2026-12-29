@@ -10,7 +10,7 @@ use crate::{
     serving_capacity::WeightArenaLayout,
 };
 use anyhow::{bail, ensure, Context, Result};
-use cuteafd_core::DType;
+use cuteafd_core::{tp_units::LayerShard, DType};
 use cuteafd_loader_io::{
     formats::{
         dense_trellis::TrellisSide,
@@ -1010,10 +1010,16 @@ pub struct RoutedLayerStaging {
     /// Runtime metadata only (`#[serde(skip)]` preserves byte-identical legacy paired plan hashes).
     #[serde(skip)]
     pub ep_groups: usize,
-    /// Expert-parallel group index (`0..ep_groups`; global experts `[ep_rank * experts .. (ep_rank + 1) * experts)`).
+    /// Expert-parallel group index (`0..ep_groups`; global expert ownership follows
+    /// `cuteafd_core::tp_units::fitq_expert_group`: contiguous halves for `ep == 2`,
+    /// interleaved `expert % ep` for `ep >= 3`).
     /// Runtime metadata only (`#[serde(skip)]` preserves byte-identical legacy paired plan hashes).
     #[serde(skip)]
     pub ep_rank: usize,
+    /// Total global routed experts across all EP groups (`>= experts`).
+    /// Runtime metadata only (`#[serde(skip)]` preserves byte-identical legacy paired plan hashes).
+    #[serde(skip)]
+    pub total_experts: usize,
     pub experts: usize,
     pub hidden: usize,
     pub global_intermediate: usize,
@@ -1048,6 +1054,16 @@ pub struct RoutedLayerStaging {
     /// strict subset of experts (`0 < len < experts`); `None` for all complete v10 layers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resident_experts: Option<Vec<usize>>,
+}
+
+/// FITQ splits the intermediate axis in whole H128 rotation blocks. Anchor the
+/// contiguous split at layer zero so the same ranks own the extra blocks in
+/// every layer, matching V4.1's rank widths and source offsets.
+/// LayerShard requires at least one H128 block per rank. Ragged experts with
+/// zero blocks on any rank need separate binding and storage handling.
+pub fn routed_shard(intermediate: usize, world: usize, rank: usize)
+    -> Result<LayerShard, cuteafd_core::tp_units::UnitMapError> {
+    LayerShard::new(intermediate, 128, 0, world, rank)
 }
 
 impl RoutedLayerStaging {
@@ -1093,6 +1109,13 @@ impl RoutedLayerStaging {
     }
 
     pub fn verify_accounting(&self) -> Result<()> {
+        let shard = routed_shard(self.global_intermediate, self.world, self.rank)?;
+        ensure!(
+            self.intermediate_start == shard.first && self.local_intermediate == shard.width,
+            "{}: invalid FITQ 2.0 routed geometry for rank {}/{}: expected {:?}, got start {} width {}",
+            self.layer_prefix, self.rank, self.world, shard.source_range(),
+            self.intermediate_start, self.local_intermediate
+        );
         let payload = self
             .matrix_bytes
             .total()?
@@ -1436,13 +1459,24 @@ fn plan_routed_layer_staging_inner(
         (1..=1024).contains(&total_experts) && by_expert.keys().copied().eq(0..total_experts),
         "{layer_prefix}: routed experts must be contiguous 0..{total_experts}"
     );
+    let experts = cuteafd_core::tp_units::fitq_ep_group_size(total_experts, ep_groups, ep_rank)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{layer_prefix}: invalid FITQ 2.0 EP group {ep_rank}/{ep_groups} for {total_experts} routed experts"
+            )
+        })?;
+    let compiled_experts =
+        cuteafd_core::tp_units::fitq_ep_compiled_experts(total_experts, ep_groups).map_err(
+            |_| {
+                anyhow::anyhow!(
+                    "{layer_prefix}: invalid FITQ 2.0 EP group count {ep_groups} for {total_experts} routed experts"
+                )
+            },
+        )?;
     ensure!(
-        total_experts % ep_groups == 0,
-        "{layer_prefix}: routed experts {total_experts} does not divide ep_groups {ep_groups}"
+        (experts <= 512) == (compiled_experts <= 512),
+        "{layer_prefix}: FITQ 2.0 EP group {ep_rank}/{ep_groups} descriptor bit width mismatch (real={experts}, compiled={compiled_experts})"
     );
-    let experts = total_experts / ep_groups;
-    let expert_start = ep_rank * experts;
-    let expert_end = expert_start + experts;
 
     let partial_set: Option<BTreeSet<usize>> = match resident_subset {
         Some(selected) => {
@@ -1549,8 +1583,14 @@ fn plan_routed_layer_staging_inner(
         } else {
             expected_dims = Some((hidden, global_intermediate));
         }
-        if (expert_start..expert_end).contains(&expert) {
-            let local_expert = expert - expert_start;
+        let slot = cuteafd_core::tp_units::fitq_expert_group(expert, total_experts, ep_groups)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{layer_prefix}.experts.{expert}: invalid FITQ 2.0 EP assignment for {total_experts} experts / {ep_groups} groups"
+                )
+            })?;
+        if slot.ep_rank == ep_rank {
+            let local_expert = slot.local;
             let include = partial_set
                 .as_ref()
                 .map_or(true, |set| set.contains(&local_expert));
@@ -1576,12 +1616,8 @@ fn plan_routed_layer_staging_inner(
 
     let gated = expected_gated.unwrap();
     let (hidden, global_intermediate) = expected_dims.unwrap();
-    ensure!(
-        global_intermediate % world == 0,
-        "{layer_prefix}: intermediate {global_intermediate} does not divide world {world}"
-    );
-    let local_intermediate = global_intermediate / world;
-    let intermediate_start = rank * local_intermediate;
+    let LayerShard { first: intermediate_start, width: local_intermediate } =
+        routed_shard(global_intermediate, world, rank).with_context(|| layer_prefix.to_owned())?;
     check_slice(local_intermediate, hidden)?;
     check_slice(hidden, local_intermediate)?;
 
@@ -1758,7 +1794,14 @@ fn plan_routed_layer_staging_inner(
     arena_regions.push(("intermediate_rotations".into(), inter_rot_bytes));
 
     // Descriptor & scale metadata tables.
-    let global_to_combined: Vec<i32> = (0..experts as i32).collect();
+    // Short EP groups (`experts + 1 == compiled_experts`) keep a `compiled_experts`-entry
+    // `global_to_combined` map with `-1` in the unused slot so `route_pack`'s compiled byte-extent
+    // guard passes while `descriptor_map`, rotations, and `unit_scales` stay sized to `experts`.
+    let mut global_to_combined: Vec<i32> = (0..experts as i32).collect();
+    if experts < compiled_experts {
+        debug_assert_eq!(experts + 1, compiled_experts);
+        global_to_combined.resize(compiled_experts, -1);
+    }
     let dummy_scales = vec![0i32];
     let unit_scales = vec![0x3f80_0000u32 as i32; experts];
     let descriptor_map_bytes = descriptor_map.len() * 4;
@@ -2013,6 +2056,7 @@ fn plan_routed_layer_staging_inner(
         rank,
         ep_groups,
         ep_rank,
+        total_experts,
         experts,
         hidden,
         global_intermediate,
@@ -2053,6 +2097,22 @@ pub fn plan_routed_staging(
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<BTreeMap<String, RoutedLayerStaging>> {
+    plan_routed_staging_ep(view, world, rank, 1, 0, spark, a8, tile_order)
+}
+
+/// Plan executable routed staging descriptors for every active routed MoE layer in the checkpoint
+/// on an `EP × TP` partition (`routed_tp = world`, `tp_rank = rank`, `ep_groups`, `ep_rank`).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_routed_staging_ep(
+    view: &CheckpointView,
+    world: usize,
+    rank: usize,
+    ep_groups: usize,
+    ep_rank: usize,
+    spark: bool,
+    a8: bool,
+    tile_order: ExpertTileOrder,
+) -> Result<BTreeMap<String, RoutedLayerStaging>> {
     let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
     let count = layers(view)?;
     let mut layer_prefixes = BTreeSet::<String>::new();
@@ -2067,7 +2127,17 @@ pub fn plan_routed_staging(
     }
     let mut out = BTreeMap::new();
     for layer_prefix in layer_prefixes {
-        let staged = plan_routed_layer_staging(view, &layer_prefix, world, rank, spark, a8, tile_order)?;
+        let staged = plan_routed_layer_staging_ep(
+            view,
+            &layer_prefix,
+            world,
+            rank,
+            ep_groups,
+            ep_rank,
+            spark,
+            a8,
+            tile_order,
+        )?;
         out.insert(layer_prefix, staged);
     }
     Ok(out)
@@ -2095,9 +2165,10 @@ fn parse_fitq2_projection_global_expert(
     })
 }
 
-/// Extract and validate the contiguous set of global expert IDs referenced by
-/// `plan.projections` and their strict local-to-global identity mapping
-/// (`proj.expert == global - block_start`).
+/// Extract and validate the set of global expert IDs referenced by `plan.projections` and
+/// their strict local-to-global identity mapping:
+/// - contiguous (`step == 1`, `proj.expert == global - start`) for `ep == 1` and `ep == 2`
+/// - interleaved (`step >= 3`, `start < step`, `global == start + proj.expert * step`) for `ep >= 3`.
 pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<usize>> {
     ensure!(
         plan.experts > 0,
@@ -2192,34 +2263,58 @@ pub fn fitq2_plan_global_experts(plan: &RoutedLayerStaging) -> Result<BTreeSet<u
         global_experts.len(),
         plan.experts
     );
-    let start = *global_experts
-        .first()
+    let mut iter = global_experts.iter().copied();
+    let start = iter
+        .next()
         .context("FITQ 2.0 plan has empty global expert set")?;
-    let expected_last = start
-        .checked_add(plan.experts - 1)
-        .context("FITQ 2.0 global expert block overflow")?;
-    ensure!(
-        global_experts.last() == Some(&expected_last),
-        "{}: FITQ 2.0 plan global experts must form contiguous block {start}..{}",
-        plan.layer_prefix,
-        expected_last + 1
-    );
+    let step = match iter.next() {
+        Some(second) => {
+            let step = second
+                .checked_sub(start)
+                .filter(|&s| s >= 1)
+                .context("FITQ 2.0 global expert step overflow")?;
+            ensure!(
+                step == 1 || (step >= 3 && start < step),
+                "{}: FITQ 2.0 expert group must be contiguous (ep<=2, step=1) or interleaved (ep>=3, start<step); got start={start}, step={step}",
+                plan.layer_prefix
+            );
+            for (offset, global) in iter.enumerate() {
+                let local = offset + 2;
+                let expected = start
+                    .checked_add(local.checked_mul(step).context("FITQ 2.0 global expert overflow")?)
+                    .context("FITQ 2.0 global expert overflow")?;
+                ensure!(
+                    global == expected,
+                    "{}: FITQ 2.0 plan global experts must form progression {start} + k*{step} (expected {expected}, got {global})",
+                    plan.layer_prefix
+                );
+            }
+            step
+        }
+        None => 1,
+    };
     for (global_expert, local_expert, record_name) in pairs {
-        let expected_local = global_expert - start;
+        let expected_global = start
+            .checked_add(
+                local_expert
+                    .checked_mul(step)
+                    .context("FITQ 2.0 global expert overflow")?,
+            )
+            .context("FITQ 2.0 global expert overflow")?;
         ensure!(
-            local_expert == expected_local,
+            global_expert == expected_global,
             "{}: FITQ 2.0 projection {record_name} local expert {local_expert} disagrees with \
-             contiguous identity index {expected_local} (global={global_expert}, block_start={start})",
+             EP identity index (global={global_expert}, expected={expected_global}, start={start}, step={step})",
             plan.layer_prefix
         );
     }
     Ok(global_experts)
 }
 
-/// Verify that `plan` holds the exact contiguous EP expert block
-/// `ep_rank * (total_experts / ep_groups) .. (ep_rank + 1) * (total_experts / ep_groups)`
-/// with strict identity local-to-global indexing (`proj.expert == global - expected_start`)
-/// for every projection and complete coverage of every expert in that block.
+/// Verify that `plan` holds the exact EP expert group defined by
+/// `cuteafd_core::tp_units::fitq_expert_group` (contiguous halves for `ep == 2`, interleaved
+/// `e % ep == ep_rank` for `ep >= 3`) with strict local-to-global indexing and complete coverage
+/// of every expert in that group.
 pub fn verify_fitq2_ep_expert_block(
     plan: &RoutedLayerStaging,
     ep_rank: usize,
@@ -2231,24 +2326,38 @@ pub fn verify_fitq2_ep_expert_block(
         "{}: invalid FITQ 2.0 EP rank {ep_rank} for ep_groups {ep_groups}",
         plan.layer_prefix
     );
+    let expected_len = cuteafd_core::tp_units::fitq_ep_group_size(total_experts, ep_groups, ep_rank)
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{}: invalid FITQ 2.0 EP group {ep_rank}/{ep_groups} for total_experts {total_experts}",
+                plan.layer_prefix
+            )
+        })?;
+    let compiled_experts =
+        cuteafd_core::tp_units::fitq_ep_compiled_experts(total_experts, ep_groups).map_err(|_| {
+            anyhow::anyhow!(
+                "{}: invalid FITQ 2.0 EP group count {ep_groups} for total_experts {total_experts}",
+                plan.layer_prefix
+            )
+        })?;
     ensure!(
-        total_experts > 0 && total_experts % ep_groups == 0,
-        "{}: FITQ 2.0 ep_groups {ep_groups} must evenly divide total_experts {total_experts}",
-        plan.layer_prefix
-    );
-    let block_len = total_experts / ep_groups;
-    ensure!(
-        plan.experts == block_len,
-        "{}: FITQ 2.0 plan experts {} differs from EP{ep_groups} block size {block_len} (total {total_experts})",
+        plan.experts == expected_len,
+        "{}: FITQ 2.0 plan experts {} differs from EP{ep_groups} group {ep_rank} size {expected_len} (total {total_experts})",
         plan.layer_prefix,
         plan.experts
     );
-    let expected_start = ep_rank
-        .checked_mul(block_len)
-        .context("FITQ 2.0 EP expert block start overflow")?;
-    let expected_end = expected_start
-        .checked_add(block_len)
-        .context("FITQ 2.0 EP expert block end overflow")?;
+    ensure!(
+        plan.global_to_combined.len() == compiled_experts
+            && plan.global_to_combined[..expected_len]
+                .iter()
+                .copied()
+                .eq(0..expected_len as i32)
+            && plan.global_to_combined[expected_len..]
+                .iter()
+                .all(|&v| v == -1),
+        "{}: FITQ 2.0 plan global_to_combined disagrees with EP{ep_groups} group {ep_rank} (real={expected_len}, compiled={compiled_experts})",
+        plan.layer_prefix
+    );
     if let Some(ref selected) = plan.resident_experts {
         ensure!(
             ep_groups == 1 && ep_rank == 0,
@@ -2314,7 +2423,7 @@ pub fn verify_fitq2_ep_expert_block(
         );
         return Ok(seen_globals);
     }
-    let expected_projections = block_len
+    let expected_projections = expected_len
         .checked_mul(if plan.gated { 3 } else { 2 })
         .context("FITQ 2.0 projection count overflow")?;
     ensure!(
@@ -2332,20 +2441,29 @@ pub fn verify_fitq2_ep_expert_block(
             &expected_prefix,
             &proj.record_name,
         )?;
+        let slot = cuteafd_core::tp_units::fitq_expert_group(global, total_experts, ep_groups)
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "{}: FITQ 2.0 projection {} global expert {global} outside 0..{total_experts}",
+                    plan.layer_prefix,
+                    proj.record_name
+                )
+            })?;
         ensure!(
-            global >= expected_start && global < expected_end,
-            "{}: FITQ 2.0 projection {} global expert {global} outside EP group {ep_rank} block {expected_start}..{expected_end}",
-            plan.layer_prefix,
-            proj.record_name
-        );
-        let expected_local = global - expected_start;
-        ensure!(
-            proj.expert == expected_local,
-            "{}: FITQ 2.0 projection {} local expert {} disagrees with contiguous EP group {ep_rank} \
-             identity index {expected_local} (global={global}, block={expected_start}..{expected_end})",
+            slot.ep_rank == ep_rank,
+            "{}: FITQ 2.0 projection {} global expert {global} belongs to EP group {}, not EP group {ep_rank} (ep_groups={ep_groups})",
             plan.layer_prefix,
             proj.record_name,
-            proj.expert
+            slot.ep_rank
+        );
+        ensure!(
+            proj.expert == slot.local,
+            "{}: FITQ 2.0 projection {} local expert {} disagrees with EP group {ep_rank} \
+             identity index {} (global={global}, ep_groups={ep_groups})",
+            plan.layer_prefix,
+            proj.record_name,
+            proj.expert,
+            slot.local
         );
         ensure!(
             plan.gated || proj.kind != RoutedProjectionKind::Gate,
@@ -2355,7 +2473,7 @@ pub fn verify_fitq2_ep_expert_block(
         );
         ensure!(
             seen_roles.insert((proj.expert, proj.kind)),
-            "{}: duplicate FITQ 2.0 projection ({}, {:?}) in EP group {ep_rank} block {expected_start}..{expected_end}",
+            "{}: duplicate FITQ 2.0 projection ({}, {:?}) in EP group {ep_rank}/{ep_groups}",
             plan.layer_prefix,
             proj.expert,
             proj.kind
@@ -2363,10 +2481,8 @@ pub fn verify_fitq2_ep_expert_block(
         seen_globals.insert(global);
     }
     ensure!(
-        seen_globals.len() == block_len
-            && seen_globals.first() == Some(&expected_start)
-            && seen_globals.last() == Some(&(expected_end - 1)),
-        "{}: FITQ 2.0 EP group {ep_rank} covers {} of {block_len} experts in {expected_start}..{expected_end}",
+        seen_globals.len() == expected_len,
+        "{}: FITQ 2.0 EP group {ep_rank}/{ep_groups} covers {} of {expected_len} experts",
         plan.layer_prefix,
         seen_globals.len()
     );
@@ -2636,7 +2752,7 @@ pub fn dense_slice(projection: &CoreProjection, ranks: usize) -> Result<DenseSli
     Ok(DenseSlice { tp, shape: layout.shape, bytes })
 }
 
-fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes> {
+fn local(record: &Record, projection: &str, world: usize, rank: Option<usize>) -> Result<MatrixBytes> {
     ensure!(world != 0, "zero FITQ expert world");
     let [n, k] = record.shape.as_slice() else {
         anyhow::bail!("expected routed matrix")
@@ -2653,14 +2769,15 @@ fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes>
     } else {
         1
     };
-    let divisor = world.checked_mul(halves).context("invalid FITQ world")?;
-    let (rows, columns) = if down {
-        ensure!(k % world == 0, "uneven routed K split");
-        (*n, k / world)
-    } else {
-        ensure!(n % divisor == 0, "uneven routed N split");
-        (n / divisor, *k)
-    };
+    ensure!(n % halves == 0, "invalid fused routed N extent");
+    let intermediate = if down { *k } else { n / halves };
+    let shard = routed_shard(intermediate, world, rank.unwrap_or(0))?;
+    // A rank-independent inventory must never price a narrow rank as a wide one.
+    ensure!(
+        rank.is_some() || intermediate / 128 % world == 0,
+        "uneven routed split requires rank-specific accounting"
+    );
+    let (rows, columns) = if down { (*n, shard.width) } else { (shard.width, *k) };
     check_slice(rows, columns)?;
     let matrix = record
         .parts
@@ -2673,7 +2790,13 @@ fn local(record: &Record, projection: &str, world: usize) -> Result<MatrixBytes>
             .context("FITQ local vector bytes overflow")
     };
     Ok(MatrixBytes {
-        tiles: matrix.byte_length / world as u64,
+        // Every H128 block contributes the same number of whole tiles,
+        // including both FC1 halves in a fused record.
+        tiles: {
+            let blocks = (intermediate / 128) as u64;
+            ensure!(matrix.byte_length % blocks == 0, "uneven FITQ tile blocks");
+            matrix.byte_length / blocks * (shard.width / 128) as u64
+        },
         row_scales: count(rows, 4)?,
         input_signs: count(columns, 2)?,
         output_signs: count(rows, 2)?,
@@ -2691,8 +2814,7 @@ pub fn routed_plan(
     visit(view, world, spark, a8, |_, _, _| Ok(()))
 }
 
-/// Active expert slices per layer on each participating rank. The reader
-/// rejects uneven worlds, so the extents are identical on every rank.
+/// Active expert slices shared by all ranks. For uneven worlds use [`routed_rank_slices`].
 pub fn routed_slices(
     view: &CheckpointView,
     world: usize,
@@ -2700,7 +2822,21 @@ pub fn routed_slices(
     a8: bool,
 ) -> Result<(BTreeMap<String, Layer>, BTreeMap<String, MatrixBytes>)> {
     let mut slices = BTreeMap::new();
-    let layers = inspect(view, world, spark, a8, |_, _, _| Ok(()), &mut slices)?;
+    let layers = inspect(view, world, None, spark, a8, |_, _, _| Ok(()), &mut slices)?;
+    Ok((layers, slices))
+}
+
+/// Exact active expert matrix bytes per layer on one participating rank.
+pub fn routed_rank_slices(
+    view: &CheckpointView,
+    world: usize,
+    rank: usize,
+    spark: bool,
+    a8: bool,
+) -> Result<(BTreeMap<String, Layer>, BTreeMap<String, MatrixBytes>)> {
+    ensure!(rank < world, "invalid FITQ 2.0 routed rank {rank}/{world}");
+    let mut slices = BTreeMap::new();
+    let layers = inspect(view, world, Some(rank), spark, a8, |_, _, _| Ok(()), &mut slices)?;
     Ok((layers, slices))
 }
 
@@ -2711,12 +2847,13 @@ fn visit(
     a8: bool,
     visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
 ) -> Result<BTreeMap<String, Layer>> {
-    inspect(view, world, spark, a8, visit, &mut BTreeMap::new())
+    inspect(view, world, None, spark, a8, visit, &mut BTreeMap::new())
 }
 
 fn inspect(
     view: &CheckpointView,
     world: usize,
+    rank: Option<usize>,
     _spark: bool,
     a8: bool,
     mut visit: impl FnMut(&str, &SafetensorsTensorMetadata, usize) -> Result<()>,
@@ -2751,7 +2888,7 @@ fn inspect(
             .context("missing FITQ expert layer")?;
         let (expert, proj) = tail.split_once('.').context("missing FITQ projection")?;
         let proj = proj.strip_suffix(".weight").unwrap_or(proj);
-        let slice = local(r, proj, world).with_context(|| name.clone())?;
+        let slice = local(r, proj, world, rank).with_context(|| name.clone())?;
         slices
             .entry(layer.to_owned())
             .or_default()
@@ -3399,6 +3536,106 @@ mod tests {
         let error = format!("{:#}", plan_routed_staging(&view, 1, 0, false, false, ExpertTileOrder::InputMajor)
             .unwrap_err());
         assert!(error.contains("experts.2") && error.contains("down"), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_uneven_ep_groups_stage_and_verify_real_experts_only() -> Result<()> {
+        use crate::formats::fitq2_writer_fixture::write_routed_code_fixture;
+        // 7 experts across EP5: group sizes [2, 2, 1, 1, 1], compiled_experts = 2.
+        // Group 0: {0, 5}, Group 1: {1, 6}, Group 2: {2}, Group 3: {3}, Group 4: {4}.
+        let dir = tempfile::tempdir()?;
+        let codes: &[(&str, &str)] = &[
+            ("fq4", "fq4"),
+            ("fq3", "fq3"),
+            ("fq4", "fq3"),
+            ("fq2", "fq2"),
+            ("fq3", "fq4"),
+            ("fq4", "fq4"),
+            ("fq2", "fq3"),
+        ];
+        write_routed_code_fixture(dir.path(), 256, 256, &[codes])?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+        let full = plan_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            true,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let mut all_globals = BTreeSet::new();
+        let mut sum_matrix = MatrixBytes::default();
+        for ep_rank in 0..5usize {
+            let plan = plan_routed_layer_staging_ep(
+                &view,
+                "model.layers.0.mlp",
+                1,
+                0,
+                5,
+                ep_rank,
+                true,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            let expected_size = if ep_rank < 2 { 2 } else { 1 };
+            assert_eq!(plan.experts, expected_size);
+            assert_eq!(plan.descriptor_map.len(), 3 * expected_size);
+            assert_eq!(plan.unit_scales.len(), expected_size);
+            if expected_size == 2 {
+                assert_eq!(plan.global_to_combined, vec![0, 1]);
+            } else {
+                // Short group keeps compiled_experts=2 entries with trailing -1 for route_pack.
+                assert_eq!(plan.global_to_combined, vec![0, -1]);
+            }
+            plan.verify_accounting()?;
+            let globals = verify_fitq2_ep_expert_block(&plan, ep_rank, 5, 7)?;
+            assert_eq!(fitq2_plan_global_experts(&plan)?, globals);
+            for (local, &g) in globals.iter().enumerate() {
+                assert_eq!(g, ep_rank + local * 5);
+                assert!(all_globals.insert(g));
+            }
+            // Wrong EP rank must fail closed.
+            assert!(verify_fitq2_ep_expert_block(&plan, (ep_rank + 1) % 5, 5, 7).is_err());
+            // Tampering trailing -1 on a short group must fail closed.
+            if expected_size == 1 {
+                let mut bad = plan.clone();
+                bad.global_to_combined[1] = 0;
+                assert!(verify_fitq2_ep_expert_block(&bad, ep_rank, 5, 7).is_err());
+            }
+            sum_matrix.tiles += plan.matrix_bytes.tiles;
+            sum_matrix.row_scales += plan.matrix_bytes.row_scales;
+            sum_matrix.input_signs += plan.matrix_bytes.input_signs;
+            sum_matrix.output_signs += plan.matrix_bytes.output_signs;
+        }
+        assert_eq!(all_globals, (0..7).collect());
+        assert_eq!(sum_matrix, full.matrix_bytes);
+
+        // EP == 2 stays contiguous halves (even and odd E: 7 experts -> [0..4) and [4..7), compiled=4).
+        let ep2_0 = plan_routed_layer_staging_ep(
+            &view, "model.layers.0.mlp", 1, 0, 2, 0, true, false, ExpertTileOrder::InputMajor,
+        )?;
+        let ep2_1 = plan_routed_layer_staging_ep(
+            &view, "model.layers.0.mlp", 1, 0, 2, 1, true, false, ExpertTileOrder::InputMajor,
+        )?;
+        assert_eq!(ep2_0.experts, 4);
+        assert_eq!(ep2_1.experts, 3);
+        assert_eq!(ep2_0.global_to_combined, vec![0, 1, 2, 3]);
+        assert_eq!(ep2_1.global_to_combined, vec![0, 1, 2, -1]);
+        assert_eq!(fitq2_plan_global_experts(&ep2_0)?, BTreeSet::from([0usize, 1, 2, 3]));
+        assert_eq!(fitq2_plan_global_experts(&ep2_1)?, BTreeSet::from([4usize, 5, 6]));
+        assert_eq!(verify_fitq2_ep_expert_block(&ep2_0, 0, 2, 7)?, BTreeSet::from([0usize, 1, 2, 3]));
+        assert_eq!(verify_fitq2_ep_expert_block(&ep2_1, 1, 2, 7)?, BTreeSet::from([4usize, 5, 6]));
+        // Reject synthetic interleaved step=2 plans (EP2 must stay contiguous).
+        let mut bogus_step2 = ep2_1.clone();
+        for proj in &mut bogus_step2.projections {
+            let new_global = proj.expert * 2;
+            let suffix = proj.record_name.rsplit_once('.').unwrap().1;
+            proj.record_name = format!("model.layers.0.mlp.experts.{new_global}.{suffix}");
+        }
+        assert!(fitq2_plan_global_experts(&bogus_step2).is_err());
         Ok(())
     }
 }

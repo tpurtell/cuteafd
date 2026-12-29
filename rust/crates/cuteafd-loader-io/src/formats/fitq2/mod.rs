@@ -29,8 +29,8 @@ pub mod vision_fq6;
 pub use vision_fq6::{
     fq6_vision_payload_bytes, fq6_vision_program_name, fq6_vision_program_name_with_dtype,
     fq6_vision_region_bytes, fq6_vision_scratch_bytes, fq6_vision_suh_bytes, fq6_vision_suh_offset,
-    fq6_vision_tiles_bytes, glm54_vision_fq6_scratch_bytes, ling33_vision_fq6_scratch_bytes,
-    stage_fq6_vision_payload_into, validate_fq6_vision_geometry,
+    fq6_vision_tiles_bytes, glm54_vision_fq6_scratch_bytes, hy4_flash_vision_fq6_scratch_bytes,
+    ling33_vision_fq6_scratch_bytes, stage_fq6_vision_payload_into, validate_fq6_vision_geometry,
 };
 pub use transform::{
     check_n64_major_geometry, check_plain8_geometry, fitq2_code_tile_bytes, fitq2_low_code_marker,
@@ -58,6 +58,9 @@ use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 pub const MANIFEST: &str = "fitq_manifest.json";
 pub const ADDENDUM: &str = "cuteafd.json";
 pub const INDEX: &str = "model.safetensors.index.json";
+/// Dense-only byte weights have their own manifest kind outside the routed code ladder.
+pub const FITQ2_PLAIN8_KIND: &str = "plain8";
+pub const FITQ2_PLAIN8_MARKER: u32 = 8;
 
 pub fn detected(config: &Value) -> bool {
     config["quantization_config"]["quant_method"] == "fitq"
@@ -180,6 +183,9 @@ pub struct Forms {
     /// read as [`Kind::Plain8Rot64`] and never expanded to a persistent BF16 cache.
     pub native_plain8_rot64: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
+    /// When paired with `native_fq6_vision`, packed `fq6` `rot_out=1` vision matrices still take
+    /// the native `fq6` path while non-`fq6` (e.g. `fq4`, `plain8`) or legacy `rot_out > 1`
+    /// encodings stay [`Kind::Unused`].
     pub unused: Option<&'static str>,
     /// Names of the encoded matrices that are decoded to BF16 while loading, read as [`Kind::Decoded`]; a `*` between
     /// two dots stands for a number: `model.layers.*.attention.kv_a_proj_with_mqa.weight`. They may have rotations that
@@ -219,11 +225,13 @@ struct Package<'a> {
 fn is_native_vision_candidate(name: &str, record: &Value, head: &str) -> bool {
     name != head
         && record["kind"] == "packed"
+        && record["code"] == "fq6"
         && record["rot_out"] == 1
         && (record["role"] == "vision"
             || name.starts_with("model.visual.")
             || name.starts_with("linear_proj.")
-            || name.starts_with("visual."))
+            || name.starts_with("visual.")
+            || name.starts_with("vit."))
 }
 
 impl<'a> Package<'a> {
@@ -234,10 +242,15 @@ impl<'a> Package<'a> {
         let (mut unused_signs, mut used, mut decoded_signs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for (tensor_name, record) in tensors.as_object().into_iter().flatten() {
             if let Some(link) = record["sign_in"].as_str() {
-                if forms.unused(tensor_name) { &mut unused_signs } else { &mut used }.insert(link);
-                if forms.decoded(tensor_name)
-                    || (forms.native_fq6_vision && is_native_vision_candidate(tensor_name, record, head))
-                {
+                let is_native_vision =
+                    forms.native_fq6_vision && is_native_vision_candidate(tensor_name, record, head);
+                if forms.unused(tensor_name) && !is_native_vision {
+                    &mut unused_signs
+                } else {
+                    &mut used
+                }
+                .insert(link);
+                if forms.decoded(tensor_name) || is_native_vision {
                     decoded_signs.insert(link);
                 }
             }
@@ -319,7 +332,9 @@ fn rotation(r: &Value, field: &str, size: usize) -> Result<usize> {
 type Specs<'a> = Vec<(&'static str, &'a str, Vec<usize>)>;
 fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -> Result<(Kind, Specs<'a>)> {
     let kind = r["kind"].as_str().context("missing kind")?;
-    let unused = package.forms.unused(name);
+    let vision_candidate = package.forms.native_fq6_vision
+        && is_native_vision_candidate(name, r, package.head);
+    let unused = package.forms.unused(name) && !vision_candidate;
     let decoded = !unused && package.forms.decoded(name);
     let fields = r.as_object().context("expected tensor record")?;
     let (extra, kind, parts): (&[&str], _, _) = match kind {
@@ -349,19 +364,16 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 vec![("bits", "U32", vec![n.div_ceil(32)])],
             )
         }
-        "packed" | "plain8" => {
+        "packed" | FITQ2_PLAIN8_KIND => {
             let [n, k] = shape else {
                 bail!("invalid linear shape")
             };
             let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
-            let vision_candidate = package.forms.native_fq6_vision
-                && !head
-                && is_native_vision_candidate(name, r, package.head);
             let plain8_r64 = !unused
                 && package.forms.native_plain8_rot64
                 && !head
                 && !vision_candidate
-                && kind == "plain8"
+                && kind == FITQ2_PLAIN8_KIND
                 && r["rot_in"] == 128
                 && r["rot_out"] == 64;
             let (rot_in, rot_out, native_vision, native_plain8_rot64) = if plain8_r64 {
@@ -431,7 +443,7 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 )
             } else {
                 parts.push(("u8", "U8", shape.to_vec()));
-                (&["rot_in", "rot_out", "sign_in"], 8)
+                (&["rot_in", "rot_out", "sign_in"], FITQ2_PLAIN8_MARKER)
             };
             let sign_in = link.to_owned();
             let kind = if unused {

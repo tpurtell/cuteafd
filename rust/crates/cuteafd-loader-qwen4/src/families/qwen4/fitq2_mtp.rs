@@ -6,7 +6,7 @@ use crate::families::qwen4::core::mtp_expected;
 use anyhow::{Context, Result, ensure};
 use cuteafd_core::{DType, ExpertGeometry, Exl3RowPolicy};
 use cuteafd_loader_io::formats::{
-    dense_trellis::TrellisSide, exl3_contract::routed as is_routed, exl3_storage::FITQ_Q4K6,
+    dense_trellis::TrellisSide, exl3_contract::routed as is_routed,
     fitq2::{slots::SlotPrograms, Kind},
 };
 use cuteafd_loader_placement::{
@@ -63,22 +63,20 @@ impl MtpQuantized {
             let shape = expected
                 .remove(&format!("{stem}.weight"))
                 .with_context(|| format!("{name}: unexpected or duplicate MTP projection"))?;
-            let plan = plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)?;
-            ensure!(
-                plan.marker as usize == FITQ_Q4K6,
-                "{name}: core_code={} is unsupported for native Qwen4 FITQ MTP, which requires fq6",
-                cuteafd_loader_io::formats::fitq2::slots::code_kind(plan.marker as usize).unwrap_or("plain8")
-            );
+            // The shared stager validates the stored code and selects its tile transform.
+            // The draft stays whole on the entry rank regardless of target sharding.
+            let plan = plan_dense_projection(manifest, name, TrellisSide::Output, 0, 1, None)
+                .with_context(|| format!("{name}: invalid FITQ MTP projection"))?;
             ensure!(
                 plan.global_shape == shape.as_slice(),
-                "{name}: Qwen4 FITQ MTP requires fq6 {shape:?}"
+                "{name}: Qwen4 FITQ MTP requires {shape:?}, got {:?}", plan.global_shape
             );
             dense.push(plan);
         }
-        ensure!(exact_feedback != 1, "mtp.fc_hidden.weight and mtp.fc_embedding.weight must both be BF16 or both fq6");
+        ensure!(exact_feedback != 1, "mtp.fc_hidden.weight and mtp.fc_embedding.weight must both be BF16 or both FITQ");
         if let Some(name) = expected.keys().next() {
             anyhow::bail!(
-                "{name}: missing fq6 MTP projection (BF16 requires a complete native core)"
+                "{name}: missing FITQ MTP projection (BF16 requires a complete native core)"
             );
         }
         let (routed, programs) = draft_experts(view, cfg, order)?;
@@ -126,7 +124,8 @@ fn draft_experts(
 pub enum MtpNativeFormat {
     Bf16,
     BlockFp8,
-    Fq6,
+    /// Each dense projection keeps its own FITQ code. Feedback can also be a BF16 pair.
+    Fitq,
 }
 
 /// A whole-rank-zero native draft. No target records or model-wide conversion settings
@@ -157,7 +156,7 @@ impl MtpNative {
         let cfg = Qwen4MoeFp8::geometry(&view.config()?)?;
         ensure!(cfg.mtp_layers == 1, "Qwen4 FITQ requires one MTP layer");
         let manifest = view.fitq2().context("missing FITQ 2.0 manifest")?;
-        let (dense, routed, programs) = if format == MtpNativeFormat::Fq6 {
+        let (dense, routed, programs) = if format == MtpNativeFormat::Fitq {
             let draft = MtpQuantized::plan(view, &cfg, order)?;
             (draft.dense, draft.routed, draft.programs)
         } else {
@@ -180,16 +179,16 @@ impl MtpNative {
             }
             if matches!(record.kind, Kind::Linear { .. }) {
                 ensure!(
-                    format == MtpNativeFormat::Fq6,
+                    format == MtpNativeFormat::Fitq,
                     "{name}: cannot mix quantized projections with a BF16 MTP core"
                 );
                 continue;
             }
             let stem = name.strip_suffix(".weight").unwrap_or(name);
             ensure!(
-                format != MtpNativeFormat::Fq6
+                format != MtpNativeFormat::Fitq
                     || !dense.iter().any(|p| p.stem == stem),
-                "{name}: duplicate exact and fq6 MTP projection"
+                "{name}: duplicate exact and FITQ MTP projection"
             );
             let shape = mtp_dense_shape(&cfg, stem)
                 .with_context(|| format!("{name}: unexpected exact MTP operand"))?;
@@ -324,7 +323,7 @@ impl MtpNative {
     /// The core arena packs exact and trellis operands together. Charge each
     /// matrix once, attributing the remaining views to the exact records.
     pub(super) fn accounting(&self) -> Result<ResidentAccounting> {
-        ensure!(!self.dense.is_empty(), "expected an fq6 MTP core");
+        ensure!(!self.dense.is_empty(), "expected a FITQ MTP core");
         let mut acc = resident_accounting(&[], &self.dense, &[&self.routed])?;
         let dense = acc.dense_matrix_bytes.total()?.checked_add(acc.dense_arena_alignment_bytes)
             .context("MTP dense arena overflow")?;
@@ -495,7 +494,8 @@ mod tests {
     };
 
     #[test]
-    fn fitq2_bundled_mtp_stages_fq6_and_mixed_experts_only_when_selected() -> Result<()> {
+    fn fitq2_bundled_mtp_stages_each_dense_transform_only_when_selected() -> Result<()> {
+        use cuteafd_loader_placement::formats::fitq2::DenseTileTransform;
         let cfg = Qwen4Config::from_moe_hf(&qwen4_moe_fitq2_config())?;
         let layer = cfg.layers as i64;
         let mut linears = Vec::new();
@@ -534,15 +534,14 @@ mod tests {
         ];
         let dir = tempfile::tempdir()?;
         let order = ExpertTileOrder::InputMajor;
-        for code in ["fq6", "fq4", "fq0p75", "plain8", "BF16"] {
+        let h = cfg.hidden;
+        for (code, rows) in [("fq6", h), ("fq4", h), ("fq0p75", h), ("plain8", h), ("plain8", h / 2), ("BF16", h)] {
             let fc = "mtp.fc_hidden.weight";
             let mut exact = Vec::new();
             if code != "BF16" {
-                linears
-                    .iter_mut()
-                    .find(|p| p.record_name == fc)
-                    .unwrap()
-                    .code = code.into();
+                let projection = linears.iter_mut().find(|p| p.record_name == fc).unwrap();
+                projection.code = code.into();
+                projection.shape = [rows, h];
             } else {
                 linears.retain(|p| p.record_name != fc);
                 exact.push((
@@ -556,15 +555,30 @@ mod tests {
             }
             generate_sparse_checkpoint(dir.path(), 1, cfg.layers, None, &signs, &linears, &exact);
             let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-            assert!(plan_dense_staging(&view, &Default::default(), &[6, 8], 0, 1, |_| None)?.is_empty());
+            assert!(plan_dense_staging(&view, &Default::default(), super::super::FITQ2_DENSE_WIDTHS, 0, 1, |_| None)?.is_empty());
             assert!(plan_routed_staging(&view, 1, 0, false, false, order)?.is_empty());
             let plan = MtpQuantized::plan(&view, &cfg, order);
-            if code != "fq6" {
+            if code == "BF16" {
                 let message = plan.unwrap_err().to_string();
                 assert!(message.contains(fc) && message.contains(code), "{message}");
+            } else if rows != h {
+                let message = plan.unwrap_err().to_string();
+                assert!(message.contains(fc) && message.contains("requires [2048, 2048]"), "{message}");
             } else {
                 let plan = plan?;
                 assert_eq!(plan.dense.len(), 10);
+                let projection = plan.dense.iter().find(|p| p.record_name == fc).unwrap();
+                let (transform, tile) = match code {
+                    "fq6" => (DenseTileTransform::Fq6StagedOrder, 192),
+                    "fq4" => (DenseTileTransform::Fq4StagedOrder, 128),
+                    "fq0p75" => (DenseTileTransform::Planar, 24),
+                    "plain8" => (DenseTileTransform::Plain8LaneOrder, 256),
+                    _ => unreachable!(),
+                };
+                assert_eq!((projection.tile_transform, projection.tile_bytes), (transform, tile));
+                assert_eq!(projection.tiles_bytes, (cfg.hidden / 16).pow(2) * tile);
+                assert_eq!(projection.local_shape, [cfg.hidden, cfg.hidden]);
+                assert_eq!((projection.rank, projection.ranks), (0, 1));
                 assert_eq!(plan.programs, SlotPrograms { class: SlotClass::M, c6_decode: false });
                 assert_eq!(plan.routed.projections.len(), 3 * cfg.experts);
             }

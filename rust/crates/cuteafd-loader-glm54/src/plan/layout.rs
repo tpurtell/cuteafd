@@ -33,7 +33,17 @@ pub(super) fn layout(catalog: &Catalog, input: &PlanInput, report: &mut PlanRepo
         Ok(memory) => memory,
         Err(error) => {
             let what = format!("GLM-5.4 with {} card(s) and {sparks} Spark(s): {error:#}", options.rtx_bytes.len());
-            let how = error.downcast_ref::<TooSmall>().map_or("GLM-5.4 runs on 1 or 2 cards with 2 or 4 Sparks.", |error| &error.remedy).to_owned();
+            let how = if let Some(too_small) = error.downcast_ref::<TooSmall>() {
+                too_small.remedy.clone()
+            } else if let Some(swap_err) = error.downcast_ref::<routed::UnsupportedOnlineSwapWorld>() {
+                swap_err.remedy.clone()
+            } else {
+                format!(
+                    "GLM-5.4 runs on 1 or 2 cards with {} to {} Sparks.",
+                    routed::SPARK_WORLDS[0],
+                    routed::SPARK_WORLDS[routed::SPARK_WORLDS.len() - 1]
+                )
+            };
             report.refuse_placement(what.clone(), how);
             empty(what)
         }
@@ -66,7 +76,15 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
                 "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires at least one Spark-backed remote layer (RTX_EXPERT_LAYERS={p} pins all {routed_count})"
             );
         }
-        ensure!(sparks > 0, "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (2 or 4 Sparks)");
+        ensure!(
+            sparks > 0,
+            "GLM-5.4 EXPERT_SWAP_BOUNDARY={mode} requires active Sparks ({} to {} Sparks)",
+            routed::SPARK_WORLDS[0],
+            routed::SPARK_WORLDS[routed::SPARK_WORLDS.len() - 1]
+        );
+        if mode.is_online() {
+            routed::check_online_swap_sparks(sparks)?;
+        }
     }
     launch::check_decode_graphs(options.mla_kv, options.decode_graphs)?;
     let limits = launch::prefill_limits(options.mla_kv, requested_prefill_waves(options))?;
@@ -91,12 +109,6 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         decode_rows: report.decode_rows as usize, prefill_rows: prefill.unit_rows as usize, waves: prefill.waves as usize, context,
         sequences, prefill: options.fitq_prefill, decode: options.fitq_decode })?;
     let snapshot = drafter(options)?;
-    ensure!(
-        !options.expert_swap_boundary.is_online() || snapshot.is_none(),
-        "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
-         residency-independent combine preserves strict bitwise spec == decode invariance; \
-         disable the drafter (--no-speculator / --speculator off) or use EXPERT_SWAP_BOUNDARY=static"
-    );
     // Card 0 already has the embedding, the head and the exchange with the Sparks.
     let home = if gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
     let draft_sequences = usize::try_from(options.glm_draft_sequences())?;
@@ -193,31 +205,13 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
         inputs.shape.prefill_rows, inputs.shape.waves),
         format!("GLM-5.4: activations in prefill {prefill}, in decode {decode}"),
         "GLM-5.4: the memory of decode graphs is not measured yet; it is scaled from GLM-5.3".into()];
-    if let Some(cache) = &admitted.partial_expert_cache {
-        let pull_note = cache.online.as_ref().map_or_else(String::new, |o| {
-            format!(
-                ", pull_area_bytes={}, k_stage={}",
-                o.sizing.pull_area_raw_bytes, o.sizing.k_stage
-            )
-        });
-        notes.push(format!(
-            "EXPERT_SWAP_BOUNDARY={}: pinned_layers={}, partial_layers={}, cached_experts={}, arena_bytes={}{pull_note}",
-            cache.plan.boundary,
-            held,
-            cache.partial_layer_ids.len(),
-            cache.plan.cached_expert_count,
-            cache.arena_layout.bytes(),
-        ));
-    } else if options.expert_swap_boundary.is_enabled() {
-        notes.push(
-            cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(
-                options.expert_swap_boundary,
-                admitted.partial_cache_fallback.as_ref(),
-                placed.pool_tokens,
-                held,
-            ),
-        );
-    }
+    notes.extend(cuteafd_loader_placement::placement::expert_cache::partial_cache_note(
+        admitted.partial_expert_cache.as_ref(),
+        options.expert_swap_boundary,
+        admitted.partial_cache_fallback.as_ref(),
+        placed.pool_tokens,
+        held,
+    ));
     let mut devices = fitq_layout::devices(
         ID,
         &placed,

@@ -6683,7 +6683,7 @@ mod installed_ring_receipts {
         let hub = std::path::PathBuf::from(std::env::var("CUTEAFD_DEPLOYMENT_TEST_HF_HOME")?).join("hub");
         for (name, geometry, world, view, config) in [
             ("glm5", G::GLM5, 4, CoreView::Original, include_str!("../../../../examples/configs/glm53-exl3-k4-mc-min.config")),
-            ("glm5_flash", G::GLM5_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/glm53-flash-exl3-k4-mc-min.config")),
+            ("glm5_flash", G::GLM5_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/glm53-flash-exl3-k4-mc-mul1-min.config")),
             ("mimo_v2", G::MIMO_V2_FLASH, 2, CoreView::Original, include_str!("../../../../examples/configs/mimo-v26-flash-mxfp4-min.config")),
             ("step5", G::STEP5, 3, CoreView::Original, include_str!("../../../../examples/configs/step5-exl3-k4-mc-min.config")),
             ("qwen4_moe_fp8", G::QWEN4_MOE, 1, CoreView::Original, include_str!("../../../../examples/configs/qwen4-35b-a3b-fp8-1rtx-1spark.config")),

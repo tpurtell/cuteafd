@@ -82,6 +82,14 @@ pub trait Execution<'a>: NextnExecution<'a, Placement> {
     fn mtp_draft_device(&mut self, _: &[Propose]) -> Result<Vec<Vec<u32>>> {
         bail!("NemoChonk has no admitted MTP drafter")
     }
+    fn begin_online_expert_round(&mut self) {}
+    fn pump_online_expert_transfers(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn end_online_expert_round(&mut self) {}
+    fn tick_online_expert_cache(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Per-request native MTP anchor state.
@@ -1112,7 +1120,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             0,
         ]))
     }
-    fn packed_table_entries(&self, p: &Placement) -> [usize; 2] {
+    fn packed_table_entries(&self, p: &Placement, _: usize) -> [usize; 2] {
         [p.pages.len().min(self.shape.context.div_ceil(PAGE_ROWS)), 0]
     }
     fn prefill_packed(
@@ -1129,7 +1137,7 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             .packed_table_budget()
             .context("NemoChonk packed tables are not admitted")?;
         ensure!(
-            budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement))),
+            budget.fits(sequences.iter().map(|s| self.packed_table_entries(s.placement, s.start + s.tokens.len()))),
             "NemoChonk packed member count exceeds admitted table budget"
         );
         let drafter = self.execution.borrow().drafter();
@@ -1359,6 +1367,11 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
         } else if self.bms_pages() {
             // GDP and MTP already consumed the ordinary decode inputs.
             self.accept_raw(&kept_rows(verified, self.shape.decode_rows)?, &[])?;
+        } else {
+            // Non-speculative non-BMS rounds ran `e.complete()` inside `verify_step` while the
+            // Option C3 round pin was active; now that the pin is released at `accept()`, publish
+            // any ready swaps cleanly at the verified step boundary.
+            self.submit(|e| e.tick_online_expert_cache())?;
         }
         for v in verified.iter_mut() {
             v.placement.len = v.start + v.kept.map_or(0, |(rows, _)| rows);
@@ -1367,6 +1380,20 @@ impl<'r, 'a, E: Execution<'a>> common::Backend<'a> for Adapter<'r, 'a, E> {
             }
         }
         Ok(())
+    }
+
+    fn begin_expert_round(&self) -> Result<()> {
+        self.submit(|_| Ok(()))?;
+        self.execution.borrow_mut().begin_online_expert_round();
+        Ok(())
+    }
+
+    fn pump_expert_transfers(&self) -> Result<()> {
+        self.submit(|e| e.pump_online_expert_transfers())
+    }
+
+    fn end_expert_round(&self) {
+        self.execution.borrow_mut().end_online_expert_round();
     }
 
     fn cancel(&self, p: &Placement) -> Result<()> {

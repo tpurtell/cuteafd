@@ -617,26 +617,12 @@ impl ExpertGeometry {
     pub const NEMOCHONK_FLASH: Self = Self { hidden: 1536, experts: 512, topk: 10, intermediate: 7168, layers: 92, activation: ExpertActivation::ClampedRelu2 };
 
     /// Ling-3.3-flash (`bailing_moe_v3_vl` with a sparse index): routed layers 4..64, sigmoid top-8 of 512, unclamped.
-    /// Like Ling-3.2-flash it has two activations in one checkpoint, so neither is in [`Self::FAMILIES`].
+    /// It has two activations in one checkpoint, so neither is in [`Self::FAMILIES`].
     pub const LING33_UNCLAMPED: Self = Self { hidden: 4096, experts: 512, topk: 8, intermediate: 1280, layers: 72, activation: ExpertActivation::SiluFp32Once };
     /// Ling-3.3-flash's routed layers 64..72: clamped at 10 after the SiLU.
     pub const LING33_CLAMP10: Self = Self { activation: ExpertActivation::SiluPostClamp10, ..Self::LING33_UNCLAMPED };
     /// The FP8 packages of Ling-3.3-flash's own checkpoint: a layer needs the one with its activation.
     pub const LING33_FP8_PACKAGES: [(Self, &'static str); 2] = [(Self::LING33_UNCLAMPED, "ling33"), (Self::LING33_CLAMP10, "ling33_post10")];
-
-    /// Ling-3.2-flash routed geometry for one decode activation class:
-    /// `once0-v1` (FP32-once SiLU, layers before 64) or `post10-v1` (post-SiLU
-    /// FP32 clamp 10). Ling has two classes in one checkpoint, so it is never
-    /// in [`Self::FAMILIES`] nor inferred from dimensions; callers pass this
-    /// geometry explicitly to Ling package validation. Other tags are refused.
-    pub fn ling3(class: &str) -> Result<Self, &'static str> {
-        let activation = match class {
-            "once0-v1" => ExpertActivation::SiluFp32Once,
-            "post10-v1" => ExpertActivation::SiluPostClamp10,
-            _ => return Err("Ling routed geometry requires class once0-v1 or post10-v1"),
-        };
-        Ok(Self { hidden: 4096, experts: 512, topk: 8, intermediate: 1280, layers: 72, activation })
-    }
 
     /// Construct a geometry from legacy 5-tuple wire dimensions (such as
     /// `WorkerIdentity`'s fixed `[u32; 5]` field, where the checkpoint digest
@@ -940,33 +926,6 @@ impl Exl3RowPolicy {
     }
 }
 
-/// Ling's explicit logical decode plan is separate from the legacy nearest
-/// capacity selector until the class-bank consumer is installed. Both formats
-/// use ordered physical bricks, never a live-row selected arithmetic route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LingFixed64 { rows: usize }
-
-impl LingFixed64 {
-    pub const LOGICAL_ROWS: usize = 128;
-    pub const BRICK_ROWS: usize = 64;
-    pub const EXL3_CAPACITY: usize = 80;
-    pub const FP8_CAPACITY: usize = 64;
-
-    pub fn new(rows: usize) -> Result<Self, crate::serving_capacity::CapacityError> {
-        if !(1..=Self::LOGICAL_ROWS).contains(&rows) {
-            return Err(crate::serving_capacity::CapacityError::Invalid("Ling decode rows must be 1..128"));
-        }
-        Ok(Self { rows })
-    }
-
-    /// Host-guarded exact slices. A second physical launch exists only when
-    /// rows > 64; neither native wrapper accepts a zero-row launch.
-    pub fn stripes(self) -> impl Iterator<Item = std::ops::Range<usize>> {
-        (0..self.rows).step_by(Self::BRICK_ROWS)
-            .map(move |start| start..self.rows.min(start + Self::BRICK_ROWS))
-    }
-}
-
 static GEOMETRY: OnceLock<ExpertGeometry> = OnceLock::new();
 
 /// Ergo Spark EXL3 backend selection (`ERGO_SPARK_EXL3`): `Grouped` (default on
@@ -1167,20 +1126,6 @@ fn expert_geometry_or_v41(selection: &OnceLock<ExpertGeometry>) -> ExpertGeometr
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn ling_fixed_decode_bricks_cover_every_row_without_empty_launch() {
-        use super::LingFixed64;
-        assert_eq!((LingFixed64::EXL3_CAPACITY, LingFixed64::FP8_CAPACITY), (80, 64));
-        for rows in 1..=128 {
-            let stripes = LingFixed64::new(rows).unwrap().stripes().collect::<Vec<_>>();
-            assert_eq!(stripes.len(), if rows <= 64 { 1 } else { 2 });
-            assert!(stripes.iter().all(|span| (1..=64).contains(&span.len())));
-            assert_eq!(stripes.into_iter().flatten().collect::<Vec<_>>(), (0..rows).collect::<Vec<_>>());
-        }
-        assert!(LingFixed64::new(0).is_err());
-        assert!(LingFixed64::new(129).is_err());
-    }
-
     #[test]
     fn only_ergo_workers_publish_no_installed_grouping() {
         for (geometry, family) in super::ExpertGeometry::FAMILIES {
@@ -1576,21 +1521,17 @@ mod tests {
     }
 
     #[test]
-    fn ling_geometry_is_keyed_by_class_never_by_dimensions() {
+    fn ling33_geometry_is_distinct_per_activation_and_never_aliases_families() {
         use super::{ExpertActivation, ExpertGeometry};
         use crate::FfnActivation;
-        let once = ExpertGeometry::ling3("once0-v1").unwrap();
-        let post = ExpertGeometry::ling3("post10-v1").unwrap();
+        let once = ExpertGeometry::LING33_UNCLAMPED;
+        let post = ExpertGeometry::LING33_CLAMP10;
         assert_eq!((once.hidden, once.experts, once.topk, once.intermediate), (4096, 512, 8, 1280));
         assert_eq!(once.activation(), FfnActivation::SiluFp32Once);
         assert_eq!(once.swiglu_limit(), None);
         assert_eq!(post.activation(), FfnActivation::SiluPostClampFp32Product { limit: 10.0 });
         assert_eq!(post.swiglu_limit(), Some(10.0));
         assert!(!once.same_shape(&post));
-        assert_eq!([once, post], [ExpertGeometry::LING33_UNCLAMPED, ExpertGeometry::LING33_CLAMP10]);
-        for bad in ["", "once0", "post10", "silu_bf16_product", "post7-v1", "ONCE0-V1"] {
-            assert!(ExpertGeometry::ling3(bad).is_err(), "{bad}");
-        }
         // Not a family and not an alias of the clamp-10 pre-SiLU families.
         for g in [once, post] {
             assert_eq!(g.family(), None);

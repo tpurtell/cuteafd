@@ -901,19 +901,6 @@ fn every_registered_family_opens_cleanly_from_copied_listed_files_only() {
         covered.insert("ernie55_flash");
     }
 
-    // 22. ling3
-    {
-        let (src, _) = cuteafd_loader_ling3::plan::families::ling3::tests::concurrency_matrix_case();
-        verify_copy_only_open(
-            "ling3",
-            src.path(),
-            CoreView::Original,
-            &coord_all,
-            &["config.json", "model.safetensors.index.json"],
-        );
-        covered.insert("ling3");
-    }
-
     // 23. nemochonk (real MCQ writer FITQ 2.0 + cuteafd.json)
     {
         let src = tempfile::tempdir().unwrap();

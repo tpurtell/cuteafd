@@ -38,6 +38,7 @@ pub(super) fn spark_budgets(
         planned_vision_bytes: Some(planned.total_resident_bytes()),
         planned_native_ledger_bytes: Some(planned.native_ledger_bytes()),
         planned_blas_bytes: Some(planned.blas_bytes),
+        planned_vision_driver_page_tables_bytes: Some(planned.driver_page_tables_bytes),
         reconcile,
     }).collect::<Vec<_>>();
     preweight.budgets_with_witness(ranks, &media, cap, cuteafd_loader_placement::placement::reserve::spark())

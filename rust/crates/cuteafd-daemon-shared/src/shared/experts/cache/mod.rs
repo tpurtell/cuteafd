@@ -20,8 +20,8 @@ pub mod route_observer;
 
 pub use driver::OnlineStepDriver;
 pub use epoch::{
-    LayerResidentState, MasterLayerInit, MasterResidentTable, PromotionId, ReaderEpochTracker,
-    RetiringBundle, SlotBundle, StagingAllocator, StagingSlotState, SwapEpoch,
+    LayerResidentState, MapPinId, MasterLayerInit, MasterResidentTable, PromotionId,
+    ReaderEpochTracker, RetiringBundle, SlotBundle, StagingAllocator, StagingSlotState, SwapEpoch,
 };
 pub use fitq2_repack::{
     build_fitq2_spark_export_spec, fitq2_residency_hidden, fitq2_spark_share_bytes,
@@ -39,18 +39,37 @@ use crate::shared::experts::pull::{ExpertKey, Failure, PullError, Share, State, 
 use crate::shared::experts::pull_transport::{AreaLease, PullTransport};
 use anyhow::{ensure, Context, Result};
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 
 /// Default timeout before an unresolved `State::Cancelling` staging slot is permanently
 /// quarantined (`5.5 s`, safely above `#1518`'s `LINK_DEADLINE_NS = 5.0 s`).
 pub const DEFAULT_CANCELLING_QUARANTINE_NS: u64 = 5_500_000_000;
 
+/// Completed async GPU repack awaiting atomic map publication at the next unpinned round
+/// boundary (`#1520` Step 4 Option C3).
+///
+/// The `#1518` pull staging slot has ALREADY been released back to `Free` once GPU repack fenced
+/// complete so background pulls continue without stalling, while `dst_bundle` stays reserved and
+/// unreferenced until [`OnlineSwapCoordinator::commit_ready_swaps`] publishes it atomically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadySwapCommit {
+    pub promotion_id: PromotionId,
+    pub layer_id: usize,
+    pub promote_expert: usize,
+    pub evict_expert: usize,
+    pub dst_bundle: SlotBundle,
+    pub completed_ns: u64,
+}
+
 /// Structured telemetry exported by [`OnlineSwapCoordinator`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OnlineCacheTelemetry {
     pub swaps_requested: u64,
     pub swaps_committed: u64,
+    pub swaps_deferred_by_pin: u64,
+    pub pinned_rounds_started: u64,
+    pub pinned_rounds_released: u64,
     pub pull_failed_link: u64,
     pub pull_failed_starved: u64,
     pub pull_failed_stalled: u64,
@@ -71,6 +90,8 @@ pub struct OnlineCacheTelemetry {
     pub active_staging_slots: usize,
     pub quarantined_staging_slots: usize,
     pub retiring_bundles: usize,
+    pub ready_commits_pending: usize,
+    pub active_map_pins: usize,
     pub transport_down: bool,
 }
 
@@ -85,14 +106,18 @@ impl OnlineCacheTelemetry {
     }
 }
 
-/// Summary returned by one step-boundary [`OnlineSwapCoordinator::tick`] call.
+/// Summary returned by one step-boundary [`OnlineSwapCoordinator::tick`] or
+/// [`OnlineSwapCoordinator::pump_transfers`] call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TickSummary {
     pub steps_retired: usize,
     pub bundles_reclaimed: usize,
     pub swaps_committed: usize,
+    pub swaps_deferred: usize,
     pub swaps_requested: usize,
     pub slots_quarantined: usize,
+    pub ready_commits_pending: usize,
+    pub map_pinned: bool,
     pub epoch: SwapEpoch,
     pub transport_down: bool,
 }
@@ -433,6 +458,8 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     transport_down: bool,
     cancelling_quarantine_ns: u64,
     next_promotion_id: u64,
+    /// Completed repacks queued while a speculative round pin holds the active map immutable.
+    ready_commits: VecDeque<ReadySwapCommit>,
     telemetry: OnlineCacheTelemetry,
 }
 
@@ -468,6 +495,19 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             ..Default::default()
         };
         telemetry.current_epoch = master.global_epoch().0;
+        // Every uncommitted `ReadySwapCommit` holds a reserved `(fc1, fc2)` bundle taken from
+        // `master`'s per-layer free pools, whose total count of non-resident slots is conserved
+        // across swaps. Pre-sizing to that exact upper bound keeps `ready_commits` growth off
+        // the serving path (unpinned promotions, pinned deferrals, and commit retries alike).
+        let ready_commits_cap: usize = master
+            .layers()
+            .map(|(_, layer)| {
+                let free_fc1: usize = layer.fc1_free.iter().map(VecDeque::len).sum();
+                let free_fc2: usize = layer.fc2_free.iter().map(VecDeque::len).sum();
+                free_fc1.min(free_fc2)
+            })
+            .sum::<usize>()
+            .max(staging_slots);
         Ok(Self {
             policy,
             master,
@@ -481,6 +521,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             transport_down,
             cancelling_quarantine_ns: DEFAULT_CANCELLING_QUARANTINE_NS,
             next_promotion_id: 1,
+            ready_commits: VecDeque::with_capacity(ready_commits_cap),
             telemetry,
         })
     }
@@ -500,7 +541,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         let ep_groups = self.spark_world / routed_tp;
         for (&layer_id, target) in &self.targets {
             ensure!(
-                target.experts % ep_groups == 0 && target.global_intermediate % routed_tp == 0,
+                cuteafd_core::tp_units::fitq_ep_group_size(target.experts, ep_groups, 0).is_ok()
+                    && target.global_intermediate % routed_tp == 0,
                 "online layer {layer_id} geometry (E={}, I={}) incompatible with EP{ep_groups}xTP{routed_tp}",
                 target.experts,
                 target.global_intermediate
@@ -560,8 +602,89 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         t.active_staging_slots = self.staging.active_count();
         t.quarantined_staging_slots = self.staging.quarantined_count();
         t.retiring_bundles = self.master.retiring_count();
+        t.ready_commits_pending = self.ready_commits.len();
+        t.active_map_pins = self.epochs.active_pin_count();
         t.transport_down = self.transport_down;
         t
+    }
+
+    /// Pin the active resident-expert map snapshot across one speculative draft + verify +
+    /// rollback/commit round (`#1520` Step 4 Option C3).
+    ///
+    /// While pinned:
+    /// - `MasterResidentTable` and `global_epoch` remain strictly immutable so draft and verify
+    ///   observe the exact same resident map (`Invariant I: per-step lossless`).
+    /// - `#1518` RDMA pulls and async GPU repacks into unreferenced `dst_bundle`s keep running
+    ///   continuously in parallel; finished repacks release their staging slots immediately and
+    ///   queue into [`Self::ready_commits`] until [`Self::end_spec_round`] + boundary commit.
+    pub fn begin_spec_round(&mut self) -> (MapPinId, SwapEpoch) {
+        let epoch = self.master.global_epoch();
+        let pin = self.epochs.pin_round(epoch);
+        self.telemetry.pinned_rounds_started += 1;
+        (pin, epoch)
+    }
+
+    /// Release a round-level map pin at the verified boundary (or after rejected-tail rollback /
+    /// error / cancel). Fails closed on an unknown or double-released [`MapPinId`].
+    ///
+    /// Evicted slots belonging to the verify step remain protected by the verify step's non-blocking
+    /// GPU completion fence in `self.epochs` even after the round pin releases.
+    pub fn end_spec_round(&mut self, pin: MapPinId) -> Result<SwapEpoch> {
+        let epoch = self.epochs.unpin_round(pin)?;
+        self.telemetry.pinned_rounds_released += 1;
+        Ok(epoch)
+    }
+
+    /// Returns `true` while at least one speculative round pin holds the active map immutable.
+    pub fn is_map_pinned(&self) -> bool {
+        self.epochs.has_active_pins()
+    }
+
+    /// Active pinned map epoch, or `None` when unpinned.
+    pub fn pinned_epoch(&self) -> Option<SwapEpoch> {
+        self.epochs.pinned_epoch()
+    }
+
+    /// Number of completed GPU repacks queued for atomic publication at the next unpinned boundary.
+    pub fn ready_commit_count(&self) -> usize {
+        self.ready_commits.len()
+    }
+
+    /// Read-only view of completed repacks waiting for the next unpinned boundary commit.
+    pub fn ready_commits(&self) -> &VecDeque<ReadySwapCommit> {
+        &self.ready_commits
+    }
+
+    /// Atomically commit all queued [`ReadySwapCommit`]s in FIFO completion order when unpinned.
+    /// Returns `Ok(0)` without mutating `MasterResidentTable` if any map pin is still active.
+    ///
+    /// Preserves destination-bundle ownership in `ready_commits` if `commit_swap` fails (never
+    /// pops and drops a `ReadySwapCommit` before its swap commits).
+    pub fn commit_ready_swaps(&mut self, now_ns: u64) -> Result<usize> {
+        if self.is_map_pinned() {
+            return Ok(0);
+        }
+        let mut committed = 0usize;
+        while let Some(ready) = self.ready_commits.front().copied() {
+            let (_, evicted_needs_retire) = self.master.commit_swap(
+                ready.layer_id,
+                ready.promote_expert,
+                ready.evict_expert,
+                ready.dst_bundle,
+                &self.epochs,
+            )?;
+            let _ = self.ready_commits.pop_front();
+            self.policy.commit_swap(
+                ready.layer_id,
+                ready.promote_expert,
+                ready.evict_expert,
+                now_ns,
+                evicted_needs_retire,
+            );
+            self.telemetry.swaps_committed += 1;
+            committed += 1;
+        }
+        Ok(committed)
     }
 
     /// Enter a decode/verify step on `lane`, locking the lane to `current_epoch` and returning the
@@ -616,11 +739,17 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     }
 
     /// Execute one non-blocking step-boundary tick:
-    /// 1. Poll finished GPU decode/verify step fences & reclaim retired evicted slot bundles.
-    /// 2. Ingest lock-free route deltas into the Arm 3 controller.
-    /// 3. Advance all in-flight `#1518` pulls, `Cancelling` waits, and async GPU repacks
-    ///    (committing ready swaps atomically into `MasterResidentTable`).
-    /// 4. Schedule up to available free staging slots & Arm 3 swap budget new pulls.
+    /// 1. Poll finished GPU decode/verify step fences & reclaim retired evicted slot bundles
+    ///    strictly older than every active lane, round pin, and in-flight GPU step.
+    /// 2. When unpinned (`!self.is_map_pinned()`), atomically commit queued [`ReadySwapCommit`]s
+    ///    in FIFO order.
+    /// 3. Ingest lock-free route deltas into the Arm 3 controller.
+    /// 4. Advance all in-flight `#1518` pulls, `Cancelling` waits, and async GPU repacks.
+    ///    When a repack finishes while the map is pinned, its staging slot frees IMMEDIATELY and
+    ///    the completed replacement queues into [`Self::ready_commits`] instead of mutating the
+    ///    pinned map.
+    /// 5. Schedule up to available free staging slots & Arm 3 swap budget new pulls (runs
+    ///    continuously even while pinned!).
     ///
     /// **Zero `stream.drain()` stalls**, **zero weight corruption**, and **clean static fallback**
     /// if `#1518` transport reports `PullError::Down`.
@@ -633,6 +762,37 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
     where
         F: FnMut(u64) -> Result<bool>,
     {
+        let allow_commit = !self.is_map_pinned();
+        self.tick_inner(now_ns, route_deltas, is_step_complete, allow_commit)
+    }
+
+    /// Non-blocking mid-round transfer pump (`allow_commit = false`): advances `#1518` pulls into
+    /// async GPU repacks, releases staging slots of completed repacks into [`Self::ready_commits`],
+    /// reclaims strictly-older retired bundles, and launches new `#1518` pulls WITHOUT ever
+    /// mutating `MasterResidentTable` or advancing `global_epoch`.
+    pub fn pump_transfers<F>(
+        &mut self,
+        now_ns: u64,
+        route_deltas: Option<&RouteDeltaBatch>,
+        is_step_complete: F,
+    ) -> Result<TickSummary>
+    where
+        F: FnMut(u64) -> Result<bool>,
+    {
+        self.tick_inner(now_ns, route_deltas, is_step_complete, false)
+    }
+
+    fn tick_inner<F>(
+        &mut self,
+        now_ns: u64,
+        route_deltas: Option<&RouteDeltaBatch>,
+        is_step_complete: F,
+        allow_commit: bool,
+    ) -> Result<TickSummary>
+    where
+        F: FnMut(u64) -> Result<bool>,
+    {
+        let allow_commit = allow_commit && !self.is_map_pinned();
         let mut summary = TickSummary::default();
 
         // 1. Poll GPU step completion fences and reclaim retired slot bundles.
@@ -641,6 +801,12 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         summary.bundles_reclaimed = reclaimed.len();
         for (layer_id, expert_id) in reclaimed {
             self.policy.clear_retiring(layer_id, expert_id);
+        }
+
+        // 1b. At an unpinned boundary, publish any repacks that completed during a pinned round
+        //     in exact FIFO completion order before advancing newly finished repacks.
+        if allow_commit && !self.ready_commits.is_empty() {
+            summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
         }
 
         // 2. Observe drained route deltas.
@@ -897,6 +1063,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                     }
                 }
                 StagingSlotState::Repacking {
+                    promotion_id,
                     layer_id,
                     promote_expert,
                     evict_expert,
@@ -906,23 +1073,27 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                 } => match self.repack.poll_repack(repack_fence_id) {
                     Ok(false) => {}
                     Ok(true) => {
-                        let (_, evicted_needs_retire) = self.master.commit_swap(
+                        // GPU repack DMA from the staging slot is complete and `poll_repack` has
+                        // already consumed `repack_fence_id`: release the staging slot immediately
+                        // and transfer `dst_bundle` ownership into `ready_commits` BEFORE
+                        // attempting publication. If `commit_swap` fails transiently, the swap
+                        // stays safely at the front of `ready_commits` with `dst_bundle` intact
+                        // and the next tick retries publication without re-polling a consumed fence.
+                        self.staging.release_free(slot)?;
+                        self.ready_commits.push_back(ReadySwapCommit {
+                            promotion_id,
                             layer_id,
                             promote_expert,
                             evict_expert,
                             dst_bundle,
-                            &self.epochs,
-                        )?;
-                        self.policy.commit_swap(
-                            layer_id,
-                            promote_expert,
-                            evict_expert,
-                            now_ns,
-                            evicted_needs_retire,
-                        );
-                        self.staging.release_free(slot)?;
-                        self.telemetry.swaps_committed += 1;
-                        summary.swaps_committed += 1;
+                            completed_ns: now_ns,
+                        });
+                        if allow_commit {
+                            summary.swaps_committed += self.commit_ready_swaps(now_ns)?;
+                        } else {
+                            self.telemetry.swaps_deferred_by_pin += 1;
+                            summary.swaps_deferred += 1;
+                        }
                     }
                     Err(err) => {
                         tracing::error!(
@@ -1067,14 +1238,20 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         }
                     };
                     let ep_groups = self.spark_world / self.routed_tp;
-                    let ep_block = self.targets[&dec.layer_id].experts / ep_groups;
-                    let expected_ep_rank = dec.promote_expert / ep_block;
-                    let rank_base = expected_ep_rank * self.routed_tp;
-                    let ranks_ordered = shares.len() == self.routed_tp
-                        && shares
-                            .iter()
-                            .enumerate()
-                            .all(|(tp, s)| usize::from(s.rank) == rank_base + tp);
+                    let expected_ep_rank = cuteafd_core::tp_units::fitq_expert_group(
+                        dec.promote_expert,
+                        self.targets[&dec.layer_id].experts,
+                        ep_groups,
+                    )
+                    .map(|slot| slot.ep_rank);
+                    let ranks_ordered = expected_ep_rank.is_ok_and(|ep_rank| {
+                        let rank_base = ep_rank * self.routed_tp;
+                        shares.len() == self.routed_tp
+                            && shares
+                                .iter()
+                                .enumerate()
+                                .all(|(tp, s)| usize::from(s.rank) == rank_base + tp)
+                    });
                     let total_share_bytes = shares
                         .iter()
                         .try_fold(0u64, |acc, s| acc.checked_add(u64::from(s.bytes)));
@@ -1166,6 +1343,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         }
 
         summary.epoch = self.master.global_epoch();
+        summary.ready_commits_pending = self.ready_commits.len();
+        summary.map_pinned = self.is_map_pinned();
         summary.transport_down = self.transport_down;
         Ok(summary)
     }

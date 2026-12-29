@@ -2537,10 +2537,13 @@ def _recorded_exl3(monkeypatch, package, extra, output, compute):
     monkeypatch.setitem(sys.modules, "export_b12x_exl3_aot", SimpleNamespace(export=export, export_slots=export_slots))
 
     def record(fn, target, width, experts, rows, *form, **options):
-        if fn is export_slots:  # a FITQ 2.0 slot package: its class stands for the codes
+        if fn is export_slots:  # a FITQ 2.0 or native slot package: its class stands for the codes
             assert not form
             topk, dtype, routing = options.pop("topk"), options.pop("output_dtype"), "auto"
-            bits = package.FITQ_SLOT_CLASSES[options["slot_class"]]  # as `export_slots`
+            slot_class = options["slot_class"]
+            bits = (package.EXL3_SLOT_MENUS[slot_class]
+                    if hasattr(package, "EXL3_SLOT_MENUS") and slot_class in package.EXL3_SLOT_MENUS
+                    else package.FITQ_SLOT_CLASSES[slot_class])  # as `export_slots`
         else:
             bits, routing, topk, dtype = form
         recorded.append((str(target.relative_to(output)), json.dumps(
@@ -2681,6 +2684,105 @@ def test_a_slot_package_without_int8_decode_in_its_role_refuses_the_flag(monkeyp
         _recorded_exl3(monkeypatch, package, extra, tmp_path, (12, 1))
 
 
+@pytest.mark.parametrize("source_layouts", [False, True])
+def test_fitq_spark_compare_exports_match_profiles_for_role_all_geometries(monkeypatch, tmp_path, source_layouts):
+    """#1505: compare-sm-exports must NOT apply even_world to FITQ Spark profiles; every FITQ geometry
+    must export the exact 1..=8 EPxTP profile list of package_exl3_aot.profiles_for_role('spark', ..., codebook='fitq')
+    and match package_exl3_aot.build() (including glmf tp3/5/6/7 and ling33 tp4 EP2xTP2)."""
+    package = _fitq_package()
+    bits_csv = ",".join(str(b) for b in package.FITQ_SLOT_CLASSES["X"])
+    for geometry in sorted(package.FITQ_GEOMETRIES):
+        extra = [
+            "--geometry", geometry,
+            "--capacities", "1,256",
+            "--bits", bits_csv,
+            "--codebook", "fitq",
+            "--role", "spark",
+            "--fitq-a8-decode",
+            *(["--source-package-layouts"] if source_layouts else []),
+        ]
+        out = tmp_path / f"{geometry}-{int(source_layouts)}"
+        recorded = _recorded_exl3(monkeypatch, package, extra, out, (12, 1))
+        seen_profiles = []
+        for target, construction in recorded:
+            profile = target.split("/")[0]
+            width, experts, _rows, topk, dtype, *_ = json.loads(construction)
+            entry = (profile, width, experts, topk, dtype)
+            if not seen_profiles or seen_profiles[-1] != entry:
+                seen_profiles.append(entry)
+        expected = [
+            (profile, width, experts, topk, dtype)
+            for profile, width, experts, topk, dtype, _ in package.profiles_for_role("spark", geometry, codebook="fitq")
+        ]
+        assert seen_profiles == expected, (geometry, source_layouts)
+        worlds = [int(p.split("-")[0][2:]) for p, *_ in seen_profiles]
+        if geometry == "v41":
+            assert sorted(set(worlds)) == list(range(1, 9)), geometry
+        else:
+            assert worlds == list(range(1, 9)), geometry
+        by_world = {int(p.split("-")[0][2:]): (w, e) for p, w, e, _, _ in seen_profiles}
+        if geometry == "glmf":
+            # Uneven EP worlds (tp3/5/6/7) with ceil(288/ep) compiled experts must be exported.
+            assert by_world[3] == (2048, 96)
+            assert by_world[5] == (2048, 58)
+            assert by_world[6] == (1024, 96)
+            assert by_world[7] == (2048, 42)
+        elif geometry in package.LING33_EXPERTS:
+            # Ling-3.3 tp4 (EP2xTP2) and all other uneven EP worlds must be exported.
+            assert by_world[4] == (640, 256)
+            assert by_world[3] == (1280, 171)
+            assert by_world[6] == (640, 171)
+            assert by_world[7] == (1280, 74)
+            assert by_world[8] == (640, 128)
+        shipped = _shipped_exl3(monkeypatch, package, extra, out)
+        if geometry == "v41":
+            # V4.1 contiguous uneven TP shares rank widths (512/384/256) across worlds;
+            # package.build deduplicates identical compile payloads while compare-sm-exports
+            # records per-profile targets.
+            assert sorted({spec for _, spec in recorded}) == sorted(shipped), (geometry, source_layouts)
+        else:
+            assert sorted(spec for _, spec in recorded) == sorted(shipped), (geometry, source_layouts)
+
+
+@pytest.mark.parametrize("codebook", ["mcg", "mul1"])
+def test_native_slot_spark_compare_exports_keep_even_world_filter(monkeypatch, tmp_path, codebook):
+    """Native standalone slot codebooks (MCG/MUL1) keep the even_world Spark filter (matching package_exl3_aot.py:2257),
+    and legacy baselines without codebook-aware profiles_for_role keep their historical even_world filter for FITQ."""
+    package = _fitq_package()
+    bits_csv = ",".join(str(b) for b in package.EXL3_SLOT_MENUS[codebook])
+    extra = [
+        "--geometry", "glmf",
+        "--capacities", "1,256",
+        "--bits", bits_csv,
+        "--codebook", codebook,
+        "--role", "spark",
+    ]
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path / codebook, (12, 1))
+    profiles = sorted({target.split("/")[0] for target, _ in recorded})
+    assert profiles == ["tp1-width2048", "tp2-width1024", "tp4-width512", "tp8-width256"]
+
+    # With --source-package-layouts, matches package.build() exactly.
+    extra_src = [*extra, "--source-package-layouts"]
+    recorded_src = _recorded_exl3(monkeypatch, package, extra_src, tmp_path / f"{codebook}-src", (12, 1))
+    shipped_src = _shipped_exl3(monkeypatch, package, extra_src, tmp_path / f"{codebook}-src")
+    assert sorted(spec for _, spec in recorded_src) == sorted(shipped_src)
+
+    # Legacy pre-#1505 baseline (profiles_for_role has no codebook parameter) retains even_world for FITQ.
+    legacy = SimpleNamespace(
+        **{name: getattr(package, name) for name in dir(package) if not name.startswith("__")},
+    )
+    legacy.profiles_for_role = lambda role, geometry: package.shard_profiles(geometry, role)
+    fitq_bits = ",".join(str(b) for b in package.FITQ_SLOT_CLASSES["X"])
+    legacy_recorded = _recorded_exl3(
+        monkeypatch, legacy,
+        ["--geometry", "glmf", "--capacities", "1", "--bits", fitq_bits, "--codebook", "fitq", "--role", "spark"],
+        tmp_path / f"legacy-{codebook}", (12, 1),
+    )
+    assert sorted({target.split("/")[0] for target, _ in legacy_recorded}) == [
+        "tp1-width2048", "tp2-width1024", "tp4-width512", "tp8-width256",
+    ]
+
+
 def test_export_exl3_requires_the_fitq_pin_and_a_known_codebook(tmp_path):
     supported, _ = compare_sm.sparkinfer_supports_routed_fitq(ROOT)
     assert supported is True
@@ -2717,18 +2819,149 @@ def test_private_mul1_a8_exports_match_the_packager(monkeypatch, tmp_path):
                 for suffix in ("", "-qualify-int8")}
 
 
-def test_glm54_jobs_are_opt_in_and_name_the_programs_its_placement_exports():
+@pytest.mark.parametrize("family, experts", [("glm54", {"glm54": "glm"}),
+                                             ("ling33", {name: name for name in ("ling33_unclamped", "ling33_clamp10")})])
+def test_slot_family_jobs_are_opt_in_and_name_the_programs_its_placement_exports(family, experts):
     opt_in = {name: args for name, _, args in compare_sm.opt_in_jobs("all")}
     jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["all"]
     value = lambda args, flag: args[args.index(flag) + 1]
-    slots = {value(args, "--bits") for name, _, args in jobs if name.startswith("exl3/exl3-glm-kfq")}
-    assert {value(opt_in[f"exl3-glm54-{name}"], "--bits") for name in ("M", "X")} == slots and len(slots) == 2
+    for label, geometry in experts.items():
+        placed = [args for name, _, args in jobs if name.startswith(f"exl3/exl3-{geometry}-kfq")]
+        # The placement worker takes the role in the arguments, the comparison appends the global one.
+        ordered = lambda args: sorted(" ".join(args).split(" --"))
+        named = [compare_sm.comparison_job_args("package_exl3_aot.py", opt_in[f"exl3-{label}-{name}"], "coordinator")
+                 for name in ("M", "X")]
+        assert sorted(map(ordered, named)) == sorted(map(ordered, placed)) and len(placed) == 2
+        assert opt_in[f"exl3-{label}-M"] != opt_in[f"exl3-{label}-X"]
+        for name in ("M", "X"):
+            spark = opt_in[f"exl3-{label}-{name}-spark"]
+            assert value(spark, "--role") == "spark" and value(spark, "--bits") == value(opt_in[f"exl3-{label}-{name}"], "--bits")
     programs = next(args for name, _, args in jobs if name == "programs")
-    assert set(value(opt_in["glm54"], "--geometry").split(",")) <= set(value(programs, "--geometry").split(","))
-    dense = opt_in["glm54-dense-trellis"]
-    assert value(dense, "--fitq-a8-decode-families") == "glm54"
-    assert "glm54" in value(programs, "--fitq-a8-decode-families").split(",")
-    assert not any("glm54" in name for name, _, _ in compare_sm.jobs("all"))
+    assert set(value(opt_in[family], "--geometry").split(",")) <= set(value(programs, "--geometry").split(","))
+    assert value(opt_in[family], "--live-rows") == family
+    dense = opt_in[f"{family}-dense-trellis"]
+    assert value(dense, "--dense-trellis-families") == value(dense, "--fitq-a8-decode-families") == family
+    assert family in value(programs, "--dense-trellis-families").split(",")
+    assert family in value(programs, "--fitq-a8-decode-families").split(",")
+    default = {name for name, _, _ in compare_sm.jobs("all")}
+    assert not default & {family, f"{family}-dense-trellis", *(f"exl3-{label}-{name}" for label in experts for name in ("M", "X"))}
+
+
+@pytest.mark.parametrize("role, arch", [("coordinator", (12, 0)), ("spark", (12, 1))])
+@pytest.mark.parametrize("slot_class", ["M", "X"])
+@pytest.mark.parametrize("label", ["glm54", "ling33_unclamped", "ling33_clamp10"])
+def test_slot_family_expert_jobs_match_the_package_build(monkeypatch, tmp_path, label, slot_class, role, arch):
+    opt_in = {name: args for name, _, args in compare_sm.opt_in_jobs("all")}
+    extra = compare_sm.comparison_job_args(
+        "package_exl3_aot.py", opt_in[f"exl3-{label}-{slot_class}" + ("-spark" if role == "spark" else "")], "coordinator")
+    package = _fitq_package()
+    recorded = _recorded_exl3(monkeypatch, package, extra, tmp_path, arch)
+    paths = {json.loads(construction)[-1]["path"] for _, construction in recorded}
+    # GLM-5.4 runs in INT8 only. Ling-3.3 also has 16-bit programs.
+    assert paths == {"a8_decode", "a8_prefill"} | (set() if label == "glm54" else {"a16_decode", "a16_prefill"})
+    if role == "coordinator":
+        assert sorted(spec for _, spec in recorded) == sorted(_shipped_exl3(monkeypatch, package, extra, tmp_path))
+
+
+@pytest.mark.parametrize("flags, unsuffixed", [([], "coordinator"), (["--role", "coordinator"], "coordinator"), (["--role", "spark"], "spark")])
+def test_the_global_role_decides_the_slot_family_jobs_that_name_none(tmp_path, monkeypatch, flags, unsuffixed):
+    """Through the command line, down to the target the worker compiles for and the ranks it exports."""
+    labels = ("glm54", "ling33_unclamped", "ling33_clamp10")
+    experts = [f"exl3-{label}-{name}{suffix}" for label in labels for name in ("M", "X") for suffix in ("", "-spark")]
+    others = ["glm54", "glm54-dense-trellis", "vision-tower-glm54", "ling33", "ling33-dense-trellis"]
+    payloads = {}
+
+    def capture(argv, **_):
+        payload = json.loads(argv[-1])
+        payloads.setdefault(Path(payload["output"]).parent.name, []).append(payload)
+
+    real_load = compare_sm.load_file
+    monkeypatch.setattr(compare_sm, "load_file", lambda name, path:
+        SimpleNamespace(check_path=lambda _: None) if name == "cuteafd_build_filesystem" else real_load(name, path))
+    monkeypatch.setattr(compare_sm, "require_routed_fitq_pin", lambda _: None)
+    monkeypatch.setattr(compare_sm, "compare", lambda *_, **__: dict(programs=[], added_programs=[], removed_programs=[]))
+    with monkeypatch.context() as patch:
+        patch.setattr(compare_sm.subprocess, "run", capture)
+        patch.setattr(sys, "argv", ["compare-sm-exports.py", "--groups", ",".join(experts + others),
+                                    "--output-dir", str(tmp_path / "out"), *flags])
+        assert compare_sm.main() == 0
+    assert set(payloads) == {*experts, *others} and all(len(both) == 2 for both in payloads.values())
+    package = _fitq_package()
+    for name, both in payloads.items():
+        role = "coordinator" if name in others else "spark" if name.endswith("-spark") else unsuffixed
+        arch = (12, 1) if role == "spark" else (12, 0)
+        assert [compare_sm.worker_capability(payload) for payload in both] == [arch] * 2, name
+        if name in experts:
+            targets = [target for target, _ in _recorded_exl3(monkeypatch, package, both[0]["args"], tmp_path, arch)]
+            assert targets and all(target.startswith("rtx-") == (role == "coordinator") for target in targets), name
+
+
+# The exporter's own work list, on a machine without torch: the kernels are stand-ins, what the pinned tree offers is not.
+DENSE_WORK_LIST = """
+import importlib.machinery, importlib.util, json, pathlib, sys, types, unittest.mock
+
+root = pathlib.Path(sys.argv[1])
+
+
+class Kernels:
+    def find_spec(self, name, path=None, target=None):
+        if name.split(".")[0] in ("torch", "cutlass", "b12x"):
+            return importlib.machinery.ModuleSpec(name, self, is_package=True)
+
+    def create_module(self, spec):
+        module = unittest.mock.MagicMock(name=spec.name)
+        module.__path__, module.__spec__, module.__name__ = [], spec, spec.name
+        return module
+
+    def exec_module(self, module):
+        pass
+
+
+sys.meta_path.insert(0, Kernels())
+sys.modules["_pinned_sparkinfer"] = unittest.mock.MagicMock(SOURCE=root / "third_party/sparkinfer", REVISION="test")
+sys.path[:0] = [str(root / "python/tools/lib"), str(root / "python/tools/aot")]
+import export_b12x_dsv4_aot as exporter
+result = []
+for args in json.loads(sys.argv[2]):
+    manifest, work = exporter.build_worklist(exporter.parse_args(["--output-dir", "unused", *args]), types.SimpleNamespace(major=12, minor=0))
+    result.append([manifest["families"]["dense_trellis_k6"], [
+        [name, operation, json.loads(json.dumps(params, default=str))]
+        for family, name, operation, params, _ in work if family == "dense_trellis_k6"]])
+print(json.dumps(result))
+"""
+
+
+@pytest.mark.parametrize("family", ["glm54", "ling33"])
+def test_slot_family_dense_jobs_export_every_dense_program_of_a_package_build(family):
+    if not (ROOT / "third_party/sparkinfer/b12x").is_dir():
+        pytest.skip("the SparkInfer submodule is not checked out")
+    release = compare_sm.load_file("test_dense_release_scope", ROOT / "scripts/build/release-scope.py")
+    job = next(args for name, _, args in compare_sm.opt_in_jobs("all") if name == f"{family}-dense-trellis")
+    # The placement's job, for this family's dense programs alone, with the live rows that a build has besides.
+    build = list(next(args for name, _, args in json.loads(
+        (ROOT / "scripts/build/placement-jobs.json").read_text())["all"] if name == "programs"))
+    for flag, value in (("--geometry", "dense_trellis_k6"), ("--dense-trellis-families", family),
+                        ("--fitq-a8-decode-families", family)):
+        assert value in build[build.index(flag) + 1].split(",")
+        build[build.index(flag) + 1] = value
+    build.remove("--p3c-k3-kv")
+    assert family in (ROOT / "native/CMakeLists.txt").read_text().split('set(CUTEAFD_LIVE_ROW_FAMILIES "', 1)[1].split('"', 1)[0].split(";")
+    build += ["--live-rows", family]
+    dropped = [[arg for i, arg in enumerate(job) if flag not in (arg, job[i - 1])] for flag in ("--live-rows", "--fitq-dense-codes")]
+    run = subprocess.run([sys.executable, "-c", DENSE_WORK_LIST, str(ROOT), json.dumps([job, build, *dropped])],
+                         capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr[-3000:]
+    (dense, programs), (built, shipped), *short = json.loads(run.stdout)
+    assert dense == built and sorted(programs, key=str) == sorted(shipped, key=str)
+    names = [name for name, *_ in programs]
+    assert len(set(names)) == len(names) and any(name.endswith("_a8_decode_live") for name in names)
+    # What an image check asks of the family; it notices each of the two options that this job once lacked.
+    needs = {family: release.fitq_dense_int8_decode(ROOT)[family]}
+    listed = lambda work: [{"family": "dense_trellis_k6", "name": f"dense_trellis_k6_{name}"} for name, *_ in work]
+    release.check_fitq_dense_int8_decode(needs, dense, listed(programs))
+    for (header, work), message in zip(short, (r"live twin of", r"has no core program in"), strict=True):
+        with pytest.raises(ValueError, match=rf"{family}.*{message}"):
+            release.check_fitq_dense_int8_decode(needs, header, listed(work))
 
 
 def test_v41_mul1_k2p53_and_dspark_exports_match_package_build(monkeypatch, tmp_path):

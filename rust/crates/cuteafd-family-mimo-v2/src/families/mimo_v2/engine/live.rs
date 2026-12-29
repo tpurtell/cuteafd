@@ -238,7 +238,7 @@ impl MimoEngine<'_> {
         }
     }
 
-    pub(super) fn graph_rows(&self, live: usize) -> usize {
+    pub(in super::super) fn graph_rows(&self, live: usize) -> usize {
         if self.bucketed { zero_waste_row_bucket(live, self.decode_rows()) } else { live }
     }
 

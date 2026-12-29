@@ -225,6 +225,47 @@ pub fn catalog_owner_bytes(catalog: &cuteafd_loader_placement::OfficialV41Catalo
         cuteafd_loader_placement::plan::fitq_prefill::Request::default(), None).map(|(bytes, _)| bytes)
 }
 
+/// A coordinator may ship only RTX layouts. Once any Spark layout exists
+/// for this world, both the planner and admission require the whole bank.
+pub fn v41_fitq2_spark_root(
+    manifest: Option<&std::path::Path>, class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
+    world: usize,
+) -> anyhow::Result<Option<std::path::PathBuf>> {
+    use crate::plan::fitq_bank;
+    let Some(path) = manifest else { return Ok(None) };
+    let name = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("v41", class.menu());
+    let root = fitq_bank::package_root_beside(path, &name)?;
+    Ok((root.try_exists()? && fitq_bank::pkg_root_has_spark_layouts(&root, world)?).then_some(root))
+}
+
+/// Rank-local V4.1 FITQ owners for both planner and worker admission.
+pub fn v41_slot_owner(catalog: &cuteafd_loader_placement::OfficialV41Catalog, working: &SparkWorkingSet,
+    rank: usize, extent: cuteafd_core::OwnerExtent, programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
+    manifest: Option<&std::path::Path>) -> anyhow::Result<cuteafd_core::OwnerBytes> {
+    let geometry = catalog.routed_experts().geometry()?;
+    let slots = catalog.fitq2().context("missing V4.1 FITQ slots")?;
+    use crate::plan::fitq_bank;
+    let world = working.spark_ranks;
+    let routed = slots.routed_programs()?;
+    let layout = fitq_bank::RoutedLayout {
+        geometry, width: slots.rank_width(world, rank, true)?, experts: geometry.experts as usize,
+        routed, spark: true,
+    };
+    let installed = v41_fitq2_spark_root(manifest, routed.class, world)?
+        .map(|root| root.join(format!("tp{world}-rank{rank}")));
+    fitq_bank::spark_owner_bytes(geometry, extent, programs, |caps| {
+        let bank = if let Some(dir) = &installed {
+            layout.input_major_manifests(dir, caps, programs).with_context(|| {
+                format!("check V4.1 Spark rank {rank} programs, rebuild the package or select EXL3_DECODE=exact and EXL3_PREFILL=exact")
+            })?
+        } else {
+            caps.iter().map(|&cap| fitq_bank::offline_capacity_manifest(geometry, true,
+                layout.width, layout.experts, cap, programs.prefill.routed_a8(cap))).collect()
+        };
+        Ok(vec![bank])
+    })
+}
+
 /// Shared catalog-owner dispatch with the launch's `EXL3_PREFILL` request and optional
 /// `PROGRAMS.json` manifest path. The package decides what runs
 /// ([`cuteafd_loader_placement::plan::fitq_prefill::Request::routed_for`]).
@@ -249,6 +290,8 @@ fn catalog_owner_bytes_for_decode(catalog: &cuteafd_loader_placement::OfficialV4
             catalog.routed_prefill(requested, false)?));
     }
     let geometry = catalog.routed_experts().geometry()?;
+    anyhow::ensure!(catalog.fitq2().is_none(),
+        "V4.1 FITQ Spark pricing requires v41_slot_owner with resolved prefill and decode programs");
     let rows = exl3_census();
     // Family calibration cannot distinguish FITQ A16 and A8 scratch, even for K4.
     let fitq = catalog.exl3().is_some_and(|exl3| exl3.codebook().is_fitq());
@@ -443,7 +486,20 @@ fn validate_exl3_owner_manifests(
         }),
         "EXL3 census/checkpoint geometry mismatch"
     );
-    if geometry.fp32_combined_reply() {
+    if let Some(book) = cuteafd_loader_placement::plan::fitq_decode::native_a16_package(manifests)? {
+        anyhow::ensure!(!compact && !geometry.fp32_combined_reply() && !geometry.partial_replies()
+            && codebook.is_none_or(|expected| expected == book)
+            && tiers.is_none_or(|t| book.accepts_native_tiers(t)),
+            "native {} Spark slots require ordinary tiers and BF16 replies", book.marker());
+        for (m, &cap) in manifests.iter().zip(capacities) {
+            programs.check_export(cap, m)?;
+            anyhow::ensure!(m["compute"] == serde_json::json!([12, 1]) && m["physical_sms"] == 48
+                && m["sms"] == 48 && m["intermediate"] == width && m["output_dtype"] == "bf16"
+                && m["activation"].as_str().unwrap_or("silu") == geometry.activation().exl3_manifest_name()
+                && m["swiglu_limit"] == serde_json::json!(geometry.swiglu_limit()),
+                "invalid native {} Spark slot geometry for width{width}/m{cap}", book.marker());
+        }
+    } else if geometry.fp32_combined_reply() {
         anyhow::ensure!(manifests.iter().all(|m| m["compute"] == serde_json::json!([12, 1])
             && m["physical_sms"] == 48 && m["sms"] == 48 && m["intermediate"] == width
             && m["activation"] == "situ" && m["output_dtype"] == "fp32" && m["codebook"] == "mul1"
@@ -1194,13 +1250,23 @@ pub fn charge_installed_executions(device: &mut DeviceLayout, input: &super::sup
     let catalog = input.expert_catalog()?;
     let backend = crate::plan::spark_executions::SparkBackend::for_catalog(catalog)?;
     let geometry = catalog.routed_experts().geometry()?;
-    let installed_exl3 = matches!(backend, crate::plan::spark_executions::SparkBackend::Exl3(_))
+    let installed_exl3 = catalog.exl3().is_some() && matches!(backend, crate::plan::spark_executions::SparkBackend::Exl3(_))
         && verified_exl3_shape(family).is_some_and(|shape| geometry.same_shape(&shape))
         && working.selected_ranks().contains(&(device.index as usize));
     if installed_exl3 {
         charge_exl3_arena(device, catalog, working)?;
     }
     let native = backend.is_native_census() && catalog.nvfp4().is_none();
+    if family == "deepseek_v41" && catalog.fitq2().is_some() {
+        device.items.retain(|item| !matches!(item.group.as_str(), "execution owners" | "execution staging"));
+        let programs = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+            prefill: options.fitq_prefill.v41_fitq2_routed(), decode: options.fitq_decode.v41_fitq2().routed, c6_decode: false,
+        };
+        programs.check_spark_executions(executions)?;
+        let rank = device.index as usize;
+        return charge_package_owners(device, executions, |extent|
+            v41_slot_owner(catalog, working, rank, extent, programs, options.workspace_manifest.as_deref()));
+    }
     if !native {
         let prefill = options.fitq_prefill.for_decode_rows(options.decode_rows)?;
         let manifest = options.workspace_manifest.as_deref();

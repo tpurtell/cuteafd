@@ -291,71 +291,80 @@ impl ReasoningTracker {
     }
 }
 
-fn has_token_delimited_tool_tag(value: &serde_json::Value) -> bool {
+/// Structural AST check for tool-call grammars. Walks only grammar structure,
+/// ignoring user `"json_schema"` payloads and `"excludes"` lists so GLM/Ling
+/// thinking JSON schemas (whose reasoning `excludes` carry `"<tool_call>"`)
+/// and user schemas mentioning tool tags are never misclassified as
+/// [`GrammarKind::ToolCall`].
+fn has_tool_call_grammar_node(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(map) => {
-            if map.get("type").and_then(|v| v.as_str()) == Some("tag")
-                && map
-                    .get("begin")
-                    .and_then(|v| v.get("type"))
-                    .and_then(|v| v.as_str())
-                    == Some("token")
-            {
-                return true;
+            match map.get("type").and_then(|v| v.as_str()) {
+                Some(
+                    "triggered_tags"
+                    | "token_triggered_tags"
+                    | "tags_with_separator"
+                    | "ds41_tool_schema"
+                    | "ds4_tool_schema"
+                    | "template_tool_schema"
+                    | "muse_tool_schema"
+                    | "minimax_tool_schema",
+                ) => return true,
+                // Required token-delimited tool grammars (Qwen4-MoE and Hy4 XML)
+                // wrap calls in `{"type":"tag","begin":{"type":"token",...}}`,
+                // which plain response formats (`json_schema`, `json_object`,
+                // `regex`) never emit.
+                Some("tag")
+                    if map
+                        .get("begin")
+                        .and_then(|v| v.get("type"))
+                        .and_then(|v| v.as_str())
+                        == Some("token") =>
+                {
+                    return true;
+                }
+                _ => {}
             }
-            map.values().any(has_token_delimited_tool_tag)
+            map.iter().any(|(key, child)| {
+                !matches!(key.as_str(), "json_schema" | "excludes")
+                    && has_tool_call_grammar_node(child)
+            })
         }
-        serde_json::Value::Array(arr) => arr.iter().any(has_token_delimited_tool_tag),
+        serde_json::Value::Array(arr) => arr.iter().any(has_tool_call_grammar_node),
         _ => false,
     }
 }
 
-fn classify_grammar_kind(spec: &NativeConstraint) -> GrammarKind {
-    let text = &spec.0;
-    if text.contains("\"triggered_tags\"")
-        || text.contains("\"token_triggered_tags\"")
-        || text.contains("\"tags_with_separator\"")
-        || text.contains("\"ds41_tool_schema\"")
-        || text.contains("\"muse_tool_schema\"")
-        || text.contains("\"minimax_tool_schema\"")
-        || text.contains("<tool_call>")
-        || text.contains("<function=")
-        || text.contains("<tool_calls:opensource>")
-        || text.contains("<tool_call:opensource>")
-        || text.contains("<ernie:tool_call>")
-        || text.contains("<invoke name=")
-        || text.contains("<ctrl3>")
-        || text.contains("[TOOL_CALLS]")
-        || text.contains("<|content_invoke_tool_json|>")
-        || text.contains("<|open|>tools<|sep|>")
-        || text.contains("<atem:function_calls>")
-        || text.contains("<｜DSML｜")
-        || text.contains("]<]minimax[>[")
-        || text.contains("<minimax:tool_call>")
-    {
-        return GrammarKind::ToolCall;
+fn classify_grammar_kind_from_value(root: &serde_json::Value) -> GrammarKind {
+    if has_tool_call_grammar_node(root) {
+        GrammarKind::ToolCall
+    } else {
+        GrammarKind::JsonSchema
     }
-    // Required token-delimited tool grammars (Qwen4-MoE and Hy4 XML) wrap calls
-    // in `{"type":"tag","begin":{"type":"token",...}}`, which plain response
-    // formats (`json_schema`, `json_object`, `regex`) never emit.
-    if text.contains("\"tag\"")
-        && text.contains("\"token\"")
-        && serde_json::from_str::<serde_json::Value>(text)
-            .is_ok_and(|root| has_token_delimited_tool_tag(&root))
-    {
-        return GrammarKind::ToolCall;
-    }
-    GrammarKind::JsonSchema
 }
 
+#[cfg(test)]
+fn classify_grammar_kind(spec: &NativeConstraint) -> GrammarKind {
+    serde_json::from_str::<serde_json::Value>(&spec.0)
+        .map_or(GrammarKind::JsonSchema, |root| classify_grammar_kind_from_value(&root))
+}
+
+#[cfg(test)]
 fn extract_reasoning_tracker(
     spec: &NativeConstraint,
     tokenizer: Option<&cuteafd_loader_io::LoadedTokenizer>,
 ) -> ReasoningTracker {
+    serde_json::from_str::<serde_json::Value>(&spec.0)
+        .map_or_else(|_| ReasoningTracker::default(), |root| {
+            extract_reasoning_tracker_from_value(&root, tokenizer)
+        })
+}
+
+fn extract_reasoning_tracker_from_value(
+    root: &serde_json::Value,
+    tokenizer: Option<&cuteafd_loader_io::LoadedTokenizer>,
+) -> ReasoningTracker {
     let mut tracker = ReasoningTracker::default();
-    let Ok(root) = serde_json::from_str::<serde_json::Value>(&spec.0) else {
-        return tracker;
-    };
     let Some(format) = root.get("format") else {
         return tracker;
     };
@@ -537,6 +546,14 @@ impl<'a> Compiler<'a> {
         Self { library, tokenizer, vocab, stops, compiler: None, grammars: HashMap::new(), order: VecDeque::new() }
     }
     pub fn matcher(&mut self, spec: &NativeConstraint) -> Result<State<'a>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if spec.0 == "__test_failing_mask__" {
+            return Ok(State::failing_mask_for_test(self.vocab, self.stops.clone()));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if spec.0 == "__test_rejecting_accept__" {
+            return Ok(State::rejecting_accept_for_test(self.vocab, self.stops.clone()));
+        }
         if self.compiler.is_none() {
             let stops: Vec<i32> = self.stops.iter().map(|&s| s as i32).collect();
             let tokenizer = grammar_tokenizer_json(&self.tokenizer)?;
@@ -555,8 +572,15 @@ impl<'a> Compiler<'a> {
         self.order.retain(|key| key != spec);
         self.order.push_back(spec.clone());
         let loaded_tok = load_grammar_tokenizer(&self.tokenizer).ok();
-        let kind = classify_grammar_kind(spec);
-        let reasoning = extract_reasoning_tracker(spec, loaded_tok.as_deref());
+        let parsed = serde_json::from_str::<serde_json::Value>(&spec.0).ok();
+        let kind = parsed
+            .as_ref()
+            .map_or(GrammarKind::JsonSchema, classify_grammar_kind_from_value);
+        let reasoning = parsed
+            .as_ref()
+            .map_or_else(ReasoningTracker::default, |root| {
+                extract_reasoning_tracker_from_value(root, loaded_tok.as_deref())
+            });
         Ok(State::from_native(grammar.matcher()?, self.vocab, self.stops.clone(), kind, reasoning))
     }
 }
@@ -606,6 +630,7 @@ struct ScriptedMatcher {
     /// `accept_token` (even though our vendored XGrammar build clears
     /// `stop_token_is_accepted_` inside `EarleyParser::PopLastStates`).
     stop_accepted: bool,
+    reject_accept: bool,
     history: Vec<usize>,
 }
 
@@ -629,7 +654,7 @@ impl ScriptedMatcher {
     }
 
     fn accept_token(&mut self, token: u32) -> Result<bool> {
-        if self.stop_accepted {
+        if self.stop_accepted || self.reject_accept {
             return Ok(false);
         }
         if self.stops.contains(&token) {
@@ -903,6 +928,7 @@ impl State<'static> {
                 stops: stops.clone(),
                 pos: 0,
                 stop_accepted: false,
+                reject_accept: false,
                 history: Vec::new(),
             }),
             shadow: RefCell::new(None),
@@ -932,6 +958,55 @@ impl State<'static> {
     }
 }
 impl<'a> State<'a> {
+    /// Pure-CPU scripted grammar state whose `mask()` always returns `Err(...)`,
+    /// for testing post-step constraint-building failure handling.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn failing_mask_for_test(vocab: usize, stops: Vec<u32>) -> Self {
+        Self {
+            matcher: Matcher::Scripted(ScriptedMatcher {
+                sequence: Vec::new(),
+                stops: stops.clone(),
+                pos: 0,
+                stop_accepted: true,
+                reject_accept: false,
+                history: Vec::new(),
+            }),
+            shadow: RefCell::new(None),
+            mask: vec![0; vocab.div_ceil(32)],
+            vocab,
+            stops,
+            kind: GrammarKind::JsonSchema,
+            reasoning: ReasoningTracker::default(),
+            terminated: false,
+            shadow_fault: std::cell::Cell::new(ShadowFault::NONE),
+        }
+    }
+
+    /// Pure-CPU scripted grammar state whose `mask()` admits token `0` while
+    /// `accept()` rejects every token, for testing post-selection `take` failure handling.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn rejecting_accept_for_test(vocab: usize, stops: Vec<u32>) -> Self {
+        Self {
+            matcher: Matcher::Scripted(ScriptedMatcher {
+                sequence: vec![0],
+                stops: stops.clone(),
+                pos: 0,
+                stop_accepted: false,
+                reject_accept: true,
+                history: Vec::new(),
+            }),
+            shadow: RefCell::new(None),
+            mask: vec![0; vocab.div_ceil(32)],
+            vocab,
+            stops,
+            kind: GrammarKind::JsonSchema,
+            reasoning: ReasoningTracker::default(),
+            terminated: false,
+            shadow_fault: std::cell::Cell::new(ShadowFault::NONE),
+        }
+    }
     /// True once the grammar accepted a stop token: the request is complete.
     pub fn terminated(&self) -> bool {
         self.terminated
@@ -1756,8 +1831,8 @@ mod tests {
                 hf_home.join("hub/models--wrldsuksgo2mars--Hy4-EXL3-K4-MC/snapshots/67346c4bdee2d8694606b4b4db9a96442e8667b7"),
             ),
             (
-                "hy4-flash-exl3",
-                hf_home.join("hub/models--wrldsuksgo2mars--Hy4-flash-EXL3-K4-MC/snapshots/cc72179113573d751ed3245e3e58d3640694378d"),
+                "hy4.1-flash-fitq2",
+                hf_home.join("hub/models--wrldsuksgo2mars--Hy4.1-flash-FITQ2-4bpw/snapshots/7d8bc1ba62b9ca38286f9c8467dc73ff64d5e779"),
             ),
         ];
         if !snapshots.iter().any(|(_, s)| s.exists()) {
@@ -3475,6 +3550,71 @@ mod tests {
             }
         }).to_string());
         assert_eq!(classify_grammar_kind(&hy4_required), GrammarKind::ToolCall);
+
+        // GLM / Ling thinking JSON schemas put `<tool_call>` and `</tool_call>`
+        // inside reasoning `any_text.excludes` even when NO tools are declared;
+        // structural AST inspection must still classify them as `JsonSchema`.
+        let glm_thinking_json = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    { "type": "any_text", "excludes": ["</think>", "<|user|>", "<tool_call>", "</tool_call>"] },
+                    { "type": "token", "token": 151337 },
+                    { "type": "ds41_json_schema", "strict": true, "json_schema": {
+                        "type": "object",
+                        "description": "Mentions <tool_call>, <function=foo>, <invoke name=\"bar\">, and [TOOL_CALLS]",
+                        "properties": { "tag": { "type": "string", "enum": ["<tool_call>", "<ctrl3>", "triggered_tags"] } },
+                        "required": ["tag"],
+                        "additionalProperties": false
+                    } }
+                ]
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&glm_thinking_json), GrammarKind::JsonSchema);
+
+        let ling_thinking_json = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    { "type": "any_text", "excludes": ["</think>", "<|endoftext|>", "<tool_call>", "</tool_call>"] },
+                    { "type": "sequence", "elements": [
+                        { "type": "token", "token": 157142 },
+                        { "type": "ds41_json_schema", "strict": true, "json_schema": { "type": "object" } }
+                    ] }
+                ]
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&ling_thinking_json), GrammarKind::JsonSchema);
+
+        // Inkling / Kimi / Muse non-tool thinking JSON schemas use string-delimited
+        // `tag` nodes (never token-delimited tool tags) and must classify as `JsonSchema`.
+        let inkling_json = NativeConstraint(serde_json::json!({
+            "type": "structural_tag",
+            "format": {
+                "type": "sequence",
+                "elements": [
+                    { "type": "star", "content": { "type": "tag", "begin": "<|message_model|><|content_thinking|>", "content": { "type": "any_text", "excludes": ["<|end_message|>"] }, "end": "<|end_message|>" } },
+                    { "type": "tag", "begin": "<|message_model|><|content_text|>", "content": { "type": "ds41_json_schema", "strict": true, "json_schema": { "type": "object" } }, "end": "<|end_message|>" }
+                ]
+            }
+        }).to_string());
+        assert_eq!(classify_grammar_kind(&inkling_json), GrammarKind::JsonSchema);
+
+        // `#1309` `template_tool_schema` and `ds4_tool_schema` nodes must classify as `ToolCall`.
+        for node_type in ["template_tool_schema", "ds4_tool_schema", "ds41_tool_schema", "muse_tool_schema", "minimax_tool_schema"] {
+            let spec = NativeConstraint(serde_json::json!({
+                "type": "structural_tag",
+                "format": {
+                    "type": "tag",
+                    "begin": "<tool_call>lookup",
+                    "content": { "type": node_type, "strict": true, "json_schema": { "type": "object" } },
+                    "end": "</tool_call>"
+                }
+            }).to_string());
+            assert_eq!(classify_grammar_kind(&spec), GrammarKind::ToolCall, "{node_type}");
+        }
 
         let mut scripted = State::scripted_for_test(64, vec![6], vec![10, 42, 11])
             .with_reasoning_close_for_test(42);
