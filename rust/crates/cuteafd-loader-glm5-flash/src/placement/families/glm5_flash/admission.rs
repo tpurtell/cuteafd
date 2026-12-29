@@ -231,7 +231,8 @@ fn host_cache_rows(i: &GlmfInputs<'_>, geometry: &cuteafd_loader_placement::serv
         page_bytes: ranks.iter().map(|rank| rank.persistent_unit_bytes
             * if i.attention.mode == AttentionPlacement::Context { 2 } else { 1 }
             + rank.glmf_pool_mark_backing_unit_bytes(i.pool_marks)).sum(),
-        mark_bytes: geometry.ranks.iter().zip(i.mark_rings).map(|(rank, rings)| rank.retained_mark_bytes + rings).sum(), draft_bytes: 0, draft_page_bytes: 0 })
+        mark_bytes: geometry.ranks.iter().zip(i.mark_rings).try_fold(0u64, |sum, (rank, rings)|
+            sum.checked_add(rank.retained_mark_bytes)?.checked_add(rings)).ok_or(p::Refusal::Overflow("Flash prefix mark"))?, draft_bytes: 0, draft_page_bytes: 0 })
 }
 
 /// One reused legacy dense reader; routed experts have independent owners.

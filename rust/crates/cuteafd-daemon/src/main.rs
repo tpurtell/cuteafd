@@ -204,7 +204,7 @@ fn resolve_command_attention_precision(command: &mut Commands) -> Result<()> {
 /// Fail closed at daemon startup if `--host-cache-placement spark` /
 /// `CUTEAFD_HOST_CACHE_PLACEMENT=spark` or `--kv-tier spark|host-ddr5` / `CUTEAFD_KV_TIER` is
 /// passed to any command whose family does not declare the required capabilities (or pairs
-/// `KV_TIER=host_ddr5` with `HOST_CACHE_BYTES=0`), or `--prefix-draft on` to one whose marks cannot hold it.
+/// `KV_TIER=host_ddr5` with `HOST_CACHE_BYTES=0`), or `--prefix-draft on` to one that does not take it.
 ///
 /// Matches `Commands` exhaustively (no wildcard `_` arm) so the compiler forces an explicit
 /// decision whenever a new subcommand is added.
@@ -880,19 +880,19 @@ mod media_defaults_tests {
     }
 
     #[test]
-    fn an_explicit_prefix_draft_is_refused_where_marks_cannot_hold_it() -> anyhow::Result<()> {
+    fn an_explicit_prefix_draft_is_refused_by_families_that_do_not_take_it() -> anyhow::Result<()> {
         use clap::Parser;
         let check = |sub: &str, value: &str| -> anyhow::Result<()> {
             let command = super::cli::Cli::try_parse_from(["cuteafd", sub, "--snapshot", "/model", "--native-lib", "/native.so",
                 "--prefix-draft", value])?.command;
             super::validate_command_host_cache_placement(&command)
         };
-        for (sub, family, holds) in [("serve-glmf", "glm5_flash", true), ("serve-mimo", "mimo_v2", true), ("serve-qwen4", "qwen4", true),
-            ("serve-lfm3", "lfm3", false), ("serve-ergo", "ergo", false), ("serve-glm", "glm5", false)] {
+        for (sub, family, takes) in [("serve-glmf", "glm5_flash", true), ("serve-mimo", "mimo_v2", true), ("serve-qwen4", "qwen4", true),
+            ("serve-lfm3", "lfm3", false), ("serve-ergo", "ergo", false), ("serve-glm", "glm5", false), ("serve-kimi", "kimi_k3", false)] {
             for value in ["auto", "off"] { check(sub, value)?; }
             match check(sub, "on") {
-                Ok(()) => assert!(holds, "{sub}"),
-                Err(error) => assert!(!holds && error.to_string().contains(&format!("family {family} do not hold")), "{sub}: {error:#}"),
+                Ok(()) => assert!(takes, "{sub}"),
+                Err(error) => assert!(!takes && error.to_string().contains(&format!("family {family} does not take it")), "{sub}: {error:#}"),
             }
         }
         Ok(())

@@ -263,8 +263,9 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 if options.tp2_dflash { 2 } else { 1 })?,
             None => [0; 2],
         };
-        let mark_budget_bytes = crate::serving_capacity::glm_flash_budget_mark_bytes(&cfg, cfg.layers, index, state.bytes())?
-            + mark_rings.iter().sum::<u64>();
+        let mark_budget_bytes = mark_rings.iter().try_fold(
+            crate::serving_capacity::glm_flash_budget_mark_bytes(&cfg, cfg.layers, index, state.bytes())?,
+            |sum, &rings| sum.checked_add(rings)).context("GLM Flash prefix mark overflow")?;
         let marks = options.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(
             options.glmf_mark_lanes.unwrap_or(sequences), options.prefix_entries("glm5_flash"),
             mark_budget_bytes, options.mimo_prefix_mark_bytes, options.host_cache_bytes != Some(0)));

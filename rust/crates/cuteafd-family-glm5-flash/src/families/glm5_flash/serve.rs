@@ -326,13 +326,15 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
             } else {
                 cuteafd_loader_placement::serving_capacity::GlmfIndexCache::Keys
             };
-            let mark_bytes = cuteafd_loader_glm5_flash::serving_capacity::glm_flash_budget_mark_bytes(
+            let target_mark = cuteafd_loader_glm5_flash::serving_capacity::glm_flash_budget_mark_bytes(
                 &opened.cfg,
                 args.layers.unwrap_or(opened.cfg.layers),
                 index,
                 args.kda_state.bytes() as u64,
             )
-            .unwrap_or(0) + args.prefix_rings.iter().sum::<u64>();
+            .unwrap_or(0);
+            let mark_bytes = args.prefix_rings.iter().try_fold(target_mark, |sum, &rings| sum.checked_add(rings))
+                .context("GLM Flash prefix mark overflow")?;
             let host_geom = cuteafd_core::prefix::HostCacheGeometry {
                 unit_rows: 256,
                 page_bytes: 1,

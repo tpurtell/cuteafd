@@ -558,7 +558,7 @@ pub fn facts(i: &GlmfInputs<'_>) -> Result<GlmfFacts, PlacementError> {
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, category, owner, bytes, Basis::Formula));
         }
         if !i.pool_marks {
-            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Prefix, "marks", mul(g.retained_mark_bytes + i.mark_rings[rank], i.mark_slots)?, Basis::Formula));
+            fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Prefix, "marks", mul(g.retained_mark_bytes.checked_add(i.mark_rings[rank]).ok_or(PlacementError::Overflow("GLM Flash prefix mark"))?, i.mark_slots)?, Basis::Formula));
         } else {
             fixed.push(GlmfBufferDemand::new(GlmfComponent::Always, gpu, Category::Prefix, "reserved units",
                 (g.persistent_unit_bytes + g.pool_metadata_unit_bytes

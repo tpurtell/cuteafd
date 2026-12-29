@@ -405,12 +405,12 @@ impl PrefixArgs {
         Ok(())
     }
 
-    /// `--prefix-draft on` for a family whose marks cannot hold the drafter's context. `auto` leaves it out there.
+    /// Refuses `--prefix-draft on` for a family that does not take the option.
     pub fn check_prefix_draft(&self, family: &str) -> Result<()> {
         anyhow::ensure!(self.prefix_draft != cuteafd_core::prefix::PrefixDraft::On
             || matches!(family, "glm5_flash" | "mimo_v2" | "qwen4"),
-            "PREFIX_DRAFT=on (--prefix-draft on): the prefix marks of family {family} do not hold a drafter's context; \
-             use auto or off");
+            "PREFIX_DRAFT=on (--prefix-draft on) is for glm5_flash, mimo_v2 and qwen4 only; family {family} does not take it: \
+             use auto or leave it out");
         Ok(())
     }
 
