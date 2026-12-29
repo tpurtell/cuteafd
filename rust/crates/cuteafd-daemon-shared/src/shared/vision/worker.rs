@@ -78,7 +78,7 @@ fn start_view(
     budget: u64,
 ) -> Result<(EncoderServer, u64)> {
     let spec = TowerSpec::from_view(view, config.max_tokens)?;
-    let admitted_bytes = NativeVision::required(&library, &spec.native)?.total_bytes();
+    let admitted_bytes = super::required_ledger(&library, &spec)?.total_bytes();
     start_spec(config, view.snapshot(), spec, admitted_bytes, library, budget)
 }
 

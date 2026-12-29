@@ -537,7 +537,6 @@ impl Fitq2SparkSource {
                     layer_prefixes: (0..geometry.layers as usize)
                         .map(|layer| (layer, format!("layers.{layer}.ffn"))).collect(),
                     tiers: slots.class.menu().to_vec(),
-                    supported_worlds: cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS.to_vec(),
                     qwen4_catalog: None,
                 })
             }
@@ -817,8 +816,17 @@ impl Fitq2SparkSource {
         }
     }
 
-    /// `(ep_groups, routed_tp)` split for `world` Spark ranks via the universal `tp = gcd(world, U)` rule.
+    /// `(ep_groups, routed_tp)` split for `world` Spark ranks via the universal `tp = gcd(world, U)` rule
+    /// (except `deepseek_v41`, which partitions its 18 H128 blocks into contiguous uneven pure-TP shards).
     pub(super) fn ep_tp(&self, world: usize) -> Result<(usize, usize)> {
+        if self.family == "deepseek_v41" {
+            ensure!(
+                cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS.contains(&world),
+                "{} native FITQ 2.0 Spark worker does not support world={world} (supported: 1..=8)",
+                self.family
+            );
+            return Ok((1, world));
+        }
         let split = cuteafd_core::tp_units::fitq_spark_split(world, self.geometry.intermediate as usize)
             .map_err(|_| anyhow::anyhow!(
                 "{} native FITQ 2.0 Spark worker does not support world={world} (supported: 1..=8)",
