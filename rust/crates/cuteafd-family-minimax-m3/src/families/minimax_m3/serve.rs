@@ -194,9 +194,17 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 crate::shared::draft::report::publish(drafter_report(&physical, &loaded.admitted.solved)?);
             }
             let served_context = usize::try_from(loaded.admitted.solved.served_context())?;
-            let backend = super::backend::MiniMaxBackend::new(&loaded.owners, &cfg,
+            let mut backend = super::backend::MiniMaxBackend::new(&loaded.owners, &cfg,
                 loaded.execution, served_context, loaded.host_prefix, worker_args.prefill_packing)?.with_probe_snapshot(&worker_args.snapshot)
                 .with_media_enabled(loaded.media.preparer.is_some());
+            if let Some(spark_kv_tier) = loaded.spark_kv_tier {
+                let gpus = 1 + usize::from(worker_args.split_device.is_some());
+                backend = backend.with_spark_kv_tier(
+                    spark_kv_tier,
+                    format!("{gpus}xRTX+{}xSpark", worker_args.peers.len()),
+                    loaded.host_quota_bytes,
+                );
+            }
             let image = loaded.media.preparer.clone();
             let health = loaded.media.encoder.health_handle();
             let mut media = cuteafd_engine::media::MediaAdmission::new(

@@ -24,10 +24,24 @@ fn rtx_layout(cards: usize) -> Result<&'static str> {
         _ => anyhow::bail!("V4.1 coordinator experts run on one or two RTX, got {cards}"),
     }
 }
+/// FITQ slot weights bind the EXL3 execution lanes, with a separate rank loader.
+pub fn routed_format(catalog: &cuteafd_loader_placement::OfficialV41Catalog) -> ExpertFormat {
+    if catalog.fitq2().is_some() { ExpertFormat::Exl3 } else { ExpertFormat::of(catalog) }
+}
+
+pub fn routed_package(root: &std::path::Path, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+    cards: usize) -> Result<Option<std::path::PathBuf>> {
+    routed_format(catalog).is_exl3().then(|| exl3_package(root, catalog, cards)).transpose()
+}
+
 /// The package running this checkpoint's target experts on `cards` RTX, installed under
 /// `root` (`NativeLibrary::artifact_root`).
 pub fn exl3_package(root: &std::path::Path, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     cards: usize) -> Result<std::path::PathBuf> {
+    if let Some(slots) = catalog.fitq2() {
+        let package = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("v41", slots.routed_programs()?.class.menu());
+        return Ok(exl3::aot_package_layout(root, &package, rtx_layout(cards)?));
+    }
     let manifest = catalog.exl3().context("V4.1 EXL3 package requires an EXL3 checkpoint")?;
     Ok(exl3::aot_package_layout(root, &manifest.codebook().package_name("v41", manifest.decoder_tiers()),
         rtx_layout(cards)?))
@@ -39,6 +53,23 @@ pub fn exl3_draft_package(root: &std::path::Path, catalog: &cuteafd_loader_place
     // Without a selected drafter the manifest still answers with the target's tiers.
     ensure!(catalog.routed_experts().draft_stages > 0, "dSpark EXL3 package requires a selected drafter");
     Ok(exl3::aot_package_layout(root, &manifest.draft_package_name("v41_dspark"), rtx_layout(cards)?))
+}
+
+use cuteafd_loader_placement::plan::fitq_decode::{Decode, RoutedPrograms};
+
+pub fn launch_decode(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<Decode> {
+    cuteafd_loader_deepseek::placement::families::deepseek_v41::launch_decode(catalog, args.fitq_decode, args.resolved_decode_rows(), args.peers.len())
+}
+
+pub fn routed_programs(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<RoutedPrograms> {
+    Ok(RoutedPrograms { prefill: routed_prefill(args, catalog)?, decode: launch_decode(args, catalog)?.routed, c6_decode: false })
+}
+
+fn selection(programs: RoutedPrograms) -> crate::shared::experts::rtx::RtxSelectionPolicy {
+    use crate::shared::experts::rtx::RtxSelectionPolicy;
+    if programs.decode.routed() { RtxSelectionPolicy::Int8Decode } else { RtxSelectionPolicy::CanonicalDecode }
 }
 
 /// What the routed target experts prefill with under this launch's `EXL3_PREFILL`, on the RTX cards and on the
@@ -59,9 +90,40 @@ pub fn launch_prefill(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_load
 fn routed_prefill_for(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
     request: cuteafd_loader_placement::plan::fitq_prefill::Request) -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
     let request = launch_prefill(args, catalog, request)?.routed();
+    if catalog.fitq2().is_some() {
+        return Ok(request.v41_fitq2_routed());
+    }
     if catalog.exl3().is_none() { return catalog.routed_prefill(request, false); }
     cuteafd_loader_placement::placement::rtx_onboard::exl3_routed_prefill(catalog, Some(&args.native_lib),
         args.rtx_gpus as usize, request)
+}
+
+pub fn publish_programs(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
+    -> Result<RoutedPrograms> {
+    let decode = launch_decode(args, catalog)?;
+    publish_decode(decode, catalog.fitq2().is_some());
+    Ok(RoutedPrograms { prefill: publish_routed_prefill(args, catalog)?, decode: decode.routed, c6_decode: false })
+}
+
+fn publish_decode(decode: Decode, fitq2: bool) {
+    if fitq2 {
+        let default = cuteafd_loader_placement::plan::fitq_decode::Request::AUTO.v41_fitq2();
+        tracing::info!(%decode, "V4.1 FITQ decode");
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), &default.to_string());
+    } else if decode.int8() {
+        tracing::info!(%decode, "V4.1 MUL1 routed decode");
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), "exact");
+    }
+}
+
+#[test]
+fn reports_fitq_decode_even_when_exact() {
+    use cuteafd_loader_placement::plan::fitq_decode::Request;
+    for (request, shown) in [("auto", "int8"), ("exact", "exact"), ("rtx:auto", "core:exact,rtx:int8")] {
+        let decode = request.parse::<Request>().unwrap().v41_fitq2();
+        let (_, settings) = cuteafd_bench::context::capture_resolved(|| publish_decode(decode, true));
+        assert_eq!(settings.0, [("exl3-decode".into(), shown.into())]);
+    }
 }
 
 /// [`routed_prefill`] of the launch being served, reported beside its settings with what `auto` would run. Says so when `auto` leaves
@@ -70,8 +132,14 @@ pub fn publish_routed_prefill(args: &crate::cli::NativeServeArgs, catalog: &cute
     -> Result<cuteafd_loader_placement::plan::fitq_prefill::Policy> {
     use cuteafd_loader_placement::{placement::rtx_onboard, plan::fitq_prefill::{reported, Policy, Request}};
     let resolved = routed_prefill(args, catalog)?;
-    let (value, default) = reported(args.fitq_prefill, |request|
-        Ok(vec![("experts", routed_prefill_for(args, catalog, request)?)]))?;
+    let (value, default) = reported(args.fitq_prefill, |request| {
+        let experts = routed_prefill_for(args, catalog, request)?;
+        if catalog.fitq2().is_some() {
+            Ok(vec![("core", request.fitq_core()), ("rtx", experts)])
+        } else {
+            Ok(vec![("experts", experts)])
+        }
+    })?;
     cuteafd_bench::context::set_resolved_with_default("exl3-prefill", &value, &default);
     if catalog.exl3().is_some() {
         let package = rtx_onboard::exl3_rank_package(catalog, Some(&args.native_lib), args.rtx_gpus as usize)?;

@@ -149,7 +149,7 @@ pub struct DeploymentSpec<'a> {
 
 /// Probe decode binaries only. Short prefill steps also use the decode ladder.
 /// The worker checks the separate prefill exports and workspace before mounting weights.
-fn fitq_spark_layouts(report: &PlanReport, ranks: usize) -> Result<Vec<String>> {
+fn routed_spark_layouts(report: &PlanReport, ranks: usize) -> Result<Vec<String>> {
     use cuteafd_loader_placement::plan::fitq_decode::{Policy, RoutedPrograms};
     let decode = report.exl3_decode.as_ref().map_or(Policy::Exact, |decision| decision.decode.routed);
     let layouts = if decode == Policy::Int8 {
@@ -307,7 +307,7 @@ impl<'a> DeploymentSpec<'a> {
                         format!("native FITQ 2.0 Spark deployment requires an exl3-* package, got {package:?}")
                     })?;
                     let root = format!("exl3/exl3-{pkg_family}-{tiers}");
-                    let layouts = fitq_spark_layouts(report, ranks)?;
+                    let layouts = routed_spark_layouts(report, ranks)?;
                     spark_packages.insert(root, layouts);
                     continue;
                 }
@@ -320,8 +320,12 @@ impl<'a> DeploymentSpec<'a> {
                 if !recipe.native_artifacts.is_empty() { continue; }
                 let (family, format) = package.split_once(':').context("expert package format")?;
                 let (root, layouts) = if let Some(tiers) = format.strip_prefix("exl3-") {
-                    (format!("exl3/exl3-{family}-{tiers}"), recipe.required_layouts.iter()
-                        .map(|layout| format!("{layout}/m1")).collect())
+                    let layouts = if family == "v41" && report.exl3_decode.as_ref().is_some_and(|d| d.decode.routed.routed()) {
+                        routed_spark_layouts(report, ranks)?
+                    } else {
+                        recipe.required_layouts.iter().map(|layout| format!("{layout}/m1")).collect()
+                    };
+                    (format!("exl3/exl3-{family}-{tiers}"), layouts)
                 } else {
                     let suffix = match format { "fp8" | "mxfp4" => String::new(), "bf16" => "-bf16-weights".into(), "nvfp4" => "-nvfp4a4".into(),
                         other => format!("-{other}") };
@@ -488,18 +492,18 @@ mod tests {
     }
 
     #[test]
-    fn fitq_spark_layouts_follow_the_routed_decision() -> Result<()> {
+    fn routed_spark_layouts_follow_the_routed_decision() -> Result<()> {
         use cuteafd_loader_placement::plan::fitq_decode::{Decision, Request};
         let mut report = minimal_report("nemochonk", 2);
         let exact = ["tp2-rank0/m1", "tp2-rank1/m1"];
-        assert_eq!(fitq_spark_layouts(&report, 2)?, exact);
+        assert_eq!(routed_spark_layouts(&report, 2)?, exact);
         report.exl3_decode = Some(Decision { decode: Request::CORE_INT8.opt_in(), why_exact: None });
-        assert_eq!(fitq_spark_layouts(&report, 2)?, exact);
+        assert_eq!(routed_spark_layouts(&report, 2)?, exact);
         report.exl3_decode = Some(Decision { decode: Request::INT8.opt_in(), why_exact: None });
         report.decode_rows = 1;
-        assert_eq!(fitq_spark_layouts(&report, 1)?, ["tp1-rank0/m1-a8-decode"]);
+        assert_eq!(routed_spark_layouts(&report, 1)?, ["tp1-rank0/m1-a8-decode"]);
         report.prefill_unit_rows = Some(256);
-        assert_eq!(fitq_spark_layouts(&report, 2)?, [
+        assert_eq!(routed_spark_layouts(&report, 2)?, [
             "tp2-rank0/m1-a8-decode", "tp2-rank0/m16-a8-decode", "tp2-rank0/m64-a8-decode",
             "tp2-rank1/m1-a8-decode", "tp2-rank1/m16-a8-decode", "tp2-rank1/m64-a8-decode",
         ]);

@@ -1,6 +1,6 @@
 //! Nonblocking adapter: the scheduler queues host descriptors, the resident owner
 //! encodes one image at a time. The small CUDA-owner queue is never a history limit.
-use super::{normalization_lut, EncodeJob, EncoderService, EncoderTicket};
+use super::{glm54::Glm54Images, normalization_lut, EncodeJob, EncoderService, EncoderTicket};
 use cuteafd_engine::media::{self, EncodeInput, EncodeOutput, EncoderClient, MediaError};
 use cuteafd_loader_io::media::ProcessorConfig;
 use std::{collections::VecDeque, sync::Arc};
@@ -26,6 +26,7 @@ pub struct LocalEncoder {
     width: usize,
     limits: cuteafd_core::media::ImageEncodeLimits,
     patch_size: usize,
+    glm54: bool,
     queue: VecDeque<Pending>,
     running: Option<Running>,
     batch: Option<RunningBatch>,
@@ -65,6 +66,7 @@ impl LocalEncoder {
             width,
             limits,
             patch_size: config.patch as usize,
+            glm54: config.family == cuteafd_loader_io::media::ImageFamily::Glm54,
             queue: VecDeque::new(),
             running: None,
             batch: None,
@@ -168,7 +170,12 @@ impl LocalEncoder {
 impl EncoderClient for LocalEncoder {
     fn submit(&mut self, job: media::EncodeJob) -> Result<media::EncoderTicket, MediaError> {
         self.validate(&job)?;
-        // MediaAdmission bounds requests and reserves feature bytes before this call.
+        // Leave the rest of the clip in MediaAdmission with its reservations
+        // and no encode timer. One pair may wait behind the running turn.
+        // Stills can enter between pairs even when a clip has hundreds left.
+        if self.glm54 && !self.queue.is_empty() && Glm54Images::is_pair(&job) {
+            return Err(MediaError::QueueFull);
+        }
         let id = media::EncoderTicket(self.next);
         self.next = self.next.checked_add(1).ok_or(MediaError::QueueFull)?;
         self.queue.push_back(Pending { id, job });
@@ -279,6 +286,74 @@ mod tests {
     use cuteafd_core::ImageKey;
     use std::sync::{atomic::Ordering, mpsc};
     use std::time::Instant;
+
+    #[test]
+    fn glm54_long_clip_backpressures_before_starting_pair_timers_and_yields_to_a_still() {
+        use cuteafd_core::media::ImagePixels;
+        use cuteafd_engine::media::{EmbeddingCache, MediaAdmission, MediaPoll, MediaSpan, MediaWaiter};
+        use cuteafd_loader_io::media::ImageFamily;
+        const PAIRS: usize = 320;
+        let (queue, jobs) = mpsc::sync_channel::<super::super::Work>(1);
+        // Let the test drive completion rather than racing the owner thread.
+        let (started, turns) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            for job in jobs {
+                if started.send(job).is_err() { break; }
+            }
+        });
+        let service = EncoderService { queue: Some(queue), owner: Some(super::super::push::OwnerThread::mock(owner)),
+            ledger: Default::default(), audio_ledger: None, audio_geometry: None,
+            healthy: Arc::new(true.into()), turn: None, batch: false };
+        let config = ProcessorConfig::for_family(ImageFamily::Glm54);
+        let local = LocalEncoder::new(service, &config, 1, 8000);
+        let mut admission = MediaAdmission::new(EmbeddingCache::new(4096), local, 2);
+        admission.set_temporal_layout(1024, Glm54Images::is_pair);
+        let request = |clip: bool| {
+            let count = if clip { PAIRS } else { 1 };
+            let height = if clip { 56 } else { 28 };
+            let rgb: Arc<[u8]> = (0..28 * height * 3).map(|i| i as u8).collect();
+            let jobs: Vec<_> = (0..count).map(|i| {
+                let mut key = [0; 32];
+                key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                key[8] = clip as u8;
+                media::EncodeJob::image_with_pixels(ImageKey(key), [1, 2, 2], rgb.clone(),
+                    ImagePixels::full(28, height), 1, 1)
+            }).collect();
+            let spans = jobs.iter().enumerate().map(|(start, job)| MediaSpan { start, len: 1, key: job.key }).collect();
+            MediaWaiter::new(clip, media::RequestMedia::new(spans, 1, count).unwrap(), jobs, 0).unwrap()
+        };
+        admission.enqueue(request(true)).unwrap();
+        // Only accepted tickets receive submitted_at, not the full 320-pair clip.
+        assert_eq!(admission.stats(0, 0).encodes, 1);
+        let mut completed = Vec::new();
+        for turn in 0..=PAIRS {
+            if turn == 1 { admission.enqueue(request(false)).unwrap(); }
+            // Hold one real LocalEncoder owner turn across scheduler steps.
+            // No sleeping or timing-sensitive assertions.
+            for _ in 0..3 { admission.progress_temporal(|_| false); }
+            let owner = turns.recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("owner turn {turn}: {e}"));
+            let super::super::EncoderJob::Vision(job) = owner.job else { panic!("expected a vision job") };
+            let local = admission.encoder();
+            assert!(local.running.is_some());
+            assert!(local.queue.iter().filter(|p| Glm54Images::is_pair(&p.job)).count() <= 1);
+            assert!(local.next <= turn as u64 + 3, "at most running + queued pair + still");
+            // 320 x 260 ms of reported encoder time exceeds the single-ticket timeout.
+            owner.encode_ns.store(260_000_000, Ordering::Release);
+            owner.reply.send(Ok(job.output)).unwrap();
+            match admission.poll(|_| false) {
+                MediaPoll::Ready(ready) => completed.push((*ready.job(), turn)),
+                MediaPoll::Pending => {}
+                _ => panic!("unexpected admission outcome at turn {turn}"),
+            }
+        }
+        assert_eq!(completed.len(), 2);
+        assert!(!completed[0].0 && completed[0].1 <= 3, "still completion {completed:?}");
+        assert_eq!(completed[1], (true, PAIRS));
+        let stats = admission.stats(0, 0);
+        assert!(stats.submit_waits > 0);
+        assert_eq!((stats.submit_timeouts, stats.encode_timeouts), (0, 0));
+    }
 
     #[test]
     fn kimi_canvas_boundary_is_identical_on_local_and_remote_admission() {

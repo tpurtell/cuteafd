@@ -722,6 +722,19 @@ impl cuteafd_engine::prefix::PrefixFamily for Hy4Prefix<'_> {
         self.identity.with_companion(self.engram_source)
     }
 
+    fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+        let layout = self.layout();
+        cuteafd_engine::prefix::FamilyKvTierSpec::unsupported(
+            "hy4_flash",
+            cuteafd_engine::prefix::KvTierPageKind::MlaHybridWithMarks,
+            true,
+            layout.mark_bytes > 0,
+            self.parity,
+            layout.draft_bytes > 0 || layout.draft_page_bytes > 0,
+            "hy4_flash carries positional SWA-512 ring marks (and optional BMS open-page marks); vaulted mark payloads are not yet implemented (#1521)",
+        )
+    }
+
     fn layout(&self) -> cuteafd_engine::prefix::FamilyLayout {
         use cuteafd_engine::prefix::{FamilyLayout, MarkStore, PageOwners, ReuseRule};
         FamilyLayout { open_page: cuteafd_core::prefix::OpenPageRows::of(self.ranks[0].formats.dsa.is_bms(), true),

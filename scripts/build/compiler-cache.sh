@@ -114,6 +114,8 @@ adaptive_incremental = false
 build_script_hermetic = false
 '''
 if sys.argv[2]:
+    # kache v1 shares mutable prediction records with configured remotes.
+    text += 'input_predictions = false\n'
     text += '\n[cache.remote]\ntype = "filesystem"\npath = ' + json.dumps(sys.argv[2])
     text += '\nprefix = ' + json.dumps('artifacts/' + sys.argv[3]) + '\n'
 Path(sys.argv[1]).write_text(text)
@@ -195,6 +197,10 @@ PY
   # Nested per-invocation gate configs must not inherit kache's nearest Cargo root.
   export KACHE_EVENT_ROOT="$(realpath -m "$build_dir")"
   export KACHE_CACHE_DIR="$cache" KACHE_BUILD_SCRIPT_CACHE=0 KACHE_OUT_DIR_ALIAS=0
+  # Environment wins over TOML, including in inherited build shells.
+  if [[ -n "$remote" ]]; then
+    export KACHE_INPUT_PREDICTIONS=0
+  fi
   export KACHE_VERIFY_RESTORES=always
   export CUTEAFD_KACHE_WARNING_DIR="$build_dir/compiler-cache/warned"
   # Each build starts cached: an earlier build's fallback (the directory holds

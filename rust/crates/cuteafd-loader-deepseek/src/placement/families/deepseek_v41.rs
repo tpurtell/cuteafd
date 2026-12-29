@@ -1,4 +1,5 @@
 //! V4.1 CED ownership stays fixed; pool and local experts use shared admission.
+use cuteafd_loader_placement::plan::fitq_decode::{self, Decode};
 use crate::serving_capacity::v41_routes::{Precision, Step};
 use cuteafd_loader_placement::plan::fitq_prefill::{Mode, Request};
 use cuteafd_core::memory_layout::{Basis, Category};
@@ -143,7 +144,8 @@ pub fn expert_cost(
         "invalid V4.1 RTX expert selection"
     );
     if catalog.fitq2().is_some() {
-        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::ROUTED_UNSUPPORTED);
+        // The loader's ring is host memory, not a device packing allocation.
+        return Ok(Bytes2 { resident: catalog.fitq2_rtx_layer_cost(layer, world, rank)?, staging: 0 });
     }
     if let Some(exl3) = catalog.exl3() {
         let resident = exl3.residency(cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world, rank)?.device_arena_layout()?.1;
@@ -174,7 +176,7 @@ pub fn expert_cost(
     Ok(Bytes2 { resident, staging: staging as u64 })
 }
 
-/// Plain `int8` on V4.1 has always selected only routed experts. Only an explicit
+/// Plain `int8` on MUL1 has always selected only routed experts. Only an explicit
 /// dense request can change the target, TP2 shared halves and dSpark main context.
 pub fn dense_precision(prefill: Request) -> Precision {
     match prefill {
@@ -191,6 +193,11 @@ pub fn launch_prefill(catalog: &cuteafd_loader_placement::OfficialV41Catalog, re
         .map(|_| cuteafd_loader_io::Exl3Codebook::FitqF32)
         .or_else(|| catalog.exl3().map(|e| e.codebook()));
     request.check_checkpoint(catalog.snapshot(), "deepseek_v41", codebook)?;
+    if catalog.fitq2().is_some() {
+        let manifest = catalog.selected_view().and_then(|view| view.fitq2())
+            .ok_or_else(|| anyhow::anyhow!("missing V4.1 FITQ manifest"))?;
+        return request.v41_fitq2_prefill().for_a8_block(manifest.a8)?.for_decode_rows(decode);
+    }
     layout_prefill(request, decode, sparks)
 }
 
@@ -205,6 +212,33 @@ fn layout_prefill(request: Request, decode: u32, sparks: usize) -> anyhow::Resul
         Request::Parts { .. } => anyhow::bail!("expected a resolved routed mode"),
     };
     Ok(Request::Parts { core: Mode::Int8, routed })
+}
+
+/// Native and A16 lanes use the coordinator's covering capacity. The INT8 ladder
+/// covers its own live extent and sizes the output planes at that extent.
+pub fn decode_expert_capacity(rows: u32, routed: fitq_decode::Policy) -> anyhow::Result<u32> {
+    if routed == fitq_decode::Policy::Int8 {
+        anyhow::ensure!((1..=fitq_decode::MAX_ROWS).contains(&rows), "invalid V4.1 routed INT8 decode width {rows}");
+        return Ok(rows);
+    }
+    cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= u64::from(rows))
+        .map(|c| c as u32).ok_or_else(|| anyhow::anyhow!("V4.1 local expert decode capacity exceeds 4096 ({rows})"))
+}
+
+/// Only an explicit routed request selects native MUL1 slots. Decode lanes run one launch each.
+pub fn launch_decode(catalog: &cuteafd_loader_placement::OfficialV41Catalog, request: fitq_decode::Request,
+    rows: u32, sparks: usize) -> anyhow::Result<Decode> {
+    if catalog.fitq2().is_some() { return Ok(request.v41_fitq2()); }
+    let decode = request.opt_in();
+    if decode.int8() {
+        anyhow::ensure!(!decode.core.routed() && catalog.exl3().is_some_and(|m|
+            m.codebook() == cuteafd_loader_io::Exl3Codebook::Mul1),
+            "V4.1 INT8 decode requires MUL1 routed experts and EXL3_DECODE=rtx:int8");
+        decode.check_one_launch(rows as usize)?;
+        anyhow::ensure!(sparks == 0 || (catalog.routed_experts().intermediate / 128) % sparks == 0,
+            "V4.1 MUL1 INT8 decode does not support compact TP{sparks} expert slices");
+    }
+    Ok(decode)
 }
 
 /// Exact conditional expert owners: immutable checkpoint residency and two
@@ -228,6 +262,7 @@ pub fn expert_inventory(
     decode_rows: u64,
     lanes: u8,
     prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    decode_plan: owners::FitqDecode,
 ) -> anyhow::Result<(Vec<ExpertCost>, Vec<u64>)> {
     use anyhow::{ensure, Context};
     let prefill = prefill.for_decode_rows(u32::try_from(decode_rows)?)?;
@@ -235,20 +270,51 @@ pub fn expert_inventory(
     ensure!((1..=4).contains(&slots) && rows <= reserve, "V4.1 runs one to four prefill slots in the reserve");
     // Slot arenas run live rows on the covering AOT capacity; decode lanes
     // at their compiled width.
-    let slot_capacity = if gpus == 1 {
+    let slot_capacity = if gpus == 1 && catalog.fitq2().is_none() {
         u64::from(cuteafd_core::coordinator_programs::v41_aot_rows(u32::try_from(rows)?)
             .context("invalid V4.1 prefill rows")?)
     } else { rows };
-    let decode_capacity = if gpus == 1 {
-        cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= decode_rows)
-            .context("invalid V4.1 decode expert rows")?
+    let decode_capacity = if gpus == 1 && catalog.fitq2().is_none() {
+        u64::from(decode_expert_capacity(u32::try_from(decode_rows)?, decode_plan.modes.routed)?)
     } else { decode_rows };
-    let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms, decode_rows, Step::Prefill, prefill)?;
-    let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms, decode_rows, Step::Decode, prefill)?;
+    let (experts, slot) = expert_workspace(catalog, programs, slot_capacity, reserve, gpus, sms, decode_rows, Step::Prefill, prefill, &decode_plan)?;
+    let (_, decode) = expert_workspace(catalog, programs, decode_capacity, decode_rows, gpus, sms, decode_rows, Step::Decode, prefill, &decode_plan)?;
     ensure!(matches!(lanes, 1 | 2), "V4.1 runs one or two decode lanes");
     let mut workspace = slot.repeat(if gpus == 1 { slots } else { 1 });
     workspace.extend(decode.repeat(usize::from(lanes)));
     Ok((experts, workspace))
+}
+
+/// Validate the installed slot bank and charge its retained capacities once.
+fn fitq2_workspace(
+    slots: &cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::V41Fitq2Catalog,
+    manifest: &std::path::Path, rows: u64, gpus: usize, programs: cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms,
+) -> anyhow::Result<Vec<(String, u64)>> {
+    use cuteafd_loader_placement::{
+        serving_capacity::{Exl3Epilogue, Exl3WorkspaceAlign, Exl3WorkspaceLayout, exl3_rtx_output_bytes},
+    };
+    use cuteafd_loader_plan::plan::fitq_bank;
+    let geometry = cuteafd_core::ExpertGeometry::DEEPSEEK_V41;
+    let routed = slots.routed_programs()?;
+    let codebook = cuteafd_loader_io::Exl3Codebook::FitqF32;
+    let name = codebook.package_name("v41", routed.class.menu());
+    let package = fitq_bank::package_root_beside(manifest, &name)?.join(format!("rtx-tp{gpus}"));
+    let layout = fitq_bank::RoutedLayout {
+        geometry, width: slots.rank_width(gpus, 0, false)?, experts: geometry.experts as usize,
+        routed, spark: false,
+    };
+    let ladder = cuteafd_core::Exl3RowPolicy::for_geometry(geometry);
+    let capacities = programs.capacities(ladder, usize::try_from(rows)?)?;
+    let manifests = layout.input_major_manifests(&package, &capacities, programs)?;
+    let physical = Exl3WorkspaceLayout::from_manifests_with_align(
+        &manifests, !geometry.exl3_bf16_input(), Exl3Epilogue::Sum,
+        Exl3WorkspaceAlign::for_rtx_geometry(geometry),
+    )?;
+    let mut requests = Exl3WorkspaceLayout::rtx_receipts(
+        physical.owners.iter().map(|owner| (owner.name.as_str(), owner.bytes)), &capacities,
+    )?;
+    requests.push(("output".into(), exl3_rtx_output_bytes(rows, u64::from(geometry.hidden))?));
+    Ok(requests)
 }
 
 /// Per-layer costs, and one expert workspace at `rows` (TP2: planes at `reserve`), for `step` on a server of
@@ -264,11 +330,9 @@ fn expert_workspace(
     decode_rows: u64,
     step: Step,
     prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    decode_plan: &owners::FitqDecode,
 ) -> anyhow::Result<(Vec<ExpertCost>, Vec<u64>)> {
     use anyhow::{ensure, Context};
-    if catalog.fitq2().is_some() {
-        anyhow::bail!(cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2::ROUTED_UNSUPPORTED);
-    }
     let shape = catalog.routed_experts();
     ensure!(
         shape.layers == 40 && shape.hidden == 5120,
@@ -281,8 +345,15 @@ fn expert_workspace(
     let role = if local { "rtx_backbone" } else { "rtx_tp2" };
     // A compiled capacity on one RTX (the caller covers live rows); TP2 rows.
     let capacity = rows;
-    let (stored, routed) = if catalog.exl3().is_some() {
-        let owners = rtx_onboard::exl3_workspace(catalog, Some(programs), capacity, gpus, prefill.routed())?;
+    let (stored, routed) = if catalog.exl3().is_some() || catalog.fitq2().is_some() {
+        let owners = if let Some(slots) = catalog.fitq2() {
+            let routed = cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms {
+                prefill: prefill.v41_fitq2_routed(), decode: decode_plan.modes.routed, c6_decode: false,
+            };
+            fitq2_workspace(slots, programs, capacity, gpus, routed)?
+        } else {
+            rtx_onboard::exl3_workspace_with_decode(catalog, Some(programs), capacity, gpus, prefill.routed(), decode_plan.modes)?
+        };
         let mut requests = owners.into_iter().map(|(_, bytes)| bytes).collect::<Vec<_>>();
         // The package's owners and FP32 sums, then one RTX's BF16 output, or the shared pair's reducer: its BF16
         // output and one FP32 staging plane, as each card replies one sum per token (`PartialLayout::Tokens`).
@@ -331,7 +402,8 @@ fn expert_workspace(
         // Shared TP2 (its sums a plane at the reserve) and the peer inputs
         // and final output planes at the reserve (WP7 `tp2_ffn::Storage`).
         let programs = owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), false, decode_rows)?
-            .with_prefill_precision(dense_precision(prefill));
+            .with_prefill_precision(dense_precision(prefill))
+            .with_fitq_decode(decode_plan.clone());
         let mut routed = routed;
         routed.extend(programs.shared_half_workspace(reserve, rows, step)?);
         routed.extend([
@@ -343,7 +415,18 @@ fn expert_workspace(
         ]);
         routed
     };
-    let experts = (0..40)
+    // Prefill and decode share the same immutable expert arenas.
+    if matches!(step, Step::Decode) { return Ok((Vec::new(), lane)); }
+    Ok((expert_costs(catalog, gpus, stored)?, lane))
+}
+
+/// The shared solver consumes the same per-layer prefix costs for an offline
+/// plan and a measured native start. Only native experts need a slab width.
+pub fn expert_costs(catalog: &cuteafd_loader_placement::OfficialV41Catalog, ranks: usize, stored: u64)
+    -> anyhow::Result<Vec<ExpertCost>> {
+    anyhow::ensure!(matches!(ranks, 1 | 2), "invalid V4.1 expert owners");
+    let local = ranks == 1;
+    (0..catalog.routed_experts().layers)
         .map(|layer| {
             let mut cost = ExpertCost {
                 whole: Bytes2::default(),
@@ -360,8 +443,7 @@ fn expert_workspace(
             }
             Ok(cost)
         })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    Ok((experts, lane))
+        .collect()
 }
 
 /// Every device byte one draft stage's EXL3 experts own at `rows`: the package's workspace and FP32 sums

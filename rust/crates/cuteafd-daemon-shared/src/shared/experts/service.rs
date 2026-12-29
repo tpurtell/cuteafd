@@ -527,6 +527,22 @@ impl Fitq2SparkSource {
         check_config(&cfg_json)?;
 
         match family {
+            "deepseek_v41" => {
+                use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
+                let catalog = fitq2::open_routed_catalog(view.clone())?;
+                let slots = catalog.fitq2().context("missing V4.1 FITQ routed catalog")?.routed_programs()?;
+                let geometry = catalog.routed_experts().geometry()?;
+                Ok(Self {
+                    family: fitq2::FAMILY,
+                    view: view.clone(),
+                    geometry,
+                    layer_prefixes: (0..geometry.layers as usize)
+                        .map(|layer| (layer, format!("layers.{layer}.ffn"))).collect(),
+                    tiers: slots.class.menu().to_vec(),
+                    supported_worlds: cuteafd_loader_placement::plan::experts_core::TRANSPORT_WORLDS.to_vec(),
+                    qwen4_catalog: None,
+                })
+            }
             "qwen4_moe" => {
                 let catalog =
                     cuteafd_loader_qwen4::families::qwen4::fitq2::Qwen4Fitq2Catalog::open(view)?;
@@ -814,7 +830,7 @@ impl Fitq2SparkSource {
             }
             other => anyhow::bail!(
                 "native FITQ 2.0 Spark expert worker does not support family {other:?} \
-                 (supported: glm5_flash, glm54, hy4_flash, ling33, qwen4_moe, nemochonk)"
+                 (supported: deepseek_v41, glm5_flash, glm54, hy4_flash, ling33, qwen4_moe, nemochonk)"
             ),
         }
     }
@@ -1102,15 +1118,19 @@ impl Fitq2SparkSource {
             } else {
                 tile_order = Some(order);
             }
-            Exl3Execution::validate_fitq2_manifest(
-                &meta,
-                geometry,
-                cap,
-                routed_tp,
-                ep_groups,
-                order,
-                [12, 1],
-            )?;
+            if self.family == "deepseek_v41" {
+                use cuteafd_loader_placement::formats::fitq2::{SlotPrograms, check_slot_export};
+                let mut slots = SlotPrograms::for_codes(self.tiers.iter().copied(), true)?;
+                if let Some(selected) = config.fitq_slot_class {
+                    slots.class = selected;
+                }
+                let export = check_slot_export(slots, &meta)?;
+                ensure!(order == ExpertTileOrder::InputMajor && export.kernel == programs.slot_kernel(cap),
+                    "V4.1 FITQ Spark rank {} m{cap} requires the selected input-major slot program", config.rank);
+                Exl3Execution::validate_fitq2_spark_rank(&meta, geometry, cap, config.world, config.rank, order)?;
+            } else {
+                Exl3Execution::validate_fitq2_manifest(&meta, geometry, cap, routed_tp, ep_groups, order, [12, 1])?;
+            }
             ensure!(
                 meta.get("output_dtype").and_then(serde_json::Value::as_str)
                     == Some(expected_output),
@@ -1153,6 +1173,11 @@ impl Fitq2SparkSource {
         ensure!(rank < world, "FITQ Spark rank outside world");
         let ep_rank = rank / routed_tp;
         let tp_rank = rank % routed_tp;
+        if self.family == "deepseek_v41" {
+            ensure!(tile_order == cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor
+                && !programs.c6_decode,
+                "V4.1 FITQ Spark staging requires input-major Spark slots");
+        }
         let a8 = programs.staging_policy().routed();
         ensure!(
             !layers.is_empty(),
@@ -1306,8 +1331,11 @@ impl Experts {
     /// Install the coordinator's selection: routed bounds and the launched topology.
     fn admit_selection(&self, config: &mut NativeExpertServiceConfig,
         selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
-        ensure!(matches!(self, Self::Fitq2(_)) || !selection.fitq_programs().is_some_and(|p| p.decode.routed()),
-            "Spark INT8 decode requires a native FITQ 2.0 checkpoint");
+        if selection.fitq_programs().is_some_and(|p| p.decode.routed()) && !matches!(self, Self::Fitq2(_)) {
+            ensure!(matches!(self, Self::Catalog(catalog) if self.geometry()? == cuteafd_core::ExpertGeometry::DEEPSEEK_V41
+                && catalog.exl3().is_some_and(|m| m.codebook() == cuteafd_loader_io::Exl3Codebook::Mul1)),
+                "Spark INT8 decode requires a native FITQ 2.0 checkpoint or V4.1 MUL1");
+        }
         match self {
             Self::Catalog(catalog) => local::admit_worker_selection(config, selection, catalog),
             Self::Qwen4Moe(sources) => {
@@ -3405,6 +3433,30 @@ mod fitq2_service_tests {
             ergo_replies: None,
             fitq_slot_class: None,
         })
+    }
+
+    #[test]
+    fn v41_fitq2_spark_slot_exports_match_only_the_assigned_width() -> Result<()> {
+        use crate::shared::experts::{
+            exl3::execution::Exl3Execution, rtx::exl3::fitq2::fixture::slot_export_manifest,
+        };
+        use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel};
+        use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let order = ExpertTileOrder::InputMajor;
+        for class in SlotClass::ALL {
+            for (rank, width) in [(0, 640), (3, 512)] {
+                for (cap, kernel) in [(1, SlotKernel::A16Decode), (256, SlotKernel::A16Prefill)] {
+                    let manifest = slot_export_manifest(
+                        ExpertGeometry { intermediate: width, ..geometry }, 1, 1, class, kernel, order, [12, 1], "bf16", cap,
+                    );
+                    Exl3Execution::validate_fitq2_spark_rank(&manifest, geometry, cap, 4, rank, order)?;
+                    assert!(Exl3Execution::validate_fitq2_spark_rank(&manifest, geometry, cap, 4, 3 - rank, order).is_err());
+                    assert!(Exl3Execution::validate_fitq2_manifest(&manifest, geometry, cap, 4, 1, order, [12, 1]).is_err());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn write_nemochonk_nano_fitq2_snapshot(dir: &std::path::Path, block: Option<u64>, second_code: &str) -> Result<()> {

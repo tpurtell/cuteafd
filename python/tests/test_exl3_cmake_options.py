@@ -440,6 +440,8 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
     def test_slot_packages_configure_by_class_where_a_loader_binds_them(self):
         # #1053, #1106: the tag names every code of the class; the packager adds its INT8 prefill.
         for geometry, arch_layouts in (
+            ('v41', (('120', 'rtx-tp1,rtx-tp2'),
+                     ('121', ','.join(f'tp{w}-rank{r}' for w in range(2, 9) for r in range(w))))),
             ('qwen4moe', (('120', 'rtx-tp1,rtx-tp2'),
                           ('121', ','.join(f'tp{w}-rank{r}' for w in (1, 2, 4) for r in range(w))))),
             ('glmf', (('120', 'rtx-tp1,rtx-tp2'),
@@ -465,11 +467,15 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
                             self.assertIn(f'--bits {" ".join(map(str, menu))} --codebook fitq', command)
                             self.assertIn(f'--require-layout {layouts}', command)
                             self.assertEqual('--fitq-a8-decode' in command,
-                                             geometry == 'glm' or a8_decode)
+                                             geometry in ('glm', 'v41') or a8_decode)
+                            if geometry == 'v41' and architecture == '121':
+                                self.assertIn('--profile tp4-width640', command)
+                                self.assertIn('--profile tp4-width512', command)
+                                self.assertNotIn('--compact-companions', command)
                             self.assertEqual(slot_class == 'X', 10355 in menu)
                             self.assertIn(package.package_name(geometry, list(menu), 'fitq'), command)
         for family, tag, message in (
-            ('kimik3', SLOT_M, 'FITQ 2.0 slot packages require'),
+            ('kimik3', SLOT_M, 'expected a FITQ 2.0 slot class tag of kimik3'),
             ('glmf', 'fq1fq1p5', 'expected a FITQ 2.0 slot class tag'),
             # A tag of two codes names no package.
             ('glm', 'fq2fq3', 'expected a FITQ 2.0 slot class tag of glm'),
@@ -518,6 +524,24 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure(f'-DCUTEAFD_EXPERT_FAMILIES={invalid}')
                 self.assertNotEqual(result.returncode, 0, invalid)
+
+    def test_mul1_decode_opt_in_only_affects_v41_backbone(self):
+        for arch in ('120', '121'):
+            with tempfile.TemporaryDirectory() as temporary:
+                root, build = Path(temporary), Path(temporary) / 'build'
+                (root / 'CMakeLists.txt').write_text(harness(arch))
+                for enabled in (False, True):
+                    result = self.cmake(root, build, [
+                        '-DCUTEAFD_EXPERT_FAMILIES=v41:exl3-k2p53-mul1;v41_dspark:exl3-k34-mul1',
+                        *(['-DCUTEAFD_V41_MUL1_A8_DECODE=ON'] if enabled else [])])
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    commands = [line for line in (build / 'build.ninja').read_text().splitlines()
+                                if 'package_exl3_aot.py build' in line]
+                    self.assertTrue(commands)
+                    for cmd in commands:
+                        self.assertEqual('--mul1-a8-decode' in cmd, enabled and '--geometry v41 ' in cmd)
+                    stamp = build / 'exl3_v41_k2p53_mul1_config.stamp'
+                    self.assertEqual('|mul1-a8-decode' in stamp.read_text(), enabled)
 
     def test_v41_exl3_backbone_and_dspark_cmake_rules(self):
         # SM120 builds both exl3-v41-k2p53-mul1 and exl3-v41_dspark-k34-mul1.
@@ -574,7 +598,7 @@ class Exl3CmakeOptionsTests(unittest.TestCase):
             self.assertIn('--profile tp2-width1152', commands[0])
             self.assertIn('--require-layout tp2-rank0,tp2-rank1', commands[0])
             self.assertNotIn('--profile tp3-', commands[0])
-        # v41 and v41_dspark reject non-mul1 codebooks.
+        # The two-tier V4.1 and dSpark packages remain MUL1 only.
         for invalid in ('v41:exl3-k2p53', 'v41:exl3-k2p53-fitq', 'v41_dspark:exl3-k34', 'v41_dspark:exl3-k34-fitq'):
             with self.subTest(invalid=invalid):
                 result, _ = self.configure('-DCUTEAFD_CUDA_ARCHITECTURES=120',
@@ -658,7 +682,7 @@ file(WRITE "{out}" "${{CUTEAFD_DENSE_TRELLIS_FAMILIES}}\\n${{CUTEAFD_DSV4_EXPORT
     def test_the_int8_decode_exports_are_on_by_default_for_every_fitq_family(self):
         lists = (RULES.parents[2] / 'CMakeLists.txt').read_text()
         block, = re.findall(r'^set\(CUTEAFD_FITQ_A8_DECODE .*?^endforeach\(\)\n', lists, flags=re.S | re.M)
-        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33'
+        default_all = 'qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq'
         for option, value in (([], default_all), (['-DCUTEAFD_FITQ_A8_DECODE='], ''), (['-DCUTEAFD_FITQ_A8_DECODE=ON'], None),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glmf'], 'qwen4moe;glmf'),
                               (['-DCUTEAFD_FITQ_A8_DECODE=qwen4moe;glm'], None)):

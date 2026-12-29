@@ -509,7 +509,7 @@ def exl3_codebook_suffix(family, values):
 _FITQ2_MANIFEST = 'fitq_manifest.json'
 _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
-_FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
+_FITQ2_FAMILIES = frozenset({'deepseek_v41', 'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
 # Stock fitq v2.0.1 Forms::decoded patterns for Ling-3.3-flash (#1404, T4 #1394 / T9 #1401):
 # 9 kv_a matrices (plain8 rot_in=128 rot_out=64) + 111 vision matrices (fq6 rot_out=1).
@@ -764,7 +764,7 @@ def fitq2_native_scope(family, values) -> str:
     """The suffix of the FITQ 2.0 slot package that holds the checkpoint's routed experts."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
-            f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Ling-3.3-flash only, not {family}'
+            f'FITQ 2.0 AOT scopes support DeepSeek V4.1, GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Ling-3.3-flash only, not {family}'
         )
     if 'EXPERT_CODEBOOK' in values:
         raise ValueError(
@@ -882,8 +882,13 @@ def fitq2_native_scope(family, values) -> str:
                     )
                 continue
         # These loaders decode input-only rotated heads to BF16 at load time.
-        plain_output = (family in ('hy4_flash', 'glm5_flash', 'ling33') and name == names['head']
-                        and record.get('rot_out') == 1)
+        plain_output = (family in ('hy4_flash', 'glm5_flash', 'ling33', 'deepseek_v41')
+                        and name == names['head'] and record.get('rot_out') == 1)
+        # V4.1's native vision tower uses input-rotated fq6 with no output signs.
+        if family == 'deepseek_v41' and name.startswith(('vision.', 'aligner.', 'image_')) and kind == 'packed':
+            if record.get('code') != 'fq6' or record.get('rot_out') != 1:
+                raise ValueError(f'V4.1 vision matrix {name} requires fq6 with rot_out=1')
+            plain_output = True
         if kind in ('packed', 'plain8'):
             shape = record.get('shape')
             if (not isinstance(shape, list) or len(shape) != 2
@@ -1020,7 +1025,7 @@ def exl3_spark_layouts(scope, tp):
             intermediate = 7168
         else:
             raise
-    compact = '-compact' if intermediate // 128 % tp else ''
+    compact = '-compact' if intermediate // 128 % tp and not scope.endswith('-fitq') else ''
     return [f'tp{tp}{compact}-rank{rank}/m1' for rank in range(tp)]
 
 
@@ -1045,7 +1050,7 @@ def family_scopes(cards, config_reader):
         )
         if is_fitq2_card and family not in (_FITQ2_FAMILIES | _FITQ2_DENSE_FAMILIES):
             raise ValueError(
-                f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash, Ling-3.3-flash and Muse-Glimmer only, '
+                f'FITQ 2.0 AOT scopes support DeepSeek V4.1, GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash, Ling-3.3-flash and Muse-Glimmer only, '
                 f'not {family}'
             )
         if family == 'qwen3_5':
@@ -1078,7 +1083,13 @@ def family_scopes(cards, config_reader):
                 model_fmt == 'exl3' if model_fmt is not None
                 else config_quant_format(checkpoint_config(values, default_model='') or {}) == 'exl3'
             )
-            if is_exl3:
+            if is_fitq2_card:
+                scopes.add('v41' + fitq2_native_scope(family, values))
+                if not 0 <= count <= 8:
+                    raise ValueError(f'invalid DeepSeek V4.1 FITQ Spark count {count}')
+                if count:
+                    counts.add(f'v41:fitq={count}')
+            elif is_exl3:
                 if exl3_codebook_suffix(family, values) != '-mul1':
                     raise ValueError('deepseek_v41 routed EXL3 checkpoints ship MUL1 only')
                 scopes.update(('v41:exl3-k2p53-mul1', 'v41_dspark:exl3-k34-mul1'))

@@ -321,8 +321,26 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
                 "MTP routed expert workspace", maximum));
         }
     }
+    // NextN launches the target's own head on the same thread. Only the
+    // media worker borrows a separate GEMM handle, on the selected device.
+    let mut blas = vec![p::serving::BlasOwners {
+        name: "Ling vocabulary".into(), process: "coordinator".into(), thread: "ling3/blas/serve".into(),
+        location: Location::coordinator(head as u8), gemm: s.target_head.gemm(), lt: s.target_head.lt(),
+        lifetime: live, activation: Activation::always(),
+    }];
     if s.vision {
         let (location, tower) = inv.vision.as_ref().ok_or_else(|| invalid("missing Ling still tower inventory"))?;
+        let local = matches!(location.device, Device::Coordinator(_));
+        let media = p::serving::BlasOwners {
+            name: "Ling still tower".into(), process: if local { "coordinator" } else { "worker" }.into(),
+            thread: "ling3/blas/media".into(), location: *location, gemm: true, lt: false,
+            lifetime: live, activation: Activation::always(),
+        };
+        if local {
+            blas.push(media);
+        } else {
+            components.extend(p::serving::blas_components("sm_121", &[media], maximum, p::PhaseOrder::TARGET_THEN_DRAFT)?);
+        }
         let uploads = workspace::image_uploads(cfg.hidden, rows, s.prefill.waves).map_err(refusal)?;
         components.extend(fixed(workspace::IMAGE_UPLOAD_OWNER, Location::PINNED,
             uploads.capacity_bytes().map_err(refusal)? as u64, live, Category::Staging,
@@ -342,6 +360,9 @@ pub fn contract(cfg: &Ling3Config, inv: &Inventory, s: &Settings, maximum: u64) 
         components.extend(fixed(tower.scratch.id(), *location, tower.scratch.bytes() as u64, live,
             Category::Workspace, "Ling still tower and external projector scratch (provisional #510)", maximum));
     }
+
+    components.extend(p::serving::blas_occupancy(p::serving::blas_components(
+        "sm_120", &blas, maximum, p::PhaseOrder::TARGET_THEN_DRAFT)?));
 
     // Onboarding: one ordered prefix profile; the rest stay on the Spark ranks.
     let counts = counts(inv);

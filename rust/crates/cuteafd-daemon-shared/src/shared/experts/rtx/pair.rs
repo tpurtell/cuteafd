@@ -1572,6 +1572,7 @@ impl<'a> OwnerPair<'a> {
     /// enclosing chain completes; lanes never share execution state.
     pub async unsafe fn execute(
         &mut self,
+        phase: cuteafd_ffi::expert_usage::UsagePhase,
         layer: usize,
         rows: u32,
         owner: usize,
@@ -1644,8 +1645,8 @@ impl<'a> OwnerPair<'a> {
             // SAFETY: extents/devices were checked and the caller retains inputs;
             // the guard drains this lane's launch streams on partial failure.
             unsafe {
-                rank.execution.backend_mut().enqueue(
-                    layer,
+                rank.execution.backend_mut().enqueue_phase(
+                    phase, layer,
                     rows as usize,
                     values,
                     Routes {

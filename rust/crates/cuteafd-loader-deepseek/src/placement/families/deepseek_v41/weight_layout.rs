@@ -3,7 +3,7 @@ use super::resident::Fp8Head;
 use cuteafd_loader_io::SafetensorsTensorMetadata;
 use cuteafd_loader_placement::{OfficialV41Catalog, serving_capacity::WeightArenaLayout};
 use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3::{core_layout, core_modules, resident_bytes};
-use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
+use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout};
 
 /// Coordinator EXL3 modules by stem; empty for a checkpoint that stores its matrices natively.
 pub type CoreModules = BTreeMap<String, CoreProjection>;
@@ -16,6 +16,29 @@ impl TargetLayout {
         gpu_embedding: bool, head: Fp8Head, split_query: bool, split_output: bool) -> Result<Self> {
         Self::from_headers(catalog.tensors().iter().map(|tensor| &tensor.metadata), catalog.exl3_core(),
             placement, gpu_embedding, head, split_query, split_output)
+    }
+
+    /// Dense programs for a resident rank, or the union for the offline plan.
+    /// The final arenas decide ownership. Repeated equal geometries share one kernel.
+    pub fn fitq2_core(&self, core: &CoreModules, rank: Option<usize>) -> Result<Vec<CoreWeightLayout>> {
+        let ranks = self.ranks.len();
+        ensure!(rank.is_none_or(|r| r < ranks), "missing V4.1 FITQ core rank");
+        let mut active = Vec::<CoreWeightLayout>::new();
+        for module in core.values() {
+            let name = format!("{}.trellis", module.stem);
+            let Some((owner, _)) = self.ranks.iter().enumerate().find(|(r, arena)|
+                rank.is_none_or(|id| id == *r) && arena.view(&name).is_some()) else { continue };
+            let split = module.stem == "head" || module.split != CoreSplit::Whole;
+            let weight = if split { core_layout(module, owner, ranks)? } else { core_layout(module, 0, 1)? };
+            ensure!(weight.codebook.is_fitq(), "unexpected MUL1 module {}", module.stem);
+            if !active.iter().any(|other| other.shape == weight.shape && other.side == weight.side
+                && other.bits == weight.bits && other.codebook == weight.codebook
+                && (other.stem == "head") == (weight.stem == "head")) {
+                active.push(weight);
+            }
+        }
+        ensure!(!active.is_empty(), "empty V4.1 FITQ core rank");
+        Ok(active)
     }
 
     pub fn from_headers<'a>(tensors: impl IntoIterator<Item = &'a SafetensorsTensorMetadata>, core: &CoreModules,
@@ -316,6 +339,44 @@ mod tests {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn fitq2_vision_program_fixture() -> Vec<serde_json::Value> {
+    use cuteafd_ffi::fitq2_vision::{program_name, Fitq2Fq6VisionSpec};
+    let make_entry = |k: usize, n: usize, aligner: bool, has_bias: bool, cap: usize| {
+        let min_rows = if aligner { 1024 } else { 9216 };
+        let name = program_name(Fitq2Fq6VisionSpec {
+            k,
+            n,
+            rot_in: 128,
+            min_rows,
+            precision: "a8",
+            has_bias,
+        });
+        serde_json::json!({
+            "name": name,
+            "capacity_rows": cap,
+            "geometry": {
+                "abi_version": 1,
+                "kind": "fq6",
+                "rot_in": 128,
+                "rot_out": 1,
+                "input_features": k,
+                "output_features": n,
+                "max_rows": cap,
+                "precision": "a8",
+                "output_dtype": "bf16",
+                "has_bias": has_bias,
+            }
+        })
+    };
+    super::resident::V41_VISION_FQ6_GEOMETRIES
+        .iter()
+        .map(|&(k, n, aligner, has_bias)| {
+            make_entry(k, n, aligner, has_bias, if aligner { 1024 } else { 9216 })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod fitq2_tests {
     use super::*;
@@ -357,7 +418,7 @@ mod fitq2_tests {
                         bits,
                         codebook: Exl3Codebook::FitqF32,
                     };
-                    let req = owners::fitq2_owner_scratch_requests(&[&layout], rows, step)?;
+                    let req = owners::FitqDecode::default().owner_requests(&[&layout], rows, step)?;
                     if let Some(prev) = &baseline {
                         assert_eq!(prev, &req, "{stem} {step:?} rows={rows} bits={bits}");
                     } else {
@@ -375,40 +436,7 @@ mod fitq2_tests {
 
     #[test]
     fn require_fitq2_vision_programs_validates_all_six_geometries_and_rejects_missing() -> Result<()> {
-        use cuteafd_ffi::fitq2_vision::{program_name, Fitq2Fq6VisionSpec};
-        let make_entry = |k: usize, n: usize, aligner: bool, has_bias: bool, cap: usize| {
-            let min_rows = if aligner { 1024 } else { 9216 };
-            let name = program_name(Fitq2Fq6VisionSpec {
-                k,
-                n,
-                rot_in: 128,
-                min_rows,
-                precision: "a8",
-                has_bias,
-            });
-            serde_json::json!({
-                "name": name,
-                "capacity_rows": cap,
-                "geometry": {
-                    "abi_version": 1,
-                    "kind": "fq6",
-                    "rot_in": 128,
-                    "rot_out": 1,
-                    "input_features": k,
-                    "output_features": n,
-                    "max_rows": cap,
-                    "precision": "a8",
-                    "output_dtype": "bf16",
-                    "has_bias": has_bias,
-                }
-            })
-        };
-        let all_six: Vec<serde_json::Value> = resident::V41_VISION_FQ6_GEOMETRIES
-            .iter()
-            .map(|&(k, n, aligner, has_bias)| {
-                make_entry(k, n, aligner, has_bias, if aligner { 1024 } else { 9216 })
-            })
-            .collect();
+        let all_six = fitq2_vision_program_fixture();
         owners::require_fitq2_vision_programs(&serde_json::json!({ "programs": all_six }), 9216)?;
 
         // Missing one geometry fails closed naming that exact program.
@@ -572,11 +600,11 @@ mod fitq2_tests {
                     128,
                     64,
                     1,
-                    cuteafd_loader_placement::plan::fitq_prefill::Request::Auto,
-                )
+                    cuteafd_loader_placement::plan::fitq_prefill::Request::Auto, Default::default())
                 .unwrap_err()
             );
-            assert!(inv_err.contains("PR 2c after #1477"), "{label}: {inv_err}");
+            assert!(inv_err.contains("missing RTX program key") && inv_err.contains("/rtx-tp1/m1/v41_exl3.json"),
+                "{label}: {inv_err}");
             eprintln!(
                 "ADMISSION PASS [{label}]: vision_arena={} B vision_scratch={} B spark_vision={} B",
                 vision_arena.bytes(),

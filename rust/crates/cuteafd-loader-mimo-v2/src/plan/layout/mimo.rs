@@ -651,6 +651,8 @@ fn apply_selected(input: &cuteafd_loader_plan::plan::PlanInput, options: &Layout
         operation, ResidentWeights(options.weight_budget_bytes), options.spark_reply_formats);
     let input = ProductionInput {
         startup_probe_bytes: probe,
+        media_ranks: media_weights.iter().enumerate().filter_map(|(rank, weights)|
+            (weights.0 != 0).then_some(rank as u8)).collect(),
         expert_usage: options.expert_usage,
         blas_head: if checkpoint.tensors.iter().find(|t| t.meta.name == "lm_head.weight")
             .is_some_and(|t| t.meta.dtype == cuteafd_core::DType::Bf16)
@@ -867,7 +869,7 @@ mod tests {
                         opts.apply_spark_capacities(&mut budgets);
                         let runtime = production::ProductionInput {
                             startup_probe_bytes: probe,
-                            blas_head: opts.bf16_target_head, draft_head: false,
+                            blas_head: opts.bf16_target_head, draft_head: false, media_ranks: vec![],
                             expert_usage: opts.expert_usage, cfg: &cfg, layers: cfg.layers, kv,
                             mtp_stages: 0, context: 32768, pool: cuteafd_loader_placement::placement::prepare_pool(cuteafd_loader_placement::placement::PoolFacts::new(cuteafd_loader_placement::placement::planner::Context::automatic(32768), opts.pool_tokens,
                                 admitted.steady.pool_unit_rows)).unwrap(), prefill,

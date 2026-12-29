@@ -498,6 +498,16 @@ thermal_args=(-e "CUTEAFD_THERMAL=$thermal")
 powerd_dir="${CUTEAFD_GPU_POWERD_DIR:-/run/gpu-powerd}"
 [[ ! -d "$powerd_dir" ]] || thermal_args+=(-v "$powerd_dir:/run/gpu-powerd:ro")
 }
+resolve_exl3_decode() {
+  local deployment_json="$1" planned_decode
+  planned_decode="$(jq -r '.resolved_settings.exl3_decode.value // empty' <<<"$deployment_json")"
+  if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
+    echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
+    fitq_decode="$planned_decode"
+    # The server gets the answer, not `auto`: with the reason it can log why it decodes at 16 bits.
+    fitq_decode_why="$(jq -r '.resolved_settings.exl3_decode.provenance | capture("^auto: 16 bits(?: for the (?:experts|dense core))?, because (?<why>.*)$"; "s").why // empty' <<<"$deployment_json")"
+  fi
+}
 # The coordinator environment every family reads:
 # SPARK_INTAKE: how routed partials reach the coordinator GPU (auto, gpu, pinned
 # or host; see rust/crates/cuteafd-daemon/src/shared/spark_intake.rs).
@@ -1859,6 +1869,9 @@ v41_host_cache_placement="$(get HOST_CACHE_PLACEMENT auto)"
 case "$v41_host_cache_placement" in auto|local|spark) ;; *) release_die "HOST_CACHE_PLACEMENT must be auto, local or spark" ;; esac
 [[ "$v41_host_cache_placement" != spark || "$SPARK_COUNT" -gt 0 ]] ||
   release_die "HOST_CACHE_PLACEMENT=spark requires at least one Spark peer"
+release_kv_tier_normalize "$(get KV_TIER off)" v41_kv_tier
+[[ "$v41_kv_tier" != spark && "$v41_kv_tier" != spark-ddr5 || "$SPARK_COUNT" -gt 0 ]] ||
+  release_die "KV_TIER=$v41_kv_tier requires at least one Spark peer"
 case "$SPECULATOR" in dspark|off) ;; *) release_die "SPECULATOR must be dspark or off for DeepSeek V4.1" ;; esac
 # Unset follows DRAFT_POLICY over the drafter's native seven-token block.
 draft_length="$DRAFT_LENGTH"
@@ -1965,11 +1978,11 @@ namespace_mount_args=("${RELEASE_HUB_MOUNTS[@]}")
 # planner and the coordinator get the same path.
 v41_snapshot="$RELEASE_HUB_SNAPSHOT"
 nest_snapshots_available "$v41_snapshot"
-v41_exl3="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
-  jq -r '.quantization_config.quant_method == "exl3"' "$v41_snapshot/config.json")" ||
+v41_quant_method="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+  jq -r '.quantization_config.quant_method // empty' "$v41_snapshot/config.json")" ||
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
 # An EXL3 checkpoint has no Engram tables. Spark workers read no Engram tensor.
-if [[ "$v41_exl3" == true ]]; then
+if [[ "$v41_quant_method" == exl3 ]]; then
   # The planner's refusal (v41_catalog/exl3.rs), before --restart stops anything.
   [[ "$v41_engram_placement" != spark ]] ||
     release_die "ENGRAM_PLACEMENT=spark is unsupported for an EXL3 checkpoint: its Engram tables come from a companion checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
@@ -1985,7 +1998,7 @@ RELEASE_RECLAIM_ARGS=()
 ((restart == 0)) || release_coordinator_reclaim_args "$coordinator"
 minimum_expert_layers=1
 # The card check knows the sizes of native layers only; the plan admits a requested EXL3 count exactly.
-[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_exl3" == true ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
+[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_quant_method" == exl3 ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
 expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
@@ -2066,6 +2079,7 @@ esac
 # Select and admit the count before touching any serving container or Spark.
 count_args=(--available-sparks "$RELEASE_AVAILABLE_SPARKS" --mapped-scale-preload-gib "$v41_mapped_scale_preload_gib")
 [[ "${v41_host_cache_placement:-auto}" == auto ]] || count_args+=(--host-cache-placement "$v41_host_cache_placement")
+[[ "${v41_kv_tier:-off}" == off ]] || count_args+=(--kv-tier "$v41_kv_tier")
 [[ "${v41_engram_placement:-auto}" == auto ]] || count_args+=(--engram-placement "$v41_engram_placement")
 [[ "${v41_engram_warm:-off}" != on ]] || count_args+=(--engram-warm)
 count_args+=(${engram_args[@]+"${engram_args[@]}"})
@@ -2142,13 +2156,16 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
+# FITQ serving is gated even with default modes. Check it before stopping the old instance.
 # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
 # rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
 # workers gone, refuses a package without the programs.
-if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then
+if ((restart)) && [[ "$v41_quant_method" == fitq || "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then
+  v41_check_label="${exl3_request[*]}"
+  if [[ "$v41_quant_method" == fitq ]]; then v41_check_label="V4.1 FITQ checkpoint"; fi
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
     --resolve-settings-only --speculator off "${exl3_plan_args[@]}" >/dev/null ||
-    release_die "${exl3_request[*]}: refused by the plan above; nothing was stopped"
+    release_die "$v41_check_label: refused by the plan above; nothing was stopped"
 fi
 if ((restart && !dry_run)); then
   if ((restart_all && !RELEASE_MANAGED_LEASE)); then
@@ -2191,6 +2208,7 @@ count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profi
   --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --host-cache-bytes "$HOST_CACHE_BYTES")"
 release_validate_deployment "$count_plan" deepseek_v41 ||
   { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
+resolve_exl3_decode "$count_plan"
 v41_weight_budget_gib="$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$count_plan")"
 release_deployment_spark_roles "$count_plan" "$SPARK_COUNT"
 release_admit_coordinator_gpus "$gpu_uuid_csv" "$count_plan" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"}
@@ -2666,6 +2684,7 @@ args+=(--http-queue-depth "${HTTP_QUEUE_DEPTH:-$CONCURRENCY}" --http-queue-wait-
 [[ "$RTX_EXPERT_LAYERS" == auto ]] || args+=(--rtx-expert-layers "$RTX_EXPERT_LAYERS")
 args+=(--host-cache-bytes "$HOST_CACHE_BYTES")
 [[ "${v41_host_cache_placement:-auto}" == auto ]] || args+=(--host-cache-placement "$v41_host_cache_placement")
+[[ "${v41_kv_tier:-off}" == off ]] || args+=(--kv-tier "$v41_kv_tier")
 [[ -z "$KV_POOL_SIZE" ]] || args+=(--kv-pool-size "$KV_POOL_SIZE")
 if [[ -n "${POOL_TOKENS:-}" ]]; then
   planner_tokens="$POOL_TOKENS"; [[ "$planner_tokens" != auto ]] || planner_tokens=0
@@ -4149,7 +4168,12 @@ case $family in
     host_cache_default=auto
     [[ "$family" != nemochonk ]] || host_cache_default=0
     family_args+=(--prefix-cache-entries "$effective_prefix_entries" --host-cache-bytes "$(get HOST_CACHE_BYTES "$host_cache_default")")
-    [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement") ;;
+    [[ "$family_host_cache_placement" == auto ]] || family_args+=(--host-cache-placement "$family_host_cache_placement")
+    release_kv_tier_normalize "$(get KV_TIER off)" family_kv_tier
+    if [[ "$family_kv_tier" == spark || "$family_kv_tier" == spark-ddr5 ]]; then
+      [[ "$SPARK_COUNT" -gt 0 ]] || release_die "KV_TIER=$family_kv_tier requires at least one Spark peer"
+    fi
+    [[ "$family_kv_tier" == off ]] || family_args+=(--kv-tier "$family_kv_tier") ;;
 esac
 # The shared-scheduler families plan PREFIX_CACHE_MARK_MIB below; serve the same budget.
 case $family in
@@ -4951,6 +4975,7 @@ audio_encoder_hash=""
   plan_host_cache=0
   for ((i=0; i<${#family_args[@]}; i++)); do
     [[ "${family_args[i]}" != --host-cache-bytes ]] || plan_host_cache="${family_args[i+1]}"
+    [[ "${family_args[i]}" != --kv-tier ]] || plan_draft_args+=(--kv-tier "${family_args[i+1]}")
     [[ "${family_args[i]}" != --media-cache-bytes ]] || plan_draft_args+=(--media-cache-bytes "${family_args[i+1]}")
     if [[ ( "$family" == glm5 || "$family" == glm5_flash || "$family" == glm54 || "$family" == kimi_k3 ) && ( "${family_args[i]}" == --draft-fp8 || "${family_args[i]}" == --draft-linear ) ]] ||
        [[ ( "$family" == glm5 || "$family" == glm5_flash || "$family" == glm54 ) && ( "${family_args[i]}" == --draft-context-slots || "${family_args[i]}" == --draft-sequences ) ]]; then
@@ -5412,13 +5437,7 @@ audio_encoder_hash=""
     fi
     family_args+=(--mtp "$nemochonk_mtp_depth")
   fi
-  planned_decode="$(jq -r '.resolved_settings.exl3_decode.value // empty' <<<"$deployment_json")"
-  if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
-    echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
-    fitq_decode="$planned_decode"
-    # The server gets the answer, not `auto`: with the reason it can log why it decodes at 16 bits.
-    fitq_decode_why="$(jq -r '.resolved_settings.exl3_decode.provenance | capture("^auto: 16 bits(?: for the (?:experts|dense core))?, because (?<why>.*)$"; "s").why // empty' <<<"$deployment_json")"
-  fi
+  resolve_exl3_decode "$deployment_json"
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then
     [[ "$(jq -er '.resolved_settings.mla_kv_cache.value' <<<"$deployment_json")" == "$ernie_kv" ]] ||

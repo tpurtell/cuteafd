@@ -428,6 +428,8 @@ pub struct OnlineSwapCoordinator<C: ExpertPullClient, R: RepackExecutor> {
     pull: Option<C>,
     repack: R,
     spark_world: usize,
+    /// Tensor-parallel Spark slices per expert (`spark_world / ep_groups`).
+    routed_tp: usize,
     transport_down: bool,
     cancelling_quarantine_ns: u64,
     next_promotion_id: u64,
@@ -475,6 +477,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
             pull,
             repack,
             spark_world,
+            routed_tp: spark_world,
             transport_down,
             cancelling_quarantine_ns: DEFAULT_CANCELLING_QUARANTINE_NS,
             next_promotion_id: 1,
@@ -484,6 +487,27 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
 
     pub fn set_cancelling_quarantine_ns(&mut self, timeout_ns: u64) {
         self.cancelling_quarantine_ns = timeout_ns;
+    }
+
+    /// Configure expert-parallel / tensor-parallel Spark split (`ep_groups = spark_world / routed_tp`).
+    /// For pure TP (`EP1 x TP{spark_world}`), `routed_tp == spark_world`.
+    pub fn with_routed_tp(mut self, routed_tp: usize) -> Result<Self> {
+        ensure!(
+            routed_tp > 0 && self.spark_world % routed_tp == 0,
+            "invalid online routed_tp {routed_tp} for spark_world {}",
+            self.spark_world
+        );
+        let ep_groups = self.spark_world / routed_tp;
+        for (&layer_id, target) in &self.targets {
+            ensure!(
+                target.experts % ep_groups == 0 && target.global_intermediate % routed_tp == 0,
+                "online layer {layer_id} geometry (E={}, I={}) incompatible with EP{ep_groups}xTP{routed_tp}",
+                target.experts,
+                target.global_intermediate
+            );
+        }
+        self.routed_tp = routed_tp;
+        Ok(self)
     }
 
     pub fn policy(&self) -> &AdaptivePerLayerPolicy {
@@ -702,7 +726,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             let target = &self.targets[&layer_id];
                             let plan = match Fitq2RepackPlan::build(
                                 target,
-                                self.spark_world,
+                                self.routed_tp,
                                 promote_expert,
                                 codes,
                                 dst_bundle,
@@ -1042,11 +1066,15 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                             continue;
                         }
                     };
-                    let ranks_ordered = shares.len() == self.spark_world
+                    let ep_groups = self.spark_world / self.routed_tp;
+                    let ep_block = self.targets[&dec.layer_id].experts / ep_groups;
+                    let expected_ep_rank = dec.promote_expert / ep_block;
+                    let rank_base = expected_ep_rank * self.routed_tp;
+                    let ranks_ordered = shares.len() == self.routed_tp
                         && shares
                             .iter()
                             .enumerate()
-                            .all(|(r, s)| usize::from(s.rank) == r);
+                            .all(|(tp, s)| usize::from(s.rank) == rank_base + tp);
                     let total_share_bytes = shares
                         .iter()
                         .try_fold(0u64, |acc, s| acc.checked_add(u64::from(s.bytes)));
@@ -1057,7 +1085,7 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         && total_share_bytes.is_some_and(|total| total <= slot_stride)
                         && Fitq2RepackPlan::build(
                             &self.targets[&dec.layer_id],
-                            self.spark_world,
+                            self.routed_tp,
                             dec.promote_expert,
                             dec.codes,
                             dst_bundle,

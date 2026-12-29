@@ -1352,6 +1352,105 @@ pub fn plan_core_exact_staging(
     Ok(plan)
 }
 
+/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
+/// NemoChonk until `#1575` live GPU qualification clears it.
+pub fn expert_swap_unqualified_warning(
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    sparks: usize,
+) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "expert_swap_boundary",
+        "nemochonk",
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
+        "NemoChonk EXPERT_SWAP_BOUNDARY is implemented under #1574 and pending live GPU qualification (#1575)",
+    )
+}
+
+/// Deterministic startup fill specs for NemoChonk FITQ 2.0 (`#1520` Step 2 / `#1574`):
+/// every trunk routed MoE sublayer (`layers.{sublayer}`, ungated `ClampedRelu2` 2-projection
+/// `w1`/`w2`, NO `gate`) receives [`PRIORITY_TIER_STANDARD`] in ascending sublayer order.
+/// Header-only (zero weight reads).
+pub fn startup_fill_specs(
+    cfg: &NemoChonkConfig,
+    view: &CheckpointView,
+    pinned_sublayers: &BTreeSet<usize>,
+    world: usize,
+    rank: usize,
+) -> Result<Vec<cuteafd_core::expert_cache::StartupLayerSpec>> {
+    use cuteafd_core::expert_cache::PRIORITY_TIER_STANDARD;
+    let layers: Vec<(usize, String, u8, bool)> = cfg
+        .moe_blocks()
+        .into_iter()
+        .map(|b| {
+            let sub = cfg.blocks[b].mixer_sublayer;
+            (
+                sub,
+                format!("layers.{sub}"),
+                PRIORITY_TIER_STANDARD,
+                pinned_sublayers.contains(&sub),
+            )
+        })
+        .collect();
+    let specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+        view, &layers, world, rank,
+    )?;
+    for spec in &specs {
+        ensure!(
+            !spec.gated,
+            "NemoChonk FITQ 2.0 layer {} must be ungated clamped_relu2 (2 projections, no gate)",
+            spec.layer_id
+        );
+    }
+    Ok(specs)
+}
+
+/// Balanced `#1520` / `#1574` startup fill across NemoChonk's non-pinned ungated FITQ 2.0
+/// routed sublayers, then staging their exact ungated FITQ 2.0 slot-ABI partial descriptors
+/// on `(world, rank)` (A16 only: `a8 = false`).
+pub fn plan_balanced_partial_fill(
+    cfg: &NemoChonkConfig,
+    view: &CheckpointView,
+    pinned_sublayers: &BTreeSet<usize>,
+    budget: &cuteafd_core::expert_cache::StartupFillBudget,
+    expert_order: Option<&BTreeMap<usize, Vec<usize>>>,
+    tile_order: ExpertTileOrder,
+) -> Result<(
+    cuteafd_core::expert_cache::StartupFillPlan,
+    Vec<(usize, RoutedLayerStaging)>,
+    Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
+)> {
+    let specs = startup_fill_specs(cfg, view, pinned_sublayers, 1, 0)?;
+    let fill_plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
+        &specs,
+        budget,
+        expert_order,
+    )?;
+    let prefixes: BTreeMap<usize, String> = cfg
+        .moe_blocks()
+        .into_iter()
+        .map(|b| {
+            let sub = cfg.blocks[b].mixer_sublayer;
+            (sub, format!("layers.{sub}"))
+        })
+        .collect();
+    let staged = cuteafd_loader_placement::formats::fitq2::plan_fitq2_static_startup_fill(
+        view,
+        &fill_plan,
+        &prefixes,
+        1,
+        0,
+        false,
+        tile_order,
+    )?;
+    for (sublayer, layer) in &staged {
+        ensure!(
+            !layer.gated,
+            "NemoChonk FITQ 2.0 partial layer {sublayer} must be ungated clamped_relu2"
+        );
+    }
+    Ok((fill_plan, staged, specs))
+}
+
 /// Plan `#1061` [`RoutedLayerStaging`] descriptors for every NemoChonk trunk routed MoE sublayer
 /// on `(rank, world)` and verify exact byte parity against `catalog.routed_manifest`.
 pub fn plan_trunk_routed_staging(
@@ -2833,6 +2932,18 @@ pub fn verify_fitq2_program_bank(
     catalog: &Fitq2Catalog,
     req: &Fitq2ProgramBankRequest<'_>,
 ) -> Result<Fitq2ProgramBankReport> {
+    verify_fitq2_program_bank_with_partial(cfg, catalog, req, None)
+}
+
+/// [`verify_fitq2_program_bank`] with an optional partial-expert-cache RTX row bound (`#1574`):
+/// when `req.onboard_layers == 0` and `rtx_partial_rows` is `Some(decode_rows)`, GPU 0 still
+/// mounts partial routed experts on decode/verify, so `rtx-tp1` is verified up to `decode_rows`.
+pub fn verify_fitq2_program_bank_with_partial(
+    cfg: &NemoChonkConfig,
+    catalog: &Fitq2Catalog,
+    req: &Fitq2ProgramBankRequest<'_>,
+    rtx_partial_rows: Option<usize>,
+) -> Result<Fitq2ProgramBankReport> {
     ensure!(
         matches!(req.rtx_gpus, 1 | 2),
         "NemoChonk FITQ 2.0 program bank requires 1 or 2 RTX GPUs (got {})",
@@ -3047,7 +3158,16 @@ pub fn verify_fitq2_program_bank(
 
     let mut rtx_routed_manifests_verified = 0usize;
     let mut rtx_tile_order: Option<ExpertTileOrder> = None;
-    if req.onboard_layers > 0 {
+    let rtx_verify_rows = if req.onboard_layers > 0 {
+        Some(
+            usize::try_from(req.prefill_rows)
+                .context("NemoChonk prefill_rows overflow")?
+                .max(req.decode_rows),
+        )
+    } else {
+        rtx_partial_rows
+    };
+    if let Some(max_rows) = rtx_verify_rows {
         let host_machine = host_elf_machine()?;
         ensure!(
             cfg.moe.expert_hidden_dim % req.rtx_gpus == 0,
@@ -3056,9 +3176,6 @@ pub fn verify_fitq2_program_bank(
             req.rtx_gpus
         );
         let expected_inter = cfg.moe.expert_hidden_dim / req.rtx_gpus;
-        let max_rows = usize::try_from(req.prefill_rows)
-            .context("NemoChonk prefill_rows overflow")?
-            .max(req.decode_rows);
         let layout_dir = trunk_pkg_dir.join(format!("rtx-tp{}", req.rtx_gpus));
         for cap in programs.capacities(row_policy, max_rows)? {
             let export_dir = layout_dir.join(programs.export(cap));
@@ -3193,7 +3310,7 @@ pub fn verify_fitq2_program_bank(
                 }
             }
             spark_bank_verified_locally = true;
-        } else if req.onboard_layers == 0 {
+        } else if rtx_verify_rows.is_none() {
             let host_machine = host_elf_machine()?;
             ensure!(
                 cfg.moe.expert_hidden_dim % req.rtx_gpus == 0,

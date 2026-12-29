@@ -42,11 +42,25 @@ fn is_mcg_codebook(codebook: &cuteafd_loader_io::formats::exl3_storage::Exl3Code
     *codebook == cuteafd_loader_io::formats::exl3_storage::Exl3Codebook::Mcg
 }
 
+fn is_one_usize(v: &usize) -> bool {
+    *v == 1
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Serialize)]
 pub struct V41Exl3Residency {
     pub layer: V41Exl3Layer,
     pub world: usize,
     pub rank: usize,
+    /// Number of expert-parallel groups (`1` for pure TP; e.g. `2` for `EP2 x TP2` on 4 Sparks).
+    #[serde(skip_serializing_if = "is_one_usize")]
+    pub ep_groups: usize,
+    /// Expert-parallel group index (`0..ep_groups`; global experts `[ep_rank * experts .. (ep_rank + 1) * experts)`).
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub ep_rank: usize,
     #[serde(skip_serializing_if = "is_mcg_codebook")]
     pub codebook: cuteafd_loader_io::formats::exl3_storage::Exl3Codebook,
     /// The E2 Ergo native rank GEMM consumes exact H128-unit-major resident
@@ -874,6 +888,8 @@ impl V41Exl3Manifest {
             layer,
             world,
             rank,
+            ep_groups: 1,
+            ep_rank: 0,
             codebook: self.codebook,
             ergo_unit_major,
             ling_slice,

@@ -70,6 +70,10 @@ struct Delivery<'a> {
 fn check_push(source: &Fitq2SparkSource, programs: RoutedPrograms) -> Result<()> {
     match source.family {
         "qwen4_moe" if source.qwen4_catalog.is_some() => {}
+        "deepseek_v41" if source.qwen4_catalog.is_none() => ensure!(
+            !programs.c6_decode,
+            "V4.1 FITQ Spark push does not support RTX C6 programs"
+        ),
         "glm54" if source.qwen4_catalog.is_none() => ensure!(
             programs == cuteafd_loader_glm54::families::glm54::routed::PROGRAMS,
             "GLM-5.4 Spark push requires INT8 prefill and decode"
@@ -470,6 +474,27 @@ fn real_spark_fitq2_delivery() -> Result<()> {
     cfg.selected_layers = Some(vec![0, 1]);
     assert!(plan(&cfg, &package.source, &layers, &rank, &package.root, 0).is_err());
     package.check_delivery(8, 7, &[0, 2], Policy::Exact.into())
+}
+
+#[test]
+#[ignore = "requires both DeepSeek V4.1 FITQ checkpoints on SparkNest and CPU lifetime fixture"]
+fn real_spark_v41_fitq2_mount_and_push() -> Result<()> {
+    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
+    for key in ["CUTEAFD_V41_FITQ2_260_SNAPSHOT", "CUTEAFD_V41_FITQ2_325_SNAPSHOT"] {
+        let mut package = PushedPackage::open(key, fitq2::FAMILY, ExpertTileOrder::InputMajor)?;
+        // Offers come from the role-only worker. Rebuild independently from
+        // the full coordinator view in Fitq2SparkGroup::checked.
+        let role = fitq2::routed_view(package.view.snapshot())?;
+        package.source = Fitq2SparkSource::open(&role, fitq2::FAMILY)?;
+        for programs in [Policy::Exact.into(), RoutedPrograms { prefill: Policy::Int8, decode: Policy::Int8, c6_decode: false }] {
+            let (_, assignments) = package.check_group(4, &[0, 39], programs)?;
+            assert!(assignments[0].resident_bytes > assignments[2].resident_bytes);
+            for rank in [0, 3] {
+                package.check_delivery(4, rank, &[0], programs)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

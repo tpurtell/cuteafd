@@ -56,6 +56,11 @@ impl Vision {
         let mut admission = MediaAdmission::new(EmbeddingCache::new(ready.cache_bytes), ready.encoder, 16);
         // Five of the largest images are more than the default allows. The context and the cache still limit them.
         admission.set_encode_limits(V41_MAX_IMAGES, usize::MAX);
+        #[cfg(feature = "dev-glm54-video")]
+        let images = if let Some(preparer) = &ready.preparer {
+            images.configure_video(&mut admission);
+            images.with_video_processor(preparer.config())
+        } else { images };
         Self { images, admission, preparer: ready.preparer, push: ready.push }
     }
 }

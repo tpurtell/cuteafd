@@ -215,7 +215,7 @@ def export_jobs(ernie55f_target=False):
     registry = load("placement_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     slots = {name: registry.FITQ_SLOT_TAGS[menu] for name, menu in registry.FITQ_SLOT_CLASSES.items()}
     experts.update(f"{geometry}:exl3-k{tag}-fitq"
-                   for geometry in ("glm", "qwen4moe", "nemochonk_nano", "nemochonk_flash", *registry.LING33_EXPERTS)
+                   for geometry in ("glm", "qwen4moe", "nemochonk_nano", "nemochonk_flash", "v41", *registry.LING33_EXPERTS)
                    for tag in slots.values())
     experts.add(f"glmf:exl3-k{slots['X']}-fitq")
     # DeepSeek V4.1 EXL3 (Mia, #887): cooperative A16 K=2.5/3 backbone and coordinator-only
@@ -227,16 +227,16 @@ def export_jobs(ernie55f_target=False):
                   "glm_stage", "glm2_stage", "glmf_stage", "glmf2_stage",
                   "minimax", "inkling2", "inkling2_mini", "native_experts", "ernie55f", "lfm3", "ling3", "ling32", "nemochonk_nano",
                   "nvfp4_w4a16", "ergo_attention", "ergo_mxfp4", "ergo_exl3", "ergo_tp", "glm54", "glm54_tp2",
-                  "ling33"]
+                  "ling33", "fitq2_fq6_vision"]
     p3c_args = ["--p3c-k3-kv"] if any(g == "all" or g.startswith(("mimo", "step5", "muse")) for g in geometries) else []
     jobs = [("programs", "export_b12x_dsv4_aot.py", [
         "--geometry", ",".join(geometries), "--max-context", "1048576",
         "--decode-rows", "64", "--prefill-rows", "4096", "--context-split", "on",
         *p3c_args,
-        "--dense-trellis-families", "kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,ling33",
+        "--dense-trellis-families", "kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,ling33,v41_fitq",
         # Every dense family above whose core decodes in INT8 in a regular build. They share matrix shapes, so leaving
         # one out gives it only a part of its programs.
-        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33",
+        "--fitq-a8-decode", "--fitq-a8-decode-families", "qwen4moe,glm54,glmf,hy4f,nemochonk,ling33,v41_fitq",
         # The codes besides fq6 and plain8 that a release has.
         "--fitq-dense-codes", ",".join(scope.FITQ_DENSE_CODES)])]
     for expert in sorted(experts):

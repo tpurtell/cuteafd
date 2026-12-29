@@ -192,6 +192,29 @@ fn video_rgb_tracks_shared_jobs_and_releases_cancelled_pairs() {
 }
 
 impl MediaPreparer {
+    fn video_bytes(&self, url: &str, deadline: Instant) -> Result<Vec<u8>> {
+        if url.starts_with("data:") {
+            super::images::media_data_url_bytes(url, self.limits.encoded_bytes, "video/")
+        } else {
+            self.source_bytes(url, deadline)
+        }
+    }
+
+    pub(super) fn prepare_video(
+        &self,
+        url: &str,
+        deadline: Instant,
+        used: &mut usize,
+    ) -> Result<(String, Vec<Arc<PreparedImage>>)> {
+        let bytes = self.video_bytes(url, deadline)?;
+        let reader = video::VideoReader::open(bytes, &self.limits, deadline)?;
+        match self.config.family {
+            cuteafd_loader_io::media::ImageFamily::Muse => self.glimmer_clip(reader, used),
+            cuteafd_loader_io::media::ImageFamily::Glm54 => self.glm54_clip(reader, used),
+            _ => anyhow::bail!("video input is not supported by this processor"),
+        }
+    }
+
     pub fn retain_ling_pair(&self, pixels: Vec<u8>) -> Result<Arc<[u8]>> {
         self.video_rgb.lock().unwrap().retain_pair(pixels, cuteafd_loader_io::media::LING33_VIDEO_RGB_BYTES)
     }
@@ -544,11 +567,7 @@ pub type LingVideo = fn(&MediaPreparer, Vec<u8>, Instant) -> Result<(String, Vec
 impl MediaPreparer {
     pub(super) fn prepare_ling_video(&self, url: &str, decode: LingVideo) -> Result<(String, Vec<Arc<PreparedImage>>)> {
         let deadline = Instant::now() + Duration::from_secs(60);
-        let bytes = if url.starts_with("data:") {
-            super::images::media_data_url_bytes(url, self.limits.encoded_bytes, "video/")?
-        } else {
-            self.source_bytes(url, deadline)?
-        };
+        let bytes = self.video_bytes(url, deadline)?;
         decode(self, bytes, deadline)
     }
 }

@@ -495,6 +495,8 @@ fn vision_owner_matches_tp2_admission() -> Result<()> {
                     .map(|i| i.bytes)
                     .sum::<u64>()
             };
+            // The Muse AOT tower (native selector 5) has no BLAS workspace.
+            assert!(!device.items.iter().any(|i| i.group.starts_with("cuBLAS handles")));
             let text = checkpoint.weights(rank, 2)?.arena.bytes() as u64;
             assert_eq!(
                 bytes("weight arena"),

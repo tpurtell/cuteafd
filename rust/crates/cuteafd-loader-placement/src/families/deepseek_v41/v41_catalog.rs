@@ -295,9 +295,9 @@ impl OfficialV41Catalog {
     /// Private catalog headers are immutable between explicit draft selections.
     /// Reuse each layer's validated rank costs across admission candidates.
     pub fn exl3_spark_arena_bytes(&self, layer: usize, world: usize) -> Result<Vec<u64>> {
+        let manifest = self.exl3().context("Spark EXL3 budget needs EXL3 headers")?;
         let mut cache = self.exl3_arena_bytes.lock().expect("catalog arena cache poisoned");
         if let Some(bytes) = cache.get(&(layer, world)) { return Ok(bytes.arenas.clone()); }
-        let manifest = self.exl3().context("Spark EXL3 budget needs EXL3 headers")?;
         let bytes = manifest.resident_arena_bytes_all_ranks(crate::V41Exl3Layer::Backbone(layer), world, true)?;
         cache.insert((layer, world), SparkLayerBytes { arenas: bytes.clone(), ..Default::default() });
         Ok(bytes)
@@ -721,6 +721,15 @@ impl OfficialV41Catalog {
             }
         }
         if let Some(fitq2) = &self.fitq2 {
+            if fitq2.routed_expert_records != 0 {
+                let view = self.selected_view().context("V4.1 FITQ routed storage needs a source view")?;
+                for (rank, rank_bytes) in budget.spark_rank_bytes.iter_mut().enumerate() {
+                    let (_, slices) = crate::formats::fitq2::routed_rank_slices(view, 4, rank, true, false)?;
+                    for matrix in slices.values() {
+                        *rank_bytes = rank_bytes.checked_add(matrix.total()?).context("FITQ Spark rank budget overflow")?;
+                    }
+                }
+            }
             for staged in fitq2.dense.values() {
                 budget.coordinator_bytes = budget
                     .coordinator_bytes
@@ -881,7 +890,11 @@ pub fn read_official_v41_spark_catalog(snapshot: &Path, rank: usize, world: usiz
     ensure!(rank < world, "Spark rank {rank} outside TP{world}");
     let role = format!("spark{rank} (TP{world})");
     let config = raw_config(snapshot)?;
-    if fitq2::is_v41_fitq2(&config) { return fitq2::refuse_routed_spark(&role); }
+    if fitq2::is_v41_fitq2(&config) {
+        let catalog = fitq2::open_routed_catalog(fitq2::routed_view(snapshot)?)?;
+        catalog.fitq2().context("missing FITQ Spark catalog")?.rank_width(world, rank, true)?;
+        return Ok(catalog);
+    }
     if exl3::is_v41_exl3(&config) { return exl3::open_spark_catalog(snapshot, &role); }
     read_official_v41_role_catalog(snapshot, &role, |name| name.starts_with("layers.") && name.contains(".ffn.experts."))
 }

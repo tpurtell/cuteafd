@@ -554,5 +554,5 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<MiniMaxInputs, Refused> {
         head: request.head, host_prefix, bms_marks, device_sampling: true,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry { layers: cfg.layers,
             experts: cfg.experts, topk: cfg.topk, routed_layers: routed }),
-        resident_weight_limit: Some(request.resident_weight_limit), push_required, mount })
+        resident_weight_limit: Some(request.resident_weight_limit), push_required, mount, dmabuf_kv: false })
 }

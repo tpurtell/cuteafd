@@ -49,7 +49,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let map = CachePlacement::encoder_decoder();
     let started = Instant::now();
     // Sum resident storage plus the largest transient loading excess.
-    let format = crate::families::deepseek_v41::v41_experts::ExpertFormat::of(&catalog);
+    let format = crate::families::deepseek_v41::v41_experts::routed_format(&catalog);
     // The resolved decode lanes (one or two) at decode width, and `slots`
     // prefill slots on one shared storage set per GPU (PLAN "Prefill
     // contract"). The prefill slots' TP2 FFN is one execution arena per GPU at the unit cap.
@@ -58,14 +58,19 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     ensure!(prefill_shape.unit_cap == capacity as usize, "V4.1 prefill unit cap {} differs from the live rows {capacity}",
         prefill_shape.unit_cap);
     let slots = prefill_shape.waves;
+    let programs = super::super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
+    let mut modules = devices.map(|_| fitq2_rtx::Modules::default());
     memory_checkpoint("before native preload")?;
+    let preweight = admission::prepare_preweight(&lib, &catalog, &args)?;
     let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib,&[0,1], crate::shared::inventory::InventoryPhase::PreWeight, |gpu| {
-        admission::preload(&lib,capacity,2,format)?;
+        admission::preload(&lib, capacity, 2, &catalog)?;
+        modules[gpu as usize] = fitq2_rtx::Modules::preload(devices[gpu as usize], programs.as_ref(),
+            &catalog, &args, &preweight, capacity, slots)?;
         Ok(())
     })?;
     memory_checkpoint("after native preload")?;
     let preweight_context = inventory.gpus.iter().map(|gpu| gpu.context_bytes).collect::<Vec<_>>();
-    let mut pool = admission::admit_startup(&lib, &catalog, &args, &preweight_context)?;
+    let mut pool = admission::admit_startup(&lib, &catalog, &args, &preweight_context, preweight)?;
     args.max_context_tokens = pool.served_context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
@@ -92,7 +97,6 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             || !(args.tp2_query_projection || args.tp2_output_projection),
         "V4.1 EXL3 checkpoints do not support --tp2-query-projection or --tp2-output-projection"
     );
-    let programs = super::super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
     let head = crate::families::deepseek_v41::v41_tensors::head_mode(&catalog);
     let target_arenas = crate::families::deepseek_v41::weight_layout::TargetArenas::new(&lib,
         crate::families::deepseek_v41::weight_layout::target_layout(&catalog, Some(map),
@@ -380,20 +384,19 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // minimum routed weights, KV and setup headroom before filling extra layers.
     // TP2 FFN arenas per GPU: the prefill slots' one shared arena (planes at
     // the reserve, scratch at the unit) and each decode lane's own.
-    // Routed EXL3 experts run their own package and always load through the mount (#887).
-    let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
-        lib.artifact_root(), &catalog, 2)).transpose()?;
-    let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
+    let exl3 = crate::families::deepseek_v41::v41_experts::routed_package(lib.artifact_root(), &catalog, 2)?;
+    let routed = crate::families::deepseek_v41::v41_experts::publish_programs(&args, &catalog)?;
     let ffn_bytes = |rows: u32, unit: u32, step: Step| -> Result<usize> { match format {
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => tp2_ffn::Storage::exl3_storage_bytes(&lib, &catalog,
-            exl3.as_deref().context("EXL3 package")?, rows, unit, step, prefill),
+            exl3.as_deref().context("EXL3 package")?, rows, unit, step, routed),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Nvfp4 => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, true),
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Native => tp2_ffn::Storage::storage_bytes(&lib, rows, unit, false),
     } };
     let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, Step::Prefill)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, Step::Decode)?;
     admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
         slots, prefill_reserve, decode_rows, lanes,
-        crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, ffn_arenas as u64)?;
+        crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?,
+            crate::families::deepseek_v41::v41_core_matrix::fitq_decode(), ffn_arenas as u64)?;
     // Both Spark transport lanes live on GPU1 and reserve one wave each, sized
     // by the physical rank count.
     let spark_ranks = expert_world;
@@ -426,11 +429,18 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }
     for slot in &mut slot_passes { slot.bind_execution_plan(&pool.placement)?; }
     let expert_layers=pool.placement.onboard_layers;
+    // Unlike a local wave, the shared and routed TP2 halves use the same
+    // FFN owner pair. Admission must retain at least one local layer.
+    ensure!(expert_layers > 0, "V4.1 TP2 FFN execution requires at least one local routed layer");
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
     let admitted=pool.placement.tp2.context("dual RTX admission has no routed arena")?;
     let rank_budgets=std::array::from_fn(|gpu| admitted.peak_bytes[gpu].saturating_sub(ffn_arenas as u64) as usize);
     tracing::info!(expert_layers,rank_peak_bytes=?rank_budgets,cache_bytes=?pool.cache_bytes,
         pool_tokens=pool.placement.pool_tokens,"shared dual RTX admission");
+    let fitq = if catalog.fitq2().is_some() {
+        Some(super::fitq2_rtx::Cards::check(&catalog, exl3.as_deref().context("missing FITQ package")?,
+            devices.map(|device| device.id), expert_layers, capacity, rank_budgets, routed)?)
+    } else { None };
     let spark_plan = admission::plan_sparks(
         &args,
         &catalog,
@@ -449,10 +459,10 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             "V4.1 Spark admission did not select required push"
         );
         let records = records.as_ref().context("V4.1 required dense push records")?;
-        // The coordinator's push group carries native experts only.
+        // FITQ and native halves use separate set descriptions in the same dense group.
         super::coordinator_push::plan(&args.snapshot, &catalog, devices, records,
             if exl3.is_some() { 0 } else { expert_layers }, rank_budgets, draft_expert_bytes,
-            expert_world)
+            expert_world, fitq.as_ref().map(|cards| cards.pushed()).transpose()?)
     })?;
     let (coordinator, ranks) = match coordinator {
         Some((planned, ranks)) => (Some(planned), ranks),
@@ -476,10 +486,11 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
         draft_weights = Some(devices[1].own(|| prepared.into_inner().install(stages))?);
         Some(weights.map(crate::shared::experts::rtx::push::PushedExperts::Native))
     } else { pushed };
-    let routed = match pushed {
-        _ if exl3.is_some() => tp2_ffn::load_exl3_routed_weights(devices, &catalog, exl3.as_deref().context("EXL3 package")?,
-            expert_layers, capacity, rank_budgets, prefill)?,
-        Some(pushed) if expert_layers > 0 => {
+    let routed = match (fitq, pushed) {
+        (Some(cards), pushed) => cards.load(devices, pushed)?.map(crate::shared::experts::rtx::pair::OwnerWeights::Exl3),
+        (None, _) if exl3.is_some() => tp2_ffn::load_exl3_routed_weights(devices, &catalog, exl3.as_deref().context("EXL3 package")?,
+            expert_layers, capacity, rank_budgets, routed)?,
+        (None, Some(pushed)) if expert_layers > 0 => {
             let [left, right] = pushed;
             tp2_ffn::pushed_routed_weights(devices, &catalog, expert_layers, capacity, rank_budgets,
                 [left.native()?, right.native()?])?
@@ -534,7 +545,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // The prefill slots' TP2 FFN: one execution arena per GPU at the unit cap,
     // its planes at the reserve (WP7), every slot's wave on it.
     let ffn_storage = tp2_ffn::Storage::new(routed.clone(), shared.clone(), expert_layers, prefill_reserve as u32,
-        capacity, Step::Prefill, [None, None])?;
+        capacity, Step::Prefill, [modules[0].prefill()?, modules[1].prefill()?])?;
     // Decode lanes own a link each at decode width; prefill slot 0 holds the
     // one prefill link (endpoint after the lanes'), every slot's units send on it.
     let mut decode_transport = |lane: usize| -> Result<_> {
@@ -544,7 +555,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
             None => NativeTp4Wave::unlinked(&lib, decode_rows),
         })?;
         transport.install_tp2(tp2_ffn::Wave::new(routed.clone(), shared.clone(), expert_layers, decode_rows,
-            [None, None])?)?;
+            [modules[0].decode()?, modules[1].decode()?])?)?;
         Ok(transport)
     };
     let mut transport = decode_transport(lane_set.lease(0).index())?;

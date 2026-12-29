@@ -255,7 +255,7 @@ impl Exl3WorkspaceLayout {
             });
             // A #1053 slot-class binary binds every absent slot to one guard the executor
             // allocates right after the LUT (`experts/fitq2-slot-sentinel`).
-            if !manifest["fitq2_slots"].is_null() {
+            if !manifest["fitq2_slots"].is_null() || !manifest["exl3_slots"].is_null() {
                 owners.push(Exl3WorkspaceOwner {
                     name: format!("{prefix}.slot_sentinel"),
                     bytes: SLOT_SENTINEL_BYTES as u64,
@@ -658,7 +658,7 @@ pub fn exl3_workspace_bytes_from_refs_with_align<'a>(
         let buffers = manifest["buffers"].as_object().ok_or_else(|| invalid("buffers", "missing allocation map"))?;
         private.push(manifest["trellis_lut"]["bytes"].as_u64()
             .ok_or_else(|| invalid("trellis_lut", "missing asset extent"))?.max(16));
-        if !manifest["fitq2_slots"].is_null() {
+        if !manifest["fitq2_slots"].is_null() || !manifest["exl3_slots"].is_null() {
             private.push(SLOT_SENTINEL_BYTES as u64);
         }
         for (name, spec) in buffers {

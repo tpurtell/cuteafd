@@ -1096,6 +1096,9 @@ impl PlanInput {
         -> anyhow::Result<Option<u64>> {
         use anyhow::Context;
         let catalog = self.expert_catalog()?;
+        if catalog.fitq2().is_some() {
+            return Ok(Some(catalog.fitq2_spark_arena_bytes(&working.spark_layers, working.spark_ranks, rank)?));
+        }
         if !spark_executions::SparkBackend::for_catalog(catalog)?.is_native_census()
             || catalog.nvfp4().is_some() { return Ok(None); }
         if !working.selected_ranks().contains(&rank) { return Ok(Some(0)); }
@@ -1174,6 +1177,43 @@ impl PlanInput {
     }
 }
 
+const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 6] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33", "qwen4_moe"];
+
+fn check_expert_swap_boundary_family(
+    family: &str,
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    is_native_fitq2: bool,
+) -> Option<(String, &'static str)> {
+    if !boundary.is_enabled() {
+        return None;
+    }
+    if !EXPERT_SWAP_BOUNDARY_FAMILIES.contains(&family) {
+        return Some((
+            format!(
+                "{family}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE FITQ 2.0 single-GPU + Spark launches"
+            ),
+            "Set EXPERT_SWAP_BOUNDARY=off for this model family.",
+        ));
+    }
+    if family == "qwen4_moe" && !is_native_fitq2 {
+        return Some((
+            format!(
+                "qwen4_moe: EXPERT_SWAP_BOUNDARY={boundary} requires a native FITQ 2.0 slot-ABI checkpoint (FP8 and MC EXL3 checkpoints are not supported)"
+            ),
+            "Use a native FITQ 2.0 Qwen4 MoE checkpoint or set EXPERT_SWAP_BOUNDARY=off.",
+        ));
+    }
+    if family == "nemochonk" && !is_native_fitq2 {
+        return Some((
+            format!(
+                "nemochonk: EXPERT_SWAP_BOUNDARY={boundary} requires a native FITQ 2.0 checkpoint (non-FITQ 2.0 NemoChonk checkpoints are not supported)"
+            ),
+            "Use a native FITQ 2.0 NemoChonk checkpoint or set EXPERT_SWAP_BOUNDARY=off.",
+        ));
+    }
+    None
+}
+
 pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut PlanReport,
     options: &mut layout::LayoutOptions, requested: ExpertPlacement)
     -> anyhow::Result<cuteafd_core::memory_layout::MemoryLayout> {
@@ -1205,12 +1245,15 @@ pub fn family_layout(model: &dyn FamilyModel, input: &PlanInput, report: &mut Pl
         report.refuse_placement(reason.clone(), "Leave EXL3_DECODE at auto or set it to exact.");
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
-    if options.expert_swap_boundary.is_enabled() && !matches!(family, "glm5_flash" | "glm54") {
-        let reason = format!(
-            "{family}: EXPERT_SWAP_BOUNDARY={} is currently supported only for GLM-5.3-Flash and GLM-5.4 FITQ 2.0 single-GPU + Spark launches",
-            options.expert_swap_boundary
-        );
-        report.refuse_placement(reason.clone(), "Set EXPERT_SWAP_BOUNDARY=off for this model family.");
+    let is_native_fitq2 = input
+        .checkpoint()
+        .view
+        .as_ref()
+        .is_some_and(|v| v.fitq2().is_some());
+    if let Some((reason, how)) =
+        check_expert_swap_boundary_family(family, options.expert_swap_boundary, is_native_fitq2)
+    {
+        report.refuse_placement(reason.clone(), how);
         return Ok(cuteafd_core::memory_layout::MemoryLayout { devices: vec![], pool_tokens: 0, waste: vec![], notes: vec![reason] });
     }
     if options.mimo_prefix_entries == u64::MAX {
@@ -1637,6 +1680,14 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         }
         resolved.apply_spark_budget();
         report.spark_budget_bytes = resolved.maximum_spark_capacity();
+        if let Some(boundary) = resolved.layout.as_ref().map(|l| l.expert_swap_boundary) {
+            if let Some((reason, how)) =
+                check_expert_swap_boundary_family(family.id(), boundary, true)
+            {
+                report.refuse_placement(reason, how);
+                return Ok(report);
+            }
+        }
         let ctx = fitq2::Fitq2PlanContext {
             input,
             view,
@@ -1677,7 +1728,16 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             return Ok(report);
         }
     }
-    report.runtime = Some(family.runtime());
+    let sizing_only = fitq2_layout && family.id() == "deepseek_v41";
+    if sizing_only {
+        report.runtime = Some(RuntimeStatus::Planned);
+        report.hints.push(Hint {
+            what: "DeepSeek V4.1 FITQ 2.0 routed expert placement is sizing only".into(),
+            how: "Serving remains disabled pending runtime verification. Use a supported V4.1 checkpoint to serve.".into(),
+        });
+    } else {
+        report.runtime = Some(family.runtime());
+    }
     let model = match input.family_model() {
         Ok(model) => model,
         Err(error) => {
@@ -1869,7 +1929,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             if (part.component == Component::Vision && report.vision == MediaMode::Off) || !ownership.includes(part.component) {
                 if part.component == Component::Vision { report.disabled_media_bytes += part.bytes; }
                 (part.status, part.bytes) = (Status::Disabled, 0);
-            } else if part.status == Status::Planned {
+            } else if part.status == Status::Planned && !sizing_only {
                 part.status = Status::Ready;
             }
         }

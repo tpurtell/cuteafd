@@ -159,9 +159,9 @@ class PackageProfileTests(unittest.TestCase):
                       codebook='mcg', loopback=False,
                       mul1_k2p5_pin=True, mul1_sm120_decode_pin=True, hy4f_live_core=False,
                       ml4_compact_pin=True, qualify_mul1_a8=False,
-                      fitq_a8_decode=False):
+                      fitq_a8_decode=False, mul1_a8_decode=False):
         args = argparse.Namespace(
-            qualify_mul1_a8=qualify_mul1_a8, fitq_a8_decode=fitq_a8_decode,
+            qualify_mul1_a8=qualify_mul1_a8, fitq_a8_decode=fitq_a8_decode, mul1_a8_decode=mul1_a8_decode,
             hy4f_live_core=hy4f_live_core, output=root / 'package', build_dir=root / 'build', role=role, geometry=geometry,
             bits=list(bits), capacities=','.join(map(str, capacities)),
             require_layout=list(require), tile=list(tiles), loopback=loopback,
@@ -322,18 +322,26 @@ class PackageProfileTests(unittest.TestCase):
             raw.mkdir(parents=True)
             for label in ('v41_exl3_core', 'v41_exl3_sum'):
                 (raw / f'{label}.o').write_bytes(image)
-            menu, mask = caps.routed_fitq2_slot_menus()[path, slot_kernel][slot_class]
+            if slot_class == 'mul1':
+                menu, mask = [2, 25, 3, 4, 5, 6], 0
+            else:
+                menu, mask = caps.routed_fitq2_slot_menus()[path, slot_kernel][slot_class]
             reduce = path == 'a8_prefill'
             objects = [dict(label=label, pointer_slots=pointers, scalar_slots=scalars) for label, (pointers, scalars) in zip(
                 ('v41_exl3_core', 'v41_exl3_sum'), package.fitq_slot_arguments(reduce))]
             meta = dict(capacity=capacity, intermediate=width, experts=experts, top_k=topk, output_dtype=output_dtype,
-                        bits=list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
+                        bits=menu if slot_class == 'mul1' else list(package.FITQ_SLOT_CLASSES[slot_class]), blocks_per_sm=1, compute=compute,
                         sparkinfer_revision=pinned.REVISION, hidden=hidden, decode_capacity=not prefill, objects=objects,
                         swiglu_limit=swiglu_limit, codebook='fitq', fitq_abi=1, native_info_version=4, direct=False,
                         requires_route_preparation=True, tile=list(tile or NEUTRAL_POLICY_TILE),
                         fitq2_routed_layout='option_c_input_major',
                         fitq2_slots=dict(abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
                                          tile_order='input_major', path=path))
+            if slot_class == 'mul1':
+                meta['codebook'] = slot_class
+                del meta['fitq_abi'], meta['fitq2_routed_layout']
+                meta['exl3_slots'] = meta.pop('fitq2_slots')
+                del meta['exl3_slots']['fitq_code_menu']
             if slot_kernel:
                 meta['fitq2_slots']['kernel'] = slot_kernel
             if activation != 'silu':
@@ -2022,6 +2030,25 @@ class PackageProfileTests(unittest.TestCase):
                         self.assertEqual(call.kwargs.get('ws_dynamic_tiles', False),
                                          package.ws_dynamic_tiles(family, role, width, cap))
 
+    def test_native_slot_packages_require_full_width_menus_and_only_a16(self):
+        for codebook, geometry in (('mul1', 'v41'), ('mcg', 'glmf')):
+            menu = package.EXL3_SLOT_MENUS[codebook]
+            for invalid in (menu[:-1], menu[::-1], menu + menu[-1:]):
+                with self.assertRaisesRegex(ValueError, 'complete slot menu'):
+                    package.check_codebook(geometry, codebook, invalid)
+            for role in ('coordinator', 'spark'):
+                package.check_codebook(geometry, codebook, menu, role)
+                width = package.GEOMETRIES[geometry][1] // (2 if role == 'spark' else 1)
+                exports = package.slot_exports(geometry, role, width, codebook, (1, 64, 256))
+                self.assertEqual([(rows, schedule, opts['path']) for rows, schedule, opts in exports],
+                                 [(1, None, 'a16_decode'), (64, None, 'a16_decode'), (256, None, 'a16_prefill')])
+                first, last, prefill = [opts for _, _, opts in exports]
+                self.assertEqual(first, last)
+                self.assertEqual(first['slot_kernel'], 'generic')
+                self.assertNotIn('slot_kernel', prefill)
+                self.assertEqual(prefill['ws_dynamic_tiles'], role == 'coordinator')
+                self.assertTrue(all(opts['slot_class'] == codebook for _, _, opts in exports))
+
     def test_fitq_packages_are_slot_packages_of_their_geometries_only(self):
         slot_m = package.FITQ_SLOT_CLASSES['M']
         for role, geometry, bits, profiles in (
@@ -2100,6 +2127,29 @@ class PackageProfileTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(ValueError, 'hy4f-live-core'):
                 self.build_fixture(Path(d), role, (4, 5), geometry=geometry, capacities=caps,
                                    codebook='mul1', hy4f_live_core=True)
+
+    def test_v41_fitq_slots_use_exact_rank_widths(self):
+        for cls, menu in package.FITQ_SLOT_CLASSES.items():
+            for role, profiles, widths in (
+                ('coordinator', (), {'rtx-tp1': 2304, 'rtx-tp2': 1152}),
+                ('spark', ('tp4-width640', 'tp4-width512'),
+                 {f'tp4-rank{rank}': width for rank, width in enumerate((640, 640, 512, 512))}),
+            ):
+                with self.subTest(cls=cls, role=role), tempfile.TemporaryDirectory() as root:
+                    out, manifest, _, _ = self.build_fixture(
+                        Path(root), role, menu, geometry='v41', capacities=(1, 256),
+                        codebook='fitq', profiles=profiles, require=tuple(widths), fitq_a8_decode=True)
+                    self.assertEqual(self.verify_slots(out)['geometry'], 'v41')
+                    self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, set(widths))
+                    for variant in manifest['variants']:
+                        layout, _ = variant['directory'].split('/')
+                        meta = json.loads((out / variant['directory'] / 'v41_exl3.json').read_text())
+                        self.assertEqual(meta['fitq2_slots']['slot_class'], cls)
+                        self.assertEqual((meta.get('activation', 'silu'), meta['swiglu_limit']), ('silu', 10.0))
+                        self.assertEqual((meta['hidden'], meta['intermediate'], meta['experts'], meta['top_k']),
+                                         (5120, widths[layout], 384, 6))
+            with self.assertRaises(ValueError):
+                package.check_codebook('v41_dspark', 'fitq', menu, 'coordinator')
 
     def test_hy4f_fitq_packages_are_clamped_and_hold_int8_prefill(self):
         for role, widths in (('coordinator', {1536, 768}), ('spark', {1536, 768, 512, 384, 256})):
@@ -2213,6 +2263,44 @@ class PackageProfileTests(unittest.TestCase):
                         (out / 'manifest.json').write_text(json.dumps(manifest))
                         with self.assertRaisesRegex(ValueError, 'FITQ ABI'):
                             package.verify(out)
+
+    def test_v41_mul1_decode_siblings(self):
+        for role, profiles in [('coordinator', ()), ('spark', ('tp4-width640', 'tp4-width512'))]:
+            with self.subTest(role=role), tempfile.TemporaryDirectory() as root:
+                root = Path(root)
+                common = dict(geometry='v41', capacities=(1, 80), codebook='mul1', profiles=profiles,
+                              compact=role == 'spark')
+                _, exact, _, _ = self.build_fixture(root, role, (25, 3), **common)
+                self.assertNotIn('mul1_a8_decode', exact)
+                enabled = root / 'enabled'
+                enabled.mkdir()
+                out, manifest, _, _ = self.build_fixture(enabled, role, (25, 3), mul1_a8_decode=True, **common)
+                self.assertTrue(package.verify(out)['mul1_a8_decode'])
+                siblings = [v for v in manifest['variants'] if v.get('schedule') == 'a8-decode']
+                self.assertEqual([v for v in manifest['variants'] if v not in siblings], exact['variants'])
+                layouts = {v['directory'].split('/')[0] for v in exact['variants'] if '-compact-' not in v['directory']}
+                self.assertEqual({v['directory'] for v in siblings},
+                                 {f'{layout}/m{c}-a8-decode' for layout in layouts for c in (1, 16, 64)})
+                for v in siblings:
+                    self.assertEqual(v['bits'], [2, 25, 3, 4, 5, 6])
+                    self.assertEqual(v['native_info_version'], 4)
+                    self.assertEqual(v['tile'][0::2], [64, 64])
+                sibling = siblings[-1]
+                meta = json.loads((out / sibling['directory'] / 'v41_exl3.json').read_text())
+                for bad in ({'swiglu_limit': None}, {'tile': [128] * 4},
+                            {'exl3_slots': {**meta['exl3_slots'], 'slot_class': 'mcg'}}):
+                    with self.assertRaisesRegex(ValueError, 'invalid MUL1 slot program'):
+                        package.check_slot_variant(manifest, sibling, {**meta, **bad}, 'mul1')
+                manifest['variants'].remove(sibling)
+                (out / 'manifest.json').write_text(json.dumps(manifest))
+                with self.assertRaisesRegex(ValueError, 'INT8 decode requires capacities'):
+                    package.verify(out)
+
+    def test_mul1_int8_decode_rejects_wrong_package(self):
+        for options in (dict(geometry='v41_dspark'), dict(geometry='v41', loopback=True),
+                        dict(geometry='v41', capacities=(256,))):
+            with tempfile.TemporaryDirectory() as root, self.assertRaisesRegex(ValueError, '--mul1-a8-decode'):
+                self.build_fixture(Path(root), 'coordinator', (3, 4), codebook='mul1', mul1_a8_decode=True, **options)
 
     def test_int8_decode_siblings_are_opt_in_and_change_no_other_variant(self):
         capacities = (1, 16, 80, 128, 256, 1024)

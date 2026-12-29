@@ -1494,6 +1494,8 @@ def check_exl3_decode(request):
         model_type = "nemochonk"
     qcfg = checkpoint.get("quantization_config") or {}
     codebook = "fitq" if qcfg.get("quant_method") == "fitq" else qcfg.get("codebook")
+    if model_type == "deepseek_v41" and codebook == "mul1" and routed_i8 and not core_i8:
+        return
     if model_type == "muse_glimmer" and codebook == "fitq":
         if not core_i8:
             print(f"Error: test/model: EXL3_DECODE={request} asks for routed int8 decode, and muse_glimmer is a dense model", file=sys.stderr)
@@ -1512,13 +1514,16 @@ if "--exl3-decode" in args:
     check_exl3_decode(args[args.index("--exl3-decode") + 1])
 if "--resolve-settings-only" in args:
     from pathlib import Path
+    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
+    if checkpoint.get("model_type") == "deepseek_v41" and checkpoint.get("quantization_config", {}).get("quant_method") == "fitq":
+        print("DeepSeek V4.1 FITQ 2.0 serving remains disabled", file=sys.stderr)
+        sys.exit(2)
     if "--exl3-prefill" in args or "--exl3-decode" in args:
         if "--exl3-prefill" in args:
             check_exl3_prefill(args[args.index("--exl3-prefill") + 1])
         print(json.dumps(dict(speculator="off")))
         sys.exit(0)
     hf = Path(os.environ["HF_HOME"])
-    checkpoint = json.loads(os.environ["STUB_CHECKPOINT"])
     if "STUB_LING_SPECULATOR" in os.environ and args[args.index("--speculator") + 1] == "auto":
         if not os.environ["STUB_LING_SPECULATOR"]:
             sys.exit(2)
@@ -3525,6 +3530,17 @@ def test_malformed_exl3_prefill_parts_are_refused_before_launch(tmp_path, value)
     assert result.returncode != 0 and "EXL3_PREFILL must be auto, int8 or exact, or part:mode items" in result.stderr, result.stderr
     assert "cuteafd serve-glmf" not in result.stderr and "expertd-native" not in result.stderr, result.stderr
 
+def test_v41_mixed_exl3_decode_reaches_the_coordinator(tmp_path):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "exl3", "codebook": "mul1"}}
+    _snapshot(tmp_path / "hf", V41_ENGRAM[0], {"model_type": "deepseek_v41"}, V41_ENGRAM[1])
+    result = _family_launch_result(tmp_path, config, "test/v41-exl3",
+        "SPARK_COUNT=2\nVISION=off\nEXL3_DECODE=core:auto,rtx:int8\n", extra_args=("--wip", "v41-int8-test"),
+        extra_env={"STUB_SERVED_MODEL_ID": "test/v41-exl3", "STUB_PLAN_EXL3_DECODE": "core:exact,rtx:int8|opt-in"})
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
+    assert "CUTEAFD_EXL3_DECODE=core:exact,rtx:int8" in serve.replace("\\", ""), serve
+
+
 @pytest.mark.parametrize("codebook,value", [("mul1", None), ("mul1", "auto"), ("mul1", "int8"), ("mul1", "exact"), (None, "int8")])
 def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codebook, value):
     config = {"model_type": "deepseek_v41"}
@@ -3543,6 +3559,16 @@ def test_v41_exl3_prefill_reaches_the_plan_and_the_coordinator(tmp_path, codeboo
     serve = next(line for line in result.stderr.splitlines() if "serve-native " in line)
     assert (f"--exl3-prefill {value}" in plan) == (value in ("int8", "exact")) == ("--exl3-prefill" in plan), plan
     assert f"CUTEAFD_EXL3_PREFILL={value or 'auto'}" in serve, serve
+
+
+def test_v41_fitq_restart_checks_serving_support_with_default_modes(tmp_path):
+    config = {"model_type": "deepseek_v41", "quantization_config": {"quant_method": "fitq"}}
+    result = _family_launch_result(tmp_path, config, "test/v41-fitq", "SPARK_COUNT=2\nVISION=off\n",
+                                   restart=True, extra_env={"STUB_SERVED_MODEL_ID": "test/v41-fitq"})
+    assert result.returncode != 0 and "FITQ 2.0 serving remains disabled" in result.stderr, result.stderr
+    assert "V4.1 FITQ checkpoint: refused" in result.stderr
+    assert "nothing was stopped" in result.stderr and not _deployment_plans(result)
+    assert "bash -s -- h0 cuteafd-spark-expert-h0-" not in result.stderr
 
 
 @pytest.mark.parametrize("exl3", [False, True])

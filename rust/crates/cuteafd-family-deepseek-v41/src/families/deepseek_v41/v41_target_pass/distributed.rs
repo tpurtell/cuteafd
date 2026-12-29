@@ -1392,7 +1392,7 @@ mod tests {
         // decode owners' verify width (64 rows); the fixture's 16-row links fit.
         crate::families::deepseek_v41::v41_native_serve::admission::spark_admission(&cuteafd_loader_placement::plan::checkpoint::CheckpointView::select(
             std::path::Path::new(&snapshot), cuteafd_loader_placement::plan::checkpoint::CoreView::Original)?,
-            &catalog, 20, peers.len(), unit_rows.max(cuteafd_core::V41_VERIFY_ROWS as u32), 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32)?.start(&peers)?.wait()?;
+            &catalog, 20, peers.len(), unit_rows.max(cuteafd_core::V41_VERIFY_ROWS as u32), 2, 2, cuteafd_core::V41_VERIFY_ROWS as u32, None)?.start(&peers)?.wait()?;
         let roce = SparkExperts::new_world(cuteafd_transport::expert::SparkWorld::canonical(peers.len())?, &peers, 16, crate::families::deepseek_v41::v41_native_serve::transport_config(crate::families::deepseek_v41::v41_native_serve::protocol_v2_timing()), 0)?;
         let mut transport =
             devices[1].own(|| NativeTp4Wave::new(&lib, roce, NativeTp4Wave::device_bytes(16)?))?;

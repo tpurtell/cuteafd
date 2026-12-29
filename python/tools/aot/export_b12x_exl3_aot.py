@@ -26,7 +26,7 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
+    EXL3_SLOT_MENUS, FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -41,10 +41,14 @@ MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 FITQ2_SLOT_CLASS_IDS = {"M": 2, "X": 4}
 # Native info v4 words 11..12. EXL3 classes each have one immutable full
 # menu, so the FITQ ladder mask is always zero. 25 is the MUL1 K2.5 key.
-EXL3_SLOT_MENUS = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
 SLOT_CLASS_IDS = {**FITQ2_SLOT_CLASS_IDS, "mul1": 5, "mcg": 6}
 FITQ2_SLOT_TILE_ORDERS = ("input_major", "n64_major")
 FITQ2_SLOT_PATHS = ("a8_decode", "a16_decode", "a8_prefill", "a16_prefill")
+
+
+def _native_slot_form(cls: str, path: str, kernel: str | None) -> bool:
+    return ((path, kernel) in (("a16_decode", "generic"), ("a16_prefill", None))
+            or (cls, path, kernel) == ("mul1", "a8_decode", None))
 
 
 def _check_export_target(props, output_dtype, a8_decode):
@@ -171,9 +175,11 @@ def write_bridge(output: Path, manifest: dict) -> None:
         if (slots is not None or cls not in EXL3_SLOT_MENUS or manifest.get('codebook') != cls
                 or tuple(manifest['bits']) != EXL3_SLOT_MENUS[cls] or native['menu'] != manifest['bits']
                 or native['tile_order'] != 'input_major' or manifest.get('native_info_version') != 4
-                or (native['path'], native.get('kernel')) not in (('a16_decode', 'generic'), ('a16_prefill', None))
+                or not _native_slot_form(cls, native['path'], native.get('kernel'))
+                or manifest.get('activations', 'a16') != native['path'].split('_')[0]
+                or manifest.get('a8_decode', False) is not (native['path'] == 'a8_decode')
                 or (native['slot_count'], native['abi_version']) != (4, 1)):
-            raise ValueError('EXL3 slots require the full native A16 menu and four-slot ABI')
+            raise ValueError('EXL3 slots require the full native menu and four-slot ABI')
         slots = native
     if slots is None and len(manifest['bits']) != 2:
         raise ValueError('EXL3 export requires two decoder tiers')
@@ -889,13 +895,13 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     exl3 = slot_class in EXL3_SLOT_MENUS
     codebook = slot_class if exl3 else "fitq"
     if exl3:
-        if a8 or tile_order != "input_major" or slot_kernel not in (None, "generic"):
-            raise ValueError("EXL3 slots require generic A16 and input_major")
+        if tile_order != "input_major" or not _native_slot_form(slot_class, path, slot_kernel):
+            raise ValueError("EXL3 slots require input_major and generic A16 or MUL1 INT8 decode")
         bits = EXL3_SLOT_MENUS[slot_class]
     else:
         bits = FITQ_SLOT_CLASSES[slot_class]
     if path == "a8_decode" and capacity not in FITQ_A8_DECODE_CAPACITIES:
-        raise ValueError(f"FITQ 2.0 slot INT8 decode requires capacities {FITQ_A8_DECODE_CAPACITIES}")
+        raise ValueError(f"Trellis slot INT8 decode requires capacities {FITQ_A8_DECODE_CAPACITIES}")
     low, high = (129, 4096) if prefill else (1, 128)
     if not low <= capacity <= high or not 1 <= topk <= 16 or experts < topk or experts > 1024:
         raise ValueError(f"FITQ 2.0 slot {path} exports take {low}..{high} rows, top-k 1..16, up to 1024 experts")
@@ -943,7 +949,7 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if hasattr(launch, "fitq_srow_bytes"):
         raise ValueError("legacy FITQ slot compiler has variable row-scale width")
     if exl3 and (launch.trellis_codebook != codebook or tuple(launch.code_menu) != bits
-                 or launch.fitq_code_menu != 0 or launch.fitq2_routed_layout is not None):
+                 or launch.fitq_code_menu != 0 or launch.fitq2_routed_layout is not None or launch.ragged):
         raise ValueError(f"slot compiler did not bind the full native {codebook} menu")
     bound = (launch.slot_class, launch.slot_count, launch.slot_abi_version, launch.path, launch.activations,
              launch.total_experts, launch.route_num_experts, launch.tile_order)
@@ -1065,8 +1071,8 @@ def main() -> None:
     parser.add_argument("--capability", type=int, choices=(120, 121), default=120,
                         help="Target CUDA compute capability (default: 120)")
     parser.add_argument("--slot-class", choices=sorted(SLOT_CLASS_IDS),
-                        help="FITQ 2.0 or native MUL1/MCG A16 slot binary; replaces --bits, --codebook, --activations and "
-                             "the routing options")
+                        help="FITQ 2.0, native MUL1/MCG A16 or MUL1 INT8 decode slot binary; replaces "
+                             "--bits, --codebook, --activations and the routing options")
     parser.add_argument("--slot-path", choices=FITQ2_SLOT_PATHS, default="a16_decode",
                         help="Routed path of a slot-class binary (default: a16_decode)")
     parser.add_argument("--slot-kernel", choices=("c6", "generic"),

@@ -2006,7 +2006,7 @@ impl MlaDflashConfig {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
 
@@ -2191,7 +2191,7 @@ mod tests {
     }
 
 
-    fn config() -> serde_json::Value {
+    pub(crate) fn config() -> serde_json::Value {
         json!({"architectures":["DFlash2DraftModel"], "hidden_size":7168,
             "intermediate_size":14336, "num_hidden_layers":5, "num_attention_heads":64,
             "num_key_value_heads":64, "q_lora_rank":1536, "kv_lora_rank":512,
@@ -2210,7 +2210,7 @@ mod tests {
                 "selector_top_k":16, "target_layer_ids":[19,37,66,78,90], "mask_token_id":163592}})
     }
 
-    fn causal_config() -> serde_json::Value {
+    pub(crate) fn causal_config() -> serde_json::Value {
         let mut raw = config();
         raw["num_attention_heads"] = 96.into();
         raw["num_key_value_heads"] = 96.into();

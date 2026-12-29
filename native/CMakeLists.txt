@@ -84,25 +84,26 @@ set(CUTEAFD_GENERIC_SPARK_COUNTS "" CACHE STRING
   "Opt-in generic EXL3/FP8/NVFP4 Spark TP counts (1..6, semicolon list); empty preserves packaged defaults")
 option(CUTEAFD_V41_VOCAB_ROW_EXPERIMENT "Use experimental single-row FP32 vocabulary projection" OFF)
 option(CUTEAFD_HY4F_LIVE_CORE "Add live-row Hy4-Flash m80 route, core and sum programs" OFF)
-set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33" CACHE STRING
-  "Families whose FITQ INT8 decode programs SM120 and SM121 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer, glm54, ling33 and nemochonk, and the dense core + routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
-set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54 ling33)
+set(CUTEAFD_FITQ_A8_DECODE "qwen4moe;glmf;nemochonk;nemochonk_nano;nemochonk_flash;glimmer;hy4f;glm54;ling33;v41_fitq" CACHE STRING
+  "Families whose FITQ INT8 decode programs SM120 and SM121 builds export (semicolon list, default: every supported FITQ 2.0 family): qwen4moe's and glmf's dense core and routed experts, hy4f's dense core and slot-package routed experts, the dense core of glimmer, glm54, ling33, v41_fitq and nemochonk, and the dense core + routed experts of nemochonk_nano and nemochonk_flash; empty exports none")
+set(fitq_a8_decode_families qwen4moe glmf nemochonk nemochonk_nano nemochonk_flash glimmer hy4f glm54 ling33 v41_fitq)
 foreach(family IN LISTS CUTEAFD_FITQ_A8_DECODE)
   if(NOT family IN_LIST fitq_a8_decode_families)
     message(FATAL_ERROR "CUTEAFD_FITQ_A8_DECODE names ${family}, which has no FITQ INT8 decode programs; it takes ${fitq_a8_decode_families}")
   endif()
 endforeach()
 set(CUTEAFD_FITQ_DENSE_CODES "" CACHE STRING
-  "Extra FITQ codes (semicolon list of fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash, GLM Flash, GLM-5.4, Ling-3.3, NemoChonk and Muse-Glimmer export besides fq6 and plain8; Qwen4 MoE adds fq4p5, fq5 and fq5p5 when selected; empty adds none")
+  "Extra FITQ codes (semicolon list of fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5) whose dense core programs SM120 builds of Hy4-flash, GLM Flash, GLM-5.4, Ling-3.3, NemoChonk and Muse-Glimmer export besides fq6 and plain8; Qwen4 MoE adds fq4p5, fq5 and fq5p5 when selected; V4.1 FITQ includes fq2p5, fq3, fq4, fq5 and fq5p5")
 set(fitq_dense_codes fq0p5 fq0p75 fq1 fq1p25 fq1p5 fq1p75 fq2 fq2p5 fq3 fq3p5 fq4 fq4p5 fq5 fq5p5)
 foreach(code IN LISTS CUTEAFD_FITQ_DENSE_CODES)
   if(NOT code IN_LIST fitq_dense_codes)
     message(FATAL_ERROR "CUTEAFD_FITQ_DENSE_CODES names ${code}; it takes ${fitq_dense_codes} (fq6 and plain8 are always built)")
   endif()
 endforeach()
-if(CUTEAFD_FITQ_DENSE_CODES AND NOT (CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_LING33_AOT
+if(CUTEAFD_FITQ_DENSE_CODES AND NOT (CUTEAFD_EXPERT_FAMILIES MATCHES "(^|;)v41:exl3-kfq[^;]*-fitq(;|$)"
+    OR CUTEAFD_ENABLE_HY4F_AOT OR CUTEAFD_ENABLE_GLMF_AOT OR CUTEAFD_ENABLE_GLM54_AOT OR CUTEAFD_ENABLE_LING33_AOT
     OR CUTEAFD_ENABLE_QWEN4_MOE_AOT OR CUTEAFD_ENABLE_NEMOCHONK_AOT OR CUTEAFD_ENABLE_MUSE_GLIMMER_AOT))
-  message(FATAL_ERROR "CUTEAFD_FITQ_DENSE_CODES needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT, CUTEAFD_ENABLE_GLM54_AOT, CUTEAFD_ENABLE_LING33_AOT, CUTEAFD_ENABLE_QWEN4_MOE_AOT, CUTEAFD_ENABLE_NEMOCHONK_AOT or CUTEAFD_ENABLE_MUSE_GLIMMER_AOT")
+  message(FATAL_ERROR "CUTEAFD_FITQ_DENSE_CODES needs CUTEAFD_ENABLE_HY4F_AOT, CUTEAFD_ENABLE_GLMF_AOT, CUTEAFD_ENABLE_GLM54_AOT, CUTEAFD_ENABLE_LING33_AOT, CUTEAFD_ENABLE_QWEN4_MOE_AOT, CUTEAFD_ENABLE_NEMOCHONK_AOT, CUTEAFD_ENABLE_MUSE_GLIMMER_AOT or V4.1 FITQ experts")
 endif()
 option(CUTEAFD_ENABLE_EXL3_PACKAGES "Build loadable mixed EXL3 expert packages" OFF)
 option(CUTEAFD_ENABLE_V41_NVFP4_AOT "Build W4A4 ModelOpt NVFP4 expert AOT kernels" OFF)

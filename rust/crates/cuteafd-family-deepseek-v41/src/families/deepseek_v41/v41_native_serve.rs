@@ -6,6 +6,7 @@ pub mod scheduler;
 pub mod console;
 mod distributed;
 mod coordinator_push;
+mod fitq2_rtx;
 pub mod scores;
 use scores::RetainedScores;
 pub mod prefix;
@@ -505,8 +506,18 @@ fn ensure_inactive_spark_engram_admission_with(
 /// The checkpoint a launch serves, with the Engram source of an EXL3 one. The quant's own projections are not
 /// loaded, so the source's must hold the same values.
 fn open_catalog(args: &crate::cli::NativeServeArgs) -> Result<cuteafd_loader_placement::OfficialV41Catalog> {
-    use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::exl3;
+    use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::{exl3, fitq2},
+        plan::checkpoint::{CheckpointView, CoreView}};
+    // Until #1563 enables serving, refuse before opening shards or recommending a prefill mode.
+    if fitq2::is_v41_fitq2(&CheckpointView::select_config(&args.snapshot, CoreView::Original)?) {
+        if args.dspark { anyhow::bail!(fitq2::DSPARK_UNSUPPORTED); }
+        anyhow::bail!(fitq2::ROUTED_UNSUPPORTED);
+    }
     let catalog = exl3::open_v41_catalog(&args.snapshot, args.engram_snapshot.as_deref())?;
+    // The snapshot may have changed since config selection.
+    anyhow::ensure!(catalog.fitq2().is_none(), fitq2::ROUTED_UNSUPPORTED);
+    args.fitq_decode.check_checkpoint(&args.snapshot, "deepseek_v41",
+        catalog.exl3().map(|quant| quant.codebook()))?;
     anyhow::ensure!(catalog.exl3().is_none() || args.engram_placement.into_mode() != cuteafd_core::remote_arena::EngramPlacementMode::Spark,
         exl3::SPARK_ENGRAM_UNSUPPORTED);
     if let Some(source) = engram_source(&catalog) {
@@ -648,9 +659,14 @@ fn worker(
     ensure!(admitted.unit_cap == capacity as usize, "V4.1 prefill unit cap {} differs from the live rows {capacity}",
         admitted.unit_cap);
     let slots = admitted.waves;
+    let programs = super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
+    let mut modules = fitq2_rtx::Modules::default();
     admission::startup_phase(&lib, "v41/before native preload", device_total)?;
-    let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib, &[lib.cuda_get_device()?], crate::shared::inventory::InventoryPhase::PreWeight, |_| {
-        admission::preload(&lib, capacity, 1, crate::families::deepseek_v41::v41_experts::ExpertFormat::of(&catalog))?;
+    let preweight = admission::prepare_preweight(&lib, &catalog, &args)?;
+    let inventory = crate::shared::inventory::RuntimeInventory::measure(&lib, &[lib.cuda_get_device()?], crate::shared::inventory::InventoryPhase::PreWeight, |gpu| {
+        admission::preload(&lib, capacity, 1, &catalog)?;
+        modules = fitq2_rtx::Modules::preload(crate::shared::memory::device::Device { library: &lib, id: gpu },
+            programs.as_ref(), &catalog, &args, &preweight, capacity, slots)?;
         // This measured window loads every runtime-registered native module
         // (#1554, #1600), so first-use module growth in a decode lane, a
         // prefill slot or the drafter is never an untracked post-baseline
@@ -660,7 +676,7 @@ fn worker(
     })?;
     admission::startup_phase(&lib, "v41/after native preload", device_total)?;
     let preweight_context = inventory.gpus.iter().map(|gpu| gpu.context_bytes).collect::<Vec<_>>();
-    let mut pool = admission::admit_startup(&lib, &catalog, &args, &preweight_context)?;
+    let mut pool = admission::admit_startup(&lib, &catalog, &args, &preweight_context, preweight)?;
     args.max_context_tokens = pool.served_context;
     cuteafd_bench::context::set_resolved("max-context-tokens", &args.max_context_tokens.to_string());
     cuteafd_bench::context::ResolvedSettings::placement(&pool.placement).publish();
@@ -693,12 +709,11 @@ fn worker(
         super::weight_layout::target_layout(&catalog, None,
             embedding == crate::shared::memory::EmbedPlacement::Gpu, head, false, false)?, head)?;
     let arena = Some(target_arenas.get(lib.cuda_get_device()?)?);
-    let programs = super::v41_trellis_core::open_programs_if_exl3(&lib, &catalog)?;
     let recorder = dense::Recorder::start(push_policy == PushPolicy::Required)?;
     let weights = BackboneLaneWeights::load_in_with_programs(
         &lib, &catalog, 16 << 20, None, false, false, Some(&target_arenas), programs.as_ref(),
     )?;
-    weights.check_expert_rows(crate::families::deepseek_v41::v41_experts::ExpertFormat::of(&catalog))?;
+    weights.check_expert_rows(crate::families::deepseek_v41::v41_experts::routed_format(&catalog))?;
     let producers = CacheProducerWeights::load_in_with_programs(
         &lib, &catalog, 16 << 20, None, Some(&target_arenas), programs.as_ref(),
     )?;
@@ -893,11 +908,14 @@ fn worker(
     tracing::info!(snapshot_slots, snapshot_bytes, "snapshot arenas reserved before serving");
     admission::startup_phase(&lib, "v41/prefix-snapshots", device_total)?;
     // Verify native expert geometry against the pre-weight admission.
+    // Slot packages bind live rows and select their own covering exports.
+    let aot_capacity = if catalog.fitq2().is_some() { capacity } else { aot_capacity };
     let local_workspace = admission::local_workspace(&lib, &catalog, &args, aot_capacity)?;
     if local_workspace > 0 {
         admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 1, capacity,
             slots, reserve as u64, decode_rows, lanes,
-            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, local_workspace)?;
+            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?,
+            crate::families::deepseek_v41::v41_core_matrix::fitq_decode(), local_workspace)?;
     }
     pass.bind_execution_plan(&pool.placement)?;
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }
@@ -909,11 +927,11 @@ fn worker(
     let local_layers = pool.placement.onboard_layers;
     cuteafd_bench::context::set_rtx_expert_layers(pool.placement.onboard_layers);
     use crate::families::deepseek_v41::v41_experts::{ExpertLayer, ExpertWeights, local::LocalExpertWave};
-    // Routed EXL3 experts run their own package and always load through the mount (#887).
-    let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
-        lib.artifact_root(), &catalog, 1)).transpose()?;
-    let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
-    let budgets = (0..local_layers).map(|layer| {
+    let exl3 = crate::families::deepseek_v41::v41_experts::routed_package(lib.artifact_root(), &catalog, 1)?;
+    let routed = crate::families::deepseek_v41::v41_experts::publish_programs(&args, &catalog)?;
+    // FITQ uses the selected rank arena below, without a legacy per-layer load.
+    let legacy_layers = if catalog.fitq2().is_some() { 0 } else { local_layers };
+    let budgets = (0..legacy_layers).map(|layer| {
         let layer = ExpertLayer::BackboneFull { layer };
         if exl3.is_some() { crate::shared::experts::exl3::Exl3Weights::plan(&catalog, layer) }
             else { ExpertWeights::plan(&lib, &catalog, layer) }
@@ -922,19 +940,25 @@ fn worker(
         (ExpertLayer::BackboneFull { layer }, budget.resident_bytes)).collect::<Vec<_>>();
     let resident_bytes = selected.iter().try_fold(0usize, |sum, (_, bytes)| sum.checked_add(*bytes))
         .context("V4.1 local expert resident bytes overflow")?;
-    let decode_expert_capacity = decode_expert_capacity(decode_rows)?;
+    let decode_expert_capacity = if catalog.fitq2().is_some() { decode_rows } else { decode_expert_capacity(decode_rows, routed.decode)? };
     let lane_bytes = |rows: u32| match &exl3 {
-        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows, prefill),
+        Some(package) => LocalExpertWave::exl3_device_bytes(package, rows, routed),
         None => LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some()),
     };
     let (per_slot, per_decode) = if local_layers > 0 { (lane_bytes(aot_capacity)?, lane_bytes(decode_expert_capacity)?) }
         else { (0, 0) };
     let admitted_experts = pool.placement.expert_ranges[0];
-    let expected = resident_bytes + if local_layers > 0 {
-        per_slot * slots + per_decode * usize::from(lanes) + budgets.iter().map(|b| b.device_staging_bytes).max().unwrap_or(0)
-    } else { 0 };
-    ensure!(expected as u64 <= admitted_experts.peak_bytes, "runtime local owners exceed shared admission");
-    // The coordinator's push group carries native experts only.
+    let lanes_bytes = per_slot * slots + per_decode * usize::from(lanes);
+    let weights_budget = usize::try_from(admitted_experts.peak_bytes)?
+        .checked_sub(lanes_bytes).context("V4.1 local lanes exceed their admission")?;
+    let fitq = if catalog.fitq2().is_some() && local_layers > 0 {
+        Some(fitq2_rtx::Cards::check(&catalog, exl3.as_deref().context("missing FITQ package")?,
+            [lib.cuda_get_device()?], local_layers, aot_capacity, [weights_budget], routed)?)
+    } else { None };
+    let expected = fitq.as_ref().map_or(resident_bytes, |cards| cards.whole_bytes())
+        + budgets.iter().map(|b| b.device_staging_bytes).max().unwrap_or(0);
+    ensure!(expected <= weights_budget, "runtime local owners exceed shared admission");
+    // Legacy EXL3 remains mounted. FITQ joins the dense group as a separate set.
     let (push_selected, push_resident) = if exl3.is_some() { (&[][..], 0) } else { (&selected[..], resident_bytes) };
     let spark_plan = admission::plan_sparks(
         &args,
@@ -953,16 +977,18 @@ fn worker(
         );
         coordinator_push::plan_whole(&args.snapshot, &catalog,
             crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
-            records.as_ref().context("V4.1 required dense push records")?, push_selected, expert_world)
+            records.as_ref().context("V4.1 required dense push records")?, push_selected, expert_world,
+            fitq.as_ref().map(|cards| cards.pushed()).transpose()?)
     })?;
     let (coordinator, ranks) = match coordinator {
         Some((planned, ranks)) => (Some(planned), ranks),
         None => (None, None),
     };
     let mut spark_admission = spark_plan.map(|plan| plan.start_with(&args.peers, ranks)).transpose()?;
-    let mut pushed = coordinator.map(|planned| planned.receive(
-        crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? },
-        &catalog, push_selected, push_resident)).transpose()?;
+    let received = coordinator.map(|planned| planned.receive(
+        crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? }, &catalog)).transpose()?;
+    let (mut pushed, fitq_pushed) = if fitq.is_some() { (None, received.map(|owner| [owner])) }
+        else { (received.map(|owner| owner.whole_native(push_selected, push_resident)).transpose()?, None) };
     vocabulary.finish_push()?;
     // Owners serve only after the whole group (vision weights included) committed.
     vision_push.commit()?;
@@ -978,17 +1004,20 @@ fn worker(
         tracing::info!(layers=local_layers,peak_bytes=admitted_experts.peak_bytes,"shared RTX expert placement");
         if let Some(package) = exl3.as_ref().filter(|_| local_layers > 0) {
             let device = crate::shared::memory::device::Device { library: &lib, id: lib.cuda_get_device()? };
-            let weights_budget = usize::try_from(admitted_experts.peak_bytes)?
-                .checked_sub(per_slot * slots + per_decode * usize::from(lanes))
-                .context("local EXL3 lanes exceed their admission")?;
-            let weights = LocalExpertWave::load_exl3_weights(device, &catalog, package, local_layers, aot_capacity,
-                weights_budget, prefill)?;
+            let weights = if let Some(cards) = fitq {
+                let [weights] = cards.load([device], fitq_pushed)?;
+                weights
+            } else {
+                LocalExpertWave::load_exl3_weights(device, &catalog, package, local_layers, aot_capacity,
+                    weights_budget, routed)?
+            };
             for (_, transport) in &mut prefill_slots.slots {
-                transport.install_local(LocalExpertWave::new_exl3(&weights, package, aot_capacity, per_slot, None)?)?;
+                transport.install_local(LocalExpertWave::new_exl3(&weights, package, aot_capacity, per_slot,
+                    modules.prefill()?)?)?;
             }
             for transport in std::iter::once(&mut transport).chain(second_transport.as_mut()) {
                 transport.install_local(LocalExpertWave::new_exl3(&weights, package, decode_expert_capacity, per_decode,
-                    None)?)?;
+                    modules.decode()?)?)?;
             }
         } else if local_layers > 0 {
             let loaded = match pushed.take() {
@@ -1250,13 +1279,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
 /// draft trim already bounds).
 pub const DECODE_LANE_ROWS: u32 = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::DECODE_LANE_ROWS as u32;
 
-/// Smallest exported V4.1 target AOT expert capacity covering `decode_rows`
-/// (single-GPU local expert waves require an exact `V41_TARGET_CAPACITIES` bucket).
-pub fn decode_expert_capacity(decode_rows: u32) -> Result<u32> {
-    let cap = cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= u64::from(decode_rows))
-        .with_context(|| format!("V4.1 local expert decode capacity exceeds 4096 ({decode_rows})"))?;
-    Ok(cap as u32)
-}
+pub use cuteafd_loader_deepseek::placement::families::deepseek_v41::decode_expert_capacity;
 
 /// Ledger scopes of the target owners the planner charges (WP6 plan == runtime).
 pub const DECODE_LANES_SCOPE: &str = "v41/workspace:decode-lanes";
@@ -1752,9 +1775,13 @@ mod tests {
     fn native_modules_load_once_inside_the_measured_window() {
         // Anchors are assembled so this test's own text cannot satisfy them.
         let start = concat!("let inventory = crate::shared::inventory::", "RuntimeInventory::measure");
-        let end = concat!("let pool = admission::", "admit_startup");
+        let end = concat!("let mut pool = admission::", "admit_startup");
         for source in [include_str!("v41_native_serve.rs"), include_str!("v41_native_serve/distributed.rs")] {
-            let measured = source.split(start).nth(1).unwrap().split(end).next().unwrap();
+            let (before, rest) = source.split_once(start).unwrap();
+            assert!(before.contains("admission::prepare_preweight("));
+            let (measured, _) = rest.split_once(end).unwrap();
+            assert!(measured.contains("fitq2_rtx::Modules::preload("));
+            assert!(measured.contains("&preweight, capacity, slots"));
             assert!(measured.contains("admission::preload("),
                 "the selected V4.1 programs still warm before admission");
             assert!(measured.contains(concat!("gpu.", "context_bytes")),

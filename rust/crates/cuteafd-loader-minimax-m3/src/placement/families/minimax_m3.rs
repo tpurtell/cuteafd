@@ -394,6 +394,9 @@ pub struct MiniMaxInputs {
     pub push_required: bool,
     /// Mount source per rank (Load only), header-bounded.
     pub mount: Vec<cuteafd_loader_placement::shared::dense_read::MountLoad>,
+    /// True ONLY when `KV_TIER=spark|spark-ddr5` requires 4 KiB dma-buf exportable KV pools
+    /// (`DMABUF_AFFINE_OVERALLOC_BYTES` per KV plane, `other_bytes == 0`; `false` when `off`).
+    pub dmabuf_kv: bool,
 }
 
 /// The admitted answer. Plan and runtime read the same fields.
@@ -636,6 +639,69 @@ impl MiniMaxInputs {
     /// The available onboarding counts: an ordered prefix of the routed layers.
     pub fn counts(&self) -> Vec<usize> { (0..=self.routed.len()).collect() }
 
+    /// Exact homogeneous single-GPU `#1519` KV vault component specs (`(group_banks, KvBankPage)`)
+    /// matching `PrefixFamilyPageMapper::from_family_with_devices` 1-to-1 across 1x RTX, 2x RTX
+    /// Heads, and 2x RTX Layers.
+    pub fn spark_kv_components(
+        &self,
+    ) -> Result<Vec<(u32, cuteafd_core::remote_arena::KvBankPage)>, Refusal> {
+        let capacity = self.request_capacity()?;
+        let context = u32::try_from(self.context.maximum)
+            .map_err(|_| Refusal::Overflow("MiniMax Spark KV context"))?;
+        let mut groups: Vec<(usize, u64, u32)> = Vec::new();
+        for gpu in 0..self.gpus {
+            let rank_layers = if self.heads() {
+                self.cfg.layers
+            } else {
+                self.owners
+                    .iter()
+                    .filter(|&&owner| usize::from(owner) == gpu)
+                    .count()
+            };
+            if rank_layers == 0 {
+                continue;
+            }
+            let cache = if self.heads() {
+                MsaCache::for_heads_with_layout(
+                    &HeadsLayout::new(&self.cfg, gpu as u8, capacity.prefill.rows)?,
+                    1,
+                    capacity.requests,
+                    context,
+                    self.kv_layout,
+                )?
+            } else {
+                MsaCache::with_layout(1, 1, capacity.requests, context, self.kv_layout)?
+            };
+            for (_, seg_bytes) in cache.page_planes() {
+                if let Some((_, _, count)) = groups
+                    .iter_mut()
+                    .find(|(g, sz, _)| *g == gpu && *sz == seg_bytes)
+                {
+                    *count = count
+                        .checked_add(rank_layers as u32)
+                        .ok_or(Refusal::Overflow("MiniMax Spark KV group_banks"))?;
+                } else {
+                    groups.push((gpu, seg_bytes, rank_layers as u32));
+                }
+            }
+        }
+        Ok(groups
+            .into_iter()
+            .map(|(_, seg_bytes, banks)| {
+                (
+                    banks,
+                    cuteafd_core::remote_arena::KvBankPage {
+                        page_bytes: seg_bytes,
+                        records_per_page: PAGE_ROWS,
+                        record_bytes: seg_bytes / PAGE_ROWS,
+                        format_version: 1,
+                        bms: None,
+                    },
+                )
+            })
+            .collect())
+    }
+
     pub fn admit(&self, request: Request) -> Result<AdmittedMiniMax, Refusal> {
         let solved = solve_prepared(request, self.budgets.clone(), self, &self.pool)?;
         let placement = self.execution(&solved)?;
@@ -775,16 +841,24 @@ impl MiniMaxInputs {
                 capacity.requests, context, self.kv_layout)?
         } else { MsaCache::with_layout(1, 1, capacity.requests, context, self.kv_layout)? };
         let buffers = cache.buffers()?;
+        let dmabuf_pad = if self.dmabuf_kv {
+            cuteafd_core::remote_arena::DMABUF_AFFINE_OVERALLOC_BYTES as u64
+        } else {
+            0
+        };
         for layer in 0..cfg.layers {
             if !self.heads() && usize::from(self.owners[layer]) != gpu { continue; }
             for plane in ["keys", "values", "index"] {
                 let stride = buffers.iter().find(|(name, _)| name == &format!("layer.0.{plane}"))
                     .ok_or_else(|| invalid("native cache plane missing"))?.1;
+                let first = stride
+                    .checked_add(dmabuf_pad)
+                    .ok_or(Refusal::Overflow("MiniMax KV dmabuf pad"))?;
                 let owner = if self.heads() { Owner::HeadsKv { gpu, layer, plane } }
                     else { Owner::Kv { layer, plane } };
                 out.push(Component::allocation(Allocation::buffer(owner.id(), location,
-                    stride, Lifetime::TARGET, Category::Kv, "MSA paged KV and index records"),
-                    ByteCurve::linear_rounded(stride, stride, maximum, SM120_ALLOCATION_GRANULARITY_BYTES),
+                    first, Lifetime::TARGET, Category::Kv, "MSA paged KV and index records"),
+                    ByteCurve::linear_rounded(first, stride, maximum, SM120_ALLOCATION_GRANULARITY_BYTES),
                     false, maximum));
             }
         }
