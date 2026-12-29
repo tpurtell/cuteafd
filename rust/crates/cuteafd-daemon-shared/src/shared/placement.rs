@@ -483,13 +483,12 @@ impl SparkAdmission {
             geometry.intermediate
         );
         ensure!(
-            (geometry.experts as usize) % ep_groups == 0,
-            "FITQ 2.0 Spark ep_groups {ep_groups} must evenly divide experts {}",
+            ep_groups > 0 && ep_groups <= geometry.experts as usize,
+            "FITQ 2.0 Spark ep_groups {ep_groups} exceeds experts {}",
             geometry.experts
         );
 
         let expected_width = geometry.intermediate as usize / routed_tp;
-        let expected_experts = geometry.experts as usize / ep_groups;
         // Track global expert sets per (layer_idx, ep_rank) to prove exact disjoint coverage across EP groups.
         let mut ep_expert_sets: Vec<Vec<Option<BTreeSet<usize>>>> =
             vec![vec![None; ep_groups]; working.spark_layers.len()];
@@ -507,6 +506,17 @@ impl SparkAdmission {
                 .enumerate()
             {
                 let layer_geom = ExpertPackage::of(entries, layer)?.geometry;
+                let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(
+                    layer_geom.experts as usize,
+                    ep_groups,
+                    ep_rank,
+                )
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "FITQ 2.0 Spark rank {rank} layer {layer}: invalid EP group {ep_rank}/{ep_groups} for {} experts",
+                        layer_geom.experts
+                    )
+                })?;
                 ensure!(
                     plan.spark,
                     "FITQ 2.0 Spark rank {rank} layer {layer} ({}) requires spark=true staging plan",
@@ -677,12 +687,17 @@ impl SparkAdmission {
     ) -> Result<cuteafd_core::expert_geometry::SparkWorkspaceBytes> {
         ensure!((1..=cuteafd_core::MAX_SPARK_WORLD).contains(&world) && rank < world, "invalid FITQ Spark rank");
         model.validate(geometry)?;
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)
+            .map_err(|_| anyhow::anyhow!(
+                "invalid FITQ Spark world {world} for intermediate {}",
+                geometry.intermediate
+            ))?;
         let entry = [ExpertPackage {
             geometry,
             package: package.to_path_buf(),
             layers: Vec::new(),
         }];
-        Self::fitq2_packages_workspace(model, &entry, &[], world, 1, rank, programs.into(), order, &[])
+        Self::fitq2_packages_workspace(model, &entry, &[], split.tp, split.ep, rank, programs.into(), order, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4632,7 +4647,7 @@ mod tests {
         .expect("swapped EP0/EP1 plans across ranks 0..3 and 4..7 must fail closed")
         .to_string();
         assert!(
-            swapped_err.contains("outside EP group 0 block 0..128"),
+            swapped_err.contains("belongs to EP group 1, not EP group 0"),
             "unexpected swapped-EP error: {swapped_err}"
         );
 

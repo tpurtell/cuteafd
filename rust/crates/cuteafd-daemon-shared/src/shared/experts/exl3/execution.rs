@@ -929,17 +929,41 @@ impl Manifest {
         } else if slots.is_none() {
             ensure!(self.bits == layout.tiers, "EXL3 export/residency geometry mismatch");
         }
-        // The slot ABI strides descriptors by E (D10); the legacy path by E x T.
+        // The slot ABI strides descriptors by real E (D10) and allows a short EP group
+        // (`layout.experts + 1 == self.experts`) to bind against a program compiled for the
+        // upper-limit count `self.experts`, while keeping `global_to_combined` at `self.experts`
+        // entries with trailing `-1` for `route_pack`. The legacy path strides by E x T.
+        let valid_experts = if slots.is_some() {
+            (layout.experts == self.experts || layout.experts + 1 == self.experts)
+                && (layout.experts <= 512) == (self.experts <= 512)
+        } else {
+            self.experts == layout.experts
+        };
         let copies = if slots.is_some() { 1 } else { layout.tiers.len() };
-        let bytes = rows.checked_mul(self.experts).and_then(|n| n.checked_mul(copies))
+        let desc_experts = if slots.is_some() { layout.experts } else { self.experts };
+        let bytes = rows.checked_mul(desc_experts).and_then(|n| n.checked_mul(copies))
             .and_then(|n| n.checked_mul(4)).context("EXL3 descriptor extent overflow")?;
         ensure!(descriptor.bytes == bytes && descriptor.initial_words.len() == bytes / 4,
             "EXL3 resident descriptor extent mismatch");
         ensure!(self.hidden == geometry.hidden as usize
                 && self.intermediate == layout.intermediate
-                && self.experts == layout.experts
+                && valid_experts
                 && self.swiglu_limit == geometry.swiglu_limit(),
             "EXL3 export/residency geometry mismatch");
+        if slots.is_some() {
+            let g2c = layout.buffers.iter().find(|buffer| buffer.name == "global_to_combined")
+                .context("EXL3 slot residency lacks global_to_combined map")?;
+            let g2c_bytes = self.experts.checked_mul(4).context("EXL3 global_to_combined extent overflow")?;
+            ensure!(
+                g2c.bytes == g2c_bytes
+                    && g2c.initial_words.len() == self.experts
+                    && g2c.initial_words[..layout.experts].iter().copied().eq(0..layout.experts as i32)
+                    && g2c.initial_words[layout.experts..].iter().all(|&v| v == -1),
+                "EXL3 slot residency global_to_combined disagrees with compiled={} real={}",
+                self.experts,
+                layout.experts
+            );
+        }
         ensure!(self.activation.as_deref().unwrap_or("silu") == geometry.activation().exl3_manifest_name(),
             "EXL3 export activation {:?} differs from the checkpoint's {:?}", self.activation, geometry.activation());
         if !self.is_gated() {
@@ -1511,9 +1535,10 @@ fn slot_sentinel(library: &NativeLibrary) -> Result<DeviceAllocation<'_>> {
 /// Bind all four ABI slots of one slot-ABI layer (DESIGN-1053 1.4(i)): resident slots `0..k` take
 /// the layer's tier regions, counts and marker; absent slots `k..4` take the shared `sentinel`
 /// (row-scale pointers past its header), code 0 and zero counts. Descriptors, rotations and the
-/// top-k sum are strided by one `total_experts = E`.
+/// top-k sum are strided by the group's real expert count `layout.experts` (either equal to
+/// `compiled_experts` or `compiled_experts - 1` for a short EP group).
 fn bind_slot_tiers(
-    experts: usize,
+    compiled_experts: usize,
     layout: &cuteafd_loader_placement::V41Exl3Residency,
     buffer: impl Fn(&str) -> Result<CuteafdDeviceBuffer>,
     sentinel: CuteafdDeviceBuffer,
@@ -1522,9 +1547,11 @@ fn bind_slot_tiers(
 ) -> Result<()> {
     use cuteafd_loader_io::formats::fitq2::slots::{SLOT_ABSENT_CODE, SLOT_COUNT};
     let k = layout.tiers.len();
-    ensure!((1..=SLOT_COUNT).contains(&k) && layout.projection_counts.len() == k && layout.experts == experts,
-        "FITQ 2.0 slot layer {:?} binds 1..={SLOT_COUNT} slots over {experts} experts, got {k} tiers, {} count \
-         triples and {} experts", layout.layer, layout.projection_counts.len(), layout.experts);
+    let valid_experts = (layout.experts == compiled_experts || layout.experts + 1 == compiled_experts)
+        && (layout.experts <= 512) == (compiled_experts <= 512);
+    ensure!((1..=SLOT_COUNT).contains(&k) && layout.projection_counts.len() == k && valid_experts,
+        "FITQ 2.0 slot layer {:?} binds 1..={SLOT_COUNT} slots over {compiled_experts} (or short {}) experts, got {k} tiers, {} count \
+         triples and {} experts", layout.layer, compiled_experts.saturating_sub(1), layout.projection_counts.len(), layout.experts);
     let header = cuteafd_loader_io::formats::exl3_storage::FITQ_Q_SROW_HEADER_BYTES;
     let rows = CuteafdDeviceBuffer {
         ptr: sentinel.ptr.cast::<u8>().wrapping_add(header).cast(),
@@ -1533,9 +1560,19 @@ fn bind_slot_tiers(
     };
     // The decode core indexes descriptors and rotations by total_experts. The sum uses
     // weight_num_experts for that same stride. Only the route map always has E entries.
-    let stride = if layout.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 { experts * k } else { experts };
+    let real_experts = layout.experts;
+    let stride = if layout.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 {
+        real_experts * k
+    } else {
+        real_experts
+    };
     let stride = i32::try_from(stride)?;
-    for (name, value) in [("total_experts", stride), ("route_num_experts", i32::try_from(experts)?), ("weight_num_experts", stride)] {
+    let route_experts = i32::try_from(real_experts)?;
+    for (name, value) in [
+        ("total_experts", stride),
+        ("route_num_experts", route_experts),
+        ("weight_num_experts", stride),
+    ] {
         values.insert(name.into(), value);
     }
     for slot in 0..SLOT_COUNT {
@@ -2250,11 +2287,16 @@ impl<'a> Exl3Execution<'a> {
             "invalid FITQ 2.0 routed TP{routed_tp} for intermediate {}",
             geometry.intermediate
         );
-        ensure!(
-            ep_groups > 0 && (geometry.experts as usize) % ep_groups == 0,
-            "invalid FITQ 2.0 routed EP{ep_groups} for experts {}",
-            geometry.experts
-        );
+        let compiled_experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(
+            geometry.experts as usize,
+            ep_groups,
+        )
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "invalid FITQ 2.0 routed EP{ep_groups} for experts {}",
+                geometry.experts
+            )
+        })?;
         ensure!(
             meta.get("fitq_abi").and_then(|v| v.as_u64()) == Some(1),
             "native FITQ 2.0 routed export requires explicit fitq_abi == 1 (got {:?})",
@@ -2275,7 +2317,7 @@ impl<'a> Exl3Execution<'a> {
             parsed.capacity == capacity as usize
                 && parsed.hidden == geometry.hidden as usize
                 && parsed.intermediate == geometry.intermediate as usize / routed_tp
-                && parsed.experts == geometry.experts as usize / ep_groups
+                && parsed.experts == compiled_experts
                 && parsed.top_k == geometry.topk as usize
                 && parsed.swiglu_limit == geometry.swiglu_limit()
                 && parsed.activation.as_deref().unwrap_or("silu") == expected_activation
@@ -3243,7 +3285,7 @@ mod tests {
         use cuteafd_core::spark_executions::{Exl3SegmentGeometry, EXL3_SEGMENT_REGIONS};
         use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
         let geometry = cuteafd_core::ExpertGeometry::ERNIE55_FLASH;
-        let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
+        let residency = |experts: usize, codebook| V41Exl3Residency {            layer: V41Exl3Layer::Backbone(3), world: 2, rank: 0, ep_groups: 1, ep_rank: 0, total_experts: experts,
             codebook, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
             partial_residency: false, resident_bitset: None,
             ling_slice: None, intermediate_start: 0, experts, intermediate: 1024,
@@ -3304,7 +3346,7 @@ mod tests {
         let root = tempfile::tempdir()?;
         for compact in [false, true] {
             let rows = if compact { 7 } else { 3 };
-            let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0, ep_groups: 1, ep_rank: 0,
+            let mut layout = V41Exl3Residency {                layer: V41Exl3Layer::Backbone(3), world: 6, rank: 0, ep_groups: 1, ep_rank: 0, total_experts: geometry.experts as usize,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mcg, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
                 partial_residency: false, resident_bitset: None,
                 ling_slice: None, intermediate_start: 0, experts: geometry.experts as usize, intermediate: 384,
@@ -3475,6 +3517,7 @@ mod tests {
             rank: 0,
             ep_groups: 1,
             ep_rank: 0,
+            total_experts: geometry.experts as usize,
             codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major:false, ergo_spark_grouped:false, fitq2_abi:Default::default(),
             partial_residency: false, resident_bitset: None,
             ling_slice: None, intermediate_start: 0,
@@ -4135,7 +4178,7 @@ mod tests {
         let plain = cuteafd_core::ExpertGeometry { activation: cuteafd_core::ExpertActivation::SiluUnclamped, ..once0 };
         let layout = |layer: usize| {
             let slice = cuteafd_loader_ling3::families::ling3::routed::layer_slice(&cfg, layer, 2, 0).unwrap();
-            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0, ep_groups: 1, ep_rank: 0,
+            cuteafd_loader_placement::V41Exl3Residency { layer: cuteafd_loader_placement::V41Exl3Layer::Backbone(layer), world: 2, rank: 0, ep_groups: 1, ep_rank: 0, total_experts: 512,
                 codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false, ergo_spark_grouped: false, fitq2_abi: Default::default(),
                 partial_residency: false, resident_bitset: None,
                 ling_slice: Some(slice), intermediate_start: slice.first, experts: 512, intermediate: slice.width,
@@ -4463,7 +4506,7 @@ mod tests {
                 let experts = meta.experts;
                 let layout = V41Exl3Residency {
                     layer: V41Exl3Layer::Backbone(0), world: 2304 / meta.intermediate, rank: 0,
-                    ep_groups: 1, ep_rank: 0,
+                    ep_groups: 1, ep_rank: 0, total_experts: experts,
                     codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false,
                     ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
                     resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,

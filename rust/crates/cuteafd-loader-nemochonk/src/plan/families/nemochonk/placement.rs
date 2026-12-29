@@ -899,16 +899,17 @@ pub(super) fn solve_fitq2(
         matches!(gpus, 1 | 2),
         "NemoChonk FITQ 2.0 runs on 1 or 2 RTX coordinators, not {gpus}"
     );
-    let h128_blocks = cfg.moe.expert_hidden_dim / fitq2::FITQ2_ROTATION_WIDTH;
-    let max_sparks = h128_blocks.min(8);
-    ensure!(
-        sparks <= max_sparks && sparks <= 8,
-        "{sparks} Spark ranks exceed the supported FITQ 2.0 H128 slice capacity ({max_sparks}, transport max 8)"
-    );
     if sparks > 0 {
+        let split = cuteafd_core::tp_units::fitq_spark_split(sparks, cfg.moe.expert_hidden_dim)
+            .map_err(|_| anyhow::anyhow!(
+                "NemoChonk FITQ 2.0 runs on 0 or 1..=8 Sparks (got {sparks}; intermediate {})",
+                cfg.moe.expert_hidden_dim
+            ))?;
         ensure!(
-            h128_blocks > 0 && h128_blocks % sparks == 0,
-            "NemoChonk FITQ 2.0 requires an even H128 Spark world; {sparks} Sparks do not divide {h128_blocks} H128 blocks evenly"
+            split.ep <= cfg.moe.num_experts,
+            "NemoChonk FITQ 2.0 EP{} exceeds {} routed experts",
+            split.ep,
+            cfg.moe.num_experts
         );
     }
     ensure!(

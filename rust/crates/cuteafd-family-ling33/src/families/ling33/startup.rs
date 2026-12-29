@@ -299,6 +299,15 @@ impl Planned {
                 "opt-in #1405 native packed plain8 rot_out=64 kv_a + fq6 vision path awaiting live end-to-end serving verification",
             );
         }
+        if self.launch.catalog.format == Format::Fitq2 && !self.on_sparks().is_empty() {
+            if let Some(warning) = cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(
+                ID,
+                routed::GEOMETRY.intermediate as usize,
+                self.inputs.sparks,
+            ) {
+                warning.emit();
+            }
+        }
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)

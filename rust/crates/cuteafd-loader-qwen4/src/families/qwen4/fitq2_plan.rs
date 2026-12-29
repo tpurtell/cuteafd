@@ -825,12 +825,32 @@ fn plan_slot_layer_staging(
     a8: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<RoutedLayerStaging> {
+    let expected_count = cuteafd_core::tp_units::fitq_ep_group_size(
+        catalog.geometry.experts,
+        part.ep_world,
+        part.ep_rank,
+    )
+    .map_err(|_| anyhow::anyhow!(
+        "{layer_prefix}: invalid FITQ 2.0 EP group {}/{} for {} experts",
+        part.ep_rank,
+        part.ep_world,
+        catalog.geometry.experts
+    ))?;
+    let expected_compiled = cuteafd_core::tp_units::fitq_ep_compiled_experts(
+        catalog.geometry.experts,
+        part.ep_world,
+    )
+    .map_err(|_| anyhow::anyhow!(
+        "{layer_prefix}: invalid FITQ 2.0 EP world {} for {} experts",
+        part.ep_world,
+        catalog.geometry.experts
+    ))?;
     ensure!(
-        part.ep_world > 0
-            && part.ep_rank < part.ep_world
-            && part.expert_count.checked_mul(part.ep_world) == Some(catalog.geometry.experts)
-            && part.expert_start == part.ep_rank * part.expert_count,
-        "{layer_prefix}: FITQ 2.0 slot layers stage contiguous EP groups only, got partition {part:?}"
+        part.expert_count == expected_count && part.compiled_experts == expected_compiled,
+        "{layer_prefix}: FITQ 2.0 slot layer partition {part:?} disagrees with EP{} group {} \
+         (expected real={expected_count}, compiled={expected_compiled})",
+        part.ep_world,
+        part.ep_rank
     );
     let plan = plan_routed_layer_staging_ep(
         view,
@@ -3755,7 +3775,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
             hints.push(Hint {
                 what,
                 how: "Free VRAM from other CUDA processes, use larger RTX memory, add a second \
-                      RTX GPU, or offload routed experts to 1/2/4/8 Sparks."
+                      RTX GPU, or offload routed experts to 1, 2, 4, or 8 Sparks (or explicit SPARK_COUNT 1..=8)."
                     .into(),
             });
         }
@@ -3892,7 +3912,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         rtx_shortfall.get_or_insert_with(|| what.clone());
         hints.push(Hint {
             what,
-            how: "Add RTX memory or offload routed experts to 1/2/4/8 Sparks.".into(),
+            how: "Add RTX memory or offload routed experts to 1, 2, 4, or 8 Sparks (or explicit SPARK_COUNT 1..=8).".into(),
         });
     }
 
@@ -4119,7 +4139,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
             spark_shortfall.get_or_insert_with(|| what.clone());
             hints.push(Hint {
                 what,
-                how: "Use more Spark ranks (1, 2, 4, or 8) or increase Spark memory budget.".into(),
+                how: "Use more Spark ranks (1, 2, 4, or 8; or explicit SPARK_COUNT 1..=8) or increase Spark memory budget.".into(),
             });
         }
         let dev = DeviceLayout {
@@ -5673,15 +5693,6 @@ mod tests {
     /// `other_bytes == 0`, and fail-closed rejection on missing Option-C `fitq2_routed_layout`.
     #[test]
     fn plan_input_end_to_end_8_spark_ep2_tp4_charges_half_experts_per_rank() -> Result<()> {
-        let fam = &crate::plan::families::qwen4_moe::QWEN4_MOE;
-        assert_eq!(fam.fitq2_routed_tp(0, 1), 1);
-        assert_eq!(fam.fitq2_routed_tp(0, 2), 2);
-        assert_eq!(fam.fitq2_routed_tp(1, 1), 1);
-        assert_eq!(fam.fitq2_routed_tp(2, 1), 2);
-        assert_eq!(fam.fitq2_routed_tp(4, 2), 4);
-        assert_eq!(fam.fitq2_routed_tp(8, 1), 4);
-        assert_eq!(fam.fitq2_routed_tp(8, 2), 4);
-
         let snap_dir = tempfile::tempdir()?;
         let spec = Qwen4Fitq2FixtureSpec::for_pair([4, FITQ_Q4K6]);
         write_qwen4_fitq2_snapshot(snap_dir.path(), &spec)?;
@@ -5751,10 +5762,14 @@ mod tests {
             let acc8 = inv8.resident_accounting.as_ref().unwrap();
             assert_eq!(inv8.routed_tp, 4, "8-Spark EP2xTP4 must inspect at routed_tp=4 (width=128)");
             assert_eq!(inv8.routed_ep, 2, "8-Spark EP2xTP4 must report routed_ep=2");
+            // Under contiguous EP2 on a balanced alternating-code fixture, both halves hold the
+            // same mix of codes, so each rank's routed bytes are exact half of 4-Spark TP4.
             assert_eq!(
                 inv8.per_rank_routed_bytes()? * 2,
                 inv4.per_rank_routed_bytes()?,
-                "8-Spark EP2xTP4 Inventory::per_rank_routed_bytes must be exact half of 4-Spark TP4"
+                "8-Spark EP2xTP4 Inventory::per_rank_routed_bytes ({}) must be exact half of 4-Spark TP4 ({})",
+                inv8.per_rank_routed_bytes()?,
+                inv4.per_rank_routed_bytes()?,
             );
             assert_eq!(acc8.other_bytes, 0, "8-Spark EP2xTP4 must have zero other_bytes");
             assert_eq!(
@@ -5782,18 +5797,18 @@ mod tests {
             }
             assert_eq!(spark8_arenas.len(), 8);
 
-            // Each 8-Spark EP2xTP4 rank owns 128 experts vs 256 on 4-Spark TP4: arena must be
-            // ~half of a 4-Spark rank (never equal / 2x overcharged).
+            // Each 8-Spark EP2xTP4 rank owns 128 contiguous experts vs 256 on 4-Spark TP4:
+            // EP0 and EP1 are each strictly smaller than ref4 and sum to ~ref4.
             let ref4 = spark4_arenas[0];
             for (rank, &arena8) in spark8_arenas.iter().enumerate() {
                 assert!(
-                    arena8 < ref4 * 55 / 100 && arena8 > ref4 * 45 / 100,
-                    "{rtx}rtx 8-Spark rank {rank} weight arena ({arena8} B) must be ~half of \
+                    arena8 < ref4 * 65 / 100 && arena8 > ref4 * 35 / 100,
+                    "{rtx}rtx 8-Spark rank {rank} weight arena ({arena8} B) must be a proper EP half of \
                      4-Spark TP4 rank ({ref4} B), not equal/2x overcharged"
                 );
             }
 
-            // Confirm exact per-rank half-expert matrix byte parity directly in `Qwen4Fitq2StagingPlan`.
+            // Confirm exact per-rank conservation and fullest-group Inventory parity in `Qwen4Fitq2StagingPlan`.
             let topo4 = Qwen4Fitq2Topology::new(rtx, 4, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
             let topo8 = Qwen4Fitq2Topology::new(rtx, 8, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
             let bank4 = verify_program_bank(&catalog, &topo4, &manifest, Request::Auto, SparkReplyFormat::Bf16, &vec![188; rtx])?;
@@ -5801,23 +5816,30 @@ mod tests {
             let st4 = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topo4, None, bank4.resolved_prefill, bank4.tile_order)?;
             let st8 = Qwen4Fitq2StagingPlan::build(&view, &catalog, &topo8, None, bank8.resolved_prefill, bank8.tile_order)?;
             let rank4_mat = st4.spark_accounting[0].routed_matrix_bytes.total()?;
+            let ep0_mat = st8.spark_accounting[0].routed_matrix_bytes.total()?;
+            let ep1_mat = st8.spark_accounting[4].routed_matrix_bytes.total()?;
+            assert_eq!(
+                ep0_mat + ep1_mat,
+                rank4_mat,
+                "{rtx}rtx 8-Spark EP0 ({ep0_mat}) + EP1 ({ep1_mat}) routed matrix bytes must equal 4-Spark rank ({rank4_mat})"
+            );
+            assert_eq!(
+                ep0_mat.max(ep1_mat),
+                inv8.per_rank_routed_bytes()?,
+                "{rtx}rtx 8-Spark max(EP0, EP1) staging matrix bytes must match Inventory::per_rank_routed_bytes"
+            );
             for rank in 0..8 {
-                assert_eq!(
-                    st8.spark_accounting[rank].routed_matrix_bytes.total()? * 2,
-                    rank4_mat,
-                    "{rtx}rtx 8-Spark rank {rank} routed matrix bytes must be exact half of 4-Spark rank"
-                );
+                let want_mat = if rank < 4 { ep0_mat } else { ep1_mat };
                 assert_eq!(
                     st8.spark_accounting[rank].routed_matrix_bytes.total()?,
-                    inv8.per_rank_routed_bytes()?,
-                    "{rtx}rtx 8-Spark rank {rank} staging matrix bytes must match Wave 43 Inventory::per_rank_routed_bytes"
+                    want_mat,
+                    "{rtx}rtx 8-Spark rank {rank} routed matrix bytes must match its EP group"
                 );
                 for (_, staged) in &st8.spark_routed[rank] {
                     assert!(staged.spark, "8-Spark routed staging must carry spark=true");
-                    assert_eq!(
-                        staged.matrix_bytes,
-                        inv8.routed_per_rank[&staged.layer_prefix],
-                        "8-Spark per-layer matrix_bytes must agree with Inventory::routed_per_rank"
+                    assert!(
+                        staged.matrix_bytes.total()? <= inv8.routed_per_rank[&staged.layer_prefix].total()?,
+                        "8-Spark rank {rank} per-layer matrix_bytes must be <= Inventory::routed_per_rank upper bound"
                     );
                 }
             }
@@ -5912,7 +5934,7 @@ mod tests {
         ] {
             let snap_dir = tempfile::tempdir()?;
             let mut spec = Qwen4Fitq2FixtureSpec::for_pair([ep0_code, ep1_code]);
-            spec.routed_codes_by_contiguous_ep_half = true;
+            spec.routed_codes_by_ep2_group = true;
             write_qwen4_fitq2_snapshot(snap_dir.path(), &spec)?;
 
             let view = CheckpointView::select(snap_dir.path(), CoreView::Original)?;
@@ -5935,7 +5957,7 @@ mod tests {
                 bank8.tile_order,
             )?;
 
-            // 1. Verify `spark_partition` == `group = expert / (E / routed_ep)` and exact
+            // 1. Verify `spark_partition` == contiguous `group = expert / (E / routed_ep)` and exact
             //    byte-for-byte agreement with `#1076` R2 `plan_routed_layer_staging_ep` on layer 0.
             let layer0_prefix = "model.language_model.layers.0.mlp";
             for rank in 0..8usize {
@@ -5946,12 +5968,16 @@ mod tests {
                 assert_eq!((part.ep_world, part.tp_world), (2, 4), "{label} rank {rank}");
                 assert_eq!((part.ep_rank, part.tp_rank), (expected_ep, expected_tp), "{label} rank {rank}");
                 assert_eq!(part.expert_count, experts_per_ep, "{label} rank {rank}");
-                assert_eq!(part.expert_start, expected_ep * experts_per_ep, "{label} rank {rank}");
+                assert_eq!(part.compiled_experts, experts_per_ep, "{label} rank {rank}");
                 for global_expert in 0..catalog.geometry.experts {
-                    let belongs = (part.expert_start..part.expert_start + part.expert_count)
-                        .contains(&global_expert);
+                    let slot = cuteafd_core::tp_units::fitq_expert_group(
+                        global_expert,
+                        catalog.geometry.experts,
+                        2,
+                    )
+                    .unwrap();
                     assert_eq!(
-                        belongs,
+                        slot.ep_rank == expected_ep,
                         global_expert / experts_per_ep == expected_ep,
                         "{label} rank {rank} expert {global_expert}"
                     );
@@ -5974,7 +6000,7 @@ mod tests {
                     via_qwen4, &via_1076_ep,
                     "{label}: Qwen4Fitq2StagingPlan rank {rank} must equal #1076 plan_routed_layer_staging_ep"
                 );
-                // Confirm exact global expert IDs referenced by projections match `group = e / 128`.
+                // Confirm exact global expert IDs referenced by projections match contiguous `expected_ep * 128 .. (expected_ep + 1) * 128`.
                 let expected_range = expected_ep * experts_per_ep..(expected_ep + 1) * experts_per_ep;
                 let mut seen_globals = BTreeSet::new();
                 for proj in &via_qwen4.projections {
@@ -5985,7 +6011,7 @@ mod tests {
                     let g: usize = tail.split_once('.').unwrap().0.parse().unwrap();
                     assert!(
                         expected_range.contains(&g),
-                        "{label}: rank {rank} referenced global expert {g} outside {expected_range:?}"
+                        "{label}: rank {rank} referenced global expert {g} outside contiguous {expected_range:?}"
                     );
                     seen_globals.insert(g);
                 }
@@ -6027,6 +6053,50 @@ mod tests {
                 inv8.per_rank_routed_bytes()?,
                 st8.spark_accounting[widest_ep * 4].routed_matrix_bytes.total()?,
                 "{label}: Inventory::per_rank_routed_bytes must match widest EP rank total"
+            );
+        }
+        Ok(())
+    }
+
+    /// #1505 R3 Point 2: automatic Spark count selection on Qwen4 MoE FITQ 2.0 keeps `[1, 2, 4, 8]`,
+    /// while explicit `SPARK_COUNT=3|5|6|7` succeeds and emits `[UNQUALIFIED_WORK]`.
+    #[test]
+    fn qwen4_fitq2_auto_spark_count_stays_qualified_and_explicit_uneven_emits_unqualified_work()
+        -> Result<()>
+    {
+        let bank_dir = tempfile::tempdir()?;
+        let manifest = install_fitq2_program_bank(bank_dir.path(), SlotClass::X, true, true, 1, true)?;
+        let snap_dir = tempfile::tempdir()?;
+        write_qwen4_fitq2_snapshot(snap_dir.path(), &Qwen4Fitq2FixtureSpec::for_pair([FITQ_Q4K6, 4]))?;
+        let input = PlanInput::open_with_families(snap_dir.path(), crate::FAMILIES)?;
+        let options = PlanOptions {
+            layout: Some(make_layout_options(vec![96 << 30], 128 << 30, Some(manifest))),
+            spark_budget_bytes: Some(128 << 30),
+            inventory_host_memory: Some((256 << 30, 128 << 30)),
+            ..Default::default()
+        };
+        for (available, want) in [(8usize, 8usize), (7, 4), (6, 4), (5, 4), (4, 4), (3, 2), (1, 1)] {
+            let report = input.plan_spark_count(&options, available, None)?;
+            assert!(report.fits && report.executable(), "auto {available}: {:?}", report.hints);
+            assert_eq!(report.spark_ranks, want, "auto {available}");
+            assert_eq!(report.spark_count_warning.is_some(), available != want, "auto {available}");
+            assert!(
+                report.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+                "auto {available} must not emit fitq2_spark_world: {:?}",
+                report.unqualified_work_warnings
+            );
+        }
+        for sparks in [3usize, 5, 6, 7] {
+            let report = input.plan_spark_count(&options, 8, Some(sparks))?;
+            assert!(report.fits && report.executable(), "explicit {sparks}: {:?}", report.hints);
+            assert_eq!(report.spark_ranks, sparks, "explicit {sparks}");
+            assert!(
+                report
+                    .unqualified_work_warnings
+                    .iter()
+                    .any(|w| w.area == "fitq2_spark_world" && w.family == "qwen4_moe"),
+                "explicit {sparks} Sparks must emit fitq2_spark_world warning: {:?}",
+                report.unqualified_work_warnings
             );
         }
         Ok(())
@@ -6795,19 +6865,35 @@ mod tests {
         assert_eq!(no_layout_report.prefill_span_rows, Some(8256));
         assert_eq!(no_layout_report.prefill_reserve_rows, Some(RESERVE_ROWS));
 
-        // 2. Auto Spark selection with --available-sparks 6 skips non-dividing 6 & 5 and lands on 4 Sparks!
+        // 2. Auto Spark selection with --available-sparks 6 falls back to default auto count 4 with exact warning (#1505 R4)!
         let auto = input.plan_spark_count(&base_opts, 6, None)?;
         assert_eq!(auto.spark_ranks, 4);
         assert!(auto.fits && auto.placement_supported && auto.executable(), "{:?}", auto.hints);
-        assert!(auto.spark_count_warning.is_some());
+        assert_eq!(
+            auto.spark_count_warning.as_deref(),
+            Some(
+                "requested all 6 available Sparks: 6 Sparks is outside the default auto-selected FITQ 2.0 Spark counts [1, 2, 4, 8] (set SPARK_COUNT=6 explicitly to use it); using 4 Sparks"
+            ),
+            "expected exact auto fallback warning from 6 to 4 Sparks"
+        );
 
-        // 3. Explicit non-dividing Spark counts (3 and 6) fail closed.
-        for bad in [3usize, 6] {
+        // 3. Explicit uneven Spark counts (3 and 6) succeed with [UNQUALIFIED_WORK]; > 8 fails closed.
+        for ok in [3usize, 6] {
+            let rep = input.plan_spark_count(&base_opts, 6, Some(ok))?;
+            assert_eq!(rep.spark_ranks, ok);
+            assert!(rep.fits && rep.executable(), "explicit --sparks {ok}: {:?}", rep.hints);
             assert!(
-                input.plan_spark_count(&base_opts, 6, Some(bad)).is_err(),
-                "explicit --sparks {bad} must fail closed"
+                rep.unqualified_work_warnings
+                    .iter()
+                    .any(|w| w.area == "fitq2_spark_world" && w.family == "qwen4_moe"),
+                "explicit --sparks {ok} must emit fitq2_spark_world warning: {:?}",
+                rep.unqualified_work_warnings
             );
         }
+        assert!(
+            input.plan_spark_count(&base_opts, 9, Some(9)).is_err(),
+            "explicit --sparks 9 must fail closed"
+        );
 
         // 4. World-scoped Spark layout scan: leftover broken `tp2-rank0` (without `tp2-rank1`)
         //    alongside valid `rtx-tp1` does NOT block a 4-Spark remote deployment, while
@@ -8862,7 +8948,17 @@ mod tests {
             assert_eq!(catalog.package_name(), crate::families::qwen4::fitq2::package_name(class.menu()));
             let bank_dir = tempfile::tempdir()?;
             let manifest = install_fitq2_slot_program_bank(bank_dir.path(), class, ExpertTileOrder::InputMajor)?;
-            for (rtx, sparks, onboard) in [(1, 0, 40), (2, 0, 40), (1, 2, 0), (2, 4, 20), (1, 8, 10)] {
+            for (rtx, sparks, onboard) in [
+                (1, 0, 40),
+                (2, 0, 40),
+                (1, 2, 0),
+                (1, 3, 0),
+                (2, 4, 20),
+                (1, 5, 0),
+                (1, 6, 10),
+                (1, 7, 0),
+                (1, 8, 10),
+            ] {
                 let (rows, waves) = if sparks == 0 { (4096, 1) } else { (2752, 3) };
                 let topology =
                     Qwen4Fitq2Topology::new(rtx, sparks, onboard, 40, rows, waves, 64, MountMode::DirectMount)?;
@@ -9185,10 +9281,10 @@ mod tests {
         Ok(())
     }
 
-    /// #1053 (a4) review #4051: on 8 Sparks (EP2 x TP4) with each EP half holding its own code set
-    /// (experts 0..128 on fq1p25 + fq1p75, 128..256 on fq2 + fq2p5, class M overall), every Spark
-    /// rank stages only its EP half's two codes, its arena equals the memory table's layout, and
-    /// the halves' rank charges differ; the bank check and binding agree.
+    /// #1053 (a4) review #4051: on 8 Sparks (EP2 x TP4) with each contiguous EP2 half holding its
+    /// own code set (0..128 on fq1p25 + fq1p75, 128..256 on fq2 + fq2p5, class M overall),
+    /// every Spark rank stages only its EP2 half's two codes, its arena equals the memory table's
+    /// layout, and the halves' rank charges differ; the bank check and binding agree.
     #[test]
     fn slot_package_ep_halves_stage_their_own_code_sets_on_8_sparks() -> Result<()> {
         use crate::families::qwen4::fitq2::test_fixture::install_fitq2_slot_program_bank;
@@ -9196,7 +9292,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
         spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2, FITQ_Q3K2P5];
-        spec.routed_codes_by_contiguous_ep_half = true;
+        spec.routed_codes_by_ep2_group = true;
         write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Qwen4Fitq2Catalog::open(&view)?;
@@ -9212,7 +9308,7 @@ mod tests {
         let mut groups = BTreeSet::new();
         for rank in 0..8 {
             let part = topology.spark_partition(&catalog.geometry, rank)?;
-            let half = usize::from(part.expert_start >= 128);
+            let half = part.ep_rank;
             groups.insert((half, part.expert_count));
             for (layer, plan) in &staging.spark_routed[rank] {
                 let tiers = plan.tiers.iter().map(|t| t.marker as usize).collect::<BTreeSet<_>>();

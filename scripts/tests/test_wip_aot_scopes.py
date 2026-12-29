@@ -489,16 +489,16 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
         assert local_scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local_scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
 
-        for sparks in (1, 2, 4):
+        for sparks in range(1, 9):
             fam, scopes = wip.config_scopes({"MODEL_ID": repo_id, "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
             assert fam == "qwen4_moe"
             assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
             assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
-            assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"qwen4moe={sparks}"
+            assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"qwen4moe:fitq={sparks}"
             assert wip.exl3_spark_layouts(expected_pkg, sparks) == [f"tp{sparks}-rank{r}/m1" for r in range(sparks)]
 
-        for bad_sparks in (3, 5, 6, 7, 8, -1, 9):
-            with pytest.raises(ValueError, match=r"(need 1, 2 or 4 Sparks|invalid Spark TP)"):
+        for bad_sparks in (-1, 9):
+            with pytest.raises(ValueError, match="invalid Spark TP"):
                 wip.config_scopes({"MODEL_ID": repo_id, "RTX_GPUS": "1", "SPARK_COUNT": str(bad_sparks)})
 
         # 2. Local checkpoint directory with an opaque path name (no qwen4/fitq2 tokens in dir name).
@@ -519,7 +519,7 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
         assert parsed["CUTEAFD_WIP_QWEN4_MOE_AOT"] == "ON"
         assert parsed["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
         assert parsed["CUTEAFD_WIP_EXPERT_FAMILIES"] == expected_pkg
-        assert parsed["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "qwen4moe=2"
+        assert parsed["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "qwen4moe:fitq=2"
         assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in parsed
 
 
@@ -594,16 +594,17 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
                                      core_code=("fq6", "plain8")[idx % 2])
         package = f"hy4f:exl3-k{tag}-fitq"
         for gpus in ("1", "2"):
-            for sparks in (0, 1, 2, 4):
+            for sparks in range(0, 9):
                 family, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": gpus, "SPARK_COUNT": str(sparks)})
                 assert family == "hy4_flash"
                 assert scopes["CUTEAFD_WIP_HY4F_AOT"] == "ON"
                 assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == package, codes
                 assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (package if sparks else "")
                 assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (f"hy4f:fitq={sparks}" if sparks else "")
-        assert wip.exl3_spark_layouts(package, 4) == [f"tp4-rank{r}/m1" for r in range(4)]
-        for sparks in (3, 5, 6, 8):
-            with pytest.raises(ValueError, match="Hy4-flash FITQ 2.0 Spark experts need 1, 2 or 4 Sparks"):
+        for sparks in range(1, 9):
+            assert wip.exl3_spark_layouts(package, sparks) == [f"tp{sparks}-rank{r}/m1" for r in range(sparks)]
+        for sparks in (-1, 9):
+            with pytest.raises(ValueError, match="invalid Spark TP"):
                 wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
 
     # A core code whose dense programs the build was not asked for is refused by name.
@@ -671,16 +672,17 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
                                              (("fq5p5",), "X"))):
         snap = _glm54_snapshot(tmp_path / str(i), codes, mtp_code="fq5p5")
         package = f"glm:exl3-k{fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]}-fitq"
-        for sparks in (0, 2, 4):
+        for sparks in range(0, 9):
             env = scopes(snap, sparks)
             assert {env[f"CUTEAFD_WIP_{key}_AOT"] for key in ("GLM54", "VISION_ATTENTION")} == {"ON"}
             assert "CUTEAFD_WIP_GLM_AOT" not in env
             assert env["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == package, codes
             assert env["CUTEAFD_WIP_EXPERT_FAMILIES"] == (package if sparks else "")
             assert env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (f"glm:fitq={sparks}" if sparks else "")
-        assert wip.exl3_spark_layouts(package, 4) == [f"tp4-rank{r}/m1" for r in range(4)]
-        for sparks in (1, 3, 8):
-            with pytest.raises(ValueError, match=f"GLM-5.4 Spark experts need 2 or 4 Sparks, not {sparks}"):
+        for sparks in range(1, 9):
+            assert wip.exl3_spark_layouts(package, sparks) == [f"tp{sparks}-rank{r}/m1" for r in range(sparks)]
+        for sparks in (-1, 9):
+            with pytest.raises(ValueError, match="invalid Spark TP"):
                 scopes(snap, sparks)
     assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in scopes(snap, VISION="off")
 
@@ -840,10 +842,7 @@ def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) ->
 def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatch) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_nemochonk", SCRIPT)
 
-    for variant, geom, even_worlds, bad_worlds in (
-        ("flash", "nemochonk_flash", (1, 2, 4, 7, 8), (3, 5, 6)),
-        ("nano", "nemochonk_nano", (1, 2, 4, 8), (3, 5, 6, 7)),
-    ):
+    for variant, geom in (("flash", "nemochonk_flash"), ("nano", "nemochonk_nano")):
         snap = _write_fitq2_snapshot(
             tmp_path / f"nemochonk-{variant}-fitq2-2.75bpw",
             family="nemochonk",
@@ -876,7 +875,7 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatc
             del manifest["tensors"][name]
         path.write_text(json.dumps(manifest))
 
-        for tp in even_worlds:
+        for tp in range(1, 9):
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(tp)})
             assert fam == "nemochonk"
             assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
@@ -884,8 +883,8 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatc
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"{geom}:fitq={tp}"
             assert wip.exl3_spark_layouts(expected_pkg, tp) == [f"tp{tp}-rank{r}/m1" for r in range(tp)]
 
-        for bad_tp in bad_worlds:
-            with pytest.raises(ValueError, match="even H128 world"):
+        for bad_tp in (-1, 9):
+            with pytest.raises(ValueError, match="invalid Spark TP"):
                 wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
 
 
@@ -938,7 +937,7 @@ def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) 
         assert local["CUTEAFD_WIP_EXPERT_FAMILIES"] == ""
         assert local["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == ""
 
-        for tp in (1, 2, 4, 8):
+        for tp in range(1, 9):
             fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": str(tp)})
             assert fam == "glm5_flash"
             assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == expected_pkg
@@ -946,9 +945,6 @@ def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) 
             assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == f"glmf:fitq={tp}"
             assert wip.exl3_spark_layouts(expected_pkg, tp) == [f"tp{tp}-rank{r}/m1" for r in range(tp)]
 
-        for bad_tp in (3, 5, 6, 7):
-            with pytest.raises(ValueError, match="even H128 world"):
-                wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
         for bad_tp in (-1, 9):
             with pytest.raises(ValueError, match="invalid Spark TP"):
                 wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": str(bad_tp)})
@@ -1244,17 +1240,17 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
             snap = _write_fitq2_snapshot(tmp_path / f"{pkg_prefix}-codes-{label}", family=family, routed_codes=codes, mtp_code=None)
             values = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
             assert f"{pkg_prefix}:exl3-k{tag}-fitq" in str(wip.config_scopes(values)), (family, label)
-    # GLM Flash slot packages also scope even Spark worlds (1, 2, 4, 8) and reject uneven worlds (e.g. 3).
+    # GLM Flash slot packages scope all Spark worlds (1..=8) under the universal gcd(N, U) rule and reject >8.
     glmf_slot_snap = _write_fitq2_snapshot(
         tmp_path / "glmf-slot-sparks", family="glm5_flash", routed_codes=("fq1p25", "fq1p75", "fq2", "fq3"), mtp_code=None
     )
     tag_m = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["M"]]
-    for sparks in (1, 2, 4, 8):
+    for sparks in range(1, 9):
         result = wip.config_scopes({"MODEL_ID": str(glmf_slot_snap), "RTX_GPUS": "1", "SPARK_COUNT": str(sparks)})
         assert f"glmf:exl3-k{tag_m}-fitq" in str(result), sparks
         assert f"glmf:fitq={sparks}" in str(result), sparks
-    with pytest.raises(ValueError, match="even H128 world"):
-        wip.config_scopes({"MODEL_ID": str(glmf_slot_snap), "RTX_GPUS": "1", "SPARK_COUNT": "3"})
+    with pytest.raises(ValueError, match="invalid Spark TP 9"):
+        wip.config_scopes({"MODEL_ID": str(glmf_slot_snap), "RTX_GPUS": "1", "SPARK_COUNT": "9"})
     for label, family, codes, pattern in (
         ("five-codes", "qwen4_moe", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.0"),
         ("glmf-five-codes", "glm5_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
@@ -1733,7 +1729,7 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
         snap = _ling33_fitq2_snapshot(tmp_path / f"case-{i}", codes)
         tag = fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]
         expected_pkgs = f"ling33_clamp10:exl3-k{tag}-fitq;ling33_unclamped:exl3-k{tag}-fitq"
-        for sparks in (0, 1, 2, 4):
+        for sparks in range(0, 9):
             family, env = scopes(snap, sparks)
             assert family == "ling33"
             assert env["CUTEAFD_WIP_LING33_AOT"] == "ON"
@@ -1743,16 +1739,16 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
             assert env["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == (
                 f"ling33_clamp10:fitq={sparks};ling33_unclamped:fitq={sparks}" if sparks else ""
             )
-        # EP1xTP1, EP1xTP2, EP2xTP2 all have even 128-col blocks (no -compact).
-        for tp in (1, 2, 4):
+        # All worlds 1..8 follow tp = gcd(N, 10), ep = N / tp with even 128-col blocks (no -compact).
+        for tp in range(1, 9):
             assert wip.exl3_spark_layouts(f"ling33_unclamped:exl3-k{tag}-fitq", tp) == [
                 f"tp{tp}-rank{r}/m1" for r in range(tp)
             ]
-        # 6 Sparks refuses fail-closed citing 1280 % 6 != 0 && 512 % 6 != 0.
-        with pytest.raises(ValueError, match=r"1280 % 6 != 0 && 512 % 6 != 0.*2 or 4 Sparks"):
-            scopes(snap, sparks=6)
-        with pytest.raises(ValueError, match=r"1280 % 6 != 0 && 512 % 6 != 0.*2 or 4 Sparks"):
-            wip.exl3_spark_layouts(f"ling33_clamp10:exl3-k{tag}-fitq", 6)
+        for bad in (-1, 9):
+            with pytest.raises(ValueError, match="invalid Spark TP"):
+                scopes(snap, sparks=bad)
+        with pytest.raises(ValueError, match="invalid Spark TP"):
+            wip.exl3_spark_layouts(f"ling33_clamp10:exl3-k{tag}-fitq", 9)
 
     # Non-fq6 dense core codes (e.g. 2 bpw ladder fq2..fq5p5) require CUTEAFD_WIP_FITQ_DENSE_CODES.
     ladder = ("fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
@@ -1954,3 +1950,96 @@ include("{ROOT / 'native/cmake/shared/fp8_moe.cmake'}")
     for geometry in ("ling33", "ling33_post10"):
         assert f"capacities={after}|" in (build / f"fp8_moe_{geometry}.stamp").read_text()
         assert any(f"--geometry {geometry} --capacities {after} " in line for line in commands)
+
+
+def test_fitq2_config_scopes_auto_spark_count_matches_launch_table_and_explicit_override(tmp_path):
+    """#1505 R4 (Claude #52554 [I2]): without explicit SPARK_COUNT, config_scopes and wip.sh
+    must pick the same FITQ 2.0 default auto Spark count as launch-time plan_spark_count
+    (e.g. 6 available hosts -> tp4, not tp6), while explicit SPARK_COUNT / SPARK_HOSTS still
+    select the named count."""
+    wip = _load_module("fitq2_auto_scopes", SCRIPT)
+    registry = wip._load_fitq_aot_registry()
+
+    # 1. Pin Python _fitq_aot.fitq_auto_spark_worlds against the Rust tp_units table.
+    assert registry.fitq_auto_spark_worlds("glm5_flash", 2048) == (1, 2, 4, 8)
+    assert registry.fitq_auto_spark_worlds("qwen4_moe", 512) == (1, 2, 4, 8)
+    assert registry.fitq_auto_spark_worlds("hy4_flash", 1536) == (1, 2, 4)
+    assert registry.fitq_auto_spark_worlds("glm54", 2048) == (2, 4)
+    assert registry.fitq_auto_spark_worlds("ling33", 1280) == (1, 2, 4)
+    assert registry.fitq_auto_spark_worlds("nemochonk", 4096) == (1, 2, 4, 8)
+    assert registry.fitq_auto_spark_worlds("nemochonk", 7168) == (1, 2, 4, 7, 8)
+    assert registry.fitq_auto_spark_worlds("nemochonk", 2688) == (1, 2, 4, 8)
+    assert registry.fitq_auto_spark_worlds("nemochonk", 897) == (1, 2, 4, 8)
+    assert registry.fitq_auto_spark_worlds("deepseek_v41", 2048) is None
+
+    # 2. Verify config_scopes with unset SPARK_COUNT across all 6 FITQ 2.0 families & variants.
+    def hosts(n: int) -> dict[str, str]:
+        return {f"SPARK_{i}_HOST": f"spark{i}" for i in range(n)}
+
+    cases = [
+        ("glm54", "flash", "glm", [(6, 4), (5, 4), (3, 2), (8, 4), (1, 0)]),
+        ("ling33", "flash", "ling33_clamp10", [(6, 4), (8, 4), (3, 2), (2, 2)]),
+        ("qwen4_moe", "flash", "qwen4moe", [(6, 4), (7, 4), (8, 8), (3, 2)]),
+        ("glm5_flash", "flash", "glmf", [(6, 4), (8, 8), (5, 4)]),
+        ("hy4_flash", "flash", "hy4f", [(6, 4), (8, 4), (3, 2)]),
+        ("nemochonk", "nano", "nemochonk_nano", [(6, 4), (7, 4), (8, 8)]),
+        ("nemochonk", "flash", "nemochonk_flash", [(6, 4), (7, 7), (8, 8)]),
+    ]
+    for family, variant, geom_prefix, checks in cases:
+        snap_dir = tmp_path / f"{family}-{variant}"
+        if family == "glm54":
+            snap = _glm54_snapshot(snap_dir, ("fq4",))
+        elif family == "ling33":
+            snap = _ling33_fitq2_snapshot(snap_dir, ("fq4",))
+        else:
+            snap = _write_fitq2_snapshot(
+                snap_dir,
+                family=family,
+                routed_codes=("fq4",),
+                variant=variant,
+            )
+        for available, want in checks:
+            values = {"MODEL_ID": str(snap), "RTX_GPUS": "1", **hosts(available)}
+            got_family, scopes = wip.config_scopes(values)
+            assert got_family == family
+            counts = set(filter(None, scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"].split(";")))
+            if want == 0:
+                assert counts == set(), (family, variant, available, counts)
+            else:
+                assert f"{geom_prefix}:fitq={want}" in counts, (family, variant, available, counts)
+            # Passing available_sparks explicitly (as wip.sh does when RELEASE_SPARK_COUNT_EXPLICIT=0)
+            # must produce the exact same scopes.
+            _, scopes_avail = wip.config_scopes(
+                {"MODEL_ID": str(snap), "RTX_GPUS": "1"},
+                available_sparks=available,
+            )
+            assert scopes_avail == scopes, (family, variant, available)
+
+        # Explicit SPARK_COUNT=6 or explicit SPARK_HOSTS (6 hosts) still builds tp6!
+        _, explicit_count = wip.config_scopes(
+            {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "6", **hosts(6)}
+        )
+        assert f"{geom_prefix}:fitq=6" in explicit_count["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"]
+        _, explicit_hosts = wip.config_scopes(
+            {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_HOSTS": "s0,s1,s2,s3,s4,s5"}
+        )
+        assert f"{geom_prefix}:fitq=6" in explicit_hosts["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"]
+
+    # 3. Verify CLI `--available-sparks 6` and wip.sh wiring match.
+    glm_snap = tmp_path / "glm54-flash"
+    cfg = tmp_path / "glm54-auto6.config"
+    cfg.write_text(
+        f"MODEL_ID={glm_snap}\nRTX_GPUS=1\n"
+        + "".join(f"SPARK_{i}_HOST=spark{i}\n" for i in range(6)),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "--config", str(cfg), "--set", "RTX_GPUS=1", "--available-sparks", "6"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "CUTEAFD_WIP_GENERIC_SPARK_COUNTS=glm:fitq=4\n" in proc.stdout
+    wip_sh = (ROOT / "wip.sh").read_text(encoding="utf-8")
+    assert 'elif ((RELEASE_SPARK_COUNT_EXPLICIT == 0)); then' in wip_sh
+    assert 'scope_sets+=(--available-sparks "$RELEASE_AVAILABLE_SPARKS")' in wip_sh

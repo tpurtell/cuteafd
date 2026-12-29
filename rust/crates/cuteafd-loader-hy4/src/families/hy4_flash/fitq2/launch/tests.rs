@@ -377,26 +377,39 @@ fn a_sparks_int8_decode_scratch_is_charged_once() -> Result<()> {
     Ok(())
 }
 
-/// Without SPARK_COUNT the launcher offers every configured Spark, and the plan takes the most the package runs on.
+/// Without SPARK_COUNT the launcher offers every configured Spark, and automatic selection keeps
+/// today's hardware-qualified counts `[1, 2, 4]` (falling back from unmeasured uneven counts).
+/// An explicit `SPARK_COUNT=3|5|6|7|8` succeeds and emits a structured `[UNQUALIFIED_WORK]` warning.
 #[test]
 fn the_plan_takes_a_number_of_sparks_that_runs() -> Result<()> {
     let input = PlanInput::open_view_with_families(&installed().view, crate::FAMILIES)?;
-    let options = options([1, 0], |_, _| {});
+    let options = options([1, 0], |opts, _| opts.spark_budget_bytes = Some(128 << 30));
     let deployment = DeploymentOptions { rtx_gpus: 1, speculator: "dfly2".into(), ..Default::default() };
-    for (available, want) in [(6, 4), (5, 4), (4, 4), (3, 2), (1, 1)] {
+    for (available, want) in [(8usize, 4usize), (6, 4), (5, 4), (4, 4), (3, 2), (2, 2), (1, 1)] {
         let report = input.plan_spark_count(&options, available, None)?;
         assert!(report.executable(), "{available}: {:?}", report.hints);
         assert_eq!((report.spark_ranks, report.spark_expert_world()), (want, want), "{available}");
         assert_eq!(report.spark_count_warning.is_some(), available != want, "{available}");
+        assert!(
+            report.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+            "automatic qualified selection must not emit fitq2_spark_world warning: {:?}",
+            report.unqualified_work_warnings
+        );
         assert_eq!(DeploymentSpec::from_report(&report, &deployment)?.spark_expert_world, want);
     }
-    // A number that is asked for stays, and the launcher says which ones run.
-    for sparks in [3, 6] {
-        let report = input.plan_spark_count(&options, 6, Some(sparks))?;
-        assert!(!report.executable() && report.hints.iter().any(|hint| hint.what.contains("1, 2 or 4 Sparks")), "{:?}", report.hints);
-        let error = format!("{:#}", DeploymentSpec::from_report(&report, &deployment).err().context("it has no programs")?);
-        assert!(error.contains(&format!("does not support {sparks} Spark ranks")) && error.contains("[1, 2, 4]"), "{error}");
+    // Every count 1..=8 runs explicitly; unmeasured counts emit [UNQUALIFIED_WORK] (warning only, never refusal).
+    for sparks in [3usize, 5, 6, 7, 8] {
+        let report = input.plan_spark_count(&options, 8, Some(sparks))?;
+        assert!(report.executable(), "{sparks}: {:?}", report.hints);
+        assert!(
+            report.unqualified_work_warnings.iter().any(|w| w.area == "fitq2_spark_world" && w.family == "hy4_flash"),
+            "explicit {sparks} Sparks must emit fitq2_spark_world warning: {:?}",
+            report.unqualified_work_warnings
+        );
+        assert_eq!(DeploymentSpec::from_report(&report, &deployment)?.spark_expert_world, sparks);
     }
+    assert!(input.plan_spark_count(&options, 9, None).is_err());
+    assert!(input.plan_spark_count(&options, 8, Some(9)).is_err());
     Ok(())
 }
 
@@ -405,7 +418,7 @@ fn a_launch_that_cannot_run_is_refused_by_name() -> Result<()> {
     let view = &installed().view;
     let same = |_: &mut PlanOptions, _: &mut LayoutOptions| {};
     // The layout.
-    for (layout, want) in [([1, 3], "on 1, 2 or 4 Sparks, not on 3"), ([3, 0], "one or two local RTX devices")] {
+    for (layout, want) in [([1, 9], "invalid spark ranks: 9"), ([3, 0], "one or two local RTX devices")] {
         let error = why(plan(view, layout, same));
         assert!(error.contains(want), "{layout:?}: {error}");
     }

@@ -22,8 +22,8 @@ import tempfile
 
 from _fitq_aot import (
     EXL3_SLOT_MENUS, FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_A8_DECODE_GEOMETRIES, FITQ_SLOT_CLASSES,
-    FITQ_SLOT_GEOMETRIES, FITQ_SLOT_ONLY_GEOMETRIES, FITQ_SLOT_TAGS, LING33_EXPERTS, LING33_SPARK_LAYOUTS,
-    fitq_slot_arguments, fitq_slot_class,
+    FITQ_SLOT_GEOMETRIES, FITQ_SLOT_ONLY_GEOMETRIES, FITQ_SLOT_TAGS, FITQ_SPARK_WORLDS, LING33_EXPERTS,
+    fitq_ep_compiled_experts, fitq_slot_arguments, fitq_slot_class, fitq_spark_split,
 )
 
 
@@ -116,7 +116,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
     a8_decode_capacities: dict[str, set[int]] = {}
     required_partial, shipped_partial = set(), set()
     slot_layouts: dict[str, list] = {}
-    canonical_widths: dict[tuple[str, str], dict[str, int]] = {}
+    canonical_widths: dict[tuple[str, str, str], dict[str, int]] = {}
     compact_widths: dict[str, dict[str, int]] = {}
     seen = set()
     for variant in manifest['variants']:
@@ -187,6 +187,11 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                     raise ValueError(f'Ergo EXL3 variant must alias BF16 fc2 onto FP16 rotation_gate: {directory}')
         elif manifest['geometry'] in NEMOCHONK_GEOMETRIES:
             expected_experts, expected_topk = GEOMETRIES[manifest['geometry']][2:]
+            if package_codebook == 'fitq' and manifest['role'] == 'spark':
+                world = profile_world(directory.rsplit('/', 1)[0])
+                if world in FITQ_SPARK_WORLDS:
+                    ep, _, _ = fitq_spark_split(world, GEOMETRIES[manifest['geometry']][1])
+                    expected_experts = fitq_ep_compiled_experts(expected_experts, ep)
             if (meta.get('activation') != 'clamped_relu2'
                     or meta.get('swiglu_limit') != swiglu_limit(manifest['geometry'])
                     or meta.get('experts') != expected_experts
@@ -229,11 +234,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
         for record in (variant, meta):
             if (record.get('descriptor_rows', 3), record.get('native_info_version', 2)) != contract:
                 raise ValueError(f'EXL3 variant descriptor contract mismatch: {directory}')
-        if (native or package_codebook == 'fitq') and manifest['role'] == 'spark':
+        if native and manifest['role'] == 'spark':
             world = profile_world(layout)
             if compact or world is None or world < 1 or not even_world(manifest['geometry'], world):
-                kind = 'native slot' if native else 'FITQ'
-                raise ValueError(f'EXL3 {kind} Spark packages require even non-compact worlds: {directory}')
+                raise ValueError(f'EXL3 native slot Spark packages require even non-compact worlds: {directory}')
+        elif package_codebook == 'fitq' and manifest['role'] == 'spark':
+            world = profile_world(layout)
+            if compact or world not in FITQ_SPARK_WORLDS:
+                raise ValueError(f'EXL3 FITQ Spark packages require non-compact worlds 1..8: {directory}')
         if compact:
             geometry = manifest['geometry']
             widths = compact_widths.get(geometry)
@@ -277,13 +285,14 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
                 raise ValueError(f'EXL3 invalid compact geometry or execution contract: {directory}')
         else:
             # Validate meta['intermediate'] against the canonical rank-local width for this
-            # layout and role, not merely against the package manifest's own copy.
-            key = (manifest['role'], manifest['geometry'])
+            # layout, role and codebook, not merely against the package manifest's own copy.
+            key = (manifest['role'], manifest['geometry'], package_codebook)
             canonical = canonical_widths.get(key)
             if canonical is None:
                 canonical = {
                     dest: width
-                    for _, width, *_, destinations in profiles_for_role(manifest['role'], manifest['geometry'])
+                    for _, width, *_, destinations in profiles_for_role(
+                        manifest['role'], manifest['geometry'], codebook=package_codebook)
                     for dest in destinations
                 }
                 canonical_widths[key] = canonical
@@ -345,7 +354,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             # FP32-reply layouts merge only where qualified, and must then ship
             # the program: the worker refuses a package that disagrees with admission.
             # Qualification is keyed by the layout's canonical stored width, validated above.
-            canonical = canonical_widths[(manifest['role'], manifest['geometry'])]
+            canonical = canonical_widths[(manifest['role'], manifest['geometry'], package_codebook)]
             recipe = segment_export_options(manifest['geometry'], 'spark', canonical[layout],
                                             world=profile_world(layout), codebook=package_codebook)
             if recipe is not None:
@@ -364,7 +373,7 @@ def verify(package: Path, revision: str | None = None, runtime: Path | None = No
             # Partial-reply layouts merge only where qualified, and must then ship
             # the program: the worker refuses a package that disagrees with admission.
             # Qualification is keyed by the layout's canonical stored width, validated above.
-            canonical = canonical_widths[(manifest['role'], manifest['geometry'])]
+            canonical = canonical_widths[(manifest['role'], manifest['geometry'], package_codebook)]
             recipe = segment_export_options(manifest['geometry'], 'spark', canonical[layout],
                                             world=profile_world(layout), codebook=package_codebook)
             if recipe is not None:
@@ -643,7 +652,7 @@ CODEBOOKS = ('mcg', 'mul1', 'fitq')
 # MC-FITQ routed experts (FITQ 2.0 slot packages): GLM 5.3 Flash, Qwen4 MoE, Hy4-flash, GLM-5.4, Ling-3.3
 # and NemoChonk Nano/Flash coordinator and Spark layouts. The kernels run over resident
 # per-expert BF16-input weights, so FITQ has no compact, wire-input or merged-wave export: Spark
-# packages carry the worlds that split the intermediate into whole H128 blocks evenly.
+# packages cover every world 1..8 via tp = gcd(N, U), ep = N // tp, compiled experts = ceil(E / ep).
 FITQ_GEOMETRIES = frozenset(FITQ_SLOT_GEOMETRIES)
 # MUL1 half-rate K=2.5 routed experts (#887): width key 25 (40-int16 tiles, KA=2, MASK=0xAAAA)
 # beside K=3, in that tier order. DeepSeek V4.1 only: no wire input and no row-address segments.
@@ -705,9 +714,9 @@ def check_codebook(geometry: str, codebook: str, bits=None, role: str | None = N
 
 def even_world(geometry: str, world: int) -> bool:
     """Whether a Spark world splits the geometry's H128 blocks evenly (no compact storage)."""
-    if geometry in LING33_EXPERTS:
-        return world in LING33_SPARK_LAYOUTS
     return GEOMETRIES[geometry][1] // 128 % world == 0
+
+
 # Geometries whose routed experts reply per-expert partials (per-expert output
 # norm): partial replies never merge waves (`Exl3Worker::segments_directory`).
 PARTIAL_REPLY_GEOMETRIES = frozenset({'muse', 'ergo'})
@@ -1410,6 +1419,7 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
                                          menu=bits, tile_order='input_major', path=path,
                                          **({'kernel': kernel} if kernel else {})):
             refuse('exl3_slots record')
+        profile_codebook = slot_class
     else:
         bits = list(FITQ_SLOT_CLASSES[slot_class])
         menu, mask = _sparkinfer_capabilities_module().routed_fitq2_slot_menus()[path, kernel][slot_class]
@@ -1417,7 +1427,8 @@ def check_slot_variant(manifest: dict, variant: dict, meta: dict, slot_class: st
                 abi_version=1, slot_count=4, slot_class=slot_class, menu=menu, fitq_code_menu=mask,
                 tile_order='input_major', path=path, **({'kernel': kernel} if kernel else {})):
             refuse('fitq2_slots record')
-    experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry)
+        profile_codebook = 'fitq'
+    experts, topk, dtype = next((entry[2:5] for entry in profiles_for_role(role, geometry, codebook=profile_codebook)
                                  if variant['directory'].rsplit('/', 1)[0] in entry[5]), (None,) * 3)
     form = dict(bits=bits, experts=experts, top_k=topk, output_dtype=dtype,
                 compute=[12, 1] if spark else [12, 0],
@@ -1636,6 +1647,22 @@ def package_name(geometry: str, bits: list[int], codebook: str = 'mcg') -> str:
     return f'exl3-{geometry}-k{tag}{suffix}'
 
 
+def fitq_spark_profiles(geometry: str) -> list[tuple]:
+    """FITQ 2.0 Spark profiles from the universal rule (#1505): tp = gcd(N, U), ep = N // tp,
+    compiled experts = ceil(E / ep), for every world N in 1..8."""
+    _hidden, intermediate, experts, topk = GEOMETRIES[geometry]
+    output = 'fp32' if geometry in FP32_REPLY_GEOMETRIES else 'bf16'
+    profiles = []
+    for world in FITQ_SPARK_WORLDS:
+        ep, _tp, width = fitq_spark_split(world, intermediate)
+        compiled_experts = fitq_ep_compiled_experts(experts, ep)
+        profiles.append((
+            f'tp{world}-width{width}', width, compiled_experts, topk, output,
+            [f'tp{world}-rank{rank}' for rank in range(world)],
+        ))
+    return profiles
+
+
 def shard_profiles(geometry: str, role: str) -> list[tuple]:
     """Profiles of a non-V4.1 geometry: whole H128 blocks of the intermediate per
     rank (the first ranks own any extra block, as the Rust loader partitions),
@@ -1658,10 +1685,8 @@ def shard_profiles(geometry: str, role: str) -> list[tuple]:
         return profiles
     output = 'fp32' if geometry in FP32_REPLY_GEOMETRIES else 'bf16'
     if geometry in LING33_EXPERTS:
-        # tpN-rankR names physical ranks, even when each TP pair owns half the experts.
-        return [(f'tp{world}-width{intermediate // tp}', intermediate // tp, experts // ep, topk,
-                 output, [f'tp{world}-rank{rank}' for rank in range(world)])
-                for world, (ep, tp) in LING33_SPARK_LAYOUTS.items()]
+        # Ling-3.3 ships FITQ 2.0 slot packages only; every world 1..8 follows the universal rule.
+        return fitq_spark_profiles(geometry)
     profiles = []
     # Every transport count with at least one whole rotation block per rank.
     # Qwen's five H128 blocks intentionally exclude TP6.
@@ -1676,20 +1701,24 @@ def shard_profiles(geometry: str, role: str) -> list[tuple]:
     return profiles
 
 
-def profiles_for_role(role: str, geometry: str = 'dsv4p') -> list[tuple]:
+def profiles_for_role(role: str, geometry: str = 'dsv4p', *, codebook: str | None = None) -> list[tuple]:
     """(profile, width, experts, top-k, dtype, [layout destinations]) per role.
 
     TP4 keeps the padded 640/512 pair-split because I=2304/4 is not a whole number
     of 128-wide Trellis blocks; TP2 (9 blocks/rank), TP3 (6) and TP6 (3)
     split exactly, each compiling one export per capacity shared by its ranks.
     Other geometries derive the same H128 split from their own intermediate.
+    FITQ 2.0 Spark profiles follow the universal EP x TP rule across 1..8 Sparks.
     """
+    if role == 'spark' and (codebook == 'fitq' or geometry in LING33_EXPERTS):
+        return fitq_spark_profiles(geometry)
     return shard_profiles(geometry, role)
 
 
-def build_profiles(role: str, geometry: str, *, all_spark_counts: bool = False) -> list[tuple]:
-    profiles = profiles_for_role(role, geometry)
-    if role != 'spark' or all_spark_counts or geometry in LING33_EXPERTS:
+def build_profiles(role: str, geometry: str, *, all_spark_counts: bool = False,
+                   codebook: str | None = None) -> list[tuple]:
+    profiles = profiles_for_role(role, geometry, codebook=codebook)
+    if role != 'spark' or all_spark_counts or codebook == 'fitq' or geometry in LING33_EXPERTS:
         return profiles
     from spark_packages import package_worlds
     try:
@@ -1716,7 +1745,7 @@ def compact_profiles(geometry: str, profiles: list[tuple]) -> list[tuple]:
 
 
 def parse_requested_layouts(values: list[str], role: str, geometry: str = 'dsv4p',
-                            companions: list[tuple] = ()) -> list[str]:
+                            companions: list[tuple] = (), *, codebook: str | None = None) -> list[str]:
     """`--require-layout tp3-rank0,tp3-rank1` (repeatable): layouts the package needs.
 
     Scoped to the role being built: a coordinator cannot produce Spark ranks, so
@@ -1725,7 +1754,7 @@ def parse_requested_layouts(values: list[str], role: str, geometry: str = 'dsv4p
     """
     requested: list[str] = []
     known = {layout for _, _, _, _, _, destinations in
-             [*profiles_for_role(role, geometry), *companions] for layout in destinations}
+             [*profiles_for_role(role, geometry, codebook=codebook), *companions] for layout in destinations}
     for value in values:
         for name in (part.strip() for part in value.split(',')):
             if not name:
@@ -1739,7 +1768,7 @@ def parse_requested_layouts(values: list[str], role: str, geometry: str = 'dsv4p
 
 
 def tile_overrides(values: list[str], capacities: list[int], role: str,
-                   geometry: str = 'dsv4p') -> dict[str, dict[int, tuple]]:
+                   geometry: str = 'dsv4p', *, codebook: str | None = None) -> dict[str, dict[int, tuple]]:
     """Parse repeatable `--tile PROFILE=CAPACITIES:FC1_K,FC1_N,FC2_K,FC2_N`.
 
     Capacity scoping is the point: the pinned B12x policy already picks a wider
@@ -1753,7 +1782,7 @@ def tile_overrides(values: list[str], capacities: list[int], role: str,
     # Role-scoped for the same reason as --require-layout: an override naming a
     # profile this role does not build would otherwise be accepted and silently
     # ignored, which is a knob that ships looking effective.
-    widths = {profile: width for profile, width, *_ in profiles_for_role(role, geometry)}
+    widths = {profile: width for profile, width, *_ in profiles_for_role(role, geometry, codebook=codebook)}
     result: dict[str, dict[int, tuple]] = {}
     for value in values:
         profile, sep, rest = value.partition('=')
@@ -2219,13 +2248,13 @@ def build(args: argparse.Namespace) -> None:
     if all_counts and args.role != 'spark':
         raise ValueError('--all-spark-counts requires a Spark role')
     only = set(getattr(args, 'profile', None) or [])
-    profiles = build_profiles(args.role, geometry, all_spark_counts=all_counts or bool(only))
+    profiles = build_profiles(args.role, geometry, all_spark_counts=all_counts or bool(only), codebook=codebook)
     if only:
         unknown = only - {profile for profile, *_ in profiles}
         if unknown:
             raise ValueError(f'unknown EXL3 profiles for {geometry} {args.role}: {sorted(unknown)}')
         profiles = [entry for entry in profiles if entry[0] in only]
-    if slot_class and args.role == 'spark':
+    if native and args.role == 'spark':
         uneven = sorted({entry[0] for entry in profiles if not even_world(geometry, int(entry[0].split('-')[0][2:]))})
         if only & set(uneven):
             raise ValueError(f'{codebook.upper()} has no compact storage for uneven Spark profiles: {sorted(only & set(uneven))}')
@@ -2236,13 +2265,13 @@ def build(args: argparse.Namespace) -> None:
             raise ValueError('--compact-companions requires two-tier Spark exports')
         companions = compact_profiles(geometry, profiles)
     requested_layouts = parse_requested_layouts(
-        getattr(args, 'require_layout', []), args.role, geometry, companions)
+        getattr(args, 'require_layout', []), args.role, geometry, companions, codebook=codebook)
     requested_layouts = sorted(set(requested_layouts) | {
         destination for *_, destinations in companions for destination in destinations})
     if qualify or native:
         requested_layouts = sorted(set(requested_layouts) | {d for *_, destinations in profiles for d in destinations})
     profiles += companions
-    tiles = tile_overrides(getattr(args, 'tile', []), capacities, args.role, geometry)
+    tiles = tile_overrides(getattr(args, 'tile', []), capacities, args.role, geometry, codebook=codebook)
     # Import the source-pinned compiler only for builds, never package checks.
     pinned_sparkinfer = _pinned_sparkinfer_module()
     if codebook == 'mul1':

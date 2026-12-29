@@ -4674,7 +4674,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
     let lut_sha256 = cuteafd_core::reply_ref_table::table_sha256_hex(&lut_bytes);
 
     // The exports are `#1053` slot-class binaries (native info version 4).
-    let write_routed_layout = |class: SlotClass, layout_name: &str, width: usize, compute: [u64; 2]| {
+    let write_routed_layout = |class: SlotClass, layout_name: &str, width: usize, compiled_experts: usize, compute: [u64; 2]| {
         let pkg_tiers = class.menu();
         let pkg_name = Exl3Codebook::FitqF32.package_name(family, pkg_tiers);
         let pkg_root = share.join("exl3").join(&pkg_name);
@@ -4713,7 +4713,7 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
                 "decode_capacity": cap <= 128,
                 "hidden": hidden,
                 "intermediate": width,
-                "experts": experts,
+                "experts": compiled_experts,
                 "top_k": topk,
                 "output_dtype": out_dtype,
                 "input_format": "bf16",
@@ -4844,18 +4844,28 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
 
     let trunk = catalog.routed.class;
     for &rtx in &opts.rtx_worlds {
-        write_routed_layout(trunk, &format!("rtx-tp{rtx}"), inter / rtx, [12, 0]);
+        write_routed_layout(trunk, &format!("rtx-tp{rtx}"), inter / rtx, experts, [12, 0]);
     }
     if opts.include_mtp && catalog.has_mtp && catalog.mtp_routed_is_fitq2 {
-        write_routed_layout(draft_slot_class(catalog), "rtx-tp1", inter, [12, 0]);
+        write_routed_layout(draft_slot_class(catalog), "rtx-tp1", inter, experts, [12, 0]);
     }
     for &sparks in &opts.spark_worlds {
         if sparks == 0 {
             continue;
         }
-        assert_eq!(inter % sparks, 0, "synthetic bank requires even Spark world");
+        let split = cuteafd_core::tp_units::fitq_spark_split(sparks, inter)
+            .expect("synthetic bank requires 1..=8 Spark world");
+        let compiled_experts =
+            cuteafd_core::tp_units::fitq_ep_compiled_experts(experts, split.ep)
+                .expect("synthetic bank EP compiled experts");
         for rank in 0..sparks {
-            write_routed_layout(trunk, &format!("tp{sparks}-rank{rank}"), inter / sparks, [12, 1]);
+            write_routed_layout(
+                trunk,
+                &format!("tp{sparks}-rank{rank}"),
+                split.width,
+                compiled_experts,
+                [12, 1],
+            );
         }
     }
 
@@ -5794,16 +5804,19 @@ mod fitq2_native_tests {
                 "{label} missing MTP trellis scratch owner"
             );
         }
-        // Uneven Nano Spark worlds (32 % {3,5,6,7} != 0) MUST fail closed!
-        for bad_sparks in [3usize, 5, 6, 7] {
-            let err = solve_fitq2_contract(&nano_cfg, &nano_view, 1, bad_sparks, true, None)
-                .err()
-                .unwrap_or_else(|| panic!("Nano {bad_sparks} Sparks must be refused"));
-            assert!(
-                err.to_string().contains("even") || err.to_string().contains("H128") || err.to_string().contains("FITQ"),
-                "Nano uneven {bad_sparks} Sparks unexpected error: {err}"
-            );
+        // All 1..=8 Nano Spark worlds (including odd EPxTP counts 3, 5, 6, 7) fit with zero other_bytes (#1505);
+        // 9 Sparks fails closed!
+        for odd_sparks in [3usize, 5, 6, 7] {
+            solve_fitq2_contract(&nano_cfg, &nano_view, 1, odd_sparks, true, None)
+                .unwrap_or_else(|e| panic!("Nano {odd_sparks} Sparks must fit: {e}"));
         }
+        let err9 = solve_fitq2_contract(&nano_cfg, &nano_view, 1, 9, true, None)
+            .err()
+            .expect("Nano 9 Sparks must be refused");
+        assert!(
+            err9.to_string().contains("9") || err9.to_string().contains("FITQ"),
+            "Nano 9 Sparks unexpected error: {err9}"
+        );
 
         // 2. Full-scale Flash FITQ 2.0 (`fq6` core vs `plain8` core, `fq2p5+fq3p5` routed, H128=56).
         let flash_dir = tempfile::tempdir().unwrap();
@@ -5825,13 +5838,16 @@ mod fitq2_native_tests {
             let label = format!("Flash {rtx}xRTX+{sparks}Sparks");
             assert_plan_zero_other(&plan, rtx, sparks, &label);
         }
-        // Uneven Flash Spark worlds (56 % {3,5,6} != 0) MUST fail closed!
-        for bad_sparks in [3usize, 5, 6] {
-            assert!(
-                solve_fitq2_contract(&flash_cfg, &flash_view, 1, bad_sparks, true, None).is_err(),
-                "Flash uneven {bad_sparks} Sparks must be refused"
-            );
+        // Odd Flash Spark worlds (3, 5, 6) fit with zero other_bytes (#1505); 9 Sparks fails closed!
+        for odd_sparks in [3usize, 5, 6] {
+            let (plan, _) = solve_fitq2_contract(&flash_cfg, &flash_view, 1, odd_sparks, true, None)
+                .unwrap_or_else(|e| panic!("Flash FITQ 2.0 1xRTX+{odd_sparks}Sparks must fit: {e}"));
+            assert_plan_zero_other(&plan, 1, odd_sparks, &format!("Flash 1xRTX+{odd_sparks}Sparks"));
         }
+        assert!(
+            solve_fitq2_contract(&flash_cfg, &flash_view, 1, 9, true, None).is_err(),
+            "Flash 9 Sparks must be refused"
+        );
 
         // Compare Flash `plain8` core > Flash `fq6` core!
         let flash_p8_dir = tempfile::tempdir().unwrap();
@@ -6279,7 +6295,7 @@ mod fitq2_native_tests {
                 &catalog,
                 &Fitq2BankFixtureOpts {
                     rtx_worlds: vec![1, 2],
-                    spark_worlds: vec![1, 2, 4, 8],
+                    spark_worlds: vec![1, 2, 3, 4, 5, 6, 7, 8],
                     include_mtp: true,
                     dense_family_abi: Some(1),
                     dense_program_abi: Some(1),
@@ -6455,15 +6471,71 @@ mod fitq2_native_tests {
                     && (path != missing || h.what.contains(&missing.display().to_string()))), "{:?}", report.hints);
             }
 
-            // Uneven Nano Spark worlds (`3/5/6/7`) fail closed!
-            for bad_sparks in [3usize, 5, 6, 7] {
-                let opts = make_plan_opts(1, bad_sparks, Some(bank_manifest.clone()));
-                let res = input.plan(&opts);
-                let refused = match res {
-                    Err(_) => true,
-                    Ok(r) => !r.fits && !r.placement_supported && !r.executable(),
-                };
-                assert!(refused, "Nano {core_code} {bad_sparks} Sparks must fail closed");
+            // Uneven Nano Spark worlds (`3/5/6/7`) plan end-to-end via `gcd(N, U)` EPxTP (#1505);
+            // 9 Sparks fails closed!
+            for odd_sparks in [3usize, 5, 6, 7] {
+                let split = cuteafd_core::tp_units::fitq_spark_split(
+                    odd_sparks,
+                    cfg.moe.expert_hidden_dim,
+                )
+                .unwrap();
+                let opts = make_plan_opts(1, odd_sparks, Some(bank_manifest.clone()));
+                let report = input.plan(&opts).unwrap_or_else(|e| {
+                    panic!("Nano {core_code} 1xRTX+{odd_sparks}Sparks plan failed: {e:#}")
+                });
+                let label = format!("Nano {core_code} 1xRTX+{odd_sparks}Sparks");
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label}: expected executable Serving plan, hints={:?}",
+                    report.hints
+                );
+                assert!(
+                    report
+                        .unqualified_work_warnings
+                        .iter()
+                        .any(|w| w.area == "fitq2_spark_world" && w.family == "nemochonk"),
+                    "{label}: explicit uneven world must emit fitq2_spark_world warning: {:?}",
+                    report.unqualified_work_warnings
+                );
+                assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let inv = report.fitq2.as_ref().expect("fitq2 inventory");
+                assert_eq!((inv.routed_ep, inv.routed_tp), (split.ep, split.tp), "{label}");
+                assert_eq!(
+                    inv.resident_accounting.as_ref().unwrap().other_bytes,
+                    0,
+                    "{label}"
+                );
+                let mem = report.memory_layout.as_ref().expect("solved memory_layout");
+                assert_eq!(mem.devices.len(), 1 + odd_sparks, "{label}");
+                for dev in &mem.devices {
+                    assert!(dev.used_bytes() <= dev.capacity_bytes, "{label}");
+                    assert!(
+                        !dev.items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+                        "{label}"
+                    );
+                }
+            }
+            let refused_9 = match input.plan(&make_plan_opts(1, 9, Some(bank_manifest.clone()))) {
+                Err(_) => true,
+                Ok(r) => !r.fits && !r.placement_supported && !r.executable(),
+            };
+            assert!(refused_9, "Nano {core_code} 9 Sparks must fail closed");
+
+            // #1505 R3 Point 2: automatic Spark count selection for Nano stays within `[1, 2, 4, 8]`.
+            if core_code == "fq6" {
+                let mut auto_opts = make_plan_opts(1, 8, Some(bank_manifest.clone()));
+                auto_opts.spark_budget_bytes = Some(115u64 << 30);
+                for (available, want) in [(8usize, 8usize), (7, 4), (6, 4), (5, 4), (4, 4), (3, 2)] {
+                    let auto = input.plan_spark_count(&auto_opts, available, None).unwrap();
+                    assert!(auto.executable(), "Nano auto {available}: {:?}", auto.hints);
+                    assert_eq!(auto.spark_ranks, want, "Nano auto {available}");
+                    assert_eq!(auto.spark_count_warning.is_some(), available != want, "Nano auto {available}");
+                    assert!(
+                        auto.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+                        "Nano auto {available} must not emit fitq2_spark_world: {:?}",
+                        auto.unqualified_work_warnings
+                    );
+                }
             }
 
             // Verify 1-for-1 parity between `#1061` dense+exact staging regions and
@@ -6564,7 +6636,7 @@ mod fitq2_native_tests {
                 &catalog,
                 &Fitq2BankFixtureOpts {
                     rtx_worlds: vec![1, 2],
-                    spark_worlds: vec![1, 2, 4, 7, 8],
+                    spark_worlds: vec![1, 2, 3, 4, 5, 6, 7, 8],
                     include_mtp: true,
                     dense_family_abi: Some(1),
                     dense_program_abi: Some(1),
@@ -6645,7 +6717,38 @@ mod fitq2_native_tests {
             );
 
             // Flash 1xRTX + 1 Spark (even H128=56 % 1 == 0): verifies clean capacity refusal or fit
-            // with zero panic and exact accounting, and uneven Spark worlds (`3/5/6`) MUST fail closed!
+            // with zero panic and exact accounting; automatic selection keeps `[1, 2, 4, 7, 8]`
+            // (preserving 7 Sparks!), while explicit uneven worlds (`3/5/6`) succeed with `[UNQUALIFIED_WORK]`.
+            if core_code == "fq6" {
+                let mut auto_opts = make_plan_opts(1, 8, Some(bank_manifest.clone()));
+                auto_opts.spark_budget_bytes = Some(115u64 << 30);
+                for (available, want) in [(8usize, 8usize), (7, 7), (6, 4), (5, 4), (4, 4), (3, 2)] {
+                    let auto = input.plan_spark_count(&auto_opts, available, None).unwrap();
+                    assert!(auto.executable(), "Flash auto {available}: {:?}", auto.hints);
+                    assert_eq!(auto.spark_ranks, want, "Flash auto {available}");
+                    assert_eq!(auto.spark_count_warning.is_some(), available != want, "Flash auto {available}");
+                    assert!(
+                        auto.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+                        "Flash auto {available} must not emit fitq2_spark_world: {:?}",
+                        auto.unqualified_work_warnings
+                    );
+                }
+                for odd_sparks in [3usize, 5, 6] {
+                    let explicit = input
+                        .plan_spark_count(&make_plan_opts(1, odd_sparks, Some(bank_manifest.clone())), 8, Some(odd_sparks))
+                        .unwrap();
+                    assert!(explicit.executable(), "Flash explicit {odd_sparks}: {:?}", explicit.hints);
+                    assert_eq!(explicit.spark_ranks, odd_sparks);
+                    assert!(
+                        explicit
+                            .unqualified_work_warnings
+                            .iter()
+                            .any(|w| w.area == "fitq2_spark_world" && w.family == "nemochonk"),
+                        "Flash explicit {odd_sparks} must emit fitq2_spark_world: {:?}",
+                        explicit.unqualified_work_warnings
+                    );
+                }
+            }
             let flash_1s = input.plan(&make_plan_opts(1, 1, Some(bank_manifest.clone()))).unwrap();
             assert_eq!(
                 flash_1s
@@ -6658,14 +6761,47 @@ mod fitq2_native_tests {
                     .other_bytes,
                 0
             );
-            for bad_sparks in [3usize, 5, 6] {
-                let opts = make_plan_opts(1, bad_sparks, Some(bank_manifest.clone()));
-                let refused = match input.plan(&opts) {
-                    Err(_) => true,
-                    Ok(r) => !r.fits && !r.placement_supported && !r.executable(),
-                };
-                assert!(refused, "Flash {core_code} {bad_sparks} Sparks must fail closed");
+            // Uneven Flash Spark worlds (`3/5/6`) plan end-to-end via `gcd(N, U)` EPxTP (#1505);
+            // 9 Sparks fails closed!
+            for odd_sparks in [3usize, 5, 6] {
+                let split = cuteafd_core::tp_units::fitq_spark_split(
+                    odd_sparks,
+                    cfg.moe.expert_hidden_dim,
+                )
+                .unwrap();
+                let opts = make_plan_opts(1, odd_sparks, Some(bank_manifest.clone()));
+                let report = input.plan(&opts).unwrap_or_else(|e| {
+                    panic!("Flash {core_code} 1xRTX+{odd_sparks}Sparks plan failed: {e:#}")
+                });
+                let label = format!("Flash {core_code} 1xRTX+{odd_sparks}Sparks");
+                assert!(
+                    report.fits && report.placement_supported && report.executable(),
+                    "{label}: expected executable Serving plan, hints={:?}",
+                    report.hints
+                );
+                assert_eq!(report.runtime, Some(RuntimeStatus::Serving), "{label}");
+                let inv = report.fitq2.as_ref().expect("fitq2 inventory");
+                assert_eq!((inv.routed_ep, inv.routed_tp), (split.ep, split.tp), "{label}");
+                assert_eq!(
+                    inv.resident_accounting.as_ref().unwrap().other_bytes,
+                    0,
+                    "{label}"
+                );
+                let mem = report.memory_layout.as_ref().expect("solved memory_layout");
+                assert_eq!(mem.devices.len(), 1 + odd_sparks, "{label}");
+                for dev in &mem.devices {
+                    assert!(dev.used_bytes() <= dev.capacity_bytes, "{label}");
+                    assert!(
+                        !dev.items.iter().any(|i| i.group.eq_ignore_ascii_case("other")),
+                        "{label}"
+                    );
+                }
             }
+            let refused_9 = match input.plan(&make_plan_opts(1, 9, Some(bank_manifest.clone()))) {
+                Err(_) => true,
+                Ok(r) => !r.fits && !r.placement_supported && !r.executable(),
+            };
+            assert!(refused_9, "Flash {core_code} 9 Sparks must fail closed");
         }
 
         // 3. Minimal/tiny synthetic geometry (outside Nano/Flash AOT geometries) MUST stay
@@ -10406,7 +10542,12 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             let r = input
                 .plan(&make_opts(boundary, 1, 0, 0, OnboardSetting::Auto, None, &manifest))
                 .unwrap();
-            assert!(!r.placement_supported, "{label} 0 Sparks must refuse {boundary}");
+            assert!(
+                !r.placement_supported
+                    && r.hints.iter().any(|h| h.what.contains("requires active Sparks (1..=8)")),
+                "{label} 0 Sparks must refuse {boundary} with 1..=8 hint, got {:?}",
+                r.hints
+            );
         }
         // 6c. `on` + active MTP (`native_mtp_layers = 3`) refuses fail-closed!
         let on_mtp = input

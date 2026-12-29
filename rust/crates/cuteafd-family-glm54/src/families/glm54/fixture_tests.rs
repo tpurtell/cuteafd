@@ -1102,7 +1102,7 @@ fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
         let options = [&["--peers", &peers, "--rtx-expert-layers", "0"], options].concat();
         Deployment::replying(1, MediaMode::Off, |_| false, &options, SparkReplyFormats { prefill, decode })
     };
-    for peers in [2, 4] {
+    for peers in [2, 3, 4, 5, 6, 7, 8] {
         for decode in [None, Some(SparkReplyFormat::Fp8), Some(SparkReplyFormat::Nvfp4)] {
             let planned = start(peers, &[], None, decode).with_context(|| format!("{peers} Sparks, {decode:?}"))?.planned;
             ensure!(planned.on_cards().is_empty() && planned.on_sparks() == (1..9).collect::<Vec<_>>(), "{:?}", planned.on_sparks());
@@ -1115,7 +1115,7 @@ fn a_start_with_sparks_is_planned_or_refused_by_name() -> Result<()> {
         Ok(())
     };
     refused(4, &[], Some(SparkReplyFormat::Fp8), &["SPARK_PREFILL_REPLY_FORMAT", "EXL3_PREFILL=int8"])?;
-    refused(3, &[], None, &["3 Sparks"])?;
+    refused(9, &[], None, &["not on 9"])?;
     refused(4, &["--exl3-prefill", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--exl3-decode", "exact"], None, &["16-bit experts"])?;
     refused(4, &["--prefix-partial", "on"], None, &["--prefix-partial"])?;

@@ -493,7 +493,7 @@ at the automatic prefill shape graph mode charges the same reserve as host off
 
 ## Optional performance levers
 
-For GLM 5.3 Flash FITQ 2.0, use `RTX_GPUS=2`, `SPARK_COUNT` 0, 1, 2, 4 or 8, GPU embeddings
+For GLM 5.3 Flash FITQ 2.0, use `RTX_GPUS=2`, `SPARK_COUNT` 0 to 8, GPU embeddings
 and decode graphs enabled ([when Sparks help](models/glm5_flash.md)).
 One RTX card needs at least one Spark for the experts.
 The standard server checks the installed routed programs and the cards’
@@ -910,8 +910,8 @@ programs of slot class X, which holds every expert code. A package runs the prog
 its codes, and a build without that class refuses it by the package's name. In a slot, `./wip.sh --config CONFIG`
 picks the programs from
 the package, and `CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES` / `CUTEAFD_WIP_EXPERT_FAMILIES` name them by hand
-([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0, 1, 2 or 4
-Sparks and decode in INT8 by default ([`EXL3_DECODE`](#fitq-int8-decode)). From a package in SparkNest the cards
+([how to start one](models/hy4_flash.md#fitq-20-package)). FITQ 2.0 experts run on 1 or 2 RTX with 0 or 1 to 8
+Sparks (automatic Spark selection uses the default auto counts 1, 2 or 4; explicit `SPARK_COUNT=3|5|6|7|8` runs and emits `[UNQUALIFIED_WORK]`) and decode in INT8 by default ([`EXL3_DECODE`](#fitq-int8-decode)). From a package in SparkNest the cards
 receive their core and experts by push and the Sparks receive their experts by push. Both read other packages from the mount.
 `EXPERT_USAGE=on` (default) counts the canonical rank-0 routes, including Spark
 routes but excluding graph startup and TP2 replicas; `off` omits its owners.
@@ -1095,12 +1095,12 @@ reserve. The K4 MC checkpoint does not fit either zero-Spark RTX layout.
 ### GLM-5.4 Serving
 
 GLM-5.4 (`glm54`, `glm_loop`) runs from FITQ 2.0 packages with `./run.sh --wip SLOT` or `cuteafd serve-glm54`, on 1 or 2
-RTX PRO 6000 with 2 or 4 Sparks. Both packages have run with real weights on 1 and 2 RTX; [its page](models/glm54.md) says what has been tested,
+RTX PRO 6000 with 1 to 8 Sparks (2 or 4 automatic; explicit `SPARK_COUNT` for 1, 3, 5, 6, 7 or 8 emits `[UNQUALIFIED_WORK]`). Both packages have run with real weights on 1 and 2 RTX; [its page](models/glm54.md) says what has been tested,
 which layouts fit and why. These settings differ from the shared ones or have a limit:
 
 | Setting | Default | Accepted |
 | --- | --- | --- |
-| `SPARK_COUNT` | set by the layout | 2 or 4 |
+| `SPARK_COUNT` | set by the layout (2 or 4 automatic) | 1 to 8 (unmeasured counts emit `[UNQUALIFIED_WORK]`) |
 | `ATTENTION_PLACEMENT` | `auto`: whole layers on one RTX, `context` on two | `heads` and `layers` are refused on two RTX |
 | `EXL3_PREFILL` | `auto`: INT8 in the core and the experts | `int8`; `core:exact` runs the core in 16 bits |
 | `EXL3_DECODE` | `auto`: INT8 in the core and the experts | `int8`; `core:exact,rtx:int8` runs the core in 16 bits |
@@ -1132,7 +1132,7 @@ For a Spark example, fill in the hosts and RoCE addresses and use `--role both`.
 Start either with `./run.sh --config FILE --wip SLOT`. The example layouts await qualification.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
-alone or with 1, 2 or 4 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
+alone or with 1 to 8 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
 The server also accepts still images and video with the vision tower loaded.
 The published 2 bpw package has run on two RTX alone and the 4 bpw package on two RTX with two Sparks.
 The latter run leaves admission for the four-Spark examples unverified.
@@ -1141,7 +1141,7 @@ The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-
 
 | Option | Default | Accepted |
 | --- | --- | --- |
-| `--peers HOST:PORT,...` | none | 1, 2 or 4 Sparks, which hold the expert layers the cards have no room for; other counts are refused. The original FP8 checkpoint takes 1 to 8 |
+| `--peers HOST:PORT,...` | none | 1 to 8 Sparks, which hold the expert layers the cards have no room for (automatic FITQ 2.0 selection uses 1, 2 or 4; explicit 3, 5, 6, 7 or 8 emits `[UNQUALIFIED_WORK]`). The original FP8 checkpoint also takes 1 to 8 |
 | `--rtx-expert-layers` (`RTX_EXPERT_LAYERS`) | `auto`: as many as fit, from layer 4 upwards | `auto`, a number, `all`; with `all` the Sparks are not started |
 | `--split-device` | one RTX | the second RTX |
 | `--attention-placement` (`CUTEAFD_ATTENTION_PLACEMENT`) | `auto`: `layers` on two RTX | `layers` is the only placement on two RTX |
@@ -1223,7 +1223,7 @@ right. A launch that names the older revision is refused.
 
 The experts come in two packages, layers 4 to 63 and layers 64 to 71 with their clamp; a Spark gets the programs of the
 packages whose layers it holds. A launch whose expert layers all fit on the cards starts without its Sparks and says so.
-With 4 Sparks each holds half of the experts and half of each of them (EP2xTP2), with 2 half of each expert, with 1 all.
+With 4 Sparks each holds a contiguous half of the experts and half of each of them (EP2xTP2), with 2 half of each expert, with 1 all, and other counts up to 8 follow `tp = gcd(N, 10), ep = N / tp` (interleaved for `ep >= 3`).
 
 The weights are read from the mounted snapshot. A snapshot that lies in SparkNest is pushed to the cards and the Sparks
 instead; a push that cannot run is refused and is not replaced by the mount. The Sparks load while the cards load. A
@@ -1909,12 +1909,13 @@ Ling-3.3-flash / Qwen4 MoE daemon CLI/environment option, not a `KEY=VALUE` laun
 yet. `off` keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer
 RTX expert caching overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 slot-ABI
 checkpoints (prefill stays unmasked on Sparks); `on` adds step-boundary lossless online
-expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` is GLM-5.3-Flash,
-GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE FITQ 2.0 1×RTX + pure-TP Sparks
-only and currently fails closed when combined with a drafter/speculation — including NemoChonk
-`--mtp > 0` — until Step 4 residency-independent combine preserves strict bitwise
-`spec == decode` invariance; GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE emit
-`[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other families, non-FITQ2
+expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` supports 1×RTX + 1 to 8
+Sparks — including `EP×TP` — on GLM-5.3-Flash, Hy4-flash, NemoChonk, and Ling-3.3-flash,
+and 1×RTX + pure-TP (`EP=1`) Sparks on GLM-5.4 and Qwen4 MoE; it currently fails closed when
+combined with a drafter/speculation — including NemoChonk `--mtp > 0` — until Step 4
+residency-independent combine preserves strict bitwise `spec == decode` invariance; GLM-5.4,
+Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE emit `[UNQUALIFIED_WORK]` until live GPU
+qualification clears them). Other families, non-FITQ2
 checkpoints, and unknown values fail closed. Online swaps disable automatic
 drafting in the planner and default MTP in `serve-nemochonk`. See the
 [speculator defaults](#online-swaps-and-drafting).
@@ -2293,7 +2294,7 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
 `int8` or `core:int8` selects dense-core INT8 decode and `rtx:int8` / `sparks:int8` are refused.
 
 - **Where it exists:**
-  - **Qwen4 MoE:** FITQ 2.0 checkpoints on 1 or 2 RTX cards, with or without 1, 2, 4 or 8 Sparks (dense core and routed
+  - **Qwen4 MoE:** FITQ 2.0 checkpoints on 1 or 2 RTX cards, with or without 1 to 8 Sparks (dense core and routed
     experts, `DECODE_ROWS=64`). The experts of one launch all decode alike, on the cards and on
     the Sparks (`#1377`). They decode every code in INT8. The plan refuses a
     build that lacks some of the Sparks' programs and names them. A server build without the Sparks'
@@ -2354,14 +2355,14 @@ the routed experts, as on Hy4-flash. On dense-only Muse-Glimmer,
     on the experts separately. A part runs in 16 bits where the launch or the whole build has no INT8 decode for it, and
     the plan and the server log name the part and the reason. A build with only some of a part's programs is refused.
     - Dense core: with or without Sparks, `DECODE_ROWS` up to 128 (launches of at most 64 rows).
-    - Experts: every code, `fq5` and `fq5p5` included, on the RTX cards (`#1193`) and on 1, 2 or 4 Sparks (`#1246`), up to
+    - Experts: every code, `fq5` and `fq5p5` included, on the RTX cards (`#1193`) and on 1 to 8 Sparks (`#1246`, `#1505`), up to
       `DECODE_ROWS=128`. The experts of one launch all decode alike. Builds from before `#1246` lack the Sparks' programs:
       with `RTX_EXPERT_LAYERS=auto` the plan then keeps every expert layer on the RTX cards if they fit and notes why. A
       launch that needs layers on the Sparks is refused with the missing program's name. A server build without the Sparks'
       programs can't check them; each Spark then checks its own at the start and refuses. Rebuild the Sparks' programs, or
       set `EXL3_DECODE=core:int8,rtx:exact`. Measured on 1 RTX and 2 Sparks: [quality and speed](models/hy4_flash.md#int8-experts-on-sparks).
     - Decode graphs run exact rows; with `DECODE_GRAPH_BUCKETS=on`, `auto` keeps 16 bits and INT8 by name is refused.
-  - **GLM-5.4:** FITQ 2.0 packages with 2 or 4 Sparks, `DECODE_ROWS` up to 128, in every expert code. The routed
+  - **GLM-5.4:** FITQ 2.0 packages with 1 to 8 Sparks, `DECODE_ROWS` up to 128, in every expert code. The routed
     experts, on the cards and on the Sparks, run INT8 only; `core:exact,rtx:int8` runs the core in 16 bits.
   - Asked for by name, routed INT8 is refused with Spark experts outside GLM-5.4, NemoChonk, Hy4-flash and Qwen4 MoE, on other
     families and codebooks and with unsupported `DECODE_ROWS`, with a message that names the reason; nothing falls back to 16 bits.

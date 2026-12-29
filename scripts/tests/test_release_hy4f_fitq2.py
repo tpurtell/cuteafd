@@ -133,8 +133,10 @@ def test_the_full_release_builds_the_package_for_every_layout_of_the_engine(rele
     assert item in release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
     counts = {count for count in release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"]) if count.startswith("hy4f:fitq=")}
     engine = (ROOT / "rust/crates/cuteafd-loader-hy4/src/families/hy4_flash/fitq2/routed.rs").read_text()
-    worlds = json.loads(re.search(r"SPARK_WORLDS: \[usize; \d+\] = (\[[^\]]+\])", engine)[1])
-    assert counts == {f"hy4f:fitq={world}" for world in worlds} and tuple(worlds) == release.FITQ_ENGINE_WORLDS["hy4f"]
+    assert "SPARK_WORLDS: [usize; 8] = cuteafd_core::tp_units::FITQ_SPARK_WORLDS" in engine
+    tp_units = (ROOT / "rust/crates/cuteafd-core/src/tp_units.rs").read_text()
+    worlds = json.loads(re.search(r"FITQ_SPARK_WORLDS: \[usize; [^\]]+\] = (\[[^\]]+\])", tp_units)[1])
+    assert counts == {f"hy4f:fitq={world}" for world in worlds} and tuple(worlds) == release.FITQ_SPARK_WORLDS
 
 
 def test_the_wanted_files_are_those_the_packager_ships(release):
@@ -161,9 +163,9 @@ def test_glmf_fitq2_release_exports_the_target_for_cards_and_sparks(release, mon
     assert not release.tokens(env[key])
     assert target in release.tokens(env["CUTEAFD_RELEASE_EXPERT_FAMILIES"])
     counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
-    assert {count for count in counts if count.startswith("glmf:fitq=")} == {"glmf:fitq=1", "glmf:fitq=2", "glmf:fitq=4"}
+    assert {count for count in counts if count.startswith("glmf:fitq=")} == {f"glmf:fitq={w}" for w in range(1, 9)}
     entries = [e for e in release.requirements(ROOT, matrix, "all") if e["name"].startswith("glmf-fitq2-export")]
-    assert [entry["spark_count"] for entry in entries] == [1, 2, 4]
+    assert [entry["spark_count"] for entry in entries] == list(range(1, 9))
     for entry in entries:
         assert entry["dual"] and entry["spark_experts"] == [target] and entry["experts"] == [target]
         contract = entry["fitq_slot_packages"][target]

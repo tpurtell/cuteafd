@@ -112,9 +112,9 @@ def test_full_release_exports_qwen4_fitq_without_checkpoints(release, grown, mon
                for menu in registry.FITQ_SLOT_CLASSES.values()}
     assert changed == {
         "EXPERT_FAMILIES": (experts, set()),
-        "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in (1, 2, 4)}, set()),
+        "GENERIC_SPARK_COUNTS": ({f"qwen4moe:fitq={tp}" for tp in range(1, 9)}, set()),
     }
-    assert {e["spark_tp"] for e in added.values()} == {1, 2, 4}
+    assert {e["spark_tp"] for e in added.values()} == set(range(1, 9))
     for entry in added.values():
         assert entry["dual"] and entry["experts"] == entry["spark_experts"] == sorted(experts)
         assert entry["qwen4_moe_kit"] == release.scopes_module(ROOT).qwen4_moe_kit_contract()

@@ -696,8 +696,10 @@ fn hy4_flash_spark_push_groups_hold_what_the_mount_reads() -> Result<()> {
     let loads = fitq2_spark_load_suffixes(package.view.snapshot(), &staged.iter().map(|(_, p)| p).collect::<Vec<_>>());
     assert!(loads[..2].iter().all(|load| load.is_ok()) && loads[2] == loads[3], "{loads:?}");
     assert!(loads[2].as_ref().is_err_and(|why| why.contains("layers.20") && why.contains("unavailable FITQ push shard")), "{loads:?}");
-    let refused = package.source.stage_rank(&selected, 3, 0, usize::MAX, int8_decode(), package.tile_order);
-    assert!(refused.err().context("3 Sparks were staged")?.to_string().contains("does not support world=3"));
+    for bad in [0usize, 9] {
+        let refused = package.source.stage_rank(&selected, bad, 0, usize::MAX, int8_decode(), package.tile_order);
+        assert!(refused.err().with_context(|| format!("{bad} Sparks were staged"))?.to_string().contains(&format!("does not support world={bad}")));
+    }
     Ok(())
 }
 

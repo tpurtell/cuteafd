@@ -611,7 +611,7 @@ pub fn write_routed_packages(
         for (layout_name, ep_groups, routed_tp, spark) in layouts {
             let layout_dir = dir.join("exl3").join(&pkg_name).join(layout_name);
             let local_width = geom.intermediate as usize / routed_tp;
-            let local_experts = geom.experts as usize / ep_groups;
+            let local_experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(geom.experts as usize, ep_groups).unwrap();
             for policy in &policies {
                 for capacity in policy.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
                     let kernel = policy.slot_kernel(capacity);
@@ -1759,15 +1759,19 @@ mod tests {
     }
 
     #[test]
-    fn routed_dual_activation_ep2_tp2_six_spark_refusal_and_int8_decode_resolve() {
+    fn routed_dual_activation_any_spark_split_and_int8_decode_resolve() {
         assert_eq!(ep_tp(1).unwrap(), (1, 1));
         assert_eq!(ep_tp(2).unwrap(), (1, 2));
+        assert_eq!(ep_tp(3).unwrap(), (3, 1));
         assert_eq!(ep_tp(4).unwrap(), (2, 2));
+        assert_eq!(ep_tp(5).unwrap(), (1, 5));
+        assert_eq!(ep_tp(6).unwrap(), (3, 2));
+        assert_eq!(ep_tp(7).unwrap(), (7, 1));
+        assert_eq!(ep_tp(8).unwrap(), (4, 2));
         for (rank, expected) in [(0, (2, 0, 2, 0)), (1, (2, 0, 2, 1)), (2, (2, 1, 2, 0)), (3, (2, 1, 2, 1))] {
             assert_eq!(spark_rank_partition(4, rank).unwrap(), expected);
         }
-        let err6 = format!("{:#}", ep_tp(6).unwrap_err());
-        assert!(err6.contains("1280 % 6 != 0") && err6.contains("512 % 6 != 0") && err6.contains("2 Sparks") && err6.contains("4 Sparks"));
+        assert!(ep_tp(0).is_err() && ep_tp(9).is_err());
 
         let dir = tempfile::tempdir().unwrap();
         let programs_path = write_planner_inputs(dir.path(), dense_code_4bpw, expert_code_4bpw);
@@ -2267,7 +2271,7 @@ mod tests {
     }
 
     #[test]
-    fn planner_4bpw_ep1_tp2_ep2_tp2_shortfall_and_six_spark_refusal() {
+    fn planner_4bpw_any_spark_split_shortfall_and_nine_spark_refusal() {
         static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
         let host = SimulatedHost::raptor();
         let dir = tempfile::tempdir().unwrap();
@@ -2495,9 +2499,31 @@ mod tests {
         );
         assert_eq!(spark_charges[60][0].owners, spark_charges[67][0].owners); // held=60..=67 Sparks hold [Clamp10] only
 
-        // 3. 6 Sparks FITQ 2.0 must fail closed in both PlanInput::plan and Launch::open.
-        let bad6 = input.plan(&PlanOptions {
-            placement: ExpertPlacement::Sparks { ranks: 6 },
+        // 3. Odd & EPxTP Spark counts (3, 5, 6, 7, 8) all plan cleanly under gcd(N, 10) (#1505);
+        //    9 Sparks fails closed in both PlanInput::plan and Launch::open.
+        for (sparks, want_ep, want_tp) in [(3usize, 3usize, 1usize), (5, 1, 5), (6, 3, 2), (7, 7, 1), (8, 4, 2)] {
+            let rep = input.plan(&PlanOptions {
+                placement: ExpertPlacement::Sparks { ranks: sparks },
+                spark_budget_bytes: Some(128 << 30),
+                layout: Some(LayoutOptions {
+                    host_memory: Some(host.host_ram),
+                    rtx_bytes: vec![96 << 30; 2],
+                    workspace_manifest: Some(programs.clone()),
+                    context_tokens: 32768,
+                    concurrency: 8,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }).unwrap_or_else(|e| panic!("Ling-3.3 {sparks} Sparks failed: {e:#}"));
+            let inv = rep.fitq2.as_ref().unwrap();
+            assert_eq!((inv.routed_ep, inv.routed_tp), (want_ep, want_tp), "{sparks} Sparks");
+            assert!(rep.fits && rep.placement_supported, "{sparks} Sparks: {:?}", rep.hints);
+            let mem = rep.memory_layout.as_ref().expect("memory layout");
+            assert!(mem.devices.iter().all(|d| d.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other"))),
+                "{sparks} Sparks non-zero other_bytes");
+        }
+        let bad9 = input.plan(&PlanOptions {
+            placement: ExpertPlacement::Sparks { ranks: 9 },
             layout: Some(LayoutOptions {
                 host_memory: Some(host.host_ram),
                 rtx_bytes: vec![96 << 30; 2],
@@ -2508,14 +2534,32 @@ mod tests {
             }),
             ..Default::default()
         });
-        let err6 = format!("{:#}", bad6.unwrap_err());
-        assert!(
-            err6.contains("6 Sparks") && err6.contains("1280"),
-            "6-Spark FITQ 2.0 plan refusal message mismatch: {err6}"
-        );
+        let err9 = format!("{:#}", bad9.unwrap_err());
+        assert!(err9.contains("invalid spark ranks: 9"), "9-Spark FITQ 2.0 plan refusal mismatch: {err9}");
         let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
         let catalog = Arc::new(Catalog::open(&view).unwrap());
-        let bad6_launch = format!(
+        let ok6_launch = Launch::open(
+            &view,
+            catalog.clone(),
+            &LaunchRequest {
+                purpose: Purpose::Serve,
+                programs: &programs,
+                sms: &[188, 188],
+                sparks: 6,
+                drafts: false,
+                kv_cache: MlaKvLayout::Fp8,
+                kda_state: KdaState::F32,
+                decode_rows: 64,
+                prefill_rows: 4096,
+                waves: 1,
+                context: 32768,
+                sequences: 8,
+                prefill: fitq_prefill::Request::Auto,
+                decode: fitq_decode::Request::AUTO,
+            },
+        ).expect("6-Spark Ling-3.3 launch must succeed under EP3xTP2");
+        assert_eq!(ok6_launch.bank.sparks(), 6);
+        let bad9_launch = format!(
             "{:#}",
             Launch::open(
                 &view,
@@ -2524,7 +2568,7 @@ mod tests {
                     purpose: Purpose::Serve,
                     programs: &programs,
                     sms: &[188, 188],
-                    sparks: 6,
+                    sparks: 9,
                     drafts: false,
                     kv_cache: MlaKvLayout::Fp8,
                     kda_state: KdaState::F32,
@@ -2540,8 +2584,8 @@ mod tests {
             .unwrap_err()
         );
         assert!(
-            bad6_launch.contains("1280 % 6 != 0") && bad6_launch.contains("512 % 6 != 0"),
-            "6-Spark FITQ 2.0 launch refusal mismatch: {bad6_launch}"
+            bad9_launch.contains("not on 9"),
+            "9-Spark FITQ 2.0 launch refusal mismatch: {bad9_launch}"
         );
     }
 
@@ -3013,8 +3057,21 @@ mod tests {
             bad_ws.partial_expert_cache.as_mut().unwrap().workspace_rows = 0;
             assert!(bad_ws.admit(bad_ws.request(Onboard::Layers(held_on), replies)).is_err());
 
-            // 4) Fail-closed `admit_with_boundary` checks: all 68 pinned, off + diagnostic
+            // 4) Fail-closed `admit_with_boundary` checks: 0 Sparks, all 68 pinned, off + diagnostic
             //    override, and non-InputMajor (`N64Major`) tile order for BOTH `static` and `on`.
+            let mut zero_spark_inputs = base_inputs.clone();
+            zero_spark_inputs.sparks = 0;
+            let zero_err = admit_with_boundary(
+                &launch,
+                zero_spark_inputs,
+                Onboard::Auto,
+                replies,
+                &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, ..Default::default() },
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(zero_err.contains("requires active Sparks (1 to 8 Sparks)"), "{zero_err}");
+
             let all_err = admit_with_boundary(
                 &launch,
                 base_inputs.clone(),
@@ -3345,7 +3402,11 @@ mod tests {
         assert!(!tp2.fits && refusal(&tp2).contains("1 coordinator GPU"), "{}", refusal(&tp2));
 
         let no_sparks = run_plan(1, 0, &|lo| lo.expert_swap_boundary = ExpertSwapBoundary::Static);
-        assert!(!no_sparks.fits && refusal(&no_sparks).contains("active Sparks"), "{}", refusal(&no_sparks));
+        assert!(
+            !no_sparks.fits && refusal(&no_sparks).contains("requires active Sparks (1 to 8 Sparks)"),
+            "{}",
+            refusal(&no_sparks)
+        );
 
         let all_pinned = run_plan(1, 4, &|lo| {
             lo.expert_swap_boundary = ExpertSwapBoundary::Static;
@@ -3601,5 +3662,67 @@ mod tests {
             vis_err.contains(qkv_name) && vis_err.contains("rot_in=128") && vis_err.contains("rot_in=16"),
             "vision arena sizing must reject QKV rot_in=16 mismatch, got: {vis_err}"
         );
+    }
+
+    /// #1505 R3 Point 2: automatic Spark count selection on Ling-3.3 FITQ 2.0 stays within `[1, 2, 4]`,
+    /// while explicit `SPARK_COUNT=3|5|6|7|8` succeeds and emits `[UNQUALIFIED_WORK]`.
+    #[test]
+    fn ling33_fitq2_auto_spark_count_stays_qualified_and_explicit_uneven_emits_unqualified_work() {
+        let host = SimulatedHost::raptor();
+        let dir = tempfile::tempdir().unwrap();
+        write_stock_package(dir.path(), |_| "fq6", expert_code_4bpw, |_| {});
+        let programs_dir = dir.path().join("programs");
+        std::fs::create_dir_all(&programs_dir).unwrap();
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let catalog = catalog::Catalog::open(&view).unwrap();
+        let programs = install(
+            &programs_dir,
+            &catalog.cfg,
+            catalog.routed_programs(&view).unwrap(),
+            &cuteafd_core::tp_units::FITQ_SPARK_WORLDS,
+            true,
+            exported_scratch,
+        );
+        static FAMILIES: [&'static dyn Family; 1] = [&crate::plan::Ling33];
+        let input = cuteafd_loader_plan::plan::PlanInput::open_with_families(dir.path(), &FAMILIES).unwrap();
+        let base_options = || PlanOptions {
+            placement: ExpertPlacement::Local,
+            vision: MediaMode::Off,
+            spark_budget_bytes: Some(128 << 30),
+            layout: Some(LayoutOptions {
+                host_memory: Some(host.host_ram),
+                rtx_bytes: vec![96 << 30],
+                spark_bytes: 128 << 30,
+                workspace_manifest: Some(programs.clone()),
+                context_tokens: 32768,
+                concurrency: 8,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for (available, want) in [(8usize, 4usize), (6, 4), (5, 4), (4, 4), (3, 2), (2, 2)] {
+            let report = input.plan_spark_count(&base_options(), available, None).unwrap();
+            assert!(report.fits && report.placement_supported, "auto {available}: {:?}", report.hints);
+            assert_eq!(report.spark_ranks, want, "auto {available}");
+            assert_eq!(report.spark_count_warning.is_some(), available != want, "auto {available}");
+            assert!(
+                report.unqualified_work_warnings.iter().all(|w| w.area != "fitq2_spark_world"),
+                "auto {available} must not emit fitq2_spark_world: {:?}",
+                report.unqualified_work_warnings
+            );
+        }
+        for sparks in [3usize, 5, 6, 7, 8] {
+            let report = input.plan_spark_count(&base_options(), 8, Some(sparks)).unwrap();
+            assert!(report.fits && report.placement_supported, "explicit {sparks}: {:?}", report.hints);
+            assert_eq!(report.spark_ranks, sparks, "explicit {sparks}");
+            assert!(
+                report
+                    .unqualified_work_warnings
+                    .iter()
+                    .any(|w| w.area == "fitq2_spark_world" && w.family == "ling33"),
+                "explicit {sparks} Sparks must emit fitq2_spark_world warning: {:?}",
+                report.unqualified_work_warnings
+            );
+        }
     }
 }

@@ -52,13 +52,31 @@ fn plan(
     });
     let prefix = names.next().context("missing GLM Flash routed layer")?;
     ensure!(names.next().is_none(), "ambiguous GLM Flash layer {layer}");
+    let (routed_tp, tp_rank, ep_groups, ep_rank) = if spark {
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, geometry.intermediate as usize)
+            .map_err(|_| anyhow::anyhow!(
+                "{prefix}: invalid GLM Flash FITQ 2.0 Spark world {world}"
+            ))?;
+        let (ep_rank, tp_rank) = split
+            .rank_coords(rank)
+            .map_err(|_| anyhow::anyhow!("{prefix}: invalid GLM Flash FITQ 2.0 Spark rank {rank}/{world}"))?;
+        (split.tp, tp_rank, split.ep, ep_rank)
+    } else {
+        (world, rank, 1, 0)
+    };
+    let expected_experts = cuteafd_core::tp_units::fitq_ep_group_size(
+        geometry.experts as usize,
+        ep_groups,
+        ep_rank,
+    )
+    .map_err(|_| anyhow::anyhow!("{prefix}: invalid GLM Flash EP group {ep_rank}/{ep_groups}"))?;
     let plan = plan_routed_layer_staging_ep(
         view,
         &prefix,
-        world,
-        rank,
-        1,
-        0,
+        routed_tp,
+        tp_rank,
+        ep_groups,
+        ep_rank,
         spark,
         policy.routed(),
         ExpertTileOrder::InputMajor,
@@ -69,7 +87,7 @@ fn plan(
     let expected_tiers = slot_layer_tiers(programs, &local_codes)?;
     ensure!(
         plan.hidden == geometry.hidden as usize
-            && plan.experts == geometry.experts as usize
+            && plan.experts == expected_experts
             && plan.global_intermediate == geometry.intermediate as usize
             && plan.gated
             && plan.tile_order == ExpertTileOrder::InputMajor

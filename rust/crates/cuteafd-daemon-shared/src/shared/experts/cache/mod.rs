@@ -500,7 +500,8 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
         let ep_groups = self.spark_world / routed_tp;
         for (&layer_id, target) in &self.targets {
             ensure!(
-                target.experts % ep_groups == 0 && target.global_intermediate % routed_tp == 0,
+                cuteafd_core::tp_units::fitq_ep_group_size(target.experts, ep_groups, 0).is_ok()
+                    && target.global_intermediate % routed_tp == 0,
                 "online layer {layer_id} geometry (E={}, I={}) incompatible with EP{ep_groups}xTP{routed_tp}",
                 target.experts,
                 target.global_intermediate
@@ -1067,14 +1068,20 @@ impl<C: ExpertPullClient, R: RepackExecutor> OnlineSwapCoordinator<C, R> {
                         }
                     };
                     let ep_groups = self.spark_world / self.routed_tp;
-                    let ep_block = self.targets[&dec.layer_id].experts / ep_groups;
-                    let expected_ep_rank = dec.promote_expert / ep_block;
-                    let rank_base = expected_ep_rank * self.routed_tp;
-                    let ranks_ordered = shares.len() == self.routed_tp
-                        && shares
-                            .iter()
-                            .enumerate()
-                            .all(|(tp, s)| usize::from(s.rank) == rank_base + tp);
+                    let expected_ep_rank = cuteafd_core::tp_units::fitq_expert_group(
+                        dec.promote_expert,
+                        self.targets[&dec.layer_id].experts,
+                        ep_groups,
+                    )
+                    .map(|slot| slot.ep_rank);
+                    let ranks_ordered = expected_ep_rank.is_ok_and(|ep_rank| {
+                        let rank_base = ep_rank * self.routed_tp;
+                        shares.len() == self.routed_tp
+                            && shares
+                                .iter()
+                                .enumerate()
+                                .all(|(tp, s)| usize::from(s.rank) == rank_base + tp)
+                    });
                     let total_share_bytes = shares
                         .iter()
                         .try_fold(0u64, |acc, s| acc.checked_add(u64::from(s.bytes)));

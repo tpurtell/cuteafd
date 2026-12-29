@@ -46,7 +46,7 @@ use cuteafd_loader_placement::{
     formats::{
         fitq2::{
             dense_codes_hint, fitq2_routed_programs, fitq2_routed_programs_of, plan_dense_projection,
-            plan_routed_layer_staging, plan_routed_staging, Fitq2RoutedAbi, Fitq2SlotsRecord,
+            plan_routed_layer_staging, Fitq2RoutedAbi, Fitq2SlotsRecord,
             DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, PhysicalPart,
             RoutedLayerStaging,
         },
@@ -1452,7 +1452,7 @@ pub fn plan_balanced_partial_fill(
 }
 
 /// Plan `#1061` [`RoutedLayerStaging`] descriptors for every NemoChonk trunk routed MoE sublayer
-/// on `(rank, world)` and verify exact byte parity against `catalog.routed_manifest`.
+/// on `(rank, world)` (using `fitq_spark_split` for Sparks) and verify accounting & EP block coverage.
 pub fn plan_trunk_routed_staging(
     cfg: &NemoChonkConfig,
     catalog: &Fitq2Catalog,
@@ -1462,7 +1462,29 @@ pub fn plan_trunk_routed_staging(
     spark: bool,
     tile_order: ExpertTileOrder,
 ) -> Result<BTreeMap<usize, RoutedLayerStaging>> {
-    let raw = plan_routed_staging(view, world, rank, spark, false, tile_order)?;
+    let (routed_tp, tp_rank, ep_groups, ep_rank) = if spark {
+        let split = cuteafd_core::tp_units::fitq_spark_split(world, cfg.moe.expert_hidden_dim)
+            .map_err(|_| anyhow::anyhow!(
+                "invalid NemoChonk FITQ 2.0 Spark world {world} for expert_hidden_dim {}",
+                cfg.moe.expert_hidden_dim
+            ))?;
+        let (ep_rank, tp_rank) = split
+            .rank_coords(rank)
+            .map_err(|_| anyhow::anyhow!("invalid NemoChonk FITQ 2.0 Spark rank {rank}/{world}"))?;
+        (split.tp, tp_rank, split.ep, ep_rank)
+    } else {
+        (world, rank, 1, 0)
+    };
+    let raw = cuteafd_loader_placement::formats::fitq2::plan_routed_staging_ep(
+        view,
+        routed_tp,
+        tp_rank,
+        ep_groups,
+        ep_rank,
+        spark,
+        false,
+        tile_order,
+    )?;
     let expected_sublayers: BTreeSet<usize> = cfg
         .moe_blocks()
         .into_iter()
@@ -1489,22 +1511,31 @@ pub fn plan_trunk_routed_staging(
             "NemoChonk routed layer {prefix} spark provenance ({}) differs from requested {spark}",
             layer.spark
         );
-        const CUDA_PAGE_BYTES: u64 = 2 << 20;
-        let expected_arena = catalog.routed_manifest.resident_arena_bytes(
-            V41Exl3Layer::Backbone(sublayer),
-            world,
-            rank,
-            spark,
-        )?;
-        let rounded_arena = layer
-            .arena_bytes
-            .checked_next_multiple_of(CUDA_PAGE_BYTES)
-            .context("NemoChonk FITQ 2.0 routed arena 2 MiB rounding overflow")?;
-        ensure!(
-            rounded_arena == expected_arena,
-            "{prefix}: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
-            layer.arena_bytes,
-        );
+        if ep_groups == 1 {
+            const CUDA_PAGE_BYTES: u64 = 2 << 20;
+            let expected_arena = catalog.routed_manifest.resident_arena_bytes(
+                V41Exl3Layer::Backbone(sublayer),
+                routed_tp,
+                tp_rank,
+                spark,
+            )?;
+            let rounded_arena = layer
+                .arena_bytes
+                .checked_next_multiple_of(CUDA_PAGE_BYTES)
+                .context("NemoChonk FITQ 2.0 routed arena 2 MiB rounding overflow")?;
+            ensure!(
+                rounded_arena == expected_arena,
+                "{prefix}: #1061 routed arena {} B (2 MiB rounded {rounded_arena} B) differs from V41Exl3Manifest {expected_arena} B",
+                layer.arena_bytes,
+            );
+        } else {
+            cuteafd_loader_placement::formats::fitq2::verify_fitq2_ep_expert_block(
+                &layer,
+                ep_rank,
+                ep_groups,
+                cfg.moe.num_experts,
+            )?;
+        }
         by_sublayer.insert(sublayer, layer);
     }
     ensure!(
@@ -1691,6 +1722,33 @@ pub fn verify_fitq2_routed_manifest_for(
     fitq_decode: fitq_decode::Decode,
     expected_capacity: Option<u32>,
 ) -> Result<fitq_prefill::Policy> {
+    verify_fitq2_routed_manifest_with_experts(
+        manifest,
+        cfg,
+        tiers,
+        expected_intermediate,
+        cfg.moe.num_experts,
+        expected_compute,
+        a8_block,
+        requested,
+        fitq_decode,
+        expected_capacity,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn verify_fitq2_routed_manifest_with_experts(
+    manifest: &Value,
+    cfg: &NemoChonkConfig,
+    tiers: &[usize],
+    expected_intermediate: Option<usize>,
+    expected_experts: usize,
+    expected_compute: Option<[u64; 2]>,
+    a8_block: Option<A8Block>,
+    requested: fitq_prefill::Request,
+    fitq_decode: fitq_decode::Decode,
+    expected_capacity: Option<u32>,
+) -> Result<fitq_prefill::Policy> {
     let routed = RoutedBackend::Exl3 {
         codebook: Exl3Codebook::FitqF32,
         tiers: tiers.to_vec(),
@@ -1827,12 +1885,11 @@ pub fn verify_fitq2_routed_manifest_for(
         .context("NemoChonk FITQ 2.0 routed manifest lacks top_k")?;
     ensure!(
         hidden == cfg.moe.expert_latent_dim as u64
-            && experts == cfg.moe.num_experts as u64
+            && experts == expected_experts as u64
             && topk == cfg.moe.num_experts_per_tok as u64,
         "NemoChonk FITQ 2.0 routed manifest geometry (hidden={hidden}, experts={experts}, topk={topk}) \
-         differs from config ({}, {}, {})",
+         differs from expected ({}, {expected_experts}, {})",
         cfg.moe.expert_latent_dim,
-        cfg.moe.num_experts,
         cfg.moe.num_experts_per_tok
     );
     if let Some(want_inter) = expected_intermediate {
@@ -3262,13 +3319,15 @@ pub fn verify_fitq2_program_bank_with_partial(
     let mut spark_tile_order: Option<ExpertTileOrder> = None;
     let moe_layers = cfg.moe_blocks().len();
     if req.sparks > 0 && req.onboard_layers < moe_layers {
-        let h128_blocks = cfg.moe.expert_hidden_dim / FITQ2_ROTATION_WIDTH;
-        ensure!(
-            h128_blocks > 0 && h128_blocks % req.sparks == 0,
-            "NemoChonk FITQ 2.0 requires an even H128 Spark world ({} Sparks do not divide {h128_blocks})",
-            req.sparks
-        );
-        let expected_inter = cfg.moe.expert_hidden_dim / req.sparks;
+        let split = cuteafd_core::tp_units::fitq_spark_split(req.sparks, cfg.moe.expert_hidden_dim)
+            .map_err(|_| anyhow::anyhow!(
+                "NemoChonk FITQ 2.0 supports 1..=8 Sparks, got {}",
+                req.sparks
+            ))?;
+        let expected_inter = split.width;
+        let compiled_experts =
+            cuteafd_core::tp_units::fitq_ep_compiled_experts(cfg.moe.num_experts, split.ep)
+                .map_err(|_| anyhow::anyhow!("invalid NemoChonk FITQ 2.0 EP world {}", split.ep))?;
         let executions = crate::placement::families::nemochonk::spark_executions_for(
             cfg,
             &catalog.routed_backend(),
@@ -3295,11 +3354,12 @@ pub fn verify_fitq2_program_bank_with_partial(
                             path.display()
                         )
                     })?;
-                    verify_fitq2_routed_manifest_for(
+                    verify_fitq2_routed_manifest_with_experts(
                         &doc,
                         cfg,
                         trunk_tiers,
                         Some(expected_inter),
+                        compiled_experts,
                         Some([12, 1]),
                         Some(catalog.a8_block),
                         req.fitq_prefill,

@@ -1,4 +1,5 @@
 """FITQ 2.0 codes and slot packages, shared by the offline exporters."""
+import math
 
 EXL3_SLOT_MENUS = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
 
@@ -7,8 +8,50 @@ FITQ_A8_DECODE_CAPACITIES = (1, 16, 64)
 # Native compute capability and top-k reply type of the INT8 decode programs.
 FITQ_A8_DECODE_TARGETS = {"coordinator": ((12, 0), "fp32"), "spark": ((12, 1), "bf16")}
 LING33_EXPERTS = ("ling33_unclamped", "ling33_clamp10")
-# World -> (EP groups, TP ranks per group). Ranks within each group share the expert subset.
-LING33_SPARK_LAYOUTS = {1: (1, 1), 2: (1, 2), 4: (2, 2)}
+# Every FITQ 2.0 family serves 1..=8 Sparks by one rule (#1505): tp = gcd(N, U), ep = N // tp.
+FITQ_SPARK_WORLDS = tuple(range(1, 9))
+
+
+def fitq_spark_split(world: int, intermediate: int) -> tuple[int, int, int]:
+    """Universal FITQ 2.0 Spark layout rule (#1505): (ep, tp, width) for 1..=8 Sparks.
+
+    Mirrors ``cuteafd_core::tp_units::fitq_spark_split``.
+    """
+    if type(world) is not int or not 1 <= world <= 8:
+        raise ValueError(f"FITQ 2.0 Spark layout requires 1..=8 Sparks, got {world!r}")
+    if type(intermediate) is not int or intermediate <= 0 or intermediate % 128 != 0:
+        raise ValueError(f"FITQ 2.0 intermediate must be a positive multiple of 128, got {intermediate!r}")
+    units = intermediate // 128
+    tp = math.gcd(world, units)
+    ep = world // tp
+    return ep, tp, (units // tp) * 128
+
+
+def fitq_ep_compiled_experts(total_experts: int, ep: int) -> int:
+    """Upper-limit expert count compiled into a slot program: ceil(E / ep)."""
+    if type(total_experts) is not int or type(ep) is not int or ep < 1 or total_experts < ep:
+        raise ValueError(f"invalid FITQ EP partition: total_experts={total_experts!r}, ep={ep!r}")
+    return (total_experts + ep - 1) // ep
+
+
+def fitq_auto_spark_worlds(family: str, intermediate: int | None = None) -> tuple[int, ...] | None:
+    """Per-family default auto-selected FITQ 2.0 Spark counts when SPARK_COUNT is unset.
+
+    Mirrors ``cuteafd_core::tp_units::fitq_auto_spark_worlds`` (the even-split counts each
+    family accepted prior to #1505; not every count has a live hardware measurement yet).
+    Explicit ``SPARK_COUNT=1..=8`` is always admitted.
+    """
+    if family in ("glm5_flash", "qwen4_moe"):
+        return (1, 2, 4, 8)
+    if family in ("hy4_flash", "ling33"):
+        return (1, 2, 4)
+    if family == "glm54":
+        return (2, 4)
+    if family == "nemochonk":
+        return (1, 2, 4, 7, 8) if intermediate == 7168 else (1, 2, 4, 8)
+    return None
+
+
 # The geometries whose slot packages can hold routed INT8 decode, by role.
 FITQ_SLOT_A8_DECODE_GEOMETRIES = {
     role: ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", *LING33_EXPERTS)

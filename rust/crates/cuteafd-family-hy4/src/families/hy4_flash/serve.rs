@@ -1420,6 +1420,15 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                 )?;
                 session.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
                 devices[0].run(|| link.bootstrap(&session))?;
+                if launch.is_some() {
+                    if let Some(warning) = cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(
+                        "hy4_flash",
+                        cuteafd_core::ExpertGeometry::HY4_FLASH.intermediate as usize,
+                        worker_args.peers.len(),
+                    ) {
+                        warning.emit();
+                    }
+                }
                 Some(link)
             } else {
                 None

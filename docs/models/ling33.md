@@ -38,7 +38,7 @@ Ling-3.2-flash has the same `model_type`. The two are told apart by `index_compr
 
 ## Layouts
 
-1 or 2 RTX PRO 6000, alone or with 1, 2 or 4 Sparks.
+1 or 2 RTX PRO 6000, alone or with 1 to 8 Sparks (automatic Spark selection keeps the default counts 1, 2 or 4; set `SPARK_COUNT` explicitly for 3, 5, 6, 7 or 8).
 
 What `cuteafd plan` calculates for the 152.2 GB package with 2 bits, 16 requests at once, no vision and every other option at its
 default (calculated on 27 December 2026 at 8e16cd73c6, not measured):
@@ -56,9 +56,8 @@ default (calculated on 27 December 2026 at 8e16cd73c6, not measured):
 
 Two cards hold this package without a Spark. These estimates apply only to the quick encoding. The published 4-bit package has run on two RTX with two Sparks.
 
-- Other numbers of Sparks are refused. With 6, neither the 512 experts nor their 1,280 rows can be divided evenly.
-- 4 Sparks work as two groups with half of the experts each, and the two Sparks of a group have half of every expert. 2 Sparks
-  have half of every expert each.
+- Any count from 1 to 8 Sparks is accepted via `tp = gcd(N, 10)` and `ep = N / tp` (for example 3 -> EP3xTP1, 5 -> EP1xTP5, 6 -> EP3xTP2, 7 -> EP7xTP1, 8 -> EP4xTP2). Automatic selection without `SPARK_COUNT` stays on the default auto counts 1, 2 or 4; naming 3, 5, 6, 7 or 8 explicitly runs and emits an `[UNQUALIFIED_WORK]` warning until measured.
+- 4 Sparks keep two contiguous halves (`0..256` and `256..512`, EP2xTP2), with each pair splitting every expert in half. Counts with `ep >= 3` interleave experts across groups (`e % ep`). 2 Sparks have half of every expert each.
 - With two cards, both share the KDA heads and the MLPs, and each MLA layer lies whole on one of them (`ATTENTION_PLACEMENT=layers`,
   the only placement there). The first card has 5 of the 9, the embedding and the head. With the drafter and without Sparks it has 7
   of the 9, because the drafter takes room on the second card: [the drafter](#the-drafter).
@@ -244,7 +243,7 @@ The speed says little about the finished model: the drafter is missing, and deco
 Runs of 27 December 2026 with **the quickly encoded 2-bit package** (142 GiB), INT8 in prefill and decode, no drafter, no decode graphs.
 34 of the 68 expert layers were on the cards, 38 to 71 on the Sparks. With two cards that was set by hand, because the server's own choice
 leaves only one layer to 4 Sparks. The runs with 1 and 2 Sparks are of commit `34da47663e`, those with 4 of `34ea7de688`, which adds the
-expert halves of 4 Sparks. The machine that sent the package was busy with other work.
+contiguous expert halves (EP2xTP2) of 4 Sparks. The machine that sent the package was busy with other work.
 
 | | 1 RTX + 1 Spark | 1 RTX + 2 Sparks | 1 RTX + 4 Sparks | 2 RTX + 4 Sparks |
 | --- | --- | --- | --- | --- |
@@ -255,7 +254,7 @@ expert halves of 4 Sparks. The machine that sent the package was busy with other
 
 - The diagnostic takes the last 64 prefill rows of one fixed prompt of 211 tokens. Its KL covers only the tokens that are in both top-1024
   sets, renormalized over them. It can show a fault in the engine, but only [generated rows](#quality-against-the-original) count for quality.
-- 4 Sparks are two pairs with half of the experts each. If all experts of a row lie in one pair, the first expert layer on the Sparks
+- 4 Sparks are two pairs with contiguous halves of the experts each (`0..256` and `256..512`). If all experts of a row lie in one pair, the first expert layer on the Sparks
   gives the same bits as with 2 Sparks.
 - With 2 Sparks and 16-bit prefill, the same diagnostic gave 56 rows and 0.066.
 - One start through `run.sh` with 1 RTX + 2 Sparks and `VISION=auto` had the image tower on a Spark. Three requests with pictures (two

@@ -207,19 +207,21 @@ impl Fitq2RankPlan {
         let ep_groups = world / routed_tp;
         let ep_rank = rank / routed_tp;
         let expected_tp_rank = rank % routed_tp;
+        let expected_local_experts = cuteafd_core::tp_units::fitq_ep_group_size(
+            expected_total_experts,
+            ep_groups,
+            ep_rank,
+        )
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "{}: invalid FITQ 2.0 Spark EP group {ep_rank}/{ep_groups} for expected_total_experts {expected_total_experts}",
+                first.layer_prefix
+            )
+        })?;
         ensure!(
-            expected_total_experts > 0 && expected_total_experts % ep_groups == 0,
-            "{}: FITQ 2.0 Spark ep_groups {ep_groups} must evenly divide expected_total_experts {expected_total_experts}",
-            first.layer_prefix
-        );
-        let derived_total_experts = first
-            .experts
-            .checked_mul(ep_groups)
-            .context("FITQ 2.0 Spark total expert count overflow")?;
-        ensure!(
-            derived_total_experts == expected_total_experts,
-            "{}: FITQ 2.0 Spark rank {rank} plan covers {derived_total_experts} total experts \
-             ({} local x {ep_groups} EP groups), expected {expected_total_experts}",
+            first.experts == expected_local_experts,
+            "{}: FITQ 2.0 Spark rank {rank} (EP group {ep_rank}/{ep_groups}) plan covers {} local experts, \
+             expected {expected_local_experts} (total {expected_total_experts})",
             first.layer_prefix,
             first.experts
         );

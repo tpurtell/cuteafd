@@ -246,7 +246,7 @@ pub async fn run_serve(mut args: ServeArgs, loading: crate::shared::api::Loading
 fn console_layout(args: &ServeArgs, model: &str, max_sequences: usize, speculator: Option<console::Speculator>) -> console::Layout {
     use console::{Color::*, StepGroup};
     let mut layout = console::Layout::new("glm5_flash", model.into(), args.engine.snapshot.clone());
-    let sparks = args.engine.peers.as_deref().map_or(0, |peers| peers.split(',').count());
+    let sparks = super::peer_count(args.engine.peers.as_deref());
     layout.hardware = console::hardware(1 + usize::from(args.engine.split_device.is_some()), sparks,
         args.engine.local_experts);
     layout.split = args.engine.split_device.map(|_| "head split".into());
@@ -380,8 +380,15 @@ fn serve_loop(mut args: super::EngineArgs, mut receive: mpsc::Receiver<NativeReq
         let _capture_session = crate::shared::decode_graph::CaptureWatch::session();
         let spark = matches!(engine.experts(), Some(super::engine::Experts::Spark { .. }));
         if opened.view.fitq2().is_some() {
-            let sparks = if spark { args.peers.as_deref().map_or(0, |peers| peers.split(',').count()) } else { 0 };
+            let sparks = if spark { super::peer_count(args.peers.as_deref()) } else { 0 };
             fitq2_serving_warning(&args, &opened.view, sparks)?.emit();
+            if let Some(warning) = cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(
+                "glm5_flash",
+                cuteafd_core::ExpertGeometry::GLM5_FLASH.intermediate as usize,
+                sparks,
+            ) {
+                warning.emit();
+            }
         }
         console::layer_classes(engine.weights.layers.iter().map(|l| console::layer_class(l.dense, spark)).collect());
         schedule(engine, &opened, &args.snapshot, &mut receive, &stats, lanes, policy, decode_share, &prefix,

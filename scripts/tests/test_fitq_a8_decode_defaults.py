@@ -257,7 +257,7 @@ include("{EXL3_CMAKE}")
     assert {name for name, text in stamps.items() if "|fitq-a8-decode" in text} == set(stamps)
 
 
-@pytest.mark.parametrize("arch,counts", [(120, ""), (121, ""), (121, "4"), (121, "6")])
+@pytest.mark.parametrize("arch,counts", [(120, ""), (121, ""), (121, "4"), (121, "6"), (121, "9")])
 def test_ling33_expert_cmake_and_release_union(tmp_path, arch, counts):
     registry = _load_module("ling33_fitq", ROOT / "python/tools/lib/_fitq_aot.py")
     release = _load_module("ling33_release", RELEASE_SCOPE)
@@ -266,7 +266,7 @@ def test_ling33_expert_cmake_and_release_union(tmp_path, arch, counts):
     contracts = release.fitq_slot_packages(ROOT, entries)
     assert set(contracts) == set(entries)
     for contract in contracts.values():
-        assert release.fitq_worlds(None, contract["geometry"]) == [1, 2, 4]
+        assert release.fitq_worlds(None, contract["geometry"]) == list(range(1, 9))
         for programs in contract["programs"].values():
             assert {name for name in programs if name.endswith("-a8-decode")} == {
                 "m1-a8-decode", "m16-a8-decode", "m64-a8-decode"}
@@ -292,8 +292,8 @@ include("{EXL3_CMAKE}")
     build = tmp_path / "build"
     result = subprocess.run(["cmake", "-S", str(tmp_path), "-B", str(build), "-G", "Ninja"],
                             text=True, capture_output=True, timeout=60)
-    if counts == "6":
-        assert result.returncode and "1, 2 or 4 Sparks" in result.stderr
+    if counts == "9":
+        assert result.returncode and "1..8 Sparks" in result.stderr
         return
     assert result.returncode == 0, result.stderr
     commands = (build / "build.ninja").read_text().splitlines()
@@ -303,9 +303,11 @@ include("{EXL3_CMAKE}")
         if arch == 120:
             assert "--require-layout rtx-tp1,rtx-tp2" in command
         else:
-            profiles = ["tp4-width640"] if counts else ["tp1-width1280", "tp2-width640", "tp4-width640"]
+            all_profiles = [f"tp{w}-width{registry.fitq_spark_split(w, 1280)[2]}" for w in range(1, 9)]
+            profiles = [f"tp{counts}-width{registry.fitq_spark_split(int(counts), 1280)[2]}"] if counts else all_profiles
             assert re.findall(r"--profile (\S+)", command) == profiles
-            assert "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3" in command
+            check_world = int(counts) if counts else 6
+            assert ",".join(f"tp{check_world}-rank{r}" for r in range(check_world)) in command
 
 
 def test_release_scope_wants_the_routed_int8_decode_of_every_slot_class():
@@ -769,7 +771,9 @@ def test_release_exports_the_glm54_examples_with_their_expert_layouts():
         assert {p for p in experts if p.startswith("glm:") and p.endswith("-fitq")} == packages
         counts = release.tokens(env["CUTEAFD_RELEASE_GENERIC_SPARK_COUNTS"])
         # Only the full release expands the example layouts to every valid Spark count.
-        expected = {"glm:fitq=2", "glm:fitq=4"} if scope == "all" else {"glm:fitq=4"}
+        expected = {
+            f"glm:fitq={world}" for world in range(1, 9)
+        } if scope == "all" else {"glm:fitq=4"}
         assert {count for count in counts if count.startswith("glm:fitq=")} == expected
 
 

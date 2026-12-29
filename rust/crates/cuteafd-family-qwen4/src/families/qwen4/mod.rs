@@ -3730,6 +3730,13 @@ impl Opened {
         if let Some(cache) = partial_expert_cache.as_ref() {
             expert_swap_unqualified_warning(cache.plan.boundary, active_spark_world).emit();
         }
+        if let Some(warning) = cuteafd_core::tp_units::fitq_unqualified_spark_world_warning(
+            "qwen4_moe",
+            live_fitq2.catalog.geometry.moe_intermediate,
+            active_spark_world,
+        ) {
+            warning.emit();
+        }
         if let Some(drafter) = draft_admission {
             crate::shared::draft::report::publish(admission::fitq2_drafter_report(
                 &device_ids,

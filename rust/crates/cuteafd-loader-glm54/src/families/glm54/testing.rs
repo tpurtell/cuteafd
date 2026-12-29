@@ -573,16 +573,20 @@ pub const CORE: [Operand; 6] = [Operand::QA, Operand::QB, Operand::O, Operand::G
 pub fn write_programs(dir: &Path, routed: SlotPrograms, cards: &[usize], sparks: &[usize]) -> PathBuf {
     let programs = dir.join("PROGRAMS.json");
     std::fs::write(&programs, b"{\"programs\":[]}").unwrap();
-    let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), cards, false))
-        .chain(sparks.iter().flat_map(|&world| (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), world, true))));
-    for (layout, world, spark) in layouts {
+    let layouts = cards.iter().map(|&cards| (format!("rtx-tp{cards}"), 2048 / cards, 256usize, false))
+        .chain(sparks.iter().flat_map(|&world| {
+            let split = cuteafd_core::tp_units::fitq_spark_split(world, 2048).unwrap();
+            let experts = cuteafd_core::tp_units::fitq_ep_compiled_experts(256, split.ep).unwrap();
+            (0..world).map(move |rank| (format!("tp{world}-rank{rank}"), split.width, experts, true))
+        }));
+    for (layout, width, experts, spark) in layouts {
         let layout = dir.join("exl3").join(routed::package_name(routed)).join(layout);
         for capacity in routed::PROGRAMS.capacities(Exl3RowPolicy::Nearest, 4096).unwrap() {
             let (kernel, prefill) = (routed::PROGRAMS.slot_kernel(capacity), capacity > 128);
             let mut manifest = offline_capacity_manifest(routed::GEOMETRY, spark,
-                2048 / world, 256, capacity, prefill);
+                width, experts, capacity, prefill);
             for (key, value) in json!({
-                "intermediate":2048 / world, "experts":256, "top_k":8, "swiglu_limit":null, "compute":[12, u8::from(spark)],
+                "intermediate":width, "experts":experts, "top_k":8, "swiglu_limit":null, "compute":[12, u8::from(spark)],
                 "sms":if spark { 48 } else { 188 }, "output_dtype":if spark { "bf16" } else { "fp32" }, "codebook":"fitq", "fitq_abi":1, "fitq2_routed_layout":"option_c_input_major",
                 "bits":routed.class.menu(), "decode_capacity":!prefill, "direct":false, "activations":"a8",
                 "native_info_version":cuteafd_ffi::SLOT_NATIVE_INFO_VERSION,

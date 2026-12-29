@@ -505,6 +505,12 @@ fn layout_for_experts(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::
                 spark_ranks > 0,
                 "GLM Flash EXPERT_SWAP_BOUNDARY={mode} requires Spark workers"
             );
+            if mode.is_online() {
+                crate::plan::families::glm5_flash::fitq2::ensure_online_swap_world(
+                    spark_ranks,
+                    cfg.moe_intermediate,
+                )?;
+            }
         }
         let selected = if let Some((view, _)) = fitq {
             fitq2::admit(view, inputs, sms as usize, options, process)?

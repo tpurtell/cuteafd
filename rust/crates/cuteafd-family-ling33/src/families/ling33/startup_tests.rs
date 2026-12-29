@@ -234,8 +234,8 @@ fn the_launch_without_sparks_has_every_layer_and_a_budget_on_the_cards() -> Resu
 fn what_needs_no_card_is_refused_before_the_library_is_loaded() -> Result<()> {
     let refusal = |flags: &[&str]| Ok::<_, anyhow::Error>(format!("{:#}", with_runtime(&Fixture::new(testing::expert_code_2bpw, flags)?.args, |_| Ok(())).unwrap_err()));
     let three = "192.0.2.1:19441,192.0.2.2:19441,192.0.2.3:19441";
-    let six = format!("{three},192.0.2.4:19441,192.0.2.5:19441,192.0.2.6:19441");
-    for (peers, message) in [(three, "not on 3"), (&six, "cannot run on 6 Sparks"), (SPARKS, "needs the memory of every Spark")] {
+    let nine = (1..=9).map(|i| format!("192.0.2.{i}:19441")).collect::<Vec<_>>().join(",");
+    for (peers, message) in [(&nine as &str, "9"), (three, "needs the memory of every Spark"), (SPARKS, "needs the memory of every Spark")] {
         let error = refusal(&["--peers", peers])?;
         assert!(error.contains(message) && !error.contains("/n.so"), "{peers}: {error}");
     }

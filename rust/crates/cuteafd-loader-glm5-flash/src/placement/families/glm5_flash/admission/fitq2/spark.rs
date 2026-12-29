@@ -345,7 +345,16 @@ fn solve<'a>(
     } else {
         (0, 0)
     };
-    let (_, inventory) = routed_slices(view, world, true, rtx.policy.staging_policy().routed())?;
+    let split = if online_mode {
+        crate::plan::families::glm5_flash::fitq2::ensure_online_swap_world(
+            world,
+            input.cfg.moe_intermediate,
+        )?
+    } else {
+        cuteafd_core::tp_units::fitq_spark_split(world, input.cfg.moe_intermediate)
+            .map_err(|_| anyhow::anyhow!("invalid GLM Flash FITQ Spark world {world}"))?
+    };
+    let (_, inventory) = routed_slices(view, split.tp, true, rtx.policy.staging_policy().routed())?;
     let n = working.spark_layers.len();
     let mut candidates = BTreeMap::new();
     if input.onboard == Onboard::Auto {
@@ -353,15 +362,20 @@ fn solve<'a>(
     }
     let mut ranks = Vec::new();
     for (rank, &workspace) in owners.iter().enumerate() {
-        let mut routed = plan_routed_staging(
+        let (ep_rank, tp_rank) = split
+            .rank_coords(rank)
+            .map_err(|_| anyhow::anyhow!("invalid GLM Flash FITQ Spark rank {rank}/{world}"))?;
+        let mut routed = cuteafd_loader_placement::formats::fitq2::plan_routed_staging_ep(
             view,
-            world,
-            rank,
+            split.tp,
+            tp_rank,
+            split.ep,
+            ep_rank,
             true,
             rtx.policy.staging_policy().routed(),
             ExpertTileOrder::InputMajor,
         )?;
-        let layers = routed_layers(input.cfg, &routed, &inventory, programs)?
+        let layers = routed_layers(input.cfg, &routed, &inventory, programs, split.ep, ep_rank)?
             .context("missing FITQ Spark inventory")?;
         let layers = layers.get(first..).context("invalid FITQ Spark suffix")?;
         ensure!(layers.len() == n, "invalid FITQ Spark layer inventory");
@@ -672,6 +686,10 @@ fn solve_static_partial<'a>(
 
     // Precompute exact online `#1518` pull staging + host metadata staging sizes when `boundary == On`.
     let online_plan_meta = if online_mode {
+        let split = crate::plan::families::glm5_flash::fitq2::ensure_online_swap_world(
+            world,
+            input.cfg.moe_intermediate,
+        )?;
         let codes_by_layer = cuteafd_loader_placement::formats::fitq2::fitq2_layer_codes(view)?;
         let mut max_expert_pull_bytes = 0u64;
         for codes in codes_by_layer.values() {
@@ -680,13 +698,13 @@ fn solve_static_partial<'a>(
                     let share = fitq2_spark_share_bytes_for_codes(
                         input.cfg.hidden,
                         input.cfg.moe_intermediate,
-                        world,
+                        split.tp,
                         true,
                         fc1 as u32,
                         fc2 as u32,
                     )?;
                     let total = share
-                        .checked_mul(world as u64)
+                        .checked_mul(split.tp as u64)
                         .context("online expert pull bytes overflow")?;
                     max_expert_pull_bytes = max_expert_pull_bytes.max(total);
                 }
@@ -753,7 +771,7 @@ fn solve_static_partial<'a>(
             active_rtx.policy.staging_policy().routed(),
             ExpertTileOrder::InputMajor,
         )?;
-        let whole_refs = routed_layers(input.cfg, &rtx_routed, &rtx_inventory, programs)?
+        let whole_refs = routed_layers(input.cfg, &rtx_routed, &rtx_inventory, programs, 1, 0)?
             .context("missing GLM Flash FITQ whole RTX layers")?;
         let names: Vec<String> = whole_refs[..pinned_p]
             .iter()

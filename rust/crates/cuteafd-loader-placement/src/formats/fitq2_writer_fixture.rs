@@ -226,7 +226,7 @@ mod tests {
             let slot_refs = slots.values().collect::<Vec<_>>();
             assert_eq!(resident_accounting(&[], &[], &slot_refs)?.routed_replicated_rotation_bytes, 0);
         }
-        // EP2 over layer 0: experts 0-1 use fq1p25 + fq1p75, experts 2-3 fq2 (FC1) and fq1p75 + fq2 (FC2).
+        // Contiguous EP2 over layer 0: experts 0-1 use fq1p25 + fq1p75, experts 2-3 use fq2 (FC1) and fq1p75 + fq2 (FC2).
         for (ep_rank, codes) in [(0, vec![FITQ_FQ1P25, FITQ_FQ1P75]), (1, vec![FITQ_FQ1P75, FITQ_FQ2])] {
             let plan = plan_routed_layer_staging_ep(&view, "model.layers.0.mlp", 1, 0, 2, ep_rank, false, false,
                 ExpertTileOrder::InputMajor)?;

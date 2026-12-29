@@ -65,7 +65,7 @@ pub(super) fn layout(
                 .downcast_ref::<TooSmall>()
                 .map_or(
                     match catalog.format {
-                        Format::Fitq2 => "Ling-3.3-flash FITQ 2.0 runs on 1 or 2 RTX cards with 0 (2bpw on 2x RTX), 1, 2, or 4 Sparks.",
+                        Format::Fitq2 => "Ling-3.3-flash FITQ 2.0 runs on 1 or 2 RTX cards with 0 (2bpw on 2x RTX) or up to 8 Sparks.",
                         Format::Fp8 => "The official Ling-3.3-flash checkpoint runs on 1 or 2 RTX cards with up to 8 Sparks.",
                     },
                     |err| &err.remedy,
@@ -112,7 +112,7 @@ fn with_sparks(
         }
         ensure!(
             sparks > 0,
-            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (1, 2, or 4 Sparks)"
+            "Ling-3.3-flash EXPERT_SWAP_BOUNDARY={mode} requires active Sparks (1 to 8 Sparks)"
         );
         ensure!(
             !mode.is_online() || options.ling33_drafter_snapshot.is_none(),

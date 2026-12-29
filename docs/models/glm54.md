@@ -56,7 +56,7 @@ Loading onto two RTX cards through the mount has not been measured.
 
 ## Layouts
 
-1 or 2 RTX PRO 6000 with 2 or 4 Sparks. These are the planner's numbers with FP8 KV, a 6-bit core and default settings,
+1 or 2 RTX PRO 6000 with 1 to 8 Sparks (2 or 4 Sparks are selected automatically when `SPARK_COUNT` is unset; 1, 3, 5, 6, 7 and 8 run via `tp = gcd(N, 16), ep = N / tp` when named explicitly with `SPARK_COUNT` and emit `[UNQUALIFIED_WORK]` until measured; memory admission sets the minimum for a given package). These are the planner's numbers with FP8 KV, a 6-bit core and default settings,
 **calculated, not measured**:
 
 | Layout | Experts | KV pool, tokens | Expert layers on the cards |
@@ -71,7 +71,7 @@ Loading onto two RTX cards through the mount has not been measured.
 - The runs on two cards described on this page were made while the plan charged 12 MiB per card for the driver. It now charges
   20 MiB there, which makes these pools 256 or 384 tokens smaller.
 - 2 RTX + 2 Sparks is tight: the plan leaves 0.5 GB on each Spark. It has no example config and has not been started.
-- The engine accepts two or four Sparks. For the 4-bit package on one card, use four Sparks.
+- The engine accepts 1 to 8 Sparks (2 or 4 are selected automatically when `SPARK_COUNT` is unset; 1, 3, 5, 6, 7 and 8 require explicit `SPARK_COUNT` and emit `[UNQUALIFIED_WORK]` until measured). Memory admission refuses counts that cannot fit the package (for example, 1 RTX + 1 or 2 Sparks for the 4-bit package); use more Sparks or a second RTX card.
 - The pool comes first, up to 2M tokens; expert layers take what is left on the cards. The looped layers go first,
   because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number; the pool then
   gets what is left. With it, 9 layers on 1 RTX + 4 Sparks leave a pool of 801,280 tokens (3 bits) or 599,744 (4 bits)
