@@ -3916,6 +3916,9 @@ mod checkpoint_header_tests {
                 mark_bytes: 64, draft_bytes: 0, draft_page_bytes: 0, rule: cuteafd_core::prefix::ReuseRule::EXACT,
                 mark_store: MarkStore::Arena, page_owners: PageOwners::Uniform }
         }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("draft_rings", 64, true, false, false)
+        }
         fn pages<'p>(&self, placement: &'p Placed) -> &'p [u32] { &placement.pages }
         fn commit_point(&self, placement: &Placed) -> usize { placement.len }
         fn capture_meta(&self, placement: &Placed, len: usize) -> Result<RingSpan, cuteafd_engine::prefix::BoxError> {
