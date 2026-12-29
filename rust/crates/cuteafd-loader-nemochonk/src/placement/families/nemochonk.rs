@@ -156,7 +156,7 @@ pub fn check_spark_reply_backend(
 /// Resolve and validate `EXL3_PREFILL` for NemoChonk checkpoints without a FITQ 2.0 `a8_block_size` (#31367):
 /// - `auto` selects A16 (`Policy::Exact`).
 /// - `int8` / `rtx:int8` / `sparks:int8` is refused for MXFP4, MCG and MUL1 experts, which have no INT8 programs.
-/// - `core:int8` is refused because NemoChonk has no dense INT8 core path.
+/// - `core:int8` requires a native FITQ 2.0 checkpoint.
 /// - `exact` is always `Policy::Exact`.
 pub fn check_exl3_prefill(
     request: fitq_prefill::Request,
@@ -175,8 +175,7 @@ pub fn check_exl3_prefill(
 ///    stays at 16 bits until `Fitq2Catalog::resolve_prefill` has found the installed programs and names INT8, as
 ///    `check_fitq2_decode` does for decode. MCG and MUL1 experts (`routed_for_spark_tiers(..., is_gated = false,
 ///    ...)`) run A16 only and refuse `int8`.
-/// 3. Dense-core check: explicit `core:int8` fails closed on every NemoChonk checkpoint
-///    (plain, MC, and native FITQ 2.0 alike) because NemoChonk has no INT8 dense core.
+/// 3. Explicit dense INT8 requires a native FITQ 2.0 checkpoint. See [`dense_a8_prefill`].
 pub fn check_fitq2_prefill(
     request: fitq_prefill::Request,
     routed: &RoutedBackend,
@@ -202,7 +201,7 @@ pub fn check_fitq2_prefill(
             request.routed_for_spark_tiers(Some(*codebook), tiers, false, false)?
         }
     };
-    if matches!(
+    if a8_block.is_none() && matches!(
         request,
         fitq_prefill::Request::Parts {
             core: fitq_prefill::Mode::Int8,
@@ -210,12 +209,21 @@ pub fn check_fitq2_prefill(
         }
     ) {
         anyhow::bail!(
-            "{}={request} needs an int8 dense core, and CuteAFD has none for nemochonk; \
+            "{}={request} needs an int8 dense core, which requires native FITQ 2.0 on nemochonk; \
              leave the core part at auto or set it to exact",
             fitq_prefill::KEY
         );
     }
     Ok(policy)
+}
+
+/// Native FITQ 2.0 declares the activation contract even when the block key is omitted.
+pub fn dense_a8_prefill(
+    request: fitq_prefill::Request,
+    block: Option<cuteafd_loader_io::formats::fitq2::A8Block>,
+) -> bool {
+    request.fitq_core() == fitq_prefill::Policy::Int8
+        && block.is_some_and(|b| b.require_a8().is_ok())
 }
 
 /// Validate explicit decode choices. Automatic parts stay unset (16 bits) until
@@ -759,7 +767,7 @@ pub fn contract(
         if inv.core_mode.is_trellis() {
             let dense_a8_decode =
                 inv.core_mode.is_fitq2_native() && s.fitq_decode.core == fitq_decode::Policy::Int8;
-            let computed = workspace::trellis_scratch_bytes_for_decode(
+            let computed = workspace::trellis_scratch_bytes(
                 cfg,
                 &inv.compact_core,
                 gpu,
@@ -769,6 +777,7 @@ pub fn contract(
                 usize::try_from(s.decode_rows)
                     .map_err(|_| Refusal::Overflow("nemochonk trellis decode rows"))?,
                 dense_a8_decode,
+                dense_a8_prefill(s.fitq_prefill, inv.a8_block),
             )
             .map_err(refusal)?;
             let body_bytes = s
@@ -1088,7 +1097,7 @@ pub fn contract(
                 inv.core_mode.is_fitq2_native() && s.fitq_decode.core == fitq_decode::Policy::Int8;
             let mtp_trellis = match s.mtp_trellis_scratch {
                 Some(bytes) => bytes,
-                None => workspace::trellis_scratch_bytes_for_decode(
+                None => workspace::trellis_scratch_bytes(
                     cfg,
                     &inv.compact_core,
                     head,
@@ -1098,6 +1107,7 @@ pub fn contract(
                     usize::try_from(s.decode_rows)
                         .map_err(|_| Refusal::Overflow("nemochonk MTP trellis decode rows"))?,
                     dense_a8_decode,
+                    dense_a8_prefill(s.fitq_prefill, inv.a8_block),
                 )
                 .map_err(refusal)?
                 .mtp,
@@ -2097,7 +2107,7 @@ mod tests {
     /// Direct unit test of all three FITQ 2.0 `a8_block_size` states (`Default`/`Block(128)`,
     /// `WholeToken`, and `Block(n != 128)`) against both `A8Block::require_a8` and
     /// `check_fitq2_prefill`, proving exact diagnostic separation between the block-size gate
-    /// and NemoChonk's downstream ungated-routed / no-int8-core refusals.
+    /// and NemoChonk's downstream ungated-routed refusal.
     #[test]
     fn fitq2_prefill_and_require_a8_exercise_all_three_a8_block_size_states() {
         // 1. Direct `A8Block::require_a8()` contract across all three states.
@@ -2157,7 +2167,7 @@ mod tests {
         }
 
         // 3. `WholeToken` (`null`) and `Block(n != 128)` fail closed AT `require_a8()` BEFORE
-        //    reaching NemoChonk's ungated routed / dense-core refusals.
+        //    checking routed and dense support.
         for bad_a8 in [A8Block::WholeToken, A8Block::Block(64), A8Block::Block(256)] {
             for req in [
                 fitq_prefill::Request::Int8,
@@ -2175,35 +2185,29 @@ mod tests {
         }
 
         // 4. `Default` and `Block(128)` PASS `require_a8()`: the routed experts of a slot package run INT8 where
-        //    the request names it, and `core:int8` reaches the dense-core refusal.
+        //    the request names it, independently of the dense core.
         for ok_a8 in [A8Block::Default, A8Block::Block(128)] {
-            for req in [fitq_prefill::Request::Int8, req_routed_int8] {
+            for req in [fitq_prefill::Request::Int8, req_routed_int8, req_both_int8] {
                 assert_eq!(
                     check_fitq2_prefill(req, &fitq2_routed, Some(ok_a8)).unwrap(),
                     fitq_prefill::Policy::Int8,
                     "{ok_a8:?} {req}"
                 );
             }
-            let both = check_fitq2_prefill(req_both_int8, &fitq2_routed, Some(ok_a8)).unwrap_err().to_string();
-            assert!(both.contains("needs an int8 dense core"), "{ok_a8:?} {req_both_int8}: {both}");
             // MCG and MUL1 experts have no INT8 prefill program.
             let mul1 = RoutedBackend::Exl3 { codebook: Exl3Codebook::Mul1, tiers: vec![4, 5] };
             let refused = check_fitq2_prefill(req_routed_int8, &mul1, Some(ok_a8)).unwrap_err().to_string();
             assert!(refused.contains("A16 only"), "{refused}");
-            let core_err = check_fitq2_prefill(req_core_int8, &fitq2_routed, Some(ok_a8))
-                .expect_err(&format!("{ok_a8:?} core:int8 must fail on dense core"));
-            let core_msg = core_err.to_string();
-            assert!(
-                !core_msg.contains("a8_block_size=128"),
-                "{ok_a8:?} core:int8: should pass require_a8, got: {core_msg}"
+            assert_eq!(
+                check_fitq2_prefill(req_core_int8, &fitq2_routed, Some(ok_a8)).unwrap(),
+                fitq_prefill::Policy::Exact,
             );
-            assert!(
-                core_msg.contains("needs an int8 dense core") && core_msg.contains("nemochonk"),
-                "{ok_a8:?} core:int8: expected dense-core refusal, got: {core_msg}"
-            );
+            assert!(dense_a8_prefill(req_core_int8, Some(ok_a8)));
+            assert!(dense_a8_prefill(fitq_prefill::Request::Auto, Some(ok_a8)));
+            assert!(!dense_a8_prefill(fitq_prefill::Request::Exact, Some(ok_a8)));
         }
 
-        // 5. Explicit `core:int8` is also refused on non-FITQ2 checkpoints (plain MXFP4 & MC).
+        // 5. Explicit `core:int8` is refused on non-FITQ2 checkpoints (plain MXFP4 & MC).
         let mxfp4_core_err =
             check_exl3_prefill(req_core_int8, &RoutedBackend::Mxfp4).expect_err("core:int8");
         assert!(

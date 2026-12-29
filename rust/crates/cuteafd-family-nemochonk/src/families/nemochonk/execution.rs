@@ -615,6 +615,7 @@ impl<'a> NemoChonkExecution<'a> {
                             body_rows,
                             decode_rows,
                             dense_a8_decode,
+                            resolved.dense_a8_prefill,
                         )
                         .map(Rc::new)
                     })
@@ -5196,7 +5197,11 @@ pub(super) mod tests {
             let launches = fixture.program_launches(&library)?;
             assert!(
                 !launches.iter().any(|l| prog_name(l.index).contains("_a8_decode")),
-                "Prefill run_gdp_body must stay 16-bit (no _a8_decode launches)"
+                "Prefill run_gdp_body cannot use decode programs"
+            );
+            assert!(
+                launches.iter().any(|l| prog_name(l.index).ends_with("_a8")),
+                "GDP prefill must use dense INT8 even at 32 rows"
             );
         }
 
@@ -5288,7 +5293,7 @@ pub(super) mod tests {
         bad_wk_suh[0] ^= 0xff;
         library.copy_h2d(wk_core.suh.buffer, &bad_wk_suh)?;
         let mismatch_trellis = Rc::new(TrellisPrograms::bind_trunk(
-            0, device, &programs, &cfg, &rank.weights, decode_rows, decode_rows, true,
+            0, device, &programs, &cfg, &rank.weights, decode_rows, decode_rows, true, false,
         )?);
         let mismatch_phase = PhasePrograms::bind(
             &programs,

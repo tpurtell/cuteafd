@@ -43,7 +43,7 @@ pub struct Args {
     #[arg(long, env = "CUTEAFD_CORE_VIEW", default_value = "original", value_parser = parse_core_view)]
     pub core_view: CoreView,
     /// `EXL3_PREFILL`: `auto` prefills the routed experts of a FITQ 2.0 checkpoint in INT8 on RTX and Sparks where the
-    /// build has the programs. Use `exact` for 16 bits, or force `rtx:int8`. The dense core prefills at 16 bits.
+    /// build has the programs. Use `exact` for 16 bits, or force `rtx:int8`. Compatible FITQ 2.0 cores default to INT8 on RTX.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: fitq_prefill::Request,
     /// `EXL3_DECODE`: `auto` uses INT8 where available for the FITQ 2.0 dense core and the experts on RTX and Sparks.
@@ -148,6 +148,7 @@ pub struct Resolved {
     pub core_view: CoreView,
     pub core_mode: CoreNumericsMode,
     pub fitq_prefill: fitq_prefill::Request,
+    pub dense_a8_prefill: bool,
     pub routed_prefill: fitq_prefill::Policy,
     pub fitq_decode: fitq_decode::Decode,
     pub decode_rows: usize,
@@ -536,6 +537,7 @@ fn resolve_inner(
         core_view: args.core_view,
         core_mode,
         fitq_prefill: args.fitq_prefill,
+        dense_a8_prefill: recipe::dense_a8_prefill(args.fitq_prefill, a8_block),
         routed_prefill,
         fitq_decode,
         decode_rows: requested as usize,
@@ -1114,7 +1116,7 @@ pub(super) mod tests {
             let cfg = write_fitq2_nemochonk_snapshot_with_sha(dir.path(), &params, &opts, &sha);
             let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
 
-            // Default (auto) and explicit exact resolve to Fitq2Native + Policy::Exact (A16).
+            // The dense and routed policies resolve independently.
             for prefill_flag in ["auto", "exact"] {
                 let r = resolve_for_checkpoint_view(
                     &parse(&["--host-cache-bytes", "0", "--exl3-prefill", prefill_flag]),
@@ -1128,6 +1130,7 @@ pub(super) mod tests {
                 assert_eq!(r.core_view, CoreView::Original);
                 assert_eq!(r.core_mode, CoreNumericsMode::Fitq2Native { uniform_width: Some(want_bits as usize) });
                 assert_eq!(r.routed_prefill, fitq_prefill::Policy::Exact);
+                assert_eq!(r.dense_a8_prefill, prefill_flag == "auto" && matches!(a8_opt, None | Some(Some(128))));
             }
 
             // Non-default CORE_VIEW MUST be refused on native FITQ 2.0 (single quantized core).
@@ -1148,7 +1151,7 @@ pub(super) mod tests {
             }
 
             // A named INT8 needs 128-wide activation blocks (`null` and 64 refuse it). With them the routed experts
-            // take it, on the cards and on Sparks, and the dense core refuses it.
+            // take it, on the cards and on Sparks, independently of the dense core.
             for named in [
                 "int8",
                 "core:int8,rtx:exact",
@@ -1171,11 +1174,10 @@ pub(super) mod tests {
                 if matches!(a8_opt, Some(None) | Some(Some(64))) {
                     let msg = refusal(result);
                     assert!(msg.contains("A8 requires a8_block_size=128"), "{label}: {msg}");
-                } else if named == "core:int8,rtx:exact" {
-                    let msg = refusal(result);
-                    assert!(msg.contains("needs an int8 dense core"), "{label}: {msg}");
                 } else {
-                    assert_eq!(result.unwrap().routed_prefill, fitq_prefill::Policy::Int8, "{label}");
+                    let resolved = result.unwrap();
+                    assert_eq!(resolved.dense_a8_prefill, !named.starts_with("core:exact"), "{label}");
+                    assert_eq!(resolved.routed_prefill == fitq_prefill::Policy::Int8, named != "core:int8,rtx:exact", "{label}");
                 }
             }
         }

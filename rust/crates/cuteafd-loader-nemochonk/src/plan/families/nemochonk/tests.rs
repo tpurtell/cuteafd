@@ -4471,6 +4471,29 @@ pub fn synthetic_elf64_shared_object(e_machine: u16) -> Vec<u8> {
     bytes
 }
 
+/// Extend one test-bank policy with the fused dense prefill ABI used by the exporter.
+#[cfg(any(test, feature = "test-support"))]
+pub fn dense_prefill_entry(policy: &mut serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    let name = format!("{}_a8", policy["native_program"].as_str().unwrap());
+    policy["a8_program"] = json!(name);
+    let k = policy["input_features"].as_u64().unwrap() as usize;
+    let cap = crate::families::nemochonk::workspace::A8_PREFILL_ROWS;
+    let pointers = ["x", "suh", "payload", "scratch", "output"].map(|name| json!({"name": name}));
+    json!({
+        "name": format!("dense_trellis_k6_{name}"), "capacity_rows": cap,
+        "pointers": pointers,
+        "scalars": [{"type": "int32"}, {"type": "int32"}],
+        "scratch_bytes_at_capacity": {"scratch": cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(cap, k).unwrap()},
+        "geometry": {
+            "abi_version": 1, "fitq_abi": 1, "input_features": k, "output_features": policy["output_features"],
+            "bits": policy["bits"], "codebook": policy["codebook"], "sharded_side": policy["sharded_side"],
+            "rotation_count": 1, "max_rows": cap, "exact_row_cap": cap, "input_dtype": "bf16",
+            "activation_precision": "int8_k128", "fused_h128_ingress": true
+        }
+    })
+}
+
 /// Write a complete synthetic NemoChonk FITQ 2.0 AOT program bank (`share/PROGRAMS.json` +
 /// `share/exl3/exl3-nemochonk_{nano,flash}-k<tiers>-fitq/{rtx-tp*,tp*-rank*}/m*/v41_exl3.json`)
 /// for testing C5/C6 bank verification and pre-C5/C6 fail-closed refusal.
@@ -4607,6 +4630,11 @@ pub fn write_synthetic_nemochonk_fitq2_program_bank(
         push_program(format!("dense_trellis_k6_{output_program}"), 4096, None, None);
     }
 
+    for policy in &mut row_policies {
+        if policy["output_program"].as_str().unwrap().ends_with("_bf16") {
+            programs.push(dense_prefill_entry(policy));
+        }
+    }
     let mut dense_family = serde_json::Map::new();
     dense_family.insert("abi_version".into(), json!(1));
     if let Some(bytes) = opts.dense_family_abi {
@@ -5951,7 +5979,7 @@ mod fitq2_native_tests {
             assert_eq!(q.tile_transform, DenseTileTransform::Planar);
             assert_eq!(q.tile_bytes, 48);
             assert_eq!(q.payload_bytes, q.local_shape[0] * (q.local_shape[1] * 3 / 16 + 4));
-            workspace::trellis_scratch_bytes_for_decode(&cfg, &cat.core_projections, rank, 2, 64, 64, true)?;
+            workspace::trellis_scratch_bytes(&cfg, &cat.core_projections, rank, 2, 64, 64, true, false)?;
         }
         let mut doc: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
         doc["programs"].as_array_mut().unwrap().retain(|p| !p["name"].as_str().unwrap().ends_with("_fitq_fq1p5"));
@@ -6172,7 +6200,7 @@ mod fitq2_native_tests {
                     fitq_prefill::Policy::Exact
                 );
             }
-            // A named INT8 needs 128-wide activation blocks; then the routed experts take it and the core refuses.
+            // A named INT8 needs 128-wide activation blocks; resolve the two parts independently.
             let parts = |core, routed| fitq_prefill::Request::Parts { core, routed };
             for request in [
                 fitq_prefill::Request::Int8,
@@ -6184,11 +6212,9 @@ mod fitq2_native_tests {
                 if matches!(expected_a8, A8Block::WholeToken | A8Block::Block(64)) {
                     let msg = result.unwrap_err().to_string();
                     assert!(msg.contains("A8 requires a8_block_size=128"), "{expected_a8:?} {request:?}: {msg}");
-                } else if request.core() != fitq_prefill::Request::Int8 || request == fitq_prefill::Request::Int8 {
-                    assert_eq!(result.unwrap(), fitq_prefill::Policy::Int8, "{expected_a8:?}");
                 } else {
-                    let msg = result.unwrap_err().to_string();
-                    assert!(msg.contains("needs an int8 dense core"), "{expected_a8:?} {request:?}: {msg}");
+                    assert_eq!(result.unwrap() == fitq_prefill::Policy::Int8, request.routed() == fitq_prefill::Request::Int8);
+                    assert_eq!(recipe::dense_a8_prefill(request, Some(expected_a8)), request.core() == fitq_prefill::Request::Int8);
                 }
             }
         }
@@ -9359,7 +9385,8 @@ mod fitq2_native_tests {
         };
         let rtx_int8: fitq_prefill::Request = "rtx:int8".parse().unwrap();
         // What a launch resolves to: nothing automatic is left in it.
-        let int8 = fitq_prefill::Request::of(fitq_prefill::Mode::Exact, fitq_prefill::Mode::Int8);
+        let int8 = fitq_prefill::Request::Int8;
+        let dense_only = fitq_prefill::Request::of(fitq_prefill::Mode::Int8, fitq_prefill::Mode::Exact);
         for (params, codes, class, layouts) in [
             (flash_params_json(), vec!["fq2p5", "fq3p5"], SlotClass::M, &[(2usize, 0usize), (1, 2)][..]),
             (nano_params_json(), vec!["fq5", "fq5p5"], SlotClass::X, &[(1, 0), (1, 2)]),
@@ -9399,8 +9426,8 @@ mod fitq2_native_tests {
                     input.plan(&opts).unwrap()
                 };
 
-                // A bank without the programs: `auto` is 16 bits, and a named INT8 has nothing to run.
-                assert_eq!(resolve(fitq_prefill::Request::Auto, 2752).unwrap(), fitq_prefill::Request::Exact, "{label}");
+                // Without routed A8 programs, only the dense core selects INT8.
+                assert_eq!(resolve(fitq_prefill::Request::Auto, 2752).unwrap(), dense_only, "{label}");
                 let none = resolve(rtx_int8, 2752).unwrap_err().to_string();
                 assert!(none.contains("the FITQ 2.0 slot package this layout runs has none"), "{label}: {none}");
                 let before = plan(fitq_prefill::Request::Auto);
@@ -9413,8 +9440,9 @@ mod fitq2_native_tests {
                 }
                 assert_eq!(resolve(fitq_prefill::Request::Exact, 2752).unwrap(), fitq_prefill::Request::Exact, "{label}");
                 // A launch of decode rows only binds no prefill program.
-                assert_eq!(resolve(fitq_prefill::Request::Auto, 64).unwrap(), fitq_prefill::Request::Exact, "{label}");
-                assert!(resolve("core:int8".parse().unwrap(), 2752).unwrap_err().to_string().contains("needs an int8 dense core"));
+                assert_eq!(resolve(fitq_prefill::Request::Auto, 64).unwrap(), dense_only, "{label}");
+                assert_eq!(resolve("core:int8".parse().unwrap(), 2752).unwrap(), int8);
+                assert_eq!(resolve(dense_only, 2752).unwrap(), dense_only);
 
                 let (automatic, exact) = (plan(fitq_prefill::Request::Auto), plan(fitq_prefill::Request::Exact));
                 for report in [&automatic, &exact] {
@@ -9446,7 +9474,7 @@ mod fitq2_native_tests {
                 assert_eq!(areas(&automatic), wanted, "{label}");
                 assert!(areas(&exact).is_empty(), "{label}");
                 let warning = automatic.unqualified_work_warnings.iter().find(|w| w.area == wanted[0]).unwrap();
-                assert!(warning.cell.contains("exl3-prefill=core:exact,rtx:int8"), "{}", warning.cell);
+                assert!(warning.cell.contains("exl3-prefill=int8"), "{}", warning.cell);
 
                 // The bank holds the programs this launch binds, in the cards' layout and in each Spark's.
                 let request = |fitq_prefill| Fitq2ProgramBankRequest {
@@ -9522,7 +9550,7 @@ mod fitq2_native_tests {
             }
         }
 
-        // 2. `trellis_scratch_bytes_for_decode` exact parity across Nano/Flash x TP1/TP2.
+        // 2. `trellis_scratch_bytes` exact parity across Nano/Flash x TP1/TP2.
         for (label, params) in [("Nano", nano_params_json()), ("Flash", flash_params_json())] {
             let dir = tempfile::tempdir().unwrap();
             let cfg = write_fitq2(
@@ -9557,28 +9585,23 @@ mod fitq2_native_tests {
                 for rank in 0..ranks {
                     // At PREFILL_ROWS=4096, `partial` dominates `a8_decode` and `4096*max_n > 64*stack_n`,
                     // so trunk `body` scratch overhead is strictly 0 bytes!
-                    let exact_4096 = workspace::trellis_scratch_bytes_for_decode(
-                        &cfg, &compact, rank, ranks, 4096, 64, false,
-                    ).unwrap();
-                    let a8_4096 = workspace::trellis_scratch_bytes_for_decode(
-                        &cfg, &compact, rank, ranks, 4096, 64, true,
-                    ).unwrap();
+                    let exact_4096 = workspace::trellis_scratch_bytes(
+                        &cfg, &compact, rank, ranks, 4096, 64, false, false).unwrap();
+                    let a8_4096 = workspace::trellis_scratch_bytes(
+                        &cfg, &compact, rank, ranks, 4096, 64, true, false).unwrap();
                     assert_eq!(a8_4096.body, exact_4096.body, "{label} TP{ranks} r{rank}: 4096 body overhead must be 0");
                     assert_eq!(a8_4096.head, exact_4096.head, "{label} TP{ranks} r{rank}: head unchanged");
 
                     // At small trunk_rows=64, stacked GDP accumulator + a8_decode widens `body`.
-                    let exact_64 = workspace::trellis_scratch_bytes_for_decode(
-                        &cfg, &compact, rank, ranks, 64, 64, false,
-                    ).unwrap();
-                    let a8_64 = workspace::trellis_scratch_bytes_for_decode(
-                        &cfg, &compact, rank, ranks, 64, 64, true,
-                    ).unwrap();
+                    let exact_64 = workspace::trellis_scratch_bytes(
+                        &cfg, &compact, rank, ranks, 64, 64, false, false).unwrap();
+                    let a8_64 = workspace::trellis_scratch_bytes(
+                        &cfg, &compact, rank, ranks, 64, 64, true, false).unwrap();
                     assert!(a8_64.body > exact_64.body, "{label} TP{ranks} r{rank}: 64-row slot must cover stack");
 
                     // DECODE_ROWS=128 clamps stack_rows to 64 (2 stripes reuse 64-row scratch).
-                    let a8_128 = workspace::trellis_scratch_bytes_for_decode(
-                        &cfg, &compact, rank, ranks, 4096, 128, true,
-                    ).unwrap();
+                    let a8_128 = workspace::trellis_scratch_bytes(
+                        &cfg, &compact, rank, ranks, 4096, 128, true, false).unwrap();
                     assert_eq!(a8_128.body, exact_4096.body, "{label} TP{ranks} r{rank}: 128-row body overhead must be 0");
                 }
             }
@@ -9790,13 +9813,11 @@ mod fitq2_native_tests {
             assert_eq!(automatic.exl3_decode.as_ref().unwrap().decode, core_int8);
             assert_eq!(automatic.memory_layout, plan_int8.memory_layout);
 
-            let want_exact = workspace::trellis_scratch_bytes_for_decode(
-                &flash_cfg, &flash_compact, 0, 1, prefill_rows as usize, 64, false,
-            )
+            let want_exact = workspace::trellis_scratch_bytes(
+                &flash_cfg, &flash_compact, 0, 1, prefill_rows as usize, 64, false, true)
             .unwrap();
-            let want_int8 = workspace::trellis_scratch_bytes_for_decode(
-                &flash_cfg, &flash_compact, 0, 1, prefill_rows as usize, 64, true,
-            )
+            let want_int8 = workspace::trellis_scratch_bytes(
+                &flash_cfg, &flash_compact, 0, 1, prefill_rows as usize, 64, true, true)
             .unwrap();
 
             let exact_body = rtx0_owner_bytes(&plan_exact, BODY_GROUP);
@@ -9841,10 +9862,10 @@ mod fitq2_native_tests {
         assert!(nano_exact.executable(), "Nano exact prefill=64: {:?}", nano_exact.hints);
         assert!(nano_int8.executable(), "Nano core:int8 prefill=64: {:?}", nano_int8.hints);
         let want_nano_exact =
-            workspace::trellis_scratch_bytes_for_decode(&cfg, &nano_compact, 0, 1, 64, 64, false)
+            workspace::trellis_scratch_bytes(&cfg, &nano_compact, 0, 1, 64, 64, false, true)
                 .unwrap();
         let want_nano_int8 =
-            workspace::trellis_scratch_bytes_for_decode(&cfg, &nano_compact, 0, 1, 64, 64, true)
+            workspace::trellis_scratch_bytes(&cfg, &nano_compact, 0, 1, 64, 64, true, true)
                 .unwrap();
         assert_eq!(rtx0_owner_bytes(&nano_exact, BODY_GROUP), want_nano_exact.body);
         assert_eq!(rtx0_owner_bytes(&nano_int8, BODY_GROUP), want_nano_int8.body);

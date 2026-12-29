@@ -796,13 +796,17 @@ pub struct TrellisScratchBytes {
     pub mtp: u64,
 }
 
-/// Exact dense trellis scratch bytes (`ProjectionScratchLayout::for_exact_core`) for
+/// Exported H128 scratch offsets use the compiled capacity even on short prompts.
+pub const A8_PREFILL_ROWS: usize = 4096;
+
+/// Dense trellis scratch bytes (`ProjectionScratchLayout::for_exact_core`) for
 /// one coordinator rank's trunk compact core (`body`), vocabulary head (`head`, half on each rank when split),
 /// and MTP compact core (`mtp` on `head_rank`). Returns zeroes when `compact_core` is empty.
 /// When `dense_a8_decode` is `true` (`#1148`), charges `"a8_decode"` inside `"route arena"` for every
 /// non-head trunk & MTP projection (at each `K`'s shared input-step arrival-counter owner width)
 /// and covers the 4-matrix GDP stack (`cover_a8_decode_stack`) in `"route arena"` + `"accumulator"`.
-pub fn trellis_scratch_bytes_for_decode(
+#[allow(clippy::too_many_arguments)]
+pub fn trellis_scratch_bytes(
     cfg: &NemoChonkConfig,
     compact_core: &BTreeMap<String, CoreProjection>,
     rank: usize,
@@ -810,6 +814,7 @@ pub fn trellis_scratch_bytes_for_decode(
     trunk_rows: usize,
     decode_rows: usize,
     dense_a8_decode: bool,
+    dense_a8_prefill: bool,
 ) -> Result<TrellisScratchBytes> {
     if compact_core.is_empty() {
         return Ok(TrellisScratchBytes::default());
@@ -877,6 +882,11 @@ pub fn trellis_scratch_bytes_for_decode(
         let fused = ProjectionScratchLayout::has_fused_k8_route(local_k, local_n, side, width);
         let code = proj.codebook.native_name(proj.bits);
         let mut layout = ProjectionScratchLayout::for_exact_core(local_k, local_n, rows, fused, code, width)?;
+        if dense_a8_prefill && !is_head && !is_mtp {
+            layout = layout.with_a8(cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(
+                A8_PREFILL_ROWS, local_k,
+            )?)?;
+        }
         if dense_a8_decode && !is_head {
             let owner_n = a8_k_owners.get(&local_k).copied().unwrap_or(local_n).max(local_n);
             let a8_bytes = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(
