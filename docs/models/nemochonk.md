@@ -12,6 +12,8 @@ decode rows. These are qualification targets. Release cards are pending.
 
 Use the original consolidated snapshot with `params.json`,
 `consolidated.safetensors.index.json`, the indexed shards and `tekken.json`.
+Quantized packages use `tekken.json` too, even with a `tokenizer.json` and a chat template beside it. The efforts are
+`low`, `high` (default) and `max`; a direct chat request with another one gets a 400 that names them.
 A coordinator build must include the Nano SM120 programs and the
 `fp8-nemochonk_nano` expert package. Confirm both before running a WIP slot.
 
