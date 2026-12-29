@@ -133,7 +133,7 @@ def test_the_jobs_build_both_slot_classes_of_nemochonk_with_int8_decode():
     ('hy4.1-flash-fitq2-4bpw-1rtx-1spark', 'hy4_flash', 'hy4f', 'X', 1),
     ('hy4.1-flash-fitq2-4bpw-min', 'hy4_flash', 'hy4f', 'X', 0),
     ('hy4.1-flash-fitq2-4bpw-max', 'hy4_flash', 'hy4f', 'X', 0),
-    ('glm54-fitq2-k3-min', 'glm54', 'glm', 'M', 2), ('glm54-fitq2-k4-max', 'glm54', 'glm', 'X', 4),
+    ('glm54-fitq2-k4-max', 'glm54', 'glm', 'X', 4),
     ('glm54-fitq2-k4-1rtx-4spark', 'glm54', 'glm', 'X', 4)])
 def test_a_fitq2_config_selects_its_slot_class_without_the_package(tmp_path, monkeypatch, config, family, geometry, slot,
                                                                    sparks):

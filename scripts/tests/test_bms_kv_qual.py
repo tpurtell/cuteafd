@@ -5826,11 +5826,14 @@ def test_mini_g9_console_preflight_is_local_and_pinned_read_requires_auth(tmp_pa
 # ---------------------------------------------------------------------------
 
 
+GLM54_STANDIN = "test/GLM-5.4-FITQ2-standin"
+
+
 def _write_glm54_config(
     tmp_path: Path,
     *,
     name: str = "glm54-bms.config",
-    model_id: str = "wrldsuksgo2mars/GLM-5.4-FITQ2-K3",
+    model_id: str = GLM54_STANDIN,
     port: int = 8000,
     rtx_gpus: str = "1",
     coordinator_gpus: str | None = "0",
@@ -5880,7 +5883,7 @@ def _extract_sets(cmd: list[str]) -> list[str]:
 @pytest.mark.parametrize(
     "spark_count,model_id",
     [
-        (2, "wrldsuksgo2mars/GLM-5.4-FITQ2-K3"),
+        (2, GLM54_STANDIN),
         (4, "wrldsuksgo2mars/GLM-5.4-FITQ2-K4"),
     ],
 )
@@ -6332,7 +6335,7 @@ def test_glm54_end_to_end_standin_rehearsal_four_stages(tmp_path: Path, monkeypa
     secret_key = "SUPER_SECRET_GLM54_API_KEY_DO_NOT_LEAK_1273"
     key_file = tmp_path / "glm54-api.key"
     key_file.write_text(secret_key + "\n", encoding="utf-8")
-    model_id = "wrldsuksgo2mars/GLM-5.4-FITQ2-K3"
+    model_id = GLM54_STANDIN
 
     state = MockServeState(api_key=secret_key, model_id=model_id)
     srv, port = start_mock_server(state)
