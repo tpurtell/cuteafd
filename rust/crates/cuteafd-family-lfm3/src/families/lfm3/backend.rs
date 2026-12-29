@@ -1649,6 +1649,9 @@ impl<'a> Backend<'a> for Runtime<'a> {
         timing.seconds += started.elapsed().as_secs_f64();
         Ok(output)
     }
+    fn has_draft_block(&self, placement: &Placement) -> bool {
+        self.spec().is_some_and(|spec| draft::has_block(placement, spec.block(), spec.positions))
+    }
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         self.spec().map_or(cuteafd_core::HeadScore::None, |spec| spec.drafter.score_source())
     }

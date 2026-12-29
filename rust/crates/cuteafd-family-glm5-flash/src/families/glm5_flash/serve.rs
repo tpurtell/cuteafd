@@ -1596,6 +1596,13 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
         Ok(out)
     }
 
+    fn draft_batch_limit(&self) -> Option<usize> {
+        self.engine
+            .drafter
+            .as_ref()
+            .map(|drafter| drafter.max_batch_sequences())
+    }
+
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         self.engine
             .drafter

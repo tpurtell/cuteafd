@@ -666,7 +666,7 @@ pub(crate) struct PlanArgs {
     #[arg(long, value_enum, default_value = "fp8")]
     pub(crate) expert_input: crate::families::mimo_v2::engine::ExpertInput,
     /// Drafter batch sequences for --layout (defaults to the family serving value).
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     pub(crate) draft_sequences: Option<u64>,
     /// Drafter cache precision. The detected family resolves its physical ring layout.
     #[arg(long = "draft-kv-cache", id = "draft_kv_cache")]

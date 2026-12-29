@@ -249,6 +249,13 @@ pub trait Backend<'a> {
         draft: &mut Self::Draft) -> Result<()>;
     fn draft(&self, sequences: &mut [DraftSeq<'_, Self::Placement, Self::Draft>], timing: &mut DraftTiming, selector: &mut crate::shared::token_io::TokenSelector<'_>)
         -> Result<Vec<Vec<u32>>>;
+    /// Whether the drafter has a whole block for this sequence, whose continuation is ready: `false`
+    /// at the end of its positions. [`Self::draft`] proposes nothing then, and the sequence takes no
+    /// turn in the draft pass from one that can use it.
+    fn has_draft_block(&self, _placement: &Self::Placement) -> bool { true }
+    /// Maximum sequences one drafter pass holds (`#1589`). When `Some(n)`, the shared draft policy
+    /// rotates turns across active requests instead of asking for more than `n` blocks per pass.
+    fn draft_batch_limit(&self) -> Option<usize> { None }
     /// The drafter's per-token score format; `None` for a token-only drafter.
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore { cuteafd_core::HeadScore::None }
     /// Enable readback for selector-backed drafters; trained heads already provide it.
@@ -2660,7 +2667,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
         let shared = if width > 0 {
             let (traced, scored) = crate::shared::draft::history::score_readback(length.control());
             engine.configure_draft_scores(traced, scored);
-            Some(Policy::new(length, width, engine.draft_head_kind()))
+            let policy = Policy::new(length, width, engine.draft_head_kind());
+            Some(match engine.draft_batch_limit() {
+                Some(batch) => policy.with_batch(batch),
+                None => policy,
+            })
         } else { None };
         let trace = match trace_path {
             #[cfg(any(test, feature = "test-support"))]
@@ -4166,7 +4177,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
             // that anchor can be used before any new context row is committed.
             let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)|
                 (a.ticket.id(), if a.draft.pending_rows() == 0 { 0 } else { limit })).collect();
-            let depths = policy.plan(&requests, geometry.decode_rows);
+            let depths = policy.plan_where(&requests, geometry.decode_rows, |i| engine.has_draft_block(&active[i].placement));
             let pending: usize = active.iter().map(|a| a.draft.pending_rows()).sum();
             let rows: usize = depths.iter().map(|d| d + 1).sum();
             if depths.iter().any(|&d| d > 0) || pending + rows > geometry.decode_rows / 2 {
@@ -6443,6 +6454,10 @@ mod probed_decode_tests {
                 VOCAB as u32 + k as u32 } else { ((seq.placement.slot as usize + seq.placement.len + k + 1) % VOCAB) as u32 })
                 .collect()).collect())
         }
+        /// Sure of every token. Only a scored policy reads it.
+        fn draft_head<'d>(&self, _: &'d Draft) -> Option<&'d [f32]> { Some(&[0.9; 3]) }
+        /// Blocks of eight rows within the context.
+        fn has_draft_block(&self, placement: &Placed) -> bool { placement.len + 8 <= self.geometry().max_context }
         fn accept(&self, verified: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> {
             if self.exact_row_graphs {
                 self.hint_events.borrow_mut().push(HintEvent::Commit(verified.iter()
@@ -6808,6 +6823,54 @@ mod probed_decode_tests {
         assert!(verify.iter().any(|rows| rows.len() > 1));
         assert_eq!(full, &prefixes.iter().cloned().zip(verify.iter().cloned()).collect::<Vec<_>>());
         assert_eq!(next, &active.iter().map(|a| (a.history[..a.history.len()-1].to_vec(), vec![a.next])).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// Four rows for two requests leave one block. The first request has room for six more tokens but is
+    /// past the drafter's last block: the second one drafts in every round.
+    #[test]
+    fn a_request_without_a_draft_block_leaves_its_turn_to_the_other() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/head"))?;
+        let engine = Engine { hint_events: RefCell::default(), exact_row_graphs: false, library: &library, head: head.buffer, stream: stream.raw,
+            profile: RefCell::new([0.0; 2]), served: Cell::new(0), eager: Cell::new(0), packed: RefCell::default(),
+            sealer: None, rounds: RefCell::default(), poison: Cell::new(None) };
+        let geometry = engine.geometry();
+        let family = Family::default();
+        let mut cache = PrefixCache::<HostCopyEngine<'_>>::new(family.layout(), PrefixConfig {
+            entries: 0, mark_slots: 0, keep_logits: false, min_tokens: 0 }, None)?;
+        let mut selector = TokenSelector::new(&library, SelectPlacement::Host, VOCAB, 4)?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+        let (mut last, _rx_a) = request(&dir, 0, None);
+        let (mut roomy, _rx_b) = request(&dir, 1, None);
+        (last.placement.len, last.placement.pages) = (249, (0..16).collect());
+        // No token repeats at the end of the histories, so nothing is copied from them.
+        last.history = vec![last.next; 1];
+        roomy.history = vec![2, 3, 4, 5, roomy.next];
+        assert!(!engine.has_draft_block(&last.placement) && engine.has_draft_block(&roomy.placement));
+        let mut active = vec![last, roomy];
+        let mut policy = Some(Policy::new(DraftLength::default(), 3, cuteafd_core::HeadScore::Probability));
+        let lanes = crate::shared::serve::lanes::LaneSet::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let mut lane = DecodeLane { steps: 0, verify_s: 0.0, timing: DraftTiming::default(),
+            stats: VerifyStats::new(geometry.decode_rows) };
+        let (mut free, mut trace, mut accepted) = (Vec::new(), None, AcceptedEvents::default());
+        for round in 0..2 {
+            let finished = runtime.block_on(lanes.run_one(|lease| decode_round(lease, &engine, &geometry,
+                Drafts::Neural { depth: 3 }, &mut lane, &mut active, &mut policy, &mut selector,
+                &mut cache, &family, &mut free, &mut trace, &mut accepted, Instant::now(), false)))?
+                .context("fixture round failed")?;
+            assert_eq!(finished, [false, false]);
+            let events = engine.hint_events.take();
+            let rows = events.iter().find_map(|event| match event {
+                HintEvent::Verify(rows) => Some(rows.iter().map(Vec::len).collect::<Vec<_>>()), _ => None }).context("no verify")?;
+            assert_eq!((rows[0], rows[1] > 1), (1, true), "round {round}: {events:?}");
+        }
         Ok(())
     }
 

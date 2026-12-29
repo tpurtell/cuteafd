@@ -736,6 +736,7 @@ impl<'a, M: Media, X: Snapshots<'a>> scheduler::Backend<'a> for Backend<'a, M, X
     fn draft(&self, sequences: &mut [DraftSeq<'_, Placement, DraftState>], timing: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
         self.drafter()?.draft(&self.engine, &self.host.borrow(), sequences, timing)
     }
+    fn has_draft_block(&self, placement: &Placement) -> bool { self.drafter.as_ref().is_some_and(|drafter| drafter.has_block(placement)) }
     fn draft_head_kind(&self) -> cuteafd_core::HeadScore {
         self.drafter.as_ref().map_or(cuteafd_core::HeadScore::None, |drafter| drafter.common.score_source())
     }

@@ -56,16 +56,15 @@ pub fn reset_lane_draft(lane: &mut LaneDraft, confidence_trace: &mut std::collec
     }
 }
 
-/// Preserve the ordinary draft batch when it fits; under pressure select at
+/// The planned members, in lane order, when they fit the ordinary draft batch; under pressure select at
 /// most one full-width draft per available request slot, ranked by history.
 /// Every selected member needs at least one free target verify row.
 fn select_draft_members(seeds: &[DraftSeed], depths: &[usize], width: usize, verify_rows: usize,
     probability: impl Fn(u64) -> f64) -> Vec<usize> {
     let mut active: Vec<_> = seeds.iter().enumerate().filter_map(|(i, &(_, _, end, remaining))|
-        (end >= 2 && remaining > 1).then_some(i)).collect();
+        (end >= 2 && remaining > 1 && depths[i] > 0).then_some(i)).collect();
     let capacity = cuteafd_core::v41_draft_members(seeds.len(), width);
     if seeds.len() > capacity {
-        active.retain(|&i| depths[i] > 0);
         active.sort_by(|&i, &j| probability(seeds[j].0).total_cmp(&probability(seeds[i].0))
             .then_with(|| seeds[i].0.cmp(&seeds[j].0)));
         active.truncate(capacity.min(verify_rows.saturating_sub(seeds.len())));
@@ -234,7 +233,8 @@ impl<'w, 'a, C: DraftChain<'a>> DraftRuntime<'w, 'a, C> {
     /// the installed placement's RTX layer count, for the console.
     pub fn bind_policy(&mut self, local_layers: usize) {
         LOCAL_LAYERS.store(local_layers as u64, std::sync::atomic::Ordering::Relaxed);
-        self.policy = Some(Policy::new(self.length, self.draft_width, cuteafd_core::HeadScore::Logit));
+        self.policy = Some(Policy::new(self.length, self.draft_width, cuteafd_core::HeadScore::Logit)
+            .with_batch(cuteafd_core::v41_draft_members(usize::MAX, self.draft_width)));
     }
     /// What a verification round records besides its outputs: layer events under the timing profile.
     pub fn capture(&self) -> Capture {
@@ -827,6 +827,8 @@ mod restored_prefix_tests {
             assert!(select_draft_members(&seeds, &depths, width, 64, |_| 1.).is_empty());
             assert_eq!(select_draft_members(&seeds[..48], &depths[..48], width, 64, |id| id as f64), (32..48).collect::<Vec<_>>());
             assert_eq!(select_draft_members(&seeds[..32], &depths[..32], width, 64, |_| 1.), (0..32).collect::<Vec<_>>());
+            // A member that the plan leaves out takes no place in the pass.
+            assert_eq!(select_draft_members(&seeds[..4], &[7, 0, 7, 0], width, 64, |_| 1.), [0, 2]);
         }
     }
 
