@@ -481,6 +481,35 @@ impl<'a, M: Copy + Ord + Debug> Projections<'a, M> {
         }
     }
 
+    /// Keep the encoded core's FP32 accumulator until the peer has read it.
+    ///
+    /// # Safety
+    /// As for [`Self::half`]. The accumulator remains live through the exchange.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn encoded_partial(&self, weight: &CoreWeights<'_>, shape: [usize; 2], live: Option<Live>, rows: usize,
+        input: Buffer, sum: Buffer, stream: *mut c_void) -> Result<()> {
+        let input = view(input, 0, rows * shape[0] * 2)?;
+        let sum = view(sum, 0, rows * shape[1] * 4)?;
+        self.core(weight, shape, live, rows, input, sum, stream)
+    }
+
+    /// Apply the encoded output transform once, after adding both FP32 partials in rank order.
+    ///
+    /// # Safety
+    /// As for [`Self::join`]. The sum must be disjoint from both partials.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn join_encoded_partials(&self, add: &cuteafd_ffi::F32Add<'_>, weight: &CoreWeights<'_>, shape: [usize; 2],
+        rows: usize, parts: [Buffer; 2], sum: Buffer, output: Buffer, stream: *mut c_void) -> Result<()> {
+        let count = rows * shape[1];
+        let sum = view(sum, 0, count * 4)?;
+        let output = view(output, 0, count * 2)?;
+        let program = &self.of(shape, weight)?.0.program;
+        program.preflight_output_live(rows, sum, weight.svh.buffer, output, None)?;
+        // SAFETY: caller orders both inputs on this stream and retains the buffers through drain.
+        unsafe { add.launch(parts[0], parts[1], sum, count, stream)?; }
+        Ok(program.output(rows, sum, weight.svh.buffer, output, stream)?)
+    }
+
     /// This GPU's half of a matrix split by its inputs, for [`Self::join`]. An encoded matrix gives BF16 in `output`, before the
     /// output transform and rounded from the FP32 rows in `sum`. A BF16 matrix gives BF16 in `output` and leaves `sum` alone. An
     /// FP8 matrix gives the FP32 rows themselves, which have to stay in `sum` until the join. [`Self::half_of`] says where they are.

@@ -6,13 +6,14 @@ use super::{
     owners::Owner,
     programs::{Bound, Rank, Route},
     projections::{Live, Projections},
-    schedule::{Buf, Heads, Join, Op, Phase, Schedule, Shape, Swap, Turns},
+    schedule::{Buf, Heads, Join, Matrix, Op, Phase, Schedule, Shape, Swap, Turns},
     selection::{self, Selections},
     tables::{Gathered, Layout, Span, StepTables},
     weights::{matrix_shape, router_bias, Weights},
     window::WindowPool,
 };
 use crate::shared::{
+    dense_trellis::{projections::Loaded, CoreWeights},
     launch_grid::Fp8QuantizeGrid,
     memory::{device::{Allocation, Device, Stream}, weight_arena::{DeviceArena, DeviceWeightArena}, Tag},
     peer_split::{context::ContextExchange, terminal_sequence, PeerExchange, RankDevice, TerminalOwner, DIRECT},
@@ -175,6 +176,7 @@ pub struct Gpu<'a> {
 /// halves, so they go first.
 pub struct Exchange<'a> {
     attention: ContextExchange<'a>,
+    add_o: Option<cuteafd_ffi::F32Add<'a>>,
     pub halves: PeerExchange<'a>,
 }
 
@@ -291,6 +293,8 @@ impl<'a> Engine<'a> {
         let rows = plan.decode_rows.max(plan.prefill_rows);
         let layout = Layout { history_pages: plan.cache.history_pages, context: plan.context, topk: cfg.index_topk, decode_rows: plan.decode_rows };
         ensure!(layout.first_window_page() == plan.cache.window_ids().start, "GLM-5.4's window pages do not follow the padding page");
+        let partial_bytes = parts[0].card.partial_bytes();
+        ensure!(parts.iter().all(|part| part.card.partial_bytes() == partial_bytes), "inconsistent TP2 partial widths");
         let exchange = parts.first().and_then(|part| part.pair.as_ref()).map(|pair| pair.exchange);
         let gpus = parts.into_iter().enumerate().map(|(gpu, part)| {
             let rank = Rank { gpus, gpu, splits: if gpus == 2 { plan.programs.splits.context("GLM-5.4's partial attention has no split plan")? } else { 0 },
@@ -300,10 +304,11 @@ impl<'a> Engine<'a> {
         let exchange = exchange.map(|buffers| {
             let library = gpus[0].stream.device.library;
             let ranks = [gpus[0].rank_device(), gpus[1].rank_device()];
-            // The halves go over in BF16.
-            let halves = PeerExchange::new_abortable(library, ranks, 2, rows * cfg.hidden * 2, plan.decode_rows * cfg.hidden * 2)?;
+            let add_o = (partial_bytes == 4).then(|| library.f32_add()).transpose()?;
+            let row_bytes = cfg.hidden * partial_bytes;
+            let halves = PeerExchange::new_abortable(library, ranks, 2, rows * row_bytes, plan.decode_rows * row_bytes)?;
             let words = match (halves.abort_word(0)?, halves.abort_word(1)?) { (Some(a), Some(b)) => [a, b], _ => bail!("no abort words") };
-            Ok(Exchange { attention: ContextExchange::new(library, ranks, &buffers, Some(words))?, halves })
+            Ok(Exchange { add_o, attention: ContextExchange::new(library, ranks, &buffers, Some(words))?, halves })
         }).transpose()?;
         Ok(Self { graphs: None, selections: None, cfg, lists, layout, prefill_rows: plan.prefill_rows, decode_route, exchange, gpus })
     }
@@ -328,7 +333,7 @@ impl<'a> Engine<'a> {
             for (id, table) in &gpu.uploaded { out.push(pinned(id.clone(), *table)?); }
             if let Some(bms) = &gpu.bms { out.extend(bms.pages.owners(n, pinned)?); }
         }
-        if let Some(Exchange { attention, halves }) = &self.exchange {
+        if let Some(Exchange { attention, halves, .. }) = &self.exchange {
             out.extend(attention.allocation_buffers().into_iter().enumerate().map(|(n, buffer)| Owner::device(format!("glm54.context_exchange.{n}"), buffer)));
             out.extend(halves.allocation_buffers().into_iter().map(|(n, name, buffer)|
                 Owner::device(format!("glm54.peer.{n}.{}", name.trim_start_matches("peer.")), buffer)));
@@ -551,16 +556,22 @@ impl<'a> Engine<'a> {
             Op::Tap { boundary } => host.tap(boundary, buffer(Buf::Hidden)?, rows, stream),
             Op::Head => host.head(buffer(Buf::Input)?, rows, stream),
             Op::Join { join, output } => {
-                let halves = &self.exchange.as_ref().context("GLM-5.4 exchanges nothing on one GPU")?.halves;
+                let exchange = self.exchange.as_ref().context("GLM-5.4 exchanges nothing on one GPU")?;
+                let halves = &exchange.halves;
+                let encoded = match join {
+                    Join::Matrix { layer, matrix } => gpu.encoded_o(layer, matrix)?,
+                    Join::Experts { .. } => None,
+                };
                 let turn = gpu.half()?.turns.next();
                 // On a Spark layer GPU 1's part is already final in this wave's Shared.
                 // Its stream orders both the push and local add before the wave can be reused.
                 let own = match join {
                     Join::Experts { physical } if n == 1 && !host.on_card(physical) => buffer(Buf::Shared)?,
+                    _ if encoded.is_some() => named(&gpu.step, "reduction")?,
                     _ => buffer(Buf::Half)?,
                 };
                 let values = rows * self.cfg.hidden;
-                let own = view(own, 0, values * 2)?;
+                let own = view(own, 0, values * if encoded.is_some() { 4 } else { 2 })?;
                 halves.push(n, turn, own.ptr, own.bytes)?;
                 halves.wait(n, turn)?;
                 let received = halves.recv_buffer(n, turn)?;
@@ -568,8 +579,17 @@ impl<'a> Engine<'a> {
                 match join {
                     Join::Experts { .. } => halves.add(n, parts[0].ptr, parts[1].ptr, view(buffer(output)?, 0, values * 2)?.ptr, values),
                     Join::Matrix { layer, matrix } => {
-                        let sum = named(&gpu.step, "reduction")?;
                         let shape = matrix_shape(&self.cfg, layer, matrix, self.gpus.len());
+                        if let Some(weight) = encoded {
+                            let add = exchange.add_o.as_ref().context("missing FP32 O exchange")?;
+                            // Values consumed Attention before ProjectHalf. Join immediately follows on the same
+                            // stream, before any other layer or wave can reuse this step arena.
+                            let workspace = named(&gpu.step, "attention")?;
+                            // SAFETY: peer wait orders the receive slot. Attention is disjoint from reduction and Delta.
+                            return unsafe { gpu.projections.join_encoded_partials(add, weight, shape, rows, parts, workspace,
+                                buffer(output)?, stream) };
+                        }
+                        let sum = named(&gpu.step, "reduction")?;
                         // SAFETY: the stream wait orders the peer rows, and both buffers live until drain.
                         unsafe { gpu.projections.join(&gpu.weights, shape, layer, matrix, rows, parts, sum, buffer(output)?, stream) }
                     }
@@ -616,6 +636,10 @@ impl<'a> Engine<'a> {
             }
             Op::ProjectHalf { layer, matrix, input, output } => {
                 let sum = sum()?.context("a half on one GPU")?;
+                if let Some(weight) = gpu.encoded_o(layer, matrix)? {
+                    // SAFETY: Join reads reduction next, with stable addresses through capture and replay.
+                    return unsafe { gpu.projections.encoded_partial(weight, shape_of(layer, matrix), live, rows, buffer(input)?, sum, stream) };
+                }
                 // SAFETY: as above.
                 unsafe { gpu.projections.half(&gpu.weights, shape_of(layer, matrix), layer, matrix, live, rows, buffer(input)?, sum,
                     buffer(output)?, stream) }
@@ -876,6 +900,14 @@ impl<'a> Gpu<'a> {
 
     fn half(&self) -> Result<&Half<'a>> { self.half.as_ref().context("GLM-5.4 on one GPU has no such buffers") }
 
+    /// Both ProjectHalf and Join choose the wire format solely from the resident matrix.
+    fn encoded_o(&self, layer: usize, matrix: Matrix) -> Result<Option<&CoreWeights<'a>>> {
+        if matrix == Matrix::O {
+            if let Loaded::Encoded(weight) = self.weights.matrix(layer, matrix)? { return Ok(Some(weight)); }
+        }
+        Ok(None)
+    }
+
     /// A buffer of a step's own arena.
     pub fn wave_buffer(&self, wave: usize, name: &str) -> Result<Buffer> {
         named(self.waves.get(wave).with_context(|| format!("GLM-5.4 has no wave {wave}"))?, name)
@@ -973,6 +1005,14 @@ mod tests {
             let plan = LayerPlan::new(&cfg);
             for phase in [Phase::Decode, Phase::Prefill] {
                 let schedule = if gpus == 1 { Schedule::new(&cfg, &plan, &[]) } else { Schedule::pair(&cfg, &plan, &[], phase) };
+                if gpus == 2 {
+                    for (at, op) in schedule.ops.iter().enumerate() {
+                        if let Op::ProjectHalf { layer, matrix: Matrix::O, .. } = op {
+                            assert!(matches!(schedule.ops.get(at + 1),
+                                Some(Op::Join { join: Join::Matrix { layer: next, matrix: Matrix::O }, output: Buf::Delta }) if next == layer));
+                        }
+                    }
+                }
                 let mut bufs = std::collections::BTreeSet::new();
                 for op in schedule.ops.iter().filter(|op| gpu == 0 || !op.lead_only()) {
                     match op {
