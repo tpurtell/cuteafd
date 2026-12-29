@@ -11,7 +11,7 @@
 //! Prefix cache (`cuteafd_engine::prefix` over `super::prefix::GlmfPrefix`): exact
 //! frontier restores (`ReuseRule::EXACT`) carrying KDA positional marks (`Arena` or
 //! `Pool`) and optional host-tier retention.
-use super::engine::{GlmfEngine, GlmfPlacement, UNIT_ROWS};
+use super::engine::{with_retirement, GlmfEngine, GlmfPlacement, UNIT_ROWS};
 use super::prefix::{GlmfPrefix, PrefixMarks};
 use super::Opened;
 use crate::shared::console;
@@ -846,9 +846,8 @@ fn finish_verify_timing<T>(
     if let Err(error) = retire(&units) {
         let slots: Vec<_> = placements.iter().map(|p| p.slot).collect();
         tracing::error!(?slots, error = %format_args!("{error:#}"), "retaining GLM Flash verify-timing scratch");
-        return Err(super::engine::retirement_error(result, error.context(format!(
-            "GLM Flash verify-timing scratch retained for slots {slots:?}"
-        ))));
+        return with_retirement(result, Err(error))
+            .with_context(|| format!("GLM Flash verify-timing scratch retained for slots {slots:?}"));
     }
     free_slots.extend(placements.iter().map(|p| p.slot));
     result
@@ -1091,7 +1090,7 @@ impl<'e, 'a> scheduler::Backend<'a> for GlmfBackend<'e, 'a> {
             if let Err(error) = cache.release(family, units) {
                 let shutdown = self.engine.shutdown_submission();
                 self.engine.retain_serving_storage();
-                return Err(super::engine::retirement_error(shutdown, error.into()));
+                return with_retirement(Err(error.into()), shutdown);
             }
             Ok(())
         })
@@ -1802,7 +1801,7 @@ mod scheduler_contract_tests {
         let probe = || Err::<(), _>(anyhow::anyhow!("probe failed"));
         let err = finish_verify_timing(probe(), &placements, &mut slots, |units| {
             assert_eq!(units, [10, 11, 12]);
-            anyhow::bail!("copy drain failed")
+            with_retirement(Err(anyhow::anyhow!("copy drain failed")), Ok(()))
         }).unwrap_err();
         let message = format!("{err:#}");
         for cause in ["slots [3, 2]", "copy drain failed", "probe failed"] {
@@ -1872,6 +1871,7 @@ mod scheduler_contract_tests {
             assert!(backend.free_draft_slots.borrow().is_empty());
             result
         }).expect_err("failed drain must fail the scheduler");
+        assert!(crate::shared::experts::rtx::pair::StepFailure::is_terminal(&err), "{err:#}");
         assert!(err.to_string().contains("serving storage quarantined"), "{err:#}");
         assert!(format!("{err:#}").contains("rank drainage"), "{err:#}");
         let events = fixture.events()?;

@@ -2100,12 +2100,13 @@ fn validate_attention_shares(plan: &cuteafd_loader_placement::placement::LayerEx
     Ok(())
 }
 
-/// Surface the retirement failure even when the operation already failed.
-/// Keep the original error as the source for callers that inspect the chain.
-pub(super) fn retirement_error<T>(result: Result<T>, retirement: anyhow::Error) -> anyhow::Error {
-    match result {
-        Ok(_) => retirement,
-        Err(cause) => cause.context(format!("{retirement:#}")),
+/// A failed retirement determines whether storage can be reused. Keep its
+/// typed error for pair::classify even if the earlier operation was recoverable.
+pub(super) fn with_retirement<T>(operation: Result<T>, retirement: Result<()>) -> Result<T> {
+    match (operation, retirement) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(error),
+        (Err(previous), Err(error)) => Err(error.context(format!("earlier GLM Flash failure: {previous:#}"))),
     }
 }
 
@@ -2524,12 +2525,20 @@ impl<'a> GlmfEngine<'a> {
         let result = body(engine);
         // A failed KV-tier shutdown bypasses the scheduler retirement hook.
         // Do not touch DMA targets or retry drainage on a quarantined library.
+        let quarantine = "GLM Flash serving storage quarantined";
         if engine.library.is_quarantined_after_failed_drain() {
-            return Err(retirement_error(result, anyhow::anyhow!("GLM Flash serving storage quarantined")));
+            use crate::shared::experts::rtx::pair::StepFailure;
+            // The scheduler may already have returned the typed terminal error.
+            // Otherwise a quarantined library makes even a local error terminal.
+            let cause = result.err().unwrap_or_else(|| anyhow::anyhow!("serving queues failed to retire"));
+            if StepFailure::is_terminal(&cause) {
+                return Err(cause.context(quarantine));
+            }
+            return Err(StepFailure::Terminal { cause, drain: quarantine.into() }.into());
         }
         if let Err(error) = engine.shutdown_submission() {
             engine.retain_serving_storage();
-            return Err(retirement_error(result, error.context("GLM Flash serving storage quarantined")));
+            return with_retirement(result, Err(error)).context(quarantine);
         }
         drop(ManuallyDrop::into_inner(owners));
         result
@@ -3908,10 +3917,8 @@ impl<'a> GlmfEngine<'a> {
         if let Some(drafter) = &self.drafter {
             if let Err(error) = drafter.finish_request() {
                 // Never return a ring with a missing remote acknowledgement.
-                return Err(match self.shutdown_submission() {
-                    Ok(()) => error,
-                    Err(drain) => error.context(format!("GLM Flash acknowledgement failed to drain: {drain:#}")),
-                });
+                return with_retirement(Err(error.context("GLM Flash drafter acknowledgement failed")),
+                    self.shutdown_submission());
             }
         }
         Ok(())
@@ -6830,6 +6837,34 @@ mod tp2_tests {
     }
 
     use crate::shared::peer_split::order;
+
+    #[test]
+    fn terminal_retirement_overrides_recoverable_probe_and_copy_release_errors() {
+        use crate::shared::experts::rtx::pair::{classify, Recovery, StepFailure};
+        for release_failed in [false, true] {
+            let probe = StepFailure::Recoverable {
+                kind: Recovery::BeforeSubmission,
+                cause: anyhow::anyhow!("probe failed"),
+            }.into();
+            assert_eq!(classify(&probe), Some(Recovery::BeforeSubmission));
+            let shutdown = Err(StepFailure::Terminal {
+                cause: anyhow::anyhow!("rank stream fault"),
+                drain: "drain failed".into(),
+            }.into());
+            let retirement = if release_failed {
+                with_retirement(Err(anyhow::anyhow!("copy release failed")), shutdown)
+            } else {
+                shutdown
+            };
+            let err = with_retirement(Err::<(), _>(probe), retirement).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(StepFailure::is_terminal(&err), "{message}");
+            assert!(!StepFailure::is_recoverable(&err), "{message}");
+            assert_eq!(classify(&err), None, "{message}");
+            assert!(message.contains("probe failed") && message.contains("drain failed"), "{message}");
+            assert_eq!(message.contains("copy release failed"), release_failed, "{message}");
+        }
+    }
 
     #[test]
     fn rank_drain_attempts_every_consumer_and_retains_all_errors() {
