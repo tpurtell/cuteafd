@@ -175,12 +175,17 @@ pub fn continue_drafts(verified: &mut [scheduler::Verified<'_, Placement, DraftS
     }
 }
 
+/// Whether a whole block is left behind `placement` before the drafter's last position.
+pub fn has_block(placement: &Placement, block: usize, positions: usize) -> bool {
+    plan::drafts_at(placement.len, block, positions) > 0
+}
+
 /// The sequences of a draft round that get a block, by their place: asked for a draft, with a context, and with a
-/// whole block left before the drafter's last position.
+/// block ([`has_block`]).
 pub fn drafting(sequences: &[scheduler::DraftSeq<'_, Placement, DraftState>], block: usize, positions: usize)
     -> Result<Vec<(usize, dflash::DraftSeq, usize)>> {
     sequences.iter().enumerate()
-        .filter(|(_, seq)| seq.depth > 0 && plan::drafts_at(seq.placement.len, block, positions) > 0)
+        .filter(|(_, seq)| seq.depth > 0 && has_block(seq.placement, block, positions))
         .map(|(index, seq)| {
             ensure!(seq.seq.ready && seq.depth < block, "LFM3 draft continuation is cold or deeper than its block");
             Ok((index, dflash::DraftSeq { slot: seq.placement.slot, anchor: seq.seq.anchor.context("LFM3 draft anchor absent")?,
@@ -571,6 +576,30 @@ mod tests {
         assert!(draft(100, true, 0)?.is_empty());
         assert!(draft(100, false, 4).is_err() && draft(100, true, 16).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn requests_past_the_last_block_take_no_turn_from_the_others() {
+        use cuteafd_core::{DraftControl, DraftHistory, DrafterSpec};
+        // 40 requests, 64 rows: 12 blocks. The 12 oldest are past the drafter's last block, the others at it or far before it.
+        let lens: Vec<usize> = (0..40).map(|i| if i < 12 { 127_985 + 1000 * i } else { [127_984, 300][i % 2] }).collect();
+        let placements: Vec<_> = lens.iter().enumerate().map(|(slot, &len)| placement(slot, len)).collect();
+        let mut policy = DraftHistory::new(DrafterSpec { block: 15, head: cuteafd_core::HeadScore::CandidateProbability, copy: 0 }, DraftControl::History);
+        let requests: Vec<_> = (0..40).map(|id| (id, 24)).collect();
+        policy.plan_where(&requests[..12], 64, |i| has_block(&placements[i], 16, 128_000));
+        let mut drafts = [0; 40];
+        for _ in 0..28 {
+            let depths = policy.plan_where(&requests, 64, |i| has_block(&placements[i], 16, 128_000));
+            let mut states: Vec<_> = placements.iter().map(|_| DraftState { anchor: Some(5), ready: true, valid_from: 0, confidence: Vec::new() }).collect();
+            let sequences: Vec<_> = placements.iter().zip(&mut states).zip(&depths)
+                .map(|((placement, seq), &depth)| scheduler::DraftSeq { placement, seq, depth }).collect();
+            // Every turn becomes a block.
+            let selected = drafting(&sequences, 16, 128_000).unwrap();
+            assert_eq!(selected.len(), 12);
+            for (index, ..) in selected { drafts[index] += 1; }
+        }
+        assert_eq!(drafts[..12], [0; 12]);
+        assert_eq!(drafts[12..], [12; 28]);
     }
 
     #[test]

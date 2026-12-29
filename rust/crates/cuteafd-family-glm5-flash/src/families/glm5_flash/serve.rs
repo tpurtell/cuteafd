@@ -941,7 +941,7 @@ fn schedule(engine: &GlmfEngine<'_>, opened: &Opened, snapshot: &std::path::Path
     // The history draft policy chooses each request's verify length under the verify-row budget.
     let mut shared = match drafter {
         Some(drafter) => {
-            Some(DraftPolicy::new(policy.length, drafter.drafts(), drafter.head_kind()))
+            Some(DraftPolicy::new(policy.length, drafter.drafts(), drafter.head_kind()).with_batch(drafter.max_batch_sequences()))
         }
         _ => None,
     };
@@ -1579,13 +1579,9 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmfEngine<'_>, opened: &Op
         *limit = (*limit).min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS))
             .min(crate::shared::draft::length::DraftLength::page_clamp(bms, a.placement.len));
     }
-    // The drafter's batch takes the first requests with a ring slot and room.
-    let mut batch = drafter.map_or(0, |d| d.max_batch_sequences());
-    let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)| {
-        let drafts = a.slot.is_some() && limit > 0 && batch > 0;
-        if drafts { batch -= 1; }
-        (a.ticket.id(), if drafts { limit } else { 0 })
-    }).collect();
+    // Only a request with a ring slot drafts. The policy knows how many the drafter's batch takes.
+    let requests: Vec<(u64, usize)> = active.iter().zip(&limits)
+        .map(|(a, &limit)| (a.ticket.id(), if a.slot.is_some() { limit } else { 0 })).collect();
     let depths = shared.as_mut().map_or_else(|| vec![0; active.len()], |policy| policy.plan(&requests, verify_rows));
     let run_draft = depths.iter().any(|&depth| depth > 0);
     let timer = Instant::now();

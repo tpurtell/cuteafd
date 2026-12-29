@@ -194,6 +194,9 @@ impl<'a> Drafter<'a> {
         self.common.update_rotary(&rows, &rotary)
     }
 
+    /// Whether a whole block is left behind `placement` before the end of the context.
+    pub fn has_block(&self, placement: &Placement) -> bool { placement.len + self.common.cfg.block <= self.context }
+
     /// One block of proposals for every sequence that asks for some, cut to its depth. The drafter computes whole
     /// blocks only, so a sequence with less than a block's rows left before the end of the context gets none, whatever
     /// it asks for: the others' batch would be refused with it.
@@ -204,7 +207,7 @@ impl<'a> Drafter<'a> {
         let mut wanted = Vec::new();
         for (n, seq) in sequences.iter_mut().enumerate() {
             seq.seq.confidence.clear();
-            if seq.depth == 0 || seq.placement.len + block > self.context { continue; }
+            if seq.depth == 0 || !self.has_block(seq.placement) { continue; }
             ensure!(seq.seq.ready, "Ling-3.3 drafts for slot {} without a context", seq.placement.slot);
             wanted.push((n, DflashSeq { slot: seq.placement.slot, anchor: seq.seq.anchor.context("no token to draft from")?,
                 position: seq.placement.len, valid_from: seq.seq.valid_from }, block_shift(seq.placement, block)?));

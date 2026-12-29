@@ -4,7 +4,9 @@
 //! holds policy code.
 //!
 //! A serve loop's round:
-//! 1. [`Policy::plan`] before the draft pass: drafts to ask for per request;
+//! 1. [`Policy::plan`] before the draft pass: drafts to ask for per request, 0 for one that is
+//!    left out. Its accepted rows still go into the drafter's context every round, so it
+//!    drafts from its whole context when its turn comes;
 //! 2. [`Policy::shape`] after it: each proposal cut to its keep prefix and one
 //!    explore, extended by an agreeing history copy, and
 //!    fitted to the verify-row budget;
@@ -114,6 +116,9 @@ impl Policy {
         policy
     }
 
+    /// See [`DraftHistory::with_batch`].
+    pub fn with_batch(mut self, batch: usize) -> Self { self.history = self.history.with_batch(batch); self }
+
     pub fn block(&self) -> usize { self.history.spec().block }
     /// History estimate before a neural confidence score exists.
     pub fn probability(&self, id: u64, position: usize) -> f64 { self.history.probability(id, position) }
@@ -124,10 +129,15 @@ impl Policy {
     /// Drafts to ask the drafter for, per request. `requests` are (identity,
     /// room) in verifier order; `rows` is the round's verify-row budget.
     pub fn plan(&mut self, requests: &[(u64, usize)], rows: usize) -> Vec<usize> {
+        self.plan_where(requests, rows, |_| true)
+    }
+
+    /// See [`DraftHistory::plan_where`].
+    pub fn plan_where(&mut self, requests: &[(u64, usize)], rows: usize, has_block: impl Fn(usize) -> bool) -> Vec<usize> {
         let known: Vec<usize> = requests.iter().filter_map(|(id, _)| self.contexts.get(id).copied()).collect();
         let context = if known.is_empty() { 0 } else { known.iter().sum::<usize>() / known.len() };
         self.history.begin_round(context, requests.len());
-        self.history.plan(requests, rows)
+        self.history.plan_where(requests, rows, has_block)
     }
 
     /// Atomically trim `id`'s pending plan (`keep`, `granted`, `planned`, `head`,

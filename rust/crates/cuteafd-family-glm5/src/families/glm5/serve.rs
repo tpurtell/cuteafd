@@ -703,7 +703,7 @@ fn schedule(engine: &GlmEngine<'_>, opened: &Opened, receive: &mut mpsc::Receive
     let drafter = engine.drafter.as_ref();
     let mut free_slots: Vec<usize> = drafter.map_or(Vec::new(), |d| (0..d.slots).rev().collect());
     let mut shared = drafter.map(|d| {
-        anyhow::Ok(DraftPolicy::new(policy.length, d.cfg.drafts(), d.score_source()))
+        anyhow::Ok(DraftPolicy::new(policy.length, d.cfg.drafts(), d.score_source()).with_batch(d.max_batch_sequences()))
     }).transpose()?;
     let mut active: Vec<Active<'_>> = Vec::new();
     // Decoding requests waiting for KV pages: they keep their slot and pages, skip rounds.
@@ -1352,13 +1352,9 @@ async fn decode_round(lease: LaneLease<'_>, engine: &GlmEngine<'_>, opened: &Ope
         room.min(a.job.max_tokens - a.generated - 1).min(a.capacity - a.placement.len - 1)
             .min(reserved_drafts(a.placement.len, a.placement.pages.len(), PAGE_ROWS))
             .min(crate::shared::draft::length::DraftLength::page_clamp(bms, a.placement.len)) }).collect();
-    // The drafter's batch takes the first requests with a ring slot and room.
-    let mut batch = drafter.map_or(0, |d| d.max_batch_sequences());
-    let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)| {
-        let drafts = a.slot.is_some() && limit > 0 && batch > 0;
-        if drafts { batch -= 1; }
-        (a.ticket.id(), if drafts { limit } else { 0 })
-    }).collect();
+    // Only a request with a ring slot drafts. The policy knows how many the drafter's batch takes.
+    let requests: Vec<(u64, usize)> = active.iter().zip(&limits)
+        .map(|(a, &limit)| (a.ticket.id(), if a.slot.is_some() { limit } else { 0 })).collect();
     let depths = shared.as_mut().map_or_else(|| vec![0; active.len()], |policy| policy.plan(&requests, engine.verify_rows));
     let run_draft = depths.iter().any(|&depth| depth > 0);
     let timer = Instant::now();
