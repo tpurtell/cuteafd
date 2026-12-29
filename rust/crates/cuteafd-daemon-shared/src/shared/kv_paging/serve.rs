@@ -560,6 +560,22 @@ pub struct KvTierServingStats {
 /// housekeeping cannot spin forever (Review #5381 I16).
 const MAX_UNRELEASED_SLOT_RETRIES: u32 = 16;
 
+/// Maximum consecutive non-progressing ticks while waiting for bounded per-tick eviction to free
+/// a GPU `MarkArena` staging slot before falling back to `PrefixCache::take_staging_mark_slot`
+/// (prevents livelock if an async backing vault repeatedly rolls back without going `Down`).
+const MAX_MARK_SLOT_EVICT_STALLS: u32 = 8;
+
+/// Completed mark-bearing vaulted restore parked across `poll_and_step` ticks while bounded
+/// per-tick eviction (`<= max_evict_units_per_step` units/tick) frees a GPU `MarkArena` staging
+/// slot (Review #5446 `[IMPORTANT]`).
+struct PendingReadyMarkRestore<M> {
+    snapshot_id: u64,
+    tier: BackingTier,
+    resume: usize,
+    meta: Option<VaultedSnapshotMeta<M>>,
+    mark_handle: MarkPayloadHandle,
+}
+
 /// Complete opted-in `#1521` Landing 1 serving runtime owned by the shared scheduler loop.
 pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Default = ()> {
     coordinator: KvTierCoordinator,
@@ -577,6 +593,14 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     vaulted_marks: BTreeMap<u64, MarkPayloadHandle>,
     /// Host positional-mark handle captured for the currently in-flight `ActiveEviction`.
     active_eviction_mark: Option<(EntryId, MarkSlot, MarkPayloadHandle)>,
+    /// Completed mark-bearing restores deferred across `poll_and_step` ticks while `MarkArena` is
+    /// full and bounded eviction (`<= max_evict_units_per_step` units/tick) frees a GPU staging
+    /// `MarkSlot` (keyed by `conversation_id`). Released atomically on promotion, cancel, or
+    /// shutdown.
+    pending_ready_mark_restores: BTreeMap<u64, PendingReadyMarkRestore<M>>,
+    /// Consecutive ticks where `pending_ready_mark_restores` was non-empty, `mark_arena_free() ==
+    /// 0`, and bounded eviction made zero progress (bounded by [`MAX_MARK_SLOT_EVICT_STALLS`]).
+    mark_slot_evict_stalls: u32,
     /// Host positional-mark handle handed from `poll_and_step` (`Ready`) to `apply_ready_restore`
     /// (keyed by `conversation_id`). Released atomically on apply, cancel, disconnect, or shutdown.
     ready_restore_marks: BTreeMap<u64, MarkPayloadHandle>,
@@ -666,6 +690,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             active_eviction_meta: None,
             vaulted_marks: BTreeMap::new(),
             active_eviction_mark: None,
+            pending_ready_mark_restores: BTreeMap::new(),
+            mark_slot_evict_stalls: 0,
             ready_restore_marks: BTreeMap::new(),
             pending_slot_releases: BTreeMap::new(),
             quarantined_state_slots: BTreeSet::new(),
@@ -734,11 +760,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     /// True ONLY for work that holds live GPU card pages or can unblock a waiting admission
-    /// (active restores, active eviction, or cleanup batches holding card pages). Excludes
-    /// detached `unreleased_vault_slots` so wedged vault slot release retries can never hang
+    /// (active restores, ready mark-bearing restores waiting for a GPU staging `MarkSlot`, active
+    /// eviction, or cleanup batches holding card pages). Excludes detached
+    /// `unreleased_vault_slots` so wedged vault slot release retries can never hang
     /// `DeferredAdmission` or block clean scheduler shutdown (Review #5381 I16).
     pub fn has_blocking_work(&self) -> bool {
         !self.coordinator.active_restore_ids().is_empty()
+            || !self.pending_ready_mark_restores.is_empty()
             || self.coordinator.active_eviction().is_some()
             || self.coordinator.pending_cleanup_holding_card_pages_count() > 0
             || self
@@ -746,6 +774,38 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 .restoring_conversations()
                 .values()
                 .any(|c| matches!(c.state, RestoreState::Failed { .. }))
+    }
+
+    /// Number of completed mark-bearing restores currently waiting across ticks for bounded
+    /// per-tick eviction to free a GPU `MarkArena` staging slot.
+    pub fn pending_ready_mark_restore_count(&self) -> usize {
+        self.pending_ready_mark_restores.len()
+    }
+
+    fn has_active_mark_bearing_restore(&self, cache: &PrefixCache<E, M>) -> bool {
+        self.coordinator
+            .restoring_conversations()
+            .values()
+            .any(|c| {
+                c.state == RestoreState::Restoring
+                    && (cache.layout().mark_bytes > 0
+                        || self
+                            .meta
+                            .get(&c.snapshot_id)
+                            .is_some_and(|m| m.requires_positional_mark))
+            })
+    }
+
+    fn needs_staging_mark_room(&self, cache: &PrefixCache<E, M>) -> bool {
+        cache.layout().mark_bytes > 0
+            && cache.mark_arena_slots() > 0
+            && cache.mark_arena_free() == 0
+            && self
+                .mark_vault
+                .as_ref()
+                .is_some_and(|mv| mv.health().is_active())
+            && (!self.pending_ready_mark_restores.is_empty()
+                || self.has_active_mark_bearing_restore(cache))
     }
 
     /// Number of scheduler state slots currently held in `pending_cleanup` awaiting proven DMA
@@ -807,7 +867,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             fallback_eviction_halted: fallback_tier
                 .is_some_and(|t| self.eviction_halted_tiers.contains(&t)),
             vaulted_snapshots: self.coordinator.vaulted_snapshots().len(),
-            restoring_conversations: self.coordinator.active_restore_ids().len(),
+            restoring_conversations: self.coordinator.active_restore_ids().len()
+                + self.pending_ready_mark_restores.len(),
             pending_cleanup: self.coordinator.pending_cleanup_count(),
             unreleased_vault_slots: self.coordinator.unreleased_vault_slot_count(),
             abandoned_vault_slots: self.abandoned_vault_slots,
@@ -922,6 +983,12 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         self.pending_work.store(pending, Ordering::Release);
         if pending {
             self.wake.notify();
+            // When a bounded incremental eviction paused solely on `max_evict_units_per_step`,
+            // wake an otherwise idle scheduler immediately for the next bounded chunk while still
+            // letting busy schedulers interleave active decode steps between chunks.
+            if self.coordinator.active_eviction().is_some() {
+                self.scheduler_wakeup.notify_one();
+            }
         }
     }
 
@@ -1908,6 +1975,14 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         family: &F,
     ) -> Result<CancelOutcome, KvPagingError> {
         self.discard_ready_restore_mark(conversation_id);
+        if let Some(pending) = self.pending_ready_mark_restores.remove(&conversation_id) {
+            if let Some(mv) = &mut self.mark_vault {
+                let _ = mv.release_mark(pending.mark_handle);
+            }
+            if self.pending_ready_mark_restores.is_empty() {
+                self.mark_slot_evict_stalls = 0;
+            }
+        }
         let tracked_frames: Vec<(u32, u64)> = card_pages
             .iter()
             .map(|&p| (p, u64::from(cache.pool().generation(p))))
@@ -1921,12 +1996,19 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
 
         let tier = match conv_info {
             None => {
-                // Already reaped/failed; release pages only if not quarantined.
+                // Already reaped/failed, or finished KV fetch and parked waiting for a GPU
+                // staging `MarkSlot`; release pages only if not quarantined.
                 if self.coordinator.fences().all_recyclable(&tracked_frames) {
                     let _ = cache.release(family, &card_pages);
+                    self.prune_stale_meta();
+                    self.sync_pending_flag(cache);
+                    self.refresh_accounting(cache);
                     return Ok(CancelOutcome::DrainedClean);
                 }
                 self.record_quarantined_state_slot(slot);
+                self.prune_stale_meta();
+                self.sync_pending_flag(cache);
+                self.refresh_accounting(cache);
                 return Ok(CancelOutcome::Quarantined {
                     frames: tracked_frames,
                 });
@@ -2017,10 +2099,14 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
 
     /// Executes one non-blocking progression pass across:
     /// 1. Pending cleanup & bounded `UnreleasedVaultSlot` retries on primary + fallback vaults
-    /// 2. Any in-progress incremental multi-unit eviction (never dropping already-released slots!)
+    /// 2. At most ONE bounded incremental eviction step (`<= max_evict_units_per_step` units) —
+    ///    continuing any in-progress `ActiveEviction` OR proactively freeing a GPU `MarkArena`
+    ///    staging slot when a mark-bearing restore is in-flight/pending and `mark_arena_free() == 0`
     /// 3. All active returning-conversation restores (`max_restore_units_per_step` per conversation)
-    /// 4. Reconciliation of `pending_slot_releases` and sweep of any `Failed` restores (from
-    ///    eviction/cleanup/restore tier failures) so zero requests hang and zero slots leak!
+    /// 4. Promotion of completed mark-bearing restores once a GPU staging `MarkSlot` is available
+    ///    (or fallback when no inactive evictable GPU snapshot exists), reconciliation of
+    ///    `pending_slot_releases`, and sweep of any `Failed` restores so zero requests hang and
+    ///    zero slots leak!
     ///
     /// Never blocks active decode steps on the card!
     pub fn poll_and_step<F: PrefixFamily<M>>(
@@ -2139,15 +2225,33 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
         report.cleanup.remaining = self.coordinator.pending_cleanup_count();
 
-        // 2. Advance any in-progress incremental multi-unit eviction by one bounded step.
-        // Review #5381 I5/I9: NEVER `?` out here — log and record any eviction error so already
-        // released state slots and step 3 active restores are NEVER lost on this tick!
-        if self.coordinator.active_eviction().is_some() {
-            if let Err(err) = self.evict_one_inactive_step_in_bank(cache, family, None, None) {
-                tracing::warn!(error = %err, "kv_tier incremental eviction step failed");
-                report.eviction_error = Some(err.to_string());
+        // 2. Advance at most ONE bounded incremental eviction step (`<= max_evict_units_per_step`
+        //    units) per tick — either continuing an in-progress `ActiveEviction` OR proactively
+        //    vaulting an inactive LRU GPU snapshot to free a GPU `MarkArena` staging slot for an
+        //    in-flight / pending-ready mark-bearing restore (Review #5446 [IMPORTANT]).
+        //    Review #5381 I5/I9: NEVER `?` out here — log and record any eviction error so already
+        //    released state slots and step 3 active restores are NEVER lost on this tick!
+        let mut mark_evict_outcome: Option<Result<SingleEvictProgress, ()>> = None;
+        let active_evict_before = self
+            .coordinator
+            .active_eviction()
+            .map(|a| (a.entry_id, a.next_unit_idx));
+        if self.coordinator.active_eviction().is_some() || self.needs_staging_mark_room(cache) {
+            match self.evict_one_inactive_step_in_bank(cache, family, None, None) {
+                Ok(progress) => {
+                    mark_evict_outcome = Some(Ok(progress));
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "kv_tier incremental eviction step failed");
+                    report.eviction_error = Some(err.to_string());
+                    mark_evict_outcome = Some(Err(()));
+                }
             }
         }
+        let active_evict_after = self
+            .coordinator
+            .active_eviction()
+            .map(|a| (a.entry_id, a.next_unit_idx));
 
         // Sweep any restores failed by cleanup/eviction tier failures BEFORE step 3.
         self.drain_failed_restores(&mut report.completions);
@@ -2225,14 +2329,19 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                         || cache.layout().mark_bytes > 0;
                     if needs_mark {
                         if let Some(handle) = self.vaulted_marks.remove(&snapshot_id) {
-                            self.ready_restore_marks.insert(conv_id, handle);
-                            report.completions.push(RestoreCompletion::Ready {
-                                conversation_id: conv_id,
-                                snapshot_id,
-                                tier,
-                                resume: resume_len,
-                                meta,
-                            });
+                            // Park until Step 4 confirms a GPU `MarkArena` staging slot is free
+                            // (or bounded eviction exhausted evictable victims), so full-arena
+                            // mark-bearing restores never block active decode steps!
+                            self.pending_ready_mark_restores.insert(
+                                conv_id,
+                                PendingReadyMarkRestore {
+                                    snapshot_id,
+                                    tier,
+                                    resume: resume_len,
+                                    meta,
+                                    mark_handle: handle,
+                                },
+                            );
                         } else {
                             // Fail-closed: never publish Ready without its vaulted positional mark!
                             report.completions.push(RestoreCompletion::Failed {
@@ -2351,7 +2460,94 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             }
         }
 
-        // Final sweep & state-slot reconciliation (catches anything drained/failed in steps 1-3!).
+        // 4. Promote completed mark-bearing restores parked in `pending_ready_mark_restores` once
+        //    a GPU `MarkArena` staging slot is free (or fall back when no inactive evictable GPU
+        //    snapshot exists so `apply_ready_restore` can use `take_staging_mark_slot`).
+        if self.pending_ready_mark_restores.is_empty() {
+            self.mark_slot_evict_stalls = 0;
+        } else {
+            let mark_vault_fault: Option<String> = match self.mark_vault.as_ref() {
+                None => Some(
+                    "mark-bearing vaulted restore requires an attached MarkSideVault".into(),
+                ),
+                Some(mv) => match mv.health() {
+                    TierHealth::Active => None,
+                    TierHealth::Down { reason, .. } => Some(format!(
+                        "mark side-vault is down before staging restore: {reason}"
+                    )),
+                },
+            };
+            if let Some(reason) = mark_vault_fault {
+                self.mark_slot_evict_stalls = 0;
+                let parked = std::mem::take(&mut self.pending_ready_mark_restores);
+                for (conv_id, pending) in parked {
+                    if let Some(mv) = &mut self.mark_vault {
+                        let _ = mv.release_mark(pending.mark_handle);
+                    }
+                    report.completions.push(RestoreCompletion::Failed {
+                        conversation_id: conv_id,
+                        snapshot_id: pending.snapshot_id,
+                        tier: pending.tier,
+                        quiescent: true,
+                        reason: reason.clone(),
+                    });
+                }
+            } else if cache.mark_arena_slots() == 0 || cache.mark_arena_free() > 0 {
+                self.mark_slot_evict_stalls = 0;
+                let parked = std::mem::take(&mut self.pending_ready_mark_restores);
+                for (conv_id, pending) in parked {
+                    self.ready_restore_marks.insert(conv_id, pending.mark_handle);
+                    report.completions.push(RestoreCompletion::Ready {
+                        conversation_id: conv_id,
+                        snapshot_id: pending.snapshot_id,
+                        tier: pending.tier,
+                        resume: pending.resume,
+                        meta: pending.meta,
+                    });
+                }
+            } else {
+                let eviction_advanced = matches!(
+                    mark_evict_outcome,
+                    Some(Ok(SingleEvictProgress::Progressed))
+                ) || (matches!(
+                    mark_evict_outcome,
+                    Some(Ok(SingleEvictProgress::InProgress))
+                ) && active_evict_after != active_evict_before)
+                    || report.cleanup.drained_clean > 0;
+                if eviction_advanced {
+                    self.mark_slot_evict_stalls = 0;
+                } else if mark_evict_outcome.is_some() {
+                    self.mark_slot_evict_stalls = self.mark_slot_evict_stalls.saturating_add(1);
+                }
+
+                let no_evictable_victim = self.coordinator.active_eviction().is_none()
+                    && self.coordinator.pending_cleanup_holding_card_pages_count() == 0
+                    && (matches!(
+                        mark_evict_outcome,
+                        Some(Ok(SingleEvictProgress::NoVictim))
+                    ) || cache.freeing_victim_snapshot(None).is_none());
+                let eviction_errored = self.coordinator.active_eviction().is_none()
+                    && matches!(mark_evict_outcome, Some(Err(())));
+                let eviction_stalled = self.mark_slot_evict_stalls >= MAX_MARK_SLOT_EVICT_STALLS;
+
+                if no_evictable_victim || eviction_errored || eviction_stalled {
+                    self.mark_slot_evict_stalls = 0;
+                    let parked = std::mem::take(&mut self.pending_ready_mark_restores);
+                    for (conv_id, pending) in parked {
+                        self.ready_restore_marks.insert(conv_id, pending.mark_handle);
+                        report.completions.push(RestoreCompletion::Ready {
+                            conversation_id: conv_id,
+                            snapshot_id: pending.snapshot_id,
+                            tier: pending.tier,
+                            resume: pending.resume,
+                            meta: pending.meta,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Final sweep & state-slot reconciliation (catches anything drained/failed in steps 1-4!).
         self.drain_failed_restores(&mut report.completions);
         report
             .released_state_slots
@@ -2375,65 +2571,21 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
     }
 
-    /// Frees at least one GPU `MarkArena` slot by driving any in-progress eviction to completion
-    /// or vaulting an inactive LRU GPU snapshot (preserving BOTH its KV pages and positional mark
-    /// in the vault instead of permanently discarding it on card; Review #5437 #1).
-    fn make_staging_mark_room<F: PrefixFamily<M>>(
-        &mut self,
-        cache: &mut PrefixCache<E, M>,
-        family: &F,
-    ) {
-        let max_iters = cache
-            .retained_entry_count()
-            .saturating_add(16)
-            .saturating_mul(64)
-            .max(64);
-        for _ in 0..max_iters {
-            if cache.mark_arena_free() > 0 {
-                break;
-            }
-            let before_active = self
-                .coordinator
-                .active_eviction()
-                .map(|a| (a.entry_id, a.next_unit_idx));
-            let before_entries = cache.retained_entry_count();
-            match self.evict_one_inactive_step_in_bank(cache, family, None, None) {
-                Ok(SingleEvictProgress::Progressed) => continue,
-                Ok(SingleEvictProgress::InProgress) => {
-                    let after_active = self
-                        .coordinator
-                        .active_eviction()
-                        .map(|a| (a.entry_id, a.next_unit_idx));
-                    // Continue only while incremental units are actually advancing; stop cleanly
-                    // if the backing transport is async-stalled so we never spin.
-                    if after_active == before_active {
-                        break;
-                    }
-                }
-                Ok(SingleEvictProgress::NoVictim) => break,
-                Ok(SingleEvictProgress::RolledBack(_)) => {
-                    if cache.retained_entry_count() == before_entries {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        self.sync_pending_flag(cache);
-        self.refresh_accounting(cache);
-    }
-
     /// Applies the family-level restore for a completed vaulted KV restore (`conversation_id`),
     /// staging and restoring the exact vaulted positional mark (and any BMS open-page rows carried
     /// by that mark) into GPU memory BEFORE invoking [`PrefixFamily::restore_with`].
     ///
-    /// When the GPU `MarkArena` is full, first vaults an inactive LRU GPU snapshot (or completes
-    /// an active eviction) so the displaced snapshot stays matchable in the vault instead of being
-    /// permanently discarded (Review #5437 #1). Fails closed on any missing mark, `Down` mark
-    /// vault, staging shortage, H2D copy error, or GPU restore/drain failure — never publishing a
-    /// half-restored prefix! Quarantines a GPU staging `MarkSlot` ONLY on non-quiescent
-    /// [`KvPagingError::Transport`] H2D DMA failure (never on [`KvPagingError::TierDown`], which
-    /// fails before any copy is submitted; Review #5437 #2).
+    /// Bounded per-tick eviction inside [`Self::poll_and_step`] (`<= max_evict_units_per_step`
+    /// units/tick) proactively frees a GPU `MarkArena` staging slot by vaulting an inactive LRU
+    /// GPU snapshot before emitting [`RestoreCompletion::Ready`] (preserving the displaced
+    /// snapshot in the vault without stalling active decode steps or holding a sidecar GPU turn;
+    /// Review #5437 #1 + Review #5446). Only falls back to `take_staging_mark_slot` (and
+    /// `record_card_clean_drop`) when no inactive evictable GPU snapshot exists to free a slot.
+    /// Fails closed on any missing mark, `Down` mark vault, staging shortage, H2D copy error, or
+    /// GPU restore/drain failure — never publishing a half-restored prefix! Quarantines a GPU
+    /// staging `MarkSlot` ONLY on non-quiescent [`KvPagingError::Transport`] H2D DMA failure
+    /// (never on [`KvPagingError::TierDown`], which fails before any copy is submitted; Review
+    /// #5437 #2).
     #[allow(clippy::too_many_arguments)]
     pub fn apply_ready_restore<F: PrefixFamily<M>>(
         &mut self,
@@ -2485,29 +2637,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             return Err(err);
         }
 
-        // Preserve any displaced GPU snapshot in the vault when the GPU MarkArena is full
-        // instead of discarding it permanently via `take_staging_mark_slot` (Review #5437 #1).
-        if cache.mark_arena_slots() > 0 && cache.mark_arena_free() == 0 {
-            self.make_staging_mark_room(cache, family);
-            // Re-check mark vault health in case capturing the displaced GPU mark tripped a fault.
-            if let Some(TierHealth::Down { quiescent, reason }) =
-                self.mark_vault.as_ref().map(|mv| mv.health())
-            {
-                let err = KvPagingError::TierDown {
-                    tier: BackingTier::HostDdr5,
-                    quiescent: *quiescent,
-                    reason: reason.clone(),
-                };
-                if let Some(mv) = self.mark_vault.as_mut() {
-                    let _ = mv.release_mark(handle);
-                }
-                self.publish_telemetry();
-                return Err(err);
-            }
-        }
-
         // Last-resort staging slot acquisition protects any in-progress `active_eviction` entry
-        // from being clobbered mid-spill (Review #5437 #1).
+        // from being clobbered mid-spill (Review #5437 #1) and never runs unbounded eviction here.
         let keep_evicting = self.coordinator.active_eviction().map(|a| a.entry_id);
         let dropped_on_card = cache.mark_arena_free() == 0;
         let staging_slot = match cache.take_staging_mark_slot(family, keep_evicting) {
@@ -2732,10 +2863,16 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         for (conv_id, card_pages) in remaining_restores {
             let _ = self.cancel_restore(conv_id, -1, card_pages, cache, family);
         }
+        let pending_ready_marks: Vec<MarkPayloadHandle> =
+            std::mem::take(&mut self.pending_ready_mark_restores)
+                .into_values()
+                .map(|p| p.mark_handle)
+                .collect();
+        self.mark_slot_evict_stalls = 0;
         let ready_marks: Vec<MarkPayloadHandle> =
             std::mem::take(&mut self.ready_restore_marks).into_values().collect();
         if let Some(mv) = &mut self.mark_vault {
-            for handle in ready_marks {
+            for handle in pending_ready_marks.into_iter().chain(ready_marks) {
                 let _ = mv.release_mark(handle);
             }
         }

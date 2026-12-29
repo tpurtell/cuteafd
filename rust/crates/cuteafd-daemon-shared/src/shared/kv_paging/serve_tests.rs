@@ -7428,9 +7428,10 @@ mod mark_side_payload_tests {
         Ok(())
     }
 
-    /// Review #5437 `[IMPORTANT #1]`: when the GPU `MarkArena` is full during a vaulted restore,
-    /// `apply_ready_restore` MUST vault an inactive LRU GPU snapshot (preserving BOTH its KV and
-    /// positional mark in the vault!) instead of permanently discarding it on card.
+    /// Review #5437 `[IMPORTANT #1]` + Review #5446 `[IMPORTANT]`: when the GPU `MarkArena` is
+    /// full during a vaulted restore, `poll_and_step` MUST vault an inactive LRU GPU snapshot via
+    /// bounded per-tick eviction (preserving BOTH its KV and positional mark in the vault!) to
+    /// free a staging slot before emitting `Ready` instead of permanently discarding it on card.
     #[test]
     fn mark_bearing_full_arena_restore_vaults_displaced_snapshot_instead_of_discarding()
     -> anyhow::Result<()> {
@@ -7509,7 +7510,11 @@ mod mark_side_payload_tests {
             }
         }
         assert!(ready_meta.is_some());
-        assert_eq!(cache.mark_arena_free(), 0, "MarkArena is still full entering apply_ready_restore");
+        assert_eq!(
+            cache.mark_arena_free(),
+            1,
+            "poll_and_step freed one MarkArena staging slot via bounded vault eviction before emitting Ready"
+        );
 
         let plan1 = exact_restore_plan(&cache, t1.len(), q1.len());
         let ctx1 = RestoreContext { native_tokens: &q1, media: &[], approximate_from: None };
@@ -7904,6 +7909,463 @@ mod mark_side_payload_tests {
         );
         cache.release(&family, &pa_restored.pages)?;
         let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        Ok(())
+    }
+
+    /// Review #5446 `[IMPORTANT]`: when the GPU `MarkArena` is full and the displaced LRU GPU
+    /// snapshot spans MORE than `max_evict_units_per_step` units (here 10 units with
+    /// `max_evict_units_per_step = 2`), EVERY `poll_and_step` tick MUST move at most
+    /// `max_evict_units_per_step` units (never stalling active decode steps by finishing the whole
+    /// snapshot in one call), keep the ready mark-bearing restore pending across ticks, and apply
+    /// it byte-identically as soon as the `MarkSlot` frees up while preserving the displaced
+    /// 10-unit snapshot intact & byte-identically restorable in the vault!
+    #[test]
+    fn mark_bearing_full_arena_multi_unit_eviction_respects_max_evict_units_per_step_across_ticks()
+    -> anyhow::Result<()> {
+        let pages = 20;
+        let mark_slots = 2;
+        let max_evict_units = 2usize;
+        let displaced_units = 10usize;
+        let displaced_len = (displaced_units - 1) * PAGE_ROWS + 49; // 625 tokens -> 10 pages (non-aligned!)
+        let family = MarkSimFamily::new(pages, mark_slots, 4, OpenPageRows::CarriedByMark);
+        let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let mark_vault = family.make_mark_vault((4 * MARK_BYTES) as u64)?;
+        let mapper = PrefixFamilyPageMapper::from_family(&family)?;
+        let kv_vault = family.make_kv_vault(32);
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: max_evict_units,
+            },
+            Box::new(kv_vault),
+            None,
+            Box::new(mapper),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?
+        .with_mark_vault(Box::new(mark_vault));
+
+        let capture = |tag: u32,
+                       len: usize,
+                       cache: &mut PrefixCache<HostCopyEngine<'static>, ()>|
+         -> anyhow::Result<Vec<u32>> {
+            let tokens: Vec<u32> = (0..len as u32).map(|i| tag * 10_000 + i).collect();
+            let p = cache
+                .admit_cold(&family, tokens.len(), tokens.len(), |ps| ServingPlacement {
+                    len: tokens.len(),
+                    slot: 0,
+                    pages: ps,
+                    verified_tokens: Vec::new(),
+                })?
+                .placement;
+            family.write_live_snapshot(0, &p.pages, &tokens);
+            assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())?);
+            cache.release(&family, &p.pages)?;
+            cache.tick();
+            Ok(tokens)
+        };
+
+        // 1. Capture S1 (75 tokens = 2 units) and vault it cleanly.
+        let t1 = capture(1, 75, &mut cache)?;
+        assert_eq!(rt.ensure_free_pages(&mut cache, &family, pages, None)?, EvictStepResult::Sufficient);
+        assert_eq!(cache.mark_arena_free(), mark_slots);
+
+        // 2. Capture long-context displaced snapshot S_big (625 tokens = 10 units) and newer S_hot
+        //    (75 tokens = 2 units) on GPU so BOTH GPU mark slots are full (`mark_arena_free() == 0`)
+        //    while 8 GPU KV pages remain free (enough to admit S1's restore without KV eviction).
+        let t_big = capture(2, displaced_len, &mut cache)?;
+        let t_hot = capture(3, 75, &mut cache)?;
+        assert_eq!(cache.mark_arena_free(), 0, "GPU MarkArena is full");
+        assert_eq!(cache.pool().free(), pages - displaced_units - 2);
+
+        // 3. Admit S1 restore from vault while GPU MarkArena is full.
+        let q1 = extend_query(&t1);
+        let m1 = rt
+            .match_vaulted_prefix(&q1, &[], false, &family.record_format(), None)
+            .expect("S1 matches in vault");
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 1024).unwrap(), PAGE_ROWS);
+        let lease1 = reserve.lease(q1.len(), 16, 1, 1024).unwrap();
+        let BeginRestoreOutcome::Admitted {
+            conversation_id: c1,
+            mut placement,
+            ..
+        } = rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease1,
+            None,
+            false,
+            m1.snapshot_id,
+            |ps| ServingPlacement { len: 0, slot: 1, pages: ps, verified_tokens: Vec::new() },
+        )?
+        else {
+            panic!("expected S1 restore admission");
+        };
+
+        // 4. Step tick-by-tick: S_big has 10 units and max_evict_units_per_step = 2 -> MUST take
+        //    EXACTLY 5 ticks (`10 / 2`), moving <= 2 units per tick and holding S1 pending across
+        //    ticks 1..4 until tick 5 frees S_big's GPU MarkSlot!
+        let mut ready_meta = None;
+        let expected_ticks = displaced_units / max_evict_units;
+        for tick in 1..=expected_ticks {
+            let writes_before = rt.coordinator().accounting().vault_writes_submitted;
+            let rep = rt.poll_and_step(&mut cache, &family)?;
+            let writes_delta =
+                rt.coordinator().accounting().vault_writes_submitted - writes_before;
+            assert!(
+                writes_delta <= max_evict_units as u64,
+                "tick {tick} moved {writes_delta} eviction units, exceeding max_evict_units_per_step={max_evict_units}"
+            );
+            assert_eq!(writes_delta, max_evict_units as u64, "tick {tick} should advance one bounded chunk");
+
+            if tick < expected_ticks {
+                assert!(
+                    rep.completions.is_empty(),
+                    "tick {tick}/{expected_ticks} must keep S1 pending while MarkArena is still full"
+                );
+                assert_eq!(cache.mark_arena_free(), 0);
+                assert_eq!(rt.pending_ready_mark_restore_count(), 1);
+                assert!(rt.has_blocking_work(), "pending mark restore must keep scheduler active");
+                assert_eq!(
+                    rt.stats_snapshot().restoring_conversations,
+                    1,
+                    "stats must reflect parked mark-bearing restore"
+                );
+                assert_eq!(
+                    rt.coordinator().active_eviction().expect("S_big still evicting").next_unit_idx,
+                    tick * max_evict_units
+                );
+            } else {
+                assert_eq!(cache.mark_arena_free(), 1, "tick {tick} freed S_big's GPU MarkSlot");
+                assert_eq!(rt.pending_ready_mark_restore_count(), 0);
+                assert!(rt.coordinator().active_eviction().is_none());
+                assert_eq!(rep.completions.len(), 1);
+                match rep.completions.into_iter().next().unwrap() {
+                    RestoreCompletion::Ready { conversation_id, meta, resume, .. } => {
+                        assert_eq!(conversation_id, c1);
+                        assert_eq!(resume, t1.len());
+                        ready_meta = meta;
+                    }
+                    RestoreCompletion::Failed { reason, .. } => {
+                        panic!("expected Ready on final eviction tick, got Failed: {reason}")
+                    }
+                }
+            }
+        }
+
+        // 5. Apply ready S1 restore: zero extra eviction, zero card drops, byte-identical mark!
+        let writes_before_apply = rt.coordinator().accounting().vault_writes_submitted;
+        let plan1 = exact_restore_plan(&cache, t1.len(), q1.len());
+        let ctx1 = RestoreContext { native_tokens: &q1, media: &[], approximate_from: None };
+        rt.apply_ready_restore(c1, &mut cache, &family, &mut placement, ready_meta.as_ref(), &plan1, &ctx1)?;
+        assert_eq!(
+            rt.coordinator().accounting().vault_writes_submitted,
+            writes_before_apply,
+            "apply_ready_restore must do zero synchronous eviction work"
+        );
+        assert_eq!(rt.coordinator().accounting().card_clean_drops, 0);
+        assert_eq!(placement.len, t1.len());
+        assert_eq!(family.live_slot_marks.lock().unwrap()[1], family.expected_mark(&t1));
+        assert_eq!(cache.mark_arena_free(), 1);
+        cache.release(&family, &placement.pages)?;
+
+        // 6. Displaced 10-unit snapshot S_big MUST be intact in the vault and byte-identically
+        //    restorable (all 10 KV pages + positional mark), while S_hot stays hot on GPU!
+        let q_hot = extend_query(&t_hot);
+        assert!(
+            cache
+                .peek_device_hit_entry(&q_hot, &[], false, None, Some(&family.record_format()))
+                .is_some(),
+            "newer snapshot S_hot must remain hot on GPU"
+        );
+        let q_big = extend_query(&t_big);
+        let m_big = rt
+            .match_vaulted_prefix(&q_big, &[], false, &family.record_format(), None)
+            .expect("displaced 10-unit S_big must be matchable in vault");
+        assert_eq!(m_big.resume, t_big.len());
+        assert_eq!(m_big.units, displaced_units);
+
+        family.poison_all_gpu_memory();
+        let lease_big = reserve.lease(q_big.len(), 16, 1, 1024).unwrap();
+        let BeginRestoreOutcome::Admitted {
+            conversation_id: c_big,
+            placement: mut p_big,
+            ..
+        } = rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease_big,
+            None,
+            false,
+            m_big.snapshot_id,
+            |ps| ServingPlacement { len: 0, slot: 2, pages: ps, verified_tokens: Vec::new() },
+        )?
+        else {
+            panic!("expected S_big restore admission");
+        };
+        let mut meta_big = None;
+        for _ in 0..8 {
+            let rep = rt.poll_and_step(&mut cache, &family)?;
+            if let Some(RestoreCompletion::Ready { meta, .. }) = rep.completions.into_iter().next() {
+                meta_big = meta;
+                break;
+            }
+        }
+        let plan_big = exact_restore_plan(&cache, t_big.len(), q_big.len());
+        let ctx_big = RestoreContext { native_tokens: &q_big, media: &[], approximate_from: None };
+        rt.apply_ready_restore(c_big, &mut cache, &family, &mut p_big, meta_big.as_ref(), &plan_big, &ctx_big)?;
+        assert_eq!(p_big.len, t_big.len());
+        assert_eq!(family.live_slot_marks.lock().unwrap()[2], family.expected_mark(&t_big));
+        {
+            let kv = family.kv_mem.lock().unwrap();
+            for (pos, &tok) in t_big.iter().enumerate() {
+                let pg = p_big.pages[pos / PAGE_ROWS] as usize;
+                let row = pos % PAGE_ROWS;
+                let off = pg * LATENT_PAGE_BYTES + row * LATENT_ROW_BYTES;
+                assert_eq!(
+                    &kv[off..off + LATENT_ROW_BYTES],
+                    &expected_latent_row(tok, pos)[..],
+                    "S_big restored KV row {pos} must be byte-identical"
+                );
+            }
+        }
+        cache.release(&family, &p_big.pages)?;
+
+        let sd = rt.shutdown(&mut cache, &family, Vec::new())?;
+        assert_eq!(sd.released_vaulted_snapshots, 0);
+        assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
+        Ok(())
+    }
+
+    /// Review #5446 `[IMPORTANT]`: cancelling/disconnecting a mark-bearing restore while it is
+    /// parked waiting across ticks for a GPU `MarkSlot` MUST release BOTH its host mark handle
+    /// AND its GPU KV pages immediately with zero leaks!
+    #[test]
+    fn mark_bearing_cancel_while_waiting_for_mark_slot_leaks_zero_marks_or_pages()
+    -> anyhow::Result<()> {
+        let pages = 20;
+        let mark_slots = 2;
+        let displaced_units = 10usize;
+        let family = MarkSimFamily::new(pages, mark_slots, 4, OpenPageRows::NoBmsPages);
+        let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let mark_vault = family.make_mark_vault((4 * MARK_BYTES) as u64)?;
+        let mapper = PrefixFamilyPageMapper::from_family(&family)?;
+        let kv_vault = family.make_kv_vault(32);
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: 2,
+            },
+            Box::new(kv_vault),
+            None,
+            Box::new(mapper),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?
+        .with_mark_vault(Box::new(mark_vault));
+
+        let capture = |tag: u32,
+                       len: usize,
+                       cache: &mut PrefixCache<HostCopyEngine<'static>, ()>|
+         -> anyhow::Result<Vec<u32>> {
+            let tokens: Vec<u32> = (0..len as u32).map(|i| tag * 10_000 + i).collect();
+            let p = cache
+                .admit_cold(&family, tokens.len(), tokens.len(), |ps| ServingPlacement {
+                    len: tokens.len(),
+                    slot: 0,
+                    pages: ps,
+                    verified_tokens: Vec::new(),
+                })?
+                .placement;
+            family.write_live_snapshot(0, &p.pages, &tokens);
+            assert!(cache.capture(&family, SnapshotKind::Turn, &tokens, &p, After::default())?);
+            cache.release(&family, &p.pages)?;
+            cache.tick();
+            Ok(tokens)
+        };
+
+        let t1 = capture(1, 75, &mut cache)?;
+        assert_eq!(rt.ensure_free_pages(&mut cache, &family, pages, None)?, EvictStepResult::Sufficient);
+        let _t_big = capture(2, displaced_units * PAGE_ROWS, &mut cache)?;
+        let _t_hot = capture(3, 75, &mut cache)?;
+        assert_eq!(cache.mark_arena_free(), 0);
+        let free_before_admit = cache.pool().free();
+
+        let q1 = extend_query(&t1);
+        let m1 = rt
+            .match_vaulted_prefix(&q1, &[], false, &family.record_format(), None)
+            .expect("S1 matches");
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 1024).unwrap(), PAGE_ROWS);
+        let lease1 = reserve.lease(q1.len(), 16, 1, 1024).unwrap();
+        let BeginRestoreOutcome::Admitted {
+            conversation_id: c1,
+            card_pages,
+            ..
+        } = rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease1,
+            None,
+            false,
+            m1.snapshot_id,
+            |ps| ServingPlacement { len: 0, slot: 1, pages: ps, verified_tokens: Vec::new() },
+        )?
+        else {
+            panic!("admit S1");
+        };
+
+        // Tick 1: S_big advances 2/10 units; S1 finishes KV fetch and parks waiting for MarkSlot.
+        let rep = rt.poll_and_step(&mut cache, &family)?;
+        assert!(rep.completions.is_empty());
+        assert_eq!(rt.pending_ready_mark_restore_count(), 1);
+        assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 2, "parked S1 mark + active S_big mark");
+
+        // Cancel S1 while parked waiting for MarkSlot -> MUST free S1's mark & card pages cleanly!
+        let outcome = rt.cancel_restore(c1, 1, card_pages, &mut cache, &family)?;
+        assert_eq!(outcome, CancelOutcome::DrainedClean);
+        assert_eq!(rt.pending_ready_mark_restore_count(), 0);
+        assert_eq!(cache.pool().free(), free_before_admit, "all S1 GPU KV pages released cleanly");
+        assert_eq!(
+            rt.mark_vault_stats().unwrap().used_slots,
+            1,
+            "S1 host mark handle released immediately (only active S_big eviction mark remains)"
+        );
+
+        // Shutdown cancels S_big's in-progress eviction cleanly -> zero leaked host marks or GPU pages!
+        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
+        assert_eq!(rt.mark_vault_stats().unwrap().used_bytes, 0);
+        Ok(())
+    }
+
+    /// Review #5446 `[IMPORTANT]`: when the GPU `MarkArena` is full AND NO inactive evictable GPU
+    /// snapshot exists (every retained GPU snapshot shares pages with a live active request),
+    /// `poll_and_step` emits `Ready` immediately and `apply_ready_restore` falls back cleanly to
+    /// `take_staging_mark_slot` + `record_card_clean_drop` without touching the live request's
+    /// shared KV pages or jamming!
+    #[test]
+    fn mark_bearing_full_arena_with_no_evictable_victim_falls_back_to_staging_mark_slot()
+    -> anyhow::Result<()> {
+        let pages = 8;
+        let mark_slots = 1;
+        let family = MarkSimFamily::new(pages, mark_slots, 4, OpenPageRows::NoBmsPages);
+        let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let mark_vault = family.make_mark_vault((4 * MARK_BYTES) as u64)?;
+        let mut rt = build_mark_runtime(&family, 16, mark_vault);
+
+        // 1. Capture S1 (75 tokens = 2 pages) and vault it.
+        let t1: Vec<u32> = (0..75u32).map(|i| 1000 + i).collect();
+        let p1 = cache
+            .admit_cold(&family, t1.len(), t1.len(), |ps| ServingPlacement {
+                len: t1.len(),
+                slot: 0,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            })?
+            .placement;
+        family.write_live_snapshot(0, &p1.pages, &t1);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &t1, &p1, After::default())?);
+        cache.release(&family, &p1.pages)?;
+        assert_eq!(rt.ensure_free_pages(&mut cache, &family, pages, None)?, EvictStepResult::Sufficient);
+
+        // 2. Capture page-aligned S2 (64 tokens = 1 full page) filling the sole GPU MarkSlot AND
+        //    keep `p2` LIVE (unreleased!), so S2 shares ALL its pages directly with a running
+        //    request (no private partial tail page) and is NOT evictable via
+        //    `freeing_victim_snapshot`!
+        let t2: Vec<u32> = (0..PAGE_ROWS as u32).map(|i| 2000 + i).collect();
+        let p2 = cache
+            .admit_cold(&family, t2.len(), t2.len(), |ps| ServingPlacement {
+                len: t2.len(),
+                slot: 0,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            })?
+            .placement;
+        family.write_live_snapshot(0, &p2.pages, &t2);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &t2, &p2, After::default())?);
+        assert_eq!(cache.mark_arena_free(), 0);
+        assert!(cache.freeing_victim_snapshot(None).is_none(), "live request pins all S2 pages");
+
+        // 3. Restore S1: `poll_and_step` hits `NoVictim` and emits `Ready`; `apply_ready_restore`
+        //    falls back to `take_staging_mark_slot` + `record_card_clean_drop` cleanly!
+        let q1 = extend_query(&t1);
+        let m1 = rt
+            .match_vaulted_prefix(&q1, &[], false, &family.record_format(), None)
+            .expect("S1 matches");
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 1024).unwrap(), PAGE_ROWS);
+        let lease1 = reserve.lease(q1.len(), 16, 1, 1024).unwrap();
+        let BeginRestoreOutcome::Admitted {
+            conversation_id: c1,
+            placement: mut p1_restored,
+            ..
+        } = rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease1,
+            None,
+            false,
+            m1.snapshot_id,
+            |ps| ServingPlacement { len: 0, slot: 1, pages: ps, verified_tokens: Vec::new() },
+        )?
+        else {
+            panic!("admit S1");
+        };
+
+        let rep = rt.poll_and_step(&mut cache, &family)?;
+        assert_eq!(cache.mark_arena_free(), 0, "no inactive victim could be vaulted");
+        assert_eq!(rt.pending_ready_mark_restore_count(), 0);
+        let meta1 = match rep.completions.into_iter().next() {
+            Some(RestoreCompletion::Ready { conversation_id, meta, .. }) => {
+                assert_eq!(conversation_id, c1);
+                meta
+            }
+            other => panic!("expected Ready fallback when NoVictim, got {}", other.is_some()),
+        };
+
+        let plan1 = exact_restore_plan(&cache, t1.len(), q1.len());
+        let ctx1 = RestoreContext { native_tokens: &q1, media: &[], approximate_from: None };
+        rt.apply_ready_restore(c1, &mut cache, &family, &mut p1_restored, meta1.as_ref(), &plan1, &ctx1)?;
+        assert_eq!(p1_restored.len, t1.len());
+        assert_eq!(family.live_slot_marks.lock().unwrap()[1], family.expected_mark(&t1));
+        assert_eq!(rt.coordinator().accounting().card_clean_drops, 1);
+        assert_eq!(cache.mark_arena_free(), 1);
+        // Running request p2's KV pages MUST remain pinned and untouched!
+        for &pg in &p2.pages {
+            assert_eq!(cache.pool().refs(pg), 1, "active request page {pg} must stay held");
+        }
+
+        cache.release(&family, &p1_restored.pages)?;
+        cache.release(&family, &p2.pages)?;
+        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
         Ok(())
     }
 
