@@ -107,6 +107,11 @@ impl Column {
     fn reference(self) -> Option<u8> {
         match self { Column::OneRtx => Some(1), Column::TwoRtx => Some(2) }
     }
+
+    /// The index of this column in `MatrixRow::cells`.
+    fn cell_index(self) -> usize {
+        match self { Column::OneRtx => 0, Column::TwoRtx => 1 }
+    }
 }
 
 /// What the matrix says about one cell.
@@ -440,9 +445,11 @@ impl Matrix {
                 "every supplemental card needs a family and a checkpoint");
             let valid_target = match &compare_to {
                 Some(base) => spark_ranks <= 8 && base != &checkpoint
-                    && rows.iter().any(|row| row.family == family && &row.checkpoint == base),
+                    && rows.iter().any(|row| row.family == family && &row.checkpoint == base
+                        && row.cells[column.cell_index()].status != Status::Na),
                 None => (1..=8).contains(&spark_ranks) && column == Column::OneRtx
-                    && rows.iter().any(|row| row.family == family && row.checkpoint == checkpoint),
+                    && rows.iter().any(|row| row.family == family && row.checkpoint == checkpoint
+                        && row.cells[column.cell_index()].status != Status::Na),
             };
             anyhow::ensure!(valid_target
                 && layouts.insert((family.clone(), checkpoint.clone(), column.key(), spark_ranks)),
@@ -1936,6 +1943,79 @@ mod tests {
         assert!(comp_html.contains("### Supplemental comparisons"), "{comp_html}");
         assert!(comp_html.contains("<td>1× RTX</td>"), "{comp_html}");
         assert!(comp_html.contains("vs wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC"), "{comp_html}");
+    }
+
+    #[test]
+    fn supplemental_comparisons_validate_baseline_column_and_match_two_rtx_reports() {
+        let base_checkpoint = "wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw";
+        let comp_checkpoint = "wrldsuksgo2mars/GLM-5.4-FITQ2-2bpw";
+
+        // Reject a comparison when the baseline's cell in the selected column is `na`,
+        // while permitting `pending` so release rosters can be staged before measurements.
+        let doc = |one_rtx: Value, two_rtx: Value, supp_col: &str, spark_ranks: usize, supp_cell: Value| {
+            let mut supp = serde_json::json!({
+                "family": "glm54",
+                "checkpoint": comp_checkpoint,
+                "compare_to": base_checkpoint,
+                "spark_ranks": spark_ranks,
+            });
+            supp.as_object_mut().unwrap().insert(supp_col.into(), supp_cell);
+            serde_json::json!({
+                "schema": MATRIX_SCHEMA,
+                "cells": [{
+                    "family": "glm54",
+                    "checkpoint": base_checkpoint,
+                    "1rtx": one_rtx,
+                    "2rtx": two_rtx,
+                }],
+                "supplemental": [supp],
+            })
+        };
+        let na = || serde_json::json!({"status": "na", "reason": "not applicable"});
+        let pending = || serde_json::json!({"status": "pending", "reason": "v10 pending"});
+
+        // 2x RTX comparison against a baseline with `2rtx: na` is rejected; `1rtx: pending` passes.
+        assert!(Matrix::parse(&doc(pending(), na(), "2rtx", 4, pending()).to_string())
+            .unwrap_err().to_string().contains("invalid or duplicate supplemental layout"));
+        assert!(Matrix::parse(&doc(pending(), na(), "1rtx", 0, pending()).to_string()).is_ok());
+
+        // 1x RTX comparison against a baseline with `1rtx: na` is rejected; `2rtx: pending` passes.
+        assert!(Matrix::parse(&doc(na(), pending(), "1rtx", 0, pending()).to_string())
+            .unwrap_err().to_string().contains("invalid or duplicate supplemental layout"));
+        let pending_2rtx = Matrix::parse(&doc(na(), pending(), "2rtx", 4, pending()).to_string()).unwrap();
+        let pending_html = results(&[], &pending_2rtx).unwrap();
+        assert!(pending_html.contains("### Supplemental comparisons"), "{pending_html}");
+        assert!(pending_html.contains("<td>2× RTX + 4× Sparks</td>"), "{pending_html}");
+        assert!(pending_html.contains("vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw"), "{pending_html}");
+
+        // A pinned `current` 2x RTX supplemental comparison renders its card cleanly,
+        // and a 1x RTX report at the exact same pinned path is rejected.
+        let mut comp_2rtx = marked("glm54-2bpw-max", 2, None);
+        comp_2rtx.dir = PathBuf::from("benchmarks/glm54/glm54-2bpw-max");
+        comp_2rtx.report.server.family = Some("glm54".into());
+        comp_2rtx.report.server.model = comp_checkpoint.into();
+        comp_2rtx.report.server.configuration.snapshot = None;
+        assert_eq!(comp_2rtx.report.server.hardware.used_gpus(), 2);
+        assert_eq!(comp_2rtx.report.server.hardware.sparks.len(), 4);
+
+        let pinned_2rtx = Matrix::parse(&doc(
+            na(),
+            pending(),
+            "2rtx",
+            4,
+            serde_json::json!({"status": "current", "report": comp_2rtx.dir}),
+        ).to_string()).unwrap();
+        let html = results(&[comp_2rtx.clone()], &pinned_2rtx).unwrap();
+        assert!(html.contains("### Supplemental comparisons"), "{html}");
+        assert!(html.contains("<td>2× RTX + 4× Sparks</td>"), "{html}");
+        assert!(html.contains("benchmarks/glm54/glm54-2bpw-max/card.svg"), "{html}");
+        assert!(html.contains("vs wrldsuksgo2mars/GLM-5.4-FITQ2-3.25bpw"), "{html}");
+
+        let mut wrong_1rtx = comp_2rtx;
+        wrong_1rtx.report.server.hardware.gpus.truncate(1);
+        assert_eq!(wrong_1rtx.report.server.hardware.used_gpus(), 1);
+        let err = results(&[wrong_1rtx], &pinned_2rtx).unwrap_err().to_string();
+        assert!(err.contains("no measured report for the supplemental layout"), "{err}");
     }
 
     #[test]
