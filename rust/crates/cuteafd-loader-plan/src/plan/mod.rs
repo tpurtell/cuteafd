@@ -1096,6 +1096,9 @@ impl PlanInput {
         -> anyhow::Result<Option<u64>> {
         use anyhow::Context;
         let catalog = self.expert_catalog()?;
+        if catalog.fitq2().is_some() {
+            return Ok(Some(catalog.fitq2_spark_arena_bytes(&working.spark_layers, working.spark_ranks, rank)?));
+        }
         if !spark_executions::SparkBackend::for_catalog(catalog)?.is_native_census()
             || catalog.nvfp4().is_some() { return Ok(None); }
         if !working.selected_ranks().contains(&rank) { return Ok(Some(0)); }
@@ -1725,7 +1728,16 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             return Ok(report);
         }
     }
-    report.runtime = Some(family.runtime());
+    // V4.1 slot sizing can run before the worker mount and dispatch are available.
+    if fitq2_layout && family.id() == "deepseek_v41" {
+        report.runtime = Some(RuntimeStatus::Planned);
+        report.hints.push(Hint {
+            what: "DeepSeek V4.1 FITQ 2.0 routed expert placement is sizing only".into(),
+            how: "Serving requires the FITQ slot worker load and execution path.".into(),
+        });
+    } else {
+        report.runtime = Some(family.runtime());
+    }
     let model = match input.family_model() {
         Ok(model) => model,
         Err(error) => {

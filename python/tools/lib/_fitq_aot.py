@@ -14,7 +14,7 @@ LING33_EXPERTS = ("ling33_unclamped", "ling33_clamp10")
 LING33_SPARK_LAYOUTS = {1: (1, 1), 2: (1, 2), 4: (2, 2)}
 # The geometries whose slot packages can hold routed INT8 decode, by role.
 FITQ_SLOT_A8_DECODE_GEOMETRIES = {
-    role: ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", *LING33_EXPERTS)
+    role: ("qwen4moe", "glmf", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", "v41", *LING33_EXPERTS)
     for role in ("coordinator", "spark")
 }
 # The FITQ 2.0 slot packages (#1053) hold one width class: programs that serve every layer of up to four codes of its
@@ -23,7 +23,7 @@ FITQ_SLOT_A8_DECODE_GEOMETRIES = {
 _SLOT_M = (20050, 20075, 20100, 20125, 20150, 20175, 2020, 10325, 2030, 10235)
 FITQ_SLOT_CLASSES = {"M": _SLOT_M, "X": (*_SLOT_M, 4, 10345, 1035, 10355, 1046)}
 # The geometries with slot packages, each of both classes: only those whose loader binds slot layers.
-FITQ_SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", *LING33_EXPERTS)
+FITQ_SLOT_GEOMETRIES = ("glmf", "qwen4moe", "nemochonk_nano", "nemochonk_flash", "hy4f", "glm", "v41", *LING33_EXPERTS)
 # The experts of glm (GLM-5.4) run in INT8 only: its slot packages hold no 16-bit program. Ling supports A16 too.
 FITQ_SLOT_ONLY_GEOMETRIES = ("glm",)
 # Mirror exl3_storage::tier_tag.

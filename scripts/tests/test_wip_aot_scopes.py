@@ -300,6 +300,26 @@ def _write_fitq2_snapshot(
         if mtp_code is not None:
             tname = "mtp.layers.0.mlp.experts.0.down_proj.weight"
             tensors[tname] = _fitq2_packed_record(tname, mtp_code, [2048, 512], 2, "expert", "L0.in.experts.k512", shard=2)
+    elif family == "deepseek_v41":
+        config = {"model_type": "deepseek_v41", "num_hidden_layers": 40,
+                  "quantization_config": dict(_FITQ2_QUANT)}
+        names = {"embedding": "embed.weight", "experts": "ffn.experts",
+                 "head": "head.weight", "layers": "layers."}
+        tensors = {}
+        for k in (5120, 2304, 1024):
+            sign = f"L0.in.k{k}"
+            tensors[sign] = _fitq2_signs_record(sign, k, 0)
+        for e, code in enumerate(routed_codes):
+            for proj, shape in (("gate_up", [4608, 5120]), ("down", [5120, 2304])):
+                name = f"layers.0.ffn.experts.{e}.{proj}.weight"
+                tensors[name] = _fitq2_packed_record(name, code, shape, 0, "expert", f"L0.in.k{shape[1]}", shard=1)
+        vision = "vision.blocks.0.attn.wo.weight"
+        tensors[vision] = _fitq2_packed_record(vision, "fq6", [1024, 1024], 0, "vision", "L0.in.k1024")
+        tensors["head.weight"] = _fitq2_plain8_record("head.weight", [129280, 5120], 0, "head", "L0.in.k5120")
+        for name in (vision, "head.weight"):
+            tensors[name]["rot_out"] = 1
+            del tensors[name]["parts"]["out_signs"]
+        tensors["mtp.0.ffn.experts.0.w1.weight"] = {"kind": "exact", "role": "mtp"}
     elif family == "nemochonk":
         dim, latent, inter = (5632, 1536, 7168) if variant == "flash" else (3072, 768, 4096)
         config = {
@@ -576,6 +596,23 @@ def test_fitq2_codes_pick_the_smallest_slot_class_that_holds_them(tmp_path: Path
         fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
         assert fam == "qwen4_moe"
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
+
+
+def test_fitq2_v41_uses_backbone_slot_class_and_exact_rank_layouts(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_v41", SCRIPT)
+    for version, codes, tag in (("2.0-dev", ("fq0p75", "fq2", "fq3p5"), SLOT_M),
+                                ("2.0", ("fq1p5", "fq3", "fq4"), SLOT_X)):
+        snap = _write_fitq2_snapshot(tmp_path / version, family="deepseek_v41", routed_codes=codes,
+                                     extra_config={"quantization_config": dict(_FITQ2_QUANT, version=version)})
+        family, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": "4"})
+        assert family == "deepseek_v41"
+        package = f"v41:exl3-k{tag}-fitq"
+        assert scopes["CUTEAFD_WIP_V41_AOT"] == "ON"
+        assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == package
+        assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == package
+        assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "v41:fitq=4"
+        assert wip.exl3_spark_layouts(package, 4) == [f"tp4-rank{rank}/m1" for rank in range(4)]
+    assert wip.exl3_spark_layouts("v41:exl3-k2p53-mul1", 4)[0] == "tp4-compact-rank0/m1"
 
 
 def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monkeypatch) -> None:
@@ -1285,7 +1322,7 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
         wip.config_scopes({"MODEL_ID": str(mc_conflict), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
 
     # 7. Unsupported families fail closed for FITQ 2.0 (never silently degrade to fp8/mxfp8/exl3).
-    for bad_family in ("glm5", "deepseek_v41", "deepseek_v4", "mimo_v2", "qwen4", "step5", "inkling2", "ergo", "ernie55_flash", "qwen3_5", "lfm3"):
+    for bad_family in ("glm5", "deepseek_v4", "mimo_v2", "qwen4", "step5", "inkling2", "ergo", "ernie55_flash", "qwen3_5", "lfm3"):
         with pytest.raises(ValueError, match="GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash, Ling-3.3-flash and Muse-Glimmer only"):
             wip.family_scopes(
                 [{"family": bad_family, "resolved_values": {"MODEL_ID": str(valid), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],

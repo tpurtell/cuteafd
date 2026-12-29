@@ -59,7 +59,7 @@ fn write_markers(catalog: &OfficialV41Catalog) -> Result<()> {
 }
 
 /// One dense-trellis program set per geometry the catalog's modules run, whole and halved.
-fn programs(catalog: &OfficialV41Catalog) -> Result<(Value, Vec<Value>)> {
+pub(super) fn programs(catalog: &OfficialV41Catalog) -> Result<(Value, Vec<Value>)> {
     let mut geometries = BTreeSet::new();
     for module in catalog.exl3_core().values() {
         let draft = module.stem.starts_with("mtp.");
@@ -96,6 +96,16 @@ fn programs(catalog: &OfficialV41Catalog) -> Result<(Value, Vec<Value>)> {
                     "output_program": program("out")}));
             }
         }
+    }
+    if catalog.fitq2().is_some() {
+        for entry in &mut entries {
+            let name = entry["name"].as_str().unwrap();
+            if name.starts_with("dense_trellis_k6_in_") { entry["geometry"]["k_order"] = json!("fitq2"); }
+            else if name.starts_with("dense_trellis_k6_core_") { entry["geometry"]["fitq_abi"] = json!(1); }
+        }
+        entries.extend(cuteafd_loader_deepseek::placement::families::deepseek_v41::weight_layout::fitq2_vision_program_fixture());
+        return Ok((json!({"families": {"dense_trellis_k6": {"abi_version": 1, "fitq_abi": 1, "row_policies": policies}},
+            "programs": entries}), entries));
     }
     // Beside them V4.1's own, which the same package states in a list.
     let mut matrices = BTreeSet::new();
@@ -158,7 +168,7 @@ fn exl3_expert_workspaces_pass_the_start_check() -> Result<()> {
                 let slot = LocalExpertWave::exl3_device_bytes(&one, cuteafd_core::coordinator_programs::v41_aot_rows(unit).context("unit")?, prefill)?;
                 let lane = LocalExpertWave::exl3_device_bytes(&one, super::decode_expert_capacity(decode, Policy::Exact)?, prefill)?;
                 verify(1, slot * slots + lane * usize::from(lanes));
-                let arena = |rows, unit, step| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, step, prefill);
+                let arena = |rows, unit, step| tp2_ffn::Storage::exl3_storage_bytes(&library, &catalog, &two, rows, unit, step, policy.into());
                 verify(2, arena(reserve, unit, Step::Prefill)? + usize::from(lanes) * arena(decode, decode, Step::Decode)?);
             }
         }
@@ -1440,7 +1450,8 @@ fn admit_start_with(quant: V41Exl3Quant, snapshot: &std::path::Path, dspark: boo
     }
     cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(115 << 30), ..Default::default() }
         .scoped(|| crate::shared::memory::budget::with_resident_weight_limit(cuteafd_loader_placement::placement::ResidentWeights(card as u64),
-            || admission::admit_startup(&library, &catalog, &args, &vec![650 << 20; ranks])))
+            || admission::admit_startup(&library, &catalog, &args, &vec![650 << 20; ranks],
+                    admission::prepare_preweight(&library, &catalog, &args)?)))
 }
 
 /// Nothing between opening an EXL3 checkpoint and its first weight may know only the official tensors.
@@ -1503,7 +1514,8 @@ fn int8_prefill_on_sparks_without_its_kernels_is_refused_before_loading() -> Res
         cuteafd_core::memory_policy::MemoryPolicy { spark_cap: Some(115 << 30), ..Default::default() }
             .scoped(|| crate::shared::memory::budget::with_resident_weight_limit(
                 cuteafd_loader_placement::placement::ResidentWeights(card as u64),
-                || admission::admit_startup(&library, &catalog, &args, &[650 << 20]),
+                || admission::admit_startup(&library, &catalog, &args, &[650 << 20],
+                    admission::prepare_preweight(&library, &catalog, &args)?),
             ))
     };
     // Explicit dense INT8 stays gated until qualified, even without Sparks.
@@ -1664,6 +1676,27 @@ fn serve_args(snapshot: &std::path::Path, extra: &[&str]) -> Result<crate::cli::
     Ok(args)
 }
 
+#[test]
+fn open_catalog_refuses_v41_fitq2_before_prefill_selection() -> Result<()> {
+    use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::fitq2, plan::testing::v41_exl3_config};
+
+    // Only the official geometry and FITQ declaration are needed. No manifest or weights.
+    let snapshot = tempfile::tempdir()?;
+    let mut config = v41_exl3_config(V41_EXL3_MIN);
+    config["quantization_config"] = json!({
+        "quant_method": "fitq", "format_version": 2, "version": "2.0.1",
+        "tile_order": "input_major", "manifest": "fitq_manifest.json",
+    });
+    std::fs::write(snapshot.path().join("config.json"), serde_json::to_vec(&config)?)?;
+    for mode in ["auto", "exact", "int8"] {
+        let args = serve_args(snapshot.path(), &["--exl3-prefill", mode])?;
+        assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::ROUTED_UNSUPPORTED, "{mode}");
+    }
+    let args = serve_args(snapshot.path(), &["--dspark"])?;
+    assert_eq!(super::open_catalog(&args).unwrap_err().to_string(), fitq2::DSPARK_UNSUPPORTED);
+    Ok(())
+}
+
 /// A second Engram source separates everything cached or reported, and nothing the Spark workers compare.
 #[test]
 fn exl3_starts_name_their_engram_source() -> Result<()> {
@@ -1810,7 +1843,7 @@ fn v41_mul1_decode_startup_owners_match_placement() -> Result<()> {
     for (request, rows, message) in [("core:int8", 64, "requires MUL1 routed experts"), ("rtx:int8", 128, "stop at 64")] {
         args.fitq_decode = request.parse().unwrap();
         args.decode_rows = DecodeRowsSetting::explicit(rows);
-        let err = admission::admit_startup(&library, &catalog, &args, &[]).err().context("accepted invalid decode")?;
+        let err = admission::prepare_preweight(&library, &catalog, &args).err().context("accepted invalid decode")?;
         assert!(format!("{err:#}").contains(message), "{err:#}");
     }
     let layouts = std::env::var_os("MUL1_DECODE_LAYOUTS").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default();
@@ -1835,7 +1868,7 @@ fn v41_mul1_decode_startup_owners_match_placement() -> Result<()> {
         let tp2 = arena(unit, Step::Prefill)? + usize::from(lanes) * arena(rows, Step::Decode)?;
         for (ranks, bytes) in [(1, local), (2, tp2 as u64)] {
             admission::verify_expert_charges(&catalog, &args.native_lib, 188, ranks, unit, 1, u64::from(unit), rows,
-                lanes, args.fitq_prefill, args.fitq_decode.opt_in(), bytes)?;
+                lanes, args.fitq_prefill, cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::FitqDecode::routed_only(args.fitq_decode.opt_in()), bytes)?;
         }
     }
     let input = PlanInput::open_with_families(&snapshot, cuteafd_loader_deepseek::FAMILIES)?;

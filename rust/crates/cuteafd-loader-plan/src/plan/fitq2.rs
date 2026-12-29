@@ -53,7 +53,8 @@ pub type DenseSlices = BTreeMap<String, DenseSlice>;
 /// `routed_per_rank` holds the active per-rank `MatrixBytes` for one routed
 /// layer (TP-sliced by `routed_tp` and scoped to one EP group of
 /// `experts / routed_ep` experts; on asymmetric mixed-code layers across EP
-/// groups, the widest EP group's exact `MatrixBytes`).
+/// groups, the widest EP group's exact `MatrixBytes`). For uneven contiguous
+/// TP, rank zero is the widest. Admission prices each physical rank separately.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Inventory {
     pub exact_bytes: u64,
@@ -522,7 +523,8 @@ fn inventory(
     );
     let routed_ep = routed_world / routed_tp;
     let count = cuteafd_loader_placement::formats::fitq2::layers(view)?;
-    if sparks > 0 {
+    let uneven = routed_ep == 1 && family.is_some_and(|f| f.fitq2_uneven_tp());
+    if sparks > 0 && !uneven {
         if let Some(infeasible) =
             check_spark_routed_divisibility(manifest, count, sparks, routed_tp, routed_ep)?
         {
@@ -538,8 +540,12 @@ fn inventory(
     if !codes.is_empty() {
         fitq2_routed_programs_of(&codes, true).context(UnsupportedRoutedCodes)?;
     }
-    let (routed_layers, all_routed_slices) =
-        routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?;
+    let (routed_layers, all_routed_slices) = if uneven {
+        cuteafd_loader_placement::formats::fitq2::routed_rank_slices(
+            view, routed_tp, 0, sparks != 0, prefill == Request::Int8)?
+    } else {
+        routed_slices(view, routed_tp, sparks != 0, prefill == Request::Int8)?
+    };
     let routed_per_rank = if routed_ep == 1 {
         all_routed_slices
     } else {
@@ -786,6 +792,7 @@ mod tests {
 
     #[derive(Clone, Copy)]
     enum LayoutMode {
+        UnevenInventory,
         MissingKernel,
         Solved,
         Missing,
@@ -823,6 +830,9 @@ mod tests {
         }
         fn component_hint(&self, _component: Component) -> Option<Hint> {
             None
+        }
+        fn fitq2_uneven_tp(&self) -> bool {
+            matches!(self.layout_mode, LayoutMode::UnevenInventory)
         }
         fn fitq2_staged_layout(&self, _: &Fitq2PlanContext<'_>) -> bool {
             matches!(self.layout_mode, LayoutMode::MissingKernel)
@@ -868,6 +878,7 @@ mod tests {
                 + accounting.dense_arena_alignment_bytes;
             let routed_resident = accounting.total_resident_bytes - dense_resident;
             let memory_layout = match self.layout_mode {
+                LayoutMode::UnevenInventory => unreachable!(),
                 LayoutMode::MissingKernel => panic!("missing kernel must stop before staging"),
                 LayoutMode::Missing | LayoutMode::Refused => None,
                 LayoutMode::EmptyDevices => Some(MemoryLayout {
@@ -1215,6 +1226,30 @@ mod tests {
             err.to_string().contains("exceeding device capacity"),
             "unexpected error: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn uneven_fitq2_inventory_prices_the_widest_contiguous_rank_only_when_enabled() -> anyhow::Result<()> {
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
+        let dir = tempfile::tempdir()?;
+        write_fixture_with_expert_codes(dir.path(), 2304, &[(0, "fq2"), (1, "fq4")]);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let options = PlanOptions {
+            placement: crate::plan::ExpertPlacement::Sparks { ranks: 4 },
+            fitq_prefill: Request::Exact,
+            ..Default::default()
+        };
+        let enabled = TestFitq2Family {
+            opt_in: false, tamper_other_bytes: false, layout_mode: LayoutMode::UnevenInventory,
+            tile_order: ExpertTileOrder::InputMajor,
+        };
+        assert!(inventory(&view, &options, None).unwrap_err().is::<InfeasibleFitq2SparkWorld>());
+        let got = inventory(&view, &options, Some(&enabled))?;
+        assert_eq!((got.routed_tp, got.routed_ep), (4, 1));
+        let (_, full) = routed_slices(&view, 1, true, false)?;
+        let key = "model.layers.0.mlp";
+        assert_eq!(got.routed_per_rank[key].tiles * 2304, full[key].tiles * 640);
         Ok(())
     }
 

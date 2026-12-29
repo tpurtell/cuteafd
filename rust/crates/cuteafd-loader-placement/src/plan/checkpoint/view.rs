@@ -162,13 +162,19 @@ fn read_selected_config(
 
 impl CheckpointView {
     pub fn select(snapshot: &Path, mode: CoreView) -> Result<Self> {
-        Self::select_recipe(snapshot, mode, FP8_RECIPE, super::header_policy::fitq2_forms)
+        Self::select_recipe(snapshot, mode, FP8_RECIPE, super::header_policy::fitq2_forms, None)
+    }
+
+    /// Keep the coordinator's metadata fingerprint, but verify and expose
+    /// only the selected FITQ records and the signs they reference.
+    pub fn select_fitq2_role(snapshot: &Path, needed: impl Fn(&str) -> bool) -> Result<Self> {
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, super::header_policy::fitq2_forms, Some(&needed))
     }
 
     /// The view of an engine that takes `forms`, for tests of what no family has yet.
     #[cfg(any(test, feature = "test-support"))]
     pub fn select_with_forms(snapshot: &Path, forms: fitq2::Forms) -> Result<Self> {
-        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, |_| forms)
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, |_| forms, None)
     }
 
     /// Read only the selected view's config metadata (`cuteafd-mc.json` when present, plus the
@@ -180,12 +186,13 @@ impl CheckpointView {
     }
 
     fn select_recipe(snapshot: &Path, mode: CoreView, recipe: &str,
-        forms: impl Fn(&Value) -> fitq2::Forms) -> Result<Self> {
+        forms: impl Fn(&Value) -> fitq2::Forms, role: Option<&dyn Fn(&str) -> bool>) -> Result<Self> {
         let (mc, config_name, config_bytes, config) = read_selected_config(snapshot, mode)?;
         let variant = mc.as_ref().map(|(manifest, _)| manifest.select(mode)).transpose()?;
         let index_name = variant.map(|v| Ok(v.index.clone()))
             .unwrap_or_else(|| super::index_name_for_config(snapshot, &config_name, &config))?;
         let native_fitq = fitq2::detected(&config);
+        ensure!(role.is_none() || native_fitq, "a FITQ role requires a standalone FITQ checkpoint");
         if native_fitq {
             ensure!(index_name == fitq2::INDEX, "FITQ 2.0 requires its standard safetensors index");
         }
@@ -240,6 +247,7 @@ impl CheckpointView {
             if name != config_name && quantize_config.is_none() { quantize_config = Some(Arc::new(value)); }
         }
         let mut fitq2 = None;
+        let mut full_index = None;
         let weight_map = if native_fitq {
             let manifest = metadata_bytes(&snapshot.join(fitq2::MANIFEST))?;
             let index = metadata_bytes(&snapshot.join(fitq2::INDEX))?;
@@ -253,7 +261,18 @@ impl CheckpointView {
                 bind(fitq2::ADDENDUM, bytes);
                 metadata_files.push(fitq2::ADDENDUM.to_owned());
             }
-            let parsed = fitq2::Manifest::read(snapshot, forms(&config), &manifest, &index, extra.as_deref())?;
+            let parsed = if let Some(needed) = role {
+                let mut parsed = fitq2::Manifest::read_role(snapshot, forms(&config), &manifest, &index, extra.as_deref(), needed)?;
+                let opened = parsed.records.values().map(|r| r.shard.as_str()).collect::<std::collections::BTreeSet<_>>();
+                parsed.shards.retain(|file| opened.contains(file.as_str()));
+                // Addenda must still be checked against every indexed name.
+                if extra.is_some() {
+                    full_index = Some(serde_json::from_value(fitq2::unique_json(&index)?["weight_map"].clone())?);
+                }
+                parsed
+            } else {
+                fitq2::Manifest::read(snapshot, forms(&config), &manifest, &index, extra.as_deref())?
+            };
             let weights = parsed.records.values().flat_map(|r| r.parts.values()
                 .map(|part| (part.name.clone(), r.shard.clone()))).collect();
             fitq2 = Some(Arc::new(parsed));
@@ -302,12 +321,13 @@ impl CheckpointView {
         }
         metadata_files.sort();
         metadata_files.dedup();
+        let addendum_index = full_index.as_ref().or(weight_map.as_deref());
         let engram_fp8 = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
-            super::mc::EngramFp8::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?
+            super::mc::EngramFp8::from_fitq(extra, addendum_index.context("missing FITQ index")?)?
         } else { mc.as_ref().and_then(|(m, _)| m.engram_fp8.clone()) }.map(Arc::new);
         let exl3_codebook = mc.as_ref().and_then(|(m, _)| m.exl3_codebook.clone());
         let reply_ref = if let Some(extra) = fitq2.as_ref().and_then(|f| f.addendum.as_ref()) {
-            ReplyRef::from_fitq(extra, weight_map.as_deref().context("missing FITQ index")?)?.map(Arc::new)
+            ReplyRef::from_fitq(extra, addendum_index.context("missing FITQ index")?)?.map(Arc::new)
         } else { mc.as_ref().and_then(|(m, _)| m.reply_ref.clone()).map(Arc::new) };
         Ok(Self { snapshot: snapshot.into(), fitq2, mode, original_core_dtype: mc.as_ref().map(|(m, _)| m.original_core_dtype.clone()), config_name, index_name,
             quant_names, metadata_files, fingerprint: format!("{:x}", hash.finalize()), config: Arc::new(config),
@@ -402,7 +422,7 @@ impl CheckpointView {
     pub fn open_required_files(&self) -> Vec<String> {
         let mut files = self.metadata_files.clone();
         if let Some(fitq2) = &self.fitq2 {
-            // `fitq2::Manifest::read` opens and verifies every shard header in `meta.shards`.
+            // A role view retains only the shards whose headers it verified.
             files.extend(fitq2.shards.iter().cloned());
         }
         files.sort();
@@ -465,6 +485,25 @@ impl CheckpointView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitq2_role_view_keeps_identity_and_opens_only_required_shards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        cuteafd_loader_io::formats::fitq2::fixture::generate(dir.path(), true);
+        let full = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let selected = "model.layers.0.q_proj.weight";
+        let absent = "model-00002-of-00002.safetensors";
+        std::fs::remove_file(dir.path().join(absent))?;
+        let role = CheckpointView::select_fitq2_role(dir.path(), |name| name == selected)?;
+        assert_eq!(role.fingerprint(), full.fingerprint());
+        assert_eq!(role.metadata_files(), full.metadata_files());
+        assert!(!role.open_required_files().iter().any(|name| name == absent));
+        let records = &role.fitq2().unwrap().records;
+        assert_eq!(records.len(), 2);
+        assert!(records.contains_key(selected) && records.contains_key("input"));
+        assert!(CheckpointView::select_fitq2_role(dir.path(), |name| name == "model.norm.weight").is_err());
+        Ok(())
+    }
 
     #[test]
     fn legacy_fitq_is_refused_in_top_and_nested_configs() -> Result<()> {

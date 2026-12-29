@@ -9,67 +9,169 @@ use super::resident::Fp8Head;
 use crate::serving_capacity::v41_routes::{self, DecodePrograms, Matrix, Rows, Step};
 use cuteafd_loader_placement::formats::trellis_core::{CoreWeightLayout, ProjectionScratchLayout};
 
-/// Merged FITQ 2.0 dense projection scratch layout shared by `owners.rs` admission and
-/// `v41_core_matrix.rs` runtime allocation so `plan == runtime` holds to the exact byte.
-pub fn fitq2_merged_scratch_layout(
-    layouts: &[&CoreWeightLayout],
-    rows: usize,
-    step: Step,
-) -> Result<ProjectionScratchLayout> {
-    ensure!(!layouts.is_empty(), "FITQ 2.0 dense scratch requires at least one layout");
-    let effective_rows = if step == Step::Decode {
-        rows.min(v41_routes::DECODE_ROWS)
-    } else {
-        rows
-    };
-    let mut merged: Option<ProjectionScratchLayout> = None;
-    for layout in layouts {
-        ensure!(
-            layout.codebook.is_fitq(),
-            "{}: expected FITQ 2.0 codebook, got {}",
-            layout.stem,
-            layout.codebook.marker()
-        );
-        let [n, k] = layout.shape;
-        let part = ProjectionScratchLayout::for_exact_core(
-            k,
-            n,
-            effective_rows,
-            true,
-            layout.codebook.native_name(layout.bits),
-            layout.width(),
-        )?;
-        match &mut merged {
-            Some(acc) => acc.merge(&part)?,
-            None => merged = Some(part),
-        }
-    }
-    merged.context("missing FITQ 2.0 merged scratch layout")
+/// One input kernel can own the arrival counters of a wider projection in
+/// another family. Read its full extent from this build, never infer it from N.
+/// A wave can rebind to another codebook, so retain the maximum per shape.
+#[derive(Clone, Default)]
+pub struct FitqDecode {
+    pub(super) modes: cuteafd_loader_placement::plan::fitq_decode::Decode,
+    prefill: std::collections::BTreeMap<[usize; 2], usize>,
+    scratch: std::collections::BTreeMap<[usize; 2], usize>,
 }
 
-/// Exact device allocation request list for one FITQ 2.0 dense owner (`ProjectionScratch`
-/// 64 KiB-aligned packed backing, plus the three `wo_a` staging buffers when the owner runs
-/// grouped `wo_a` slices).
-pub fn fitq2_owner_scratch_requests(
-    layouts: &[&CoreWeightLayout],
-    rows: usize,
-    step: Step,
-) -> Result<Vec<u64>> {
-    let effective_rows = if step == Step::Decode {
-        rows.min(v41_routes::DECODE_ROWS)
-    } else {
-        rows
-    };
-    let merged = fitq2_merged_scratch_layout(layouts, rows, step)?;
-    let mut requests = vec![u64::try_from(merged.packed_aligned_64k_bytes()?)?];
-    if layouts.iter().any(|layout| layout.stem.contains(".slice.")) {
-        requests.extend([
-            (effective_rows as u64).checked_mul(65536).context("FITQ 2.0 wo_a inv_rope overflow")?,
-            (effective_rows as u64).checked_mul(8192).context("FITQ 2.0 wo_a slice_in overflow")?,
-            (effective_rows as u64).checked_mul(2048).context("FITQ 2.0 wo_a slice_out overflow")?,
-        ]);
+impl FitqDecode {
+    pub fn routed_only(modes: cuteafd_loader_placement::plan::fitq_decode::Decode) -> Self {
+        Self { modes, ..Self::default() }
     }
-    Ok(requests)
+
+    pub fn resolve(catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        request: cuteafd_loader_placement::plan::fitq_decode::Request, package: &Value,
+        layout: &super::weight_layout::TargetLayout, rows: usize) -> Result<Self> {
+        use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
+        use cuteafd_loader_placement::plan::fitq_decode::Policy;
+        let mut plan = Self::default();
+        request.check_checkpoint(catalog.snapshot(), "deepseek_v41", Some(cuteafd_loader_io::Exl3Codebook::FitqF32))?;
+        let manifest = catalog.selected_view().and_then(|view| view.fitq2()).context("missing V4.1 FITQ activation policy")?;
+        let decode = request.v41_fitq2();
+        cuteafd_loader_placement::plan::fitq_decode::Request::from(decode).for_a8_block(manifest.a8)?;
+        decode.check_dense_rows(rows)?;
+        decode.check_routed_rows(rows)?;
+        plan.modes = decode;
+        if decode.core == Policy::Exact { return Ok(plan); }
+        let mut missing = Vec::new();
+        for weight in layout.fitq2_core(catalog.exl3_core(), None)? {
+            if weight.stem == "head" { continue; }
+            let [n, k] = weight.shape;
+            let side = if weight.side == TrellisSide::Input { 2 } else { 1 };
+            let book = weight.codebook.native_name(weight.bits);
+            let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_decode_striped(
+                package, k, n, side, weight.width(), book, rows.min(v41_routes::DECODE_ROWS),
+            ).map_err(anyhow::Error::from).and_then(|pair| pair.context("row policy names no INT8 pair"));
+            let bundle = match bundle {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    missing.push(format!("{} {k}x{n} side {side} {book} ({error:#})", weight.stem));
+                    continue;
+                }
+            };
+            let bytes = plan.scratch.entry(weight.shape).or_default();
+            *bytes = (*bytes).max(bundle.scratch);
+        }
+        ensure!(missing.is_empty(), "missing or invalid V4.1 FITQ INT8 decode programs: {}. Set EXL3_DECODE=exact for 16-bit decode",
+            missing.join("; "));
+        ensure!(!plan.scratch.is_empty(), "missing V4.1 FITQ dense decode matrices");
+        Ok(plan)
+    }
+
+    /// Validate the active TP geometry before measuring loaded module residency.
+    pub fn with_prefill(mut self, precision: v41_routes::Precision, package: &Value,
+        layout: &super::weight_layout::TargetLayout, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
+        rows: usize) -> Result<Self> {
+        self.prefill.clear();
+        if precision == v41_routes::Precision::A16 { return Ok(self); }
+        let mut missing = Vec::new();
+        for weight in layout.fitq2_core(catalog.exl3_core(), None)? {
+            if weight.stem == "head" { continue; }
+            let [n, k] = weight.shape;
+            let side = if weight.side == cuteafd_loader_io::formats::dense_trellis::TrellisSide::Input { 2 } else { 1 };
+            let book = weight.codebook.native_name(weight.bits);
+            let bundle = cuteafd_ffi::dense_trellis::validate_package_a8(
+                package, k, n, side, weight.width(), book, rows,
+            ).map_err(anyhow::Error::from).and_then(|entry| entry.context("row policy names no INT8 program"));
+            let bundle = match bundle {
+                Ok(bundle) => bundle,
+                Err(error) => {
+                    missing.push(format!("{} {k}x{n} side {side} {book} ({error:#})", weight.stem));
+                    continue;
+                }
+            };
+            let bytes = self.prefill.entry(weight.shape).or_default();
+            *bytes = (*bytes).max(bundle.scratch);
+        }
+        ensure!(missing.is_empty(), "missing or invalid V4.1 FITQ INT8 prefill programs: {}. Set EXL3_PREFILL=exact for 16-bit prefill",
+            missing.join("; "));
+        ensure!(!self.prefill.is_empty(), "missing V4.1 FITQ dense prefill matrices");
+        Ok(self)
+    }
+
+    pub fn prefill_workspace(&self, layout: &CoreWeightLayout) -> Result<Option<usize>> {
+        if self.prefill.is_empty() || layout.stem == "head" { return Ok(None); }
+        self.prefill.get(&layout.shape).copied().map(Some)
+            .with_context(|| format!("{}: unpriced V4.1 FITQ INT8 prefill shape {:?}", layout.stem, layout.shape))
+    }
+
+    pub fn workspace(&self, layout: &CoreWeightLayout) -> Result<Option<usize>> {
+        if self.scratch.is_empty() || layout.stem == "head" { return Ok(None); }
+        self.scratch.get(&layout.shape).copied().map(Some)
+            .with_context(|| format!("{}: unpriced V4.1 FITQ INT8 decode shape {:?}", layout.stem, layout.shape))
+    }
+
+    /// Merged FITQ 2.0 dense projection scratch layout shared by `owners.rs` admission and
+    /// `v41_core_matrix.rs` runtime allocation so `plan == runtime` holds to the exact byte.
+    pub fn merged_scratch(&self,
+        layouts: &[&CoreWeightLayout],
+        rows: usize,
+        step: Step,
+    ) -> Result<ProjectionScratchLayout> {
+        ensure!(!layouts.is_empty(), "FITQ 2.0 dense scratch requires at least one layout");
+        let effective_rows = if step == Step::Decode {
+            rows.min(v41_routes::DECODE_ROWS)
+        } else {
+            rows
+        };
+        let mut merged: Option<ProjectionScratchLayout> = None;
+        for layout in layouts {
+            ensure!(
+                layout.codebook.is_fitq(),
+                "{}: expected FITQ 2.0 codebook, got {}",
+                layout.stem,
+                layout.codebook.marker()
+            );
+            let [n, k] = layout.shape;
+            let workspace = if step == Step::Decode { self.workspace(layout)? } else { None };
+            let prefill = if step == Step::Prefill { self.prefill_workspace(layout)? } else { None };
+            let part = if let Some(bytes) = prefill {
+                ProjectionScratchLayout::for_a8_prefill_exact_decode(k, n,
+                    rows.min(v41_routes::DECODE_ROWS), rows, true,
+                    layout.codebook.native_name(layout.bits), layout.width(), bytes)?
+            } else if let Some(bytes) = workspace {
+                ProjectionScratchLayout::for_a8_decode(effective_rows, n, bytes)?
+            } else {
+                ProjectionScratchLayout::for_exact_core(k, n, effective_rows, true,
+                    layout.codebook.native_name(layout.bits), layout.width())?
+            };
+            match &mut merged {
+                Some(acc) => acc.merge(&part)?,
+                None => merged = Some(part),
+            }
+        }
+        merged.context("missing FITQ 2.0 merged scratch layout")
+    }
+
+    /// Exact device allocation request list for one FITQ 2.0 dense owner (`ProjectionScratch`
+    /// 64 KiB-aligned packed backing, plus the three `wo_a` staging buffers when the owner runs
+    /// grouped `wo_a` slices).
+    pub fn owner_requests(&self,
+        layouts: &[&CoreWeightLayout],
+        rows: usize,
+        step: Step,
+    ) -> Result<Vec<u64>> {
+        let effective_rows = if step == Step::Decode {
+            rows.min(v41_routes::DECODE_ROWS)
+        } else {
+            rows
+        };
+        let merged = self.merged_scratch(layouts, rows, step)?;
+        let mut requests = vec![u64::try_from(merged.packed_aligned_64k_bytes()?)?];
+        if layouts.iter().any(|layout| layout.stem.contains(".slice.")) {
+            requests.extend([
+                (effective_rows as u64).checked_mul(65536).context("FITQ 2.0 wo_a inv_rope overflow")?,
+                (effective_rows as u64).checked_mul(8192).context("FITQ 2.0 wo_a slice_in overflow")?,
+                (effective_rows as u64).checked_mul(2048).context("FITQ 2.0 wo_a slice_out overflow")?,
+            ]);
+        }
+        Ok(requests)
+    }
 }
 
 /// Refuse a `PROGRAMS.json` package that lacks any of the six native `#1405` `fq6` vision AOT
@@ -438,6 +540,7 @@ pub fn blas_owners(ranks: usize, head: cuteafd_loader_placement::placement::plan
 }
 
 pub struct NativePrograms<'a> {
+    fitq_decode: FitqDecode,
     manifest: &'a Value,
     sms: u32,
     /// EXL3 matrices by the official `(inputs, outputs)` a stage projects: every distinct module
@@ -451,8 +554,13 @@ pub struct NativePrograms<'a> {
 impl<'a> NativePrograms<'a> {
     pub fn new(manifest: &'a Value, sms: u32) -> Result<Self> {
         ensure!(sms > 0, "V4.1 native plans require physical SM count");
-        Ok(Self { manifest, sms, trellis: Default::default(), decode: DecodePrograms::of_server(0),
+        Ok(Self { manifest, sms, fitq_decode: FitqDecode::default(), trellis: Default::default(), decode: DecodePrograms::of_server(0),
             prefill_precision: v41_routes::Precision::A16 })
+    }
+
+    pub fn with_fitq_decode(mut self, decode: FitqDecode) -> Self {
+        self.fitq_decode = decode;
+        self
     }
 
     /// Run the matrices in `core` as EXL3; every other projection stays FP8. Without the `drafter` its modules
@@ -521,7 +629,7 @@ impl<'a> NativePrograms<'a> {
             } else {
                 (rows.decode, Step::Decode)
             };
-            return fitq2_owner_scratch_requests(&layouts, max_rows, step);
+            return self.fitq_decode.owner_requests(&layouts, max_rows, step);
         }
         let exl3 = layouts.into_iter().map(Matrix::of).collect::<Result<Vec<_>>>()?;
         Ok(v41_routes::owner_bytes(&exl3, rows, self.sms as usize)?.map(|bytes| bytes as u64).to_vec())
@@ -581,19 +689,33 @@ impl<'a> NativePrograms<'a> {
 
     /// Refuse a package without the dense EXL3 or FITQ 2.0 programs of every matrix. One error names everything it lacks.
     pub fn require_trellis_programs(&self, package: &Value) -> Result<()> {
+        self.require_programs(package, self.trellis.values().flatten(), v41_routes::MAX_ROWS)
+    }
+
+    /// A FITQ target uses only one shared FFN width per deployment. Validate
+    /// the active side and covering row count, exactly as the device preload does.
+    pub fn require_fitq2_target(&self, package: &Value, layout: &super::weight_layout::TargetLayout,
+        core: &super::weight_layout::CoreModules, unit: usize, decode: usize) -> Result<()> {
+        let active = layout.fitq2_core(core, None)?;
+        self.require_programs(package, &active, unit.max(decode.min(v41_routes::DECODE_ROWS)))
+    }
+
+    fn require_programs<'b>(&self, package: &Value, layouts: impl IntoIterator<Item = &'b CoreWeightLayout>,
+        rows: usize) -> Result<()> {
         use cuteafd_ffi::dense_trellis::{validate_package_geometry_bits, TrellisDType};
         use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
         use std::collections::{BTreeMap, BTreeSet};
         let mut missing = Vec::new();
         let mut fitq_markers = Vec::new();
-        for layout in self.trellis.values().flatten() {
+        for layout in layouts {
             if layout.codebook.is_fitq() {
                 let [n, k] = layout.shape;
                 let side = if layout.side == TrellisSide::Input { 2 } else { 1 };
                 let dtype = if layout.stem == "head" { TrellisDType::F32 } else { TrellisDType::Bf16 };
                 let book = layout.codebook.native_name(layout.bits);
                 fitq_markers.push(layout.bits);
-                if let Err(error) = validate_package_geometry_bits(package, k, n, side, layout.width(), book, 4096, dtype) {
+                let limit = if layout.stem == "head" { rows.min(v41_routes::DECODE_ROWS) } else { rows };
+                if let Err(error) = validate_package_geometry_bits(package, k, n, side, layout.width(), book, limit, dtype) {
                     missing.push(format!("{k}x{n} K{} {book}{} ({error})", layout.width(),
                         if side == 2 { " input half" } else { "" }));
                 }
@@ -740,7 +862,7 @@ impl<'a> NativePrograms<'a> {
     fn engram_gate_scratch(&self, rows: u64, step: Step) -> Result<usize> {
         if let Some(layouts) = self.core_layouts(false, &[(6144, 25600)])? {
             if layouts.iter().all(|layout| layout.codebook.is_fitq()) {
-                return fitq2_merged_scratch_layout(&layouts, rows as usize, step)?
+                return self.fitq_decode.merged_scratch(&layouts, rows as usize, step)?
                     .packed_rotated_first_bytes();
             }
         }
@@ -1228,6 +1350,23 @@ fn native_draft_scratch(experts: &Value, capacity: u64) -> Result<u64> {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn fitq_decode_stripes_share_only_the_compiled_workspace() -> Result<()> {
+        use cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes;
+        let bytes = fitq_a8_decode_scratch_bytes(64, 5120, 2304)?;
+        let second = fitq_a8_decode_scratch_bytes(64, 1280, 32768)?;
+        for rows in [1, 64, 65, 128] {
+            let mut layout = ProjectionScratchLayout::for_a8_decode(rows, 1280, bytes)?;
+            layout.merge(&ProjectionScratchLayout::for_a8_decode(rows, 32768, second)?)?;
+            let storage = layout.storage()?;
+            assert_eq!(storage.owners.len(), 2);
+            assert_eq!(storage.owners["a8_decode"], bytes.max(second));
+            assert_eq!(storage.owners["accumulator"], rows * 32768 * 4);
+            assert_eq!(layout.packed_rotated_first_bytes()?, bytes.max(second) + rows * 32768 * 4);
+        }
+        Ok(())
+    }
 
     fn total(requests: &[u64]) -> u64 { requests.iter().sum() }
     use serde_json::json;

@@ -639,19 +639,25 @@ fn real_fitq2_push_initialize() -> Result<()> {
 /// out like a card's. One byte less pinned memory has to be refused.
 #[cfg(feature = "test-support")]
 pub fn check_landing(snapshot: &Path, layers: &[RoutedLayerStaging]) -> Result<()> {
+    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
+    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+    check_landing_at(&root, snapshot, layers, &fixture.load()?)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn check_landing_at(
+    root: &Path, snapshot: &Path, layers: &[RoutedLayerStaging], library: &cuteafd_ffi::NativeLibrary,
+) -> Result<()> {
     use super::{TEST_ARENA, device::Device, weight_arena::{ArenaLayout, LoadingArena}};
     use crate::shared::fitq2_staging::{HostArenaSink, stage_routed_layer};
-    let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
-    let library = fixture.load()?;
-    let device = Device { library: &library, id: 0 };
+    let device = Device { library, id: 0 };
     let refs = layers.iter().collect::<Vec<_>>();
     let plan = RoutedPush::new(&refs, 0)?;
     let (bytes, tail) = (plan.device_bytes(), plan.tail_bytes());
-    let (root, _) = cuteafd_loader_placement::push_load::namespace(snapshot)?;
-    let mut builder = Builder::new(&root, vec![(bytes + tail) as u64]);
+    let mut builder = Builder::new(root, vec![(bytes + tail) as u64]);
     plan.append(&mut builder, snapshot)?;
     let checked = builder.finish()?;
-    let mut image = cuteafd_loader_placement::push_load::builder::test_helpers::land(&checked, &root)
+    let mut image = cuteafd_loader_placement::push_load::builder::test_helpers::land(&checked, root)
         .pop()
         .context("no rank")?;
     let deliver = || -> Result<DeliveredArena<'_>> {
@@ -717,6 +723,96 @@ mod tests {
             false,
             ExpertTileOrder::InputMajor,
         )
+    }
+
+    #[test]
+    fn uneven_tp4_fused_push_and_mount_reconstruct_unsplit() -> Result<()> {
+        use crate::shared::{
+            experts::exl3::fitq2::{parse_fitq2_layer_prefix, residency_for_fitq2_layer},
+            fitq2_staging::{HostArenaSink, stage_routed_layer},
+        };
+        use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_custom_checkpoint};
+        use cuteafd_loader_placement::formats::fitq2::{
+            RoutedProjectionKind, routed_rank_slices, routed_slices,
+        };
+
+        // Keep V4.1's 18 H128 blocks, with a small hidden axis and one fused expert.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().canonicalize()?;
+        let prefix = "model.layers.0.mlp";
+        let linear = |role: &str, shape, code: &str, sign: &str| FixtureLinearSpec {
+            record_name: format!("{prefix}.experts.0.{role}.weight"),
+            layer: 0, role: role.into(), shape, code: code.into(), sign_in: sign.into(), shard: 0,
+        };
+        generate_custom_checkpoint(&path, 1, 1, Some(Some(128)),
+            &[("L0.in.mlp", 256, 0, 0), ("L0.in.e0.down", 2304, 0, 0)],
+            &[linear("gate_up", [4608, 256], "fq3", "L0.in.mlp"),
+              linear("down", [256, 2304], "fq4", "L0.in.e0.down")],
+            &[("model.norm.weight", "BF16", vec![256], -1, "norm", 0)]);
+        crate::shared::placement::fitq2_fixture::mark_namespace(&path)?;
+        let view = CheckpointView::select(&path, CoreView::Original)?;
+        let plan = |world, rank| plan_routed_layer_staging_ep(
+            &view, prefix, world, rank, 1, 0, true, false, ExpertTileOrder::InputMajor,
+        );
+        let mount = |layer: &RoutedLayerStaging| -> Result<HostArenaSink> {
+            let mut sink = HostArenaSink::new(layer.arena_layout("mounted")?);
+            stage_routed_layer(&path, layer, &mut sink)?;
+            sink.verify_complete()?;
+            Ok(sink)
+        };
+        let whole = plan(1, 0)?;
+        let reference = mount(&whole)?;
+        assert!(routed_slices(&view, 4, true, false).is_err());
+        assert!(routed_rank_slices(&view, 4, 4, true, false).is_err());
+        assert_eq!(routed_slices(&view, 2, true, false)?.1,
+            routed_rank_slices(&view, 2, 1, true, false)?.1);
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let id = parse_fitq2_layer_prefix(prefix)?;
+        for (rank, (start, width)) in [(0, 640), (640, 640), (1280, 512), (1792, 512)].into_iter().enumerate() {
+            let mut layer = plan(4, rank)?;
+            assert_eq!((layer.intermediate_start, layer.local_intermediate), (start, width));
+            assert_eq!(routed_rank_slices(&view, 4, rank, true, false)?.1[prefix], layer.matrix_bytes);
+            residency_for_fitq2_layer(id, &layer)?;
+            check_landing_at(&path, &path, std::slice::from_ref(&layer), &library)?;
+            let local = mount(&layer)?;
+            for name in ["gate_suh", "up_suh", "down_svh"] {
+                assert_eq!(local.view_bytes(name)?, reference.view_bytes(name)?);
+            }
+            assert_eq!(layer.projections.len(), 3);
+            for (p, full) in layer.projections.iter().zip(&whole.projections) {
+                assert_eq!(p.kind, full.kind);
+                let down = p.kind.is_down();
+                let row = match p.kind {
+                    RoutedProjectionKind::Gate => start,
+                    RoutedProjectionKind::Up => 2304 + start,
+                    RoutedProjectionKind::Down => 0,
+                };
+                assert_eq!(p.s_row_range, row..row + if down { 256 } else { width });
+                assert_eq!(p.out_sign_range, p.s_row_range);
+                assert_eq!(p.in_sign_range, if down { start..start + width } else { 0..256 });
+                // Compare actual transformed tiles row by row in input-major order.
+                let tiles = &local.view_bytes(&p.tiles_buffer)?[p.tiles_offset..][..p.tiles_bytes];
+                let all = &reference.view_bytes(&full.tiles_buffer)?[full.tiles_offset..][..full.tiles_bytes];
+                let pitch = full.local_shape[0] / 16 * p.tile_bytes;
+                let first = start / 16 * if down { pitch } else { p.tile_bytes };
+                for (k, bytes) in tiles.chunks_exact(p.local_shape[0] / 16 * p.tile_bytes).enumerate() {
+                    let at = first + k * pitch;
+                    assert_eq!(bytes, &all[at..at + bytes.len()]);
+                }
+                let at = full.srow_offset + if down { 0 } else { start * 4 };
+                assert_eq!(&local.view_bytes(&p.srow_buffer)?[p.srow_offset..][..p.row_scales_bytes],
+                    &reference.view_bytes(&full.srow_buffer)?[at..][..p.row_scales_bytes]);
+                // Gate/up output signs and down input signs share the expert's rotation table.
+                let at = p.kind.slot() * width * 2;
+                let offset = (p.kind.slot() * 2304 + start) * 2;
+                assert_eq!(&local.view_bytes("intermediate_rotations")?[at..][..width * 2],
+                    &reference.view_bytes("intermediate_rotations")?[offset..][..width * 2]);
+            }
+            layer.intermediate_start += 128;
+            assert!(residency_for_fitq2_layer(id, &layer).is_err());
+        }
+        Ok(())
     }
 
     #[test]

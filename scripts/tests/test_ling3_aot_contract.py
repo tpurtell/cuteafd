@@ -588,9 +588,8 @@ def _ling33_inventories(monkeypatch):
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
 
 
-def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling3_env, monkeypatch, tmp_path):
-    """The programs that the placement export lists, against what a plan of Ling-3.3 asks for on one and two cards:
-    both FITQ 2.0 checkpoints in INT8 and in 16 bits, in the codes of their width maps, and the official FP8 checkpoint."""
+@pytest.fixture
+def dense_union(ling3_env, monkeypatch):
     pinned = ModuleType("_pinned_sparkinfer")
     pinned.REVISION, pinned.LOCK_DATA = "test", {"revision": "test", "source_tree_sha256": "0" * 64}
     pinned.SOURCE = ROOT / "third_party/sparkinfer"
@@ -598,7 +597,6 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
     monkeypatch.delitem(sys.modules, "export_b12x_dsv4_aot", raising=False)
     import export_b12x_dense_trellis_k6_aot as dense
     import export_b12x_dsv4_aot as union
-    from live_programs import ling33
 
     # Nothing here calls a compiler.
     kernels = ModuleType("b12x.integration.cuteafd")
@@ -608,6 +606,51 @@ def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(ling
         monkeypatch.setitem(sys.modules, f"{kernels.__name__}.{name}", MagicMock())
     monkeypatch.setattr(dense, "v41_programs", lambda families, arch: [])  # V4.1's own programs, no matrix of Ling-3.3
     _ling33_inventories(monkeypatch)
+
+    return dense, union
+
+
+@pytest.mark.parametrize("explicit", [(), ("fq3",)])
+@pytest.mark.parametrize("include_v41", [False, True])
+def test_v41_implicit_codes_stay_local(dense_union, ling_release, monkeypatch, tmp_path, explicit, include_v41):
+    dense, union = dense_union
+    # Exercise the actual union selection and dense live twins without unrelated live kernels.
+    monkeypatch.setattr(union.live_programs, "append_live_programs", lambda *_: None)
+    args = union.parse_args(["--output-dir", str(tmp_path), "--geometry", "dense_trellis_k6",
+                             "--dense-trellis-families", "glmf,ling33,v41_fitq",
+                             "--fitq-a8-decode", "--live-rows", "ling33"])
+    args.fitq_dense_codes = ",".join(explicit)
+    if not include_v41:
+        args.fitq_a8_decode_families = "glmf,ling33"
+    header, work = union.build_worklist(args, SimpleNamespace(major=12, minor=0, multi_processor_count=188))
+    table = header["families"]["dense_trellis_k6"]
+    release, _ = ling_release
+    needs = dense.fitq_a8_decode_needs(("glmf",))
+    needs["glmf"]["codes"] = [list(dense.FITQ_EXTRA_CODES[code][::-1]) for code in explicit]
+    listed = [{"family": family, "name": union.program_stem(family, stem, op)} for family, stem, op, *_ in work]
+    release.check_default_fitq_dense_a8_decode("glm5_flash", needs, table, listed)
+    for code in dense.V41_FITQ_CODES:
+        book, _ = dense.FITQ_EXTRA_CODES[code]
+        shared = code in explicit
+        programs = {stem: params for _, stem, _, params, _ in work if params.get("codebook") == book}
+        assert any(stack["codebook"] == book for stack in table["a8_decode_stacks"]) == shared
+        assert any(stem.endswith("_a8_decode_live") for stem in programs) == shared
+        if shared:
+            continue
+        rows = [row for row in table["row_policies"] if row["codebook"] == book]
+        assert len(rows) == len(dense.V41_FITQ_SHAPES)
+        assert all(("a8_decode_program" in row) == include_v41 for row in rows)
+        if include_v41:
+            assert programs[f"trellis_input_k1280_{book}_a8_decode"]["output_features"] == 32768
+        else:
+            assert not any(stem.endswith("_a8_decode") for stem in programs)
+
+
+def test_placement_export_has_every_program_that_the_ling33_loader_looks_up(dense_union, monkeypatch, tmp_path):
+    """The programs that the placement export lists, against what a plan of Ling-3.3 asks for on one and two cards:
+    both FITQ 2.0 checkpoints in INT8 and in 16 bits, in the codes of their width maps, and the official FP8 checkpoint."""
+    dense, union = dense_union
+    from live_programs import ling33
 
     jobs = {name: args for name, _, args in json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())["all"]}
     option = lambda args, flag: args[args.index(flag) + 1]

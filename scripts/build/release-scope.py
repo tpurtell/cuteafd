@@ -330,7 +330,10 @@ def fitq_worlds(packages, family):
     if family in LING33_EXPERTS:
         # EP2 × TP2 on four Sparks, not a four-way split of ten H128 blocks.
         return list(FITQ_ENGINE_WORLDS[family])
-    # FITQ has no compact storage. Only even splits of H128 blocks are legal.
+    if family == 'v41':
+        # Native contiguous slot widths use each rank's own number of H128 blocks.
+        return list(packages.package_worlds(family, 'exl3'))
+    # Other FITQ families require even H128 splits.
     blocks = packages.package_entry(family, 'exl3')['intermediate'] // 128
     worlds = [world for world in packages.package_worlds(family, 'exl3') if blocks % world == 0]
     return [world for world in worlds if world in FITQ_ENGINE_WORLDS.get(family, worlds)]

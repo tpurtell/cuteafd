@@ -674,25 +674,47 @@ pub fn load_projection<'a>(
     weights: &CoreWeights<'_>,
     rows: usize,
     output_dtype: TrellisDType,
+    prefill_bytes: Option<usize>,
+    a8_bytes: Option<usize>,
+) -> Result<Projection<'a>> {
+    let layout = super::v41_core_matrix::core_weight_layout_of("", weights);
+    device.run(|| bind_projection(programs, &layout, rows, output_dtype, prefill_bytes, a8_bytes))
+}
+
+/// Bind on the current device. Pre-weight inventory uses the same policy and exact-row
+/// programs as the lane, with the host Programs table retaining the loaded kernels.
+pub(super) fn bind_projection<'a>(
+    programs: &'a Programs<'a>,
+    weights: &cuteafd_loader_placement::formats::trellis_core::CoreWeightLayout,
+    rows: usize,
+    output_dtype: TrellisDType,
+    prefill_bytes: Option<usize>,
+    a8_bytes: Option<usize>,
 ) -> Result<Projection<'a>> {
     let side = match weights.side {
         TrellisSide::Output => 1,
         TrellisSide::Input => 2,
     };
     let book = weights.codebook.native_name(weights.bits);
-    device.run(|| {
-        let policy = DenseTrellisPolicy::from_package_geometry_bits(
-            programs,
-            weights.shape[1],
-            weights.shape[0],
-            side,
-            weights.width(),
-            book,
-        )?;
-        Ok(Projection {
-            program: DenseTrellisDispatch::load_base_only(programs, policy, rows, output_dtype)?,
-        })
-    })
+    let policy = DenseTrellisPolicy::from_package_geometry_bits(
+        programs, weights.shape[1], weights.shape[0], side, weights.width(), book,
+    )?;
+    let mut projection = Projection {
+        program: DenseTrellisDispatch::load_base_only(programs, policy, rows, output_dtype)?,
+    };
+    if let Some(bytes) = prefill_bytes {
+        projection.program.bind_a8(programs)
+            .with_context(|| format!("V4.1 FITQ INT8 prefill {:?} side {side} {book}", weights.shape))?;
+        ensure!(projection.program.a8_scratch_bytes().is_some_and(|need| need <= bytes),
+            "V4.1 FITQ INT8 prefill {:?} exceeds admitted {bytes} bytes", weights.shape);
+    }
+    if let Some(bytes) = a8_bytes {
+        projection.bind_a8_decode(programs)
+            .with_context(|| format!("V4.1 FITQ INT8 decode {:?} side {side} {book}", weights.shape))?;
+        ensure!(projection.program.a8_decode_scratch_bytes().is_some_and(|need| need <= bytes),
+            "V4.1 FITQ INT8 decode {:?} exceeds admitted {bytes} bytes", weights.shape);
+    }
+    Ok(projection)
 }
 
 /// Record `trellis`, `suh`, and `svh` into `inventory` under `{stem}.{trellis,suh,svh}`.

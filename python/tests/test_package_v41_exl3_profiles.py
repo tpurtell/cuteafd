@@ -2128,6 +2128,29 @@ class PackageProfileTests(unittest.TestCase):
                 self.build_fixture(Path(d), role, (4, 5), geometry=geometry, capacities=caps,
                                    codebook='mul1', hy4f_live_core=True)
 
+    def test_v41_fitq_slots_use_exact_rank_widths(self):
+        for cls, menu in package.FITQ_SLOT_CLASSES.items():
+            for role, profiles, widths in (
+                ('coordinator', (), {'rtx-tp1': 2304, 'rtx-tp2': 1152}),
+                ('spark', ('tp4-width640', 'tp4-width512'),
+                 {f'tp4-rank{rank}': width for rank, width in enumerate((640, 640, 512, 512))}),
+            ):
+                with self.subTest(cls=cls, role=role), tempfile.TemporaryDirectory() as root:
+                    out, manifest, _, _ = self.build_fixture(
+                        Path(root), role, menu, geometry='v41', capacities=(1, 256),
+                        codebook='fitq', profiles=profiles, require=tuple(widths), fitq_a8_decode=True)
+                    self.assertEqual(self.verify_slots(out)['geometry'], 'v41')
+                    self.assertEqual({v['directory'].split('/')[0] for v in manifest['variants']}, set(widths))
+                    for variant in manifest['variants']:
+                        layout, _ = variant['directory'].split('/')
+                        meta = json.loads((out / variant['directory'] / 'v41_exl3.json').read_text())
+                        self.assertEqual(meta['fitq2_slots']['slot_class'], cls)
+                        self.assertEqual((meta.get('activation', 'silu'), meta['swiglu_limit']), ('silu', 10.0))
+                        self.assertEqual((meta['hidden'], meta['intermediate'], meta['experts'], meta['top_k']),
+                                         (5120, widths[layout], 384, 6))
+            with self.assertRaises(ValueError):
+                package.check_codebook('v41_dspark', 'fitq', menu, 'coordinator')
+
     def test_hy4f_fitq_packages_are_clamped_and_hold_int8_prefill(self):
         for role, widths in (('coordinator', {1536, 768}), ('spark', {1536, 768, 512, 384, 256})):
             with self.subTest(role=role), tempfile.TemporaryDirectory() as root:

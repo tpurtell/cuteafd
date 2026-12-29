@@ -1198,6 +1198,34 @@ mod tests {
     }
 
     #[test]
+    fn v41_tp1_and_tp2_short_prefill_uses_one_launch_and_decode_stripes() -> Result<()> {
+        use super::super::launch_index;
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        let geometry = ExpertGeometry::DEEPSEEK_V41;
+        let ladder = Exl3RowPolicy::for_geometry(geometry);
+        for tp in [1, 2] {
+            for prefill in [Policy::Exact, Policy::Int8] {
+                let programs = RoutedPrograms { prefill, decode: Policy::Int8, c6_decode: false };
+                let tmp = tempfile::tempdir()?;
+                write_slot_programs(tmp.path(), geometry, tp, SlotClass::M, ExpertTileOrder::InputMajor, programs, false, 256)?;
+                let caps = programs.capacities(ladder, 256)?;
+                let dirs = caps.iter().map(|&cap| tmp.path().join(programs.export(cap))).collect::<Vec<_>>();
+                let plan = Exl3ReductionPlan::new(&dirs)?;
+                let exports = |phase, rows| programs.launches(phase == UsagePhase::Prefill, rows).map(|launch| {
+                    launch_index(caps.iter().map(|&cap| cap as usize), Some(&plan), selection(programs),
+                        Exl3Prefill::from(prefill), ladder, phase, launch.len()).map(|index| programs.export(caps[index]))
+                }).collect::<Result<Vec<_>>>();
+                let (one, tail) = if prefill == Policy::Exact { ("m256", "m256") } else { ("m1-a8-decode", "m256-a8") };
+                assert_eq!(exports(UsagePhase::Prefill, 1)?, [one], "TP{tp}");
+                assert_eq!(exports(UsagePhase::Prefill, 65)?, [tail], "TP{tp}");
+                assert_eq!(exports(UsagePhase::Decode, 1)?, ["m1-a8-decode"], "TP{tp}");
+                assert_eq!(exports(UsagePhase::Decode, 65)?, ["m64-a8-decode", "m1-a8-decode"], "TP{tp}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {
         // The exports of a gated geometry's package may include the INT8 prefill ones.
         for (geom, tp, class, order, with_a8) in [

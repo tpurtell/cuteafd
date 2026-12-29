@@ -3556,7 +3556,7 @@ def dense_family_scopes(families):
     requested = set((families if families is not None else "kimik3").split(","))
     order = (
         "kimik3", "glm", "glm54", "glmf", "step5", "muse", "ml4", "inkling2",
-        "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk", "glimmer", "ling33",
+        "hy4f", "hy4", "ernie55f", "ergo", "qwen4moe", "v41", "nemochonk", "glimmer", "ling33", "v41_fitq",
     )
     if not requested or requested - set(order):
         raise ValueError(f"--dense-trellis-families takes {', '.join(order[:-1])} and/or {order[-1]}")
@@ -3574,7 +3574,7 @@ VALID_GEOMETRIES = frozenset((
     "qwen4moe", "qwen4moe_fp8",
     "hy4f", "hy4f2", "hy4", "hy42", "glm_stage", "glm2_stage", "glm54", "glm54_tp2", "glmf_stage",
     "glmf2_stage", "dense_trellis_k6", "kimi_split", "kimik3", "kimik31", "native_attention", "nvfp4_w4a16", "ernie55f", "lfm3",
-    "ling3", "ling32", "ling33", *NEMOCHONK_GEOMETRIES,
+    "ling3", "ling32", "ling33", "fitq2_fq6_vision", *NEMOCHONK_GEOMETRIES,
 ))
 
 
@@ -3864,9 +3864,10 @@ def build_worklist(args, props):
         dense_families = dense_family_scopes(args.dense_trellis_families)
     except ValueError as error:
         raise SystemExit(str(error)) from error
+    v41_only_codes = ()
     fitq_dense_codes = args.fitq_dense_codes.split(",") if args.fitq_dense_codes else ()
     if fitq_dense_codes:
-        from export_b12x_dense_trellis_k6_aot import add_fitq_extra_codes, fitq_extra_families
+        from export_b12x_dense_trellis_k6_aot import fitq_extra_families
         try:
             fitq_extra_families(dense_families, fitq_dense_codes)
         except ValueError as error:
@@ -3937,6 +3938,11 @@ def build_worklist(args, props):
             continue  # append target standalone ops after existing families
         if name in ("qwen4moe", "qwen4moe_fp8"):
             continue  # append the opt-in MoE family after existing programs
+        if name == "fitq2_fq6_vision":
+            from export_b12x_dense_trellis_k6_aot import v41_fitq_vision_programs
+            manifest["families"][name] = {"abi_version": 1}
+            work.extend((name, *item) for item in v41_fitq_vision_programs())
+            continue
         if name == "ling33":
             from live_programs import ling33
             for namespace, tp in (("ling33", 1), ("ling332", 2)):
@@ -4112,8 +4118,15 @@ def build_worklist(args, props):
             }
             work += [(name, *item) for item in dense_programs(families=dense_families, input_dtype="bf16", arch=arch)]
             work += [(name, *item) for item in v41_programs(dense_families, arch)]
-            if fitq_dense_codes:
-                add_fitq_extra_codes(work, manifest["families"][name], dense_families, fitq_dense_codes)
+            if fitq_dense_codes or "v41_fitq" in dense_families:
+                from export_b12x_dense_trellis_k6_aot import add_fitq_extra_codes, V41_FITQ_CODES
+                if fitq_dense_codes:
+                    add_fitq_extra_codes(work, manifest["families"][name], dense_families, fitq_dense_codes)
+                # Only V4.1 needs its implicit widths. Explicit union codes already cover shared shapes.
+                if "v41_fitq" in dense_families:
+                    v41_only_codes = tuple(code for code in V41_FITQ_CODES if code not in fitq_dense_codes)
+                    if v41_only_codes:
+                        add_fitq_extra_codes(work, manifest["families"][name], ("v41_fitq",), v41_only_codes)
             continue
         if name in ("minimax", "inkling2", "inkling2_mini"):
             continue  # appended after existing programs to preserve their indices
@@ -4706,6 +4719,7 @@ def build_worklist(args, props):
             manifest["families"]["dense_trellis_k6"],
             dense_families,
             a8_families=a8_families,
+            v41_only_codes=v41_only_codes,
             live_families=tuple(f for f in live_namespaces if f in FITQ_A8_DECODE_LIVE_CONSUMERS),
         )
     if "dense_trellis_k6" in manifest["families"]:
@@ -4934,17 +4948,17 @@ def parse_args(argv=None):
                              "native_attention (block-128 FP8 projection stages), "
                              "nvfp4_w4a16 (ModelOpt W4A16_NVFP4 dense linear), "
                              "glimmer/glimmer2 (Muse-Glimmer full/TP2 D128 attention), "
-                             "ling33 (Ling-3.3 TP1/TP2 KDA, whole MLA and dSpark), "
+                             "ling33 (Ling-3.3 TP1/TP2 KDA, whole MLA and dSpark), fitq2_fq6_vision, "
                              "nemochonk_nano, nemochonk_flash, nemochonk_flash2 (64/128 decode), ernie55f (target-only ERNIE 5.5 Flash programs)")
     parser.add_argument("--fitq-a8-decode", action="store_true",
                         help="add the INT8 decode cores of the FITQ dense projections (SM120)")
     parser.add_argument("--fitq-a8-decode-families",
-                        help="comma-separated dense families for --fitq-a8-decode (default: qwen4moe,glimmer,nemochonk,glmf,glm54)")
+                        help="comma-separated dense families for --fitq-a8-decode (default: all eligible dense families)")
     parser.add_argument("--fitq-dense-codes",
                         help="comma-separated FITQ codes besides fq6 and plain8 for hy4f, glmf, glm54, ling33, nemochonk and glimmer (qwen4moe takes fq4p5, fq5 and fq5p5): "
                              "fq0p5,fq0p75,fq1,fq1p25,fq1p5,fq1p75,fq2,fq2p5,fq3,fq3p5,fq4,fq4p5,fq5,fq5p5 (default: none)")
     parser.add_argument("--dense-trellis-families",
-                        help="architecture tables for dense_trellis_k6: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33 "
+                        help="architecture tables for dense_trellis_k6: kimik3,glm,glm54,glmf,step5,muse,ml4,inkling2,hy4f,hy4,ernie55f,ergo,qwen4moe,v41,nemochonk,glimmer,ling33,v41_fitq "
                              "(default: kimik3; no checkpoint reads)")
     parser.add_argument("--native-expert-families", default="v41,dsv4f,dsv4p",
                         help="native_experts segment packages: v41,dsv4f,dsv4p")
@@ -5006,7 +5020,7 @@ def main() -> None:
     geometries = [name.strip() for name in args.geometry.split(",") if name.strip()]
     if not geometries or any(name not in VALID_GEOMETRIES for name in geometries):
         raise SystemExit("--geometry takes flash, flash2, pro, pro2, glm, glm2, mimo, mimo2, mimop, mimop2, mimof, mimof2, "
-                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glm54, glm54_tp2, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, ling33, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
+                         "glmf, glmf2, qwen4, qwen42, qwen35, qwen38, step5, step52, muse, muse2, glimmer, glimmer2, ml4, expert_partial, ergo_attention, ergo_exl3, ergo_mxfp4, ergo_tp, minimax, inkling2, inkling2_mini, hy4f, hy4f2, hy4, hy42, glm_stage, glm2_stage, glm54, glm54_tp2, glmf_stage, glmf2_stage, dense_trellis_k6, kimi_split, kimik3, kimik31, native_attention, nvfp4_w4a16, ernie55f, lfm3, ling3, ling32, ling33, fitq2_fq6_vision, nemochonk_nano, nemochonk_flash, nemochonk_flash2, qwen4moe and/or qwen4moe_fp8")
     if args.context_split_only and any(name not in ("flash", "pro", "glm", "glmf", "kimik3") for name in geometries):
         raise SystemExit("--context-split-only takes flash, pro, glm, glmf and/or kimik3")
     if args.allow_nondeterministic_dsa_topk:
@@ -5023,7 +5037,7 @@ def main() -> None:
     from b12x.integration.cuteafd import exportable_compilation, validate_exported_header
 
     props = torch.cuda.get_device_properties(0)
-    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("expert_partial", "expert_reply", "native_experts", "ernie55f", "ergo_mxfp4", "ergo_exl3", "ergo_attention", "qwen4moe_fp8") for g in geometries)):
+    if (props.major, props.minor) not in ((12, 0), (12, 1)) or (props.minor != 0 and not args.context_split_only and any(g not in ("expert_partial", "expert_reply", "native_experts", "ernie55f", "ergo_mxfp4", "ergo_exl3", "ergo_attention", "qwen4moe_fp8", "fitq2_fq6_vision") for g in geometries)):
         raise SystemExit("coordinator programs export on SM120 (K1 and standalone ERNIE primitives also on SM121)")
     output = args.output_dir
     output.mkdir(parents=True, exist_ok=True)

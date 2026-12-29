@@ -176,29 +176,12 @@ pub fn residency_for_fitq2_layer(
     plan: &RoutedLayerStaging,
 ) -> Result<V41Exl3Residency> {
     verify_fitq2_layer_identity(layer, plan, None)?;
+    // Validates the exact contiguous H128 range, including uneven ranks.
     plan.verify_accounting()?;
     ensure!(
-        plan.world > 0 && plan.rank < plan.world,
-        "{}: invalid FITQ 2.0 routed rank {} for world {}",
-        plan.layer_prefix,
-        plan.rank,
-        plan.world
-    );
-    ensure!(
-        (1..=1024).contains(&plan.experts)
-            && plan.hidden > 0
-            && plan.local_intermediate > 0
-            && plan.local_intermediate.checked_mul(plan.world) == Some(plan.global_intermediate)
-            && plan.rank.checked_mul(plan.local_intermediate) == Some(plan.intermediate_start),
-        "{}: invalid FITQ 2.0 routed geometry (experts={}, hidden={}, local_intermediate={}, global_intermediate={}, intermediate_start={}, rank={}, world={})",
-        plan.layer_prefix,
-        plan.experts,
-        plan.hidden,
-        plan.local_intermediate,
-        plan.global_intermediate,
-        plan.intermediate_start,
-        plan.rank,
-        plan.world
+        (1..=1024).contains(&plan.experts) && plan.hidden > 0,
+        "{}: invalid FITQ 2.0 routed geometry (experts={}, hidden={})",
+        plan.layer_prefix, plan.experts, plan.hidden
     );
     ensure!(
         !plan.tiers.is_empty(),
@@ -921,7 +904,7 @@ mod tests {
         bad_order.tiers[0].tile_order = ExpertTileOrder::N64Major;
         assert!(residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &bad_order).is_err());
 
-        // NIT 9: intermediate_start != rank * local_intermediate fails closed.
+        // Reject an offset outside the planned rank partition.
         let mut bad_offset = plan_routed_layer_staging(
             &view,
             "model.layers.0.mlp",

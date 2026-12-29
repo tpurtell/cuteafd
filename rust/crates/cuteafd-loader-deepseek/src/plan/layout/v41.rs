@@ -98,6 +98,26 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     }
     let exl3 = catalog.exl3().is_some();
     let fitq2_core = catalog.fitq2().is_some();
+    if let Some(slots) = catalog.fitq2() {
+        use cuteafd_loader_placement::plan::fitq_decode::Decision;
+        options.fitq_decode.check_checkpoint(catalog.snapshot(), "deepseek_v41",
+            Some(cuteafd_loader_io::Exl3Codebook::FitqF32))?;
+        let decode = options.fitq_decode.v41_fitq2();
+        report.exl3_decode = Some(Decision { decode, why_exact: None });
+        report.sizing_admitted = true;
+        let programs = slots.routed_programs()?;
+        let package = cuteafd_loader_io::Exl3Codebook::FitqF32.package_name("v41", programs.class.menu())
+            .replacen("exl3-v41-", "v41:exl3-", 1);
+        let intermediate = catalog.routed_experts().intermediate;
+        report.experts = Some(cuteafd_loader_plan::plan::family::ExpertContract {
+            spark_worlds: cuteafd_loader_placement::plan::experts_core::spark_worlds(&package, intermediate),
+            package, block: 128,
+            local: Ok("V4.1 FITQ whole RTX or contiguous TP2 expert slots".into()),
+        });
+        if let Some(inventory) = &mut report.fitq2 {
+            inventory.expert_tile_order = Some(cuteafd_loader_placement::formats::fitq2::ExpertTileOrder::InputMajor);
+        }
+    }
     let spark_ranks = report.placement.spark_ranks();
     let launch = v41::launch_prefill(catalog, options.fitq_prefill, options.decode_rows, spark_ranks)?;
     let programs = v41::owners::NativePrograms::new(&fp8, sms)?.with_core(catalog.exl3_core(), dspark, options.decode_rows.into())?
@@ -111,8 +131,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let decode_rows = u64::from(options.decode_rows);
     let slots = usize::try_from(prefill.waves)?;
     let span = slots as u64 * rows;
-    let target = programs.target(decode_rows, lanes, span, rows, ranks, slots,
-        shape.concurrency, mode, window_batch)?;
     let weights = catalog_weights(catalog, &checkpoint.config, ranks, false)?;
     let mut devices = options.rtx_bytes.iter().enumerate().map(|(rank, &bytes)| DeviceLayout {
         kind: DeviceKind::Rtx, index: rank as u32, capacity_bytes: bytes, worker_budget_bytes: 0,
@@ -123,6 +141,10 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         "Native module residency: one measured allowance for every V4.1 start, separate from physical BLAS pools. The existing lazy graph reserve remains; diagnostic startup capture is uncharged and outside this inventory.".into(),
         "Spark host, wave residual and native runtime: Estimated pending qualified worker inventory; explicit rank I/O remains formula-derived.".into(),
         "Lazy graph/runtime growth is a typed post-ready reserve, not part of the ready residency claim.".into()];
+    if fitq2_core {
+        notes.push(format!("V4.1 FITQ dense prefill uses {:?}. Routed prefill uses {} and decode uses {}. Serving remains disabled.",
+            v41::dense_precision(launch), launch.v41_fitq2_routed(), options.fitq_decode.v41_fitq2()));
+    }
     if options.host_embedding || (options.rtx_bytes[0] <= 32 * GIB && !options.force_gpu_embedding) {
         place_host_embedding(report, checkpoint, &mut devices, &mut waste, &mut notes);
     }
@@ -135,6 +157,34 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         catalog.tensors().iter().map(|tensor| &tensor.metadata), catalog.exl3_core(),
         (ranks == 2).then(|| std::array::from_fn(|layer| usize::from(layer >= 20))),
         gpu_embedding, mode, false, false)?;
+    let mut decode = v41::owners::FitqDecode::default();
+    if exl3 || fitq2_core {
+        let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
+        let package: serde_json::Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing {}", manifest.display()))?;
+        if fitq2_core {
+            decode = v41::owners::FitqDecode::resolve(catalog, options.fitq_decode, &package, &target_layout, decode_rows as usize)?
+                .with_prefill(v41::dense_precision(launch), &package, &target_layout, catalog, rows as usize)?;
+            programs.require_fitq2_target(&package, &target_layout, catalog.exl3_core(), rows as usize, decode_rows as usize)?;
+        } else {
+            programs.require_trellis_programs(&package)?;
+        }
+        if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty())
+            && report.vision != cuteafd_loader_plan::plan::MediaMode::Off
+        {
+            v41::owners::require_fitq2_vision_programs(&package, 9216)?;
+        }
+    }
+    if !fitq2_core {
+        let modes = v41::launch_decode(catalog, options.fitq_decode, options.decode_rows, spark_ranks)?;
+        if modes.int8() {
+            report.exl3_decode = Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode: modes, why_exact: None });
+        }
+        decode = v41::owners::FitqDecode::routed_only(modes);
+    }
+    let programs = programs.with_fitq_decode(decode.clone());
+    let target = programs.target(decode_rows, lanes, span, rows, ranks, slots,
+        shape.concurrency, mode, window_batch)?;
     for device in &mut devices { device.items.retain(|item| !v41::owners::is_arena_weight(item)); }
     let mut fixed = v41::owners::target_arena_demands(&target_layout);
     fixed.extend(devices.iter().flat_map(|d| d.items.iter().map(|i|
@@ -153,12 +203,20 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             options.drafter_bytes, Basis::Exact).with_resident_weights(ResidentWeights(options.drafter_bytes)));
     }
     let owners = v41::owners::TargetOwners::new(fixed, target, ranks, transport, marks)?;
-    let decode = v41::launch_decode(catalog, options.fitq_decode, options.decode_rows, spark_ranks)?;
-    if decode.int8() {
-        report.exl3_decode = Some(cuteafd_loader_placement::plan::fitq_decode::Decision { decode, why_exact: None });
+    let routed = catalog.routed_experts().layers;
+    let onboard = if spark_ranks == 0 { Onboard::Layers(routed) }
+        else { options.resolve_onboard(routed).unwrap_or(Onboard::Auto) };
+    // TP2 FFN storage always binds an OwnerPair with a nonempty local prefix.
+    if fitq2_core && ranks == 2 && matches!(onboard, Onboard::Layers(0)) {
+        anyhow::bail!("V4.1 FITQ TP2 FFN execution requires at least one local routed layer");
     }
-    let (experts, workspace) = v41::expert_inventory_with_decode(catalog, manifest, rows, ranks, sms, slots, span,
-        decode_rows, lanes, launch, decode)?;
+    // With an explicitly empty local prefix, there is no RTX execution
+    // bank. The solver still needs each layer's immutable placement facts.
+    let (experts, workspace) = if fitq2_core && ranks == 1 && matches!(onboard, Onboard::Layers(0)) {
+        (v41::expert_costs(catalog, ranks, 0)?, Vec::new())
+    } else {
+        v41::expert_inventory(catalog, manifest, rows, ranks, sms, slots, span, decode_rows, lanes, launch, decode)?
+    };
     let draft = dspark.then(|| -> Result<DraftInventory> {
         let resident = catalog_drafter_weights(catalog, &checkpoint.config, ranks)?;
         let bytes = resident.iter().flatten().try_fold(0u64, |sum, owner|
@@ -213,9 +271,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     let pool = cuteafd_loader_placement::placement::prepare_pool(facts)?;
     pool.validate_explicit()?;
     let context = shape.context_tokens;
-    let routed = catalog.routed_experts().layers;
-    let onboard = if spark_ranks == 0 { Onboard::Layers(routed) }
-        else { options.resolve_onboard(routed).unwrap_or(Onboard::Auto) };
     // Probe Auto with every expert remote, then price the solved suffix below.
     let probe_layers = onboard.layers(routed).unwrap_or(0);
     let mut working = SparkWorkingSet { rtx_layers: Vec::new(),
@@ -233,17 +288,6 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
     // and the routed-expert arenas are separate contract components.
     let mut physical = owners.fixed.iter().map(Owner::from_demand).collect::<Vec<_>>();
     let mut reserves = Vec::new();
-    if exl3 || fitq2_core {
-        let bytes = std::fs::read(manifest).with_context(|| format!("reading the program manifest {}", manifest.display()))?;
-        let package: serde_json::Value = serde_json::from_slice(&bytes)
-            .with_context(|| format!("parsing {}", manifest.display()))?;
-        programs.require_trellis_programs(&package)?;
-        if catalog.fitq2().is_some_and(|f| !f.vision_fq6.is_empty())
-            && report.vision != cuteafd_loader_plan::plan::MediaMode::Off
-        {
-            v41::owners::require_fitq2_vision_programs(&package, 9216)?;
-        }
-    }
     let mut cards = Vec::with_capacity(ranks);
     for (gpu, &total) in options.rtx_bytes.iter().enumerate() {
         let arch = ArchContext::coordinator(total, None);
@@ -613,7 +657,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
             encoder.scratch.saturating_sub(overhead), Basis::Exact));
         device.items.push(Item::new(Category::Runtime, "vision CUDA overhead", "", overhead, Basis::Exact));
     }
-    if catalog.exl3().is_none() && catalog.nvfp4().is_none() {
+    if !fitq2_core && catalog.exl3().is_none() && catalog.nvfp4().is_none() {
         let e = catalog.routed_experts();
         let capacity = cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= rows)
             .context("native expert prefill capacity exceeds 4096")?;
@@ -792,7 +836,7 @@ mod tests {
 }
 
 fn update_sparks(catalog: &cuteafd_loader_placement::OfficialV41Catalog, working: &SparkWorkingSet, devices: &mut [DeviceLayout]) -> Result<()> {
-    // Native MXFP4 is charged centrally by charge_spark_devices at each placement.
+    // Native MXFP4 and FITQ slot arenas are charged centrally by charge_spark_devices at each placement.
     if catalog.exl3().is_none() && catalog.nvfp4().is_none() { return Ok(()); }
     let shape = catalog.routed_experts();
     for device in devices {

@@ -52,9 +52,14 @@ impl<'a> Storage<'a> {
     /// [`Self::storage_bytes_for`] of EXL3 halves, known before their weights are loaded: one card's up and down matrix.
     pub fn exl3_storage_bytes(library: &cuteafd_ffi::NativeLibrary, matrices: &[v41_routes::Matrix], rows: u32, unit: u32,
         step: Step) -> Result<usize> {
+        let specs: Vec<_> = matrices.iter().copied().map(CoreSpec::Mul1).collect();
+        Self::specs_storage_bytes(library, &specs, rows, unit, step)
+    }
+    pub fn specs_storage_bytes(library: &cuteafd_ffi::NativeLibrary, specs: &[CoreSpec], rows: u32, unit: u32,
+        step: Step) -> Result<usize> {
         ensure!(unit > 0 && unit <= 4096 && unit <= rows
             && rows as usize <= crate::shared::memory::row_window::MAX_RESERVE_ROWS, "invalid shared TP2 storage geometry");
-        Ok(RankWave::exl3_device_bytes(library, matrices, unit, step)? + unit as usize * 10240 + rows as usize * 10240)
+        Ok(RankWave::specs_device_bytes(library, specs, unit, step)? + unit as usize * 10240 + rows as usize * 10240)
     }
     /// Shared TP2 storage for `step`: row planes over `rows` reserve rows, scratch for up to `unit` rows.
     pub fn new(weights: [Rc<Vec<Weights<'a>>>; 2], rows: u32, unit: u32, step: Step) -> Result<Rc<Self>> {
@@ -417,12 +422,6 @@ impl<'a> RankWave<'a> {
         ensure!((1..=4096).contains(&capacity), "invalid shared TP2 capacity");
         Ok(CoreScratch::device_bytes_for(library, specs, owner_rows(capacity as usize, step))? + capacity as usize * (2304 * 3 + 10240)
             + cuteafd_core::aligned_device::aligned_64k_pad(capacity as usize * 2304))
-    }
-    /// [`Self::device_bytes_for`] of EXL3 halves, known before their weights are loaded.
-    pub fn exl3_device_bytes(library: &cuteafd_ffi::NativeLibrary, matrices: &[v41_routes::Matrix],
-        capacity: u32, step: Step) -> Result<usize> {
-        let specs: Vec<CoreSpec> = matrices.iter().copied().map(CoreSpec::Mul1).collect();
-        Self::specs_device_bytes(library, &specs, capacity, step)
     }
     pub fn new(weights: Rc<Vec<Weights<'a>>>, capacity: u32, step: Step) -> Result<Self> {
         ensure!(!weights.is_empty() && weights.len() <= 40, "shared TP2 needs resident layers");
