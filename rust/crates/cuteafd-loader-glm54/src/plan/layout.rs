@@ -103,6 +103,11 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     let explicit_context = options.context_tokens > 0;
     let context = launch::context(catalog.cfg.max_position_embeddings, options.context_tokens.try_into()?)?;
     let sequences = usize::try_from(options.resolved_concurrency(ID))?;
+    let draft_sequences = usize::try_from(options.glm_draft_sequences())?;
+    let explicit_draft_slots = options.draft_context_slots.map(usize::try_from).transpose()?;
+    let draft_context_slots = (!options.glm5_drafter_disabled)
+        .then(|| draft::resolve_context_slots(draft_sequences, sequences, explicit_draft_slots))
+        .transpose()?;
     let sms = (0..gpus).map(|rank| options.coordinator_sms(rank)).collect::<Vec<_>>();
     let catalog = Arc::new(Catalog { cfg: catalog.cfg.clone().with_kv_cache(options.mla_kv), tensors: catalog.tensors.clone() });
     let launch = Launch::open(view, catalog, &LaunchRequest { purpose: Purpose::Plan, programs: &programs, sms: &sms, sparks,
@@ -111,10 +116,8 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
     let snapshot = drafter(options)?;
     // Card 0 already has the embedding, the head and the exchange with the Sparks.
     let home = if gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
-    let draft_sequences = usize::try_from(options.glm_draft_sequences())?;
-    let draft = snapshot.as_deref().map(|snapshot| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home,
-        context_slots: cuteafd_loader_plan::draft_representation::serving_draft_context_slots(draft_sequences, sequences,
-            options.draft_context_slots.map(usize::try_from).transpose()?),
+    let draft = snapshot.as_deref().zip(draft_context_slots).map(|(snapshot, context_slots)| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home,
+        context_slots,
         sequences: draft_sequences, fp8: options.glm5_draft_bf16.then_some(false), kv_cache: options.windowed_draft_format(),
         sms: *sms.last().context("a card")? as usize })).transpose()?;
     let cards = fitq_layout::cards(options, ID)?;

@@ -33,7 +33,7 @@ use cuteafd_core::spark_reply::{self, SparkReplyFormats};
 use cuteafd_engine::media::MediaAdmission;
 use cuteafd_ffi::{expert_usage::{ExpertUsage, UsageDevice}, NativeLibrary};
 use cuteafd_loader_glm54::{families::glm54::{
-    admission::{self, Cards, FactsRequest, TooSmall}, draft::{DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
+    admission::{self, Cards, FactsRequest, TooSmall}, draft::{self, DraftHome, DraftRequest}, launch::{self, LaunchRequest}, placement::{Admitted, Draft, Glm54Inputs},
     programs::Purpose, routed, Catalog, Launch}, plan::ID};
 use cuteafd_loader_plan::draft_representation::GlmDraftRepresentation;
 use cuteafd_loader_placement::{
@@ -93,7 +93,8 @@ impl Planned {
         let checkpoint = Checkpoint::open_view(&launch.view)?;
         // Card 0 already has the embedding, the head and the exchange with the Sparks.
         let home = if launch.shape.gpus == 2 { DraftHome::Gpu1 } else { DraftHome::Gpu0 };
-        let draft = args.draft.as_deref().map(|snapshot| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home, context_slots: args.context_slots(),
+        let draft = args.draft.as_deref().map(|snapshot| Ok::<_, anyhow::Error>(DraftRequest { snapshot, home,
+            context_slots: draft::resolve_context_slots(args.draft_sequences, args.max_sequences, args.draft_context_slots)?,
             sequences: args.draft_sequences, fp8: args.draft_fp8, kv_cache: args.draft_kv_cache, sms: *sms.last().context("a card")? as usize })).transpose()?;
         admission::gather(&FactsRequest { checkpoint: &checkpoint, launch, cards: machine.cards, sparks: machine.sparks,
             explicit_context: args.max_context > 0, pool_tokens: args.pool_tokens, target_pool_tokens: None, draft, vision: args.media.vision,

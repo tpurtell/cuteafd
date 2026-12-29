@@ -242,3 +242,18 @@ fn the_drafter_of_glm53_is_refused() {
     assert!(error.contains("[6, 20, 34, 48, 62, 76]") && error.contains("78 layers without a loop"), "{error}");
     open(|_, _| {}, DraftHome::Gpu0).unwrap();
 }
+
+#[test]
+fn context_slots_must_cover_concurrency() {
+    assert_eq!(resolve_context_slots(16, 16, None).unwrap(), 20);
+    assert_eq!(resolve_context_slots(16, 32, None).unwrap(), 40);
+    assert_eq!(resolve_context_slots(24, 16, None).unwrap(), 24);
+    assert_eq!(resolve_context_slots(16, 16, Some(16)).unwrap(), 16);
+    assert_eq!(resolve_context_slots(16, 32, Some(32)).unwrap(), 32);
+
+    let err = resolve_context_slots(8, 16, Some(15)).unwrap_err().to_string();
+    assert!(err.contains("DRAFT_CONTEXT_SLOTS") && err.contains("--draft-context-slots") && err.contains("at least 16"), "{err}");
+
+    let err = check_context_slots(20, 32).unwrap_err().to_string();
+    assert!(err.contains("DRAFT_CONTEXT_SLOTS") && err.contains("--draft-context-slots") && err.contains("at least 32"), "{err}");
+}
