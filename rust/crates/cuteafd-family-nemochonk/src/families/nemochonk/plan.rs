@@ -915,36 +915,40 @@ mod tests {
                 .into_iter()
                 .map(|b| cfg.blocks[b].mixer_sublayer)
                 .collect();
-            let plan = StepPlan::build(&cfg, ranks, split_head, |sub| {
-                moe_subs.iter().position(|&s| s == sub).is_some_and(|i| i < onboard_count)
-            })?;
-            let mut head_sections = 0usize;
-            for sec in plan.sections() {
-                let min_nodes: usize = sec
-                    .ops
-                    .iter()
-                    .map(|op| op.min_nodes(cfg.moe.expert_latent_rms_norm))
-                    .sum();
-                if !sec.capturable {
-                    // Only the 1-node non-owner TP2 DSA shortcut wide_read is intentionally eager.
-                    assert!(
-                        ranks == 2
-                            && min_nodes == 1
-                            && sec.ops.len() == 1
-                            && matches!(sec.ops[0], LocalOp::WideReadMixer { .. }),
-                        "{name}: unexpected uncapturable section (nodes={min_nodes}): {:?}",
-                        sec.ops
-                    );
-                } else {
-                    assert!(min_nodes >= 3, "{name}: capturable section has {min_nodes} < 3 nodes");
+            for cfg in cache::dsa_splits(&cfg, ranks == 2) {
+                let plan = StepPlan::build(&cfg, ranks, split_head, |sub| {
+                    moe_subs.iter().position(|&s| s == sub).is_some_and(|i| i < onboard_count)
+                })?;
+                let on_card1 = plan.sections().filter(|s| s.has_dsa && s.rank == 1).count();
+                assert_eq!(on_card1, if ranks == 2 { cache::dsa_layers_per_card(&cfg)[1] } else { 0 }, "{name}");
+                let mut head_sections = 0usize;
+                for sec in plan.sections() {
+                    let min_nodes: usize = sec
+                        .ops
+                        .iter()
+                        .map(|op| op.min_nodes(cfg.moe.expert_latent_rms_norm))
+                        .sum();
+                    if !sec.capturable {
+                        // Only the 1-node non-owner TP2 DSA shortcut wide_read is intentionally eager.
+                        assert!(
+                            ranks == 2
+                                && min_nodes == 1
+                                && sec.ops.len() == 1
+                                && matches!(sec.ops[0], LocalOp::WideReadMixer { .. }),
+                            "{name}: unexpected uncapturable section (nodes={min_nodes}): {:?}",
+                            sec.ops
+                        );
+                    } else {
+                        assert!(min_nodes >= 3, "{name}: capturable section has {min_nodes} < 3 nodes");
+                    }
+                    if sec.has_head {
+                        head_sections += 1;
+                        assert!(sec.capturable, "{name}: the readout must be fused into a capturable section");
+                        assert_eq!(sec.ops.contains(&LocalOp::ReadoutAndHead), !split_head, "{name}");
+                    }
                 }
-                if sec.has_head {
-                    head_sections += 1;
-                    assert!(sec.capturable, "{name}: the readout must be fused into a capturable section");
-                    assert_eq!(sec.ops.contains(&LocalOp::ReadoutAndHead), !split_head, "{name}");
-                }
+                assert_eq!(head_sections, 1, "{name}: expected exactly one readout section");
             }
-            assert_eq!(head_sections, 1, "{name}: expected exactly one readout section");
         }
         Ok(())
     }

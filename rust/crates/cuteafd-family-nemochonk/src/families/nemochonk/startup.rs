@@ -295,7 +295,7 @@ fn settings(
     host_total: u64,
     rtx_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
-    trellis_plans: Option<Vec<workspace::TrellisScratchBytes>>,
+    trellis_plans: Option<&[workspace::TrellisScratchBytes]>,
     spark_exl3_workspaces: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
 ) -> recipe::Settings {
     let context = resolved.context as u64;
@@ -335,15 +335,9 @@ fn settings(
         mtp_expert_workspace,
         fitq_prefill: resolved.fitq_prefill,
         fitq_decode: resolved.fitq_decode,
-        trellis_scratch: trellis_plans
-            .as_ref()
-            .map(|plans| plans.iter().map(|t| t.body).collect()),
-        head_trellis_scratch: trellis_plans
-            .as_ref()
-            .and_then(|plans| plans.iter().map(|t| t.head).max()),
-        mtp_trellis_scratch: trellis_plans
-            .as_ref()
-            .and_then(|plans| plans.iter().map(|t| t.mtp).max()),
+        trellis_scratch: trellis_plans.map(|plans| plans.iter().map(|t| t.body).collect()),
+        head_trellis_scratch: trellis_plans.and_then(|plans| plans.iter().map(|t| t.head).max()),
+        mtp_trellis_scratch: trellis_plans.and_then(|plans| plans.iter().map(|t| t.mtp).max()),
         spark_exl3_workspaces,
         partial_expert_cache: None,
         dmabuf_kv: args.engine.prefix.kv_tier.into_mode().uses_spark(),
@@ -948,30 +942,31 @@ pub(super) fn with_runtime<T>(
         .map(|device| device.run(|| library.programs()?.with_manifest(&args.manifest)))
         .collect::<Result<_>>()?;
     let mut rank_sets: Vec<BTreeSet<String>> = (0..ranks).map(|_| names.clone()).collect();
-    let mut trellis_plans_vec = Vec::with_capacity(ranks);
-    let mut any_trellis_plan = false;
-    for rank in 0..ranks {
-        let (compact_names, plan) = programs::compact_core_plan_for_rank(
-            &progs[rank],
-            cfg,
-            checkpoint,
-            &resolved,
-            rank,
-            drafting,
-        )?;
-        rank_sets[rank].extend(compact_names);
-        if let Some(p) = plan {
-            any_trellis_plan = true;
-            trellis_plans_vec.push(p);
-        } else {
-            trellis_plans_vec.push(workspace::TrellisScratchBytes {
-                body: 0,
-                head: 0,
-                mtp: 0,
-            });
-        }
-    }
-    let trellis_plan = any_trellis_plan.then_some(trellis_plans_vec);
+    // The solve below chooses how many attention layers sit on card 0 (#1634): each card loads the programs of
+    // every split, and each split is charged its own scratch.
+    let trellis_plans: Vec<Option<Vec<workspace::TrellisScratchBytes>>> =
+        cache::dsa_splits(cfg, drafting && ranks == 2 && peers.is_empty())
+            .iter()
+            .map(|split| {
+                let mut plans = Vec::with_capacity(ranks);
+                for rank in 0..ranks {
+                    let (compact_names, plan) = programs::compact_core_plan_for_rank(
+                        &progs[rank],
+                        split,
+                        checkpoint,
+                        &resolved,
+                        rank,
+                        drafting,
+                    )?;
+                    rank_sets[rank].extend(compact_names);
+                    plans.push(plan);
+                }
+                Ok(plans
+                    .iter()
+                    .any(Option::is_some)
+                    .then(|| plans.into_iter().map(Option::unwrap_or_default).collect()))
+            })
+            .collect::<Result<_>>()?;
     let rank_names: Vec<_> = (0..ranks)
         .map(|rank| {
             rank_program_names(
@@ -1281,7 +1276,7 @@ pub(super) fn with_runtime<T>(
         host.0,
         rtx_expert_ws,
         mtp_expert_ws,
-        trellis_plan,
+        trellis_plans[0].as_deref(),
         spark_exl3_ws,
     );
 
@@ -1429,7 +1424,7 @@ pub(super) fn with_runtime<T>(
         host,
         prefix.host_cache_headroom_bytes,
     );
-    let (settings, solved, no_onboard, vision_placement, placed, partial_cache) =
+    let (placed_cfg, inv, (settings, solved, no_onboard, vision_placement, placed, partial_cache)) =
         if let Some(fitq2_cat) = fitq2_catalog
             .as_ref()
             .filter(|_| resolved.expert_swap_boundary.is_enabled())
@@ -1494,14 +1489,14 @@ pub(super) fn with_runtime<T>(
                 }
             })?;
             reconcile_admitted_expert_swap_boundary(&mut resolved, &admitted);
-            (
+            (cfg.clone(), inv, (
                 admitted.settings,
                 admitted.solved,
                 admitted.no_onboard,
                 admitted.encoder,
                 admitted.placement,
                 admitted.partial_expert_cache,
-            )
+            ))
         } else {
             let solve_refused = |r: p::Refusal| {
                 if settings.mtp
@@ -1516,14 +1511,29 @@ pub(super) fn with_runtime<T>(
                     refused(r)
                 }
             };
-            let (solved, no_onboard, vision_placement) =
-                recipe::solve(cfg, &inv, &settings, solve_budgets.clone())
-                    .map_err(&solve_refused)?;
-            let placed = recipe::execution(cfg, &inv, &settings, &solved, no_onboard)
-                .map_err(&solve_refused)?;
-            (settings, solved, no_onboard, vision_placement, placed, None)
+            recipe::place_dsa(
+                cfg,
+                &inv,
+                |cfg, inv| {
+                    let trellis = trellis_plans[cfg.dsa_moved].as_deref();
+                    let settings = recipe::Settings {
+                        trellis_scratch: trellis.map(|plans| plans.iter().map(|t| t.body).collect()),
+                        ..settings.clone()
+                    };
+                    let (solved, no_onboard, vision) = recipe::solve(cfg, inv, &settings, solve_budgets.clone())?;
+                    let placed = recipe::execution(cfg, inv, &settings, &solved, no_onboard)?;
+                    Ok((settings, solved, no_onboard, vision, placed, None))
+                },
+                |(_, solved, _, vision, ..)| recipe::dsa_rank(solved, vision.as_ref()),
+            )
+            .map_err(&solve_refused)?
         };
     let _ = no_onboard;
+    // From here on every owner reads the chosen split.
+    let cfg = &placed_cfg;
+    if !inv.moved_targets.is_empty() {
+        tracing::info!("NemoChonk {}", recipe::dsa_split_note(cfg));
+    }
 
     resolved.context = usize::try_from(solved.served_context())?;
     let shape = scheduler::Shape::new(&resolved, budget.host_prefix.map_or(0, |(quota, _)| quota))?;
