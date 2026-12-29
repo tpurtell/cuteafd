@@ -101,11 +101,29 @@ fn routed_prefill_for(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_load
 pub fn publish_programs(args: &crate::cli::NativeServeArgs, catalog: &cuteafd_loader_placement::OfficialV41Catalog)
     -> Result<RoutedPrograms> {
     let decode = launch_decode(args, catalog)?;
-    if decode.int8() && catalog.fitq2().is_none() {
+    publish_decode(decode, catalog.fitq2().is_some());
+    Ok(RoutedPrograms { prefill: publish_routed_prefill(args, catalog)?, decode: decode.routed, c6_decode: false })
+}
+
+fn publish_decode(decode: Decode, fitq2: bool) {
+    if fitq2 {
+        let default = cuteafd_loader_placement::plan::fitq_decode::Request::AUTO.v41_fitq2();
+        tracing::info!(%decode, "V4.1 FITQ decode");
+        cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), &default.to_string());
+    } else if decode.int8() {
         tracing::info!(%decode, "V4.1 MUL1 routed decode");
         cuteafd_bench::context::set_resolved_with_default("exl3-decode", &decode.to_string(), "exact");
     }
-    Ok(RoutedPrograms { prefill: publish_routed_prefill(args, catalog)?, decode: decode.routed, c6_decode: false })
+}
+
+#[test]
+fn reports_fitq_decode_even_when_exact() {
+    use cuteafd_loader_placement::plan::fitq_decode::Request;
+    for (request, shown) in [("auto", "int8"), ("exact", "exact"), ("rtx:auto", "core:exact,rtx:int8")] {
+        let decode = request.parse::<Request>().unwrap().v41_fitq2();
+        let (_, settings) = cuteafd_bench::context::capture_resolved(|| publish_decode(decode, true));
+        assert_eq!(settings.0, [("exl3-decode".into(), shown.into())]);
+    }
 }
 
 /// [`routed_prefill`] of the launch being served, reported beside its settings with what `auto` would run. Says so when `auto` leaves

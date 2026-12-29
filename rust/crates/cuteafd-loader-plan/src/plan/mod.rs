@@ -1728,12 +1728,12 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             return Ok(report);
         }
     }
-    // V4.1 slot sizing can run before the worker mount and dispatch are available.
-    if fitq2_layout && family.id() == "deepseek_v41" {
+    let sizing_only = fitq2_layout && family.id() == "deepseek_v41";
+    if sizing_only {
         report.runtime = Some(RuntimeStatus::Planned);
         report.hints.push(Hint {
             what: "DeepSeek V4.1 FITQ 2.0 routed expert placement is sizing only".into(),
-            how: "Serving requires the FITQ slot worker load and execution path.".into(),
+            how: "Serving remains disabled pending runtime verification. Use a supported V4.1 checkpoint to serve.".into(),
         });
     } else {
         report.runtime = Some(family.runtime());
@@ -1929,7 +1929,7 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
             if (part.component == Component::Vision && report.vision == MediaMode::Off) || !ownership.includes(part.component) {
                 if part.component == Component::Vision { report.disabled_media_bytes += part.bytes; }
                 (part.status, part.bytes) = (Status::Disabled, 0);
-            } else if part.status == Status::Planned {
+            } else if part.status == Status::Planned && !sizing_only {
                 part.status = Status::Ready;
             }
         }

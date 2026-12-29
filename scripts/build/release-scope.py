@@ -331,8 +331,8 @@ def fitq_worlds(packages, family):
         # EP2 × TP2 on four Sparks, not a four-way split of ten H128 blocks.
         return list(FITQ_ENGINE_WORLDS[family])
     if family == 'v41':
-        # Native contiguous slot widths use each rank's own number of H128 blocks.
-        return list(packages.package_worlds(family, 'exl3'))
+        # FITQ exports exact H128 slices, including the full TP1 width absent from MUL1.
+        return list(range(1, 9))
     # Other FITQ families require even H128 splits.
     blocks = packages.package_entry(family, 'exl3')['intermediate'] // 128
     worlds = [world for world in packages.package_worlds(family, 'exl3') if blocks % world == 0]

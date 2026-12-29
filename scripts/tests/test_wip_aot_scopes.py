@@ -600,6 +600,10 @@ def test_fitq2_codes_pick_the_smallest_slot_class_that_holds_them(tmp_path: Path
 
 def test_fitq2_v41_uses_backbone_slot_class_and_exact_rank_layouts(tmp_path: Path) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_v41", SCRIPT)
+    release = _load_module("release_scope_fitq2_v41", ROOT / "scripts/build/release-scope.py")
+    packages = release.spark_packages_module()
+    assert release.fitq_worlds(packages, "v41") == list(range(1, 9))
+    assert packages.package_worlds("v41", "exl3") == list(range(2, 9))
     for version, codes, tag in (("2.0-dev", ("fq0p75", "fq2", "fq3p5"), SLOT_M),
                                 ("2.0", ("fq1p5", "fq3", "fq4"), SLOT_X)):
         snap = _write_fitq2_snapshot(tmp_path / version, family="deepseek_v41", routed_codes=codes,
@@ -611,6 +615,9 @@ def test_fitq2_v41_uses_backbone_slot_class_and_exact_rank_layouts(tmp_path: Pat
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == package
         assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == package
         assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "v41:fitq=4"
+        _, single = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "1"})
+        assert single["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "v41:fitq=1"
+        assert wip.exl3_spark_layouts(package, 1) == ["tp1-rank0/m1"]
         assert wip.exl3_spark_layouts(package, 4) == [f"tp4-rank{rank}/m1" for rank in range(4)]
     assert wip.exl3_spark_layouts("v41:exl3-k2p53-mul1", 4)[0] == "tp4-compact-rank0/m1"
 
