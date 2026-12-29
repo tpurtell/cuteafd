@@ -268,53 +268,55 @@ impl V41Exl3Info {
                 "EXL3 slot binary core_pointers {} differs from expected {expected_core_pointers} (ragged={manifest_ragged})",
                 self.core_pointers
             );
-            if let Some(objects) = manifest.get("objects").and_then(serde_json::Value::as_array) {
+            let objects = manifest
+                .get("objects")
+                .and_then(serde_json::Value::as_array)
+                .context("EXL3 slot manifest lacks objects array")?;
+            ensure!(
+                objects.len() == 2,
+                "EXL3 slot manifest must declare core and sum objects, got {}",
+                objects.len()
+            );
+            let core_ptrs = objects[0]
+                .get("pointer_slots")
+                .and_then(serde_json::Value::as_array)
+                .context("EXL3 slot manifest core lacks pointer_slots")?;
+            let core_scalars = objects[0]
+                .get("scalar_slots")
+                .and_then(serde_json::Value::as_array)
+                .context("EXL3 slot manifest core lacks scalar_slots")?;
+            let sum_ptrs = objects[1]
+                .get("pointer_slots")
+                .and_then(serde_json::Value::as_array)
+                .context("EXL3 slot manifest sum lacks pointer_slots")?;
+            let sum_scalars = objects[1]
+                .get("scalar_slots")
+                .and_then(serde_json::Value::as_array)
+                .context("EXL3 slot manifest sum lacks scalar_slots")?;
+            ensure!(
+                core_ptrs.len() == expected_core_pointers
+                    && core_scalars.len() == self.core_scalars
+                    && sum_ptrs.len() == self.sum_pointers
+                    && sum_scalars.len() == self.sum_scalars,
+                "EXL3 slot manifest argument counts (core {}/{}, sum {}/{}) disagree with binary ({}/{}, {}/{})",
+                core_ptrs.len(), core_scalars.len(), sum_ptrs.len(), sum_scalars.len(),
+                expected_core_pointers, self.core_scalars, self.sum_pointers, self.sum_scalars
+            );
+            let ragged_slots = core_ptrs
+                .iter()
+                .filter(|slot| slot.as_str() == Some("ragged_map_ptr"))
+                .count();
+            if manifest_ragged {
                 ensure!(
-                    objects.len() == 2,
-                    "EXL3 slot manifest must declare core and sum objects, got {}",
-                    objects.len()
+                    ragged_slots == 1
+                        && core_ptrs.last().and_then(serde_json::Value::as_str) == Some("ragged_map_ptr"),
+                    "EXL3 ragged slot manifest must place ragged_map_ptr once as the final core pointer slot"
                 );
-                let core_ptrs = objects[0]
-                    .get("pointer_slots")
-                    .and_then(serde_json::Value::as_array)
-                    .context("EXL3 slot manifest core lacks pointer_slots")?;
-                let core_scalars = objects[0]
-                    .get("scalar_slots")
-                    .and_then(serde_json::Value::as_array)
-                    .context("EXL3 slot manifest core lacks scalar_slots")?;
-                let sum_ptrs = objects[1]
-                    .get("pointer_slots")
-                    .and_then(serde_json::Value::as_array)
-                    .context("EXL3 slot manifest sum lacks pointer_slots")?;
-                let sum_scalars = objects[1]
-                    .get("scalar_slots")
-                    .and_then(serde_json::Value::as_array)
-                    .context("EXL3 slot manifest sum lacks scalar_slots")?;
+            } else {
                 ensure!(
-                    core_ptrs.len() == expected_core_pointers
-                        && core_scalars.len() == self.core_scalars
-                        && sum_ptrs.len() == self.sum_pointers
-                        && sum_scalars.len() == self.sum_scalars,
-                    "EXL3 slot manifest argument counts (core {}/{}, sum {}/{}) disagree with binary ({}/{}, {}/{})",
-                    core_ptrs.len(), core_scalars.len(), sum_ptrs.len(), sum_scalars.len(),
-                    expected_core_pointers, self.core_scalars, self.sum_pointers, self.sum_scalars
+                    ragged_slots == 0,
+                    "EXL3 non-ragged slot manifest unexpectedly declares ragged_map_ptr"
                 );
-                let ragged_slots = core_ptrs
-                    .iter()
-                    .filter(|slot| slot.as_str() == Some("ragged_map_ptr"))
-                    .count();
-                if manifest_ragged {
-                    ensure!(
-                        ragged_slots == 1
-                            && core_ptrs.last().and_then(serde_json::Value::as_str) == Some("ragged_map_ptr"),
-                        "EXL3 ragged slot manifest must place ragged_map_ptr once as the final core pointer slot"
-                    );
-                } else {
-                    ensure!(
-                        ragged_slots == 0,
-                        "EXL3 non-ragged slot manifest unexpectedly declares ragged_map_ptr"
-                    );
-                }
             }
         }
         Ok(manifest_ragged)
@@ -1064,6 +1066,8 @@ mod info_tests {
             let mut duplicate = ragged45.clone();
             duplicate[0] = "ragged_map_ptr";
             assert!(r_info.validate_manifest_ragged(&make_manifest(Some(true.into()), duplicate, 20, 3)).is_err());
+            assert!(info.validate_manifest_ragged(&serde_json::json!({})).is_err());
+            assert!(r_info.validate_manifest_ragged(&serde_json::json!({"ragged": true})).is_err());
         }
 
         // Native EXL3 (MUL1/MCG) rejects ragged (45/47) and FITQ WS A8 prefill (46).

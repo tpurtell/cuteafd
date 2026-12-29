@@ -753,7 +753,7 @@ impl<'a> Exl3Weights<'a> {
             q_factors: std::array::from_fn(|t| tiers.get(t).and_then(|(_, factor)| *factor)),
             w2_srow: std::array::from_fn(|t| tiers.get(t).map_or(&[][..], |(rows, _)| rows.as_slice())),
             down_svh: &svh, descriptor: &descriptor, total_experts: self.layout.experts, descriptor_bits };
-        let bound = if self.layout.buffers.iter().any(|buffer| buffer.name == "ragged_map") {
+        let bound = if execution::residency_is_ragged(&self.layout) {
             let ragged_map = read("ragged_map")?.chunks_exact(4)
                 .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>();
             let blocks = fitq_ws_a8::expert_blocks_from_ragged_map(&ragged_map, self.layout.experts)?;

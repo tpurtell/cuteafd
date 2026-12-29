@@ -309,9 +309,6 @@ fn bound_of(tables: &ScaleTables<'_>, magnitudes: [Option<f64>; SLOTS]) -> Resul
     Ok(effective)
 }
 
-/// Ragged map word mask (`n_blocks = word & 0xFFF`, `KERNEL-DESIGN.md` §2).
-const RAGGED_BLOCK_MASK: i32 = 0xfff;
-
 /// Extract per-expert local 128-neuron block counts from the down row (row 2) of a
 /// `ragged_map` (`int32[3 * E]`, `KERNEL-DESIGN.md` §2). Fails closed on length or negative words.
 pub(super) fn expert_blocks_from_ragged_map(ragged_map: &[i32], experts: usize) -> Result<Vec<u32>> {
@@ -327,7 +324,7 @@ pub(super) fn expert_blocks_from_ragged_map(ragged_map: &[i32], experts: usize) 
             word >= 0,
             "FITQ WS A8 ragged_map down entry for expert {expert} is negative ({word})"
         );
-        blocks.push((word & RAGGED_BLOCK_MASK) as u32);
+        blocks.push(((word as usize) & super::execution::RAGGED_MAX_BLOCKS) as u32);
     }
     Ok(blocks)
 }
