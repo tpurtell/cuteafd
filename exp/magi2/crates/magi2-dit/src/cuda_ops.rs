@@ -143,6 +143,88 @@ extern "C" {
         out_status_size: *mut u32,
         out_desc_size: *mut u32,
     );
+
+    // Blackwell FP8 / SageAttention2++ Smooth-K & NVFP4 Q/K/V transport & attention kernels
+    pub fn magi2_smooth_k_mean_bf16(
+        k_bf16: *const u16,
+        k_mean_f32: *mut f32,
+        rows: i64,
+        valid_rows: i64,
+        num_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_quant_qkv_fp8_e4m3_bf16(
+        src_bf16: *const u16,
+        channel_mean_f32: *const f32,
+        dst_fp8: *mut u8,
+        scales_f32: *mut f32,
+        rows: i64,
+        valid_rows: i64,
+        num_heads: i32,
+        head_dim: i32,
+        block_size: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_dequant_qkv_fp8_e4m3_bf16(
+        src_fp8: *const u8,
+        scales_f32: *const f32,
+        channel_mean_f32: *const f32,
+        dst_bf16: *mut u16,
+        rows: i64,
+        valid_rows: i64,
+        num_heads: i32,
+        head_dim: i32,
+        block_size: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_quant_qkv_nvfp4_bf16(
+        src_bf16: *const u16,
+        channel_mean_f32: *const f32,
+        dst_nvfp4: *mut u8,
+        block_scales_ue4m3: *mut u8,
+        outer_scales_f32: *mut f32,
+        rows: i64,
+        valid_rows: i64,
+        num_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_dequant_qkv_nvfp4_bf16(
+        src_nvfp4: *const u8,
+        block_scales_ue4m3: *const u8,
+        outer_scales_f32: *const f32,
+        channel_mean_f32: *const f32,
+        dst_bf16: *mut u16,
+        rows: i64,
+        valid_rows: i64,
+        num_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_quant_attn_sink_shift_f32(
+        q_bf16: *const u16,
+        k_mean_f32: *const f32,
+        sinks_f32: *const f32,
+        sinks_eff_f32: *mut f32,
+        rows: i64,
+        valid_rows: i64,
+        num_heads_q: i32,
+        num_heads_kv: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_quant_attn_abi_info(
+        out_abi_version: *mut u32,
+        out_fp8_default_block: *mut u32,
+        out_nvfp4_group_size: *mut u32,
+    );
 }
 
 /// Verified C-vs-Rust ABI geometry snapshot for `MagiMoeV1`.
@@ -254,6 +336,232 @@ pub fn cuda_ops_linked() -> bool {
     true
 }
 
+/// Verified C-vs-Rust ABI constants for `magi2_quant_attn.cu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantAttnAbiInfo {
+    pub abi_version: u32,
+    pub fp8_default_block: u32,
+    pub nvfp4_group_size: u32,
+}
+
+impl QuantAttnAbiInfo {
+    pub fn rust_expected() -> Self {
+        Self {
+            abi_version: magi2_core::QUANT_ATTN_ABI_VERSION,
+            fp8_default_block: magi2_core::FP8_DEFAULT_BLOCK_SIZE as u32,
+            nvfp4_group_size: magi2_core::NVFP4_ATTN_GROUP_SIZE as u32,
+        }
+    }
+
+    #[cfg(feature = "cuda-ops")]
+    pub fn query_native() -> Self {
+        let mut info = Self {
+            abi_version: 0,
+            fp8_default_block: 0,
+            nvfp4_group_size: 0,
+        };
+        // SAFETY: output pointers point to initialized stack locals.
+        unsafe {
+            magi2_quant_attn_abi_info(
+                &mut info.abi_version,
+                &mut info.fp8_default_block,
+                &mut info.nvfp4_group_size,
+            );
+        }
+        info
+    }
+}
+
+/// Safe device launcher for `magi2_quant_qkv_fp8_e4m3_bf16` when `cuda-ops` is enabled.
+///
+/// # Safety
+/// Device pointers must be valid allocations on the active CUDA device for the given geometry.
+#[cfg(feature = "cuda-ops")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_quant_qkv_fp8_e4m3_bf16(
+    src_bf16: *const u16,
+    channel_mean_f32: *const f32,
+    dst_fp8: *mut u8,
+    scales_f32: *mut f32,
+    rows: i64,
+    valid_rows: i64,
+    num_heads: i32,
+    head_dim: i32,
+    block_size: i32,
+    stream: *mut c_void,
+) -> Result<(), DitError> {
+    validate_device_launch_args(
+        "magi2_quant_qkv_fp8_e4m3_bf16",
+        rows,
+        head_dim,
+        &[src_bf16 as u64, dst_fp8 as u64, scales_f32 as u64],
+    )?;
+    let rc = magi2_quant_qkv_fp8_e4m3_bf16(
+        src_bf16,
+        channel_mean_f32,
+        dst_fp8,
+        scales_f32,
+        rows,
+        valid_rows,
+        num_heads,
+        head_dim,
+        block_size,
+        stream,
+    );
+    if rc != 0 {
+        return Err(DitError::CudaOpFailed {
+            op: "magi2_quant_qkv_fp8_e4m3_bf16",
+            code: rc,
+        });
+    }
+    Ok(())
+}
+
+/// Safe device launcher for `magi2_dequant_qkv_fp8_e4m3_bf16` when `cuda-ops` is enabled.
+///
+/// # Safety
+/// Device pointers must be valid allocations on the active CUDA device for the given geometry.
+#[cfg(feature = "cuda-ops")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_dequant_qkv_fp8_e4m3_bf16(
+    src_fp8: *const u8,
+    scales_f32: *const f32,
+    channel_mean_f32: *const f32,
+    dst_bf16: *mut u16,
+    rows: i64,
+    valid_rows: i64,
+    num_heads: i32,
+    head_dim: i32,
+    block_size: i32,
+    stream: *mut c_void,
+) -> Result<(), DitError> {
+    validate_device_launch_args(
+        "magi2_dequant_qkv_fp8_e4m3_bf16",
+        rows,
+        head_dim,
+        &[src_fp8 as u64, scales_f32 as u64, dst_bf16 as u64],
+    )?;
+    let rc = magi2_dequant_qkv_fp8_e4m3_bf16(
+        src_fp8,
+        scales_f32,
+        channel_mean_f32,
+        dst_bf16,
+        rows,
+        valid_rows,
+        num_heads,
+        head_dim,
+        block_size,
+        stream,
+    );
+    if rc != 0 {
+        return Err(DitError::CudaOpFailed {
+            op: "magi2_dequant_qkv_fp8_e4m3_bf16",
+            code: rc,
+        });
+    }
+    Ok(())
+}
+
+/// Safe device launcher for `magi2_quant_qkv_nvfp4_bf16` when `cuda-ops` is enabled.
+///
+/// # Safety
+/// Device pointers must be valid allocations on the active CUDA device for the given geometry.
+#[cfg(feature = "cuda-ops")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_quant_qkv_nvfp4_bf16(
+    src_bf16: *const u16,
+    channel_mean_f32: *const f32,
+    dst_nvfp4: *mut u8,
+    block_scales_ue4m3: *mut u8,
+    outer_scales_f32: *mut f32,
+    rows: i64,
+    valid_rows: i64,
+    num_heads: i32,
+    head_dim: i32,
+    stream: *mut c_void,
+) -> Result<(), DitError> {
+    validate_device_launch_args(
+        "magi2_quant_qkv_nvfp4_bf16",
+        rows,
+        head_dim,
+        &[
+            src_bf16 as u64,
+            dst_nvfp4 as u64,
+            block_scales_ue4m3 as u64,
+            outer_scales_f32 as u64,
+        ],
+    )?;
+    let rc = magi2_quant_qkv_nvfp4_bf16(
+        src_bf16,
+        channel_mean_f32,
+        dst_nvfp4,
+        block_scales_ue4m3,
+        outer_scales_f32,
+        rows,
+        valid_rows,
+        num_heads,
+        head_dim,
+        stream,
+    );
+    if rc != 0 {
+        return Err(DitError::CudaOpFailed {
+            op: "magi2_quant_qkv_nvfp4_bf16",
+            code: rc,
+        });
+    }
+    Ok(())
+}
+
+/// Safe device launcher for `magi2_dequant_qkv_nvfp4_bf16` when `cuda-ops` is enabled.
+///
+/// # Safety
+/// Device pointers must be valid allocations on the active CUDA device for the given geometry.
+#[cfg(feature = "cuda-ops")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_dequant_qkv_nvfp4_bf16(
+    src_nvfp4: *const u8,
+    block_scales_ue4m3: *const u8,
+    outer_scales_f32: *const f32,
+    channel_mean_f32: *const f32,
+    dst_bf16: *mut u16,
+    rows: i64,
+    valid_rows: i64,
+    num_heads: i32,
+    head_dim: i32,
+    stream: *mut c_void,
+) -> Result<(), DitError> {
+    validate_device_launch_args(
+        "magi2_dequant_qkv_nvfp4_bf16",
+        rows,
+        head_dim,
+        &[
+            src_nvfp4 as u64,
+            block_scales_ue4m3 as u64,
+            outer_scales_f32 as u64,
+            dst_bf16 as u64,
+        ],
+    )?;
+    let rc = magi2_dequant_qkv_nvfp4_bf16(
+        src_nvfp4,
+        block_scales_ue4m3,
+        outer_scales_f32,
+        channel_mean_f32,
+        dst_bf16,
+        rows,
+        valid_rows,
+        num_heads,
+        head_dim,
+        stream,
+    );
+    if rc != 0 {
+        return Err(DitError::CudaOpFailed {
+            op: "magi2_dequant_qkv_nvfp4_bf16",
+            code: rc,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,7 +574,14 @@ mod tests {
         assert_eq!(exp.head_size, 88);
         assert_eq!(exp.status_size, 32);
         assert_eq!(exp.desc_size, 1528);
+        let qexp = QuantAttnAbiInfo::rust_expected();
+        assert_eq!(qexp.abi_version, 1);
+        assert_eq!(qexp.fp8_default_block, 128);
+        assert_eq!(qexp.nvfp4_group_size, 16);
         #[cfg(feature = "cuda-ops")]
-        assert_eq!(CudaOpsAbiSizes::query_native(), exp);
+        {
+            assert_eq!(CudaOpsAbiSizes::query_native(), exp);
+            assert_eq!(QuantAttnAbiInfo::query_native(), qexp);
+        }
     }
 }
