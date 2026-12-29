@@ -1231,14 +1231,19 @@ def test_serving_identifies_only_deterministic_narrow_decode(stubbed_sparkinfer,
     module = sys.modules["b12x.integration.cuteafd.nemochonk_attn"]
     monkeypatch.setattr(module, "compile_nemochonk_index_topk_aot", compile_topk)
     work = list(exporter.serving_programs(geometries))
-    assert [f"{family}_{suffix}" for family, suffix, *_ in work] == [
-        d.name for d in exporter.plan_programs(geometries=geometries, include_live=False)
-    ]
+
+    def expected_names(include_live):
+        plan = exporter.plan_programs(geometries=geometries, include_live=include_live)
+        k1 = exporter.plan_programs(geometries=geometries, include_live=include_live, k1_only=True)
+        plan.extend(d for d in k1 if d.params["kv_format"] == "i8")
+        return sorted(d.name for d in plan)
+
+    assert [f"{family}_{suffix}" for family, suffix, *_ in work] == expected_names(False)
     work += live_nemochonk.nemochonk_live_twins(work)
     if geometries == ("flash2",):
         names = [f"{family}_{suffix}" for family, suffix, *_ in work]
         assert len(names) == len(set(names))
-        assert set(names) == {d.name for d in exporter.plan_programs(geometries="flash2")}
+        assert sorted(names) == expected_names(True)
         assert "nemochonk_flash_gdp_core_h20_m128_live" in names
         assert not any("_gdp_core_h40_" in name for name in names)
         assert {params["num_q_heads"] for _, _, op, params, _ in work if op == "sparse_mqa"} == {16, 32}
@@ -1288,7 +1293,34 @@ def test_plain_k1_inventory(geometry, heads):
         } | {(h, "prefill", 4096, 1, False) for h in heads}
 
 
-def test_builder_preflight_covers_private_targets_only_when_requested_or_unfiltered():
+@pytest.mark.parametrize("geometries", [("nano",), ("flash",), ("flash2",), ("nano", "flash", "flash2")])
+def test_serving_union_adds_only_sparse_i8_target_and_mtp(stubbed_sparkinfer, geometries):
+    work = list(exporter.serving_programs(geometries))
+    live_nemochonk.append_live_work(work, _context(tuple(f"nemochonk_{g}" for g in geometries)))
+    expected = {
+        d.name: d for d in exporter.plan_programs(geometries=geometries, k1_only=True)
+        if d.params["kv_format"] == "i8"
+    }
+    assert {params["kv_format"] for _, _, _, params, _ in work if "kv_format" in params} == set(
+        exporter.SERVING_KV_FORMATS
+    ) == {"bf16", "fp8", "i8"}
+    for family, suffix, op, params, factory in work:
+        if params.get("kv_format") != "i8":
+            continue
+        desc = expected.pop(f"{family}_{suffix}")
+        assert (op, params) == (desc.op, desc.params)
+        assert factory.keywords["live_rows"] == desc.live_rows
+        if op == "kv_cache_write":
+            assert factory.func is exporter._compile_plain_k1_write
+            assert factory.args == (sys.modules["b12x.integration.cuteafd._nemochonk_k1"]._compile_rows,)
+            assert factory.keywords["slot_dtype"] == params["slot_dtype"]
+        else:
+            assert factory.func is sys.modules["b12x.integration.cuteafd.nemochonk_attn"]._compile_sparse_mqa
+            assert factory.keywords == {**params, "live_rows": desc.live_rows}
+    assert not expected
+
+
+def test_standalone_builder_preflight_covers_private_targets_only_when_requested_or_unfiltered():
     serving = set(exporter.required_builder_symbols(exporter.plan_programs(geometries="all")))
     private = set(exporter.required_builder_symbols(exporter.plan_programs(k1_only=True)))
     private.update(exporter.required_builder_symbols(exporter.plan_programs(bms_only=True)))

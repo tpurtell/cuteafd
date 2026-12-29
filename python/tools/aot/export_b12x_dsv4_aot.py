@@ -4041,7 +4041,7 @@ def build_worklist(args, props):
                 raise ValueError("NemoChonk serving programs require SM120")
             import export_b12x_nemochonk_aot as nc
             manifest["families"][name] = nc.manifest_family_metadata(
-                geometry=name.removeprefix("nemochonk_"), kv_formats=nc.SUPPORTED_KV_FORMATS,
+                geometry=name.removeprefix("nemochonk_"), kv_formats=nc.SERVING_KV_FORMATS,
                 core_views=("original",), decode_rows=nc.SUPPORTED_DECODE_ROWS,
                 prefill_rows=nc.PREFILL_ROWS, max_context=nc.DEFAULT_MAX_CONTEXT)
             manifest["family_capacities"][name] = {"max_context": nc.DEFAULT_MAX_CONTEXT}
