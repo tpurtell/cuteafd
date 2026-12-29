@@ -14,7 +14,10 @@ use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::DType;
 use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
 use cuteafd_loader_io::formats::exl3_storage::{fitq_dense_code, Exl3Codebook};
-use cuteafd_loader_io::formats::fitq2::{slots::{SlotPrograms, SLOT_COUNT}, Kind, Manifest, Record};
+use cuteafd_loader_io::formats::fitq2::{
+    slots::{SlotPrograms, SLOT_COUNT},
+    validate_fq6_vision_geometry, FITQ2_FQ6_MARKER, Kind, Manifest, Record,
+};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_placement::formats::fitq2::{
     dense_slice, plan_dense_projection, plan_routed_layer_staging_ep,
@@ -48,7 +51,7 @@ pub enum Role {
     Drafter,
     /// A BF16 Engram table. The engine runs FP8 tables only and never reads this one.
     EngramTable,
-    /// The vision tower. Its encoded matrices are never read.
+    /// The vision tower: exact BF16 and native packed FITQ 2.0 `fq6` matrices (#1619).
     Vision,
     /// Input signs, shared by the matrices that link to them.
     Signs,
@@ -284,6 +287,32 @@ impl Catalog {
                 Role::Drafter
             } else if let Some(shape) = vision.get(name) {
                 ensure!(&record.shape == shape, "{name}: expected {shape:?}, found {:?}", record.shape);
+                match &record.kind {
+                    Kind::Exact => {
+                        let part = record.parts.get("data").with_context(|| format!("{name}: no data"))?;
+                        ensure!(part.dtype == DType::Bf16, "{name}: expected Bf16 {shape:?}, found {:?}", part.dtype);
+                    }
+                    Kind::NativeVisionFq6 { marker, rot_in, sign_in } => {
+                        let expected_rot = VisionContract::expected_native_fq6_rot_in(name)
+                            .with_context(|| format!("{name}: not an eligible Hy4-flash native fq6 vision GEMM"))?;
+                        ensure!(*marker == FITQ2_FQ6_MARKER,
+                            "{name}: unsupported native vision code marker {marker} (expected fq6)");
+                        ensure!(*rot_in == expected_rot,
+                            "{name}: native fq6 vision rotation mismatch (expected rot_in={expected_rot}, got rot_in={rot_in})");
+                        let &[rows, cols] = shape.as_slice() else {
+                            bail!("{name}: native fq6 vision tensor is not 2D");
+                        };
+                        validate_fq6_vision_geometry(cols, rows, *rot_in)?;
+                        let signs = manifest.records.get(sign_in)
+                            .with_context(|| format!("{name}: missing vision signs {sign_in}"))?;
+                        ensure!(signs.kind == Kind::Signs && signs.shape == [cols],
+                            "{name}: invalid vision input signs {sign_in}");
+                    }
+                    Kind::Unused => {}
+                    other => catalog.refuse(name, format!(
+                        "unsupported Hy4-flash vision encoding {other:?}; vision matrices must be BF16 or native FITQ fq6 (rot_out=1)"
+                    )),
+                }
                 Role::Vision
             } else if record.kind == Kind::Unused {
                 Role::Unused

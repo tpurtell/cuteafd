@@ -788,7 +788,7 @@ mod tests {
     }
 
     /// #1157: the forms only some families take. The embedding and the head are dense weights, the head's
-    /// signs are in use, and the encoded vision tower with its signs takes no memory.
+    /// signs are in use, and an unused vision tower with its signs takes no memory.
     #[test]
     fn inventory_counts_every_form() -> anyhow::Result<()> {
         use cuteafd_loader_io::formats::fitq2::fixture::generate_every_form;

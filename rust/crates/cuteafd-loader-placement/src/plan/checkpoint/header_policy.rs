@@ -625,10 +625,17 @@ pub fn fitq2_forms(config: &Value) -> Forms {
 /// when `native_non128` is `true` (keeping Ling-3.3 `pos_embed.weight` as a decoded lookup table).
 pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Forms {
     match detect_header_family(config) {
-        // The vision tower always runs unencoded, from the checkpoint that also has the FP8 Engram tables (#1155).
-        Some(HeaderFamily::Hy4Flash) => {
-            Forms { int8row_embedding: true, input_rotated_head: true, unused: Some("vit."), ..Forms::default() }
-        }
+        // Native #1619 packed fq6 vision GEMMs (rot_in in {16, 128}, rot_out=1) run directly
+        // from the single vision arena without a dequantized BF16 cache; non-`fq6` (e.g. `fq4`,
+        // `plain8`) or legacy `rot_out > 1` `vit.*` encodings stay `Kind::Unused` so they parse
+        // and fall back cleanly to the companion tower via `second_source::with_source`.
+        Some(HeaderFamily::Hy4Flash) => Forms {
+            int8row_embedding: true,
+            input_rotated_head: true,
+            native_fq6_vision: true,
+            unused: Some("vit."),
+            ..Forms::default()
+        },
         // Stock fitq v2.0.1 (--head fq6 --vision fq6 --mtp fq6): input-rotated head (rot_out=1),
         // kv_a (rot_out=64, including layer 78 MTP), and all 124 2D vision matrices (rot_out=1).
         // Default keeps Bf16Rows load decoding (#1414); opt-in native_non128 keeps kv_a and all
@@ -709,7 +716,8 @@ mod tests {
     use cuteafd_loader_io::formats::fitq2::{fixture::generate_every_form, Kind};
     use serde_json::json;
 
-    /// Hy4-flash takes every form, and GLM Flash those of the vocabulary. The others refuse each one for its own reason.
+    /// Hy4-flash takes int8row embedding, input-rotated head, and native fq6 vision; GLM Flash takes
+    /// those of the vocabulary. The others refuse each one for its own reason.
     #[test]
     fn fitq2_forms_are_stated_per_family() {
         const FORMS: [(&str, &str); 4] = [
@@ -730,8 +738,22 @@ mod tests {
             CheckpointView::select(dir.path(), CoreView::Original)
         };
         let hy4_flash = json!({"model_type":"hy_v4_flash"});
+        assert_eq!(
+            fitq2_forms(&hy4_flash),
+            Forms {
+                int8row_embedding: true,
+                input_rotated_head: true,
+                native_fq6_vision: true,
+                unused: Some("vit."),
+                ..Forms::default()
+            }
+        );
+        // Hy4-flash accepts the whole legacy fixture (unused rot_out > 1 vision + 16-wide signs).
         let view = open(&hy4_flash, None).unwrap();
         assert_eq!(view.fitq2().unwrap().records["model.embed_tokens.weight"].kind, Kind::Int8Row);
+        assert_eq!(view.fitq2().unwrap().records["vit.layers.0.mlp.fc1.weight"].kind, Kind::Unused);
+        assert_eq!(view.fitq2().unwrap().records["vit.layers.0.mlp.fc2.weight"].kind, Kind::Unused);
+        assert_eq!(view.fitq2().unwrap().records["VIT.in.fc2"].kind, Kind::Unused);
         for config in [
             json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
             json!({"model_type":"muse_glimmer"}),
@@ -750,14 +772,112 @@ mod tests {
             let error = format!("{:#}", open(&glm_flash, Some(form)).err().unwrap());
             assert!(error.contains(form) && error.contains(reason), "{form}: {error}");
         }
-        // Hy4-flash reads the same records; only the parts of the removed ones then have no owner. Such signs it
-        // takes only with their matrix, so from the whole package above.
+        // Hy4-flash reads the vocabulary + unused vision records; removing other records leaves orphan weight_map entries.
         for (config, forms) in [(&hy4_flash, &FORMS[..3]), (&glm_flash, &FORMS[..2])] {
             for (form, _) in forms {
                 let error = format!("{:#}", open(config, Some(form)).err().unwrap());
                 assert!(error.contains("orphan weight_map entry"), "{form}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn hy4_flash_fitq2_forms_accept_native_fq6_vision_and_refuse_unsupported_kinds() {
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        let cfg = json!({"model_type":"hy_v4_flash"});
+        let dir = tempfile::tempdir().unwrap();
+        let (s128, p128) = signs_record(1152, 128, 1);
+        let (s16, p16) = signs_record(4304, 16, 2);
+        let (mut q, pq) = linear_record("fq6", [1152, 1152], [128, 1], "VISION.in.q", 3);
+        q["role"] = json!("vision");
+        let (mut fc1, pfc1) = linear_record("fq6", [4304, 1152], [128, 1], "VISION.in.q", 4);
+        fc1["role"] = json!("vision");
+        let (mut fc2, pfc2) = linear_record("fq6", [1152, 4304], [16, 1], "VISION.in.fc2", 5);
+        fc2["role"] = json!("vision");
+        write_package(
+            dir.path(),
+            cfg.clone(),
+            vec![
+                ("VISION.in.q", -1, (s128, p128)),
+                ("VISION.in.fc2", -1, (s16, p16)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (q, pq)),
+                ("vit.layers.0.mlp.dense_h_to_4h.weight", -1, (fc1, pfc1)),
+                ("vit.layers.0.mlp.dense_4h_to_h.weight", -1, (fc2, pfc2)),
+            ],
+            |_| {},
+        );
+        let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+        let manifest = view.fitq2().unwrap();
+        assert_eq!(
+            manifest.records["vit.layers.0.self_attn.q_proj.weight"].kind,
+            Kind::NativeVisionFq6 { marker: 1046, rot_in: 128, sign_in: "VISION.in.q".into() }
+        );
+        assert_eq!(
+            manifest.records["vit.layers.0.mlp.dense_4h_to_h.weight"].kind,
+            Kind::NativeVisionFq6 { marker: 1046, rot_in: 16, sign_in: "VISION.in.fc2".into() }
+        );
+        assert_eq!(manifest.records["VISION.in.fc2"].kind, Kind::Signs);
+
+        // Structurally valid non-fq6 `vit.*` (fq4 rot_out=1) classifies as `Kind::Unused` along
+        // with its unshared signs so Hy4-flash can fall back to a companion tower instead of
+        // failing checkpoint open before `second_source::tower` runs.
+        let fq4 = tempfile::tempdir().unwrap();
+        let (sb, psb) = signs_record(1152, 128, 7);
+        let (mut q4, pq4) = linear_record("fq4", [1152, 1152], [128, 1], "VISION.in.q4", 8);
+        q4["role"] = json!("vision");
+        write_package(
+            fq4.path(),
+            cfg.clone(),
+            vec![
+                ("VISION.in.q4", -1, (sb, psb)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (q4, pq4)),
+            ],
+            |_| {},
+        );
+        let fq4_view = CheckpointView::select(fq4.path(), CoreView::Original).unwrap();
+        let fq4_manifest = fq4_view.fitq2().unwrap();
+        assert_eq!(fq4_manifest.records["vit.layers.0.self_attn.q_proj.weight"].kind, Kind::Unused);
+        assert_eq!(fq4_manifest.records["VISION.in.q4"].kind, Kind::Unused);
+
+        // Malformed native fq6 under `vit.*` (rot_out=1, invalid rot_in=32) still fails closed.
+        let bad_fq6 = tempfile::tempdir().unwrap();
+        let (s32, ps32) = signs_record(1152, 32, 9);
+        let (mut q32, pq32) = linear_record("fq6", [1152, 1152], [32, 1], "VISION.in.q32", 10);
+        q32["role"] = json!("vision");
+        write_package(
+            bad_fq6.path(),
+            cfg,
+            vec![
+                ("VISION.in.q32", -1, (s32, ps32)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (q32, pq32)),
+            ],
+            |_| {},
+        );
+        let err = format!("{:#}", CheckpointView::select(bad_fq6.path(), CoreView::Original).unwrap_err());
+        assert!(err.contains("native fq6 vision requires rot_in in {16, 128}"), "{err}");
+
+        // Families with `native_fq6_vision` and no `unused` prefix still fail closed on fq4 rot_out=1.
+        let v41_bad = tempfile::tempdir().unwrap();
+        let (sv, psv) = signs_record(1024, 128, 11);
+        let (mut v4, pv4) = linear_record("fq4", [1024, 1024], [128, 1], "VISION.in.v4", 12);
+        v4["role"] = json!("vision");
+        write_package(
+            v41_bad.path(),
+            json!({"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}),
+            vec![
+                ("VISION.in.v4", -1, (sv, psv)),
+                ("visual.blocks.0.attn.qkv.weight", -1, (v4, pv4)),
+            ],
+            |_| {},
+        );
+        let v41_err = format!(
+            "{:#}",
+            CheckpointView::select(v41_bad.path(), CoreView::Original).unwrap_err()
+        );
+        assert!(
+            v41_err.contains("FITQ requires rot_in=rot_out=128, found rot_in=128 rot_out=1"),
+            "{v41_err}"
+        );
     }
 
     #[test]

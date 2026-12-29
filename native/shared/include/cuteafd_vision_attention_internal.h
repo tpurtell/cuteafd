@@ -25,6 +25,10 @@ int32_t cuteafd_vision_rms_h2048(void* owner, void* x, void* weight, void* out, 
 int32_t cuteafd_vision_fitq2_fq6_launch(void* owner, const char* name,
     void* x, void* suh, void* payload, void* scratch, void* output,
     int32_t rows, void* stream);
+/* Native #1619 packed fq6 vision linear with fused BF16 bias (rot_in=16|128, rot_out=1, BF16 output). */
+int32_t cuteafd_vision_fitq2_fq6_bias_launch(void* owner, const char* name,
+    void* x, void* suh, void* payload, void* bias, void* scratch, void* output,
+    int32_t rows, void* stream);
 #ifdef __cplusplus
 }
 #endif

@@ -323,6 +323,11 @@ impl TowerSpec {
             Some("qwen4_exp" | "qwen4_moe") => Self::qwen_view(view, max_tokens.min(cuteafd_loader_io::media::QWEN_MAX_IMAGE_TOKENS)),
             Some("glm5_next") => Self::glm_flash_view(view, max_tokens),
             Some("glm_loop") => Self::glm54_view(view, max_tokens),
+            Some("hy_v4_flash") => Self::hy4_flash_view(
+                view,
+                max_tokens.min(cuteafd_loader_io::media::vision_contracts::hy4_flash::MAX_MERGED_ROWS),
+            )
+            .map_err(|error| VisionError::Unsupported(error.to_string())),
             _ => Self::from_snapshot(view.snapshot(), max_tokens),
         }
     }
@@ -360,6 +365,31 @@ impl TowerSpec {
             kind => Err(VisionError::Unsupported(format!("tower model_type {kind:?}; add a tower exporter/kernel"))),
         }
     }
+    /// Whether this tower spec dispatches native packed FITQ 2.0 `fq6` vision GEMMs
+    /// (requires a build with `CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON` and
+    /// `CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON`).
+    pub fn has_native_fq6(&self) -> bool {
+        self.native_fq6_aot_entry().is_some()
+    }
+
+    /// The `(head_dim, windowed, pointwise_group)` vision AOT entry required when
+    /// this tower dispatches native packed FITQ 2.0 `fq6` vision GEMMs (`None` otherwise).
+    pub fn native_fq6_aot_entry(&self) -> Option<(i32, bool, &'static str)> {
+        use cuteafd_loader_io::media::ImageFamily;
+        match self.image_family() {
+            ImageFamily::LingStill if (self.native.geometry_reserved & 2) != 0 => {
+                Some((72, false, "fitq2_ling33"))
+            }
+            ImageFamily::Glm54 if (self.native.geometry_reserved & 2) != 0 => {
+                Some((64, false, "fitq2_glm54"))
+            }
+            ImageFamily::Hy4Flash if (self.native.geometry_reserved & 1) != 0 => {
+                Some((72, false, "fitq2_hy4f"))
+            }
+            _ => None,
+        }
+    }
+
     /// Marker rows this tower writes after each merged row (Mistral's span: 1).
     pub fn row_markers(&self) -> u32 {
         u32::from(self.native.reserved == mistral::RESERVED
@@ -546,7 +576,16 @@ impl TowerSpec {
             cuteafd_loader_io::media::ImageFamily::Step5 => "step5",
             cuteafd_loader_io::media::ImageFamily::Kimi => "kimi_k3",
             cuteafd_loader_io::media::ImageFamily::MiniMax => "minimax_m3",
-            cuteafd_loader_io::media::ImageFamily::Hy4Flash => "hy4_flash",
+            cuteafd_loader_io::media::ImageFamily::Hy4Flash => {
+                if self.native.geometry_reserved & 1 != 0 {
+                    headers.insert("fitq2_native_fq6".into(), serde_json::json!([
+                        self.native.merger_extra[1],
+                        self.native.merger_extra[2],
+                        self.native.merger_extra[3],
+                    ]));
+                }
+                "hy4_flash"
+            }
             cuteafd_loader_io::media::ImageFamily::Hy4 => "hy4",
         };
         let numerics = if self.image_family() == cuteafd_loader_io::media::ImageFamily::Muse {
@@ -726,6 +765,70 @@ impl TowerSpec {
             weights[at..at+region.bytes.len()].copy_from_slice(&region.bytes);
         }
         Ok(weights)
+    }
+}
+
+/// Shared diagnostic wrapper around [`NativeVision::required`] for both coordinator (`still.rs`)
+/// and Spark worker (`worker.rs`) vision startup.
+///
+/// Always preserves the underlying `NativeVision::required` failure as the primary diagnostic,
+/// and appends the `CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON` + `CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON`
+/// guidance ONLY when the native query itself failed (never library load, missing symbol, or
+/// Rust-side descriptor validation) AND the loaded library explicitly reports the required native
+/// `fq6` vision AOT entry absent via `cuteafd_vision_attention_has_entry`.
+pub(crate) fn required_ledger(
+    library: &Path,
+    spec: &TowerSpec,
+) -> anyhow::Result<VisionLedger> {
+    #[derive(Debug)]
+    struct MissingFitq2VisionAot {
+        primary: cuteafd_ffi::vision::VisionError,
+        library: PathBuf,
+        head_dim: i32,
+        group: &'static str,
+    }
+    impl std::fmt::Display for MissingFitq2VisionAot {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "{}; native library {} lacks vision AOT entry `{}` (head_dim={}) — rebuild with CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON and CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON or pass VISION=off",
+                self.primary,
+                self.library.display(),
+                self.group,
+                self.head_dim,
+            )
+        }
+    }
+    impl std::error::Error for MissingFitq2VisionAot {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            std::error::Error::source(&self.primary)
+        }
+    }
+
+    match NativeVision::required(library, &spec.native) {
+        Ok(ledger) => Ok(ledger),
+        Err(err) => {
+            if matches!(
+                err,
+                cuteafd_ffi::vision::VisionError::Failure(_)
+                    | cuteafd_ffi::vision::VisionError::Native(_)
+            ) {
+                if let Some((head_dim, windowed, group)) = spec.native_fq6_aot_entry() {
+                    if matches!(
+                        NativeVision::has_attention_entry(library, head_dim, windowed, group),
+                        Ok(false)
+                    ) {
+                        return Err(anyhow::Error::new(MissingFitq2VisionAot {
+                            primary: err,
+                            library: library.to_path_buf(),
+                            head_dim,
+                            group,
+                        }));
+                    }
+                }
+            }
+            Err(err.into())
+        }
     }
 }
 
@@ -1709,5 +1812,197 @@ mod family_builder_hook_tests {
         assert!(TowerSpec::from_parts(native.clone(), vec![bad]).is_err());
         let mut bad = read(0); bad.metadata.byte_length = 0;
         assert!(TowerSpec::from_parts(native, vec![bad]).is_err());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn required_ledger_attaches_fitq2_aot_hint_only_when_entry_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let compile = |stem: &str, code: &str| -> PathBuf {
+            let src = dir.path().join(format!("{stem}.c"));
+            let lib = dir.path().join(format!("lib{stem}.so"));
+            std::fs::write(&src, code).unwrap();
+            let out = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(&src)
+                .arg("-o")
+                .arg(&lib)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{stem}: {}", String::from_utf8_lossy(&out.stderr));
+            lib
+        };
+
+        // 1a. Vision AOT disabled (`CUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF`): compile the actual
+        // shipped `native/shared/src/vision_attention_stub.cc` translation unit alongside a
+        // failing `cuteafd_vision_required` so the probe returns `Ok(false)` (not a symbol error).
+        let native_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../native");
+        let vision_stub_cc = native_root.join("shared/src/vision_attention_stub.cc");
+        let native_include = native_root.join("shared/include");
+        let required_fail_src = dir.path().join("required_fail_only.cc");
+        let vision_aot_disabled_lib = dir.path().join("libvision_aot_disabled.so");
+        std::fs::write(
+            &required_fail_src,
+            "#include <stdint.h>\nextern \"C\" int32_t cuteafd_vision_required(const void*, void*) { return 1; }\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("c++")
+            .args(["-shared", "-fPIC", "-std=c++17"])
+            .arg("-I")
+            .arg(&native_include)
+            .arg(&required_fail_src)
+            .arg(&vision_stub_cc)
+            .arg("-o")
+            .arg(&vision_aot_disabled_lib)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "vision_aot_disabled: {}", String::from_utf8_lossy(&out.stderr));
+
+        // 1b. Vision AOT enabled, FITQ2 vision AOT disabled
+        // (`CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON`, `CUTEAFD_ENABLE_FITQ2_VISION_AOT=OFF`):
+        // base tower entry is present (`tower_hy4f` == 1), but `fitq2_hy4f` is absent (0).
+        let missing_fitq2_aot_lib = compile(
+            "missing_fitq2_aot",
+            r#"
+#include <stdint.h>
+#include <string.h>
+int32_t cuteafd_vision_required(const void *spec, void *ledger) { (void)spec; (void)ledger; return 1; }
+int32_t cuteafd_vision_attention_has_entry(int32_t dim, int32_t windowed, const char *group) {
+    return (dim == 72 && windowed == 0 && group && strcmp(group, "tower_hy4f") == 0) ? 1 : 0;
+}
+"#,
+        );
+        let present_aot_but_fail_lib = compile(
+            "present_aot_fail",
+            r#"
+#include <stdint.h>
+#include <string.h>
+int32_t cuteafd_vision_required(const void *spec, void *ledger) { (void)spec; (void)ledger; return 1; }
+int32_t cuteafd_vision_attention_has_entry(int32_t dim, int32_t windowed, const char *group) {
+    return (dim == 72 && windowed == 0 && group && strcmp(group, "fitq2_hy4f") == 0) ? 1 : 0;
+}
+"#,
+        );
+        let no_has_entry_symbol_lib = compile(
+            "no_has_entry",
+            r#"
+#include <stdint.h>
+int32_t cuteafd_vision_required(const void *spec, void *ledger) { (void)spec; (void)ledger; return 1; }
+"#,
+        );
+        let missing_required_symbol_lib = compile(
+            "missing_required",
+            "int cuteafd_stub_only(void) { return 0; }\n",
+        );
+        let ok_lib = compile(
+            "ok_vision",
+            r#"
+#include <stdint.h>
+struct Ledger { uint64_t weights, scratch, blas_workspace, device_allocations, encodes; };
+int32_t cuteafd_vision_required(const void *spec, struct Ledger *out) {
+    (void)spec;
+    *out = (struct Ledger){1234, 5678, 0, 0, 0};
+    return 0;
+}
+"#,
+        );
+
+        let make_spec = |fq6: bool| -> TowerSpec {
+            TowerSpec {
+                native: VisionSpec {
+                    geometry_reserved: u32::from(fq6),
+                    ..Default::default()
+                }
+                .with_depth(27),
+                reads: Vec::new(),
+                constants: Vec::new(),
+                family: Some(cuteafd_loader_io::media::ImageFamily::Hy4Flash),
+                ling_fitq: None,
+            }
+        };
+        let fq6_spec = make_spec(true);
+        let bf16_spec = make_spec(false);
+
+        // 1a. Vision AOT disabled (`vision_attention_stub.cc`): probe returns Ok(false), primary
+        //     native failure preserved + rebuild guidance naming BOTH required CMake flags.
+        assert_eq!(
+            NativeVision::has_attention_entry(&vision_aot_disabled_lib, 72, false, "tower_hy4f").unwrap(),
+            false
+        );
+        assert_eq!(
+            NativeVision::has_attention_entry(&vision_aot_disabled_lib, 72, false, "fitq2_hy4f").unwrap(),
+            false
+        );
+        let err = required_ledger(&vision_aot_disabled_lib, &fq6_spec).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.starts_with("vision native status 1"), "primary failure masked: {msg}");
+        assert!(msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON"), "{msg}");
+        assert!(msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON"), "{msg}");
+        assert!(msg.contains("fitq2_hy4f"), "{msg}");
+
+        // 1b. Vision AOT enabled, FITQ2 vision AOT disabled: primary native failure preserved +
+        //     rebuild guidance naming BOTH required CMake flags.
+        assert_eq!(
+            NativeVision::has_attention_entry(&missing_fitq2_aot_lib, 72, false, "tower_hy4f").unwrap(),
+            true
+        );
+        assert_eq!(
+            NativeVision::has_attention_entry(&missing_fitq2_aot_lib, 72, false, "fitq2_hy4f").unwrap(),
+            false
+        );
+        let err = required_ledger(&missing_fitq2_aot_lib, &fq6_spec).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.starts_with("vision native status 1"), "primary failure masked: {msg}");
+        assert!(msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON"), "{msg}");
+        assert!(msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT=ON"), "{msg}");
+        assert!(msg.contains("fitq2_hy4f"), "{msg}");
+
+        // 2. Non-AOT native failure (AOT entry IS compiled in): primary failure preserved, NO build-flag hint.
+        let err = required_ledger(&present_aot_but_fail_lib, &fq6_spec).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("vision native status 1"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT"), "non-AOT failure misdiagnosed: {msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT"), "non-AOT failure misdiagnosed: {msg}");
+
+        // 3. Native failure without `cuteafd_vision_attention_has_entry` export: primary failure preserved, NO hint.
+        let err = required_ledger(&no_has_entry_symbol_lib, &fq6_spec).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("vision native status 1"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT"), "{msg}");
+
+        // 4. Library-load failure (missing file): NEVER masked as build-flag issue.
+        let err = required_ledger(&dir.path().join("does_not_exist.so"), &fq6_spec).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("vision library:"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT"), "{msg}");
+
+        // 5. Missing `cuteafd_vision_required` symbol: NEVER masked as build-flag issue.
+        let err = required_ledger(&missing_required_symbol_lib, &fq6_spec).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("vision library:"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT"), "{msg}");
+
+        // 6. Invalid Rust-side descriptor (even against missing-AOT library): NEVER masked as build-flag issue.
+        let mut invalid_spec = make_spec(true);
+        invalid_spec.native.depth = 0;
+        let err = required_ledger(&vision_aot_disabled_lib, &invalid_spec).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("vision layer storage/depth mismatch"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT"), "{msg}");
+
+        // 7. Plain BF16 spec failing native query against missing-AOT library: NO build-flag hint.
+        let err = required_ledger(&vision_aot_disabled_lib, &bf16_spec).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("vision native status 1"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_VISION_ATTENTION_AOT"), "{msg}");
+        assert!(!msg.contains("CUTEAFD_ENABLE_FITQ2_VISION_AOT"), "{msg}");
+
+        // 8. Success returns exact native ledger.
+        let ledger = required_ledger(&ok_lib, &fq6_spec).unwrap();
+        assert_eq!((ledger.weights, ledger.scratch), (1234, 5678));
     }
 }

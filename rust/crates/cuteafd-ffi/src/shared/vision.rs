@@ -363,6 +363,7 @@ fn check(status: i32) -> Result<(), VisionError> {
 }
 
 type Required = unsafe extern "C" fn(*const RawVisionSpec, *mut VisionLedger) -> i32;
+type HasAttentionEntry = unsafe extern "C" fn(i32, i32, *const std::ffi::c_char) -> i32;
 type Create = unsafe extern "C" fn(
     *const RawVisionSpec,
     i32,
@@ -448,6 +449,23 @@ impl NativeVision {
             let mut ledger = VisionLedger::default();
             check(required(&spec.raw()?.raw, &mut ledger))?;
             Ok(ledger)
+        }
+    }
+    /// Query whether `path` exports the compiled vision AOT entry `(head_dim, windowed, pointwise_group)`.
+    /// Pure table lookup; initializes no CUDA state.
+    pub fn has_attention_entry(
+        path: &Path,
+        head_dim: i32,
+        windowed: bool,
+        pointwise_group: &str,
+    ) -> Result<bool, VisionError> {
+        let group = std::ffi::CString::new(pointwise_group)
+            .map_err(|_| VisionError::InvalidInput("vision pointwise group contains NUL"))?;
+        // SAFETY: trusted library and exact C ABI; pure table lookup, no CUDA state.
+        unsafe {
+            let library = Library::new(crate::host_isa::native_library(path))?;
+            let has_entry = library.get::<HasAttentionEntry>(b"cuteafd_vision_attention_has_entry")?;
+            Ok(has_entry(head_dim, i32::from(windowed), group.as_ptr()) != 0)
         }
     }
     /// `tags` name the tower's weight arena and scratch arena in the ledger.
@@ -1216,5 +1234,61 @@ mod tests {
         assert_eq!(std::mem::offset_of!(RawVisionSpec, hidden), 80);
         assert_eq!(std::mem::offset_of!(RawVisionSpec, patch_bias), 120);
         assert_eq!(std::mem::offset_of!(RawVisionSpec, norm1_bias), 224);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn has_attention_entry_queries_exported_symbol_and_fails_closed_on_missing_lib_or_symbol() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("vision_has_entry_stub.c");
+        let lib = dir.path().join("libvision_has_entry_stub.so");
+        std::fs::write(
+            &src,
+            r#"
+#include <stdint.h>
+#include <string.h>
+int32_t cuteafd_vision_attention_has_entry(int32_t dim, int32_t windowed, const char *group) {
+    if (!group || (windowed != 0 && windowed != 1)) return 0;
+    return (dim == 72 && windowed == 0 && strcmp(group, "fitq2_hy4f") == 0) ? 1 : 0;
+}
+"#,
+        )
+        .unwrap();
+        let out = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&lib)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+        assert_eq!(NativeVision::has_attention_entry(&lib, 72, false, "fitq2_hy4f").unwrap(), true);
+        assert_eq!(NativeVision::has_attention_entry(&lib, 72, true, "fitq2_hy4f").unwrap(), false);
+        assert_eq!(NativeVision::has_attention_entry(&lib, 64, false, "fitq2_glm54").unwrap(), false);
+        assert!(matches!(
+            NativeVision::has_attention_entry(&lib, 72, false, "bad\0group"),
+            Err(VisionError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            NativeVision::has_attention_entry(&dir.path().join("missing.so"), 72, false, "fitq2_hy4f"),
+            Err(VisionError::Library(_))
+        ));
+
+        let empty_src = dir.path().join("empty_stub.c");
+        let empty_lib = dir.path().join("libempty_stub.so");
+        std::fs::write(&empty_src, "int cuteafd_stub_unused(void) { return 0; }\n").unwrap();
+        let out = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&empty_src)
+            .arg("-o")
+            .arg(&empty_lib)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(matches!(
+            NativeVision::has_attention_entry(&empty_lib, 72, false, "fitq2_hy4f"),
+            Err(VisionError::Library(_))
+        ));
     }
 }

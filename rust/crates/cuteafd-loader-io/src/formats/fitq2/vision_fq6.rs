@@ -197,6 +197,27 @@ pub fn glm54_vision_fq6_scratch_bytes(max_output_rows: usize, a8: bool) -> Resul
     Ok(peak)
 }
 
+/// Shared `#1619` `fq6` scratch bytes for Hy4-flash `vit.*` vision tower (`CHUNK=4096`).
+/// Exact max over the 3 vision GEMM shapes at `rows = min(4 * max_output_rows, 4096)`,
+/// matching `vision_hy4.cuh`.
+pub fn hy4_flash_vision_fq6_scratch_bytes(max_output_rows: usize, a8: bool) -> Result<usize> {
+    ensure!(
+        (1..=4096).contains(&max_output_rows),
+        "Hy4-flash vision max_output_rows={max_output_rows} outside 1..=4096"
+    );
+    let block_rows = (max_output_rows * 4).min(4096);
+    let shapes = [
+        (block_rows, 1152usize, 1152usize),
+        (block_rows, 1152, 4304),
+        (block_rows, 4304, 1152),
+    ];
+    let mut peak = 0usize;
+    for (rows, k, n) in shapes {
+        peak = peak.max(fq6_vision_scratch_bytes(rows, k, n, a8)?);
+    }
+    Ok(peak)
+}
+
 /// Stage stock `input_major` planar `fq6` streams and FP32 `s_row[N]` into the
 /// single contiguous `#1405` payload layout (`FITQ2_FQ6_STAGED_ORDER` tiles || `s_row[N]`).
 ///
@@ -374,6 +395,46 @@ mod tests {
         // Scratch peak for GLM-5.4 is merger gate/up (6144x10240 @ 1024 rows):
         // part=256*4*10240*4=41_943_040 + xq=1024*6144=6_291_456 + xs=48*1024*4=196_608 = 48_431_104 B.
         assert_eq!(glm54_vision_fq6_scratch_bytes(8000, true)?, 48_431_104);
+        Ok(())
+    }
+
+    #[test]
+    fn hy4_flash_vision_fq6_savings_scratch_and_program_names_match_contract() -> Result<()> {
+        // Hy4-flash 162 vision block GEMMs: 27 * (q, k, v, o [1152x1152, r128],
+        // dense_h_to_4h [4304x1152, r128], dense_4h_to_h [1152x4304, r16]).
+        let hy4_shapes = [
+            (1152usize, 1152usize, 128usize, 108usize),
+            (1152, 4304, 128, 27),
+            (4304, 1152, 16, 27),
+        ];
+        let mut packed_regions = 0usize;
+        let mut bf16_bytes = 0usize;
+        for (k, n, rot_in, copies) in hy4_shapes {
+            validate_fq6_vision_geometry(k, n, rot_in)?;
+            packed_regions += copies * fq6_vision_region_bytes(k, n)?;
+            bf16_bytes += copies * (k * n * 2);
+        }
+        assert_eq!(bf16_bytes, 822_140_928);
+        assert_eq!(packed_regions, 309_940_992);
+        let saved_mib = (bf16_bytes - packed_regions) as f64 / (1024.0 * 1024.0);
+        assert!((saved_mib - 488.47).abs() < 0.05, "saved={saved_mib:.2} MiB");
+        // Scratch peak at 4096 merged rows (4096 chunk rows) is dense_4h_to_h (K=4304, N=1152):
+        // k_pad128=4352 (34 kb128), part=256*4*1152*4=4_718_592 + xq=4096*4352=17_825_792 + xs=34*4096*4=557_056 = 23_101_440 B.
+        assert_eq!(hy4_flash_vision_fq6_scratch_bytes(4096, true)?, 23_101_440);
+        assert!(hy4_flash_vision_fq6_scratch_bytes(0, true).is_err());
+        assert!(hy4_flash_vision_fq6_scratch_bytes(4097, true).is_err());
+        assert_eq!(
+            fq6_vision_program_name(1152, 1152, 128, "a8", true),
+            "fitq2_fq6_vision_k1152_n1152_r128_a8_bias"
+        );
+        assert_eq!(
+            fq6_vision_program_name(1152, 4304, 128, "a8", true),
+            "fitq2_fq6_vision_k1152_n4304_r128_a8_bias"
+        );
+        assert_eq!(
+            fq6_vision_program_name(4304, 1152, 16, "a8", true),
+            "fitq2_fq6_vision_k4304_n1152_r16_a8_bias"
+        );
         Ok(())
     }
 }

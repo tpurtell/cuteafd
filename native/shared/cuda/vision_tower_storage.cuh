@@ -9,4 +9,5 @@ struct GenericTowerStorage {
   float *cosines=nullptr,*sines=nullptr,*lse=nullptr,*lut=nullptr;
   uint8_t* rgb=nullptr;
   int32_t* lengths=nullptr;
+  void* fitq2_scratch=nullptr;
 };

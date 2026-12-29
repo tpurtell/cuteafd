@@ -139,7 +139,7 @@ impl Sources {
         let mut catalog = Catalog::new();
         let mut mount_bytes = 0;
         let mut push_bytes = 0;
-        for (name, record) in m.records.iter().filter(|(name, _)| owns(name)) {
+        for (name, record) in m.records.iter().filter(|(name, rec)| owns(name) && rec.kind != Kind::Signs) {
             let path = root.join(&record.shard);
             if record.kind == Kind::Exact {
                 let mut meta = record

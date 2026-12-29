@@ -93,9 +93,45 @@ fn check_references(value: &Value, quant_names: &[String], index: &str) -> Resul
 /// `manifest` without the records `replaced` names and those nothing reads (the input signs of encoded matrices
 /// that leave), and the stored parts of both: name -> shard.
 fn without_records(manifest: &fitq2::Manifest, replaced: impl Fn(&str) -> bool) -> (fitq2::Manifest, BTreeMap<String, String>) {
+    fn sign_of(kind: &fitq2::Kind) -> Option<&str> {
+        match kind {
+            fitq2::Kind::Linear { sign_in, .. }
+            | fitq2::Kind::InputRotated { sign_in, .. }
+            | fitq2::Kind::Decoded { sign_in, .. }
+            | fitq2::Kind::NativeVisionFq6 { sign_in, .. }
+            | fitq2::Kind::Plain8Rot64 { sign_in }
+                if !sign_in.is_empty() =>
+            {
+                Some(sign_in.as_str())
+            }
+            _ => None,
+        }
+    }
+    let mut dropped_signs = std::collections::BTreeSet::new();
+    let mut kept_signs = std::collections::BTreeSet::new();
+    for (name, record) in &manifest.records {
+        if let Some(sign) = sign_of(&record.kind) {
+            if replaced(name) || record.kind == fitq2::Kind::Unused {
+                dropped_signs.insert(sign);
+            } else {
+                kept_signs.insert(sign);
+            }
+        }
+    }
+    dropped_signs.retain(|sign| !kept_signs.contains(sign));
     let (mut records, mut parts) = (BTreeMap::new(), BTreeMap::new());
     for (name, record) in &manifest.records {
-        if replaced(name) || record.kind == fitq2::Kind::Unused {
+        // Never strip a `Kind::Signs` record still referenced by any retained matrix,
+        // even if `replaced(name)` matches its name (e.g. a `vit.*`-named shared sign record).
+        let drop_record = match &record.kind {
+            fitq2::Kind::Unused => true,
+            fitq2::Kind::Signs => {
+                !kept_signs.contains(name.as_str())
+                    && (replaced(name) || dropped_signs.contains(name.as_str()))
+            }
+            _ => replaced(name),
+        };
+        if drop_record {
             parts.extend(record.parts.values().map(|part| (part.name.clone(), record.shard.clone())));
         } else {
             records.insert(name.clone(), fitq2::Record { kind: record.kind.clone(), shape: record.shape.clone(),
@@ -621,6 +657,63 @@ mod tests {
             err.to_string().contains("consolidated.safetensors"),
             "unexpected error for config-only fp8-compact: {err:#}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn without_records_preserves_retained_vit_named_signs_and_strips_unreferenced_ones() -> Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_record, signs_record, write_package};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let (s_shared, p_shared) = signs_record(256, 128, 1);
+        let (s_vit_only, p_vit_only) = signs_record(256, 128, 2);
+        let (s_vision_only, p_vision_only) = signs_record(256, 128, 3);
+        let (text_w, p_text) = linear_record("fq6", [128, 256], [128, 128], "vit.shared_signs", 4);
+        let (mut vit_q, p_vit_q) = linear_record("fq6", [128, 256], [128, 1], "vit.shared_signs", 5);
+        vit_q["role"] = json!("vision");
+        let (mut vit_k, p_vit_k) = linear_record("fq6", [128, 256], [128, 1], "vit.only_signs", 6);
+        vit_k["role"] = json!("vision");
+        let (mut vit_v, p_vit_v) = linear_record("fq6", [128, 256], [128, 1], "VISION.only_signs", 7);
+        vit_v["role"] = json!("vision");
+
+        write_package(
+            dir.path(),
+            json!({"model_type": "hy_v4_flash"}),
+            vec![
+                ("vit.shared_signs", -1, (s_shared, p_shared)),
+                ("vit.only_signs", -1, (s_vit_only, p_vit_only)),
+                ("VISION.only_signs", -1, (s_vision_only, p_vision_only)),
+                ("model.layers.0.mlp.down_proj.weight", 0, (text_w, p_text)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (vit_q, p_vit_q)),
+                ("vit.layers.0.self_attn.k_proj.weight", -1, (vit_k, p_vit_k)),
+                ("vit.layers.0.self_attn.v_proj.weight", -1, (vit_v, p_vit_v)),
+            ],
+            |_| {},
+        );
+
+        let alone = CheckpointView::select(dir.path(), CoreView::Original)?;
+        assert_eq!(alone.fitq2().unwrap().records["vit.shared_signs"].kind, fitq2::Kind::Signs);
+
+        let stripped = alone.without(|name| name.starts_with("vit."))?;
+        let kept_records = &stripped.fitq2().unwrap().records;
+        assert_eq!(
+            kept_records.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["model.layers.0.mlp.down_proj.weight", "vit.shared_signs"],
+            "retained matrix's vit.*-named sign_in must never be stripped or left dangling"
+        );
+        assert_eq!(kept_records["vit.shared_signs"].kind, fitq2::Kind::Signs);
+        let shared_part = &kept_records["vit.shared_signs"].parts["bits"].name;
+        assert!(stripped.weight_map().unwrap().contains_key(shared_part));
+        assert!(!stripped.replaced().contains_key(shared_part));
+        // Unreferenced vit.* and VISION.* sign records leave with their replaced matrices.
+        for dropped in ["vit.only_signs.signs", "VISION.only_signs.signs"] {
+            assert!(!stripped.weight_map().unwrap().contains_key(dropped), "{dropped}");
+            assert!(stripped.replaced().contains_key(dropped), "{dropped}");
+        }
+        // Retained checkpoint still opens cleanly with the shared sign part intact.
+        let ckpt = super::super::Checkpoint::open_view(&stripped)?;
+        assert!(ckpt.tensors.iter().any(|t| t.meta.name == *shared_part));
         Ok(())
     }
 }

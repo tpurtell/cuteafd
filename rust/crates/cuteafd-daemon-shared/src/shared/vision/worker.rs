@@ -5,7 +5,6 @@ use super::{
     EncoderService, TowerSpec,
 };
 use anyhow::{ensure, Context, Result};
-use cuteafd_ffi::vision::NativeVision;
 use cuteafd_loader_io::media::ProcessorConfig;
 use cuteafd_loader_placement::{plan::checkpoint::CheckpointView, plan::checkpoint::CoreView};
 use std::{
@@ -167,7 +166,7 @@ pub fn start_encoders(
     let vision_plan = vision
         .map(|config| -> Result<_> {
             let spec = TowerSpec::from_view(view, config.max_tokens)?;
-            let bytes = NativeVision::required(&library, &spec.native)?.total_bytes();
+            let bytes = super::required_ledger(&library, &spec)?.total_bytes();
             Ok((config, spec, bytes))
         })
         .transpose()?;

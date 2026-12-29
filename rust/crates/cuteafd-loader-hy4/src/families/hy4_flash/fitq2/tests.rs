@@ -60,9 +60,9 @@ fn every_record_of_a_full_package_has_one_role() -> Result<()> {
     assert_eq!(counts["table"], 4);
     assert_eq!(counts["vision"], 441);
     // Signs: one per dense input (gate and up share theirs, with the latent down projection where there is one, and so do
-    // the five projections of an Engram layer), vision's 162 count as unused; per routed layer one gate/up and 512 down.
-    assert_eq!(counts["signs"], (3 * 42 + 2 + 3 * 41) + 42 + 4 + 1 + 41 * 513);
-    assert_eq!(counts["unused"], 1 + 162);
+    // the five projections of an Engram layer), 162 native fq6 vision inputs, and per routed layer one gate/up and 512 down.
+    assert_eq!(counts["signs"], (3 * 42 + 2 + 3 * 41) + 42 + 4 + 1 + 162 + 41 * 513);
+    assert_eq!(counts["unused"], 1);
     Ok(())
 }
 
@@ -321,6 +321,14 @@ fn a_package_that_is_not_hy4_flash_is_an_error() {
             let kind = r[HEAD_WEIGHT].kind.clone();
             r.get_mut(EMBEDDING).unwrap().kind = kind;
         }),
+        ("dense_h_to_4h.weight: native fq6 vision rotation mismatch (expected rot_in=128, got rot_in=16)", |r| {
+            let Kind::NativeVisionFq6 { rot_in, .. } = &mut r.get_mut(FC1).unwrap().kind else { panic!("not native fq6") };
+            *rot_in = 16;
+        }),
+        ("vit.embeddings.position_embedding.weight: not an eligible Hy4-flash native fq6 vision GEMM", |r| {
+            let kind = r[FC1].kind.clone();
+            r.get_mut("vit.embeddings.position_embedding.weight").unwrap().kind = kind;
+        }),
     ];
     for (want, edit) in cases {
         let error = format!("{:#}", changed(edit).expect_err(want));
@@ -341,6 +349,7 @@ fn what_has_no_program_is_refused_by_tensor() -> Result<()> {
             |r| encode(r, "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 1046)),
         (HEAD_WEIGHT, "no FITQ program runs this matrix", |r| encode(r, HEAD_WEIGHT, 1046)),
         (DRAFT_Q, "an encoded drafter has no programs", |r| encode(r, DRAFT_Q, 1046)),
+        (FC1, "unsupported Hy4-flash vision encoding", |r| encode(r, FC1, 1046)),
         // Every packed code has a routed program.
         (GATE_UP, "no routed program decodes plain8 (2 matrices use it)", |r| {
             recode(r.get_mut(GATE_UP).unwrap(), 8);
@@ -516,7 +525,10 @@ fn the_plan_shows_every_part_of_the_package() -> Result<()> {
     // The BF16 tables: 160 rows of 96 values at 4 layers.
     let tables = part(Component::MappedTable);
     assert_eq!((tables.tensors, tables.bytes, tables.status), (4, 4 * 160 * 96 * 2, Status::Unused));
-    assert_eq!(part(Component::Vision).status, Status::Unused);
+    let vision = part(Component::Vision);
+    assert_eq!(vision.status, Status::Planned);
+    assert_eq!(vision.formats.get("FITQ fq6"), Some(&162));
+    assert_eq!(vision.formats.get("BF16"), Some(&279));
     assert_eq!(part(Component::RoutedExpert).formats.values().sum::<usize>(), 41 * 512 * 2);
     // int8row: 120832 rows of 3072 bytes and an F16 scale.
     assert_eq!(part(Component::Embedding).bytes, 120832 * (3072 + 2));

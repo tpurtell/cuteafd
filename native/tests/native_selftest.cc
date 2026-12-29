@@ -1,4 +1,5 @@
 #include "cuteafd_native.h"
+#include "cuteafd_vision_attention_internal.h"
 #include "../shared/src/rdma_endpoint_destroy.h"
 #include "../shared/src/rdma_landing_slots.h"
 #include "../shared/src/rdma_pci_topology.h"
@@ -670,10 +671,36 @@ void test_remote_arena_abi_and_logic() {
   assert(cuteafd_remote_arena_close(nullptr) == CUTEAFD_STATUS_OK);
 }
 
+void test_vision_attention_has_entry() {
+  // Invalid inputs must always return 0 regardless of AOT build flags.
+  assert(cuteafd_vision_attention_has_entry(72, 0, nullptr) == 0);
+  assert(cuteafd_vision_attention_has_entry(72, 2, "fitq2_hy4f") == 0);
+  assert(cuteafd_vision_attention_has_entry(72, -1, "fitq2_hy4f") == 0);
+  assert(cuteafd_vision_attention_has_entry(72, 0, "__nonexistent_vision_group__") == 0);
+#ifdef CUTEAFD_SELFTEST_HAVE_VISION_ATTENTION_AOT
+  assert(cuteafd_vision_attention_has_entry(72, 0, "tower_hy4f") == 1);
+#ifdef CUTEAFD_SELFTEST_HAVE_FITQ2_VISION_AOT
+  assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f") == 1);
+  assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33") == 1);
+  assert(cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54") == 1);
+#else
+  assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f") == 0);
+  assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33") == 0);
+  assert(cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54") == 0);
+#endif
+#else
+  assert(cuteafd_vision_attention_has_entry(72, 0, "tower_hy4f") == 0);
+  assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_hy4f") == 0);
+  assert(cuteafd_vision_attention_has_entry(72, 0, "fitq2_ling33") == 0);
+  assert(cuteafd_vision_attention_has_entry(64, 0, "fitq2_glm54") == 0);
+#endif
+}
+
 }  // namespace
 
 int main() {
   test_version();
+  test_vision_attention_has_entry();
   test_cuda_device_info();
   test_allocate_copy_free_roundtrip();
   test_device_to_device_copy_roundtrip();
