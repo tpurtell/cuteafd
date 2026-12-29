@@ -887,3 +887,254 @@ fn hy4_flash_export_spec_and_online_swap_lifecycle_invariants() -> Result<()> {
     assert!(driver.is_none(), "OnlineStepDriver::start must return None when all layers are complete");
     Ok(())
 }
+
+/// Review #5410 `[IMPORTANT]` #2 (`execution.rs:7007`): if `OnlineStepDriver::begin_step` fails
+/// after reserving a ring slot, starting a lane epoch, and queueing earlier metadata copy chunks
+/// on GPU 0's stream, `begin_online_step_or_terminate` must abandon any started graph cycle,
+/// drain streams + repack shutdown via `terminate`, and mark the engine permanently terminal so
+/// subsequent calls fail closed instead of reusing a half-open epoch / partially updated metadata.
+#[test]
+fn online_begin_step_error_terminates_drains_and_blocks_reuse() -> Result<()> {
+    use super::execution::begin_online_step_or_terminate;
+    use crate::shared::memory::device::Stream;
+
+    let dir = tempfile::tempdir()?;
+    let installed = fixture::install(dir.path(), |_| None);
+    let checkpoint = Checkpoint::open_view(&installed.view)?;
+    let model = Model::open(&checkpoint)?;
+    let catalog: Arc<Catalog> = model.fitq2.clone().expect("FITQ 2.0 catalog");
+    let prefill = PrefillShape { rows: 2048, waves: 3 };
+    let decode_rows = hy4_place::DECODE_ROWS;
+    let replies = cuteafd_core::spark_reply::SparkReplyFormats::default();
+    let launch = Launch::open(&checkpoint, catalog, &LaunchRequest {
+        programs: &installed.programs,
+        gpus: 1,
+        attention: AttentionPlacement::Heads,
+        sparks: 2,
+        rows: DenseRows { prefill: 2048, decode: decode_rows as usize },
+        prefill: fitq_prefill::Request::Auto,
+        decode: fitq_decode::Request::default(),
+        buckets: BucketsMode::Off,
+        prefill_reply: SparkReplyFormat::Bf16,
+    })?;
+    let base_inputs = admission::gather(&FactsRequest {
+        checkpoint: &checkpoint,
+        experts: Experts::Fitq2(&launch),
+        cfg: &model.cfg,
+        model_core: &model.core,
+        kv_format: MlaKvLayout::Fp8,
+        swa_format: MlaKvLayout::Fp8,
+        manifest_path: Some(&installed.programs),
+        coordinator: Coordinator::Planned { rtx_bytes: vec![96 << 30] },
+        attention: AttentionPlacement::Heads,
+        spark_ranks: 2,
+        spark_bytes: vec![120 << 30; 2],
+        prefill,
+        dfly2: false,
+        tp2_dflash: false,
+        decode_rows,
+        context_tokens: 0,
+        pool_tokens: Some(512 * 1024),
+        target_pool_tokens: None,
+        sequences: 16,
+        host: (512 << 30, 400 << 30),
+        host_cache_bytes: None,
+        prefix_entries: 64,
+        prefix_mark_budget: 2 << 30,
+        prefix_slots: None,
+        replies,
+        decode_graphs: true,
+        decode_graph_buckets: BucketsMode::Off,
+        expert_usage: false,
+        resident_weight_limit: None,
+        vision: MediaMode::Off,
+        vision_replicas: 1,
+        media_cache_bytes: None,
+    })?;
+    let (_, admitted) = admission::admit_with_boundary(
+        Experts::Fitq2(&launch),
+        base_inputs,
+        Onboard::Layers(0),
+        Some(512 * 1024),
+        replies,
+        &ExpertSwapOptions {
+            boundary: ExpertSwapBoundary::On,
+            budget_bytes: Some(8 << 30),
+            ranking: None,
+        },
+    )?;
+    let cache = admitted
+        .partial_expert_cache
+        .as_ref()
+        .context("on mode must admit partial_expert_cache")?;
+
+    let fixture = Fixture::build_with_live_rows()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.immediate_copies(&library)?;
+    let device = Device { library: &library, id: 0 };
+
+    for graph_cycle_started in [true, false] {
+        let mut fake_allocs: Vec<Allocation<'_>> = Vec::new();
+        let mut targets: BTreeMap<usize, Fitq2LayerDeviceTarget> = BTreeMap::new();
+        for &(layer_id, ref staging) in &cache.rtx_layers {
+            if staging.resident_experts.is_none() {
+                continue;
+            }
+            let layout = residency_for_fitq2_layer(V41Exl3Layer::Backbone(layer_id), staging)?;
+            let desc_bytes = staging.descriptor_map.len() * 4;
+            let desc = Allocation::new(device, desc_bytes.max(256), TEST)?;
+            let dummy = Allocation::new(device, 256, TEST)?;
+            let dummy_buf = CuteafdDeviceBuffer { bytes: 1 << 20, ..dummy.buffer };
+            let num_tiers = layout.tiers.len();
+            targets.insert(
+                layer_id,
+                Fitq2LayerDeviceTarget {
+                    layer_id,
+                    hidden: model.cfg.routed_expert_hidden,
+                    global_intermediate: model.cfg.moe_intermediate,
+                    experts: model.cfg.experts,
+                    gated: true,
+                    tile_order: ExpertTileOrder::InputMajor,
+                    tiers: layout.tiers.clone(),
+                    projection_counts: layout.projection_counts.clone(),
+                    descriptor_map: CuteafdDeviceBuffer { bytes: desc_bytes, ..desc.buffer },
+                    gate_suh: Some(dummy_buf),
+                    up_suh: dummy_buf,
+                    down_svh: dummy_buf,
+                    intermediate_rotations: dummy_buf,
+                    tier_w13: vec![dummy_buf; num_tiers],
+                    tier_w2: vec![dummy_buf; num_tiers],
+                    tier_w13_srow: vec![dummy_buf; num_tiers],
+                    tier_w2_srow: vec![dummy_buf; num_tiers],
+                },
+            );
+            fake_allocs.push(desc);
+            fake_allocs.push(dummy);
+        }
+
+        let stream = Stream::new(device)?;
+        let partial = PartialExpertCache::new(
+            &library,
+            device,
+            &model.cfg,
+            decode_rows as usize,
+            cache,
+            &[],
+            |layer_id| Ok(targets.get(&layer_id).cloned()),
+            vec![Box::new(0u8)],
+        )?;
+        assert!(partial.has_online());
+
+        // Real host-staged metadata slice to simulate chunk-1 `sm_copy_regions` already queued
+        // on GPU 0's stream before chunk-2 fails.
+        let src_chunk = [0xA5u8; 64];
+        let first_layer = *targets.keys().next().unwrap();
+        let first_desc_ptr = targets[&first_layer].descriptor_map.ptr;
+
+        struct EngineHarness<'a> {
+            device: Device<'a>,
+            stream: Stream<'a>,
+            partial: PartialExpertCache<'a>,
+            graph_cycle_active: bool,
+            terminal: bool,
+            events: Vec<&'static str>,
+        }
+        impl<'a> EngineHarness<'a> {
+            fn require_live(&self) -> Result<()> {
+                anyhow::ensure!(!self.terminal, "Hy4-flash execution is terminal");
+                Ok(())
+            }
+            fn abandon_graph_cycle(&mut self) {
+                self.graph_cycle_active = false;
+                self.events.push("abandon_graph_cycle");
+            }
+            fn terminate(&mut self) {
+                if self.terminal {
+                    return;
+                }
+                self.terminal = true;
+                self.events.push("terminate_begin");
+                self.stream.drain().expect("stream drain during terminal cleanup");
+                self.device
+                    .run(|| self.partial.drain_repack_shutdown())
+                    .expect("repack shutdown drain during terminal cleanup");
+                self.events.push("terminate_drained");
+            }
+        }
+
+        let mut harness = EngineHarness {
+            device,
+            stream,
+            partial,
+            graph_cycle_active: graph_cycle_started,
+            terminal: false,
+            events: Vec::new(),
+        };
+
+        // 1) Happy path: `begin_online_step_or_terminate` succeeds, neither abandons nor terminates,
+        //    and pairs cleanly with `end_step`.
+        let ok_token = begin_online_step_or_terminate(
+            &mut harness,
+            graph_cycle_started,
+            |h| {
+                h.require_live()?;
+                let raw = h.stream.raw;
+                h.device.run(|| unsafe { h.partial.begin_step(raw) })
+            },
+            |h| h.abandon_graph_cycle(),
+            |h| h.terminate(),
+        )?;
+        assert!(ok_token.is_some());
+        assert!(!harness.terminal);
+        assert!(harness.events.is_empty());
+        let raw = harness.stream.raw;
+        harness.device.run(|| unsafe { harness.partial.end_step(ok_token, raw) })?;
+
+        // 2) Failure mid-`begin_step`: a real ring slot is reserved and a real lane epoch is opened
+        //    in `OnlineStepDriver`, chunk-1 `sm_copy_regions` is submitted on `stream.raw`, and
+        //    chunk-2 fails. Cleanup must abandon the active graph cycle (if started), terminate
+        //    and drain the stream + repack executor, and block any reuse via `require_live()`.
+        let err = begin_online_step_or_terminate(
+            &mut harness,
+            graph_cycle_started,
+            |h| -> Result<Option<(SwapEpoch, usize)>> {
+                h.require_live()?;
+                let raw = h.stream.raw;
+                let reserved = h.device.run(|| unsafe { h.partial.begin_step(raw) })?;
+                assert!(reserved.is_some(), "expected real ring slot + lane epoch reservation");
+                // Queue an earlier metadata copy chunk on the live stream before chunk 2 fails.
+                h.device.run(|| unsafe {
+                    h.device.library.sm_copy_regions(
+                        &[(first_desc_ptr, src_chunk.as_ptr().cast(), src_chunk.len() as u64)],
+                        raw,
+                    )
+                })?;
+                anyhow::bail!("injected sm_copy_regions chunk-2 failure after chunk-1 queued")
+            },
+            |h| h.abandon_graph_cycle(),
+            |h| h.terminate(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("chunk-2 failure"), "unexpected error: {err}");
+        assert!(harness.terminal, "engine must be retired on begin_step failure");
+        assert!(!harness.graph_cycle_active, "started graph cycle must be abandoned");
+        let expected_events: Vec<&str> = if graph_cycle_started {
+            vec!["abandon_graph_cycle", "terminate_begin", "terminate_drained"]
+        } else {
+            vec!["terminate_begin", "terminate_drained"]
+        };
+        assert_eq!(harness.events, expected_events);
+
+        // Reuse MUST now fail closed (preventing execution against the half-open epoch / partially
+        // updated device metadata).
+        let reuse = harness.require_live().unwrap_err().to_string();
+        assert!(reuse.contains("Hy4-flash execution is terminal"), "reuse not blocked: {reuse}");
+
+        drop(harness);
+        drop(fake_allocs);
+    }
+    Ok(())
+}

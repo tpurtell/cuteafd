@@ -1281,14 +1281,11 @@ pub fn admit_with_boundary(
     let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
 
     // Pass 2: converge balanced partial startup fill + exact unified arena admission (`other_bytes == 0`).
-    let mut last_error: Option<anyhow::Error> = None;
-    for _attempt in 0..6 {
-        if cache_budget == 0 {
-            break;
-        }
+    let mut dry_fallback_for_loop = primary_fallback.clone();
+    match run_pass2_convergence(cache_budget, dry_omitted_online, primary_fallback, |budget| {
         let fill_budget = StartupFillBudget {
             boundary,
-            cache_bytes: cache_budget,
+            cache_bytes: budget,
             per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
             arena_alignment_bytes: 256,
             exec_workspace_bytes: 0,
@@ -1303,7 +1300,7 @@ pub fn admit_with_boundary(
             swap.ranking.as_ref(),
         )?;
         if partial_staged.is_empty() {
-            break;
+            return Ok(Pass2Step::EmptyFill);
         }
         let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
         let swappable_layer_ids: Vec<usize> = partial_staged
@@ -1311,10 +1308,12 @@ pub fn admit_with_boundary(
             .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
             .collect();
         if dry_omitted_online && !swappable_layer_ids.is_empty() {
-            let reason = primary_fallback.unwrap_or_else(|| hy4_flash::PartialCacheFallback::CardVramShortfall {
-                detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
+            let reason = dry_fallback_for_loop.take().unwrap_or_else(|| {
+                hy4_flash::PartialCacheFallback::CardVramShortfall {
+                    detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
+                }
             });
-            return Ok((inputs, fallback_off(pass1, reason)));
+            return Ok(Pass2Step::Fallback(reason));
         }
         let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
             online_sizing
@@ -1357,48 +1356,93 @@ pub fn admit_with_boundary(
                     arena_layout,
                     workspace_rows,
                     card_workspace,
-                    card_scratch,
+                    card_scratch: card_scratch.clone(),
                     split,
                     online,
                     reference_off_onboard_layers: ref_off_onboard_layers,
                     reference_off_arena_bytes: ref_off_arena_bytes,
                 });
                 admitted.partial_cache_fallback = None;
-                return Ok((pass2_inputs, admitted));
+                Ok(Pass2Step::Admitted((pass2_inputs, admitted)))
             }
-            Ok(admitted) => {
-                last_error = Some(anyhow::anyhow!(
-                    "Hy4-flash partial expert cache pass2 pool_tokens {} < target {}",
-                    admitted.placement.pool_tokens,
-                    target_pool_tokens
-                ));
-                cache_budget = cache_budget.saturating_mul(97) / 100;
-            }
-            Err(err) => {
-                let err = anyhow::Error::new(err);
-                if is_capacity_shortfall(&err) {
-                    last_error = Some(err);
-                    cache_budget = cache_budget.saturating_mul(96) / 100;
-                } else {
-                    return Err(err).context("Hy4-flash EXPERT_SWAP_BOUNDARY pass-2 admission failed");
-                }
-            }
+            Ok(admitted) => Ok(Pass2Step::CapacityRetry {
+                fallback: hy4_flash::PartialCacheFallback::CardVramShortfall {
+                    detail: format!(
+                        "Hy4-flash partial expert cache pass2 pool_tokens {} < target {}",
+                        admitted.placement.pool_tokens,
+                        target_pool_tokens
+                    ),
+                },
+                next_budget: budget.saturating_mul(97) / 100,
+            }),
+            Err(err) => classify_pass2_refusal(err, budget),
         }
+    })? {
+        Ok(converged) => Ok(converged),
+        Err(reason) => Ok((inputs, fallback_off(pass1, reason))),
     }
+}
 
-    if let Some(err) = last_error {
-        return Err(err).context("Hy4-flash EXPERT_SWAP_BOUNDARY admission failed to converge");
-    }
-    let reason = if dry_omitted_online {
-        primary_fallback.unwrap_or_else(|| hy4_flash::PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
+enum Pass2Step<T> {
+    /// Zero experts fit at this cache budget; exit retries and fall back to `pass1`.
+    EmptyFill,
+    /// Immediate fallback to `pass1` with the given reason.
+    Fallback(hy4_flash::PartialCacheFallback),
+    /// Pass-2 admission converged.
+    Admitted(T),
+    /// Capacity or pool-token shortfall — preserve classified fallback reason and shrink budget.
+    CapacityRetry {
+        fallback: hy4_flash::PartialCacheFallback,
+        next_budget: u64,
+    },
+}
+
+fn classify_pass2_refusal<T>(
+    err: cuteafd_loader_placement::placement::planner::Refusal,
+    cache_budget: u64,
+) -> anyhow::Result<Pass2Step<T>> {
+    let err = anyhow::Error::new(err);
+    if is_capacity_shortfall(&err) {
+        Ok(Pass2Step::CapacityRetry {
+            fallback: classify_shortfall(&err),
+            next_budget: cache_budget.saturating_mul(96) / 100,
         })
     } else {
-        hy4_flash::PartialCacheFallback::CardVramShortfall {
-            detail: "no partial experts fit in leftover card VRAM".into(),
+        Err(err).context("Hy4-flash EXPERT_SWAP_BOUNDARY pass-2 admission failed")
+    }
+}
+
+fn run_pass2_convergence<T>(
+    mut cache_budget: u64,
+    dry_omitted_online: bool,
+    primary_fallback: Option<hy4_flash::PartialCacheFallback>,
+    mut attempt: impl FnMut(u64) -> anyhow::Result<Pass2Step<T>>,
+) -> anyhow::Result<std::result::Result<T, hy4_flash::PartialCacheFallback>> {
+    let mut last_fallback: Option<hy4_flash::PartialCacheFallback> = None;
+    for _ in 0..6 {
+        if cache_budget == 0 {
+            break;
         }
-    };
-    Ok((inputs, fallback_off(pass1, reason)))
+        match attempt(cache_budget)? {
+            Pass2Step::EmptyFill => break,
+            Pass2Step::Fallback(reason) => return Ok(Err(reason)),
+            Pass2Step::Admitted(admitted) => return Ok(Ok(admitted)),
+            Pass2Step::CapacityRetry { fallback, next_budget } => {
+                last_fallback = Some(fallback);
+                cache_budget = next_budget;
+            }
+        }
+    }
+    // Capacity retries that fail to admit a partial cache (including shrinking until the next fill
+    // stages zero experts) fall back cleanly to the already-admitted `pass1` placement while
+    // preserving the classified capacity refusal as the fallback reason. Non-capacity errors have
+    // already propagated via `?` above.
+    let reason = last_fallback
+        .or_else(|| dry_omitted_online.then_some(primary_fallback).flatten())
+        .unwrap_or_else(|| hy4_flash::PartialCacheFallback::CardVramShortfall {
+            detail: "no partial experts fit in leftover card VRAM".into(),
+        });
+    Ok(Err(reason))
 }
 
 #[cfg(test)]
@@ -1450,5 +1494,113 @@ mod expert_paging_classification_tests {
             }
             other => panic!("expected HostOrOtherShortfall, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn pass2_capacity_refusal_shrinking_to_zero_experts_falls_back_preserving_reason() -> anyhow::Result<()> {
+        // Attempt 0 hits a pass-2 `rtx0` capacity refusal; shrinking drops below minimum fill so
+        // attempt 1 stages 0 experts (`EmptyFill`). Must fall back cleanly (not error) while
+        // preserving the pass-2 capacity refusal detail.
+        let mut seen_budgets = Vec::new();
+        let outcome = run_pass2_convergence::<()>(10_000_000, false, None, |budget| {
+            seen_budgets.push(budget);
+            if seen_budgets.len() == 1 {
+                classify_pass2_refusal(
+                    Refusal::Capacity {
+                        budget: "rtx0".into(),
+                        phase: Phase::Ready,
+                        required: 97 << 30,
+                        available: 96 << 30,
+                        owners: Vec::new(),
+                    },
+                    budget,
+                )
+            } else {
+                Ok(Pass2Step::EmptyFill)
+            }
+        })?;
+        assert_eq!(seen_budgets, vec![10_000_000, 9_600_000]);
+        match outcome {
+            Err(hy4_flash::PartialCacheFallback::CardVramShortfall { detail }) => {
+                assert!(
+                    detail.contains("rtx0"),
+                    "expected preserved rtx0 refusal detail, got: {detail}"
+                );
+            }
+            other => panic!("expected CardVramShortfall fallback, got {other:?}"),
+        }
+
+        // Exhausting all 6 capacity retries without reaching 0 experts also falls back cleanly
+        // with the classified refusal (here Spark `FullContextShortfall`).
+        let mut attempts = 0usize;
+        let exhausted = run_pass2_convergence::<()>(10_000_000, false, None, |budget| {
+            attempts += 1;
+            classify_pass2_refusal(
+                Refusal::FullContextShortfall {
+                    context: 131_072,
+                    requirement: ContextRequirement::Pinned,
+                    tokens: 0,
+                    limiting: Box::new(Refusal::Capacity {
+                        budget: "spark0".into(),
+                        phase: Phase::Ready,
+                        required: 121 << 30,
+                        available: 120 << 30,
+                        owners: Vec::new(),
+                    }),
+                },
+                budget,
+            )
+        })?;
+        assert_eq!(attempts, 6);
+        match exhausted {
+            Err(hy4_flash::PartialCacheFallback::SparkCapacityShortfall { detail }) => {
+                assert!(detail.contains("spark0"), "detail lost: {detail}");
+            }
+            other => panic!("expected SparkCapacityShortfall fallback, got {other:?}"),
+        }
+
+        // Initial zero-expert fill with no prior refusal preserves the no-fit reason (or
+        // `primary_fallback` when `dry_omitted_online` was set).
+        let no_fill = run_pass2_convergence::<()>(1_000, false, None, |_| Ok(Pass2Step::EmptyFill))?;
+        match no_fill {
+            Err(hy4_flash::PartialCacheFallback::CardVramShortfall { detail }) => {
+                assert!(detail.contains("no partial experts fit"), "unexpected detail: {detail}");
+            }
+            other => panic!("expected default no-fill CardVramShortfall, got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pass2_non_capacity_error_still_propagates() {
+        let mut attempts = 0usize;
+        let err = run_pass2_convergence::<()>(10_000_000, false, None, |budget| {
+            attempts += 1;
+            if attempts == 1 {
+                classify_pass2_refusal(
+                    Refusal::Capacity {
+                        budget: "rtx0".into(),
+                        phase: Phase::Ready,
+                        required: 97 << 30,
+                        available: 96 << 30,
+                        owners: Vec::new(),
+                    },
+                    budget,
+                )
+            } else {
+                classify_pass2_refusal(
+                    Refusal::InvalidFact("synthetic corrupt partial arena metadata".into()),
+                    budget,
+                )
+            }
+        })
+        .unwrap_err();
+        assert_eq!(attempts, 2);
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("pass-2 admission failed")
+                && chain.contains("synthetic corrupt partial arena metadata"),
+            "unexpected non-capacity error chain: {chain}"
+        );
     }
 }

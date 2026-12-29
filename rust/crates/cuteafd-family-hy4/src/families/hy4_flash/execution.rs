@@ -3062,13 +3062,16 @@ impl<'a> Hy4Engine<'a> {
     }
 
     /// Legal step-boundary hook (`#1520` / `#1572`, non-blocking): drains route deltas, polls
-    /// finished fences, commits ready swaps, and schedules new `#1518` pulls. Marks the engine
-    /// terminal and drains cleanly if CUDA event polling fails.
+    /// finished fences, commits ready swaps, and schedules new `#1518` pulls. Fails closed if the
+    /// engine is already terminal, and marks the engine terminal + drains cleanly on any error.
     pub fn tick_online_expert_cache(&mut self) -> Result<()> {
-        let Some(partial) = &mut self.partial_cache else {
+        if self.partial_cache.is_none() {
             return Ok(());
-        };
-        if let Err(err) = partial.tick() {
+        }
+        self.require_live()?;
+        let lead_device = self.ranks[0].device;
+        let partial = self.partial_cache.as_mut().expect("partial cache present");
+        if let Err(err) = lead_device.run(|| partial.tick()) {
             self.terminate();
             return Err(err);
         }
@@ -6984,7 +6987,8 @@ impl<'a> Hy4Engine<'a> {
         self.partial_residual = None;
         ensure!(!self.verifying || (units.len() == 1 && units[0].rows.len() <= self.decode_rows),
             "Hy4 provisional verification requires one admitted decode unit");
-        if self.graphs_active() && priority == ReadPriority::Decode {
+        let graph_cycle_started = self.graphs_active() && priority == ReadPriority::Decode;
+        if graph_cycle_started {
             self.begin_graph_cycle()?;
             self.set_graph_cycle(priority);
         }
@@ -6998,19 +7002,27 @@ impl<'a> Hy4Engine<'a> {
             ReadPriority::Decode => ExpertV2SourceKind::Decode,
             _ => ExpertV2SourceKind::Prefill,
         };
+        let lead_device = self.ranks[0].device;
         let lead_stream = self.ranks[0].stream.raw;
-        let online_step = if priority == ReadPriority::Decode {
-            if let Some(partial) = &mut self.partial_cache {
-                // SAFETY: `lead_stream` is GPU 0's live compute stream owned by `self.ranks[0]`,
-                // paired with `end_step` below on the exact same stream, and any error drains all
-                // streams via `self.terminate()` before `partial_cache` drops.
-                unsafe { partial.begin_step(lead_stream)? }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let online_step = begin_online_step_or_terminate(
+            self,
+            graph_cycle_started,
+            |engine| {
+                if priority == ReadPriority::Decode {
+                    if let Some(partial) = &mut engine.partial_cache {
+                        // SAFETY: `lead_stream` is GPU 0's live compute stream owned by
+                        // `engine.ranks[0]`, paired with `end_step` below on the exact same
+                        // stream, and any error abandons the started graph cycle and drains all
+                        // streams via `engine.terminate()` before returning or dropping
+                        // `partial_cache`.
+                        return lead_device.run(|| unsafe { partial.begin_step(lead_stream) });
+                    }
+                }
+                Ok(None)
+            },
+            |engine| engine.abandon_graph_cycle(),
+            |engine| engine.terminate(),
+        )?;
         let mut spark = self.spark.take();
         let result = (|| {
             let waves = spark.as_mut().map(|s| s.exchange()).transpose()?;
@@ -7369,12 +7381,12 @@ impl<'a> Hy4Engine<'a> {
         let online_end = if let Some(partial) = &mut self.partial_cache {
             // SAFETY: `lead_stream` is the exact same live GPU 0 compute stream used in `begin_step`,
             // `online_step` is its returned token, and any error drains streams via `self.terminate()`.
-            unsafe { partial.end_step(online_step, lead_stream) }
+            lead_device.run(|| unsafe { partial.end_step(online_step, lead_stream) })
         } else {
             Ok(())
         };
-        let completed = if priority == ReadPriority::Decode && self.graphs_active() {
-            if result.is_ok() { self.end_graph_cycle() } else {
+        let completed = if graph_cycle_started {
+            if result.is_ok() && online_end.is_ok() { self.end_graph_cycle() } else {
                 if let Some(cycles) = self.graph_cycles.borrow_mut().as_mut() { cycles.abandon(); }
                 Ok(())
             }
@@ -7633,6 +7645,33 @@ impl super::super::hy4_common::golden::TwoSeqWaveEngine for Hy4Engine<'_> {
 impl Drop for Hy4Engine<'_> {
     fn drop(&mut self) {
         self.terminate();
+    }
+}
+
+/// Runs the online expert-cache `begin_step` phase after a decode graph cycle may have started.
+///
+/// `OnlineStepDriver::begin_step` reserves a ring slot and opens a lane epoch before submitting
+/// metadata copies in chunks; if a later chunk fails after earlier copies are already queued,
+/// propagating the error without retiring the engine would leave it reusable with an active graph
+/// cycle, an unfinished lane epoch, and partially updated device metadata. On any error this
+/// helper abandons the started graph cycle (if any) and calls `terminate` (draining streams and
+/// retiring the engine) before returning the error.
+pub(super) fn begin_online_step_or_terminate<S, T>(
+    state: &mut S,
+    graph_cycle_started: bool,
+    begin_step: impl FnOnce(&mut S) -> Result<Option<T>>,
+    abandon_graph_cycle: impl FnOnce(&mut S),
+    terminate: impl FnOnce(&mut S),
+) -> Result<Option<T>> {
+    match begin_step(state) {
+        Ok(step) => Ok(step),
+        Err(err) => {
+            if graph_cycle_started {
+                abandon_graph_cycle(state);
+            }
+            terminate(state);
+            Err(err)
+        }
     }
 }
 
@@ -8420,6 +8459,54 @@ mod tests {
         let release_at = serve.find("release_load_staging(&library)?;").unwrap();
         assert!(release_at < enable_at && enable_at < prewarm_at,
             "serve.rs must release load staging and enable expert usage before capture-only prewarm");
+    }
+
+    #[test]
+    fn run_units_terminates_and_abandons_graph_cycle_on_online_begin_step_error() {
+        let prod = include_str!("execution.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let run = prod
+            .split("    pub fn run_units(")
+            .nth(1)
+            .unwrap()
+            .split("    /// Run a single-token decode step")
+            .next()
+            .unwrap();
+        assert!(
+            !run.contains("partial.begin_step(lead_stream)?"),
+            "run_units must not propagate begin_step error via bare `?` bypassing terminal cleanup"
+        );
+        let begin_guard = run
+            .find("begin_online_step_or_terminate(")
+            .expect("run_units must guard begin_step via begin_online_step_or_terminate");
+        let begin_call = run
+            .find("partial.begin_step(lead_stream)")
+            .expect("run_units must invoke partial.begin_step");
+        let abandon_cb = run
+            .find("|engine| engine.abandon_graph_cycle()")
+            .expect("run_units must abandon started graph cycle on begin_step failure");
+        let term_cb = run
+            .find("|engine| engine.terminate()")
+            .expect("run_units must terminate/drain engine on begin_step failure");
+        assert!(
+            begin_guard < begin_call && begin_call < abandon_cb && abandon_cb < term_cb,
+            "begin_online_step_or_terminate must wrap partial.begin_step with abandon + terminate"
+        );
+        assert!(
+            run.contains("if result.is_ok() && online_end.is_ok() { self.end_graph_cycle() }"),
+            "end_step failure must also abandon the graph cycle before self.terminate()"
+        );
+
+        let tick = prod
+            .split("    pub fn tick_online_expert_cache(")
+            .nth(1)
+            .unwrap()
+            .split("    /// Orderly terminal retirement")
+            .next()
+            .unwrap();
+        assert!(
+            tick.contains("self.require_live()?;") && tick.contains("self.terminate();"),
+            "tick_online_expert_cache must refuse terminal engines and terminate on tick failure"
+        );
     }
 
 }

@@ -2413,5 +2413,145 @@ fn hy4_flash_expert_swap_boundary_plan_admission_and_fail_closed_matrix() -> any
         "tight Spark VRAM must fall back with SparkCapacityShortfall, got: {:?}",
         tight_on.partial_cache_fallback
     );
+
+    // Tight `rtx0` VRAM right above dry-run peak + minimum 1-expert fill (so attempt 0 stages >= 1
+    // expert, Pass-2 unified arena + granule/page-table overhead triggers a real `rtx0` capacity
+    // refusal, shrinking `cache_budget` makes attempt 1 stage 0 experts): must fall back cleanly to
+    // `pass1` while preserving the Pass-2 capacity refusal detail instead of failing startup!
+    let dry_inputs = {
+        let mut dry = base_inputs.clone();
+        let cap_rows = prefill.rows.max(u64::from(decode_rows)) as usize;
+        let link_shape = PrefillShape { rows: cap_rows as u64, waves: prefill.waves };
+        let [ws_scratch, ws_output] = launch.bank.card_workspace_for_rows(decode_rows as usize)?;
+        dry.links = hy4_place::spark_link_with_masks(0, 2, link_shape, replies, true)?;
+        dry.partial_expert_cache = Some(hy4_place::PartialCacheContract {
+            pinned_layers: 0,
+            arena_layout: None,
+            workspace_rows: decode_rows as usize,
+            card_workspace: [ws_scratch as u64, ws_output as u64],
+            card_scratch: launch.bank.card_scratch_for_rows(decode_rows as usize)?,
+            split: cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing::compute(
+                decode_rows as usize,
+                model.cfg.routed_expert_hidden,
+                model.cfg.topk,
+                model.cfg.experts,
+                base_inputs.routed.len(),
+            )?,
+            online: None,
+        });
+        dry
+    };
+    let dry_adm = dry_inputs.admit(req0.clone())?;
+    let dry_rtx0_peak: u64 = dry_adm
+        .solved
+        .phases
+        .iter()
+        .filter(|pb| pb.budget == "rtx0")
+        .map(|pb| pb.owned + pb.opaque)
+        .max()
+        .unwrap();
+    let rtx0_avail_at_96g = dry_adm.solved.budgets[0].available()?;
+    let rtx0_overhead_at_96g = (96u64 << 30) - rtx0_avail_at_96g;
+
+    // Find the exact minimum cache_bytes where `plan_balanced_partial_fill` first stages >= 1 expert.
+    let empty_pinned = std::collections::BTreeSet::new();
+    let stages_any = |bytes: u64| -> anyhow::Result<bool> {
+        let fill_budget = cuteafd_core::expert_cache::StartupFillBudget {
+            boundary: ExpertSwapBoundary::Static,
+            cache_bytes: bytes,
+            per_layer_local_cap: cuteafd_core::expert_cache::V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        };
+        let (_, staged, _) = launch.bank.plan_balanced_partial_fill(
+            &launch.view,
+            &launch.catalog,
+            &empty_pinned,
+            &fill_budget,
+            None,
+        )?;
+        Ok(!staged.is_empty())
+    };
+    let (mut lo, mut hi) = (0u64, 64u64 << 20);
+    assert!(stages_any(hi)?, "64 MiB must stage at least one expert");
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if stages_any(mid)? {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    let min_fill_bytes = hi;
+    // Choose slack just barely above `min_fill_bytes / 0.995` so attempt 0's `cache_budget`
+    // stages >= 1 expert, the real 2 MiB-aligned unified arena + SM120 page-table overhead refuses
+    // on `rtx0`, and shrinking by 4% (`* 96 / 100`) drops below `min_fill_bytes` so attempt 1
+    // stages zero experts (`EmptyFill`).
+    let target_slack = min_fill_bytes.saturating_mul(1000) / 995 + 4096;
+    assert!(
+        target_slack.saturating_mul(995) / 1000 >= min_fill_bytes
+            && (target_slack.saturating_mul(995) / 1000).saturating_mul(96) / 100 < min_fill_bytes,
+        "target_slack={target_slack} min_fill_bytes={min_fill_bytes} must cross threshold in one 4% shrink"
+    );
+    let tight_rtx_total = dry_rtx0_peak + rtx0_overhead_at_96g + target_slack;
+    let tight_rtx_inputs = admission::gather(&FactsRequest {
+        checkpoint,
+        experts: Experts::Fitq2(&launch),
+        cfg: &model.cfg,
+        model_core: &model.core,
+        kv_format: MlaKvLayout::Fp8,
+        swa_format: MlaKvLayout::Fp8,
+        manifest_path: Some(&installed.programs),
+        coordinator: Coordinator::Planned { rtx_bytes: vec![tight_rtx_total] },
+        attention: AttentionPlacement::Heads,
+        spark_ranks: 2,
+        spark_bytes: vec![120 << 30; 2],
+        prefill,
+        dfly2: false,
+        tp2_dflash: false,
+        decode_rows,
+        context_tokens: 0,
+        pool_tokens: Some(512 * 1024),
+        target_pool_tokens: None,
+        sequences: 16,
+        host: (512 << 30, 400 << 30),
+        host_cache_bytes: None,
+        prefix_entries: 64,
+        prefix_mark_budget: 2 << 30,
+        prefix_slots: None,
+        replies,
+        decode_graphs: true,
+        decode_graph_buckets: BucketsMode::Off,
+        expert_usage: false,
+        resident_weight_limit: None,
+        vision: MediaMode::Off,
+        vision_replicas: 1,
+        media_cache_bytes: None,
+    })?;
+    let (_, tight_rtx_fallback) = admission::admit_with_boundary(
+        Experts::Fitq2(&launch),
+        tight_rtx_inputs,
+        Onboard::Layers(0),
+        Some(512 * 1024),
+        replies,
+        &ExpertSwapOptions { boundary: ExpertSwapBoundary::Static, budget_bytes: None, ranking: None },
+    )?;
+    assert!(
+        tight_rtx_fallback.partial_expert_cache.is_none(),
+        "pass-2 rtx0 capacity refusal shrinking to 0 experts must fall back to pass1"
+    );
+    assert_eq!(tight_rtx_fallback.placement.pool_tokens, plain_off.placement.pool_tokens);
+    assert_eq!(tight_rtx_fallback.onboard, plain_off.onboard);
+    match &tight_rtx_fallback.partial_cache_fallback {
+        Some(PartialCacheFallback::CardVramShortfall { detail }) => {
+            assert!(
+                detail.contains("rtx0"),
+                "fallback must preserve pass-2 rtx0 capacity refusal (not generic no-fill), got: {detail}"
+            );
+        }
+        other => panic!("expected CardVramShortfall preserving pass-2 refusal, got: {other:?}"),
+    }
     Ok(())
 }
