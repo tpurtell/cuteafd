@@ -787,14 +787,17 @@ mod draft_cli_tests {
 
     #[test]
     fn attention_plan_override_has_one_domain_for_narrow_and_wide_execution() {
-        use cuteafd_core::coordinator_programs::AttentionReductionPlan;
+        use cuteafd_loader_glm5_flash::placement::families::glm5_flash::target_attention_plan;
         for execution in ["64", "128"] {
-            let args = parse(&["--decode-rows", execution, "--attention-plan-rows", "8"]);
-            assert_eq!(args.attention_plan_rows, Some(8));
-            assert_eq!(AttentionReductionPlan::new(engine::DECODE_ROWS, Some(7), args.attention_plan_rows)
-                .unwrap().rows(), 8);
+            let args = parse(&["--decode-rows", execution]);
+            assert_eq!(args.attention_plan_rows, None);
+            for drafts in [None, Some(7), Some(15)] {
+                assert_eq!(target_attention_plan(drafts, args.attention_plan_rows).unwrap().rows(), 8);
+            }
+            let args = parse(&["--decode-rows", execution, "--attention-plan-rows", "64"]);
+            assert_eq!(target_attention_plan(Some(7), args.attention_plan_rows).unwrap().rows(), 64);
             for rows in [0, 65, 128] {
-                assert!(AttentionReductionPlan::new(engine::DECODE_ROWS, Some(7), Some(rows)).is_err());
+                assert!(target_attention_plan(Some(7), Some(rows)).is_err());
             }
         }
     }
@@ -3490,9 +3493,8 @@ impl Opened {
                 "the provisional attention drafter does not fit this target");
             Ok(drafts)
         }).transpose()?;
-        // m64 and m128 are execution capacities of one numerical domain.
-        let attention_plan = cuteafd_core::coordinator_programs::AttentionReductionPlan::new(
-            engine::DECODE_ROWS, active_drafts, args.attention_plan_rows)?;
+        let attention_plan = cuteafd_loader_glm5_flash::placement::families::glm5_flash::target_attention_plan(
+            active_drafts, args.attention_plan_rows)?;
         let launch = select_launch(args, self.cfg.kv_cache)?;
         let programs = self.library.programs()?.for_launch(&launch, Some(attention_plan), |name|
             glmf_startup_program(name, args.split_device.is_some(), args.resolved_decode_rows() > engine::DECODE_ROWS))?;
@@ -4123,13 +4125,13 @@ impl Opened {
         let pages = (pool_tokens + reserved_units as usize * engine::UNIT_ROWS).div_ceil(engine::PAGE_ROWS);
         let mut engine = engine::GlmfEngine::new(&self.library, &programs, self.cfg.clone(), model, std::rc::Rc::clone(&stream_owner),
             max_context, args.prefill_rows, args.prefill_waves, args.prefill_span_rows, pages, args.slots, embedding, index_cache,
-            args.kda_state, args.resolved_decode_rows(), records, context_mode, args.prefix_marks == prefix::PrefixMarks::Pool,
+            args.kda_state, args.resolved_decode_rows(), attention_plan, records, context_mode,
+            args.prefix_marks == prefix::PrefixMarks::Pool,
             &execution, step_experts)?;
         engine.set_decode_graphs(args.decode_graphs);
         probe("engine")?;
         engine.admitted_host = admitted_host;
         engine.max_pool_tokens_no_onboard = placement.max_pool_tokens_no_onboard;
-        engine.attention_plan = attention_plan;
         engine.spark_bf16 = self.checkpoint.spark_input_is_bf16();
 
         tracing::info!(index_cache = ?engine.index_cache, pool_tokens, reserved_units, "GLM 5.3 Flash DSA index cache");
