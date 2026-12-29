@@ -102,21 +102,39 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
     let geometry = cuteafd_core::prefix::HostCacheGeometry { unit_rows: page_rows, page_bytes: page * gpus as u64,
         mark_bytes: mark * gpus as u64, draft_bytes: 0, draft_page_bytes: 0 };
     let host_total = request.host.0;
-    let quota = if !host_cache { 0 } else {
+    let raw_quota = if !host_cache { 0 } else {
         geometry.resolve(request.host_cache_bytes, context.maximum, shape.sequences as u64, host_total, geometry.chunk_bytes())
             .context("the host prefix cache of GLM-5.4 does not fit its quota")?
     };
     if request.kv_tier.is_enabled() {
         ensure!(
-            quota > 0,
+            raw_quota > 0,
             "GLM-5.4 KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled); pass --host-cache-bytes auto|<size> (#1521)",
             request.kv_tier.label()
         );
     }
+    let kv_tier_host = if request.kv_tier.is_enabled() {
+        Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                request.kv_tier,
+                raw_quota,
+                request.host_cache_bytes.is_some(),
+                &request.sparks,
+                request.target_pool_tokens,
+                geometry,
+                request.prefix_entries,
+                None,
+            )
+            .context("GLM-5.4 KV_TIER host vault sizing")?,
+        )
+    } else {
+        None
+    };
+    let quota = kv_tier_host.map_or(raw_quota, |p| p.total_pinned_bytes);
     // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots hold live device marks until
     // KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead of shrinking
     // to 2 HostStore staging slots.
-    let host_stages_marks = quota > 0 && !request.kv_tier.is_enabled();
+    let host_stages_marks = raw_quota > 0 && !request.kv_tier.is_enabled();
     let mark_slots = match request.prefix_entries {
         0 => 0,
         entries => request.prefix_slots.unwrap_or_else(|| cuteafd_core::prefix::mark_slots_with_host(shape.sequences as u64,
@@ -169,6 +187,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         code,
         graph_reserve,
         host_prefix: HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) },
+        raw_host_quota_bytes: raw_quota,
+        host_geometry: geometry,
+        prefix_entries: request.prefix_entries,
+        kv_tier_host,
         budgets,
         resident_weight_limit: request.resident_weight_limit,
         static_expert_cache: None,

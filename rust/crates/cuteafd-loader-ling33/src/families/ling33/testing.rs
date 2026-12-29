@@ -3788,5 +3788,144 @@ mod tests {
 
         assert!(!plan_for(KvTierPlanMode::Spark, 0, None).placement_supported);
         assert!(!plan_for(KvTierPlanMode::Spark, 4, Some(OnboardSetting::Layers(68))).placement_supported);
+
+        // 6. `#1623` byte-based mark sizing + planner/admission exact-byte parity across BOTH
+        //    Ling-3.3 F32 KDA (260.87 MiB/mark) and BF16 KDA (134.87 MiB/mark):
+        //    - Under `KV_TIER=spark` + `HOST_CACHE_BYTES=auto`, planner charges <= 4 GiB
+        //      (`AUTO_SPARK_MARK_MAX_BYTES`), NEVER the full 32 GiB auto host quota!
+        //    - `report.host_budget_bytes == host_ledger.host_budget_bytes == expected_plan.total_pinned_bytes`
+        //      AND `admitted.solved` `host.prefix.*` allocations match exact chunk bytes!
+        //    - Explicit `HOST_CACHE_BYTES=16 GiB` overrides the 4 GiB auto cap up to the
+        //      exact byte-aligned slot count.
+        use cuteafd_core::prefix::{
+            plan_kv_tier_host_vault, KvTierHostVaultRequest, KvTierMarkSizingMode,
+            AUTO_SPARK_MARK_MAX_BYTES, DEFAULT_KV_TIER_MIN_TOKENS,
+        };
+        use cuteafd_core::remote_arena::spark_kv_tier_capacity_units;
+        for kda in [
+            cuteafd_loader_placement::family_options::KdaStateStorage::F32,
+            cuteafd_loader_placement::family_options::KdaStateStorage::Bf16,
+        ] {
+            let plan_kda = |host_cache_bytes: Option<u64>, kv_tier: KvTierPlanMode| {
+                input
+                    .plan(&PlanOptions {
+                        placement: ExpertPlacement::Sparks { ranks: 4 },
+                        vision: MediaMode::Off,
+                        layout: Some(LayoutOptions {
+                            host_memory: Some(host.host_ram),
+                            rtx_bytes: vec![96 << 30; 2],
+                            workspace_manifest: Some(programs.clone()),
+                            context_tokens: 32768,
+                            concurrency: 8,
+                            kda_state: kda,
+                            host_cache_bytes,
+                            kv_tier,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    })
+                    .unwrap()
+            };
+            let rep_auto = plan_kda(None, KvTierPlanMode::Spark);
+            assert!(rep_auto.fits && rep_auto.placement_supported, "{kda:?} auto: {:?}", rep_auto.hints);
+            let kda_state = KdaState::from_storage(kda).unwrap();
+            let launch_kda = Launch::open(
+                &view,
+                Arc::new(Catalog::open(&view).unwrap()),
+                &LaunchRequest {
+                    purpose: Purpose::Serve,
+                    programs: &programs,
+                    sms: &[188, 188],
+                    sparks: 4,
+                    drafts: false,
+                    kv_cache: MlaKvLayout::Fp8,
+                    kda_state,
+                    decode_rows: 64,
+                    prefill_rows: 4096,
+                    waves: 1,
+                    context: 32768,
+                    sequences: 8,
+                    prefill: fitq_prefill::Request::Auto,
+                    decode: fitq_decode::Request::AUTO,
+                },
+            )
+            .unwrap();
+            let gathered = gather(&launch_kda, 4, KvTierPlanMode::Spark, None, 64, None).unwrap();
+            let spark0 = rep_auto
+                .memory_layout
+                .as_ref()
+                .unwrap()
+                .devices
+                .iter()
+                .find(|d| d.kind == DeviceKind::Spark && d.index == 0)
+                .unwrap();
+            let per_rank_arena: u64 = spark0
+                .items
+                .iter()
+                .filter(|i| i.group == OWNER_REMOTE_ARENA_KV)
+                .map(|i| i.bytes)
+                .sum();
+            let spark_units = spark_kv_tier_capacity_units(
+                per_rank_arena,
+                4,
+                &gathered.spark_kv_components().unwrap(),
+            )
+            .unwrap();
+            let expected_auto = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+                mode: KvTierPlanMode::Spark,
+                host_quota_bytes: gathered.raw_host_quota_bytes,
+                explicit_host_budget: false,
+                spark_vault_units: spark_units,
+                native_unit_rows: 64,
+                min_tokens: DEFAULT_KV_TIER_MIN_TOKENS,
+                page_bytes: gathered.host_geometry.page_bytes,
+                mark_bytes: gathered.host_geometry.mark_bytes,
+                cache_max_entries: 64,
+            })
+            .unwrap();
+            assert_eq!(expected_auto.sizing_mode, KvTierMarkSizingMode::AutoByteBounded);
+            assert!(
+                expected_auto.total_pinned_bytes > 0
+                    && expected_auto.total_pinned_bytes <= AUTO_SPARK_MARK_MAX_BYTES,
+                "Ling-3.3 {kda:?} auto must stay <= 4 GiB, got {} B",
+                expected_auto.total_pinned_bytes
+            );
+            assert!(
+                expected_auto.total_pinned_bytes < gathered.raw_host_quota_bytes / 4,
+                "Ling-3.3 {kda:?} auto must not pin the full 32 GiB host quota"
+            );
+            assert_eq!(rep_auto.host_budget_bytes, expected_auto.total_pinned_bytes);
+            assert_eq!(
+                rep_auto.host_ledger.as_ref().unwrap().host_budget_bytes,
+                expected_auto.total_pinned_bytes
+            );
+
+            // Explicit 16 GiB override exceeds 4 GiB auto cap and charges exact slot-aligned bytes.
+            let rep_explicit = plan_kda(Some(16 << 30), KvTierPlanMode::Spark);
+            assert!(rep_explicit.fits && rep_explicit.placement_supported, "{kda:?} explicit: {:?}", rep_explicit.hints);
+            assert!(
+                rep_explicit.host_budget_bytes > AUTO_SPARK_MARK_MAX_BYTES
+                    && rep_explicit.host_budget_bytes <= (16 << 30),
+                "Ling-3.3 {kda:?} explicit 16 GiB override got {} B",
+                rep_explicit.host_budget_bytes
+            );
+            assert_eq!(
+                rep_explicit.host_ledger.as_ref().unwrap().host_budget_bytes,
+                rep_explicit.host_budget_bytes
+            );
+        }
+        // Solver `host.prefix.*` allocations match exact planned `kv_tier_host` bytes (zero slack).
+        let solved_prefix_bytes: u64 = admitted
+            .solved
+            .facts
+            .allocations
+            .iter()
+            .filter(|a| a.id.starts_with("host.prefix."))
+            .map(|a| a.bytes)
+            .sum();
+        assert_eq!(
+            solved_prefix_bytes,
+            spark.kv_tier_host.unwrap().total_pinned_bytes
+        );
     }
 }

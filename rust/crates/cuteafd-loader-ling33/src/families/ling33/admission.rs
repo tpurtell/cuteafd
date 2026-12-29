@@ -160,7 +160,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let draft_mark = draft.as_ref().map_or(Ok(0), |draft| draft.drafter.mark_bytes())?;
     let geometry = host_cache_geometry(cfg, gpus, launch.kv_cache, launch.kda_state, draft_mark)?;
     let host_total = request.host.0;
-    let quota = if !host_cache {
+    let raw_quota = if !host_cache {
         0
     } else {
         geometry
@@ -175,15 +175,33 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     };
     if request.kv_tier.is_enabled() {
         ensure!(
-            quota > 0,
+            raw_quota > 0,
             "Ling-3.3-flash KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled); pass --host-cache-bytes auto|<size> (#1521)",
             request.kv_tier.label()
         );
     }
+    let kv_tier_host = if request.kv_tier.is_enabled() {
+        Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                request.kv_tier,
+                raw_quota,
+                request.host_cache_bytes.is_some(),
+                &request.sparks,
+                request.target_pool_tokens,
+                geometry,
+                request.prefix_entries,
+                None,
+            )
+            .context("Ling-3.3-flash KV_TIER host vault sizing")?,
+        )
+    } else {
+        None
+    };
+    let quota = kv_tier_host.map_or(raw_quota, |p| p.total_pinned_bytes);
     // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots hold live device marks until
     // KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead of shrinking
     // to 2 HostStore staging slots.
-    let host_stages_marks = quota > 0 && !request.kv_tier.is_enabled();
+    let host_stages_marks = raw_quota > 0 && !request.kv_tier.is_enabled();
     let mark_slots = match request.prefix_entries {
         0 => 0,
         entries => request.prefix_slots.unwrap_or_else(|| {
@@ -291,6 +309,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
             quota_bytes: quota,
             chunk_bytes: geometry.chunk_bytes().min(quota.max(1)),
         },
+        raw_host_quota_bytes: raw_quota,
+        host_geometry: geometry,
+        prefix_entries: request.prefix_entries,
+        kv_tier_host,
         budgets,
         resident_weight_limit: request.resident_weight_limit,
         partial_expert_cache: None,

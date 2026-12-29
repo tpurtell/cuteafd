@@ -266,6 +266,7 @@ mod tests {
                 pool: Some(32768), target: None, slots: 4, rows: 4096, head_rows: 64, mark_slots: 4,
                 device_sampling: true, peer_diagnostics: false,
                 weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
+                kv_tier_host: None,
                 graphs: &graphs, drafter }, budgets, 64 << 20))
         };
         let alone = solve(1, None)?;
@@ -351,6 +352,7 @@ mod tests {
             pool: Some(32768), target: None, slots: 64, rows: 4096, head_rows: 128, mark_slots: 80,
             device_sampling: true, peer_diagnostics: false,
             weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
+            kv_tier_host: None,
             graphs: &graphs, drafter: Some(&drafter),
         }, vec![
             budget("rtx0", vec![p::Location::coordinator(0)]),

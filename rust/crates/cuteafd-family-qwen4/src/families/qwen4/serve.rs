@@ -581,8 +581,14 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
     ) -> Result<Option<crate::shared::kv_paging::KvTierRuntime<'a, HostCopyEngine<'a>, Self::Meta>>>
     {
         let mode = args.kv_tier.into_mode();
+        let planned_host_vault = *self.engine.planned_kv_tier_host.borrow();
         if !mode.uses_spark() {
-            return crate::shared::kv_paging::build_shared_kv_tier_runtime(args, family, cache);
+            return crate::shared::kv_paging::build_shared_kv_tier_runtime_with_plan(
+                args,
+                family,
+                cache,
+                planned_host_vault,
+            );
         }
         let host_quota_bytes = self.engine.host_prefix_config.as_ref().map_or(0, |c| c.bytes);
         anyhow::ensure!(
@@ -626,6 +632,7 @@ impl<'e, 'a> Backend<'a> for Qwen4Backend<'e, 'a> {
                 vault_limits: None,
                 topology: self.engine.spark_kv_topology.borrow().clone(),
                 kv_format: self.engine.kv_format.label(),
+                planned_host_vault,
             },
         )
     }

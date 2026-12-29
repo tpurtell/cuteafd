@@ -220,34 +220,103 @@ fn fill(
     options: &LayoutOptions,
     onboard: Onboard,
 ) -> Result<MemoryLayout> {
-    let (inputs, admitted) = if options.expert_swap_boundary.is_enabled() {
-        let swap = ExpertSwapOptions {
-            boundary: options.expert_swap_boundary,
-            ..Default::default()
-        };
-        let (inputs, admitted) =
-            admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
-        let admitted = plan_transfer(launch, &inputs, admitted)?;
+    let run_admit = |inputs: Ling33Inputs| -> Result<(Ling33Inputs, crate::families::ling33::placement::Admitted)> {
+        if options.expert_swap_boundary.is_enabled() {
+            let swap = ExpertSwapOptions {
+                boundary: options.expert_swap_boundary,
+                ..Default::default()
+            };
+            let (inputs, admitted) =
+                admit_with_boundary(launch, inputs, onboard, options.spark_reply_formats, &swap)?;
+            let admitted = plan_transfer(launch, &inputs, admitted)?;
+            Ok((inputs, admitted))
+        } else {
+            let admitted = admit_by_route(launch, &inputs, onboard, options.spark_reply_formats)?;
+            Ok((inputs, admitted))
+        }
+    };
+    let (mut inputs, mut admitted) = run_admit(inputs)?;
+    let mut spark_kv_plan = if options.kv_tier.uses_spark() {
+        let components = inputs.spark_kv_components()?;
+        let unit_rows = (crate::families::ling33::cache::PAGE_ROWS
+            * crate::families::ling33::cache::INDEX_RATIO) as u16;
+        let initial_spark = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &admitted.solved,
+            inputs.sparks,
+            unit_rows,
+            &components,
+            options.target_pool_tokens,
+        )
+        .with_context(|| {
+            format!(
+                "Ling-3.3-flash KV_TIER={} Spark vault admission refused",
+                options.kv_tier.label()
+            )
+        })?;
+        let exact_host_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+            options.kv_tier,
+            inputs.raw_host_quota_bytes,
+            options.host_cache_bytes.is_some(),
+            initial_spark.runtime_capacity_units()?,
+            inputs.host_geometry,
+            inputs.prefix_entries,
+            None,
+        )?;
+        if inputs.kv_tier_host != Some(exact_host_plan) {
+            inputs.kv_tier_host = Some(exact_host_plan);
+            inputs.host_prefix.quota_bytes = exact_host_plan.total_pinned_bytes;
+            let (refined_inputs, refined_admitted) = run_admit(inputs)?;
+            inputs = refined_inputs;
+            admitted = refined_admitted;
+            let refined_spark = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &admitted.solved,
+                inputs.sparks,
+                unit_rows,
+                &components,
+                options.target_pool_tokens,
+            )
+            .with_context(|| {
+                format!(
+                    "Ling-3.3-flash KV_TIER={} Spark vault admission refused",
+                    options.kv_tier.label()
+                )
+            })?;
+            let final_host_plan = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                options.kv_tier,
+                inputs.raw_host_quota_bytes,
+                options.host_cache_bytes.is_some(),
+                refined_spark.runtime_capacity_units()?,
+                inputs.host_geometry,
+                inputs.prefix_entries,
+                None,
+            )?;
+            inputs.kv_tier_host = Some(final_host_plan);
+            inputs.host_prefix.quota_bytes = final_host_plan.total_pinned_bytes;
+            Some(refined_spark)
+        } else {
+            Some(initial_spark)
+        }
+    } else {
+        None
+    };
+    if options.expert_swap_boundary.is_enabled() {
         report
             .unqualified_work_warnings
             .push(routed::expert_swap_unqualified_warning(
                 options.expert_swap_boundary,
                 inputs.sparks,
             ));
-        (inputs, admitted)
-    } else {
-        let admitted = admit_by_route(launch, &inputs, onboard, options.spark_reply_formats)?;
-        (inputs, admitted)
-    };
+    }
     let placed = admitted.placement;
     let held = placed.onboard_layers;
     report.encoder = inputs.vision.as_ref().and_then(|v| v.admitted(&admitted.solved));
     report.exl3_decode = launch.decode_decision.clone();
     report.phase_ledger = Some(SolvedPhaseLedger::from(&admitted.solved));
-    report.host_budget_bytes = inputs.host_prefix.quota_bytes;
+    let effective_host_budget = inputs.effective_host_budget_bytes();
+    report.host_budget_bytes = effective_host_budget;
     report.host_ledger = Some(crate::families::ling33::placement::host_ledger(
         &admitted.solved,
-        inputs.host_prefix.quota_bytes,
+        effective_host_budget,
     )?);
     if let (Some(inventory), Some(bank)) = (&mut report.fitq2, launch.bank.fitq()) {
         inventory.expert_tile_order = Some(bank.tile_order);
@@ -342,33 +411,27 @@ fn fill(
         |gpu| inputs.dense.cards[gpu].arena.bytes(),
         &mut notes,
     )?;
-    if options.kv_tier.uses_spark() {
-        let components = inputs.spark_kv_components()?;
-        let unit_rows = (crate::families::ling33::cache::PAGE_ROWS
-            * crate::families::ling33::cache::INDEX_RATIO) as u16;
-        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &admitted.solved,
-            inputs.sparks,
-            unit_rows,
-            &components,
-            options.target_pool_tokens,
-        )
-        .with_context(|| {
-            format!(
-                "Ling-3.3-flash KV_TIER={} Spark vault admission refused",
-                options.kv_tier.label()
-            )
-        })?;
+    if let Some(spark_kv_plan) = spark_kv_plan.take() {
         cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, &spark_kv_plan);
+        let host_note = inputs
+            .kv_tier_host
+            .as_ref()
+            .map(cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary)
+            .unwrap_or_default();
         notes.push(format!(
-            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, {host_note})",
             options.kv_tier.label(),
             spark_kv_plan.per_rank_arena_bytes as f64 / GIB,
             spark_kv_plan.cluster_arena_bytes as f64 / GIB,
             spark_kv_plan.complete_vault_tokens,
             spark_kv_plan.complete_native_units,
             spark_kv_plan.per_rank_registration_bytes,
-            inputs.host_prefix.quota_bytes as f64 / GIB,
+        ));
+    } else if let Some(host_plan) = &inputs.kv_tier_host {
+        notes.push(format!(
+            "KV_TIER={}: {}",
+            options.kv_tier.label(),
+            cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary(host_plan),
         ));
     }
     if inputs.sparks > 0 {

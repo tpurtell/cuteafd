@@ -1325,6 +1325,41 @@ fn assess_fitq2_host(
         native_mtp.is_some(),
         args.mark_ring_bytes,
     )?;
+    if args.kv_tier_mode().is_enabled() && host.prefix_quota > 0 {
+        if let Some((prefix, _)) = &args.planner_host_prefix {
+            let allow_rotated_i4mr =
+                cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::is_public_rht128_i4mr(
+                    topology.rtx_ranks,
+                    topology.spark_ranks,
+                    args.kv_format,
+                );
+            let mut host_geom =
+                cuteafd_loader_qwen4::placement::families::qwen4::host::prefix_geometry_for_moe_rht128(
+                    cfg,
+                    cfg.layers,
+                    native_mtp.is_some(),
+                    args.kv_format,
+                    allow_rotated_i4mr,
+                )
+                .map_err(|e| anyhow::anyhow!("FITQ 2.0 KV_TIER host geometry: {e}"))?;
+            host_geom.mark_bytes = host_geom
+                .mark_bytes
+                .checked_add(args.mark_ring_bytes)
+                .context("FITQ 2.0 KV_TIER host mark overflow")?;
+            let explicit_host_budget = matches!(prefix.host_cache_bytes, HostBudget::Bytes(_));
+            let spark_caps: Vec<u64> = vec![128u64 << 30; topology.spark_ranks];
+            host.kv_tier_host = Some(cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                args.kv_tier_mode().into_plan_mode(),
+                host.prefix_quota,
+                explicit_host_budget,
+                &spark_caps,
+                None,
+                host_geom,
+                prefix_entries,
+                Some(prefix.prefix_cache_min_tokens as u64),
+            )?);
+        }
+    }
     host.loaded_media_cache = args.planner_media_cache_bytes;
 
     let pool_units = units_of(u64::try_from(pool_tokens)?).max(1);

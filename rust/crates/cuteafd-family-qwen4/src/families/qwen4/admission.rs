@@ -807,15 +807,50 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         waves: usize::try_from(waves)?, spark: spark_ranks > 0, mtp: mtp && cfg.mtp_layers > 0, ple_ids: !mapped,
         packed_decode_tables: cuteafd_loader_qwen4::families::qwen4::packs_prefill(cfg.architecture, owners, spark_ranks > 0, mtp && cfg.mtp_layers > 0) }
         .bounds_for_unit_prefill(cfg, decode_rows, unit_prefill)?;
-    let (prefix_quota, prefix_chunk) = match &args.planner_host_prefix {
-        Some((prefix, concurrency)) if prefix.prefix_cache_entries != 0 && prefix.host_cache_bytes.enabled() =>
-            qwen4::host::prefix_quota(if heads {
-                    qwen4::host::prefix_geometry_heads(cfg, layers, mtp, args.kv_format, decode_rows)?
-                } else { qwen4::host::prefix_geometry(cfg, layers, mtp, args.kv_format)? },
-                match prefix.host_cache_bytes { crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
-                    crate::shared::prefix::HostBudget::Auto => None },
-                args.max_context as u64, *concurrency as u64, total)?,
-        _ => (0, 0),
+    let (prefix_quota, prefix_chunk, prefix_geometry) = match &args.planner_host_prefix {
+        Some((prefix, concurrency)) if prefix.prefix_cache_entries != 0 && prefix.host_cache_bytes.enabled() => {
+            let geom = if heads {
+                qwen4::host::prefix_geometry_heads(cfg, layers, mtp, args.kv_format, decode_rows)?
+            } else {
+                qwen4::host::prefix_geometry(cfg, layers, mtp, args.kv_format)?
+            };
+            let (q, c) = qwen4::host::prefix_quota(
+                geom,
+                match prefix.host_cache_bytes {
+                    crate::shared::prefix::HostBudget::Bytes(bytes) => Some(bytes),
+                    crate::shared::prefix::HostBudget::Auto => None,
+                },
+                args.max_context as u64,
+                *concurrency as u64,
+                total,
+            )?;
+            (q, c, Some(geom))
+        }
+        _ => (0, 0, None),
+    };
+    let kv_tier_host = if args.kv_tier_mode().is_enabled() && prefix_quota > 0 {
+        if let (Some((prefix, concurrency)), Some(geom)) = (&args.planner_host_prefix, prefix_geometry) {
+            let explicit_host_budget = matches!(
+                prefix.host_cache_bytes,
+                crate::shared::prefix::HostBudget::Bytes(_)
+            );
+            let entries = prefix.mark_rule_with_host(*concurrency, true).entries as u64;
+            let spark_caps: Vec<u64> = vec![128u64 << 30; spark_ranks];
+            Some(cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                args.kv_tier_mode().into_plan_mode(),
+                prefix_quota,
+                explicit_host_budget,
+                &spark_caps,
+                None,
+                geom,
+                entries,
+                Some(prefix.prefix_cache_min_tokens as u64),
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
     };
     let spark = if spark_ranks > 0 {
         let intake_rows = unit_rows.checked_mul(waves).context("Qwen Spark intake rows overflow")?;
@@ -833,7 +868,7 @@ fn host_owners_with_memory(args: &EngineArgs, cfg: &Qwen4Config, layers: usize, 
         pinned_logits: pinned_logits_bytes_rows(owners, cfg.vocab_size as u64, decode_rows)?,
         mtp_pinned_logits: mtp_pinned_logits_bytes(unit_prefill, mtp && cfg.mtp_layers > 0, cfg.vocab_size as u64)?,
         scoring_logits: scoring_logits_bytes_rows(shape.span_rows, cfg.vocab_size as u64, decode_rows)?,
-        prefix_quota, prefix_chunk,
+        prefix_quota, prefix_chunk, kv_tier_host,
         // When `QwenEncoders` prices a planned local RTX encoder, it owns `media_cache`
         // (`qwen.encoder.*.media`) directly so host media cache is never double-charged.
         loaded_media_cache: if args.serving_encoder.as_ref()

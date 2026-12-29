@@ -1338,7 +1338,7 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let served_context = usize::try_from(admitted.solved.served_context())?;
             let admitted_context = usize::try_from(inputs.context.maximum)?;
             let mark_slots = inputs.prefix_mark_slots;
-            let host_quota = inputs.host_prefix.quota_bytes;
+            let host_quota = inputs.raw_host_quota_bytes;
 
             // The bundled ViT owner starts on its admitted device before the target
             // load, so its deferred arena lands in the same dense push group.
@@ -1609,7 +1609,20 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
             let logits_device = engine.logits_device_id();
             let mut backend = Hy4Backend::new(engine, served_context, unit_rows,
                 worker_args.prefill_packing, host, &worker_args.snapshot, media.preparer.is_some())?;
+            let explicit_host_budget = matches!(
+                worker_args.prefix.host_cache_bytes,
+                crate::shared::prefix::budget::HostBudget::Bytes(_)
+            );
             if let Some(spark_kv_plan) = spark_kv_plan {
+                let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    kv_tier_mode.into_plan_mode(),
+                    host_quota,
+                    explicit_host_budget,
+                    spark_kv_plan.runtime_capacity_units()?,
+                    inputs.host_geometry,
+                    inputs.prefix_entries,
+                    Some(worker_args.prefix.prefix_cache_min_tokens as u64),
+                )?;
                 backend = backend.with_spark_kv_tier(
                     crate::shared::prefix::SparkKvTierSpec {
                         library: Arc::clone(&library),
@@ -1621,7 +1634,19 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
                     },
                     format!("{}xRTX+{}xSpark", device_ids.len(), worker_args.peers.len()),
                     host_quota,
+                    Some(planned_host_vault),
                 );
+            } else if kv_tier_mode.is_enabled() {
+                let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                    kv_tier_mode.into_plan_mode(),
+                    host_quota,
+                    explicit_host_budget,
+                    0,
+                    inputs.host_geometry,
+                    inputs.prefix_entries,
+                    Some(worker_args.prefix.prefix_cache_min_tokens as u64),
+                )?;
+                backend = backend.with_planned_kv_tier_host(planned_host_vault);
             }
             let mut image = media.preparer.clone();
             let mut health = media.encoder.health_handle();
@@ -2205,6 +2230,16 @@ mod tests {
                 quota_bytes: 0,
                 chunk_bytes: 1,
             },
+            raw_host_quota_bytes: 0,
+            host_geometry: cuteafd_core::prefix::HostCacheGeometry {
+                unit_rows: 64,
+                page_bytes: 0,
+                mark_bytes: 0,
+                draft_bytes: 0,
+                draft_page_bytes: 0,
+            },
+            prefix_entries: 0,
+            kv_tier_host: None,
             engram_mapped: MappedPlacement { mapped: 4, ..Default::default() },
             engram_row_cache_bytes: 16 << 20,
             engram_staging_bytes: 32 << 20,

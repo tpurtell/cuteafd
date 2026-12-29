@@ -698,7 +698,8 @@ pub async fn run(mut args: Args, loading: crate::shared::api::LoadingListener) -
                     admitted.served_context,
                     admitted.host,
                     boot.prefill_packing,
-                )?;
+                )?
+                .with_planned_kv_tier_host(admitted.planned_kv_tier_host);
             let _coverage_session = backend.engine.graph_coverage.session();
             let mut media = MediaAdmission::new(EmbeddingCache::new(0), Encoder::Off, lanes);
             let length = boot.draft_length.clone();

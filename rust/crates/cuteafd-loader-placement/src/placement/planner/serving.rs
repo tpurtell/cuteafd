@@ -437,6 +437,63 @@ impl RouteCheckOwners<'_> {
     }
 }
 
+/// Exact pinned coordinator host-DDR5 allocations for a `#1521`/`#1623` `KV_TIER` host vault
+/// plan (`other_bytes == 0`), matching `CudaPrefixHostVault` + `CudaMarkSideVaultState`
+/// chunk-for-chunk and byte-for-byte.
+pub fn kv_tier_host_allocations(
+    plan: &cuteafd_core::prefix::KvTierHostVaultPlan,
+    prefix: &str,
+    lifetime: Lifetime,
+) -> Result<Vec<Allocation>, Refusal> {
+    if prefix.is_empty() {
+        return Err(Refusal::InvalidFact("empty KV-tier host prefix owner identity".into()));
+    }
+    if plan.total_pinned_bytes == 0 {
+        return Ok(vec![]);
+    }
+    let mut owners = Vec::with_capacity(plan.total_chunk_count());
+    let mut total = 0u64;
+    for (index, bytes) in plan.kv_chunks.chunk_sizes().into_iter().enumerate() {
+        if bytes == 0 || usize::try_from(bytes).is_err() {
+            return Err(Refusal::InvalidFact("invalid KV-tier host KV chunk size".into()));
+        }
+        total = total
+            .checked_add(bytes)
+            .ok_or(Refusal::Overflow("KV-tier host KV chunk sum"))?;
+        owners.push(Allocation::buffer(
+            format!("{prefix}.kv.{index}"),
+            Location::PINNED,
+            bytes,
+            lifetime,
+            Category::Prefix,
+            "retained host prefix chunk",
+        ));
+    }
+    for (index, bytes) in plan.mark_chunks.chunk_sizes().into_iter().enumerate() {
+        if bytes == 0 || usize::try_from(bytes).is_err() {
+            return Err(Refusal::InvalidFact("invalid KV-tier host mark chunk size".into()));
+        }
+        total = total
+            .checked_add(bytes)
+            .ok_or(Refusal::Overflow("KV-tier host mark chunk sum"))?;
+        owners.push(Allocation::buffer(
+            format!("{prefix}.mark.{index}"),
+            Location::PINNED,
+            bytes,
+            lifetime,
+            Category::Prefix,
+            "retained host prefix chunk",
+        ));
+    }
+    if total != plan.total_pinned_bytes {
+        return Err(Refusal::InvalidFact(format!(
+            "KV-tier host chunk sum ({total} B) != total_pinned_bytes ({} B)",
+            plan.total_pinned_bytes
+        )));
+    }
+    Ok(owners)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ServingOwners {
     pub selector: SelectorOwners,
@@ -447,16 +504,34 @@ impl ServingOwners {
     pub const LIFETIME: Lifetime = Lifetime { first: Phase::Warmup, last: Phase::Growth };
 
     pub fn allocations(self) -> Result<Vec<Allocation>, Refusal> {
+        self.allocations_with_kv_tier(None)
+    }
+
+    pub fn allocations_with_kv_tier(
+        self,
+        kv_tier_host: Option<&cuteafd_core::prefix::KvTierHostVaultPlan>,
+    ) -> Result<Vec<Allocation>, Refusal> {
         let mut owners = self.selector.allocations("selector", Self::LIFETIME)?;
-        owners.extend(self.prefix.allocations("host.prefix", Self::LIFETIME)?);
+        match kv_tier_host {
+            Some(plan) => owners.extend(kv_tier_host_allocations(plan, "host.prefix", Self::LIFETIME)?),
+            None => owners.extend(self.prefix.allocations("host.prefix", Self::LIFETIME)?),
+        }
         Ok(owners)
     }
 
     pub fn components(self, maximum_pages: u64) -> Result<Vec<Component>, Refusal> {
+        self.components_with_kv_tier(maximum_pages, None)
+    }
+
+    pub fn components_with_kv_tier(
+        self,
+        maximum_pages: u64,
+        kv_tier_host: Option<&cuteafd_core::prefix::KvTierHostVaultPlan>,
+    ) -> Result<Vec<Component>, Refusal> {
         if maximum_pages == 0 {
             return Err(Refusal::InvalidFact("serving owners require a positive pool domain".into()));
         }
-        Ok(self.allocations()?.into_iter().map(|owner| {
+        Ok(self.allocations_with_kv_tier(kv_tier_host)?.into_iter().map(|owner| {
             let bytes = ByteCurve::fixed(owner.bytes, maximum_pages);
             Component::allocation(owner, bytes, false, maximum_pages)
         }).collect())
@@ -691,5 +766,81 @@ mod tests {
             assert_eq!(contract.facts(&[0, 0], pages).unwrap().allocations, exact);
         }
         assert!(serving.components(0).is_err());
+    }
+
+    #[test]
+    fn kv_tier_host_allocations_match_plan_chunks_and_bytes_exactly() {
+        use cuteafd_core::prefix::{
+            plan_kv_tier_host_vault, KvTierHostVaultRequest, KvTierPlanMode,
+            AUTO_SPARK_MARK_MAX_BYTES, DEFAULT_KV_TIER_MIN_TOKENS,
+        };
+        const GIB: u64 = 1 << 30;
+
+        // Ling-3.3 BF16 KDA under KV_TIER=spark + auto (32 GiB): 30 chunks of 141,425,424 B (< 4 GiB).
+        let ling_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+            mode: KvTierPlanMode::Spark,
+            host_quota_bytes: 32 * GIB,
+            explicit_host_budget: false,
+            spark_vault_units: (240 * GIB) / 1_587_456,
+            native_unit_rows: 256,
+            min_tokens: DEFAULT_KV_TIER_MIN_TOKENS,
+            page_bytes: 1_587_456,
+            mark_bytes: 141_425_424,
+            cache_max_entries: 20,
+        })
+        .unwrap();
+        let ling_allocs =
+            kv_tier_host_allocations(&ling_plan, "host.prefix", ServingOwners::LIFETIME).unwrap();
+        assert_eq!(ling_allocs.len(), ling_plan.total_chunk_count());
+        assert_eq!(ling_allocs.len(), 30);
+        assert_eq!(
+            ling_allocs.iter().map(|a| a.bytes).sum::<u64>(),
+            ling_plan.total_pinned_bytes
+        );
+        assert!(ling_plan.total_pinned_bytes <= AUTO_SPARK_MARK_MAX_BYTES);
+        assert!(ling_allocs.iter().all(|a| a.location == Location::PINNED && a.category == Category::Prefix));
+
+        // HostDdr5 on GLM-5.4 emits both KV chunks and mark chunks matching exact pinned sum.
+        let ddr5_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+            mode: KvTierPlanMode::HostDdr5,
+            host_quota_bytes: 32 * GIB,
+            explicit_host_budget: false,
+            spark_vault_units: 0,
+            native_unit_rows: 64,
+            min_tokens: DEFAULT_KV_TIER_MIN_TOKENS,
+            page_bytes: 3_452_160,
+            mark_bytes: 3_526_656,
+            cache_max_entries: 20,
+        })
+        .unwrap();
+        let ddr5_allocs =
+            kv_tier_host_allocations(&ddr5_plan, "host.prefix", ServingOwners::LIFETIME).unwrap();
+        assert_eq!(ddr5_allocs.len(), ddr5_plan.total_chunk_count());
+        assert_eq!(
+            ddr5_allocs.iter().map(|a| a.bytes).sum::<u64>(),
+            ddr5_plan.total_pinned_bytes
+        );
+        assert!(ddr5_allocs.iter().any(|a| a.id.starts_with("host.prefix.kv.")));
+        assert!(ddr5_allocs.iter().any(|a| a.id.starts_with("host.prefix.mark.")));
+
+        // Mark-free Spark emits 0 pinned host allocations.
+        let free_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+            mode: KvTierPlanMode::Spark,
+            host_quota_bytes: 32 * GIB,
+            explicit_host_budget: false,
+            spark_vault_units: 10_000,
+            native_unit_rows: 64,
+            min_tokens: DEFAULT_KV_TIER_MIN_TOKENS,
+            page_bytes: 4 * (1 << 20),
+            mark_bytes: 0,
+            cache_max_entries: 20,
+        })
+        .unwrap();
+        assert!(
+            kv_tier_host_allocations(&free_plan, "host.prefix", ServingOwners::LIFETIME)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(kv_tier_host_allocations(&ling_plan, "", ServingOwners::LIFETIME).is_err());
     }
 }

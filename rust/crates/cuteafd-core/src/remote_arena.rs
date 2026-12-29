@@ -1403,6 +1403,112 @@ pub struct SparkKvTierPlan {
     pub complete_vault_tokens: u64,
 }
 
+impl SparkKvTierPlan {
+    /// Exact net complete native KV units that runtime `plan_ract_bundles` admits from
+    /// `self.per_rank_arena_bytes` (with `prefix_per_rank = 0`, `reserved_slots = 0`).
+    ///
+    /// When `target_vault_units` capped `plan_spark_kv_tier_vaults`, rounding the exact
+    /// reservation up to 2 MiB THPs may allow a few extra native units inside the same
+    /// `per_rank_arena_bytes`. Both `cuteafd plan` and runtime mark-vault sizing must use
+    /// this exact runtime capacity so plan == runtime stays bit-exact (`#1623`).
+    pub fn runtime_capacity_units(&self) -> Result<u64, RemoteArenaContractError> {
+        let Some(first) = self.component_layouts.first() else {
+            return Err(RemoteArenaContractError::InvalidColumnLayout {
+                detail: "SparkKvTierPlan has zero component layouts".into(),
+            });
+        };
+        let ranks = first.ranks();
+        let components: Vec<(u32, KvBankPage)> = self
+            .component_layouts
+            .iter()
+            .map(|c| (c.group_banks(), c.page()))
+            .collect();
+        spark_kv_tier_capacity_units(self.per_rank_arena_bytes, ranks, &components)
+    }
+}
+
+/// Exact maximum complete native KV units fitting inside `per_rank_arena_bytes` across `ranks`
+/// Spark workers (matching runtime `plan_ract_bundles` with `prefix_per_rank = 0` and
+/// `reserved_slots = 0`).
+pub fn spark_kv_tier_capacity_units(
+    per_rank_arena_bytes: u64,
+    ranks: usize,
+    components: &[(u32, KvBankPage)],
+) -> Result<u64, RemoteArenaContractError> {
+    if ranks == 0 {
+        return Err(RemoteArenaContractError::InvalidRankCount { ranks: 0 });
+    }
+    if components.is_empty() {
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: "Spark KV-tier capacity sizing requires >= 1 component".into(),
+        });
+    }
+    let mut unit_bytes = 0u64;
+    for &(group_banks, page) in components {
+        if group_banks == 0 || page.page_bytes == 0 || page.records_per_page == 0 || page.record_bytes == 0 {
+            return Err(RemoteArenaContractError::InvalidColumnLayout {
+                detail: "Spark KV-tier component must have positive group_banks and page geometry".into(),
+            });
+        }
+        let comp_bytes = page
+            .page_bytes
+            .checked_mul(u64::from(group_banks))
+            .ok_or(RemoteArenaContractError::Overflow)?;
+        unit_bytes = unit_bytes
+            .checked_add(comp_bytes)
+            .ok_or(RemoteArenaContractError::Overflow)?;
+    }
+    let total_cluster = per_rank_arena_bytes
+        .checked_mul(ranks as u64)
+        .ok_or(RemoteArenaContractError::Overflow)?;
+    let hi_bound = total_cluster / unit_bytes;
+    let fits = |units: u64| -> Result<bool, RemoteArenaContractError> {
+        let mut per_rank_sum = 0u64;
+        for &(group_banks, page) in components {
+            let layout = match KvVaultLayout::new(units, group_banks, page, ranks) {
+                Ok(l) => l,
+                Err(RemoteArenaContractError::Overflow) => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            let Some(next) = per_rank_sum.checked_add(layout.per_rank_reservation_bytes()) else {
+                return Ok(false);
+            };
+            if next > per_rank_arena_bytes {
+                return Ok(false);
+            }
+            per_rank_sum = next;
+        }
+        Ok(true)
+    };
+    let mut best = 0u64;
+    if hi_bound >= 1 {
+        let mut lo = 1u64;
+        let mut hi = hi_bound;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid)? {
+                best = mid;
+                match mid.checked_add(1) {
+                    Some(next) => lo = next,
+                    None => break,
+                }
+            } else if mid == 1 {
+                break;
+            } else {
+                hi = mid - 1;
+            }
+        }
+    }
+    if best == 0 {
+        return Err(RemoteArenaContractError::InvalidColumnLayout {
+            detail: format!(
+                "Spark remote-arena/kv grant ({per_rank_arena_bytes} B/rank across {ranks} rank(s)) fits 0 complete KV units"
+            ),
+        });
+    }
+    Ok(best)
+}
+
 /// Plans an exact, zero-slack `#1519` Spark KV-tier vault reservation from per-rank Spark
 /// leftover bytes (after experts, owners, runtime, vision, headroom, and `#1518` export-ring
 /// reserve):

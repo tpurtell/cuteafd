@@ -24,6 +24,8 @@ pub struct Settings<'a> {
     pub peer_diagnostics: bool,
     pub weight_limit: placement::ResidentWeights,
     pub host_prefix: Option<(u64, u64)>,
+    /// Exact planned `#1623` `KV_TIER` host-vault sizing when `KV_TIER != off`.
+    pub kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     pub graphs: &'a [placement::graph_reserve::Resolved],
     /// The DFlash2 drafter on the one card, or none: the target alone.
     pub drafter: Option<&'a crate::families::lfm3::draft::Drafter>,
@@ -184,7 +186,13 @@ fn solve_inner(
         device_sampling: s.device_sampling,
     };
     let mut allocs = select.allocations("selector", p::serving::ServingOwners::LIFETIME)?;
-    if let Some((quota, chunk)) = s.host_prefix {
+    if let Some(plan) = s.kv_tier_host {
+        allocs.extend(p::serving::kv_tier_host_allocations(
+            &plan,
+            "lfm3.host-prefix",
+            p::serving::ServingOwners::LIFETIME,
+        )?);
+    } else if let Some((quota, chunk)) = s.host_prefix {
         allocs.extend(
             p::serving::HostPrefixOwners {
                 quota_bytes: quota,

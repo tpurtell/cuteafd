@@ -254,7 +254,7 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
     });
     let host = cfg.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(|cfg| {
         let span = span.as_ref().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-        host_owners(report, options, input, cfg, 1, *span, mtp, expert_world, false)
+        host_owners(report, options, input, cfg, 1, *span, mtp, expert_world, false, None)
     });
     let base_report_before_solve = report.clone();
     let base_dev0_before_solve = devices[0].clone();
@@ -348,12 +348,28 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
                 "qwen4", checkpoint, cfg, options, gpus, engram_ranks, expert_ranks_active, spark_leftovers,
             ) {
                 Ok(mut plan) => {
-                    if plan.is_spark() {
+                    let exact_spark_units = spark_kv_plan
+                        .as_ref()
+                        .and_then(|kv| kv.runtime_capacity_units().ok());
+                    let initial_kv_tier_host = host.as_ref().ok().and_then(|h| h.kv_tier_host);
+                    let refined_host_needed = if let Some(units) = exact_spark_units {
+                        let mut probe_report = base_report_before_solve.clone();
+                        host_owners(
+                            &mut probe_report, options, input, cfg, 1, *span, mtp, expert_world, false, Some(units),
+                        )
+                        .ok()
+                        .is_some_and(|h| h.kv_tier_host != initial_kv_tier_host)
+                    } else {
+                        false
+                    };
+                    if plan.is_spark() || refined_host_needed {
                         let mut retry_report = base_report_before_solve;
                         let mut retry_dev0 = base_dev0_before_solve;
                         let mut retry_sparks = base_sparks_before_solve;
                         let mut retry_notes = Vec::new();
-                        let retry_result = host_owners(&mut retry_report, options, input, cfg, 1, *span, mtp, expert_world, true)
+                        let retry_result = host_owners(
+                            &mut retry_report, options, input, cfg, 1, *span, mtp, expert_world, plan.is_spark(), exact_spark_units,
+                        )
                             .and_then(|host_spark| placement(
                                 input, &mut retry_report, options, &mut retry_dev0, shape.manifest.as_deref(),
                                 PlanShape { prefill_rows: shape.prefill_rows, concurrency: shape.concurrency, context_tokens: shape.context_tokens, mtp },
@@ -380,15 +396,17 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
                                         .map_or_else(Vec::new, cuteafd_loader_plan::plan::encoder::EncoderPlacement::spark_ranks).into_iter().collect();
                                     sparks.retain(|device| media_ranks.contains(&(device.index as usize)));
                                 }
-                                super::engram::attach_spark_engram_items(&mut sparks, options, &plan);
+                                if plan.is_spark() {
+                                    super::engram::attach_spark_engram_items(&mut sparks, options, &plan);
+                                }
                             }
                             Err(error) => {
-                                if options.engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Auto {
+                                if plan.is_spark() && options.engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Auto {
                                     plan.demote_auto_to_local(format!(
                                         "coordinator host RAM cannot fit Spark Remote Engram THP row cache and scratch ({error:#}); staying local"
                                     ));
                                 } else {
-                                    let what = format!("ENGRAM_PLACEMENT=spark coordinator host admission refused: {error:#}");
+                                    let what = format!("Qwen4 refined host admission refused: {error:#}");
                                     report.refuse_placement(what.clone(), "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.");
                                     notes.push(what);
                                 }
@@ -397,15 +415,33 @@ fn single_layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan:
                     }
                     if let Some(kv_plan) = &spark_kv_plan {
                         attach_spark_kv_tier_items(&mut sparks, kv_plan);
+                        let host_summary = exact_spark_units
+                            .and_then(|units| {
+                                let mut probe = report.clone();
+                                host_owners(&mut probe, options, input, cfg, 1, *span, mtp, expert_world, plan.is_spark(), Some(units))
+                                    .ok()
+                                    .and_then(|h| h.kv_tier_host)
+                            })
+                            .or(initial_kv_tier_host)
+                            .as_ref()
+                            .map_or_else(
+                                || format!("HOST_CACHE_BYTES={:.2} GiB", report.host_budget_bytes as f64 / GIB as f64),
+                                cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary,
+                            );
                         notes.push(format!(
-                            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+                            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks: {host_summary}, other_bytes=0)",
                             options.kv_tier.label(),
                             kv_plan.per_rank_arena_bytes as f64 / GIB as f64,
                             kv_plan.cluster_arena_bytes as f64 / GIB as f64,
                             kv_plan.complete_vault_tokens,
                             kv_plan.complete_native_units,
                             kv_plan.per_rank_registration_bytes,
-                            report.host_budget_bytes as f64 / GIB as f64,
+                        ));
+                    } else if let Some(host_plan) = initial_kv_tier_host.as_ref() {
+                        notes.push(format!(
+                            "KV_TIER={}: {}, other_bytes=0",
+                            options.kv_tier.label(),
+                            cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary(host_plan),
                         ));
                     }
                     super::engram::publish_qwen_engram_report(report, &mut notes, &plan);
@@ -554,7 +590,7 @@ fn host_sample(options: &LayoutOptions) -> Result<(u64, u64)> {
 #[allow(clippy::too_many_arguments)]
 fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd_loader_plan::plan::PlanInput,
     cfg: &Qwen4Config, owners: usize, span_rows: u64, mtp: bool, expert_world: usize,
-    spark_engram: bool) -> Result<qwen4::QwenHost> {
+    spark_engram: bool, spark_vault_units: Option<u64>) -> Result<qwen4::QwenHost> {
     use crate::{placement::families::qwen4::host::HostMemory, placement::families::qwen4::host::PleHost, placement::families::qwen4::host::QwenHost, placement::families::qwen4::host::UploadInputs, placement::families::qwen4::host::QWEN4_ENGRAM_DECODE_LANES, placement::families::qwen4::host::mtp_pinned_logits_bytes, placement::families::qwen4::host::pinned_logits_bytes_rows, placement::families::qwen4::host::scoring_logits_bytes_rows};
     let decode_rows = options.decode_rows as usize;
     let checkpoint = input.checkpoint();
@@ -595,7 +631,7 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
     } else { 0 };
     // As `charge_host` did: an unsupported host prefix geometry refuses with
     // its own hint, without erasing the device placement.
-    let (prefix_quota, prefix_chunk) = match if options.inventory { Ok((0, 0)) } else { host_prefix(report, options, input, total) } {
+    let (prefix_quota, prefix_chunk, prefix_geometry) = match if options.inventory { Ok((0, 0, None)) } else { host_prefix(report, options, input, total) } {
         Ok(quota) => quota,
         Err(error) => {
             report.fits = false;
@@ -613,8 +649,47 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
                 ),
             };
             report.hints.push(cuteafd_loader_plan::plan::Hint { what, how });
-            (options.host_cache_bytes.unwrap_or(0), options.host_cache_bytes.unwrap_or(0))
+            (options.host_cache_bytes.unwrap_or(0), options.host_cache_bytes.unwrap_or(0), None)
         }
+    };
+    let kv_tier_host = if !options.inventory && options.kv_tier.is_enabled() && prefix_quota > 0 {
+        if let Some(geometry) = prefix_geometry {
+            let entries = options.prefix_entries("qwen4");
+            match spark_vault_units {
+                Some(units) => Some(
+                    cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                        options.kv_tier,
+                        prefix_quota,
+                        options.host_cache_bytes.is_some(),
+                        units,
+                        geometry,
+                        entries,
+                        None,
+                    )
+                    .context("qwen4 KV_TIER exact host vault sizing")?,
+                ),
+                None => {
+                    let spark_caps: Vec<u64> = (0..expert_world).map(|r| options.spark_capacity(r)).collect();
+                    Some(
+                        cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                            options.kv_tier,
+                            prefix_quota,
+                            options.host_cache_bytes.is_some(),
+                            &spark_caps,
+                            options.target_pool_tokens,
+                            geometry,
+                            entries,
+                            None,
+                        )
+                        .context("qwen4 KV_TIER presolve host vault sizing")?,
+                    )
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
     };
     Ok(QwenHost {
         memory: HostMemory { total, available },
@@ -622,7 +697,7 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
         pinned_logits: pinned_logits_bytes_rows(owners, cfg.vocab_size as u64, decode_rows)?,
         mtp_pinned_logits: mtp_pinned_logits_bytes(waves > 1, uploads.mtp, cfg.vocab_size as u64)?,
         scoring_logits: scoring_logits_bytes_rows(span_rows, cfg.vocab_size as u64, decode_rows)?,
-        prefix_quota, prefix_chunk, loaded_media_cache: 0,
+        prefix_quota, prefix_chunk, kv_tier_host, loaded_media_cache: 0,
         host_embedding,
         table_reactor: cuteafd_loader_io::formats::mapped_table::table_reactor_workspace_bytes(report.mapped_placement.mapped) as u64,
         preloaded_tables: report.mapped_placement.preloaded_bytes,
@@ -633,8 +708,8 @@ fn host_owners(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
 /// The host prefix quota and chunk, from the single-owner cache geometry (the
 /// dual executor's snapshot concatenates owners into the same aggregate).
 fn host_prefix(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd_loader_plan::plan::PlanInput, total: u64)
-    -> Result<(u64, u64)> {
-    if options.prefix_entries("qwen4") == 0 || options.host_cache_bytes == Some(0) { return Ok((0, 0)); }
+    -> Result<(u64, u64, Option<cuteafd_core::prefix::HostCacheGeometry>)> {
+    if options.prefix_entries("qwen4") == 0 || options.host_cache_bytes == Some(0) { return Ok((0, 0, None)); }
     let model = input.family_model().map_err(anyhow::Error::from)?;
     let (geometry, context, concurrency) = cuteafd_loader_plan::plan::layout::selected_host_geometry(report, options, input.checkpoint(), model, input)?;
     let chunk = geometry.chunk_bytes();
@@ -646,9 +721,9 @@ fn host_prefix(report: &mut PlanReport, options: &LayoutOptions, input: &cuteafd
             other => anyhow::Error::new(other),
         })?;
     if bytes == 0 {
-        return Ok((0, 0));
+        return Ok((0, 0, Some(geometry)));
     }
-    Ok((bytes, chunk.min(bytes)))
+    Ok((bytes, chunk.min(bytes), Some(geometry)))
 }
 
 /// Vision tower candidates in preference order (Spark, then RTX, then Off for
@@ -763,7 +838,7 @@ pub fn refused_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwe
     match crate::placement::families::qwen4::host::unsolved_ledger(host, media, pages) {
         Ok(ledger) => {
             report.host_ledger = Some(ledger);
-            report.host_budget_bytes = host.prefix_quota;
+            report.host_budget_bytes = host.effective_prefix_bytes();
         }
         Err(error) => report.hints.push(cuteafd_loader_plan::plan::Hint { what: format!("Qwen host ledger: {error}"),
             how: "Report the host owner geometry.".into() }),
@@ -775,7 +850,7 @@ pub fn publish_host(report: &mut PlanReport, options: &LayoutOptions, host: &qwe
     solved: &cuteafd_loader_placement::placement::planner::ResolvedPlan) -> Result<()> {
     if options.inventory { return Ok(()); }
     report.host_ledger = Some(crate::placement::families::qwen4::host::ledger(host, solved)?);
-    report.host_budget_bytes = host.prefix_quota;
+    report.host_budget_bytes = host.effective_prefix_bytes();
     report.phase_ledger = Some(cuteafd_loader_plan::plan::SolvedPhaseLedger::from(solved));
     Ok(())
 }
@@ -844,12 +919,13 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
             qwen4::QwenEncoders::default()
         }
     };
-    let host = match host_owners(report, options, input, &cfg, 2, rows, mtp, expert_world, false) {
+    let host = match host_owners(report, options, input, &cfg, 2, rows, mtp, expert_world, false, None) {
         Ok(host) => host,
         Err(error) => { report.refuse_placement(format!("Qwen host owners: {error:#}"),
             "Supply complete PLE headers and a valid host prefix geometry.");
             return MemoryLayout { devices, pool_tokens: 0, waste: Vec::new(), notes } }
     };
+    let initial_kv_tier_host = host.kv_tier_host;
     let base_report_before_solve = report.clone();
     let base_devices_before_solve = devices.clone();
     let base_sparks_before_solve = sparks.clone();
@@ -942,12 +1018,27 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
             "qwen4", input.checkpoint(), &cfg, options, 2, engram_ranks, expert_ranks_active, spark_leftovers,
         ) {
             Ok(mut plan) => {
-                if plan.is_spark() {
+                let exact_spark_units = spark_kv_plan
+                    .as_ref()
+                    .and_then(|kv| kv.runtime_capacity_units().ok());
+                let refined_host_needed = if let Some(units) = exact_spark_units {
+                    let mut probe_report = base_report_before_solve.clone();
+                    host_owners(
+                        &mut probe_report, options, input, &cfg, 2, rows, mtp, expert_world, false, Some(units),
+                    )
+                    .ok()
+                    .is_some_and(|h| h.kv_tier_host != initial_kv_tier_host)
+                } else {
+                    false
+                };
+                if plan.is_spark() || refined_host_needed {
                     let mut retry_report = base_report_before_solve;
                     let mut retry_devices = base_devices_before_solve;
                     let mut retry_sparks = base_sparks_before_solve;
                     let mut retry_notes = Vec::new();
-                    let retry_result = host_owners(&mut retry_report, options, input, &cfg, 2, rows, mtp, expert_world, true)
+                    let retry_result = host_owners(
+                        &mut retry_report, options, input, &cfg, 2, rows, mtp, expert_world, plan.is_spark(), exact_spark_units,
+                    )
                         .and_then(|host_spark| apply(
                             input, options, &mut retry_devices, attention, rows, concurrency, context, mtp, manifest,
                             host_spark, expert_world, encoders,
@@ -979,7 +1070,9 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
                                     .map_or_else(Vec::new, cuteafd_loader_plan::plan::encoder::EncoderPlacement::spark_ranks).into_iter().collect();
                                 retry_sparks.retain(|device| media.contains(&(device.index as usize)));
                             }
-                            super::engram::attach_spark_engram_items(&mut retry_sparks, options, &plan);
+                            if plan.is_spark() {
+                                super::engram::attach_spark_engram_items(&mut retry_sparks, options, &plan);
+                            }
                             *report = retry_report;
                             devices = retry_devices;
                             sparks = retry_sparks;
@@ -987,12 +1080,12 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
                             notes.extend(retry_notes);
                         }
                         Err(error) => {
-                            if options.engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Auto {
+                            if plan.is_spark() && options.engram_placement == cuteafd_core::remote_arena::EngramPlacementMode::Auto {
                                 plan.demote_auto_to_local(format!(
                                     "coordinator host RAM cannot fit Spark Remote Engram THP row cache and scratch ({error:#}); staying local"
                                 ));
                             } else {
-                                let what = format!("ENGRAM_PLACEMENT=spark coordinator host admission refused: {error:#}");
+                                let what = format!("Qwen4 dual refined host admission refused: {error:#}");
                                 report.refuse_placement(what.clone(), "Free coordinator host RAM or use ENGRAM_PLACEMENT=local.");
                                 notes.push(what);
                             }
@@ -1001,15 +1094,33 @@ fn dual_layout(report: &mut PlanReport, _model: &dyn cuteafd_loader_plan::plan::
                 }
                 if let Some(kv_plan) = &spark_kv_plan {
                     attach_spark_kv_tier_items(&mut sparks, kv_plan);
+                    let host_summary = exact_spark_units
+                        .and_then(|units| {
+                            let mut probe = report.clone();
+                            host_owners(&mut probe, options, input, &cfg, 2, rows, mtp, expert_world, plan.is_spark(), Some(units))
+                                .ok()
+                                .and_then(|h| h.kv_tier_host)
+                        })
+                        .or(initial_kv_tier_host)
+                        .as_ref()
+                        .map_or_else(
+                            || format!("HOST_CACHE_BYTES={:.2} GiB", report.host_budget_bytes as f64 / GIB as f64),
+                            cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary,
+                        );
                     notes.push(format!(
-                        "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+                        "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks: {host_summary}, other_bytes=0)",
                         options.kv_tier.label(),
                         kv_plan.per_rank_arena_bytes as f64 / GIB as f64,
                         kv_plan.cluster_arena_bytes as f64 / GIB as f64,
                         kv_plan.complete_vault_tokens,
                         kv_plan.complete_native_units,
                         kv_plan.per_rank_registration_bytes,
-                        report.host_budget_bytes as f64 / GIB as f64,
+                    ));
+                } else if let Some(host_plan) = initial_kv_tier_host.as_ref() {
+                    notes.push(format!(
+                        "KV_TIER={}: {}, other_bytes=0",
+                        options.kv_tier.label(),
+                        cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary(host_plan),
                     ));
                 }
                 super::engram::publish_qwen_engram_report(report, &mut notes, &plan);

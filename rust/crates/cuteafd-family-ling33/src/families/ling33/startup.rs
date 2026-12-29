@@ -157,12 +157,12 @@ impl Planned {
         let shape = &self.launch.shape;
         Ok(Sizes { slots: shape.sequences, decode_rows: shape.decode_rows, context: self.admitted.solved.served_context().try_into()?,
             prefill: Limits { rows: shape.prefill_rows, waves: shape.waves, logit_rows: shape.logit_rows() }, marks: self.inputs.mark_slots,
-            host_bytes: self.inputs.host_prefix.quota_bytes })
+            host_bytes: self.inputs.raw_host_quota_bytes })
     }
 
     /// The options of the prefix cache with the memory that the plan gave it.
     pub fn prefix(&self, args: &PrefixArgs) -> PrefixArgs {
-        PrefixArgs { host_cache_bytes: HostBudget::Bytes(self.inputs.host_prefix.quota_bytes), ..args.clone() }
+        PrefixArgs { host_cache_bytes: HostBudget::Bytes(self.inputs.raw_host_quota_bytes), ..args.clone() }
     }
 
     pub(super) fn open_engine<'a>(&self, programs: &'a Programs<'a>, devices: &[Device<'a>],
@@ -645,7 +645,12 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
         link,
         still,
     )?;
-    if args.prefix.kv_tier.into_mode().uses_spark() {
+    let kv_tier_mode = args.prefix.kv_tier.into_mode();
+    let explicit_host_budget = matches!(
+        args.prefix.host_cache_bytes,
+        crate::shared::prefix::budget::HostBudget::Bytes(_)
+    );
+    if kv_tier_mode.uses_spark() {
         let components = planned.inputs.spark_kv_components()?;
         let unit_rows = (cuteafd_loader_ling33::families::ling33::cache::PAGE_ROWS
             * cuteafd_loader_ling33::families::ling33::cache::INDEX_RATIO) as u16;
@@ -655,6 +660,15 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             unit_rows,
             &components,
             None,
+        )?;
+        let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+            kv_tier_mode.into_plan_mode(),
+            planned.inputs.raw_host_quota_bytes,
+            explicit_host_budget,
+            spark_kv_plan.runtime_capacity_units()?,
+            planned.inputs.host_geometry,
+            planned.inputs.prefix_entries,
+            Some(args.prefix.prefix_cache_min_tokens as u64),
         )?;
         backend = backend.with_spark_kv_tier(
             crate::shared::prefix::SparkKvTierSpec {
@@ -666,12 +680,21 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
                 timeout: std::time::Duration::from_secs(30),
             },
             format!("{}xRTX+{}xSpark", ids.len(), peers.len()),
-            planned.inputs.host_prefix.quota_bytes,
-            matches!(
-                args.prefix.host_cache_bytes,
-                crate::shared::prefix::budget::HostBudget::Bytes(_)
-            ),
+            planned.inputs.raw_host_quota_bytes,
+            explicit_host_budget,
+            Some(planned_host_vault),
         );
+    } else if kv_tier_mode.is_enabled() {
+        let planned_host_vault = cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+            kv_tier_mode.into_plan_mode(),
+            planned.inputs.raw_host_quota_bytes,
+            explicit_host_budget,
+            0,
+            planned.inputs.host_geometry,
+            planned.inputs.prefix_entries,
+            Some(args.prefix.prefix_cache_min_tokens as u64),
+        )?;
+        backend = backend.with_planned_kv_tier_host(planned_host_vault);
     }
     library.cuda_set_device(ids[0])?;
     run(Runtime { planned: &planned, backend, media, preparer, check_usage: &|| memory_report::ready::check_usage(&library, &ids, &solved) })

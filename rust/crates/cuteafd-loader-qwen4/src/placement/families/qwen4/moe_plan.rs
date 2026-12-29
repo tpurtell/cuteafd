@@ -1211,7 +1211,7 @@ pub fn host_owners(
     remote: bool,
 ) -> Result<QwenHost> {
     host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote,
-        is_public_rht128_i4mr(s.rtx, s.sparks, s.kv_format), false)
+        is_public_rht128_i4mr(s.rtx, s.sparks, s.kv_format), false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1225,6 +1225,7 @@ fn host_owners_inner(
     remote: bool,
     allow_rotated_i4mr: bool,
     spark_engram: bool,
+    kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
 ) -> Result<QwenHost> {
     let vocab = cfg.vocab_size as u64;
     let mapped = cfg.ple_layers.first().is_some_and(|&layer| layer < cfg.layers);
@@ -1291,6 +1292,7 @@ fn host_owners_inner(
         scoring_logits: scoring_logits_bytes_rows(span_rows, vocab, s.decode_rows)?,
         prefix_quota,
         prefix_chunk,
+        kv_tier_host,
         // Shared `QwenEncoders::extend` owns the host media embedding cache (`qwen.encoder.*.media`)
         // strictly when a non-Off encoder candidate is active; never duplicate it here.
         loaded_media_cache: 0,
@@ -1575,6 +1577,7 @@ pub struct QwenMoe<'a> {
     /// When true (`KV_TIER=spark|spark-ddr5`), each full-attention KV arena includes
     /// `+ DMABUF_AFFINE_OVERALLOC_BYTES` for 4 KiB dma-buf export alignment (`#1521`).
     dmabuf_kv: bool,
+    kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
 }
 
 /// True iff `(rtx, sparks, kv_format)` is in the publicly promoted Qwen4 MoE
@@ -1772,7 +1775,7 @@ impl<'a> QwenMoe<'a> {
             } else { GraphReserveSource::Default },
             context, pool, counts, profiles, prefill_shape: resolved_prefill, allow_rotated_i4mr, drafter: None,
             fp8_rings: cuteafd_loader_plan::plan::layout::spark_ring_geometry(1),
-            exl3: None, compact: None, spark_engram: false, dmabuf_kv: false };
+            exl3: None, compact: None, spark_engram: false, dmabuf_kv: false, kv_tier_host: None };
         match embedding_trial {
             Some(cap) => recipe.with_trial_cap(cap),
             None => Ok(recipe),
@@ -1790,6 +1793,15 @@ impl<'a> QwenMoe<'a> {
     /// `KV_TIER=spark|spark-ddr5` (`#1521`).
     pub fn with_dmabuf_kv(mut self, enabled: bool) -> Self {
         self.dmabuf_kv = enabled;
+        self
+    }
+
+    /// Charge exact `#1623` `KV_TIER` host-vault sizing (pinned bytes & chunks) when `KV_TIER != off`.
+    pub fn with_kv_tier_host(
+        mut self,
+        plan: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
+    ) -> Self {
+        self.kv_tier_host = plan;
         self
     }
 
@@ -2251,7 +2263,7 @@ impl<'a> QwenMoe<'a> {
         }
 
         let hop_spec = self.hop_spec();
-        let host_cache = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, false, self.allow_rotated_i4mr, self.spark_engram)?.prefix_quota > 0;
+        let host_cache = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, false, self.allow_rotated_i4mr, self.spark_engram, self.kv_tier_host)?.prefix_quota > 0;
         let ple_layer = cfg.ple_layers.first().copied().filter(|&layer| layer < layers);
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(self.embedding_bytes)?
@@ -2349,7 +2361,7 @@ impl<'a> QwenMoe<'a> {
         for (choice, &prefix) in self.counts.iter().enumerate() {
             let act = Activation::choice(1, choice);
             let remote = s.sparks > 0 && (prefix < layers || s.mtp_on_sparks);
-            for mut component in host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.allow_rotated_i4mr, self.spark_engram)?.components(max)? {
+            for mut component in host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.allow_rotated_i4mr, self.spark_engram, self.kv_tier_host)?.components(max)? {
                 component.activation = act.clone();
                 c.components.push(component);
             }
@@ -2977,7 +2989,7 @@ impl<'a> QwenMoe<'a> {
             Pin::Auto => self.context.maximum,
         };
         let remote = s.sparks > 0 && (local.len() < cfg.layers || s.mtp_on_sparks);
-        let host = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.allow_rotated_i4mr, self.spark_engram)?;
+        let host = host_owners_inner(cfg, s, table, embedding_bytes, memory, context, remote, self.allow_rotated_i4mr, self.spark_engram, self.kv_tier_host)?;
         self.verify_embedding_owners(solved, embedding_bytes)?;
         let emb = if s.embedding_home == EmbeddingHome::Device(0) {
             usize::try_from(embedding_bytes)?

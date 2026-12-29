@@ -1457,6 +1457,30 @@ fn glm54_kv_tier_admission_zero_other_bytes_and_fail_closed_guards() -> anyhow::
             assert!(kv_plan.per_rank_arena_bytes > 0);
             assert!(kv_plan.complete_vault_tokens >= PAGE_ROWS as u64);
 
+            // `#1623`: verify exact byte-based host-vault sizing in solver `host.prefix.*`
+            // allocations and `<= 4 GiB` auto cap under `KV_TIER=spark`.
+            let kv_tier_host = spark_in.kv_tier_host.expect("kv_tier_host plan");
+            let solved_prefix_bytes: u64 = spark_admitted
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.id.starts_with("host.prefix."))
+                .map(|a| a.bytes)
+                .sum();
+            assert_eq!(
+                solved_prefix_bytes, kv_tier_host.total_pinned_bytes,
+                "gpus={gpus} kv={kv_cache:?} mode={mode:?} solved host.prefix bytes must match shared plan"
+            );
+            if mode == KvTierPlanMode::Spark {
+                assert!(
+                    kv_tier_host.total_pinned_bytes
+                        <= cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES,
+                    "GLM-5.4 Spark auto must stay <= 4 GiB, got {} B",
+                    kv_tier_host.total_pinned_bytes
+                );
+            }
+
             let mut devices: Vec<DeviceLayout> = (0..4)
                 .map(|rank| DeviceLayout {
                     kind: DeviceKind::Spark,

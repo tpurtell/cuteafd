@@ -295,6 +295,7 @@ impl Opened {
         if let Some(kv_plan) = spark_kv_plan {
             let peers = super::hybrid::parse_peers(args)?;
             let peer_count = peers.len();
+            let spark_kv_units = kv_plan.runtime_capacity_units()?;
             engine.set_spark_kv_tier(
                 crate::shared::prefix::SparkKvTierSpec {
                     library: std::sync::Arc::clone(&self.library),
@@ -305,6 +306,7 @@ impl Opened {
                     timeout: std::time::Duration::from_secs(30),
                 },
                 format!("2xRTX+{peer_count}xSpark"),
+                spark_kv_units,
             );
         }
         engine.use_graphs = args.decode_graphs;

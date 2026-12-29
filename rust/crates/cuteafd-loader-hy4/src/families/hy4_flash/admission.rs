@@ -483,39 +483,33 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Check concurrency and config.",
         )
     })?;
-    let host_chunk_bytes = {
-        let geom = cuteafd_core::prefix::HostCacheGeometry {
-            unit_rows: page_rows,
-            page_bytes: bytes_per_dsa_page_total,
-            mark_bytes: cache0.mark_bytes_per_slot as u64,
-            draft_bytes: 0, draft_page_bytes: 0,
-        };
-        geom.chunk_bytes()
+    let host_geometry = cuteafd_core::prefix::HostCacheGeometry {
+        unit_rows: page_rows,
+        page_bytes: bytes_per_dsa_page_total,
+        mark_bytes: cache0.mark_bytes_per_slot as u64,
+        draft_bytes: 0,
+        draft_page_bytes: 0,
     };
-    let host_quota = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
+    let host_chunk_bytes = host_geometry.chunk_bytes();
+    let raw_host_quota = if request.host_cache_bytes == Some(0) || request.prefix_entries == 0 {
         0u64
     } else {
-        let geom = cuteafd_core::prefix::HostCacheGeometry {
-            unit_rows: page_rows,
-            page_bytes: bytes_per_dsa_page_total,
-            mark_bytes: cache0.mark_bytes_per_slot as u64,
-            draft_bytes: 0, draft_page_bytes: 0,
-        };
-        geom.resolve(
-            request.host_cache_bytes,
-            context.maximum,
-            request.sequences,
-            host_total,
-            host_chunk_bytes,
-        )
-        .map_err(|error| {
-            refused(
-                format!("Hy4-flash host prefix cache refused: {error}"),
-                "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
+        host_geometry
+            .resolve(
+                request.host_cache_bytes,
+                context.maximum,
+                request.sequences,
+                host_total,
+                host_chunk_bytes,
             )
-        })?
+            .map_err(|error| {
+                refused(
+                    format!("Hy4-flash host prefix cache refused: {error}"),
+                    "Set HOST_CACHE_BYTES to at least the required minimum, or to 0 to turn it off.",
+                )
+            })?
     };
-    if request.kv_tier.is_enabled() && host_quota == 0 {
+    if request.kv_tier.is_enabled() && raw_host_quota == 0 {
         return Err(refused(
             format!(
                 "Hy4-flash KV_TIER={} requires positive HOST_CACHE_BYTES for vaulted positional marks (and DDR5 KV when enabled; #1521)",
@@ -524,10 +518,33 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
             "Pass --host-cache-bytes auto|<size>, or set KV_TIER=off.",
         ));
     }
+    let kv_tier_host = if request.kv_tier.is_enabled() {
+        Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                request.kv_tier,
+                raw_host_quota,
+                request.host_cache_bytes.is_some(),
+                &request.spark_bytes,
+                request.target_pool_tokens,
+                host_geometry,
+                request.prefix_entries,
+                None,
+            )
+            .map_err(|error| {
+                refused(
+                    format!("Hy4-flash KV_TIER host vault sizing refused: {error:#}"),
+                    "Raise HOST_CACHE_BYTES or set KV_TIER=off.",
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let host_quota = kv_tier_host.map_or(raw_host_quota, |p| p.total_pinned_bytes);
     // Under KV_TIER != off, v10 HostStore is disabled and GPU snapshots hold live device marks until
     // KvTierRuntime evicts them to Spark/DDR5; keep full device MarkArena slots instead of shrinking
     // to 2 HostStore staging slots.
-    let host_stages_marks = host_quota > 0 && !request.kv_tier.is_enabled();
+    let host_stages_marks = raw_host_quota > 0 && !request.kv_tier.is_enabled();
     let prefix_mark_slots = request.prefix_slots.unwrap_or_else(|| {
         if request.prefix_entries == 0 {
             0
@@ -851,6 +868,10 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Hy4Inputs, Refused> {
         code,
         graph_reserve,
         host_prefix,
+        raw_host_quota_bytes: raw_host_quota,
+        host_geometry,
+        prefix_entries: request.prefix_entries,
+        kv_tier_host,
         engram_mapped,
         engram_row_cache_bytes,
         engram_scratch_bytes: 0,

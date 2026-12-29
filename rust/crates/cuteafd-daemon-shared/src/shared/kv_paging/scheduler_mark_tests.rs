@@ -2471,7 +2471,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             &library,
             vec![Rc::clone(&kv_alloc), Rc::clone(&mark_alloc)],
         )?;
-        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, host_engine)))?;
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg.clone(), host_engine)))?;
         let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
             family.layout(),
             PrefixConfig {
@@ -2482,7 +2482,19 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             },
             host,
         )?;
-        let rt = build_shared_kv_tier_runtime(&args, &family, &mut cache)?
+        let page_bytes = LATENT_PAGE_BYTES + INDEX_PAGE_BYTES;
+        let expected_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+            mode: cuteafd_core::prefix::KvTierPlanMode::HostDdr5,
+            host_quota_bytes: quota,
+            explicit_host_budget: true,
+            spark_vault_units: 0,
+            native_unit_rows: PAGE_ROWS as u16,
+            min_tokens: 64,
+            page_bytes: page_bytes as u64,
+            mark_bytes: MARK_BYTES as u64,
+            cache_max_entries: 20,
+        })?;
+        let rt = build_shared_kv_tier_runtime_with_plan(&args, &family, &mut cache, Some(expected_plan))?
             .expect("HostDdr5 runtime");
         let mstats = rt.mark_vault_stats().expect("HostDdr5 mark stats");
         assert!(
@@ -2490,41 +2502,60 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             "HostDdr5 16 MiB vault must scale mark capacity past old 40 cap (got {})",
             mstats.capacity_slots
         );
-        // Verify startup receipts against the factory's own sizing function (`partition_host_budget_with_marks`)
-        // without re-deriving formulas by hand!
-        let page_bytes = LATENT_PAGE_BYTES + INDEX_PAGE_BYTES;
-        let desired_marks = desired_mark_slots_for_host_budget(
-            quota,
-            0,
-            PAGE_ROWS as u16,
-            cache.min_tokens(),
-            page_bytes,
-            MARK_BYTES,
-            cache.max_entries(),
-        );
-        let (kv_quota, mark_quota) =
-            partition_host_budget_with_marks(quota, page_bytes, MARK_BYTES, desired_marks)?;
-        assert_eq!(mstats.budget_bytes, mark_quota);
-        let expected_pinned = (kv_quota / page_bytes as u64) * page_bytes as u64 + mark_quota;
+        // Non-tautological plan == runtime check against the shared `cuteafd-core` plan!
+        assert_eq!(mstats.budget_bytes, expected_plan.mark_quota_bytes);
+        assert_eq!(mstats.capacity_slots, expected_plan.mark_slots());
         let report =
-            verify_startup_allocation_receipts(&rt, &cache, &[0], expected_pinned, quota)?;
-        assert_eq!(report.pinned_chunk_bytes, expected_pinned);
+            verify_startup_allocation_receipts_against_plan(&rt, &cache, &[0], &expected_plan)?;
+        assert_eq!(report.pinned_chunk_bytes, expected_plan.total_pinned_bytes);
+        assert_eq!(report.pinned_chunk_count, expected_plan.total_chunk_count());
         assert!(report.pinned_chunk_count >= 2);
+        // Deliberately drifted plan (total_pinned_bytes + 1) must fail closed!
+        let mut drifted_plan = expected_plan;
+        drifted_plan.total_pinned_bytes += 1;
         assert!(
-            verify_startup_allocation_receipts(&rt, &cache, &[0], expected_pinned + 1, quota)
+            verify_startup_allocation_receipts_against_plan(&rt, &cache, &[0], &drifted_plan)
                 .is_err(),
-            "1-byte pinned receipt drift must fail closed"
+            "1-byte pinned receipt drift against plan must fail closed"
         );
         assert!(
             verify_startup_allocation_receipts(
                 &rt,
                 &cache,
                 &[0],
-                expected_pinned,
-                expected_pinned - 1,
+                expected_plan.total_pinned_bytes,
+                expected_plan.total_pinned_bytes - 1,
             )
             .is_err(),
             "quota overrun must fail closed"
+        );
+
+        // Passing a mismatched planner plan directly to `build_shared_kv_tier_runtime_with_plan`
+        // must fail closed BEFORE allocating chunks (non-tautological admission parity!).
+        let host_engine_bad = HostCopyEngine::registered_owned(
+            &library,
+            vec![Rc::clone(&kv_alloc), Rc::clone(&mark_alloc)],
+        )?;
+        let host_bad = HostCopyEngine::prepare_for_kv_tier(
+            args.kv_tier,
+            Some((host_cfg.clone(), host_engine_bad)),
+        )?;
+        let mut cache_bad: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig {
+                entries: 20,
+                mark_slots: MARK_SLOTS,
+                keep_logits: true,
+                min_tokens: 64,
+            },
+            host_bad,
+        )?;
+        let mut wrong_plan = expected_plan;
+        wrong_plan.total_pinned_bytes = expected_plan.total_pinned_bytes.saturating_sub(MARK_BYTES as u64);
+        assert!(
+            build_shared_kv_tier_runtime_with_plan(&args, &family, &mut cache_bad, Some(wrong_plan))
+                .is_err(),
+            "admission plan != runtime plan mismatch must fail closed at startup"
         );
     }
 
@@ -2545,7 +2576,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             &library,
             vec![Rc::clone(&kv_alloc), Rc::clone(&mark_alloc)],
         )?;
-        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg, host_engine)))?;
+        let host = HostCopyEngine::prepare_for_kv_tier(args.kv_tier, Some((host_cfg.clone(), host_engine)))?;
         let mut cache: PrefixCache<HostCopyEngine<'_>, ()> = PrefixCache::new(
             bad_family.layout(),
             PrefixConfig {
@@ -2568,11 +2599,12 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
 
     // 2. Spark-only mode (`KV_TIER=spark`) via the ACTUAL shared factory helper
     //    `build_spark_kv_tier_runtime_with_host_engines` (invoking `build_spark_host_and_mark_vaults`
-    //    + `verify_startup_allocation_receipts` internally!): verifies `auto`, `explicit_intermediate`,
-    //    and `explicit_full` sizing and drift detection with zero hand-repeated vault construction!
+    //    + `verify_startup_allocation_receipts_against_plan` internally!): verifies `auto`,
+    //    `explicit_intermediate`, and `explicit_full` sizing and non-tautological plan parity!
     {
         let spark_arena_bytes = 4 * REMOTE_ARENA_THP_BYTES; // 8 MiB per rank
         let auto_host_quota = 64u64 << 20;
+        let page_bytes = LATENT_PAGE_BYTES + INDEX_PAGE_BYTES;
 
         for (label, host_quota, explicit, min_tokens) in [
             ("auto", auto_host_quota, false, 512usize),
@@ -2606,7 +2638,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             )?;
             let mark_cuda =
                 CudaCopyEngine::registered_owned(&library, vec![Rc::clone(&mark_alloc)])?;
-            let (mut rt, report, spark_units) =
+            let (mut rt, report, host_plan, spark_units) =
                 super::serve::build_spark_kv_tier_runtime_with_host_engines(
                     KvTierMode::Spark,
                     &library,
@@ -2616,28 +2648,33 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
                     None,
                     Some((mark_cuda, host_quota)),
                     explicit,
+                    None,
                     "test_1x2",
                     "fp8",
                 )?;
 
             let mstats = rt.mark_vault_stats().expect("Spark mark stats");
-            let expected_budget = size_spark_mark_budget(
-                host_quota,
-                spark_units,
-                PAGE_ROWS as u16,
-                min_tokens,
-                MARK_BYTES,
-                cache.max_entries(),
-                explicit,
-            )?;
-            assert_eq!(mstats.budget_bytes, expected_budget, "{label}");
-            assert_eq!(report.pinned_chunk_bytes, expected_budget, "{label}");
-            assert!(report.pinned_chunk_count >= 1);
+            let expected_plan = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+                mode: cuteafd_core::prefix::KvTierPlanMode::Spark,
+                host_quota_bytes: host_quota,
+                explicit_host_budget: explicit,
+                spark_vault_units: spark_units,
+                native_unit_rows: PAGE_ROWS as u16,
+                min_tokens: min_tokens as u64,
+                page_bytes: page_bytes as u64,
+                mark_bytes: MARK_BYTES as u64,
+                cache_max_entries: cache.max_entries() as u64,
+            })?;
+            assert_eq!(host_plan, expected_plan, "{label}");
+            assert_eq!(mstats.budget_bytes, expected_plan.mark_quota_bytes, "{label}");
+            assert_eq!(report.pinned_chunk_bytes, expected_plan.total_pinned_bytes, "{label}");
+            assert_eq!(report.pinned_chunk_count, expected_plan.total_chunk_count(), "{label}");
             let auto_budget = size_spark_mark_budget(
                 auto_host_quota,
                 spark_units,
                 PAGE_ROWS as u16,
                 min_tokens,
+                page_bytes,
                 MARK_BYTES,
                 cache.max_entries(),
                 false,
@@ -2658,23 +2695,57 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
                 }
                 _ => unreachable!(),
             }
+            let mut bad_plan = expected_plan;
+            bad_plan.total_pinned_bytes += 1;
             assert!(
-                verify_startup_allocation_receipts(
-                    &rt,
-                    &cache,
-                    &[0],
-                    report.pinned_chunk_bytes + 1,
-                    host_quota,
-                )
-                .is_err(),
+                verify_startup_allocation_receipts_against_plan(&rt, &cache, &[0], &bad_plan)
+                    .is_err(),
                 "Spark mark receipt drift must fail closed ({label})"
             );
             let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+
+            // Also verify passing a mismatched admission plan fails closed BEFORE allocation!
+            if label == "auto" {
+                let (mut engine2, _mem2, _failures2) = make_mock_cluster_with_retained(
+                    2,
+                    spark_arena_bytes,
+                    &[(kv_aligned_base, POOL_PAGES * PAGE_STRIDE, 0, true)],
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )?;
+                engine2.set_owner_landing_verified_for_test(true);
+                for r in 0..2 {
+                    engine2
+                        .rank_engine_mut(r)
+                        .backend_mut()
+                        .set_rdma_port("test-pr9-spark-receipts-mismatch", 1);
+                }
+                let mark_cuda2 =
+                    CudaCopyEngine::registered_owned(&library, vec![Rc::clone(&mark_alloc)])?;
+                assert!(
+                    super::serve::build_spark_kv_tier_runtime_with_host_engines(
+                        KvTierMode::Spark,
+                        &library,
+                        &family,
+                        &cache,
+                        engine2,
+                        None,
+                        Some((mark_cuda2, host_quota)),
+                        explicit,
+                        Some(bad_plan),
+                        "test_1x2",
+                        "fp8",
+                    )
+                    .is_err(),
+                    "Spark mismatched planned_host_vault must fail closed at startup"
+                );
+            }
         }
     }
 
     // 3. SparkDdr5 mode via the ACTUAL shared factory helper: scales marks past 40 AND counts the
-    //    shared `Rc<RefCell<CudaCopyEngine>>` chunks ONCE with zero double-counting!
+    //    shared `Rc<RefCell<CudaCopyEngine>>` chunks ONCE with exact plan == runtime parity!
     {
         let spark_arena_bytes = 4 * REMOTE_ARENA_THP_BYTES;
         let fb_quota = 16u64 << 20;
@@ -2707,7 +2778,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             &library,
             vec![Rc::clone(&kv_alloc), Rc::clone(&mark_alloc)],
         )?;
-        let (mut rt, report, _spark_units) =
+        let (mut rt, report, host_plan, _spark_units) =
             super::serve::build_spark_kv_tier_runtime_with_host_engines(
                 KvTierMode::SparkDdr5,
                 &library,
@@ -2717,6 +2788,7 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
                 Some((fb_cuda, fb_quota)),
                 None,
                 true,
+                None,
                 "test_1x2",
                 "fp8",
             )?;
@@ -2727,17 +2799,15 @@ fn startup_allocation_receipts_enforces_plan_equals_runtime_and_fails_closed_on_
             "SparkDdr5 must scale mark capacity past old 40 cap (got {})",
             mstats.capacity_slots
         );
+        assert_eq!(report.pinned_chunk_bytes, host_plan.total_pinned_bytes);
+        assert_eq!(report.pinned_chunk_count, host_plan.total_chunk_count());
         assert!(report.pinned_chunk_bytes <= fb_quota);
         assert!(report.pinned_chunk_bytes > mstats.budget_bytes);
+        let mut bad_plan = host_plan;
+        bad_plan.total_pinned_bytes += 1;
         assert!(
-            verify_startup_allocation_receipts(
-                &rt,
-                &cache,
-                &[0],
-                report.pinned_chunk_bytes + 1,
-                fb_quota,
-            )
-            .is_err(),
+            verify_startup_allocation_receipts_against_plan(&rt, &cache, &[0], &bad_plan)
+                .is_err(),
             "SparkDdr5 receipt drift must fail closed"
         );
         let _ = rt.shutdown(&mut cache, &family, Vec::new())?;

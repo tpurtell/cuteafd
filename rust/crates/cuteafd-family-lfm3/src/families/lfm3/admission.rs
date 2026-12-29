@@ -29,6 +29,7 @@ pub struct Admitted {
     pub capacity: Capacity,
     pub served_context: usize,
     pub host: Option<cuteafd_hostcache::config::Config>,
+    pub planned_kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     pub plan: p::ResolvedPlan,
 }
 
@@ -98,6 +99,38 @@ pub fn solve(
             kv_tier_mode.label()
         );
     }
+    let kv_tier_plan_mode = s.prefix.kv_tier.into_plan_mode();
+    let planned_kv_tier_host = if kv_tier_plan_mode.is_enabled() {
+        let host_geom = cuteafd_core::prefix::HostCacheGeometry {
+            unit_rows: 64,
+            page_bytes: u64::try_from(family.page_bytes)?,
+            mark_bytes: u64::try_from(family.mark_bytes)?,
+            draft_bytes: 0,
+            draft_page_bytes: 0,
+        };
+        let raw_quota = host_prefix.as_ref().map_or(0, |c| c.bytes);
+        let explicit_host_budget = matches!(
+            s.prefix.host_cache_bytes,
+            crate::shared::prefix::HostBudget::Bytes(_)
+        );
+        let entries = s
+            .prefix
+            .mark_rule_with_host(s.slots, host_prefix.is_some())
+            .entries as u64;
+        Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                kv_tier_plan_mode,
+                raw_quota,
+                explicit_host_budget,
+                0,
+                host_geom,
+                entries,
+                Some(s.prefix.prefix_cache_min_tokens as u64),
+            )?,
+        )
+    } else {
+        None
+    };
     let mut budgets = Vec::new();
     for (rank, &(free, total)) in samples.iter().enumerate() {
         let budget = p::Budget {
@@ -141,6 +174,7 @@ pub fn solve(
             peer_diagnostics: peer_wait_diagnostics(),
             weight_limit: crate::shared::memory::budget::resident_weight_limit(),
             host_prefix: host_prefix.as_ref().map(|c| (c.bytes, c.chunk_bytes)),
+            kv_tier_host: planned_kv_tier_host,
             graphs: s.graphs,
             drafter: s.drafter,
         },
@@ -163,6 +197,7 @@ pub fn solve(
         },
         served_context,
         host,
+        planned_kv_tier_host,
         plan,
     })
 }

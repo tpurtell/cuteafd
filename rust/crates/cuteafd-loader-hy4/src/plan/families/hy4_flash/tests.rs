@@ -2742,5 +2742,50 @@ fn hy4_flash_kv_tier_admission_spark_and_engram_coexistence_contracts() -> anyho
 
     let rep_ddr5 = plan_for(KvTierPlanMode::HostDdr5, 0, None)?;
     assert!(rep_ddr5.fits && rep_ddr5.placement_supported, "{:?}", rep_ddr5.hints);
+
+    // 6. `#1623`: Hy4-flash `KV_TIER=spark` + `auto` pins <= 4 GiB (exact shared plan bytes in
+    //    both `report.host_budget_bytes` and `report.host_ledger`), while explicit `12 GiB`
+    //    overrides the 4 GiB auto cap.
+    assert!(
+        rep_spark.host_budget_bytes > 0
+            && rep_spark.host_budget_bytes <= cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES,
+        "Hy4-flash Spark auto must stay <= 4 GiB, got {} B",
+        rep_spark.host_budget_bytes
+    );
+    assert_eq!(
+        rep_spark.host_ledger.as_ref().unwrap().host_budget_bytes,
+        rep_spark.host_budget_bytes
+    );
+    assert_eq!(
+        rep_ddr5.host_ledger.as_ref().unwrap().host_budget_bytes,
+        rep_ddr5.host_budget_bytes
+    );
+    let mut host_exp = cuteafd_loader_plan::plan::testing::SimulatedHost::raptor();
+    host_exp.gpu_count = 1;
+    host_exp.spark_count = 4;
+    let mut layout_exp = host_exp.layout();
+    layout_exp.workspace_manifest = Some(manifest.clone());
+    layout_exp.kv_tier = KvTierPlanMode::Spark;
+    layout_exp.host_cache_bytes = Some(12 << 30);
+    layout_exp.engram_placement = EngramPlacementMode::Auto;
+    layout_exp.onboard = Some(OnboardSetting::Layers(0));
+    let rep_explicit = input.plan(&PlanOptions {
+        coordinator_budget_bytes: host_exp.gpu_bytes,
+        placement: ExpertPlacement::from_spark_ranks(4),
+        vision: cuteafd_loader_plan::plan::MediaMode::Off,
+        layout: Some(layout_exp),
+        ..Default::default()
+    })?;
+    assert!(rep_explicit.fits && rep_explicit.placement_supported, "{:?}", rep_explicit.hints);
+    assert!(
+        rep_explicit.host_budget_bytes > cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES
+            && rep_explicit.host_budget_bytes <= (12 << 30),
+        "Hy4-flash explicit 12 GiB override got {} B",
+        rep_explicit.host_budget_bytes
+    );
+    assert_eq!(
+        rep_explicit.host_ledger.as_ref().unwrap().host_budget_bytes,
+        rep_explicit.host_budget_bytes
+    );
     Ok(())
 }

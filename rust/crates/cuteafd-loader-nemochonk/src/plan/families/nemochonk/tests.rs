@@ -1630,6 +1630,7 @@ fn sm121_spark_mxfp4_workspace_matches_manifest_capacities_and_live_tp2_receipts
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2086,6 +2087,7 @@ fn rtx_and_mtp_expert_workspaces_charge_separate_scratch_and_output_granularity(
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let budgets = vec![
         recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -2320,6 +2322,7 @@ fn spark_vision_replica_charges_sm121_blas_on_tight_budget_and_deduplicates_per_
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let make_budgets = |spark0_bytes: u64, spark1_bytes: u64| {
         vec![
@@ -2508,6 +2511,7 @@ fn pinned_vision_peer_ranks_constrain_3_spark_solve_and_refuse_drift() {
         spark_exl3_workspaces: None,
         partial_expert_cache: None,
         dmabuf_kv: false,
+        kv_tier_host: None,
     };
     let make_budgets = |s0: u64, s1: u64, s2: u64| {
         vec![
@@ -5340,6 +5344,7 @@ mod fitq2_native_tests {
             spark_exl3_workspaces,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let mut budgets = Vec::new();
         for g in 0..rtx_gpus {
@@ -10519,6 +10524,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, PRO_TOTAL_BYTES),
@@ -10759,6 +10765,31 @@ fn nemochonk_kv_tier_plan_admission_zero_other_bytes_and_fail_closed_guards() {
             for sdev in spark_devs {
                 assert!(sdev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_KV));
                 assert!(sdev.items.iter().any(|i| i.group == OWNER_REMOTE_ARENA_REGISTRATION));
+            }
+            // `#1623`: verify exact byte-based mark sizing parity on `host_budget_bytes` & `host_ledger`.
+            assert_eq!(
+                report.host_ledger.as_ref().unwrap().host_budget_bytes,
+                report.host_budget_bytes
+            );
+            if mode == KvTierPlanMode::Spark {
+                assert!(
+                    report.host_budget_bytes > 0
+                        && report.host_budget_bytes <= cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES,
+                    "NemoChonk gpus={gpus} Spark auto must stay <= 4 GiB, got {} B",
+                    report.host_budget_bytes
+                );
+                let explicit = input.plan(&make_opts(gpus, sparks, 0, Some(12 << 30), mode)).unwrap();
+                assert!(explicit.fits && explicit.placement_supported, "{:?}", explicit.hints);
+                assert!(
+                    explicit.host_budget_bytes > cuteafd_core::prefix::AUTO_SPARK_MARK_MAX_BYTES
+                        && explicit.host_budget_bytes <= (12 << 30),
+                    "NemoChonk gpus={gpus} explicit 12 GiB override got {} B",
+                    explicit.host_budget_bytes
+                );
+                assert_eq!(
+                    explicit.host_ledger.as_ref().unwrap().host_budget_bytes,
+                    explicit.host_budget_bytes
+                );
             }
         }
 

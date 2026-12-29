@@ -535,6 +535,14 @@ pub struct Ling33Inputs {
     pub code: Vec<u64>,
     pub graph_reserve: Vec<graph_reserve::Resolved>,
     pub host_prefix: serving::HostPrefixOwners,
+    /// Admitted raw `HOST_CACHE_BYTES` ceiling before `#1521`/`#1623` KV-tier sizing.
+    pub raw_host_quota_bytes: u64,
+    /// Host prefix snapshot geometry shared with `#1521`/`#1623` KV-tier host vault sizing.
+    pub host_geometry: cuteafd_core::prefix::HostCacheGeometry,
+    /// Admitted `PREFIX_CACHE_ENTRIES` limit used by `#1521`/`#1623` KV-tier host vault sizing.
+    pub prefix_entries: u64,
+    /// Exact byte-based `#1521`/`#1623` KV-tier coordinator host vault plan (`None` when `KV_TIER=off`).
+    pub kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     pub budgets: Vec<Budget>,
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Opt-in `#1570` unified partial/online expert cache contract (`None` by default when `EXPERT_SWAP_BOUNDARY=off`).
@@ -1492,7 +1500,7 @@ impl Recipe for Ling33Inputs {
                 },
                 prefix: self.host_prefix,
             }
-            .components(maximum)?,
+            .components_with_kv_tier(maximum, self.kv_tier_host.as_ref())?,
         );
 
         let modes = layer_modes(&self.cfg, self.gpus(), self.shape.owners);
@@ -1666,4 +1674,14 @@ impl Recipe for Ling33Inputs {
 /// Share of host memory for `PlanReport::host_ledger`.
 pub fn host_ledger(solved: &ResolvedPlan, quota: u64) -> Result<HostLayout, Refusal> {
     serving::host_ledger(solved, quota, "Ling-3.3-flash")
+}
+
+impl Ling33Inputs {
+    /// Effective coordinator host prefix bytes charged in admission and `cuteafd plan`:
+    /// exact byte-based `KvTierHostVaultPlan::total_pinned_bytes` when `KV_TIER` is enabled,
+    /// or legacy `host_prefix.quota_bytes` when `KV_TIER=off`.
+    pub fn effective_host_budget_bytes(&self) -> u64 {
+        self.kv_tier_host
+            .map_or(self.host_prefix.quota_bytes, |plan| plan.total_pinned_bytes)
+    }
 }

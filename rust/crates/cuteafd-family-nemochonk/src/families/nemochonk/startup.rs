@@ -300,6 +300,7 @@ fn settings(
     mtp_expert_workspace: Option<workspace::RtxExpertWorkspace>,
     trellis_plans: Option<Vec<workspace::TrellisScratchBytes>>,
     spark_exl3_workspaces: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
+    kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
 ) -> recipe::Settings {
     let context = resolved.context as u64;
     let pinned = args.engine.max_context.is_some_and(|t| t > 0);
@@ -350,6 +351,7 @@ fn settings(
         spark_exl3_workspaces,
         partial_expert_cache: None,
         dmabuf_kv: args.engine.prefix.kv_tier.into_mode().uses_spark(),
+        kv_tier_host,
     }
 }
 
@@ -1225,6 +1227,38 @@ pub(super) fn with_runtime<T>(
     } else {
         None
     };
+    let host_geom = cache::prefix_geometry(
+        cfg,
+        ranks,
+        resolved.kv,
+        drafting,
+        resolved.decode_rows as u64,
+    )?;
+    let raw_host_quota = budget.host_prefix.map_or(0, |(quota, _)| quota);
+    let explicit_host_budget = matches!(
+        prefix.host_cache_bytes,
+        crate::shared::prefix::HostBudget::Bytes(_)
+    );
+    let kv_tier_plan_mode = prefix.kv_tier.into_plan_mode();
+    let kv_tier_entries = prefix.mark_rule(resolved.concurrency).entries as u64;
+    let kv_tier_min_tokens = Some(prefix.prefix_cache_min_tokens as u64);
+    let mut kv_tier_host = if kv_tier_plan_mode.is_enabled() {
+        Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                kv_tier_plan_mode,
+                raw_host_quota,
+                explicit_host_budget,
+                &spark_bytes,
+                None,
+                host_geom,
+                kv_tier_entries,
+                kv_tier_min_tokens,
+            )
+            .context("NemoChonk KV_TIER host vault sizing")?,
+        )
+    } else {
+        None
+    };
     let settings = settings(
         args,
         cfg,
@@ -1235,6 +1269,7 @@ pub(super) fn with_runtime<T>(
         mtp_expert_ws,
         trellis_plan,
         spark_exl3_ws,
+        kv_tier_host,
     );
 
     let preload_plan = ExpertModulePreloadPlan::resolve(
@@ -1349,7 +1384,7 @@ pub(super) fn with_runtime<T>(
         host,
         prefix.host_cache_headroom_bytes,
     );
-    let (settings, solved, no_onboard, vision_placement, placed, partial_cache) =
+    let run_solve = |settings: recipe::Settings, solve_budgets: Vec<p::Budget>, resolved: &mut Resolved| -> Result<_> {
         if let Some(fitq2_cat) = fitq2_catalog
             .as_ref()
             .filter(|_| resolved.expert_swap_boundary.is_enabled())
@@ -1371,7 +1406,7 @@ pub(super) fn with_runtime<T>(
             let pkg = trunk_exl3_pkg
                 .as_deref()
                 .context("NemoChonk FITQ 2.0 expert paging requires RTX package directory")?;
-            let routed_progs = routed_programs(&resolved);
+            let routed_progs = routed_programs(resolved);
             let swap = recipe::ExpertSwapOptions {
                 boundary: resolved.expert_swap_boundary,
                 budget_bytes: args.engine.expert_static_budget_bytes,
@@ -1401,22 +1436,69 @@ pub(super) fn with_runtime<T>(
                     })
                 },
             )?;
-            reconcile_admitted_expert_swap_boundary(&mut resolved, &admitted);
-            (
+            reconcile_admitted_expert_swap_boundary(resolved, &admitted);
+            Ok((
                 admitted.settings,
                 admitted.solved,
                 admitted.no_onboard,
                 admitted.encoder,
                 admitted.placement,
                 admitted.partial_expert_cache,
-            )
+            ))
         } else {
             let (solved, no_onboard, vision_placement) =
                 recipe::solve(cfg, &inv, &settings, solve_budgets).map_err(refused)?;
             let placed =
                 recipe::execution(cfg, &inv, &settings, &solved, no_onboard).map_err(refused)?;
-            (settings, solved, no_onboard, vision_placement, placed, None)
-        };
+            Ok((settings, solved, no_onboard, vision_placement, placed, None))
+        }
+    };
+    let (mut settings, mut solved, mut no_onboard, mut vision_placement, mut placed, mut partial_cache) =
+        run_solve(settings.clone(), solve_budgets.clone(), &mut resolved)?;
+    let mut spark_kv_plan = if kv_tier_plan_mode.uses_spark() {
+        let components = recipe::spark_kv_components(cfg, ranks, resolved.kv.dsa)?;
+        let initial = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+            &solved,
+            peers.len(),
+            cache::PAGE_ROWS as u16,
+            &components,
+            None,
+        )?;
+        let exact = Some(
+            cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+                kv_tier_plan_mode,
+                raw_host_quota,
+                explicit_host_budget,
+                initial.runtime_capacity_units()?,
+                host_geom,
+                kv_tier_entries,
+                kv_tier_min_tokens,
+            )
+            .context("NemoChonk KV_TIER exact host vault sizing")?,
+        );
+        if exact != kv_tier_host {
+            kv_tier_host = exact;
+            settings.kv_tier_host = kv_tier_host;
+            let res = run_solve(settings, solve_budgets, &mut resolved)?;
+            settings = res.0;
+            solved = res.1;
+            no_onboard = res.2;
+            vision_placement = res.3;
+            placed = res.4;
+            partial_cache = res.5;
+            Some(cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                &solved,
+                peers.len(),
+                cache::PAGE_ROWS as u16,
+                &components,
+                None,
+            )?)
+        } else {
+            Some(initial)
+        }
+    } else {
+        None
+    };
     let _ = no_onboard;
 
     resolved.context = usize::try_from(solved.served_context())?;
@@ -1479,7 +1561,7 @@ pub(super) fn with_runtime<T>(
         &solved,
         &resolved,
         &working,
-        shape.host_prefix_bytes,
+        kv_tier_host.map_or(shape.host_prefix_bytes, |p| p.total_pinned_bytes),
         &reserves,
         vision_placement.as_ref(),
     )?;
@@ -2114,15 +2196,10 @@ pub(super) fn with_runtime<T>(
         mtp: mtp_pages,
     };
     let mut adapter = scheduler::Adapter::new(cfg, owners, execution, shape, vision_expander)?;
-    if prefix.kv_tier.into_mode().uses_spark() {
-        let components = recipe::spark_kv_components(cfg, ranks, resolved.kv.dsa)?;
-        let spark_kv_plan = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
-            &solved,
-            peers.len(),
-            cache::PAGE_ROWS as u16,
-            &components,
-            None,
-        )?;
+    if let Some(plan) = kv_tier_host {
+        adapter = adapter.with_planned_kv_tier_host(plan);
+    }
+    if let Some(spark_kv_plan) = spark_kv_plan.take() {
         adapter = adapter.with_spark_kv_tier(
             crate::shared::prefix::SparkKvTierSpec {
                 library: Arc::clone(&library),
@@ -2578,6 +2655,7 @@ mod tests {
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),
@@ -2870,6 +2948,7 @@ mod tests {
             spark_exl3_workspaces: Some(spark_exl3_ws.clone()),
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let budgets = vec![
             recipe::planned_budget(0, 96u64 << 30),
@@ -4050,6 +4129,7 @@ mod tests {
             spark_exl3_workspaces: Some(spark_exl3_ws),
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let working = SparkWorkingSet {
             rtx_layers: Vec::new(),
@@ -4217,6 +4297,7 @@ mod tests {
                 spark_exl3_workspaces: Some(spark_exl3_ws),
                 partial_expert_cache: None,
                 dmabuf_kv: false,
+                kv_tier_host: None,
             };
             let spark_cap = 120u64 << 30;
             let mut b = Vec::new();
@@ -4507,6 +4588,7 @@ mod tests {
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let link = recipe::spark_link_for(&nano_cfg, 2, &dummy_settings, SparkIngress::Bf16)
             .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -4828,6 +4910,7 @@ mod tests {
                 spark_exl3_workspaces: None,
                 partial_expert_cache: None,
                 dmabuf_kv: false,
+                kv_tier_host: None,
             };
             let real_link =
                 recipe::spark_link_for(&real_cfg, 2, &real_settings, cuteafd_core::SparkIngress::Bf16)
@@ -5112,6 +5195,7 @@ mod tests {
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let link4 = recipe::spark_link_for(&cfg, 4, &solve_settings4, inv4.spark_ingress())
             .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -5625,6 +5709,7 @@ mod tests {
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let link = recipe::spark_link_for(&cfg, world, &solve_settings, inv.spark_ingress())
             .map_err(|r| anyhow::anyhow!("spark_link_for: {r}"))?
@@ -6071,6 +6156,7 @@ mod tests {
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
             dmabuf_kv: false,
+            kv_tier_host: None,
         };
         let make_budgets = || {
             vec![

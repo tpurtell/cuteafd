@@ -67,19 +67,23 @@ pub use manager::{
     VaultedSnapshot, VaultedUnit,
 };
 pub use marks::{
-    desired_mark_slots_for_host_budget, partition_host_budget_with_marks, size_spark_mark_budget,
-    InMemoryMarkSideVault, MarkPayloadHandle, MarkSideVault, MarkVaultFault, MarkVaultStats,
-    OwnedCudaMarkSideVault, SharedCudaMarkSideVault, DEFAULT_MARK_SIZING_TOKENS, MARK_VAULT_ID,
+    desired_mark_slots_for_host_budget, partition_host_budget_with_marks, plan_kv_tier_host_vault,
+    size_spark_mark_budget, InMemoryMarkSideVault, KvTierHostVaultPlan, KvTierHostVaultRequest,
+    KvTierMarkSizingMode, MarkPayloadHandle, MarkSideVault, MarkVaultFault, MarkVaultStats,
+    OwnedCudaMarkSideVault, SharedCudaMarkSideVault, AUTO_SPARK_MARK_MAX_BYTES,
+    DEFAULT_MARK_SIZING_TOKENS, MARK_VAULT_ID,
 };
 pub use serve::{
     build_shared_kv_tier_runtime, build_shared_kv_tier_runtime_for_library,
-    build_shared_kv_tier_runtime_with_spark, build_spark_kv_tier_runtime_with_engine,
-    default_spark_vault_limits, verify_startup_allocation_receipts, BeginRestoreOutcome,
-    CudaPrefixHostVault, EvictStepResult, KvTierPageMapper, KvTierRuntime, KvTierServingStats,
-    KvTierStartupReceiptReport, OwnedCudaPrefixHostVault, OwnedSparkServingVault,
-    PrefixFamilyPageMapper, RestoreCompletion, SchedulerWakeParticipant, ServingVault,
-    SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport, SparkKvTierFactoryConfig,
-    SparkPrefixServingVault, StepProgressReport, VaultedPrefixMatch, VaultedSnapshotMeta,
+    build_shared_kv_tier_runtime_with_plan, build_shared_kv_tier_runtime_with_spark,
+    build_spark_kv_tier_runtime_with_engine, default_spark_vault_limits,
+    verify_startup_allocation_receipts, verify_startup_allocation_receipts_against_plan,
+    BeginRestoreOutcome, CudaPrefixHostVault, EvictStepResult, KvTierPageMapper, KvTierRuntime,
+    KvTierServingStats, KvTierStartupReceiptReport, OwnedCudaPrefixHostVault,
+    OwnedSparkServingVault, PrefixFamilyPageMapper, RestoreCompletion, SchedulerWakeParticipant,
+    ServingVault, SharedHostDdr5Vault, SharedHostVaultParticipant, ShutdownReport,
+    SparkKvTierFactoryConfig, SparkPrefixServingVault, StepProgressReport, VaultedPrefixMatch,
+    VaultedSnapshotMeta,
 };
 pub use tx::{
     BackingTicket, ComponentLeg, ConsumerEventId, FrameFenceTracker, FramePinSet, LegOutcome,

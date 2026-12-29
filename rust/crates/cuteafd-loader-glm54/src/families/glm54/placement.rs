@@ -231,6 +231,14 @@ pub struct Glm54Inputs {
     pub code: Vec<u64>,
     pub graph_reserve: Vec<graph_reserve::Resolved>,
     pub host_prefix: serving::HostPrefixOwners,
+    /// Admitted raw `HOST_CACHE_BYTES` ceiling before `#1521`/`#1623` KV-tier sizing.
+    pub raw_host_quota_bytes: u64,
+    /// Host prefix snapshot geometry shared with `#1521`/`#1623` KV-tier host vault sizing.
+    pub host_geometry: cuteafd_core::prefix::HostCacheGeometry,
+    /// Admitted `PREFIX_CACHE_ENTRIES` limit used by `#1521`/`#1623` KV-tier host vault sizing.
+    pub prefix_entries: u64,
+    /// Exact byte-based `#1521`/`#1623` KV-tier coordinator host vault plan (`None` when `KV_TIER=off`).
+    pub kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
     pub budgets: Vec<Budget>,
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Opt-in `#1520` Step 2 deterministic static expert cache charge (`None` by default,
@@ -764,7 +772,7 @@ impl Recipe for Glm54Inputs {
             selector: serving::SelectorOwners { location: Location::coordinator(0), capacity: self.shape.decode_rows,
                 vocab: self.cfg.vocab_size, device_sampling: true },
             prefix: self.host_prefix,
-        }.components(maximum)?);
+        }.components_with_kv_tier(maximum, self.kv_tier_host.as_ref())?);
 
         let mode = self.mode();
         let modes = vec![mode; self.cfg.layers];
@@ -918,6 +926,16 @@ impl Recipe for Glm54Inputs {
 /// The share of the host's memory, with `quota` for the prefix cache.
 pub fn host_ledger(solved: &ResolvedPlan, quota: u64) -> Result<HostLayout, Refusal> {
     serving::host_ledger(solved, quota, "GLM-5.4")
+}
+
+impl Glm54Inputs {
+    /// Effective coordinator host prefix bytes charged in admission and `cuteafd plan`:
+    /// exact byte-based `KvTierHostVaultPlan::total_pinned_bytes` when `KV_TIER` is enabled,
+    /// or legacy `host_prefix.quota_bytes` when `KV_TIER=off`.
+    pub fn effective_host_budget_bytes(&self) -> u64 {
+        self.kv_tier_host
+            .map_or(self.host_prefix.quota_bytes, |plan| plan.total_pinned_bytes)
+    }
 }
 
 #[cfg(test)]

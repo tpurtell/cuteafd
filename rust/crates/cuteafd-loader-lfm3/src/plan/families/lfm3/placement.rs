@@ -156,6 +156,23 @@ pub(super) fn layout(
             opts.kv_tier.label()
         );
     }
+    let raw_host_quota = host_prefix.map_or(0, |(n, _)| n);
+    let kv_tier_host = if opts.kv_tier.is_enabled() {
+        Some(
+            layout::plan_kv_tier_host_vault_for_plan(
+                opts.kv_tier,
+                raw_host_quota,
+                opts.host_cache_bytes.is_some(),
+                0,
+                host_geom,
+                entries,
+                None,
+            )
+            .context("LFM3 KV_TIER host vault sizing")?,
+        )
+    } else {
+        None
+    };
     let sampled = opts.measured_cards("lfm3")?;
     let host_headroom = cuteafd_loader_placement::placement::reserve::host(total, cuteafd_loader_placement::placement::reserve::DEFAULT_HOST_FLOOR);
     let (_, (plan, baseline)) = graph_selection.solve(&launch, |selection| {
@@ -217,6 +234,7 @@ pub(super) fn layout(
                 pool: opts.pool_tokens,
                 target: opts.target_pool_tokens,
                 host_prefix,
+                kv_tier_host,
                 graphs: &selection.reserves,
                 drafter: drafter.as_ref(),
                 weight_limit: placement::ResidentWeights(opts.weight_budget_bytes),
@@ -243,7 +261,7 @@ pub(super) fn layout(
             items,
         });
     }
-    let quota = host_prefix.map_or(0, |(n, _)| n);
+    let quota = kv_tier_host.map_or(raw_host_quota, |p| p.total_pinned_bytes);
     let mut host_items = Vec::new();
     for location in [p::Location::HOST, p::Location::PINNED] {
         host_items.extend(
@@ -281,10 +299,13 @@ pub(super) fn layout(
         "CUDA context and module occupancy are forecast. Startup samples these owners before mounting the target.".into(),
     ];
     if opts.kv_tier.is_enabled() {
+        let host_summary = kv_tier_host.as_ref().map_or_else(
+            || format!("HOST_CACHE_BYTES={:.2} GiB", quota as f64 / (1u64 << 30) as f64),
+            layout::format_kv_tier_host_vault_summary,
+        );
         notes.push(format!(
-            "KV_TIER={}: Host DDR5 KV pages + vaulted positional marks within HOST_CACHE_BYTES={:.2} GiB ({marks} device mark slots, other_bytes=0)",
+            "KV_TIER={}: Host DDR5 KV pages + vaulted positional marks ({host_summary}, {marks} device mark slots, other_bytes=0)",
             opts.kv_tier.label(),
-            quota as f64 / (1u64 << 30) as f64,
         ));
     }
     Ok(MemoryLayout {

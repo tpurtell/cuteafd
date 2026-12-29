@@ -397,12 +397,42 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         }
         shape.retained_marks = u32::try_from(marks)?;
         if entries == 0 { shape.host_cache_bytes = Some(0); }
+        let kv_tier_host_presolve = if opts.kv_tier.is_enabled() {
+            let raw_quota = if entries == 0 || shape.host_cache_bytes == Some(0) {
+                0
+            } else {
+                crate::placement::families::qwen4::host::prefix_quota(
+                    host_geom,
+                    shape.host_cache_bytes,
+                    context_for_refusal,
+                    shape.sequences.into(),
+                    total,
+                )?
+                .0
+            };
+            let spark_caps: Vec<u64> = (0..ranks).map(|r| opts.spark_capacity(r)).collect();
+            Some(cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_presolve(
+                opts.kv_tier,
+                raw_quota,
+                opts.host_cache_bytes.is_some(),
+                &spark_caps,
+                opts.target_pool_tokens,
+                host_geom,
+                entries,
+                None,
+            )?)
+        } else {
+            None
+        };
         let table = model.mapped_placement();
         if let Ok(avail) = budgets[0].available() {
             let mem = crate::placement::families::qwen4::host::HostMemory { total, available: avail };
             host_for_refusal = crate::placement::families::qwen4::moe_plan::host_owners(
                 cfg, &shape, &table, model.embedding_bytes(shape.embedding_home)?, mem, context_for_refusal, ranks > 0,
-            ).ok();
+            ).ok().map(|mut h| {
+                h.kv_tier_host = kv_tier_host_presolve;
+                h
+            });
         }
         // Split views (compact, fp8-compact): the core's scratch, stage planes and head beside the
         // step workspaces; every rank also loads the view's projection programs (the daemon's
@@ -417,9 +447,9 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             Ok(cuteafd_loader_placement::placement::inventory::loaded_code_allowance("qwen4moe", "fp8", gpus == 2, rank as u8, arch,
                 Some(&selected)).bytes)
         }).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok((drafter_config, draft_rows, code))
+        Ok((drafter_config, draft_rows, code, host_geom, entries, kv_tier_host_presolve))
     })();
-    let (drafter_config, draft_rows, code) = match prepared {
+    let (drafter_config, draft_rows, code, host_geom, kv_tier_entries, mut kv_tier_host) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             if let Some(host) = &host_for_refusal {
@@ -430,7 +460,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
                 "Supported shapes are 1-2 RTX with 0-8 Sparks.");
         }
     };
-    let solve_recipe = |spark_engram: bool| -> anyhow::Result<_> {
+    let solve_recipe = |spark_engram: bool, kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>| -> anyhow::Result<_> {
         use crate::placement::families::qwen4::moe_plan::MoeDrafter;
         let compact = CompactCore::read(&model, &kit.manifest()?, opts.fitq_prefill.core_prefill(), rank_sms.clone(), draft_rows, shape.mtp)?;
         let blas_head = if model.split_core().is_some() {
@@ -441,7 +471,8 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let recipe = QwenMoe::new(&model, &shape, budgets.clone(), &expert, &core, code.clone(), blas_head)?
             .with_encoders(encoders.clone())
             .with_spark_engram(spark_engram)
-            .with_dmabuf_kv(opts.kv_tier.uses_spark());
+            .with_dmabuf_kv(opts.kv_tier.uses_spark())
+            .with_kv_tier_host(kv_tier_host);
         // MC quants: the routed experts are the shared EXL3 executor's owners from the
         // exl3-qwen4moe package installed beside the selected PROGRAMS.json (#610).
         let recipe = match model.publication() {
@@ -494,7 +525,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         let exec = recipe.execution(&known)?;
         Ok((known, exec))
     };
-    let (mut known, mut exec) = match solve_recipe(false) {
+    let (mut known, mut exec) = match solve_recipe(false, kv_tier_host) {
         Ok(solved) => solved,
         Err(error) => {
             if let Some(host) = &host_for_refusal {
@@ -563,6 +594,70 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
     } else {
         None
     };
+    if let Some(kv_plan) = &spark_kv_plan {
+        let spark_units = match kv_plan.runtime_capacity_units() {
+            Ok(units) => units,
+            Err(error) => {
+                return refused(
+                    report,
+                    format!("Qwen4 MoE KV_TIER={} Spark capacity units refused: {error}", opts.kv_tier.label()),
+                    "Add Spark memory headroom or use KV_TIER=off.",
+                );
+            }
+        };
+        let exact_kv_tier_host = match cuteafd_loader_plan::plan::layout::plan_kv_tier_host_vault_for_plan(
+            opts.kv_tier,
+            exec.host.prefix_quota,
+            opts.host_cache_bytes.is_some(),
+            spark_units,
+            host_geom,
+            kv_tier_entries,
+            None,
+        ) {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                return refused(
+                    report,
+                    format!("Qwen4 MoE KV_TIER={} exact host vault sizing refused: {error:#}", opts.kv_tier.label()),
+                    "Raise HOST_CACHE_BYTES or use KV_TIER=off.",
+                );
+            }
+        };
+        if exact_kv_tier_host != kv_tier_host {
+            kv_tier_host = exact_kv_tier_host;
+            match solve_recipe(false, kv_tier_host) {
+                Ok((known2, exec2)) => {
+                    match build_devices(&known2) {
+                        Ok(devices2) => {
+                            known = known2;
+                            exec = exec2;
+                            devices = devices2;
+                            if let Ok(components) = crate::placement::families::qwen4::qwen4_spark_kv_components(
+                                cfg,
+                                &exec.owners,
+                                false,
+                                opts.qwen_kv,
+                            ) {
+                                if let Ok(refined) = cuteafd_loader_plan::plan::layout::plan_spark_kv_tier_for_solved(
+                                    &known,
+                                    ranks,
+                                    crate::serving_capacity::QWEN_UNIT_ROWS as u16,
+                                    &components,
+                                    opts.target_pool_tokens,
+                                ) {
+                                    spark_kv_plan = Some(refined);
+                                }
+                            }
+                        }
+                        Err(error) => return refused(report, format!("Qwen4 MoE ledger refused: {error}"),
+                            "Supply complete Qwen4 MoE owner facts."),
+                    }
+                }
+                Err(error) => return refused(report, format!("Qwen4 MoE placement refused: {error:#}"),
+                    "Supported shapes are 1-2 RTX with 0-8 Sparks."),
+            }
+        }
+    }
     let engram_ranks = if ranks > 0 { ranks } else { available_spark_ranks };
     let expert_ranks_active = ranks > 0 && exec.onboard_layers.len() < cfg.layers;
     let mut spark_leftovers = crate::plan::layout::engram::qwen_spark_leftover_bytes(opts, &devices, engram_ranks);
@@ -571,8 +666,14 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
             .per_rank_arena_bytes
             .saturating_add(kv_plan.per_rank_registration_bytes)
             .saturating_add(cuteafd_loader_plan::plan::layout::SPARK_KV_TIER_EXPORT_RING_RESERVE_BYTES);
-        for leftover in &mut spark_leftovers {
-            *leftover = leftover.saturating_sub(kv_deduct);
+        for (rank, leftover) in spark_leftovers.iter_mut().enumerate() {
+            let solved_remaining = kv_plan
+                .spark_plan
+                .per_rank_remaining_bytes
+                .get(rank)
+                .copied()
+                .unwrap_or(0);
+            *leftover = leftover.saturating_sub(kv_deduct).min(solved_remaining);
         }
     }
     let mut engram_plan = match crate::plan::layout::engram::evaluate_qwen_engram_plan(
@@ -595,7 +696,7 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         }
     };
     if engram_plan.is_spark() {
-        match solve_recipe(true) {
+        match solve_recipe(true, kv_tier_host) {
             Ok((known2, exec2)) => {
                 match build_devices(&known2) {
                     Ok(mut devices2) => {
@@ -663,15 +764,24 @@ fn layout_for_experts(cfg: &Qwen4Config, input: &cuteafd_loader_plan::plan::Plan
         on RTX; prefill {} x {} rows; kv {}", kit.root().display(), known.pool_tokens, cfg.layers, prefill.waves, prefill.unit_rows, opts.qwen_kv)];
     if let Some(kv_plan) = &spark_kv_plan {
         cuteafd_loader_plan::plan::layout::attach_spark_kv_tier_items(&mut devices, kv_plan);
+        let host_summary = exec.host.kv_tier_host.as_ref().map_or_else(
+            || format!("HOST_CACHE_BYTES={:.2} GiB", exec.host.effective_prefix_bytes() as f64 / (1u64 << 30) as f64),
+            cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary,
+        );
         notes.push(format!(
-            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks in HOST_CACHE_BYTES={:.2} GiB, other_bytes=0)",
+            "KV_TIER={}: Spark #1519 vault {:.2} GiB/rank ({:.2} GiB cluster, {} tokens in {} units, reg {} B/rank, vaulted positional marks: {host_summary}, other_bytes=0)",
             opts.kv_tier.label(),
             kv_plan.per_rank_arena_bytes as f64 / (1u64 << 30) as f64,
             kv_plan.cluster_arena_bytes as f64 / (1u64 << 30) as f64,
             kv_plan.complete_vault_tokens,
             kv_plan.complete_native_units,
             kv_plan.per_rank_registration_bytes,
-            exec.host.prefix_quota as f64 / (1u64 << 30) as f64,
+        ));
+    } else if let Some(host_plan) = exec.host.kv_tier_host.as_ref() {
+        notes.push(format!(
+            "KV_TIER={}: {}, other_bytes=0",
+            opts.kv_tier.label(),
+            cuteafd_loader_plan::plan::layout::format_kv_tier_host_vault_summary(host_plan),
         ));
     }
     crate::plan::layout::engram::publish_qwen_engram_report(report, &mut notes, &engram_plan);

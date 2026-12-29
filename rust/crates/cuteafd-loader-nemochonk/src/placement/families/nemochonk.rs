@@ -515,6 +515,10 @@ pub struct Settings {
     /// True when `KV_TIER=spark|spark-ddr5` requires 4 KiB dma-buf exportable DSA KV/indexer
     /// backings (`DMABUF_AFFINE_OVERALLOC_BYTES` per backing, `other_bytes == 0`; `false` when `off|host-ddr5`).
     pub dmabuf_kv: bool,
+    /// Exact planned `#1623` `KV_TIER` host-vault sizing when `KV_TIER != off`.
+    /// When `Some`, replaces coarse `HostPrefixOwners` so `cuteafd plan` and runtime startup
+    /// charge the exact pinned bytes and chunk layout allocated by `KvTierRuntime`.
+    pub kv_tier_host: Option<cuteafd_core::prefix::KvTierHostVaultPlan>,
 }
 
 fn invalid(what: impl Into<String>) -> Refusal {
@@ -1146,7 +1150,20 @@ pub fn contract(
         }),
     );
 
-    if let Some((quota, chunk)) = s.host_prefix {
+    if let Some(plan) = s.kv_tier_host {
+        components.extend(
+            p::serving::kv_tier_host_allocations(
+                &plan,
+                "nemochonk.host-prefix",
+                p::serving::ServingOwners::LIFETIME,
+            )?
+            .into_iter()
+            .map(|owner| {
+                let bytes = owner.bytes;
+                Component::allocation(owner, ByteCurve::fixed(bytes, maximum), false, maximum)
+            }),
+        );
+    } else if let Some((quota, chunk)) = s.host_prefix {
         components.extend(
             p::serving::HostPrefixOwners {
                 quota_bytes: quota,

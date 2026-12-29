@@ -455,6 +455,7 @@ fn live_admission_charges_each_rank_sample_once_as_a_named_owner() -> Result<()>
                         peer_diagnostics: false,
                         weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                         host_prefix: None,
+                        kv_tier_host: None,
                         graphs: &graphs,
                         drafter: None,
                     },
@@ -539,6 +540,7 @@ fn tp2_peer_receive_owner_charges_every_engine_slot() -> Result<()> {
                     peer_diagnostics: false,
                     weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                     host_prefix: None,
+                    kv_tier_host: None,
                     graphs: &graphs,
                     drafter: None,
                 },
@@ -607,6 +609,7 @@ fn admitted_workspace_and_kv_owners_match_the_engine_backings() -> Result<()> {
                         peer_diagnostics: false,
                         weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                         host_prefix: None,
+                        kv_tier_host: None,
                         graphs: &graphs,
                         drafter: None,
                     },
@@ -677,6 +680,7 @@ fn sub_mib_requests_charge_the_shared_driver_block_rounding() -> Result<()> {
                     peer_diagnostics: false,
                     weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX),
                     host_prefix: None,
+                    kv_tier_host: None,
                     graphs: &graphs,
                     drafter: None,
                 },
@@ -864,6 +868,7 @@ fn bms_candidate_admission_reconciles_actual_k1_owner_replacements() -> Result<(
                         slots: shape.slots, rows: shape.rows, head_rows: shape.head_rows,
                         mark_slots: shape.mark_slots, device_sampling: true, peer_diagnostics: false,
                         weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
+                        kv_tier_host: None,
                         graphs: &graphs,
                         drafter: None,
                     }, budgets, scratch)
@@ -961,6 +966,7 @@ fn bms_postpin_candidate_inventory_and_solver() -> Result<()> {
                 slots: shape.slots, rows: shape.rows, head_rows: shape.head_rows,
                 mark_slots: shape.mark_slots, device_sampling: true, peer_diagnostics: false,
                 weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
+                kv_tier_host: None,
                 graphs: &graphs,
                 drafter: None,
             };
@@ -1109,5 +1115,103 @@ fn lfm3_automatic_pool_with_sampled_card_memory_does_not_double_count() -> Resul
             assert!(dev.items.iter().all(|i| i.group != "pre-weight card occupancy"));
         }
     }
+    Ok(())
+}
+
+/// `#1623`: LFM3 `KV_TIER=host-ddr5` charges exact shared byte-based `plan_kv_tier_host_vault`
+/// pinned bytes in `report.host_budget_bytes` and `report.host_ledger` (not coarse raw quota),
+/// and fails closed on `KV_TIER=spark`.
+#[test]
+fn lfm3_kv_tier_host_ddr5_charges_exact_shared_vault_bytes() -> Result<()> {
+    use cuteafd_core::prefix::{
+        plan_kv_tier_host_vault, HostCacheGeometry, KvTierHostVaultRequest, KvTierPlanMode,
+        DEFAULT_KV_TIER_MIN_TOKENS,
+    };
+    use cuteafd_loader_plan::plan::{
+        layout::LayoutOptions, testing::BudgetedPlanInput, ExpertPlacement, PlanOptions,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let manifest_path = dir.path().join("PROGRAMS.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&programs::tests::synthetic_fused_manifest(64, 4096))?,
+    )?;
+    let checkpoint = synthetic_checkpoint();
+    let cfg = Config::parse(&checkpoint)?;
+    let geom = cfg.cache_geometry(cache::KvFormats::default(), 1, 4096)?;
+    let host_geom = HostCacheGeometry {
+        unit_rows: geom.logical_unit_rows,
+        page_bytes: geom.ranks.iter().map(|r| r.persistent_unit_bytes).sum(),
+        mark_bytes: geom.ranks.iter().map(|r| r.retained_mark_bytes).sum(),
+        draft_bytes: 0,
+        draft_page_bytes: 0,
+    };
+    let input = BudgetedPlanInput::from_checkpoint_with_families(checkpoint, crate::FAMILIES);
+    let quota_in = 16u64 << 30;
+    let report = input.plan(&PlanOptions {
+        placement: ExpertPlacement::Local,
+        decode_rows: Some(64),
+        layout: Some(LayoutOptions {
+            rtx_bytes: vec![32 << 30],
+            host_memory: Some((128 << 30, 96 << 30)),
+            host_cache_bytes: Some(quota_in),
+            concurrency: 4,
+            mimo_prefix_entries: 16,
+            pool_tokens: Some(32768),
+            context_tokens: 8192,
+            kv_tier: KvTierPlanMode::HostDdr5,
+            workspace_manifest: Some(manifest_path.clone()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+    let expected = plan_kv_tier_host_vault(KvTierHostVaultRequest {
+        mode: KvTierPlanMode::HostDdr5,
+        host_quota_bytes: quota_in,
+        explicit_host_budget: true,
+        spark_vault_units: 0,
+        native_unit_rows: 64,
+        min_tokens: DEFAULT_KV_TIER_MIN_TOKENS,
+        page_bytes: host_geom.page_bytes,
+        mark_bytes: host_geom.mark_bytes,
+        cache_max_entries: 16,
+    })?;
+    assert_eq!(report.host_budget_bytes, expected.total_pinned_bytes);
+    assert_eq!(
+        report.host_ledger.as_ref().unwrap().host_budget_bytes,
+        expected.total_pinned_bytes
+    );
+    assert!(
+        report
+            .memory_layout
+            .as_ref()
+            .unwrap()
+            .notes
+            .iter()
+            .any(|n| n.contains(&format!("KV_TIER={}:", KvTierPlanMode::HostDdr5.label()))),
+        "expected KV_TIER=host-ddr5 summary note"
+    );
+
+    // Spark mode must fail closed on RTX-only LFM3.
+    let bad_spark = input.plan(&PlanOptions {
+        placement: ExpertPlacement::Local,
+        decode_rows: Some(64),
+        layout: Some(LayoutOptions {
+            rtx_bytes: vec![32 << 30],
+            host_memory: Some((128 << 30, 96 << 30)),
+            host_cache_bytes: Some(quota_in),
+            concurrency: 4,
+            mimo_prefix_entries: 16,
+            pool_tokens: Some(32768),
+            context_tokens: 8192,
+            kv_tier: KvTierPlanMode::Spark,
+            workspace_manifest: Some(manifest_path),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })?;
+    assert!(!bad_spark.fits || !bad_spark.placement_supported);
     Ok(())
 }
