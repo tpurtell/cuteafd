@@ -59,6 +59,7 @@ mod heads;
 #[path = "engine_speculation.rs"]
 mod speculation;
 pub use heads::HeadSplit;
+pub(crate) use heads::head_split_needs_copy_streams;
 
 pub const PAGE_ROWS: usize = 64;
 /// Views are 256-byte aligned; `PAGE_ROWS` rows of every supported record size

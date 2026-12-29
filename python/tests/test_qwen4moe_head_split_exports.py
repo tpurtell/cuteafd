@@ -191,7 +191,11 @@ def test_qwen4moe2_registration_and_off_by_default_gating(exporter):
         from placement_groups.catalog import OWNERS
     finally:
         sys.path.pop(0)
-    assert OWNERS["qwen4moe2"] == OWNERS["qwen4moe"] == "qwen"
+    # Keep scripts/lib/placement_groups/catalog.py untouched until the SparkInfer pin bump:
+    # catalog.py is hashed into store._implementation("assembler") and every native worker's
+    # bootstrap closure, so adding qwen4moe2 early would invalidate all existing placement keys.
+    assert OWNERS["qwen4moe"] == "qwen"
+    assert "qwen4moe2" not in OWNERS
 
     # Default placement-jobs.json keeps qwen4moe2 OFF until the SparkInfer pin bump.
     jobs = json.loads((ROOT / "scripts/build/placement-jobs.json").read_text())

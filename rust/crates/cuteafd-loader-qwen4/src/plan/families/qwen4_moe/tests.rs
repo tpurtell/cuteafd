@@ -1379,7 +1379,35 @@ fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refu
         assert_eq!(hybrid.onboard_layers, Some(onboard));
     }
 
-    // 3. DECODE_ROWS=128 with ATTENTION_PLACEMENT=heads refuses cleanly via PlanInput::plan
+    // 3. Explicit DECODE_ROWS=32 normalizes through decode_capacity() to 64 in build_shape and
+    //    admits identically to DECODE_ROWS=64 under ATTENTION_PLACEMENT=heads (matching serving).
+    let cfg = Qwen4MoeFp8::configuration(&ckpt.config)?;
+    for attention in [AttentionPlacement::Layers, AttentionPlacement::Heads] {
+        let mut narrow_layout = cuteafd_loader_plan::plan::layout::LayoutOptions::default();
+        narrow_layout.rtx_bytes = vec![96 << 30, 96 << 30];
+        narrow_layout.decode_rows = 32;
+        let shape = placement::build_shape(&cfg, &narrow_layout, 0, 2048, 1, attention);
+        assert_eq!(shape.decode_rows, 64, "DECODE_ROWS=32 must normalize to decode_capacity 64 ({attention})");
+
+        narrow_layout.decode_rows = 128;
+        let wide_shape = placement::build_shape(&cfg, &narrow_layout, 0, 2048, 1, attention);
+        assert_eq!(wide_shape.decode_rows, 128, "DECODE_ROWS=128 must remain 128 for fail-closed refusal ({attention})");
+    }
+    let mut narrow_opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
+    narrow_opts.decode_rows = Some(32);
+    let narrow_heads = input.plan(&narrow_opts)?;
+    assert!(
+        narrow_heads.fits && narrow_heads.placement_supported && narrow_heads.native_serving_admitted,
+        "2x RTX local heads with DECODE_ROWS=32 should admit via decode_capacity(32)==64: {:?}",
+        narrow_heads.hints
+    );
+    assert_eq!(
+        narrow_heads.memory_layout.as_ref().map(|m| m.pool_tokens),
+        local_heads.memory_layout.as_ref().map(|m| m.pool_tokens),
+        "DECODE_ROWS=32 must price the same 64-row decode capacity as DECODE_ROWS=64"
+    );
+
+    // 4. DECODE_ROWS=128 with ATTENTION_PLACEMENT=heads refuses cleanly via PlanInput::plan
     //    AND when passed directly into placement::layout (no unreachable dead check).
     let mut wide_opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
     wide_opts.decode_rows = Some(128);
@@ -1391,7 +1419,6 @@ fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refu
         "expected clear 128-row plan refusal, got: {wide_msg}"
     );
 
-    let cfg = Qwen4MoeFp8::configuration(&ckpt.config)?;
     let mut direct_layout = wide_opts.layout.unwrap();
     direct_layout.decode_rows = 128;
     let mut direct_report = local_heads.clone();
