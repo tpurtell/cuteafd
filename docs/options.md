@@ -1108,6 +1108,7 @@ which layouts fit and why. These settings differ from the shared ones or have a 
 | `SPECULATOR` | `auto`: `Inferact/GLM-5.4-DFlash2` | `auto`, `dflash2`, `off` |
 | `DECODE_ROWS` | 64 | up to 128; up to 64 with `i4m` and `i4m:i8` KV |
 | `DECODE_GRAPHS` | `off` | `off`, `on` |
+| `GRAPH_TRACE` | off | Absolute path in an existing directory. Writes a schema-2 snapshot per coordinator GPU with decode, verify and DFlash2 graph activity. |
 | `EXPERT_USAGE` | `on` | `on`, `off`; layers that run twice count in one row, see [its page](models/glm54.md#use-of-the-experts) |
 | `EMBEDDING` | `gpu` | `gpu` |
 | `PREFILL_PACKING` | `unrestricted` | Short prompts can share one prefill unit on one or two RTX cards. On two cards their histories must fit each card’s staging space. `exact` prefills one request at a time. |
