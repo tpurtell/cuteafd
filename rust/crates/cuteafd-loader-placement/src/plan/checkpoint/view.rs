@@ -177,7 +177,7 @@ impl CheckpointView {
     /// Keep the coordinator's metadata fingerprint, but verify and expose
     /// only the selected FITQ records and the signs they reference.
     pub fn select_fitq2_role(snapshot: &Path, needed: impl Fn(&str) -> bool) -> Result<Self> {
-        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, super::header_policy::fitq2_forms, Some(&needed))
+        Self::select_recipe(snapshot, CoreView::Original, FP8_RECIPE, false, super::header_policy::fitq2_forms, Some(&needed))
     }
 
     /// The view of an engine that takes `forms`, for tests of what no family has yet.

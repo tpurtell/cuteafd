@@ -4419,7 +4419,7 @@ mod tests {
             layer: V41Exl3Layer::Backbone(0), world: geometry.intermediate as usize / meta.intermediate, rank: 0,
             ep_groups: 1, ep_rank: 0, codebook: meta.codebook()?, ergo_unit_major: false,
             ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
-            resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,
+            resident_bitset: None, intermediate_start: 0, experts,
             intermediate: meta.intermediate, tiers: tiers.to_vec(),
             projection_counts: vec![[experts; 3], [0; 3]], loads: vec![], unit_map: None,
             buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 24 * experts,
