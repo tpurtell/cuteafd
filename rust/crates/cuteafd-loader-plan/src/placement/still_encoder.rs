@@ -11,6 +11,12 @@ pub struct StillEncoder {
     pub media_cache: u64,
     /// Host memory that loading an RTX tower takes beyond the target's own load staging.
     pub load_host: u64,
+    /// Whether an RTX-placed tower decodes `Bf16Rows` on the coordinator host through the mount.
+    /// `true` for mounted checkpoints; set `false` when RTX weights arrive by SparkNest push
+    /// (whose host staging is charged separately). Remote Spark vision replicas always decode
+    /// from their own mounted snapshot and keep their Spark-side `inventory.decoded_host_bytes`
+    /// charge independently of this flag.
+    pub rtx_mount_decode: bool,
 }
 impl StillEncoder {
     pub fn planned(checkpoint: &cuteafd_loader_placement::plan::Checkpoint, mode: MediaMode,
@@ -67,7 +73,7 @@ impl StillEncoder {
             candidates.push(encoder::encoder_placement(MediaMode::Off,hardware,0,0,1));
         }
         if candidates.is_empty() {return Err(Refusal::InvalidFact("still encoder has no candidate device".into()));}
-        Ok(Self {inventory,candidates,media_cache,load_host:0})
+        Ok(Self {inventory,candidates,media_cache,load_host:0,rtx_mount_decode:true})
     }
 
     /// Append one encoder variable. Each candidate charges a single packed
@@ -125,7 +131,7 @@ impl StillEncoder {
                     Location::HOST,self.media_cache,Lifetime::TARGET,Category::Embedding,"media/embedding-cache"),
                     ByteCurve::fixed(self.media_cache,maximum),false,maximum));
             }
-            if matches!(placement.kind,EncoderKind::Rtx {..}) && self.inventory.decoded_host_bytes>0 {
+            if self.rtx_mount_decode && matches!(placement.kind,EncoderKind::Rtx {..}) && self.inventory.decoded_host_bytes>0 {
                 let decode_bytes=self.inventory.decoded_host_bytes;
                 owners.push(Component::allocation(Allocation::buffer(format!("{}.decode.{option}",self.inventory.arena.id()),
                     Location::HOST,decode_bytes,Lifetime {first:Phase::Load,last:Phase::Load},Category::Staging,"vision Bf16Rows host decode"),
@@ -334,31 +340,37 @@ mod tests {
             gpus: vec![EncoderGpuBudget { free_bytes: 96 << 30, kv_target_bytes: 0 }],
             sparks: vec![EncoderSparkBudget { rank: 0, host: "spark0".into(), idle: false, expert_bytes: 0, free_bytes: 115 << 30 }],
         };
-        let encoder = StillEncoder::new(inv, MediaMode::Auto, 1, &hardware, 0).unwrap();
-        let (mut variables, mut components) = (Vec::new(), Vec::new());
-        encoder.extend(&mut variables, &mut components, 16).unwrap();
-        for (option, placement) in encoder.candidates.iter().enumerate() {
-            let decodes: Vec<_> = components.iter().filter_map(|c| match &c.kind {
-                ComponentKind::Allocation { template, .. }
-                    if c.activation == Activation::choice(0, option) && template.group == "vision Bf16Rows host decode" =>
-                    Some(template),
-                _ => None,
-            }).collect();
-            match placement.kind {
-                EncoderKind::Spark { rank } => {
-                    assert_eq!(decodes.len(), 1);
-                    assert_eq!(decodes[0].location, Location { device: Device::Spark(rank as u8), domain: Domain::Managed });
-                    assert_eq!(decodes[0].bytes, 64 << 20);
-                    assert_eq!(decodes[0].lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
+        let mut encoder = StillEncoder::new(inv, MediaMode::Auto, 1, &hardware, 0).unwrap();
+        for rtx_mount_decode in [true, false] {
+            encoder.rtx_mount_decode = rtx_mount_decode;
+            let (mut variables, mut components) = (Vec::new(), Vec::new());
+            encoder.extend(&mut variables, &mut components, 16).unwrap();
+            for (option, placement) in encoder.candidates.iter().enumerate() {
+                let decodes: Vec<_> = components.iter().filter_map(|c| match &c.kind {
+                    ComponentKind::Allocation { template, .. }
+                        if c.activation == Activation::choice(0, option) && template.group == "vision Bf16Rows host decode" =>
+                        Some(template),
+                    _ => None,
+                }).collect();
+                match placement.kind {
+                    EncoderKind::Spark { rank } => {
+                        assert_eq!(decodes.len(), 1, "Spark replica always decodes on Spark (rtx_mount_decode={rtx_mount_decode})");
+                        assert_eq!(decodes[0].location, Location { device: Device::Spark(rank as u8), domain: Domain::Managed });
+                        assert_eq!(decodes[0].bytes, 64 << 20);
+                        assert_eq!(decodes[0].lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
+                    }
+                    EncoderKind::Rtx { .. } if rtx_mount_decode => {
+                        assert_eq!(decodes.len(), 1);
+                        assert_eq!(decodes[0].location, Location::HOST);
+                        assert_eq!(decodes[0].bytes, 64 << 20);
+                        assert_eq!(decodes[0].lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
+                    }
+                    EncoderKind::Rtx { .. } => {
+                        assert!(decodes.is_empty(), "RTX push drops coordinator mount decode");
+                    }
+                    EncoderKind::Off => assert!(decodes.is_empty()),
+                    EncoderKind::SparkIdle { .. } => unreachable!(),
                 }
-                EncoderKind::Rtx { .. } => {
-                    assert_eq!(decodes.len(), 1);
-                    assert_eq!(decodes[0].location, Location::HOST);
-                    assert_eq!(decodes[0].bytes, 64 << 20);
-                    assert_eq!(decodes[0].lifetime, Lifetime { first: Phase::Load, last: Phase::Load });
-                }
-                EncoderKind::Off => assert!(decodes.is_empty()),
-                EncoderKind::SparkIdle { .. } => unreachable!(),
             }
         }
     }
