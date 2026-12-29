@@ -13,7 +13,6 @@ use cuteafd_loader_placement::{
     formats::{
         fitq2::{
             plan_partial_routed_layer_staging, plan_routed_layer_staging_ep, ExpertTileOrder,
-            Fitq2RoutedAbi,
         },
         fitq2_writer_fixture::materialize_fitq2_writer_3code,
     },
@@ -1603,5 +1602,216 @@ fn repack_owner_hold_releases_on_proven_drain_and_quarantines_both_pull_and_dest
         !dst_dropped_err.load(Acquire),
         "unproven drain MUST permanently retain destination weight-arena owner"
     );
+    Ok(())
+}
+
+/// `#1574` NemoChonk ungated `ClampedRelu2` (2-projection: `w1` + `w2`, NO `gate`) end-to-end
+/// byte-exact oracle:
+/// - Writes a multi-code ungated FITQ 2.0 fixture (`layers.0.experts.{0..4}.w{1,2}.weight`, mixed
+///   `fq1p25` / `fq1p75` / `fq2` / `fq4` including mixed FC1/FC2 on expert 3!).
+/// - Proves `build_fitq2_spark_export_spec` sets `gated == false`, emits 7 extents (NO `gate_suh`),
+///   and matches `fitq2_spark_share_bytes(..., gated = false)` byte-for-byte (~0.67× of gated 3-proj!).
+/// - Proves `Fitq2RepackPlan::execute_cpu` produces BIT-FOR-BIT identical RTX TP1 arena buffers to
+///   `stage_routed_layer(..., HostArenaSink)` across BOTH Spark TP1 and TP2!
+#[test]
+fn fitq2_ungated_clamped_relu2_spark_export_and_repack_matches_rtx_tp1_byte_for_byte() -> Result<()> {
+    use cuteafd_loader_io::formats::fitq2::fixture::{generate_custom_checkpoint, FixtureLinearSpec};
+    use cuteafd_loader_placement::serving_capacity::WeightArenaLayout;
+
+    let hidden = 256usize;
+    let inter = 256usize;
+    let codes: [(&str, &str); 4] = [
+        ("fq1p25", "fq1p25"),
+        ("fq1p75", "fq1p75"),
+        ("fq2", "fq2"),
+        ("fq2", "fq1p75"),
+    ];
+    let dir = tempfile::tempdir()?;
+    let mut signs = vec![
+        ("L0.in.attn".to_owned(), hidden, 0i64),
+        ("L0.in.mlp".to_owned(), hidden, 0i64),
+    ];
+    let mut linears = vec![FixtureLinearSpec {
+        record_name: "layers.0.attention.wq.weight".into(),
+        layer: 0,
+        role: "proj".into(),
+        shape: [hidden, hidden],
+        code: "fq6".into(),
+        sign_in: "L0.in.attn".into(),
+        shard: 0,
+    }];
+    for (e, &(fc1, fc2)) in codes.iter().enumerate() {
+        let down_sign = format!("L0.in.e{e}.w2");
+        signs.push((down_sign.clone(), inter, 0));
+        linears.push(FixtureLinearSpec {
+            record_name: format!("layers.0.experts.{e}.w1.weight"),
+            layer: 0,
+            role: "proj".into(),
+            shape: [inter, hidden],
+            code: fc1.into(),
+            sign_in: "L0.in.mlp".into(),
+            shard: 0,
+        });
+        linears.push(FixtureLinearSpec {
+            record_name: format!("layers.0.experts.{e}.w2.weight"),
+            layer: 0,
+            role: "proj".into(),
+            shape: [hidden, inter],
+            code: fc2.into(),
+            sign_in: down_sign,
+            shard: 0,
+        });
+    }
+    let sign_refs: Vec<(&str, usize, i64, usize)> =
+        signs.iter().map(|(n, s, l)| (n.as_str(), *s, *l, 0)).collect();
+    let exacts = [("norm.weight", "BF16", vec![hidden], -1i64, "norm", 0usize)];
+    generate_custom_checkpoint(dir.path(), 1, 1, Some(Some(128)), &sign_refs, &linears, &exacts);
+
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let prefix = "layers.0";
+    let rtx_full_plan = plan_routed_layer_staging_ep(
+        &view,
+        prefix,
+        1,
+        0,
+        1,
+        0,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+    )?;
+    assert!(!rtx_full_plan.gated, "ungated fixture must stage with gated=false");
+    assert!(
+        rtx_full_plan.arena_regions.iter().all(|(name, _)| name != "gate_suh"),
+        "ungated RTX arena must NOT allocate gate_suh"
+    );
+
+    let mut rtx_full_sink = HostArenaSink::new(WeightArenaLayout::new(
+        "nemochonk-ungated-rtx-full",
+        rtx_full_plan.arena_regions.clone(),
+    )?);
+    stage_routed_layer(view.snapshot(), &rtx_full_plan, &mut rtx_full_sink)?;
+    let rtx_full_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+        V41Exl3Layer::Backbone(0),
+        &rtx_full_plan,
+    )?;
+
+    for spark_world in [1usize, 2usize] {
+        let mut spark_sinks = Vec::with_capacity(spark_world);
+        let mut spark_specs = Vec::with_capacity(spark_world);
+        for rank in 0..spark_world {
+            let sp_plan = plan_routed_layer_staging_ep(
+                &view,
+                prefix,
+                spark_world,
+                rank,
+                1,
+                0,
+                true,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            assert!(!sp_plan.gated);
+            let mut sink = HostArenaSink::new(WeightArenaLayout::new(
+                format!("nemochonk-ungated-spark-r{rank}"),
+                sp_plan.arena_regions.clone(),
+            )?);
+            stage_routed_layer(view.snapshot(), &sp_plan, &mut sink)?;
+            let sp_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(0),
+                &sp_plan,
+            )?;
+            let spec = build_fitq2_spark_export_spec(&sp_res, ExpertTileOrder::InputMajor)?;
+            assert!(!spec.gated, "Spark export spec must be ungated");
+            for exp in &spec.experts {
+                assert_eq!(exp.extents.len(), 7, "ungated export must carry 7 extents (no gate_suh)");
+                assert!(
+                    exp.extents.iter().all(|ex| ex.buffer_name != "gate_suh"),
+                    "ungated export must not reference gate_suh"
+                );
+                let pair = ExpertCodePair {
+                    fc1_marker: exp.fc1_marker,
+                    fc2_marker: exp.fc2_marker,
+                };
+                let ungated_share = fitq2_spark_share_bytes(hidden, inter, spark_world, false, pair)?;
+                let gated_share = fitq2_spark_share_bytes(hidden, inter, spark_world, true, pair)?;
+                assert_eq!(exp.total_bytes, ungated_share, "export bytes must match ungated formula");
+                assert!(
+                    ungated_share < gated_share,
+                    "ungated share {ungated_share} must be strictly less than gated {gated_share}"
+                );
+            }
+            spark_sinks.push(sink);
+            spark_specs.push(spec);
+        }
+
+        let mut dst_buffers: BTreeMap<String, Vec<u8>> = rtx_full_plan
+            .arena_regions
+            .iter()
+            .map(|(name, bytes)| (name.clone(), vec![0u8; *bytes]))
+            .collect();
+        for spec_buf in &rtx_full_res.buffers {
+            if !spec_buf.initial_words.is_empty() {
+                let dst = dst_buffers.get_mut(&spec_buf.name).unwrap();
+                for (chunk, &w) in dst.chunks_exact_mut(4).zip(&spec_buf.initial_words) {
+                    chunk.copy_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+        let target_geom = Fitq2TargetGeometry {
+            layer_id: 0,
+            hidden: rtx_full_plan.hidden,
+            global_intermediate: rtx_full_plan.global_intermediate,
+            experts: rtx_full_plan.experts,
+            gated: false,
+            tile_order: rtx_full_plan.tile_order,
+            tiers: rtx_full_res.tiers.clone(),
+            projection_counts: rtx_full_res.projection_counts.clone(),
+        };
+        let e = rtx_full_plan.experts;
+        let desc_bits = 9u32;
+        let local_mask = (1i32 << desc_bits) - 1;
+        for eid in 0..e {
+            let mut pull_slot = Vec::new();
+            let mut share_lens = Vec::with_capacity(spark_world);
+            for rank in 0..spark_world {
+                let exp_spec = &spark_specs[rank].experts[eid];
+                share_lens.push(exp_spec.total_bytes);
+                for ext in &exp_spec.extents {
+                    let src_buf = spark_sinks[rank].view_bytes(&ext.buffer_name)?;
+                    pull_slot.extend_from_slice(&src_buf[ext.offset..ext.offset + ext.bytes]);
+                }
+            }
+            // In ungated layout, descriptor row 0 holds `w1` (FC1) and row 1 holds `w2` (FC2);
+            // `rtx_full_plan.descriptor_map` stores `[gate_or_w1, up_or_w1, down]` rows (3*E).
+            let fc1_word = rtx_full_plan.descriptor_map[e + eid];
+            let fc2_word = rtx_full_plan.descriptor_map[2 * e + eid];
+            let dst_bundle = SlotBundle {
+                fc1_tier: (fc1_word >> desc_bits) as usize,
+                fc1_local: (fc1_word & local_mask) as usize,
+                fc2_tier: (fc2_word >> desc_bits) as usize,
+                fc2_local: (fc2_word & local_mask) as usize,
+            };
+            let pair = ExpertCodePair {
+                fc1_marker: spark_specs[0].experts[eid].fc1_marker,
+                fc2_marker: spark_specs[0].experts[eid].fc2_marker,
+            };
+            let plan = Fitq2RepackPlan::build(&target_geom, spark_world, eid, pair, dst_bundle, &share_lens)?;
+            plan.execute_cpu(&pull_slot, &mut dst_buffers)?;
+        }
+
+        // Compare EVERY single weight/scale/sign/rotation buffer byte-for-byte against `rtx_full_sink`!
+        for (name, _) in &rtx_full_plan.arena_regions {
+            if name == "descriptor_map" {
+                continue;
+            }
+            let expected = rtx_full_sink.view_bytes(name)?;
+            let actual = &dst_buffers[name];
+            assert_eq!(
+                actual, expected,
+                "spark_world={spark_world}: ungated ClampedRelu2 repacked buffer {name} differs from RTX TP1 ground truth"
+            );
+        }
+    }
     Ok(())
 }

@@ -397,6 +397,60 @@ impl Inventory {
     }
 }
 
+/// Unified `#1574` partial/online expert cache contract override for `EXPERT_SWAP_BOUNDARY=static|on`
+/// on 1×RTX + Sparks FITQ 2.0 ungated (`ClampedRelu2`) checkpoints (`None` in default `off` mode).
+#[derive(Debug, Clone)]
+pub struct PartialCacheContract {
+    pub pinned_layers: usize,
+    /// Unified single-card weight arena covering whole-pinned `0..pinned_layers` plus partial-cached
+    /// remote layers (`None` during `P == 0` zero-partial dry-run).
+    pub arena_layout: Option<WeightArenaLayout>,
+    /// Exact row capacity bound on GPU 0 RTX expert workspace (`decode_rows` when `P == 0`, `most_rows` when `P > 0`).
+    pub workspace_rows: usize,
+    pub rtx_workspace: workspace::RtxExpertWorkspace,
+    pub split: cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing,
+    pub online: Option<cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing>,
+}
+
+/// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartialCacheFallback {
+    /// All routed layers already live on cards (`ref_off_onboard_layers >= routed.len()`).
+    AllLayersOnCards,
+    /// GPU 0 had insufficient VRAM above the locked KV pool for split/pull buffers or partial experts.
+    CardVramShortfall { detail: String },
+    /// One or more Sparks lacked capacity for the remote expert layers plus online export buffers.
+    SparkCapacityShortfall { detail: String },
+    /// Another non-GPU / non-Spark budget (e.g. pinned host memory) lacked headroom.
+    HostOrOtherShortfall { detail: String },
+}
+
+/// Opt-in `#1574` `EXPERT_SWAP_BOUNDARY=static|on` configuration passed into [`admit_with_boundary`].
+#[derive(Debug, Clone, Default)]
+pub struct ExpertSwapOptions {
+    pub boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Optional diagnostic byte cap on the partial expert cache arena.
+    pub budget_bytes: Option<u64>,
+    /// Optional diagnostic per-layer expert preference permutation (keyed by consolidated sublayer ID).
+    pub ranking: Option<BTreeMap<usize, Vec<usize>>>,
+}
+
+/// Solved NemoChonk admission honoring `EXPERT_SWAP_BOUNDARY=off|static|on`.
+#[derive(Debug, Clone)]
+pub struct AdmittedFitq2Boundary {
+    pub settings: Settings,
+    pub solved: p::ResolvedPlan,
+    pub no_onboard: Option<u64>,
+    pub encoder: Option<EncoderPlacement>,
+    pub placement: placement::Placement,
+    /// Admitted `#1574` unified partial/online expert cache (`None` in `EXPERT_SWAP_BOUNDARY=off`
+    /// or when fallback to whole-layer `off` occurs).
+    pub partial_expert_cache:
+        Option<cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission>,
+    /// Exact cause when an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off`.
+    pub partial_cache_fallback: Option<PartialCacheFallback>,
+}
+
 /// Admission request settings for one NemoChonk solve.
 #[derive(Debug, Clone)]
 pub struct Settings {
@@ -448,6 +502,8 @@ pub struct Settings {
     pub mtp_trellis_scratch: Option<u64>,
     /// Exact package-derived SM121 Spark EXL3 execution workspaces per rank (`spark_slots::catalog_owner_bytes_with`).
     pub spark_exl3_workspaces: Option<Vec<cuteafd_core::expert_geometry::SparkWorkspaceBytes>>,
+    /// Opt-in `#1574` unified partial/online expert cache contract (`None` by default when `EXPERT_SWAP_BOUNDARY=off`).
+    pub partial_expert_cache: Option<PartialCacheContract>,
 }
 
 fn invalid(what: impl Into<String>) -> Refusal {
@@ -671,6 +727,43 @@ pub fn contract(
     let head = head_rank(gpus);
     let page_rows = cache::PAGE_ROWS;
     let rows = s.prefill.rows;
+    if let Some(pc) = &s.partial_expert_cache {
+        if gpus != 1 {
+            return Err(invalid(format!(
+                "NemoChonk EXPERT_SWAP_BOUNDARY partial expert cache requires 1 coordinator GPU, not {gpus}"
+            )));
+        }
+        if inv.sparks == 0 {
+            return Err(invalid(
+                "NemoChonk EXPERT_SWAP_BOUNDARY partial expert cache requires active Sparks",
+            ));
+        }
+        if !inv.routed_backend.is_exl3() {
+            return Err(invalid(
+                "NemoChonk EXPERT_SWAP_BOUNDARY partial expert cache requires a FITQ 2.0 checkpoint",
+            ));
+        }
+        if pc.pinned_layers >= inv.routed.len() {
+            return Err(invalid(format!(
+                "NemoChonk partial expert cache pins {} layers, leaving no Spark-backed remote layers out of {}",
+                pc.pinned_layers,
+                inv.routed.len()
+            )));
+        }
+        if pc.online.is_some() && s.mtp {
+            return Err(invalid(
+                "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting until Step 4 residency-independent combine",
+            ));
+        }
+        let max_step_rows = usize::try_from(rows.max(s.decode_rows))
+            .map_err(|_| Refusal::Overflow("nemochonk partial workspace rows"))?;
+        if pc.workspace_rows == 0 || pc.workspace_rows > max_step_rows {
+            return Err(invalid(format!(
+                "NemoChonk partial expert cache workspace_rows {} outside 1..={max_step_rows}",
+                pc.workspace_rows
+            )));
+        }
+    }
     let mut components = Vec::new();
     let mut allowances = Vec::new();
     let live = Lifetime::TARGET;
@@ -870,7 +963,13 @@ pub fn contract(
                 maximum,
             ));
         }
-        let streams = live_streams(gpus, gpu, inv.sparks, s.host_prefix.is_some());
+        let streams = live_streams(gpus, gpu, inv.sparks, s.host_prefix.is_some())
+            + u64::from(
+                gpu == 0
+                    && s.partial_expert_cache
+                        .as_ref()
+                        .is_some_and(|pc| pc.online.is_some()),
+            );
         let slabs = p::cuda_stream_slab_bytes(streams)?;
         components.push(Component {
             activation: Activation::always(),
@@ -1194,18 +1293,84 @@ pub fn contract(
         None
     };
 
+    let active_partial_cache = s.partial_expert_cache.as_ref();
     for (option, &count) in counts.iter().enumerate() {
         let activation = Activation::choice(onboard, option);
         let remote = count < inv.routed.len();
         // Without Sparks every routed layer must live on RTX; with Sparks at least one stays remote.
-        if remote != (inv.sparks > 0) {
+        // When a partial expert cache is active, lock `onboard` to `pinned_layers` so `Pin::Auto`
+        // cannot silently choose a different `count` that omits the staged partial arena.
+        if remote != (inv.sparks > 0)
+            || active_partial_cache.is_some_and(|pc| pc.pinned_layers != count)
+        {
             requires.push(p::Requires {
                 when: p::Choice { variable: onboard, option },
                 any_of: vec![],
             });
             continue;
         }
-        if count > 0 {
+        if let Some(pc) = active_partial_cache.filter(|pc| pc.pinned_layers == count) {
+            let location = Location::coordinator(0);
+            if let Some(arena) = &pc.arena_layout {
+                components.extend(when(
+                    p::weight_arena_components(
+                        arena,
+                        location,
+                        Lifetime::RESIDENT,
+                        maximum,
+                        MemoryKind::Experts,
+                    )?,
+                    &activation,
+                ));
+            }
+            let rtx_ws = pc.rtx_workspace;
+            if rtx_ws.output == 0 {
+                components.extend(when(
+                    fixed(
+                        format!("nemochonk.r0.experts.{count}.workspace"),
+                        location,
+                        rtx_ws.total().map_err(refusal)?,
+                        live,
+                        Category::Workspace,
+                        "onboarded RTX EXL3/FITQ routed-expert workspace",
+                        maximum,
+                    )
+                    .into_iter()
+                    .collect(),
+                    &activation,
+                ));
+            } else {
+                for (suffix, bytes, group) in [
+                    ("scratch", rtx_ws.scratch, "onboarded RTX routed-expert scratch"),
+                    ("output", rtx_ws.output, "onboarded RTX routed-expert output"),
+                ] {
+                    components.extend(when(
+                        fixed(
+                            format!("nemochonk.r0.experts.{count}.{suffix}"),
+                            location,
+                            bytes,
+                            live,
+                            Category::Workspace,
+                            group,
+                            maximum,
+                        )
+                        .into_iter()
+                        .collect(),
+                        &activation,
+                    ));
+                }
+            }
+            components.extend(when(
+                cuteafd_loader_placement::placement::expert_cache::fitq2_partial_cache_components(
+                    "nemochonk",
+                    0,
+                    &pc.split,
+                    pc.online.as_ref(),
+                    maximum,
+                )?,
+                &activation,
+            ));
+        } else if count > 0 {
             let expert_width = (cfg.moe.expert_hidden_dim / gpus) as u64;
             let rtx_ws = match s.rtx_expert_workspace {
                 Some(ws) => ws,
@@ -1366,6 +1531,40 @@ pub fn contract(
                         backing: id,
                     },
                 });
+                if let Some(online) = active_partial_cache
+                    .filter(|pc| pc.pinned_layers == count)
+                    .and_then(|pc| pc.online.as_ref())
+                {
+                    for (name, group, bytes, category) in [
+                        (
+                            "expert_export",
+                            cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                            online.spark_export_arena_bytes,
+                            Category::Experts,
+                        ),
+                        (
+                            "expert_export_reg",
+                            cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
+                            online.spark_export_reg_bytes,
+                            Category::Transport,
+                        ),
+                    ] {
+                        components.extend(when(
+                            fixed(
+                                format!("nemochonk.spark{rank}.{name}.{count}"),
+                                spark(rank),
+                                bytes,
+                                live,
+                                category,
+                                group,
+                                maximum,
+                            )
+                            .into_iter()
+                            .collect(),
+                            &activation,
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1703,18 +1902,27 @@ pub fn execution(
         layers,
         movables: Vec::new(),
         expert_ranges: (0..gpus)
-            .map(|_| {
-                if pair || count == 0 {
+            .map(|gpu| {
+                if pair {
                     ExpertRange {
                         first: 0,
                         layers: 0,
                         peak_bytes: 0,
                     }
                 } else {
+                    let peak_bytes = s
+                        .partial_expert_cache
+                        .as_ref()
+                        .filter(|_| gpu == 0)
+                        .and_then(|pc| pc.arena_layout.as_ref())
+                        .map_or(
+                            if count == 0 { 0 } else { packed.bytes() },
+                            |a| a.bytes() as u64,
+                        );
                     ExpertRange {
-                        first: local[0],
+                        first: local.first().copied().unwrap_or(0),
                         layers: count,
-                        peak_bytes: packed.bytes(),
+                        peak_bytes,
                     }
                 }
             })
@@ -1826,6 +2034,7 @@ pub fn expected_spark_assignments(
 }
 
 /// Spark endpoint on GPU 0 (`Fp8K32` latent ingress for MXFP4, `Bf16` for EXL3/FITQ).
+/// Opts into `#1520` §5.4 per-row `u32` cold-route mask staging when `s.partial_expert_cache.is_some()`.
 pub fn spark_link_for(
     cfg: &NemoChonkConfig,
     ranks: usize,
@@ -1836,29 +2045,46 @@ pub fn spark_link_for(
     let geometry = geometry(cfg);
     let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks)
         .map_err(|error| invalid(error.to_string()))?;
-    Ok(vec![PreparedSparkLink::endpoint(
-        "nemochonk.spark",
-        0,
-        SparkEndpointOwners {
-            ranks,
-            geometry,
-            endpoint: cuteafd_core::SparkEndpoint {
-                ring_depth: None,
-                capacity: u32::try_from(s.prefill.rows.max(s.decode_rows))
-                    .map_err(|_| Refusal::Overflow("nemochonk transport rows"))?,
-                ingress,
-                partial_reply_bytes: None,
-            },
-            rings,
+    let owners = SparkEndpointOwners {
+        ranks,
+        geometry,
+        endpoint: cuteafd_core::SparkEndpoint {
+            ring_depth: None,
+            capacity: u32::try_from(s.prefill.rows.max(s.decode_rows))
+                .map_err(|_| Refusal::Overflow("nemochonk transport rows"))?,
+            ingress,
+            partial_reply_bytes: None,
         },
-        usize::try_from(s.prefill.waves)
-            .map_err(|_| Refusal::Overflow("nemochonk transport waves"))?,
-        true,
-        true,
-        SparkIntakeCandidates::Probed,
-        s.replies.prefill(false),
-        Lifetime::TARGET,
-    )?])
+        rings,
+    };
+    let waves = usize::try_from(s.prefill.waves)
+        .map_err(|_| Refusal::Overflow("nemochonk transport waves"))?;
+    let link = if s.partial_expert_cache.is_some() {
+        PreparedSparkLink::endpoint_with_masks(
+            "nemochonk.spark",
+            0,
+            owners,
+            waves,
+            true,
+            true,
+            SparkIntakeCandidates::Probed,
+            s.replies.prefill(false),
+            Lifetime::TARGET,
+        )?
+    } else {
+        PreparedSparkLink::endpoint(
+            "nemochonk.spark",
+            0,
+            owners,
+            waves,
+            true,
+            true,
+            SparkIntakeCandidates::Probed,
+            s.replies.prefill(false),
+            Lifetime::TARGET,
+        )?
+    };
+    Ok(vec![link])
 }
 
 /// Spark endpoint on GPU 0 using MXFP8 (`Fp8K32`) latent ingress (W4A8 MXFP4×MXFP8).
@@ -1887,7 +2113,17 @@ pub fn solve(
     cfg: &NemoChonkConfig,
     inv: &Inventory,
     s: &Settings,
+    budgets: Vec<p::Budget>,
+) -> Result<(p::ResolvedPlan, Option<u64>, Option<EncoderPlacement>), Refusal> {
+    solve_inner(cfg, inv, s, budgets, None)
+}
+
+fn solve_inner(
+    cfg: &NemoChonkConfig,
+    inv: &Inventory,
+    s: &Settings,
     mut budgets: Vec<p::Budget>,
+    pin_pool_tokens: Option<u64>,
 ) -> Result<(p::ResolvedPlan, Option<u64>, Option<EncoderPlacement>), Refusal> {
     let mut facts = placement::PoolFacts::new(s.context, s.pool.filter(|&n| n > 0), cache::PAGE_ROWS);
     facts.encoding_limit = Some(u32::MAX as u64);
@@ -1902,8 +2138,11 @@ pub fn solve(
             bytes_per_unit: page_bytes(cfg, s, gpu, inv.gpus)?,
         });
     }
-    let pool = placement::prepare_pool(facts)
+    let mut pool = placement::prepare_pool(facts)
         .map_err(|error| invalid(format!("nemochonk pool: {error}")))?;
+    if let Some(target_tokens) = pin_pool_tokens {
+        pool.pin_selected(target_tokens);
+    }
     let maximum = (pool.maximum_tokens() / cache::PAGE_ROWS).max(1);
     let vision = build_still_encoder(
         inv.vision.as_ref(),
@@ -1931,7 +2170,7 @@ pub fn solve(
     let admitted_encoder = vision.as_ref().and_then(|v| v.admitted(&plan));
     // When Sparks serve and onboarding was chosen automatically, also probe onboard=0
     // for the informational `max_pool_tokens_no_onboard` field if Sparks hold all layers.
-    let no_onboard = if inv.sparks > 0 && s.onboard == p::Pin::Auto {
+    let no_onboard = if inv.sparks > 0 && s.onboard == p::Pin::Auto && pin_pool_tokens.is_none() {
         let mut zero = request;
         zero.onboard = p::Pin::Exact(0);
         p::solve_prepared(zero, budgets, &prepared, &pool)
@@ -1941,6 +2180,549 @@ pub fn solve(
         None
     };
     Ok((plan, no_onboard, admitted_encoder))
+}
+
+fn is_capacity_shortfall(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<Refusal>()
+            .is_some_and(placement::fitq2_admission::lacks_memory)
+    })
+}
+
+fn refusal_is_spark_capacity(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::Capacity { budget, .. } => budget.starts_with("spark"),
+        Refusal::FullContextShortfall { limiting, .. } => refusal_is_spark_capacity(limiting),
+        _ => false,
+    }
+}
+
+fn is_spark_capacity_shortfall(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<Refusal>().is_some_and(refusal_is_spark_capacity))
+}
+
+fn classify_refusal(refusal: &Refusal, detail: String) -> PartialCacheFallback {
+    match refusal {
+        Refusal::Capacity { budget, .. } if budget.starts_with("spark") => {
+            PartialCacheFallback::SparkCapacityShortfall { detail }
+        }
+        Refusal::Capacity { budget, .. } if budget.starts_with("rtx") => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        Refusal::FullContextShortfall { limiting, .. } => classify_refusal(limiting, detail),
+        Refusal::PoolExceedsMemoryBound { .. } | Refusal::ResidentWeightLimit { .. } => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        _ => PartialCacheFallback::HostOrOtherShortfall { detail },
+    }
+}
+
+fn classify_shortfall(err: &anyhow::Error) -> PartialCacheFallback {
+    let detail = format!("{err:#}");
+    for cause in err.chain() {
+        if let Some(refusal) = cause.downcast_ref::<Refusal>() {
+            return classify_refusal(refusal, detail);
+        }
+    }
+    PartialCacheFallback::CardVramShortfall { detail }
+}
+
+/// Solves NemoChonk FITQ 2.0 admission honoring `swap.boundary` (`#1574`):
+/// - `Off`: 100% identical to [`solve`] + [`execution`] (`partial_expert_cache = None`).
+/// - `Static` / `On`: runs exact 2-pass discovery -> `P_min` -> zero-partial dry-run -> balanced
+///   ungated (`ClampedRelu2`) startup fill convergence (`other_bytes == 0`), failing closed on
+///   unsupported topologies/formats/speculation and filtering complete layers out of online
+///   swapping (`253152d6ee`).
+#[allow(clippy::too_many_arguments)]
+pub fn admit_with_boundary(
+    cfg: &NemoChonkConfig,
+    catalog: &crate::families::nemochonk::fitq2::Fitq2Catalog,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    inv: &Inventory,
+    settings: Settings,
+    budgets: Vec<p::Budget>,
+    tile_order: cuteafd_loader_placement::formats::fitq2::ExpertTileOrder,
+    swap: &ExpertSwapOptions,
+    rtx_workspace_for_rows: impl Fn(usize) -> anyhow::Result<workspace::RtxExpertWorkspace>,
+) -> anyhow::Result<AdmittedFitq2Boundary> {
+    use anyhow::{ensure, Context as _};
+    use cuteafd_core::expert_cache::{StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER};
+    use cuteafd_loader_placement::{
+        formats::fitq2::{rank_arena_layout, ExpertTileOrder, RoutedLayerStaging},
+        placement::{
+            expert_cache::{
+                extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
+                Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+            },
+            fitq2_admission::rising,
+        },
+    };
+    use std::collections::BTreeSet;
+
+    let boundary = swap.boundary;
+    if !boundary.is_enabled() {
+        ensure!(
+            swap.budget_bytes.is_none() && swap.ranking.is_none(),
+            "expert static diagnostic overrides require EXPERT_SWAP_BOUNDARY=static or on"
+        );
+        let (solved, no_onboard, encoder) =
+            solve(cfg, inv, &settings, budgets).map_err(anyhow::Error::new)?;
+        let placement =
+            execution(cfg, inv, &settings, &solved, no_onboard).map_err(anyhow::Error::new)?;
+        return Ok(AdmittedFitq2Boundary {
+            settings,
+            solved,
+            no_onboard,
+            encoder,
+            placement,
+            partial_expert_cache: None,
+            partial_cache_fallback: None,
+        });
+    }
+
+    let online_mode = boundary.is_online();
+    ensure!(
+        inv.gpus == 1,
+        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires 1 coordinator GPU (TP2 is not supported in v1)"
+    );
+    ensure!(
+        inv.sparks > 0,
+        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (1/2/4/8 Nano or 1/2/4/7/8 Flash)"
+    );
+    ensure!(
+        inv.routed_backend.is_exl3(),
+        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires a native FITQ 2.0 checkpoint"
+    );
+    // NemoChonk FITQ 2.0 `catalog.routed` is unconditionally `SlotPrograms` (slot-ABI).
+    if online_mode {
+        ensure!(
+            tile_order == ExpertTileOrder::InputMajor,
+            "NemoChonk EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {tile_order:?}"
+        );
+        ensure!(
+            !settings.mtp,
+            "NemoChonk EXPERT_SWAP_BOUNDARY=on refuses speculative MTP drafting until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance; \
+             pass --mtp 0 or use EXPERT_SWAP_BOUNDARY=static"
+        );
+    }
+    if let p::Pin::Exact(p) = settings.onboard {
+        ensure!(
+            (p as usize) < inv.routed.len(),
+            "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires at least one Spark-backed remote layer \
+             (RTX_EXPERT_LAYERS={p} pins all {} routed layers)",
+            inv.routed.len()
+        );
+    }
+
+    // Pass 1: exact `Off` discovery to lock target KV pool (`pool_tokens*`) and audit baseline.
+    let (pass1_solved, pass1_no_onboard, pass1_encoder) =
+        solve(cfg, inv, &settings, budgets.clone()).map_err(anyhow::Error::new)?;
+    let pass1_placement = execution(cfg, inv, &settings, &pass1_solved, pass1_no_onboard)
+        .map_err(anyhow::Error::new)?;
+    let target_pool_tokens = pass1_placement.pool_tokens;
+    let ref_off_onboard_layers = pass1_placement.onboard_layers;
+    let ref_off_arena_bytes: u64 = pass1_solved
+        .facts
+        .allocations
+        .iter()
+        .filter(|a| {
+            a.location == Location::coordinator(0)
+                && a.category == Category::Experts
+                && a.view.is_none()
+        })
+        .map(|a| a.bytes)
+        .sum();
+    let fallback_off = |reason: PartialCacheFallback| AdmittedFitq2Boundary {
+        settings: settings.clone(),
+        solved: pass1_solved.clone(),
+        no_onboard: pass1_no_onboard,
+        encoder: pass1_encoder.clone(),
+        placement: pass1_placement.clone(),
+        partial_expert_cache: None,
+        partial_cache_fallback: Some(reason),
+    };
+    if ref_off_onboard_layers >= inv.routed.len() {
+        return Ok(fallback_off(PartialCacheFallback::AllLayersOnCards));
+    }
+
+    let online_spark_extra = if online_mode {
+        let (arena, reg) =
+            cuteafd_loader_placement::placement::expert_cache::spark_expert_export_bytes()?;
+        arena.saturating_add(reg)
+    } else {
+        0
+    };
+    let spark_loc = |rank: usize| Location {
+        device: Device::Spark(rank as u8),
+        domain: Domain::Managed,
+    };
+    // Account for all fixed Spark allocations (execution/staging workspace, transport rings,
+    // runtime reserve, optional Pixtral vision tower) when picking initial `P_min`.
+    let spark_non_expert_bytes: Vec<u64> = (0..inv.sparks)
+        .map(|rank| {
+            let loc = spark_loc(rank);
+            let expert_prefix = format!("nemochonk.spark{rank}.experts.");
+            pass1_solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| {
+                    a.location == loc
+                        && (!a.id.starts_with(&expert_prefix) || a.category != Category::Experts)
+                })
+                .map(|a| a.bytes)
+                .sum::<u64>()
+        })
+        .collect();
+
+    let initial_pinned_p = match settings.onboard {
+        p::Pin::Exact(p) => p as usize,
+        p::Pin::Auto => {
+            let spark_fits = |p: usize| -> bool {
+                (0..inv.sparks).all(|rank| {
+                    let Some(budget) = budgets.iter().find(|b| b.id == format!("spark{rank}"))
+                    else {
+                        return false;
+                    };
+                    let Ok(avail) = budget.available() else {
+                        return false;
+                    };
+                    let mut packed = Packed::default();
+                    for layer in &inv.routed[p..] {
+                        packed.extend(layer.spark[rank]);
+                    }
+                    let Ok(experts) = WeightArenaLayout::spark_backing_bytes(packed.bytes()) else {
+                        return false;
+                    };
+                    let pt = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(experts);
+                    let need = experts
+                        .saturating_add(pt)
+                        .saturating_add(spark_non_expert_bytes[rank])
+                        .saturating_add(online_spark_extra);
+                    need <= avail
+                })
+            };
+            (0..inv.routed.len())
+                .find(|&p| spark_fits(p))
+                .unwrap_or(ref_off_onboard_layers)
+        }
+    };
+    ensure!(
+        initial_pinned_p < inv.routed.len(),
+        "NemoChonk EXPERT_SWAP_BOUNDARY={boundary} requires at least one Spark-backed remote layer"
+    );
+
+    let max_pinned_p = match settings.onboard {
+        p::Pin::Exact(p) => p as usize,
+        p::Pin::Auto => ref_off_onboard_layers
+            .max(initial_pinned_p)
+            .min(inv.routed.len() - 1),
+    };
+    let decode_rows = usize::try_from(settings.decode_rows)?;
+    let most_rows = usize::try_from(settings.prefill.rows.max(settings.decode_rows))?;
+    let all_trunk_staged = crate::families::nemochonk::fitq2::plan_trunk_routed_staging(
+        cfg, catalog, view, 1, 0, false, tile_order,
+    )?;
+
+    struct DryCandidate {
+        pinned_p: usize,
+        workspace_rows: usize,
+        rtx_workspace: workspace::RtxExpertWorkspace,
+        split: Fitq2SplitWorkSizing,
+        online_sizing: Option<OnlinePullPlanSizing>,
+        whole_staged: Vec<(usize, RoutedLayerStaging)>,
+        dry_solved: p::ResolvedPlan,
+        dry_omitted_online: bool,
+    }
+
+    let run_dry_pass = |include_online: bool|
+     -> anyhow::Result<(Option<DryCandidate>, Option<PartialCacheFallback>)> {
+        let mut last_fallback: Option<PartialCacheFallback> = None;
+        for pinned_p in initial_pinned_p..=max_pinned_p {
+            let workspace_rows = if pinned_p == 0 {
+                decode_rows
+            } else {
+                most_rows
+            };
+            let rtx_workspace = rtx_workspace_for_rows(workspace_rows)?;
+            let remote_count = inv.routed.len() - pinned_p;
+            // CRITICAL: NemoChonk routed experts run in latent space (`expert_latent_dim`),
+            // and are UNGATED (`ClampedRelu2`: 2 projections `w1`/`w2`, NO `gate`, `gated = false`).
+            let split = Fitq2SplitWorkSizing::compute(
+                decode_rows,
+                cfg.moe.expert_latent_dim,
+                cfg.moe.num_experts_per_tok,
+                cfg.moe.num_experts,
+                remote_count,
+            )?;
+            let online_sizing = if include_online {
+                Some(OnlinePullPlanSizing::compute(
+                    view,
+                    cfg.moe.expert_latent_dim,
+                    cfg.moe.expert_hidden_dim,
+                    cfg.moe.num_experts,
+                    false,
+                    inv.sparks,
+                    remote_count,
+                )?)
+            } else {
+                None
+            };
+            let mut whole_staged: Vec<(usize, RoutedLayerStaging)> = inv.routed[..pinned_p]
+                .iter()
+                .map(|l| {
+                    let st = all_trunk_staged
+                        .get(&l.sublayer)
+                        .with_context(|| {
+                            format!("missing staged trunk sublayer {}", l.sublayer)
+                        })?
+                        .clone();
+                    Ok((l.sublayer, st))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            whole_staged.sort_by_key(|(id, _)| *id);
+            let dry_arena = if whole_staged.is_empty() {
+                None
+            } else {
+                Some(rank_arena_layout(0, "fitq2", &rising(&whole_staged))?)
+            };
+
+            let mut dry_settings = settings.clone();
+            dry_settings.onboard = p::Pin::Exact(pinned_p as u64);
+            dry_settings.partial_expert_cache = Some(PartialCacheContract {
+                pinned_layers: pinned_p,
+                arena_layout: dry_arena,
+                workspace_rows,
+                rtx_workspace,
+                split,
+                online: online_sizing,
+            });
+            match solve_inner(
+                cfg,
+                inv,
+                &dry_settings,
+                budgets.clone(),
+                Some(target_pool_tokens),
+            ) {
+                Ok((dry_solved, _, _)) => {
+                    return Ok((
+                        Some(DryCandidate {
+                            pinned_p,
+                            workspace_rows,
+                            rtx_workspace,
+                            split,
+                            online_sizing,
+                            whole_staged,
+                            dry_solved,
+                            dry_omitted_online: online_mode && !include_online,
+                        }),
+                        None,
+                    ));
+                }
+                Err(refusal) => {
+                    let err = anyhow::Error::new(refusal);
+                    if settings.onboard == p::Pin::Auto
+                        && pinned_p < max_pinned_p
+                        && is_spark_capacity_shortfall(&err)
+                    {
+                        last_fallback = Some(classify_shortfall(&err));
+                        continue;
+                    }
+                    if is_capacity_shortfall(&err) {
+                        return Ok((None, Some(classify_shortfall(&err))));
+                    }
+                    return Err(err)
+                        .context("NemoChonk EXPERT_SWAP_BOUNDARY dry-run admission failed");
+                }
+            }
+        }
+        Ok((None, last_fallback))
+    };
+
+    let (mut selected_dry, primary_fallback) = run_dry_pass(online_mode)?;
+    if selected_dry.is_none() && online_mode {
+        // Retry without online pull/export owners; Pass 2 accepts this candidate ONLY if every
+        // cached remote layer fills completely (`swappable_layer_ids.is_empty()`).
+        let (owner_free_dry, _) = run_dry_pass(false)?;
+        selected_dry = owner_free_dry;
+    }
+
+    let Some(DryCandidate {
+        pinned_p,
+        workspace_rows,
+        rtx_workspace,
+        split,
+        online_sizing,
+        whole_staged,
+        dry_solved,
+        dry_omitted_online,
+    }) = selected_dry
+    else {
+        let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
+            detail: "no feasible P_min found for partial expert cache".into(),
+        });
+        return Ok(fallback_off(reason));
+    };
+
+    let target_pool_tokens = dry_solved.pool_tokens;
+    let mut slack = dry_solved
+        .phases
+        .iter()
+        .filter(|pb| pb.budget == "rtx0")
+        .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+        .min()
+        .unwrap_or(0);
+    if let Some(limit) = settings.weight_limit {
+        let current_rw: u64 = dry_solved
+            .facts
+            .resident_weights
+            .iter()
+            .filter(|rw| rw.location == Location::coordinator(0))
+            .map(|rw| rw.weights.0)
+            .sum();
+        slack = slack.min(limit.0.saturating_sub(current_rw));
+    }
+    // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
+    let mut cache_budget = slack.saturating_mul(995) / 1000;
+    if let Some(cap_bytes) = swap.budget_bytes {
+        cache_budget = cache_budget.min(cap_bytes);
+    }
+
+    let pinned_sublayers: BTreeSet<usize> =
+        inv.routed[..pinned_p].iter().map(|l| l.sublayer).collect();
+
+    // Pass 2: converge balanced ungated partial startup fill + exact unified arena admission (`other_bytes == 0`).
+    // Preserve any Pass-2 capacity shortfall as the fallback reason rather than returning Err and blocking
+    // startup when shrinking `cache_budget` causes the next fill attempt to stage 0 experts (or exhaust retries).
+    // Non-capacity errors still propagate fail-closed immediately.
+    let mut last_capacity_fallback: Option<PartialCacheFallback> = None;
+    for _attempt in 0..6 {
+        if cache_budget == 0 {
+            break;
+        }
+        let fill_budget = StartupFillBudget {
+            boundary,
+            cache_bytes: cache_budget,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        };
+        let (plan, partial_staged, layer_specs) =
+            crate::families::nemochonk::fitq2::plan_balanced_partial_fill(
+                cfg,
+                view,
+                &pinned_sublayers,
+                &fill_budget,
+                swap.ranking.as_ref(),
+                tile_order,
+            )?;
+        if partial_staged.is_empty() {
+            break;
+        }
+        let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
+        // Complete (`resident_experts.is_none()`) layers stay fixed on `skip_spark = true` and are
+        // excluded from online swap tables (`253152d6ee`). All-complete starts strip online owners!
+        let swappable_layer_ids: Vec<usize> = partial_staged
+            .iter()
+            .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
+            .collect();
+        if dry_omitted_online && !swappable_layer_ids.is_empty() {
+            let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
+                detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
+            });
+            return Ok(fallback_off(reason));
+        }
+        let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
+            online_sizing
+        } else {
+            None
+        };
+
+        let mut all_rtx_layers = whole_staged.clone();
+        all_rtx_layers.extend(partial_staged);
+        all_rtx_layers.sort_by_key(|(id, _)| *id);
+        let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
+
+        let mut pass2_settings = settings.clone();
+        pass2_settings.onboard = p::Pin::Exact(pinned_p as u64);
+        pass2_settings.partial_expert_cache = Some(PartialCacheContract {
+            pinned_layers: pinned_p,
+            arena_layout: Some(arena_layout.clone()),
+            workspace_rows,
+            rtx_workspace,
+            split,
+            online: attempt_online_sizing,
+        });
+        match solve_inner(
+            cfg,
+            inv,
+            &pass2_settings,
+            budgets.clone(),
+            Some(target_pool_tokens),
+        ) {
+            Ok((solved, no_onboard, encoder)) if solved.pool_tokens == target_pool_tokens => {
+                let placement = execution(cfg, inv, &pass2_settings, &solved, no_onboard)
+                    .map_err(anyhow::Error::new)?;
+                let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
+                    sizing,
+                    expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
+                });
+                let card_workspace = [rtx_workspace.scratch, rtx_workspace.output];
+                return Ok(AdmittedFitq2Boundary {
+                    settings: pass2_settings,
+                    solved,
+                    no_onboard,
+                    encoder,
+                    placement,
+                    partial_expert_cache: Some(Fitq2PartialCacheAdmission {
+                        plan,
+                        rtx_layers: all_rtx_layers,
+                        partial_layer_ids,
+                        arena_layout,
+                        workspace_rows,
+                        card_workspace,
+                        card_scratch: Vec::new(),
+                        split,
+                        online,
+                        reference_off_onboard_layers: ref_off_onboard_layers,
+                        reference_off_arena_bytes: ref_off_arena_bytes,
+                    }),
+                    partial_cache_fallback: None,
+                });
+            }
+            Ok((solved, _, _)) => {
+                last_capacity_fallback = Some(PartialCacheFallback::CardVramShortfall {
+                    detail: format!(
+                        "NemoChonk partial expert cache pass2 pool_tokens {} < target {}",
+                        solved.pool_tokens, target_pool_tokens
+                    ),
+                });
+                cache_budget = cache_budget.saturating_mul(97) / 100;
+            }
+            Err(refusal) => {
+                let err = anyhow::Error::new(refusal);
+                if is_capacity_shortfall(&err) {
+                    last_capacity_fallback = Some(classify_shortfall(&err));
+                    cache_budget = cache_budget.saturating_mul(96) / 100;
+                } else {
+                    return Err(err)
+                        .context("NemoChonk EXPERT_SWAP_BOUNDARY pass-2 admission failed");
+                }
+            }
+        }
+    }
+
+    let reason = last_capacity_fallback
+        .or_else(|| dry_omitted_online.then_some(primary_fallback).flatten())
+        .unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
+            detail: "no partial experts fit in leftover card VRAM".into(),
+        });
+    Ok(fallback_off(reason))
 }
 
 struct Owner {
@@ -2210,5 +2992,102 @@ mod tests {
             mxfp4_core_err.to_string().contains("needs an int8 dense core"),
             "unexpected non-FITQ2 core:int8 error: {mxfp4_core_err:#}"
         );
+    }
+
+    #[test]
+    fn expert_swap_boundary_recursive_full_context_shortfall_classification() {
+        let wrap = |inner: Refusal| Refusal::FullContextShortfall {
+            context: 262_144,
+            requirement: p::ContextRequirement::Pinned,
+            tokens: 131_072,
+            limiting: Box::new(inner),
+        };
+        let nested_spark = wrap(wrap(Refusal::Capacity {
+            budget: "spark1".into(),
+            phase: Phase::Ready,
+            required: 100,
+            available: 80,
+            owners: Vec::new(),
+        }));
+        assert!(refusal_is_spark_capacity(&nested_spark));
+        assert!(matches!(
+            classify_refusal(&nested_spark, "spark1 shortfall".into()),
+            PartialCacheFallback::SparkCapacityShortfall { .. }
+        ));
+
+        let nested_rtx = wrap(Refusal::Capacity {
+            budget: "rtx0".into(),
+            phase: Phase::Ready,
+            required: 100,
+            available: 80,
+            owners: Vec::new(),
+        });
+        assert!(!refusal_is_spark_capacity(&nested_rtx));
+        assert!(matches!(
+            classify_refusal(&nested_rtx, "rtx0 shortfall".into()),
+            PartialCacheFallback::CardVramShortfall { .. }
+        ));
+
+        let nested_host = wrap(Refusal::Capacity {
+            budget: "host".into(),
+            phase: Phase::Load,
+            required: 100,
+            available: 80,
+            owners: Vec::new(),
+        });
+        assert!(!refusal_is_spark_capacity(&nested_host));
+        assert!(matches!(
+            classify_refusal(&nested_host, "host shortfall".into()),
+            PartialCacheFallback::HostOrOtherShortfall { .. }
+        ));
+    }
+
+    #[test]
+    fn expert_swap_boundary_ungated_clamped_relu2_nano_and_flash_sizing_vs_gated() {
+        use cuteafd_loader_placement::placement::expert_cache::{
+            fitq2_spark_share_bytes_for_codes, Fitq2SplitWorkSizing,
+        };
+
+        // Nano: dim=3072, latent=768, inter=4096, E=512, topk=10 (2-projection ungated ClampedRelu2).
+        // Flash: dim=5632, latent=1536, inter=7168, E=512, topk=10 (2-projection ungated ClampedRelu2).
+        for (label, dim, latent, inter, world) in [
+            ("Nano", 3072usize, 768usize, 4096usize, 2usize),
+            ("Flash", 5632usize, 1536usize, 7168usize, 2usize),
+            ("Flash-7S", 5632usize, 1536usize, 7168usize, 7usize),
+        ] {
+            let split_latent = Fitq2SplitWorkSizing::compute(64, latent, 10, 512, 20).unwrap();
+            let split_full_dim = Fitq2SplitWorkSizing::compute(64, dim, 10, 512, 20).unwrap();
+            assert_eq!(
+                split_latent.split_hot_shared_bytes,
+                (64 * latent * 2) as u64,
+                "{label}: hot_latent must be sized for expert_latent_dim, not full hidden dim"
+            );
+            assert!(
+                split_latent.split_hot_shared_bytes < split_full_dim.split_hot_shared_bytes,
+                "{label}: latent split buffer must be strictly smaller than hidden-dim buffer"
+            );
+
+            // Compare ungated (`gated=false`, 2 matrices) vs gated (`gated=true`, 3 matrices) share bytes!
+            for code in [
+                cuteafd_loader_io::formats::exl3_storage::FITQ_FQ1P25 as u32,
+                cuteafd_loader_io::formats::exl3_storage::FITQ_FQ1P75 as u32,
+                cuteafd_loader_io::formats::exl3_storage::FITQ_FQ2 as u32,
+                4u32,
+            ] {
+                let ungated = fitq2_spark_share_bytes_for_codes(
+                    latent, inter, world, false, code, code,
+                )
+                .unwrap();
+                let gated = fitq2_spark_share_bytes_for_codes(
+                    latent, inter, world, true, code, code,
+                )
+                .unwrap();
+                let ratio = ungated as f64 / gated as f64;
+                assert!(
+                    ratio > 0.60 && ratio < 0.72,
+                    "{label} code={code}: ungated {ungated} B vs gated {gated} B (ratio {ratio:.3}) must reflect 2 vs 3 projections"
+                );
+            }
+        }
     }
 }

@@ -553,8 +553,8 @@ pub(crate) struct PlanArgs {
     /// layer count `N` (the KV pool is then the output).
     #[arg(long, value_parser = |text: &str| text.parse::<cuteafd_loader_placement::placement::OnboardSetting>())]
     pub(crate) rtx_expert_layers: Option<cuteafd_loader_placement::placement::OnboardSetting>,
-    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3, `#1567`, `#1572`):
-    /// `off` (default), `static`, or `on` (GLM-5.3-Flash, GLM-5.4, and Hy4-flash FITQ 2.0 1×RTX +
+    /// Partial-layer expert cache swap boundary (`#1520` Step 2b/Step 3, `#1567`, `#1572`, `#1574`):
+    /// `off` (default), `static`, or `on` (GLM-5.3-Flash, GLM-5.4, Hy4-flash, and NemoChonk FITQ 2.0 1×RTX +
     /// Sparks only; `on` requires non-speculative decoding until Step 4 residency-independent
     /// combine preserves strict `spec == decode` bitwise invariance; other families and unknown
     /// values fail closed).
