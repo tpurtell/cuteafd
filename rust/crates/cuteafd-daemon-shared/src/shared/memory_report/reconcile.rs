@@ -2216,6 +2216,7 @@ pub fn qualify_snapshot(
                     || witness.planned_vision_bytes.is_some()
                     || witness.planned_native_ledger_bytes.is_some()
                     || witness.planned_blas_bytes.is_some()
+                    || witness.planned_vision_driver_page_tables_bytes.is_some()
                     || witness.planned_sidecar_bytes.is_some()
                     || witness.planned_sidecar_native_ledger_bytes.is_some()
                     || witness.planned_sidecar_blas_bytes.is_some()
@@ -2294,7 +2295,7 @@ pub fn qualify_snapshot(
                         None
                     }
                 };
-                let (planned_vision, planned_native, planned_blas) = if is_media {
+                let (planned_vision, planned_native, planned_blas, planned_driver_page_tables) = if is_media {
                     let pv = match witness.planned_vision_bytes {
                         Some(v) => Some(v),
                         None => {
@@ -2316,15 +2317,23 @@ pub fn qualify_snapshot(
                             None
                         }
                     };
-                    (pv, pn, pb)
+                    let pd = match witness.planned_vision_driver_page_tables_bytes {
+                        Some(v) => Some(v),
+                        None => {
+                            violations.push(format!("{name} post-media witness missing planned_vision_driver_page_tables_bytes"));
+                            None
+                        }
+                    };
+                    (pv, pn, pb, pd)
                 } else {
                     if witness.planned_vision_bytes.is_some()
                         || witness.planned_native_ledger_bytes.is_some()
                         || witness.planned_blas_bytes.is_some()
+                        || witness.planned_vision_driver_page_tables_bytes.is_some()
                     {
                         violations.push(format!("{name} sidecar-only rank carries unexpected vision witness fields"));
                     }
-                    (Some(0), Some(0), Some(0))
+                    (Some(0), Some(0), Some(0), Some(0))
                 };
                 let (planned_sidecar, planned_sidecar_native, planned_sidecar_blas) = if is_sidecar {
                     let ps = match witness.planned_sidecar_bytes {
@@ -2365,6 +2374,7 @@ pub fn qualify_snapshot(
                     Some(planned_vision),
                     Some(planned_native),
                     Some(planned_blas),
+                    Some(planned_driver_page_tables),
                     Some(planned_sidecar),
                     Some(planned_sidecar_native),
                     Some(planned_sidecar_blas),
@@ -2373,6 +2383,7 @@ pub fn qualify_snapshot(
                     planned_vision,
                     planned_native,
                     planned_blas,
+                    planned_driver_page_tables,
                     planned_sidecar,
                     planned_sidecar_native,
                     planned_sidecar_blas,
@@ -2412,12 +2423,14 @@ pub fn qualify_snapshot(
                     && !(planned_vision > 0
                         && planned_native > 0
                         && planned_blas > 0
+                        && planned_driver_page_tables > 0
                         && planned_native
                             .checked_add(planned_blas)
-                            .is_some_and(|min_tot| planned_vision >= min_tot))
+                            .and_then(|s| s.checked_add(planned_driver_page_tables))
+                            == Some(planned_vision))
                 {
                     violations.push(format!(
-                        "{name} post-media planned owners invalid (native={planned_native}, blas={planned_blas}, total={planned_vision})"
+                        "{name} post-media planned owners invalid (native={planned_native}, blas={planned_blas}, driver_page_tables={planned_driver_page_tables}, total={planned_vision})"
                     ));
                 }
                 if is_sidecar
@@ -3307,6 +3320,7 @@ mod tests {
                 admitted_free_bytes: baseline_t0, sampled_free_bytes: baseline_t0,
                 pre_media_free_bytes: None, media_reserved_bytes: 0,
                 planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_vision_driver_page_tables_bytes: None,
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark0".into(),
             }];
@@ -3395,6 +3409,7 @@ mod tests {
         let planned = encoder::spark_planned_vision(&placement, 1)?;
         let native = planned.native_ledger_bytes();
         let blas = planned.blas_bytes;
+        let dpt = planned.driver_page_tables_bytes;
         let m_plan = planned.total_resident_bytes();
 
         let pre0 = 120u64 << 30;
@@ -3417,6 +3432,7 @@ mod tests {
                 admitted_free_bytes: pre0, sampled_free_bytes: pre0,
                 pre_media_free_bytes: None, media_reserved_bytes: 0,
                 planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_vision_driver_page_tables_bytes: None,
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark0".into(),
             },
@@ -3428,6 +3444,7 @@ mod tests {
                 pre_media_free_bytes: Some(pre1), media_reserved_bytes: native,
                 planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
                 planned_blas_bytes: Some(blas),
+                planned_vision_driver_page_tables_bytes: Some(dpt),
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark1".into(),
             },
@@ -3572,6 +3589,7 @@ mod tests {
                     pre_media_free_bytes: (spark0_phase == "post_media_preweight").then_some(pre_free[0]),
                     media_reserved_bytes: if spark0_phase == "post_media_preweight" { native } else { 0 },
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_vision_driver_page_tables_bytes: None,
                     planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark0".into(),
                 },
@@ -3582,6 +3600,7 @@ mod tests {
                     admitted_free_bytes: pre_free[1], sampled_free_bytes: pre_free[1],
                     pre_media_free_bytes: None, media_reserved_bytes: 0,
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_vision_driver_page_tables_bytes: None,
                     planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark1".into(),
                 },
@@ -3595,6 +3614,7 @@ mod tests {
                     planned_vision_bytes: (spark2_phase == "post_media_preweight").then_some(m_plan),
                     planned_native_ledger_bytes: (spark2_phase == "post_media_preweight").then_some(native),
                     planned_blas_bytes: (spark2_phase == "post_media_preweight").then_some(blas),
+                    planned_vision_driver_page_tables_bytes: (spark2_phase == "post_media_preweight").then_some(dpt),
                     planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark2".into(),
                 },
@@ -3971,6 +3991,82 @@ mod tests {
         }
         assert!(qualify_snapshot(&debug_kind_snap, &expect).is_err());
 
+        // Negative 11: Exact checked planned-owner sum rejects zero/omitted page tables,
+        // old native+BLAS totals, short/inflated totals, overflow, and unexpected non-media field.
+        let mutate_spark_witness = |snap: &mut Value, rank: usize, f: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+            for row in snap["ready"]["devices"].as_array_mut().unwrap() {
+                if row["device"] == "spark0" {
+                    let entry = row["provenance"]["coordinator"]["spark_preweight"][rank]
+                        .as_object_mut()
+                        .unwrap();
+                    f(entry);
+                }
+            }
+        };
+        let assert_violation = |snap: &Value, expected_substr: &str, label: &str| {
+            let err = match qualify_snapshot(snap, &expect) {
+                Ok(_) => panic!("{label}: expected qualification failure"),
+                Err(err) => err,
+            };
+            let failure = err.downcast::<QualificationFailure>().expect("QualificationFailure");
+            assert!(
+                failure.0.violations.iter().any(|v| v.contains(expected_substr)),
+                "{label}: expected violation containing {expected_substr:?}, got {:?}",
+                failure.0.violations
+            );
+        };
+        let old_total = native + blas;
+        let pre2 = 121u64 << 30;
+        let eager_post2 = pre2 - m_plan;
+
+        // 11a: Old native+BLAS total with `planned_vision_driver_page_tables_bytes: Some(0)`.
+        let mut zero_dpt = eager_snap.clone();
+        mutate_spark_witness(&mut zero_dpt, 2, &|w| {
+            w.insert("planned_vision_driver_page_tables_bytes".into(), json!(0u64));
+            w.insert("planned_vision_bytes".into(), json!(old_total));
+            w.insert("admitted_free_bytes".into(), json!(pre2.min(eager_post2.saturating_add(old_total))));
+        });
+        assert_violation(&zero_dpt, "post-media planned owners invalid", "zero driver_page_tables + old total");
+
+        // 11b: Omitted `planned_vision_driver_page_tables_bytes` with old native+BLAS total.
+        let mut omitted_dpt = eager_snap.clone();
+        mutate_spark_witness(&mut omitted_dpt, 2, &|w| {
+            w.remove("planned_vision_driver_page_tables_bytes");
+            w.insert("planned_vision_bytes".into(), json!(old_total));
+            w.insert("admitted_free_bytes".into(), json!(pre2.min(eager_post2.saturating_add(old_total))));
+        });
+        assert_violation(&omitted_dpt, "missing planned_vision_driver_page_tables_bytes", "omitted driver_page_tables");
+
+        // 11c: Inflated `planned_vision_bytes` (`m_plan + 1`) with valid `driver_page_tables`.
+        let mut inflated_total = lazy_snap.clone();
+        mutate_spark_witness(&mut inflated_total, 2, &|w| {
+            w.insert("planned_vision_bytes".into(), json!(m_plan + 1));
+            w.insert("admitted_free_bytes".into(), json!(pre2.min((pre2 - native).saturating_add(m_plan + 1))));
+        });
+        assert_violation(&inflated_total, "post-media planned owners invalid", "inflated total");
+
+        // 11d: Short `planned_vision_bytes` (`native + blas`) with valid `driver_page_tables`.
+        let mut short_total = eager_snap.clone();
+        mutate_spark_witness(&mut short_total, 2, &|w| {
+            w.insert("planned_vision_bytes".into(), json!(old_total));
+            w.insert("admitted_free_bytes".into(), json!(pre2.min(eager_post2.saturating_add(old_total))));
+        });
+        assert_violation(&short_total, "post-media planned owners invalid", "short total");
+
+        // 11e: Overflowing `planned_vision_driver_page_tables_bytes` fails closed via checked_add.
+        let mut overflow_dpt = lazy_snap.clone();
+        mutate_spark_witness(&mut overflow_dpt, 2, &|w| {
+            w.insert("planned_vision_driver_page_tables_bytes".into(), json!(u64::MAX));
+        });
+        assert_violation(&overflow_dpt, "post-media planned owners invalid", "overflow driver_page_tables");
+
+        // 11f: Unexpected `planned_vision_driver_page_tables_bytes` on non-media rank fails closed.
+        let mut non_media_dpt = lazy_snap.clone();
+        mutate_spark_witness(&mut non_media_dpt, 0, &|w| {
+            w.insert("planned_vision_driver_page_tables_bytes".into(), json!(1u64));
+        });
+        assert_violation(&non_media_dpt, "unexpected media witness fields", "non-media driver_page_tables");
+
         Ok(())
     }
 
@@ -3997,6 +4093,7 @@ mod tests {
         let planned = encoder::spark_planned_vision(&placement, 1)?;
         let native = planned.native_ledger_bytes();
         let blas = planned.blas_bytes;
+        let dpt = planned.driver_page_tables_bytes;
         let m_plan = planned.total_resident_bytes();
         let pre = [120u64 << 30, 121 << 30];
         let post1 = pre[1] - native;
@@ -4015,6 +4112,7 @@ mod tests {
                     admitted_free_bytes: spark0_admitted, sampled_free_bytes: pre[0],
                     pre_media_free_bytes: None, media_reserved_bytes: 0,
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_vision_driver_page_tables_bytes: None,
                     planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark0".into(),
                 },
@@ -4026,6 +4124,7 @@ mod tests {
                     pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: native,
                     planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
                     planned_blas_bytes: Some(blas),
+                    planned_vision_driver_page_tables_bytes: Some(dpt),
                     planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark1".into(),
                 },
@@ -4331,6 +4430,7 @@ mod tests {
         let planned = encoder::spark_planned_vision(&placement, 1)?;
         let native = planned.native_ledger_bytes();
         let blas = planned.blas_bytes;
+        let dpt = planned.driver_page_tables_bytes;
         let m_plan = planned.total_resident_bytes();
         let pre = [120u64 << 30, 121 << 30];
         let post1 = pre[1] - native;
@@ -4344,6 +4444,7 @@ mod tests {
                 admitted_free_bytes: pre[0], sampled_free_bytes: pre[0],
                 pre_media_free_bytes: None, media_reserved_bytes: 0,
                 planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_vision_driver_page_tables_bytes: None,
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark0".into(),
             },
@@ -4355,6 +4456,7 @@ mod tests {
                 pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: native,
                 planned_vision_bytes: Some(m_plan), planned_native_ledger_bytes: Some(native),
                 planned_blas_bytes: Some(blas),
+                planned_vision_driver_page_tables_bytes: Some(dpt),
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark1".into(),
             },
@@ -5564,6 +5666,7 @@ mod tests {
                     admitted_free_bytes: pre[0], sampled_free_bytes: pre[0],
                     pre_media_free_bytes: None, media_reserved_bytes: 0,
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_vision_driver_page_tables_bytes: None,
                     planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                     source: "spark0".into(),
                 },
@@ -5574,6 +5677,7 @@ mod tests {
                     admitted_free_bytes: admitted1, sampled_free_bytes: post1,
                     pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: reserved,
                     planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                    planned_vision_driver_page_tables_bytes: None,
                     planned_sidecar_bytes: Some(sc_total),
                     planned_sidecar_native_ledger_bytes: Some(sc_native),
                     planned_sidecar_blas_bytes: Some(sc_blas),
@@ -5663,12 +5767,29 @@ mod tests {
         }
         assert!(qualify_snapshot(&phase_confused, &expect).is_err());
 
+        // Unexpected `planned_vision_driver_page_tables_bytes` on sidecar-only rank fails closed.
+        let mut sidecar_dpt = lazy_snap.clone();
+        for row in sidecar_dpt["ready"]["devices"].as_array_mut().unwrap() {
+            if row["device"] == "spark0" {
+                row["provenance"]["coordinator"]["spark_preweight"][1]["planned_vision_driver_page_tables_bytes"] = json!(1u64);
+            }
+        }
+        let sidecar_dpt_err = qualify_snapshot(&sidecar_dpt, &expect)
+            .expect_err("sidecar-only rank with planned_vision_driver_page_tables_bytes must fail closed");
+        let sidecar_dpt_failure = sidecar_dpt_err.downcast::<QualificationFailure>().expect("QualificationFailure");
+        assert!(
+            sidecar_dpt_failure.0.violations.iter().any(|v| v.contains("unexpected vision witness fields")),
+            "unexpected violations: {:?}",
+            sidecar_dpt_failure.0.violations
+        );
+
         // 2. Combined vision + sidecar on rank 1: `expectation_from_provenance` includes rank 1 in
         //    BOTH `media_spark_ranks` and `sidecar_spark_ranks`, validating `serving_encoder` and
         //    reconciling `admitted_free = min(pre - M_sidecar, post + M_vision)`.
         let vis_native = 2_500_000_000u64;
         let vis_blas = 230_000_000u64;
-        let vis_total = vis_native + vis_blas;
+        let vis_dpt = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(vis_native);
+        let vis_total = vis_native + vis_blas + vis_dpt;
         let combined_post1 = pre[1] - vis_native - sc_native;
         let combined_admitted1 = (pre[1] - sc_total).min(combined_post1.saturating_add(vis_total));
         assert_eq!(combined_admitted1, pre[1] - sc_total);
@@ -5680,6 +5801,7 @@ mod tests {
                 admitted_free_bytes: pre[0], sampled_free_bytes: pre[0],
                 pre_media_free_bytes: None, media_reserved_bytes: 0,
                 planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+                planned_vision_driver_page_tables_bytes: None,
                 planned_sidecar_bytes: None, planned_sidecar_native_ledger_bytes: None, planned_sidecar_blas_bytes: None,
                 source: "spark0".into(),
             },
@@ -5691,6 +5813,7 @@ mod tests {
                 pre_media_free_bytes: Some(pre[1]), media_reserved_bytes: vis_native + sc_native,
                 planned_vision_bytes: Some(vis_total), planned_native_ledger_bytes: Some(vis_native),
                 planned_blas_bytes: Some(vis_blas),
+                planned_vision_driver_page_tables_bytes: Some(vis_dpt),
                 planned_sidecar_bytes: Some(sc_total),
                 planned_sidecar_native_ledger_bytes: Some(sc_native),
                 planned_sidecar_blas_bytes: Some(sc_blas),

@@ -37,6 +37,8 @@ pub struct MediaOwner<'a> {
     pub planned_native_ledger_bytes: Option<u64>,
     /// Exact SM121 cuBLAS allowance on this media rank.
     pub planned_blas_bytes: Option<u64>,
+    /// Exact SM121 driver page tables allowance on this media rank.
+    pub planned_vision_driver_page_tables_bytes: Option<u64>,
     pub reconcile: &'a dyn Fn(PostMedia) -> Result<u64>,
 }
 
@@ -197,6 +199,8 @@ pub struct PreweightRankWitness {
     pub planned_native_ledger_bytes: Option<u64>,
     pub planned_blas_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planned_vision_driver_page_tables_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_sidecar_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planned_sidecar_native_ledger_bytes: Option<u64>,
@@ -355,6 +359,7 @@ pub fn reconcile_sidecar_only_sample(
         planned_vision_bytes: None,
         planned_native_ledger_bytes: None,
         planned_blas_bytes: None,
+        planned_vision_driver_page_tables_bytes: None,
         planned_sidecar_bytes: Some(owner.planned_total_bytes),
         planned_sidecar_native_ledger_bytes: Some(owner.planned_native_ledger_bytes),
         planned_sidecar_blas_bytes: Some(owner.planned_blas_bytes),
@@ -555,6 +560,7 @@ impl SparkPreweight {
                 planned_vision,
                 planned_native,
                 planned_blas,
+                planned_driver_page_tables,
                 planned_sidecar,
                 planned_sidecar_native,
                 planned_sidecar_blas,
@@ -563,6 +569,7 @@ impl SparkPreweight {
                     sample.free_bytes,
                     sample.source.clone(),
                     "pre_media_preweight",
+                    None,
                     None,
                     None,
                     None,
@@ -612,6 +619,7 @@ impl SparkPreweight {
                         owner.planned_vision_bytes,
                         owner.planned_native_ledger_bytes,
                         owner.planned_blas_bytes,
+                        owner.planned_vision_driver_page_tables_bytes,
                         None,
                         None,
                         None,
@@ -626,6 +634,7 @@ impl SparkPreweight {
                             sample.source, sample.free_bytes, sample.media_reserved_bytes, sidecar.planned_total_bytes
                         ),
                         "post_media_preweight",
+                        None,
                         None,
                         None,
                         None,
@@ -709,6 +718,7 @@ impl SparkPreweight {
                         media.planned_vision_bytes,
                         media.planned_native_ledger_bytes,
                         media.planned_blas_bytes,
+                        media.planned_vision_driver_page_tables_bytes,
                         Some(sidecar.planned_total_bytes),
                         Some(sidecar.planned_native_ledger_bytes),
                         Some(sidecar.planned_blas_bytes),
@@ -743,6 +753,7 @@ impl SparkPreweight {
                 planned_vision_bytes: planned_vision,
                 planned_native_ledger_bytes: planned_native,
                 planned_blas_bytes: planned_blas,
+                planned_vision_driver_page_tables_bytes: planned_driver_page_tables,
                 planned_sidecar_bytes: planned_sidecar,
                 planned_sidecar_native_ledger_bytes: planned_sidecar_native,
                 planned_sidecar_blas_bytes: planned_sidecar_blas,
@@ -858,6 +869,7 @@ mod tests {
             planned_vision_bytes: Some(reserved + (128 << 20)),
             planned_native_ledger_bytes: Some(reserved),
             planned_blas_bytes: Some(128 << 20),
+            planned_vision_driver_page_tables_bytes: None,
             reconcile: f,
         };
         let owner2 = MediaOwner {
@@ -865,6 +877,7 @@ mod tests {
             planned_vision_bytes: Some(reserved + (128 << 20)),
             planned_native_ledger_bytes: Some(reserved),
             planned_blas_bytes: Some(128 << 20),
+            planned_vision_driver_page_tables_bytes: None,
             reconcile: &reconcile,
         };
         let (budgets, witnesses) = preweight.budgets_with_witness(3, &[owner2], None, 64 << 20).unwrap();
@@ -887,12 +900,14 @@ mod tests {
         // Wrong rank declared (rank 0 lacks PostMediaPreweight AND rank 2 has unexpected PostMediaPreweight).
         assert!(preweight.budgets(3, &[MediaOwner {
             rank: 0, planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+            planned_vision_driver_page_tables_bytes: None,
             reconcile: &reconcile,
         }], None, 0).is_err());
         // Selected media rank that returned PreMediaPreweight fails closed even when no unexpected PostMedia exists.
         let all_pre = SparkPreweight::from_samples(fixture()).unwrap();
         assert!(all_pre.budgets(2, &[MediaOwner {
             rank: 1, planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+            planned_vision_driver_page_tables_bytes: None,
             reconcile: &reconcile,
         }], None, 0).is_err());
         // Duplicate or out-of-range media ranks fail closed.
@@ -903,6 +918,7 @@ mod tests {
         let refuse = |_: PostMedia| -> Result<u64> { anyhow::bail!("media ledger refuses") };
         assert!(preweight.budgets(3, &[MediaOwner {
             rank: 2, planned_vision_bytes: None, planned_native_ledger_bytes: None, planned_blas_bytes: None,
+            planned_vision_driver_page_tables_bytes: None,
             reconcile: &refuse,
         }], None, 0).is_err());
     }
@@ -1034,7 +1050,8 @@ mod tests {
     fn combined_media_and_sidecar_on_same_rank_deducts_each_once() -> Result<()> {
         let vis_native = 2_500_000_000u64;
         let vis_blas = 230_000_000u64;
-        let vis_total = vis_native + vis_blas;
+        let vis_dpt = 10_000_000u64;
+        let vis_total = vis_native + vis_blas + vis_dpt;
         let sc_native = 2_625_000_000u64;
         let sc_blas = 67_508_224u64; // shared BLAS init
         let sc_total = 2_782_000_000u64;
@@ -1057,6 +1074,7 @@ mod tests {
             planned_vision_bytes: Some(vis_total),
             planned_native_ledger_bytes: Some(vis_native),
             planned_blas_bytes: Some(vis_blas),
+            planned_vision_driver_page_tables_bytes: Some(vis_dpt),
             reconcile: &reconcile_vision,
         };
         let sidecar = SidecarPreweightOwner {
@@ -1079,6 +1097,7 @@ mod tests {
         assert_eq!(witnesses[0].admitted_free_bytes, pre - sc_total);
         assert_eq!(witnesses[0].admitted_free_bytes - vis_total, pre - sc_total - vis_total);
         assert_eq!(witnesses[0].planned_vision_bytes, Some(vis_total));
+        assert_eq!(witnesses[0].planned_vision_driver_page_tables_bytes, Some(vis_dpt));
         assert_eq!(witnesses[0].planned_sidecar_bytes, Some(sc_total));
         Ok(())
     }
