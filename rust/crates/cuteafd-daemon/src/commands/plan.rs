@@ -1818,6 +1818,13 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             cuteafd_loader_io::read_json_file::<serde_json::Value>(&snapshot.join(config_name))?
         }
     };
+    // Restart checks serving support before teardown. Keep inventory and layout diagnostics available.
+    if args.resolve_settings_only {
+        use cuteafd_loader_placement::families::deepseek_v41::v41_catalog::fitq2;
+        if fitq2::is_v41_fitq2(&family_config) {
+            anyhow::bail!(fitq2::ROUTED_UNSUPPORTED);
+        }
+    }
     let family = if args.resolve_settings_only && (family_config["model_type"] == "glm5_next"
         || family_config["architectures"].as_array().is_some_and(|a| a.iter().any(|v| v == "Glm5NextForConditionalGeneration"))) {
         "glm5_flash"
@@ -5450,6 +5457,19 @@ mod tests {
         if !hy4_lane {
             settings_only_kv_check(dir.path(), hy4("hy_v4_vl"), "MLA_KV_CACHE=i4\n", true);
         }
+    }
+
+    #[test]
+    fn settings_only_refuses_v41_fitq2_before_opening_shards() {
+        use cuteafd_loader_placement::{families::deepseek_v41::v41_catalog::fitq2, plan::testing};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = testing::v41_exl3_config(testing::V41_EXL3_MIN);
+        config["quantization_config"] = serde_json::json!({"quant_method": "fitq"});
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let mut request = args(dir.path(), 0, false);
+        (request.layout, request.resolve_settings_only) = (false, true);
+        request.speculator = "off".into();
+        assert_eq!(run_plan(request).unwrap_err().to_string(), fitq2::ROUTED_UNSUPPORTED);
     }
 
     /// Settings-only plans check installed int8 support before a restart.

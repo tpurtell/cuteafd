@@ -1978,11 +1978,11 @@ namespace_mount_args=("${RELEASE_HUB_MOUNTS[@]}")
 # planner and the coordinator get the same path.
 v41_snapshot="$RELEASE_HUB_SNAPSHOT"
 nest_snapshots_available "$v41_snapshot"
-v41_exl3="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
-  jq -r '.quantization_config.quant_method == "exl3"' "$v41_snapshot/config.json")" ||
+v41_quant_method="$(timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" \
+  jq -r '.quantization_config.quant_method // empty' "$v41_snapshot/config.json")" ||
   release_die "checkpoint unavailable: reading $hf_home/$snapshot_rel/config.json failed or did not answer in time"
 # An EXL3 checkpoint has no Engram tables. Spark workers read no Engram tensor.
-if [[ "$v41_exl3" == true ]]; then
+if [[ "$v41_quant_method" == exl3 ]]; then
   # The planner's refusal (v41_catalog/exl3.rs), before --restart stops anything.
   [[ "$v41_engram_placement" != spark ]] ||
     release_die "ENGRAM_PLACEMENT=spark is unsupported for an EXL3 checkpoint: its Engram tables come from a companion checkpoint that only the coordinator opens; use ENGRAM_PLACEMENT=local"
@@ -1998,7 +1998,7 @@ RELEASE_RECLAIM_ARGS=()
 ((restart == 0)) || release_coordinator_reclaim_args "$coordinator"
 minimum_expert_layers=1
 # The card check knows the sizes of native layers only; the plan admits a requested EXL3 count exactly.
-[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_exl3" == true ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
+[[ "$RTX_EXPERT_LAYERS" == auto || "$RTX_EXPERT_LAYERS" == 0 || "$v41_quant_method" == exl3 ]] || minimum_expert_layers="$RTX_EXPERT_LAYERS"
 expert_format=native
 model_is_nvfp4="$(jq -r '.quantization_config.moe_quant_algo // empty' "$hf_home/$snapshot_rel/config.json" 2>/dev/null || true)"
 [[ "$model_is_nvfp4" == "NVFP4" ]] && expert_format=nvfp4
@@ -2156,10 +2156,11 @@ done
 ((${#deployment_peers[@]} == 0)) || count_args+=(--deployment-peers "$(IFS=,; echo "${deployment_peers[*]}")")
 spark_memory_samples=""
 restart_stopped=""
+# FITQ serving is gated even with default modes. Check it before stopping the old instance.
 # A checkpoint without int8 prefill for a part asked int8, and part:mode items the plan refuses (a part given twice,
 # rtx and sparks apart), are refused before --restart stops anything. The full plan below, which needs the old
 # workers gone, refuses a package without the programs.
-if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then
+if ((restart)) && [[ "$v41_quant_method" == fitq || "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fitq_decode" == *:* ]]; then
   docker run --rm --network none "${count_mounts[@]}" "$COORDINATOR_DOCKER_INFERENCE" "${count_command[@]}" plan "$v41_snapshot" \
     --resolve-settings-only --speculator off "${exl3_plan_args[@]}" >/dev/null ||
     release_die "${exl3_request[*]}: refused by the plan above; nothing was stopped"
