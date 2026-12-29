@@ -56,25 +56,23 @@ Loading onto two RTX cards through the mount has not been measured.
 
 ## Layouts
 
-1 or 2 RTX PRO 6000 with 2 or 4 Sparks. These are the planner's numbers with FP8 KV, a 6-bit core and default settings,
-**calculated, not measured**:
+1 or 2 RTX PRO 6000 with 2 or 4 Sparks. These are the planner's numbers for the 4-bit package with FP8 KV, a 6-bit core and default settings
+(29 December 2026, commit `f7a9eff61b`), **calculated, not measured**:
 
-| Layout | Experts | KV pool, tokens | Expert layers on the cards |
-| --- | --- | --- | --- |
-| 1 RTX + 2 Sparks | 3 bits | 763,072 | 9 |
-| 1 RTX + 2 Sparks | 4 bits | refused: each Spark lacks memory | |
-| 1 RTX + 4 Sparks | 3 or 4 bits | 1,418,176 | 0 |
-| 2 RTX + 2 Sparks | 4 bits | 823,296 | 25 |
-| 2 RTX + 4 Sparks | 3 bits | 2,127,872 | 15 |
-| 2 RTX + 4 Sparks | 4 bits | 2,153,088 | 11 |
+| Layout | KV pool, tokens | Expert layers on the cards |
+| --- | --- | --- |
+| 1 RTX + 2 Sparks | refused: each Spark lacks memory | |
+| 1 RTX + 4 Sparks | 1,422,528 | 0 |
+| 2 RTX + 2 Sparks | 832,000 | 25 |
+| 2 RTX + 4 Sparks | 2,150,272 | 11 |
 
 - The runs on two cards described on this page were made while the plan charged 12 MiB per card for the driver. It now charges
-  20 MiB there, which makes these pools 256 or 384 tokens smaller.
-- 2 RTX + 2 Sparks is tight: the plan leaves 0.5 GB on each Spark. It has no example config and has not been started.
-- The engine accepts two or four Sparks. For the 4-bit package on one card, use four Sparks.
+  20 MiB there.
+- 2 RTX + 2 Sparks is tight: the plan leaves 0.8 GB on a Spark while it loads. It has no example config and has not been started.
+- The engine accepts two or four Sparks. On one card, use four.
 - The pool comes first, up to 2M tokens; expert layers take what is left on the cards. The looped layers go first,
   because each of them saves two round trips to the Sparks per step. `RTX_EXPERT_LAYERS` sets their number; the pool then
-  gets what is left. With it, 9 layers on 1 RTX + 4 Sparks leave a pool of 801,280 tokens (3 bits) or 599,744 (4 bits)
+  gets what is left. With it, 9 layers on 1 RTX + 4 Sparks leave a pool of 604,032 tokens
   and, calculated from the speeds below, save at most about a tenth of a step with four rows.
 - Two cards split the context (`ATTENTION_PLACEMENT=context`); `heads` and `layers` are refused.
 
