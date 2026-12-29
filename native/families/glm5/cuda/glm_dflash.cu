@@ -193,9 +193,10 @@ __global__ void conv_residual_norm_kernel(const bf16* source, const bf16* dynami
 
 // Register-cached, vectorized conv_residual_norm for hidden <= 4096 (0 SMEM
 // for `values`, 16-byte loads/stores, exact bit-for-bit identical rounding).
+// `residual_out` may alias `residual`, so neither carries `__restrict__`.
 __global__ void conv_residual_norm_vec8_kernel(const bf16* __restrict__ source, const bf16* __restrict__ dynamic,
-                                               const bf16* __restrict__ base, const bf16* __restrict__ residual,
-                                               const bf16* __restrict__ w, bf16* __restrict__ residual_out,
+                                               const bf16* __restrict__ base, const bf16* residual,
+                                               const bf16* __restrict__ w, bf16* residual_out,
                                                bf16* __restrict__ normalized, int block_rows, int hidden, int group,
                                                float eps) {
   __shared__ float partial[256 / 32];

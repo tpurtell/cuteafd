@@ -118,9 +118,9 @@ def topk_check(lib, args):
     stream = torch.cuda.current_stream().cuda_stream
     torch.manual_seed(923)
     results = []
-    # GLM/Flash, Kimi, MiMo, Muse, then enough entries/thread to exercise
-    # discarding local candidates beyond the register top-16.
-    for vocab in (154880, 163840, 152576, 196608, 196609, 202048, 1000000, 16, 17):
+    # LFM3 (8-slot tier & boundary), GLM/Flash, Kimi, MiMo, Muse, then enough
+    # entries/thread to exercise discarding local candidates beyond the register top-16.
+    for vocab in (128000, 131072, 131073, 154880, 163840, 152576, 196608, 196609, 202048, 1000000, 16, 17):
         logits = torch.randint(-128, 129, (16, vocab), device="cuda").float() / 16
         logits[:, -1] = 32
         logits[:, max(0, vocab - 257)] = 32
@@ -157,6 +157,26 @@ def topk_check(lib, args):
                     entry["candidate_over_old"] = entry["candidate_ms"] / entry["old_ms"]
             results.append(entry)
             print("topk:", json.dumps(entry, sort_keys=True), flush=True)
+    # All-equal logits deterministically force the total_cand > 256 exact fallback
+    # across every chunk for both 8-slot (<=131072) and 12-slot (>131072) tiers.
+    for vocab in (128000, 131072, 131073):
+        logits = torch.full((16, vocab), 1.5, device="cuda", dtype=torch.float32)
+        wanted = torch.arange(16, device="cuda", dtype=torch.long).expand(8, 16)
+        for rows in (1, 4, 8):
+            values, ids, _ = launch_topk(lib, logits, rows, vocab, stream)
+            torch.cuda.synchronize()
+            assert torch.equal(ids.long(), wanted[:rows]), ("all-equal top-k oracle", vocab, rows)
+            assert torch.equal(values, torch.full((rows, 16), 1.5, device="cuda", dtype=torch.float32))
+            entry = dict(vocab=vocab, rows=rows, all_equal=True, oracle=True)
+            if baseline is not None:
+                old_values, old_ids, _ = launch_topk(baseline, logits, rows, vocab, stream)
+                torch.cuda.synchronize()
+                assert torch.equal(ids, old_ids), ("all-equal old/new ids", vocab, rows)
+                assert torch.equal(values.view(torch.int32), old_values.view(torch.int32)), (
+                    "all-equal old/new value bytes", vocab, rows)
+                entry["old_byte_identical"] = True
+            results.append(entry)
+            print("topk:", json.dumps(entry, sort_keys=True), flush=True)
     topk_width_check(lib, stream)
     print("topk-summary:", json.dumps(results, sort_keys=True), flush=True)
 
@@ -190,8 +210,8 @@ def topk_width_check(lib, stream):
     assert workspace_fn(0, 32) == workspace_fn(1, 17) == 0
     torch.manual_seed(326)
     for top_k in (16, 32):
-        for vocab in ((16, 17, 32, 33, 154880, 163840, 196608, 196609, 202048, 262144, 262145, 1000000) if top_k == 16
-                      else (32, 33, 154880, 163840, 196608, 196609, 202048, 262144, 262145, 1000000)):
+        for vocab in ((16, 17, 32, 33, 128000, 131072, 131073, 154880, 163840, 196608, 196609, 202048, 262144, 262145, 1000000) if top_k == 16
+                      else (32, 33, 128000, 131072, 131073, 154880, 163840, 196608, 196609, 202048, 262144, 262145, 1000000)):
             sequences, block, drafts = 2, 5, 4
             logits = torch.randint(-128, 129, (sequences, block, vocab), device="cuda").float() / 16
             logits[..., -1] = 32
@@ -258,7 +278,51 @@ def topk_width_check(lib, stream):
         expected_p_feats = torch.cat([features[s, :d] for s, d in enumerate(ragged_depths)], dim=0)
         assert torch.equal(p_tokens, expected_p_toks)
         assert torch.equal(p_features.view(torch.int32), expected_p_feats.view(torch.int32))
-        print(f"topk-width: width={top_k} exact topk/path/legacy/packed oracle and scratch guards PASS", flush=True)
+        # All-equal and heavily tied logits deterministically force total_cand > 256
+        # fallback across 8-slot, 12-slot, and 16-slot tiers for both top-16 and top-32.
+        for tied_vocab in (128000, 131072, 131073, 196608, 262144):
+            t_seq, t_block, t_drafts = 2, 5, 4
+            tied = torch.full((t_seq, t_block, tied_vocab), -10.0, device="cuda", dtype=torch.float32)
+            per = (tied_vocab + 63) // 64
+            tied[0, 1].fill_(1.5)
+            tied[0, 2].fill_(-3.25)
+            tied[0, 3, tied_vocab - 1024:].fill_(2.5)
+            tied[0, 4, tied_vocab // 2:tied_vocab // 2 + 600].fill_(4.0)
+            tied[0, 4, torch.arange(7, device="cuda") * (per + 17)] = torch.tensor(
+                [8.0, 7.5, 7.0, 6.5, 6.0, 5.5, 5.0], device="cuda")
+            tied[1, 1] = 1.0 + torch.linspace(-1e-4, 1e-4, tied_vocab, device="cuda")
+            tied[1, 2].zero_()
+            tied[1, 3, 32 * per + 128:32 * per + 640].fill_(3.0)
+            tied[1, 4].fill_(64.0)
+            t_wanted = torch.argsort(tied[:, 1:].bfloat16().float(), dim=-1, descending=True, stable=True)[..., :top_k]
+            t_vals = torch.empty(t_seq, t_drafts, top_k, device="cuda")
+            t_ids = torch.empty_like(t_vals, dtype=torch.int32)
+            t_bytes = workspace_fn(t_seq * t_drafts, top_k)
+            t_storage = torch.full((t_bytes + 256,), 173, device="cuda", dtype=torch.uint8)
+            assert topk_fn(tied.data_ptr(), t_vals.data_ptr(), t_ids.data_ptr(), t_storage.data_ptr(),
+                           t_seq, t_block, t_drafts, tied_vocab, top_k, stream) == 0
+            assert torch.equal(t_ids.long(), t_wanted), ("tied top-k oracle", top_k, tied_vocab)
+            assert torch.equal(t_ids[0, 0].long(), torch.arange(top_k, device="cuda")), (
+                "all-equal lowest-index tie-break", top_k, tied_vocab)
+            assert torch.equal(t_ids[1, 0].long(), torch.arange(top_k, device="cuda")), (
+                "bf16-rounded all-equal tie-break", top_k, tied_vocab)
+            assert torch.equal(t_vals, tied[:, 1:].gather(-1, t_ids.long()).bfloat16().float())
+            assert (t_storage[t_bytes:] == 173).all()
+            if top_k == 16:
+                t_old_vals, t_old_ids = torch.empty_like(t_vals), torch.empty_like(t_ids)
+                assert lib.cuteafd_glm_dflash_topk(tied.data_ptr(), t_old_vals.data_ptr(), t_old_ids.data_ptr(),
+                    t_storage.data_ptr(), t_seq, t_block, t_drafts, tied_vocab, stream) == 0
+                assert torch.equal(t_ids, t_old_ids) and torch.equal(
+                    t_vals.view(torch.int32), t_old_vals.view(torch.int32))
+            t_packed = torch.cat([tied[s, 1:1 + d] for s, d in enumerate(ragged_depths)], dim=0).contiguous()
+            tp_vals = torch.empty(t_packed.shape[0], top_k, device="cuda")
+            tp_ids = torch.empty(t_packed.shape[0], top_k, device="cuda", dtype=torch.int32)
+            assert topk_packed_fn(t_packed.data_ptr(), tp_vals.data_ptr(), tp_ids.data_ptr(),
+                                  t_storage.data_ptr(), t_packed.shape[0], tied_vocab, tied_vocab, top_k, stream) == 0
+            assert torch.equal(tp_ids, torch.cat([t_ids[s, :d] for s, d in enumerate(ragged_depths)], dim=0))
+            assert torch.equal(tp_vals.view(torch.int32),
+                               torch.cat([t_vals[s, :d] for s, d in enumerate(ragged_depths)], dim=0).view(torch.int32))
+        print(f"topk-width: width={top_k} exact topk/tied/path/legacy/packed oracle and scratch guards PASS", flush=True)
 
 
 def row_quant_repeat_check(lib, snapshot, baseline_path=None):
