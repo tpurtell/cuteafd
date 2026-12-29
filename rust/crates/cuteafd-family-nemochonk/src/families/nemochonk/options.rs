@@ -101,7 +101,7 @@ pub struct Args {
     /// Decode/verify/MTP CUDA graphs (default `true`; pass `--decode-graphs false` for eager).
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub decode_graphs: bool,
-    /// Native 1-layer MoE MTP draft depth (0 disables speculation; default 3 when MTP present).
+    /// Native 1-layer MoE MTP draft depth (0 disables speculation; default 3 with MTP weights, 0 for online expert swaps).
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..=MAX_MTP_DEPTH as i64))]
     pub mtp: Option<u8>,
     #[command(flatten)]
@@ -383,6 +383,12 @@ fn resolve_inner(
                 return Err(OptionError::MissingMtp(usize::from(depth)));
             }
             usize::from(depth)
+        }
+        None if args.expert_swap_boundary.is_online() => {
+            if has_mtp && cfg.mtp.is_some() {
+                eprintln!("note: EXPERT_SWAP_BOUNDARY=on disables automatic MTP drafting");
+            }
+            0
         }
         None => {
             if has_mtp && cfg.mtp.is_some() {
@@ -1346,6 +1352,7 @@ pub(super) mod tests {
         assert_eq!(off_args.expert_swap_boundary, ExpertSwapBoundary::Off);
         let off = resolve_for_checkpoint_view(&off_args, &cfg, &view, true, 2, &slots_backend).unwrap();
         assert_eq!(off.expert_swap_boundary, ExpertSwapBoundary::Off);
+        assert_eq!(off.mtp, 3);
 
         // 2. Invalid enum values fail closed at CLI parse.
         for bad in ["cohort", "auto", "step", "dynamic", ""] {
@@ -1379,18 +1386,17 @@ pub(super) mod tests {
         assert_eq!(st.expert_swap_boundary, ExpertSwapBoundary::Static);
         assert_eq!(st.mtp, 3);
 
-        let on_with_mtp = resolve_for_checkpoint_view(
-            &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "on"]),
-            &cfg,
-            &view,
-            true,
-            2,
-            &slots_backend,
-        );
-        assert!(
-            matches!(on_with_mtp, Err(OptionError::ExpertSwapBoundary(ref m)) if m.contains("MTP")),
-            "expected MTP refusal for on mode, got {on_with_mtp:?}"
-        );
+        let mut online = parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "on"]);
+        let automatic = resolve_for_checkpoint_view(&online, &cfg, &view, true, 2, &slots_backend).unwrap();
+        assert_eq!(automatic.mtp, 0);
+        for depth in 1..=3 {
+            online.mtp = Some(depth);
+            let explicit = resolve_for_checkpoint_view(&online, &cfg, &view, true, 2, &slots_backend);
+            assert!(
+                matches!(explicit, Err(OptionError::ExpertSwapBoundary(ref m)) if m.contains("MTP")),
+                "expected MTP refusal for --mtp {depth}, got {explicit:?}"
+            );
+        }
         let on_no_mtp = resolve_for_checkpoint_view(
             &parse(&["--host-cache-bytes", "0", "--expert-swap-boundary", "on", "--mtp", "0"]),
             &cfg,

@@ -1914,7 +1914,9 @@ only and currently fails closed when combined with a drafter/speculation — inc
 `--mtp > 0` — until Step 4 residency-independent combine preserves strict bitwise
 `spec == decode` invariance; GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE emit
 `[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other families, non-FITQ2
-checkpoints, and unknown values fail closed.
+checkpoints, and unknown values fail closed. Online swaps disable automatic
+drafting in the planner and default MTP in `serve-nemochonk`. See the
+[speculator defaults](#online-swaps-and-drafting).
 
 ## Memory and pools
 
@@ -2866,6 +2868,19 @@ whether a key is accepted at all, not whether all its values are supported.
 `EXPERT_USAGE` has a live adapter only for V4.1, V4, GLM 5.3 / ML4, GLM-5.4, MiMo,
 Kimi, Hy4-flash, Hy4, MiniMax and Ling-3.3. Other families reject an explicit key instead of accepting a no-op;
 the `/experts` placeholder remains available without telemetry.
+
+### Online swaps and drafting
+
+With `EXPERT_SWAP_BOUNDARY=on` or `--expert-swap-boundary on`, `cuteafd plan`
+disables automatic drafting
+(unset or `auto`) on GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash
+and Qwen4 MoE. The planner skips the default drafter download check and
+prints a note when it overrides automatic selection. `serve-nemochonk` defaults
+to `--mtp 0` during online swaps. An explicit positive `--mtp` or planner
+`--native-mtp-layers` still requests MTP on NemoChonk. On Qwen4 MoE, a
+positive `--native-mtp-layers` with automatic selection also requests MTP during online swaps.
+Explicit drafter or MTP requests remain incompatible with online swaps.
+The `off` and `static` modes keep the usual drafting defaults.
 
 Speculator (`SPECULATOR`):
 
