@@ -787,3 +787,61 @@ extern "C" int32_t cuteafd_v41_hc_mixes_workspace(const uint16_t* residual,
   return cudaGetLastError();
 #endif
 }
+
+namespace {
+__device__ __forceinline__ uint32_t pack_pre(float a, float b) {
+  return uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(a))) |
+         (uint32_t(__bfloat16_as_ushort(__float2bfloat16_rn(b))) << 16);
+}
+
+// The attention pre coefficients are lagged. They are available before FFN
+// mixes, so collapse can run here while the four rounded values are in registers.
+__global__ void post_pre_kernel(const uint2* __restrict__ sublayer,
+                               const uint2* __restrict__ residual,
+                               const float* __restrict__ post,
+                               const float* __restrict__ comb,
+                               const float* __restrict__ pre,
+                               uint2* __restrict__ output,
+                               uint2* __restrict__ collapsed) {
+  const int row = blockIdx.y;
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  constexpr int width = 5120 / 4;
+  const int i = row * 4 * width + col;
+  const uint2 sub = sublayer[row * width + col];
+  const uint2 r0 = residual[i], r1 = residual[i + width];
+  const uint2 r2 = residual[i + 2 * width], r3 = residual[i + 3 * width];
+  float x = 0, y = 0, z = 0, w = 0;
+#pragma unroll
+  for (int d = 0; d < 4; ++d) {
+    const float* c = comb + row * 16 + d;
+    const uint2 v = compute_post_u2(r0, r1, r2, r3, sub, c[0], c[4], c[8], c[12],
+                                    post[row * 4 + d]);
+    output[i + d * width] = v;
+    const float a = pre[row * 4 + d];
+    x = __fadd_rn(x, __fmul_rn(a, bf16_lo(v.x)));
+    y = __fadd_rn(y, __fmul_rn(a, bf16_hi(v.x)));
+    z = __fadd_rn(z, __fmul_rn(a, bf16_lo(v.y)));
+    w = __fadd_rn(w, __fmul_rn(a, bf16_hi(v.y)));
+  }
+  collapsed[row * width + col] = make_uint2(pack_pre(x, y), pack_pre(z, w));
+}
+}  // namespace
+
+// Both destinations are FFN row windows.
+extern "C" int32_t cuteafd_v41_hc_post_pre(const uint16_t* sublayer, const uint16_t* residual,
+    const float* post, const float* comb, const float* pre, uint16_t* output,
+    uint16_t* collapsed, int32_t rows, void* stream) {
+  if (rows < 1 || rows > 4096) return cudaErrorInvalidValue;
+  const uint64_t r = uint64_t(rows)*40960, p = uint64_t(rows)*16, c = uint64_t(rows)*10240;
+  const void* inputs[] = {sublayer, residual, post, comb, pre};
+  const uint64_t sizes[] = {c, r, p, p*4, p};
+  if (!valid(output,r,8) || !valid(collapsed,c,8) || !disjoint(output,r,collapsed,c))
+    return cudaErrorInvalidValue;
+  for (int i=0; i<5; ++i)
+    if (!valid(inputs[i],sizes[i],i<2?8:4) || !disjoint(inputs[i],sizes[i],output,r) ||
+        !disjoint(inputs[i],sizes[i],collapsed,c)) return cudaErrorInvalidValue;
+  post_pre_kernel<<<dim3(5, rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+      reinterpret_cast<const uint2*>(sublayer), reinterpret_cast<const uint2*>(residual),
+      post, comb, pre, reinterpret_cast<uint2*>(output), reinterpret_cast<uint2*>(collapsed));
+  return cudaGetLastError();
+}

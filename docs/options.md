@@ -2245,6 +2245,14 @@ alone, against none of four with the default. MCG, MUL1 and FP8 checkpoints don'
 MoE the recurrent layers have a switch of their own at 64 rows, with every checkpoint and setting, so a reply after a
 cache hit can still differ there ([Qwen4 MoE](models/qwen4_moe.md)).
 
+### V4.1 encoder prefill
+
+In windowed prefill at layers 0–19, V4.1 fuses the mHC attention output with
+the next collapse by default. It writes the rounded BF16 residual directly
+into the FFN window, saving one 40,960-byte copy per row per layer. Short
+windows still use the existing AOT normalization when available. Decode,
+verify and graph replay keep their existing paths.
+
 ### V4.1 MUL1 decode exports
 
 The build-only CMake option `CUTEAFD_V41_MUL1_A8_DECODE=ON` adds INT8 routed decode programs
