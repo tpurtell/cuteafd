@@ -445,7 +445,15 @@ pub fn charge_spark_runtime(device: &mut DeviceLayout) -> Option<()> {
         && item.group != SPARK_WORKER_PROCESS_RESIDENT_GROUP
         && !(item.group == DRIVER_PAGE_TABLES_GROUP && item.format.is_empty()));
     if resident == 0 {
-        device.items.retain(|item| item.group != DRIVER_PAGE_TABLES_GROUP);
+        // Vision-only Sparks still carry typed Sm121Arena driver page-table rows
+        // for their resident weights/scratch backings; only drop orphaned rows
+        // when no backed Experts, Weights, or Workspace remain.
+        let has_backed = device.items.iter().any(|item| {
+            matches!(item.category, Category::Weights | Category::Workspace)
+        });
+        if !has_backed {
+            device.items.retain(|item| item.group != DRIVER_PAGE_TABLES_GROUP);
+        }
         return Some(());
     }
     if let Some(bytes) = crate::memory_policy::MemoryPolicy::current().spark_reserve {
@@ -776,6 +784,12 @@ mod tests {
         device.items.retain(|row| row.category != Category::Experts);
         charge_spark_runtime(&mut device).unwrap();
         assert!(!device.items.iter().any(|row| row.group == DRIVER_PAGE_TABLES_GROUP));
+        // Vision-only Sparks keep typed driver page-table rows tied to Weights/Workspace.
+        device.items.push(Item::new(Category::Weights, "vision", "", 4096, Basis::Exact));
+        device.items.push(Item::new(Category::Runtime, DRIVER_PAGE_TABLES_GROUP, "vision backing", 48, Basis::Calibrated));
+        charge_spark_runtime(&mut device).unwrap();
+        assert_eq!(device.items.iter().filter(|row| row.group == DRIVER_PAGE_TABLES_GROUP)
+            .map(|row| row.bytes).sum::<u64>(), 48);
         for model in [DriverPageTableModel::Sm120Portable, DriverPageTableModel::Sm121Arena] {
             assert_eq!(model.bytes(0), 0);
             assert_eq!(model.bytes(1), model.bytes_per_quantum());

@@ -612,10 +612,14 @@ def dense_union(ling3_env, monkeypatch):
 
 @pytest.mark.parametrize("explicit", [(), ("fq3",)])
 @pytest.mark.parametrize("include_v41", [False, True])
-def test_v41_implicit_codes_stay_local(dense_union, ling_release, monkeypatch, tmp_path, explicit, include_v41):
+def test_v41_implicit_codes_stay_local(dense_union, monkeypatch, tmp_path, explicit, include_v41):
     dense, union = dense_union
     # Exercise the actual union selection and dense live twins without unrelated live kernels.
     monkeypatch.setattr(union.live_programs, "append_live_programs", lambda *_: None)
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+    spec = importlib.util.spec_from_file_location("release_scope", ROOT / "scripts/build/release-scope.py")
+    release = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(release)
     args = union.parse_args(["--output-dir", str(tmp_path), "--geometry", "dense_trellis_k6",
                              "--dense-trellis-families", "glmf,ling33,v41_fitq",
                              "--fitq-a8-decode", "--live-rows", "ling33"])
@@ -624,7 +628,6 @@ def test_v41_implicit_codes_stay_local(dense_union, ling_release, monkeypatch, t
         args.fitq_a8_decode_families = "glmf,ling33"
     header, work = union.build_worklist(args, SimpleNamespace(major=12, minor=0, multi_processor_count=188))
     table = header["families"]["dense_trellis_k6"]
-    release, _ = ling_release
     needs = dense.fitq_a8_decode_needs(("glmf",))
     needs["glmf"]["codes"] = [list(dense.FITQ_EXTRA_CODES[code][::-1]) for code in explicit]
     listed = [{"family": family, "name": union.program_stem(family, stem, op)} for family, stem, op, *_ in work]

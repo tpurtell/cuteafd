@@ -897,18 +897,17 @@ impl Recipe for Glm54Inputs {
             let variable = variables.len();
             vision.extend(&mut variables, &mut components, maximum)?;
             vision.require_spark_worker(&variables, &mut requires);
-            let mut spark_blas = Vec::new();
+            // Spark SM121 media cuBLAS owners are emitted by StillEncoder::extend
+            // (process glm54-media-worker-{rank}); only charge RTX here.
             for (option, home) in vision.candidates.iter().enumerate() {
-                let activation = Activation::choice(variable, option);
                 if let EncoderKind::Rtx { gpu } = home.kind {
-                    rtx_blas.push(vision_blas(Location::coordinator(gpu as u8), option, activation));
-                } else {
-                    for rank in home.spark_ranks() {
-                        spark_blas.push(vision_blas(spark_location(rank), option, activation.clone()));
-                    }
+                    rtx_blas.push(vision_blas(
+                        Location::coordinator(gpu as u8),
+                        option,
+                        Activation::choice(variable, option),
+                    ));
                 }
             }
-            components.extend(serving::blas_components("sm_121", &spark_blas, maximum, PhaseOrder::TARGET_THEN_DRAFT)?);
         }
         components.extend(serving::blas_components("sm_120", &rtx_blas, maximum, PhaseOrder::TARGET_THEN_DRAFT)?);
         fixed_request_tails(&mut components, maximum, &[])?;
