@@ -114,7 +114,39 @@ engine and 3.19 in the reference (380 rounds).
   table and projects through the same table; neither is copied.
 - **Memory.** About 394 MiB of drafter weights as FP8 at load (the default) or 646 MiB as stored
   BF16 (`SPECULATOR_FP8=off`), plus its context rings, and a replay record of 13 conv layers ×
-  `DECODE_ROWS` × 4,096 B (3.4 MB at 64 rows). The plan counts all of it.
+  `DECODE_ROWS` × 4,096 B (3.4 MB at 64 rows, 6.8 MB at 128 rows). The plan counts all of it.
+- **Verify row budget (`DECODE_ROWS`).** `DECODE_ROWS` defaults to `auto` (`64`). On one RTX with
+  DFlash2 and non-BMS KV, `DECODE_ROWS=128` is supported whenever boot verify demand
+  (`CONCURRENCY × (max_draft + 1)`) reaches 128 (`CONCURRENCY >= 8` at the native 15-token block,
+  or `CONCURRENCY >= 16` at `DRAFT_LENGTH=7`; `CONCURRENCY > 32` keeps all context slots and chunks
+  drafter passes into batches of at most 32 sequences). Requests above 128, target-only launches
+  (`SPECULATOR=off`), two RTX, and BMS KV pages (`i4m`, `i8:i4m`) remain refused above 64. At 128
+  rows, startup prewarms 31 padded decode graphs (`+7` stride graphs at 128 rows; censused on RTX
+  PRO 6000 SM120 at `W1 = 26 MiB`, `max_step_delta = 2 MiB`, `130 MiB` hard reserve, 0 late
+  captures, `other_bytes = 0`, exact text parity against `SPECULATOR=off` at C1 4/4 and C8 8/8 and
+  against `DECODE_ROWS=64` at C16 16/16 and C64 64/64).
+
+  Measured 1× RTX PRO 6000 (425 W, `FP8` KV, `LFM3-1.7B-NVFP4` + `LFM3-1.7B-DFlash2`, `512`
+  tokens/request, `DRAFT_POLICY=history`, paired with `#1547` fast GQA DFlash2 native kernels
+  `ee85218d7b75` and SM120 AOT pin `c26e3e5a`, 0 s thermal slowdown, quiet host `CPU PSI <= 0.18`
+  at C8/C16 [3 waves/arm, booted at `CONCURRENCY=16`] and `<= 2.91` at C64 [6 interleaved waves/arm,
+  booted at `CONCURRENCY=64`]):
+
+  | Requests | `DECODE_ROWS` | Wall tok/s | Steady tok/s | `draft_ms` | `verify_ms` | Acc. drafts / seq / round | KV pool tokens |
+  | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 8 | 64 | 4,429.0 | 5,036.3 | 1.217 | 2.535 | 1.518 | 15,372,160 |
+  | 8 | 128 | 4,621.7 (+4.4%) | 5,202.9 (+3.3%) | 1.218 | 2.534 | 1.544 | 15,362,560 (−0.06%) |
+  | 16 | 64 | 7,104.1 | 8,495.5 | 1.648 | 2.591 | 1.421 | 15,372,160 |
+  | 16 | 128 | 7,409.3 (+4.3%) | 8,833.2 (+4.0%) | 1.658 | 2.639 | 1.510 | 15,362,560 (−0.06%) |
+  | 64 | 64 | 16,896.9 | 19,684.0 | 0.001 | 2.773 | 0.000 | 15,075,904 |
+  | 64 | 128 | 10,161.7 (0.60×) | 11,490.4 (0.58×) | 5.820 | 3.334 | 0.814 | 15,066,624 (−0.06%) |
+
+  With the fast `#1547` drafter, `DECODE_ROWS=128` wins at 8 (+4.4%) and 16 (+4.3%, and +15.9% wall
+  / +23.0% steady over `SPECULATOR=off` at 6,394.7 / 7,181.1 tok/s) for 0.06% of the KV pool. At 64
+  requests, 64 anchors fill a 64-row verify step so `DECODE_ROWS=64` skips drafting and matches
+  target-only throughput, whereas `DECODE_ROWS=128` runs two 32-sequence draft passes (`5.82 ms`,
+  hitting the 425 W power cap on 46/71 samples) for one draft slot per request (0.814 accepted);
+  `DECODE_ROWS=64` therefore remains the default.
 - **Convolution state.** With a drafter every decode step records its rows' gated convolution
   inputs and leaves the 13 conv histories alone; the kept rows are shifted in when the step is
   accepted. Attention needs nothing: rejected rows lie past the frontier.

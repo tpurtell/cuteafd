@@ -122,7 +122,7 @@ impl Args {
             snapshot,
             ranks: self.devices().len(),
             context_slots: self.max_sequences,
-            sequences: self.max_sequences,
+            sequences: cuteafd_loader_lfm3::families::lfm3::draft::batch_sequences(self.max_sequences),
             fp8: self.draft_fp8,
             kv_cache: self.draft_kv_cache,
             sms,
@@ -148,6 +148,11 @@ impl Args {
     }
 
     fn resolved_decode_rows(&self, gpus: usize) -> Result<usize> {
+        let draft_length = if self.draft.is_some() {
+            self.draft_length.draft_length.map(u32::try_from).transpose()?
+        } else {
+            Some(0)
+        };
         Ok(cuteafd_loader_plan::plan::decode_rows::resolve(
             &LFM3,
             cuteafd_loader_plan::plan::decode_rows::DecodeRowsRequest {
@@ -155,7 +160,7 @@ impl Args {
                 concurrency: self.max_sequences as u64,
                 decode_lanes: 1,
                 rtx_gpus: gpus,
-                draft_length: Some(0),
+                draft_length,
             },
         )? as usize)
     }
@@ -202,6 +207,11 @@ impl Args {
         };
         cuteafd_core::concurrency::validate("lfm3", self.max_sequences as u64)?;
         let formats = KvFormats::resolve(Some(self.gqa_kv_cache), Some(self.swa_kv_cache))?;
+        ensure!(
+            self.draft.is_none() || formats.full.bms_layout().is_none(),
+            "{}",
+            cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS
+        );
         self.prefix.resolve_entries(self.max_sequences);
         let prefill = self.prefill()?;
         let decode_rows = self.resolved_decode_rows(devices.len())?;
@@ -1900,6 +1910,33 @@ mod tests {
         for bad_bms in ["i4mr", "i8:i4mr"] {
             let mut bad_args = parse(&["--gqa-kv-cache", bad_bms])?;
             assert!(bad_args.validate_cpu().is_err(), "{bad_bms} must fail closed");
+        }
+        // #1542: DECODE_ROWS=128 is admitted on 1 RTX with a drafter (default remains 64), and refused
+        // without a drafter, on 2 RTX, over BMS KV, above 128, or when boot demand falls short.
+        for (extra, expected) in [
+            (&["--draft", "/drafter"][..], 64usize),
+            (&["--draft", "/drafter", "--max-sequences", "8", "--decode-rows", "128"][..], 128),
+            (&["--draft", "/drafter", "--max-sequences", "16", "--decode-rows", "128"][..], 128),
+            (&["--draft", "/drafter", "--max-sequences", "64", "--decode-rows", "128"][..], 128),
+            (&["--draft", "/drafter", "--max-sequences", "16", "--draft-length", "7", "--decode-rows", "128"][..], 128),
+        ] {
+            let mut ok = parse(extra)?;
+            let (_, _, _, rows, _) = cuteafd_bench::context::capture_resolved(|| ok.validate_cpu()).0?;
+            assert_eq!(rows, expected, "{extra:?}");
+        }
+        for (extra, needle) in [
+            (&["--max-sequences", "64", "--decode-rows", "128"][..], "exceeds boot verify demand 64"),
+            (&["--draft", "/drafter", "--max-sequences", "4", "--decode-rows", "128"][..], "exceeds boot verify demand 64"),
+            (&["--draft", "/drafter", "--max-sequences", "16", "--draft-length", "3", "--decode-rows", "128"][..], "exceeds boot verify demand 64"),
+            (&["--draft", "/drafter", "--max-sequences", "64", "--decode-rows", "129"][..], "at most 128 rows"),
+            (&["--split-device", "1", "--max-sequences", "64", "--decode-rows", "128"][..], "two RTX serves without a drafter"),
+            (&["--draft", "/drafter", "--split-device", "1", "--decode-rows", "128"][..], "split by vocabulary rows"),
+            (&["--draft", "/drafter", "--gqa-kv-cache", "i4m", "--decode-rows", "128"][..], cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS),
+            (&["--gqa-kv-cache", "i4m", "--max-sequences", "64", "--decode-rows", "128"][..], "exceeds boot verify demand 64"),
+        ] {
+            let mut bad = parse(extra)?;
+            let err = format!("{:#}", bad.validate_cpu().unwrap_err());
+            assert!(err.contains(needle), "{extra:?}: {err}");
         }
         Ok(())
     }

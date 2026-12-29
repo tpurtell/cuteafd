@@ -24,6 +24,22 @@ pub const TARGET: &str = "LiquidAI/LFM3-1.7B";
 /// The engine's name for the drafter's weight arena.
 pub const ARENA: &str = "lfm3/draft/0";
 
+/// Most sequences the native DFlash2 draft arena batches in one pass (`draft_workspace_bytes` ceiling).
+/// Serving with `CONCURRENCY > 32` retains all `context_slots` and chunks draft calls into passes of at most
+/// `MAX_BATCH_SEQUENCES` (`backend.rs::draft`).
+pub const MAX_BATCH_SEQUENCES: usize = 32;
+
+/// Native draft batch width for `slots` serving sequences: `slots` up to [`MAX_BATCH_SEQUENCES`], capped at 32.
+pub const fn batch_sequences(slots: usize) -> usize {
+    if slots > MAX_BATCH_SEQUENCES {
+        MAX_BATCH_SEQUENCES
+    } else if slots == 0 {
+        1
+    } else {
+        slots
+    }
+}
+
 /// The record a speculative verify step of `rows` rows keeps of its gated convolution inputs: one BF16 row of the
 /// hidden width per step row and conv layer. Accepting commits a prefix of each sequence's rows into its state.
 pub fn conv_replay_bytes(target: &Config, rows: usize) -> usize {
@@ -300,9 +316,54 @@ mod tests {
 
     #[test]
     fn conv_replay_is_one_hidden_row_per_step_row_and_conv_layer() {
-        // 13 conv layers, 4,096 B per row: 3.4 MB at 64 rows.
+        // 13 conv layers, 4,096 B per row: 3.4 MB at 64 rows, 6.8 MB at 128 rows.
         assert_eq!(conv_replay_bytes(&target().0, 64), 13 * 64 * 4096);
+        assert_eq!(conv_replay_bytes(&target().0, 128), 13 * 128 * 4096);
         assert_eq!([1, 16, 64].map(conv_commit_bytes), [256, 256, 768]);
+        assert_eq!([0, 1, 16, 32, 33, 64].map(batch_sequences), [1, 1, 16, 32, 32, 32]);
+    }
+
+    #[test]
+    fn wide_decode_and_concurrency_64_size_replay_commit_and_chunked_draft_arena() -> Result<()> {
+        use crate::placement::families::lfm3 as placement;
+        use cuteafd_core::memory_policy::MemoryPolicy;
+        use cuteafd_loader_placement::{placement::graph_reserve, placement::planner as p};
+        let checkpoint = crate::families::lfm3::tests::synthetic_checkpoint();
+        let (target, raw) = target();
+        let dir = snapshot(&cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
+        let drafter = Drafter::open(
+            &target,
+            &raw,
+            &DraftRequest {
+                context_slots: 64,
+                sequences: batch_sequences(64),
+                ..request(dir.path(), 1, None)
+            },
+        )?;
+        assert_eq!((drafter.capacity.context_slots, drafter.capacity.max_batch_sequences), (64, 32));
+        let budget = |id: &str, locations: Vec<p::Location>| p::Budget {
+            id: id.into(), locations, physical_bytes: 96 << 30, logical_bytes: 96 << 30, headroom: 1 << 30,
+            baseline: p::Baseline::Sampled { free: 90 << 30, phase: p::Phase::Load, source: "CPU fixture".into() },
+        };
+        let graphs = [graph_reserve::disabled(0)];
+        let plan = MemoryPolicy::default().scoped(|| placement::solve(&checkpoint, placement::Settings {
+            formats: crate::families::lfm3::cache::KvFormats::default(), context: p::Context::pinned(8192),
+            pool: Some(32768), target: None, slots: 64, rows: 4096, head_rows: 128, mark_slots: 80,
+            device_sampling: true, peer_diagnostics: false,
+            weight_limit: cuteafd_loader_placement::placement::ResidentWeights(u64::MAX), host_prefix: None,
+            graphs: &graphs, drafter: Some(&drafter),
+        }, vec![
+            budget("rtx0", vec![p::Location::coordinator(0)]),
+            budget("host", vec![p::Location::HOST, p::Location::PINNED]),
+        ], 64 << 20))?;
+        let owner_bytes = |id: &str, loc: p::Location| plan.facts.allocations.iter()
+            .find(|a| a.id == id && a.location == loc)
+            .map(|a| a.bytes);
+        assert_eq!(owner_bytes("lfm3.r0.conv-replay", p::Location::coordinator(0)), Some(13 * 128 * 4096));
+        assert_eq!(owner_bytes("lfm3.r0.conv-commit", p::Location::coordinator(0)), Some(768));
+        assert_eq!(owner_bytes("lfm3.r0.upload.conv-commit", p::Location::PINNED), Some(768));
+        assert_eq!(owner_bytes("lfm3.r0.f32-logits", p::Location::coordinator(0)), Some(128 * 128_000 * 4));
+        Ok(())
     }
 
     #[test]

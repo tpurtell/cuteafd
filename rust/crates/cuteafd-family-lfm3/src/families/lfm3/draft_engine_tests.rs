@@ -21,11 +21,14 @@ struct Cli {
 #[test]
 fn the_engine_keeps_the_drafter_the_plan_admitted_owner_by_owner() -> Result<()> {
     use cuteafd_core::WindowedPlaneKvLayout as Ring;
-    let rings = [Ring::Fp8, Ring::Bf16, Ring::I8].map(|format| Ok((format, planned_and_kept(format)?)))
+    let rings = [Ring::Fp8, Ring::Bf16, Ring::I8].map(|format| Ok((format, planned_and_kept(format, 4, 64)?)))
         .into_iter().collect::<Result<Vec<_>>>()?;
     let bytes = |format: Ring| rings.iter().find(|(ring, _)| *ring == format).unwrap().1;
     assert!(bytes(Ring::Fp8) != bytes(Ring::Bf16) && bytes(Ring::I8) != bytes(Ring::Bf16)
         && bytes(Ring::I8) != bytes(Ring::Fp8), "{rings:?}");
+    // #1542: 128 verify rows and CONCURRENCY=64 (32-sequence native draft batch) reconcile every owner byte-exact.
+    let wide_rings = planned_and_kept(Ring::Fp8, 64, 128)?;
+    assert_eq!(wide_rings, bytes(Ring::Fp8) * 16, "64 context slots scale the FP8 draft rings 16x from 4 slots");
     Ok(())
 }
 
@@ -55,7 +58,7 @@ fn reports_the_drafter(plan: &p::ResolvedPlan, weights: u64) -> Result<()> {
 
 /// Admission, engine, drafter and reconciliation with the drafter's rings stored as `kv_cache`; the bytes of its ten
 /// rings, which are the same in the plan and on the card.
-fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64> {
+fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout, slots: usize, head_rows: usize) -> Result<u64> {
     let fixture = Fixture::build_for_tests()?;
     let library = fixture.load()?;
     fixture.extent_only(&library)?;
@@ -66,7 +69,7 @@ fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64
     let (target, snapshot) = (root.path().join("target"), root.path().join("drafter"));
     testing::write_target(&target);
     testing::write_drafter(&snapshot, &cuteafd_loader_plan::draft_physical::lfm3_drafter_config());
-    let manifest = programs::synthetic_drafter_manifest(64, 4096);
+    let manifest = programs::synthetic_drafter_manifest(head_rows, 4096);
     fixture.register_programs(&library, manifest["programs"].as_array().context("programs")?)?;
     fixture.accept_program_launches(&library)?;
     let scratch = manifest["programs"].as_array().context("programs")?.iter()
@@ -77,14 +80,14 @@ fn planned_and_kept(kv_cache: cuteafd_core::WindowedPlaneKvLayout) -> Result<u64
     let checkpoint = Checkpoint::open(&target)?;
     let cfg = Config::parse(&checkpoint)?;
     let formats = KvFormats::default();
-    let drafter = Drafter::open_at(&cfg, &target, &DraftRequest { snapshot: &snapshot, ranks: 1, context_slots: 4,
-        sequences: 4, fp8: None, kv_cache, sms: library.sm_count()? })?;
-    let mut prefix = Cli::try_parse_from(["lfm3", "--host-cache-bytes", "0", "--prefix-cache-entries", "4"])?.prefix;
-    prefix.resolve_entries(4);
+    let drafter = Drafter::open_at(&cfg, &target, &DraftRequest { snapshot: &snapshot, ranks: 1, context_slots: slots,
+        sequences: cuteafd_loader_lfm3::families::lfm3::draft::batch_sequences(slots), fp8: None, kv_cache, sms: library.sm_count()? })?;
+    let mut prefix = Cli::try_parse_from(["lfm3", "--host-cache-bytes", "0", "--prefix-cache-entries", &slots.to_string()])?.prefix;
+    prefix.resolve_entries(slots);
     let graphs = [placement::graph_reserve::disabled(0)];
     let admitted = cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| admission::solve(&checkpoint,
-        admission::Settings { formats, context: p::Context::pinned(8192), pool: Some(32768), slots: 4, rows: 256,
-            head_rows: 64, prefix: &prefix, selector: SelectPlacement::Device, graphs: &graphs, drafter: Some(&drafter) },
+        admission::Settings { formats, context: p::Context::pinned(8192), pool: Some(32768), slots, rows: 256,
+            head_rows, prefix: &prefix, selector: SelectPlacement::Device, graphs: &graphs, drafter: Some(&drafter) },
         &[(90 << 30, 96 << 30)], None, HostMemory { total: 128 << 30, available: 96 << 30 }, scratch))?;
 
     reports_the_drafter(&admitted.plan, drafter.weight_bytes())?;

@@ -1567,7 +1567,9 @@ fn plan_unrestricted(input: &PlanInput, options: &PlanOptions) -> Result<PlanRep
         decode_lanes: report.decode_lanes,
         rtx_gpus,
         draft_length: if family.id() == "deepseek_v41" && (options.draft_ownership == Some(spec::DraftOwnership::None)
-            || (options.draft_ownership.is_none() && options.layout.as_ref().is_some_and(|layout| layout.native_mtp_layers == 0))) {
+            || (options.draft_ownership.is_none() && options.layout.as_ref().is_some_and(|layout| layout.native_mtp_layers == 0)))
+            || (family.id() == "lfm3" && options.layout.as_ref().is_some_and(|layout| layout.lfm3_drafter_snapshot.is_none()))
+        {
             Some(0)
         } else { options.draft_length },
     })?;

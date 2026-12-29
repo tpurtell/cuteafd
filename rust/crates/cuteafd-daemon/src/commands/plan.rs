@@ -1817,6 +1817,23 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let requested_speculator = args.speculator.clone();
     resolve_speculator(&mut args, &snapshot, family, &cfg)?;
+    if family == "lfm3" && args.kv.lfm3.full.bms_layout().is_some() {
+        anyhow::ensure!(
+            args.speculator != "dflash2",
+            "{}",
+            cuteafd_loader_lfm3::families::lfm3::draft::NO_BMS
+        );
+        if let Some(rows) = args
+            .decode_rows
+            .as_option()
+            .filter(|&rows| rows > cuteafd_core::KV_BMS_SEAL_ROWS as u32)
+        {
+            anyhow::bail!(
+                "BMS KV pages need DECODE_ROWS of at most {} (got {rows})",
+                cuteafd_core::KV_BMS_SEAL_ROWS
+            );
+        }
+    }
     if args.qwen4_moe_prefix_draft {
         anyhow::ensure!(family == "qwen4_moe" && args.speculator == "dflash2" && args.kv.qwen.bms_layout().is_none(),
             "QWEN4_MOE_PREFIX_DRAFT requires the Qwen4 MoE external DFlash2 non-BMS route");
@@ -1898,6 +1915,17 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
     }
     let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
+    if family == "lfm3" {
+        if args.speculator == "off" {
+            options.draft_length = Some(0);
+        } else if args.speculator == "dflash2" && args.layout {
+            anyhow::ensure!(
+                args.rtx == 1,
+                "{}",
+                cuteafd_loader_lfm3::families::lfm3::draft::ONE_CARD
+            );
+        }
+    }
     let role_inventory = args.files || args.fetch || args.role.is_some();
     // A role's file list names the source as its own snapshot (`attach_snapshots`).
     let view = if role_inventory { view } else {
@@ -5409,6 +5437,137 @@ mod tests {
             assert_eq!(launcher.matches(&line).count(), 1, "{line}");
         }
         assert_eq!(draft::auto_without(1, false), None);
+    }
+
+    /// #1542: LFM3 supports DECODE_ROWS=128 on one RTX with DFlash2 (default stays 64), chunks draft batches at
+    /// CONCURRENCY=64, and refuses unsupported combinations (>128, SPECULATOR=off, 2 RTX, BMS, low demand) with
+    /// the same reasons across plan and serve-lfm3.
+    #[test]
+    fn lfm3_decode_rows_128_agrees_across_speculator_concurrency_and_refusals() {
+        use cuteafd_loader_lfm3::families::lfm3::{draft, programs::synthetic_drafter_manifest, testing};
+        use cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        testing::write_target(&target);
+        let manifest_128 = dir.path().join("PROGRAMS-128.json");
+        std::fs::write(&manifest_128, serde_json::to_vec(&synthetic_drafter_manifest(128, 4096)).unwrap()).unwrap();
+        let manifest_64 = dir.path().join("PROGRAMS-64.json");
+        std::fs::write(&manifest_64, serde_json::to_vec(&synthetic_drafter_manifest(64, 4096)).unwrap()).unwrap();
+        let home = dir.path().join("hf");
+        testing::write_drafter(
+            &cuteafd_loader_io::model_cache_dir(&home, draft::MODEL)
+                .join("snapshots")
+                .join(draft::REVISION),
+            &cuteafd_loader_plan::draft_physical::lfm3_drafter_config(),
+        );
+        let run = |manifest: &std::path::Path, change: &dyn Fn(&mut PlanArgs)| {
+            let mut request = args(&target, 0, true);
+            request.rtx = 1;
+            request.speculator = "auto".into();
+            request.workspace_manifest = Some(manifest.into());
+            request.hf_home = Some(home.clone());
+            change(&mut request);
+            run_plan(request).map_err(|error| format!("{error:#}"))
+        };
+        // Default remains 64; explicit 128 succeeds with DFlash2 at concurrency 8, 16 and 64 (and DRAFT_LENGTH=7 at 16).
+        run(&manifest_128, &|_| {}).unwrap();
+        for concurrency in [8u64, 16, 64] {
+            for speculator in ["auto", "dflash2"] {
+                run(&manifest_128, &|request| {
+                    request.speculator = speculator.into();
+                    request.concurrency = concurrency;
+                    request.decode_rows = DecodeRowsSetting::explicit(128);
+                })
+                .unwrap_or_else(|error| panic!("C={concurrency} spec={speculator}: {error}"));
+            }
+        }
+        run(&manifest_128, &|request| {
+            request.concurrency = 16;
+            request.draft_length = Some(7);
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap();
+        // Narrow manifest fails closed when 128 rows are requested.
+        let narrow = run(&manifest_64, &|request| {
+            request.concurrency = 16;
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap_err();
+        assert!(narrow.contains("decode rows exceed the private program manifest"), "{narrow}");
+        // >128 fails closed with capacity 128.
+        let over = run(&manifest_128, &|request| {
+            request.concurrency = 64;
+            request.decode_rows = DecodeRowsSetting::explicit(129);
+        })
+        .unwrap_err();
+        assert!(over.contains("128") && over.contains("at most 128 rows"), "{over}");
+        // Insufficient boot demand (C=4 with native block 15, C=16 with DRAFT_LENGTH=3, or SPECULATOR=off even at C=64).
+        let low_c = run(&manifest_128, &|request| {
+            request.concurrency = 4;
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap_err();
+        assert!(low_c.contains("exceeds boot verify demand 64"), "{low_c}");
+        let low_draft = run(&manifest_128, &|request| {
+            request.concurrency = 16;
+            request.draft_length = Some(3);
+            request.decode_rows = DecodeRowsSetting::explicit(128);
+        })
+        .unwrap_err();
+        assert!(low_draft.contains("exceeds boot verify demand 64"), "{low_draft}");
+        for layout in [false, true] {
+            let off = run(&manifest_128, &|request| {
+                request.layout = layout;
+                request.speculator = "off".into();
+                request.concurrency = 64;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(off.contains("exceeds boot verify demand 64"), "layout={layout}: {off}");
+        }
+        // Two RTX cards: auto/off refuses 128 with multi-GPU 64 cap; explicit dflash2 / --include-speculator refuses with ONE_CARD.
+        for speculator in ["auto", "off"] {
+            let two_auto = run(&manifest_128, &|request| {
+                request.rtx = 2;
+                request.speculator = speculator.into();
+                request.concurrency = 64;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(two_auto.contains("two RTX serves without a drafter"), "spec={speculator}: {two_auto}");
+        }
+        for include in [false, true] {
+            let two_draft = run(&manifest_128, &|request| {
+                request.rtx = 2;
+                request.speculator = if include { "auto".into() } else { "dflash2".into() };
+                request.include_speculator = include;
+                request.concurrency = 16;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(two_draft.contains("split by vocabulary rows"), "include={include}: {two_draft}");
+        }
+        // BMS KV pages: auto/off refuses 128 with BMS cap; dflash2 / --include-speculator refuses with NO_BMS.
+        for bms in ["i4m", "i8:i4m"] {
+            let bms_auto = run(&manifest_128, &|request| {
+                request.gqa_kv_cache = Some(bms.parse().unwrap());
+                request.concurrency = 64;
+                request.decode_rows = DecodeRowsSetting::explicit(128);
+            })
+            .unwrap_err();
+            assert!(bms_auto.contains("BMS KV pages need DECODE_ROWS of at most 64 (got 128)"), "{bms}: {bms_auto}");
+            for include in [false, true] {
+                let bms_draft = run(&manifest_128, &|request| {
+                    request.gqa_kv_cache = Some(bms.parse().unwrap());
+                    request.speculator = if include { "auto".into() } else { "dflash2".into() };
+                    request.include_speculator = include;
+                    request.concurrency = 16;
+                    request.decode_rows = DecodeRowsSetting::explicit(128);
+                })
+                .unwrap_err();
+                assert!(bms_draft.contains(draft::NO_BMS), "{bms} include={include}: {bms_draft}");
+            }
+        }
     }
 
     /// What the plan command hands the LFM3 layout for the drafter's rings: nothing unless `DRAFT_KV_CACHE` or
