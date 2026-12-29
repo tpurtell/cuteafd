@@ -591,3 +591,53 @@ fn stock_fitq2_325bpw_and_200bpw_packages_open_slice_and_fail_closed() {
         assert!(err.contains(name), "{name}: {err}");
     }
 }
+
+/// Real stock `fitq v2.0.3` GLM-5.4 packages (`3.25bpw` / `2bpw`) emit fused `gate_up` + `down`
+/// routed expert records and natively pack looped-region `self_attn.indexer.{wk,wq_b}.weight`
+/// (`layers.{26,30,34,38,42,46,50}`) in `fq4` (`rot_in=rot_out=128`) while non-looped indexer
+/// layers stay exact BF16.
+#[test]
+fn fused_stock_fitq2_experts_and_encoded_loop_indexer_open_and_stage() {
+    let full = cfg();
+    let dir = tempfile::tempdir().unwrap();
+    let loop_idx_layer = |name: &str| -> bool {
+        [26usize, 30, 34, 38, 42, 46, 50].iter().any(|l| {
+            name == format!("model.language_model.layers.{l}.self_attn.indexer.wk.weight")
+                || name == format!("model.language_model.layers.{l}.self_attn.indexer.wq_b.weight")
+        })
+    };
+    let keep = |name: &str| -> bool {
+        if name.contains(".layers.78.") { return false; }
+        name.ends_with(".self_attn.q_a_proj.weight")
+            || name.ends_with(".self_attn.kv_a_proj_with_mqa.weight")
+            || name.ends_with(".self_attn.kv_b_proj.weight")
+            || name.contains(".mlp.shared_experts.")
+            || ((name.ends_with(".self_attn.indexer.wk.weight") || name.ends_with(".self_attn.indexer.wq_b.weight"))
+                && !loop_idx_layer(name))
+    };
+    let core_code = |name: &str| if loop_idx_layer(name) { "fq4" } else { "fq6" };
+    let expert_2bpw = |e: usize| ["fq0p5", "fq1p5", "fq3"][e % 3];
+    write_stock_fitq2_with(&full, dir.path(), keep, core_code, expert_2bpw, false, true, |_| {});
+
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Catalog::open(&view).unwrap();
+    assert_eq!(catalog.expert(3, 0, Operand::GateUp).unwrap().shape, [4096, 6144]);
+    assert_eq!(catalog.expert(3, 0, Operand::Down).unwrap().shape, [6144, 2048]);
+    assert_eq!(catalog.layer(0, Operand::IndexK).unwrap().stored, Stored::Exact(DType::Bf16));
+    assert_eq!(catalog.layer(26, Operand::IndexK).unwrap().stored, Stored::Fitq { code: 4 });
+    assert_eq!(catalog.layer(26, Operand::IndexQ).unwrap().stored, Stored::Fitq { code: 4 });
+
+    for ranks in [1, 2] {
+        let slices = catalog.dense_slices(&view, ranks, AttentionPlacement::Context).unwrap();
+        let wk = &slices["model.language_model.layers.26.self_attn.indexer.wk"];
+        let wqb = &slices["model.language_model.layers.26.self_attn.indexer.wq_b"];
+        assert_eq!((wk.tp, wk.shape), (1, [128, 6144]), "TP{ranks}: indexer.wk stays whole");
+        assert_eq!((wqb.tp, wqb.shape), (1, [4096, 2048]), "TP{ranks}: indexer.wq_b stays whole");
+        assert!(!slices.contains_key("model.language_model.layers.0.self_attn.indexer.wk"));
+    }
+
+    let plan = plan_routed_layer_staging_ep(&view, &catalog::routed_prefix(3), 4, 0, 1, 0, true, true,
+        ExpertTileOrder::InputMajor).unwrap();
+    assert_eq!((plan.experts, plan.hidden, plan.global_intermediate, plan.local_intermediate), (256, 6144, 2048, 512));
+    plan.verify_accounting().unwrap();
+}

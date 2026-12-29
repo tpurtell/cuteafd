@@ -156,6 +156,45 @@ fn reject_malformed_headers() {
     }
 }
 
+#[test]
+fn shard_final_padding_accepts_16384_and_rejects_over_16384() {
+    // Use split shard 1, which contains only exact BF16 tensor `h`. Sizing `h` to
+    // `(16384 - data_offset) / 2` BF16 elements lands `pad_start` right on a 16 KiB file boundary,
+    // matching stock `fitq` v2.0.3 emitting a full 16384-byte `__fitq_shard_pad`.
+    for (pad_len, ok) in [(16384usize, true), (32768usize, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = generate(dir.path(), true);
+        let shard1 = dir.path().join("model-00002-of-00002.safetensors");
+        let data_offset = 512usize;
+        let h_bytes = 16384 - data_offset;
+        let h_elems = h_bytes / 2;
+        let header = json!({
+            "__metadata__": {"format": "fitq", "version": VERSION, "tile_order": "input_major", "manifest": MANIFEST},
+            "h": {"dtype": "BF16", "shape": [h_elems], "data_offsets": [0, h_bytes]},
+            "__fitq_shard_pad": {"dtype": "U8", "shape": [pad_len], "data_offsets": [h_bytes, h_bytes + pad_len]},
+        });
+        let mut raw = serde_json::to_vec(&header).unwrap();
+        assert!(raw.len() <= data_offset - 8 && data_offset - 8 - raw.len() < 256);
+        raw.resize(data_offset - 8, b' ');
+        let total_bytes = data_offset + h_bytes + pad_len;
+        let mut out = Vec::with_capacity(total_bytes);
+        out.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        out.extend_from_slice(&raw);
+        out.resize(total_bytes, 0);
+        fs::write(&shard1, &out).unwrap();
+        root["tensors"]["model.norm.weight"]["shape"] = json!([h_elems]);
+        root["meta"]["shards"][1]["bytes"] = json!(total_bytes);
+        root["meta"]["shards"][1]["data_offset"] = json!(data_offset);
+        let res = load(dir.path(), &serde_json::to_vec(&root).unwrap());
+        if ok {
+            res.expect("exact 16384-byte __fitq_shard_pad must be accepted");
+        } else {
+            let err = format!("{:#}", res.unwrap_err());
+            assert!(err.contains("invalid final padding"), "{err}");
+        }
+    }
+}
+
 /// The headers are read at the same time, and still the first refused shard in the manifest's order is named.
 #[test]
 fn the_first_refused_shard_is_named() {

@@ -551,10 +551,10 @@ def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch)
              "fq2": 2020, "fq2p5": 10325, "fq3": 2030, "fq3p5": 10235,
              "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
     for families, asked, cores, a8 in ((("hy4f",), ("fq5p5",), 22, 19), (("glmf",), ("fq5p5", "fq4"), 19, 18),
-                                       (("glm54",), ("fq1p5", "fq0p5"), 13, 12),
+                                       (("glm54",), ("fq1p5", "fq0p5"), 15, 14),
                                        (("qwen4moe",), ("fq4p5", "fq5", "fq5p5"), 8, 7),
-                                       (("glm", "glm54"), ("fq1p5",), 13, 12),
-                                       (("hy4", "glm", "glmf", "hy4f", "glm54"), tuple(codes), 54, 49)):
+                                       (("glm", "glm54"), ("fq1p5",), 15, 14),
+                                       (("hy4", "glm", "glmf", "hy4f", "glm54"), tuple(codes), 55, 50)):
         def build(extra=()):
             work = [("dense_trellis_k6", *item) for item in module["programs"](families=families, input_dtype="bf16")]
             manifest = {"row_policies": module["row_policies"](families)}
@@ -2378,7 +2378,8 @@ def test_glm54_has_int8_programs_for_every_matrix_and_leaves_glm_alone(monkeypat
     build = lambda names: ([("dense_trellis_k6", *item) for item in module["programs"](families=names, input_dtype="bf16")],
                            {"row_policies": module["row_policies"](names)})
     # GLM 5.3's kv_a_padded is the one matrix GLM-5.4 doesn't take: its own has 576 outputs and stays BF16.
-    shapes = {tuple(shape) for name, *shape in module["GLM_SHAPES"] if name != "glm_kv_a_padded"}
+    # GLM-5.4 also adds its looped-layer full-indexer linears (`wq_b` 2048->4096 and `wk` 6144->128).
+    shapes = {tuple(shape) for name, *shape in module["GLM54_SHAPES"]}
     head = {(6144, 154880, 1)}
     work, manifest = build(families)
     before = len(work)
@@ -2411,7 +2412,10 @@ def test_glm54_has_int8_programs_for_every_matrix_and_leaves_glm_alone(monkeypat
     plain = [entry[:4] for entry in build(("glm",))[0]]
     assert not any("fitq" in entry[1] for entry in plain)
     if families == ("glm", "glm54"):
-        assert [entry[:4] for entry in work if "fitq" not in entry[1] and "glm54" not in entry[1]] == plain
+        # GLM-5.4's indexer linears (N=128 and N=4096) add only those two shared BF16 output transforms.
+        glm54_only_outputs = {"trellis_output_n128_bf16", "trellis_output_n4096_bf16"}
+        assert [entry[:4] for entry in work
+                if "fitq" not in entry[1] and "glm54" not in entry[1] and entry[1] not in glm54_only_outputs] == plain
 
 
 @pytest.mark.skipif(not (shutil.which("cmake") and shutil.which("ninja")), reason="requires CMake and Ninja")

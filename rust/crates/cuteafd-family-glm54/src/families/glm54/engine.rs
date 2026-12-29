@@ -238,10 +238,19 @@ impl<'a> Engine<'a> {
         ensure!(matches!(gpus, 1 | 2) && parts.iter().all(|part| part.pair.is_some() == (gpus == 2)), "GLM-5.4 on {gpus} GPUs");
         let decode_route = Route::decode(plan.decode_rows)?;
         let layers = LayerPlan::new(&cfg);
+        let encoded_index_k: std::collections::BTreeSet<usize> = (0..cfg.layers)
+            .filter(|&layer| cfg.indexer[layer] && parts[0].weights.is_encoded_index_k(layer))
+            .collect();
+        for (gpu, part) in parts.iter().enumerate().skip(1) {
+            let other: std::collections::BTreeSet<usize> = (0..cfg.layers)
+                .filter(|&layer| cfg.indexer[layer] && part.weights.is_encoded_index_k(layer))
+                .collect();
+            ensure!(other == encoded_index_k, "GLM-5.4 GPU {gpu} encoded indexer.wk set differs from GPU 0");
+        }
         let list = |phase| match (gpus, phase) {
-            (1, Phase::Decode) => Schedule::new(&cfg, &layers, taps),
-            (1, Phase::Prefill) => Schedule::prefill(&cfg, &layers, taps),
-            _ => Schedule::pair(&cfg, &layers, taps, phase),
+            (1, Phase::Decode) => Schedule::new_with_encoded_index_k(&cfg, &layers, taps, &encoded_index_k),
+            (1, Phase::Prefill) => Schedule::prefill_with_encoded_index_k(&cfg, &layers, taps, &encoded_index_k),
+            _ => Schedule::pair_with_encoded_index_k(&cfg, &layers, taps, phase, &encoded_index_k),
         };
         let lists = Lists { decode: list(Phase::Decode), prefill: list(Phase::Prefill) };
         let rows = plan.decode_rows.max(plan.prefill_rows);
@@ -576,10 +585,10 @@ impl<'a> Engine<'a> {
                 unsafe { gpu.projections.half(&gpu.weights, shape_of(layer, matrix), layer, matrix, live, rows, buffer(input)?, sum,
                     buffer(output)?, stream) }
             }
-            Op::PackRows { ref columns } => {
-                let pitch = super::memory::row_bytes(&self.cfg, Buf::RankRows, gpus).expect("a row plane");
+            Op::PackRows { target, ref columns } => {
+                let pitch = super::memory::row_bytes(&self.cfg, target, gpus).expect("a row plane");
                 let width = columns.len() * 2;
-                let target = view(buffer(Buf::RankRows)?, columns.start * 2, (rows - 1) * pitch + width)?;
+                let target = view(buffer(target)?, columns.start * 2, (rows - 1) * pitch + width)?;
                 let source = view(buffer(Buf::Stage)?, 0, rows * width)?;
                 // SAFETY: two buffers of one arena, ordered on the stream that wrote the source.
                 unsafe { library.copy_device_rows_async(target, source, width, rows, pitch, width, stream) }

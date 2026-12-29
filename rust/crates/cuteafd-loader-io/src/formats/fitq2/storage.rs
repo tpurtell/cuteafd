@@ -258,7 +258,9 @@ fn read_filtered(
                     "invalid padding tensor {key}"
                 );
                 if key == "__fitq_shard_pad" {
-                    ensure!(end == data_size && len < 16384, "invalid final padding");
+                    // FITQ aligns shard files to 16 KiB: when the pre-pad file offset is already
+                    // 16 KiB-aligned, the writer emits a full 16384-byte `__fitq_shard_pad` tensor.
+                    ensure!(end == data_size && len <= 16384, "invalid final padding");
                 } else {
                     ensure!(
                         key.strip_prefix("__fitq_pad_")

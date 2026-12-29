@@ -138,10 +138,25 @@ pub fn write_stock_fitq2(
     fill_decoded: bool,
     edit: impl Fn(&mut Value),
 ) {
+    write_stock_fitq2_with(cfg, dir, keep, core_code, expert_code_fn, fill_decoded, false, edit);
+}
+
+/// Like [`write_stock_fitq2`], with selectable fused (`gate_up`/`down`) routed experts.
+#[allow(clippy::too_many_arguments)]
+pub fn write_stock_fitq2_with(
+    cfg: &GlmLoopConfig,
+    dir: &Path,
+    keep: impl Fn(&str) -> bool,
+    core_code: impl Fn(&str) -> &'static str,
+    expert_code_fn: fn(usize) -> &'static str,
+    fill_decoded: bool,
+    fused_experts: bool,
+    edit: impl Fn(&mut Value),
+) {
     let config = config();
     let mut records = Vec::<(String, i64, (Value, Vec<PartSpec>))>::new();
     let mut signs = BTreeSet::new();
-    for (name, tensor) in catalog::expected(cfg) {
+    for (name, tensor) in catalog::expected_with(cfg, fused_experts) {
         let shape = tensor.shape;
         let exact = |dtype| (json!({"kind":"exact","dtype":dtype,"role":"exact","shape":shape}),
             vec![PartSpec("data", dtype, shape.clone(), Vec::new())]);
@@ -348,7 +363,8 @@ fn write_package_inner(cfg: &GlmLoopConfig, dir: &Path, keep: impl Fn(&str) -> b
                 vec![// A scale of 0 is refused.
                     PartSpec("scale", "F16", vec![shape[0]], 0x3c00u16.to_le_bytes().repeat(shape[0])), PartSpec("u8", "U8", shape.clone(), Vec::new())]),
             (Forms::Expert, Role::Expert { expert, .. }) => linear(code(expert)),
-            (Forms::Core, Role::Layer { layer, operand }) if layer >= cfg.layers && matches!(operand, Operand::KvB | Operand::IndexQ | Operand::IndexK | Operand::DraftInput) => exact("BF16"),
+            (Forms::Core, Role::Layer { operand: Operand::IndexQ | Operand::IndexK, .. }) => exact("BF16"),
+            (Forms::Core, Role::Layer { layer, operand }) if layer >= cfg.layers && matches!(operand, Operand::KvB | Operand::DraftInput) => exact("BF16"),
             (Forms::Expert | Forms::Core | Forms::Head, _) => linear(core_code(&name)),
             (Forms::Fp8, _) => unreachable!("{name}"),
         };
@@ -378,24 +394,27 @@ pub fn dense_programs_of_with(cfg: &GlmLoopConfig, extra: &[&str]) -> Value {
         FITQ_A8_DECODE_MAX_ROWS};
     use cuteafd_loader_placement::{formats::trellis_core::CoreSplit, placement::AttentionPlacement};
     const DECODE: usize = FITQ_A8_DECODE_MAX_ROWS;
-    // Inputs, outputs, and 2 if the inputs are split.
+    // Inputs, outputs, 2 if the inputs are split, and whether this is the vocabulary head (F32 output).
     let (mut encoded, mut exact, mut stacks) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     for (name, tensor) in catalog::expected(cfg) {
         let [n, k] = tensor.shape[..] else { continue };
-        if name == catalog::HEAD { encoded.insert((k, n, 1)); continue; }
+        if name == catalog::HEAD { encoded.insert((k, n, 1, true)); continue; }
         let Role::Layer { layer, operand } = tensor.role else { continue };
         if layer == cfg.layers { continue; }
         for gpus in [1, 2] {
             match (operand, catalog::core_split(name.strip_suffix(".weight").unwrap_or(&name), AttentionPlacement::Context)) {
-                (_, Some(CoreSplit::Whole)) => { encoded.insert((k, n, 1)); exact.insert((k, n)); }
+                (Operand::IndexK, Some(CoreSplit::Whole)) => {
+                    encoded.insert((k, n, 1, false));
+                    exact.insert((k, n + cfg.index_heads));
+                }
+                (_, Some(CoreSplit::Whole)) => { encoded.insert((k, n, 1, false)); exact.insert((k, n)); }
                 (_, Some(CoreSplit::Output)) => {
-                    encoded.insert((k, n / gpus, 1));
+                    encoded.insert((k, n / gpus, 1, false));
                     exact.insert((k, n / gpus));
                     if operand == Operand::Gate { stacks.insert((k, n / gpus)); }
                 }
-                (_, Some(CoreSplit::Input)) => { encoded.insert((k / gpus, n, gpus)); exact.insert((k / gpus, n)); }
-                (Operand::KvA | Operand::IndexQ, None) => { exact.insert((k, n)); }
-                (Operand::IndexK, None) => { exact.insert((k, n + cfg.index_heads)); }
+                (_, Some(CoreSplit::Input)) => { encoded.insert((k / gpus, n, gpus, false)); exact.insert((k / gpus, n)); }
+                (Operand::KvA | Operand::IndexWeights, None) => { exact.insert((k, n)); }
                 _ => {}
             }
         }
@@ -435,8 +454,7 @@ pub fn dense_programs_of_with(cfg: &GlmLoopConfig, extra: &[&str]) -> Value {
             geometry
         };
         let core = |side: usize| json!({"abi_version":1,"fitq_abi":1,"bits":bits,"sharded_side":side,"rotation_count":1,"input_dtype":"bf16"});
-        for &(k, n, side) in &encoded {
-            let head = n == cfg.vocab_size;
+        for &(k, n, side, head) in &encoded {
             let dtype = if head { "f32" } else { "bf16" };
             let native = format!("trellis_glm_k{k}_n{n}_s{side}_{book}{suffix}");
             let (input, output) = (format!("trellis_input_k{k}_bf16_fitq2"), format!("trellis_output_n{n}_{dtype}"));
