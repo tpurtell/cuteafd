@@ -2228,7 +2228,7 @@ def build(args: argparse.Namespace) -> None:
     if slot_class and args.role == 'spark':
         uneven = sorted({entry[0] for entry in profiles if not even_world(geometry, int(entry[0].split('-')[0][2:]))})
         if only & set(uneven):
-            raise ValueError(f'FITQ has no compact storage for uneven Spark profiles: {sorted(only & set(uneven))}')
+            raise ValueError(f'{codebook.upper()} has no compact storage for uneven Spark profiles: {sorted(only & set(uneven))}')
         profiles = [entry for entry in profiles if entry[0] not in uneven]
     companions = []
     if getattr(args, 'compact_companions', False):
