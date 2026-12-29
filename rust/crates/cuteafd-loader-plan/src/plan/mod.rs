@@ -1174,7 +1174,7 @@ impl PlanInput {
     }
 }
 
-const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 4] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk"];
+const EXPERT_SWAP_BOUNDARY_FAMILIES: [&str; 5] = ["glm5_flash", "glm54", "hy4_flash", "nemochonk", "ling33"];
 
 fn check_expert_swap_boundary_family(
     family: &str,
@@ -1187,7 +1187,7 @@ fn check_expert_swap_boundary_family(
     if !EXPERT_SWAP_BOUNDARY_FAMILIES.contains(&family) {
         return Some((
             format!(
-                "{family}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, Hy4-flash, and NemoChonk FITQ 2.0 single-GPU + Spark launches"
+                "{family}: EXPERT_SWAP_BOUNDARY={boundary} is currently supported only for GLM-5.3-Flash, GLM-5.4, Hy4-flash, NemoChonk, and Ling-3.3-flash FITQ 2.0 single-GPU + Spark launches"
             ),
             "Set EXPERT_SWAP_BOUNDARY=off for this model family.",
         ));

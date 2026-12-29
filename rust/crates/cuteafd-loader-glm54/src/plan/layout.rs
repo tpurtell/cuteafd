@@ -4,7 +4,7 @@ use crate::families::glm54::{
     admission::{admit_with_boundary, gather, plan_transfer, ExpertSwapOptions, FactsRequest, TooSmall},
     draft::{self, DraftHome, DraftRequest},
     launch::{self, Launch, LaunchRequest},
-    placement::{Glm54Inputs, PartialCacheFallback},
+    placement::Glm54Inputs,
     routed, Catalog, Purpose,
 };
 use anyhow::{ensure, Context, Result};
@@ -208,26 +208,14 @@ fn fill(launch: &Launch, inputs: Glm54Inputs, report: &mut PlanReport, options: 
             cache.arena_layout.bytes(),
         ));
     } else if options.expert_swap_boundary.is_enabled() {
-        let mode = options.expert_swap_boundary;
-        let note = match &admitted.partial_cache_fallback {
-            Some(PartialCacheFallback::SparkCapacityShortfall { detail }) => format!(
-                "EXPERT_SWAP_BOUNDARY={mode}: Spark capacity could not fit online expert export allocations ({detail}); kept whole-layer placement (use EXPERT_SWAP_BOUNDARY=static or add Spark headroom)"
+        notes.push(
+            cuteafd_loader_placement::placement::expert_cache::format_partial_cache_fallback_note(
+                options.expert_swap_boundary,
+                admitted.partial_cache_fallback.as_ref(),
+                placed.pool_tokens,
+                held,
             ),
-            Some(PartialCacheFallback::CardVramShortfall { detail }) => format!(
-                "EXPERT_SWAP_BOUNDARY={mode}: insufficient card VRAM above the {} token KV pool ({detail}; off onboard_layers={held}); kept whole-layer placement (set POOL_TOKENS below {} to budget card VRAM for partial experts)",
-                placed.pool_tokens, placed.pool_tokens,
-            ),
-            Some(PartialCacheFallback::HostOrOtherShortfall { detail }) => format!(
-                "EXPERT_SWAP_BOUNDARY={mode}: host/staging capacity could not fit partial cache staging ({detail}); kept whole-layer placement"
-            ),
-            Some(PartialCacheFallback::AllLayersOnCards) => format!(
-                "EXPERT_SWAP_BOUNDARY={mode}: all {held} routed layers already live on cards; kept whole-layer placement"
-            ),
-            None => format!(
-                "EXPERT_SWAP_BOUNDARY={mode}: fell back to whole-layer placement (off onboard_layers={held})"
-            ),
-        };
-        notes.push(note);
+        );
     }
     let devices = fitq_layout::devices(
         ID,

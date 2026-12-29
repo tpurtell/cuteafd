@@ -274,7 +274,8 @@ impl<'a> OnlineStepDriver<'a> {
             pull_client,
             repack,
             start_ns,
-        )?;
+        )?
+        .with_routed_tp(online.sizing.routed_tp)?;
         // Construct the observer BEFORE allocating the CUDA ordering event ring so any observer
         // validation error allocates zero CUDA events, and wrap the ring in `StepEventRing` RAII
         // so partial event-creation failures destroy all previously created handles automatically.

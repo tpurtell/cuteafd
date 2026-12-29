@@ -203,59 +203,12 @@ pub fn admit(launch: &Launch, inputs: &Glm54Inputs, onboard: Onboard, replies: S
 }
 
 /// Opt-in `#1567` `EXPERT_SWAP_BOUNDARY=static|on` configuration passed into [`admit_with_boundary`].
-#[derive(Debug, Clone, Default)]
-pub struct ExpertSwapOptions {
-    pub boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
-    /// Optional diagnostic byte cap on the partial expert cache arena.
-    pub budget_bytes: Option<u64>,
-    /// Optional diagnostic per-layer expert preference permutation.
-    pub ranking: Option<std::collections::BTreeMap<usize, Vec<usize>>>,
-}
+pub use cuteafd_loader_placement::placement::expert_cache::ExpertSwapOptions;
 
-fn is_capacity_shortfall(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause.downcast_ref::<Refusal>().is_some_and(lacks_memory)
-    })
-}
-
-fn refusal_is_spark_capacity(refusal: &Refusal) -> bool {
-    match refusal {
-        Refusal::Capacity { budget, .. } => budget.starts_with("spark"),
-        Refusal::FullContextShortfall { limiting, .. } => refusal_is_spark_capacity(limiting),
-        _ => false,
-    }
-}
-
-fn is_spark_capacity_shortfall(err: &anyhow::Error) -> bool {
-    err.chain()
-        .any(|cause| cause.downcast_ref::<Refusal>().is_some_and(refusal_is_spark_capacity))
-}
-
-fn classify_refusal(refusal: &Refusal, detail: String) -> PartialCacheFallback {
-    match refusal {
-        Refusal::Capacity { budget, .. } if budget.starts_with("spark") => {
-            PartialCacheFallback::SparkCapacityShortfall { detail }
-        }
-        Refusal::Capacity { budget, .. } if budget.starts_with("rtx") => {
-            PartialCacheFallback::CardVramShortfall { detail }
-        }
-        Refusal::FullContextShortfall { limiting, .. } => classify_refusal(limiting, detail),
-        Refusal::PoolExceedsMemoryBound { .. } | Refusal::ResidentWeightLimit { .. } => {
-            PartialCacheFallback::CardVramShortfall { detail }
-        }
-        _ => PartialCacheFallback::HostOrOtherShortfall { detail },
-    }
-}
-
-fn classify_shortfall(err: &anyhow::Error) -> PartialCacheFallback {
-    let detail = format!("{err:#}");
-    for cause in err.chain() {
-        if let Some(refusal) = cause.downcast_ref::<Refusal>() {
-            return classify_refusal(refusal, detail);
-        }
-    }
-    PartialCacheFallback::CardVramShortfall { detail }
-}
+use cuteafd_loader_placement::placement::expert_cache::{
+    classify_partial_cache_shortfall as classify_shortfall, is_capacity_shortfall,
+    is_spark_capacity_shortfall,
+};
 
 fn fallback_off(mut pass1: Admitted, reason: PartialCacheFallback) -> Admitted {
     pass1.partial_cache_fallback = Some(reason);
