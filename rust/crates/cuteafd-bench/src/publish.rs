@@ -2019,6 +2019,48 @@ mod tests {
     }
 
     #[test]
+    fn supplemental_layout_without_compare_to_rejects_na_and_accepts_pending_one_rtx_target() {
+        let checkpoint = "wrldsuksgo2mars/Hy4-flash-EXL3-K4-MC";
+        let doc = |one_rtx: Value| {
+            serde_json::json!({
+                "schema": MATRIX_SCHEMA,
+                "cells": [{
+                    "family": "hy4_flash",
+                    "checkpoint": checkpoint,
+                    "1rtx": one_rtx,
+                    "2rtx": {"status": "na", "reason": "not applicable"},
+                }],
+                "supplemental": [{
+                    "family": "hy4_flash",
+                    "checkpoint": checkpoint,
+                    "spark_ranks": 1,
+                    "1rtx": {"status": "pending", "reason": "v10 1x RTX + 1x Spark"},
+                }],
+            })
+        };
+
+        let err = Matrix::parse(
+            &doc(serde_json::json!({"status": "na", "reason": "not applicable"})).to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            format!("invalid or duplicate supplemental layout: hy4_flash/{checkpoint}, 1× RTX + 1 Sparks")
+        );
+
+        let parsed = Matrix::parse(
+            &doc(serde_json::json!({"status": "pending", "reason": "v10 pending"})).to_string(),
+        )
+        .unwrap();
+        assert_eq!(parsed.supplemental.len(), 1);
+        assert!(parsed.supplemental[0].compare_to.is_none());
+        let html = results(&[], &parsed).unwrap();
+        assert!(html.contains("### Supplemental layouts"), "{html}");
+        assert!(html.contains("1× RTX + 1× Spark"), "{html}");
+    }
+
+    #[test]
     fn retired_rtx_vs_spark_matrix_field_is_rejected() {
         let doc = serde_json::json!({
             "schema": MATRIX_SCHEMA,
