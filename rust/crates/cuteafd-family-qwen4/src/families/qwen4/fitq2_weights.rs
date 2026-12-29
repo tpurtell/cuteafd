@@ -1546,7 +1546,7 @@ mod tests {
         fitq2::{
             restage_expert_n64_major_into, restage_expert_n64_major_to_input_major_into,
             stage_dense_packed_shard_into, stage_dense_plain8_shard_into, stage_fq4_tiles_into,
-            stage_fq6_tiles_into, unpack_signs_f16, unstage_fq4_tiles_into, unstage_fq6_tiles_into,
+            slots::SlotClass, stage_fq6_tiles_into, unpack_signs_f16, unstage_fq4_tiles_into, unstage_fq6_tiles_into,
         },
     };
     use cuteafd_loader_placement::{
@@ -2004,7 +2004,7 @@ mod tests {
         let old_dense_bank = tempfile::tempdir()?;
         let old_dense_manifest = install_fitq2_program_bank(
             old_dense_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             2, // unsupported FITQ ABI
@@ -2035,7 +2035,7 @@ mod tests {
         let old_routed_bank = tempfile::tempdir()?;
         let old_routed_manifest = install_fitq2_program_bank(
             old_routed_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2075,7 +2075,7 @@ mod tests {
         let good_bank = tempfile::tempdir()?;
         let good_manifest = install_fitq2_program_bank(
             good_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2130,7 +2130,7 @@ mod tests {
         let good_bank = tempfile::tempdir()?;
         let good_manifest = install_fitq2_program_bank(
             good_bank.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -2442,7 +2442,7 @@ mod tests {
         let bank_dir = tempfile::tempdir()?;
         let good_manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,
@@ -3570,7 +3570,7 @@ mod tests {
         let bank_dir = tempfile::tempdir_in(fixture.directory())?;
         let manifest = install_fitq2_program_bank(
             bank_dir.path(),
-            QWEN4_FITQ2_3BPW_PAIR,
+            SlotClass::M,
             true,
             false,
             1,

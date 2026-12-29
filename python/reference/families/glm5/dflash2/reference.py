@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""DFlash2 drafters for GLM 5.3 (incoai/GLM-5.3-DFlash2) and GLM 5.3 Flash
-(incoai/GLM-5.3-Flash-DFlash2) in plain PyTorch.
+"""DFlash2 drafters for GLM 5.3 (incoai/GLM-5.3-DFlash2), GLM 5.3 Flash
+(incoai/GLM-5.3-Flash-DFlash2) and LFM3 (LiquidAI/LFM3-1.7B-DFlash2, driven by
+families/lfm3/dflash2.py) in plain PyTorch.
 
 The oracle the engine's drafter is compared with. Semantics are those of the
 upstream DFlash2DraftModel as glmrt reproduced them bit for bit
@@ -72,6 +73,22 @@ def rope(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tensor
     return x * cos + rotated * sin
 
 
+def rope_interleaved(x: torch.Tensor, positions: torch.Tensor, theta: float) -> torch.Tensor:
+    """RoPE on the pairs (2i, 2i + 1) of [n, heads, dim] (rope_is_neox_style false), BF16 cos/sin."""
+    dim = x.shape[-1]
+    inv = 1.0 / (theta ** (torch.arange(0, dim, 2, device=x.device, dtype=torch.int64).float() / dim))
+    freqs = positions.float()[:, None] * inv[None]
+    cos = freqs.cos().repeat_interleave(2, -1).to(x.dtype)[:, None]
+    sin = freqs.sin().repeat_interleave(2, -1).to(x.dtype)[:, None]
+    rotated = torch.stack([-x[..., 1::2], x[..., 0::2]], -1).flatten(-2)
+    return x * cos + rotated * sin
+
+
+# Tensor names of the native DFlash2 layout (config.json without dflash_config: LFM3) by the Qwen3-style name.
+NATIVE_NAMES = {"k_norm": "k_layernorm", "q_norm": "q_layernorm", "o_proj": "out_proj",
+                "gate_proj": "w1", "up_proj": "w3", "down_proj": "w2"}
+
+
 def conv(x: torch.Tensor, dyn: torch.Tensor, base: torch.Tensor, side: int, group: int) -> torch.Tensor:
     """Two-tap grouped dynamic convolution over block rows ([B, H], row 0 has no predecessor)."""
     groups = x.shape[-1] // group
@@ -88,27 +105,38 @@ def conv(x: torch.Tensor, dyn: torch.Tensor, base: torch.Tensor, side: int, grou
 class Drafter:
     def __init__(self, draft: Path, target: Path, device: str):
         self.cfg = json.loads((draft / "config.json").read_text())
-        dc = self.cfg["dflash_config"]
-        self.block, self.mask, self.taps = dc["block_size"], dc["mask_token_id"], dc["target_layer_ids"]
+        target_cfg = json.loads((target / "config.json").read_text())
+        # Native layout: the DFlash2 keys are top-level, the block is masked with the target's pad
+        # token (lfm3-metal: "this engine masks the block with <|pad|>"), every context row is visible.
+        self.native = "dflash_config" not in self.cfg
+        dc = self.cfg if self.native else self.cfg["dflash_config"]
+        self.block, self.taps = dc["block_size"], dc["target_layer_ids"]
+        self.mask = target_cfg["pad_token_id"] if self.native else dc["mask_token_id"]
         self.group, self.topk = dc["conv_group_size"], dc["selector_top_k"]
         self.heads, self.kv_heads = self.cfg["num_attention_heads"], self.cfg["num_key_value_heads"]
-        self.head_dim, self.theta = self.cfg["head_dim"], float(self.cfg["rope_parameters"]["rope_theta"])
-        self.window, self.layers = self.cfg["sliding_window"], self.cfg["num_hidden_layers"]
+        self.head_dim = self.cfg["head_dim"]
+        self.theta = float(self.cfg["rope_theta"] if self.native else self.cfg["rope_parameters"]["rope_theta"])
+        self.window, self.layers = self.cfg.get("sliding_window"), self.cfg["num_hidden_layers"]
         self.device = device
-        self.eps = self.cfg["rms_norm_eps"]
+        self.eps = self.cfg["norm_eps" if self.native else "rms_norm_eps"]
+        self.rope = rope if self.cfg.get("rope_is_neox_style", True) else rope_interleaved
         self.post_softcap = dc.get("final_logit_softcapping") if dc.get("selector_softcap_mode") == "after_correction" else None
         f = safe_open(str(draft / "model.safetensors"), framework="pt", device=device)
         self.w = {k: f.get_tensor(k) for k in f.keys()}
-        index = json.loads((target / "model.safetensors.index.json").read_text())["weight_map"]
+        if self.native:
+            for ours, theirs in NATIVE_NAMES.items():
+                for k in [k for k in self.w if k.endswith(f".{theirs}.weight")]:
+                    self.w[k.removesuffix(f"{theirs}.weight") + f"{ours}.weight"] = self.w.pop(k)
+        index_path = target / "model.safetensors.index.json"
+        index = json.loads(index_path.read_text())["weight_map"] if index_path.exists() else None
         self.target_files = {}
 
         def target_tensor(name: str) -> torch.Tensor:
-            shard = index[name]
+            shard = index[name] if index else "model.safetensors"
             if shard not in self.target_files:
                 self.target_files[shard] = safe_open(str(target / shard), framework="pt", device="cpu")
             return self.target_files[shard].get_tensor(name)
 
-        target_cfg = json.loads((target / "config.json").read_text())
         self.mhc = target_cfg.get("model_type") == "glm5_next"
         prefix = "model.language_model." if self.mhc else "model."
         self.inkling = target_cfg.get("model_type") == "inkling2_loop"
@@ -120,7 +148,8 @@ class Drafter:
             self.valid_vocab = target_cfg["text_config"]["unpadded_vocab_size"]
         else:
             self.embed = target_tensor(prefix + "embed_tokens.weight")
-            self.lm_head = target_tensor("lm_head.weight").to(device)
+            tied = target_cfg.get("tie_word_embeddings", False)
+            self.lm_head = (self.embed if tied else target_tensor("lm_head.weight")).to(device)
             self.valid_vocab = self.cfg["vocab_size"]
 
     def context(self, taps: torch.Tensor, positions: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
@@ -131,7 +160,7 @@ class Drafter:
             p = f"layers.{l}.self_attn."
             k = F.linear(fused, self.w[p + "k_proj.weight"]).view(-1, self.kv_heads, self.head_dim)
             v = F.linear(fused, self.w[p + "v_proj.weight"]).view(-1, self.kv_heads, self.head_dim)
-            out.append((rope(rms(k, self.w[p + "k_norm.weight"], self.eps), positions, self.theta), v))
+            out.append((self.rope(rms(k, self.w[p + "k_norm.weight"], self.eps), positions, self.theta), v))
         return out
 
     def block_embeddings(self, anchor: int) -> torch.Tensor:
@@ -167,8 +196,8 @@ class Drafter:
             q = F.linear(x, self.w[a + "q_proj.weight"]).view(self.block, self.heads, self.head_dim)
             k = F.linear(x, self.w[a + "k_proj.weight"]).view(self.block, self.kv_heads, self.head_dim)
             v = F.linear(x, self.w[a + "v_proj.weight"]).view(self.block, self.kv_heads, self.head_dim)
-            q = rope(rms(q, self.w[a + "q_norm.weight"], self.eps), positions, self.theta)
-            k = rope(rms(k, self.w[a + "k_norm.weight"], self.eps), positions, self.theta)
+            q = self.rope(rms(q, self.w[a + "q_norm.weight"], self.eps), positions, self.theta)
+            k = self.rope(rms(k, self.w[a + "k_norm.weight"], self.eps), positions, self.theta)
             kc, vc = ctx[l]
             keys, values = torch.cat([kc, k]), torch.cat([vc, v])
             attn = F.scaled_dot_product_attention(q.transpose(0, 1)[None], keys.transpose(0, 1)[None],

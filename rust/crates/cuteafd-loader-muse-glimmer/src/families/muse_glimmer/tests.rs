@@ -127,6 +127,51 @@ fn dense_activation_blocks_limit_prefill_and_decode() -> Result<()> {
 }
 
 #[test]
+fn mixed_dense_fitq_codes_preserve_native_extents_and_require_each_program() -> Result<()> {
+    use crate::plan::admission::dense_scratch_layout;
+    use cuteafd_loader_io::formats::exl3_storage::{core_width, FITQ_DENSE_WIDTHS};
+    use cuteafd_loader_placement::plan::{fitq_decode, fitq_prefill};
+    use std::collections::BTreeSet;
+
+    let codes = [
+        "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75", "fq2", "fq2p5",
+        "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "plain8",
+    ];
+    let dir = tempfile::tempdir()?;
+    super::testing::fixture_with_codes(dir.path(), None, |layer, stem| {
+        if stem.ends_with(".q_proj") || stem.ends_with(".down_proj") {
+            codes[layer as usize % codes.len()]
+        } else {
+            "fq6"
+        }
+    })?;
+    let ck = Checkpoint::open(dir.path())?;
+    let fq6_only = glimmer_manifest(true, true, 1, true);
+    for (rank, ranks) in [(0, 1), (0, 2), (1, 2)] {
+        let layout = ck.weights(rank, ranks)?;
+        for suffix in [".q_proj", ".down_proj"] {
+            let mut widths = BTreeSet::new();
+            for d in layout.dense.iter().filter(|d| d.stem.ends_with(suffix)) {
+                widths.insert(core_width(d.marker as usize));
+                let [n, k] = d.local_shape;
+                let bits_x4 = [2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 18, 20, 22, 24, 32];
+                let layer: usize = d.stem.split('.').nth(3).unwrap().parse()?;
+                let tiles = n * k * bits_x4[layer % codes.len()] / 32;
+                assert_eq!(d.resident_bytes, tiles + 4 * n + 2 * (k + n));
+            }
+            assert_eq!(widths, FITQ_DENSE_WIDTHS.iter().copied().collect::<BTreeSet<_>>());
+        }
+        let scratch = |manifest| dense_scratch_layout(
+            &layout.dense, 64, 4096, fitq_prefill::Policy::Int8, fitq_decode::Policy::Int8, manifest,
+        );
+        assert!(scratch(None)?.is_some());
+        let error = scratch(Some(&fq6_only)).err().expect("missing mixed-code program");
+        assert!(error.to_string().contains("fitq_t4"), "{error:#}");
+    }
+    Ok(())
+}
+
+#[test]
 fn dense_fitq2_k6() -> Result<()> {
     let dir = tempfile::tempdir()?;
     fixture(dir.path())?;

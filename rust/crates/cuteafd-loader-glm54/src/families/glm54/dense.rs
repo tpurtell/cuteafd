@@ -7,8 +7,8 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 use cuteafd_ffi::draft_projection::validate_package_geometry as validate_bf16_geometry;
 use cuteafd_ffi::{live_program_name, dense_trellis::{package_a8_stack, package_a8_stack_live, validate_fitq_abi, validate_package_a8,
     validate_package_a8_decode_live_striped, validate_package_a8_decode_striped, validate_package_geometry_bits, A8StackKey, TrellisDType, FITQ_A8_DECODE_MAX_ROWS}};
-use cuteafd_loader_io::formats::{dense_trellis::TrellisSide, exl3_storage::{core_width, Exl3Codebook}, fitq2::Bf16Rows};
-use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProjectionStaging};
+use cuteafd_loader_io::formats::fitq2::Bf16Rows;
+use cuteafd_loader_placement::formats::fitq2::{dense_codes_hint, DenseProgramKey, DenseProjectionStaging};
 use cuteafd_loader_placement::formats::trellis_core::{CoreSplit, ProjectionScratchLayout};
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -87,24 +87,8 @@ fn dense(catalog: &Catalog) -> impl Iterator<Item = (&String, &Tensor)> {
 
 fn is_head(stem: &str) -> bool { Some(stem) == catalog::HEAD.strip_suffix(".weight") }
 
-/// What selects the programs of an encoded matrix: inputs, outputs, side, width and codebook.
-type Key = (usize, usize, usize, usize, &'static str);
-
-fn key(staging: &DenseProjectionStaging) -> Key {
-    let (marker, [n, k]) = (staging.marker as usize, staging.local_shape);
-    let side = if staging.side == TrellisSide::Input { 2 } else { 1 };
-    (k, n, side, core_width(marker), Exl3Codebook::FitqF32.native_name(marker))
-}
-
-/// The live twin of `name`. A decode step runs in a row bucket, and its programs read from the card how many rows count.
-fn live_twin(programs: &Value, name: &str, twins: Twins) -> Result<String> {
-    let live = live_program_name(name);
-    ensure!(twins == Twins::Planned || lists(programs, |name| name == live), "no program {live}");
-    Ok(live)
-}
-
 /// The scratch of one matrix of the layers in a slot that both prefill units and decode steps use.
-fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: DensePrecision, twins: Twins)
+fn layer_programs(programs: &Value, key: DenseProgramKey, shape: &StepShape, precision: DensePrecision, twins: Twins)
     -> Result<(ProjectionScratchLayout, Vec<String>)> {
     let (k, n, side, width, book) = key;
     let rows = shape.most_rows();
@@ -127,7 +111,7 @@ fn layer_programs(programs: &Value, key: Key, shape: &StepShape, precision: Dens
     };
     if let Some(decode) = &decode {
         // The output step is the third of the plain chain.
-        names.push(live_twin(programs, &names[2], twins)?);
+        names.push(twins.live_twin(programs, &names[2])?);
         names.extend(match twins {
             // This also checks that they take the scratch of the plain ones.
             Twins::Listed => validate_package_a8_decode_live_striped(programs, k, n, side, width, book, shape.decode_rows)?
@@ -146,7 +130,7 @@ fn stacks(staging: &[DenseProjectionStaging]) -> Result<BTreeMap<String, A8Stack
     for (stem, gate) in &by_stem {
         let Some(up) = stem.strip_suffix("gate_proj").and_then(|prefix| by_stem.get(format!("{prefix}up_proj").as_str())) else { continue };
         if gate.marker != up.marker || gate.sign_in_record != up.sign_in_record { continue; }
-        let (k, n, _, width, book) = key(gate);
+        let (k, n, _, width, book) = gate.program_key();
         out.insert(stem.to_string(), A8StackKey::new(k, vec![n, up.local_shape[0]], width, book).with_context(|| format!("{stem}: invalid stack"))?);
     }
     Ok(out)
@@ -165,7 +149,7 @@ impl DenseCore {
         let gpus = shape.gpus;
         validate_fitq_abi(programs).context("the installed programs run no FITQ 2.0 dense matrix")?;
         let mut out = Self { cards: Vec::new(), programs: BTreeSet::new() };
-        let mut found = BTreeMap::<Key, Result<ProjectionScratchLayout, String>>::new();
+        let mut found = BTreeMap::<DenseProgramKey, Result<ProjectionScratchLayout, String>>::new();
         // By tensor, however many cards share it.
         let mut refused = BTreeMap::<String, String>::new();
         for gpu in 0..gpus {
@@ -173,7 +157,7 @@ impl DenseCore {
             staging.retain(|matrix| gpu == 0 || !is_head(&matrix.stem));
             let (mut scratch, mut head_scratch) = (None::<ProjectionScratchLayout>, None);
             for matrix in &staging {
-                let key = key(matrix);
+                let key = matrix.program_key();
                 let mut refuse = |error: &str| {
                     refused.insert(matrix.record_name.clone(), format!("({} K{} N{}): {error}", key.4, key.0, key.1));
                 };

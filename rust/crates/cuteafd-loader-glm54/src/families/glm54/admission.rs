@@ -4,7 +4,7 @@ use super::{
     catalog::VISION,
     draft::{DraftRequest, LoopDrafter},
     launch::Launch,
-    placement::{spark_links, Admitted, Draft, Glm54Inputs, Shortfall},
+    placement::{spark_links, spark_links_with_masks, spark_location, Admitted, Draft, Glm54Inputs, PartialCacheContract, PartialCacheFallback, Shortfall},
     LayerPlan, MarkLayout,
 };
 use anyhow::{ensure, Context as _, Result};
@@ -136,9 +136,8 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Glm54Inputs> {
         host_prefix: HostPrefixOwners { quota_bytes: quota, chunk_bytes: geometry.chunk_bytes().min(quota.max(1)) },
         budgets,
         resident_weight_limit: request.resident_weight_limit,
-        // Step 2a (#1520) provides foundational library/planner/push/wire primitives only;
-        // `EXPERT_SWAP_BOUNDARY` is not yet parsed or wired into serving/CLI (waits for Gate 0).
         static_expert_cache: None,
+        partial_expert_cache: None,
     })
 }
 
@@ -181,6 +180,17 @@ pub fn admit(launch: &Launch, inputs: &Glm54Inputs, onboard: Onboard, replies: S
         Ok(admitted) => return Ok(admitted),
         Err(refusal) => refusal,
     };
+    // Preserve the failing shard in diagnostics even when the solver reports an impossible split.
+    let fixed = match onboard {
+        Onboard::Layers(held) => Some(held),
+        Onboard::Auto => inputs.static_expert_cache.as_ref().filter(|cache| cache.plan.has_cached_experts())
+            .map(|cache| cache.plan.pinned_layer_count),
+    };
+    let candidates = inputs.spark_experts.iter().enumerate().rev()
+        .filter(|(held, _)| fixed.is_none_or(|count| count == *held));
+    if let Some(why) = candidates.flat_map(|(_, ranks)| ranks).find_map(|rank| rank.load.as_ref().err()) {
+        anyhow::bail!("GLM-5.4 Sparks cannot load {why}: {refusal}");
+    }
     if !lacks_memory(&refusal) { return Err(refusal.into()); }
     Err(match inputs.shortfall(request) {
         Ok(Some(shortfall)) => {
@@ -190,6 +200,528 @@ pub fn admit(launch: &Launch, inputs: &Glm54Inputs, onboard: Onboard, replies: S
         // What each device lacks is only an explanation: without it the refusal stands as it is.
         _ => refusal.into(),
     })
+}
+
+/// Opt-in `#1567` `EXPERT_SWAP_BOUNDARY=static|on` configuration passed into [`admit_with_boundary`].
+#[derive(Debug, Clone, Default)]
+pub struct ExpertSwapOptions {
+    pub boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    /// Optional diagnostic byte cap on the partial expert cache arena.
+    pub budget_bytes: Option<u64>,
+    /// Optional diagnostic per-layer expert preference permutation.
+    pub ranking: Option<std::collections::BTreeMap<usize, Vec<usize>>>,
+}
+
+fn is_capacity_shortfall(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.downcast_ref::<Refusal>().is_some_and(lacks_memory)
+    })
+}
+
+fn refusal_is_spark_capacity(refusal: &Refusal) -> bool {
+    match refusal {
+        Refusal::Capacity { budget, .. } => budget.starts_with("spark"),
+        Refusal::FullContextShortfall { limiting, .. } => refusal_is_spark_capacity(limiting),
+        _ => false,
+    }
+}
+
+fn is_spark_capacity_shortfall(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<Refusal>().is_some_and(refusal_is_spark_capacity))
+}
+
+fn classify_refusal(refusal: &Refusal, detail: String) -> PartialCacheFallback {
+    match refusal {
+        Refusal::Capacity { budget, .. } if budget.starts_with("spark") => {
+            PartialCacheFallback::SparkCapacityShortfall { detail }
+        }
+        Refusal::Capacity { budget, .. } if budget.starts_with("rtx") => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        Refusal::FullContextShortfall { limiting, .. } => classify_refusal(limiting, detail),
+        Refusal::PoolExceedsMemoryBound { .. } | Refusal::ResidentWeightLimit { .. } => {
+            PartialCacheFallback::CardVramShortfall { detail }
+        }
+        _ => PartialCacheFallback::HostOrOtherShortfall { detail },
+    }
+}
+
+fn classify_shortfall(err: &anyhow::Error) -> PartialCacheFallback {
+    let detail = format!("{err:#}");
+    for cause in err.chain() {
+        if let Some(refusal) = cause.downcast_ref::<Refusal>() {
+            return classify_refusal(refusal, detail);
+        }
+    }
+    PartialCacheFallback::CardVramShortfall { detail }
+}
+
+fn fallback_off(mut pass1: Admitted, reason: PartialCacheFallback) -> Admitted {
+    pass1.partial_cache_fallback = Some(reason);
+    pass1
+}
+
+/// Solves GLM-5.4 admission honoring `swap.boundary`:
+/// - `Off`: 100% identical to [`admit`] (`partial_expert_cache = None`).
+/// - `Static` / `On`: runs exact 2-pass discovery -> `P_min` -> zero-partial dry-run -> balanced
+///   looped-priority startup fill convergence (`other_bytes == 0`), failing closed on unsupported
+///   topologies/formats/speculation and filtering complete layers (`resident_experts.is_none()`)
+///   out of online swapping (`253152d6ee`).
+pub fn admit_with_boundary(
+    launch: &Launch,
+    inputs: Glm54Inputs,
+    onboard: Onboard,
+    replies: SparkReplyFormats,
+    swap: &ExpertSwapOptions,
+) -> Result<(Glm54Inputs, Admitted)> {
+    use cuteafd_core::{
+        expert_cache::{StartupFillBudget, V1_MAX_LOCAL_SLOTS_PER_LAYER},
+        memory_layout::Category,
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::{rank_arena_layout, ExpertTileOrder, RoutedLayerStaging},
+        placement::{
+            expert_cache::{
+                extract_online_expert_codes, Fitq2OnlineCacheAdmission, Fitq2PartialCacheAdmission,
+                Fitq2SplitWorkSizing, OnlinePullPlanSizing,
+            },
+            fitq2_admission::rising,
+            planner::{Location, Pin, Request},
+        },
+    };
+    use std::collections::BTreeSet;
+
+    let boundary = swap.boundary;
+    if !boundary.is_enabled() {
+        ensure!(
+            swap.budget_bytes.is_none() && swap.ranking.is_none(),
+            "expert static diagnostic overrides require EXPERT_SWAP_BOUNDARY=static or on"
+        );
+        let admitted = admit(launch, &inputs, onboard, replies)?;
+        return Ok((inputs, admitted));
+    }
+
+    let online_mode = boundary.is_online();
+    ensure!(
+        inputs.shape.gpus == 1,
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires 1 coordinator GPU (TP2 is not supported in v1)"
+    );
+    ensure!(
+        inputs.sparks > 0,
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires active Sparks (2 or 4 Sparks)"
+    );
+    // GLM-5.4 `bank.routed` is unconditionally `SlotPrograms` (slot-ABI).
+    if online_mode {
+        ensure!(
+            launch.bank.tile_order == ExpertTileOrder::InputMajor,
+            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on requires InputMajor tile order, got {:?}",
+            launch.bank.tile_order
+        );
+        ensure!(
+            inputs.draft.is_none(),
+            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 \
+             residency-independent combine preserves strict bitwise spec == decode invariance; \
+             disable the drafter or use EXPERT_SWAP_BOUNDARY=static"
+        );
+    }
+    if let Onboard::Layers(p) = onboard {
+        ensure!(
+            p < inputs.routed.len(),
+            "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires at least one Spark-backed remote layer \
+             (RTX_EXPERT_LAYERS={p} pins all {} routed layers)",
+            inputs.routed.len()
+        );
+    }
+
+    // Pass 1: exact `Off` discovery to lock target KV pool (`pool_tokens*`) and audit baseline.
+    let pass1 = admit(launch, &inputs, onboard, replies)?;
+    let target_pool_tokens = pass1.placement.pool_tokens;
+    let ref_off_onboard_layers = pass1.placement.onboard_layers;
+    let ref_off_arena_bytes: u64 = pass1
+        .solved
+        .facts
+        .allocations
+        .iter()
+        .filter(|a| {
+            a.location == Location::coordinator(0)
+                && a.category == Category::Experts
+                && a.view.is_none()
+        })
+        .map(|a| a.bytes)
+        .sum();
+    if ref_off_onboard_layers >= inputs.routed.len() {
+        return Ok((inputs, fallback_off(pass1, PartialCacheFallback::AllLayersOnCards)));
+    }
+
+    let cfg = &launch.catalog.cfg;
+    let online_spark_extra = if online_mode {
+        let (arena, reg) = cuteafd_loader_placement::placement::expert_cache::spark_expert_export_bytes()?;
+        arena.saturating_add(reg)
+    } else {
+        0
+    };
+
+    // Account for any non-expert Spark allocations (e.g. still vision tower on Spark 0) when picking initial P_min.
+    let spark_non_expert_bytes: Vec<u64> = (0..inputs.sparks)
+        .map(|rank| {
+            let loc = spark_location(rank);
+            let expert_prefix = format!("glm54.spark.{rank}.");
+            pass1
+                .solved
+                .facts
+                .allocations
+                .iter()
+                .filter(|a| a.location == loc && !a.id.starts_with(&expert_prefix))
+                .map(|a| a.bytes)
+                .sum::<u64>()
+        })
+        .collect();
+
+    let initial_pinned_p = match onboard {
+        Onboard::Layers(p) => p,
+        Onboard::Auto => {
+            let spark_fits = |p: usize| -> bool {
+                inputs.spark_experts.get(p).is_some_and(|ranks| {
+                    ranks.len() == inputs.sparks
+                        && ranks.iter().enumerate().all(|(rank, charge)| {
+                            let Some(budget) = inputs.budgets.iter().find(|b| b.id == format!("spark{rank}")) else {
+                                return false;
+                            };
+                            let Ok(avail) = budget.available() else {
+                                return false;
+                            };
+                            let pt = cuteafd_core::memory_layout::spark_arena_driver_overhead_bytes(charge.experts);
+                            let need = charge
+                                .experts
+                                .saturating_add(pt)
+                                .saturating_add(charge.owners)
+                                .saturating_add(charge.runtime)
+                                .saturating_add(spark_non_expert_bytes[rank])
+                                .saturating_add(online_spark_extra);
+                            need <= avail
+                        })
+                })
+            };
+            (0..inputs.routed.len())
+                .find(|&p| spark_fits(p))
+                .unwrap_or(ref_off_onboard_layers)
+        }
+    };
+    ensure!(
+        initial_pinned_p < inputs.routed.len(),
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY={boundary} requires at least one Spark-backed remote layer"
+    );
+
+    let masked_links = spark_links_with_masks(inputs.sparks, &launch.shape, replies, true)?;
+    let max_pinned_p = match onboard {
+        Onboard::Layers(p) => p,
+        Onboard::Auto => ref_off_onboard_layers.max(initial_pinned_p).min(inputs.routed.len() - 1),
+    };
+    // Pin `pool` to `off`'s exact `target_pool_tokens` (`sampled_baseline::solve_prepared` derives
+    // `request.pool` from `self.pool`, so pinning `self.pool` prevents the zero-partial dry-run
+    // from swallowing freed VRAM into an expanded KV pool!).
+    let mut locked_pool = inputs.pool;
+    locked_pool.pin_selected(target_pool_tokens);
+
+    // Pass 1b: exact zero-partial dry-run at `(pinned_p, target_pool_tokens)` to measure true GPU 0 slack
+    // across all phases (auto-stepping `pinned_p` upward only on Spark shortfall under `Onboard::Auto`).
+    // If `online_mode` fails capacity shortfall with online pull/export owners included, retry an
+    // owner-free dry run (`dry_omitted_online = true`) and accept it in Pass 2 ONLY if every cached
+    // remote layer fills 100% completely (`swappable_layer_ids.is_empty()`), so Pass 2 strips online
+    // owners anyway (`253152d6ee`).
+    struct DryCandidate {
+        pinned_p: usize,
+        workspace_rows: usize,
+        card_workspace: [u64; 2],
+        card_scratch: Vec<u64>,
+        split: Fitq2SplitWorkSizing,
+        online_sizing: Option<OnlinePullPlanSizing>,
+        whole_staged: Vec<(usize, RoutedLayerStaging)>,
+        dry_admitted: Admitted,
+        dry_omitted_online: bool,
+    }
+
+    let run_dry_pass = |include_online: bool| -> Result<(Option<DryCandidate>, Option<PartialCacheFallback>)> {
+        let mut last_fallback: Option<PartialCacheFallback> = None;
+        for pinned_p in initial_pinned_p..=max_pinned_p {
+            let workspace_rows = if pinned_p == 0 {
+                launch.shape.decode_rows
+            } else {
+                launch.shape.most_rows()
+            };
+            let [ws_scratch, ws_output] = launch.bank.card_workspace_for_rows(workspace_rows)?;
+            let card_workspace = [ws_scratch as u64, ws_output as u64];
+            let card_scratch = launch.bank.card_scratch_for_rows(workspace_rows)?;
+            let remote_count = inputs.routed.len() - pinned_p;
+            let split = Fitq2SplitWorkSizing::compute(
+                launch.shape.decode_rows,
+                cfg.hidden,
+                cfg.topk,
+                cfg.experts,
+                remote_count,
+            )?;
+            let online_sizing = if include_online {
+                Some(OnlinePullPlanSizing::compute(
+                    &launch.view,
+                    cfg.hidden,
+                    cfg.moe_intermediate,
+                    cfg.experts,
+                    true,
+                    inputs.sparks,
+                    remote_count,
+                )?)
+            } else {
+                None
+            };
+            let whole_staged: Vec<(usize, RoutedLayerStaging)> = if pinned_p > 0 {
+                let mut whole_ids = inputs.routed[..pinned_p].to_vec();
+                whole_ids.sort_unstable();
+                launch.bank.card_layers(&launch.view, 0, &whole_ids)?
+            } else {
+                Vec::new()
+            };
+            let dry_arena = if whole_staged.is_empty() {
+                None
+            } else {
+                Some(rank_arena_layout(0, "fitq2", &rising(&whole_staged))?)
+            };
+
+            let mut dry_inputs = inputs.clone();
+            dry_inputs.pool = locked_pool;
+            dry_inputs.links = masked_links.clone();
+            dry_inputs.partial_expert_cache = Some(PartialCacheContract {
+                pinned_layers: pinned_p,
+                arena_layout: dry_arena,
+                workspace_rows,
+                card_workspace,
+                card_scratch: card_scratch.clone(),
+                split,
+                online: online_sizing,
+            });
+            let dry_req = Request {
+                pool: Pin::Exact(target_pool_tokens),
+                onboard: Pin::Exact(pinned_p as u64),
+                ..inputs.request(onboard, replies)
+            };
+            match dry_inputs.admit(dry_req) {
+                Ok(dry_admitted) => {
+                    return Ok((
+                        Some(DryCandidate {
+                            pinned_p,
+                            workspace_rows,
+                            card_workspace,
+                            card_scratch,
+                            split,
+                            online_sizing,
+                            whole_staged,
+                            dry_admitted,
+                            dry_omitted_online: online_mode && !include_online,
+                        }),
+                        None,
+                    ));
+                }
+                Err(err) => {
+                    let err = anyhow::Error::new(err);
+                    if onboard == Onboard::Auto
+                        && pinned_p < max_pinned_p
+                        && is_spark_capacity_shortfall(&err)
+                    {
+                        last_fallback = Some(classify_shortfall(&err));
+                        continue;
+                    }
+                    if is_capacity_shortfall(&err) {
+                        return Ok((None, Some(classify_shortfall(&err))));
+                    }
+                    return Err(err).context("GLM-5.4 EXPERT_SWAP_BOUNDARY dry-run admission failed");
+                }
+            }
+        }
+        Ok((None, last_fallback))
+    };
+
+    let (mut selected_dry, primary_fallback) = run_dry_pass(online_mode)?;
+    if selected_dry.is_none() && online_mode {
+        // Retry without online pull/export owners; Pass 2 accepts this candidate ONLY if every
+        // cached remote layer fills completely (`swappable_layer_ids.is_empty()`).
+        let (owner_free_dry, _) = run_dry_pass(false)?;
+        selected_dry = owner_free_dry;
+    }
+
+    let Some(DryCandidate {
+        pinned_p,
+        workspace_rows,
+        card_workspace,
+        card_scratch,
+        split,
+        online_sizing,
+        whole_staged,
+        dry_admitted,
+        dry_omitted_online,
+    }) = selected_dry
+    else {
+        let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
+            detail: "no feasible P_min found for partial expert cache".into(),
+        });
+        return Ok((inputs, fallback_off(pass1, reason)));
+    };
+
+    let target_pool_tokens = dry_admitted.placement.pool_tokens;
+    let mut slack = dry_admitted
+        .solved
+        .phases
+        .iter()
+        .filter(|pb| pb.budget == "rtx0")
+        .map(|pb| pb.available.saturating_sub(pb.owned.saturating_add(pb.opaque)))
+        .min()
+        .unwrap_or(0);
+    if let Some(limit) = inputs.resident_weight_limit {
+        let current_rw: u64 = dry_admitted
+            .solved
+            .facts
+            .resident_weights
+            .iter()
+            .filter(|rw| rw.location == Location::coordinator(0))
+            .map(|rw| rw.weights.0)
+            .sum();
+        slack = slack.min(limit.0.saturating_sub(current_rw));
+    }
+    // Account for ~0.5% SM120 arena page-table + 2 MiB granule overhead on the unified arena.
+    let mut cache_budget = slack.saturating_mul(995) / 1000;
+    if let Some(cap_bytes) = swap.budget_bytes {
+        cache_budget = cache_budget.min(cap_bytes);
+    }
+
+    let pinned_set: BTreeSet<usize> = inputs.routed[..pinned_p].iter().copied().collect();
+
+    // Pass 2: converge balanced partial startup fill (prioritizing GLM-5.4 looped layers L26..=53)
+    // + exact unified arena admission (`other_bytes == 0`).
+    let mut last_error: Option<anyhow::Error> = None;
+    for _attempt in 0..6 {
+        if cache_budget == 0 {
+            break;
+        }
+        let fill_budget = StartupFillBudget {
+            boundary,
+            cache_bytes: cache_budget,
+            per_layer_local_cap: V1_MAX_LOCAL_SLOTS_PER_LAYER,
+            arena_alignment_bytes: 256,
+            exec_workspace_bytes: 0,
+            decode_lanes: 1,
+            split_work_bytes: 0,
+        };
+        let (plan, partial_staged, layer_specs) = launch.bank.plan_balanced_partial_fill(
+            &launch.view,
+            &launch.catalog,
+            &launch.plan,
+            &pinned_set,
+            &fill_budget,
+            swap.ranking.as_ref(),
+        )?;
+        if partial_staged.is_empty() {
+            break;
+        }
+        let partial_layer_ids: Vec<usize> = partial_staged.iter().map(|(id, _)| *id).collect();
+        // Complete (`resident_experts.is_none()`) layers stay fixed on `skip_spark = true` and are
+        // excluded from online swap tables; only genuinely partial-residency layers (`is_some()`)
+        // enter online swapping (`253152d6ee`). All-complete starts strip online pull/export owners!
+        let swappable_layer_ids: Vec<usize> = partial_staged
+            .iter()
+            .filter_map(|(id, st)| st.resident_experts.is_some().then_some(*id))
+            .collect();
+        if dry_omitted_online && !swappable_layer_ids.is_empty() {
+            // The owner-free candidate is admissible ONLY when all cached layers fill completely
+            // (so online pull/export owners are unneeded). Because partial layers remain, online
+            // owners would be required — fall back to `Off` with the original online shortfall!
+            let reason = primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
+                detail: "online pull/export allocations did not fit and cached layers did not fill completely".into(),
+            });
+            return Ok((inputs, fallback_off(pass1, reason)));
+        }
+        let attempt_online_sizing = if online_mode && !swappable_layer_ids.is_empty() {
+            online_sizing
+        } else {
+            None
+        };
+
+        let mut all_rtx_layers = whole_staged.clone();
+        all_rtx_layers.extend(partial_staged);
+        all_rtx_layers.sort_by_key(|(id, _)| *id);
+        let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
+
+        let mut pass2_inputs = inputs.clone();
+        pass2_inputs.pool = locked_pool;
+        pass2_inputs.links = masked_links.clone();
+        pass2_inputs.partial_expert_cache = Some(PartialCacheContract {
+            pinned_layers: pinned_p,
+            arena_layout: Some(arena_layout.clone()),
+            workspace_rows,
+            card_workspace,
+            card_scratch: card_scratch.clone(),
+            split,
+            online: attempt_online_sizing,
+        });
+        let pass2_req = Request {
+            pool: Pin::Exact(target_pool_tokens),
+            onboard: Pin::Exact(pinned_p as u64),
+            ..inputs.request(onboard, replies)
+        };
+        match pass2_inputs.admit(pass2_req) {
+            Ok(mut admitted) if admitted.placement.pool_tokens == target_pool_tokens => {
+                let online = attempt_online_sizing.map(|sizing| Fitq2OnlineCacheAdmission {
+                    sizing,
+                    expert_codes: extract_online_expert_codes(&layer_specs, &swappable_layer_ids),
+                });
+                admitted.partial_expert_cache = Some(Fitq2PartialCacheAdmission {
+                    plan,
+                    rtx_layers: all_rtx_layers,
+                    partial_layer_ids,
+                    arena_layout,
+                    workspace_rows,
+                    card_workspace,
+                    card_scratch,
+                    split,
+                    online,
+                    reference_off_onboard_layers: ref_off_onboard_layers,
+                    reference_off_arena_bytes: ref_off_arena_bytes,
+                });
+                admitted.partial_cache_fallback = None;
+                return Ok((pass2_inputs, admitted));
+            }
+            Ok(admitted) => {
+                last_error = Some(anyhow::anyhow!(
+                    "GLM-5.4 partial expert cache pass2 pool_tokens {} < target {}",
+                    admitted.placement.pool_tokens,
+                    target_pool_tokens
+                ));
+                cache_budget = cache_budget.saturating_mul(97) / 100;
+            }
+            Err(err) => {
+                let err = anyhow::Error::new(err);
+                if is_capacity_shortfall(&err) {
+                    last_error = Some(err);
+                    cache_budget = cache_budget.saturating_mul(96) / 100;
+                } else {
+                    return Err(err).context("GLM-5.4 EXPERT_SWAP_BOUNDARY pass-2 admission failed");
+                }
+            }
+        }
+    }
+
+    if let Some(err) = last_error {
+        return Err(err).context("GLM-5.4 EXPERT_SWAP_BOUNDARY admission failed to converge");
+    }
+    // No partial experts fit in leftover card VRAM; fall back cleanly to whole-layer off placement.
+    let reason = if dry_omitted_online {
+        primary_fallback.unwrap_or_else(|| PartialCacheFallback::CardVramShortfall {
+            detail: "no partial experts fit in leftover card VRAM".into(),
+        })
+    } else {
+        PartialCacheFallback::CardVramShortfall {
+            detail: "no partial experts fit in leftover card VRAM".into(),
+        }
+    };
+    Ok((inputs, fallback_off(pass1, reason)))
 }
 
 // The FITQ receiver lives in the serving crate, which depends on this loader.
@@ -212,4 +744,56 @@ pub fn plan_transfer(launch: &Launch, inputs: &Glm54Inputs, prior: Admitted) -> 
         "GLM-5.4 SparkNest push requires one or two RTX devices and routed layers on Sparks");
     let planner = PUSH_PLANNER.get().context("GLM-5.4 SparkNest push requires the daemon FITQ planner")?;
     planner(launch, inputs, &prior)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cuteafd_loader_placement::placement::planner::{ContextRequirement, Phase};
+
+    fn full_context_shortfall(budget: &str) -> anyhow::Error {
+        let limiting = Refusal::Capacity {
+            budget: budget.into(),
+            phase: Phase::Ready,
+            required: 120 << 30,
+            available: 115 << 30,
+            owners: Vec::new(),
+        };
+        anyhow::Error::new(Refusal::FullContextShortfall {
+            context: 131_072,
+            requirement: ContextRequirement::Pinned,
+            tokens: 0,
+            limiting: Box::new(limiting),
+        })
+    }
+
+    #[test]
+    fn classify_shortfall_recurses_into_full_context_shortfall_limiting_cause() {
+        let spark_err = full_context_shortfall("spark0");
+        assert!(is_spark_capacity_shortfall(&spark_err));
+        match classify_shortfall(&spark_err) {
+            PartialCacheFallback::SparkCapacityShortfall { detail } => {
+                assert!(detail.contains("spark0"), "outer detail lost: {detail}");
+            }
+            other => panic!("expected SparkCapacityShortfall, got {other:?}"),
+        }
+
+        let rtx_err = full_context_shortfall("rtx0");
+        assert!(!is_spark_capacity_shortfall(&rtx_err));
+        match classify_shortfall(&rtx_err) {
+            PartialCacheFallback::CardVramShortfall { detail } => {
+                assert!(detail.contains("rtx0"), "outer detail lost: {detail}");
+            }
+            other => panic!("expected CardVramShortfall, got {other:?}"),
+        }
+
+        let host_err = full_context_shortfall("host");
+        assert!(!is_spark_capacity_shortfall(&host_err));
+        match classify_shortfall(&host_err) {
+            PartialCacheFallback::HostOrOtherShortfall { detail } => {
+                assert!(detail.contains("host"), "outer detail lost: {detail}");
+            }
+            other => panic!("expected HostOrOtherShortfall, got {other:?}"),
+        }
+    }
 }

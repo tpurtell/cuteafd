@@ -6,26 +6,6 @@
 //! Admission compares descriptor ABI and native-unit width classes, retaining
 //! real native-role geometry restrictions and deprecated NVFP4 coverage.
 
-use cuteafd_loader_io::formats::exl3_storage::tier_tag;
-
-/// Resolve one backbone package before the family is queried about individual
-/// operands. Native MTP and dense/core projections cannot select this package.
-pub fn checkpoint_fitq_pair(checkpoint: &super::checkpoint::Checkpoint)
-    -> anyhow::Result<Option<[usize; 2]>> {
-    if let Some(view) = checkpoint.view.as_ref().filter(|view| view.fitq2().is_some()) {
-        let plan = crate::formats::fitq2::routed_plan(view, 1, false, false)?;
-        let keys = plan.values().flat_map(|layer| layer.codes.iter().copied()).collect::<std::collections::BTreeSet<_>>();
-        return (!keys.is_empty()).then(|| crate::families::deepseek_v41::v41_exl3::fitq_decoder_pair(
-            &keys, cuteafd_loader_io::Exl3Codebook::FitqF32)).transpose();
-    }
-    Ok(None)
-}
-
-pub fn fitq_package(family: &str, pair: [usize; 2], bits: usize) -> Option<String> {
-    (pair.contains(&bits) && cuteafd_ffi::FITQ_ROUTED_PAIRS.contains(&pair))
-        .then(|| format!("{family}:exl3-k{}-fitq", tier_tag(&pair)))
-}
-
 /// Spark worlds the expert transport runs.
 pub const TRANSPORT_WORLDS: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
 
@@ -385,13 +365,7 @@ pub fn spark_recipe(package: &str, intermediate: usize, world: usize) -> Result<
     }
     let native = matches!(family, "v41" | "dsv4f" | "dsv4p");
     let nemochonk = matches!(family, "nemochonk_nano" | "nemochonk_flash");
-    let fitq = matches!(family, "glmf" | "qwen4moe") && format.ends_with("-fitq");
-    if fitq && !cuteafd_ffi::FITQ_ROUTED_PAIRS.iter()
-        .any(|pair| format == format!("exl3-k{}-fitq", tier_tag(pair)))
-    {
-        return Err(SparkRecipeRefusal::UnknownPackage(key.into()));
-    }
-    let fitq = fitq || (nemochonk && format.starts_with("exl3-k") && format.ends_with("-fitq"));
+    let fitq = nemochonk && format.starts_with("exl3-k") && format.ends_with("-fitq");
     let exl3_tiers = format.strip_prefix("exl3-k").map(|rest| rest.strip_suffix("-mul1").unwrap_or(rest));
     // DeepSeek V4.1's half-rate MUL1 experts: K2.5 and K3 in one package (#887), and NemoChonk MUL1 K2.5+K3.
     let half_rate = matches!(family, "v41" | "nemochonk_nano" | "nemochonk_flash") && format == "exl3-k2p53-mul1";

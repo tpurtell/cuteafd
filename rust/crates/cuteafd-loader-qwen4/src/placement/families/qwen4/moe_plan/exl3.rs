@@ -141,7 +141,7 @@ pub struct AdmittedSparkExl3 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Exl3Experts {
     pub codebook: cuteafd_loader_io::Exl3Codebook,
-    /// The decoder tiers the catalog resolved (K4/K5 MCG or MUL1, K2/K3, FITQ t4/q4k6):
+    /// The decoder tiers the catalog resolved (K4/K5 or K2/K3, MCG or MUL1):
     /// with the codebook they name the exl3-qwen4moe package ([`Self::package`]).
     pub tiers: Vec<usize>,
     /// The routed prefill policy the coordinator experts run: the requested one when the
@@ -454,7 +454,7 @@ impl Exl3Experts {
         Ok(self)
     }
 
-    /// The routed package these experts run, as the planner names it (`qwen4moe:exl3-k<tiers>[-mul1|-fitq]`):
+    /// The routed package these experts run, as the planner names it (`qwen4moe:exl3-k<tiers>[-mul1]`):
     /// the codebook and the routed width together, so K2/K3 never resolve to a K4 package.
     pub fn package(&self) -> String {
         self.codebook

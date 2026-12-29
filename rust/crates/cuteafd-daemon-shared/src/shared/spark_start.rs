@@ -20,8 +20,31 @@ pub fn model(geometry: ExpertGeometry, rows: usize, executions: SparkExecutions)
 /// The link that the plan `prepared` on `device`, to `peers` whose experts are loaded, with its session open.
 pub fn link<'a>(library: &'a Arc<NativeLibrary>, device: Device<'a>, peers: &[SocketAddr], prepared: PreparedSparkLink, rows: usize,
     hidden: usize, topk: usize) -> Result<SparkLink<'a>> {
+    link_with_cache(library, device, peers, prepared, rows, hidden, topk, false, None)
+}
+
+/// Like [`link`], enabling `#1520` masked decode route staging and optional `#1520` Step 3
+/// lock-free [`WaveRouteObserver`] attachment before session bootstrap.
+#[allow(clippy::too_many_arguments)]
+pub fn link_with_cache<'a>(
+    library: &'a Arc<NativeLibrary>,
+    device: Device<'a>,
+    peers: &[SocketAddr],
+    prepared: PreparedSparkLink,
+    rows: usize,
+    hidden: usize,
+    topk: usize,
+    masked_routes: bool,
+    route_observer: Option<Arc<super::experts::cache::WaveRouteObserver>>,
+) -> Result<SparkLink<'a>> {
     let mut link = device.run(|| SparkLink::prepared(library, SparkWorld::canonical(peers.len())?, peers, TcpTransportConfig::default(), prepared))?;
     link.enable_terminal_ownership(library.clone())?;
+    if masked_routes {
+        link.enable_masked_routes()?;
+    }
+    if let Some(observer) = route_observer {
+        link.set_route_observer(observer)?;
+    }
     let mut session = SparkSessionShape::new(rows.try_into()?, hidden.try_into()?, topk.try_into()?, ExpertV2Dtype::Fp8E4m3Ue8m0K32)?;
     session.flags |= EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16;
     device.run(|| link.bootstrap(&session))?;

@@ -2257,7 +2257,7 @@ pub(super) mod tests {
     #[test]
     fn fitq2_native_compact_core_plan_tp1_tp2_and_missing_program_refusal() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
         use cuteafd_loader_nemochonk::{
             families::nemochonk::{fitq2, weights::RoutedBackend},
             plan::families::nemochonk::tests::{
@@ -2272,7 +2272,7 @@ pub(super) mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let fitq2_backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            tiers: SlotClass::M.menu().to_vec(),
         };
 
         for (label, params, core_code, want_bits, ranks) in [
@@ -2546,7 +2546,7 @@ pub(super) mod tests {
     #[test]
     fn fitq2_native_compact_core_plan_validates_fused_program_srow_bytes() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
         use cuteafd_loader_nemochonk::{
             families::nemochonk::{fitq2, weights::RoutedBackend},
             plan::families::nemochonk::tests::{
@@ -2560,7 +2560,7 @@ pub(super) mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let fitq2_backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            tiers: SlotClass::M.menu().to_vec(),
         };
 
         let ranks = 2usize;
@@ -3462,7 +3462,7 @@ pub(super) mod tests {
     #[test]
     fn fitq2_dense_a8_decode_plan_matches_workspace_bytes_and_fails_closed() -> Result<()> {
         use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
-        use cuteafd_loader_io::formats::exl3_storage::{Exl3Codebook, FITQ_Q2K3P5, FITQ_Q3K2P5};
+        use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::SlotClass};
         use cuteafd_loader_nemochonk::{
             families::nemochonk::{fitq2, weights::RoutedBackend, workspace},
             plan::families::nemochonk::tests::{
@@ -3477,7 +3477,7 @@ pub(super) mod tests {
         let sha = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
         let fitq2_backend = RoutedBackend::Exl3 {
             codebook: Exl3Codebook::FitqF32,
-            tiers: vec![FITQ_Q3K2P5, FITQ_Q2K3P5],
+            tiers: SlotClass::M.menu().to_vec(),
         };
 
         for (label, params, core_code, mixed, ranks) in [

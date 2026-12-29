@@ -9,6 +9,10 @@ use cuteafd_loader_placement::{plan::checkpoint::opt_usize_field, plan::checkpoi
 use crate::{plan::family::ConfigError, plan::family::Described, plan::family::Family, plan::family::FamilyModel, plan::family::Hint, plan::family::RuntimeStatus};
 use crate::plan::spec::*;
 
+/// The native DFlash2 layout: the drafter's keys at the root of `config.json`, its own parameter names, and no mask
+/// token (the target's pad token masks). LiquidAI/LFM3-1.7B-DFlash2.
+pub const NATIVE: &str = "DFlash2DraftLfm3";
+
 pub struct DFlash2;
 pub static DFLASH2: DFlash2 = DFlash2;
 
@@ -20,7 +24,7 @@ impl Family for DFlash2 {
         RuntimeStatus::Planned
     }
     fn detect(&self, checkpoint: &Checkpoint) -> bool {
-        checkpoint.architectures().iter().any(|arch| arch == "DFlash2DraftModel")
+        checkpoint.architectures().iter().any(|arch| arch == "DFlash2DraftModel" || arch == NATIVE)
     }
 
     fn open(&self, checkpoint: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
@@ -47,6 +51,7 @@ impl Family for DFlash2 {
 impl DFlash2 {
     fn spec(&self, checkpoint: &Checkpoint) -> Result<ModelSpec> {
         let c = &checkpoint.config;
+        if checkpoint.architectures().iter().any(|arch| arch == NATIVE) { return Self::native_spec(c); }
         crate::formats::dflash::validate_topk_vocab(usize_field(c, "vocab_size")? as u64)?;
         let dflash = c.get("dflash_config").cloned().unwrap_or(Value::Null);
         let causal = crate::formats::dflash::block_causal(c)?;
@@ -100,6 +105,33 @@ impl DFlash2 {
     }
 }
 
+impl DFlash2 {
+    /// The plan reads a native drafter through the loader's own reader, so both see one geometry.
+    fn native_spec(config: &Value) -> Result<ModelSpec> {
+        // The mask token is the target's; the plan of a drafter alone names none.
+        let cfg = crate::draft_physical::GlmDflashConfig::from_native_value(config, 0)?;
+        crate::formats::dflash::validate_topk_vocab(cfg.vocab as u64)?;
+        let layer = LayerSpec {
+            rope: None,
+            attention: AttentionKind::SlidingGqa { heads: cfg.heads, kv_heads: cfg.kv_heads, head_dim: cfg.head_dim,
+                window: cfg.window, sinks: false },
+            ffn: FfnKind::Dense { intermediate: cfg.intermediate },
+        };
+        let notes = vec![
+            format!("block drafter: block {}, taps {:?} of {} (fc input {} x hidden), positions up to {}",
+                cfg.block, cfg.taps, config["target_model"].as_str().unwrap_or("an unnamed target"), cfg.taps.len(),
+                opt_usize_field(config, "max_position_embeddings").unwrap_or(0)),
+            format!("{} block attention over the last {} context rows, {} rotary pairs, candidate selector rank {} \
+                 top-{}, two-tap attention/MLP convolutions (groups of {}), masked with the target's pad token",
+                if cfg.causal { "causal" } else { "non-causal" }, cfg.window,
+                if cfg.interleaved_rope { "interleaved" } else { "half-split" }, cfg.rank,
+                opt_usize_field(config, "selector_top_k").unwrap_or(0), cfg.group),
+        ];
+        Ok(ModelSpec { family: "dflash2", architecture: NATIVE.into(), hidden: cfg.hidden, vocab: cfg.vocab,
+            layers: vec![layer; cfg.layers], moe: None, speculator: None, tables: Vec::new(), vision: false, notes })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -122,6 +154,24 @@ mod tests {
             "dflash_config": {"block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35],
                 "mask_token_id": 248077, "conv_kernel_size": 2, "conv_group_size": 16,
                 "selector_rank": 256, "selector_top_k": 16}})
+    }
+
+    #[test]
+    fn plan_reads_the_native_lfm3_drafter() {
+        let config = crate::draft_physical::lfm3_drafter_config();
+        let checkpoint = checkpoint(config.clone());
+        assert!(DFLASH2.detect(&checkpoint));
+        let spec = DFLASH2.spec(&checkpoint).unwrap();
+        assert_eq!((spec.architecture.as_str(), spec.hidden, spec.vocab, spec.layers.len()), (NATIVE, 2048, 128000, 5));
+        assert!(matches!(spec.layers[0].attention, AttentionKind::SlidingGqa { heads: 16, kv_heads: 4, head_dim: 128,
+            window: 2048, sinks: false }));
+        assert!(spec.notes[0].contains("taps [2, 6, 10, 18, 22] of LiquidAI/LFM3-1.7B")
+            && spec.notes[0].contains("positions up to 128000"), "{}", spec.notes[0]);
+        assert!(spec.notes[1].starts_with("non-causal") && spec.notes[1].contains("interleaved rotary pairs"), "{}", spec.notes[1]);
+        // A native config that lost a key is refused, not read as the Qwen3 layout.
+        let mut broken = config;
+        broken.as_object_mut().unwrap().remove("rope_is_neox_style");
+        assert!(DFLASH2.spec(&self::checkpoint(broken)).is_err());
     }
 
     #[test]

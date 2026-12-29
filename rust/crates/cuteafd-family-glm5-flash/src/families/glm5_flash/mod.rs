@@ -115,8 +115,6 @@ use std::time::Instant;
 /// What every GLM 5.3 Flash command needs to stand up the engine.
 #[derive(Debug, Clone, clap::Args)]
 pub struct EngineArgs {
-    #[arg(skip)]
-    nextn: Option<fitq2::mtp::qualification::NextN>,
     #[command(flatten)]
     pub attention: crate::cli::CoreViewArgs,
     /// Bounded rank-local decode/verify graph replay; off runs decode eagerly and charges no reserve.
@@ -1177,7 +1175,6 @@ mod draft_cli_tests {
             assert!(glmf_startup_program(&live, false, true) && !glmf_startup_program(&live, false, false), "{live}");
         }
         assert!(glmf_startup_program("glmf_kda_m64_live", false, false));
-        assert!(!glmf_startup_program("glmf_stage_nextn_index_m64", false, false));
         assert!(glmf_startup_program("glmf_sparse_mla_decode_m64_bf16_live", false, false));
         assert!(!glmf_startup_program("glmf_sparse_mla_decode_m128_bf16", false, false));
         assert!(!glmf_startup_program("glmf_sparse_mla_decode_m128_bf16_live", false, false));
@@ -2631,8 +2628,8 @@ fn check_options(args: &EngineArgs) -> Result<()> {
         );
         if mode.is_online() {
             ensure!(
-                args.draft.is_none() && args.nextn.is_none(),
-                "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft / NextN) until \
+                args.draft.is_none(),
+                "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (--draft) until \
                  Step 4 residency-independent combine preserves strict bitwise spec == decode \
                  invariance; drop --draft or use EXPERT_SWAP_BOUNDARY=static"
             );
@@ -2701,10 +2698,6 @@ fn step_settings(args: &EngineArgs, index_cache: engine::IndexCache) -> engine::
 /// Every program a step can launch inside a decode graph capture is loaded; the engine launches no
 /// other family's program.
 pub fn glmf_startup_program(name: &str, split: bool, wide: bool) -> bool {
-    // The NextN workspace binds its own index kernel only when needed.
-    if name.starts_with("glmf_stage_nextn_index_") {
-        return false;
-    }
     let base = name.strip_suffix("_live").unwrap_or(name);
     let stem = base.strip_suffix("_bf16").unwrap_or(base);
     cuteafd_core::coordinator_programs::fp8_base_record(base) == cuteafd_core::MlaKvLayout::Fp8
@@ -3116,10 +3109,6 @@ fn open_selected(args: &EngineArgs, allow_fitq2: bool) -> Result<Opened> {
     args.fitq_decode.check_checkpoint(&args.snapshot, cfg.family_id(), codebook)?;
     if args.fitq_decode.int8() {
         check_decode(args.fitq_decode, args.resolved_decode_rows())?;
-        // The installed programs answer for a slot package's codes (`fitq2::rtx_requests`).
-        if let Some(exl3) = experts.as_ref().and_then(|catalog| catalog.exl3()).filter(|exl3| exl3.fitq2_abi.is_paired()) {
-            args.fitq_decode.opt_in().check_tiers(exl3.decoder_tiers())?;
-        }
     }
     // SAFETY: the library is the cuteafd native shim built for this engine.
     let library = std::sync::Arc::new(unsafe { NativeLibrary::load(&args.native_lib) }?);
@@ -4266,13 +4255,6 @@ impl Opened {
         }
         engine.bind_expert_homes(placement, &spark_layers, args.skip_experts)?;
         engine.log_input_rotations()?;
-        if args.nextn.is_some() {
-            let nextn_device = crate::shared::memory::device::Device { library: &self.library, id: devices[0] };
-            engine.nextn_hidden = Some(crate::shared::memory::device::Allocation::new(nextn_device,
-                fitq2::mtp::qualification::verify_bytes(self.cfg.hidden),
-                crate::shared::memory::Tag::drafter_workspace("glmf/nextn/hidden"))?);
-            engine.nextn = Some(fitq2::mount_nextn(nextn_device, &self.view)?);
-        }
         finish_loading(&self.library, &mut engine, |engine| {
             engine.drafter = self.load_drafter(args, &programs, stream, &engine.embedding, prepared_draft.take(), draft_read,
                 if args.tp2_dflash { Some(engine.draft_exchange()?) } else { None },

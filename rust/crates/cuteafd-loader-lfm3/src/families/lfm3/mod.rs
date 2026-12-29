@@ -1,5 +1,6 @@
 //! Native LiquidAI LFM3 checkpoint geometry and ModelOpt tensor contract.
 pub mod cache;
+pub mod draft;
 pub mod bms_admission;
 pub mod programs;
 pub mod workspace;
@@ -280,5 +281,8 @@ impl ModelWeights {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod testing;
 #[cfg(test)]
 mod tests;

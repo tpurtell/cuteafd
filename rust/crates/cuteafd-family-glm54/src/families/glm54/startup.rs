@@ -7,7 +7,7 @@ use super::{
     draft::Drafter,
     engine::Engine,
     experts,
-    host::Host,
+    host::{Host, PartialExpertCache},
     media::{self, Vision},
     options::EngineArgs,
     prefill::Limits,
@@ -97,7 +97,12 @@ impl Planned {
             expert_usage: args.expert_usage_reader.configure(args.expert_usage, false).map_err(anyhow::Error::msg)?,
             resident_weight_limit: Some(budget::resident_weight_limit()) })?;
         let (onboard, _) = args.onboard(inputs.routed.len());
-        let admitted = admission::admit(&launch, &inputs, onboard, replies).map_err(|error| match error.downcast::<TooSmall>() {
+        let swap = admission::ExpertSwapOptions {
+            boundary: args.expert_swap_boundary,
+            budget_bytes: args.expert_static_budget_bytes,
+            ranking: args.load_expert_static_ranking()?,
+        };
+        let (inputs, admitted) = admission::admit_with_boundary(&launch, inputs, onboard, replies, &swap).map_err(|error| match error.downcast::<TooSmall>() {
             Ok(small) => anyhow::anyhow!("GLM-5.4 does not fit: {small}. {}", small.remedy),
             Err(error) => error,
         })?;
@@ -156,7 +161,12 @@ impl Planned {
         fitq2::publish_activations("GLM-5.4", self.launch.activations());
         tracing::info!(cards = ?self.on_cards(), sparks = ?self.on_sparks(), pool_tokens = placement.pool_tokens, context = self.admitted.solved.served_context(),
             kv = %self.launch.catalog.cfg.kv_cache, decode_rows = shape.decode_rows, prefill_rows = shape.prefill_rows, prefill_waves = shape.waves,
-            decode_graphs = args.decode_graphs, drafts = ?self.drafts(), "GLM-5.4 launch");
+            decode_graphs = args.decode_graphs, drafts = ?self.drafts(), expert_swap_boundary = %args.expert_swap_boundary,
+            partial_layers = self.admitted.partial_expert_cache.as_ref().map_or(0, |c| c.partial_layer_ids.len()),
+            "GLM-5.4 launch");
+        if args.expert_swap_boundary.is_enabled() {
+            routed::expert_swap_unqualified_warning(args.expert_swap_boundary, self.inputs.sparks).emit();
+        }
         ResolvedSettings::prefill(self.prefill)
             .value("decode-rows", shape.decode_rows)
             .value("decode-graphs", args.decode_graphs)
@@ -184,10 +194,27 @@ impl Planned {
     fn budgets(&self, kind: &str, count: usize) -> Result<Vec<usize>> { budget::available(&self.admitted.solved, kind, count) }
 
     /// The link to the Sparks, whose experts are loaded.
-    fn link<'a>(&self, args: &EngineArgs, library: &'a Arc<NativeLibrary>, device: Device<'a>) -> Result<SparkLink<'a>> {
+    fn link<'a>(
+        &self,
+        args: &EngineArgs,
+        library: &'a Arc<NativeLibrary>,
+        device: Device<'a>,
+        masked_routes: bool,
+        route_observer: Option<Arc<crate::shared::experts::cache::WaveRouteObserver>>,
+    ) -> Result<SparkLink<'a>> {
         let cfg = &self.launch.catalog.cfg;
         let link = self.inputs.links.first().context("the plan has no link to the Sparks")?.clone();
-        spark_start::link(library, device, &args.peers, link, self.launch.shape.most_rows(), cfg.hidden, cfg.topk)
+        spark_start::link_with_cache(
+            library,
+            device,
+            &args.peers,
+            link,
+            self.launch.shape.most_rows(),
+            cfg.hidden,
+            cfg.topk,
+            masked_routes,
+            route_observer,
+        )
     }
 }
 
@@ -232,7 +259,7 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
     let (launch, prefill) = open(args, &view, &sms)?;
     let programs = devices[0].run(|| Ok(library.programs()?.with_manifest_for_sms(&args.manifest, sms[0] as usize)?))?;
     let wanted = launch.program_set();
-    let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, |_| &wanted)?;
+    let (inventory, cards) = fitq2::measure(&library, &ids, &programs, ID, "fitq2", |_| &wanted)?;
     let sparks = match launch.bank.sparks { 0 => Vec::new(), _ => spark_memory::runtime_bytes(&args.peers.iter().map(ToString::to_string).collect::<Vec<_>>())? };
     let mut planned = Planned::solve(args, launch, prefill, &sms, Machine { cards, sparks, host }, spark_reply::requested())?;
     let transfer = planned.prepare_transfer(main, &ids)?;
@@ -264,19 +291,72 @@ pub fn with_runtime<T>(args: &EngineArgs, run: impl for<'r, 'a> FnOnce(Runtime<'
             (media, owners)
         }
         None => {
-            let checked = experts::check_cards(&view, &planned.launch.bank, &working.rtx_layers, &ids, &planned.budgets("rtx", ids.len())?)?;
-            let pending = admission.map(|a| a.start(&args.peers)).transpose()?;
-            load_while_admitting(pending, || {
-                let media = start_media()?;
-                let engine = planned.engine(&programs, &devices)?;
-                Ok((media, (engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?)))
-            })?
+            if let Some(cache) = &planned.admitted.partial_expert_cache {
+                let checked = experts::check_card_partial(&view, &planned.launch.bank, cache, ids[0], planned.budgets("rtx", 1)?[0])?;
+                let pending = admission.map(|a| a.start(&args.peers)).transpose()?;
+                load_while_admitting(pending, || {
+                    let media = start_media()?;
+                    let engine = planned.engine(&programs, &devices)?;
+                    let lane = experts::mount_card_partial(devices[0], &view, &planned.launch.bank, checked, cache.workspace_rows)?;
+                    Ok((media, (engine, vec![Some(lane)])))
+                })?
+            } else {
+                let checked = experts::check_cards(&view, &planned.launch.bank, &working.rtx_layers, &ids, &planned.budgets("rtx", ids.len())?)?;
+                let pending = admission.map(|a| a.start(&args.peers)).transpose()?;
+                load_while_admitting(pending, || {
+                    let media = start_media()?;
+                    let engine = planned.engine(&programs, &devices)?;
+                    Ok((media, (engine, experts::mount_cards(&devices, &view, &planned.launch.bank, checked)?)))
+                })?
+            }
         }
     };
     let health = media.encoder().health_handle();
-    let link = remote.then(|| planned.link(args, &library, devices[0])).transpose()?;
+    let partial = if let Some(cache) = &planned.admitted.partial_expert_cache {
+        ensure!(
+            cache.online.is_none() || planned.inputs.draft.is_none(),
+            "GLM-5.4 EXPERT_SWAP_BOUNDARY=on refuses speculative drafting"
+        );
+        let lane = mounted
+            .first()
+            .and_then(Option::as_ref)
+            .context("GLM-5.4 partial expert cache requires mounted RTX expert lane on GPU 0")?;
+        let weights_owner = lane.immutable_weights();
+        Some(PartialExpertCache::new(
+            &library,
+            devices[0],
+            &planned.launch.catalog.cfg,
+            planned.launch.shape.decode_rows,
+            cache,
+            &args.peers,
+            |layer_id| {
+                use crate::shared::experts::rtx::RtxExpertLayer as _;
+                lane.fitq2_swap_target(layer_id)
+            },
+            vec![Box::new(weights_owner)],
+        )?)
+    } else {
+        None
+    };
+    let masked_routes = partial.is_some();
+    let route_observer = partial.as_ref().and_then(PartialExpertCache::observer);
+    let link = remote
+        .then(|| planned.link(args, &library, devices[0], masked_routes, route_observer))
+        .transpose()?;
     let sizes = planned.sizes()?;
-    let mut host = Host::new(&programs, &engine, &planned.launch.dense.cards[0], sizes.prefill.logit_rows, mounted, link)?;
+    let explicit_onboard = partial
+        .is_some()
+        .then(|| planned.on_cards().into_iter().collect());
+    let mut host = Host::new_with_partial(
+        &programs,
+        &engine,
+        &planned.launch.dense.cards[0],
+        sizes.prefill.logit_rows,
+        mounted,
+        explicit_onboard,
+        partial,
+        link,
+    )?;
     host.usage = planned.usage(args, &library)?;
     if let Some(draft) = &planned.inputs.draft {
         let drafter = Drafter::start(&library, &programs, &draft.drafter, &engine, &host, |load| push::load_alone(&draft.drafter.snapshot, &devices, load))?;

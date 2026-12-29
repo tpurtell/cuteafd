@@ -9,7 +9,7 @@ use cuteafd_loader_placement::{
     formats::{
         fitq2::{
             DenseProjectionStaging, ExactTensorStaging, ExpertTileOrder, RoutedLayerStaging,
-            fitq2_routed_abi, plan_dense_projection, plan_exact_staging, plan_routed_layer_staging_abi,
+            plan_dense_projection, plan_exact_staging, plan_routed_layer_staging_ep,
         },
         fitq2_jobs::{StagingJob, dense_units, exact_units, routed_units, staging_jobs},
     },
@@ -124,11 +124,10 @@ fn main() -> Result<()> {
     let view = CheckpointView::select(&snapshot, CoreView::Original)?;
     let manifest = view.fitq2().context("not a FITQ 2.0 package")?;
     let prefixes: BTreeSet<String> = manifest.records.keys().filter_map(|n| n.split_once(".experts.").map(|(p, _)| p.to_owned())).collect();
-    let abi = if layers.is_empty() { Default::default() } else { fitq2_routed_abi(&view)? };
     let routed = layers.iter().map(|layer| {
         let prefix = prefixes.iter().find(|p| p.split('.').any(|s| s == layer) && !p.contains("mtp"))
             .with_context(|| format!("no routed layer {layer}"))?;
-        plan_routed_layer_staging_abi(&view, prefix, world, rank, ep_groups, ep_rank, spark, false, ExpertTileOrder::InputMajor, abi)
+        plan_routed_layer_staging_ep(&view, prefix, world, rank, ep_groups, ep_rank, spark, false, ExpertTileOrder::InputMajor)
     }).collect::<Result<Vec<RoutedLayerStaging>>>()?;
     // The probe splits every matrix by its outputs, which not every family does, so some may not divide.
     let (mut skipped, mut staged) = (Vec::new(), Vec::new());

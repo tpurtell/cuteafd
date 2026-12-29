@@ -593,137 +593,6 @@ impl<'a> Exl3Tp2Weights<'a> {
 #[doc(hidden)]
 pub mod fixture {
     use super::*;
-    pub fn write_rtx_decode(root: &Path) -> Result<()> {
-        let base: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("m1/v41_exl3.json"))?)?;
-        for cap in [1u64, 16, 64] {
-            let mut doc = base.clone();
-            doc["capacity"] = cap.into();
-            for name in ["fc2", "output"] {
-                doc["buffers"][name]["bytes"] =
-                    (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
-            }
-            doc["activations"] = "a8".into();
-            doc["a8_decode"] = true.into();
-            doc.as_object_mut().unwrap().remove("route_block");
-            let dir = root.join(format!("m{cap}-a8-decode"));
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
-        }
-        Ok(())
-    }
-
-    pub fn write_rtx_package(
-        root: &Path,
-        geometry: ExpertGeometry,
-        tp: usize,
-        bits: [usize; 2],
-        tile_order: ExpertTileOrder,
-        compute: [u32; 2],
-        output_dtype: &str,
-        with_a8: bool,
-    ) -> Result<()> {
-        let row_policy = Exl3RowPolicy::for_geometry(geometry);
-        let hidden = geometry.hidden as usize;
-        let width = geometry.intermediate as usize / tp;
-        let activation = match geometry.activation() {
-            cuteafd_core::FfnActivation::ClampedRelu2 { .. } => "clamped_relu2",
-            _ => "silu",
-        };
-        let layout_tag = staging::routed_layout_name(tile_order);
-        let write_one = |dir_name: &str, cap: u32, a8: bool| -> Result<()> {
-            let dir = root.join(dir_name);
-            std::fs::create_dir_all(&dir)?;
-            let routed = cap as usize * geometry.topk as usize;
-            let ws_words = if a8 { 4_195_712usize } else { 194usize };
-            let mut doc = serde_json::json!({
-                "schema": "cuteafd.v41-exl3-aot.v1",
-                "sparkinfer_revision": "test-rev",
-                "compute": compute,
-                "sms": if compute == [12, 1] { 48 } else { 188 },
-                "capacity": cap,
-                "decode_capacity": cap <= Exl3Prefill::DECODE_ROWS,
-                "hidden": hidden,
-                "intermediate": width,
-                "experts": geometry.experts,
-                "top_k": geometry.topk,
-                "output_dtype": output_dtype,
-                "activation": activation,
-                "codebook": "fitq",
-                "fitq_abi": 1,
-                "fitq2_routed_layout": layout_tag,
-                "bits": bits,
-                "swiglu_limit": geometry.swiglu_limit(),
-                "direct": false,
-                "route_block": if a8 { 64 } else { 8 },
-                "warp_specialized": a8,
-                "tile": [64, 256, 64, 256],
-                "blocks_per_sm": 1,
-                "trellis_lut": { "file": "trellis_lut.bin", "bytes": 4096, "sha256": "00" },
-                "objects": [
-                    {
-                        "label": "v41_exl3_core",
-                        "pointer_slots": if a8 {
-                            vec!["up_suh_ptr", "down_svh_ptr", "output_ptr"]
-                        } else {
-                            vec!["up_suh_ptr"]
-                        },
-                        "scalar_slots": if a8 { vec!["active_m", "accum_shift"] } else { vec!["active_m"] }
-                    },
-                    {
-                        "label": "v41_exl3_sum",
-                        "pointer_slots": ["fc2_ptr", "output_ptr"],
-                        "scalar_slots": ["active_m"]
-                    }
-                ],
-                "buffers": {
-                    "fc2": { "bytes": routed * hidden * 2, "dtype": "torch.float16", "allocation": "fc2", "zero_on_create": false },
-                    "output": {
-                        "bytes": cap as usize * hidden * if output_dtype == "fp32" { 4 } else { 2 },
-                        "dtype": if output_dtype == "fp32" { "torch.float32" } else { "torch.bfloat16" },
-                        "allocation": "output",
-                        "zero_on_create": false
-                    },
-                    "workspace": {
-                        "bytes": ws_words * 4,
-                        "dtype": "torch.int32",
-                        "allocation": "workspace",
-                        "zero_on_create": true
-                    }
-                }
-            });
-            if a8 {
-                let act_stride = (width + width / 16 + 15) & !15;
-                doc["activations"] = serde_json::json!("a8");
-                doc["fitq_ws_a8"] = serde_json::json!({
-                    "abi_version": 315,
-                    "schedule": "fused",
-                    "accum_bits": 32,
-                    "workspace_words": ws_words,
-                    "tok_exp_off": 16_778_752,
-                    "in_kernel_finalize": false,
-                    "activated_stride_bytes": act_stride,
-                    "sum_input": { "buffer": "workspace", "offset_bytes": 1536 },
-                    "zero_initialized": true,
-                    "exclusive_owner": true,
-                    "prefill_only": true,
-                    "prerotate": true,
-                    "broadcast_suh": true,
-                    "shared_fc1_rotation": false
-                });
-            }
-            std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
-            Ok(())
-        };
-        for cap in row_policy.capacities(1024)? {
-            write_one(&format!("m{cap}"), cap, false)?;
-            if with_a8 && cap > Exl3Prefill::DECODE_ROWS {
-                write_one(&format!("m{cap}-a8"), cap, true)?;
-            }
-        }
-        Ok(())
-    }
-
     /// Build a single FITQ 2.0 slot export manifest (`v41_exl3.json`) matching
     /// SparkInfer `f59acd76fc8f` buffer sizes, aliasing, and slot ABI contracts
     /// down to the exact byte (for both SM120 RTX and SM121 Spark).
@@ -841,9 +710,10 @@ pub mod fixture {
                 "exclusive_owner": true,
                 "prefill_only": true,
                 "prerotate": true,
-                // An export records the one form of its FC1 rows: two per token, or one for both matrices.
-                "broadcast_suh": !spark,
-                "shared_fc1_rotation": spark
+                // An export records the one form of its FC1 rows: its own row per matrix, or on a Spark one row for
+                // the gate and the up matrix. Ungated experts have one matrix and no shared row.
+                "broadcast_suh": !(spark && gated),
+                "shared_fc1_rotation": spark && gated
             }));
         } else {
             let rot_bytes = routes * hidden * 2;
@@ -1093,23 +963,21 @@ pub mod fixture {
         Ok(())
     }
 
-    /// Add the INT8 decode programs (`m<c>-a8-decode`) of class `program` to a rank's layout of the slot package of class
-    /// `package`.
+    /// Add the INT8 decode programs (`m<c>-a8-decode`) to a rank's layout of the slot package of `class`.
     pub fn write_slot_a8_decode(
         root: &Path,
         geometry: ExpertGeometry,
         tp: usize,
-        [package, program]: [cuteafd_loader_io::formats::fitq2::slots::SlotClass; 2],
+        class: cuteafd_loader_io::formats::fitq2::slots::SlotClass,
         tile_order: ExpertTileOrder,
         spark: bool,
     ) -> Result<()> {
         use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
         let (compute, output) = if spark { ([12, 1], "bf16") } else { ([12, 0], "fp32") };
         for cap in cuteafd_loader_placement::plan::fitq_decode::ROUTED_CAPACITIES {
-            let mut doc = slot_export_manifest(
-                geometry, tp, 1, program, SlotKernel::A8Decode, tile_order, compute, output, cap,
+            let doc = slot_export_manifest(
+                geometry, tp, 1, class, SlotKernel::A8Decode, tile_order, compute, output, cap,
             );
-            doc["bits"] = serde_json::json!(package.menu());
             let dir = root.join(format!("m{cap}-a8-decode"));
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec_pretty(&doc)?)?;
@@ -1181,9 +1049,9 @@ pub mod fixture {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ2, FITQ_FQ3, FITQ_Q2K3P5, FITQ_Q3K2P5, FITQ_Q4K6};
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel};
 
-    use super::fixture::write_rtx_package;
+    use super::fixture::{slot_export_manifest, write_rtx_slot_package, write_slot_a8_decode, write_slot_programs};
 
     /// Under INT8 decode every launch up to 64 rows runs an `m<capacity>-a8-decode` export and every wider one a prefill
     /// export, never a 16-bit decode one; all three share one reduction, so a row's bits don't depend on the wave.
@@ -1193,19 +1061,12 @@ mod tests {
         let geom = ExpertGeometry::QWEN4_MOE;
         let order = ExpertTileOrder::InputMajor;
         let tmp = tempfile::tempdir()?;
-        write_rtx_package(tmp.path(), geom, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], order, [12, 0], "fp32", false)?;
+        let ladder = Exl3RowPolicy::for_geometry(geom).capacities(1024)?;
+        write_rtx_slot_package(tmp.path(), geom, 1, SlotClass::M, order, [12, 0], "fp32", &ladder, false, false)?;
         let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
         assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), 1, 1024, int8, order).is_err(), "no INT8 programs yet");
-        let base: serde_json::Value = serde_json::from_slice(&std::fs::read(tmp.path().join("m1/v41_exl3.json"))?)?;
-        let write = |cap: u64, edit: &dyn Fn(&mut serde_json::Value)| -> Result<()> {
-            let mut doc = base.clone();
-            doc["capacity"] = cap.into();
-            for name in ["fc2", "output"] {
-                doc["buffers"][name]["bytes"] = (base["buffers"][name]["bytes"].as_u64().unwrap() * cap).into();
-            }
-            doc["activations"] = "a8".into();
-            doc["a8_decode"] = true.into();
-            doc.as_object_mut().unwrap().remove("route_block");
+        let write = |cap: u32, edit: &dyn Fn(&mut serde_json::Value)| -> Result<()> {
+            let mut doc = slot_export_manifest(geom, 1, 1, SlotClass::M, SlotKernel::A8Decode, order, [12, 0], "fp32", cap);
             edit(&mut doc);
             let dir = tmp.path().join(format!("m{cap}-a8-decode"));
             std::fs::create_dir_all(&dir)?;
@@ -1231,7 +1092,7 @@ mod tests {
             assert_eq!(capacities[index], capacity, "{rows} rows");
         }
         for (key, value) in [("a8_decode", serde_json::json!(false)), ("activations", "a16".into()), ("fitq_abi", 2.into()),
-            ("route_block", 64.into()), ("objects", serde_json::json!([base["objects"][0]]))] {
+            ("route_block", 64.into()), ("objects", serde_json::json!([{"label": "v41_exl3_core"}]))] {
             write(16, &|doc| doc[key] = value.clone())?;
             assert!(requests(1024, int8).is_err(), "{key}");
         }
@@ -1248,18 +1109,19 @@ mod tests {
         use crate::shared::experts::exl3::execution::Exl3ReductionPlan;
         let order = ExpertTileOrder::InputMajor;
         let int8 = RoutedPrograms { decode: Policy::Int8, ..Policy::Exact.into() };
-        for (geom, tp, bits) in [
-            (ExpertGeometry::GLM5_FLASH, 1, [FITQ_FQ2, FITQ_FQ3]),
-            (ExpertGeometry::GLM5_FLASH, 2, [FITQ_FQ2, FITQ_FQ3]),
-            (ExpertGeometry::NEMOCHONK_NANO, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
-            (ExpertGeometry::NEMOCHONK_NANO, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
-            (ExpertGeometry::NEMOCHONK_FLASH, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
-            (ExpertGeometry::NEMOCHONK_FLASH, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5]),
+        for (geom, tp) in [
+            (ExpertGeometry::GLM5_FLASH, 1),
+            (ExpertGeometry::GLM5_FLASH, 2),
+            (ExpertGeometry::NEMOCHONK_NANO, 1),
+            (ExpertGeometry::NEMOCHONK_NANO, 2),
+            (ExpertGeometry::NEMOCHONK_FLASH, 1),
+            (ExpertGeometry::NEMOCHONK_FLASH, 2),
         ] {
             let tmp = tempfile::tempdir()?;
-            write_rtx_package(tmp.path(), geom, tp, bits, order, [12, 0], "fp32", false)?;
+            write_rtx_slot_package(tmp.path(), geom, tp, SlotClass::M, order, [12, 0], "fp32",
+                &Exl3RowPolicy::for_geometry(geom).capacities(1024)?, false, false)?;
             assert!(fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 1024, int8, order).is_err());
-            fixture::write_rtx_decode(tmp.path())?;
+            write_slot_a8_decode(tmp.path(), geom, tp, SlotClass::M, order, false)?;
             let exact_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, Policy::Exact, order)?;
             let int8_64 = fitq2_rtx_workspace_requests(geom, tmp.path(), tp, 64, int8, order)?;
             assert_eq!(int8_64[1], exact_64[1]);
@@ -1307,9 +1169,8 @@ mod tests {
             ("GLM Flash, EXL3_DECODE=int8", ExpertGeometry::GLM5_FLASH, Policy::Int8, Policy::Int8),
         ] {
             let tmp = tempfile::tempdir()?;
-            write_rtx_package(tmp.path(), geom, 1, [FITQ_FQ2, FITQ_FQ3], ExpertTileOrder::InputMajor, [12, 0], "fp32", true)?;
-            fixture::write_rtx_decode(tmp.path())?;
             let programs = RoutedPrograms { prefill, decode, c6_decode: false };
+            write_slot_programs(tmp.path(), geom, 1, SlotClass::M, ExpertTileOrder::InputMajor, programs, false, 1024)?;
             let ladder = Exl3RowPolicy::for_geometry(geom);
             let capacities = programs.capacities(ladder, 1024)?;
             let plan = Exl3ReductionPlan::new(&capacities.iter().map(|&c| tmp.path().join(programs.export(c))).collect::<Vec<_>>())?;
@@ -1338,15 +1199,17 @@ mod tests {
 
     #[test]
     fn fitq2_rtx_workspace_validates_qwen4_nemochonk_glmf_and_rejects_mismatches() -> Result<()> {
-        for (geom, tp, bits, order, with_a8) in [
-            (ExpertGeometry::QWEN4_MOE, 1, [4, FITQ_Q4K6], ExpertTileOrder::InputMajor, false),
-            (ExpertGeometry::QWEN4_MOE, 2, [4, FITQ_Q4K6], ExpertTileOrder::N64Major, false),
-            (ExpertGeometry::GLM5_FLASH, 2, [FITQ_FQ2, FITQ_FQ3], ExpertTileOrder::InputMajor, true),
-            (ExpertGeometry::NEMOCHONK_FLASH, 2, [FITQ_Q3K2P5, FITQ_Q2K3P5], ExpertTileOrder::InputMajor, true),
-            (ExpertGeometry::NEMOCHONK_NANO, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5], ExpertTileOrder::N64Major, true),
+        // The exports of a gated geometry's package may include the INT8 prefill ones.
+        for (geom, tp, class, order, with_a8) in [
+            (ExpertGeometry::QWEN4_MOE, 1, SlotClass::X, ExpertTileOrder::InputMajor, false),
+            (ExpertGeometry::QWEN4_MOE, 2, SlotClass::X, ExpertTileOrder::N64Major, false),
+            (ExpertGeometry::GLM5_FLASH, 2, SlotClass::M, ExpertTileOrder::InputMajor, true),
+            (ExpertGeometry::NEMOCHONK_FLASH, 2, SlotClass::M, ExpertTileOrder::InputMajor, false),
+            (ExpertGeometry::NEMOCHONK_NANO, 1, SlotClass::M, ExpertTileOrder::N64Major, false),
         ] {
             let tmp = tempfile::tempdir()?;
-            write_rtx_package(tmp.path(), geom, tp, bits, order, [12, 0], "fp32", with_a8)?;
+            write_rtx_slot_package(tmp.path(), geom, tp, class, order, [12, 0], "fp32",
+                &Exl3RowPolicy::for_geometry(geom).capacities(1024)?, false, with_a8)?;
             let exact = fitq2_rtx_workspace_bytes(geom, tmp.path(), tp, 1024, Policy::Exact, order)?;
             assert!(exact > 0);
             if with_a8 {
@@ -1369,14 +1232,16 @@ mod tests {
 
         // SM121 BF16 Spark package must be rejected by RTX coordinator workspace planner.
         let spark_tmp = tempfile::tempdir()?;
-        write_rtx_package(
+        write_rtx_slot_package(
             spark_tmp.path(),
             ExpertGeometry::QWEN4_MOE,
             2,
-            [4, FITQ_Q4K6],
+            SlotClass::X,
             ExpertTileOrder::InputMajor,
             [12, 1],
             "bf16",
+            &Exl3RowPolicy::for_geometry(ExpertGeometry::QWEN4_MOE).capacities(1024)?,
+            false,
             false,
         )?;
         assert!(
@@ -1400,7 +1265,7 @@ mod tests {
     /// selection, and fail-closed checks on missing/mismatched slot exports.
     #[test]
     fn glmf_fitq2_slot_workspace_exact_sparkinfer_bytes_and_fail_closed() -> Result<()> {
-        use cuteafd_loader_io::formats::fitq2::slots::{SLOT_SENTINEL_BYTES, SlotClass, SlotKernel};
+        use cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES;
         use cuteafd_loader_placement::serving_capacity::{Exl3Epilogue, Exl3WorkspaceLayout};
 
         let geom = ExpertGeometry::GLM5_FLASH;
@@ -1459,7 +1324,7 @@ mod tests {
         ] {
             for &(cap, expected_delta) in expected_deltas {
                 let doc = fixture::slot_export_manifest(
-                    geom, tp, 1, SlotClass::L, SlotKernel::A16Prefill, order, [12, 0], "fp32", cap,
+                    geom, tp, 1, SlotClass::M, SlotKernel::A16Prefill, order, [12, 0], "fp32", cap,
                 );
                 let slot_buffers = doc["buffers"].as_object().unwrap();
                 let slot_scratch: u64 = slot_buffers
@@ -1489,7 +1354,7 @@ mod tests {
         for tp in [1usize, 2] {
             let tmp = tempfile::tempdir()?;
             fixture::write_rtx_slot_package(
-                tmp.path(), geom, tp, SlotClass::L, order, [12, 0], "fp32", &caps, true, true,
+                tmp.path(), geom, tp, SlotClass::M, order, [12, 0], "fp32", &caps, true, true,
             )?;
             for c6_decode in [false, true] {
                 for prefill in [Policy::Exact, Policy::Int8] {
@@ -1531,7 +1396,7 @@ mod tests {
             // Fail closed when m80-c6 holds the generic kernel instead of c6.
             std::fs::create_dir_all(tmp.path().join("m80-c6"))?;
             let wrong_kernel = fixture::slot_export_manifest(
-                geom, tp, 1, SlotClass::L, SlotKernel::A16Decode, order, [12, 0], "fp32", 80,
+                geom, tp, 1, SlotClass::M, SlotKernel::A16Decode, order, [12, 0], "fp32", 80,
             );
             std::fs::write(
                 tmp.path().join("m80-c6/v41_exl3.json"),
@@ -1896,22 +1761,26 @@ mod tests {
         )?;
 
         let pkg = tempfile::tempdir_in(fixture.directory())?;
-        write_rtx_package(
+        write_rtx_slot_package(
             pkg.path(),
             geom,
             2,
-            [FITQ_FQ2, FITQ_FQ3],
+            SlotClass::M,
             ExpertTileOrder::InputMajor,
             [12, 0],
             "fp32",
+            &Exl3RowPolicy::for_geometry(geom).capacities(1024)?,
+            true,
             true,
         )?;
         let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+        // fq2 and fq3 have C6 bodies, so the checkpoint decodes with C6.
+        let policy = RoutedPrograms { c6_decode: true, ..Policy::Exact.into() };
         // 0. BLOCKER 1 & IMPORTANT 3: spark=true plan AND swapped layer plans fail closed before any alloc.
         let allocs_before = fixture.events()?.matches('D').count();
         let workspace = |rows| -> Result<RtxWorkspace> {
-            Ok(RtxWorkspace { rows, policy: Policy::Exact.into(),
-                requests: fitq2_rtx_workspace_requests(geom, pkg.path(), 2, rows, Policy::Exact, ExpertTileOrder::InputMajor)? })
+            Ok(RtxWorkspace { rows, policy,
+                requests: fitq2_rtx_workspace_requests(geom, pkg.path(), 2, rows, policy, ExpertTileOrder::InputMajor)? })
         };
         let spark_plan = cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging(
             &view,
@@ -2093,7 +1962,6 @@ mod tests {
         use crate::shared::memory::{device::{Allocation, Stream}, TEST};
         use cuteafd_ffi::{expert_usage::UsagePhase, native_library_lifetime_fixture::Fixture};
         use cuteafd_loader_glm54::families::glm54::{live, routed::{RoutedBank, RoutedRequest, PROGRAMS}, testing, Catalog};
-        use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
         use cuteafd_loader_placement::plan::{checkpoint::CoreView, fitq_decode, fitq_prefill::Request};
         use std::collections::BTreeSet;
 
@@ -2111,7 +1979,6 @@ mod tests {
         let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let catalog = Catalog::open(&view)?;
         let routed = catalog.routed_programs(&view)?;
-        let Fitq2RoutedPrograms::Slots(slots) = routed else { anyhow::bail!("GLM-5.4 has slot programs") };
         let rows = 256;
         let bank = RoutedBank::open(&view, &catalog, &RoutedRequest { programs: &testing::write_programs(dir.path(), routed, &[2], &[]),
             cards: 2, sparks: 0, rows, decode_rows: 64, prefill: Request::Auto, decode: fitq_decode::Request::AUTO })?;
@@ -2119,9 +1986,9 @@ mod tests {
         let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(plain), rows)?;
         let install = |name: &str, geometry: ExpertGeometry| -> Result<(PathBuf, Vec<cuteafd_ffi::NativeLibrary>)> {
             let package = dir.path().join("packages").join(name);
-            write_slot_programs(&package, geometry, 2, slots.class, order, PROGRAMS, false, rows)?;
+            write_slot_programs(&package, geometry, 2, routed.class, order, PROGRAMS, false, rows)?;
             let directories: Vec<_> = capacities.iter().map(|&capacity| package.join(PROGRAMS.export(capacity))).collect();
-            let modules = install_cpu_slot_modules(&directories, geometry, 2, slots.class, 4)?;
+            let modules = install_cpu_slot_modules(&directories, geometry, 2, routed.class, 4)?;
             Ok((package, modules))
         };
         let (plain_dir, plain_modules) = install("plain", plain)?;

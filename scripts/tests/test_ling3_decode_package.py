@@ -238,8 +238,6 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
         types.SimpleNamespace(
             require_routed_mul1=lambda: called.append("mul1"),
             require_routed_mul1_k2p5=lambda: called.append("mul1-k2p5"),
-            require_routed_fitq=lambda: called.append("fitq"),
-            require_routed_fitq_ws_a8=lambda: called.append("fitq-a8"),
         ),
     )
     namespace = {
@@ -262,18 +260,13 @@ def test_b13_fitq_a8_and_ling_a16_validation_are_disjoint(tmp_path, monkeypatch)
         export(tmp_path, **i.exl3_options(), ling_identity=i, activations="a8")
     assert called == []
 
-    # Existing non-Ling A8 is still the FITQ WS packed-route path only;
-    # retaining the default A16 must not newly require its A8 pin feature.
+    # Routed FITQ 2.0 experts export as slot programs, never through the two-tier export.
     fitq = dict(intermediate=2048, experts=256, capacity=2048, bits=(4, 1046),
                 routing="packed", route_block=16, warp_specialized=True, codebook="fitq")
-    with pytest.raises(BeforeNativeSetup):
-        export(tmp_path, **fitq, activations="a8")
-    assert called == ["fitq-a8", "fitq"]
-    called.clear()
-    with pytest.raises(BeforeNativeSetup):
-        export(tmp_path, **fitq)
-    assert called == ["fitq"]
-    called.clear()
+    for options in (fitq, {**fitq, "activations": "a8"}):
+        with pytest.raises(ValueError, match="slot programs only"):
+            export(tmp_path, **options)
+    assert called == []
 
     # MUL1 int8 prefill (#898): packed, warp-specialized prefill capacities only.
     mul1 = dict(intermediate=2304, experts=384, capacity=1024, bits=(3, 4), routing="packed", route_block=64,

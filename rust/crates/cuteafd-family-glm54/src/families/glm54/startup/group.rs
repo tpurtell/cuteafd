@@ -9,6 +9,7 @@ use crate::shared::{
 };
 use cuteafd_core::memory_layout::Category;
 use cuteafd_ffi::push_ring::{DEFAULT_SLOT_BYTES, DEFAULT_SLOTS};
+#[cfg(test)]
 use cuteafd_loader_glm54::families::glm54::placement::spark_location;
 use cuteafd_loader_io::media::GLM54_MAX_IMAGE_TOKENS;
 use cuteafd_loader_placement::placement::planner::{Allocation, Lifetime, Location, Phase};
@@ -19,7 +20,7 @@ pub(super) enum Transfer {
     Pair(Receivers<2>),
 }
 
-pub(super) struct Receivers<const N: usize> {
+pub(in crate::families::glm54) struct Receivers<const N: usize> {
     dense: [usize; N],
     sets: Vec<[RtxSet; N]>,
     cards: Vec<experts::CardExperts>,
@@ -59,14 +60,21 @@ fn routed_target<'a, const N: usize>(
 }
 
 pub fn register_push_planner() {
-    admission::register_push_planner(|launch, inputs, prior| {
-        let mut layers = inputs.routed[..prior.placement.onboard_layers].to_vec();
-        layers.sort_unstable();
-        match launch.shape.gpus {
-            1 => Ok(price::<1>(launch, inputs, prior, &layers, None)?.admitted),
-            2 => Ok(price::<2>(launch, inputs, prior, &layers, None)?.admitted),
-            _ => anyhow::bail!("GLM-5.4 push requires one or two coordinator ranks"),
-        }
+    static REGISTER: std::sync::Once = std::sync::Once::new();
+    REGISTER.call_once(|| {
+        admission::register_push_planner(|launch, inputs, prior| {
+            let mut layers = if let Some(cache) = &prior.partial_expert_cache {
+                cache.rtx_layers.iter().map(|(id, _)| *id).collect()
+            } else {
+                inputs.routed[..prior.placement.onboard_layers].to_vec()
+            };
+            layers.sort_unstable();
+            match launch.shape.gpus {
+                1 => Ok(price::<1>(launch, inputs, prior, &layers, None)?.admitted),
+                2 => Ok(price::<2>(launch, inputs, prior, &layers, None)?.admitted),
+                _ => anyhow::bail!("GLM-5.4 push requires one or two coordinator ranks"),
+            }
+        });
     });
 }
 
@@ -106,22 +114,12 @@ fn price<const N: usize>(
         }
     };
 
-    // The resident arena is already owned by held_on_sparks. The packed signs
-    // span receive and initialization, whose pinned buffers never overlap.
-    let mut remote = inputs.routed[prior.placement.onboard_layers..].to_vec();
-    remote.sort_unstable();
-    for rank in 0..inputs.sparks {
-        let staged = launch.bank.spark_layers(&launch.view, rank, &remote)?;
-        let plans = staged.iter().map(|(_, p)| p).collect::<Vec<_>>();
-        let push = RoutedPush::new(&plans, 0)?;
-        let location = spark_location(rank);
-        charge(rank, "spark_pinned", location, push.spark_pinned_peak()?);
-        charge(rank, "spark_signs", location, push.tail_bytes());
-        charge(rank, "spark_coverage", location, push.coverage_bytes(launch.view.snapshot())?);
-    }
-
     let mut ranks = Vec::new();
     let mut bytes = [0; N];
+    let workspace_rows = prior
+        .partial_expert_cache
+        .as_ref()
+        .map_or(launch.bank.rows, |cache| cache.workspace_rows);
     for (rank, demand) in dense.iter().enumerate() {
         let mut routed_pinned = 0;
         if !layers.is_empty() {
@@ -131,8 +129,10 @@ fn price<const N: usize>(
                 .transpose()?;
             let entries = if let Some(card) = card {
                 card.check
-                    .verify_mount(rank, launch.bank.rows, routed::PROGRAMS, layers)?;
+                    .verify_mount(rank, workspace_rows, routed::PROGRAMS, layers)?;
                 &card.layers
+            } else if let Some(cache) = prior.partial_expert_cache.as_ref().filter(|_| rank == 0) {
+                &cache.rtx_layers
             } else {
                 staged = launch.bank.card_layers(&launch.view, rank, layers)?;
                 &staged
@@ -214,10 +214,12 @@ fn price<const N: usize>(
             vision.inventory.decoded_host_bytes = 0;
         }
     }
-    let admitted = inputs.admit(prior.solved.request.clone()).context(
+    let mut admitted = inputs.admit(prior.solved.request.clone()).context(
         "GLM-5.4 push staging does not fit. Check Spark capacity, free host memory or reduce HOST_CACHE_BYTES",
     )?;
     check_placement(prior, &admitted)?;
+    admitted.partial_expert_cache = prior.partial_expert_cache.clone();
+    admitted.partial_cache_fallback = prior.partial_cache_fallback.clone();
 
     Ok(Priced {
         inputs,
@@ -244,16 +246,30 @@ fn check_placement(prior: &Admitted, admitted: &Admitted) -> Result<()> {
 impl Planned {
     // Replay the solver with the selected receivers in place of the mount reader.
     // A different placement would invalidate the physical layers just preflighted.
-    pub(super) fn admit_transfer<const N: usize>(&mut self, ids: [i32; N]) -> Result<Receivers<N>> {
+    pub(in crate::families::glm54) fn admit_transfer<const N: usize>(&mut self, ids: [i32; N]) -> Result<Receivers<N>> {
         let launch = &self.launch;
-        let layers = self.on_cards();
-        let cards = experts::check_cards(
-            &launch.view,
-            &launch.bank,
-            &layers,
-            &ids,
-            &self.budgets("rtx", N)?,
-        )?;
+        let (layers, cards) = if let Some(cache) = &self.admitted.partial_expert_cache {
+            ensure!(N == 1, "GLM-5.4 partial expert cache push requires 1 coordinator GPU");
+            let layers: Vec<usize> = cache.rtx_layers.iter().map(|(id, _)| *id).collect();
+            let card = experts::check_card_partial(
+                &launch.view,
+                &launch.bank,
+                cache,
+                ids[0],
+                self.budgets("rtx", 1)?[0],
+            )?;
+            (layers, vec![card])
+        } else {
+            let layers = self.on_cards();
+            let cards = experts::check_cards(
+                &launch.view,
+                &launch.bank,
+                &layers,
+                &ids,
+                &self.budgets("rtx", N)?,
+            )?;
+            (layers, cards)
+        };
 
         let Priced {
             inputs,
@@ -274,7 +290,11 @@ impl Planned {
         devices: [Device<'d>; N],
         peers: &[std::net::SocketAddr],
     ) -> Result<(Engine<'d>, Vec<Option<Exl3Tp2<'d>>>)> {
-        let layers = self.on_cards();
+        let layers = if let Some(cache) = &self.admitted.partial_expert_cache {
+            cache.rtx_layers.iter().map(|(id, _)| *id).collect()
+        } else {
+            self.on_cards()
+        };
         let Receivers { dense, sets, cards } = transfer;
         let launch = &self.launch;
         let peers = Peers::Sparks { admission, peers, tile_order: launch.bank.tile_order };
@@ -323,14 +343,13 @@ impl Planned {
 }
 
 #[cfg(test)]
-fn install_group(planned: &Planned) -> Result<Admitted> {
+fn install_group(planned: &mut Planned) -> Result<Admitted> {
     static REGISTER: std::sync::Once = std::sync::Once::new();
     REGISTER.call_once(register_push_planner);
     let mounted =
         admission::plan_transfer(&planned.launch, &planned.inputs, planned.admitted.clone())?;
 
     use crate::shared::experts::rtx::exl3::fitq2::fixture::write_slot_programs;
-    use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
     use rustix::fs::{XattrFlags, setxattr};
     let snapshot = planned.launch.view.snapshot();
     setxattr(
@@ -345,6 +364,11 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
         br#"["test"]"#,
         XattrFlags::empty(),
     )?;
+    // The fixture became a push snapshot after the mounted plan was built.
+    crate::shared::memory::push_fitq2::register_spark_receiver();
+    let held = mounted.placement.onboard_layers;
+    let before = planned.inputs.spark_experts[held].clone();
+    planned.inputs.spark_experts = planned.launch.spark_charges()?;
     let forecast = admission::plan_transfer(&planned.launch, &planned.inputs, mounted.clone())?;
     for rank in 0..planned.inputs.sparks {
         let staged =
@@ -357,6 +381,10 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
         let extra = worker.spark_pinned_peak()?
             + worker.tail_bytes()
             + worker.coverage_bytes(planned.launch.view.snapshot())?;
+        let owners = before[rank].owners;
+        let reader = *before[rank].load.as_ref().unwrap();
+        let receiver = extra as u64;
+        assert_eq!(planned.inputs.spark_experts[held][rank].load, Ok(receiver));
         let id = format!("spark{rank}");
         for phase in [
             Phase::Load,
@@ -366,22 +394,16 @@ fn install_group(planned: &Planned) -> Result<Admitted> {
             Phase::Ready,
             Phase::Growth,
         ] {
-            let delta = if phase == Phase::Load {
-                extra as u64
-            } else {
-                0
-            };
+            let loading = phase == Phase::Load;
             assert_eq!(
-                mounted.solved.remaining(&id, phase).unwrap(),
-                forecast.solved.remaining(&id, phase).unwrap() + delta,
+                mounted.solved.remaining(&id, phase).unwrap() + if loading { reader.saturating_sub(owners) } else { 0 },
+                forecast.solved.remaining(&id, phase).unwrap() + if loading { receiver.saturating_sub(owners) } else { 0 },
                 "{id} during {phase}"
             );
         }
     }
     let bank = &planned.launch.bank;
-    let Fitq2RoutedPrograms::Slots(slots) = bank.routed else {
-        unreachable!()
-    };
+    let slots = bank.routed;
     write_slot_programs(
         &bank.card_dir(),
         routed::GEOMETRY,

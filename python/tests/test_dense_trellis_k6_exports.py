@@ -850,26 +850,15 @@ def test_glmf_fitq_a8_prefill_programs_follow_the_pinned_tree(monkeypatch):
     assert len(names) == len(set(names)) == 2 * 18
 
 
-def test_int8_decode_exports_require_supported_tiers_replies_and_rows(monkeypatch):
+def test_dense_export_takes_the_int8_decode_flag(monkeypatch):
     tools = Path(__file__).resolve().parents[1] / "tools"
     for folder in ("aot", "lib"):
         monkeypatch.syspath_prepend(str(tools / folder))
-
-    def load(name):
-        spec = importlib.util.spec_from_file_location(f"int8_decode_{name}", tools / f"aot/{name}.py")
-        module = importlib.util.module_from_spec(spec)
-        monkeypatch.setitem(sys.modules, spec.name, module)
-        spec.loader.exec_module(module)
-        return module
-
-    dense, routed = load("export_b12x_dsv4_aot"), load("export_b12x_exl3_aot")
-    common = ["--output-dir", "/unused", "--fitq-a8-decode"]
-    assert dense.parse_args(common).fitq_a8_decode
-    options = dict(codebook="fitq", activations="a8", a8_decode=True, output_dtype="fp32")
-    for change in (dict(capacity=80), dict(bits=(4, 1035))):
-        asked = {**dict(capacity=16, bits=(10325, 10235)), **options, **change}
-        with pytest.raises(ValueError, match="EXL3 INT8 decode requires"):
-            routed.export(Path("/unused"), 512, 256, routing="packed", **asked)
+    spec = importlib.util.spec_from_file_location("int8_decode_export_b12x_dsv4_aot", tools / "aot/export_b12x_dsv4_aot.py")
+    dense = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, dense)
+    spec.loader.exec_module(dense)
+    assert dense.parse_args(["--output-dir", "/unused", "--fitq-a8-decode"]).fitq_a8_decode
 
 
 def test_int8_decode_needs_every_stacked_program(monkeypatch, tmp_path):
@@ -993,7 +982,7 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
     assert all(p.get("fitq_abi") == 1 for _, p in live_linears)
 
     # 3. Combined qwen4moe + glimmer build with live_families=("glimmer",):
-    #    Glimmer's 5 input *_live twins inherit exact combined owners (K=2048 -> N=8192,
+    #    Glimmer's 10 input *_live twins inherit exact combined owners (K=2048 -> N=8192,
     #    K=4096 -> N=6656, K=6656 -> N=19968) and counter_owner parity matches exact entries.
     comb_families = ("qwen4moe", "glimmer")
     comb_work = [("dense_trellis_k6", *item) for item in module["programs"](families=comb_families, input_dtype="bf16")]
@@ -1004,7 +993,7 @@ def test_fitq_int8_decode_live_exports_cover_qwen4moe_and_glimmer_and_keep_exact
     )
     comb_live = {s: (o, p) for _, s, o, p, _ in comb_work if s.endswith("_live")}
     comb_exact = {s: (o, p) for _, s, o, p, _ in comb_work if not s.endswith("_live")}
-    assert len(comb_live) == 15  # 5 inputs + 10 Glimmer cores (zero Qwen4-only live entries)
+    assert len(comb_live) == 30  # 10 inputs + 20 Glimmer cores (zero Qwen4-only live entries)
     assert comb_live["trellis_input_k2048_fitq_q4k6_a8_decode_live"][1]["output_features"] == 8192
     assert comb_live["trellis_input_k4096_fitq_q4k6_a8_decode_live"][1]["output_features"] == 6656
     assert comb_live["trellis_glimmer_o_tp2_fitq_q4k6_a8_decode_live"][1]["counter_owner"] is False
@@ -1174,7 +1163,7 @@ def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_def
     assert {stem for stem, abi in bound.items() if abi == 1} == {item[1] for item in cores} | {s["core_program"] for s in stacks}, \
         "cores read the checkpoint's row scales"
 
-    # Default (a8_families=None) on glimmer adds Muse-Glimmer's 10 #1111 prequant cores + 5 input steps
+    # Default (a8_families=None) on glimmer adds Muse-Glimmer's 20 #1111 prequant cores + 10 input steps
     # (K in {2048, 4096, 6656, 9984, 19968}; K=6656 owner N=19968).
     glimmer_work = [("dense_trellis_k6", *item) for item in module["programs"](families=("glimmer",), input_dtype="bf16")]
     glimmer_manifest = {"row_policies": module["row_policies"](("glimmer",))}
@@ -1183,7 +1172,7 @@ def test_fitq_int8_decode_adds_input_steps_cores_and_stacks_for_selected_and_def
     g_added = glimmer_work[len(glimmer_exact):]
     g_inputs = {item[1]: item for item in g_added if item[2] == "trellis_input_fitq_a8_decode"}
     g_cores = [item for item in g_added if item[2] == "trellis_linear_fitq_a8_decode_prequant"]
-    assert len(g_inputs) == 5 and len(g_cores) == 10
+    assert len(g_inputs) == 10 and len(g_cores) == 20
     assert g_inputs["trellis_input_k6656_fitq_q4k6_a8_decode"][3]["output_features"] == 19968
     assert glimmer_manifest["a8_decode_stacks"] == []
     module["bind_fitq_abi"](glimmer_work, glimmer_manifest)
@@ -2160,15 +2149,15 @@ def test_nemochonk_dense_trellis_fitq_and_zero_collateral_drift(monkeypatch, tmp
 
 
 def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatch):
-    """#1074 Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 shapes: 10 exact H128-aligned TP1/TP2
-    geometries, F32 egress on TP2 side=2 reductions, FITQ q4k6 + A8 prefill only (no MCG/MUL1/K8),
+    """#1074 Muse-Glimmer-1.5-30B FITQ 2.0 dense shapes: 10 exact H128-aligned TP1/TP2
+    geometries, F32 egress on TP2 side=2 reductions, FITQ q4k6 and plain8 with A8 prefill,
     fitq_abi=1 binding, clean empty export when dense FITQ is unsupported, and zero drift on
     every existing family."""
     plain = _fitq_exporter(monkeypatch, True, fused=True, a8=True, q4k6=True)
 
     shapes = plain["GLIMMER_SHAPES"]
     assert len(shapes) == 10
-    assert plain["shapes_for"](("glimmer",)) == shapes  # K6 fq6 only, zero K8 clones.
+    assert plain["shapes_for"](("glimmer",)) == shapes + tuple((*shape, 8) for shape in shapes)
     assert all(k % 128 == 0 and n % 128 == 0 for _, k, n, *_ in shapes)
     assert sorted(item[0] for item in shapes if plain["output_dtype"](*item[1:4]) == "f32") == [
         "glimmer_mlp_down_tp2",
@@ -2186,14 +2175,19 @@ def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatc
     ]
 
     policies = plain["row_policies"](("glimmer",))
-    assert len(policies) == 10
+    assert len(policies) == 20
     progs = plain["programs"](families=("glimmer",), input_dtype="bf16")
     by_name = {p[0]: p for p in progs}
     names = set(by_name)
     assert len(names) == len(progs)
     for policy in policies:
-        assert policy["codebook"] == "fitq_q4k6"
-        assert "bits" not in policy  # K6 omits default bits key
+        if policy["codebook"] == "fitq_plain8":
+            assert policy["bits"] == 8
+            assert policy["native_program"] == f"trellis_{policy['shape']}_fitq_plain8_k8"
+            assert policy["a8_program"] == policy["native_program"] + "_a8"
+        else:
+            assert policy["codebook"] == "fitq_q4k6"
+            assert "bits" not in policy  # K6 omits default bits key
         assert "fused_program" not in policy
         assert policy["native_program"] in names
         expected_input = f"trellis_input_k{policy['input_features']}_bf16_fitq2"
@@ -2208,14 +2202,14 @@ def test_muse_glimmer_fitq2_dense_k6_shapes_and_zero_collateral_drift(monkeypatc
         assert len(f"dense_trellis_k6_{policy['native_program']}".encode("utf-8")) < 128
         assert len(f"dense_trellis_k6_{policy['a8_program']}".encode("utf-8")) < 128
 
-    # bind_fitq_abi(...) binds FP32 row scales to all 20 FITQ linears (10 A16 + 10 A8) and leaves transforms alone.
+    # bind_fitq_abi(...) binds FP32 row scales to all 40 FITQ linears (20 A16 + 20 A8) and leaves transforms alone.
     work = [("dense_trellis_k6", *item) for item in progs]
     fam_manifest = {}
     plain["bind_fitq_abi"](work, fam_manifest)
     assert fam_manifest == {"fitq_abi": 1}
     fitq_entries = [entry for entry in work if entry[2].startswith("trellis_linear")]
     transform_entries = [entry for entry in work if not entry[2].startswith("trellis_linear")]
-    assert len(fitq_entries) == 20
+    assert len(fitq_entries) == 40
     assert all(entry[3]["fitq_abi"] == 1 for entry in fitq_entries)
     assert all("fitq_abi" not in entry[3] for entry in transform_entries)
 

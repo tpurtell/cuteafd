@@ -142,7 +142,7 @@ def _setup(request, sms, output):
         import export_b12x_exl3_routes_aot
         import b12x.moe.fused_moe._impl
         from b12x.moe._shared.kernels.w4a16 import (
-            host, route_pack, fitq_sm120_a8_m128, fitq_ws_a8, mixed_trellis_k4, mixed_trellis_k4_decode_sm120,
+            host, route_pack, fitq_ws_a8, mixed_trellis_k4, mixed_trellis_k4_decode_sm120,
             mixed_trellis_ws, v41_mul1_decode, v41_mul1_n128_k64,
         )
         from b12x.moe._shared.kernels.w4a16 import mixed_trellis, mixed_trellis4
@@ -150,14 +150,9 @@ def _setup(request, sms, output):
             import _sparkinfer_capabilities
             from b12x.moe._shared.kernels.w4a16 import (
                 fitq2_lowbit_sm120, fitq_sm120_a8_coop, fitq_ws_a8_sm120, mixed_trellis_fitq_decode_sm120,
+                fitq2_routed, fitq2_routed_a8_decode, fitq2_slots, fitq2_slots_a16_decode, fitq2_slots_c6_decode,
+                fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host,
             )
-            if "--fitq-a8-decode" in args:
-                from b12x.moe._shared.kernels.w4a16 import fitq2_routed_a8_decode
-            if args[args.index("--bits") + 1].count(",") > 1:  # a slot package (#1053)
-                from b12x.moe._shared.kernels.w4a16 import (
-                    fitq2_routed, fitq2_routed_a8_decode, fitq2_slots, fitq2_slots_a16_decode, fitq2_slots_c6_decode,
-                    fitq2_slots_ws_a16_host, fitq2_slots_ws_a8_host,
-                )
         for kernel in (mixed_trellis, mixed_trellis4):
             Path(kernel.__file__).resolve(strict=True)
     if exporter == "package_fp8_moe_aot.py":

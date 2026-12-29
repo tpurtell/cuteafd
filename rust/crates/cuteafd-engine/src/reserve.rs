@@ -389,9 +389,67 @@ impl KvReserve {
     /// `draft` is its drafter's credit before admission (origin at its restored frontier).
     pub fn admit(&mut self, room: Room, demands: &[Demand<'_>], lease: &Lease, draft: Option<DraftDemand>,
         stalled: bool) -> Option<usize> {
-        let fits = if stalled { None } else { self.admissible(room, demands, lease, draft) };
+        let fits = self.check_admissible(room, demands, lease, draft, stalled);
         if fits.is_none() { self.stats.admission_waits += 1; }
         fits
+    }
+
+    /// Non-mutating check matching [`Self::admit`] without updating `admission_waits` statistics.
+    /// Used by KV tiering before evicting or allocating destination frames for a returning restore.
+    pub fn check_admissible(&self, room: Room, demands: &[Demand<'_>], lease: &Lease,
+        draft: Option<DraftDemand>, stalled: bool) -> Option<usize> {
+        if stalled { None } else { self.admissible(room, demands, lease, draft) }
+    }
+
+    /// Shared top-up planner used by both [`Self::round`] and [`Self::pending_top_up_halves`]:
+    /// tries candidates least need first against `room` without letting a refused candidate block
+    /// a later one (important for parity pools). Returns `(plan, refused, total_need_halves)`.
+    fn plan_top_ups(
+        &self,
+        room: Room,
+        demands: &[Demand<'_>],
+        decoding: usize,
+    ) -> (Vec<(usize, usize)>, Vec<usize>, [usize; 2]) {
+        let decoding = decoding.min(demands.len());
+        let mut candidates: Vec<usize> = (0..decoding)
+            .filter(|&i| self.needs_top_up(&demands[i]))
+            .collect();
+        candidates.sort_by_key(|&i| (self.need(&demands[i]), self.potential(&demands[i]), i));
+        let mut work = room;
+        let mut state = demands.to_vec();
+        let mut plan = Vec::new();
+        let mut refused = Vec::new();
+        let mut total_halves = [0usize; 2];
+        for &i in &candidates {
+            match self.grant(&work, &state, i) {
+                Some(pages) => {
+                    let (need, draft) = self.charge(&work, &state[i], pages);
+                    work.take(need, draft);
+                    state[i].held = pages;
+                    if let Some(dd) = &mut state[i].draft {
+                        dd.held = self.draft_held(dd, pages);
+                    }
+                    total_halves[0] = total_halves[0].saturating_add(need[0]);
+                    total_halves[1] = total_halves[1].saturating_add(need[1]);
+                    plan.push((i, pages));
+                }
+                None => refused.push(i),
+            }
+        }
+        (plan, refused, total_halves)
+    }
+
+    /// Read-only per-half target pages (`[even_or_uniform, odd]`) that decoding candidates
+    /// (`demands[..decoding]`) would be granted on this round under `room`, used by KV tiering to
+    /// trigger pressure eviction before [`Self::round`] falls back to dropping inactive snapshots.
+    pub fn pending_top_up_halves(&self, room: Room, demands: &[Demand<'_>], decoding: usize) -> [usize; 2] {
+        self.plan_top_ups(room, demands, decoding).2
+    }
+
+    /// Total target pages across both halves from [`Self::pending_top_up_halves`].
+    pub fn pending_top_up_pages(&self, room: Room, demands: &[Demand<'_>], decoding: usize) -> usize {
+        let h = self.pending_top_up_halves(room, demands, decoding);
+        h[0].saturating_add(h[1])
     }
 
     /// [`KvReserve::admit`] without the stall rule and the statistics.
@@ -471,33 +529,13 @@ impl KvReserve {
             let (demands, was) = ledger.demands();
             let decoding = was.len();
             debug_assert!(demands[..decoding].iter().all(|d| d.decoding) && demands[decoding..].iter().all(|d| !d.decoding));
-            let mut candidates: Vec<usize> = (0..decoding).filter(|&i| self.needs_top_up(&demands[i])).collect();
-            candidates.sort_by_key(|&i| (self.need(&demands[i]), self.potential(&demands[i]), i));
-            let mut work = ledger.room();
-            let mut state = demands.clone();
-            let mut plan = Vec::new();
-            let mut refused = Vec::new();
-            // Least need first. A refused candidate is skipped, not a barrier: in a parity pool
-            // a later candidate may need the other half, and the drain rule (`safe`) already
-            // keeps the ones with the most potential waiting when grants really conflict.
-            for &i in &candidates {
-                match self.grant(&work, &state, i) {
-                    Some(pages) => {
-                        let (need, draft) = self.charge(&work, &state[i], pages);
-                        work.take(need, draft);
-                        state[i].held = pages;
-                        if let Some(dd) = &mut state[i].draft { dd.held = self.draft_held(dd, pages); }
-                        plan.push((i, pages));
-                    }
-                    None => refused.push(i),
-                }
-            }
+            let (plan, refused, _) = self.plan_top_ups(ledger.room(), &demands, decoding);
             let mut ending: Vec<usize> = refused.iter().copied()
                 .filter(|&i| self.config.termination.is_some_and(|t| demands[i].produced >= t)).collect();
             let held: Vec<usize> = demands.iter().map(|d| d.held).collect();
             let settled = ledger.settled() && decoding == demands.len();
             let idle = settled && plan.is_empty() && refused.len() == decoding && decoding > 0;
-            drop((demands, state));
+            drop(demands);
             if ending.is_empty() && idle {
                 // Every request waits for capacity and none can come back: end the largest.
                 let (demands, _) = ledger.demands();

@@ -2,6 +2,7 @@
 //! Both `cuteafd plan --layout` and `serve-ling33` call [`gather`], differing only in [`Cards`].
 use super::{
     cache::{host_cache_geometry, CacheLayout, INDEX_RATIO, PAGE_ROWS},
+    catalog::Format,
     launch::Launch,
     draft::{DraftHome, DraftRequest, Ling33Drafter},
     placement::{spark_links, Admitted, Draft, Ling33Inputs, Ling33Vision, Shortfall},
@@ -85,18 +86,20 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     let (cfg, shape, gpus) = (&launch.catalog.cfg, launch.shape, launch.shape.gpus);
     let capacities = request.cards.capacities();
     ensure!(
-        capacities.len() == gpus && request.sparks.len() == launch.bank.sparks && launch.bank.cards == gpus,
+        capacities.len() == gpus && request.sparks.len() == launch.bank.sparks() && launch.bank.cards() == gpus,
         "Ling-3.3-flash programs were opened for {gpus} card(s) and {} Spark(s), and the plan has {} and {}",
-        launch.bank.sparks,
+        launch.bank.sparks(),
         capacities.len(),
         request.sparks.len()
     );
-    let prefill_req = if launch.bank.programs.prefill == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8 {
-        cuteafd_loader_placement::plan::fitq_prefill::Request::Int8
-    } else {
-        cuteafd_loader_placement::plan::fitq_prefill::Request::Exact
-    };
-    routed::check_replies(launch.bank.sparks, prefill_req, request.replies)?;
+    if let Some(bank) = launch.bank.fitq() {
+        let prefill_req = if bank.programs.prefill == cuteafd_loader_placement::plan::fitq_prefill::Policy::Int8 {
+            cuteafd_loader_placement::plan::fitq_prefill::Request::Int8
+        } else {
+            cuteafd_loader_placement::plan::fitq_prefill::Request::Exact
+        };
+        routed::check_replies(bank.sparks, prefill_req, request.replies)?;
+    }
     ensure!(
         shape.context <= cfg.max_position,
         "Ling-3.3-flash has {} positions, not {}",
@@ -198,14 +201,18 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
     // Mounted load host staging (T7 §1.5): all stored tensors stream through `fitq2_lanes`,
     // and decoded matrices decode sequentially (`max(fitq2_lanes, decoded_host_bytes)`).
     let (card_experts, mount_bytes) = launch.card_experts_and_staging()?;
+    let (id, group) = match launch.catalog.format {
+        Format::Fitq2 => ("ling33.mount.fitq2_lanes", "mounted FITQ 2.0 staging and Bf16Rows decode"),
+        Format::Fp8 => ("ling33.mount.fp8", "host memory that reads the mounted FP8 checkpoint"),
+    };
     let weight_load = if mount_bytes > 0 {
         vec![Allocation::buffer(
-            "ling33.mount.fitq2_lanes",
+            id,
             Location::HOST,
             mount_bytes,
             Lifetime { first: Phase::Load, last: Phase::Load },
             Category::Staging,
-            "mounted FITQ 2.0 staging and Bf16Rows decode",
+            group,
         )]
     } else {
         Vec::new()
@@ -226,6 +233,7 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         states,
         mark_slots: mark_slots_usize,
         weight_load,
+        push: None,
         vision,
         draft,
         expert_usage: request.expert_usage.then(|| cuteafd_core::expert_usage::Geometry {
@@ -236,9 +244,9 @@ pub fn gather(request: &FactsRequest<'_>) -> Result<Ling33Inputs> {
         }),
         routed: launch.order(),
         card_experts,
-        sparks: launch.bank.sparks,
+        sparks: launch.bank.sparks(),
         spark_experts: launch.spark_charges()?,
-        links: spark_links(launch.bank.sparks, &shape, request.replies)?,
+        links: spark_links(launch.bank.sparks(), &shape, request.replies)?,
         code,
         graph_reserve,
         host_prefix: HostPrefixOwners {
@@ -286,6 +294,15 @@ fn remedy(gpus: usize, sparks: usize, onboard: Onboard, expert_bits: f64) -> Str
     }
 }
 
+fn fp8_remedy(onboard: Onboard) -> String {
+    let layout = "The official FP8 checkpoint has 510 GiB of routed experts: add Sparks (up to 8) or a second RTX card, lower MAX_CONTEXT, \
+                  POOL_TOKENS, PREFILL_ROWS or CONCURRENCY, or use a FITQ 2.0 package.";
+    match onboard {
+        Onboard::Auto => layout.into(),
+        Onboard::Layers(held) => format!("RTX_EXPERT_LAYERS pins {held} routed layers on the cards: set it to auto. {layout}"),
+    }
+}
+
 pub fn admit(
     launch: &Launch,
     inputs: &Ling33Inputs,
@@ -302,7 +319,10 @@ pub fn admit(
     }
     Err(match inputs.shortfall(request) {
         Ok(Some(shortfall)) => {
-            let remedy = remedy(inputs.shape.gpus, inputs.sparks, onboard, launch.expert_bits()?);
+            let remedy = match launch.catalog.format {
+                Format::Fitq2 => remedy(inputs.shape.gpus, inputs.sparks, onboard, launch.expert_bits()?),
+                Format::Fp8 => fp8_remedy(onboard),
+            };
             TooSmall { shortfall, refusal, remedy }.into()
         }
         _ => refusal.into(),
@@ -337,14 +357,16 @@ fn draft_push(drafter: &Ling33Drafter, cards: usize) -> Result<Option<u64>> {
     price(drafter, cards).map(Some)
 }
 
-/// Plan SparkNest push transfer if the snapshot requires push.
+/// [`admit`] by the route of the snapshot's weights. One that SparkNest pushes never has to fit as a mounted one.
 /// Unlike GLM-5.4, 0-Spark launches (e.g. 2bpw on 2x RTX) are pushed too (`T7` §1.5).
-pub fn plan_transfer(launch: &Launch, inputs: &Ling33Inputs, prior: Admitted) -> Result<Admitted> {
+pub fn admit_by_route(launch: &Launch, inputs: &Ling33Inputs, onboard: Onboard, replies: SparkReplyFormats) -> Result<Admitted> {
     use cuteafd_loader_placement::push_load::{namespace, required_namespace};
     let snapshot = launch.view.snapshot();
     if required_namespace(snapshot, namespace(snapshot))?.is_none() {
-        return Ok(prior);
+        return admit(launch, inputs, onboard, replies);
     }
+    let inputs = &inputs.without_reader();
+    let prior = admit(launch, inputs, onboard, replies)?;
     ensure!(
         matches!(launch.shape.gpus, 1 | 2)
             && (inputs.sparks == 0 || prior.placement.onboard_layers < inputs.routed.len()),

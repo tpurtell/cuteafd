@@ -108,7 +108,7 @@ pub struct Weights<'a> {
     projections: ExactProjections<'a>,
     exact: BTreeMap<String, Allocation<'a>>,
     dense: BTreeMap<String, CoreWeights<'a>>,
-    programs: BTreeMap<(usize, usize, usize), Projection<'a>>,
+    programs: BTreeMap<(usize, usize, usize, usize), Projection<'a>>,
     scratch: Option<ProjectionScratch<'a>>,
     fitq_prefill: fitq_prefill::Policy,
     fitq_decode: fitq_decode::Policy,
@@ -117,11 +117,12 @@ pub struct Weights<'a> {
     device: Device<'a>,
 }
 
-fn geometry(w: &CoreWeights<'_>) -> (usize, usize, usize) {
+fn geometry(w: &CoreWeights<'_>) -> (usize, usize, usize, usize) {
     (
         w.shape[1],
         w.shape[0],
         if w.side == TrellisSide::Input { 2 } else { 1 },
+        w.bits,
     )
 }
 
@@ -193,7 +194,7 @@ pub(super) fn bind_dense_projections<'a>(
     live_buckets: Option<&[usize]>,
     admitted_scratch: Option<&ProjectionScratchLayout>,
 ) -> Result<(
-    BTreeMap<(usize, usize, usize), Projection<'a>>,
+    BTreeMap<(usize, usize, usize, usize), Projection<'a>>,
     Option<ProjectionScratch<'a>>,
     Vec<String>,
 )> {
@@ -216,7 +217,8 @@ pub(super) fn bind_dense_projections<'a>(
         if programs.contains_key(&key) {
             continue;
         }
-        let (k, n, side) = key;
+        let (k, n, side, _) = key;
+        let book = dense_trellis::codebook(w);
         let output_dtype = if side == 2 {
             TrellisDType::F32
         } else {
@@ -229,7 +231,7 @@ pub(super) fn bind_dense_projections<'a>(
                 n,
                 side,
                 w.width(),
-                dense_trellis::codebook(w),
+                book,
                 rows,
                 output_dtype,
             )
@@ -238,7 +240,7 @@ pub(super) fn bind_dense_projections<'a>(
             device.run(|| {
                 p.program.bind_a8(package).with_context(|| {
                     format!(
-                        "Glimmer int8 prefill for {} (fitq_q4k6 K{k} N{n} side {side}); \
+                        "Glimmer int8 prefill for {} ({book} K{k} N{n} side {side}); \
                          set EXL3_PREFILL=exact to keep A16 prefill",
                         p.program.policy().shape
                     )
@@ -249,7 +251,7 @@ pub(super) fn bind_dense_projections<'a>(
             device.run(|| {
                 p.bind_a8_decode(package).with_context(|| {
                     format!(
-                        "Glimmer int8 decode for {} (fitq_q4k6 K{k} N{n} side {side}); \
+                        "Glimmer int8 decode for {} ({book} K{k} N{n} side {side}); \
                          set EXL3_DECODE=exact to keep A16 decode",
                         p.program.policy().shape
                     )
@@ -339,7 +341,7 @@ pub(super) fn bind_dense_projections<'a>(
                 extents: layout.extents,
                 rows: layout.rows,
             }
-            .allocate(device, Tag::workspace("glimmer/fq6"))
+            .allocate(device, Tag::workspace("glimmer/fitq"))
         })
         .transpose()?;
     missing_live.sort();
@@ -423,11 +425,11 @@ impl<'a> Weights<'a> {
     }
 
     /// Declared decode-route row thresholds below `max_rows` across loaded exact
-    /// BF16 projections and FITQ2-K6 dense trellis projections on this rank.
+    /// BF16 projections and FITQ2 dense trellis projections on this rank.
     pub(super) fn route_thresholds(&self, max_rows: usize) -> Result<(Vec<usize>, Vec<usize>)> {
         let bf16 = self.projections.decode_route_thresholds(max_rows);
         let mut dense = Vec::new();
-        for (&(_, _, side), projection) in &self.programs {
+        for (&(_, _, side, _), projection) in &self.programs {
             if self.fitq_decode.is_int8() {
                 dense.extend(projection.program.a8_decode_route_thresholds(max_rows)?);
             } else {
@@ -908,12 +910,20 @@ mod fitq_a8_tests {
         device: Device<'a>,
         specs: &[(&str, usize, usize, TrellisSide)],
     ) -> Result<BTreeMap<String, CoreWeights<'a>>> {
+        alloc_dense_code(device, specs, FITQ_Q4K6)
+    }
+
+    fn alloc_dense_code<'a>(
+        device: Device<'a>,
+        specs: &[(&str, usize, usize, TrellisSide)],
+        bits: usize,
+    ) -> Result<BTreeMap<String, CoreWeights<'a>>> {
         let mut dense = BTreeMap::new();
         for &(stem, k, n, side) in specs {
-            let payload_bytes = trellis_bytes(k, n, FITQ_Q4K6) + Exl3Codebook::FitqF32.row_scale_bytes(n);
-            let mut payload = Allocation::new(device, payload_bytes, Tag::weights("test/fq6"))?;
-            let mut suh = Allocation::new(device, k * 2, Tag::weights("test/fq6"))?;
-            let mut svh = Allocation::new(device, n * 2, Tag::weights("test/fq6"))?;
+            let payload_bytes = trellis_bytes(k, n, bits) + Exl3Codebook::FitqF32.row_scale_bytes(n);
+            let mut payload = Allocation::new(device, payload_bytes, Tag::weights("test/fitq"))?;
+            let mut suh = Allocation::new(device, k * 2, Tag::weights("test/fitq"))?;
+            let mut svh = Allocation::new(device, n * 2, Tag::weights("test/fitq"))?;
             device.run(|| device.library.copy_h2d(payload.buffer, &7u32.to_ne_bytes()))?;
             payload.buffer.flags = 0;
             suh.buffer.flags = 0;
@@ -926,7 +936,7 @@ mod fitq_a8_tests {
                     svh,
                     shape: [n, k],
                     side,
-                    bits: FITQ_Q4K6,
+                    bits,
                     codebook: Exl3Codebook::FitqF32,
                 },
             );
@@ -1601,6 +1611,28 @@ mod fitq_a8_tests {
             Some(&exact_admitted),
         )?;
         assert!(!missing.is_empty(), "exact-only manifest must report missing *_live twins");
+
+        // A second layer with the same shape but a missing fq4 program cannot reuse fq6.
+        let mut mixed = alloc_dense(
+            device,
+            &[("layer0.self_attn.q_proj", 256, 128, TrellisSide::Output)],
+        )?;
+        mixed.extend(alloc_dense_code(
+            device,
+            &[("layer1.self_attn.q_proj", 256, 128, TrellisSide::Output)],
+            4,
+        )?);
+        assert!(bind_dense_projections(
+            device,
+            &package,
+            &mixed,
+            64,
+            4096,
+            fitq_prefill::Policy::Exact,
+            fitq_decode::Policy::Exact,
+            None,
+            Some(&exact_admitted),
+        ).is_err());
 
         // Int8 prefill fails closed naming EXL3_PREFILL=exact.
         let err = bind_dense_projections(

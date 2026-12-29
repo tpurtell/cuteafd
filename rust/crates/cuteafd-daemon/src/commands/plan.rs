@@ -202,6 +202,9 @@ fn options(args: &PlanArgs) -> Result<PlanOptions, PlanError> {
                 qwen4_moe_drafter_snapshot: None,
                 muse_partial_bf16_max_rows: args.expert_partial_bf16_max_rows,
                 dense_qwen_drafter_snapshot: args.drafter_snapshot.clone().filter(|_| args.speculator != "off"),
+                lfm3_drafter_snapshot: args.drafter_snapshot.clone()
+                    .filter(|_| !args.no_speculator && args.speculator == "dflash2"),
+                lfm3_draft_fp8: args.draft_fp8,
                 kimi_draft_fp8: args.draft_fp8.unwrap_or(false),
                 glmf_draft_representation: cuteafd_loader_plan::draft_representation::GlmDraftRepresentation::from_fp8_option(
                     args.draft_fp8),
@@ -692,6 +695,13 @@ fn resolve_settings(args: &mut PlanArgs, family: &str, cfg: &std::collections::B
     if family == "ling33" && args.speculator == "dspark" && args.kv.ling33_draft != cuteafd_core::MlaKvLayout::Fp8 {
         resolved.insert("draft_kv_cache".into(), setting(defaults::selected(Some(args.kv.ling33_draft.label()), None, "", "")));
     }
+    if family == "lfm3" && args.draft_fp8.is_none() {
+        // The launcher passes the same choice to the server: unset and auto leave the engine's default, FP8 at load.
+        args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
+            Some("off") => Some(false), Some("on") => Some(true), Some("auto") | Some("") | None => None,
+            _ => anyhow::bail!("SPECULATOR_FP8 must be auto, on or off"),
+        };
+    }
     if family == "ergo" && args.draft_fp8.is_none() {
         // SPECULATOR_FP8 (#598): unset, auto and on store the drafter body in FP8; off keeps BF16.
         args.draft_fp8 = match cfg.get("SPECULATOR_FP8").map(String::as_str) {
@@ -1078,7 +1088,8 @@ fn kv_cache_keys(family: &str) -> &'static [&'static str] {
         "hy4_flash" => &[MLA_KV_CACHE, SWA_KV_CACHE],
         "qwen4" => &[GQA_KV_CACHE],
         "qwen4_moe" | "qwen3_5" | "minimax_m3" | "nemochonk" => &[GQA_KV_CACHE, DRAFT_KV_CACHE],
-        "step5" | "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "step5" => &[GQA_KV_CACHE, SWA_KV_CACHE],
+        "lfm3" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "ergo" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         "muse_spark" | "muse_glimmer" | "inkling2" | "inkling2_mini" | "mimo_v2" => &[GQA_KV_CACHE, SWA_KV_CACHE, DRAFT_KV_CACHE],
         _ => &[],
@@ -1368,6 +1379,9 @@ fn resolve_kv_config_with(args: &mut PlanArgs, family: &str, cfg: &std::collecti
                 resolve_draft_kv_config(args, family, cfg)?;
             }
         }
+        // The rings of LFM3's DFlash2 drafter: `fp8` unless named, `bf16` or `i8` (a windowed ring has no `i4`).
+        "lfm3" => args.kv.windowed_draft = draft_choice.map(str::parse).transpose()
+            .with_context(|| format!("{family} {DRAFT_KV_CACHE}={}", draft_choice.unwrap_or_default()))?,
         "muse_spark" | "muse_glimmer" | "glm54" => {
             args.kv.windowed_draft = draft_choice.map(str::parse).transpose()?;
             if args.kv.windowed_draft != Some(cuteafd_core::WindowedPlaneKvLayout::I8) {
@@ -1428,6 +1442,21 @@ fn resolve_kimi_draft_kv(args: &mut PlanArgs, cfg: &std::collections::BTreeMap<S
 fn named_draft_kv<'a>(args: &PlanArgs, cfg: &'a std::collections::BTreeMap<String, String>) -> Option<&'a str> {
     args.requested_draft_kv.map(|p| p.label())
         .or_else(|| cfg.get(DRAFT_KV_CACHE).filter(|value| !value.is_empty()).map(String::as_str))
+}
+
+/// Whether what this command plans or lists includes the drafter's checkpoint: a layout, or a file list of a role
+/// that loads the drafter (the coordinator, a card, the drafter itself). A Spark's file list does not.
+fn needs_drafter(args: &PlanArgs) -> Result<bool> {
+    Ok(if let Some(layout) = &args.file_layout {
+        let hosts: std::collections::BTreeMap<String, Vec<String>> =
+            cuteafd_loader_io::read_json_file(layout)?;
+        let roles = if let Some(host) = &args.host {
+            hosts.get(host).with_context(|| format!("host {host} is absent from {}", layout.display()))?.clone()
+        } else { hosts.into_values().flatten().collect() };
+        roles.iter().any(|r| matches!(r.as_str(), "coordinator" | "rtx0" | "rtx1" | "drafter"))
+    } else {
+        args.role.as_deref().is_none_or(|r| matches!(r, "coordinator" | "rtx0" | "rtx1" | "drafter"))
+    })
 }
 
 fn resolve_draft_kv_config(args: &mut PlanArgs, family: &str, cfg: &std::collections::BTreeMap<String, String>) -> Result<()> {
@@ -1846,6 +1875,17 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
         if !args.layout && args.drafter_snapshot.is_some() {
             check_kimi_record(&args, &snapshot, &family_config, false)?;
         }
+    }
+    if family == "lfm3" && args.speculator == "dflash2" && needs_drafter(&args)? {
+        // A drafter that is on is always sized: without `--drafter-snapshot` the plan takes the pinned one from the
+        // HF home, and fails if it is not there. It never plans the target alone under SPECULATOR=dflash2. The file
+        // list of a role that does not load the drafter (`needs_drafter`) names the target's files only.
+        if args.drafter_snapshot.is_none() {
+            args.drafter_snapshot = file_args(args.clone(), &snapshot)?.drafter_snapshot;
+        }
+        anyhow::ensure!(args.drafter_snapshot.is_some(), "SPECULATOR=dflash2 needs the LFM3 drafter {}@{}: \
+            download it or name it with --drafter-snapshot", cuteafd_loader_lfm3::families::lfm3::draft::MODEL,
+            cuteafd_loader_lfm3::families::lfm3::draft::REVISION);
     }
     let view = view.context("checkpoint view after settings-only dispatch")?;
     let mut options = options(&args)?;
@@ -2516,7 +2556,7 @@ fn resolve_speculator(args: &mut PlanArgs, snapshot: &std::path::Path, family: &
         anyhow::ensure!(args.speculator != "off", "this family has no default speculator");
     }
     let enabled = match (family, args.speculator.as_str()) {
-        (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini", "dflash2") | ("glm5" | "glm54", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
+        (_, "off") | ("hy4" | "hy4_flash", "dfly2") | ("qwen3_5", "dspark" | "mtp") | ("kimi_k3", "dflash2"|"dspark") | ("muse_spark" | "muse_glimmer" | "inkling2_mini" | "lfm3", "dflash2") | ("glm5" | "glm54", "dflash2") | ("glm5_flash", "dflash2" | "dspark")
         | ("ling33", "dspark") | ("mimo_v2", "dflash2" | "mtp") | ("qwen4", "auto") | ("qwen4" | "qwen4_moe" | "step5", "mtp") | ("qwen4_moe", "dflash2")
         | ("deepseek_v4" | "deepseek_v41" | "mistral_large4" | "minimax_m3" | "inkling2" | "inkling2_mini" | "ernie55_flash" | "ergo", "dspark") => true,
         (_, "mtp") if declared_mtp.is_some() => true,
@@ -2599,17 +2639,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
     if family == "qwen4" && args.speculator == "auto" {
         args.speculator = if args.native_mtp_layers > 0 { "mtp" } else { "off" }.into();
     }
-    let needs_drafter = if let Some(layout) = &args.file_layout {
-        let hosts: std::collections::BTreeMap<String, Vec<String>> =
-            cuteafd_loader_io::read_json_file(layout)?;
-        let roles = if let Some(host) = &args.host {
-            hosts.get(host).with_context(|| format!("host {host} is absent from {}", layout.display()))?.clone()
-        } else { hosts.into_values().flatten().collect() };
-        roles.iter().any(|r| matches!(r.as_str(), "coordinator" | "rtx0" | "rtx1" | "drafter"))
-    } else {
-        args.role.as_deref().is_none_or(|r| matches!(r, "coordinator" | "rtx0" | "rtx1" | "drafter"))
-    };
-    if needs_drafter && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
+    if needs_drafter(&args)? && args.drafter_snapshot.is_none() && matches!(args.speculator.as_str(), "dflash2" | "dspark") {
         let model = cfg.get("SPECULATOR_MODEL_ID").filter(|v| !v.is_empty()).map(String::as_str).or(match (family, args.speculator.as_str()) {
                 ("qwen3_5", "dspark") => Some("RadixArk/Qwen3.8-27B-DSpark"),
                 ("kimi_k3", "dspark") => Some(cuteafd_core::launch_settings::KIMI_K31_DSPARK),
@@ -2620,6 +2650,7 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                 ("inkling2_mini", "dflash2") => Some(cuteafd_loader_inkling2::families::inkling2_mini::dflash::MODEL),
                 ("glm5_flash", "dflash2") => Some("incoai/GLM-5.3-Flash-DFlash2"),
                 ("glm54", "dflash2") => Some(cuteafd_loader_glm54::families::glm54::draft::MODEL),
+                ("lfm3", "dflash2") => Some(cuteafd_loader_lfm3::families::lfm3::draft::MODEL),
                 ("ling33", "dspark") => Some(cuteafd_loader_ling33::families::ling33::draft::MODEL),
                 ("glm5_flash", "dspark") => Some("RedHatAI/GLM-5.3-Flash-speculator.dspark-preview"),
                 ("qwen4_moe", "dflash2") => Some(cuteafd_loader_qwen4::families::qwen4::draft_prefix::MODEL_ID),
@@ -2649,6 +2680,9 @@ fn file_args(mut args: PlanArgs, snapshot: &std::path::Path) -> Result<PlanArgs>
                     }
                     if family == "glm54" && model == cuteafd_loader_glm54::families::glm54::draft::MODEL {
                         return Some(cuteafd_loader_glm54::families::glm54::draft::REVISION);
+                    }
+                    if family == "lfm3" && model == cuteafd_loader_lfm3::families::lfm3::draft::MODEL {
+                        return Some(cuteafd_loader_lfm3::families::lfm3::draft::REVISION);
                     }
                     if family == "ling33" && model == cuteafd_loader_ling33::families::ling33::draft::MODEL {
                         return Some(cuteafd_loader_ling33::families::ling33::draft::REVISION);
@@ -5184,6 +5218,107 @@ mod tests {
             let err_wide = check_hy4_record(&wide, &Default::default(), &with_dfly).unwrap_err().to_string();
             assert!(err_wide.contains("128") && err_wide.contains("64"), "{err_wide}");
         }
+    }
+
+    /// #1531 through the real plan command: LFM3 with SPECULATOR=dflash2 is accepted and its drafter is opened and
+    /// sized (a drafter that does not fit the target, two cards and BMS pages are refused by the drafter's own
+    /// reasons); a drafter that is on is never planned without its checkpoint; unset and auto plan the target alone.
+    #[test]
+    fn lfm3_dflash2_reaches_the_drafter_through_the_plan_command() {
+        use cuteafd_loader_lfm3::families::lfm3::{draft, programs::synthetic_drafter_manifest, testing};
+        let dir = tempfile::tempdir().unwrap();
+        let (target, drafter, foreign) = (dir.path().join("target"), dir.path().join("drafter"), dir.path().join("foreign"));
+        testing::write_target(&target);
+        let published = cuteafd_loader_plan::draft_physical::lfm3_drafter_config();
+        testing::write_drafter(&drafter, &published);
+        let mut other = published.clone();
+        other["target_model"] = "LiquidAI/LFM3-8B".into();
+        testing::write_drafter(&foreign, &other);
+        let manifest = dir.path().join("PROGRAMS.json");
+        std::fs::write(&manifest, serde_json::to_vec(&synthetic_drafter_manifest(64, 4096)).unwrap()).unwrap();
+        let empty_home = dir.path().join("hf");
+        std::fs::create_dir_all(&empty_home).unwrap();
+        let plan = |speculator: &str, rtx: usize, snapshot: Option<&std::path::Path>, change: &dyn Fn(&mut PlanArgs)| {
+            let mut request = args(&target, 0, true);
+            request.rtx = rtx;
+            request.speculator = speculator.into();
+            request.drafter_snapshot = snapshot.map(Into::into);
+            request.workspace_manifest = Some(manifest.clone());
+            request.hf_home = Some(empty_home.clone());
+            change(&mut request);
+            run_plan(request).map_err(|error| format!("{error:#}"))
+        };
+        let same = |_: &mut PlanArgs| {};
+        // The target alone, as before: unset means auto, and auto and off name no drafter.
+        for speculator in ["auto", "off"] {
+            plan(speculator, 1, None, &same).unwrap_or_else(|error| panic!("{speculator}: {error}"));
+        }
+        plan("off", 2, None, &same).unwrap();
+        // With the drafter on one card.
+        plan("dflash2", 1, Some(&drafter), &same).unwrap();
+        plan("dflash2", 1, Some(&drafter), &|request| request.draft_fp8 = Some(false)).unwrap();
+        // The plan opened the drafter: one made for another target is refused, as are two cards and BMS pages.
+        assert!(plan("dflash2", 1, Some(&foreign), &same).unwrap_err().contains("not for LiquidAI/LFM3-1.7B"));
+        let two = plan("dflash2", 2, Some(&drafter), &same).unwrap_err();
+        assert!(two.contains("split by vocabulary rows") && two.contains("SPECULATOR=off"), "{two}");
+        let bms = plan("dflash2", 1, Some(&drafter), &|request| {
+            request.gqa_kv_cache = Some("i4m".parse().unwrap());
+            request.decode_rows = cuteafd_loader_plan::plan::decode_rows::DecodeRowsSetting::explicit(64);
+        }).unwrap_err();
+        assert!(bms.contains(draft::NO_BMS), "{bms}");
+        // On without a checkpoint: refused with the drafter's name, never sized as the target alone.
+        let absent = plan("dflash2", 1, None, &same).unwrap_err();
+        assert!(absent.contains("LFM3-1.7B-DFlash2") && absent.contains(draft::REVISION), "{absent}");
+        // Other speculators still do not apply.
+        assert!(plan("dspark", 1, None, &same).unwrap_err().contains("does not apply to lfm3"));
+        // A file list of a role that does not load the drafter needs no drafter checkpoint and names the target's
+        // files only; the coordinator's is refused without one, as its layout is.
+        fn files(role: &'static str) -> impl Fn(&mut PlanArgs) {
+            move |request| {
+                request.layout = false;
+                request.files = true;
+                request.role = Some(role.into());
+                request.spark_ranks = Some(1);
+            }
+        }
+        plan("dflash2", 1, None, &files("spark0")).unwrap();
+        let mut spark = args(&target, 1, false);
+        spark.speculator = "dflash2".into();
+        spark.role = Some("spark0".into());
+        spark.hf_home = Some(empty_home.clone());
+        assert!(!needs_drafter(&spark).unwrap());
+        assert_eq!(file_args(spark, &target).unwrap().drafter_snapshot, None);
+        let coordinator = plan("dflash2", 1, None, &files("coordinator")).unwrap_err();
+        assert!(coordinator.contains("LFM3-1.7B-DFlash2"), "{coordinator}");
+        plan("dflash2", 1, Some(&drafter), &files("coordinator")).unwrap();
+        // DRAFT_KV_CACHE is the user's: every ring format of a windowed drafter is planned, and one it has not is
+        // refused with the formats it has.
+        for format in ["fp8", "bf16", "i8"] {
+            plan("dflash2", 1, Some(&drafter), &|request| request.requested_draft_kv = Some(format.parse().unwrap()))
+                .unwrap_or_else(|error| panic!("{format}: {error}"));
+        }
+        let i4 = plan("dflash2", 1, Some(&drafter), &|request| request.requested_draft_kv = Some("i4".parse().unwrap()))
+            .unwrap_err();
+        assert!(i4.contains("DRAFT_KV_CACHE") && i4.contains("bf16, fp8, i8"), "{i4}");
+    }
+
+    /// What the plan command hands the LFM3 layout for the drafter's rings: nothing unless `DRAFT_KV_CACHE` or
+    /// `--draft-kv-cache` names a format, so the default stays FP8 at the one place that reads it.
+    #[test]
+    fn lfm3_draft_kv_cache_reaches_the_layout_only_when_named() {
+        use cuteafd_core::WindowedPlaneKvLayout as Ring;
+        assert_eq!(resolved_kv("lfm3", &[]).unwrap().windowed_draft, None);
+        for (value, ring) in [("fp8", Ring::Fp8), ("bf16", Ring::Bf16), ("i8", Ring::I8)] {
+            assert_eq!(resolved_kv("lfm3", &[("DRAFT_KV_CACHE", value)]).unwrap().windowed_draft, Some(ring));
+            let mut request = args(std::path::Path::new("/model"), 0, false);
+            request.requested_draft_kv = Some(value.parse().unwrap());
+            resolve_family_config(&mut request, "lfm3", &Default::default()).unwrap();
+            assert_eq!(options(&request).unwrap().layout.unwrap().windowed_draft_kv, Some(ring));
+        }
+        let mut unnamed = args(std::path::Path::new("/model"), 0, false);
+        resolve_family_config(&mut unnamed, "lfm3", &Default::default()).unwrap();
+        assert_eq!(options(&unnamed).unwrap().layout.unwrap().windowed_draft_kv, None);
+        assert!(format!("{:#}", resolved_kv("lfm3", &[("DRAFT_KV_CACHE", "i4m")]).unwrap_err()).contains("bf16, fp8, i8"));
     }
 
     /// run-family.sh's early record check: the settings-only plan, --speculator off, the
@@ -9956,7 +10091,7 @@ mod tests {
             assert_eq!(opts.layout.as_ref().unwrap().expert_swap_boundary, expected);
         }
 
-        // Non-GLM-Flash family (DeepSeek V4.1) refuses BOTH `static` and `on` fail-closed
+        // Unsupported family (DeepSeek V4.1) refuses BOTH `static` and `on` fail-closed
         // rather than silently planning `off`.
         let home = tempfile::tempdir().unwrap();
         let snapshot = write_v41_exl3_hub(home.path(), V41_EXL3_MAX);

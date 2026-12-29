@@ -1027,8 +1027,6 @@ const POOL_PAGE_TOKENS: usize = KPOOL * PAGE_ROWS;
 pub const UNIT_PAGES: usize = KPOOL;
 pub const UNIT_ROWS: usize = POOL_PAGE_TOKENS;
 
-type PromptTap<'a> = dyn FnMut(std::ops::Range<usize>, cuteafd_ffi::CuteafdDeviceBuffer) -> Result<()> + 'a;
-
 /// A sequence's allocation units (and the MLA and pool pages they expand to), its KDA state
 /// slot, its length and the rows its KDA state holds.
 #[derive(Debug, Clone)]
@@ -1803,8 +1801,6 @@ fn output_rows(rows: usize, rank: usize) -> (usize, usize) {
 }
 
 pub struct GlmfEngine<'a> {
-    pub(super) nextn_hidden: Option<crate::shared::memory::device::Allocation<'a>>,
-    pub(super) nextn: Option<super::fitq2::DenseWeights<'a>>,
     core: Vec<Option<core::Rank<'a>>>,
     core_admission: Option<cuteafd_loader_glm5_flash::families::glm5_flash::core_admission::CoreCharges>,
     core_head: Option<crate::shared::dense_trellis::CoreHead<'a>>,
@@ -2170,7 +2166,7 @@ impl<'a> GlmfEngine<'a> {
         let device = library.cuda_get_device()?;
         let (table_pages, table_pool_pages) = glmf_table_pages(max_context as u64);
         let (table_pages, table_pool_pages) = (usize::try_from(table_pages)?, usize::try_from(table_pool_pages)?);
-        Ok(Self { nextn_hidden: None, nextn: None, max_pool_tokens_no_onboard: None, core: Vec::new(), core_admission: None, core_head: None, draft_core_head: None, step_experts, quantize_grid, library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, prefill_waves,
+        Ok(Self { max_pool_tokens_no_onboard: None, core: Vec::new(), core_admission: None, core_head: None, draft_core_head: None, step_experts, quantize_grid, library, programs, cfg, weights, stream, stream_owner, max_context, prefill_rows, prefill_waves,
             prefill_span_rows, pages, slots, decode_rows, verify_rows,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)?,
             replay_rows: std::cell::Cell::new(DECODE_ROWS),
@@ -2721,7 +2717,7 @@ impl<'a> GlmfEngine<'a> {
             "static partial expert cache requires 1 coordinator GPU and nonempty partial layers"
         );
         ensure!(
-            !(cache.online.is_some() && (self.drafter.is_some() || self.nextn_hidden.is_some())),
+            !(cache.online.is_some() && self.drafter.is_some()),
             "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting (strict spec == decode bitwise contract)"
         );
         let installed = native_local_layers(lane.experts.borrow().as_ref(), self.device)?;
@@ -4528,14 +4524,8 @@ impl<'a> GlmfEngine<'a> {
     /// Serving chunks share the complete extension end for windowed draft ingestion.
     pub fn prefill_draft_chunk(&self, placement: &mut GlmfPlacement, tokens: &[u32],
         media: Option<&cuteafd_engine::media::RequestMedia>, end: usize) -> Result<Option<DeviceLogits>> {
-        self.prefill_tapped_chunk(placement, tokens, media, end, None)
-    }
-
-    pub(super) fn prefill_tapped_chunk(&self, placement: &mut GlmfPlacement, tokens: &[u32],
-        media: Option<&cuteafd_engine::media::RequestMedia>, end: usize,
-        tap: Option<&mut PromptTap<'_>>) -> Result<Option<DeviceLogits>> {
         self.prefill_units_draft_end(placement, tokens, false, true, media,
-            if self.pipelined() { self.prefill_waves } else { 1 }, None, None, None, end, tap)?
+            if self.pipelined() { self.prefill_waves } else { 1 }, None, None, None, end)?
             .map(StepLogits::device).transpose()
     }
 
@@ -4615,14 +4605,14 @@ impl<'a> GlmfEngine<'a> {
         scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<StepLogits>> {
         let end = placement.len + tokens.len();
         self.prefill_units_draft_end(placement, tokens, all_logits, device, media, waves,
-            on_layer, forced, scoring, end, None)
+            on_layer, forced, scoring, end)
     }
 
     fn prefill_units_draft_end(&self, placement: &mut GlmfPlacement, tokens: &[u32], all_logits: bool,
         device: bool, media: Option<&cuteafd_engine::media::RequestMedia>, waves: usize,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
         forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>,
-        scoring: Option<crate::shared::probe::ScoringRows<'_>>, end: usize, tap: Option<&mut PromptTap<'_>>) -> Result<Option<StepLogits>> {
+        scoring: Option<crate::shared::probe::ScoringRows<'_>>, end: usize) -> Result<Option<StepLogits>> {
         let (start, t) = (placement.len, tokens.len());
         // Planned points are chunk ends today. A future nonzero capture_reach
         // may put a point inside this chunk; retaining extra context is safe.
@@ -4668,7 +4658,7 @@ impl<'a> GlmfEngine<'a> {
             first += n;
         }
         let logits = self.step_units_with(&steps, if all_logits { t } else { 1 }, device, media,
-            waves, on_layer, forced, scoring, tap)?;
+            waves, on_layer, forced, scoring)?;
         placement.len += t;
         placement.kda_len = placement.len;
         Ok(logits)
@@ -4825,7 +4815,7 @@ impl<'a> GlmfEngine<'a> {
         let outcomes = packed_tail(sequences, |i| {
             // The sequence's last normalized row through the head alone, as its own pass's.
             let timer = std::time::Instant::now();
-            self.logits(w, segments[i].end_row(), 1, false)?;
+            self.logits(w, segments[i].end_row(), 1)?;
             self.profile.borrow_mut()[2] += timer.elapsed().as_secs_f64();
             Ok(self.device_logits(w, 1, false))
         }, on_logits)?;
@@ -4890,35 +4880,6 @@ impl<'a> GlmfEngine<'a> {
     pub fn verify_spec(&self, sequences: &mut [(&mut GlmfPlacement, usize)], tokens: &[u32])
         -> Result<Option<Vec<f32>>> {
         self.decode_step(sequences, tokens, None, true, None, None, true)?.map(|l| l.to_host(self.library)).transpose()
-    }
-
-    /// A single prompt unit leaves all normalized head inputs in lane zero until reuse.
-    #[cfg(test)]
-    pub(super) fn nextn_replay_prompt(&self, placement: &mut GlmfPlacement, tokens: &[u32])
-        -> Result<(Vec<f32>, Vec<u8>)> {
-        let cuts = if self.bms.is_some() {
-            super::bms::prefill_cuts(placement.len, tokens.len(), self.prefill_rows)?
-        } else { self.prefill_cuts(tokens.len())? };
-        ensure!(cuts == [tokens.len()], "NextN replay needs a single prompt unit");
-        let logits = self.prefill(placement, tokens, None)?.context("missing target logits")?;
-        let lanes = self.prefill_slots.borrow();
-        let lane = lanes.first().context("missing prompt workspace")?;
-        Ok((logits, self.download(&lane.x, tokens.len() * self.cfg.hidden * 2)?))
-    }
-
-    #[cfg(test)]
-    pub(super) fn nextn_replay_verify(&self, placement: &mut GlmfPlacement, tokens: &[u32])
-        -> Result<(Vec<f32>, Vec<u8>)> {
-        let logits = self.verify_spec(&mut [(placement, tokens.len())], tokens)?
-            .context("missing speculative logits")?;
-        // Check the serving tap before serial verification overwrites it.
-        let bytes = tokens.len() * self.cfg.hidden * 2;
-        let hidden = self.nextn_hidden.as_ref().context("missing NextN tap")?;
-        let states = self.download_buffer(hidden.buffer, bytes)?;
-        let workspace = self.decode_workspace.borrow();
-        let w = workspace.as_ref().context("missing verify workspace")?;
-        ensure!(states == self.download(&w.x, bytes)?, "NextN tap differs from normalized head inputs");
-        Ok((logits, states))
     }
 
     /// Eager speculative verification for timing: complete device work without downloading logits.
@@ -5475,7 +5436,7 @@ impl<'a> GlmfEngine<'a> {
         let timer = std::time::Instant::now();
         self.run("head", &[("streams", w.streams[cur].buffer.ptr), ("weight", self.weights.norm.buffer.ptr),
             ("out", w.x.buffer.ptr)], &[rows])?;
-        self.logits(w, t, logit_rows, tables.decode)?;
+        self.logits(w, t, logit_rows)?;
         self.profile.borrow_mut()[2] += timer.elapsed().as_secs_f64();
         Ok(Some(self.device_logits(w, logit_rows, false)))
     }
@@ -5496,18 +5457,11 @@ impl<'a> GlmfEngine<'a> {
     /// cores at every row count, or `--target-head exact`'s pedantic GEMM), the FP8 head
     /// (--fp8-head) in 16-row spans for every row count, or the packed head's exact GEMV
     /// (--fp8-head packed) in the workspace's head workspace, which no cuBLAS route then uses.
-    fn logits(&self, w: &Workspace<'_>, t: usize, logit_rows: usize, decode: bool) -> Result<()> {
+    fn logits(&self, w: &Workspace<'_>, t: usize, logit_rows: usize) -> Result<()> {
         ensure!(logit_rows <= t && t <= w.rows, "head input exceeds admitted rows");
         ensure!(logit_rows <= units::logits_capacity(w.logits.buffer.bytes, self.cfg.vocab_size)?,
             "head logits exceed admitted storage");
         let h = self.cfg.hidden;
-        if let Some(hidden) = self.nextn_hidden.as_ref().filter(|_| decode && t <= super::fitq2::mtp::qualification::MAX_SHIFTED) {
-            // Flash NextN pairs model.norm(mean(streams))[p] with token[p + 1].
-            // Keep all verified rows until acceptance selects the committed prefix.
-            // SAFETY: the head just produced t BF16 rows in x. Both rank-zero
-            // buffers are live on this stream and the copy checks both extents.
-            unsafe { self.library.copy_d2d_async(hidden.buffer, w.x.buffer, t * h * 2, self.stream)?; }
-        }
         // SAFETY: rows t - logit_rows.. of the normalized rows lie inside `w.x`.
         let x = unsafe { w.x.buffer.ptr.cast::<u8>().add((t - logit_rows) * h * 2) }.cast::<c_void>();
         match &self.weights.head {
@@ -6621,18 +6575,18 @@ impl<'a> GlmfEngine<'a> {
     /// Execute one continuous span with retained per-unit slots.
     fn step_units(&self, units: &[(StepTables, &[u32])], logit_rows: usize, device: bool,
         media: Option<&cuteafd_engine::media::RequestMedia>) -> Result<Option<StepLogits>> {
-        self.step_units_with(units, logit_rows, device, media, self.prefill_waves, None, None, None, None)
+        self.step_units_with(units, logit_rows, device, media, self.prefill_waves, None, None, None)
     }
 
     fn step_units_with(&self, units: &[(StepTables, &[u32])], logit_rows: usize, device: bool,
         media: Option<&cuteafd_engine::media::RequestMedia>, waves: usize,
         on_layer: Option<&mut dyn FnMut(usize, &[u8]) -> Result<()>>,
         forced: Option<&dyn Fn(usize) -> Option<Vec<u8>>>,
-        scoring: Option<crate::shared::probe::ScoringRows<'_>>, tap: Option<&mut PromptTap<'_>>) -> Result<Option<StepLogits>> {
+        scoring: Option<crate::shared::probe::ScoringRows<'_>>) -> Result<Option<StepLogits>> {
         crate::shared::experts::rtx::pair::submit_recoverable(
             || self.require_live(), |kind| self.cancel_submission(kind), || self.shutdown_submission(),
             |scope| self.step_units_inner(scope, units, logit_rows, device, media,
-                waves, on_layer, forced, scoring, tap))
+                waves, on_layer, forced, scoring))
     }
 }
 

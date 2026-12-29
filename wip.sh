@@ -53,10 +53,12 @@ runs coordinator slots. A seed host builds Spark slots, which are copied to
 every configured Spark's persistent WIP container. --seed HOST names the seed
 and is a placement request; it need not be a configured Spark (a LAN-only build
 seed, kakapo or cassowary, is never one), and the config's SPARK_*_HOST list
-stays the serving Sparks that receive the slot. An automatic seed
-(WIP_SEED_HOST, else WIP_BUILD_SEED, default kakapo) that is a LAN-only seed
-requests the less-loaded LAN-only seed, else rhea or moa according to the
-resource pool. No seed SSH occurs before its actual lease grant; an unreachable
+stays the serving Sparks that receive the slot. Automatic builds request
+sparks:1 from the six RoCE hosts. The granted host builds the slot even when
+outside the serving list. Set WIP_SEED_HOST or WIP_BUILD_SEED to kakapo or
+cassowary to use the LAN pool with rhea/moa fallback. A fabric name in either
+variable selects the RoCE pool without preferring that host. --seed pins a host.
+No seed SSH occurs before its actual lease grant; an unreachable
 granted seed fails rather than silently running on another host. Builds on one LAN-only seed share its CPU slots for
 both Cargo and CPU-only AOT exports (no GPU export lock). On a LAN-only seed
 with remote serving targets and SparkNest available (unless
@@ -64,7 +66,7 @@ CUTEAFD_WIP_SEED_TRANSFER=stream), the finished Spark half is staged and sealed
 on SparkNest, replicated to the local fabric host, and recorded in
 slots/NAME/spark-nest.json before releasing the build seed lease, so
 distribution reads from SparkNest and locks only the serving Sparks. Fabric
-seeds (rhea, moa) stream directly without SparkNest staging. WIP_SEED_ADDR optionally gives a seed without RDMA its bulk-transfer
+seeds stream directly without SparkNest staging. WIP_SEED_ADDR optionally gives a seed without RDMA its bulk-transfer
 address (default: its LANE_A when it is a configured Spark, else its directly
 attached LAN address).
 The default builds the shared release Spark role set alongside historical TP4,
@@ -163,7 +165,7 @@ role=both
 from_slot=
 auto_name=0
 result_json=
-seed_option="${WIP_SEED_HOST:-}"
+seed_option="${WIP_SEED_HOST:-${WIP_BUILD_SEED:-}}"
 seed_explicit=0
 recreate=0
 refresh_containers=0
@@ -411,10 +413,17 @@ for host in "${wip_hosts[@]}"; do
   if release_is_lan_seed "$host"; then release_die "$host is a LAN build seed, not a serving Spark"; fi
 done
 # The seed builds the Spark slot; the configured Sparks (wip_hosts) serve it.
-# A seed outside them (a LAN-only seed) is a build host only: it gets the build
+# A seed outside them is a build host only: it gets the build
 # container, never a serving one, and is never a distribution target. Every
 # host that holds this instance's Spark WIP container is wip_container_hosts.
-seed_host="${seed_option:-${WIP_BUILD_SEED:-${wip_hosts[0]:-}}}"
+if ((RELEASE_WIP_BUILD_SEED_EXPLICIT)); then seed_option="${seed_option:-$WIP_BUILD_SEED}"; fi
+# The first serving host is only a hint for legacy slot probes. A new build
+# without a site override requests a counted Spark, even on a custom topology.
+seed_host="${seed_option:-${wip_hosts[0]:-}}"
+if [[ "$role" == coordinator ]]; then
+  # Preserve legacy probes for a retained expert half without a seed record.
+  seed_host="${seed_option:-$WIP_BUILD_SEED}"
+fi
 wip_target_hosts=()
 wip_seed_serves=0
 for host in "${wip_hosts[@]}"; do
@@ -652,8 +661,13 @@ if ((dry_run)); then
   fi
   echo "  Spark leg: $( ((wip_spark_leg)) && echo on || echo off)"
   echo "  Spark hosts (${#wip_hosts[@]}): $(IFS=,; echo "${wip_hosts[*]}")"
-  echo "  seed host: $seed_host ($( ((wip_seed_serves)) && echo serving || echo build-only), transfer ${CUTEAFD_WIP_SEED_TRANSFER:-auto}${WIP_SEED_ADDR:+ via $WIP_SEED_ADDR})"
-  echo "  Spark targets (${#wip_target_hosts[@]}): $(IFS=,; echo "${wip_target_hosts[*]}")"
+  if ((wip_spark_leg && !seed_explicit)) && [[ "$role" != coordinator ]] && ! release_is_lan_seed "$seed_host"; then
+    echo "  seed host: sparks:1 (assigned at grant)"
+    echo "  Spark targets: serving hosts excluding the granted seed"
+  else
+    echo "  seed host: $seed_host ($( ((wip_seed_serves)) && echo serving || echo build-only), transfer ${CUTEAFD_WIP_SEED_TRANSFER:-auto}${WIP_SEED_ADDR:+ via $WIP_SEED_ADDR})"
+    echo "  Spark targets (${#wip_target_hosts[@]}): $(IFS=,; echo "${wip_target_hosts[*]}")"
+  fi
   echo "  V41 Spark expert roles: ${wip_spark_tp_roles:-<legacy TP4 only>}"
   echo "  EXL3 AOT: ${CUTEAFD_WIP_EXL3_AOT:-ON}; NVFP4 AOT: ${CUTEAFD_WIP_NVFP4_AOT:-ON}"
   echo "  V4.1 AOT: ${CUTEAFD_WIP_V41_AOT:-OFF}; vision attention AOT: ${CUTEAFD_WIP_VISION_ATTENTION_AOT:-OFF}"
@@ -669,6 +683,11 @@ fi
 # The seed Spark's lock: rhea, moa and the LAN-only build seeds have their own;
 # a pool Spark uses its concrete lock once peerswarm.toml defines it, else sparks.
 wip_seed_lock() {
+  if [[ -n "${wip_counted_seed:-}" ]]; then
+    # An automatic build or its recorded source requires concrete fabric locks.
+    printf '%s\n' "$1"
+    return
+  fi
   case "$1" in
     rhea|moa) printf '%s\n' "$1" ;;
     *)
@@ -682,6 +701,16 @@ wip_seed_lock() {
       fi
       ;;
   esac
+}
+
+# Only fresh expert builds can move. Coordinator retries and retained
+# --from-slot halves have a specific source, even without an explicit --seed.
+wip_auto_fabric_seed() {
+  ((seed_explicit == 0)) && [[ "${role:-}" != coordinator ]] && ! release_is_lan_seed "$1"
+}
+
+wip_seed_needs_lease() {
+  release_is_lan_seed "$1" || [[ "$1" == "${wip_counted_seed:-}" ]]
 }
 
 # The requested seed is only a placement preference until a grant is published.
@@ -738,6 +767,7 @@ wip_rollback_failed_clone() {
     rroot="${wip_clone_created_remote_roots[$idx]}"
     [[ -n "$host" && -n "$rroot" && "$rroot" != / && "${slot:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || continue
     if ((skip_remote != 0)) ||
+       { [[ "$host" == "${wip_counted_seed:-}" && -z "${wip_build_resource_pid:-}" ]]; } ||
        { [[ -n "${wip_build_resource_dir:-}" ]] &&
          { [[ -f "$wip_build_resource_dir/expired" || -f "$wip_build_resource_dir/lost" || -f "$wip_build_resource_dir/exit-code" ]] ||
            { [[ -n "${wip_build_resource_pid:-}" ]] && ! kill -0 "$wip_build_resource_pid" 2>/dev/null; }; }; }; then
@@ -796,7 +826,7 @@ wip_cleanup_transport_images() {
     if ((after_expiry != 0)) && [[ -n "$expired_seed" && "$host" == "$expired_seed" ]]; then
       continue
     fi
-    if release_is_lan_seed "$host"; then
+    if wip_seed_needs_lease "$host"; then
       if ((after_expiry != 0)) ||
          [[ "${wip_granted_seed:-}" != "$host" || -z "${wip_build_resource_pid:-}" ]] ||
          [[ -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] ||
@@ -903,7 +933,7 @@ wip_build_resource_acquire() {
   # The unsuffixed legacy container takes an exclusive seed lease.
   [[ -n "${WIP_INSTANCE:-}" ]] || CUTEAFD_SEED_BUILD_SLOTS=1
   local wait_seconds="${1:-${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}}" requested="$seed_host"
-  local ps_bin lock selected pool=0 wip_parent_pid="$BASHPID"
+  local ps_bin lock selected pool=exact wip_parent_pid="$BASHPID"
   ps_bin="$(peerswarm_bin)" || release_die "peerswarm binary unavailable"
   lock="$(wip_seed_lock "$requested")"
   wip_build_resource_dir="$(mktemp -d "${TMPDIR:-/tmp}/wip-build-resource.XXXXXXXX")" || return 1
@@ -914,14 +944,21 @@ wip_build_resource_acquire() {
   if [[ -n "${spark_container:-}" ]]; then
     resource_args+=(--container "$spark_container")
   fi
-  if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
-    resource_args+=(--exclusive)
-  fi
-  if release_is_lan_seed "$requested" && ((seed_explicit == 0)); then
-    pool=1
-    resource_args+=(--pool lan_seeds --prefer "$requested" --fallback "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}")
+  if wip_auto_fabric_seed "$requested"; then
+    # Counted Spark grants already own the whole member. PeerSwarm rejects
+    # --exclusive on a counted pool, even for the unsuffixed container.
+    pool=fabric
+    resource_args+=(--locks sparks:1)
   else
-    resource_args+=(--locks "$lock")
+    if ! release_is_lan_seed "$requested" || [[ "${CUTEAFD_SEED_BUILD_SLOTS:-}" == 1 ]]; then
+      resource_args+=(--exclusive)
+    fi
+    if release_is_lan_seed "$requested" && ((seed_explicit == 0)); then
+      pool=lan
+      resource_args+=(--pool lan_seeds --prefer "$requested" --fallback "${CUTEAFD_WIP_SEED_FALLBACK:-rhea,moa}")
+    else
+      resource_args+=(--locks "$lock")
+    fi
   fi
   wip_clock_pause
   python3 - "$wip_parent_pid" "$wip_build_resource_dir" "$wip_seed_max_run_s" "$requested" "$ps_bin" "${resource_args[@]}" <<'PYHOLD' &
@@ -1202,7 +1239,13 @@ host = grant.get("host")
 ticket = grant.get("ticket_seq")
 if not isinstance(ticket, int) or isinstance(ticket, bool) or ticket <= 0:
     raise SystemExit("invalid Spark grant ticket")
-if pool == "1":
+if pool == "fabric":
+    fabric = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
+    if (host not in fabric or resources != [host] or grant.get("granted_locks", resources) != resources
+            or grant.get("pool_grants", {}).get("sparks", resources) != resources):
+        raise SystemExit("invalid counted Spark grant")
+    print(host)
+elif pool == "lan":
     allowed = {*lan_seeds.split(), *fallback.split(",")}
     if not isinstance(resources, list) or len(resources) != 1 or resources[0] not in allowed or host != resources[0]:
         raise SystemExit("invalid Spark pool grant")
@@ -1222,8 +1265,17 @@ PYGRANT
     wip_build_resource_release explicit
     return 1
   fi
+  # An automatic candidate may have been unreachable during card ownership
+  # checks. A scheduler grant alone cannot authorize writes to its WIP root.
+  if [[ -v CUTEAFD_WIP_CARD_CLAIMED_HOSTS && ",${CUTEAFD_WIP_CARD_CLAIMED_HOSTS:-}," != *",$selected,"* ]]; then
+    wip_build_resource_release explicit
+    release_die "$selected: card build has no confirmed WIP root claim"
+  fi
   wip_set_seed_host "$selected"
   wip_granted_seed="$seed_host"
+  # A sealed slot lives on this exact host. Subsequent distribution and
+  # receipt reads must never ask for a new fungible member.
+  if [[ "$pool" == fabric ]]; then wip_counted_seed="$seed_host"; fi
   echo "WIP Spark build resource: $seed_host"
   printf '%s\n' "$seed_host" >"$wip_build_resource_dir/active.tmp"
   mv -f "$wip_build_resource_dir/active.tmp" "$wip_build_resource_dir/active"
@@ -1237,14 +1289,15 @@ PYGRANT
 # based merely on the requested seed or a previously observed grant.
 wip_require_lan_seed_lease() {
   local host="$1"
-  if release_is_lan_seed "$host"; then
+  if wip_seed_needs_lease "$host"; then
     [[ "${wip_granted_seed:-}" == "$host" && -n "${wip_build_resource_pid:-}" ]] &&
       [[ ! -f "${wip_build_resource_dir:-/nonexistent}/exit-code" ]] &&
       kill -0 "$wip_build_resource_pid" 2>/dev/null ||
-      release_die "$host: LAN seed lease not held"
+      release_die "$host: seed lease not held"
   fi
 }
 
+wip_counted_seed=""
 wip_nest_staged=0
 wip_nest_archive=""
 wip_nest_fingerprint=""
@@ -1499,6 +1552,11 @@ wip_resolve_from_slot_seed() {
     echo "WIP source slot $from_slot: SparkNest archive $wip_from_slot_nest_archive (no build seed lock required)"
     return 0
   fi
+  # Only a host-backed source needs a lease. A recorded fabric winner
+  # must be re-acquired by name through probe, clone and sealing.
+  if [[ -n "$recorded" ]] && ! release_is_lan_seed "$recorded"; then
+    wip_counted_seed="$recorded"
+  fi
   local -a candidates=("${release_lan_seed_hosts[@]}" "$initial" rhea moa "${wip_hosts[@]}")
   # A recorded source is authoritative; another host can contain a stale
   # same-name slot or a serving replica, neither of which is its substitute.
@@ -1511,7 +1569,7 @@ wip_resolve_from_slot_seed() {
   for host in "${candidates[@]}"; do
     [[ -n "$host" && -z "${seen[$host]:-}" ]] || continue
     seen[$host]=1
-    if release_is_lan_seed "$host"; then
+    if wip_seed_needs_lease "$host"; then
       wip_set_seed_host "$host"
       seed_explicit=1
       # Recorded/explicit source queues on its exact host. Older slots without
@@ -1534,7 +1592,7 @@ wip_resolve_from_slot_seed() {
       resolved="$host"
       break
     fi
-    release_is_lan_seed "$host" && wip_build_resource_release explicit
+    wip_seed_needs_lease "$host" && wip_build_resource_release explicit
   done
   [[ -n "$resolved" ]] || release_die "source WIP slot missing or seed lease unavailable: $path on hosts ${!seen[*]} (instance ${WIP_INSTANCE:-default})"
   wip_set_seed_host "$resolved"
@@ -1580,7 +1638,10 @@ wip_prepare_seed_access() {
       wip_image_host="${wip_hosts[0]:-}"
       echo "WIP slot $slot: reusing staged SparkNest archive $wip_nest_archive (no build seed lock required)"
     else
-      if release_is_lan_seed "$seed_host"; then
+      if [[ -n "$recorded" ]] && ! release_is_lan_seed "$recorded"; then
+        wip_counted_seed="$recorded"
+      fi
+      if wip_seed_needs_lease "$seed_host"; then
         seed_explicit=1
         local wait_seconds=0
         [[ -z "$recorded" ]] || wait_seconds="${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}"
@@ -1595,11 +1656,13 @@ wip_prepare_seed_access() {
         wip_spark_leg=1
       else
         if [[ -n "${wip_build_resource_pid:-}" ]]; then wip_build_resource_release explicit; fi
+        wip_counted_seed=""
         seed_explicit="$original_explicit"
       fi
     fi
   fi
-  if ((wip_spark_leg && !wip_from_slot_nest_source)) && release_is_lan_seed "$seed_host" && [[ -z "${wip_build_resource_pid:-}" ]]; then
+  if ((wip_spark_leg && !wip_from_slot_nest_source)) && [[ -z "${wip_build_resource_pid:-}" ]] &&
+     { release_is_lan_seed "$seed_host" || wip_auto_fabric_seed "$seed_host"; }; then
     wip_build_resource_acquire || release_die "no Spark build resource available"
   fi
   if ((wip_spark_leg && !wip_from_slot_nest_source)); then
@@ -2754,7 +2817,7 @@ wip_exec() {
 
 # Read one sealed bind-mounted artifact. When the Spark half was staged onto
 # SparkNest, read directly from the verified local archive without contacting or
-# locking the build host. Otherwise, LAN reads after the expert lease require a
+# locking the build host. Otherwise, LAN and counted seed reads after the expert lease require a
 # fresh exact seed lease, including the mount inspection itself.
 # The child writes the artifact directly; resource logs cannot pollute bytes.
 wip_read_seed_artifact() {
@@ -2799,8 +2862,12 @@ if not found:
 PYREAD
     return $?
   fi
-  command="root=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container') && test -n \"\$root\" && test -s \"\$root/$rel\" && cat \"\$root/$rel\""
-  if release_is_lan_seed "$seed_host"; then
+  command="root=\$(docker inspect -f '{{range .Mounts}}{{if eq .Destination \"/wip\"}}{{.Source}}{{end}}{{end}}' '$spark_container') && test -n \"\$root\" && test -s \"\$root/$rel\""
+  if [[ -n "${wip_counted_seed:-}" ]]; then
+    command+=" && grep -Fxq '$wip_seed_fingerprint' \"\$root/slots/$slot/spark-expert/FINGERPRINT\""
+  fi
+  command+=" && cat \"\$root/$rel\""
+  if wip_seed_needs_lease "$seed_host"; then
     local -a args=(--locks "$(wip_seed_lock "$seed_host")"
       --wait "${CUTEAFD_WIP_EXPORT_WAIT_S:-14400}" --max-run 150 --owner wip-seed-artifact)
     [[ -n "${WIP_INSTANCE:-}" && "${CUTEAFD_SEED_BUILD_SLOTS:-}" != 1 ]] || args+=(--exclusive)
@@ -3169,7 +3236,7 @@ fi
 }
 
 # wip_distribute_locks: serving locks of the distribution targets (sparks for
-# the four fabric ranks, rhea and moa their own), plus the LAN build seed ONLY
+# the four fabric ranks, rhea and moa their own), plus the LAN or counted build seed ONLY
 # when the Spark half is not staged on SparkNest; even seed reads must not cross
 # another job's exclusive lease.
 wip_distribute_locks() {
@@ -3180,7 +3247,7 @@ wip_distribute_locks() {
     [[ -n "$host" ]] || continue
     locks+=("$(wip_seed_lock "$host")")
   done
-  if (( ${wip_nest_staged:-0} == 0 )) && release_is_lan_seed "$seed_host"; then
+  if (( ${wip_nest_staged:-0} == 0 )) && wip_seed_needs_lease "$seed_host"; then
     locks+=("$(wip_seed_lock "$seed_host")")
   fi
   ((${#locks[@]})) || return 0
@@ -3340,7 +3407,7 @@ wip_run_distribute_under_locks() (
   local locks lock host missing=""
   local -a req_hosts=() missing_locks=()
   mapfile -t req_hosts < <(wip_distribute_target_hosts)
-  if (( ${wip_nest_staged:-0} == 0 )) && release_is_lan_seed "$seed_host"; then
+  if (( ${wip_nest_staged:-0} == 0 )) && wip_seed_needs_lease "$seed_host"; then
     req_hosts+=("$seed_host")
   fi
   for host in ${req_hosts[@]+"${req_hosts[@]}"}; do
@@ -3393,28 +3460,34 @@ wip_distribute_from_nest() {
 # transfer runs as hwlock's child in a fair turn on them, bounded by
 # --max-run (wip_distribute_bound), so hwlock enforces the hold and a short
 # distribution can backfill ahead of older tickets it cannot delay.
-# A LAN seed is part of the distribution lockset. Start/inspect/read/stop
+# A LAN or counted seed is part of the distribution lockset. Start/inspect/read/stop
 # occurs only inside resource exec after the combined canonical grant.
-wip_distribute_lan_child() (
+wip_distribute_seed_child() (
   local running
-  wip_lan_stop_seed=0
-  trap '((wip_lan_stop_seed == 0)) || timeout --kill-after=2 30 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" "docker stop -t 10 \"$spark_container\" >/dev/null"' EXIT
+  wip_stop_seed=0
+  trap '((wip_stop_seed == 0)) || timeout --kill-after=2 30 ssh -o BatchMode=yes -o ConnectTimeout=10 "$seed_host" "docker stop -t 10 \"$spark_container\" >/dev/null"' EXIT
   trap 'exit 143' TERM
   trap 'exit 130' INT
   trap 'exit 129' HUP
   running="$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{.State.Running}}' '$spark_container'")"
-  # Only the CPU-only container prepared earlier may be used.
-  [[ "$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{index .Config.Labels \"io.cuteafd.wip-cpu-seed\"}}:{{len .HostConfig.DeviceRequests}}' '$spark_container'")" == 1:0 ]] ||
-    release_die "$seed_host: refusing to use a non-CPU seed container"
-  wip_lan_stop_seed=1
+  # LAN seeds require CPU-only containers. Fabric hosts also serve.
+  if release_is_lan_seed "$seed_host"; then
+    [[ "$(ssh -o BatchMode=yes "$seed_host" "docker inspect -f '{{index .Config.Labels \"io.cuteafd.wip-cpu-seed\"}}:{{len .HostConfig.DeviceRequests}}' '$spark_container'")" == 1:0 ]] ||
+      release_die "$seed_host: refusing to use a non-CPU seed container"
+  fi
+  wip_stop_seed=1
   if [[ "$running" != true ]]; then
     ssh -o BatchMode=yes "$seed_host" "docker start '$spark_container' >/dev/null"
   fi
   wip_check_expert_readiness
+  if [[ -n "${wip_counted_seed:-}" ]]; then
+    [[ "$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")" == "$wip_seed_fingerprint" ]] ||
+      release_die "$seed_host: sealed Spark slot changed before distribution"
+  fi
   distribute_expert_slot
 )
 
-wip_distribute_lan_seed() (
+wip_distribute_leased_seed() (
   local job locks status=0
   locks="$(wip_distribute_locks)"
   job="$(mktemp -t cuteafd-wip-distribute.XXXXXX)"
@@ -3422,7 +3495,7 @@ wip_distribute_lan_seed() (
   trap 'exit 143' TERM
   trap 'exit 130' INT
   trap 'exit 129' HUP
-  wip_write_distribute_job "$job" wip_distribute_lan_child
+  wip_write_distribute_job "$job" wip_distribute_seed_child
   local -a args=(--locks "$locks"
     --wait "${CUTEAFD_WIP_DISTRIBUTE_WAIT_S:-14400}" --max-run "$(wip_distribute_bound "${wip_seed_slot_bytes:-}")" --owner wip-distribute)
   [[ -n "${WIP_INSTANCE:-}" && "${CUTEAFD_SEED_BUILD_SLOTS:-}" != 1 ]] || args+=(--exclusive)
@@ -3438,8 +3511,8 @@ wip_distribute_sealed_expert() (
     wip_distribute_from_nest
     return
   fi
-  if release_is_lan_seed "$seed_host"; then
-    wip_distribute_lan_seed
+  if wip_seed_needs_lease "$seed_host"; then
+    wip_distribute_leased_seed
     return
   fi
   wip_distribute_restarted=0
@@ -3481,9 +3554,15 @@ wip_build_selected_roles() {
   if [[ "$role" != coordinator ]] && ((!wip_nest_staged)); then
     wip_nest_rm_path "$(wip_nest_slot_dir "$slot")"
   fi
+  if [[ -n "${wip_counted_seed:-}" ]]; then
+    wip_require_lan_seed_lease "$seed_host"
+    wip_seed_fingerprint="$(ssh -o BatchMode=yes "$seed_host" "docker exec '$spark_container' cat '/wip/slots/$slot/spark-expert/FINGERPRINT'")" ||
+      release_die "$seed_host: cannot read sealed Spark slot fingerprint"
+    [[ "$wip_seed_fingerprint" =~ ^[0-9a-f]{64}$ ]] || release_die "$seed_host: invalid Spark slot fingerprint"
+  fi
   wip_write_slot_records
   wip_seed_slot_bytes=""
-  if ((wip_spark_leg && !wip_nest_staged)) && release_is_lan_seed "$seed_host"; then
+  if ((wip_spark_leg && !wip_nest_staged)) && wip_seed_needs_lease "$seed_host"; then
     wip_require_lan_seed_lease "$seed_host"
     wip_seed_slot_bytes="$(ssh -o BatchMode=yes "$seed_host" \
       "docker exec '$spark_container' du -sb '/wip/slots/$slot/spark-expert'" 2>/dev/null | cut -f1)" || wip_seed_slot_bytes=""

@@ -66,13 +66,13 @@ pub(in crate::families::ling33) struct Bench<'a> {
 
 /// The small model on `gpus` cards with records `kv`, and the drafter with rings `rings` on its home card.
 pub(in crate::families::ling33) fn drafting(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
-    drafting_within(gpus, kv, rings, CONTEXT, run)
+    drafting_within(gpus, kv, rings, CONTEXT, false, run)
 }
 
-/// As [`drafting`], with rings laid out for sequences of `context` rows.
-fn drafting_within(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, context: usize, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
+/// As [`drafting`], with rings laid out for sequences of `context` rows, and with the core of the vendor's checkpoint if it is `official`.
+fn drafting_within(gpus: usize, kv: MlaKvLayout, rings: MlaKvLayout, context: usize, official: bool, run: impl for<'a> FnOnce(Bench<'a>) -> Result<()>) -> Result<()> {
     let _one = MEMORY.lock().unwrap_or_else(|error| error.into_inner());
-    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30, ..Extra::default() };
+    let extra = Extra { context: CONTEXT, programs: cuteafd_ffi::ling33_draft::manifest_entries(rings, 4096)?, memory: 32 << 30, official, ..Extra::default() };
     on_cards_drafting(Setup { gpus, waves: 1, plan: |_, planned| planned, marks: MARKS, sparks: &[], kv }, extra, |mut rig| {
         let (_, library) = rig.fixture();
         let dir = tempfile::tempdir()?;
@@ -212,6 +212,21 @@ fn the_rings_end_where_the_sequence_does() -> Result<()> {
     Ok(())
 }
 
+/// The head of the vendor's checkpoint is in BF16, so the drafter's own head program reads it, and not the target's launch. The program
+/// takes it in the shape of the real model only, which is how the small one shows the way: the first draft with it ends there at the latest. The starts at real
+/// size (`the_server_with_a_drafter_on_one_card_holds_what_its_plan_says`) have such a head too, as FITQ's are decoded to BF16.
+#[test]
+fn the_vendors_head_goes_to_the_drafters_own_program() {
+    for gpus in [1, 2] {
+        let error = drafting_within(gpus, MlaKvLayout::Fp8, MlaKvLayout::Fp8, CONTEXT, true, |mut bench| {
+            let (mut request, mut draft) = (bench.admit(0, 164)?, DraftState::default());
+            bench.prefill(&bench.rig.pages, &mut request, &mut draft, 100)?;
+            bench.round(&mut request, &mut draft, 3)
+        }).expect_err("the small head was taken");
+        assert!(format!("{error:#}").contains("[157184, 4096]"), "{gpus} GPUs: {error:#}");
+    }
+}
+
 /// A block that would cross the end of the context is not drafted: its request goes on without drafts, alone and beside
 /// one that has room, which keeps its own. A block that ends with the context is drafted. Planted mistake: every
 /// request that asks is in the batch, and the drafter refuses all of them.
@@ -219,7 +234,7 @@ fn the_rings_end_where_the_sequence_does() -> Result<()> {
 fn a_request_without_room_for_a_block_goes_on_without_drafts() -> Result<()> {
     // Half of the fixture's units, so that a request at the end of the context has another beside it.
     const END: usize = CONTEXT / 2;
-    drafting_within(1, MlaKvLayout::Fp8, MlaKvLayout::Fp8, END, |mut bench| {
+    drafting_within(1, MlaKvLayout::Fp8, MlaKvLayout::Fp8, END, false, |mut bench| {
         let ask = |bench: &mut Bench<'_>, members: &mut [(&Placement, &mut DraftState, usize)]| -> Result<Vec<usize>> {
             let mut seqs = members.iter_mut().map(|(placement, seq, depth)| DraftSeq { placement: *placement, seq: &mut **seq, depth: *depth }).collect::<Vec<_>>();
             let drafted = bench.rig.backend.draft(&mut seqs, &mut DraftTiming::default(), &mut bench.selector)?;

@@ -28,6 +28,14 @@ pub fn fixture(dir: &Path) -> Result<()> {
 }
 
 pub(super) fn fixture_with_block(dir: &Path, block: Option<Option<u64>>) -> Result<()> {
+    fixture_with_codes(dir, block, |_, _| "fq6")
+}
+
+pub fn fixture_with_codes(
+    dir: &Path,
+    block: Option<Option<u64>>,
+    code: impl Fn(i64, &str) -> &'static str,
+) -> Result<()> {
     let mut root = config();
     let cfg = Config::parse(&root)?;
     let shapes = inventory(&cfg);
@@ -42,7 +50,7 @@ pub(super) fn fixture_with_block(dir: &Path, block: Option<Option<u64>>) -> Resu
                 layer,
                 role: stem.rsplit('.').next().unwrap().into(),
                 shape: [shape[0], shape[1]],
-                code: "fq6".into(),
+                code: code(layer, stem).into(),
                 sign_in: format!("{stem}.signs"),
                 shard: 0,
             });

@@ -270,7 +270,7 @@ options = args[:args.index('--')] if '--' in args else args
 at = 0
 while options[at:at + 1] in (['--root'], ['--json']):
     at += 2 if options[at] == '--root' else 1
-if options[at:at + 1] != ['resource'] or options[at + 1:at + 2] not in (['exec'], ['hold'], ['status'], ['pick']):
+if options[at:at + 1] != ['resource'] or options[at + 1:at + 2] not in (['exec'], ['hold'], ['status'], ['pick'], ['pool-mode']):
     refuse('command')
 if any(option.startswith('--container') for option in options):
     refuse('--container')

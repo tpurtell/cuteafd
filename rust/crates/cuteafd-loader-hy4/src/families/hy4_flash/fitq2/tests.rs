@@ -203,7 +203,6 @@ fn dense_matrices_match_the_arenas_of_every_placement() -> Result<()> {
 #[test]
 fn experts_are_split_over_every_world_with_their_own_codes() -> Result<()> {
     let (view, catalog) = (package(), catalog());
-    assert_eq!(catalog.routed_programs()?.abi(), cuteafd_loader_placement::formats::fitq2::Fitq2RoutedAbi::Slots);
     for (world, spark) in [(1, false), (2, false), (1, true), (2, true), (4, true)] {
         for layer in [1, 41] {
             for rank in 0..world {
@@ -395,7 +394,7 @@ fn other_forms_the_engine_can_run_are_taken() -> Result<()> {
         records.insert("model.layers.3.mlp.experts.7.up_proj.weight".into(), gate.clone());
         records.insert("model.layers.3.mlp.experts.7.gate_proj.weight".into(), gate);
     })?;
-    assert_eq!(catalog.routed_programs()?, Fitq2RoutedPrograms::Slots(SlotPrograms::for_codes([2020, 2030], true)?));
+    assert_eq!(catalog.routed_programs()?, SlotPrograms::for_codes([2020, 2030], true)?);
     assert_eq!((catalog.experts[&3].gate_up[7], catalog.experts[&3].down[7]), (2020, 2030));
 
     // Unencoded core, head and embedding.

@@ -16,7 +16,7 @@ use crate::families::hy4_flash::fitq2::{routed, Catalog, Role};
 use cuteafd_loader_plan::plan::fitq2::code_name;
 use crate::{families::hy4_flash::weight_layout::core_contract, families::hy4_flash::weight_layout::HEAD_STEM};
 use crate::{families::hy4_flash::draft, families::hy4_flash::Hy4DflyConfig, families::hy4_flash::EngramRows, families::hy4_flash::Hy4FlashConfig, families::hy4_flash::Hy4VisionConfig};
-use cuteafd_loader_placement::formats::fitq2::Fitq2RoutedPrograms;
+use cuteafd_loader_placement::formats::fitq2::SlotPrograms;
 use cuteafd_loader_placement::formats::trellis_core::CoreProjection;
 use cuteafd_loader_placement::placement::AttentionPlacement;
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
@@ -284,7 +284,7 @@ impl Model {
 }
 
 /// The Spark and card programs of a FITQ 2.0 package's experts.
-fn fitq2_experts(programs: Fitq2RoutedPrograms) -> ExpertContract {
+fn fitq2_experts(programs: SlotPrograms) -> ExpertContract {
     ExpertContract {
         package: routed::package_name(programs).replacen("exl3-hy4f-", "hy4f:exl3-", 1),
         block: 128,
@@ -535,7 +535,6 @@ impl Family for Hy4Flash {
         Catalog::read(view)?.components(view.fitq2().context("not a FITQ 2.0 package")?)
     }
     fn fitq2_family_layout(&self) -> bool { true }
-    fn fitq2_slots_only(&self) -> bool { true }
     /// The matrices that stay encoded. The card holds the others in BF16.
     fn fitq2_dense_slices(&self, view: &CheckpointView, ranks: usize, attention: AttentionPlacement)
         -> Result<Option<cuteafd_loader_plan::plan::fitq2::DenseSlices>> {

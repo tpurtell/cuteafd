@@ -139,11 +139,11 @@ fn exl3_route_dump_records_match_the_benchmark_format() -> Result<()> {
 
 #[test]
 fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()> {
-    use crate::shared::{experts::rtx::exl3::fitq2::fixture::slot_export_manifest,
-        placement::{SparkAdmission, fitq2_fixture::write_spark_fitq2_package}};
+    use crate::shared::{experts::rtx::exl3::fitq2::fixture::slot_export_manifest, placement::SparkAdmission};
     use cuteafd_core::{ExpertGeometry, SparkEndpoint, SparkExecutions, SparkIngress, SparkRings};
-    use cuteafd_loader_io::formats::{exl3_storage::{FITQ_Q3K2P5, FITQ_Q2K3P5}, fitq2::slots::SlotClass};
+    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
     use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, spark_program_workspace_bound};
     use cuteafd_transport::worker_selection::ModelAdmission;
 
     let exports = Exl3Exports { int8_decode: true, ..Default::default() };
@@ -152,13 +152,9 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
     assert_eq!(caps, [1, 16, 64, 256]);
     assert!(Exl3Exports { schedule: Exl3Schedule::Gb10, ..exports }.validate(Exl3RowPolicy::GlmFlashK64).is_err());
     let order = ExpertTileOrder::InputMajor;
-    for (geometry, slots) in [(ExpertGeometry::QWEN4_MOE, true), (ExpertGeometry::NEMOCHONK_FLASH, false)] {
+    for geometry in [ExpertGeometry::QWEN4_MOE, ExpertGeometry::NEMOCHONK_FLASH] {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("tp2-rank0");
-        if !slots {
-            write_spark_fitq2_package(&root, geometry, 2, 1, [FITQ_Q3K2P5, FITQ_Q2K3P5],
-                order, &caps, "bf16", None, None)?;
-        }
         let model = ModelAdmission::new(vec![SparkEndpoint { ring_depth: None, capacity: 128,
             ingress: SparkIngress::Bf16, partial_reply_bytes: None }],
             SparkRings { max_frame_bytes: 64 << 20, depth: 2, slot_bytes: 2 << 20, alignment: 4096 },
@@ -168,28 +164,17 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
         let mut dirs = vec![];
         for &cap in &caps {
             let dir = exports.directory(&root, cap);
-            let doc = if slots {
-                slot_export_manifest(geometry, 2, 1, SlotClass::L, programs.slot_kernel(cap), order, [12, 1], "bf16", cap)
-            } else {
-                let mut doc: serde_json::Value = serde_json::from_slice(&std::fs::read(
-                    root.join(format!("m{cap}/v41_exl3.json")))?)?;
-                if programs.a8_decode(cap) {
-                    doc["a8_decode"] = true.into();
-                    doc["activations"] = "a8".into();
-                    doc.as_object_mut().unwrap().remove("route_block");
-                }
-                doc
-            };
+            let doc = slot_export_manifest(geometry, 2, 1, SlotClass::M, programs.slot_kernel(cap), order, [12, 1], "bf16", cap);
             std::fs::create_dir_all(&dir)?;
             std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
             exports.check_export(&root, cap)?;
             dirs.push(dir);
         }
         let workspace = quote()?;
-        if slots {
-            use cuteafd_loader_plan::plan::fitq_bank::{offline_capacity_manifest, OfflineRecipe, spark_program_workspace_bound};
+        // The offline manifests describe gated experts only.
+        if geometry.activation.is_gated() {
             let offline = spark_program_workspace_bound(geometry, &model.executions, programs, |caps| {
-                Ok(caps.iter().map(|&cap| offline_capacity_manifest(geometry, OfflineRecipe::Slots { spark: true },
+                Ok(caps.iter().map(|&cap| offline_capacity_manifest(geometry, true,
                     geometry.intermediate as usize / 2, geometry.experts as usize, cap, false)).collect())
             })?;
             assert_eq!(workspace, offline);
@@ -223,11 +208,52 @@ fn spark_int8_decode_programs_price_and_dispatch_the_same_exports() -> Result<()
     Ok(())
 }
 
+/// Every slot program is compiled with the SM count the offline formula sizes its buffers with: 188 on a card, also
+/// when the exporting card has 170 SMs (one SM120 build serves both), and 48 on a Spark.
+#[test]
+fn slot_exports_have_the_sm_count_of_the_offline_buffers() -> Result<()> {
+    use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
+    use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
+    use cuteafd_loader_placement::formats::fitq2::ExpertTileOrder;
+    use cuteafd_loader_plan::plan::fitq_bank::{export_sms, RoutedLayout};
+
+    let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
+    let (class, order) = (SlotClass::M, ExpertTileOrder::InputMajor);
+    let path = std::path::Path::new("m/v41_exl3.json");
+    for spark in [false, true] {
+        let layout = RoutedLayout { geometry, spark, width: geometry.intermediate as usize / 2,
+            experts: geometry.experts as usize, routed: SlotPrograms { class, c6_decode: false } };
+        let (sms, other) = (export_sms(spark), if spark { 20 } else { 170 });
+        for (kernel, cap) in [(SlotKernel::A16Decode, 16), (SlotKernel::A8Decode, 16), (SlotKernel::A16Prefill, 256),
+            (SlotKernel::A8Prefill, 256)] {
+            let at = format!("{kernel:?}, spark={spark}");
+            let doc = slot_export_manifest(geometry, 2, 1, class, kernel, order, [12, u32::from(spark)],
+                if spark { "bf16" } else { "fp32" }, cap);
+            assert_eq!(doc["sms"], sms, "{at}");
+            assert_eq!(layout.check_manifest(&doc, path, cap, kernel)?, order, "{at}");
+
+            // The exporting device: a card with fewer SMs is the same build, a Spark has its 48.
+            let mut device = doc.clone();
+            device["physical_sms"] = other.into();
+            assert_eq!(layout.check_manifest(&device, path, cap, kernel).is_ok(), !spark, "{at}");
+
+            // Compiled with another count: buffers the plan did not size.
+            let mut compiled = doc.clone();
+            compiled["sms"] = other.into();
+            let refused = layout.check_manifest(&compiled, path, cap, kernel).unwrap_err().to_string();
+            assert!(refused.contains(&format!("SM count mismatch (expected {sms})")), "{at}: {refused}");
+            compiled.as_object_mut().unwrap().remove("sms");
+            assert!(layout.check_manifest(&compiled, path, cap, kernel).is_err(), "{at}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn spark_int8_decode_and_prefill_check_distinct_slot_contracts_and_package_labels() -> Result<()> {
     use crate::shared::experts::rtx::exl3::fitq2::fixture::slot_export_manifest;
     use cuteafd_loader_io::formats::fitq2::slots::{SlotClass, SlotKernel, SlotPrograms};
-    use cuteafd_loader_placement::{formats::fitq2::{ExpertTileOrder, Fitq2RoutedPrograms}, plan::fitq_prefill::Policy};
+    use cuteafd_loader_placement::{formats::fitq2::ExpertTileOrder, plan::fitq_prefill::Policy};
     use cuteafd_loader_plan::plan::fitq_bank::RoutedLayout;
     use serde_json::json;
 
@@ -235,10 +261,10 @@ fn spark_int8_decode_and_prefill_check_distinct_slot_contracts_and_package_label
     let root = package.path().join("tp2-rank0");
     let exports = Exl3Exports { int8_decode: true, prefill: Policy::Int8.into(), ..Default::default() };
     let geometry = cuteafd_core::ExpertGeometry::QWEN4_MOE;
-    let class = SlotClass::L;
+    let class = SlotClass::M;
     let order = ExpertTileOrder::InputMajor;
     let layout = RoutedLayout { geometry, spark: true, width: geometry.intermediate as usize / 2,
-        experts: geometry.experts as usize, routed: Fitq2RoutedPrograms::Slots(SlotPrograms { class, c6_decode: false }) };
+        experts: geometry.experts as usize, routed: SlotPrograms { class, c6_decode: false } };
     let mut variants = vec![];
     let mut dirs = vec![];
     let caps = exports.capacities(128)?;
@@ -337,29 +363,21 @@ fn gb10_schedule_runs_the_glm_flash_decode_exports_and_refuses_mislabels() -> Re
     Ok(())
 }
 
-/// A FITQ worker merges through the merged-wave twin of its prefill activations (#659):
-/// `m8192-segments-a8` under EXL3_PREFILL=int8, `m8192-segments` under exact, and
-/// none when the package lacks it or the ingress is BF16.
+/// The merged-wave program is an A16 program: an EXL3_PREFILL=int8 worker never merges through it, nor does a
+/// worker of a package without one.
 #[test]
-fn fitq_merged_waves_take_the_segments_twin_of_the_prefill_activations() -> Result<()> {
+fn merged_waves_take_the_segments_program_under_a16_prefill_only() -> Result<()> {
     use super::super::execution::{Exl3InputFormat, Exl3Prefill};
     let package = tempfile::tempdir()?;
     let root = package.path().join("tp2-rank0");
-    let sum = Exl3Epilogue::Sum;
-    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A8), None);
-    for name in ["m8192-segments", "m8192-segments-a8"] {
-        std::fs::create_dir_all(root.join(name))?;
-        std::fs::write(root.join(name).join("v41_exl3.json"), "{}")?;
+    assert_eq!(Exl3Worker::segments_directory(&root, Exl3Prefill::A16), None);
+    std::fs::create_dir_all(root.join("m8192-segments"))?;
+    std::fs::write(root.join("m8192-segments/v41_exl3.json"), "{}")?;
+    assert_eq!(Exl3Worker::segments_directory(&root, Exl3Prefill::A16), Some(root.join("m8192-segments")));
+    assert_eq!(Exl3Worker::segments_directory(&root, Exl3Prefill::A8), None);
+    for format in [Exl3InputFormat::Fp8K32, Exl3InputFormat::Bf16] {
+        assert_eq!(Exl3Worker::segments_directory_for_input(&root, Exl3Epilogue::Sum, format, Exl3Prefill::A8), None);
     }
-    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A8), Some(root.join("m8192-segments-a8")));
-    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A16), Some(root.join("m8192-segments")));
-    assert_eq!(Exl3Worker::segments_directory_for_input(&root, sum, Exl3InputFormat::Fp8K32, Exl3Prefill::A8),
-        Some(root.join("m8192-segments-a8")));
-    assert_eq!(Exl3Worker::segments_directory_for_input(&root, sum, Exl3InputFormat::Bf16, Exl3Prefill::A8), None);
-    assert_eq!(Exl3Worker::segments_directory(&root, Exl3Epilogue::PartialReplies, Exl3Prefill::A8), None);
-    std::fs::remove_file(root.join("m8192-segments-a8/v41_exl3.json"))?;
-    assert_eq!(Exl3Worker::segments_directory(&root, sum, Exl3Prefill::A8), None,
-        "an int8 worker never merges through the A16 program");
     Ok(())
 }
 
@@ -463,6 +481,10 @@ fn fitq_prefill_binds_packaged_k4_a8_siblings_and_names_absent_ones() -> Result<
                 let error = format!("{:#}", result.unwrap_err());
                 assert!(error.contains(&format!("m{capacity}-a8")) && error.contains("does not ship it")
                     && error.contains("decodes tiers [4,1046]") && error.contains("EXL3_PREFILL=exact"), "{error}");
+                // The Spark names the program, why it is missing and both ways out.
+                assert!(error.contains(&format!("m{capacity}-a8/v41_exl3.json missing"))
+                    && error.contains("The Spark build is older than the coordinator's")
+                    && error.contains("rebuild the Spark half at the coordinator's revision"), "{error}");
             }
         }
     }
@@ -480,18 +502,6 @@ fn fitq_ws_a8_units_reply_bf16_sums_only() {
         assert!(error.contains("BF16 sums only") && error.contains("EXL3_PREFILL=exact"), "{error}");
     }
     assert!(fitq_ws_a8_reply(ExpertV2Dtype::Bf16, true).unwrap_err().to_string().contains("partial"));
-}
-
-/// A fused top-k sum unit (SM121 FITQ WS A16, #647) serves its token sums but refuses the
-/// partial and fused compressed replies that would read its dead FC2 rows.
-#[test]
-fn fused_sum_units_refuse_partial_and_compressed_replies() {
-    fused_sum_reply(ExpertV2Dtype::Bf16, false).unwrap();
-    for output in [ExpertV2Dtype::Fp8E4m3Ue8m0K32, ExpertV2Dtype::Nvfp4E2m1Fp8E4m3] {
-        let error = fused_sum_reply(output, false).unwrap_err().to_string();
-        assert!(error.contains("keeps no FC2 rows") && error.contains("SPARK_PREFILL_REPLY_FORMAT"), "{error}");
-    }
-    assert!(fused_sum_reply(ExpertV2Dtype::Bf16, true).unwrap_err().to_string().contains("partial"));
 }
 
 /// An A8 prefill sibling never carries a decode schedule, even when the package record and
@@ -666,7 +676,7 @@ fn merged_exl3_waves_publish_one_timing_span() {
 /// `expert_reply_exl3` producer over its FC2 rows; the singletons then also
 /// run unstaged, through the shipped singleton path.
 #[test]
-#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB (release for CUTEAFD_EXL3_REPLY=fp8|nvfp4), CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER; CUTEAFD_EXL3_PREFILL=int8 runs a FITQ checkpoint's m<c>-a8 and m8192-segments-a8 exports"]
+#[ignore = "requires an SM121 Spark, CUTEAFD_NATIVE_LIB (release for CUTEAFD_EXL3_REPLY=fp8|nvfp4), CUTEAFD_EXL3_SNAPSHOT, CUTEAFD_EXL3_LAYOUT (a Spark package layout directory with m8192-segments), CUTEAFD_EXL3_WORLD and CUTEAFD_EXL3_LAYER"]
 fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     use crate::shared::experts::layer::ExpertLayer;
     use cuteafd_transport::{expert::EXPERT_PROTOCOL_V2_FLAG_V41_COMPACT_BF16, ExpertProtocolV2Request,
@@ -696,15 +706,9 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     let rank: usize = std::env::var("CUTEAFD_EXL3_RANK").unwrap_or_else(|_| "0".into()).parse()?;
     let unit: u32 = std::env::var("CUTEAFD_EXL3_UNIT").unwrap_or_else(|_| "2752".into()).parse()?;
     ensure!(rank < world && matches!(unit, 2752 | 4096), "invalid wave test rank or unit");
-    // FITQ (#659): A16 or the EXL3_PREFILL=int8 A8 exports, merged through BF16 rows
-    // decoded per member from the same FP8 K32 frames.
-    let exports = Exl3Exports { prefill: match std::env::var("CUTEAFD_EXL3_PREFILL").as_deref() {
-        Ok("int8") => super::super::execution::Exl3Prefill::A8,
-        Ok("exact") | Err(_) => super::super::execution::Exl3Prefill::A16,
-        Ok(other) => anyhow::bail!("CUTEAFD_EXL3_PREFILL must be int8 or exact, got {other}"),
-    }, ..Exl3Exports::default() };
-    ensure!(Exl3Worker::segments_directory(&directory, Exl3Epilogue::Sum, exports.prefill).is_some(),
-        "layout {} ships no {:?} m8192-segments program", directory.display(), exports.prefill);
+    let exports = Exl3Exports::default();
+    ensure!(Exl3Worker::segments_directory(&directory, exports.prefill).is_some(),
+        "layout {} ships no m8192-segments program", directory.display());
     let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog,
         ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)?]);
     // Expert timing on (as the expert-timing card profile runs it): a merged
@@ -883,9 +887,6 @@ fn exl3_merged_waves_are_byte_identical_to_singleton_units() -> Result<()> {
     assert_eq!(views["segments.shared_slab"].ptr, slab.ptr);
     assert_eq!(views["input.hidden"].ptr, views["wave.hidden"].ptr);
     assert!(!views.contains_key("workspace.staged_units"));
-    if let Some(plane) = shared_worker.segments.as_ref().unwrap().decoded_plane() {
-        assert_eq!(views["segments.decoded"].ptr, plane.ptr);
-    }
     ensure!(shared_worker.segment_slab.is_none() && shared_worker.staged_plane.is_none()
         && shared_worker.singleton_input_done.is_some()
         && shared_worker.waves.is_some() && shared_worker.segments.is_some(),
@@ -1032,8 +1033,7 @@ fn exl3_partial_reply_merged_waves_are_byte_identical_to_singleton_units() -> Re
     let rank: usize = std::env::var("CUTEAFD_EXL3_RANK")?.parse()?;
     let unit: u32 = std::env::var("CUTEAFD_EXL3_UNIT")?.parse()?;
     ensure!(rank < world && matches!(unit, 2752 | 4096), "invalid wave test rank or unit");
-    ensure!(Exl3Worker::segments_directory(&directory, Exl3Epilogue::PartialReplies,
-        super::super::execution::Exl3Prefill::A16).is_some(),
+    ensure!(Exl3Worker::segments_directory(&directory, super::super::execution::Exl3Prefill::A16).is_some(),
         "layout {} ships no m8192-segments program", directory.display());
     let weights = Rc::new(vec![Exl3Weights::load(&library, &catalog,
         ExpertLayer::BackboneExl3Tp { layer, rank, world }, usize::MAX)?]);
@@ -1710,7 +1710,6 @@ fn ling_owner_plans_match_the_coordinator_charge() -> Result<()> {
 fn installed_ling_k4_class_banks_match_residency_and_workspace() -> Result<()> {
     use cuteafd_loader_ling3::{families::ling3::Ling3Config, families::ling3::workspace};
     use cuteafd_loader_placement::V41Exl3Layer;
-    use cuteafd_loader_plan::plan::PlanInput;
     let input = cuteafd_loader::plan::open(Path::new(&std::env::var("CUTEAFD_LING3_K4_SNAPSHOT")?))?;
     let cfg = Ling3Config::from_hf(&input.checkpoint().config)?;
     let catalog = input.expert_catalog()?;
@@ -1838,12 +1837,12 @@ fn plan_for_extent_shares_segment_slab_and_matches_ml4_tp5_planner_exact() -> Re
 /// CPU `NativeLibrary` fixture: proves every singleton buffer view is 256-byte
 /// aligned, pairwise disjoint, in-bounds of the shared slab, strictly disjoint
 /// from `"workspace"` (both when everything fits before `"workspace"` and when
-/// large buffers overflow after `"workspace"` on Kimi TP6 576/1088 rows and
-/// FITQ A8), and fails closed if a segments manifest declares any other
+/// large buffers overflow after `"workspace"` on Kimi TP6 576/1088 rows), and
+/// fails closed if a segments manifest declares any other
 /// `zero_on_create` buffer.
 #[test]
 fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions() -> Result<()> {
-    use cuteafd_core::spark_executions::{Exl3SegmentGeometry, FitqA8SegmentExtents};
+    use cuteafd_core::spark_executions::Exl3SegmentGeometry;
     use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
     use cuteafd_loader_placement::serving_capacity::Exl3WorkspaceLayout;
 
@@ -1855,7 +1854,7 @@ fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions(
 
     let census = cuteafd_loader_plan::plan::layout::spark_slots::exl3_census();
     let check_case = |family: &str, world: u64, geometry: cuteafd_core::ExpertGeometry, seg_width: u32,
-                      unit: u32, seg_rows: u32, fitq_a8: Option<FitqA8SegmentExtents>| -> Result<(usize, usize)> {
+                      unit: u32, seg_rows: u32| -> Result<(usize, usize)> {
         let row = census.iter().find(|r| r["family"] == family && r["world"] == world)
             .with_context(|| format!("missing census row for {family} TP{world}"))?;
         let capacities = cuteafd_core::Exl3RowPolicy::for_geometry(geometry).capacities(unit as usize)?;
@@ -1874,8 +1873,7 @@ fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions(
             dirs.push(dir);
             manifests.push(meta);
         }
-        let mut seg_spec = Exl3SegmentGeometry::for_spark(geometry.hidden, seg_width, geometry.topk, geometry.experts);
-        seg_spec.fitq_a8 = fitq_a8;
+        let seg_spec = Exl3SegmentGeometry::for_spark(geometry.hidden, seg_width, geometry.topk, geometry.experts);
         let (seg_layout_max, _) = seg_spec.named_layout(seg_spec.maximum).unwrap();
         let regions: Vec<_> = seg_layout_max.iter()
             .map(|&(name, offset, bytes)| serde_json::json!({"name": name, "offset": offset, "bytes": bytes}))
@@ -1885,28 +1883,16 @@ fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions(
             "schema": "cuteafd.v41-exl3-aot.v1", "output_dtype": "bf16", "sparkinfer_revision": "test",
             "hidden": geometry.hidden, "intermediate": seg_width, "experts": geometry.experts,
             "capacity": seg_spec.maximum, "top_k": geometry.topk,
-            "bits": if fitq_a8.is_some() { serde_json::json!([4, 1046]) } else { serde_json::json!([3, 4]) },
+            "bits": [3, 4],
             "swiglu_limit": null, "direct": false, "sms": 48, "blocks_per_sm": 1,
             "buffers": {
                 "workspace": {"bytes": ws_max_bytes, "dtype": "torch.int32", "allocation": "workspace", "zero_on_create": true}
             },
             "objects": [], "route_block": seg_spec.block, "row_addresses": true,
-            "input_format": if fitq_a8.is_some() { "bf16" } else { "e4m3_k32" },
+            "input_format": "e4m3_k32",
             "segment_geometry": seg_spec, "segment_scratch_regions": regions,
             "trellis_lut": {"file": "lut", "bytes": Exl3SegmentGeometry::LUT_BYTES, "sha256": "test"}
         });
-        if let Some(a8) = fitq_a8 {
-            seg_json["codebook"] = serde_json::json!("fitq");
-            seg_json["fitq_abi"] = 1.into();
-            seg_json["activations"] = serde_json::json!("a8");
-            seg_json["fitq_ws_a8"] = serde_json::json!({
-                "abi_version": super::super::fitq_ws_a8::ABI_VERSION,
-                "schedule": "fused", "accum_bits": 32, "workspace_words": ws_max_bytes / 4,
-                "tok_exp_off": 16_778_752, "in_kernel_finalize": true, "activated_stride_bytes": a8.activated_stride_bytes,
-                "sum_input": {"buffer": "fc2", "offset_bytes": 0}, "zero_initialized": true,
-                "exclusive_owner": true, "prefill_only": true, "shared_fc1_rotation": true, "fc2_split_rows": 6144
-            });
-        }
         let seg_dir = root.path().join(format!("m{}-segments", seg_spec.maximum));
         std::fs::create_dir(&seg_dir)?;
         std::fs::write(seg_dir.join("v41_exl3.json"), serde_json::to_vec(&seg_json)?)?;
@@ -1953,20 +1939,13 @@ fn shared_segment_slab_disjoint_from_workspace_and_refuses_extra_zeroed_regions(
     };
 
     // 1. ML4 TP5 (2752 x 2 = 5504): all singleton views fit cleanly before workspace.
-    let (_, ml4_slab) = check_case("mistral_large4", 5, cuteafd_core::ExpertGeometry::MISTRAL_LARGE4, 1280, 2752, 5504, None)?;
+    let (_, ml4_slab) = check_case("mistral_large4", 5, cuteafd_core::ExpertGeometry::MISTRAL_LARGE4, 1280, 2752, 5504)?;
     assert_eq!(ml4_slab, 439_828_480);
     // 2. Kimi TP6 at 576 rows (1152 merged) and 1088 rows (2176 merged): overflow past workspace stays disjoint and compact.
-    let (_, kimi_576_slab) = check_case("kimi_k3", 6, cuteafd_core::ExpertGeometry::KIMI_K3, 512, 576, 1152, None)?;
+    let (_, kimi_576_slab) = check_case("kimi_k3", 6, cuteafd_core::ExpertGeometry::KIMI_K3, 512, 576, 1152)?;
     assert_eq!(kimi_576_slab, 229_369_856);
-    let (_, kimi_1088_slab) = check_case("kimi_k3", 6, cuteafd_core::ExpertGeometry::KIMI_K3, 512, 1088, 2176, None)?;
+    let (_, kimi_1088_slab) = check_case("kimi_k3", 6, cuteafd_core::ExpertGeometry::KIMI_K3, 512, 1088, 2176)?;
     assert_eq!(kimi_1088_slab, 411_830_272);
-    // 3. FITQ A8 layout (16.8 MB workspace followed by fc2): singleton views skip [ws_start..ws_end) cleanly.
-    let a8 = FitqA8SegmentExtents {
-        rotation_row_bytes: 6144, rotation_per_token: true,
-        activated_stride_bytes: 1360, workspace_words: 4_202_880, fc2_bytes: 414_720,
-    };
-    let (_, a8_slab) = check_case("mistral_large4", 5, cuteafd_core::ExpertGeometry::MISTRAL_LARGE4, 1280, 256, 512, Some(a8))?;
-    assert!(a8_slab > 16_811_520);
     Ok(())
 }
 

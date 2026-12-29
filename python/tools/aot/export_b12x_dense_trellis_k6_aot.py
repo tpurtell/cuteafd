@@ -371,7 +371,7 @@ NEMOCHONK_SHAPES = (
     ("nemochonk_nano_lm_head", 3072, 262144, 1),
     ("nemochonk_nano_lm_head_tp2", 3072, 131072, 1),
 )
-# Muse-Glimmer-1.5-30B FITQ 2.0 dense fq6 core (#1074): H=6656, I=19968,
+# Muse-Glimmer-1.5-30B FITQ 2.0 dense core (#1074, #1453): H=6656, I=19968,
 # Q/attn.gate=4096, KV=256 (52 dense layers; vocab=202048 stays native BF16
 # because 202048 % 128 == 64). Every TP1 and TP2 shape is H128-aligned;
 # FITQ fq6 by default (srow_bytes=4), with F32 egress on TP2 input-sharded outputs.
@@ -440,7 +440,7 @@ def shapes_for(families):
     for family in families:
         for item in (*FAMILY_SHAPES[family], *(tuple((*shape[:4], 8) for shape in FAMILY_SHAPES[family] if _bits(shape) == 6)
                                                 if family in ("kimik3", "glm", "glm54", "glmf", "muse", "step5", "inkling2", "hy4f", "hy4", "ernie55f", "ergo",
-                                                              "qwen4moe", "nemochonk", "ling33") else ())):
+                                                              "qwen4moe", "nemochonk", "glimmer", "ling33") else ())):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
@@ -879,6 +879,9 @@ def _require_fitq2_input_order(compile_trellis_input_aot):
 
 def _fused_codebooks(name, shared=None):
     """Codebooks with fused K8 programs: FITQ plain8 only on a pinned tree that fuses it."""
+    if name.startswith("glimmer_"):
+        # Glimmer binds base-only programs and admits the split H128 scratch layout.
+        return ()
     return tuple(book for book in _codebooks(name, 8, shared) if not book.startswith("fitq") or _fitq_fused())
 
 

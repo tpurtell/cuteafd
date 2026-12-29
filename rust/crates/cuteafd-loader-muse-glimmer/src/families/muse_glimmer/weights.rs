@@ -3,7 +3,10 @@
 use super::Config;
 use anyhow::{ensure, Context, Result};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::{exl3_storage::FITQ_Q4K6, fitq2::Kind};
+use cuteafd_loader_io::formats::{
+    exl3_storage::{fitq_dense_code, FITQ_DENSE_WIDTHS},
+    fitq2::Kind,
+};
 use cuteafd_loader_placement::{
     formats::{
         fitq2::{self, DenseProjectionStaging},
@@ -14,8 +17,7 @@ use cuteafd_loader_placement::{
 };
 use std::{collections::BTreeMap, ops::Range, path::Path};
 
-/// The dense program widths of the core: only fq6.
-pub const CORE_WIDTHS: &[usize] = &[6];
+pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
 
 pub struct Checkpoint {
     pub config: Config,
@@ -116,8 +118,8 @@ pub(crate) fn validate(source: &Source, cfg: &Config) -> Result<()> {
             );
             if split(stem).is_some() {
                 ensure!(
-                    matches!(record.kind,Kind::Linear{marker,..} if marker as usize==FITQ_Q4K6),
-                    "{name}: expected fq6"
+                    matches!(record.kind, Kind::Linear { marker, .. } if fitq_dense_code(marker as usize)),
+                    "{name}: expected a dense FITQ linear"
                 );
             } else {
                 ensure!(

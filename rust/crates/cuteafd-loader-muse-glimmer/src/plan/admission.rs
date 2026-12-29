@@ -72,10 +72,10 @@ pub fn resolve_manifest_path<'a>(
     explicit.or_else(|| default_manifest.is_file().then_some(default_manifest))
 }
 
-/// Compiled row capacity of exported `trellis_glimmer_*_fitq_q4k6_a8` kernels.
+/// Compiled row capacity of exported `trellis_glimmer_*_fitq_*_a8` kernels.
 pub const FITQ_A8_COMPILED_ROWS: usize = 4096;
 
-/// Compiled per-launch row capacity of exported `trellis_glimmer_*_fitq_q4k6_a8_decode` kernels
+/// Compiled per-launch row capacity of exported `trellis_glimmer_*_fitq_*_a8_decode` kernels
 /// (`64` rows per launch; `65..=128` decode rows tile cleanly across two 64-row stripes).
 pub const FITQ_A8_DECODE_COMPILED_ROWS: usize =
     cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS;
@@ -612,19 +612,22 @@ pub struct Admission {
 
 fn dense_geometries(
     dense: &[DenseProjectionStaging],
-) -> std::collections::BTreeSet<(usize, usize, usize)> {
+) -> std::collections::BTreeSet<(usize, usize, usize, usize, &'static str)> {
     use cuteafd_loader_io::formats::dense_trellis::TrellisSide;
     let mut geometries = std::collections::BTreeSet::new();
     for d in dense {
         let [n, k] = d.local_shape;
         let side = if d.side == TrellisSide::Input { 2 } else { 1 };
-        geometries.insert((k, n, side));
+        let marker = d.marker as usize;
+        let width = cuteafd_loader_io::formats::exl3_storage::core_width(marker);
+        let book = cuteafd_loader_io::Exl3Codebook::FitqF32.native_name(marker);
+        geometries.insert((k, n, side, width, book));
     }
     geometries
 }
 
-/// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL` without a manifest
-/// (offline planning / `--check-headers`). On FITQ2-K6 with compatible activation blocks, `auto` uses INT8
+/// Resolve Muse-Glimmer's dense FITQ2 prefill policy from `EXL3_PREFILL` without a manifest
+/// (offline planning / `--check-headers`). On FITQ2 with compatible activation blocks, `auto` uses INT8
 /// (refusing packages lacking Glimmer A8 prefill programs with no 16-bit fallback); explicit
 /// `exact` / `core:exact` stays A16.
 pub fn fitq_prefill_policy(
@@ -635,9 +638,9 @@ pub fn fitq_prefill_policy(
     fitq_prefill_policy_with_manifest(source, request, decode_rows, None, None, 4096)
 }
 
-/// Resolve Muse-Glimmer's dense FITQ2-K6 prefill policy from `EXL3_PREFILL` against an optional
+/// Resolve Muse-Glimmer's dense FITQ2 prefill policy from `EXL3_PREFILL` against an optional
 /// loaded manifest:
-/// - On FITQ2-K6, `auto` uses A16 for incompatible activation blocks and INT8 otherwise.
+/// - On FITQ2, `auto` uses A16 for incompatible activation blocks and INT8 otherwise.
 ///   INT8 requires all Glimmer `a8_program` entries when a program manifest is supplied.
 ///   Explicit `int8` fails on incompatible blocks and `exact` always stays A16.
 /// - On BF16 checkpoints: `auto` and `exact` select `Policy::Exact`; `int8`/`core:int8` fails closed.
@@ -655,7 +658,7 @@ pub fn fitq_prefill_policy_with_manifest(
     let Some(package) = source.view.as_ref().and_then(|v| v.fitq2()) else {
         ensure!(
             request.core() != fitq_prefill::Request::Int8,
-            "EXL3_PREFILL={request} requires a Muse-Glimmer FITQ2-K6 checkpoint; \
+            "EXL3_PREFILL={request} requires a Muse-Glimmer FITQ2 checkpoint; \
              leave EXL3_PREFILL at auto or set it to exact"
         );
         return Ok(fitq_prefill::Policy::Exact);
@@ -666,8 +669,8 @@ pub fn fitq_prefill_policy_with_manifest(
     let ships_a8 = match (manifest, dense) {
         (Some(manifest), Some(dense)) if !dense.is_empty() => {
             let mut programs = Int8Programs::default();
-            for (k, n, side) in dense_geometries(dense) {
-                programs.dense_prefill(manifest, (k, n, side, 6, "fitq_q4k6"), capacity)?;
+            for (k, n, side, width, book) in dense_geometries(dense) {
+                programs.dense_prefill(manifest, (k, n, side, width, book), capacity)?;
             }
             programs.prefill()?
         }
@@ -738,22 +741,22 @@ fn missing_dense_a8_decode_live(
     let has_entry = |name: &str| entries.iter().any(|entry| entry["name"].as_str() == Some(name));
     let mut present = 0usize;
     let mut first_missing: Option<String> = None;
-    for &(k, n, side) in &geometries {
+    for &(k, n, side, width, book) in &geometries {
         let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::from_geometry_metadata(
             &manifest["families"]["dense_trellis_k6"],
             k,
             n,
             side,
-            6,
-            "fitq_q4k6",
+            width,
+            book,
         )?;
         if cuteafd_ffi::dense_trellis::validate_package_a8_decode_live_striped(
             manifest,
             k,
             n,
             side,
-            6,
-            "fitq_q4k6",
+            width,
+            book,
             decode_rows,
         )
         .with_context(|| {
@@ -766,15 +769,15 @@ fn missing_dense_a8_decode_live(
                     .collect();
                 if !missing_live.is_empty() {
                     return format!(
-                        "Muse-Glimmer FITQ2-K6 manifest missing A8 decode *_live twin(s) {} \
-                         for fitq_q4k6 K{k} N{n} side {side}",
+                        "Muse-Glimmer FITQ2 manifest missing A8 decode *_live twin(s) {} \
+                         for {book} K{k} N{n} side {side}",
                         missing_live.join(", ")
                     );
                 }
             }
             format!(
-                "Muse-Glimmer FITQ2-K6 invalid A8 decode *_live twin for \
-                 fitq_q4k6 K{k} N{n} side {side}"
+                "Muse-Glimmer FITQ2 invalid A8 decode *_live twin for \
+                 {book} K{k} N{n} side {side}"
             )
         })?
         .is_some()
@@ -787,14 +790,14 @@ fn missing_dense_a8_decode_live(
                     .as_ref()
                     .map(|names| cuteafd_ffi::live_program_name(&names.core))
                     .unwrap_or_else(|| {
-                        format!("*_a8_decode_live (fitq_q4k6 K{k} N{n} side {side})")
+                        format!("*_a8_decode_live ({book} K{k} N{n} side {side})")
                     }),
             );
         }
     }
     ensure!(
         present == 0 || present == geometries.len(),
-        "Muse-Glimmer FITQ2-K6 manifest ships partial A8 decode *_live twins ({present}/{}, missing {})",
+        "Muse-Glimmer FITQ2 manifest ships partial A8 decode *_live twins ({present}/{}, missing {})",
         geometries.len(),
         first_missing.as_deref().unwrap_or("unknown")
     );
@@ -803,20 +806,20 @@ fn missing_dense_a8_decode_live(
             first_missing.unwrap_or_else(|| "*_a8_decode_live".to_owned()),
         ));
     }
-    for &(k, n, side) in &geometries {
+    for &(k, n, side, width, book) in &geometries {
         let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::from_geometry_metadata(
             &manifest["families"]["dense_trellis_k6"],
             k,
             n,
             side,
-            6,
-            "fitq_q4k6",
+            width,
+            book,
         )?;
         let out_live = cuteafd_ffi::live_program_name(&policy.output_program);
         ensure!(
             manifest_has_output_live(manifest, &policy.output_program, decode_rows)?,
-            "Muse-Glimmer FITQ2-K6 manifest ships A8 decode *_live twins but is missing {out_live} \
-             (fitq_q4k6 K{k} N{n} side {side})"
+            "Muse-Glimmer FITQ2 manifest ships A8 decode *_live twins but is missing {out_live} \
+             ({book} K{k} N{n} side {side})"
         );
     }
     Ok(None)
@@ -902,19 +905,19 @@ fn inspect_dense_a8_decode_manifest(
     let mut programs = Int8Programs::default();
     let mut missing = Vec::new();
     let mut stray_programs = Vec::new();
-    for &(k, n, side) in &geometries {
+    for &(k, n, side, width, book) in &geometries {
         let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::from_geometry_metadata(
             &manifest["families"]["dense_trellis_k6"],
             k,
             n,
             side,
-            6,
-            "fitq_q4k6",
+            width,
+            book,
         )
         .with_context(|| {
             format!(
-                "Muse-Glimmer FITQ2-K6 manifest missing/invalid row policy for \
-                 fitq_q4k6 K{k} N{n} side {side}"
+                "Muse-Glimmer FITQ2 manifest missing/invalid row policy for \
+                 {book} K{k} N{n} side {side}"
             )
         })?;
         let Some(names) = &policy.a8_decode else {
@@ -925,7 +928,7 @@ fn inspect_dense_a8_decode_manifest(
             } else if has_entry(&expected_live) {
                 stray_programs.push(expected_live);
             }
-            missing.push(format!("{expected} (fitq_q4k6 K{k} N{n} side {side})"));
+            missing.push(format!("{expected} ({book} K{k} N{n} side {side})"));
             continue;
         };
         let bundle = cuteafd_ffi::dense_trellis::validate_package_a8_decode_striped(
@@ -933,8 +936,8 @@ fn inspect_dense_a8_decode_manifest(
             k,
             n,
             side,
-            6,
-            "fitq_q4k6",
+            width,
+            book,
             decode_rows,
         )
         .with_context(|| {
@@ -944,14 +947,14 @@ fn inspect_dense_a8_decode_manifest(
                 .collect();
             if missing_programs.is_empty() {
                 format!(
-                    "Muse-Glimmer FITQ2-K6 invalid A8 decode program pair \
-                     ({}, {}) for fitq_q4k6 K{k} N{n} side {side}",
+                    "Muse-Glimmer FITQ2 invalid A8 decode program pair \
+                     ({}, {}) for {book} K{k} N{n} side {side}",
                     names.input, names.core
                 )
             } else {
                 format!(
-                    "Muse-Glimmer FITQ2-K6 manifest missing A8 decode program(s) {} \
-                     for fitq_q4k6 K{k} N{n} side {side}",
+                    "Muse-Glimmer FITQ2 manifest missing A8 decode program(s) {} \
+                     for {book} K{k} N{n} side {side}",
                     missing_programs.join(", ")
                 )
             }
@@ -962,14 +965,14 @@ fn inspect_dense_a8_decode_manifest(
     }
     if programs.has_any() && !missing.is_empty() {
         return Err(programs.decode_refusal("glimmer", format!(
-            "Muse-Glimmer FITQ2-K6 manifest ships partial A8 decode programs (missing {})",
+            "Muse-Glimmer FITQ2 manifest ships partial A8 decode programs (missing {})",
             missing.join(", "),
         )));
     }
     if !programs.has_any() {
         ensure!(
             stray_programs.is_empty(),
-            "Muse-Glimmer FITQ2-K6 manifest contains A8 decode program(s) {} without matching \
+            "Muse-Glimmer FITQ2 manifest contains A8 decode program(s) {} without matching \
              row_policies (missing {}); rebuild with CUTEAFD_FITQ_A8_DECODE including glimmer \
              or set EXL3_DECODE=exact",
             stray_programs.join(", "),
@@ -1000,8 +1003,8 @@ fn glimmer_resolved_decode(
     }
 }
 
-/// Resolve Muse-Glimmer's dense FITQ2-K6 decode policy and planner decision from `EXL3_DECODE`
-/// without a manifest (offline planning / `--check-headers`). On FITQ2-K6, `auto` prices
+/// Resolve Muse-Glimmer's dense FITQ2 decode policy and planner decision from `EXL3_DECODE`
+/// without a manifest (offline planning / `--check-headers`). On FITQ2, `auto` prices
 /// `Policy::Int8` for `DECODE_ROWS <= 128` with `decision = None` (so manifest-less plans never
 /// rewrite `auto` to explicit `int8`), and falls back cleanly to `Policy::Exact` with a reason
 /// above 128; BF16 checkpoints stay `Policy::Exact` with `decision = None` and refuse explicit
@@ -1014,7 +1017,7 @@ pub fn fitq_decode_decision(
     fitq_decode_decision_with_manifest(source, request, decode_rows, None, None)
 }
 
-/// Resolve Muse-Glimmer's dense FITQ2-K6 decode policy from `EXL3_DECODE` without a manifest
+/// Resolve Muse-Glimmer's dense FITQ2 decode policy from `EXL3_DECODE` without a manifest
 /// (offline planning / `--check-headers`, assuming default SM120 Glimmer A8 decode programs exist).
 pub fn fitq_decode_policy(
     source: &Checkpoint,
@@ -1024,11 +1027,11 @@ pub fn fitq_decode_policy(
     Ok(fitq_decode_decision(source, request, decode_rows)?.0)
 }
 
-/// Resolve Muse-Glimmer's dense FITQ2-K6 decode policy and planner decision from `EXL3_DECODE`
+/// Resolve Muse-Glimmer's dense FITQ2 decode policy and planner decision from `EXL3_DECODE`
 /// against an optional loaded manifest:
 /// - On BF16 checkpoints: `auto` and `exact` resolve to `Policy::Exact` with `decision = None`;
 ///   explicit `int8` / `core:int8` / `rtx:int8` fails closed.
-/// - On FITQ2-K6 checkpoints:
+/// - On FITQ2 checkpoints:
 ///   - Incompatible activation blocks force `auto` to A16 and rule out explicit INT8.
 ///   - `exact` / `core:exact` forces `Policy::Exact` cleanly (oracle/fallback).
 ///   - `auto` / `core:auto` selects `Policy::Int8` when all required Glimmer INT8 decode programs
@@ -1057,7 +1060,7 @@ pub fn fitq_decode_decision_with_manifest(
     let Some(package) = source.view.as_ref().and_then(|v| v.fitq2()) else {
         ensure!(
             !request.int8(),
-            "EXL3_DECODE={request} requires a Muse-Glimmer FITQ2-K6 checkpoint; \
+            "EXL3_DECODE={request} requires a Muse-Glimmer FITQ2 checkpoint; \
              set EXL3_DECODE to exact to decode at 16 bits"
         );
         return Ok((fitq_decode::Policy::Exact, None));
@@ -1142,7 +1145,7 @@ pub fn fitq_decode_decision_with_manifest(
     }
 }
 
-/// Resolve Muse-Glimmer's dense FITQ2-K6 decode policy from `EXL3_DECODE` against an optional
+/// Resolve Muse-Glimmer's dense FITQ2 decode policy from `EXL3_DECODE` against an optional
 /// loaded manifest (see [`fitq_decode_decision_with_manifest`]).
 pub fn fitq_decode_policy_with_manifest(
     source: &Checkpoint,
@@ -1154,7 +1157,7 @@ pub fn fitq_decode_policy_with_manifest(
     Ok(fitq_decode_decision_with_manifest(source, request, decode_rows, dense, manifest)?.0)
 }
 
-/// Offline owner output width of Glimmer's shared `#1111` `trellis_input_k*_fitq_q4k6_a8_decode`
+/// Offline owner output width of Glimmer's shared `#1111` `trellis_input_k*_<codebook>_a8_decode`
 /// program (widest `N` across `GLIMMER_SHAPES` of input width `k`: `19968` for `K=6656`).
 const fn glimmer_a8_decode_owner(k: usize, n: usize) -> usize {
     if k == 6656 && n < 19968 {
@@ -1164,9 +1167,9 @@ const fn glimmer_a8_decode_owner(k: usize, n: usize) -> usize {
     }
 }
 
-/// Exact FITQ2-K6 dense projection scratch layout for one rank under `(prefill_policy, decode_policy)`.
+/// Exact FITQ2 dense projection scratch layout for one rank under `(prefill_policy, decode_policy)`.
 /// When `manifest` is supplied, validates `fitq_abi == 1`, all required exact
-/// `fitq_q4k6` programs (including `k_order == "fitq2"`), all required `a8_program` entries
+/// dense programs (including `k_order == "fitq2"`), all required `a8_program` entries
 /// under `prefill_policy.dense()`, and all required `#1111` `a8_decode_input` + `a8_decode_program`
 /// entries under `decode_policy.is_int8()`.
 pub fn dense_scratch_layout(
@@ -1196,7 +1199,7 @@ pub fn dense_scratch_layout(
     }
     let geometries = dense_geometries(dense);
     let mut scratch: Option<ProjectionScratchLayout> = None;
-    for (k, n, side) in geometries {
+    for (k, n, side, width, book) in geometries {
         if let Some(manifest) = manifest {
             let output_dtype = if side == 2 {
                 cuteafd_ffi::dense_trellis::TrellisDType::F32
@@ -1208,15 +1211,15 @@ pub fn dense_scratch_layout(
                 k,
                 n,
                 side,
-                6,
-                "fitq_q4k6",
+                width,
+                book,
                 capacity,
                 output_dtype,
             )
             .with_context(|| {
                 format!(
-                    "Muse-Glimmer FITQ2-K6: no installed dense trellis program \
-                     (fitq_q4k6 K{k} N{n} side {side})"
+                    "Muse-Glimmer FITQ2: no installed dense trellis program \
+                     ({book} K{k} N{n} side {side})"
                 )
             })?;
         }
@@ -1227,14 +1230,14 @@ pub fn dense_scratch_layout(
                     k,
                     n,
                     side,
-                    6,
-                    "fitq_q4k6",
+                    width,
+                    book,
                     capacity,
                 )?
                 .with_context(|| {
                     format!(
                         "int8 prefill: the package has no FITQ A8 prefill program for \
-                         Muse-Glimmer (fitq_q4k6 K{k} N{n} side {side}); use placement inputs \
+                         Muse-Glimmer ({book} K{k} N{n} side {side}); use placement inputs \
                          exported with the A8 ABI or set EXL3_PREFILL=exact"
                     )
                 })?;
@@ -1255,14 +1258,14 @@ pub fn dense_scratch_layout(
                     k,
                     n,
                     side,
-                    6,
-                    "fitq_q4k6",
+                    width,
+                    book,
                     decode_width,
                 )?
                 .with_context(|| {
                     format!(
                         "int8 decode: the package has no FITQ A8 decode program for \
-                         Muse-Glimmer (fitq_q4k6 K{k} N{n} side {side}); rebuild with \
+                         Muse-Glimmer ({book} K{k} N{n} side {side}); rebuild with \
                          Muse-Glimmer A8 decode exports or set EXL3_DECODE=exact"
                     )
                 })?;
@@ -1284,8 +1287,8 @@ pub fn dense_scratch_layout(
                 decode_width,
                 capacity,
                 false,
-                "fitq_q4k6",
-                6,
+                book,
+                width,
                 a8,
                 a8d,
             )?,
@@ -1295,16 +1298,16 @@ pub fn dense_scratch_layout(
                 decode_width,
                 capacity,
                 false,
-                "fitq_q4k6",
-                6,
+                book,
+                width,
                 a8,
             )?,
             (None, Some(a8d)) => {
-                ProjectionScratchLayout::for_exact_core(k, n, capacity, false, "fitq_q4k6", 6)?
+                ProjectionScratchLayout::for_exact_core(k, n, capacity, false, book, width)?
                     .with_a8_decode(a8d)?
             }
             (None, None) => {
-                ProjectionScratchLayout::for_exact_core(k, n, capacity, false, "fitq_q4k6", 6)?
+                ProjectionScratchLayout::for_exact_core(k, n, capacity, false, book, width)?
             }
         };
         if let Some(s) = &mut scratch {
@@ -1332,14 +1335,14 @@ fn validate_dense_live_manifest(
                 && entry["geometry"]["live_rows"].as_bool() == Some(true)
         })
     };
-    for (k, n, side) in dense_geometries(dense) {
+    for (k, n, side, width, book) in dense_geometries(dense) {
         let policy = cuteafd_ffi::dense_trellis::DenseTrellisPolicy::from_geometry_metadata(
             &manifest["families"]["dense_trellis_k6"],
             k,
             n,
             side,
-            6,
-            "fitq_q4k6",
+            width,
+            book,
         )?;
         if decode_policy.is_int8() {
             cuteafd_ffi::dense_trellis::validate_package_a8_decode_live_striped(
@@ -1347,8 +1350,8 @@ fn validate_dense_live_manifest(
                 k,
                 n,
                 side,
-                6,
-                "fitq_q4k6",
+                width,
+                book,
                 decode_rows,
             )?
             .with_context(|| {
@@ -1357,7 +1360,7 @@ fn validate_dense_live_manifest(
                     .as_ref()
                     .map(|names| cuteafd_ffi::live_program_name(&names.core))
                     .unwrap_or_else(|| {
-                        format!("*_a8_decode_live (fitq_q4k6 K{k} N{n} side {side})")
+                        format!("*_a8_decode_live ({book} K{k} N{n} side {side})")
                     });
                 format!(
                     "Muse-Glimmer DECODE_GRAPH_BUCKETS=on with EXL3_DECODE=int8 requires {missing} \

@@ -12,6 +12,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/lib/wip_aot_scopes.py"
+# FITQ 2.0 slot class tags (python/tools/lib/_fitq_aot.py FITQ_SLOT_TAGS).
+SLOT_M = "fq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5fq3q2k3p5"
+SLOT_X = SLOT_M + "4q3k4p5q3k5q3k5p5q4k6"
 
 
 def _load_module(name: str, path: Path):
@@ -108,17 +111,17 @@ def test_nemochonk_fitq2_wip_exports_coordinator_geometries_and_live_rows(tmp_pa
     cases = [
         (
             "flash_fitq",
-            "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq",
+            f"nemochonk_flash:exl3-k{SLOT_M}-fitq",
             ["nemochonk_flash", "nemochonk_flash2", "dense_trellis_k6", "expert_reply"],
         ),
         (
             "nano_fitq",
-            "nemochonk_nano:exl3-kq3k2p5q2k3p5-fitq",
+            f"nemochonk_nano:exl3-k{SLOT_M}-fitq",
             ["nemochonk_nano", "dense_trellis_k6", "expert_reply"],
         ),
         (
             "flash_union",
-            "nemochonk_flash:mxfp4;nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq",
+            f"nemochonk_flash:mxfp4;nemochonk_flash:exl3-k{SLOT_M}-fitq",
             ["nemochonk_flash", "nemochonk_flash2", "dense_trellis_k6", "expert_reply"],
         ),
     ]
@@ -244,7 +247,6 @@ def _write_fitq2_snapshot(
     routed_codes: tuple[str, ...],
     core_code: str = "fq6",
     mtp_code: str | None = "fq6",
-    glmf_draft_codes: tuple[str, ...] = (),
     variant: str = "flash",
     nested_quant: dict | None = None,
     extra_config: dict | None = None,
@@ -376,14 +378,10 @@ def _write_fitq2_snapshot(
             ):
                 tname = f"model.language_model.layers.1.mlp.experts.{e}.{proj}.weight"
                 tensors[tname] = _fitq2_packed_record(tname, code, shape, 1, "expert", sign, shard=1)
-        if glmf_draft_codes:
+        if mtp_code is not None:
             config["text_config"]["num_nextn_predict_layers"] = 1
-        elif mtp_code is not None:
-            # Undeclared extra layer. It must not add a draft package.
-            glmf_draft_codes = (mtp_code,)
-        for e, code in enumerate(glmf_draft_codes):
-            name = f"model.language_model.layers.2.mlp.experts.{e}.down_proj.weight"
-            tensors[name] = _fitq2_packed_record(name, code, [4096, 2048], 2, "expert", "L1.in.experts.k2048", shard=2)
+            name = "model.language_model.layers.2.mlp.experts.0.down_proj.weight"
+            tensors[name] = _fitq2_packed_record(name, mtp_code, [4096, 2048], 2, "expert", "L1.in.experts.k2048", shard=2)
     elif family == "hy4_flash":
         config = {
             "model_type": "hy_v4_flash",
@@ -472,9 +470,9 @@ def test_fitq2_qwen4_moe_3bpw_4bpw_k3p5_local_and_hf_repo_ids(tmp_path: Path, mo
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
     cases = (
-        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw", ("fq2p5", "fq3p5"), "q3k2p5q2k3p5", "fq6"),
-        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw", ("fq3p5", "fq4p5"), "q2k3p5q3k4p5", "fq6"),
-        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3.5", ("fq3p5",), "q2k3p54", "plain8"),
+        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-3bpw", ("fq2p5", "fq3p5"), SLOT_M, "fq6"),
+        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-4bpw", ("fq3p5", "fq4p5"), SLOT_X, "fq6"),
+        ("wrldsuksgo2mars/Qwen4-35B-A3B-FITQ2-K3.5", ("fq3p5",), SLOT_M, "plain8"),
     )
     rev = "a" * 40
     for idx, (repo_id, codes, tag, core_code) in enumerate(cases):
@@ -560,48 +558,23 @@ def test_qwen4_release_dense_codes_for_mounted_target(tmp_path, monkeypatch):
     assert os.environ[wip] == "fq5"
 
 
-def test_fitq2_all_12_pairs_and_8_uniform_codes_match_fitq_aot_registry(tmp_path: Path) -> None:
-    wip = _load_module("wip_aot_scopes_fitq2_all12", SCRIPT)
+def test_fitq2_codes_pick_the_smallest_slot_class_that_holds_them(tmp_path: Path) -> None:
+    wip = _load_module("wip_aot_scopes_fitq2_classes", SCRIPT)
     fitq_aot = _load_module("fitq_aot_registry_check", ROOT / "python/tools/lib/_fitq_aot.py")
 
-    marker_to_v2 = {marker: name for name, marker in wip._FITQ2_ROUTED_MARKERS.items()}
-    # The pair programs' codes, and the low ones and fq5p5, that only the slot classes hold (#1053, #1160).
-    slot_only = {marker for menu in fitq_aot.FITQ_SLOT_CLASSES.values() for marker in menu} - set(fitq_aot.FITQ_Q_CODES)
-    assert len(slot_only) == 7 and set(marker_to_v2) == set(fitq_aot.FITQ_Q_CODES) | slot_only
+    assert set(wip._FITQ2_ROUTED_MARKERS.values()) == {marker for menu in fitq_aot.FITQ_SLOT_CLASSES.values() for marker in menu}
+    assert [fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[name]] for name in "MX"] == [SLOT_M, SLOT_X]
 
-    # All 12 canonical pairs in both orders.
-    for idx, (pair, tag) in enumerate(fitq_aot.FITQ_NATIVE_TAGS.items()):
-        c0, c1 = marker_to_v2[pair[0]], marker_to_v2[pair[1]]
-        for order_idx, codes in enumerate(((c0, c1), (c1, c0))):
-            snap = _write_fitq2_snapshot(
-                tmp_path / f"pair-{idx}-{order_idx}",
-                family="qwen4_moe",
-                routed_codes=codes,
-                mtp_code=None,
-            )
-            fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
-            assert fam == "qwen4_moe"
-            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
-
-    # All 8 uniform single-tier codes.
-    expected_uniform = {
-        "fq2": "fq2fq3",
-        "fq3": "fq2fq3",
-        "fq2p5": "q3k2p5fq3",
-        "fq3p5": "q2k3p54",
-        "fq4": "4q4k6",
-        "fq6": "4q4k6",
-        "fq4p5": "4q3k4p5",
-        "fq5": "4q3k5",
-    }
-    for code, tag in expected_uniform.items():
-        snap = _write_fitq2_snapshot(
-            tmp_path / f"uniform-{code}",
-            family="qwen4_moe",
-            routed_codes=(code,),
-            mtp_code=None,
-        )
-        _, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+    for idx, (codes, tag) in enumerate((
+        (("fq2", "fq2p5"), SLOT_M), (("fq2p5", "fq2"), SLOT_M), (("fq2", "fq3"), SLOT_M), (("fq3", "fq2"), SLOT_M),
+        (("fq2p5", "fq3p5"), SLOT_M), (("fq3", "fq3p5"), SLOT_M), (("fq3p5", "fq4"), SLOT_X), (("fq3p5", "fq4p5"), SLOT_X),
+        (("fq4", "fq6"), SLOT_X), (("fq6", "fq4"), SLOT_X),
+        (("fq2",), SLOT_M), (("fq2p5",), SLOT_M), (("fq3",), SLOT_M), (("fq3p5",), SLOT_M), (("fq4",), SLOT_X),
+        (("fq4p5",), SLOT_X), (("fq5",), SLOT_X), (("fq5p5",), SLOT_X), (("fq6",), SLOT_X),
+    )):
+        snap = _write_fitq2_snapshot(tmp_path / f"codes-{idx}", family="qwen4_moe", routed_codes=codes, mtp_code=None)
+        fam, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
+        assert fam == "qwen4_moe"
         assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"qwen4moe:exl3-k{tag}-fitq"
 
 
@@ -613,12 +586,12 @@ def test_fitq2_hy4_flash_picks_packages_from_manifest_codes(tmp_path: Path, monk
     for idx, (codes, tag) in enumerate((
         # The smallest class, also where a pair program would decode the codes (#1280).
         (("fq3", "fq3p5"), classes["M"]),
-        (("fq4",), classes["H"]),
-        (("fq6",), classes["H"]),
-        (("fq0p5", "fq1", "fq1p5"), classes["L"]),
+        (("fq4",), classes["X"]),
+        (("fq6",), classes["X"]),
+        (("fq0p5", "fq1", "fq1p5"), classes["M"]),
         (("fq1p5", "fq2p5", "fq3"), classes["M"]),
-        (("fq1p25", "fq3", "fq4p5", "fq6"), classes["H"]),
-        (("fq2", "fq5"), classes["H"]),
+        (("fq1p25", "fq3", "fq4p5", "fq6"), classes["X"]),
+        (("fq2", "fq5"), classes["X"]),
         (("fq5p5",), classes["X"]),
         (("fq0p5", "fq5", "fq5p5", "fq6"), classes["X"]),
     )):
@@ -699,8 +672,9 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
 
     # A pair or a single code, which other families run on pair programs, takes the smallest slot class too. The
     # built-in drafter (layer 2 of this fixture) adds no package.
-    for i, (codes, slot_class) in enumerate(((("fq2", "fq3"), "M"), (("fq2",), "L"), (("fq4", "fq6"), "H"),
-                                             (("fq3", "fq4", "fq4p5", "fq6"), "H"))):
+    for i, (codes, slot_class) in enumerate(((("fq2", "fq3"), "M"), (("fq2",), "M"), (("fq4", "fq6"), "X"),
+                                             (("fq3", "fq4", "fq4p5", "fq6"), "X"), (("fq4", "fq5"), "X"),
+                                             (("fq5p5",), "X"))):
         snap = _glm54_snapshot(tmp_path / str(i), codes, mtp_code="fq5p5")
         package = f"glm:exl3-k{fitq_aot.FITQ_SLOT_TAGS[fitq_aot.FITQ_SLOT_CLASSES[slot_class]]}-fitq"
         for sparks in (0, 2, 4):
@@ -716,10 +690,6 @@ def test_fitq2_glm54_builds_glm_programs_and_slot_packages_only(tmp_path: Path, 
                 scopes(snap, sparks)
     assert "CUTEAFD_WIP_VISION_ATTENTION_AOT" not in scopes(snap, VISION="off")
 
-    for code in ("fq5", "fq5p5"):
-        snap = _glm54_snapshot(tmp_path / f"expert-{code}", ("fq4", code))
-        with pytest.raises(ValueError, match=f"routed experts in .*'{code}'.*INT8 only"):
-            scopes(snap)
     # GLM-5.4 core codes outside fq6/plain8 require CUTEAFD_WIP_FITQ_DENSE_CODES to name them.
     for code in ("fq0p5", "fq1p5", "fq1p75", "fq2", "fq4", "fq5"):
         snap = _glm54_snapshot(tmp_path / f"core-{code}", ("fq4",), core_code=code)
@@ -856,11 +826,10 @@ def test_fitq2_scopes_know_every_code_the_slot_kernels_decode(tmp_path: Path) ->
     wip = _load_module("wip_aot_scopes_fitq2_slot_codes", SCRIPT)
     fitq_aot = _load_module("fitq_aot_registry_slot_codes", ROOT / "python/tools/lib/_fitq_aot.py")
     mirror = _load_module("fitq2_slots_mirror_tables", ROOT / "scripts/tests/test_fitq2_slots_mirror.py")
-    ladder, kernels, _ = mirror._rust_tables()
+    ladder, kernels = mirror._rust_tables()
     decoded = {code for classes in kernels.values() for menu in classes.values() for code in menu}
     assert {"fq1", "fq2", "fq5"} <= decoded <= set(ladder)
     for code in ladder:
-        # Three codes never fit a pair, so this always asks for a slot class.
         routed = tuple(dict.fromkeys((code, "fq1", "fq2", "fq1p5")))
         snap = _write_fitq2_snapshot(tmp_path / code, family="hy4_flash", routed_codes=routed)
         card = {"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"}
@@ -888,7 +857,7 @@ def test_fitq2_nemochonk_flash_and_nano_native_scopes(tmp_path: Path, monkeypatc
             routed_codes=("fq2p5", "fq3p5"),
             mtp_code="fq6",
         )
-        expected_pkg = f"{geom}:exl3-kq3k2p5q2k3p5-fitq"
+        expected_pkg = f"{geom}:exl3-k{SLOT_M}-fitq"
 
         fam0, local = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": "0"})
         assert fam0 == "nemochonk"
@@ -930,7 +899,6 @@ def test_fitq2_glmf_decoded_head_preserves_routed_scopes(tmp_path: Path) -> None
     wip = _load_module("wip_aot_scopes_glmf_head", SCRIPT)
     snap = _write_fitq2_snapshot(
         tmp_path, family="glm5_flash", routed_codes=("fq3", "fq3p5", "fq4", "fq4p5"),
-        glmf_draft_codes=("fq4",),
     )
     card = {"MODEL_ID": str(snap), "RTX_GPUS": "2", "SPARK_COUNT": "0"}
     expected = wip.config_scopes(card)
@@ -950,43 +918,14 @@ def test_fitq2_glmf_decoded_head_preserves_routed_scopes(tmp_path: Path) -> None
         wip.config_scopes(card)
 
 
-def test_fitq2_glmf_nextn_is_an_independent_rtx_bank(tmp_path: Path) -> None:
-    wip = _load_module("wip_aot_scopes_glmf_nextn", SCRIPT)
-    registry = wip._load_fitq_aot_registry()
-    low = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES["L"]]
-    pair = ("fq2", "fq3")
-    triple = ("fq1p25", "fq1p75", "fq2")
-    for target, draft, target_tag, draft_tag in (
-        (pair, ("fq2p5", "fq3p5"), "fq2fq3", "q3k2p5q2k3p5"),
-        (pair, triple, "fq2fq3", low),
-        (triple, pair, low, "fq2fq3"),
-        (pair, ("fq3",), "fq2fq3", "fq2fq3"),
-    ):
-        snap = _write_fitq2_snapshot(
-            tmp_path / f"{target_tag}-{draft_tag}", family="glm5_flash",
-            routed_codes=target, glmf_draft_codes=draft,
-        )
-        package = f"glmf:exl3-k{target_tag}-fitq"
-        both = ";".join(sorted({package, f"glmf:exl3-k{draft_tag}-fitq"}))
-        for tp in (0, 4):
-            _, scopes = wip.config_scopes({"MODEL_ID": str(snap), "SPARK_COUNT": str(tp)})
-            assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == both
-            assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == (package if tp else "")
-
-    invalid = _write_fitq2_snapshot(
-        tmp_path / "invalid-draft", family="glm5_flash", routed_codes=pair, glmf_draft_codes=("fq99",),
-    )
-    with pytest.raises(ValueError, match="unsupported FITQ 2.0 routed expert code"):
-        wip.config_scopes({"MODEL_ID": str(invalid)})
-
-
 def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) -> None:
     wip = _load_module("wip_aot_scopes_fitq2_glmf", SCRIPT)
 
     for label, codes, tag in (
-        ("fq2-fq3", ("fq2", "fq3"), "fq2fq3"),
-        ("fq2p5-fq3p5", ("fq2p5", "fq3p5"), "q3k2p5q2k3p5"),
-        ("flat-fq3", ("fq3",), "fq2fq3"),
+        ("fq2-fq3", ("fq2", "fq3"), SLOT_M),
+        ("fq2p5-fq3p5", ("fq2p5", "fq3p5"), SLOT_M),
+        ("flat-fq3", ("fq3",), SLOT_M),
+        ("low", ("fq1p25", "fq1p75", "fq2"), SLOT_M),
     ):
         snap = _write_fitq2_snapshot(
             tmp_path / f"glmf-fitq2-{label}",
@@ -1040,7 +979,7 @@ def test_fitq2_glm5_flash_fq2_fq3_and_fq2p5_fq3p5_native_scopes(tmp_path: Path) 
         ],
         None,
     )
-    assert combined["CUTEAFD_WIP_EXPERT_FAMILIES"] == "glmf:exl3-kfq2fq3-fitq;glmf:fp8"
+    assert combined["CUTEAFD_WIP_EXPERT_FAMILIES"] == f"glmf:exl3-k{SLOT_M}-fitq;glmf:fp8"
     assert combined["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "glmf:fitq=4;glmf=3"
 
 
@@ -1059,9 +998,9 @@ def test_fitq2_wip_scopes_configure_exl3_cmake_for_coordinator_and_spark(tmp_pat
     cases = (
         ("hy4f_slots", hy4f_snap, "4", f"exl3_hy4f_k{fitq_aot.FITQ_SLOT_TAGS[class_m]}_fitq_config.stamp",
          ";".join(map(str, class_m)), "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3"),
-        ("qwen4_3bpw", qwen_snap, "2", "exl3_qwen4moe_kq3k2p5q2k3p5_fitq_config.stamp", "10325;10235", "tp2-rank0,tp2-rank1"),
-        ("nemo_flash", nemo_snap, "7", "exl3_nemochonk_flash_kq3k2p5q2k3p5_fitq_config.stamp", "10325;10235", ",".join(f"tp7-rank{r}" for r in range(7))),
-        ("glmf_fq23", glmf_snap, "4", "exl3_glmf_kfq2fq3_fitq_config.stamp", "2020;2030", "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3"),
+        ("qwen4_3bpw", qwen_snap, "2", f"exl3_qwen4moe_k{SLOT_M}_fitq_config.stamp", ";".join(map(str, class_m)), "tp2-rank0,tp2-rank1"),
+        ("nemo_flash", nemo_snap, "7", f"exl3_nemochonk_flash_k{SLOT_M}_fitq_config.stamp", ";".join(map(str, class_m)), ",".join(f"tp7-rank{r}" for r in range(7))),
+        ("glmf_fq23", glmf_snap, "4", f"exl3_glmf_k{SLOT_M}_fitq_config.stamp", ";".join(map(str, class_m)), "tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3"),
     )
     for name, snap, spark_count, stamp_name, expected_tiers, expected_spark_layouts in cases:
         _, scopes = wip.config_scopes({"MODEL_ID": str(snap), "RTX_GPUS": "1", "SPARK_COUNT": spark_count})
@@ -1153,7 +1092,7 @@ include("{shared / 'exl3.cmake'}")
     combo_build = combo_src / "build"
     res = subprocess.run(["cmake", "-S", str(combo_src), "-B", str(combo_build)], capture_output=True, text=True, timeout=60)
     assert res.returncode == 0, res.stdout + res.stderr
-    combo_stamp = (combo_build / "exl3_glmf_kfq2fq3_fitq_config.stamp").read_text(encoding="utf-8")
+    combo_stamp = (combo_build / f"exl3_glmf_k{SLOT_M}_fitq_config.stamp").read_text(encoding="utf-8")
     assert "layouts=tp4-rank0,tp4-rank1,tp4-rank2,tp4-rank3" in combo_stamp, combo_stamp
     assert "fitq_abi=1" in combo_stamp, combo_stamp
 
@@ -1162,10 +1101,10 @@ def test_fitq2_checked_in_writer_fixtures_contract(tmp_path: Path) -> None:
     """Verify real checked-in MCQ FITQ 2.0 writer fixtures (3-code Qwen4 & tiny NemoChonk)."""
     wip = _load_module("wip_aot_scopes_fitq2_fixtures", SCRIPT)
 
-    # Checked-in 3-code low-bit writer fixture takes the class L slot package (#1053).
+    # Checked-in 3-code low-bit writer fixture takes the class M slot package (#1053).
     three_code = ROOT / "rust/crates/cuteafd-loader-placement/tests/fixtures/fitq2_writer_3code"
     assert (three_code / "fitq_manifest.json").is_file()
-    slots = "qwen4moe:exl3-kfq0p5fq0p75fq1fq1p25fq1p5fq1p75fq2q3k2p5-fitq"
+    slots = f"qwen4moe:exl3-k{SLOT_M}-fitq"
     assert slots in str(wip.family_scopes(
         [{"family": "qwen4_moe", "resolved_values": {"MODEL_ID": str(three_code), "RTX_GPUS": "1", "SPARK_COUNT": "0"}}],
         None,
@@ -1188,8 +1127,8 @@ def test_fitq2_checked_in_writer_fixtures_contract(tmp_path: Path) -> None:
     )
     fam, scopes = wip.config_scopes({"MODEL_ID": str(promoted), "RTX_GPUS": "1", "SPARK_COUNT": "4"})
     assert fam == "nemochonk"
-    assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq"
-    assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == "nemochonk_flash:exl3-kq3k2p5q2k3p5-fitq"
+    assert scopes["CUTEAFD_WIP_COORDINATOR_EXPERT_FAMILIES"] == f"nemochonk_flash:exl3-k{SLOT_M}-fitq"
+    assert scopes["CUTEAFD_WIP_EXPERT_FAMILIES"] == f"nemochonk_flash:exl3-k{SLOT_M}-fitq"
     assert scopes["CUTEAFD_WIP_GENERIC_SPARK_COUNTS"] == "nemochonk_flash:fitq=4"
 
 
@@ -1301,10 +1240,10 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
     # 5. Codes that no pair program decodes take the slot package of the smallest class that holds them (#1053, #1106).
     registry = wip._load_fitq_aot_registry()
     for label, codes, slot_class in (
-        ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), "L"), ("low-pair-0p75bpw", ("fq0p5", "fq1"), "L"),
-        ("low-flat", ("fq1p25",), "L"), ("low-pair", ("fq1p25", "fq2"), "L"), ("mid-triple", ("fq2", "fq2p5", "fq3"), "M"),
-        ("std-triple", ("fq2p5", "fq3p5", "fq4p5"), "H"), ("wide-pair-2-6", ("fq2", "fq6"), "H"),
-        ("wide-pair-2p5-4p5", ("fq2p5", "fq4p5"), "H"), ("fq5-triple", ("fq2", "fq3", "fq5"), "H"),
+        ("low-triple-1p5bpw", ("fq1p25", "fq1p75", "fq2"), "M"), ("low-pair-0p75bpw", ("fq0p5", "fq1"), "M"),
+        ("low-flat", ("fq1p25",), "M"), ("low-pair", ("fq1p25", "fq2"), "M"), ("mid-triple", ("fq2", "fq2p5", "fq3"), "M"),
+        ("std-triple", ("fq2p5", "fq3p5", "fq4p5"), "X"), ("wide-pair-2-6", ("fq2", "fq6"), "X"),
+        ("wide-pair-2p5-4p5", ("fq2p5", "fq4p5"), "X"), ("fq5-triple", ("fq2", "fq3", "fq5"), "X"),
     ):
         tag = registry.FITQ_SLOT_TAGS[registry.FITQ_SLOT_CLASSES[slot_class]]
         for family, pkg_prefix in (("qwen4_moe", "qwen4moe"), ("glm5_flash", "glmf")):
@@ -1325,8 +1264,6 @@ def test_fitq2_fails_closed_on_malformed_ambiguous_missing_and_unsupported(tmp_p
     for label, family, codes, pattern in (
         ("five-codes", "qwen4_moe", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.0"),
         ("glmf-five-codes", "glm5_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
-        ("fq5p5-without-class-x", "qwen4_moe", ("fq5p5",), r"no exported .* holds the codes \['fq5p5'\] .* for qwen4_moe"),
-        ("fq2-fq5p5-without-class-x", "qwen4_moe", ("fq2", "fq5p5"), "no exported .* for qwen4_moe"),
         ("hy4f-five-codes", "hy4_flash", ("fq1", "fq1p25", "fq1p5", "fq1p75", "fq2"), "more than 4 routed codes in .*layers.1"),
         ("unknown-code", "qwen4_moe", ("fq99",), "unsupported FITQ 2.0 routed expert code"),
     ):
@@ -1762,7 +1699,7 @@ def test_ling33_published_qualification_scopes_without_local_weights(monkeypatch
     monkeypatch.setattr(wip, "checkpoint_snapshot", lambda values: None)
     registry = wip._load_fitq_aot_registry()
     pins = {2: ("b905f8354be8aada1c3989eeaea73f4137f017ef", "M"),
-            4: ("1c0a68c9df5c4274242aeceb5a975e1be661dd67", "H")}
+            4: ("1c0a68c9df5c4274242aeceb5a975e1be661dd67", "X")}
     for bits, size, rtx, sparks in ((2, "min", 2, 0), (2, "max", 2, 2), (4, "min", 1, 4), (4, "max", 2, 4)):
         entry = {"config": f"examples/configs/ling33-fitq2-{bits}bpw-{size}.config", "set": {}}
         family, values, scopes = release.entry_scopes(ROOT, entry, {})
@@ -1793,10 +1730,10 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
         return wip.config_scopes(resolved)
 
     for i, (codes, slot_class) in enumerate((
-        (("fq1p5", "fq2"), "L"),
+        (("fq1p5", "fq2"), "M"),
         (("fq2", "fq3"), "M"),
-        (("fq3p5", "fq4"), "H"),
-        (("fq4", "fq5"), "H"),
+        (("fq3p5", "fq4"), "X"),
+        (("fq4", "fq5"), "X"),
         (("fq4", "fq5p5"), "X"),
     )):
         snap = _ling33_fitq2_snapshot(tmp_path / f"case-{i}", codes)
@@ -1846,42 +1783,9 @@ def test_fitq2_ling33_scopes_dual_activation_ep2_tp2_and_six_spark_refusal(tmp_p
     monkeypatch.delenv("CUTEAFD_WIP_FITQ_DENSE_CODES", raising=False)
 
 
-def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path, monkeypatch) -> None:
+def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tmp_path: Path, monkeypatch, ling33_programs) -> None:
     wip = _load_module("wip_aot_scopes_ling33_manifest", SCRIPT)
-    base_names = [
-        "ling33_add_rmsnorm_h4096", "ling33_add_rmsnorm_h4096_live",
-        "ling33_index_expand", "ling33_index_expand_live",
-        "ling33_index_producer_c_m4096", "ling33_index_producer_c_m64_live", "ling33_index_producer_c_m128_live",
-        "ling33_index_topk_decode_m64_live", "ling33_index_topk_decode_m128_live", "ling33_index_topk_prefill_m4096",
-        "ling33_kda_commit_c_m64", "ling33_kda_commit_c_m128", "ling33_kda_core_m4096",
-        "ling33_kda_core_m64_live", "ling33_kda_core_m128_live",
-        "ling332_kda_commit_c_m64", "ling332_kda_commit_c_m128", "ling332_kda_core_m4096",
-        "ling332_kda_core_m64_live", "ling332_kda_core_m128_live",
-        "ling33_mla_gate_uv_bf16_h64_decode_live", "ling33_mla_gate_uv_bf16_h64_prefill",
-        "ling33_mla_q_absorb_bf16_h64_decode_live", "ling33_mla_q_absorb_bf16_h64_prefill",
-        "ling33_mla_rank_norm_pack_fp8", "ling33_mla_rank_norm_pack_fp8_live",
-        "ling33_sparse_mla_prefill_h64_fp8_m4096",
-        "ling3_bf16_projection_k4096_n512_f32_comp", "ling3_bf16_projection_k4096_n512_f32_comp_live",
-        "ling3_expert_input_quant",
-        "ling3_post_silu_split_w1280_c10", "ling3_post_silu_split_w1280_c10_live",
-        "ling3_swiglu_split_i10240", "ling3_swiglu_split_i10240_live",
-        "ling3_swiglu_split_i1280", "ling3_swiglu_split_i1280_live",
-        "ling32_bf16_projection_k4096_n512_f32_comp", "ling32_bf16_projection_k4096_n512_f32_comp_live",
-        "ling32_expert_input_quant",
-        "ling32_post_silu_split_w640_c10", "ling32_post_silu_split_w640_c10_live",
-        "ling32_swiglu_split_i5120", "ling32_swiglu_split_i5120_live",
-        "ling32_swiglu_split_i640", "ling32_swiglu_split_i640_live",
-    ]
-    programs = [{"family": "ling33", "name": n} for n in base_names]
-    for cap in (64, 128):
-        programs.append({
-            "family": "ling33",
-            "name": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live",
-            "card_plans": [
-                {"sm_count": 170, "label": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live_sm170"},
-                {"sm_count": 188, "label": f"ling33_sparse_mla_decode_h64_fp8_m{cap}_live_sm188"},
-            ],
-        })
+    programs = ling33_programs
     programs.append({
         "family": "dense_trellis_k6",
         "name": "dense_trellis_k6_trellis_k4096_n8192_a8_decode",
@@ -1906,8 +1810,8 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     fitq = "ling33_unclamped:k4fq2-fitq;ling33_post10:k4fq2-fitq"
     mixed = f"{fitq};ling33:fp8;ling33_post10:fp8"
 
-    def both_checks(present, scope):
-        path.write_text(json.dumps({"programs": [*programs, *({"family": "native_attention", "name": n} for n in present)]}))
+    def both_checks(present, scope, base_programs=programs):
+        path.write_text(json.dumps({"programs": [*base_programs, *({"family": "native_attention", "name": n} for n in present)]}))
         share = tmp_path / "root/share"
         share.mkdir(parents=True, exist_ok=True)
         (share / "PROGRAMS.json").write_bytes(path.read_bytes())
@@ -1939,9 +1843,10 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
     ):
         trimmed = {"programs": [p for p in programs if p["name"] != missing]}
         assert not wip.ling33_manifest_ok(trimmed), missing
-        path.write_text(json.dumps(trimmed), encoding="utf-8")
-        with pytest.raises(ValueError, match="cannot seal coordinator slot for ling33"):
-            wip.check_programs("ling33", path)
+        for scope in (fitq, mixed):
+            for check in both_checks(names, scope, trimmed["programs"]):
+                with pytest.raises(ValueError, match="SM120 Ling-3.3"):
+                    check()
 
     # Explicit _sm170 + _sm188 entries also pass; dropping _sm188 fails closed.
     explicit = [
@@ -1957,7 +1862,9 @@ def test_ling33_manifest_ok_enforces_sm120_card_plans_and_no_m128_int8_decode(tm
                 "card_sm_count": sm,
             })
     assert wip.ling33_manifest_ok({"programs": explicit})
-    assert not wip.ling33_manifest_ok({"programs": [p for p in explicit if not p["name"].endswith("_sm188")]})
+    for check in both_checks((), fitq, [p for p in explicit if not p["name"].endswith("_sm188")]):
+        with pytest.raises(ValueError, match="SM120 Ling-3.3"):
+            check()
 
     # Forbidden m128 INT8 dense decode entry fails closed.
     bad_m128 = [*programs, {

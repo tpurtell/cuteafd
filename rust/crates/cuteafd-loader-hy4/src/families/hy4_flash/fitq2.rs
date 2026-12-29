@@ -17,8 +17,8 @@ use cuteafd_loader_io::formats::exl3_storage::{fitq_dense_code, Exl3Codebook};
 use cuteafd_loader_io::formats::fitq2::{slots::{SlotPrograms, SLOT_COUNT}, Kind, Manifest, Record};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_placement::formats::fitq2::{
-    dense_slice, plan_dense_projection, plan_routed_layer_staging_abi,
-    DenseProjectionStaging, DenseSlice, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging,
+    dense_slice, plan_dense_projection, plan_routed_layer_staging_ep,
+    DenseProjectionStaging, DenseSlice, ExpertTileOrder, RoutedLayerStaging, fitq2_routed_programs_of,
 };
 use cuteafd_loader_placement::formats::trellis_core::{CoreProjection, CoreSplit, CoreWeightLayout};
 use cuteafd_loader_placement::placement::LayerMode;
@@ -122,7 +122,7 @@ pub struct Catalog {
     pub decoded: BTreeMap<String, CoreProjection>,
     pub experts: BTreeMap<usize, ExpertCodes>,
     /// The routed programs of all layers; `None` when a routed code has none.
-    pub routed: Option<Fitq2RoutedPrograms>,
+    pub routed: Option<SlotPrograms>,
     pub refusals: Vec<Refusal>,
 }
 
@@ -373,13 +373,12 @@ impl Catalog {
         Ok(())
     }
 
-    /// The slot programs, also where one or two codes would fit a pair program: those have no INT8 decode, and the
-    /// fq4 and fq6 one no Spark programs. A code or a layer that they don't run is refused by the first tensor that needs it.
+    /// The slot programs. A code or a layer that they don't run is refused by the first tensor that needs it.
     fn resolve_routed(&mut self, manifest: &Manifest) -> Result<()> {
         let layers: BTreeMap<_, _> = self.experts.iter()
             .map(|(layer, experts)| (format!("model.layers.{layer}.mlp"), experts.codes())).collect();
         let all: BTreeSet<usize> = layers.values().flatten().copied().collect();
-        let error = match Fitq2RoutedPrograms::slots(layers.iter().map(|(layer, codes)| (layer.clone(), codes)), true) {
+        let error = match fitq2_routed_programs_of(&layers, true) {
             Ok(programs) => {
                 self.routed = Some(programs);
                 return Ok(());
@@ -469,7 +468,7 @@ impl Catalog {
     }
 
     /// The routed programs, or the reason there are none.
-    pub fn routed_programs(&self) -> Result<Fitq2RoutedPrograms> {
+    pub fn routed_programs(&self) -> Result<SlotPrograms> {
         self.require_programs()?;
         self.routed.context("no routed programs")
     }
@@ -478,8 +477,8 @@ impl Catalog {
     pub fn routed_layer(&self, view: &CheckpointView, layer: usize, at: ExpertRank, a8: bool,
         tile_order: ExpertTileOrder) -> Result<RoutedLayerStaging> {
         ensure!(self.experts.contains_key(&layer), "Hy4-flash layer {layer} has no routed experts");
-        plan_routed_layer_staging_abi(view, &format!("model.layers.{layer}.mlp"), at.world, at.rank, 1, 0, at.spark,
-            a8, tile_order, self.routed_programs()?.abi())
+        plan_routed_layer_staging_ep(view, &format!("model.layers.{layer}.mlp"), at.world, at.rank, 1, 0, at.spark,
+            a8, tile_order)
     }
 }
 

@@ -259,16 +259,20 @@ fn mc_expert_catalog_selects_the_qwen4moe_package_per_quant() -> anyhow::Result<
 /// The routed packages the plan names, per stored expert width and codebook.
 #[test]
 fn mc_package_follows_the_routed_width_family() {
-    use cuteafd_loader_io::{Exl3Codebook::FitqF32, Exl3Codebook::Mcg, Exl3Codebook::Mul1};
+    use cuteafd_loader_io::{formats::fitq2::slots::SlotClass, Exl3Codebook::FitqF32, Exl3Codebook::Mcg, Exl3Codebook::Mul1};
+    let slots = SlotPrograms { class: SlotClass::X, c6_decode: false };
+    let class_x = crate::families::qwen4::fitq2::planner_package_key(SlotClass::X.menu());
+    assert!(class_x.starts_with("qwen4moe:exl3-k") && class_x.ends_with("-fitq"));
     for (bits, codebook, package) in [(4, Mcg, Some("qwen4moe:exl3-k45")), (5, Mul1, Some("qwen4moe:exl3-k45-mul1")),
         (2, Mcg, Some("qwen4moe:exl3-k23")), (2, Mul1, Some("qwen4moe:exl3-k23-mul1")),
         // Uniform MCG/MUL1 K3 runs on the K2/K3 package's K3 tier (#796 C4).
         (3, Mcg, Some("qwen4moe:exl3-k23")), (3, Mul1, Some("qwen4moe:exl3-k23-mul1")),
-        (4, FitqF32, Some("qwen4moe:exl3-k4q4k6-fitq")), (1046, FitqF32, Some("qwen4moe:exl3-k4q4k6-fitq")), (6, FitqF32, None),
+        (4, FitqF32, Some(class_x.as_str())), (1046, FitqF32, Some(class_x.as_str())), (6, FitqF32, None),
         (2, FitqF32, None), (3, FitqF32, None), (25, FitqF32, None),
         (6, Mcg, None), (5, FitqF32, None), (8, FitqF32, None),
         (25, Mcg, None), (25, Mul1, None)] {
-        assert_eq!(mc_package(Some([4, 1046]), bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
+        assert_eq!(mc_package(Some(slots), bits, codebook).as_deref(), package, "K{bits} {codebook:?}");
+        if codebook == FitqF32 { assert_eq!(mc_package(None, bits, codebook), None, "K{bits} without a FITQ 2.0 manifest"); }
     }
 }
 
@@ -1196,7 +1200,8 @@ fn fitq2_refuses_generic_open_and_mc_compact_core_views() -> anyhow::Result<()> 
 
     for core_view in [CoreView::Fp8Compact, CoreView::K6Compact, CoreView::K8Compact] {
         let model = Model {
-            fitq_pair: Ok(Some(QWEN4_FITQ2_3BPW_PAIR)),
+            fitq_slots: Ok(Some(cuteafd_loader_io::formats::fitq2::slots::SlotPrograms {
+                class: cuteafd_loader_io::formats::fitq2::slots::SlotClass::M, c6_decode: false })),
             cfg: cfg.clone(),
             spec: spec.clone(),
             publication: Publication::Fitq2,

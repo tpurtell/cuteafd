@@ -706,3 +706,12 @@ fn an_acknowledgement_without_a_credit_at_the_change_is_sent_later() {
     assert_eq!(world.board.state(ticket), State::Complete);
     assert!(world.landed(0, 0, 7, 0, 3));
 }
+
+#[test]
+fn whole_piece_link_rejects_partial_resume_before_posting() {
+    let mut wire = Wire::new(1);
+    let op = Op::Data { slot: 0, bytes: PIECE, card: 0, offset: 0 };
+    assert!(wire.start_chunk(0, op, 0, PIECE / 2).is_err());
+    assert!(wire.log.is_empty());
+    assert_eq!(wire.start_chunk(0, op, 0, 0).unwrap(), Some(PIECE));
+}

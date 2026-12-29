@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 pub const CORE_WIDTHS: &[usize] = FITQ_DENSE_WIDTHS;
 
-/// How the package stores a tensor.
+/// How a checkpoint stores a tensor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stored {
     /// Unencoded, in the exact dtype the family requested.
@@ -24,6 +24,8 @@ pub enum Stored {
     /// Encoded in FITQ without a native device kernel (`lm_head.weight` with `rot_out=1`, `kv_a`
     /// with `rot_out=64`, or 2D vision matrices with `rot_out=1`): decoded to BF16 rows at load.
     Decoded { code: usize, rot_in: usize, rot_out: usize },
+    /// FP8 E4M3 with one FP32 scale per block, as a vendor's own checkpoint has it. No package does.
+    Fp8,
 }
 
 impl Stored {
@@ -32,12 +34,12 @@ impl Stored {
         matches!(self, Self::Int8Row | Self::Decoded { .. })
     }
 
-    /// Device-resident element dtype when not stored as native FITQ tiles.
+    /// Device-resident element dtype, `None` for a matrix that the programs read as it is stored.
     pub fn device_dtype(&self) -> Option<DType> {
         match self {
             Self::Exact(dtype) => Some(dtype.clone()),
             Self::Int8Row | Self::Decoded { .. } => Some(DType::Bf16),
-            Self::Fitq { .. } => None,
+            Self::Fitq { .. } | Self::Fp8 => None,
         }
     }
 }
@@ -65,6 +67,8 @@ pub enum Forms {
     Core,
     /// FITQ only.
     Expert,
+    /// FP8 with block scales, which [`stored`] finds in no package.
+    Fp8,
 }
 
 /// A tensor that `config.json` calls for.

@@ -4,9 +4,10 @@
 Packed exports include native route preparation. This export does not claim
 that an end-to-end native serving backend is available.
 
-For production INT8 decode use package_exl3_aot.build, which binds the role
-to the target before dispatch and checks each result. Standalone paired and
-slot exports have no role parameter and validate the target and reply ABI.
+Routed FITQ 2.0 experts are slot exports only. For production INT8 decode use
+package_exl3_aot.build, which binds the role to the target before dispatch and
+checks each result. Standalone slot exports have no role parameter and validate
+the target and reply ABI.
 """
 from __future__ import annotations
 
@@ -25,10 +26,7 @@ import re
 
 import _pinned_sparkinfer
 from _fitq_aot import (
-    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_PAIRS, FITQ_A8_DECODE_TARGETS, FITQ_CLAMPED_PAIR_A8_GEOMETRIES,
-    FITQ_K4_PAIR, FITQ_Q_BITS,
-    FITQ_Q_CODES,
-    FITQ_SLOT_A8_DECODE_CLASSES, FITQ_SLOT_CLASSES, fitq_slot_arguments, fitq_slot_bits,
+    FITQ_A8_DECODE_CAPACITIES, FITQ_A8_DECODE_TARGETS, FITQ_SLOT_CLASSES, fitq_slot_arguments,
 )
 
 # MUL1 half-rate K=2.5 (#887): width key 25 (10 x 2.5 bpw, KA=2, MASK=0xAAAA), decoded beside K=3
@@ -39,8 +37,8 @@ MUL1_K2P5_BITS = [MUL1_K2P5, 3]
 
 # FITQ 2.0 slot ABI (#1053): native info word 11 of a slot-class binary (cuteafd-loader-io
 # `fitq2::slots::SlotClass::id`). A slot export's `bits` name its package (the class menu of the routed INT8
-# decode, for class X of the 16-bit one); its `fitq2_slots.menu` is the compiled program's own, which differs by path and kernel.
-FITQ2_SLOT_CLASS_IDS = {"L": 1, "M": 2, "H": 3, "X": 4}
+# decode); its `fitq2_slots.menu` is the compiled program's own, which in class M differs by path and kernel.
+FITQ2_SLOT_CLASS_IDS = {"M": 2, "X": 4}
 # Native info v4 words 11..12. EXL3 classes each have one immutable full
 # menu, so the FITQ ladder mask is always zero. 25 is the MUL1 K2.5 key.
 EXL3_SLOT_MENUS = {"mul1": (2, 25, 3, 4, 5, 6), "mcg": (2, 3, 4, 5, 6)}
@@ -96,7 +94,7 @@ def _check_header_sum(manifest, entry):
             or manifest.get('codebook') != 'mul1' or manifest['output_dtype'] != 'fp32'
             or manifest.get('fc2_dtype', 'fp16') != 'fp16' or manifest['direct']
             or manifest.get('route_block', 8) != 8 or manifest.get('activations', 'a16') != 'a16'
-            or not manifest.get('decode_capacity') or manifest.get('fitq_ws_a16_fused_sum')
+            or not manifest.get('decode_capacity')
             or manifest.get('row_addresses') or manifest.get('warp_specialized')):
         raise ValueError("header sum requires a packed Hy4-Flash SM120 decode export")
     # CuTe preserves __call__ order. The count pointer follows the stream,
@@ -162,7 +160,7 @@ def _check_header_core(manifest, entry):
 def write_bridge(output: Path, manifest: dict) -> None:
     """Generate a small owned-device C bridge; reject unfamiliar exported types."""
     slots = manifest.get('fitq2_slots')
-    if slots is not None and (not fitq_slot_bits(slots['path'], slots['slot_class'], manifest['bits'])
+    if slots is not None and (FITQ_SLOT_CLASSES.get(slots['slot_class']) != tuple(manifest['bits'])
                               or slots['tile_order'] not in FITQ2_SLOT_TILE_ORDERS
                               or manifest.get('native_info_version') != 4):
         raise ValueError('a FITQ 2.0 slot export declares its class menu as bits, a known class and tile order, '
@@ -189,13 +187,9 @@ def write_bridge(output: Path, manifest: dict) -> None:
     # CuTe AOT stores kernel handles in globals inside each loaded DSO. Every
     # context must retain the same CUDA libraries; recreating them per lane or
     # device replaces those globals and loses another device's launch attributes.
-    # A core that finalizes the top-k sum itself (FITQ WS A16 on SM121) ships alone:
-    # no sum object, no cuteafd_exl3_sum entry, and zero sum slots in the info words.
     labels = [entry['label'] for entry in manifest['objects']]
-    if labels not in (['v41_exl3_core', 'v41_exl3_sum'], ['v41_exl3_core']):
-        raise ValueError(f'EXL3 bridge objects must be core and sum, or a fused-sum core: {labels}')
-    if (labels == ['v41_exl3_core']) != bool(manifest.get('fitq_ws_a16_fused_sum')):
-        raise ValueError('EXL3 bridge has no sum object only for a fused-sum core')
+    if labels != ['v41_exl3_core', 'v41_exl3_sum']:
+        raise ValueError(f'EXL3 bridge objects must be core and sum: {labels}')
     entries = list(manifest['objects'])
     if 'header_sum' in manifest:
         _check_header_sum(manifest, manifest['header_sum'])
@@ -236,7 +230,7 @@ def write_bridge(output: Path, manifest: dict) -> None:
         f'if (major != {manifest["compute"][0]} || minor != {manifest["compute"][1]} || sms < 1 || sms > {manifest["sms"]}) {{ delete ctx; return int(cudaErrorInvalidDevice); }}',
         f'ctx->grid_cap = sms * {manifest["blocks_per_sm"]};',
         'std::lock_guard<std::mutex> lock(modules.mutex);',
-        'int error = load_core(ctx->device);' + (' if (!error) error = load_sum(ctx->device);' if 'sum' in roles else '')
+        'int error = load_core(ctx->device); if (!error) error = load_sum(ctx->device);'
         + (' if (!error) error = load_headersum(ctx->device);' if 'headersum' in roles else '')
         + (' if (!error) error = load_headercore(ctx->device);' if 'headercore' in roles else ''),
         'if (error) { if (!modules.users) unload_modules(); delete ctx; return error; }',
@@ -286,9 +280,9 @@ def write_bridge(output: Path, manifest: dict) -> None:
             'if (!opaque || !p || !s) return int(cudaErrorInvalidValue); auto* ctx = static_cast<Context*>(opaque);',
             'int device = -1; if (cudaGetDevice(&device) != cudaSuccess || device != ctx->device) return int(cudaErrorInvalidDevice);',
             *checks, *declarations, f'return {entry["wrapper"]}({", ".join(args)});', '}']
-    core, *epilogue = manifest['objects']
+    core, epilogue = manifest['objects']
     # Slot-class binaries (native info version 4) carry their slot count, class, code menu mask,
-    # tile order and slot ABI version where the paired programs carry their tier count and bits.
+    # tile order and slot ABI version where the two-tier programs carry their tier count and bits.
     tiers = ([len(manifest['bits']), *([0] * 4)] if slots is None
              else [slots['slot_count'], SLOT_CLASS_IDS[slots['slot_class']],
                    slots['fitq_code_menu'] if 'fitq2_slots' in manifest else 0,
@@ -296,7 +290,7 @@ def write_bridge(output: Path, manifest: dict) -> None:
     info = [manifest.get('native_info_version', 2), manifest['hidden'], manifest['intermediate'], manifest['experts'],
         manifest['capacity'], manifest['top_k'], tiers[0],
         len(core['pointer_slots']), len(core['scalar_slots']),
-        *([len(epilogue[0]['pointer_slots']), len(epilogue[0]['scalar_slots'])] if epilogue else [0, 0]),
+        len(epilogue['pointer_slots']), len(epilogue['scalar_slots']),
         *(tiers[1:] if slots is not None else [*manifest['bits'], *([0] * (4 - len(manifest['bits'])))]),
         2 if manifest['output_dtype'] == 'bf16' else 4]
     lines += ['extern "C" int cuteafd_exl3_info(uint32_t* out, uint32_t words) {',
@@ -354,66 +348,22 @@ def fitq_ws_a8_record(launch, buffers, layouts: dict) -> dict:
               "in_kernel_finalize": finalize, "activated_stride_bytes": int(contract.activated_stride_bytes),
               "sum_input": sum_input, "zero_initialized": True, "exclusive_owner": True,
               "prefill_only": True}
-    # Recorded only when set, so every other A8 export stays byte-identical.
-    if getattr(launch, "fitq_ws_a8_shared_rotation", False):
+    if launch.fitq_ws_a8_shared_rotation:
         record["shared_fc1_rotation"] = True
-    elif getattr(launch, "broadcast_suh", False):
+    elif launch.broadcast_suh:
         record["broadcast_suh"] = True
-    if launch.row_addresses:
-        # Merged waves (#659): above this many rows FC2 needs per-half route tables
-        # (two token-range passes); 0 means one FC2 pass at every row count.
-        record["fc2_split_rows"] = int(launch.fitq_ws_a8_fc2_split_rows)
     return record
 
 
-def fitq_ws_a16_fused_sum_record(launch, layouts: dict, objects: list[dict]) -> dict:
-    """The FITQ WS A16 arrive-finalize FC2 contract (#647) the native bind upholds.
-
-    The core stores the FP16 FC2 rows, then the tile completing a token sums its
-    routes in the top-k sum's exact order straight into ``output_ptr``, reading
-    ``down_svh_ptr``. Its claim and arrival counters live in the zero-on-create
-    ``workspace`` and are re-armed by every launch (FC1 sets them), so the FC2
-    rows are dead after the launch: no partial or compressed epilogue may read them.
-    """
-    words = int(getattr(launch, "fitq_ws_a16_af_workspace_words", 0))
-    if (launch.trellis_codebook != "fitq" or not launch.warp_specialized or launch.activations != "a16"
-            or launch.row_addresses or launch.fc2_dtype != "fp16" or words <= 0):
-        raise ValueError("EXL3 fused top-k sum is the SM121 FITQ WS A16 packed-route program only")
-    workspace = layouts["workspace"]
-    if (workspace["allocation"] != "workspace" or workspace["dtype"] != "torch.int32"
-            or not workspace["zero_on_create"] or workspace["bytes"] < words * 4):
-        raise ValueError("FITQ WS A16 fused-sum workspace is smaller than its arrive counters")
-    if [entry["label"] for entry in objects] != ["v41_exl3_core"]:
-        raise ValueError("FITQ WS A16 fused-sum export carries a top-k sum object")
-    names = {re.fullmatch(r"(.+?)(\w+)", parameter)[2] for parameter in objects[0]["parameters"][1:]}
-    if not {"down_svh_ptr", "output_ptr"} <= names:
-        raise ValueError("FITQ WS A16 fused-sum core lacks its down_svh_ptr/output_ptr slots")
-    return {"workspace_words": words}
-
-
-def segment_buffer_layouts(geometry: dict, launch=None) -> tuple[dict, list[dict], int]:
-    """Describe the live arena using the fork's authoritative region formula.
-
-    A FITQ WS A8 program (``launch`` given) takes the fork's A8 regions: INT8
-    rotation rows and their metadata, packed INT8 activations, the fixed-point
-    accumulator workspace, and its own ``fc2`` region (the FC2 token-range route
-    tables), in that same arena order with ``fc2`` last.
-    """
+def segment_buffer_layouts(geometry: dict) -> tuple[dict, list[dict], int]:
+    """Describe the live arena using the fork's authoritative region formula."""
     from b12x.moe._shared.kernels.w4a16.host import exl3_ws_segment_scratch_regions
 
     rows, routes = geometry['rows'], geometry['rows'] * geometry['topk']
     shapes = {'rotation_gate': [routes, geometry['hidden']],
               'fc1': [routes, 2 * geometry['intermediate']],
               'activated': [routes, geometry['intermediate']], 'output': [rows]}
-    if launch is None:
-        sizes = exl3_ws_segment_scratch_regions(**geometry)
-    else:
-        from b12x.moe._shared.kernels.w4a16.mixed_trellis import mixed_trellis_segment_scratch_regions
-
-        sizes = mixed_trellis_segment_scratch_regions(launch, rows=rows, sms=geometry['sms'])
-        stride = (geometry['intermediate'] + geometry['intermediate'] // 16 + 15) & ~15
-        shapes = {'rotation_gate': [sizes['rotation_gate'] // 2], 'fc1': [sizes['fc1'] // 2],
-                  'fc2': [sizes['fc2'] // 2], 'activated': [routes, stride // 2], 'output': [rows]}
+    sizes = exl3_ws_segment_scratch_regions(**geometry)
     layouts, regions, offset = {}, [], 0
     for name, size in sizes.items():
         dtype, element = (('torch.float16', 2) if name in ('rotation_gate', 'fc1', 'activated', 'fc2')
@@ -550,28 +500,6 @@ def attach_route_preparation(output: Path, manifest: dict, layouts: dict, block_
     }
 
 
-def fitq2_routed_layout(codebook: str, bits, *,
-                        row_addresses: bool = False, wire_input: bool = False,
-                        compact_weights: bool = False) -> str | None:
-    """Return the C6 FITQ 2.0 Option-C routed layout marker, or None when unmarked.
-
-    On SparkInfer C6 (``fitq2_routed.py`` present), every resident (non-row-addressed)
-    FITQ 2.0 routed export (all native ``FITQ_Q_BITS`` and ``FITQ_K4_PAIR`` pairs with
-    FP32 row scales, gated or ungated ``clamped_relu2``, A16 or WS A8, SM120 or SM121)
-    compiles through ``b12x/moe/_shared/kernels/w4a16/fitq2_routed.py`` with Option-C
-    input-major layout. Row-addressed/segments exports,
-    non-FITQ codebooks, and pre-C6 pins stay unmarked.
-    """
-    pair = tuple(bits)
-    source = getattr(_pinned_sparkinfer, "SOURCE", None)
-    if (codebook == "fitq" and (pair in FITQ_Q_BITS or pair == FITQ_K4_PAIR)
-            and not row_addresses and not wire_input and not compact_weights
-            and source is not None
-            and (Path(source) / "b12x/moe/_shared/kernels/w4a16/fitq2_routed.py").is_file()):
-        return "option_c_input_major"
-    return None
-
-
 def mul1_decode_override(compute, *, sm120: bool, sm121: bool, compiler) -> dict:
     """The two persistent kernels have distinct, mutually exclusive overrides."""
     if not (sm120 or sm121):
@@ -601,10 +529,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
            compact_weights: bool = False, row_addresses: bool = False,
            codebook: str = "mcg", activations: str = "a16",
            ling_identity=None, fc2_dtype: str = "fp16",
-           shared_fc1_rotation: bool = False, broadcast_suh: bool = False,
            mul1_routed_decode: bool = False, live_sum: bool = False, live_core: bool = False,
-           fitq_q_geometry: str | None = None, qualify_sm121_mul1_routed_decode: bool = False,
-           a8_decode: bool = False) -> dict:
+           qualify_sm121_mul1_routed_decode: bool = False) -> dict:
     if mul1_routed_decode and qualify_sm121_mul1_routed_decode:
         raise ValueError("choose only one persistent MUL1 routed decode target")
     persistent = mul1_routed_decode or qualify_sm121_mul1_routed_decode
@@ -622,59 +548,31 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
                       swiglu_limit=swiglu_limit, codebook=codebook,
                       warp_specialized=warp_specialized, ws_dynamic_tiles=ws_dynamic_tiles)
         if (actual != ling_identity.exl3_options() or activations != "a16" or fc2_dtype != "fp16" or any((token_major_rotation,
-                wire_input, compact_weights, row_addresses, shared_fc1_rotation, broadcast_suh, persistent))
+                wire_input, compact_weights, row_addresses, persistent))
                 or ws_input_stages is not None or decode_schedule is not None
                 or blocks_per_sm is not None):
             raise ValueError("Ling EXL3 options differ from explicit class")
-    if codebook not in ("mcg", "mul1", "fitq"):
-        raise ValueError("EXL3 codebook must be mcg, mul1 or fitq")
-    # INT8 activations of packed-route prefill exports. FITQ WS A8 (#490) feeds the fused direct-reduce FC2;
-    # MUL1 leaves its FC2 rows to the separate top-k sum (#898). `a8_decode` is the cooperative decode's own form
-    # (#1057): the A16 decode's buffers, FC2 rows and top-k sum around INT8 products.
+    if codebook == "fitq":
+        raise ValueError("routed FITQ 2.0 experts export as slot programs only (export_slots, --slot-class)")
+    if codebook not in ("mcg", "mul1"):
+        raise ValueError("EXL3 codebook must be mcg or mul1")
+    # INT8 activations of MUL1 packed-route prefill exports: the core leaves its FC2 rows to the separate top-k sum
+    # (#898).
     if activations not in ("a16", "a8"):
         raise ValueError("EXL3 activations must be a16 or a8")
     caps = None
-    if (activations == "a8" or shared_fc1_rotation or persistent
-            or codebook in ("mul1", "fitq") or activation == "clamped_relu2"):
+    if persistent or codebook == "mul1":
         import _sparkinfer_capabilities as caps
-    if a8_decode:
-        if (activations != "a8" or codebook != "fitq" or tuple(bits) not in FITQ_A8_DECODE_PAIRS
-                or capacity not in FITQ_A8_DECODE_CAPACITIES or routing != "packed" or route_block != 8
-                or any((warp_specialized, token_major_rotation, wire_input, compact_weights, row_addresses,
-                        shared_fc1_rotation, broadcast_suh, live_sum, live_core))
-                or blocks_per_sm is not None or decode_schedule is not None):
-            raise ValueError("EXL3 INT8 decode requires a FITQ pair without fq5, "
-                             f"capacities {FITQ_A8_DECODE_CAPACITIES} and packed cooperative "
-                             f"routes of 8 rows, got tiers {tuple(bits)} at capacity {capacity} "
-                             f"and {output_dtype} output")
-        caps.require_routed_fitq_a8_decode()
-    elif activations == "a8":
-        if codebook not in ("fitq", "mul1") or not warp_specialized or routing == "direct" or wire_input:
-            raise ValueError("EXL3 A8 activations require a FITQ or MUL1 warp-specialized packed-route "
-                             "BF16-input export")
-        if codebook == "fitq":
-            caps.require_routed_fitq_ws_a8()
-        elif capacity <= 128 or row_addresses or compact_weights:
+    if activations == "a8":
+        if codebook != "mul1" or not warp_specialized or routing == "direct" or wire_input:
+            raise ValueError("EXL3 A8 activations require a MUL1 warp-specialized packed-route BF16-input export")
+        if capacity <= 128 or row_addresses or compact_weights:
             raise ValueError("MUL1 A8 exports are prefill capacities above 128 rows, with no row-address or "
                              "compact form")
-    # Shared FC1 rotation (#622): one SUH for every expert and both FC1 projections
-    # (as MC-FITQ checkpoints ship it), so each token is quantized once into one INT8
-    # row, bit-identical to the in-tile producer. The worker binds it only over a
-    # layer whose resident SUH tables are uniform.
-    if shared_fc1_rotation:
-        if activations != "a8":
-            raise ValueError("the shared FC1 rotation is a FITQ WS A8 export option")
-        if activation in ("relu2", "clamped_relu2"):
-            raise ValueError("ungated EXL3 exports do not support shared_fc1_rotation")
-        caps.require_routed_fitq_ws_a8_shared_rotation()
-    # Broadcast SUH (#750): the same checkpoint contract, but each projection keeps
-    # its own INT8 row per token (the SM120 producer), rotated with row 0 of its table.
-    if broadcast_suh and activations != "a8":
-        raise ValueError("the broadcast SUH is a FITQ WS A8 export option")
     if persistent:
         if (codebook != "mul1" or activations != "a16" or warp_specialized or compact_weights
-                or row_addresses or token_major_rotation or wire_input or shared_fc1_rotation
-                or broadcast_suh or activation not in ("silu", "silu_post_clamp", "situ")
+                or row_addresses or token_major_rotation or wire_input
+                or activation not in ("silu", "silu_post_clamp", "situ")
                 or fc2_dtype != "fp16" or route_block != 8 or not 1 <= capacity <= 128):
             raise ValueError(
                 "persistent MUL1 routed decode requires non-compact gated A16 BF16-input "
@@ -690,60 +588,16 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if (warp_specialized and (capacity <= 128 or compact_weights)) or row_addresses or wire_input:
             raise ValueError("MUL1 K=2.5 routed experts have no wire-input or row-address form, and warp-specialized "
                              "prefill above 128 rows over ordinary weights only")
-    fitq_q = codebook == "fitq" and tuple(bits) in FITQ_Q_BITS
-    fitq_k4 = codebook == "fitq" and tuple(bits) == FITQ_K4_PAIR
-    if codebook == "fitq":
-        caps.require_routed_fitq()
-        if not (fitq_q or fitq_k4) or compact_weights or wire_input:
-            raise ValueError("FITQ routed experts require native marker pairs over resident BF16-input weights")
-        if fitq_q:
-            caps.require_routed_fitq_q()
-            if row_addresses:
-                raise ValueError("FITQ Q tiers have no row-address (merged-wave) form")
-            if activations == "a8" and shared_fc1_rotation:
-                caps.require_routed_fitq_q_spark_a8()
-                if fitq_q_geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES:
-                    valid_act = activation == "silu" and swiglu_limit == 10.0
-                else:
-                    valid_act = activation == "silu" and swiglu_limit is None
-                if capacity <= 128 or output_dtype != "bf16" or route_block != 64 or not valid_act:
-                    raise ValueError("FITQ Q WS A8 with one shared FC1 row requires BF16 SiLU Spark prefill "
-                                     "with route block 64")
-            elif activations == "a8" and not a8_decode:
-                caps.require_routed_fitq_q_a8()
-                if activation == "clamped_relu2":
-                    caps.require_routed_ungated_clamped_relu2_fitq()
-                if not broadcast_suh:
-                    raise ValueError("FITQ Q WS A8 requires one SUH for every expert (no PerExpertGU)")
-                # GLM Flash and Hy4-flash use the same gated WS kernel as Qwen4,
-                # with the gate/up input clamp enabled before SiLU (#828).
-                # Dimensions alone do not identify a model’s activation policy.
-                if fitq_q_geometry in FITQ_CLAMPED_PAIR_A8_GEOMETRIES:
-                    valid_act = activation == "silu" and swiglu_limit == 10.0
-                else:
-                    valid_act = (
-                        (activation == "silu" and swiglu_limit is None)
-                        or (activation == "clamped_relu2" and swiglu_limit is not None)
-                    )
-                if capacity <= 128 or output_dtype != "fp32" or route_block != 64 or not valid_act:
-                    raise ValueError(
-                        "FITQ Q WS A8 requires FP32 SiLU or clamped_relu2 coordinator prefill with route block 64"
-                    )
-        # Merged waves (#659): the worker decodes each member's FP8 K32 rows to BF16
-        # with its singleton decoder, so the row-address program reads BF16 rows.
-        if row_addresses:
-            caps.require_routed_fitq_segments()
     # Row-addressed replies: BF16 sums, or native FP32 sums (ERNIE) from BF16
     # ingress; the top-k sum writes either precision through the row addresses.
     if row_addresses and (not warp_specialized or capacity != 8192 or routing == 'direct'
                           or output_dtype not in ('bf16', 'fp32')
-                          or (output_dtype == 'fp32' and (wire_input or compact_weights or codebook == 'fitq'))):
+                          or (output_dtype == 'fp32' and (wire_input or compact_weights))):
         raise ValueError('row addresses require warp-specialized packed capacity 8192 with BF16 output, '
                          'or FP32 output from BF16 input rows')
     if compact_weights and row_addresses and not wire_input:
         raise ValueError('compact row addresses require FP8 K32 wire input')
-    if len(bits) != 2 or len(set(bits)) != len(bits) or (not (fitq_q or fitq_k4 or mul1_k2p5)
-                                                         and any(b not in range(2, 7) for b in bits)):
+    if len(bits) != 2 or len(set(bits)) != len(bits) or (not mul1_k2p5 and any(b not in range(2, 7) for b in bits)):
         raise ValueError("export requires two distinct K2..K6 decoder tiers")
     # The (fc1_tile_k, fc1_tile_n, fc2_tile_k, fc2_tile_n) tuple is b12x's own
     # geometry vocabulary: _projection_mixed_tile_config()/the compile path reject a
@@ -761,29 +615,23 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     if activation == "silu_post_clamp" and swiglu_limit is None:
         raise ValueError("silu_post_clamp bounds SiLU at a positive SwiGLU limit")
     if activation == "clamped_relu2":
-        caps.require_routed_ungated_clamped_relu2_fitq()
         if swiglu_limit is None:
             raise ValueError("clamped_relu2 requires a positive clamp limit (swiglu_limit)")
-        if row_addresses or wire_input or routing == "direct" or token_major_rotation or shared_fc1_rotation:
+        if activations != "a16" or row_addresses or wire_input or routing == "direct" or token_major_rotation:
             raise ValueError(
-                "clamped_relu2 EXL3 exports require packed BF16-input routing without "
-                "row_addresses, wire_input, token_major_rotation or shared_fc1_rotation"
+                "clamped_relu2 EXL3 exports require packed A16 BF16-input routing without "
+                "row_addresses, wire_input or token_major_rotation"
             )
-        if activations == "a8" and codebook != "fitq":
-            raise ValueError("clamped_relu2 EXL3 A8 exports require fitq codebook")
     if activation == "relu2":
         if swiglu_limit is not None:
             raise ValueError("relu2 does not use a SwiGLU clamp")
-        if codebook not in ("mcg", "mul1"):
-            raise ValueError("relu2 EXL3 exports require mcg or mul1 codebook")
         if activations != "a16" or row_addresses or wire_input or routing == "direct" or token_major_rotation:
             raise ValueError("relu2 EXL3 exports require packed A16 BF16-input routing without row_addresses, wire_input or token_major_rotation")
     if fc2_dtype not in ("fp16", "bf16"):
         raise ValueError("EXL3 fc2_dtype must be fp16 or bf16")
     if fc2_dtype == "bf16":
-        if (activation != "relu2" or activations != "a16" or row_addresses or wire_input
-                or routing == "direct" or codebook not in ("mcg", "mul1")):
-            raise ValueError("EXL3 fc2_dtype='bf16' requires packed A16 BF16-input relu2 exports with mcg or mul1 codebook")
+        if activation != "relu2" or activations != "a16" or row_addresses or wire_input or routing == "direct":
+            raise ValueError("EXL3 fc2_dtype='bf16' requires packed A16 BF16-input relu2 exports")
     if route_block not in (8, 16, 32, 64):
         raise ValueError("EXL3 route block must be 8, 16, 32 or 64 rows")
     # Token-major input rotation reads each token's input block once for all of
@@ -849,9 +697,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     elif torch.cuda.is_initialized():
         # The opt-in target is already configured before native imports.
         raise RuntimeError("Ling EXL3 offline target has initialized CUDA")
-    _check_export_target(props, output_dtype, a8_decode)
-    if fitq_q and activations == "a8" and not a8_decode and not shared_fc1_rotation and (props.major, props.minor) != (12, 0):
-        raise ValueError("FITQ Q WS A8 with separate FC1 rows requires SM120")
+    _check_export_target(props, output_dtype, False)
     override = mul1_decode_override((props.major, props.minor), sm120=mul1_routed_decode,
                                     sm121=qualify_sm121_mul1_routed_decode, compiler=compile_mixed_trellis)
     if ling_identity is not None and [props.major, props.minor] != ling_identity.compute:
@@ -904,15 +750,6 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         if direct:
             raise ValueError("EXL3 A8 activations require packed routes")
         rotation.update(activations="a8")
-        if a8_decode:
-            rotation.update(a8_decode=True)
-        elif codebook == "fitq":
-            # The fused direct-reduce schedule or nothing: never the retrofit fallback.
-            rotation.update(a8_schedule="fused")
-        if shared_fc1_rotation:
-            rotation.update(broadcast_suh=True, ws_shared_fc1_rotation=True)
-        elif broadcast_suh:
-            rotation.update(broadcast_suh=True)
     schedule = {} if decode_schedule is None else {"decode_schedule": decode_schedule}
     schedule.update(override)
     launch = compile_mixed_trellis(**options, direct_topk_routes=direct,
@@ -922,36 +759,11 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         raise ValueError(
             f"{target} persistent MUL1 routed decode compiler did not bind W4A16MixedTrellisV41Mul1{target}Decode"
         )
-    if codebook == "fitq" and hasattr(launch, "fitq_srow_bytes"):
-        raise ValueError("legacy SparkInfer FITQ compiler")
-    if fitq_k4 and getattr(launch, "tier_keys", None) != FITQ_K4_PAIR:
-        raise ValueError("FITQ compiler did not bind the t4/q4k6 tiers")
-    if fitq_q:
-        expected = tuple(FITQ_Q_CODES[key] for key in bits)
-        if getattr(launch, "fitq_q_codes", None) != expected:
-            raise ValueError(f"FITQ Q compiler did not bind {expected}")
-        if activations == "a8" and not a8_decode and (not launch.broadcast_suh
-                                    or launch.fitq_ws_a8_shared_rotation != shared_fc1_rotation):
-            raise ValueError(f"FITQ Q WS A8 compiler did not bind {expected} with broadcast SUH")
-    if a8_decode and not launch.fitq_a8_decode:
-        raise ValueError("FITQ compiler did not bind the routed INT8 decode")
     output.mkdir(parents=True, exist_ok=True)
-    objects = []
-    # SM121 FITQ WS A16 (#647): FC2 finalizes the exact top-k sum into the output
-    # only when arrive-finalize is active (af_workspace_words > 0), where the
-    # pinned top-k sum program is an empty host stub. When large M runs wide512
-    # FC2 instead (af_workspace_words == 0), the separate top-k sum
-    # kernel finalizes the output while the core keeps its ABI tail pointers unused.
-    fused_sum = (
-        bool(getattr(launch, "fitq_ws_a16_fused_out", False))
-        and int(getattr(launch, "fitq_ws_a16_af_workspace_words", 0)) > 0
-    )
-    programs = [("v41_exl3_core", launch.compiled)]
-    if not fused_sum:
-        programs.append(("v41_exl3_sum", launch.topk_sum.compiled))
+    programs = [("v41_exl3_core", launch.compiled), ("v41_exl3_sum", launch.topk_sum.compiled)]
     if live_sum or live_core:
         from b12x.moe._shared.kernels.w4a16.kernel import compile_w4a16_topk_sum
-        if (fused_sum or direct or row_addresses or warp_specialized or codebook != "mul1"
+        if (direct or row_addresses or warp_specialized or codebook != "mul1"
                 or (props.major, props.minor) != (12, 0) or bits != (4, 5)
                 or (experts, hidden, topk, route_block) != (512, 1536, 16, 8)
                 or intermediate not in (768, 1536) or fc2_dtype != "fp16"
@@ -965,7 +777,7 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         else:
             twin = compile_w4a16_topk_sum(**_hy4_flash_sum_options(capacity))
         programs.append(("v41_exl3_headersum", twin.compiled))
-    objects += export_objects(output, programs)
+    objects = export_objects(output, programs)
     # Buffer shapes and storage aliasing are pure metadata; meta tensors avoid
     # allocating multi-GiB sizing arenas while producing identical buffer specs.
     buffers = None if row_addresses else make_mixed_trellis_buffers(
@@ -975,18 +787,10 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
     segment_geometry = dict(rows=capacity, maximum=capacity, hidden=hidden,
                             intermediate=intermediate, topk=topk, experts=experts,
                             block=block_m, max_m_blocks=route_blocks, sms=workspace_sms)
-    fitq_a8_segments = row_addresses and activations == "a8"
     if row_addresses:
-        layouts, segment_regions, segment_bytes = segment_buffer_layouts(
-            segment_geometry, launch if fitq_a8_segments else None)
+        layouts, segment_regions, segment_bytes = segment_buffer_layouts(segment_geometry)
     else:
         layouts = collect_buffer_layouts(buffers, fc2_dtype=fc2_dtype)
-    if fitq_a8_segments:
-        # The scratch contract of the arena at its compiled maximum (meta tensors).
-        from b12x.moe._shared.kernels.w4a16.mixed_trellis import make_mixed_trellis_segment_buffers
-
-        buffers = make_mixed_trellis_segment_buffers(
-            launch, rows=capacity, device=torch.device("meta"), sms=workspace_sms)
     # The mixed executor's Python buffers cover exact live-capacity routes,
     # while the precompiled route packer rounds token capacity to its bucket.
     # Its initialization kernels write that entire bucket, including padding.
@@ -1008,21 +812,6 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         "trellis_lut": {"file": "trellis_lut.bin", "bytes": len(lut_bytes),
             "sha256": hashlib.sha256(lut_bytes).hexdigest()},
         "native_execution_verified": False}
-    if fitq_a8_segments:
-        # Live-row extents of the A8 regions (core Exl3SegmentGeometry::regions):
-        # rotation rows are per token under the shared or broadcast SUH, else per
-        # route; the metadata is 1/16 of the rotation bytes; workspace and fc2 fix.
-        contract = buffers.ws_a8_contract
-        rotation_rows = capacity if launch.broadcast_suh else capacity * topk
-        if contract.fc1_rot_bytes % rotation_rows or contract.fc1_rot_bytes // 16 != contract.fc1_meta_bytes:
-            raise ValueError("FITQ WS A8 segment rotation extents are not per-row")
-        segment_geometry['fitq_a8'] = {
-            'rotation_row_bytes': contract.fc1_rot_bytes // rotation_rows,
-            'rotation_per_token': bool(launch.broadcast_suh),
-            'activated_stride_bytes': int(contract.activated_stride_bytes),
-            'workspace_words': int(contract.workspace_words),
-            'fc2_bytes': next(r['bytes'] for r in segment_regions if r['name'] == 'fc2'),
-        }
     if row_addresses:
         manifest.update(row_addresses=True, input_format='e4m3_k32' if wire_input else 'bf16',
                         segment_geometry={**segment_geometry, 'workspace_sms': workspace_sms},
@@ -1032,24 +821,8 @@ def export(output: Path, intermediate: int, experts: int, capacity: int,
         manifest.update(descriptor_rows=7, native_info_version=3)
     if codebook != "mcg":
         manifest["codebook"] = codebook
-    if codebook == "fitq":
-        manifest["fitq_abi"] = 1
-    # Pre-C6 exports used the same tier IDs with incompatible lane and activation order.
-    if (routed_layout := fitq2_routed_layout(
-            codebook, bits,
-            row_addresses=row_addresses, wire_input=wire_input, compact_weights=compact_weights)) is not None:
-        manifest["fitq2_routed_layout"] = routed_layout
     if activations == "a8":
-        manifest["activations"] = "a8"
-        if a8_decode:
-            manifest["a8_decode"] = True
-        elif codebook == "mul1":
-            manifest["a8_form"] = mul1_a8_form(launch, buffers, layouts, objects)
-        else:
-            manifest["fitq_ws_a8"] = fitq_ws_a8_record(launch, buffers, layouts)
-    if fused_sum:
-        # Recorded only when set, so every other export stays byte-identical.
-        manifest["fitq_ws_a16_fused_sum"] = fitq_ws_a16_fused_sum_record(launch, layouts, objects)
+        manifest.update(activations="a8", a8_form=mul1_a8_form(launch, buffers, layouts, objects))
     if activation != "silu":
         manifest["activation"] = activation
     if fc2_dtype != "fp16":
@@ -1097,15 +870,13 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
                  topk: int = 6, hidden: int = 5120, output_dtype: str = "fp32", activation: str = "silu",
                  swiglu_limit: float | None = None, tile_order: str = "input_major",
                  tile: tuple[int, ...] | None = None, slot_kernel: str | None = None,
-                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False,
-                 package_class: str | None = None) -> dict:
+                 ws_dynamic_tiles: bool = False, shared_fc1_rotation: bool = False) -> dict:
     """Export one FITQ 2.0 or EXL3 slot-class program (#1053) of one routed path, for layers of 1..4 runtime codes of the
     class menu, over ``total_experts = experts`` descriptor and rotation strides, with its top-k sum and native route
     preparation (native info version 4).
 
     ``slot_kernel`` names the A16 decode kernel: ``c6`` (SM120, up to 80 rows, fewer codes) or ``generic``. The INT8
-    prefill reads one SUH row for every expert, as the paired INT8 prefill of these checkpoints does;
-    ``shared_fc1_rotation`` is its Spark form."""
+    prefill reads one SUH row for every expert; ``shared_fc1_rotation`` is its Spark form."""
     if slot_class not in SLOT_CLASS_IDS:
         raise ValueError(f"trellis slot class must be one of {sorted(SLOT_CLASS_IDS)}")
     if path not in FITQ2_SLOT_PATHS:
@@ -1115,21 +886,14 @@ def export_slots(output: Path, intermediate: int, experts: int, capacity: int, s
     if output_dtype not in ("bf16", "fp32"):
         raise ValueError("EXL3 output must be bf16 or fp32")
     prefill, a8 = path.endswith("_prefill"), path.startswith("a8_")
-    # The class of the package that holds the program, whose menu every export of it records as `bits`.
     exl3 = slot_class in EXL3_SLOT_MENUS
     codebook = slot_class if exl3 else "fitq"
     if exl3:
-        if (a8 or tile_order != "input_major" or slot_kernel not in (None, "generic")
-                or package_class not in (None, slot_class)):
-            raise ValueError("EXL3 slots require generic A16, input_major and a matching package class")
+        if a8 or tile_order != "input_major" or slot_kernel not in (None, "generic"):
+            raise ValueError("EXL3 slots require generic A16 and input_major")
         bits = EXL3_SLOT_MENUS[slot_class]
     else:
-        bits = FITQ_SLOT_CLASSES.get(package_class or slot_class, ())
-        if not fitq_slot_bits(path, slot_class, bits):
-            raise ValueError(f"FITQ 2.0 slot packages of class {package_class} hold no {path} program of class {slot_class}")
-    if path == "a8_decode" and slot_class not in FITQ_SLOT_A8_DECODE_CLASSES:
-        raise ValueError(f"FITQ 2.0 slot class {slot_class} has no INT8 decode program")
-    # As the paired INT8 decode (#1057).
+        bits = FITQ_SLOT_CLASSES[slot_class]
     if path == "a8_decode" and capacity not in FITQ_A8_DECODE_CAPACITIES:
         raise ValueError(f"FITQ 2.0 slot INT8 decode requires capacities {FITQ_A8_DECODE_CAPACITIES}")
     low, high = (129, 4096) if prefill else (1, 128)
@@ -1287,17 +1051,12 @@ def main() -> None:
     parser.add_argument("--tile", help="Offline disjoint-layout tile override fc1_k,fc1_n,fc2_k,fc2_n "
                                        "(for example 64,256,64,256 or 128,128,128,128); default is the "
                                        "B12x per-capacity policy")
-    parser.add_argument("--codebook", choices=("mcg", "mul1", "fitq"), default="mcg",
-                        help="EXL3 routed-expert codebook (default: mcg)")
+    parser.add_argument("--codebook", choices=("mcg", "mul1"), default="mcg",
+                        help="EXL3 routed-expert codebook of a two-tier export (default: mcg)")
     parser.add_argument("--activations", choices=("a16", "a8"), default="a16",
-                        help="FITQ WS prefill activations: a8 = #490 INT8 fused direct-reduce (default: a16)")
-    parser.add_argument("--a8-decode", action="store_true",
-                        help="A8: the routed FITQ INT8 decode (capacities 1, 16 and 64, packed routes)")
+                        help="MUL1 WS prefill activations: a8 = INT8 (default: a16)")
     parser.add_argument("--shared-fc1-rotation", action="store_true",
-                        help="A8: one INT8 row per token for both FC1 projections (needs one SUH for every expert)")
-    parser.add_argument("--fitq-q-geometry", help="FITQ Q A8 geometry (glmf and hy4f require the SiLU clamp at 10)")
-    parser.add_argument("--broadcast-suh", action="store_true",
-                        help="A8: one INT8 row per token and FC1 projection (needs one SUH for every expert)")
+                        help="Slot INT8 prefill: one INT8 row per token for both FC1 projections")
     decode = parser.add_mutually_exclusive_group()
     decode.add_argument("--mul1-routed-decode", action="store_true",
                         help="Opt in to SM120 persistent MUL1 routed decode (W4A16MixedTrellisV41Mul1SM120Decode)")
@@ -1339,9 +1098,8 @@ def main() -> None:
            decode_schedule=args.decode_schedule, compact_weights=args.compact_weights,
            row_addresses=args.row_addresses, codebook=args.codebook,
            activations=args.activations, fc2_dtype=args.fc2_dtype,
-           shared_fc1_rotation=args.shared_fc1_rotation, broadcast_suh=args.broadcast_suh,
-           mul1_routed_decode=args.mul1_routed_decode, fitq_q_geometry=args.fitq_q_geometry,
-           qualify_sm121_mul1_routed_decode=args.qualify_sm121_mul1_routed_decode, a8_decode=args.a8_decode)
+           mul1_routed_decode=args.mul1_routed_decode,
+           qualify_sm121_mul1_routed_decode=args.qualify_sm121_mul1_routed_decode)
     if torch.cuda.is_initialized():
         raise RuntimeError("offline EXL3 export initialized CUDA")
 

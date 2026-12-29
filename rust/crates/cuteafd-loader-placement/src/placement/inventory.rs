@@ -860,6 +860,7 @@ pub fn fp8moe_scratch_bytes(manifest: &Value, layout: &str, rows: u64)
     }
     match activation {
         Some("silu_bf16_product" | "silu_post_clamp_fp32_product") if alpha == 1.0 && beta == 0.0 => (),
+        Some("silu_fp32_once") if alpha == 1.0 && beta == 0.0 && limit == 0.0 => (),
         Some("swigluoai") if matches!(weights, Some("nvfp4" | "nvfp4a4")) && alpha > 0.0 && limit > 0.0 => (),
         Some("situ") if matches!(weights, Some("mxfp8" | "nvfp4" | "nvfp4a4"))
             && alpha == 1.0 && beta == 0.0 && limit == 0.0 => (),
@@ -1315,6 +1316,13 @@ mod tests {
             manifest["layouts"]["tp1"][key] = value;
             assert!(matches!(fp8moe_scratch_bytes(&manifest, "tp1", 4096), Err(Fp8MoeManifestError::Contract { .. })), "{key}");
         }
+        // Loading refuses a limit beside the activation that has none, so the plan does too.
+        let mut once = json!({"layouts":{"tp1":{"abi_version":7,"weights":"fp8","projection":"bf16",
+            "activation":"silu_fp32_once","swiglu_limit":0.0,"swiglu_alpha":1.0,"swiglu_beta":0.0,
+            "capacities":[{"capacity":16,"scratch_bytes":512}]}}});
+        assert_eq!(fp8moe_scratch_bytes(&once, "tp1", 16).unwrap(), Some(512));
+        once["layouts"]["tp1"]["swiglu_limit"] = json!(10.0);
+        assert!(matches!(fp8moe_scratch_bytes(&once, "tp1", 16), Err(Fp8MoeManifestError::Contract { .. })));
         let mut seven = valid.clone();
         seven["layouts"]["tp1"]["capacities"] = json!([
             {"capacity":1,"scratch_bytes":256},{"capacity":16,"scratch_bytes":512},

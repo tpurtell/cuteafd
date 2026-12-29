@@ -345,8 +345,8 @@ pub struct RemoteArenaCopyEngine<'a, B: RemoteArenaBackend = NativeRemoteArenaBa
     read_pacing: ReadPacingConfig,
     /// Optional lock-free shared-port pressure handle read via one relaxed atomic load per pump.
     port_pressure: Option<Arc<SharedPortPressure>>,
-    /// Optional RAII background sysfs monitor updating `port_pressure`; stopped on drop.
-    port_monitor: Option<SharedPortMonitor>,
+    /// Optional background sysfs monitor shared by attached engines on the same port.
+    port_monitor: Option<Arc<SharedPortMonitor>>,
     /// The port's budget over all engines (#1518). `None`: this engine paces only itself.
     port_budget: Option<Arc<PortBudget>>,
     /// While reads are queued: their place in the budget's line, with the device they wait for.
@@ -648,6 +648,36 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
             .context("prefix capacity overflow")
     }
 
+    /// Remaining per-rank bytes reserved for bottom-up ordinary prefix `SlabPool` chunks.
+    pub fn prefix_rank_bytes(&self) -> u64 {
+        self.prefix_rank_bytes
+    }
+
+    /// Observed equal per-rank RACT arena grant across all connected Spark ranks.
+    pub fn per_rank_arena_bytes(&self) -> u64 {
+        self.ranks.first().map_or(0, |r| r.arena_bytes)
+    }
+
+    /// True once `#1519` KV vaults have been reserved on this engine.
+    pub fn has_vault(&self) -> bool {
+        self.vaults.is_some()
+    }
+
+    /// True while any vault ticket still has queued ops or in-flight CQEs.
+    pub fn has_pending_vault_work(&self) -> bool {
+        self.vault_work_pending()
+    }
+
+    /// Shared coordinator RDMA port budget attached to this engine, if any.
+    pub fn port_budget(&self) -> Option<&Arc<PortBudget>> {
+        self.port_budget.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_owner_landing_verified_for_test(&mut self, verified: bool) {
+        self.owner_landing_verified = verified;
+    }
+
     pub fn is_terminal(&self) -> bool {
         !matches!(self.terminal, TerminalState::Active)
     }
@@ -685,8 +715,8 @@ impl<'a, B: RemoteArenaBackend> RemoteArenaCopyEngine<'a, B> {
     }
 
     /// Attaches an RAII [`SharedPortMonitor`] whose background thread updates live read pacing
-    /// and stops cleanly when this engine drops.
-    pub fn attach_port_monitor(&mut self, monitor: SharedPortMonitor) {
+    /// and stops cleanly when the last engine on the port drops.
+    pub fn attach_port_monitor(&mut self, monitor: Arc<SharedPortMonitor>) {
         self.port_pressure = Some(monitor.pressure());
         self.port_monitor = Some(monitor);
         self.publish_port_limits();
@@ -1676,6 +1706,10 @@ impl<B: RemoteArenaBackend> CopyEngine for RemoteArenaCopyEngine<'_, B> {
         self.submissions
     }
 
+    fn has_vault(&self) -> bool {
+        self.has_vault()
+    }
+
     fn record(&mut self, stream: Stream) -> Result<Event> {
         self.ensure_active()?;
         let up_to_seq = self.stream_last_seq[stream_index(stream)];
@@ -1790,7 +1824,7 @@ impl<B: RemoteArenaBackend> Drop for RemoteArenaCopyEngine<'_, B> {
             TerminalState::Quiescent { .. } => true,
             TerminalState::Unproven { .. } => false,
         };
-        // Stop the off-path shared-port monitor before tearing down QPs/MRs (no DMA dependency).
+        // Release the shared monitor before tearing down QPs/MRs (no DMA dependency).
         drop(self.port_monitor.take());
         if !quiescent {
             std::mem::forget(std::mem::take(&mut self.owners));

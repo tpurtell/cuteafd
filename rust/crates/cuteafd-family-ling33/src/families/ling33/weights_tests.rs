@@ -11,9 +11,10 @@ use cuteafd_loader_io::formats::{
     fitq2::slots::code_kind,
     fitq2::fixture::{int8row_record, linear_record, low_tile, patterned_bytes, signs_record, write_package, PartSpec},
 };
-use cuteafd_loader_ling33::families::ling33::{cache::MlaOwners, catalog::CORE_WIDTHS, testing::{fitq2_config, official_config, LOW_CODES}, Ling33Attention};
-use cuteafd_loader_placement::plan::checkpoint::CoreView;
-use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedAbi,
+use cuteafd_loader_ling33::families::ling33::{cache::MlaOwners, catalog::{is_vision_tensor, Stored, CORE_WIDTHS}, testing::{fitq2_config, official_config, official_tensors, LOW_CODES},
+    Ling33Attention};
+use cuteafd_loader_placement::plan::{checkpoint::CoreView, testing::write_snapshot};
+use cuteafd_loader_placement::formats::fitq2::{plan_dense_staging, plan_routed_layer_staging_ep, ExpertTileOrder,
     RoutedLayerStaging};
 use rustix::fs::{setxattr, XattrFlags};
 use serde_json::{json, Value};
@@ -38,6 +39,8 @@ pub(crate) struct Package {
     pub cfg: Ling33Config,
     pub view: CheckpointView,
     pub expected: BTreeMap<String, Vec<usize>>,
+    /// Of the vendor's checkpoint; a package has its manifest.
+    pub official: Option<Catalog>,
 }
 
 /// `exact` keeps a matrix in BF16, as FITQ may.
@@ -144,30 +147,71 @@ pub(crate) fn package_with_head(cfg: Ling33Config, codes: &[&str], exact: impl F
     let dir = tempfile::tempdir().unwrap();
     write_package(dir.path(), json, records, |root| root["meta"]["names"]["embedding"] = EMBEDDING.into());
     let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
-    Package { _dir: dir, cfg, view, expected }
+    Package { _dir: dir, cfg, view, expected, official: None }
+}
+
+/// The small model as the vendor stores it: FP8 with block scales, in one shard with real headers. No byte pattern repeats
+/// from one tensor to the next. The experts and the vision tower stay empty.
+pub(crate) fn official() -> Package { official_of(config()) }
+
+/// As [`official`], for a model of another size.
+pub(crate) fn official_of(cfg: Ling33Config) -> Package {
+    let dir = tempfile::tempdir().unwrap();
+    let mut json = official_config();
+    let text = &mut json["text_config"];
+    for (name, value) in [("num_hidden_layers", cfg.layers), ("first_k_dense_replace", cfg.first_dense), ("hidden_size", cfg.hidden),
+        ("num_experts", cfg.experts), ("moe_intermediate_size", cfg.moe_intermediate)] { text[name] = value.into(); }
+    text["expert_swiglu_limit_list"] = json!(cfg.routed_limits);
+    text["share_expert_swiglu_limit_list"] = json!(cfg.shared_limits);
+    let tensors = official_tensors(&cfg);
+    write_snapshot(dir.path(), &json, &tensors, None);
+    let view = CheckpointView::select(dir.path(), CoreView::Original).unwrap();
+    let catalog = Catalog::small(cfg.clone(), &view).unwrap();
+    for (n, (name, dtype, _)) in tensors.iter().enumerate().filter(|(_, (name, ..))| !name.contains(".experts.") && !is_vision_tensor(name)) {
+        let part = catalog.part(&view, name).unwrap();
+        let bytes = patterned_bytes(n as u64 * 2 + 1, dtype, part.byte_length as usize);
+        let file = std::fs::File::options().write(true).open(dir.path().join(&part.shard)).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &bytes, part.byte_offset).unwrap();
+    }
+    Package { _dir: dir, cfg, view, expected: BTreeMap::new(), official: Some(catalog) }
 }
 
 impl Package {
     /// As SparkNest shows a snapshot that it can push.
     pub(crate) fn mark(&self) {
         setxattr(self.view.snapshot(), "user.sparknest.cluster", br#"{"me":"test"}"#, XattrFlags::empty()).unwrap();
-        setxattr(self.view.snapshot().join("model.safetensors"), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty()).unwrap();
+        let shard = if self.official.is_some() { "model-00001-of-00001.safetensors" } else { "model.safetensors" };
+        setxattr(self.view.snapshot().join(shard), "user.sparknest.hosts", br#"["test"]"#, XattrFlags::empty()).unwrap();
+    }
+
+    /// Bytes for the experts of the vendor's checkpoint, no two tensors alike.
+    fn fill_experts(&self) {
+        let catalog = self.official.as_ref().unwrap();
+        for (n, (name, tensor)) in catalog.tensors.iter().enumerate().filter(|(_, (name, _))| name.contains(".experts.")) {
+            assert_eq!(tensor.stored, Stored::Fp8);
+            for (k, name) in [name.clone(), scale_name(name)].into_iter().enumerate() {
+                let (part, dtype) = catalog.header(&name).unwrap();
+                let bytes = patterned_bytes((n * 2 + k) as u64 + 1, if dtype == DType::F32 { "F32" } else { "F8_E4M3" }, part.byte_length as usize);
+                let file = std::fs::File::options().write(true).open(self.view.snapshot().join(&part.shard)).unwrap();
+                std::os::unix::fs::FileExt::write_all_at(&file, &bytes, part.byte_offset).unwrap();
+            }
+        }
     }
 
     /// The experts of MoE layers `layers` on one card (`sparks == 0`) or one Spark.
     pub(crate) fn experts(&self, layers: &[usize], rank: usize, [ep, tp]: [usize; 2], spark: bool) -> Vec<RoutedLayerStaging> {
-        layers.iter().map(|layer| plan_routed_layer_staging_abi(&self.view, &format!("model.layers.{layer}.mlp"), tp, rank % tp, ep, rank / tp,
-            spark, false, ExpertTileOrder::InputMajor, Fitq2RoutedAbi::Slots).unwrap()).collect()
+        layers.iter().map(|layer| plan_routed_layer_staging_ep(&self.view, &format!("model.layers.{layer}.mlp"), tp, rank % tp, ep, rank / tp,
+            spark, false, ExpertTileOrder::InputMajor).unwrap()).collect()
     }
 }
 
 /// `DenseCore::resolve` for the small package, which `Catalog` refuses: KDA by heads over both cards, the sparse MLA whole on
 /// one after the other, or as `owners` says.
-pub(crate) struct Planned { pub arena: WeightArenaLayout, pub staging: Vec<DenseProjectionStaging>, gpu: usize, gpus: usize }
+pub(crate) struct Planned { pub arena: WeightArenaLayout, pub staging: Vec<DenseProjectionStaging>, pub fp8: Vec<Fp8Matrix>, gpu: usize, gpus: usize }
 
 impl Planned {
     pub(crate) fn card<'p>(&'p self, package: &'p Package) -> Card<'p> {
-        Card { cfg: &package.cfg, view: &package.view, arena: &self.arena, staging: &self.staging,
+        Card { cfg: &package.cfg, view: &package.view, arena: &self.arena, staging: &self.staging, fp8: &self.fp8, official: package.official.as_ref(),
             gpu: self.gpu, gpus: self.gpus }
     }
 }
@@ -183,14 +227,8 @@ pub(crate) fn plan_over(package: &Package, gpu: usize, gpus: usize, owners: MlaO
         Some(_) => true,
         None => gpu == 0,
     };
-    let staging = plan_dense_staging(&package.view, &package.expected, CORE_WIDTHS, gpu, gpus, |stem| Card::split(gpus, stem)).unwrap().into_iter()
-        .filter(|matrix| owns(&matrix.stem)).collect::<Vec<_>>();
-    let mut regions = staging.iter().flat_map(DenseProjectionStaging::arena_regions).collect::<Vec<_>>();
-    regions.push((INV_FREQ.into(), cfg.qk_rope_dim / 2 * 4));
-    for (name, record) in &manifest(&package.view).unwrap().records {
-        if !owns(name) || name.contains(".experts.") || record.kind == Kind::Signs || matches!(record.kind, Kind::Linear { .. }) { continue; }
-        if decoded(record) { regions.push((name.clone(), 2 * record.shape.iter().product::<usize>())); continue; }
-        let bytes = record.parts["data"].byte_length as usize;
+    // What a region holds of a tensor that is stored without a code.
+    let exact = |regions: &mut Vec<(String, usize)>, name: &str, bytes: usize| {
         let (stem, last) = name.trim_end_matches(".weight").rsplit_once('.').unwrap_or(("", name));
         let kda = |last: &str| matches!(last, "f_proj" | "b_proj" | "A_log" | "dt_bias" | "q_proj" | "k_proj" | "v_proj" | "o_proj")
             || last == "g_proj" && !sparse.iter().any(|l| stem == format!("model.layers.{l}.attention"));
@@ -200,10 +238,38 @@ pub(crate) fn plan_over(package: &Package, gpu: usize, gpus: usize, owners: MlaO
             "wk" => regions.push((format!("{stem}.w_ikw"), bytes + bytes + bytes * cfg.index_heads / cfg.index_head_dim)),
             "w_kc" | "w_vc" => regions.push((format!("{name}_t"), bytes)),
             "k_conv1d" | "v_conv1d" | "wk_gate" | "weights_proj" => {}
-            _ => regions.push((name.clone(), bytes / part)),
+            _ => regions.push((name.to_owned(), bytes / part)),
+        }
+    };
+    let (mut regions, mut staging, mut fp8) = (vec![(INV_FREQ.to_owned(), cfg.qk_rope_dim / 2 * 4)], Vec::new(), Vec::new());
+    if let Some(catalog) = &package.official {
+        for (name, tensor) in catalog.tensors.iter().filter(|(name, _)| owns(name) && !name.contains(".experts.") && !is_vision_tensor(name)) {
+            if tensor.stored != Stored::Fp8 {
+                exact(&mut regions, name, catalog.part(&package.view, name).unwrap().byte_length as usize);
+                continue;
+            }
+            let (global, last) = ([tensor.shape[0], tensor.shape[1]], name.trim_end_matches(".weight").rsplit('.').next().unwrap());
+            let share = |side: usize| gpu * side / gpus..(gpu + 1) * side / gpus;
+            let (rows, columns) = match last {
+                "q_a_proj" | "q_b_proj" | "kv_a_proj_with_mqa" | "dense" => (0..global[0], 0..global[1]),
+                "o_proj" | "down_proj" => (0..global[0], share(global[1])),
+                _ => (share(global[0]), 0..global[1]),
+            };
+            regions.push((name.clone(), rows.len() * columns.len()));
+            regions.push((scale_name(name), rows.len().div_ceil(128) * columns.len().div_ceil(128) * 4));
+            fp8.push(Fp8Matrix { name: name.clone(), global, rows, columns });
+        }
+    } else {
+        staging = plan_dense_staging(&package.view, &package.expected, CORE_WIDTHS, gpu, gpus, |stem| Card::split(gpus, stem)).unwrap().into_iter()
+            .filter(|matrix| owns(&matrix.stem)).collect::<Vec<_>>();
+        regions.extend(staging.iter().flat_map(DenseProjectionStaging::arena_regions));
+        for (name, record) in &manifest(&package.view).unwrap().records {
+            if !owns(name) || name.contains(".experts.") || record.kind == Kind::Signs || matches!(record.kind, Kind::Linear { .. }) { continue; }
+            if decoded(record) { regions.push((name.clone(), 2 * record.shape.iter().product::<usize>())); continue; }
+            exact(&mut regions, name, record.parts["data"].byte_length as usize);
         }
     }
-    Planned { arena: WeightArenaLayout::new(format!("ling33/dense/{gpu}"), regions).unwrap(), staging, gpu, gpus }
+    Planned { arena: WeightArenaLayout::new(format!("ling33/dense/{gpu}"), regions).unwrap(), staging, fp8, gpu, gpus }
 }
 
 pub(crate) fn mounted(card: &Card) -> Result<HostArenaSink> {
@@ -215,30 +281,40 @@ pub(crate) fn mounted(card: &Card) -> Result<HostArenaSink> {
 
 /// The stored bytes of a tensor, read past the loader.
 fn raw(package: &Package, name: &str) -> Vec<u8> {
-    let part = &manifest(&package.view).unwrap().records[name].parts["data"];
+    let part = match &package.official {
+        Some(catalog) => catalog.part(&package.view, name).unwrap(),
+        None => PhysicalPart::from_record(&manifest(&package.view).unwrap().records[name], "data").unwrap(),
+    };
     let mut out = vec![0; part.byte_length as usize];
-    let file = std::fs::File::open(package.view.snapshot().join("model.safetensors")).unwrap();
+    let file = std::fs::File::open(package.view.snapshot().join(&part.shard)).unwrap();
     std::os::unix::fs::FileExt::read_exact_at(&file, &mut out, part.byte_offset).unwrap();
     out
 }
 
 #[test]
-fn the_mount_fills_every_region_with_its_tensors() {
-    let package = package(BPW4, |_| false);
+fn the_mount_fills_every_region_with_its_tensors() { check_exact_regions(&package(BPW4, |_| false)); }
+
+/// What the vendor's checkpoint has in 16 and 32 bits goes to the same regions as that of a package.
+#[test]
+fn the_mount_fills_every_region_of_the_official_checkpoint() { check_exact_regions(&official()); }
+
+fn check_exact_regions(package: &Package) {
     let cfg = &package.cfg;
     for gpus in [1, 2] {
         for gpu in 0..gpus {
-            let planned = plan(&package, gpu, gpus);
-            let sink = mounted(&planned.card(&package)).unwrap();
+            let planned = plan(package, gpu, gpus);
+            let sink = mounted(&planned.card(package)).unwrap();
             let read = |name: &str| sink.view_bytes(name).unwrap().to_vec();
             let share = |bytes: &[u8]| { let part = bytes.len() / gpus; bytes[gpu * part..(gpu + 1) * part].to_vec() };
             for layer in [0, 1] {
                 let at = |name: &str| format!("model.layers.{layer}.attention.{name}");
-                for name in ["f_proj.weight", "g_proj.weight", "b_proj.weight", "A_log", "dt_bias"] {
-                    assert_eq!(read(&at(name)), share(&raw(&package, &at(name))), "{name}");
+                // In FP8 these two are among the matrices, with their scales.
+                let gates: &[&str] = if package.official.is_some() { &[] } else { &["f_proj.weight", "g_proj.weight"] };
+                for &name in gates.iter().chain(&["b_proj.weight", "A_log", "dt_bias"]) {
+                    assert_eq!(read(&at(name)), share(&raw(package, &at(name))), "{name}");
                 }
-                assert_eq!(read(&at("o_norm.weight")), raw(&package, &at("o_norm.weight")));
-                let conv = ["q", "k", "v"].iter().flat_map(|which| share(&raw(&package, &at(&format!("{which}_conv1d.weight")))))
+                assert_eq!(read(&at("o_norm.weight")), raw(package, &at("o_norm.weight")));
+                let conv = ["q", "k", "v"].iter().flat_map(|which| share(&raw(package, &at(&format!("{which}_conv1d.weight")))))
                     .collect::<Vec<_>>().chunks(2).flat_map(|v| [0, 0, v[0], v[1]]).collect::<Vec<_>>();
                 assert_eq!(read(&at("conv_w")), conv);
             }
@@ -246,20 +322,74 @@ fn the_mount_fills_every_region_with_its_tensors() {
                 let at = |name: &str| format!("model.layers.{layer}.attention.{name}");
                 if n % gpus != gpu { assert!(planned.arena.view(&at("w_kc_t")).is_none()); continue; }
                 assert_eq!(read(&at("indexer.w_ikw")), ["wk", "weights_proj", "wk_gate"].iter()
-                    .flat_map(|name| raw(&package, &at(&format!("indexer.{name}.weight")))).collect::<Vec<_>>());
+                    .flat_map(|name| raw(package, &at(&format!("indexer.{name}.weight")))).collect::<Vec<_>>());
                 for (name, [rows, columns]) in [("w_kc", [cfg.qk_nope_dim, cfg.kv_lora_rank]), ("w_vc", [cfg.kv_lora_rank, cfg.v_head_dim])] {
-                    let (stored, found) = (raw(&package, &at(name)), read(&at(&format!("{name}_t"))));
+                    let (stored, found) = (raw(package, &at(name)), read(&at(&format!("{name}_t"))));
                     for head in 0..cfg.heads { for row in 0..rows { for column in 0..columns {
                         let (from, to) = (((head * rows + row) * columns + column) * 2, ((head * columns + column) * rows + row) * 2);
                         assert_eq!(stored[from..from + 2], found[to..to + 2], "{name} {head} {row} {column}");
                     } } }
                 }
+                if package.official.is_some() { continue; }
                 let kv = at("kv_a_proj_with_mqa.weight");
                 let rows = Bf16Rows::open(package.view.snapshot(), manifest(&package.view).unwrap(), &kv).unwrap();
                 let mut decoded = vec![0; rows.shape()[0] * cfg.hidden * 2];
                 rows.read_into(0..rows.shape()[0], &mut decoded).unwrap();
                 assert_eq!(read(&kv), decoded);
             }
+        }
+    }
+}
+
+/// Every FP8 matrix and its scales, value by value: the rows of this card, or its columns of every row.
+#[test]
+fn the_mount_gives_each_card_its_part_of_an_fp8_matrix() {
+    let package = official();
+    let catalog = package.official.as_ref().unwrap();
+    for gpus in [1, 2] {
+        for gpu in 0..gpus {
+            let planned = plan(&package, gpu, gpus);
+            let sink = mounted(&planned.card(&package)).unwrap();
+            let owned = catalog.tensors.iter().filter(|(name, tensor)| tensor.stored == Stored::Fp8 && !name.contains(".experts.")
+                && planned.arena.view(name).is_some()).count();
+            // Every layer has three in its FFN and KDA six more. Of the four of a sparse MLA one card has all.
+            let expected = 4 * 3 + 2 * 6 + 2 * 4 / gpus;
+            assert_eq!((planned.fp8.len(), owned), (expected, expected));
+            let mut parts = BTreeSet::new();
+            for matrix in &planned.fp8 {
+                let (stored, found) = (raw(&package, &matrix.name), sink.view_bytes(&matrix.name).unwrap());
+                let wanted = matrix.rows.clone().flat_map(|row| stored[row * matrix.global[1]..][matrix.columns.clone()].to_vec()).collect::<Vec<_>>();
+                assert!(found == wanted, "{} on card {gpu} of {gpus}", matrix.name);
+                let (stored, found) = (raw(&package, &scale_name(&matrix.name)), sink.view_bytes(&scale_name(&matrix.name)).unwrap());
+                let (width, columns) = (matrix.global[1].div_ceil(128), matrix.columns.start / 128..matrix.columns.end.div_ceil(128));
+                let wanted = (matrix.rows.start / 128..matrix.rows.end.div_ceil(128))
+                    .flat_map(|row| stored[(row * width + columns.start) * 4..(row * width + columns.end) * 4].to_vec()).collect::<Vec<_>>();
+                assert!(found == wanted, "the scales of {} on card {gpu} of {gpus}", matrix.name);
+                parts.insert((matrix.rows.len() == matrix.global[0], matrix.columns.len() == matrix.global[1], matrix.output() == ProjectionOutput::F32));
+            }
+            let split = BTreeSet::from([(true, true, false), (false, true, false), (true, false, true)]);
+            assert_eq!(parts, if gpus == 1 { BTreeSet::from([(true, true, false)]) } else { split });
+        }
+    }
+}
+
+/// The ring cuts a matrix wherever a chunk ends, also inside a row.
+#[test]
+fn columns_do_not_depend_on_where_a_chunk_ends() {
+    let stored = (0..=255u8).cycle().take(7 * 24).collect::<Vec<_>>();
+    for (from, to) in [(0, 12), (12, 24), (5, 6), (0, 24)] {
+        let columns = Convert::Columns { stride: 24, from, to };
+        let wanted = stored.chunks(24).flat_map(|row| row[from..to].to_vec()).collect::<Vec<_>>();
+        for chunk in [1, 5, 12, 23, 24, 25, 100, stored.len()] {
+            let mut found = Vec::new();
+            for (n, input) in stored.chunks(chunk).enumerate() {
+                let at = n * chunk;
+                assert_eq!(columns.converted(at), found.len());
+                let mut out = vec![0; columns.converted(at + input.len()) - found.len()];
+                columns.apply(at, input, &mut out);
+                found.extend(out);
+            }
+            assert_eq!(found, wanted, "columns {from}..{to} in chunks of {chunk}");
         }
     }
 }
@@ -327,8 +457,17 @@ fn a_16_bit_matrix_is_not_split_by_its_inputs() {
 
 #[test]
 fn a_mounted_load_needs_all_of_its_host_memory() {
-    let package = package(BPW2, |_| false);
+    let (package, official) = (package(BPW2, |_| false), official());
     for (gpu, gpus) in [(0, 1), (0, 2), (1, 2)] {
+        // Without encoded or decoded matrices only the ring and the converted tensors count.
+        let planned = plan(&official, gpu, gpus);
+        let card = planned.card(&official);
+        let (needed, wanted) = (mount_host_bytes(&card).unwrap(), fills(&card).unwrap());
+        let mut sink = HostArenaSink::new(card.arena.clone());
+        let ring = Fitq2Stager::new(card.view.snapshot()).exact_tensors(&stored(&wanted), &mut Regions::new(&wanted, &mut sink)).unwrap().peak_transient_bytes as u64;
+        assert!(ring + scratch_bytes(&wanted) as u64 <= needed);
+        assert!(stage(&card, needed - 1, &mut HostArenaSink::new(card.arena.clone())).is_err());
+
         let planned = plan(&package, gpu, gpus);
         let card = planned.card(&package);
         let needed = mount_host_bytes(&card).unwrap();
@@ -369,10 +508,21 @@ fn check_bound(card: &Card, weights: &Weights, library: &cuteafd_ffi::NativeLibr
     check(weights.weight(Weight::InvFreq)?, INV_FREQ)?;
     check(weights.weight(Weight::ConvW(1))?, "model.layers.1.attention.conv_w")?;
     let kv = matrix(card.cfg, 2 + card.gpu, Matrix::KvA);
-    let Loaded::Bf16(buffer) = weights.matrix(2 + card.gpu, Matrix::KvA)? else { bail!("kv_a is still encoded") };
-    check(buffer, &kv)?;
-    let Loaded::Encoded(q) = weights.matrix(0, Matrix::Q)? else { bail!("q_proj has no encoded form") };
-    check(q.payload.buffer, "model.layers.0.attention.q_proj.trellis")?;
+    if card.official.is_some() {
+        for (layer, which) in [(2 + card.gpu, Matrix::KvA), (0, Matrix::Q), (1, Matrix::Decay), (1, Matrix::O), (0, Matrix::Down)] {
+            let (name, Loaded::Fp8(found)) = (matrix(card.cfg, layer, which), weights.matrix(layer, which)?) else { bail!("{which:?} is not in FP8") };
+            check(found.weight, &name)?;
+            check(found.scales, &scale_name(&name))?;
+            let part = card.gpus == 2 && matches!(which, Matrix::O | Matrix::Down);
+            ensure!((found.output == ProjectionOutput::F32) == part, "{name}: {:?}", found.output);
+        }
+        ensure!(matches!(weights.matrix(0, Matrix::Beta)?, Loaded::Bf16(_)), "b_proj has no scales");
+    } else {
+        let Loaded::Bf16(buffer) = weights.matrix(2 + card.gpu, Matrix::KvA)? else { bail!("kv_a is still encoded") };
+        check(buffer, &kv)?;
+        let Loaded::Encoded(q) = weights.matrix(0, Matrix::Q)? else { bail!("q_proj has no encoded form") };
+        check(q.payload.buffer, "model.layers.0.attention.q_proj.trellis")?;
+    }
     ensure!(weights.embedding().is_ok() == (card.gpu == 0) && weights.head().is_ok() == (card.gpu == 0), "head or embedding on the wrong card");
     ensure!(weights.encoded().count() == card.staging.len(), "encoded matrices");
     ensure!(weights.backing()?.buffer.bytes >= card.arena.bytes(), "backing");
@@ -381,10 +531,12 @@ fn check_bound(card: &Card, weights: &Weights, library: &cuteafd_ffi::NativeLibr
 
 #[test]
 fn mounted_weights_are_bound_by_the_names_of_the_launches() -> Result<()> {
-    let package = package(BPW4, |_| false);
     let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
     let library = fixture.load()?;
-    for gpus in [1, 2] {
+    for (package, gpus) in [(package(BPW4, |_| false), [1, 2]), (official(), [1, 2])].into_iter().flat_map(|(package, gpus)| {
+        let package = std::rc::Rc::new(package);
+        gpus.map(|gpus| (package.clone(), gpus))
+    }) {
         for gpu in 0..gpus {
             fixture.configure_memory(&library, gpu as i32, 1 << 30)?;
             fixture.immediate_copies(&library)?;
@@ -458,6 +610,105 @@ fn pushed_cards_without_sparks_match_mounted_ones() -> Result<()> {
                 check_bound(&group.cards[rank], &adopt(&group.cards[rank], arena)?, arena.allocation().device.library)
             })?;
         assert_eq!(bound, 2);
+    }
+    Ok(())
+}
+
+/// The vendor's checkpoint over the real protocol: every dense region as mounted, and every expert's bytes and scales, whole on
+/// one card and halved on two, bound by the shared FP8 owners.
+#[test]
+fn pushed_official_cards_have_the_bytes_of_the_checkpoint() -> Result<()> {
+    check_official_group::<1>(&[1, 2, 3])?;
+    check_official_group::<2>(&[1, 2, 3])?;
+    check_official_group::<2>(&[])
+}
+
+fn check_official_group<const N: usize>(layers: &[usize]) -> Result<()> {
+    use crate::families::ling33::{experts::fp8, startup::group::{Fp8Experts, Receivers}, weights_push::Sets};
+    use crate::shared::experts::rtx::push::tests::check_fp8_landing;
+    use cuteafd_loader_ling33::families::ling33::routed_fp8::{shape, Fp8Bank};
+    use cuteafd_loader_placement::{fp8_catalog_with_checkpoint, plan::checkpoint::Checkpoint};
+    let geometry = cuteafd_loader_ling33::families::ling33::routed::GEOMETRY;
+    if let Err(set) = cuteafd_core::set_expert_geometry(geometry) { ensure!(set == geometry, "geometry {set:?}"); }
+    let package = official();
+    package.fill_experts();
+    package.mark();
+    let build = tempfile::tempdir()?;
+    let _modules = fp8::tests::install(build.path(), &package.cfg, N)?;
+    let bank = Fp8Bank::open(&package.view, package.official.as_ref().context("official")?, &build.path().join("PROGRAMS.json"), N, 0, 2752)?;
+    let planned: [Planned; N] = std::array::from_fn(|gpu| plan(&package, gpu, N));
+    let group = Group::new(std::array::from_fn(|gpu| planned[gpu].card(&package)), BTreeMap::new());
+
+    let admitted: [usize; N] = std::array::from_fn(|gpu| {
+        let regions = layers.iter().map(|&layer| bank.regions(layer, N, gpu).unwrap()).collect::<Vec<_>>();
+        if layers.is_empty() { 0 } else { Fp8Bank::arena(gpu as i32, &regions).unwrap().bytes() }
+    });
+    let experts = |admitted: [usize; N]| Fp8Experts { bank: &bank, cards: layers.to_vec(), admitted, sparks: Vec::new() };
+    if !layers.is_empty() { assert!(Receivers::plan_fp8(&group, &experts(admitted.map(|bytes| bytes - 1))).is_err()); }
+    let receivers = Receivers::plan_fp8(&group, &experts(admitted))?;
+    let tables = |rank: usize| receivers.expert_charges.iter().any(|owner| owner.id == format!("ling33.push.{rank}.routed_tables"));
+    assert!((0..N).all(|rank| tables(rank) != layers.is_empty()));
+    let Sets::Fp8(sets) = receivers.sets else { bail!("FP8 experts were planned as something else") };
+    let budgets = group.demand()?.map(|demand| demand.staging.bytes().unwrap());
+    assert_eq!(receivers.dense, budgets);
+
+    let catalog = fp8_catalog_with_checkpoint(package.view.snapshot(), shape(&package.cfg), Some(&Checkpoint::open_view(&package.view)?))?;
+    let selection = |view: &CheckpointView, rank: usize, staging: &[DenseProjectionStaging]| group.selection(view, rank, staging);
+    check_fp8_landing(&package.view, &catalog, group.layouts(), group.contract(&selection), budgets, sets, |rank| mounted(&group.cards[rank]), |devices, delivered| {
+        let mut arrived = Vec::new();
+        for (rank, owners) in delivered.into_iter().enumerate() {
+            let library = devices[rank].library;
+            check_bound(&group.cards[rank], &adopt(&group.cards[rank], &owners.core)?, library)?;
+            ensure!(owners.experts.iter().map(|layer| layer.layer).eq(layers.iter().copied()), "card {rank} has other layers");
+            for layer in &owners.experts { check_expert_layer(&package, layer, [rank, N], library)?; }
+            arrived.push(owners.experts);
+        }
+        let ids = devices.iter().map(|device| device.id).collect::<Vec<_>>();
+        let checked = fp8::check(&package.cfg, &bank, layers, &ids, &[1 << 30; N])?;
+        let owners = fp8::adopt(devices, &bank, checked, arrived)?;
+        ensure!(owners.len() == if layers.is_empty() { 0 } else { N } && owners.iter().all(|owner| owner.layers() == layers), "bound to other layers");
+        // A start compares what it holds with the plan, by name and size.
+        for (rank, owner) in owners.iter().enumerate() {
+            let held = crate::families::ling33::owners::experts(&ids[rank..=rank], layers.len(), |inventory| owner.allocation_receipts(inventory, "rank.0"))?;
+            let regions = layers.iter().map(|&layer| bank.regions(layer, N, rank)).collect::<Result<Vec<_>>>()?;
+            let arena = Fp8Bank::arena(rank as i32, &regions)?;
+            ensure!(held.iter().any(|owner| owner.id == arena.id() && owner.bytes == arena.bytes() as u64), "card {rank} of {N} holds {held:?}");
+        }
+        Ok(())
+    })
+}
+
+/// A card's part of every expert: rows of gate and up, columns of down, and the same of their scales.
+fn check_expert_layer(package: &Package, layer: &crate::shared::experts::fp8::Fp8Layer, [rank, cards]: [usize; 2], library: &cuteafd_ffi::NativeLibrary) -> Result<()> {
+    let (hidden, width) = (package.cfg.hidden, package.cfg.moe_intermediate);
+    let planes = layer.planes().map(|plane| {
+        let plane = plane.context("an empty plane")?;
+        let mut data = vec![0; plane.bytes];
+        library.copy_d2h_quiescent(&mut data, plane)?;
+        Ok(data)
+    }).collect::<Result<Vec<_>>>()?;
+    let mut wanted = Vec::new();
+    for (projection, [rows, columns]) in [("gate", [width, hidden]), ("up", [width, hidden]), ("down", [hidden, width])] {
+        for (scales, block, value) in [(false, 1, 1), (true, 128, 4)] {
+            let mut plane = Vec::new();
+            for expert in 0..package.cfg.experts {
+                let name = format!("model.layers.{}.mlp.experts.{expert}.{projection}_proj.weight", layer.layer);
+                let stored = raw(package, &if scales { scale_name(&name) } else { name });
+                let (rows, stride) = (rows / block, columns / block * value);
+                if projection == "down" {
+                    let part = stride / cards;
+                    for row in stored.chunks_exact(stride) { plane.extend_from_slice(&row[rank * part..(rank + 1) * part]); }
+                } else {
+                    let part = rows / cards * stride;
+                    plane.extend_from_slice(&stored[rank * part..(rank + 1) * part]);
+                }
+            }
+            wanted.push((format!("{projection}, scales {scales}"), plane));
+        }
+    }
+    ensure!(planes.len() == wanted.len(), "{} planes", planes.len());
+    for (name, plane) in wanted {
+        ensure!(plane.iter().any(|&byte| byte != 0) && planes.contains(&plane), "layer {} on card {rank} of {cards}: {name}", layer.layer);
     }
     Ok(())
 }

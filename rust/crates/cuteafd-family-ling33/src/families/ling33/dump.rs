@@ -279,7 +279,7 @@ fn rendered(path: &Path) -> Result<String> {
 /// What the numbers were made with.
 fn facts(planned: &Planned, args: &EngineArgs) -> Result<Vec<(&'static str, String)>> {
     let (launch, build) = (&planned.launch, cuteafd_core::build_identity());
-    let [(_, prefill), (_, decode)] = launch.activations();
+    let [(_, prefill), (_, decode)] = launch.activations().context("only a FITQ package has these activations")?;
     Ok(vec![("format", "ling33-hidden/1".into()), ("package", launch.view.snapshot().display().to_string()), ("prefill_activations", prefill.to_string()),
         ("decode_activations", decode.to_string()), ("programs_sha256", hash_file(&args.manifest)?), ("commit", build.commit().into()),
         ("dirty", build.dirty().into()), ("gpus", launch.shape.gpus.to_string()), ("kv_cache", launch.kv_cache.to_string()),

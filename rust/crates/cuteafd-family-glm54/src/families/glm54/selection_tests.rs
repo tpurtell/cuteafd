@@ -274,7 +274,9 @@ fn planted_mistakes_show_in_the_files() -> Result<()> {
 #[test]
 fn nothing_is_read_back_unless_it_is_wanted() -> Result<()> {
     for (gpus, kv) in CARDS {
-        on_fixture(&deployment(gpus, kv)?, true, |fixture, _, mut engine, _| {
+        // The expert usage worker can add a snapshot copy and event to either trace once a second.
+        let deployment = Deployment::with(gpus, MediaMode::Off, |_| false, &["--mla-kv-cache", kv, "--expert-usage=false"])?;
+        on_fixture(&deployment, true, |fixture, _, mut engine, _| {
             let mut events = Vec::new();
             // The first steps load programs. Then without a dump, with one that starts behind the rows, and with one that takes them.
             for from in [None, None, Some(3000), Some(2500)] {

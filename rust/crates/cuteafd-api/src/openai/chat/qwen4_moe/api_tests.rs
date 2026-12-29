@@ -1,8 +1,8 @@
 use super::*;
 use crate::openai::chat::glm5::processor::TextParser;
 use crate::openai::{
-    ConsoleHub, InferenceChunk, ModelEncoding, ModelProfile, NativeLimits, NativeRequest, build,
-    router_for_model,
+    ConsoleHub, InferenceChunk, InferenceFinishReason, ModelEncoding, ModelProfile, NativeLimits,
+    NativeRequest, build, router_for_model,
 };
 use axum::{
     body::{Body, to_bytes},
@@ -273,14 +273,17 @@ async fn official_qwen4_moe_tool_requests() {
             let job = rx.recv().await.unwrap();
             assert_eq!(job.stop_token_ids, [248046, 248044]);
             for token_id in ids {
-                if job
-                    .events
-                    .send(Ok(InferenceChunk::Token { token_id }))
-                    .is_err()
-                {
-                    break;
+                job.events.send(Ok(InferenceChunk::Token { token_id })).unwrap();
+                if job.stop_token_ids.contains(&token_id) {
+                    job.events
+                        .send(Ok(InferenceChunk::Finish {
+                            finish_reason: InferenceFinishReason::Stop,
+                        }))
+                        .unwrap();
+                    return;
                 }
             }
+            panic!("two-calls oracle did not reach a stop token");
         });
         let app = router_for_model(
             queue,

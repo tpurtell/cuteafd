@@ -6,7 +6,7 @@
 //! use once everything has run.
 use super::{programs_dev_tests::{read, Build}, tests::Line, *};
 use crate::families::ling33::{experts::tests::install_card_programs, owners::Owner, weights_push};
-use crate::shared::{experts::exl3::fitq2::residency_for_fitq2_layer, memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena}, memory_report::ready, token_io::TokenSelector};
+use crate::shared::{experts::exl3::fitq2::residency_for_fitq2_layer, memory::weight_arena::{ArenaLayout, ExpectedCoverage, LoadingArena, ReadyArena}, memory_report::ready, token_io::TokenSelector};
 use clap::Parser;
 use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
 use cuteafd_loader_ling33::families::ling33::admission::MeasuredCard;
@@ -97,14 +97,14 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     let view = CheckpointView::select(build.dir.path(), CoreView::Original)?;
     let (launch, prefill) = open(&args, &view, &vec![188; gpus])?;
     // Before the plan, which counts the buffers they list.
-    let _modules = install_card_programs(&launch.bank)?;
+    let _modules = install_card_programs(launch.bank.fitq().unwrap())?;
     let cards = measured[..gpus].iter().map(|&(total, used)| MeasuredCard { physical: total, limit: total, free: total - used, pending_code: PENDING_CODE }).collect();
     let machine = Machine { cards: Cards::Measured(cards), sparks: Vec::new(), host: (256 << 30, 240 << 30), sms: vec![188; gpus] };
     let planned = budget::with_resident_weight_limit(ResidentWeights(measured[0].0), || Planned::solve(&args, launch, prefill, machine, SparkReplyFormats::default()))?;
     let (solved, launch, held) = (&planned.admitted.solved, &planned.launch, planned.on_cards());
     ensure!(held == (4..72).collect::<Vec<_>>(), "on the cards: {held:?}");
 
-    let checked = experts::check_cards(&view, &launch.catalog.cfg, &launch.bank, &held, &ids, &budget::available(solved, "rtx", gpus)?)?;
+    let checked = experts::check_cards(&view, &launch.catalog.cfg, launch.bank.fitq().unwrap(), &held, &ids, &budget::available(solved, "rtx", gpus)?)?;
     let engine = planned.open_engine(&programs, &devices, |gpu, device| {
         let card = Card::of(launch, gpu);
         weights_push::adopt(&card, &DeviceWeightArena::new(device, card.arena.clone(), ArenaTag::weights("ling33/weights"))?)
@@ -112,7 +112,7 @@ fn started(build: Arc<Build>, gpus: usize, flags: &[&str], run: impl FnOnce(&Eng
     // A push names a card's arena by the card's number, which the plan's layout has only for the cards 0 and 1 in order.
     let arenas = devices.iter().zip(&checked).map(|(&device, card)| arrived(device,
         &rank_arena_layout(device.id, "fitq2", &card.layers.iter().map(|(_, plan)| plan).collect::<Vec<_>>())?, &card.layers)).collect::<Result<_>>()?;
-    let experts = experts::adopt_cards(&devices, &view, &launch.bank, checked, arenas)?;
+    let experts = experts::adopt(&devices, &view, &launch.bank, Checked::Fitq(checked), vec![Routed::Fitq(arenas)])?;
     let backend = planned.backend(&args, &library, &programs, engine, experts, None, None)?;
     library.cuda_set_device(ids[0])?;
 

@@ -14,7 +14,8 @@
 //!   `idle_late`) and, in a gap, halves the allowance.
 //! - One transfer per Spark at a time, each started only after the previous one's completion
 //!   was seen. At most [`READERS`] Sparks and one card per gap.
-//! - A piece counts only if its slot number is the same before and after its read.
+//! - A piece counts only if its slot number is the same before and after all its reads.
+//!   Each chunk needs its own gap check, port credit, completion and deadline.
 //! - A slot is acknowledged only when no read from it is open.
 //! - Every transfer has a deadline, counted from the first pass that finds it open. Past it the
 //!   tickets that wait for that Spark end, and the Spark gets nothing new until the transfer is
@@ -182,6 +183,14 @@ pub trait Link {
     /// Starts `op` on `rank`, or says `false` when the port's budget gives no credit now.
     /// `card` is the card of the round, which the port counts the transfer for.
     fn start(&mut self, rank: usize, op: Op, card: u8) -> Result<bool>;
+    /// Starts one transfer, returning the number of data bytes posted (zero for control),
+    /// or `None` when denied. A port may split a piece, resuming at `from` in both buffers.
+    /// Links without a port budget always take a whole piece.
+    fn start_chunk(&mut self, rank: usize, op: Op, card: u8, from: usize) -> Result<Option<usize>> {
+        anyhow::ensure!(from == 0, "Spark rank {rank}: whole-piece link cannot resume at byte {from}");
+        let data = match op { Op::Data { bytes, .. } => bytes, _ => 0 };
+        Ok(self.start(rank, op, card)?.then_some(data))
+    }
     /// Whether the rank's transfer has completed. Never blocks.
     fn done(&mut self, rank: usize) -> Result<bool>;
     /// Word `index` of the status words the rank's last `Head` brought.
@@ -204,7 +213,7 @@ enum Phase { Rest, Write, Before, Data, After }
 /// found it open, the posts at its start, whether it started in a gap, the longest time
 /// between two passes while it was open, and whether it passed its deadline.
 #[derive(Debug, Clone, Copy)]
-struct Out { started: u64, seen: Option<u64>, posts: u64, in_gap: bool, pass_ns: u64, overdue: bool }
+struct Out { started: u64, seen: Option<u64>, posts: u64, in_gap: bool, pass_ns: u64, overdue: bool, data: usize }
 struct Rank {
     orders: VecDeque<Order>,
     writes: VecDeque<Op>,
@@ -213,6 +222,8 @@ struct Rank {
     open: Option<Out>,
     plan: Vec<Planned>,
     read: usize,
+    /// Completed bytes of `plan[read]`. A partial piece keeps its slot across gaps.
+    partial: usize,
     /// The landing this rank was last served after, and until when it rests while idle.
     served: Option<u64>,
     rest_until: u64,
@@ -220,7 +231,7 @@ struct Rank {
 impl Rank {
     fn new() -> Self {
         Self { orders: VecDeque::new(), writes: VecDeque::new(), submitted: 0, finished: 0, ready: 0, acknowledged: 0, written: 0,
-            phase: Phase::Rest, open: None, plan: Vec::with_capacity(ring::BATCH), read: 0, served: None, rest_until: 0 }
+            phase: Phase::Rest, open: None, plan: Vec::with_capacity(ring::BATCH), read: 0, partial: 0, served: None, rest_until: 0 }
     }
     fn wants(&self) -> bool { !self.writes.is_empty() || !self.orders.is_empty() || self.acknowledged < self.ready || self.acknowledged != self.written }
     /// The card of the oldest order that still waits for pieces.
@@ -539,8 +550,13 @@ impl<L: Link> Puller<L> {
                 Phase::Write => { self.ranks[rank].writes.pop_front(); self.ranks[rank].phase = Phase::Rest; }
                 Phase::Before => self.planned(rank, now),
                 Phase::Data => {
-                    self.ranks[rank].read += 1;
-                    if !late { self.pieces.push(now - since); if self.pieces.0.len() >= 8 { self.piece_ns = self.pieces.quantile(0.9); } }
+                    let me = &mut self.ranks[rank];
+                    let bytes = me.plan[me.read].bytes;
+                    me.partial += out.data;
+                    if me.partial == bytes { me.read += 1; me.partial = 0; }
+                    // Keep the full-read estimate across pressure changes. A chunk understates
+                    // recovery cost and a split piece can span unrelated inter-wave waits.
+                    if !late && out.data == bytes { self.pieces.push(now - since); if self.pieces.0.len() >= 8 { self.piece_ns = self.pieces.quantile(0.9); } }
                     if late && in_gap {
                         // It was still open when the next wave went out: fewer pieces from now on.
                         self.counts.late += 1;
@@ -558,14 +574,17 @@ impl<L: Link> Puller<L> {
         if !self.chosen[rank] || (!idle && served == Some(v.lands)) || (idle && now < rest_until) { return Ok(()); }
         // What comes next, and about how long it takes.
         let (op, phase, ns) = match (phase, planned) {
+            // Keep a partial piece planned across a wave. The two may_start checks below
+            // still gate each chunk, so a short gap does not require restarting the piece.
             (Phase::Data, Some(planned)) if self.open.iter().any(|open| open.ticket == planned.ticket && open.ending.is_none())
-                && self.may_start(now, v, self.piece_ns) =>
+                && (self.ranks[rank].partial != 0 || self.may_start(now, v, self.piece_ns)) =>
                 (Op::Data { slot: (planned.n % SLOTS as u64) as usize, bytes: planned.bytes, card: planned.card, offset: planned.offset },
                     Phase::Data, self.piece_ns),
             (Phase::Data, _) => {
                 // Every planned piece is read, time ran out, or the ticket ended: what was read is checked.
                 let me = &mut self.ranks[rank];
                 me.plan.truncate(read);
+                me.partial = 0;
                 if read == 0 { (me.phase, me.served) = (Phase::Rest, Some(v.lands)); return Ok(()); }
                 (Op::Head, Phase::After, HEAD_NS)
             }
@@ -585,9 +604,12 @@ impl<L: Link> Puller<L> {
         // and leave it to the next pass if the waves moved.
         let (now, fresh) = look();
         if (fresh.queued, fresh.posts) != (v.queued, v.posts) || !self.may_start(now, v, ns) { return Ok(()); }
-        if !self.link.start(rank, op, self.card.unwrap_or(self.last_card))? { self.counts.refused += 1; return Ok(()); }
+        let Some(data) = self.link.start_chunk(rank, op, self.card.unwrap_or(self.last_card), self.ranks[rank].partial)? else {
+            self.counts.refused += 1;
+            return Ok(());
+        };
         let me = &mut self.ranks[rank];
-        (me.phase, me.open) = (phase, Some(Out { started: now, seen: None, posts: v.posts, in_gap: !idle, pass_ns: 0, overdue: false }));
+        (me.phase, me.open) = (phase, Some(Out { started: now, seen: None, posts: v.posts, in_gap: !idle, pass_ns: 0, overdue: false, data }));
         Ok(())
     }
 
@@ -597,7 +619,8 @@ impl<L: Link> Puller<L> {
     fn overdue(&mut self, rank: usize, now: u64, v: &View, out: Out, first: bool) {
         let waiting: Vec<Ticket> = self.ranks[rank].orders.iter().map(|order| order.ticket).collect();
         let seen = out.seen.unwrap_or(now);
-        tracing::error!(rank, phase = ?self.ranks[rank].phase, open_ms = now.saturating_sub(seen) / 1_000_000,
+        tracing::error!(rank, phase = ?self.ranks[rank].phase, chunk_bytes = out.data, piece_offset = self.ranks[rank].partial,
+            open_ms = now.saturating_sub(seen) / 1_000_000,
             us_from_its_start_to_the_first_look = seen.saturating_sub(out.started) / 1_000, longest_pass_us_while_open = out.pass_ns / 1_000,
             longest_pass_us_ever = self.counts.longest_pass_ns / 1_000, started_in_gap = out.in_gap, posts_since = v.posts.saturating_sub(out.posts),
             idle = self.idle_since != 0, queued = v.queued, posts = v.posts, lands = v.lands, tickets = waiting.len(), port = %self.link.report(rank),

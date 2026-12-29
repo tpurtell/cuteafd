@@ -511,12 +511,6 @@ _FITQ2_TILE_ORDER = 'input_major'
 _FITQ2_ROTATION = 128
 _FITQ2_FAMILIES = frozenset({'glm5_flash', 'glm54', 'qwen4_moe', 'nemochonk', 'hy4_flash', 'ling33'})
 _FITQ2_DENSE_FAMILIES = frozenset({'muse_glimmer'})
-# The families whose loader binds the FITQ 2.0 slot packages (#1053, #1106).
-# Each with a geometry of its packages, which has the family's slot classes (both NemoChonk sizes and both activations of Ling-3.3 have the same).
-_FITQ2_SLOT_GEOMETRIES = {'glm5_flash': 'glmf', 'glm54': 'glm', 'qwen4_moe': 'qwen4moe', 'nemochonk': 'nemochonk_nano',
-                          'hy4_flash': 'hy4f', 'ling33': 'ling33_unclamped'}
-# The families whose loader binds slot packages only, also for one or two codes.
-_FITQ2_SLOT_ONLY_FAMILIES = frozenset({'glm54', 'hy4_flash', 'ling33'})
 # Stock fitq v2.0.1 Forms::decoded patterns for Ling-3.3-flash (#1404, T4 #1394 / T9 #1401):
 # 9 kv_a matrices (plain8 rot_in=128 rot_out=64) + 111 vision matrices (fq6 rot_out=1).
 _LING33_KVA_RE = re.compile(r'^model\.layers\.\d+\.attention\.kv_a_proj_with_mqa\.weight\Z')
@@ -549,21 +543,6 @@ _FITQ2_ROUTED_MARKERS = {
     'fq5': 1035,
     'fq5p5': 10355,
     'fq6': 1046,
-}
-# Mirror placement's FITQ_UNIFORM_PAIRS by manifest code. Pair order is
-# the export ABI, even when only the second tier is populated. Low codes and fq5p5 use slots.
-_FITQ2_UNIFORM_PAIRS = {
-    _FITQ2_ROUTED_MARKERS[code]: (_FITQ2_ROUTED_MARKERS[first], _FITQ2_ROUTED_MARKERS[second])
-    for code, first, second in (
-        ('fq2', 'fq2', 'fq3'),
-        ('fq3', 'fq2', 'fq3'),
-        ('fq4', 'fq4', 'fq6'),
-        ('fq6', 'fq4', 'fq6'),
-        ('fq2p5', 'fq2p5', 'fq3'),
-        ('fq3p5', 'fq3p5', 'fq4'),
-        ('fq4p5', 'fq4', 'fq4p5'),
-        ('fq5', 'fq4', 'fq5'),
-    )
 }
 
 
@@ -781,8 +760,8 @@ def _validate_dense_fitq2(family, values):
                     _check_dense_code(family, manifest_path, name, record.get('code'), dense_codes)
 
 
-def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
-    """Return independent target and optional RTX draft package suffixes."""
+def fitq2_native_scope(family, values) -> str:
+    """The suffix of the FITQ 2.0 slot package that holds the checkpoint's routed experts."""
     if family not in _FITQ2_FAMILIES:
         raise ValueError(
             f'FITQ 2.0 checkpoints run on GLM 5.3 Flash, GLM-5.4, Qwen4 MoE, NemoChonk, Hy4-flash and Ling-3.3-flash only, not {family}'
@@ -846,27 +825,20 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
     if not isinstance(tensors, dict) or not tensors:
         raise ValueError(f'invalid FITQ 2.0 manifest {manifest_path}: missing or empty tensors map')
 
-    # DenseRank::mtp binds a single NextN bank after the GLM Flash backbone.
-    text = config.get('text_config') or config
-    draft_prefix = None
-    if family == 'glm5_flash' and backbone_layers and text.get('num_nextn_predict_layers') == 1:
-        draft_prefix = f'model.language_model.layers.{backbone_layers}.mlp.experts.'
     registry = _load_fitq_aot_registry()
     dense_codes = {'fq6', *os.environ.get(_FITQ2_DENSE_CODES_KEY, '').split(';')}
-    draft_codes: dict[str, set[str]] = {}
     layer_codes: dict[str, set[str]] = {}
     for name, record in tensors.items():
         if not isinstance(name, str) or not name or not isinstance(record, dict):
             raise ValueError(f'invalid tensor record {name!r} in FITQ 2.0 manifest {manifest_path}')
         kind = record.get('kind')
-        draft = draft_prefix is not None and name.startswith(draft_prefix)
         if kind == 'signs':
             continue
         # NemoChonk binds the drafter's dense projections from this same bank.
         # Keep its routed MTP experts out of trunk package selection.
         routed = is_routed_tensor(name)
         dense_mtp = family == 'nemochonk' and name.startswith('mtp_layers.') and not routed
-        if not draft and not dense_mtp and _is_mtp_tensor(name, backbone_layers):
+        if not dense_mtp and _is_mtp_tensor(name, backbone_layers):
             continue
         if family == 'hy4_flash' and name.startswith(_HY4F_VISION_PREFIX):
             continue
@@ -953,50 +925,29 @@ def fitq2_native_scopes(family, values) -> tuple[str, str | None]:
             raise ValueError(
                 f'FITQ 2.0 routed expert {name} in {manifest_path} must have kind="packed", got {kind!r}'
             )
-        bank = draft_codes if draft else layer_codes
-        bank.setdefault(name.split('.experts.')[0], set()).add(record['code'])
+        layer_codes.setdefault(name.split('.experts.')[0], set()).add(record['code'])
 
-    target = _fitq2_bank_scope(family, manifest_path, layer_codes, registry)
-    draft_scope = _fitq2_bank_scope(family, manifest_path, draft_codes, registry) if draft_codes else None
-    return target, draft_scope
+    return _fitq2_bank_scope(manifest_path, layer_codes, registry)
 
 
-def _fitq2_bank_scope(family, manifest_path, layer_codes, registry) -> str:
+def _fitq2_bank_scope(manifest_path, layer_codes, registry) -> str:
     routed_codes = set().union(*layer_codes.values())
     if not routed_codes:
         raise ValueError(f'FITQ 2.0 manifest {manifest_path} has no active backbone routed experts')
     unknown = sorted(code for code in routed_codes if code not in _FITQ2_ROUTED_MARKERS)
     if unknown:
         raise ValueError(f'unsupported FITQ 2.0 routed expert code(s) {unknown} in {manifest_path}')
-    if family == 'glm54' and routed_codes & {'fq5', 'fq5p5'}:
-        raise ValueError(f'FITQ 2.0 manifest {manifest_path} has routed experts in {sorted(routed_codes & {"fq5", "fq5p5"})}, '
-                         "and GLM-5.4's experts run in INT8 only, which has no decode for fq5 and fq5p5")
     markers = {_FITQ2_ROUTED_MARKERS[code] for code in routed_codes}
-    # As fitq2_routed_abi in cuteafd-loader-placement: a pair package serves every layer, or the slot package of
-    # the smallest class that holds every code does (#1053). Some families never take a pair.
-    pairs = [_FITQ2_UNIFORM_PAIRS[code] for code in markers if code in _FITQ2_UNIFORM_PAIRS] if len(markers) == 1 else [
-        pair for pair in registry.FITQ_NATIVE_TAGS if set(pair) == markers]
-    if family in _FITQ2_SLOT_ONLY_FAMILIES:
-        pairs = []
-    if pairs:
-        tag = registry.FITQ_NATIVE_TAGS[pairs[0]]
-    else:
-        crowded = sorted(layer for layer, codes in layer_codes.items() if len(codes) > 4)
-        if crowded:
-            raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
-        # Class H also serves fq5, at 16 bits and via class X INT8 decode on X-capable families.
-        fq5 = {_FITQ2_ROUTED_MARKERS['fq5']}
-        menu = next((menu for name, menu in registry.fitq_slot_classes(_FITQ2_SLOT_GEOMETRIES.get(family)).items()
-                     if markers <= set(menu) | (fq5 if name == 'H' else set())), None)
-        if menu is None:
-            raise ValueError(f'no exported FITQ 2.0 routed AOT package holds the codes {sorted(routed_codes)} '
-                             f'of {manifest_path} for {family}')
-        tag = registry.FITQ_SLOT_TAGS[menu]
-    return f':exl3-k{tag}-fitq'
+    # The slot package of the smallest class that holds every code serves every layer (#1053).
+    crowded = sorted(layer for layer, codes in layer_codes.items() if len(codes) > 4)
+    if crowded:
+        raise ValueError(f'FITQ 2.0 manifest {manifest_path} uses more than 4 routed codes in {crowded[0]}')
+    menu = next(menu for menu in registry.FITQ_SLOT_CLASSES.values() if markers <= set(menu))
+    return f':exl3-k{registry.FITQ_SLOT_TAGS[menu]}-fitq'
 
 
 def qwen4_moe_exl3_package(values, suffix):
-    """Select the conventional two-tier package when no native pair was recorded."""
+    """The two-tier package of a Qwen4 MoE MC EXL3 checkpoint."""
     bits = qwen4_moe_exl3_bits(values)
     if bits == 4:
         return 'qwen4moe:exl3-k45' + suffix
@@ -1196,7 +1147,7 @@ def family_scopes(cards, config_reader):
         if family == 'hy4_flash':
             env['CUTEAFD_WIP_HY4F_AOT'] = 'ON'
             if is_fitq2_card:
-                native, _ = fitq2_native_scopes(family, values)
+                native = fitq2_native_scope(family, values)
                 scopes.add('hy4f' + native)
                 if count:
                     if count not in (1, 2, 4):
@@ -1214,7 +1165,7 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_GLM54_AOT'] = 'ON'
             if not is_fitq2_card:
                 raise ValueError('GLM-5.4 runs FITQ 2.0 checkpoints only')
-            native, _ = fitq2_native_scopes(family, values)
+            native = fitq2_native_scope(family, values)
             scopes.add('glm' + native)
             if count:
                 if count not in (2, 4):
@@ -1223,7 +1174,7 @@ def family_scopes(cards, config_reader):
         if family == 'ling33':
             env['CUTEAFD_WIP_LING33_AOT'] = 'ON'
             if is_fitq2_card:
-                native, _ = fitq2_native_scopes(family, values)
+                native = fitq2_native_scope(family, values)
                 scopes.update(('ling33_unclamped' + native, 'ling33_clamp10' + native))
                 if count:
                     if count == 6:
@@ -1327,7 +1278,7 @@ def family_scopes(cards, config_reader):
                 )
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native, _ = fitq2_native_scopes(family, values)
+                native = fitq2_native_scope(family, values)
                 scopes.add(geom + native)
                 if count:
                     blocks = (4096 if geom == 'nemochonk_nano' else 7168) // 128
@@ -1348,8 +1299,8 @@ def family_scopes(cards, config_reader):
             # routed W8A8 programs) and Spark (widened SM121 routed W8A8 programs)
             # live in the union PROGRAMS.json table, with no external fp8/ or exl3/
             # expert packages. Native FITQ 2.0 and MC EXL3 quants (#610, #614, #726,
-            # #930) add their routed exl3-qwen4moe package. K4 MCG/MUL1 and native
-            # FITQ pairs run on the coordinator and, at an even Spark world
+            # #930) add their routed exl3-qwen4moe package. K4 MCG/MUL1 and FITQ 2.0
+            # slot packages run on the coordinator and, at an even Spark world
             # (1, 2 or 4: no compact storage), on the Spark workers. MCG/MUL1 K2
             # stay on the coordinator only (no Spark layouts yet, #630).
             if not 0 <= count <= 8:
@@ -1357,7 +1308,7 @@ def family_scopes(cards, config_reader):
             env['CUTEAFD_WIP_QWEN4_MOE_AOT'] = 'ON'
             fmt = expert_format(family, values)
             if fmt == 'fitq':
-                native, _ = fitq2_native_scopes(family, values)
+                native = fitq2_native_scope(family, values)
                 scopes.add('qwen4moe' + native)
                 if count:
                     if count not in (1, 2, 4):
@@ -1382,11 +1333,7 @@ def family_scopes(cards, config_reader):
                 if fam == 'glm5_flash' and fmt == 'fitq':
                     if not 0 <= count <= 8:
                         raise ValueError(f'invalid Spark TP {count}')
-                    native, draft = fitq2_native_scopes(family, values)
-                    scopes.add('glmf' + native)
-                    if draft:
-                        # The draft stays on RTX even when the target spans Sparks.
-                        scopes_before.add('glmf' + draft)
+                    scopes.add('glmf' + fitq2_native_scope(family, values))
                     if count:
                         blocks = 2048 // 128
                         if blocks % count != 0:
@@ -1717,9 +1664,10 @@ def _hy4_live_twin_of(exact, twin):
 def lfm3_manifest_ok(manifest):
     """Seal only the fused SM120 LFM3 coordinator program inventory: the 50 base exact-row
     programs plus the 16 private BMS page programs (#413: writer, reader and both seals for
-    `i8:i4m`/`i4m` across TP1/TP2), plus, when the build lists lfm3 in
-    CUTEAFD_LIVE_ROW_FAMILIES (#322), exactly one zero-waste `*_live` twin (params.live_rows)
-    of each non-BMS program except the rope tables (49; BMS stays exact-row with zero twins)."""
+    `i8:i4m`/`i4m` across TP1/TP2) and the drafter's pair on one card (#1531: the recording
+    convolution and its commit), plus, when the build lists lfm3 in CUTEAFD_LIVE_ROW_FAMILIES
+    (#322), exactly one zero-waste `*_live` twin (params.live_rows) of each program a step
+    launches (50: not the rope tables, not the commit; BMS stays exact-row with zero twins)."""
     every = [p for p in manifest.get('programs', []) if p.get('family') == 'lfm3']
     target = [p for p in every if not (p.get('params') or {}).get('live_rows')]
     live = {p.get('name') for p in every if (p.get('params') or {}).get('live_rows')}
@@ -1739,10 +1687,11 @@ def lfm3_manifest_ok(manifest):
     for k, n in ((1024, 2048), (2048, 1544), (2048, 2048), (2048, 3072),
                  (2048, 3088), (2048, 6144), (2048, 64000), (2048, 128000)):
         base_expected.add(f'linear_{k}_{n}')
-    expected = base_expected | bms_expected
+    base_expected.add('tp1_conv_spec')
+    expected = base_expected | bms_expected | {'tp1_conv_commit'}
     meta = manifest.get('families', {}).get('lfm3', {})
     twins = {f'lfm3_{name}_live' for name in base_expected - {'rope_tables'}}
-    return (len(target) == len(expected) == 66
+    return (len(target) == len(expected) == 68
             and {p.get('name') for p in target} == {f'lfm3_{name}' for name in expected}
             and len(every) - len(target) == len(live) and live in (set(), twins)
             and isinstance(meta, dict)

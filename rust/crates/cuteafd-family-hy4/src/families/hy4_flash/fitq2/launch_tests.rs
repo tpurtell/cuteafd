@@ -116,7 +116,14 @@ fn the_server_binds_what_the_plan_counts() -> Result<()> {
         for (spark, assignment) in spark_devices.iter().zip(admission.assignments_for_test()) {
             assert_eq!(assignment.resident_bytes, bytes(spark, Category::Experts, ""), "{at}, Spark {}", assignment.rank);
             let executions = model()?.executions;
-            assert!(bytes(spark, Category::Workspace, "") > launch.spark_workspace(assignment.rank as usize, &executions)?, "{at}");
+            let rank = assignment.rank as usize;
+            let workspace = admission.execution_owners().context("missing Spark execution owners")?[rank];
+            assert_eq!(workspace, launch.bank.spark_workspace(rank, &executions)?, "{at}, Spark {rank}");
+            let io = assignment.io;
+            assert!(io.intake > 0 && workspace.device_bytes >= io.intake);
+            assert_eq!(bytes(spark, Category::Workspace, "Spark rank I/O and execution owners"),
+                workspace.device_bytes + workspace.pinned_bytes + io.host_exchange + io.row_indices
+                    + io.mapped_rings + io.endpoint_staging, "{at}, Spark {rank}");
         }
     }
     Ok(())

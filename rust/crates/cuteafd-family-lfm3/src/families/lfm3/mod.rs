@@ -3,6 +3,7 @@ pub mod admission;
 pub mod backend;
 pub mod batch;
 mod bms;
+pub mod draft;
 pub mod engine;
 mod ffn_control;
 pub mod golden;
@@ -17,5 +18,7 @@ pub mod storage;
 pub mod weights;
 pub mod workspace;
 
+#[cfg(test)]
+mod draft_engine_tests;
 #[cfg(test)]
 mod bms_qualification;

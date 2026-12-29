@@ -22,10 +22,11 @@ use cuteafd_core::remote_arena::{
 use cuteafd_ffi::{CuteafdDeviceBuffer, NativeLibrary};
 use cuteafd_hostcache::copy::{CopyEngine, DeviceRange, Event, Stream};
 use cuteafd_hostcache::pool::{HostChunk, HostRange, PinnedMemory};
+use cuteafd_transport::remote_arena::port_budget::PortBudget;
 use cuteafd_transport::remote_arena::{
     EngineConfig, NativeArenaContext, NativeRemoteArenaBackend, NativeRemoteArenaInitiatorDriver,
     RemoteArenaBackend, RemoteArenaClusterClient, RemoteArenaControlError,
-    RemoteArenaInitiatorDriver, SharedPortMonitor, SharedPortPacerConfig, SparkControlPeer,
+    RemoteArenaInitiatorDriver, SparkControlPeer,
     POST_COMMIT_RELEASE_DEADLINE,
 };
 use std::net::SocketAddr;
@@ -80,6 +81,10 @@ impl<'a> HostCopyEngine<'a> {
 
     pub fn is_remote(&self) -> bool {
         matches!(self, Self::Remote(_))
+    }
+
+    pub fn has_vault(&self) -> bool {
+        matches!(self, Self::Remote(engine) if engine.has_vault())
     }
 
     pub fn as_cuda(&self) -> Option<&CudaCopyEngine<'a>> {
@@ -234,6 +239,10 @@ impl CopyEngine for HostCopyEngine<'_> {
             Self::Cuda(engine) => engine.submission_count(),
             Self::Remote(engine) => engine.submission_count(),
         }
+    }
+
+    fn has_vault(&self) -> bool {
+        self.has_vault()
     }
 
     fn record(&mut self, stream: Stream) -> Result<Event> {
@@ -626,11 +635,7 @@ impl HostTier {
             |ranks| {
                 let mut remote = RemoteArenaCopyEngine::from_preregistered_native(prereg, ranks)?;
                 remote.verify_vault_landings(&rdma_device, rdma_port, probed_port, &probes);
-                if let Some(monitor) = SharedPortMonitor::start_sysfs(
-                    &rdma_device,
-                    rdma_port,
-                    SharedPortPacerConfig::default(),
-                ) {
+                if let Some(monitor) = PortBudget::for_port(&rdma_device, rdma_port).monitor() {
                     remote.attach_port_monitor(monitor);
                 }
                 Ok(remote)

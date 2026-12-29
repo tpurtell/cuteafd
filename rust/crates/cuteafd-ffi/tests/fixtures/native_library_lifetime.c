@@ -204,7 +204,7 @@ int cuteafd_rtx_tp2_partial_async(const float *routed, const uint16_t *shared,
 }
 int cuteafd_rtx_tp2_sum_async(const void *left, const void *right, uint16_t *out,
     uint64_t count, uint32_t dtype, void *stream) {
-    (void)left; (void)right; (void)out; (void)count; (void)dtype; (void)stream; return extent_only ? 0 : 1;
+    (void)left; (void)right; (void)out; (void)count; (void)dtype; (void)stream; return extent_only || peer_model ? 0 : 1;
 }
 /* Allocation-only expert construction resolves these ABIs but never launches. */
 int64_t cuteafd_l2_cache_bytes(void) { return 96 * 1024 * 1024; }
@@ -378,7 +378,7 @@ int cuteafd_v41_expert_input_quant_initialize(void **out) { static int context; 
 int cuteafd_v41_expert_input_quantize_async(void *context, const uint16_t *in, uint8_t *out, uint32_t rows, void *stream) {
     (void)context; (void)in; (void)out; (void)rows; (void)stream; return 1;
 }
-int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return 1; }
+int32_t cuteafd_add_tp2_shared_async(const uint16_t *a, const uint16_t *b, uint16_t *out, size_t count, void *stream) { (void)a; (void)b; (void)out; (void)count; (void)stream; return extent_only || peer_model ? 0 : 1; }
 
 /* Compact-reply reductions: bound so link construction resolves them. Extent-only
    mode accepts launches without computing anything (like its copies); otherwise
@@ -2110,6 +2110,36 @@ int32_t cuteafd_router_select_grouped(float *logits, const float *bias, uint32_t
     (void)sigmoid;
     if (!bias || n_group <= 0 || topk_group <= 0 || topk_group > n_group || experts % n_group != 0) return 1;
     return cuteafd_router_select_softmax(logits, ids, routing, rows, experts, topk, route_scale, 0, stream);
+}
+int cuteafd_split_routes_by_bitset(
+    const void *route_ids,
+    const void *resident_bitset,
+    void *rtx_ids,
+    void *cold_masks,
+    int32_t rows,
+    int32_t topk,
+    int32_t experts,
+    void *stream) {
+    (void)stream;
+    if (!route_ids || !resident_bitset || !rtx_ids || !cold_masks || rows <= 0 || topk <= 0 || topk > 32 || experts <= 0) {
+        return 1;
+    }
+    if (extent_only) return 0;
+    const uint32_t *ids = (const uint32_t *)route_ids;
+    const uint64_t *bits = (const uint64_t *)resident_bitset;
+    int32_t *out_rtx = (int32_t *)rtx_ids;
+    uint32_t *out_masks = (uint32_t *)cold_masks;
+    for (int32_t r = 0; r < rows; ++r) {
+        uint32_t mask = 0;
+        for (int32_t k = 0; k < topk; ++k) {
+            uint32_t eid = ids[(size_t)r * (size_t)topk + (size_t)k];
+            int resident = (eid < (uint32_t)experts) && (((bits[eid / 64] >> (eid % 64)) & 1ULL) != 0);
+            out_rtx[(size_t)r * (size_t)topk + (size_t)k] = resident ? (int32_t)eid : -1;
+            if (!resident) mask |= (1u << (uint32_t)k);
+        }
+        out_masks[r] = mask;
+    }
+    return 0;
 }
 int cuteafd_cuda_logits_argmax_checked_f32_async(const float *logits, uint32_t *indices, float *scores, size_t rows, size_t vocab, void *stream) {
     if (extent_only) return 0;

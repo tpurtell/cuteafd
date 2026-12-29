@@ -740,6 +740,10 @@ impl TextParser for OutputParser {
     fn stop(&self) -> Option<&GlmStop> {
         self.stopped.as_ref()
     }
+    fn expects_eos_finish(&self) -> bool {
+        // Only the two EOS IDs set Marker. A client string sets Sequence.
+        matches!(self.stopped, Some(GlmStop::Marker(_)))
+    }
     fn tool_calls(&self) -> usize {
         self.calls
     }

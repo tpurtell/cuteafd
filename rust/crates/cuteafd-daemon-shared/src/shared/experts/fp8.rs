@@ -219,7 +219,7 @@ pub fn package_directory(native_lib: &Path, tp: usize, format: ExpertFormat) -> 
     package_directory_for(native_lib, tp, format, cuteafd_core::expert_geometry().family())
 }
 
-fn package_directory_for(native_lib: &Path, tp: usize, format: ExpertFormat,
+pub(super) fn package_directory_for(native_lib: &Path, tp: usize, format: ExpertFormat,
     family: Option<&'static str>) -> PathBuf {
     let family = package_family(family, format);
     let root = native_lib.parent().unwrap_or(Path::new(".")).join("fp8");
@@ -301,6 +301,12 @@ impl<'a> Fp8Layer<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Weight and scales of each projection, in the reader's order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn planes(&self) -> impl Iterator<Item = Option<cuteafd_ffi::CuteafdDeviceBuffer>> + '_ {
+        self.regions.iter().map(|region| region.as_ref().map(|region| region.buffer))
     }
 
     pub fn from_push(owner: Rc<ReadyArena<'a>>, region: usize,

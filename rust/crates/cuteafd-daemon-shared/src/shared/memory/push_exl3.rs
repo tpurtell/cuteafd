@@ -182,7 +182,7 @@ impl Fitq2RankPlan {
         admitted: usize,
     ) -> Result<Self> {
         use crate::shared::experts::exl3::fitq2;
-        use cuteafd_loader_placement::formats::fitq2::{resident_accounting, Fitq2RoutedAbi};
+        use cuteafd_loader_placement::formats::fitq2::resident_accounting;
 
         ensure!(
             !plans.is_empty(),
@@ -247,17 +247,8 @@ impl Fitq2RankPlan {
                     && plan.global_intermediate == first.global_intermediate
                     && plan.local_intermediate == first.local_intermediate
                     && plan.intermediate_start == first.intermediate_start
-                    && plan.gated == first.gated
-                    && plan.abi == first.abi
-                    // Slot-ABI layers keep their own codes (DESIGN-1053 D10); legacy layers share tiers.
-                    && (plan.abi == Fitq2RoutedAbi::Slots
-                        || plan
-                            .tiers
-                            .iter()
-                            .map(|t| t.marker)
-                            .eq(first.tiers.iter().map(|t| t.marker))),
-                "{}: FITQ 2.0 Spark rank layers must share routed ABI, tile order, geometry, gatedness, and \
-                 (paired layouts) tiers",
+                    && plan.gated == first.gated,
+                "{}: FITQ 2.0 Spark rank layers must share tile order, geometry and gatedness",
                 plan.layer_prefix
             );
             fitq2::verify_fitq2_layer_identity(V41Exl3Layer::Backbone(layer), plan, None)?;

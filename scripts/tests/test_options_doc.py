@@ -962,6 +962,8 @@ def test_lfm3_bms_pages_are_opt_in_with_defaults_unchanged():
     assert kv_caches("lfm3") == {
         "GQA_KV_CACHE": ["fp8", "bf16", "i8", "i8:i4", "i4", "i4m", "i8:i4m"],
         "SWA_KV_CACHE": ["fp8", "bf16", "i8"],
+        # The rings of the DFlash2 drafter (#1531).
+        "DRAFT_KV_CACHE": ["fp8", "bf16", "i8"],
     }
     assert KV_CACHES["GQA_KV_CACHE"]["LFM3"].endswith("`i4m`, `i8:i4m` (opt-in BMS pages)")
     for value, expected in (("i4m", "i4m"), ("i4m:i4m", "i4m"), ("i8:i4m", "i8:i4m")):

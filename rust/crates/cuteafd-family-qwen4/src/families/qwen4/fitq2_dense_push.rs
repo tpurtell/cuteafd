@@ -171,6 +171,7 @@ impl<'v> DenseAdmission<'v> {
             widths: FITQ2_DENSE_WIDTHS,
             selection: None,
             split: &|_| Some(CoreSplit::Whole),
+            headers: None,
         }
     }
 
@@ -730,13 +731,8 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
     use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::install_fitq2_program_bank;
     cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::QWEN4_MOE)
         .map_err(|g| anyhow::anyhow!("geometry already {g:?}"))?;
-    let pair = catalog
-        .routed
-        .bits()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("expected K3 pair"))?;
     let dir = tempfile::tempdir_in(fixture.directory())?;
-    let manifest = install_fitq2_program_bank(dir.path(), pair, true, false, 1, true)?;
+    let manifest = install_fitq2_program_bank(dir.path(), catalog.routed.class, true, false, 1, true)?;
     let topology = Qwen4Fitq2Topology::new(
         2,
         2,

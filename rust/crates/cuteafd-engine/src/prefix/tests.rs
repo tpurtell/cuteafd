@@ -505,6 +505,11 @@ fn growing_live_leases_is_atomic_and_never_evicts_live_pages() {
 /// "decode" `generated` tokens and capture a turn. Returns (resume, final tokens, placement).
 fn serve(cache: &mut PrefixCache<Shared>, fake: &Fake, ring: usize, prompt: &[u32], generated: &[u32],
     capacity: usize) -> (usize, Vec<u32>, Placement) {
+    serve_with(cache, fake, ring, prompt, generated, capacity)
+}
+
+fn serve_with<E: CopyEngine>(cache: &mut PrefixCache<E>, fake: &Fake, ring: usize, prompt: &[u32], generated: &[u32],
+    capacity: usize) -> (usize, Vec<u32>, Placement) {
     let admitted = cache.admit(fake, prompt, capacity, false, |pages| Placement { pages, ring, len: 0, ring_from: 0 }).unwrap();
     let mut placement = admitted.placement;
     assert_eq!(placement.len, admitted.resume);
@@ -1039,18 +1044,139 @@ fn fatal_rollback_holds_provisional_draft_pages_after_normal_cleanup() {
     assert!(draft.pool.bind(2, 0).and_then(|b| draft.pool.reserve(b, 0, 64)).is_err());
 }
 
+/// Copy engine wrapper declaring an attached KV vault (`has_vault() == true`) while recording
+/// any unexpected `SlabPool` chunk allocations.
+struct VaultAttached {
+    inner: Shared,
+    chunks_allocated: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl VaultAttached {
+    fn new(inner: Shared) -> Self {
+        Self {
+            inner,
+            chunks_allocated: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl PinnedMemory for VaultAttached {
+    fn allocate_chunk(&mut self, bytes: usize) -> anyhow::Result<HostChunk> {
+        self.chunks_allocated
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.allocate_chunk(bytes)
+    }
+    fn release_chunk(&mut self, chunk: HostChunk) -> anyhow::Result<()> {
+        self.inner.release_chunk(chunk)
+    }
+}
+
+impl CopyEngine for VaultAttached {
+    fn d2h(&mut self, stream: Stream, src: DeviceRange, dst: HostRange) -> anyhow::Result<()> {
+        self.inner.d2h(stream, src, dst)
+    }
+    fn h2d(&mut self, stream: Stream, src: HostRange, dst: DeviceRange) -> anyhow::Result<()> {
+        self.inner.h2d(stream, src, dst)
+    }
+    fn record(&mut self, stream: Stream) -> anyhow::Result<Event> {
+        self.inner.record(stream)
+    }
+    fn completed(&mut self, event: Event) -> anyhow::Result<bool> {
+        self.inner.completed(event)
+    }
+    fn wait(&mut self, event: Event, budget_ns: u64) -> anyhow::Result<bool> {
+        self.inner.wait(event, budget_ns)
+    }
+    fn now_ns(&self) -> u64 {
+        self.inner.now_ns()
+    }
+    fn has_vault(&self) -> bool {
+        true
+    }
+}
+
 #[test]
-fn zero_byte_tier_keeps_transport_without_staging_or_host_stores() {
+fn zero_byte_tier_keeps_transport_iff_vault_attached_and_preserves_v10_equivalence() {
     let fake = Fake::new(400, 8, 42);
-    let host = (HostConfig { bytes: 0, ..HostConfig::default() }, Shared(fake.mem.clone()));
+
+    // 1. Non-vault engine with `bytes == 0` OR `entries == 0` MUST hit `_ => None` (v10 identical).
+    for (entries, host_bytes) in [(20, 0), (0, 0), (0, 1 << 20)] {
+        let host = (
+            HostConfig {
+                bytes: host_bytes,
+                chunk_bytes: if host_bytes > 0 { 256 << 10 } else { 0 },
+                ..HostConfig::default()
+            },
+            Shared(fake.mem.clone()),
+        );
+        let mut cache: PrefixCache<Shared> = PrefixCache::new(fake.layout(), config(entries, fake.slots), Some(host)).unwrap();
+        assert!(
+            cache.host_engine().is_none() && cache.host_engine_mut().is_none(),
+            "non-vault engine must drop when disabled (entries={entries}, host_bytes={host_bytes})"
+        );
+        assert!(cache.host_config().is_none());
+        assert!(cache.stats().host.is_none());
+    }
+
+    // 2. Vault-attached engine with `bytes == 0` retains `host_engine_mut()` with zero SlabPool
+    //    chunks and matches v10 device-only behavior across every audited `self.host` call site.
+    let vault_engine = VaultAttached::new(Shared(fake.mem.clone()));
+    let chunks_zero = vault_engine.chunks_allocated.clone();
+    let host = (HostConfig { bytes: 0, ..HostConfig::default() }, vault_engine);
     let mut cache = PrefixCache::new(fake.layout(), config(20, fake.slots), Some(host)).unwrap();
+    assert!(cache.host_engine().is_some());
     assert!(cache.host_engine_mut().is_some());
     assert!(cache.host_config().is_none());
-    let (_, _, p) = serve(&mut cache, &fake, 0, &seq(100, 14), &seq(5000, 3), 64);
+    assert_eq!(chunks_zero.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // Exercise capture, hit, miss (promote), compatible/media peek, prefill_hold, tick, release,
+    // stats, and clear — verifying zero host stores/hits/promotions and v10 equivalence.
+    let prompt = seq(100, 14);
+    let (_, _, p) = serve_with(&mut cache, &fake, 0, &prompt, &seq(5000, 3), 64);
+    cache.prefill_hold().unwrap();
+    cache.tick();
+    assert_eq!(cache.peek(&prompt, false), 14);
+    assert_eq!(cache.peek_media(&prompt, &[], false), 14);
+    assert_eq!(cache.peek_media_compatible(&prompt, &[], false, &|_, _| true), 14);
+    // Miss path exercises `promote` early-out and `host_text_hit` / `host_media_hit` / `host_compatible_hit`.
+    let miss = seq(999, 10);
+    assert_eq!(cache.peek(&miss, false), 0);
+    assert_eq!(cache.peek_media_compatible(&miss, &[], false, &|_, _| true), 0);
+    let (resume, _, p_miss) = serve_with(&mut cache, &fake, 1, &miss, &[], 32);
+    assert_eq!(resume, 0);
     cache.release(&fake, &p.pages).unwrap();
-    assert!(cache.stats().host.is_none());
-    assert_eq!(cache.stats().host_store_skips, 0);
+    cache.release(&fake, &p_miss.pages).unwrap();
+    let stats = cache.stats();
+    assert!(stats.host.is_none());
+    assert_eq!(stats.host_store_skips, 0);
+    assert_eq!(stats.host_hits, 0);
+    assert_eq!(stats.host_promotions, 0);
+    assert_eq!(stats.marks_lost, 0);
+    assert_eq!(chunks_zero.load(std::sync::atomic::Ordering::Relaxed), 0);
     cache.clear(&fake).unwrap();
+
+    // 3. Vault-attached engine with `entries == 0` STILL retains `host_engine_mut()` with a
+    //    disabled `HostCache` (0 SlabPool chunks) even when `host_config.bytes > 0`!
+    for host_bytes in [0u64, 1 << 20] {
+        let vault_engine = VaultAttached::new(Shared(fake.mem.clone()));
+        let chunks = vault_engine.chunks_allocated.clone();
+        let host = (
+            HostConfig {
+                bytes: host_bytes,
+                chunk_bytes: if host_bytes > 0 { 256 << 10 } else { 0 },
+                ..HostConfig::default()
+            },
+            vault_engine,
+        );
+        let mut cache: PrefixCache<VaultAttached> = PrefixCache::new(fake.layout(), config(0, fake.slots), Some(host)).unwrap();
+        assert!(
+            cache.host_engine().is_some() && cache.host_engine_mut().is_some(),
+            "vault engine must be retained even with entries == 0 (host_bytes={host_bytes})"
+        );
+        assert!(cache.host_config().is_none(), "prefix host tier must stay disabled when entries == 0");
+        assert!(cache.stats().host.is_none());
+        assert_eq!(chunks.load(std::sync::atomic::Ordering::Relaxed), 0, "zero SlabPool chunks allocated");
+    }
 }
 
 #[test]
@@ -3092,4 +3218,432 @@ fn elastic_cold_prefix_eviction_enforces_post_eviction_retention_floor_with_shar
     assert!(pc.peek(&p_big, false) > 0, "entry whose KV+mark pages breach floor must be skipped");
     assert_eq!(pc.peek(&p_small, false), 0, "smaller KV+mark entry must be selected");
     pc.clear(&pooled_fake).unwrap();
+}
+
+#[test]
+fn freeing_victim_snapshot_distinguishes_snapshot_only_and_sole_owner_pages() {
+    let fake = Fake::new(16, 4, 8);
+    let mut pc = cache(&fake, 8, 0);
+
+    // S1: 2 pages (8 tokens), released so it is inactive.
+    let s1_tokens = seq(100, 2 * ROWS);
+    let mut p1 = pc
+        .admit(&fake, &s1_tokens, s1_tokens.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l1 = fake.forward(&mut p1, &s1_tokens).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Prompt, &s1_tokens, &p1, After::from_logits(&l1, false))
+        .unwrap());
+    pc.release(&fake, &p1.pages).unwrap();
+
+    // S2: extends S1 by 1 more page (12 tokens), sharing S1's first 2 pages, also inactive.
+    let mut s2_tokens = s1_tokens.clone();
+    s2_tokens.extend(seq(200, ROWS));
+    let mut p2 = pc
+        .admit(&fake, &s2_tokens, s2_tokens.len(), false, |pages| Placement {
+            pages,
+            ring: 1,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l2 = fake.forward(&mut p2, &s2_tokens).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Turn, &s2_tokens, &p2, After::from_logits(&l2, false))
+        .unwrap());
+    pc.release(&fake, &p2.pages).unwrap();
+
+    // S1 is LRU prompt victim: its 2 pages are snapshot-only (zero running refs),
+    // BUT NOT sole-owned (shared with S2)!
+    let victim1 = pc.freeing_victim_snapshot(None).unwrap();
+    assert_eq!(victim1.tokens, s1_tokens);
+    assert_eq!(victim1.snapshot_only_pages.len(), 2);
+    assert!(
+        victim1.sole_owner_pages.is_empty(),
+        "pages shared with S2 must NOT be reported as sole-owned by S1"
+    );
+    assert!(!pc.is_sole_entry_owner(victim1.id, &victim1.pages));
+
+    // Evict S1 -> S2 now solely owns ALL 3 of its pages!
+    assert!(pc.evict_snapshot(&fake, victim1.id).unwrap());
+    let victim2 = pc.freeing_victim_snapshot(None).unwrap();
+    assert_eq!(victim2.tokens, s2_tokens);
+    assert_eq!(victim2.snapshot_only_pages.len(), 3);
+    assert_eq!(victim2.sole_owner_pages, victim2.pages);
+    assert!(pc.is_sole_entry_owner(victim2.id, &victim2.pages));
+    pc.clear(&fake).unwrap();
+}
+
+#[test]
+fn freeing_victim_snapshot_includes_exclusive_mark_pages_and_excludes_shared_mark_pages() {
+    let fake = Fake::pooled(32, 4);
+    let mut pc = cache(&fake, 8, 0);
+
+    // Capture a pooled-mark snapshot (2 KV pages + MARK_PAGES exclusive Mark::Pages pages).
+    let tokens = seq(500, 2 * ROWS);
+    let mut p = pc
+        .admit(&fake, &tokens, tokens.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let logits = fake.forward(&mut p, &tokens).unwrap();
+    assert!(pc
+        .capture(
+            &fake,
+            SnapshotKind::Prompt,
+            &tokens,
+            &p,
+            After::from_logits(&logits, false)
+        )
+        .unwrap());
+
+    // Review #5336 I3 (Codex #51207): BEFORE releasing live placement `p`, every KV page is still
+    // pinned by `p` (refs == 2), while the snapshot's pool-backed `Mark::Pages` pages are
+    // exclusively snapshot-only (refs == 1). `freeing_victim_snapshot` MUST select the snapshot
+    // AND enumerate those deduplicated mark pages in `snapshot_only_pages` (never empty!).
+    let live_pinned_victim = pc
+        .freeing_victim_snapshot(None)
+        .expect("snapshot with exclusively owned Mark::Pages must be evictable while KV pages are live-pinned");
+    assert_eq!(live_pinned_victim.pages, p.pages);
+    assert_eq!(live_pinned_victim.snapshot_only_pages.len(), MARK_PAGES);
+    assert_eq!(
+        live_pinned_victim.snapshot_only_pages,
+        live_pinned_victim.sole_owner_pages
+    );
+    for kv in &p.pages {
+        assert!(!live_pinned_victim.snapshot_only_pages.contains(kv));
+    }
+    let live_unique: std::collections::BTreeSet<u32> =
+        live_pinned_victim.snapshot_only_pages.iter().copied().collect();
+    assert_eq!(live_unique.len(), MARK_PAGES, "snapshot_only_pages must be deduplicated");
+
+    pc.release(&fake, &p.pages).unwrap();
+
+    // All KV pages AND all MARK_PAGES exclusively owned mark pages must appear in `sole_owner_pages`
+    // in deterministic deduplicated order.
+    let victim = pc.freeing_victim_snapshot(None).unwrap();
+    assert_eq!(victim.pages.len(), 2);
+    assert_eq!(
+        victim.sole_owner_pages.len(),
+        victim.pages.len() + MARK_PAGES,
+        "sole_owner_pages must include exclusively owned Mark::Pages pages"
+    );
+    assert_eq!(&victim.sole_owner_pages[..victim.pages.len()], &victim.pages[..]);
+    let mark_pages = victim.sole_owner_pages[victim.pages.len()..].to_vec();
+    assert_eq!(mark_pages.len(), MARK_PAGES);
+    assert!(pc.is_sole_entry_owner(victim.id, &victim.sole_owner_pages));
+
+    // Hold a second reference on the first mark page (simulating shared/DMA ref):
+    // that shared mark page MUST be excluded from `sole_owner_pages`, while the remaining
+    // exclusively owned mark page and all KV pages stay included!
+    let shared_mark = mark_pages[0];
+    let exclusive_mark = mark_pages[1];
+    pc.retain_pages_for_dma(&[shared_mark]).unwrap();
+    assert_eq!(pc.pool().refs(shared_mark), 2);
+    assert!(!pc.is_sole_entry_owner(victim.id, &[shared_mark]));
+    assert!(pc.is_sole_entry_owner(victim.id, &[exclusive_mark]));
+
+    let victim_shared = pc.freeing_victim_snapshot(None).unwrap();
+    assert!(
+        !victim_shared.sole_owner_pages.contains(&shared_mark),
+        "shared Mark::Pages page must be excluded from sole_owner_pages"
+    );
+    assert!(
+        victim_shared.sole_owner_pages.contains(&exclusive_mark),
+        "exclusively owned Mark::Pages page must remain in sole_owner_pages"
+    );
+    assert_eq!(
+        victim_shared.sole_owner_pages.len(),
+        victim.pages.len() + MARK_PAGES - 1
+    );
+
+    // Release DMA reference -> mark page becomes sole-owned again; clear frees entire pool.
+    pc.release_dma_pages(&fake, &[shared_mark]).unwrap();
+    let victim_restored = pc.freeing_victim_snapshot(None).unwrap();
+    assert_eq!(victim_restored.sole_owner_pages, victim.sole_owner_pages);
+    assert_eq!(victim_restored.snapshot_only_pages, victim.sole_owner_pages);
+
+    // Review #5336 I3: pin ALL KV pages (simulating running requests holding every KV page while
+    // pool-backed `Mark::Pages` pages remain snapshot-only). `freeing_victim_snapshot` MUST still
+    // report the snapshot AND populate `snapshot_only_pages` with the deduplicated snapshot-only
+    // mark pages (never empty!) so the descriptor agrees with `freeing_victim`'s selection rule.
+    let kv_pages = victim.pages.clone();
+    pc.retain_pages_for_dma(&kv_pages).unwrap();
+    let victim_marks_only = pc
+        .freeing_victim_snapshot(None)
+        .expect("mark-only freeable snapshot must still be selected");
+    assert_eq!(victim_marks_only.id, victim.id);
+    assert_eq!(
+        victim_marks_only.snapshot_only_pages, mark_pages,
+        "snapshot_only_pages must enumerate pool-backed mark pages when all KV pages are pinned"
+    );
+    assert_eq!(victim_marks_only.sole_owner_pages, mark_pages);
+    pc.release_dma_pages(&fake, &kv_pages).unwrap();
+
+    pc.clear(&fake).unwrap();
+    assert_eq!(pc.pool().free(), pc.pool().capacity());
+}
+
+/// Review #5381 I2, I4, I7, B2:
+/// - `peek_device_hit_entry` respects `compatible` filter & `PrefixIdentity` and matches admission.
+/// - `snapshot_entry_meta` sets `requires_positional_mark = true` for mark families even after
+///   `drop_marks_for_test` reaps `entry.mark`.
+/// - `freeing_victim_snapshot_in_bank` selects strictly within the requested bank.
+/// - `unlink_snapshots_referencing_pages` removes entries referencing quarantined pages while
+///   keeping those pages permanently non-free.
+#[test]
+fn peek_compatible_identity_requires_mark_after_drop_bank_victim_and_unlink_quarantined() {
+    let fake = Fake::new(32, 4, 8);
+    let mut pc = cache(&fake, 8, 0);
+
+    // 1. Capture shallower (8 tok, Prompt) and deeper (12 tok, Turn) on the same prefix.
+    let shallow = seq(700, 2 * ROWS);
+    let deep = seq(700, 3 * ROWS);
+    let query = seq(700, 4 * ROWS);
+
+    let mut p1 = pc
+        .admit(&fake, &shallow, shallow.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l1 = fake.forward(&mut p1, &shallow).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Prompt, &shallow, &p1, After::from_logits(&l1, false))
+        .unwrap());
+    pc.release(&fake, &p1.pages).unwrap();
+
+    pc.tick();
+    let mut p2 = pc
+        .admit(&fake, &deep, deep.len(), false, |pages| Placement {
+            pages,
+            ring: 0,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let l2 = fake.forward(&mut p2, &deep).unwrap();
+    assert!(pc
+        .capture(&fake, SnapshotKind::Turn, &deep, &p2, After::from_logits(&l2, false))
+        .unwrap());
+    pc.release(&fake, &p2.pages).unwrap();
+
+    // I2: Without filter, peek picks the deeper 12-tok Turn snapshot.
+    let id_ref = fake.record_format();
+    let (deep_id, deep_resume) = pc
+        .peek_device_hit_entry(&query, &[], true, None, Some(&id_ref))
+        .expect("unfiltered peek hits deep");
+    assert_eq!(deep_resume, 3 * ROWS);
+
+    // With a compatibility filter rejecting frontier == 12, peek MUST pick the shallower 8-tok
+    // compatible ancestor — matching `admit_native_compatible`!
+    let only_shallow = |_: &(), frontier: usize| frontier <= 2 * ROWS;
+    let (shallow_id, shallow_resume) = pc
+        .peek_device_hit_entry(&query, &[], true, Some(&only_shallow), Some(&id_ref))
+        .expect("filtered peek must fall back to shallower compatible ancestor");
+    assert_eq!(shallow_resume, 2 * ROWS);
+    assert_ne!(shallow_id, deep_id);
+
+    // Mismatched PrefixIdentity MUST return None!
+    let foreign_id = cuteafd_core::PrefixIdentity::new("foreign_schema", fake.record_format().kv);
+    assert!(
+        pc.peek_device_hit_entry(&query, &[], true, None, Some(&foreign_id))
+            .is_none(),
+        "mismatched PrefixIdentity must not peek a hit"
+    );
+
+    // Verify admission picks the exact same shallow resume under the filter.
+    let admitted = pc
+        .admit_native_compatible(
+            &fake,
+            &query,
+            &query,
+            &[],
+            query.len(),
+            true,
+            Some(&only_shallow),
+            |pages| Placement { pages, ring: 0, len: 0, ring_from: 0 },
+        )
+        .unwrap();
+    assert_eq!(admitted.resume, shallow_resume);
+    pc.release(&fake, &admitted.placement.pages).unwrap();
+
+    // I4: Prompt is older than Turn, yet `freeing_victim_snapshot_in_bank(Turn)` MUST pick Turn!
+    let turn_victim = pc.freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None).unwrap();
+    assert_eq!(turn_victim.id, deep_id);
+    assert_eq!(turn_victim.kind, SnapshotKind::Turn);
+    let prompt_victim = pc.freeing_victim_snapshot_in_bank(SnapshotKind::Prompt, None).unwrap();
+    assert_eq!(prompt_victim.id, shallow_id);
+    assert_eq!(prompt_victim.kind, SnapshotKind::Prompt);
+
+    // I7: Mark family with dropped marks (`drop_marks_for_test`) MUST still report
+    // `requires_positional_mark == true`!
+    assert!(pc.snapshot_entry_meta(deep_id).unwrap().requires_positional_mark);
+    assert!(pc.drop_marks_for_test(&fake) >= 2);
+    assert!(
+        pc.snapshot_entry_meta(deep_id).unwrap().requires_positional_mark,
+        "dropped mark on mark-bearing family must still set requires_positional_mark=true"
+    );
+
+    // B2: `unlink_snapshots_referencing_pages` removes all entries holding quarantined page while
+    // keeping that page permanently allocated (refs >= 1, not in free).
+    let quarantined_page = turn_victim.pages[0];
+    let unlinked = pc.unlink_snapshots_referencing_pages(&fake, &[quarantined_page]);
+    assert_eq!(unlinked, 2, "both shallow and deep shared page 0 and must be unlinked");
+    assert_eq!(pc.retained_entry_count(), 0);
+    assert!(
+        pc.pool().refs(quarantined_page) >= 1,
+        "quarantined page must NOT return to pool free list"
+    );
+    assert!(
+        pc.peek_device_hit_entry(&query, &[], true, None, Some(&id_ref))
+            .is_none(),
+        "unlinked quarantined snapshots must never match future lookups"
+    );
+}
+
+/// Review #5389 #1 + #5:
+/// - #1: `freeing_victim_snapshot_in_bank` skips a bank entry whose pages are ALL pinned by live
+///   requests in favor of a freeable (newer) entry in the same bank, and returns `None` if every
+///   entry in the target bank is fully pinned.
+/// - #5: `unlink_snapshots_referencing_pages` with a mixed (healthy + quarantined) `Mark::Pages`
+///   set releases all healthy KV pages AND all healthy mark pages back to the pool free list while
+///   keeping ONLY the quarantined mark page permanently allocated (`refs >= 1`).
+#[test]
+fn bank_victim_skips_pinned_entry_and_unlink_releases_healthy_mark_pages() {
+    // Part 1 (Review #5389 #1): pinned older Turn is skipped in favor of freeable newer Turn.
+    {
+        let fake = Fake::new(32, 4, 8);
+        let mut pc = cache(&fake, 8, 0);
+
+        let turn_a = seq(800, 2 * ROWS);
+        let mut pa = pc
+            .admit(&fake, &turn_a, turn_a.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let la = fake.forward(&mut pa, &turn_a).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Turn, &turn_a, &pa, After::from_logits(&la, false))
+            .unwrap());
+        // Keep `pa` pinned (do NOT release `pa.pages` yet!) so older Turn A has ZERO freeable pages.
+
+        pc.tick();
+        let turn_b = seq(900, 2 * ROWS);
+        let mut pb = pc
+            .admit(&fake, &turn_b, turn_b.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let lb = fake.forward(&mut pb, &turn_b).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Turn, &turn_b, &pb, After::from_logits(&lb, false))
+            .unwrap());
+        // Release `pb` so newer Turn B's pages are freeable snapshot-only pages!
+        pc.release(&fake, &pb.pages).unwrap();
+
+        let chosen = pc
+            .freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+            .expect("must select freeable newer Turn B when older Turn A is pinned");
+        assert_eq!(
+            chosen.tokens, turn_b,
+            "Review #5389 #1: bank victim must skip pinned older Turn A and pick freeable Turn B"
+        );
+        assert!(
+            !chosen.snapshot_only_pages.is_empty(),
+            "chosen bank victim must actually free pages"
+        );
+
+        // If Turn B is ALSO pinned, no entry in Turn bank is freeable -> must return None!
+        pc.retain_pages_for_dma(&chosen.pages).unwrap();
+        assert!(
+            pc.freeing_victim_snapshot_in_bank(SnapshotKind::Turn, None)
+                .is_none(),
+            "Review #5389 #1: must return None when every entry in target bank is pinned"
+        );
+        pc.release_dma_pages(&fake, &chosen.pages).unwrap();
+        pc.release(&fake, &pa.pages).unwrap();
+        pc.clear(&fake).unwrap();
+    }
+
+    // Part 2 (Review #5389 #5): mixed healthy + quarantined `Mark::Pages` set releases EVERY
+    // healthy KV page and EVERY healthy mark page back to `pool().free()`, retaining ONLY the
+    // quarantined mark page!
+    {
+        let fake = Fake::pooled(32, 4);
+        let mut pc = cache(&fake, 8, 0);
+        assert!(MARK_PAGES >= 2, "test requires >= 2 mark pages to exercise mixed quarantine");
+
+        let tokens = seq(950, 2 * ROWS);
+        let mut p = pc
+            .admit(&fake, &tokens, tokens.len(), false, |pages| Placement {
+                pages,
+                ring: 0,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let logits = fake.forward(&mut p, &tokens).unwrap();
+        assert!(pc
+            .capture(&fake, SnapshotKind::Prompt, &tokens, &p, After::from_logits(&logits, false))
+            .unwrap());
+        pc.release(&fake, &p.pages).unwrap();
+
+        let victim = pc.freeing_victim_snapshot(None).unwrap();
+        let kv_pages = victim.pages.clone();
+        let mark_pages = victim.sole_owner_pages[kv_pages.len()..].to_vec();
+        assert_eq!(mark_pages.len(), MARK_PAGES);
+
+        let bad_mark = mark_pages[0];
+        let healthy_marks = &mark_pages[1..];
+        assert!(!healthy_marks.is_empty());
+
+        let unlinked = pc.unlink_snapshots_referencing_pages(&fake, &[bad_mark]);
+        assert_eq!(unlinked, 1);
+        assert_eq!(pc.retained_entry_count(), 0);
+        assert_eq!(
+            pc.pool().refs(bad_mark),
+            1,
+            "quarantined mark page must stay permanently referenced"
+        );
+        for &kp in &kv_pages {
+            assert_eq!(pc.pool().refs(kp), 0, "healthy KV page {kp} must return to free list");
+        }
+        for &hm in healthy_marks {
+            assert_eq!(
+                pc.pool().refs(hm),
+                0,
+                "Review #5389 #5: healthy mark page {hm} must return to free list instead of leaking"
+            );
+        }
+        assert_eq!(
+            pc.pool().free(),
+            pc.pool().capacity() - 1,
+            "Review #5389 #5: ONLY the single quarantined mark page may stay allocated"
+        );
+    }
 }

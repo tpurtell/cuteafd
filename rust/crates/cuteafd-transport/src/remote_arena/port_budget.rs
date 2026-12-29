@@ -30,8 +30,8 @@
 //! held it back, its next request claims the port: nobody else gets a new read until that one
 //! read is granted, for at most [`TURN_HOLD`]. So a higher class waits for what is out plus
 //! that one read, once per [`TURN_AFTER`] at most.
-use super::pacer::{SharedPortPressure, SharedPortState};
-use std::sync::{Arc, Mutex, OnceLock};
+use super::pacer::{SharedPortMonitor, SharedPortPressure, SharedPortState};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 /// How long work waits, since it was announced or its class last got a read, before it gets
@@ -147,7 +147,13 @@ impl Inner {
     }
 }
 
-pub struct PortBudget { inner: Mutex<Inner>, port: Option<(String, u32)> }
+pub struct PortBudget {
+    inner: Mutex<Inner>,
+    port: Option<(String, u32)>,
+    // Attach takes monitor before inner, never the reverse. Only monitor spans sysfs
+    // I/O and thread creation. Retry failed counter discovery on the next attach.
+    monitor: Mutex<Weak<SharedPortMonitor>>,
+}
 impl std::fmt::Debug for PortBudget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("PortBudget").field("limits", &self.limits()).finish() }
 }
@@ -155,6 +161,10 @@ impl std::fmt::Debug for PortBudget {
 /// A read's share of the budget; given back when dropped.
 #[derive(Debug)]
 pub struct Credit { budget: Arc<PortBudget>, class: Class, rank: u8, device: i32, bytes: u32, write: bool }
+impl Credit {
+    /// The read size granted by [`PortBudget::try_read_chunk`].
+    pub fn bytes(&self) -> u32 { self.bytes }
+}
 impl Drop for Credit {
     fn drop(&mut self) {
         let mut inner = self.budget.lock();
@@ -182,7 +192,7 @@ impl Drop for Waiting {
 impl PortBudget {
     pub fn new(base: Limits) -> Arc<Self> { Self::build(base, None) }
     fn build(base: Limits, port: Option<(String, u32)>) -> Arc<Self> {
-        Arc::new(Self { port, inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
+        Arc::new(Self { port, monitor: Mutex::default(), inner: Mutex::new(Inner { base, out: Default::default(), waiters: Vec::new(), next_waiter: 0, granted: [None; CLASSES],
             written: [None; CLASSES], last: None, taken: 0, claim: None, unproven: false, draining: Vec::new(), pressure: None }) })
     }
     /// The port's limits on an idle port, for all engines together: what the prefix engine
@@ -203,6 +213,22 @@ impl PortBudget {
 
     /// The port monitor whose state narrows the limits for every engine.
     pub fn watch(&self, pressure: Arc<SharedPortPressure>) { self.lock().pressure = Some(pressure); }
+
+    /// Join the off-path monitor for this port, starting it on first attach. Only callers
+    /// retain it, so the last detach stops the worker even though the budget is process-wide.
+    pub fn monitor(&self) -> Option<Arc<SharedPortMonitor>> {
+        self.monitor_with(|device, port| SharedPortMonitor::start_sysfs(device, port, Default::default()))
+    }
+    fn monitor_with(&self, start: impl FnOnce(&str, u32) -> Option<SharedPortMonitor>) -> Option<Arc<SharedPortMonitor>> {
+        let (device, port) = self.port()?;
+        let mut current = self.monitor.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = current.upgrade() { return Some(live); }
+        let monitor = Arc::new(start(device, port)?);
+        self.watch(monitor.pressure());
+        *current = Arc::downgrade(&monitor);
+        Some(monitor)
+    }
+
     /// The limits in force now. A limit that shrank only stops new reads: what is out completes.
     pub fn limits(&self) -> Limits { Self::limits_of(&self.lock()) }
     fn limits_of(inner: &Inner) -> Limits {
@@ -228,15 +254,41 @@ impl PortBudget {
     /// A credit for one read of `bytes` from Spark `rank` into CUDA device `device`. `None` if a
     /// limit would be passed, a higher class is waiting or has work out, another device has
     /// reads out or is next, `device` is being drained, another's turn holds the port, or the
-    /// port is closed after an unproven drain. A read larger than the limits is granted only
-    /// when nothing else is out.
+    /// port is closed after an unproven drain. An already queued read larger than the limits
+    /// can go alone. Pulls must respect the chunk limit even then (use [`Self::try_read_chunk`]).
     pub fn try_read(self: &Arc<Self>, class: Class, rank: u8, device: i32, bytes: u32) -> Option<Credit> {
         self.try_read_at(Instant::now(), class, rank, device, bytes)
     }
     fn try_read_at(self: &Arc<Self>, now: Instant, class: Class, rank: u8, device: i32, bytes: u32) -> Option<Credit> {
+        self.grant(now, class, rank, device, bytes, false)
+    }
+    /// Size and charge one read of a splittable range under the same snapshot of pressure.
+    /// Even on an empty port this never uses the oversized-read exception. Submit exactly
+    /// [`Credit::bytes`] and come back for the remainder after the completion.
+    pub fn try_read_chunk(self: &Arc<Self>, class: Class, rank: u8, device: i32, remaining: u32) -> Option<Credit> {
+        self.grant(Instant::now(), class, rank, device, remaining, true)
+    }
+    fn grant(self: &Arc<Self>, now: Instant, class: Class, rank: u8, device: i32, bytes: u32, split: bool) -> Option<Credit> {
         let mut inner = self.lock();
         let me = class as usize;
         if rank as usize >= RANKS || inner.closed() || inner.draining.contains(&device) { return None; }
+        let limits = Self::limits_of(&inner);
+        let bytes = if split {
+            let size = (bytes as usize).min(limits.chunk_bytes).min(limits.read_bytes);
+            if size == 0 { return None; }
+            size as u32
+        } else {
+            if class == Class::Pull && bytes as usize > limits.chunk_bytes {
+                // A retry loop must not flood the log or hold the credit lock during logging.
+                drop(inner);
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    tracing::warn!(bytes, chunk = limits.chunk_bytes, rank, device, "unsplit pull exceeds port limit, use try_read_chunk");
+                }
+                return None;
+            }
+            bytes
+        };
         if let Some(claim) = inner.claim.filter(|claim| now >= claim.until) {
             // The turn was not taken in time: the others go on, and it waits anew.
             inner.granted[claim.class as usize] = Some(now);
@@ -248,7 +300,6 @@ impl PortBudget {
             claim => claim.is_some(),
         };
         if inner.out.iter().any(|account| account.devices.iter().any(|&(other, reads)| other != device && reads > 0)) { return None; }
-        let limits = Self::limits_of(&inner);
         let (bytes_out, requests) = (inner.out.iter().map(|account| account.bytes).sum::<usize>(), inner.reads());
         let reading = |rank: usize| inner.out.iter().any(|account| account.ranks[rank] > 0);
         if requests > 0 {
@@ -400,6 +451,31 @@ mod tests {
         assert!(port.drain(1));
         assert!(port.try_read(Class::Pull, 1, 0, PIECE).is_some(), "the other card is free now");
         port.resume(1);
+    }
+
+    #[test]
+    fn a_port_shares_one_monitor_until_the_last_detach() {
+        let port = PortBudget::for_port("monitor-test", 1);
+        let first = port.monitor_with(|device, number| {
+            assert_eq!((device, number), ("monitor-test", 1));
+            SharedPortMonitor::spawn_with_reader(device.into(), number, Default::default(), || None)
+        }).unwrap();
+        let second = PortBudget::for_port("monitor-test", 1).monitor_with(|_, _| panic!("duplicate monitor")).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        let pressure = second.pressure();
+        pressure.set(SharedPortState::SharedActive);
+        assert!(port.try_read(Class::Pull, 0, 0, PIECE).is_none(), "no unsplit bypass");
+        let read = port.try_read_chunk(Class::Pull, 0, 0, PIECE).unwrap();
+        assert_eq!(read.bytes(), 128 << 10, "even the first read on the empty port is split");
+        assert!(port.try_read_chunk(Class::Pull, 1, 0, PIECE).is_none(), "one Spark");
+        pressure.set(SharedPortState::Congested);
+        assert!(port.try_read_chunk(Class::Pull, 0, 0, PIECE).is_none(), "one chunk");
+        drop(read);
+        assert_eq!(port.try_read_chunk(Class::Pull, 0, 0, 123).unwrap().bytes(), 123);
+        drop(second);
+        assert!(port.monitor_with(|_, _| None).is_none(), "no monitor kept by the registry");
+        assert_eq!(port.try_read_chunk(Class::Pull, 0, 0, PIECE).unwrap().bytes(), PIECE, "no stale pressure");
     }
 
     #[test]

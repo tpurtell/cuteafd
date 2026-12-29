@@ -10,9 +10,12 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::{expert_geometry::SparkWorkspaceBytes, Exl3RowPolicy, ExpertGeometry, SparkExecutions};
-use cuteafd_loader_io::formats::{exl3_storage::Exl3Codebook, fitq2::slots::{code_kind, SlotKernel}};
+use cuteafd_loader_io::formats::{
+    exl3_storage::Exl3Codebook,
+    fitq2::slots::SlotKernel,
+};
 use cuteafd_loader_placement::formats::fitq2::{
-    fitq2_layer_codes, plan_routed_layer_staging_abi, ExpertTileOrder, Fitq2RoutedPrograms, RoutedLayerStaging,
+    plan_routed_layer_staging_ep, ExpertTileOrder, SlotPrograms, RoutedLayerStaging,
 };
 use cuteafd_loader_placement::plan::checkpoint::CheckpointView;
 use cuteafd_loader_placement::plan::fitq_decode::{self, RoutedPrograms};
@@ -23,7 +26,7 @@ use cuteafd_loader_placement::serving_capacity::{
 use cuteafd_loader_plan::plan::{
     fitq_bank::{
         load_installed_manifests, offline_capacity_manifest, package_root_beside, pkg_root_has_spark_layouts,
-        spark_program_workspace_bound, OfflineRecipe, RoutedLayout, TileOrder,
+        spark_program_workspace_bound, RoutedLayout, TileOrder,
     },
     spark_executions::admit_family,
 };
@@ -59,7 +62,7 @@ pub struct RoutedRequest<'a> {
 pub struct RoutedBank {
     /// The routed package; each rank's layout is a directory in it.
     pub package: PathBuf,
-    pub routed: Fitq2RoutedPrograms,
+    pub routed: SlotPrograms,
     pub cards: usize,
     pub sparks: usize,
     pub rows: usize,
@@ -77,10 +80,9 @@ impl RoutedBank {
         check_buffer_turns(catalog, &LayerPlan::new(&catalog.cfg))?;
         ensure!((1..=rows).contains(&decode_rows), "{decode_rows} decode rows do not fit expert batches of {rows} rows");
         check_request(launch.prefill, launch.decode, decode_rows)?;
-        check_codes(fitq2_layer_codes(view)?.into_values().flatten())?;
         view.fitq2().context("GLM-5.4 needs a FITQ 2.0 manifest")?.a8.require_a8()
             .context("GLM-5.4's experts run in INT8 only")?;
-        let routed = catalog.routed_programs(view)?.for_family(crate::plan::ID)?;
+        let routed = catalog.routed_programs(view)?;
 
         let name = package_name(routed);
         let package = package_root_beside(launch.programs, &name)?;
@@ -112,23 +114,70 @@ impl RoutedBank {
         spark_program_workspace_bound(GEOMETRY, executions, PROGRAMS, |capacities| {
             if self.sparks_installed { return load_installed_manifests(&self.spark_dir(rank), capacities, PROGRAMS); }
             let rank = layout(self.routed, self.sparks, true);
-            Ok(capacities.iter().map(|&capacity| offline_capacity_manifest(GEOMETRY, OfflineRecipe::Slots { spark: true },
+            Ok(capacities.iter().map(|&capacity| offline_capacity_manifest(GEOMETRY, true,
                 rank.width, rank.experts, capacity, PROGRAMS.slot_kernel(capacity) == SlotKernel::A8Prefill)).collect())
         })
     }
 
     /// What the programs of one card allocate: scratch, and the replies.
     pub fn card_workspace(&self) -> Result<[usize; 2]> {
-        let scratch = self.card_scratch()?.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes)).context("expert scratch overflow")?;
-        Ok([scratch.try_into()?, exl3_rtx_output_bytes(self.rows as u64, GEOMETRY.hidden.into())?.try_into()?])
+        self.card_workspace_for_rows(self.rows)
+    }
+
+    /// What the programs of one card allocate for batches of up to `rows` rows: scratch and replies.
+    pub fn card_workspace_for_rows(&self, rows: usize) -> Result<[usize; 2]> {
+        let scratch = self.card_scratch_for_rows(rows)?.iter().try_fold(0u64, |sum, &bytes| sum.checked_add(bytes)).context("expert scratch overflow")?;
+        Ok([scratch.try_into()?, exl3_rtx_output_bytes(rows as u64, GEOMETRY.hidden.into())?.try_into()?])
     }
 
     /// Every single allocation of the scratch on one card.
     pub fn card_scratch(&self) -> Result<Vec<u64>> {
-        let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), self.rows)?;
+        self.card_scratch_for_rows(self.rows)
+    }
+
+    /// Every single allocation of the scratch on one card for batches of up to `rows` rows.
+    pub fn card_scratch_for_rows(&self, rows: usize) -> Result<Vec<u64>> {
+        ensure!((1..=self.rows).contains(&rows), "card expert rows {rows} outside 1..={}", self.rows);
+        let capacities = PROGRAMS.capacities(Exl3RowPolicy::for_geometry(GEOMETRY), rows)?;
         let manifests = load_installed_manifests(&self.card_dir(), &capacities, PROGRAMS)?;
         let align = Exl3WorkspaceAlign::for_rtx_geometry(GEOMETRY);
         Ok(Exl3WorkspaceLayout::from_manifests_with_align(&manifests, true, Exl3Epilogue::Sum, align)?.requests())
+    }
+
+    /// Balanced `#1520` / `#1567` startup fill across GLM-5.4's non-pinned routed layers, prioritizing
+    /// looped layers (`calls > 1`, e.g. `L26..=53`, `PRIORITY_TIER_HIGH`) ahead of standard routed
+    /// layers (`PRIORITY_TIER_STANDARD`) on every round, then staging their exact FITQ 2.0 partial
+    /// descriptors on `(world, rank)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_balanced_partial_fill(
+        &self,
+        view: &CheckpointView,
+        catalog: &Catalog,
+        plan: &LayerPlan,
+        pinned_whole: &std::collections::BTreeSet<usize>,
+        budget: &cuteafd_core::expert_cache::StartupFillBudget,
+        expert_order: Option<&std::collections::BTreeMap<usize, Vec<usize>>>,
+    ) -> Result<(
+        cuteafd_core::expert_cache::StartupFillPlan,
+        Vec<(usize, RoutedLayerStaging)>,
+        Vec<cuteafd_core::expert_cache::StartupLayerSpec>,
+    )> {
+        let specs = startup_fill_specs(view, catalog, plan, pinned_whole, self.cards, 0)?;
+        let fill_plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(&specs, budget, expert_order)?;
+        let prefixes: std::collections::BTreeMap<usize, String> = (0..catalog.cfg.layers)
+            .filter(|&layer| catalog.cfg.is_moe(layer))
+            .map(|layer| (layer, catalog::routed_prefix(layer)))
+            .collect();
+        let staged = cuteafd_loader_placement::formats::fitq2::plan_fitq2_static_startup_fill(
+            view,
+            &fill_plan,
+            &prefixes,
+            self.cards,
+            0,
+            true,
+            self.tile_order,
+        )?;
+        Ok((fill_plan, staged, specs))
     }
 
     /// The experts of physical `layers` on one card.
@@ -143,8 +192,8 @@ impl RoutedBank {
 
     fn staged(&self, view: &CheckpointView, rank: usize, world: usize, spark: bool, layers: &[usize])
         -> Result<Vec<(usize, RoutedLayerStaging)>> {
-        layers.iter().map(|&layer| Ok((layer, plan_routed_layer_staging_abi(view, &catalog::routed_prefix(layer), world,
-            rank, 1, 0, spark, true, self.tile_order, self.routed.abi())?))).collect()
+        layers.iter().map(|&layer| Ok((layer, plan_routed_layer_staging_ep(view, &catalog::routed_prefix(layer), world,
+            rank, 1, 0, spark, true, self.tile_order)?))).collect()
     }
 }
 
@@ -182,19 +231,6 @@ fn check_request(prefill: Request, decode: fitq_decode::Request, decode_rows: us
         for GLM-5.4's experts: set their part to int8, or leave it at auto", fitq_decode::KEY);
     ensure!(decode_rows <= fitq_decode::STRIPED_MAX_ROWS, "DECODE_ROWS is {decode_rows}, and INT8 decode of GLM-5.4's \
         experts stops at {} rows", fitq_decode::STRIPED_MAX_ROWS);
-    Ok(())
-}
-
-/// Refuses a package with a code that an INT8 program has no form of.
-fn check_codes(codes: impl IntoIterator<Item = usize>) -> Result<()> {
-    use cuteafd_loader_io::formats::fitq2::slots::SlotClass;
-    let decoded = SlotKernel::A8Decode.menu(SlotClass::H);
-    let mut refused = codes.into_iter().filter(|code| !decoded.contains(code)).collect::<Vec<_>>();
-    refused.sort_unstable();
-    refused.dedup();
-    ensure!(refused.is_empty(), "GLM-5.4's experts run in INT8 only, and the INT8 decode has no program for {}; encode \
-        them in other codes", refused.iter().map(|&code| code_kind(code).map_or_else(|| format!("code {code}"), str::to_owned))
-            .collect::<Vec<_>>().join(", "));
     Ok(())
 }
 
@@ -237,6 +273,20 @@ pub fn startup_fill_specs(
     )
 }
 
+/// Structured `[UNQUALIFIED_WORK]` warning emitted whenever `EXPERT_SWAP_BOUNDARY != off` on
+/// GLM-5.4 until `#1568` live GPU qualification clears it.
+pub fn expert_swap_unqualified_warning(
+    boundary: cuteafd_core::expert_cache::ExpertSwapBoundary,
+    sparks: usize,
+) -> cuteafd_core::unqualified_work::UnqualifiedWorkWarning {
+    cuteafd_core::unqualified_work::UnqualifiedWorkWarning::new(
+        "expert_swap_boundary",
+        crate::plan::ID,
+        format!("boundary={boundary}/1xRTX+{sparks}xSpark"),
+        "GLM-5.4 EXPERT_SWAP_BOUNDARY is implemented under #1567 and pending live GPU qualification (#1568)",
+    )
+}
+
 /// How often a step calls the experts of a physical layer.
 pub fn calls(plan: &LayerPlan, layer: usize) -> usize {
     plan.runs(layer).count()
@@ -255,15 +305,15 @@ pub fn check_buffer_turns(catalog: &Catalog, plan: &LayerPlan) -> Result<()> {
 }
 
 /// The directory of the routed package that `routed` runs.
-pub fn package_name(routed: Fitq2RoutedPrograms) -> String {
-    Exl3Codebook::FitqF32.package_name("glm", routed.bits())
+pub fn package_name(routed: SlotPrograms) -> String {
+    Exl3Codebook::FitqF32.package_name("glm", routed.class.menu())
 }
 
 fn card_layout(cards: usize) -> String { format!("rtx-tp{cards}") }
 
 fn spark_layout(sparks: usize, rank: usize) -> String { format!("tp{sparks}-rank{rank}") }
 
-fn layout(routed: Fitq2RoutedPrograms, world: usize, spark: bool) -> RoutedLayout {
+fn layout(routed: SlotPrograms, world: usize, spark: bool) -> RoutedLayout {
     RoutedLayout {
         geometry: GEOMETRY,
         width: GEOMETRY.intermediate as usize / world,
