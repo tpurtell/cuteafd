@@ -1118,6 +1118,7 @@ pub(super) fn draft_load_staging(
 }
 
 /// Mutually exclusive drafter input for Qwen4 MoE native FITQ 2.0 coordinator host admission.
+#[derive(Clone, Copy)]
 pub enum Fitq2HostDraft<'a> {
     ExternalDflash(&'a MoeDrafter),
     NativeMtp(&'a DraftExecution<'a>),
@@ -1532,10 +1533,15 @@ fn assess_fitq2_host(
             .iter()
             .map(ToString::to_string)
             .collect();
-        anyhow::bail!(
+        let first = assessment
+            .over_budget
+            .into_iter()
+            .next()
+            .expect("non-empty over_budget");
+        return Err(anyhow::Error::new(first).context(format!(
             "Qwen4 MoE native FITQ 2.0 coordinator host admission refused launch: {}",
             details.join("; ")
-        );
+        )));
     }
     let peak_required_bytes = assessment
         .rows

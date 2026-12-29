@@ -67,24 +67,53 @@ pub struct Qwen4ExpertSwapOptions {
 }
 
 /// Load a diagnostic `--expert-static-ranking-json` map (`{"<layer_id>": [<expert_id>, ...]}`),
-/// rejecting duplicate parsed numeric layer IDs (such as `"1"` and `"01"`).
+/// validating numeric layer IDs as each JSON object entry is read so both identical JSON keys
+/// (e.g. `"1"` twice) and numeric aliases (e.g. `"1"` and `"01"`) fail closed.
 pub fn load_expert_static_ranking(path: &Path) -> Result<BTreeMap<usize, Vec<usize>>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("reading --expert-static-ranking-json {}", path.display()))?;
-    let parsed: BTreeMap<String, Vec<usize>> = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
-    let mut out = BTreeMap::new();
-    for (k, v) in parsed {
-        let layer_id: usize = k
-            .parse()
-            .with_context(|| format!("invalid layer key {k:?} in {}", path.display()))?;
-        if out.insert(layer_id, v).is_some() {
-            bail!(
-                "duplicate numeric layer id {layer_id} (key {k:?}) in --expert-static-ranking-json {}",
-                path.display()
-            );
+    parse_expert_static_ranking(&raw, path)
+}
+
+fn parse_expert_static_ranking(raw: &str, path: &Path) -> Result<BTreeMap<usize, Vec<usize>>> {
+    struct RankingVisitor<'a>(&'a Path);
+
+    impl<'de> serde::de::Visitor<'de> for RankingVisitor<'_> {
+        type Value = BTreeMap<usize, Vec<usize>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object mapping numeric layer IDs to expert ID arrays")
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: serde::de::MapAccess<'de>,
+        {
+            let mut out = BTreeMap::new();
+            while let Some((k, v)) = map.next_entry::<String, Vec<usize>>()? {
+                let layer_id: usize = k.parse().map_err(|err| {
+                    serde::de::Error::custom(format!(
+                        "invalid layer key {k:?} in {}: {err}",
+                        self.0.display()
+                    ))
+                })?;
+                if out.insert(layer_id, v).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate numeric layer id {layer_id} (key {k:?}) in --expert-static-ranking-json {}",
+                        self.0.display()
+                    )));
+                }
+            }
+            Ok(out)
         }
     }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw);
+    let out = serde::Deserializer::deserialize_map(&mut deserializer, RankingVisitor(path))
+        .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
+    deserializer
+        .end()
+        .with_context(|| format!("parsing --expert-static-ranking-json {}", path.display()))?;
     Ok(out)
 }
 
@@ -210,6 +239,9 @@ pub struct Fitq2PartialCacheContract {
     pub rtx_routed_policy: RoutedPrograms,
     pub split: Fitq2SplitWorkSizing,
     pub online: Option<OnlinePullPlanSizing>,
+    /// Peak transient host load-staging bytes across the partial+pinned RTX layers during
+    /// `Phase::Load` (`0` during Pass 1b dry-run before partial layers are selected).
+    pub partial_transient_peak_bytes: u64,
 }
 
 /// Result of Qwen4 MoE FITQ 2.0 admission honoring `EXPERT_SWAP_BOUNDARY=off|static|on`.
@@ -656,6 +688,7 @@ pub fn solve_fitq2_memory_layout_with_swap(
             rtx_routed_policy,
             split,
             online: online_sizing,
+            partial_transient_peak_bytes: 0,
         };
         let (dry_layout, dry_fits, dry_hints, dry_shortfall) = solve_fitq2_memory_layout_inner(
             catalog,
@@ -788,6 +821,11 @@ pub fn solve_fitq2_memory_layout_with_swap(
         all_rtx_layers.extend(partial_staged);
         all_rtx_layers.sort_by_key(|(id, _)| *id);
         let arena_layout = rank_arena_layout(0, "fitq2", &rising(&all_rtx_layers))?;
+        let partial_transient_peak_bytes = all_rtx_layers
+            .iter()
+            .map(|(_, layer)| layer.transient_expert_staging_bytes)
+            .max()
+            .unwrap_or(0);
 
         let pass2_contract = Fitq2PartialCacheContract {
             pinned_layers: pinned_p,
@@ -798,6 +836,7 @@ pub fn solve_fitq2_memory_layout_with_swap(
             rtx_routed_policy,
             split,
             online: attempt_online_sizing,
+            partial_transient_peak_bytes,
         };
         let (mut solved_layout, solved_fits, solved_hints, solved_shortfall) =
             solve_fitq2_memory_layout_inner(
@@ -932,13 +971,40 @@ mod tests {
         assert_eq!(parsed.get(&0), Some(&vec![3, 2, 1, 0]));
         assert_eq!(parsed.get(&12), Some(&vec![7, 5]));
 
-        let dup = dir.path().join("dup.json");
-        std::fs::write(&dup, r#"{"1": [0, 1], "01": [1, 0]}"#)?;
-        let err = load_expert_static_ranking(&dup).unwrap_err();
+        // Identical JSON keys (`"1"` repeated verbatim) must be caught while streaming entries,
+        // before any map insert could silently overwrite the earlier entry.
+        let identical = dir.path().join("identical.json");
+        std::fs::write(&identical, r#"{"1": [0, 1], "1": [1, 0]}"#)?;
+        let err = load_expert_static_ranking(&identical).unwrap_err();
+        let msg = format!("{err:#}");
         assert!(
-            format!("{err:#}").contains("duplicate numeric layer id 1"),
-            "unexpected error: {err:#}"
+            msg.contains("duplicate numeric layer id 1") && msg.contains(r#"key "1""#),
+            "unexpected error for identical keys: {msg}"
         );
+
+        // Distinct JSON strings that parse to the same numeric layer ID (`"1"` vs `"01"`).
+        let alias = dir.path().join("alias.json");
+        std::fs::write(&alias, r#"{"1": [0, 1], "01": [1, 0]}"#)?;
+        let err = load_expert_static_ranking(&alias).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("duplicate numeric layer id 1") && msg.contains(r#"key "01""#),
+            "unexpected error for alias keys: {msg}"
+        );
+
+        // Non-numeric key, non-object root, and trailing garbage fail closed.
+        let bad_key = dir.path().join("bad_key.json");
+        std::fs::write(&bad_key, r#"{"layer1": [0, 1]}"#)?;
+        assert!(format!("{:#}", load_expert_static_ranking(&bad_key).unwrap_err())
+            .contains("invalid layer key"));
+
+        let bad_root = dir.path().join("bad_root.json");
+        std::fs::write(&bad_root, r#"[0, 1]"#)?;
+        assert!(load_expert_static_ranking(&bad_root).is_err());
+
+        let trailing = dir.path().join("trailing.json");
+        std::fs::write(&trailing, r#"{"0": [0, 1]} trailing"#)?;
+        assert!(load_expert_static_ranking(&trailing).is_err());
         Ok(())
     }
 
@@ -1421,6 +1487,371 @@ mod tests {
             solved_arenas[0], solved_arenas[1],
             "DirectMount and PushGroup must admit identical partial expert arena sizing"
         );
+
+        Ok(())
+    }
+
+    /// Review #5416 Finding 4: tight coordinator host memory where whole-layer `off` (`pass1`)
+    /// fits, but the extra pinned buffers (`spark/masked-route-staging`, `experts/lane-meta-stage`,
+    /// `experts/pull-words`) or partial-layer transient load staging exceed the host budget, must
+    /// fall back cleanly to the admitted whole-layer `pass1` layout (`other_bytes == 0`) instead of
+    /// selecting paging and aborting later at startup.
+    #[test]
+    fn tight_host_memory_falls_back_cleanly_to_whole_layer_off_in_static_and_on() -> Result<()> {
+        use crate::families::qwen4::fitq2::{
+            build_fitq2_qwen_host,
+            test_fixture::{
+                install_fitq2_slot_program_bank, write_qwen4_fitq2_snapshot, Qwen4Fitq2FixtureSpec,
+            },
+        };
+        use crate::placement::families::qwen4::{host::HostMemory, moe_plan::MountMode};
+        use cuteafd_core::memory_layout::Category;
+        use cuteafd_loader_io::formats::{
+            exl3_storage::{FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2},
+            fitq2::slots::SlotClass,
+        };
+        use cuteafd_loader_placement::{
+            placement::{
+                planner::{assess, Allocation, ComponentKind, Facts, Lifetime, Location, Phase, PhaseOrder},
+                reserve,
+            },
+            plan::{fitq_decode, fitq_prefill::Request},
+        };
+        use cuteafd_loader_plan::plan::testing::SimulatedHost;
+
+        let snap = tempfile::tempdir()?;
+        let mut spec = Qwen4Fitq2FixtureSpec::for_flat(FITQ_FQ1P25);
+        spec.routed_codes = vec![FITQ_FQ1P25, FITQ_FQ1P75, FITQ_FQ2];
+        spec.down_code_shift = 1;
+        write_qwen4_fitq2_snapshot(snap.path(), &spec)?;
+
+        let kit = tempfile::tempdir()?;
+        let manifest =
+            install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+        let view = CheckpointView::select(
+            snap.path(),
+            cuteafd_loader_placement::plan::checkpoint::CoreView::Original,
+        )?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topo = Qwen4Fitq2Topology::new(1, 2, 0, 40, 2752, 3, 64, MountMode::DirectMount)?;
+        let bank = crate::families::qwen4::fitq2::verify_program_bank_with_draft_and_swap(
+            &catalog,
+            &topo,
+            &manifest,
+            Request::Exact,
+            cuteafd_core::SparkReplyFormat::Bf16,
+            &[188],
+            None,
+            true,
+        )?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &catalog,
+            &topo,
+            None,
+            Request::Exact,
+            Some(&manifest),
+            cuteafd_core::SparkReplyFormat::Bf16,
+        )?;
+        let staging = Qwen4Fitq2StagingPlan::build(
+            &view,
+            &catalog,
+            &topo,
+            None,
+            bank.resolved_prefill,
+            bank.tile_order,
+        )?;
+
+        let total_host = 256u64 << 30;
+        let host_reserve = reserve::host(total_host, reserve::DEFAULT_HOST_FLOOR);
+        let pool_tokens = 131_072u64;
+        let pool_units =
+            (pool_tokens / crate::serving_capacity::QWEN_UNIT_ROWS as u64).max(1);
+
+        let measure_host_peak = |extra_pinned: u64, extra_load_staging: u64| -> Result<u64> {
+            let mem = HostMemory {
+                total: total_host,
+                available: total_host - host_reserve,
+            };
+            let qwen_host = build_fitq2_qwen_host(
+                &catalog.geometry,
+                &topo,
+                mem,
+                (catalog.ple_row_bytes > 0).then_some(catalog.ple_row_bytes),
+                cuteafd_core::GqaRowServingLayout::Fp8,
+                Some(0),
+                0,
+                pool_tokens,
+                8,
+                false,
+            )?;
+            let mut facts = Facts {
+                phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+                resident_weights: Vec::new(),
+                allocations: Vec::new(),
+                deferred: Vec::new(),
+                sequential: Vec::new(),
+                reservations: Vec::new(),
+                allowances: Vec::new(),
+                driver_page_tables: Vec::new(),
+                allocation_granularity: Vec::new(),
+            };
+            for component in qwen_host.components(pool_units)? {
+                let bytes = component.bytes.at(pool_units)?;
+                match component.kind {
+                    ComponentKind::Allocation {
+                        mut template,
+                        deferred,
+                        ..
+                    } => {
+                        template.bytes = bytes;
+                        if deferred {
+                            facts.deferred.push(template);
+                        } else {
+                            facts.allocations.push(template);
+                        }
+                    }
+                    ComponentKind::Allowance(mut a) | ComponentKind::PhysicalAllowance(mut a) => {
+                        a.bytes = bytes;
+                        facts.allowances.push(a);
+                    }
+                    ComponentKind::Reservation(mut r) => {
+                        r.bytes = bytes;
+                        facts.reservations.push(r);
+                    }
+                    other => bail!("unexpected component kind {other:?}"),
+                }
+            }
+            let load_peak = staging
+                .rtx_accounting
+                .iter()
+                .map(|a| a.peak_transient_staging_bytes)
+                .max()
+                .unwrap_or(0)
+                .max(extra_load_staging);
+            if load_peak > 0 {
+                facts.allocations.push(Allocation::buffer(
+                    "qwen.host.fitq2.load_staging",
+                    Location::HOST,
+                    load_peak,
+                    Lifetime {
+                        first: Phase::Load,
+                        last: Phase::Load,
+                    },
+                    Category::Staging,
+                    "staging/fitq2-load",
+                ));
+            }
+            if extra_pinned > 0 {
+                facts.allocations.push(Allocation::buffer(
+                    "qwen.host.fitq2.extra_pinned",
+                    Location::PINNED,
+                    extra_pinned,
+                    Lifetime {
+                        first: Phase::Load,
+                        last: Phase::Growth,
+                    },
+                    Category::Transport,
+                    "spark/masked-route-staging",
+                ));
+            }
+            let budget = qwen_host.budget("qwen4_moe")?;
+            let assessment = assess(&facts, &[budget])?;
+            ensure!(assessment.over_budget.is_empty());
+            Ok(assessment
+                .rows
+                .iter()
+                .map(|r| r.owned.saturating_add(r.opaque))
+                .max()
+                .unwrap_or(0))
+        };
+
+        let make_layout = |avail_host: u64, boundary: ExpertSwapBoundary| {
+            let mut l = SimulatedHost::raptor().layout();
+            l.rtx_bytes = vec![96u64 << 30];
+            l.spark_bytes = 120u64 << 30;
+            l.spark_rank_bytes = vec![120u64 << 30; 8];
+            l.workspace_manifest = Some(manifest.clone());
+            l.fitq_prefill = Request::Exact;
+            l.fitq_decode = fitq_decode::Request::EXACT;
+            l.native_mtp_layers = 0;
+            l.pool_tokens = Some(pool_tokens);
+            l.context_tokens = pool_tokens;
+            l.concurrency = 8;
+            l.state_slots = Some(8);
+            l.decode_graphs = false;
+            l.mimo_prefix_entries = 0;
+            l.host_cache_bytes = Some(0);
+            l.host_memory = Some((total_host, avail_host));
+            l.expert_swap_boundary = boundary;
+            l
+        };
+
+        // First confirm ample host RAM admits both `static` and bounded `on` partial caches.
+        let ample_on = solve_fitq2_memory_layout_with_swap(
+            &view,
+            &catalog,
+            &topo,
+            &bank,
+            &table,
+            &staging,
+            &make_layout(200u64 << 30, ExpertSwapBoundary::On),
+            &manifest,
+            None,
+            Fitq2LiveSamples::default(),
+            None,
+            None,
+            &Qwen4ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::On,
+                budget_bytes: Some(2u64 << 30),
+                ranking: None,
+            },
+        )?;
+        assert!(ample_on.fits);
+        let ample_cache = ample_on
+            .partial_expert_cache
+            .as_ref()
+            .context("ample host RAM must admit partial cache")?;
+        let online_sizing = ample_cache
+            .online
+            .as_ref()
+            .context("bounded budget must enable online")?
+            .sizing;
+        let masked_delta = masked_spark_route_staging_delta(
+            topo.bound_rows(),
+            catalog.geometry.topk,
+            catalog.geometry.hidden,
+            topo.prefill_waves.max(1),
+        )?;
+        let partial_transient = ample_cache
+            .rtx_layers
+            .iter()
+            .map(|(_, layer)| layer.transient_expert_staging_bytes)
+            .max()
+            .unwrap_or(0);
+        let off_host_peak = measure_host_peak(0, 0)?;
+        let static_host_peak = measure_host_peak(masked_delta, partial_transient)?;
+        let on_host_peak = measure_host_peak(
+            masked_delta + online_sizing.lane_meta_stage_bytes + online_sizing.pull_words_bytes,
+            partial_transient,
+        )?;
+        assert!(
+            static_host_peak > off_host_peak && on_host_peak > static_host_peak,
+            "expected off ({off_host_peak}) < static ({static_host_peak}) < on ({on_host_peak})"
+        );
+
+        // Case 1: tight host RAM fits whole-layer `off` (`pass1`), cannot fit `static`'s
+        // `spark/masked-route-staging` + partial transient load staging -> falls back cleanly
+        // to whole-layer `pass1` with `HostOrOtherShortfall` and `other_bytes == 0`.
+        let tight_for_static = host_reserve + off_host_peak;
+        let static_fb = solve_fitq2_memory_layout_with_swap(
+            &view,
+            &catalog,
+            &topo,
+            &bank,
+            &table,
+            &staging,
+            &make_layout(tight_for_static, ExpertSwapBoundary::Static),
+            &manifest,
+            None,
+            Fitq2LiveSamples::default(),
+            None,
+            None,
+            &Qwen4ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::Static,
+                budget_bytes: Some(2u64 << 30),
+                ranking: None,
+            },
+        )?;
+        assert!(static_fb.fits, "tight static host RAM must fall back to whole-layer pass1");
+        assert!(static_fb.partial_expert_cache.is_none());
+        assert_eq!(static_fb.memory_layout.pool_tokens, pool_tokens);
+        assert!(
+            matches!(
+                static_fb.partial_cache_fallback,
+                Some(Qwen4PartialCacheFallback::HostOrOtherShortfall { .. })
+            ),
+            "expected HostOrOtherShortfall, got {:?}",
+            static_fb.partial_cache_fallback
+        );
+        assert!(
+            static_fb
+                .memory_layout
+                .notes
+                .iter()
+                .any(|n| n.contains("host/staging capacity could not fit partial cache staging")),
+            "expected host fallback note, got {:?}",
+            static_fb.memory_layout.notes
+        );
+        assert!(static_fb
+            .memory_layout
+            .devices
+            .iter()
+            .all(|d| d.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other"))));
+
+        // Case 2: host RAM fits `static`, cannot fit `on`'s extra pinned online buffers
+        // (`experts/lane-meta-stage` + `experts/pull-words`) -> `on` falls back cleanly to
+        // whole-layer `pass1` with `HostOrOtherShortfall` (while `static` at the exact same
+        // host RAM still admits the partial cache!).
+        let tight_for_on = host_reserve + static_host_peak;
+        assert!(tight_for_on < host_reserve + on_host_peak);
+        let static_fits_same_ram = solve_fitq2_memory_layout_with_swap(
+            &view,
+            &catalog,
+            &topo,
+            &bank,
+            &table,
+            &staging,
+            &make_layout(tight_for_on, ExpertSwapBoundary::Static),
+            &manifest,
+            None,
+            Fitq2LiveSamples::default(),
+            None,
+            None,
+            &Qwen4ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::Static,
+                budget_bytes: Some(2u64 << 30),
+                ranking: None,
+            },
+        )?;
+        assert!(
+            static_fits_same_ram.fits && static_fits_same_ram.partial_expert_cache.is_some(),
+            "static must still fit at exact static_host_peak"
+        );
+        let on_fb = solve_fitq2_memory_layout_with_swap(
+            &view,
+            &catalog,
+            &topo,
+            &bank,
+            &table,
+            &staging,
+            &make_layout(tight_for_on, ExpertSwapBoundary::On),
+            &manifest,
+            None,
+            Fitq2LiveSamples::default(),
+            None,
+            None,
+            &Qwen4ExpertSwapOptions {
+                boundary: ExpertSwapBoundary::On,
+                budget_bytes: Some(2u64 << 30),
+                ranking: None,
+            },
+        )?;
+        assert!(on_fb.fits, "tight on host RAM must fall back to whole-layer pass1");
+        assert!(on_fb.partial_expert_cache.is_none());
+        assert_eq!(on_fb.memory_layout.pool_tokens, pool_tokens);
+        assert!(
+            matches!(
+                on_fb.partial_cache_fallback,
+                Some(Qwen4PartialCacheFallback::HostOrOtherShortfall { .. })
+            ),
+            "expected HostOrOtherShortfall for tight on host RAM, got {:?}",
+            on_fb.partial_cache_fallback
+        );
+        assert!(on_fb
+            .memory_layout
+            .devices
+            .iter()
+            .all(|d| d.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other"))));
 
         Ok(())
     }

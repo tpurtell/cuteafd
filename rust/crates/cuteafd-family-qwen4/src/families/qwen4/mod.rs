@@ -3519,7 +3519,7 @@ impl Opened {
         };
         let mut admit_args = args.clone();
         admit_args.max_context = usize::try_from(context.required())?;
-        let (memory_layout, encoder, partial_expert_cache) =
+        let (mut memory_layout, mut encoder, mut partial_expert_cache) =
             fitq2_startup::admit_fitq2_live_memory_with_swap(
                 &admit_args,
                 &live_fitq2,
@@ -3528,6 +3528,111 @@ impl Opened {
                 spark_live_samples.as_deref(),
                 draft_admission,
             )?;
+        let apply_vision_context = |base: &EngineArgs, enc: Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>| -> Result<EngineArgs> {
+            let mut next = base.clone();
+            next.serving_encoder = enc;
+            if let Some((_, requested)) = next.fitq2_vision.take() {
+                if next.serving_encoder.is_some() {
+                    let (prefix, _) = next
+                        .planner_host_prefix
+                        .as_mut()
+                        .context("FITQ vision needs serving prefix settings")?;
+                    let (resolved, bytes) = prefix.with_media_headroom(requested)?;
+                    *prefix = resolved;
+                    next.planner_media_cache_bytes = bytes as u64;
+                }
+            }
+            Ok(next)
+        };
+        let host_draft = match (draft, external_drafter.as_ref()) {
+            (Some(mtp), None) => Some(fitq2_startup::Fitq2HostDraft::NativeMtp(mtp)),
+            (None, Some(drafter)) => Some(fitq2_startup::Fitq2HostDraft::ExternalDflash(drafter)),
+            (None, None) => None,
+            (Some(_), Some(_)) => anyhow::bail!(
+                "Qwen4 MoE native FITQ 2.0 cannot combine external DFlash2 with native MTP"
+            ),
+        };
+        // Private hardware qualification only. Keep public startup unchanged
+        // until transport parity and measured host peaks are verified (#1224).
+        let startup_push = if QUALIFY_TP2_PUSH {
+            Some(fitq2_weights::dense_push::StartupPush::plan(&live_fitq2)?)
+        } else {
+            None
+        };
+        let mut resolved_args = apply_vision_context(&context_args, encoder.clone())?;
+        let mut pool = usize::try_from(
+            memory_layout
+                .devices
+                .first()
+                .context("FITQ 2.0 solved memory layout missing RTX rank 0")?
+                .kv_tokens,
+        )?;
+        let mut max_context =
+            crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+        let admitted_host = match fitq2_startup::admit_fitq2_host_memory_with_swap(
+            &resolved_args,
+            &self.cfg,
+            &self.checkpoint,
+            &live_fitq2,
+            pool,
+            max_context,
+            host_draft,
+            startup_push.as_ref(),
+            partial_expert_cache.as_ref(),
+        ) {
+            Ok(admitted) => admitted,
+            Err(err)
+                if partial_expert_cache.is_some()
+                    && cuteafd_loader_qwen4::families::qwen4::fitq2::is_capacity_shortfall(&err) =>
+            {
+                tracing::warn!(
+                    boundary = %swap.boundary,
+                    error = %format!("{err:#}"),
+                    "Qwen4 MoE FITQ 2.0 coordinator host admission could not fit partial/online expert cache staging; falling back to whole-layer placement"
+                );
+                let mut off_admit_args = admit_args.clone();
+                off_admit_args.expert_swap_boundary =
+                    cuteafd_core::expert_cache::ExpertSwapBoundary::Off;
+                off_admit_args.expert_static_budget_bytes = None;
+                off_admit_args.expert_static_ranking_json = None;
+                let (off_layout, off_encoder, _) =
+                    fitq2_startup::admit_fitq2_live_memory_with_swap(
+                        &off_admit_args,
+                        &live_fitq2,
+                        &table,
+                        &rtx_live_samples,
+                        spark_live_samples.as_deref(),
+                        draft_admission,
+                    )?;
+                memory_layout = off_layout;
+                encoder = off_encoder;
+                partial_expert_cache = None;
+                resolved_args = apply_vision_context(&context_args, encoder.clone())?;
+                pool = usize::try_from(
+                    memory_layout
+                        .devices
+                        .first()
+                        .context("FITQ 2.0 whole-layer fallback layout missing RTX rank 0")?
+                        .kv_tokens,
+                )?;
+                max_context =
+                    crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
+                fitq2_startup::admit_fitq2_host_memory_with_swap(
+                    &resolved_args,
+                    &self.cfg,
+                    &self.checkpoint,
+                    &live_fitq2,
+                    pool,
+                    max_context,
+                    host_draft,
+                    startup_push.as_ref(),
+                    None,
+                )?
+            }
+            Err(err) => return Err(err),
+        };
+        context_args = resolved_args;
+        let args = &context_args;
         if let Some(online) = partial_expert_cache.as_ref().and_then(|c| c.online.as_ref()) {
             let reserve_online = usize::try_from(
                 online
@@ -3546,50 +3651,6 @@ impl Opened {
                 })?;
             }
         }
-        context_args.serving_encoder = encoder;
-        if let Some((_, requested)) = context_args.fitq2_vision.take() {
-            if context_args.serving_encoder.is_some() {
-                let (prefix, _) = context_args.planner_host_prefix.as_mut().context("FITQ vision needs serving prefix settings")?;
-                let (resolved, bytes) = prefix.with_media_headroom(requested)?;
-                *prefix = resolved;
-                context_args.planner_media_cache_bytes = bytes as u64;
-            }
-        }
-        let args = &context_args;
-        let pool = usize::try_from(
-            memory_layout
-                .devices
-                .first()
-                .context("FITQ 2.0 solved memory layout missing RTX rank 0")?
-                .kv_tokens,
-        )?;
-        let max_context = crate::shared::context::pool_context(self.cfg.family_id(), context, pool)?;
-        let host_draft = match (draft, external_drafter.as_ref()) {
-            (Some(mtp), None) => Some(fitq2_startup::Fitq2HostDraft::NativeMtp(mtp)),
-            (None, Some(drafter)) => Some(fitq2_startup::Fitq2HostDraft::ExternalDflash(drafter)),
-            (None, None) => None,
-            (Some(_), Some(_)) => anyhow::bail!(
-                "Qwen4 MoE native FITQ 2.0 cannot combine external DFlash2 with native MTP"
-            ),
-        };
-        // Private hardware qualification only. Keep public startup unchanged
-        // until transport parity and measured host peaks are verified (#1224).
-        let startup_push = if QUALIFY_TP2_PUSH {
-            Some(fitq2_weights::dense_push::StartupPush::plan(&live_fitq2)?)
-        } else {
-            None
-        };
-        let admitted_host = fitq2_startup::admit_fitq2_host_memory_with_swap(
-            args,
-            &self.cfg,
-            &self.checkpoint,
-            &live_fitq2,
-            pool,
-            max_context,
-            host_draft,
-            startup_push.as_ref(),
-            partial_expert_cache.as_ref(),
-        )?;
 
         let spark_admission = if live_fitq2.topology.has_spark_layers() {
             let admission = fitq2_startup::plan_fitq2_spark_admissions(
@@ -5240,7 +5301,7 @@ mod preweight_exl3_preload_tests {
 
         let (_, fitq2_rest) = src.split_once("\n    fn with_fitq2_moe_engine_media<T>(").expect("with_fitq2_moe_engine_media");
         let fitq2_measure = fitq2_rest.find("InventoryPhase::PreWeight").expect("fitq2 PreWeight");
-        let fitq2_admit = fitq2_rest.find("admit_fitq2_live_memory(").expect("fitq2 admit");
+        let fitq2_admit = fitq2_rest.find("admit_fitq2_live_memory_with_swap(").expect("fitq2 admit");
         let fitq2_preweight = &fitq2_rest[fitq2_measure..fitq2_admit];
         assert!(fitq2_preweight.contains("live_fitq2.bank.dense_core_programs.iter().any("), "FITQ2 dense_core_programs must preload in PreWeight");
         assert!(fitq2_preweight.contains("preload_fitq2_modules("), "FITQ2 RTX routed EXL3 must preload in PreWeight");

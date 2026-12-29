@@ -3553,6 +3553,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
             add_pinned_pte(&mut extra_fixed_pinned_logical_pte, pinned_bytes)?;
         }
     }
+    let mut partial_masked_delta = 0u64;
     if let Some(pc) = partial_cache {
         ensure!(
             rtx == 1 && remote,
@@ -3570,6 +3571,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
             cfg.hidden,
             waves,
         )?;
+        partial_masked_delta = masked_delta;
         add_pinned_pte(&mut extra_fixed_pinned_logical_pte, masked_delta)?;
         if let Some(online) = &pc.online {
             add_pinned_pte(&mut extra_fixed_pinned_logical_pte, online.lane_meta_stage_bytes)?;
@@ -3637,6 +3639,7 @@ pub(super) fn solve_fitq2_memory_layout_inner(
     let mut fits = true;
     let mut rtx_shortfall: Option<String> = None;
     let mut spark_shortfall: Option<String> = None;
+    let mut host_shortfall: Option<String> = None;
 
     for rank in 0..rtx {
         let physical = layout.rtx_bytes[rank];
@@ -4797,6 +4800,27 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         devices.push(dev);
     }
 
+    if let Some(pc) = partial_cache {
+        if let Some(what) = check_fitq2_partial_cache_host_budget(
+            &qwen_host,
+            host_memory,
+            staging,
+            pc,
+            partial_masked_delta,
+            chosen_units.max(1),
+            native_mtp,
+            external_dflash,
+        )? {
+            fits = false;
+            host_shortfall.get_or_insert_with(|| what.clone());
+            hints.push(Hint {
+                what,
+                how: "Free coordinator host RAM or keep whole-layer placement (EXPERT_SWAP_BOUNDARY=off)."
+                    .into(),
+            });
+        }
+    }
+
     let mut staging_peak = staging.accounting.peak_transient_staging_bytes;
     let draft_note = match draft {
         Some(Fitq2DraftAdmission::ExternalDflash(drafter)) => format!(
@@ -4833,7 +4857,9 @@ pub(super) fn solve_fitq2_memory_layout_inner(
     )];
 
     let shortfall = if !fits {
-        if let Some(detail) = spark_shortfall {
+        if let Some(detail) = host_shortfall {
+            Some(super::Qwen4PartialCacheFallback::HostOrOtherShortfall { detail })
+        } else if let Some(detail) = spark_shortfall {
             Some(super::Qwen4PartialCacheFallback::SparkCapacityShortfall { detail })
         } else if let Some(detail) = rtx_shortfall {
             Some(super::Qwen4PartialCacheFallback::CardVramShortfall { detail })
@@ -4861,6 +4887,232 @@ pub(super) fn solve_fitq2_memory_layout_inner(
         hints,
         shortfall,
     ))
+}
+
+/// Phase-aware coordinator host-memory check for `#1576` partial/online expert cache selection:
+/// charges the full `QwenHost` components, transient load staging (including partial layers),
+/// pinned `spark/masked-route-staging`, optional online pinned `experts/lane-meta-stage` and
+/// `experts/pull-words`, and active drafter host allocations against `qwen_host.budget("qwen4_moe")`
+/// so tight host RAM falls back cleanly to whole-layer `pass1` during cache selection instead of
+/// aborting later at startup.
+#[allow(clippy::too_many_arguments)]
+fn check_fitq2_partial_cache_host_budget(
+    qwen_host: &QwenHost,
+    host_memory: HostMemory,
+    staging: &Qwen4Fitq2StagingPlan,
+    partial_cache: &super::Fitq2PartialCacheContract,
+    masked_delta: u64,
+    pool_units: u64,
+    native_mtp: Option<Fitq2DraftMemory<'_>>,
+    external_dflash: Option<&MoeDrafter>,
+) -> Result<Option<String>> {
+    use cuteafd_loader_placement::placement::planner::{
+        assess, Allocation, Facts, Lifetime, Phase, PhaseOrder, Sequential,
+    };
+    if host_memory.total == 0 {
+        return Ok(None);
+    }
+    let host_budget = qwen_host
+        .budget("qwen4_moe")
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 partial cache host budget: {e}"))?;
+    if let Err(err) = host_budget.available() {
+        return Ok(Some(format!(
+            "Qwen4 MoE native FITQ 2.0 coordinator host memory below reserve (available {} / total {}, reserve {}): {err}",
+            host_memory.available, host_memory.total, host_budget.headroom
+        )));
+    }
+    let mut facts = Facts {
+        phase_order: PhaseOrder::TARGET_THEN_DRAFT,
+        resident_weights: Vec::new(),
+        allocations: Vec::new(),
+        deferred: Vec::new(),
+        sequential: Vec::new(),
+        reservations: Vec::new(),
+        allowances: Vec::new(),
+        driver_page_tables: Vec::new(),
+        allocation_granularity: Vec::new(),
+    };
+    for component in qwen_host
+        .components(pool_units)
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 partial cache host components: {e}"))?
+    {
+        let bytes = component
+            .bytes
+            .at(pool_units)
+            .map_err(|e| anyhow::anyhow!("FITQ 2.0 partial cache host component bytes: {e}"))?;
+        match component.kind {
+            ComponentKind::Allocation {
+                mut template,
+                deferred,
+                ..
+            } => {
+                template.bytes = bytes;
+                if deferred {
+                    facts.deferred.push(template);
+                } else {
+                    facts.allocations.push(template);
+                }
+            }
+            ComponentKind::Allowance(mut allowance)
+            | ComponentKind::PhysicalAllowance(mut allowance) => {
+                allowance.bytes = bytes;
+                facts.allowances.push(allowance);
+            }
+            ComponentKind::Reservation(mut reservation) => {
+                reservation.bytes = bytes;
+                facts.reservations.push(reservation);
+            }
+            other => bail!(
+                "unexpected QwenHost component kind during FITQ 2.0 partial cache host check: {other:?}"
+            ),
+        }
+    }
+    let load_staging_peak_bytes = staging
+        .rtx_accounting
+        .iter()
+        .map(|a| a.peak_transient_staging_bytes)
+        .max()
+        .unwrap_or(0)
+        .max(partial_cache.partial_transient_peak_bytes);
+    if load_staging_peak_bytes > 0 {
+        facts.allocations.push(Allocation::buffer(
+            "qwen.host.fitq2.load_staging",
+            Location::HOST,
+            load_staging_peak_bytes,
+            Lifetime {
+                first: Phase::Load,
+                last: Phase::Load,
+            },
+            Category::Staging,
+            "staging/fitq2-load",
+        ));
+    }
+    if masked_delta > 0 {
+        facts.allocations.push(Allocation::buffer(
+            "qwen.host.fitq2.spark_masked_staging",
+            Location::PINNED,
+            masked_delta,
+            Lifetime {
+                first: Phase::Load,
+                last: Phase::Growth,
+            },
+            Category::Transport,
+            "spark/masked-route-staging",
+        ));
+    }
+    if let Some(online) = &partial_cache.online {
+        if online.lane_meta_stage_bytes > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.expert_cache.lane_meta_stage",
+                Location::PINNED,
+                online.lane_meta_stage_bytes,
+                Lifetime {
+                    first: Phase::Load,
+                    last: Phase::Growth,
+                },
+                Category::Staging,
+                cuteafd_core::expert_cache::OWNER_LANE_META_STAGE,
+            ));
+        }
+        if online.pull_words_bytes > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.expert_cache.pull_words",
+                Location::PINNED,
+                online.pull_words_bytes,
+                Lifetime {
+                    first: Phase::Load,
+                    last: Phase::Growth,
+                },
+                Category::Transport,
+                cuteafd_core::expert_cache::OWNER_PULL_WORDS,
+            ));
+        }
+    }
+    if let Some(mtp) = native_mtp {
+        let members: Vec<Allocation> = mtp
+            .plan
+            .staging_bytes()?
+            .into_iter()
+            .filter(|(_, bytes)| *bytes > 0)
+            .map(|(name, bytes)| {
+                Allocation::buffer(
+                    format!("qwen.host.fitq2.mtp.{name}"),
+                    Location::HOST,
+                    bytes,
+                    Lifetime {
+                        first: Phase::DraftLoad,
+                        last: Phase::DraftLoad,
+                    },
+                    Category::Staging,
+                    "staging/fitq2-draft",
+                )
+            })
+            .collect();
+        if !members.is_empty() {
+            facts.sequential.push(Sequential {
+                id: "qwen.host.fitq2.mtp".into(),
+                members,
+            });
+        }
+    }
+    if let Some(drafter) = external_dflash {
+        let draft_life = Lifetime {
+            first: Phase::DraftLoad,
+            last: Phase::Growth,
+        };
+        let prefetch_bytes = u64::try_from(drafter.arena.bytes())?;
+        if prefetch_bytes > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.dflash2.prefetch",
+                Location::HOST,
+                prefetch_bytes,
+                Lifetime {
+                    first: Phase::DraftLoad,
+                    last: Phase::DraftLoad,
+                },
+                Category::Staging,
+                "staging/fitq2-dflash2-load",
+            ));
+        }
+        if drafter.host_bytes() > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.dflash2.host",
+                Location::HOST,
+                drafter.host_bytes(),
+                draft_life,
+                Category::Drafter,
+                "dflash2/host",
+            ));
+        }
+        let pinned_bytes = drafter.pinned_requests().iter().try_fold(0u64, |sum, &b| {
+            sum.checked_add(b)
+                .context("Qwen4 MoE FITQ 2.0 DFlash2 pinned host bytes overflow")
+        })?;
+        if pinned_bytes > 0 {
+            facts.allocations.push(Allocation::buffer(
+                "qwen.host.fitq2.dflash2.pinned",
+                Location::PINNED,
+                pinned_bytes,
+                draft_life,
+                Category::Drafter,
+                "dflash2/pinned",
+            ));
+        }
+    }
+    let assessment = assess(&facts, &[host_budget])
+        .map_err(|e| anyhow::anyhow!("FITQ 2.0 partial cache host assessment: {e}"))?;
+    if !assessment.over_budget.is_empty() {
+        let details: Vec<String> = assessment
+            .over_budget
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        return Ok(Some(format!(
+            "Qwen4 MoE native FITQ 2.0 coordinator host budget refused partial/online expert cache: {}",
+            details.join("; ")
+        )));
+    }
+    Ok(None)
 }
 
 #[cfg(test)]

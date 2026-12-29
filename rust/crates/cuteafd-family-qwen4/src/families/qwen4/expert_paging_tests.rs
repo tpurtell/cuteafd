@@ -214,23 +214,32 @@ fn cli_option_parsing_and_fail_closed_validation_for_qwen4_expert_swap() -> Resu
     )?;
     assert!(diag_off.expert_swap_options().is_err());
 
-    // Duplicate numeric layer keys in `--expert-static-ranking-json` fail closed.
-    let dup_json = snap.path().join("dup_ranking.json");
-    std::fs::write(&dup_json, r#"{"2": [0, 1], "02": [1, 0]}"#)?;
-    let dup_args = parse_args(
-        snap.path(),
-        &manifest,
-        &[
-            "--peers",
-            "127.0.0.1:19441,127.0.0.1:19442",
-            "--expert-swap-boundary",
-            "static",
-            "--expert-static-ranking-json",
-            &dup_json.display().to_string(),
-        ],
-    )?;
-    let dup_err = format!("{:#}", dup_args.expert_swap_options().unwrap_err());
-    assert!(dup_err.contains("duplicate numeric layer id 2"), "{dup_err}");
+    // Duplicate numeric layer keys (both identical JSON keys and numeric aliases) in
+    // `--expert-static-ranking-json` fail closed.
+    for (label, body) in [
+        ("identical", r#"{"2": [0, 1], "2": [1, 0]}"#),
+        ("alias", r#"{"2": [0, 1], "02": [1, 0]}"#),
+    ] {
+        let dup_json = snap.path().join(format!("dup_ranking_{label}.json"));
+        std::fs::write(&dup_json, body)?;
+        let dup_args = parse_args(
+            snap.path(),
+            &manifest,
+            &[
+                "--peers",
+                "127.0.0.1:19441,127.0.0.1:19442",
+                "--expert-swap-boundary",
+                "static",
+                "--expert-static-ranking-json",
+                &dup_json.display().to_string(),
+            ],
+        )?;
+        let dup_err = format!("{:#}", dup_args.expert_swap_options().unwrap_err());
+        assert!(
+            dup_err.contains("duplicate numeric layer id 2"),
+            "{label}: {dup_err}"
+        );
+    }
 
     // 2) Valid cells pass pre-CUDA execution gate (`prepare_fitq2_execution_gate`):
     //    `static` on 1xRTX + 2/4/8 Sparks; `on` on 1xRTX + 2/4 pure-TP Sparks.
@@ -1298,5 +1307,739 @@ fn qwen4_partial_cache_cpu_fixture_masked_waves_online_driver_and_swap_invariant
         library.cuda_stream_synchronize(stream)?;
         library.cuda_stream_destroy(stream)?;
     }
+    Ok(())
+}
+
+/// Review #5416 Finding 3 regression test: after a masked Spark decode wave has been sent on
+/// `link`, a synchronous FITQ2 hot-expert launch or completion-record error invoking the `abort`
+/// callback inside `whole.enqueue_phase` must defer `shutdown_submission()` until `link`/`exchange`
+/// and `whole.backend` borrows are released — covering BOTH `static` and `on` (online) modes
+/// without hitting a `RefCell` double-borrow or escalating the original error into a fatal drain
+/// failure.
+#[test]
+fn qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_static_and_online_modes()
+-> Result<()> {
+    // Isolate process-global `set_expert_geometry(QWEN4_MOE)` in a child test process so
+    // sibling tests in the same binary keep their default expert geometry untouched.
+    const CHILD: &str = "CUTEAFD_QWEN4_PARTIAL_HOT_ERROR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "families::qwen4::expert_paging_tests::qwen4_partial_decode_hot_error_defers_shutdown_without_link_double_borrow_in_static_and_online_modes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()?;
+        anyhow::ensure!(status.success(), "partial hot-error fixture child failed");
+        return Ok(());
+    }
+    use super::{
+        engine::{Experts, HybridExperts, LocalRouted, Qwen4Engine},
+        weights::{Qwen4Head, Qwen4Layer, Qwen4Weights},
+    };
+    use crate::shared::{
+        decode_graph::{scope_fatal_drain_policy, FatalDrainPolicy},
+        experts::{
+            cache::Fitq2LayerDeviceTarget,
+            rtx::{pair::Whole, ExpertInput, PartialDtype, Routes, RtxExpertLayer, RtxShard},
+        },
+        memory::device::Stream,
+        spark_intake::SparkLink,
+        token_io::{EmbedPlacement, EmbedSource, TokenEmbedding},
+    };
+    use cuteafd_core::GqaRowServingLayout;
+    use cuteafd_ffi::expert_usage::UsagePhase;
+    use cuteafd_loader_placement::formats::fitq2_writer_fixture::write_routed_code_fixture;
+    use std::{
+        cell::RefCell,
+        ffi::c_void,
+        rc::Rc,
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    const PROGRAMS: &str = include_str!("fixtures/head_split_programs.json");
+
+    struct FailingHotRouted<'a> {
+        output: Allocation<'a>,
+        abort_invoked: Arc<AtomicBool>,
+        error_msg: String,
+    }
+    impl RtxExpertLayer for FailingHotRouted<'_> {
+        fn shard(&self) -> RtxShard {
+            RtxShard::Whole
+        }
+        fn partial(&self) -> PartialDtype {
+            PartialDtype::F32
+        }
+        fn uses_fp8_input(&self) -> bool {
+            false
+        }
+        fn layers(&self) -> &[usize] {
+            &[0]
+        }
+        fn device(&self) -> i32 {
+            self.output.device.id
+        }
+        fn workspace_bytes(&self) -> usize {
+            self.output.buffer.bytes
+        }
+        fn output(&self) -> *mut c_void {
+            self.output.buffer.ptr
+        }
+        unsafe fn enqueue(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: ExpertInput,
+            _: Routes,
+            _: *mut c_void,
+            abort: &mut dyn FnMut(),
+        ) -> Result<()> {
+            // Model `Exl3Tp2::submit` -> `RankCompletion::finish`: invoke `abort` synchronously
+            // on launch or completion-record error before returning the original `Err`.
+            self.abort_invoked.store(true, Ordering::SeqCst);
+            abort();
+            anyhow::bail!("{}", self.error_msg);
+        }
+        unsafe fn enqueue_phase(
+            &mut self,
+            _: UsagePhase,
+            layer: usize,
+            rows: usize,
+            input: ExpertInput,
+            routes: Routes,
+            stream: *mut c_void,
+            abort: &mut dyn FnMut(),
+        ) -> Result<()> {
+            // SAFETY: delegates to our test stub above.
+            unsafe { self.enqueue(layer, rows, input, routes, stream, abort) }
+        }
+    }
+
+    let dir = tempfile::tempdir()?;
+    let experts_512 = vec![("fq4", "fq4"); 512];
+    write_routed_code_fixture(dir.path(), 128, 256, &[experts_512.as_slice()])?;
+    let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+    let prefix = "model.layers.0.mlp";
+    let partial_plan = plan_partial_routed_layer_staging(
+        &view,
+        prefix,
+        1,
+        0,
+        false,
+        false,
+        ExpertTileOrder::InputMajor,
+        &[0, 1],
+    )?;
+    let spark0 = plan_routed_layer_staging_abi(
+        &view,
+        prefix,
+        2,
+        0,
+        1,
+        0,
+        true,
+        false,
+        ExpertTileOrder::InputMajor,
+        Fitq2RoutedAbi::Slots,
+    )?;
+    let spark_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &spark0)?;
+    let spark_spec = build_fitq2_spark_export_spec(&spark_res, ExpertTileOrder::InputMajor)?;
+    let expert_codes: Vec<(u32, u32)> = spark_spec
+        .experts
+        .iter()
+        .map(|e| (e.fc1_marker, e.fc2_marker))
+        .collect();
+    let layer_residency = residency_for_fitq2_layer(V41Exl3Layer::Backbone(0), &partial_plan)?;
+
+    // Ensure the process-global expert geometry is locked before loading the CPU fixture so
+    // `SparkLink::new_waves` sees a matching native reply reducer width regardless of test order.
+    let expert_geom = match cuteafd_core::set_expert_geometry(cuteafd_core::ExpertGeometry::QWEN4_MOE)
+    {
+        Ok(()) => cuteafd_core::ExpertGeometry::QWEN4_MOE,
+        Err(existing) => existing,
+    };
+    let fixture = Fixture::build_with_live_rows()?;
+    let library = Arc::new(fixture.load()?);
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    fixture.configure_device_flags(&library, 0)?;
+    fixture.peer_ordering_model(&library)?;
+    fixture.immediate_copies(&library)?;
+
+    let mut cfg = Qwen4Config::from_hf(&cuteafd_loader_placement::plan::testing::qwen4_config(4))?;
+    cfg.ple_dim = 2560;
+    cfg.ple_layers.clear();
+    cfg.mtp_layers = 0;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&PROGRAMS.replace("248320", &cfg.vocab_size.to_string()))?;
+    let entries = manifest["programs"].as_array().context("programs")?;
+    fixture.register_programs(&library, entries)?;
+    fixture.accept_program_launches(&library)?;
+
+    let embed_dir = tempfile::tempdir_in(fixture.directory())?;
+    let embed_path = embed_dir.path().join("embedding.bin");
+    std::fs::File::create(&embed_path)?.set_len((cfg.vocab_size * cfg.hidden * 2) as u64)?;
+
+    let arena = cuteafd_loader_placement::formats::fitq2::rank_arena_layout(
+        0,
+        "fitq2",
+        &[&partial_plan],
+    )?;
+    let layer_specs = cuteafd_loader_placement::placement::expert_cache::fitq2_startup_layer_specs(
+        &view,
+        &[(
+            0usize,
+            prefix.to_owned(),
+            cuteafd_core::expert_cache::PRIORITY_TIER_STANDARD,
+            false,
+        )],
+        1,
+        0,
+    )?;
+
+    for online_mode in [false, true] {
+        let mode_label = if online_mode { "on" } else { "static" };
+        let device = Device {
+            library: &library,
+            id: 0,
+        };
+        let programs = device.run(|| library.programs()?.with_manifest_value(manifest.clone()))?;
+        let stream = Rc::new(Stream::new(device)?);
+        let one = || Allocation::new(device, 16 << 20, crate::shared::memory::TEST);
+        let layers = (0..cfg.layers)
+            .map(|l| Qwen4Layer::stand_in(device, cfg.attention[l], false))
+            .collect::<Result<Vec<_>>>()?;
+        let weights = Qwen4Weights {
+            layers,
+            peer_layers: Vec::new(),
+            mixer: [one()?, one()?, one()?],
+            head: Qwen4Head::Fp8 {
+                values: one()?,
+                scales: one()?,
+            },
+            mtp: None,
+        };
+        let source = EmbedSource {
+            path: embed_path.clone(),
+            offset: 0,
+            vocab: cfg.vocab_size,
+            hidden: cfg.hidden,
+            snapshot: None,
+            tensor_name: "embedding".into(),
+        };
+        let (embedding, ()) =
+            device.run(|| TokenEmbedding::load(&library, source, EmbedPlacement::Gpu, || Ok(())))?;
+        let ranks = [(device, &programs, Rc::clone(&stream))];
+        let mut engine = Qwen4Engine::new_placed_with_decode_rows(
+            &library,
+            cfg.clone(),
+            weights,
+            None,
+            &[0; 4],
+            &ranks,
+            8192,
+            128,
+            None,
+            64,
+            2,
+            4,
+            GqaRowServingLayout::Fp8,
+            embedding,
+        )?;
+        engine.spark_bf16 = true;
+
+        let split =
+            cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing::compute(
+                4,
+                cfg.hidden,
+                cfg.topk,
+                cfg.experts,
+                1,
+            )?;
+        let fill_plan = cuteafd_core::expert_cache::plan_balanced_static_startup_fill(
+            &layer_specs,
+            &cuteafd_core::expert_cache::StartupFillBudget {
+                boundary: if online_mode {
+                    ExpertSwapBoundary::On
+                } else {
+                    ExpertSwapBoundary::Static
+                },
+                cache_bytes: partial_plan.arena_bytes.max(1 << 20),
+                per_layer_local_cap: 2,
+                arena_alignment_bytes: 256,
+                exec_workspace_bytes: 0,
+                decode_lanes: 1,
+                split_work_bytes: 0,
+            },
+            None,
+        )?;
+
+        // Allocate device buffers for `Fitq2LayerDeviceTarget` so `OnlineStepDriver::start`
+        // creates a real live online driver + async repack stream in `online_mode == true`.
+        let desc_alloc = Allocation::new(
+            device,
+            (partial_plan.descriptor_map.len() * 4).max(256),
+            Tag::workspace("test/desc"),
+        )?;
+        let suh_alloc = Allocation::new(device, 4096, Tag::workspace("test/suh"))?;
+        let tier_alloc = Allocation::new(device, 4096, Tag::workspace("test/tier"))?;
+        let online_cfg = online_mode.then(|| {
+            cuteafd_loader_placement::placement::expert_cache::Fitq2OnlineCacheAdmission {
+                sizing: cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing {
+                    spark_world: 2,
+                    k_stage: 1,
+                    staging_slots: 2,
+                    max_expert_pull_bytes: 65_536,
+                    pull_slot_stride_bytes: 65_536,
+                    pull_area_logical_bytes: 131_072,
+                    pull_area_raw_bytes: 135_168,
+                    lane_meta_stage_bytes: 65_536,
+                    pull_words_bytes: 4096,
+                    spark_export_arena_bytes: 8 << 20,
+                    spark_export_reg_bytes: 4096,
+                },
+                expert_codes: BTreeMap::from([(0usize, expert_codes.clone())]),
+            }
+        });
+        let cache_admission =
+            cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission {
+                plan: fill_plan,
+                rtx_layers: vec![(0, partial_plan.clone())],
+                partial_layer_ids: vec![0],
+                arena_layout: arena.clone(),
+                workspace_rows: 4,
+                card_workspace: [4096, 4096],
+                card_scratch: vec![4096],
+                split,
+                online: online_cfg,
+                reference_off_onboard_layers: 0,
+                reference_off_arena_bytes: 0,
+            };
+        let target_template = Fitq2LayerDeviceTarget {
+            layer_id: 0,
+            hidden: spark_spec.hidden,
+            global_intermediate: spark_spec.local_intermediate * 2,
+            experts: spark_spec.experts.len(),
+            gated: true,
+            tile_order: ExpertTileOrder::InputMajor,
+            tiers: layer_residency.tiers.clone(),
+            projection_counts: layer_residency.projection_counts.clone(),
+            descriptor_map: desc_alloc.buffer,
+            gate_suh: Some(suh_alloc.buffer),
+            up_suh: suh_alloc.buffer,
+            down_svh: suh_alloc.buffer,
+            intermediate_rotations: suh_alloc.buffer,
+            tier_w13: vec![tier_alloc.buffer; layer_residency.tiers.len()],
+            tier_w2: vec![tier_alloc.buffer; layer_residency.tiers.len()],
+            tier_w13_srow: vec![tier_alloc.buffer; layer_residency.tiers.len()],
+            tier_w2_srow: vec![tier_alloc.buffer; layer_residency.tiers.len()],
+        };
+        let dest_owners: Vec<Box<dyn crate::shared::experts::cache::RepackDestOwner + '_>> =
+            vec![Box::new((desc_alloc, suh_alloc, tier_alloc))];
+        let partial = PartialExpertCache::new(
+            &library,
+            device,
+            &cfg,
+            4,
+            &cache_admission,
+            &[],
+            |_| Ok(Some(target_template.clone())),
+            dest_owners,
+        )?;
+        assert_eq!(
+            partial.has_online(),
+            online_mode,
+            "{mode_label}: expected has_online() == {online_mode}"
+        );
+
+        let faults = Arc::new(Mutex::new(Vec::<String>::new()));
+        let faults_cb = Arc::clone(&faults);
+        let _policy = scope_fatal_drain_policy(FatalDrainPolicy::FaultEngine(Arc::new(
+            move |site, err| {
+                faults_cb
+                    .lock()
+                    .unwrap()
+                    .push(format!("{site}: {err:#}"));
+            },
+        )));
+
+        let link_row_bytes = expert_geom
+            .reply_row_bytes()
+            .context("expert geometry reply_row_bytes")?;
+        let mut spark_link = SparkLink::new_waves(
+            &library,
+            cuteafd_transport::expert::SparkWorld::canonical(1)?,
+            &["127.0.0.1:19441".parse()?],
+            4,
+            cuteafd_transport::TcpTransportConfig {
+                timing: false,
+                timeout: Duration::from_secs(1),
+                max_frame_bytes: 200_000,
+            },
+            link_row_bytes,
+            1,
+            4,
+        )?;
+        spark_link.enable_terminal_ownership(Arc::clone(&library))?;
+        spark_link.enable_masked_routes()?;
+        let mock_exchange = MockExchange::new_with_masks(
+            &library,
+            0,
+            1,
+            4,
+            cfg.hidden * 2,
+            cfg.topk,
+            cfg.hidden * 2,
+            true,
+            false,
+            None,
+        )?;
+        let abort_invoked = Arc::new(AtomicBool::new(false));
+        let error_msg = format!("injected FITQ2 launch/completion-record error ({mode_label})");
+        let whole = Whole::on_host(
+            &library,
+            0,
+            Box::new(FailingHotRouted {
+                output: Allocation::new(device, 4 * cfg.hidden * 4, Tag::workspace("test/out"))?,
+                abort_invoked: Arc::clone(&abort_invoked),
+                error_msg: error_msg.clone(),
+            }),
+            cfg.hidden,
+            4,
+        )?;
+
+        engine.set_experts(Experts::Hybrid(HybridExperts {
+            partial: Some(RefCell::new(partial)),
+            local: Some(LocalRouted::Whole(whole)),
+            local_layers: Vec::new(),
+            transport: vec![RefCell::new(spark_link)],
+            mtp: None,
+            terminal: None,
+        }));
+        engine.test_partial_exchange = Some(RefCell::new(mock_exchange));
+
+        let err = engine
+            .test_run_partial_decode_layer(0, 2)
+            .expect_err("expected failing hot RTX backend to return error");
+        assert!(
+            abort_invoked.load(Ordering::SeqCst),
+            "{mode_label}: hot backend abort callback must have fired synchronously"
+        );
+        assert!(
+            faults.lock().unwrap().is_empty(),
+            "{mode_label}: deferred shutdown_submission must NOT hit RefCell double-borrow or fatal drain fault: {:?}",
+            faults.lock().unwrap()
+        );
+        assert!(
+            format!("{err:#}").contains(&error_msg),
+            "{mode_label}: original error must be preserved, got: {err:#}"
+        );
+        let live_err = format!("{:#}", engine.require_live().unwrap_err());
+        assert!(
+            live_err.contains("drained") || live_err.contains("Drained"),
+            "{mode_label}: engine must be cleanly Drained after deferred shutdown, got: {live_err}"
+        );
+
+        // Confirm the masked Spark wave had ALREADY been sent before the hot RTX error fired
+        // (wait briefly for the asynchronous `mock-spark-exchange` worker thread to process its
+        // queued staging copy under heavy parallel test load).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let captured = loop {
+            let batch = engine
+                .test_partial_exchange
+                .as_ref()
+                .unwrap()
+                .borrow_mut()
+                .take_captured();
+            if !batch.is_empty() || std::time::Instant::now() >= deadline {
+                break batch;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(
+            captured.len(),
+            1,
+            "{mode_label}: masked Spark wave must have been sent before hot error"
+        );
+        assert_ne!(
+            captured[0].header.flags & EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES,
+            0,
+            "{mode_label}: sent wave must carry EXPERT_PROTOCOL_V2_FLAG_MASKED_ROUTES"
+        );
+
+        drop(engine);
+    }
+    Ok(())
+}
+
+/// Review #5416 Finding 4 startup regression test: when host memory fits the whole-layer (`off`)
+/// layout but cannot fit the extra pinned partial/online expert cache buffers (or when extra
+/// startup-only host headroom/media cache pushes host admission over budget after live admission),
+/// startup falls back cleanly to whole-layer admission (`other_bytes == 0`) instead of aborting.
+#[test]
+fn qwen4_tight_host_memory_falls_back_cleanly_to_whole_layer_admission_without_aborting()
+-> Result<()> {
+    use cuteafd_loader_placement::placement::reserve;
+    use cuteafd_loader_qwen4::families::qwen4::fitq2::is_capacity_shortfall;
+
+    let snap = tempfile::tempdir()?;
+    write_qwen4_fitq2_snapshot(snap.path(), &slot_fixture_spec())?;
+    let kit = tempfile::tempdir()?;
+    let manifest =
+        install_fitq2_slot_program_bank(kit.path(), SlotClass::L, ExpertTileOrder::InputMajor)?;
+    let cfg = Qwen4Config::read(snap.path())?;
+    let view = CheckpointView::select(snap.path(), CoreView::Original)?;
+    let checkpoint = fitq2_startup::fitq2_exact_checkpoint(&view, cfg.layers)?;
+    let fake_native = kit.path().join("fake_native.so");
+    std::fs::write(&fake_native, b"fake-native-lib")?;
+
+    let peers = "127.0.0.1:19441,127.0.0.1:19442";
+    let rtx_samples = [Fitq2LiveRtxSample::with_startup_measurements(
+        90u64 << 30,
+        96u64 << 30,
+        0,
+        1u64 << 30,
+    )];
+    let spark_samples = [
+        Fitq2LiveSparkSample {
+            free_bytes: 112u64 << 30,
+            total_bytes: 120u64 << 30,
+        },
+        Fitq2LiveSparkSample {
+            free_bytes: 112u64 << 30,
+            total_bytes: 120u64 << 30,
+        },
+    ];
+    let total_host = 256u64 << 30;
+    let host_reserve = reserve::host(total_host, reserve::DEFAULT_HOST_FLOOR);
+    let ample_host = HostMemory {
+        total: total_host,
+        available: 200u64 << 30,
+    };
+
+    let build_args = |mode: &str, budget: Option<&str>| -> Result<EngineArgs> {
+        let mut argv = vec![
+            "--peers",
+            peers,
+            "--exl3-prefill",
+            "exact",
+            "--exl3-decode",
+            "exact",
+            "--pool-tokens",
+            "65536",
+            "--max-context-tokens",
+            "65536",
+            "--decode-graphs",
+            "false",
+            "--expert-swap-boundary",
+            mode,
+        ];
+        if let Some(b) = budget {
+            argv.extend(["--expert-static-budget-bytes", b]);
+        }
+        let mut args = parse_args(snap.path(), &manifest, &argv)?;
+        args.native_lib = fake_native.clone();
+        Ok(args)
+    };
+
+    // Measure exact whole-layer `off`, `static`, and `on` host peaks on this startup path.
+    let off_args = build_args("off", None)?;
+    let off_opened = fitq2_startup::prepare_fitq2_execution_gate(
+        &off_args,
+        &cfg,
+        view.clone(),
+        MountMode::DirectMount,
+        &[188],
+    )?;
+    let off_table = Qwen4Fitq2MemoryTable::build(
+        &off_opened.catalog,
+        &off_opened.topology,
+        None,
+        Request::Exact,
+        Some(&manifest),
+        SparkReplyFormat::Bf16,
+    )?;
+    let (off_layout, _, off_cache) =
+        fitq2_startup::admit_fitq2_live_memory_with_host_memory_and_swap(
+            &off_args,
+            &off_opened,
+            &off_table,
+            &rtx_samples,
+            Some(&spark_samples),
+            ample_host,
+            None,
+        )?;
+    assert!(off_cache.is_none());
+    let off_host = fitq2_startup::admit_fitq2_host_memory_with_sample_and_swap(
+        &off_args,
+        &cfg,
+        &checkpoint,
+        &off_opened,
+        usize::try_from(off_layout.pool_tokens)?,
+        65536,
+        ample_host,
+        None,
+        None,
+    )?;
+
+    let on_args = build_args("on", Some("2147483648"))?;
+    let on_opened = fitq2_startup::prepare_fitq2_execution_gate(
+        &on_args,
+        &cfg,
+        view.clone(),
+        MountMode::DirectMount,
+        &[188],
+    )?;
+    let on_table = Qwen4Fitq2MemoryTable::build(
+        &on_opened.catalog,
+        &on_opened.topology,
+        None,
+        Request::Exact,
+        Some(&manifest),
+        SparkReplyFormat::Bf16,
+    )?;
+    let (on_layout_ample, _, on_cache_ample) =
+        fitq2_startup::admit_fitq2_live_memory_with_host_memory_and_swap(
+            &on_args,
+            &on_opened,
+            &on_table,
+            &rtx_samples,
+            Some(&spark_samples),
+            ample_host,
+            None,
+        )?;
+    assert!(on_cache_ample.as_ref().is_some_and(|c| c.online.is_some()));
+    let on_host_ample = fitq2_startup::admit_fitq2_host_memory_with_sample_and_swap(
+        &on_args,
+        &cfg,
+        &checkpoint,
+        &on_opened,
+        usize::try_from(on_layout_ample.pool_tokens)?,
+        65536,
+        ample_host,
+        None,
+        on_cache_ample.as_ref(),
+    )?;
+    assert!(
+        on_host_ample.peak_required_bytes > off_host.peak_required_bytes,
+        "online partial cache must require strictly more host memory than off ({} vs {})",
+        on_host_ample.peak_required_bytes,
+        off_host.peak_required_bytes
+    );
+
+    // 1) Tight host RAM fitting whole-layer `off` exactly (`host_reserve + off_host.peak_required_bytes`):
+    //    BOTH `static` and `on` fall back cleanly during `admit_fitq2_live_memory_with_host_memory_and_swap`
+    //    (`partial_cache == None`), preserve `off_layout.pool_tokens` and `other_bytes == 0`, AND
+    //    succeed cleanly in `admit_fitq2_host_memory_with_sample_and_swap` without aborting!
+    let tight_host = HostMemory {
+        total: total_host,
+        available: host_reserve + off_host.peak_required_bytes,
+    };
+    for mode in ["static", "on"] {
+        let args = build_args(mode, Some("2147483648"))?;
+        let opened = fitq2_startup::prepare_fitq2_execution_gate(
+            &args,
+            &cfg,
+            view.clone(),
+            MountMode::DirectMount,
+            &[188],
+        )?;
+        let table = Qwen4Fitq2MemoryTable::build(
+            &opened.catalog,
+            &opened.topology,
+            None,
+            Request::Exact,
+            Some(&manifest),
+            SparkReplyFormat::Bf16,
+        )?;
+        let (layout, _, partial_cache) =
+            fitq2_startup::admit_fitq2_live_memory_with_host_memory_and_swap(
+                &args,
+                &opened,
+                &table,
+                &rtx_samples,
+                Some(&spark_samples),
+                tight_host,
+                None,
+            )?;
+        assert!(
+            partial_cache.is_none(),
+            "{mode}: tight host RAM must fall back to whole-layer pass1 during cache selection"
+        );
+        assert_eq!(layout.pool_tokens, off_layout.pool_tokens);
+        assert!(layout
+            .devices
+            .iter()
+            .all(|d| d.items.iter().all(|i| !i.group.eq_ignore_ascii_case("other"))));
+        let admitted_host = fitq2_startup::admit_fitq2_host_memory_with_sample_and_swap(
+            &args,
+            &cfg,
+            &checkpoint,
+            &opened,
+            usize::try_from(layout.pool_tokens)?,
+            65536,
+            tight_host,
+            None,
+            partial_cache.as_ref(),
+        )?;
+        assert!(admitted_host.peak_required_bytes <= admitted_host.budget_available_bytes);
+    }
+
+    // 2) Startup-only extra host reserve (e.g. custom `HOST_CACHE_HEADROOM_BYTES` exceeding the
+    //    default 10% floor): when `admit_fitq2_host_memory_with_sample_and_swap` refuses a
+    //    selected partial cache, the error carries typed `Refusal` (`is_capacity_shortfall == true`)
+    //    and retrying with `partial_cache = None` admits whole-layer cleanly!
+    #[derive(Parser)]
+    struct PrefixCli {
+        #[command(flatten)]
+        prefix: crate::shared::prefix::PrefixArgs,
+    }
+    let mut prefix = PrefixCli::try_parse_from([
+        "test",
+        "--prefix-cache-entries",
+        "0",
+        "--host-cache-bytes",
+        "0",
+    ])?
+    .prefix;
+    let extra_headroom = on_host_ample.peak_required_bytes - off_host.peak_required_bytes;
+    prefix.host_cache_headroom_bytes = host_reserve + extra_headroom;
+    let mut headroom_args = on_args.clone();
+    headroom_args.planner_host_prefix = Some((prefix, 1));
+    let tight_with_headroom = HostMemory {
+        total: total_host,
+        available: host_reserve + on_host_ample.peak_required_bytes,
+    };
+    let host_err = fitq2_startup::admit_fitq2_host_memory_with_sample_and_swap(
+        &headroom_args,
+        &cfg,
+        &checkpoint,
+        &on_opened,
+        usize::try_from(on_layout_ample.pool_tokens)?,
+        65536,
+        tight_with_headroom,
+        None,
+        on_cache_ample.as_ref(),
+    )
+    .expect_err("custom host headroom must push selected partial cache over host budget");
+    assert!(
+        is_capacity_shortfall(&host_err),
+        "host admission refusal must preserve typed Refusal for startup retry: {host_err:#}"
+    );
+    let fallback_host = fitq2_startup::admit_fitq2_host_memory_with_sample_and_swap(
+        &headroom_args,
+        &cfg,
+        &checkpoint,
+        &on_opened,
+        usize::try_from(off_layout.pool_tokens)?,
+        65536,
+        tight_with_headroom,
+        None,
+        None,
+    )?;
+    assert!(fallback_host.peak_required_bytes <= fallback_host.budget_available_bytes);
+
     Ok(())
 }

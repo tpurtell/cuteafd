@@ -1830,6 +1830,11 @@ pub struct Qwen4Engine<'a> {
     compact: Option<compact::CompactCore<'a>>,
     /// Opt-in elastic VMM KV plane pool & coordinator (`None` when `ELASTIC_VMM=off`).
     elastic_vmm: Option<super::elastic::Qwen4ElasticVmmState<'a>>,
+    /// Test-only CPU mock exchange backing `with_partial_spark_exchange` while preserving the real
+    /// `self.spark_link(0).borrow_mut()` lock/drop lifecycle.
+    #[cfg(test)]
+    pub(crate) test_partial_exchange:
+        Option<RefCell<crate::shared::spark_waves::test_support::MockExchange<'a>>>,
 }
 
 /// What a graph holds of its segment's layer. Only the head split cuts a layer into parts.
@@ -2470,6 +2475,8 @@ impl<'a> Qwen4Engine<'a> {
             mtp_drafts,
             dflash: std::cell::OnceCell::new(), tap_spans: RefCell::new(None), compact: None,
             elastic_vmm,
+            #[cfg(test)]
+            test_partial_exchange: None,
             attention_plan: cuteafd_core::coordinator_programs::AttentionReductionPlan::new(DECODE_ROWS, None, None)? })
     }
 
@@ -3490,6 +3497,10 @@ impl<'a> Qwen4Engine<'a> {
             },
             links: || {
                 if let Some(Experts::Hybrid(experts)) = &self.experts { for link in &experts.transport { link.try_borrow_mut()?.terminal_quiesce()?; } }
+                #[cfg(test)]
+                if let Some(mock) = &self.test_partial_exchange {
+                    let _guard = mock.try_borrow_mut()?;
+                }
                 Ok(())
             },
             copies: || {
@@ -6516,8 +6527,9 @@ impl<'a> Qwen4Engine<'a> {
                 ids: w.route_ids.buffer.ptr,
                 weights: w.route_weights.buffer.ptr,
             };
+            let mut whole_aborted = false;
             // SAFETY: complete layer resident in single-card Whole arena on GPU 0's serialized stream.
-            return unsafe {
+            let res = unsafe {
                 whole.enqueue_phase(
                     UsagePhase::Decode,
                     index,
@@ -6528,13 +6540,17 @@ impl<'a> Qwen4Engine<'a> {
                     w.live_buffer(&w.delta, h * 2),
                     self.execution_stream(),
                     &mut || {
-                        crate::shared::decode_graph::fatal_drain(
-                            self.shutdown_submission(),
-                            "Qwen partial whole abort",
-                        )
+                        whole_aborted = true;
                     },
                 )
             };
+            if res.is_err() && whole_aborted {
+                crate::shared::decode_graph::fatal_drain(
+                    self.shutdown_submission(),
+                    "Qwen partial whole abort",
+                );
+            }
+            return res;
         }
 
         let (rtx_ids_slice, cold_masks_slice, hot_shared_slice, bitset_ptr) = {
@@ -6596,54 +6612,128 @@ impl<'a> Qwen4Engine<'a> {
             )?;
         }
 
+        // Send the masked Spark wave first, then release `link` and `exchange` borrows immediately
+        // so overlapped GPU 0 hot execution never holds `link` borrowed if terminal teardown runs.
+        let wave = self.with_partial_spark_exchange(|exchange| {
+            self.wave_send_masked(w, index, t, cold_masks_slice, exchange)
+        })?;
+
+        // Overlap GPU 0 shared + RTX hot slots while masked Spark decode wave runs remotely.
+        // Defer terminal shutdown until both `exchange`/`link` and `whole.backend` borrows have
+        // been released so `shutdown_submission()` can quiesce `link` cleanly without turning a
+        // launch or completion-record error into a fatal drain failure (both `static` and `on`).
+        let mut hot_aborted = false;
+        let overlap_result: Result<()> = (|| {
+            self.shared(w, &self.weights.layers[index], rows)?;
+            let input = self.routed_input(w, local);
+            let rtx_routes = crate::shared::experts::rtx::Routes {
+                ids: rtx_ids_slice.ptr,
+                weights: w.route_weights.buffer.ptr,
+            };
+            // SAFETY: `rtx_ids_slice` holds hot routes (-1 for cold), `shared` is ready on stream,
+            // and `hot_shared_slice` is disjoint from `delta` and in-flight Spark staging.
+            unsafe {
+                whole.enqueue_phase(
+                    UsagePhase::Decode,
+                    index,
+                    t,
+                    input,
+                    rtx_routes,
+                    w.live_buffer(&w.shared, h * 2),
+                    hot_shared_slice,
+                    self.execution_stream(),
+                    &mut || {
+                        hot_aborted = true;
+                    },
+                )?;
+            }
+            self.exchange_window(index, true, false)?;
+            Ok(())
+        })();
+        if let Err(err) = overlap_result {
+            let site = if hot_aborted {
+                "Qwen partial hot abort"
+            } else {
+                "Qwen partial overlap abort"
+            };
+            crate::shared::decode_graph::fatal_drain(self.shutdown_submission(), site);
+            return Err(err);
+        }
+
+        self.with_partial_spark_exchange(|exchange| {
+            let slot = wave.slot();
+            exchange.land(wave, self.execution_stream())?;
+            // SAFETY: `hot_shared_slice` holds `bf16(rtx_hot + shared)` and `delta` is live `[t, h]`
+            // BF16 on `self.execution_stream()`; Spark cold replies are ordered after `exchange.land`.
+            unsafe {
+                exchange.reduce(
+                    slot,
+                    hot_shared_slice.ptr.cast(),
+                    w.live(&w.delta, h * 2).cast(),
+                    t,
+                    self.execution_stream(),
+                )
+            }
+        })
+    }
+
+    /// Borrow GPU 0's Spark link exchange strictly for a single send or land/reduce call so the
+    /// `RefCell` borrow is always released before local overlapped execution or terminal teardown.
+    fn with_partial_spark_exchange<T>(
+        &self,
+        f: impl FnOnce(&mut crate::shared::spark_waves::Waves<'a>) -> Result<T>,
+    ) -> Result<T> {
         let mut link = self
             .spark_link(0)
             .context("Qwen partial layer has no Spark link")?
             .borrow_mut();
-        let exchange = link.exchange()?;
-        let wave = self.wave_send_masked(w, index, t, cold_masks_slice, exchange)?;
-
-        // Overlap GPU 0 shared + RTX hot slots while masked Spark decode wave runs remotely.
-        self.shared(w, &self.weights.layers[index], rows)?;
-        let input = self.routed_input(w, local);
-        let rtx_routes = crate::shared::experts::rtx::Routes {
-            ids: rtx_ids_slice.ptr,
-            weights: w.route_weights.buffer.ptr,
-        };
-        // SAFETY: `rtx_ids_slice` holds hot routes (-1 for cold), `shared` is ready on stream,
-        // and `hot_shared_slice` is disjoint from `delta` and in-flight Spark staging.
-        unsafe {
-            whole.enqueue_phase(
-                UsagePhase::Decode,
-                index,
-                t,
-                input,
-                rtx_routes,
-                w.live_buffer(&w.shared, h * 2),
-                hot_shared_slice,
-                self.execution_stream(),
-                &mut || {
-                    crate::shared::decode_graph::fatal_drain(
-                        self.shutdown_submission(),
-                        "Qwen partial hot abort",
-                    )
-                },
-            )?;
+        #[cfg(test)]
+        if let Some(mock) = &self.test_partial_exchange {
+            let mut mock = mock.borrow_mut();
+            return f(&mut mock.waves);
         }
-        self.exchange_window(index, true, false)?;
+        let exchange = link.exchange()?;
+        f(exchange)
+    }
 
-        let slot = wave.slot();
-        exchange.land(wave, self.execution_stream())?;
-        // SAFETY: `hot_shared_slice` holds `bf16(rtx_hot + shared)` and `delta` is live `[t, h]`
-        // BF16 on `self.execution_stream()`; Spark cold replies are ordered after `exchange.land`.
-        unsafe {
-            exchange.reduce(
-                slot,
-                hot_shared_slice.ptr.cast(),
-                w.live(&w.delta, h * 2).cast(),
-                t,
-                self.execution_stream(),
-            )
+    #[cfg(test)]
+    pub(crate) fn test_run_partial_decode_layer(&self, index: usize, t: usize) -> Result<()> {
+        let rows = Scalar::I32(i32::try_from(t)?);
+        let online_token = if self.has_online_expert_cache() {
+            // SAFETY: test invokes `end_online_expert_step` or `shutdown_submission` on the same stream.
+            match unsafe { self.begin_online_expert_step(self.execution_stream()) } {
+                Ok(token) => token,
+                Err(err) => {
+                    self.shutdown_submission()?;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let step_result = (|| -> Result<()> {
+            if self.decode_workspace.borrow().is_none() {
+                *self.decode_workspace.borrow_mut() = Some(self.workspace(self.decode_rows, true, self.decode_rows)?);
+            }
+            let workspace = self.decode_workspace.borrow();
+            let w = workspace.as_ref().context("test decode workspace")?;
+            self.moe_experts(w, index, t, rows, true)
+        })();
+        match step_result {
+            Ok(()) => {
+                // SAFETY: paired with `begin_online_expert_step` on the same live stream.
+                if let Err(err) = unsafe { self.end_online_expert_step(online_token, self.execution_stream()) } {
+                    self.shutdown_submission()?;
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                if online_token.is_some() {
+                    self.shutdown_submission()?;
+                }
+                Err(err)
+            }
         }
     }
 
