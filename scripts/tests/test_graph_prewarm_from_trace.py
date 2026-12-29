@@ -2608,3 +2608,27 @@ def test_glm54_draft_profile_and_target_only_merge(tmp_path):
     layouts = json.loads(path.read_text())["layouts"]
     assert len(layouts) == 1
     assert sorted(d["profile"]["kv"] for d in layouts[0]["drafts"]) == ["bf16", "fp8"]
+
+
+def test_glm54_mounted_draft_replays_match_their_own_placements():
+    import gzip
+
+    # #41905 and #41920. All draft keys and one target table reader per rank.
+    fixture = SCRIPT.parents[1] / "tests/fixtures/glm54-draft-prewarm.json.gz"
+    evidence = json.loads(gzip.decompress(fixture.read_bytes()))
+    installed = SCRIPT.parents[2] / "rust/crates/cuteafd-family-glm54/src/families/glm54/prewarm.json"
+    layouts = json.loads(installed.read_text())["layouts"]
+    for sample, (ranks, onboard, hits, keys) in zip(evidence, [(1, 0, 822, 12), (2, 11, 775, 13)], strict=True):
+        assert sample["onboard_layers"] == onboard
+        row = MODULE.generate_glm54(sample["traces"], ranks, 4, onboard)
+        layout, = [p for p in layouts if (p["ranks"], p["spark_ranks"], p["onboard_layers"]) == (ranks, 4, onboard)]
+        draft, = row["drafts"]
+        assert draft["profile"]["home"] == ranks - 1
+        assert draft in layout["drafts"]
+        assert len(draft["entries"]) == keys
+        assert sum(e["replay_hits"] for e in draft["entries"]) == hits
+        # Each home saw two additional request captures without a replay.
+        assert row["arenas"][ranks - 1]["draft_requests"]["captures"] == keys + 2
+        assert all(e["replay_hits"] > 0 for e in draft["entries"])
+    with pytest.raises(ValueError, match="wrong GLM-5.4 draft home"):
+        MODULE.generate_glm54(list(reversed(evidence[1]["traces"])), 2, 4, 11)
