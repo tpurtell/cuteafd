@@ -50,24 +50,28 @@ impl Measured {
                 true
             });
             let home = tower.candidates.first().context("GLM-5.4 vision peers differ from the admitted topology")?;
+            let dpt = cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(home.weights)
+                .checked_add(cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(home.scratch))
+                .context("GLM-5.4 vision driver page tables overflow")?;
             for rank in ranks {
                 let native = home.admitted_bytes();
                 let blas = spark_vision_blas_bytes(rank)?;
-                let total = native.checked_add(blas).context("GLM-5.4 vision reservation overflow")?;
+                let total = native.checked_add(blas).and_then(|sum| sum.checked_add(dpt))
+                    .context("GLM-5.4 vision reservation overflow")?;
                 let reconcile = move |sample: PostMedia| {
                     ensure!((native..=total).contains(&sample.media_reserved_bytes),
                         "spark{rank} vision reservation {} outside {native}..={total}", sample.media_reserved_bytes);
                     // Add back only what the joint solve will charge again.
                     Ok(sample.pre_media_free.min(sample.post_media_free.saturating_add(total)))
                 };
-                owners.push((rank, native, blas, total, reconcile));
+                owners.push((rank, native, blas, dpt, total, reconcile));
             }
         } else {
             ensure!(ranks.is_empty(), "GLM-5.4 has remote vision peers without a tower");
         }
-        let media = owners.iter().map(|(rank, native, blas, total, reconcile)| MediaOwner {
+        let media = owners.iter().map(|(rank, native, blas, dpt, total, reconcile)| MediaOwner {
             rank: *rank, planned_vision_bytes: Some(*total), planned_native_ledger_bytes: Some(*native),
-            planned_blas_bytes: Some(*blas), reconcile,
+            planned_blas_bytes: Some(*blas), planned_vision_driver_page_tables_bytes: Some(*dpt), reconcile,
         }).collect::<Vec<_>>();
         let (budgets, witnesses) = samples.budgets_with_witness(inputs.sparks, &media, cap, reserve::spark())?;
         let mut expert_budgets = Vec::with_capacity(inputs.sparks);
@@ -181,7 +185,9 @@ mod tests {
         let planned = &mut deployment.planned;
         let tower = planned.inputs.vision.as_ref().unwrap().admitted(&planned.admitted.solved).unwrap();
         let native = tower.admitted_bytes();
-        let total = native + spark_vision_blas_bytes(1)?;
+        let dpt = cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(tower.weights)
+            + cuteafd_core::memory_layout::DriverPageTableModel::Sm121Arena.bytes(tower.scratch);
+        let total = native + spark_vision_blas_bytes(1)? + dpt;
         assert!(Measured::install(args, &mut planned.inputs.clone(), &samples([0, 0])?, None).is_err());
         for reserved in [native - 1, total + 1] {
             let err = Measured::install(args, &mut planned.inputs.clone(), &samples([0, reserved])?, None)
@@ -195,7 +201,9 @@ mod tests {
         let workers = Measured::install(args, &mut planned.inputs, &probe, None)?;
         assert_eq!(workers.sessions, [37, 38]);
         assert_eq!(workers.witnesses[0].planned_vision_bytes, None);
+        assert_eq!(workers.witnesses[0].planned_vision_driver_page_tables_bytes, None);
         assert_eq!(workers.witnesses[1].planned_vision_bytes, Some(total));
+        assert_eq!(workers.witnesses[1].planned_vision_driver_page_tables_bytes, Some(dpt));
         assert_eq!(workers.expert_budgets[1] as u64, FREE - total - reserve::spark());
         let measured = planned.inputs.admit(planned.admitted.solved.request.clone())?;
         assert_eq!(measured.solved.decisions, planned.admitted.solved.decisions);
