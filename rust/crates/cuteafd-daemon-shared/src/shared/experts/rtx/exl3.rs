@@ -1227,8 +1227,20 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         &self.layers
     }
     fn prime_layers(&self) -> Vec<usize> {
-        // In the lane's order, not the deployment's: startup begins with the lane's first layer.
-        let mut first: Vec<usize> = self.packages.iter().map(|package| package.members[0]).collect();
+        // In the lane's order, not the deployment's: startup begins with the lane's first layer
+        // (preferring a complete layer when a package mixes whole-pinned and partial layers).
+        let mut first: Vec<usize> = self
+            .packages
+            .iter()
+            .map(|package| {
+                package
+                    .members
+                    .iter()
+                    .copied()
+                    .find(|&member| !self.weights[member].layout.partial_residency)
+                    .unwrap_or(package.members[0])
+            })
+            .collect();
         first.sort_unstable();
         first.into_iter().map(|member| self.layers[member]).collect()
     }

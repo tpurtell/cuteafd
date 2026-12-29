@@ -1333,4 +1333,161 @@ mod tests {
 
         Ok(())
     }
+
+    /// `#1571` regression test across BOTH gated and ungated partial-residency FITQ 2.0 layers,
+    /// via BOTH direct mount AND SparkNest push:
+    /// - Resident experts sharing one `sign_in` while uncached slots are zeroed pass
+    ///   `fitq_ws_a8_one_suh`, `fitq_ws_a8_bound`, and `accum_shift` (including when expert 0
+    ///   is cold/zeroed).
+    /// - Two *resident* experts with differing `sign_in` records still fail closed with the
+    ///   `one-SUH` error.
+    #[test]
+    fn partial_residency_fitq_ws_a8_checks_mounted_and_pushed_gated_and_ungated() -> Result<()> {
+        use super::super::fitq_ws_a8;
+        use crate::shared::{
+            experts::rtx::exl3::fitq2::target_tag,
+            memory::{
+                device::Stream,
+                push_fitq2::{RoutedPush, RtxSet},
+                weight_arena::{ExpectedCoverage, LoadingArena},
+            },
+        };
+        use cuteafd_loader_placement::{
+            formats::fitq2::plan_partial_routed_layer_staging,
+            push_load::{
+                builder::{Builder, test_helpers::land},
+                namespace,
+            },
+        };
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        let device = Device { library: &library, id: 0 };
+        let (hidden, top_k) = (256usize, 2usize);
+
+        for gated in [true, false] {
+            for (selected, ragged) in [
+                (&[0usize, 1][..], false),
+                (&[1usize, 3][..], false), // expert 0 cold/zeroed
+                (&[0usize, 1][..], true),  // two resident experts disagree
+                (&[1usize, 3][..], true),  // expert 0 cold, resident 1 vs 3 disagree
+            ] {
+                let dir = tempfile::tempdir_in(fixture.directory())?;
+                let d = dir.path();
+                let mut signs = vec![
+                    ("L1.in", hidden, 1i64, 0usize),
+                    ("L1.e0.d", hidden, 1, 0),
+                    ("L1.e1.d", hidden, 1, 0),
+                    ("L1.e2.d", hidden, 1, 0),
+                    ("L1.e3.d", hidden, 1, 0),
+                ];
+                let bad_expert = selected[1];
+                if ragged {
+                    signs.push(("L1.ragged.in", hidden, 1, 0));
+                }
+                let mut linears = Vec::new();
+                for e in 0..4usize {
+                    let code = if e % 2 == 0 { "fq4" } else { "fq6" };
+                    let sign_in = if ragged && e == bad_expert { "L1.ragged.in" } else { "L1.in" };
+                    let down_sign = format!("L1.e{e}.d");
+                    if gated {
+                        linears.push(lin(&format!("layers.1.experts.{e}.gate_proj.weight"), 1, "gate", [256, hidden], code, sign_in, 0));
+                    }
+                    linears.push(lin(&format!("layers.1.experts.{e}.up_proj.weight"), 1, "up", [256, hidden], code, sign_in, 0));
+                    linears.push(lin(&format!("layers.1.experts.{e}.down_proj.weight"), 1, "down", [hidden, 256], code, &down_sign, 0));
+                }
+                generate_custom_checkpoint(d, 1, 2, Some(Some(128)), &signs, &linears, &[]);
+                let view = CheckpointView::select(d, CoreView::Original)?;
+                let plan = plan_partial_routed_layer_staging(
+                    &view,
+                    "layers.1",
+                    1,
+                    0,
+                    false,
+                    true,
+                    ExpertTileOrder::InputMajor,
+                    selected,
+                )?;
+                assert!(plan.is_partial_residency());
+                let residency = || residency_for_fitq2_layer(V41Exl3Layer::Backbone(1), &plan);
+
+                let expected_first = selected[0];
+                let expected_proj = if gated { "gate" } else { "up" };
+                let check = |weights: &Exl3Weights<'_>, how: &str| -> Result<(f64, i32)> {
+                    match weights.fitq_ws_a8_one_suh(&library, hidden, gated, false) {
+                        Ok(()) => ensure!(!ragged, "{how} gated={gated} selected={selected:?}: ragged resident SUH bound"),
+                        Err(error) => {
+                            let msg = format!("{error:#}");
+                            ensure!(
+                                ragged
+                                    && msg.contains(&format!("{expected_proj} SUH row {bad_expert} differs from {expected_proj} row {expected_first}"))
+                                    && msg.contains("sign_in")
+                                    && msg.contains("EXL3_PREFILL=exact"),
+                                "{how} gated={gated} selected={selected:?}: unexpected error {msg}"
+                            );
+                        }
+                    }
+                    let bound = weights.fitq_ws_a8_bound(&library, hidden).with_context(|| how.to_owned())?;
+                    ensure!(bound > 0.0, "{how}: FC2 bound must be positive");
+                    Ok((bound, fitq_ws_a8::accum_shift(plan.local_intermediate, top_k, bound)?))
+                };
+
+                // Direct mount path.
+                let bytes = rank_arena_layout(device.id, "fitq2", &[&plan])?.bytes();
+                let mounted = mount_fitq2_layers(device, &view, vec![(plan.clone(), residency()?)], 4096, bytes + 4096)?;
+                let by_mount = check(&mounted[0], "mount")?;
+                drop(mounted);
+
+                // SparkNest push path.
+                let layers = [&plan];
+                let push = RoutedPush::new(&layers, 0)?;
+                let (device_bytes, tail) = (push.device_bytes(), push.tail_bytes());
+                let set = RtxSet::new(d, vec![plan.clone()].into(), device_bytes, tail, push.pinned_bytes())?;
+                crate::shared::placement::fitq2_fixture::mark_namespace(d)?;
+                let (root, _) = namespace(d)?;
+                let mut builder = Builder::new(&root, vec![(device_bytes + tail) as u64]);
+                push.append(&mut builder, d)?;
+                let checked = builder.finish()?;
+                let image = land(&checked, &root).pop().context("no rank")?;
+                let mut arena = LoadingArena::new(
+                    device,
+                    set.named_layout(device.id)?,
+                    ExpectedCoverage::from_plan(&checked, 0)?,
+                    target_tag(),
+                )?;
+                let stream = Stream::new(device)?;
+                // SAFETY: `image` and `arena` outlive the stream drain below.
+                device.run(|| unsafe {
+                    library.copy_h2d_async(arena.destination(0, device_bytes)?, &image[..device_bytes], stream.raw)
+                })?;
+                stream.drain()?;
+                for entry in &checked.plan.entries {
+                    let pattern = &checked.plan.patterns[entry.pattern as usize];
+                    for (_, dst) in pattern.runs() {
+                        let at = entry.dst_base + dst;
+                        if at < device_bytes as u64 {
+                            arena.copied(at, pattern.run as u64)?;
+                        } else {
+                            arena.copy_validation(at, &image[at as usize..at as usize + pattern.run as usize])?;
+                        }
+                    }
+                }
+                let ready = set.initialize(arena.done()?)?;
+                let budget = ready.allocation_buffer().bytes;
+                let pushed = load_fitq2_layers(
+                    device,
+                    &view,
+                    "fitq2",
+                    target_tag(),
+                    vec![(plan.clone(), residency()?)],
+                    0,
+                    budget,
+                    Some(ready),
+                )?;
+                assert_eq!(check(&pushed[0], "push")?, by_mount, "gated={gated} selected={selected:?} ragged={ragged}");
+            }
+        }
+        Ok(())
+    }
 }

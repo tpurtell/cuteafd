@@ -3086,3 +3086,202 @@ fn commit_swap_error_preserves_ready_commit_and_repacking_ownership() -> Result<
     );
     Ok(())
 }
+
+/// `#1571` online swap SUH/SVH invariant:
+/// - On a shared-`sign_in` layer, promoting cold expert 3 (evicting expert 1) populates expert 3's
+///   `gate_suh`, `up_suh`, `down_svh`, and `intermediate_rotations` from the 2-Spark pull and
+///   preserves `fitq_ws_a8::uniform_suh_resident` over the post-swap resident bitset `[0, 3]`
+///   while uncached slot `2` remains zeroed.
+/// - On a PerExpertGU layer where expert 3 carries its own distinct `sign_in`, promoting expert 3
+///   writes expert 3's exact distinct SUH without mutating resident expert 0, and
+///   `uniform_suh_resident` over `[0, 3]` fails closed with the `one-SUH` error.
+#[test]
+fn online_swap_repack_preserves_uniform_suh_and_detects_mismatched_swapped_in_suh() -> Result<()> {
+    use crate::shared::experts::exl3::fitq_ws_a8::uniform_suh_resident;
+    use cuteafd_loader_io::formats::fitq2::fixture::{FixtureLinearSpec, generate_custom_checkpoint};
+    use cuteafd_loader_placement::formats::fitq2::plan_routed_layer_staging;
+
+    let halves = |bytes: &[u8]| -> Vec<u16> {
+        bytes
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect()
+    };
+
+    for ragged_swap_in in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let hidden = 128usize;
+        let inter = 256usize;
+        let spark_world = 2usize;
+        let mut signs = vec![
+            ("L0.in", hidden, 0i64, 0usize),
+            ("L0.e0.d", inter, 0, 0),
+            ("L0.e1.d", inter, 0, 0),
+            ("L0.e2.d", inter, 0, 0),
+            ("L0.e3.d", inter, 0, 0),
+        ];
+        if ragged_swap_in {
+            signs.push(("L0.e3.in", hidden, 0, 0));
+        }
+        let mut linears = Vec::new();
+        for e in 0..4usize {
+            let sign_in = if ragged_swap_in && e == 3 { "L0.e3.in" } else { "L0.in" };
+            let down_sign = format!("L0.e{e}.d");
+            for (role, shape, sign) in [
+                ("gate", [inter, hidden], sign_in),
+                ("up", [inter, hidden], sign_in),
+                ("down", [hidden, inter], down_sign.as_str()),
+            ] {
+                linears.push(FixtureLinearSpec {
+                    record_name: format!("model.layers.0.mlp.experts.{e}.{role}_proj.weight"),
+                    layer: 0,
+                    role: role.into(),
+                    shape,
+                    code: "fq4".into(),
+                    sign_in: sign.into(),
+                    shard: 0,
+                });
+            }
+        }
+        generate_custom_checkpoint(dir.path(), 1, 1, Some(Some(128)), &signs, &linears, &[]);
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+
+        // Ground-truth RTX TP1 full layer + 2 Spark TP2 ranks.
+        let rtx_full_plan = plan_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+        )?;
+        let mut rtx_full_sink = HostArenaSink::new(rtx_full_plan.arena_layout("rtx-full")?);
+        stage_routed_layer(view.snapshot(), &rtx_full_plan, &mut rtx_full_sink)?;
+
+        let mut spark_sinks = Vec::with_capacity(spark_world);
+        let mut spark_specs = Vec::with_capacity(spark_world);
+        for rank in 0..spark_world {
+            let sp = plan_routed_layer_staging(
+                &view,
+                "model.layers.0.mlp",
+                spark_world,
+                rank,
+                true,
+                false,
+                ExpertTileOrder::InputMajor,
+            )?;
+            let mut ss = HostArenaSink::new(sp.arena_layout(&format!("spark-{rank}"))?);
+            stage_routed_layer(view.snapshot(), &sp, &mut ss)?;
+            let res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+                V41Exl3Layer::Backbone(0),
+                &sp,
+            )?;
+            spark_specs.push(build_fitq2_spark_export_spec(&res, ExpertTileOrder::InputMajor)?);
+            spark_sinks.push(ss);
+        }
+
+        // Initial partial RTX residency: experts [0, 1] resident, [2, 3] cold/zeroed.
+        let partial_plan = plan_partial_routed_layer_staging(
+            &view,
+            "model.layers.0.mlp",
+            1,
+            0,
+            false,
+            false,
+            ExpertTileOrder::InputMajor,
+            &[0, 1],
+        )?;
+        let mut partial_sink = HostArenaSink::new(partial_plan.arena_layout("rtx-partial")?);
+        stage_routed_layer(view.snapshot(), &partial_plan, &mut partial_sink)?;
+        let init_mask = build_resident_bitset(4, &[0, 1])?;
+        assert_eq!(
+            uniform_suh_resident(
+                &halves(partial_sink.view_bytes("gate_suh")?),
+                &halves(partial_sink.view_bytes("up_suh")?),
+                hidden,
+                Some(&init_mask),
+            )?,
+            (true, 0),
+            "initial resident [0, 1] must share one SUH"
+        );
+        // Uncached rows 2 and 3 start zeroed.
+        assert!(partial_sink.view_bytes("gate_suh")?[2 * hidden * 2..4 * hidden * 2].iter().all(|&b| b == 0));
+
+        // Promote cold expert 3 into local slot 1 (evicting expert 1) via Fitq2RepackPlan.
+        let mut partial_bufs: BTreeMap<String, Vec<u8>> = partial_plan
+            .arena_regions
+            .iter()
+            .map(|(n, _)| Ok((n.clone(), partial_sink.view_bytes(n)?.to_vec())))
+            .collect::<Result<_>>()?;
+        let partial_res = crate::shared::experts::exl3::fitq2::residency_for_fitq2_layer(
+            V41Exl3Layer::Backbone(0),
+            &partial_plan,
+        )?;
+        let geom = Fitq2TargetGeometry {
+            layer_id: 0,
+            hidden,
+            global_intermediate: inter,
+            experts: 4,
+            gated: true,
+            tile_order: ExpertTileOrder::InputMajor,
+            tiers: partial_res.tiers.clone(),
+            projection_counts: partial_res.projection_counts.clone(),
+        };
+        let mut pull_slot = Vec::new();
+        let mut share_lens = Vec::new();
+        for rank in 0..spark_world {
+            let exp_spec = &spark_specs[rank].experts[3];
+            share_lens.push(exp_spec.total_bytes);
+            for ext in &exp_spec.extents {
+                let src = spark_sinks[rank].view_bytes(&ext.buffer_name)?;
+                pull_slot.extend_from_slice(&src[ext.offset..ext.offset + ext.bytes]);
+            }
+        }
+        let repack = Fitq2RepackPlan::build(
+            &geom,
+            spark_world,
+            3,
+            ExpertCodePair {
+                fc1_marker: spark_specs[0].experts[3].fc1_marker,
+                fc2_marker: spark_specs[0].experts[3].fc2_marker,
+            },
+            SlotBundle { fc1_tier: 0, fc1_local: 1, fc2_tier: 0, fc2_local: 1 },
+            &share_lens,
+        )?;
+        repack.execute_cpu(&pull_slot, &mut partial_bufs)?;
+
+        // Expert 0's SUH/SVH untouched, cold expert 2 still zeroed, promoted expert 3 exact!
+        for rot in ["gate_suh", "up_suh", "down_svh"] {
+            assert_eq!(
+                &partial_bufs[rot][0..hidden * 2],
+                &rtx_full_sink.view_bytes(rot)?[0..hidden * 2],
+                "swapping in expert 3 must not alter resident expert 0 {rot}"
+            );
+            assert!(
+                partial_bufs[rot][2 * hidden * 2..3 * hidden * 2].iter().all(|&b| b == 0),
+                "cold expert 2 {rot} must stay zeroed"
+            );
+            assert_eq!(
+                &partial_bufs[rot][3 * hidden * 2..4 * hidden * 2],
+                &rtx_full_sink.view_bytes(rot)?[3 * hidden * 2..4 * hidden * 2],
+                "promoted expert 3 {rot} must match RTX full ground truth"
+            );
+        }
+
+        let post_mask = build_resident_bitset(4, &[0, 3])?;
+        let post_res = uniform_suh_resident(
+            &halves(&partial_bufs["gate_suh"]),
+            &halves(&partial_bufs["up_suh"]),
+            hidden,
+            Some(&post_mask),
+        );
+        if ragged_swap_in {
+            let err = post_res.unwrap_err().to_string();
+            assert!(err.contains("gate SUH row 3 differs from gate row 0"), "{err}");
+        } else {
+            assert_eq!(post_res?, (true, 0));
+        }
+    }
+    Ok(())
+}

@@ -16,7 +16,7 @@ fn jobs_per_expert(plan: &V41Exl3Residency) -> usize {
 use cuteafd_loader_io::EXL3_READ_BANKS as BANKS;
 pub mod execution;
 pub mod fitq2;
-mod fitq_ws_a8;
+pub(in crate::shared::experts) mod fitq_ws_a8;
 pub(super) mod glmf_fitq2;
 pub mod partial;
 #[cfg(test)]
@@ -115,8 +115,8 @@ pub struct Exl3Weights<'a> {
     pub budget: ExpertLoadBudget,
     /// FITQ WS A8 `B_eff` of these immutable FC2 scales, certified at the first A8 bind.
     fitq_ws_a8_bound: std::cell::OnceCell<f64>,
-    /// Set once the resident gate/up SUH tables are verified uniform (shared FC1 rotation).
-    fitq_ws_a8_shared_suh: std::cell::OnceCell<bool>,
+    /// Set once the resident gate/up SUH tables are verified uniform: `(shared_gate_up, first_resident_row)`.
+    fitq_ws_a8_shared_suh: std::cell::OnceCell<(bool, usize)>,
 }
 
 enum ArenaOwner<'a> {
@@ -756,11 +756,33 @@ impl<'a> Exl3Weights<'a> {
         Ok(*self.fitq_ws_a8_bound.get_or_init(|| bound))
     }
 
+    fn fitq_ws_a8_resident_mask(&self) -> Result<Option<&[u64]>> {
+        if self.layout.partial_residency {
+            let mask = self.layout.resident_bitset.as_deref().with_context(|| {
+                format!(
+                    "layer {:?}: partial-residency FITQ WS A8 layer lacks resident_bitset",
+                    self.layout.layer
+                )
+            })?;
+            Ok(Some(mask))
+        } else {
+            ensure!(
+                self.layout.resident_bitset.is_none(),
+                "layer {:?}: full-residency FITQ WS A8 layer unexpectedly carries resident_bitset",
+                self.layout.layer
+            );
+            Ok(None)
+        }
+    }
+
     /// A one-SUH A8 export rotates every route with row 0 of each projection's table
     /// (broadcast SUH, #750), or with row 0 of `gate_suh` for both projections (shared FC1
-    /// rotation, #622, `shared`): verify once, from the resident tables, that every expert's
-    /// rows equal it. Ungated layers carry `up_suh` only and forbid `shared`. Precedes every
-    /// graph capture: it runs at the first A8 bind.
+    /// rotation, #622, `shared`): verify once, from the resident tables, that every resident
+    /// expert's rows equal it (for partial-residency layers, only resident experts per
+    /// `resident_bitset` are populated and checked; uncached zeroed slots are skipped, and
+    /// `Exl3Execution` refuses launching FITQ WS A8 on partial-residency layers). Ungated
+    /// layers carry `up_suh` only and forbid `shared`. Precedes every graph capture: it runs
+    /// at the first A8 bind.
     pub fn fitq_ws_a8_one_suh(
         &self,
         library: &NativeLibrary,
@@ -768,6 +790,7 @@ impl<'a> Exl3Weights<'a> {
         gated: bool,
         shared: bool,
     ) -> Result<()> {
+        let resident_mask = self.fitq_ws_a8_resident_mask()?;
         if !gated {
             ensure!(
                 !shared,
@@ -782,28 +805,38 @@ impl<'a> Exl3Weights<'a> {
             if self.fitq_ws_a8_shared_suh.get().is_none() {
                 library.cuda_device_synchronize()?;
                 let up = self.read_suh_table(library, "up_suh")?;
-                fitq_ws_a8::uniform_single_suh("up", &up, hidden)
+                let first_row = fitq_ws_a8::uniform_single_suh_resident("up", &up, hidden, resident_mask)
                     .with_context(|| format!("layer {:?}", self.layout.layer))?;
-                let _ = self.fitq_ws_a8_shared_suh.set(false);
+                let _ = self.fitq_ws_a8_shared_suh.set((false, first_row));
             }
             return Ok(());
         }
-        let same = match self.fitq_ws_a8_shared_suh.get() {
-            Some(&same) => same,
+        let (same, first_row) = match self.fitq_ws_a8_shared_suh.get() {
+            Some(&cached) => cached,
             None => {
-                let same = self.read_uniform_suh(library, hidden)?;
-                let _ = self.fitq_ws_a8_shared_suh.set(same);
-                same
+                let cached = self.read_uniform_suh(library, hidden, resident_mask)?;
+                let _ = self.fitq_ws_a8_shared_suh.set(cached);
+                cached
             }
         };
-        ensure!(same || !shared, "layer {:?}: FITQ WS A8 shared rotation needs one SUH for both projections, \
-            but up SUH row 0 differs from gate row 0", self.layout.layer);
+        ensure!(
+            same || !shared,
+            "layer {:?}: FITQ WS A8 shared rotation needs one SUH for both projections, \
+             but up SUH row {first_row} differs from gate row {first_row}",
+            self.layout.layer
+        );
         Ok(())
     }
 
-    fn read_uniform_suh(&self, library: &NativeLibrary, hidden: usize) -> Result<bool> {
+    fn read_uniform_suh(
+        &self,
+        library: &NativeLibrary,
+        hidden: usize,
+        resident_mask: Option<&[u64]>,
+    ) -> Result<(bool, usize)> {
         let [gate, up] = self.read_suh_tables(library)?;
-        fitq_ws_a8::uniform_suh(&gate, &up, hidden).with_context(|| format!("layer {:?}", self.layout.layer))
+        fitq_ws_a8::uniform_suh_resident(&gate, &up, hidden, resident_mask)
+            .with_context(|| format!("layer {:?}", self.layout.layer))
     }
 
     fn read_suh_table(&self, library: &NativeLibrary, name: &str) -> Result<Vec<u16>> {
