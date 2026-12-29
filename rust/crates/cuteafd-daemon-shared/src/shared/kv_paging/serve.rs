@@ -560,9 +560,10 @@ pub struct KvTierServingStats {
 /// housekeeping cannot spin forever (Review #5381 I16).
 const MAX_UNRELEASED_SLOT_RETRIES: u32 = 16;
 
-/// Maximum consecutive non-progressing ticks while waiting for bounded per-tick eviction to free
-/// a GPU `MarkArena` staging slot before falling back to `PrefixCache::take_staging_mark_slot`
-/// (prevents livelock if an async backing vault repeatedly rolls back without going `Down`).
+/// Maximum accumulated non-progressing/rolled-back eviction ticks (without completing a victim
+/// eviction or freeing a GPU `MarkArena` staging slot) before falling back to
+/// `PrefixCache::take_staging_mark_slot` (prevents livelock if an async backing vault repeatedly
+/// rolls back — including after partial multi-unit progress — without going `Down`).
 pub(super) const MAX_MARK_SLOT_EVICT_STALLS: u32 = 8;
 
 /// Completed mark-bearing vaulted restore parked across `poll_and_step` ticks while bounded
@@ -598,8 +599,11 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     /// `MarkSlot` (keyed by `conversation_id`). Released atomically on promotion, cancel, or
     /// shutdown.
     pending_ready_mark_restores: BTreeMap<u64, PendingReadyMarkRestore<M>>,
-    /// Consecutive ticks where `pending_ready_mark_restores` was non-empty, `mark_arena_free() ==
-    /// 0`, and bounded eviction made zero progress (bounded by [`MAX_MARK_SLOT_EVICT_STALLS`]).
+    /// Accumulated non-progressing/rolled-back eviction ticks while `pending_ready_mark_restores`
+    /// is non-empty and `mark_arena_free() == 0` (bounded by [`MAX_MARK_SLOT_EVICT_STALLS`]).
+    /// Resets only on completed eviction (`Progressed`) or queue drain; advancing multi-unit
+    /// `InProgress` ticks are neutral so healthy evictions are never penalized while rollbacks
+    /// accumulate across restarts (Review #5453).
     mark_slot_evict_stalls: u32,
     /// Host positional-mark handle handed from `poll_and_step` (`Ready`) to `apply_ready_restore`
     /// (keyed by `conversation_id`). Released atomically on apply, cancel, disconnect, or shutdown.
@@ -780,6 +784,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     /// per-tick eviction to free a GPU `MarkArena` staging slot.
     pub fn pending_ready_mark_restore_count(&self) -> usize {
         self.pending_ready_mark_restores.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_slot_evict_stalls(&self) -> u32 {
+        self.mark_slot_evict_stalls
     }
 
     fn has_active_mark_bearing_restore(&self, cache: &PrefixCache<E, M>) -> bool {
@@ -2506,21 +2515,28 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     });
                 }
             } else {
-                // Count only genuine eviction progress toward freeing a `MarkSlot`; draining a
-                // rolled-back store in `report.cleanup.drained_clean` is NOT progress (if cleanup
-                // had freed a slot, the `mark_arena_free() > 0` branch above already promoted the
-                // restore; Review #5450).
-                let eviction_advanced = matches!(
-                    mark_evict_outcome,
-                    Some(Ok(SingleEvictProgress::Progressed))
-                ) || (matches!(
-                    mark_evict_outcome,
+                // 3-state stall accounting (Review #5450 + Review #5453):
+                // - `Progressed` (completed victim eviction or tier failover): reset stalls to 0.
+                // - `InProgress` with a genuine forward unit step (`active_evict_after !=
+                //   active_evict_before`): neutral (neither reset nor increment) so long healthy
+                //   multi-unit evictions are never penalized while repeated rollbacks after
+                //   partial progress accumulate monotonically across restarts.
+                // - Everything else (`RolledBack`, non-advancing `InProgress`, `NoVictim`, error,
+                //   or idle while still waiting): increment stalls so breakout fires
+                //   deterministically at `MAX_MARK_SLOT_EVICT_STALLS`.
+                // Draining a rolled-back store in `report.cleanup.drained_clean` is NOT progress
+                // (if cleanup had freed a slot, `mark_arena_free() > 0` above already promoted).
+                match mark_evict_outcome {
+                    Some(Ok(SingleEvictProgress::Progressed)) => {
+                        self.mark_slot_evict_stalls = 0;
+                    }
                     Some(Ok(SingleEvictProgress::InProgress))
-                ) && active_evict_after != active_evict_before);
-                if eviction_advanced {
-                    self.mark_slot_evict_stalls = 0;
-                } else if mark_evict_outcome.is_some() {
-                    self.mark_slot_evict_stalls = self.mark_slot_evict_stalls.saturating_add(1);
+                        if active_evict_after.is_some()
+                            && active_evict_after != active_evict_before => {}
+                    _ => {
+                        self.mark_slot_evict_stalls =
+                            self.mark_slot_evict_stalls.saturating_add(1);
+                    }
                 }
 
                 let no_evictable_victim = self.coordinator.active_eviction().is_none()

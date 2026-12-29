@@ -8760,4 +8760,375 @@ mod mark_side_payload_tests {
         assert_eq!(rt.mark_vault_stats().unwrap().used_bytes, 0);
         Ok(())
     }
+
+    /// Review #5453 `[IMPORTANT]`: when the GPU `MarkArena` is full and a multi-unit victim
+    /// (2 units with `max_evict_units_per_step = 1`) commits unit 0 cleanly (`InProgress`,
+    /// `active_eviction` `None -> Some((id, 1))`) and then repeatedly exceeds the poll budget on
+    /// unit 1 (`RolledBack` + parked cleanup), advancing `InProgress` on unit 0 MUST be neutral
+    /// (neither penalizing healthy multi-unit evictions nor resetting `mark_slot_evict_stalls`
+    /// across victim restarts). Stalls MUST accumulate monotonically to
+    /// `MAX_MARK_SLOT_EVICT_STALLS`, break out deterministically at `2 *
+    /// MAX_MARK_SLOT_EVICT_STALLS` ticks, apply byte-identically via `take_staging_mark_slot`
+    /// fallback, and leave `has_blocking_work() == false` with zero leaked GPU pages, vault slots,
+    /// or host marks!
+    #[test]
+    fn mark_bearing_multi_unit_partial_progress_rollback_breaks_out_via_stall_guard()
+    -> anyhow::Result<()> {
+        use std::collections::BTreeSet;
+        use std::sync::atomic::AtomicUsize;
+
+        struct DelayNonFirstUnitSealVault {
+            inner: HostDdr5Vault,
+            delayed_addrs: Arc<Mutex<BTreeSet<u64>>>,
+            seal_delay_drives: u32,
+            unit0_seals: Arc<AtomicUsize>,
+            delayed_seals: Arc<AtomicUsize>,
+        }
+        impl BackingVault for DelayNonFirstUnitSealVault {
+            fn tier(&self) -> BackingTier {
+                BackingVault::tier(&self.inner)
+            }
+            fn health(&self) -> &TierHealth {
+                self.inner.health()
+            }
+            fn vault_count(&self) -> usize {
+                self.inner.vault_count()
+            }
+            fn vault_layout(&self, id: u32) -> Result<KvVaultLayout, KvPagingError> {
+                self.inner.vault_layout(id)
+            }
+            fn vault_geometry(&self, id: u32) -> Result<VaultComponentGeometry, KvPagingError> {
+                self.inner.vault_geometry(id)
+            }
+            fn vault_capacity(&self, id: u32) -> Result<u32, KvPagingError> {
+                self.inner.vault_capacity(id)
+            }
+            fn vault_free_slots(&self, id: u32) -> Result<u32, KvPagingError> {
+                self.inner.vault_free_slots(id)
+            }
+            fn destination_address_space(&self, d: u32) -> u64 {
+                self.inner.destination_address_space(d)
+            }
+            fn reserve_slot(&mut self, id: u32) -> Result<(u32, u64), KvPagingError> {
+                self.inner.reserve_slot(id)
+            }
+            fn release_slot(&mut self, id: u32, s: u32, g: u64) -> Result<(), KvPagingError> {
+                self.inner.release_slot(id, s, g)
+            }
+            fn submit_seal(&mut self, req: &VaultStoreReq) -> Result<BackingTicket, KvPagingError> {
+                let delayed = self.delayed_addrs.lock().unwrap();
+                if !delayed.is_empty() {
+                    if req.bank_ranges.iter().any(|r| delayed.contains(&r.addr)) {
+                        self.delayed_seals.fetch_add(1, Ordering::SeqCst);
+                        self.inner.push_fault(HostVaultFault::DelayNextTicket {
+                            vault_id: req.vault_id,
+                            drives: self.seal_delay_drives,
+                        });
+                    } else {
+                        self.unit0_seals.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                drop(delayed);
+                self.inner.submit_seal(req)
+            }
+            fn submit_fetch(&mut self, req: &VaultFetchReq) -> Result<BackingTicket, KvPagingError> {
+                self.inner.submit_fetch(req)
+            }
+            fn drive(&mut self) -> Result<(), KvPagingError> {
+                self.inner.drive()
+            }
+            fn poll_ticket(&mut self, ticket: BackingTicket) -> VaultStatus {
+                self.inner.poll_ticket(ticket)
+            }
+            fn has_pending_work(&self) -> bool {
+                self.inner.has_pending_work()
+            }
+            fn mark_down(&mut self, quiescent: bool, reason: String) {
+                self.inner.mark_down(quiescent, reason);
+            }
+        }
+        impl<E: cuteafd_hostcache::copy::CopyEngine, M> ServingVault<E, M>
+            for DelayNonFirstUnitSealVault
+        {
+            fn backing_tier(&self) -> BackingTier {
+                BackingTier::HostDdr5
+            }
+            fn access_vault(
+                &mut self,
+                _cache: &mut PrefixCache<E, M>,
+                f: &mut dyn FnMut(&mut dyn BackingVault),
+            ) -> Result<(), KvPagingError> {
+                f(self);
+                Ok(())
+            }
+        }
+
+        let pages = 8;
+        let mark_slots = 1;
+        let family = MarkSimFamily::new(pages, mark_slots, 4, OpenPageRows::CarriedByMark);
+        let mut cache: PrefixCache<HostCopyEngine<'static>, ()> = PrefixCache::new(
+            family.layout(),
+            PrefixConfig { entries: 4, mark_slots, keep_logits: true, min_tokens: 64 },
+            None,
+        )?;
+        let delayed_addrs = Arc::new(Mutex::new(BTreeSet::new()));
+        let unit0_seals = Arc::new(AtomicUsize::new(0));
+        let delayed_seals = Arc::new(AtomicUsize::new(0));
+        let kv_vault = DelayNonFirstUnitSealVault {
+            inner: family.make_kv_vault(16),
+            delayed_addrs: Arc::clone(&delayed_addrs),
+            // With `max_poll_rounds_per_step = 1`, unit 1 exceeds store poll (2->1) and cancel
+            // poll (1->0), parking in `pending_cleanup` and draining cleanly on the next tick.
+            seal_delay_drives: 2,
+            unit0_seals: Arc::clone(&unit0_seals),
+            delayed_seals: Arc::clone(&delayed_seals),
+        };
+        let mark_vault = family.make_mark_vault((4 * MARK_BYTES) as u64)?;
+        let mapper = PrefixFamilyPageMapper::from_family(&family)?;
+        let mut rt = KvTierRuntime::new(
+            KvTierConfig {
+                mode: KvTierMode::HostDdr5,
+                native_unit_rows: PAGE_ROWS as u16,
+                max_restore_units_per_step: 4,
+                max_evict_units_per_step: 1,
+            },
+            Box::new(kv_vault),
+            None,
+            Box::new(mapper),
+            None,
+            WakeSignal::new(),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(AtomicBool::new(false)),
+        )?
+        .with_max_poll_rounds_per_step(1)
+        .with_mark_vault(Box::new(mark_vault));
+
+        // 1. Capture non-aligned S1 (75 tokens = 2 pages) and vault it cleanly while seals succeed.
+        let t1: Vec<u32> = (0..75u32).map(|i| 6100 + i).collect();
+        let p1 = cache
+            .admit_cold(&family, t1.len(), t1.len(), |ps| ServingPlacement {
+                len: t1.len(),
+                slot: 0,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            })?
+            .placement;
+        family.write_live_snapshot(0, &p1.pages, &t1);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &t1, &p1, After::default())?);
+        cache.release(&family, &p1.pages)?;
+        assert_eq!(
+            rt.ensure_free_pages(&mut cache, &family, pages, None)?,
+            EvictStepResult::InProgress
+        );
+        assert_eq!(
+            rt.ensure_free_pages(&mut cache, &family, pages, None)?,
+            EvictStepResult::Sufficient
+        );
+        assert_eq!(cache.mark_arena_free(), mark_slots);
+
+        // 2. Capture inactive 2-unit GPU snapshot S2 (128 tokens = 2 pages) filling the sole GPU
+        //    MarkSlot (`mark_arena_free() == 0`) while 6 GPU KV pages remain free for S1.
+        let t2: Vec<u32> = (0..(2 * PAGE_ROWS) as u32).map(|i| 7200 + i).collect();
+        let p2 = cache
+            .admit_cold(&family, t2.len(), t2.len(), |ps| ServingPlacement {
+                len: t2.len(),
+                slot: 0,
+                pages: ps,
+                verified_tokens: Vec::new(),
+            })?
+            .placement;
+        assert_eq!(p2.pages.len(), 2);
+        family.write_live_snapshot(0, &p2.pages, &t2);
+        assert!(cache.capture(&family, SnapshotKind::Turn, &t2, &p2, After::default())?);
+        cache.release(&family, &p2.pages)?;
+        assert_eq!(cache.mark_arena_free(), 0);
+        assert_eq!(cache.pool().free(), pages - 2);
+
+        // 3. Arm delay ONLY on unit 1+ of S2 (`p2.pages[1..]`) so unit 0 commits cleanly every
+        //    attempt while unit 1 repeatedly exceeds poll budget, rolls back, and parks cleanup!
+        {
+            let mut addrs = delayed_addrs.lock().unwrap();
+            for &pg in &p2.pages[1..] {
+                for seg in family.page_segments(pg) {
+                    addrs.insert(seg.addr);
+                }
+            }
+        }
+        let q1 = extend_query(&t1);
+        let m1 = rt
+            .match_vaulted_prefix(&q1, &[], false, &family.record_format(), None)
+            .expect("S1 matches in vault");
+        let mut reserve = KvReserve::new(ReserveConfig::new(64, 0, -1, 1024).unwrap(), PAGE_ROWS);
+        let lease1 = reserve.lease(q1.len(), 16, 1, 1024).unwrap();
+        let BeginRestoreOutcome::Admitted {
+            conversation_id: c1,
+            placement: mut p1_restored,
+            ..
+        } = rt.begin_vaulted_restore(
+            &mut cache,
+            &family,
+            &mut reserve,
+            &[],
+            &lease1,
+            None,
+            false,
+            m1.snapshot_id,
+            |ps| ServingPlacement { len: 0, slot: 1, pages: ps, verified_tokens: Vec::new() },
+        )?
+        else {
+            panic!("expected S1 restore admission");
+        };
+        family.live_slot_marks.lock().unwrap()[1].fill(0xCC);
+
+        // 4. Step tick-by-tick:
+        //    - Odd tick `2*k - 1`: unit 0 commits cleanly (`InProgress`, `next_unit_idx == 1`),
+        //      leaving `mark_slot_evict_stalls` UNCHANGED at `k - 1` (never reset on restart!).
+        //    - Even tick `2*k`: unit 1 rolls back and parks cleanup, advancing stalls to `k`.
+        //    - On tick `2 * MAX_MARK_SLOT_EVICT_STALLS`, breakout fires deterministically!
+        let expected_ready_tick = 2 * crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS;
+        let max_ticks = expected_ready_tick + 4;
+        let mut ticks_to_ready = None;
+        let mut ready_meta = None;
+        let mut drained_clean_ticks = 0usize;
+        for tick in 1..=max_ticks {
+            let rep = rt.poll_and_step(&mut cache, &family)?;
+            if rep.cleanup.drained_clean > 0 {
+                drained_clean_ticks += 1;
+            }
+            if let Some(comp) = rep.completions.into_iter().next() {
+                match comp {
+                    RestoreCompletion::Ready { conversation_id, meta, resume, .. } => {
+                        assert_eq!(conversation_id, c1);
+                        assert_eq!(resume, t1.len());
+                        ticks_to_ready = Some(tick);
+                        ready_meta = meta;
+                        break;
+                    }
+                    RestoreCompletion::Failed { reason, .. } => {
+                        panic!("expected Ready via stall-guard fallback, got Failed: {reason}");
+                    }
+                }
+            }
+            assert_eq!(
+                rt.pending_ready_mark_restore_count(),
+                1,
+                "tick {tick} must keep S1 parked until stall bound is reached"
+            );
+            assert!(rt.has_blocking_work());
+            if tick % 2 == 1 {
+                // Unit 0 committed cleanly -> advancing `InProgress` must be neutral!
+                let expected_stalls = tick / 2;
+                assert_eq!(
+                    rt.coordinator()
+                        .active_eviction()
+                        .expect("odd tick must have active eviction after unit 0 commit")
+                        .next_unit_idx,
+                    1,
+                    "tick {tick} must advance S2 to unit 1"
+                );
+                assert_eq!(
+                    rt.mark_slot_evict_stalls(),
+                    expected_stalls,
+                    "tick {tick}: unit 0 restart must neither reset nor increment stalls"
+                );
+            } else {
+                // Unit 1 rolled back and parked cleanup -> stalls increment monotonically!
+                let expected_stalls = tick / 2;
+                assert!(
+                    rt.coordinator().active_eviction().is_none(),
+                    "even tick {tick} must drop active eviction on unit 1 rollback"
+                );
+                assert_eq!(
+                    rt.coordinator().pending_cleanup_holding_card_pages_count(),
+                    1,
+                    "even tick {tick} must park unit 1 rollback tx in pending_cleanup"
+                );
+                assert_eq!(
+                    rt.mark_slot_evict_stalls(),
+                    expected_stalls,
+                    "tick {tick}: unit 1 rollback must accumulate stalls monotonically"
+                );
+            }
+        }
+
+        let ready_tick = ticks_to_ready.expect(
+            "parked mark-bearing restore must break out deterministically despite repeated unit 0 restarts",
+        );
+        assert_eq!(
+            ready_tick, expected_ready_tick,
+            "stall guard must fire right at 2 * MAX_MARK_SLOT_EVICT_STALLS ticks"
+        );
+        assert_eq!(
+            unit0_seals.load(Ordering::SeqCst),
+            crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize,
+            "unit 0 must have committed once per restart cycle"
+        );
+        assert_eq!(
+            delayed_seals.load(Ordering::SeqCst),
+            crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize,
+            "unit 1 must have rolled back once per restart cycle"
+        );
+        assert_eq!(
+            drained_clean_ticks,
+            (crate::shared::kv_paging::serve::MAX_MARK_SLOT_EVICT_STALLS as usize) - 1,
+            "ticks 3, 5, ..., {} each drained the prior rollback cleanup",
+            expected_ready_tick - 1
+        );
+        assert_eq!(rt.pending_ready_mark_restore_count(), 0);
+        assert_eq!(rt.mark_slot_evict_stalls(), 0);
+        assert!(
+            rt.coordinator().tier_health(BackingTier::HostDdr5).is_active(),
+            "backing vault stayed Active throughout repeated multi-unit rollbacks"
+        );
+
+        // 5. Apply ready S1 restore cleanly via `take_staging_mark_slot` fallback (byte-identical
+        //    positional mark + KV rows!).
+        let plan1 = exact_restore_plan(&cache, t1.len(), q1.len());
+        let ctx1 = RestoreContext { native_tokens: &q1, media: &[], approximate_from: None };
+        rt.apply_ready_restore(
+            c1,
+            &mut cache,
+            &family,
+            &mut p1_restored,
+            ready_meta.as_ref(),
+            &plan1,
+            &ctx1,
+        )?;
+        assert_eq!(p1_restored.len, t1.len());
+        assert_eq!(family.live_slot_marks.lock().unwrap()[1], family.expected_mark(&t1));
+        {
+            let kv = family.kv_mem.lock().unwrap();
+            for (pos, &tok) in t1.iter().enumerate() {
+                let pg = p1_restored.pages[pos / PAGE_ROWS] as usize;
+                let row = pos % PAGE_ROWS;
+                let off = pg * LATENT_PAGE_BYTES + row * LATENT_ROW_BYTES;
+                assert_eq!(
+                    &kv[off..off + LATENT_ROW_BYTES],
+                    &expected_latent_row(tok, pos)[..],
+                    "S1 restored KV row {pos} must be byte-identical"
+                );
+            }
+        }
+        assert_eq!(rt.coordinator().accounting().card_clean_drops, 1);
+        assert_eq!(cache.mark_arena_free(), 1);
+        cache.release(&family, &p1_restored.pages)?;
+
+        // 6. Final `poll_and_step` drains tick `expected_ready_tick`'s parked unit 1 rollback tx,
+        //    leaving `has_blocking_work() == false` and zero leaked pages, vault slots, or marks!
+        let drain_rep = rt.poll_and_step(&mut cache, &family)?;
+        assert_eq!(drain_rep.cleanup.drained_clean, 1);
+        assert_eq!(drain_rep.cleanup.remaining, 0);
+        assert_eq!(rt.coordinator().pending_cleanup_count(), 0);
+        assert_eq!(rt.coordinator().unreleased_vault_slot_count(), 0);
+        assert!(
+            !rt.has_blocking_work(),
+            "has_blocking_work() must be false once parked restore promoted and cleanup drained"
+        );
+        assert_eq!(cache.pool().free(), pages, "all GPU KV pages returned cleanly");
+
+        let _ = rt.shutdown(&mut cache, &family, Vec::new())?;
+        assert_eq!(rt.mark_vault_stats().unwrap().used_slots, 0);
+        assert_eq!(rt.mark_vault_stats().unwrap().used_bytes, 0);
+        Ok(())
+    }
 }
