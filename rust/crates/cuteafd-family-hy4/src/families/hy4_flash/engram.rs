@@ -711,6 +711,7 @@ mod tests {
             bf16_target_head: cuteafd_loader_placement::placement::planner::serving::BlasHead::TensorLt,
             target_prefill: None,
             fitq2: None,
+            partial_expert_cache: None,
         })
     }
 

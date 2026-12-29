@@ -158,6 +158,35 @@ pub struct Fitq2Card {
     pub load_bytes: u64,
 }
 
+/// Unified `#1572` partial/online expert cache contract override for `EXPERT_SWAP_BOUNDARY=static|on`
+/// on 1×RTX + Sparks FITQ 2.0 launches (`None` in default `off` mode).
+#[derive(Debug, Clone)]
+pub struct PartialCacheContract {
+    pub pinned_layers: usize,
+    /// Unified single-card weight arena covering whole-pinned `0..pinned_layers` plus partial-cached
+    /// remote layers (`None` during `P == 0` zero-partial dry-run).
+    pub arena_layout: Option<WeightArenaLayout>,
+    /// Exact row capacity bound on GPU 0 RTX expert workspace (`decode_rows` when `P == 0`, `capacity_rows` when `P > 0`).
+    pub workspace_rows: usize,
+    pub card_workspace: [u64; 2],
+    pub card_scratch: Vec<u64>,
+    pub split: cuteafd_loader_placement::placement::expert_cache::Fitq2SplitWorkSizing,
+    pub online: Option<cuteafd_loader_placement::placement::expert_cache::OnlinePullPlanSizing>,
+}
+
+/// Why an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off` placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartialCacheFallback {
+    /// All routed layers already live on cards (`ref_off_onboard_layers >= routed.len()`).
+    AllLayersOnCards,
+    /// GPU 0 had insufficient VRAM above the locked KV pool for split/pull buffers or partial experts.
+    CardVramShortfall { detail: String },
+    /// One or more Sparks lacked capacity for the remote expert layers plus online export buffers.
+    SparkCapacityShortfall { detail: String },
+    /// Another non-GPU / non-Spark budget (e.g. pinned host memory) lacked headroom.
+    HostOrOtherShortfall { detail: String },
+}
+
 #[derive(Debug, Clone)]
 pub struct Hy4Inputs {
     pub cfg: Hy4FlashConfig,
@@ -205,6 +234,8 @@ pub struct Hy4Inputs {
     pub resident_weight_limit: Option<ResidentWeights>,
     /// Bundled ViT owner candidates; None when VISION=off.
     pub vision: Option<cuteafd_loader_plan::placement::still_encoder::StillEncoder>,
+    /// Opt-in `#1572` unified partial/online expert cache contract (`None` when `EXPERT_SWAP_BOUNDARY=off`).
+    pub partial_expert_cache: Option<PartialCacheContract>,
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +243,11 @@ pub struct AdmittedHy4 {
     pub placement: Placement,
     pub solved: ResolvedPlan,
     pub onboard: usize,
+    /// Admitted `#1572` unified partial/online expert cache (`None` in `EXPERT_SWAP_BOUNDARY=off`
+    /// or when fallback to whole-layer `off` occurs).
+    pub partial_expert_cache: Option<cuteafd_loader_placement::placement::expert_cache::Fitq2PartialCacheAdmission>,
+    /// Exact cause when an enabled `EXPERT_SWAP_BOUNDARY=static|on` fell back to whole-layer `off`.
+    pub partial_cache_fallback: Option<PartialCacheFallback>,
 }
 
 impl AdmittedHy4 {
@@ -274,32 +310,61 @@ pub fn spark_link(
     prefill: PrefillShape,
     replies: SparkReplyFormats,
 ) -> Result<Vec<cuteafd_loader_placement::placement::PreparedSparkLink>, Refusal> {
+    spark_link_with_masks(gpu, ranks, prefill, replies, false)
+}
+
+/// Like [`spark_link`], opting into `#1520` §5.4 per-row `u32` cold-route mask staging when
+/// `masked_routes` is `true`. Default `false` stays bit-identical to v10.
+pub fn spark_link_with_masks(
+    gpu: u8,
+    ranks: usize,
+    prefill: PrefillShape,
+    replies: SparkReplyFormats,
+    masked_routes: bool,
+) -> Result<Vec<cuteafd_loader_placement::placement::PreparedSparkLink>, Refusal> {
     use cuteafd_loader_placement::{placement::PreparedSparkLink, placement::SparkEndpointOwners, placement::SparkIntakeCandidates};
     if ranks == 0 {
         return Ok(Vec::new());
     }
     let rings = cuteafd_loader_plan::plan::layout::spark_rings_for_ranks(ranks).map_err(invalid)?;
-    Ok(vec![PreparedSparkLink::endpoint(
-        "hy4_flash.spark",
-        gpu,
-        SparkEndpointOwners {
-            ranks,
-            geometry: cuteafd_core::ExpertGeometry::HY4_FLASH,
-            endpoint: cuteafd_core::SparkEndpoint {
-                ring_depth: None,
-                capacity: u32::try_from(prefill.rows).map_err(|_| Refusal::Overflow("Hy4 transport rows"))?,
-                ingress: cuteafd_core::SparkIngress::Fp8K32,
-                partial_reply_bytes: None,
-            },
-            rings,
+    let owners = SparkEndpointOwners {
+        ranks,
+        geometry: cuteafd_core::ExpertGeometry::HY4_FLASH,
+        endpoint: cuteafd_core::SparkEndpoint {
+            ring_depth: None,
+            capacity: u32::try_from(prefill.rows).map_err(|_| Refusal::Overflow("Hy4 transport rows"))?,
+            ingress: cuteafd_core::SparkIngress::Fp8K32,
+            partial_reply_bytes: None,
         },
-        usize::try_from(prefill.waves).map_err(|_| Refusal::Overflow("Hy4 transport waves"))?,
-        true,
-        true,
-        SparkIntakeCandidates::Probed,
-        replies.prefill(false),
-        Lifetime::TARGET,
-    )?])
+        rings,
+    };
+    let waves = usize::try_from(prefill.waves).map_err(|_| Refusal::Overflow("Hy4 transport waves"))?;
+    let link = if masked_routes {
+        PreparedSparkLink::endpoint_with_masks(
+            "hy4_flash.spark",
+            gpu,
+            owners,
+            waves,
+            true,
+            true,
+            SparkIntakeCandidates::Probed,
+            replies.prefill(false),
+            Lifetime::TARGET,
+        )?
+    } else {
+        PreparedSparkLink::endpoint(
+            "hy4_flash.spark",
+            gpu,
+            owners,
+            waves,
+            true,
+            true,
+            SparkIntakeCandidates::Probed,
+            replies.prefill(false),
+            Lifetime::TARGET,
+        )?
+    };
+    Ok(vec![link])
 }
 
 impl Hy4Inputs {
@@ -395,7 +460,13 @@ impl Hy4Inputs {
             })?;
         let placement = self.execution(&solved)?;
         let onboard = placement.onboard_layers;
-        Ok(AdmittedHy4 { placement, solved, onboard })
+        Ok(AdmittedHy4 {
+            placement,
+            solved,
+            onboard,
+            partial_expert_cache: None,
+            partial_cache_fallback: None,
+        })
     }
 
     pub fn execution(&self, solved: &ResolvedPlan) -> Result<Placement, Refusal> {
@@ -419,6 +490,44 @@ impl Hy4Inputs {
         if local != self.routed[..count] {
             return Err(invalid("resolved onboarding is not the declared ordered prefix"));
         }
+        if let Some(pc) = &self.partial_expert_cache {
+            if self.gpus != 1 {
+                return Err(invalid(format!(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires 1 coordinator GPU, not {}",
+                    self.gpus
+                )));
+            }
+            if self.spark_ranks == 0 {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires active Sparks",
+                ));
+            }
+            if self.fitq2.is_none() {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires a FITQ 2.0 checkpoint",
+                ));
+            }
+            if pc.pinned_layers >= self.routed.len() {
+                return Err(invalid(format!(
+                    "partial expert cache pins {} layers, leaving no Spark-backed remote layers out of {}",
+                    pc.pinned_layers,
+                    self.routed.len()
+                )));
+            }
+            if pc.online.is_some() && self.draft.is_some() {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
+                ));
+            }
+            let capacity_rows = usize::try_from(self.prefill.rows.max(u64::from(self.decode_rows)))
+                .map_err(|_| Refusal::Overflow("Hy4 partial workspace rows"))?;
+            if pc.workspace_rows == 0 || pc.workspace_rows > capacity_rows {
+                return Err(invalid(format!(
+                    "partial expert cache workspace_rows {} outside 1..={capacity_rows}",
+                    pc.workspace_rows
+                )));
+            }
+        }
         let pair = self.gpus == 2;
         let peaks = self.arena_bytes(count)?;
         let layers = modes
@@ -438,8 +547,10 @@ impl Hy4Inputs {
         let tp2 = (pair && count > 0).then(|| Tp2Range { first: local[0], layers: count, peak_bytes: peaks });
         let expert_ranges = (0..self.gpus)
             .map(|gpu| {
-                if pair || count == 0 {
+                if pair {
                     ExpertRange { first: 0, layers: 0, peak_bytes: 0 }
+                } else if count == 0 {
+                    ExpertRange { first: 0, layers: 0, peak_bytes: peaks[gpu] }
                 } else {
                     ExpertRange { first: local[0], layers: count, peak_bytes: peaks[gpu] }
                 }
@@ -478,6 +589,16 @@ impl Hy4Inputs {
 
     fn arena_bytes(&self, count: usize) -> Result<[u64; 2], Refusal> {
         let mut out = [0u64; 2];
+        if let Some(pc) = &self.partial_expert_cache {
+            let ws = pc.card_workspace[0]
+                .checked_add(pc.card_workspace[1])
+                .ok_or(Refusal::Overflow("Hy4 partial expert workspace"))?;
+            let arena = pc.arena_layout.as_ref().map_or(0, |a| a.bytes() as u64);
+            out[0] = arena
+                .checked_add(ws)
+                .ok_or(Refusal::Overflow("Hy4 partial expert bytes"))?;
+            return Ok(out);
+        }
         if count == 0 {
             return Ok(out);
         }
@@ -946,7 +1067,10 @@ impl Hy4Inputs {
             true,
             maximum,
         ));
-        let peak_streams = 1 + cuteafd_loader_placement::push_load::COPY_STREAMS as u64 + 1;
+        let peak_streams = 1
+            + cuteafd_loader_placement::push_load::COPY_STREAMS as u64
+            + 1
+            + u64::from(gpu == 0 && self.partial_expert_cache.as_ref().is_some_and(|pc| pc.online.is_some()));
         out.extend(physical_allowance(
             location,
             cuda_stream_slab_bytes(peak_streams)?,
@@ -981,6 +1105,44 @@ impl Recipe for Hy4Inputs {
             || self.sequences == 0
         {
             return Err(invalid("invalid extent or empty domain"));
+        }
+        if let Some(pc) = &self.partial_expert_cache {
+            if self.gpus != 1 {
+                return Err(invalid(format!(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires 1 coordinator GPU, not {}",
+                    self.gpus
+                )));
+            }
+            if self.spark_ranks == 0 {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires active Sparks",
+                ));
+            }
+            if self.fitq2.is_none() {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY partial expert cache requires a FITQ 2.0 checkpoint",
+                ));
+            }
+            if pc.pinned_layers >= self.routed.len() {
+                return Err(invalid(format!(
+                    "partial expert cache pins {} layers, leaving no Spark-backed remote layers out of {}",
+                    pc.pinned_layers,
+                    self.routed.len()
+                )));
+            }
+            if pc.online.is_some() && self.draft.is_some() {
+                return Err(invalid(
+                    "EXPERT_SWAP_BOUNDARY=on refuses speculative drafting until Step 4 residency-independent combine",
+                ));
+            }
+            let capacity_rows = usize::try_from(self.prefill.rows.max(u64::from(self.decode_rows)))
+                .map_err(|_| Refusal::Overflow("Hy4 partial workspace rows"))?;
+            if pc.workspace_rows == 0 || pc.workspace_rows > capacity_rows {
+                return Err(invalid(format!(
+                    "partial expert cache workspace_rows {} outside 1..={capacity_rows}",
+                    pc.workspace_rows
+                )));
+            }
         }
         let pair = self.gpus == 2;
         let head = self.head_gpu();
@@ -1090,18 +1252,79 @@ impl Recipe for Hy4Inputs {
             });
         }
 
+        let active_partial_cache = self.partial_expert_cache.as_ref();
         let mut requires = Vec::new();
         for (option, &count) in counts.iter().enumerate() {
             let activation = Activation::choice(onboard, option);
-            let local = count == 0 || matches!(self.local, LocalPackage::Installed { .. });
+            let local = count == 0
+                || active_partial_cache.is_some()
+                || matches!(self.local, LocalPackage::Installed { .. });
             let remote = count == self.routed.len()
                 || self.spark_ranks > 0 && self.spark[count].iter().all(|spark| spark.load.is_ok());
             let linked = self.spark_ranks == 0 || count < self.routed.len();
-            if !local || !remote || !linked {
+            if !local
+                || !remote
+                || !linked
+                || active_partial_cache.is_some_and(|pc| pc.pinned_layers != count)
+            {
                 requires.push(Requires { when: Choice { variable: onboard, option }, any_of: vec![] });
                 continue;
             }
-            if count > 0 {
+            if let Some(pc) = active_partial_cache.filter(|pc| pc.pinned_layers == count) {
+                let location = Location::coordinator(0);
+                if let Some(arena) = &pc.arena_layout {
+                    components.extend(with(
+                        weight_arena_components(
+                            arena,
+                            location,
+                            Lifetime::RESIDENT,
+                            maximum,
+                            MemoryKind::Experts,
+                        )?,
+                        &activation,
+                    ));
+                }
+                for (index, &bytes) in pc.card_scratch.iter().enumerate() {
+                    components.extend(with(
+                        buffer(
+                            format!("hy4_flash.expert_workspace.0.{count}.0.scratch.{index}"),
+                            location,
+                            bytes,
+                            Lifetime::RESIDENT,
+                            Category::Workspace,
+                            "Hy4-flash RTX expert workspace",
+                            maximum,
+                        )
+                        .into_iter()
+                        .collect(),
+                        &activation,
+                    ));
+                }
+                components.extend(with(
+                    buffer(
+                        format!("hy4_flash.expert_workspace.0.{count}.0.output"),
+                        location,
+                        pc.card_workspace[1],
+                        Lifetime::RESIDENT,
+                        Category::Workspace,
+                        "Hy4-flash RTX expert workspace",
+                        maximum,
+                    )
+                    .into_iter()
+                    .collect(),
+                    &activation,
+                ));
+                components.extend(with(
+                    cuteafd_loader_placement::placement::expert_cache::fitq2_partial_cache_components(
+                        "hy4_flash",
+                        0,
+                        &pc.split,
+                        pc.online.as_ref(),
+                        maximum,
+                    )?,
+                    &activation,
+                ));
+            } else if count > 0 {
                 let LocalPackage::Installed { backings } = &self.local else { unreachable!() };
                 for (group, backing) in backings
                     .get(count)
@@ -1208,6 +1431,41 @@ impl Recipe for Hy4Inputs {
                                 backing: format!("hy4_flash.spark.{rank}.experts.{count}"),
                             },
                         });
+                    }
+                    if let Some(online) = active_partial_cache
+                        .filter(|pc| pc.pinned_layers == count)
+                        .and_then(|pc| pc.online.as_ref())
+                    {
+                        for (name, group, bytes, category) in [
+                            (
+                                "expert_export",
+                                cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_EXPERT_EXPORT,
+                                online.spark_export_arena_bytes,
+                                Category::Experts,
+                            ),
+                            (
+                                "expert_export_reg",
+                                cuteafd_core::remote_arena::OWNER_REMOTE_ARENA_REGISTRATION,
+                                online.spark_export_reg_bytes,
+                                Category::Transport,
+                            ),
+                        ] {
+                            components.extend(
+                                buffer(
+                                    format!("hy4_flash.spark.{rank}.{name}.{count}"),
+                                    location,
+                                    bytes,
+                                    Lifetime::TARGET,
+                                    category,
+                                    group,
+                                    maximum,
+                                )
+                                .map(|mut c| {
+                                    c.activation = activation.clone();
+                                    c
+                                }),
+                            );
+                        }
                     }
                 }
                 for link in &self.links {
