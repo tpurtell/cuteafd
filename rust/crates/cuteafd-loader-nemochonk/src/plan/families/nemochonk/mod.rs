@@ -1197,7 +1197,7 @@ impl Family for NemoChonk {
                     fits: false,
                     hints: vec![Hint {
                         what: format!("NemoChonk FITQ 2.0 prefill refused: {err}"),
-                        how: "Set EXL3_PREFILL=auto, EXL3_PREFILL=rtx:int8 (routed experts on RTX and Sparks; the package needs a8_block_size 128) or EXL3_PREFILL=exact. The dense core prefills at 16 bits.".into(),
+                        how: "Set EXL3_PREFILL=auto, EXL3_PREFILL=rtx:int8 (routed experts on RTX and Sparks; the package needs a8_block_size 128) or EXL3_PREFILL=exact. Use EXL3_PREFILL=core:exact for 16-bit dense prefill.".into(),
                     }],
                     deployment: base_deployment(catalog.has_mtp),
                 }));

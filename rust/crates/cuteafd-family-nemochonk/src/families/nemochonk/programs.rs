@@ -590,26 +590,22 @@ pub fn compact_core_plan_for_rank(
                 } else {
                     body_rows
                 };
-                let mut layout = ProjectionScratchLayout::for_exact_core(
-                    k,
-                    n,
-                    rows,
-                    fused.is_some(),
-                    book,
-                    width,
-                )?;
-                if resolved.dense_a8_prefill && !is_head && !is_mtp {
+                let prefill_bytes = if resolved.dense_a8_prefill && !is_head && !is_mtp {
                     let name = policy.a8_program.as_ref()
                         .with_context(|| format!("missing NemoChonk dense INT8 prefill for {stem}. Rebuild with dense A8 programs or set EXL3_PREFILL=core:exact"))?;
                     let spec = programs.spec(name)?;
+                    ensure!(
+                        spec.geometry.get("fitq_abi").and_then(serde_json::Value::as_u64) == Some(1),
+                        "NemoChonk dense INT8 prefill {name} requires geometry.fitq_abi=1 for {stem}"
+                    );
                     let bytes = cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(workspace::A8_PREFILL_ROWS, k)?;
                     ensure!(spec.capacity_rows as usize == workspace::A8_PREFILL_ROWS
                         && spec.scratch.get("scratch") == Some(&(bytes as u64)),
                         "invalid dense INT8 prefill capacity or scratch for {stem}");
                     names.insert(name.clone());
-                    layout = layout.with_a8(bytes)?;
-                }
-                if dense_a8_decode && !is_head {
+                    Some(bytes)
+                } else { None };
+                let decode_bytes = if dense_a8_decode && !is_head {
                     let a8d = policy.a8_decode.as_ref().with_context(|| {
                         format!(
                             "PROGRAMS.json lacks NemoChonk FITQ 2.0 dense INT8 decode policy for {stem} \
@@ -666,8 +662,19 @@ pub fn compact_core_plan_for_rank(
                          differs from formula {expected_a8_scratch} B",
                         a8d.input
                     );
-                    layout = layout.with_a8_decode(a8_scratch)?;
-                }
+                    Some(a8_scratch)
+                } else { None };
+                let layout = if let Some(bytes) = prefill_bytes {
+                    workspace::dense_prefill_layout(
+                        k, n, decode_rows, rows, fused.is_some(), book, width, bytes, decode_bytes,
+                    )?
+                } else {
+                    let exact = ProjectionScratchLayout::for_exact_core(k, n, rows, fused.is_some(), book, width)?;
+                    match decode_bytes {
+                        Some(bytes) => exact.with_a8_decode(bytes)?,
+                        None => exact,
+                    }
+                };
                 let slot = if is_mtp {
                     &mut mtp
                 } else if is_head {
@@ -863,28 +870,26 @@ impl<'a> TrellisPrograms<'a> {
                         body_rows,
                         TrellisDType::Bf16,
                     )?;
-                    let mut next = ProjectionLayout::new(&proj.program, body_rows)?;
-                    if a8_prefill {
+                    let decode_bytes = if a8_decode {
+                        proj.bind_a8_decode(programs)?;
+                        Some(proj.program.a8_decode_scratch_bytes()
+                            .context("bound FITQ A8 decode projection missing scratch")?)
+                    } else { None };
+                    let next = if a8_prefill {
                         proj.program.bind_a8(programs)?;
                         let bytes = proj.program.a8_scratch_bytes().context("missing dense INT8 prefill scratch")?;
-                        next.extents.insert("a8", bytes);
-                    }
-                    if a8_decode {
-                        proj.bind_a8_decode(programs)?;
-                        let a8_scratch = proj
-                            .program
-                            .a8_decode_scratch_bytes()
-                            .context("bound FITQ A8 decode projection missing scratch")?;
-                        let extended = ProjectionScratchLayout {
-                            extents: next.extents,
-                            rows: next.rows,
-                        }
-                        .with_a8_decode(a8_scratch)?;
-                        next = ProjectionLayout {
-                            extents: extended.extents,
-                            rows: extended.rows,
-                        };
-                    }
+                        let layout = workspace::dense_prefill_layout(
+                            k.0, k.1, head_rows, body_rows, proj.program.has_fused(), k.3, k.4, bytes, decode_bytes,
+                        )?;
+                        ProjectionLayout { extents: layout.extents, rows: layout.rows }
+                    } else {
+                        let exact = ProjectionLayout::new(&proj.program, body_rows)?;
+                        if let Some(bytes) = decode_bytes {
+                            let layout = ProjectionScratchLayout { extents: exact.extents, rows: exact.rows }
+                                .with_a8_decode(bytes)?;
+                            ProjectionLayout { extents: layout.extents, rows: layout.rows }
+                        } else { exact }
+                    };
                     match &mut body_layout {
                         Some(acc) => acc.merge(&next)?,
                         None => body_layout = Some(next),
@@ -3630,6 +3635,17 @@ pub(super) mod tests {
                     0,
                     &fitq2_backend,
                 )?;
+
+                // Dense A8 ingress must use the same FITQ row-scale ABI as the native program.
+                let mut bad_abi = manifest.clone();
+                for entry in bad_abi["programs"].as_array_mut().unwrap() {
+                    if entry["name"].as_str().unwrap().ends_with("_a8") {
+                        entry["geometry"]["fitq_abi"] = serde_json::json!(0);
+                    }
+                }
+                let bad_bank = library.programs()?.with_manifest_value(bad_abi)?;
+                let err = compact_core_plan_for_rank(&bad_bank, &cfg, &checkpoint, &resolved, 0, true).unwrap_err();
+                assert!(err.to_string().contains("fitq_abi"), "{err:#}");
 
                 // An exact-only prefill bank remains usable with an explicit core override.
                 let mut no_prefill = manifest.clone();

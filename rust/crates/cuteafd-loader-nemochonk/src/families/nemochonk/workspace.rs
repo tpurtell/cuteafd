@@ -799,7 +799,24 @@ pub struct TrellisScratchBytes {
 /// Exported H128 scratch offsets use the compiled capacity even on short prompts.
 pub const A8_PREFILL_ROWS: usize = 4096;
 
-/// Dense trellis scratch bytes (`ProjectionScratchLayout::for_exact_core`) for
+/// Trunk A8 prefill writes the full accumulator but never uses the 16-bit ingress or partials.
+/// Decode and verification share those planes, in 64-row stripes for A8 decode.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_prefill_layout(
+    k: usize, n: usize, decode_rows: usize, rows: usize, fused: bool, book: &str,
+    width: usize, prefill_bytes: usize, decode_bytes: Option<usize>,
+) -> Result<ProjectionScratchLayout> {
+    match decode_bytes {
+        Some(bytes) => ProjectionScratchLayout::for_a8_prefill_a8_decode(
+            k, n, decode_rows, rows, fused, book, width, prefill_bytes, bytes,
+        ),
+        None => ProjectionScratchLayout::for_a8_prefill_exact_decode(
+            k, n, decode_rows, rows, fused, book, width, prefill_bytes,
+        ),
+    }
+}
+
+/// Dense trellis scratch bytes for
 /// one coordinator rank's trunk compact core (`body`), vocabulary head (`head`, half on each rank when split),
 /// and MTP compact core (`mtp` on `head_rank`). Returns zeroes when `compact_core` is empty.
 /// When `dense_a8_decode` is `true` (`#1148`), charges `"a8_decode"` inside `"route arena"` for every
@@ -881,13 +898,7 @@ pub fn trellis_scratch_bytes(
         let width = proj.width();
         let fused = ProjectionScratchLayout::has_fused_k8_route(local_k, local_n, side, width);
         let code = proj.codebook.native_name(proj.bits);
-        let mut layout = ProjectionScratchLayout::for_exact_core(local_k, local_n, rows, fused, code, width)?;
-        if dense_a8_prefill && !is_head && !is_mtp {
-            layout = layout.with_a8(cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(
-                A8_PREFILL_ROWS, local_k,
-            )?)?;
-        }
-        if dense_a8_decode && !is_head {
+        let decode_bytes = if dense_a8_decode && !is_head {
             let owner_n = a8_k_owners.get(&local_k).copied().unwrap_or(local_n).max(local_n);
             let a8_bytes = cuteafd_ffi::dense_trellis::fitq_a8_decode_scratch_bytes(
                 cuteafd_ffi::dense_trellis::FITQ_A8_DECODE_MAX_ROWS,
@@ -895,8 +906,21 @@ pub fn trellis_scratch_bytes(
                 owner_n,
             )
             .map_err(|err| anyhow::anyhow!("NemoChonk FITQ A8 decode scratch for {stem}: {err}"))?;
-            layout = layout.with_a8_decode(a8_bytes)?;
-        }
+            Some(a8_bytes)
+        } else { None };
+        let layout = if dense_a8_prefill && !is_head && !is_mtp {
+            dense_prefill_layout(
+                local_k, local_n, head_rows, rows, fused, code, width,
+                cuteafd_ffi::dense_trellis::fitq_a8_scratch_bytes(A8_PREFILL_ROWS, local_k)?,
+                decode_bytes,
+            )?
+        } else {
+            let exact = ProjectionScratchLayout::for_exact_core(local_k, local_n, rows, fused, code, width)?;
+            match decode_bytes {
+                Some(bytes) => exact.with_a8_decode(bytes)?,
+                None => exact,
+            }
+        };
         let slot = if is_mtp {
             &mut mtp
         } else if is_head {

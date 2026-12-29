@@ -2716,11 +2716,12 @@ impl Fitq2Catalog {
 
     /// Resolve `EXL3_PREFILL` before sizing, for the planner and a directly started server, after
     /// [`Self::resolve_decode`]. The request this returns is the one every later check takes: its routed part names
-    /// INT8 or 16 bits, on the cards and on Sparks alike, and its dense core 16 bits (NemoChonk has no INT8 one).
+    /// INT8 or 16 bits, on the cards and on Sparks alike, and its dense core independently selects INT8
+    /// for compatible activation blocks unless explicitly set to 16 bits.
     /// `auto` runs INT8 where the installed bank holds the `m<capacity>-a8` programs of this launch (`rows`: the
     /// most rows one expert batch has): in the cards' layout, and in the Sparks' when this build holds them. A
     /// separate SM121 build checks the sealed mode on each worker. A layout with only some of the programs is
-    /// refused. Without an installed bank `auto` stays at 16 bits and an explicit `int8` is taken as asked.
+    /// refused. Without an installed bank routed `auto` stays at 16 bits and an explicit `int8` is taken as asked.
     #[allow(clippy::too_many_arguments)]
     pub fn resolve_prefill(
         &self,

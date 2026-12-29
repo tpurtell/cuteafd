@@ -5954,6 +5954,16 @@ mod fitq2_native_tests {
             fitq_prefill: fitq_prefill::Request::Auto, fitq_decode: Default::default(),
         };
         fitq2::verify_fitq2_program_bank(&cfg, &cat, &req)?;
+        // The quantized drafter envelope never prefills. Keep its exact policy, omit only A8 prefill.
+        let mtp = &cat.core_projections["mtp_linear"];
+        let mut bank_doc: Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+        let envelope = bank_doc["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap()
+            .iter_mut().find(|row| row["input_features"] == mtp.shape[1]
+                && row["output_features"] == mtp.stored_outputs && row["sharded_side"] == 1)
+            .expect("MTP envelope policy");
+        assert!(envelope.as_object_mut().unwrap().remove("a8_program").is_some());
+        std::fs::write(&path, serde_json::to_vec(&bank_doc)?)?;
+        fitq2::verify_fitq2_program_bank(&cfg, &cat, &req)?;
         augment_dense_a8(&path, &cfg, &[1, 2]);
         req.fitq_decode = "core:int8".parse::<cuteafd_loader_placement::plan::fitq_decode::Request>().unwrap().opt_in();
         for ranks in [1, 2] {
@@ -9449,6 +9459,18 @@ mod fitq2_native_tests {
                     assert!(report.executable(), "{label}: {:?}", report.hints);
                 }
                 assert_eq!(plan(rtx_int8).memory_layout, automatic.memory_layout, "{label}");
+                let routed_only = fitq_prefill::Request::of(fitq_prefill::Mode::Exact, fitq_prefill::Mode::Int8);
+                assert_eq!(resolve(routed_only, 2752).unwrap(), routed_only);
+                let routed = plan(routed_only);
+                assert!(routed.executable(), "{label}: {:?}", routed.hints);
+                for card in 0..gpus {
+                    let card = format!("rtx{card}");
+                    let body = "dense EXL3/FITQ core projection scratch";
+                    let exact_bytes = owner(&exact, &card, body);
+                    let automatic_bytes = owner(&automatic, &card, body);
+                    assert_eq!(owner(&routed, &card, body), exact_bytes, "{label} {card}");
+                    assert!(automatic_bytes > 0 && automatic_bytes < exact_bytes, "{label} {card}");
+                }
                 let onboarded = automatic.onboard_layers.expect("solved onboard_layers");
                 let installed = |request| workspace::rtx_exl3_workspace_from_fitq2_if_installed(&cfg, Exl3Codebook::FitqF32,
                     cat.routed_manifest.decoder_tiers(), gpus, 2752, request, fitq_decode::Decode::EXACT,
@@ -9487,6 +9509,23 @@ mod fitq2_native_tests {
                         .unwrap_or_else(|e| panic!("{label} {fitq_prefill}: {e:#}"));
                     assert_eq!(report.spark_bank_verified_locally, sparks > 0, "{label}");
                 }
+
+                // Dropping dense A8 metadata must leave a complete routed A8 bank usable.
+                let original = std::fs::read(&manifest).unwrap();
+                let mut missing: Value = serde_json::from_slice(&original).unwrap();
+                for row in missing["families"]["dense_trellis_k6"]["row_policies"].as_array_mut().unwrap() {
+                    row.as_object_mut().unwrap().remove("a8_program");
+                }
+                std::fs::write(&manifest, serde_json::to_vec(&missing).unwrap()).unwrap();
+                for policy in [fitq_prefill::Request::Auto, int8, dense_only] {
+                    let err = verify_fitq2_program_bank(&cfg, &cat, &request(policy)).unwrap_err();
+                    assert!(format!("{err:#}").contains("missing NemoChonk dense INT8 prefill"), "{label} {policy}: {err:#}");
+                }
+                for policy in [routed_only, fitq_prefill::Request::Exact] {
+                    verify_fitq2_program_bank(&cfg, &cat, &request(policy))
+                        .unwrap_or_else(|e| panic!("{label} {policy}: {e:#}"));
+                }
+                std::fs::write(&manifest, original).unwrap();
 
                 // Half a bank is refused, for `auto` too: it would prefill in 16 bits unnoticed.
                 let family = crate::plan::families::nemochonk::exl3_package_family(&cfg).unwrap();
@@ -9753,7 +9792,7 @@ mod fitq2_native_tests {
 
         // 4a. Flash (`fq6`), 1x RTX + 2 Sparks: small PREFILL_ROWS=64 + MTP (`DECODE_ROWS=64`)
         //     must charge BOTH the ~14 MiB target body scratch delta AND the ~21 MiB drafter delta;
-        //     at PREFILL_ROWS=4096 target delta is 0 B while drafter still charges the ~21 MiB delta.
+        //     with A8 prefill the 16-bit partials stay decode-sized even at PREFILL_ROWS=2752.
         let flash_dir = tempfile::tempdir().unwrap();
         let flash_cfg = write_fitq2(
             flash_dir.path(),
@@ -9785,7 +9824,7 @@ mod fitq2_native_tests {
         );
         augment_dense_a8(&flash_manifest, &flash_cfg, &[1]);
 
-        for (prefill_rows, expect_body_delta) in [(64u64, true), (2752u64, false)] {
+        for prefill_rows in [64u64, 2752u64] {
             let make_flash_opts = |decode: fitq_decode::Decode| {
                 let mut opts = plan_options(1, 2, 16, 64);
                 opts.vision = MediaMode::Off;
@@ -9830,14 +9869,18 @@ mod fitq2_native_tests {
             assert_eq!(exact_mtp, want_exact.mtp, "Flash exact mtp prefill={prefill_rows}");
             assert_eq!(int8_mtp, want_int8.mtp, "Flash core:int8 mtp prefill={prefill_rows}");
 
-            if expect_body_delta {
-                let delta_body = int8_body.checked_sub(exact_body).expect("target INT8 delta");
-                assert!(
-                    delta_body >= 13 * 1024 * 1024,
-                    "Flash 1 RTX prefill=64 target INT8 scratch delta should be ~14 MiB, got {delta_body} B"
-                );
+            let delta_body = int8_body.checked_sub(exact_body).expect("target INT8 delta");
+            if prefill_rows == 64 {
+                assert!(delta_body >= 13 * 1024 * 1024, "Flash 64-row target INT8 delta: {delta_body} B");
             } else {
-                assert_eq!(int8_body, exact_body, "Flash 1 RTX prefill=4096 target INT8 delta must be 0 B");
+                // Wide prefill covers the stacked accumulator, but the decode scratch still grows the route arena.
+                assert!(delta_body > 0, "Flash A8 decode scratch must be charged at {prefill_rows} rows");
+                for (decode, actual) in [(false, exact_body), (true, int8_body)] {
+                    let exact_prefill = workspace::trellis_scratch_bytes(
+                        &flash_cfg, &flash_compact, 0, 1, prefill_rows as usize, 64, decode, false,
+                    ).unwrap();
+                    assert!(actual < exact_prefill.body, "Flash dense prefill scratch, A8 decode={decode}");
+                }
             }
             let delta_mtp = int8_mtp.checked_sub(exact_mtp).expect("drafter INT8 delta");
             assert!(

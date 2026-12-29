@@ -148,6 +148,7 @@ pub struct Resolved {
     pub core_view: CoreView,
     pub core_mode: CoreNumericsMode,
     pub fitq_prefill: fitq_prefill::Request,
+    pub default_prefill: fitq_prefill::Request,
     pub dense_a8_prefill: bool,
     pub routed_prefill: fitq_prefill::Policy,
     pub fitq_decode: fitq_decode::Decode,
@@ -183,7 +184,6 @@ impl Resolved {
             .value("ranks", self.ranks())
             .value("core-view", self.core_view.name())
             .value("core-numerics", self.core_mode.label())
-            .value("exl3-prefill", self.routed_prefill.to_string())
             .value("decode-rows", self.decode_rows)
             .value("max-context-tokens", self.context)
             .value("max-sequences", self.concurrency)
@@ -194,6 +194,12 @@ impl Resolved {
             .value("mtp", self.mtp)
             .value("vision", vision_mode_label(self.vision))
             .publish();
+        let prefill = if self.core_mode.is_fitq2_native() { self.fitq_prefill } else { fitq_prefill::Request::Exact };
+        cuteafd_bench::context::set_resolved_with_default(
+            "exl3-prefill",
+            &prefill.to_string(),
+            &self.default_prefill.to_string(),
+        );
         cuteafd_bench::context::set_resolved_with_default(
             "exl3-decode",
             &self.fitq_decode.to_string(),
@@ -537,6 +543,7 @@ fn resolve_inner(
         core_view: args.core_view,
         core_mode,
         fitq_prefill: args.fitq_prefill,
+        default_prefill: if a8_block.is_some() { fitq_prefill::Request::Auto } else { fitq_prefill::Request::Exact },
         dense_a8_prefill: recipe::dense_a8_prefill(args.fitq_prefill, a8_block),
         routed_prefill,
         fitq_decode,
