@@ -429,6 +429,9 @@ pub struct PrefixCache<E: CopyEngine, M = ()> {
     next_id: EntryId,
     /// Family copies were enqueued since the family last drained.
     dirty: bool,
+    /// Monotonic count of completed `family.drain()` calls, used by host-cache restores to avoid
+    /// redundant back-to-back drains when eviction in the same call already drained the family.
+    drain_epoch: u64,
     capture_session: Option<String>,
     /// Where the last admission's restore came from (provenance only).
     restored_session: Option<String>,
@@ -499,6 +502,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             clock: 0,
             next_id: 0,
             dirty: false,
+            drain_epoch: 0,
             capture_session: None,
             restored_session: None,
             stats: PrefixStats::default(),
@@ -2148,6 +2152,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         if self.host.as_ref().and_then(|h| h.payload(key)).is_some_and(|p| p.record_format != family.record_format()) {
             return Ok(None);
         }
+        let drain_before = self.drain_epoch;
         self.reap_marks(family)?;
         let mark = if self.arena_marks() {
             while self.arena.free() == 0 {
@@ -2164,6 +2169,18 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             Ok(parts) => parts,
             Err(error) => { self.give_back(family, mark)?; return Err(error); }
         };
+        // The host restore stream writes this mark (arena slot or freshly allocated pool pages)
+        // without CUDA event ordering against the family's compute stream. `self.dirty` tracks
+        // prefix copies only, not backend compute writes or async GPU BMS commit seals queued
+        // before a non-dirty `release` (item #1596), so ensure the family stream drained since
+        // this mark restore began before issuing H2D DMA on `Stream::Restore`.
+        if self.drain_epoch == drain_before || self.dirty {
+            if let Err(error) = self.drain_unconditional(family) {
+                self.quarantine.push(Quarantined { _pages: Vec::new(), _mark: mark, _draft: None });
+                self.stats.quarantined += 1;
+                return Err(error);
+            }
+        }
         let result = self.host.as_mut().expect("host enabled").restore_mark_with_draft(key, tail, draft_mark);
         if !matches!(result, RestoreOutcome::Done { .. }) {
             if let Err(error) = self.host.as_mut().unwrap().engine_mut().release_barrier(Stream::Restore) {
@@ -2274,9 +2291,15 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     fn drain<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
         if self.dirty {
-            family.drain().map_err(|source| PrefixError::Drain { source })?;
-            self.dirty = false;
+            self.drain_unconditional(family)?;
         }
+        Ok(())
+    }
+
+    fn drain_unconditional<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
+        family.drain().map_err(|source| PrefixError::Drain { source })?;
+        self.dirty = false;
+        self.drain_epoch = self.drain_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -2592,6 +2615,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         }
         let need = self.pool.pages_for(len);
         let fresh = self.pool.need_for(0..need) + self.pool.need_for(0..self.layout.mark_store.pages());
+        let drain_before = self.drain_epoch;
         if !self.make_room_for(family, fresh, None)? {
             return Ok(None);
         }
@@ -2618,8 +2642,6 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             Some(slot) => Some(Mark::Slot(slot)),
             None => self.take_mark_pages()?,
         };
-        // The restore stream writes these pages and the mark: nothing queued may still use them.
-        self.drain(family)?;
         if let Err(source) = self.check_owners(family, &pages) {
             tracing::warn!(target: "cuteafd::prefix", error = %source, "host restore abandoned; prefilling");
             self.stats.restore_failures += 1;
@@ -2660,6 +2682,18 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             draft: draft_mark,
             scores: Vec::new(),
         };
+        // The host restore stream writes `pages`, `mark`, and any `draft` pages without CUDA
+        // event ordering against the family's compute stream. `self.dirty` tracks prefix copies
+        // only, not backend compute writes or async GPU BMS commit seals queued before a
+        // non-dirty `release` (item #1596), so ensure the family stream drained since this
+        // promotion began before issuing H2D DMA on `Stream::Restore`.
+        if self.drain_epoch == drain_before || self.dirty {
+            if let Err(error) = self.drain_unconditional(family) {
+                self.quarantine.push(Quarantined { _pages: pages, _mark: mark, _draft: draft });
+                self.stats.quarantined += 1;
+                return Err(error);
+            }
+        }
         let outcome = self.host.as_mut().expect("checked").restore(hit.key, &target);
         let restored = match outcome {
             RestoreOutcome::Done { .. } => family.host_restored(&pages)

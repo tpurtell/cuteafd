@@ -101,6 +101,7 @@ struct Placement {
 
 enum Op {
     Copy(DeviceRange, DeviceRange),
+    Write(DeviceRange, Vec<u8>),
 }
 
 struct Fake {
@@ -210,10 +211,22 @@ impl Fake {
     }
     fn flush(&self) {
         let mut mem = self.mem.borrow_mut();
-        for Op::Copy(from, to) in self.queue.borrow_mut().drain(..) {
-            let bytes = mem.read_device(from);
-            mem.write_device(to, &bytes);
+        for op in self.queue.borrow_mut().drain(..) {
+            match op {
+                Op::Copy(from, to) => {
+                    let bytes = mem.read_device(from);
+                    mem.write_device(to, &bytes);
+                }
+                Op::Write(to, bytes) => mem.write_device(to, &bytes),
+            }
         }
+    }
+    /// Enqueue an asynchronous GPU write (such as a BMS commit seal queued on the family compute
+    /// stream) onto `page` outside `PrefixCache`, leaving `PrefixCache::dirty` unchanged until
+    /// `PrefixFamily::drain` or a later forward pass flushes the stream.
+    fn queue_async_page_write(&self, page: u32, byte: u8) {
+        let range = DeviceRange { addr: self.page_row(page, 0).addr, bytes: ROWS * ROW };
+        self.queue.borrow_mut().push(Op::Write(range, vec![byte; ROWS * ROW]));
     }
     /// Prefill `tokens[p.len..]` after checking the whole context and the stand-in for masked
     /// rows (page 0 row 0); returns a logit row.
@@ -1867,7 +1880,7 @@ fn restored_pages_only_entries_do_not_block_the_host_quota() {
     // Four two-page snapshots, a chunk each, and one chunk of stand-in tails.
     let host = HostConfig { bytes: 5 * 64, chunk_bytes: 64, min_tokens: 1, ..HostConfig::default() };
     let mut cache = PrefixCache::new(fake.layout(), config(8, 0), Some((host, Shared(fake.mem.clone())))).unwrap();
-    let mut request = |cache: &mut PrefixCache<Shared>, prompt: &[u32]| {
+    let request = |cache: &mut PrefixCache<Shared>, prompt: &[u32]| {
         let (resume, _, p) = serve(cache, &fake, 0, prompt, &[], 16);
         cache.release(&fake, &p.pages).unwrap();
         settle(cache, &fake);
@@ -2353,6 +2366,223 @@ fn private_step_forks_cow_abort_and_failures_preserve_live_lease() {
     fake.fail_copy.set(false);
     fake.forward(&mut placement, &tokens).unwrap();
     cache.release(&fake, &placement.pages).unwrap();
+}
+
+/// Item #1596: a request ending without a turn snapshot frees its pages through `release` while
+/// `PrefixCache::dirty == false` and an async GPU BMS commit seal is still queued on the family's
+/// compute stream. A subsequent host-cache promotion (`promote`) allocates those LIFO-recycled
+/// pages and must drain the family stream unconditionally before `HostCache::restore` writes onto
+/// them on the independent `Stream::Restore`, or the late seal will overwrite the restored KV.
+#[test]
+fn host_promote_drains_pending_async_bms_seal_after_non_dirty_release() {
+    for markless in [false, true] {
+        let mut fake = Fake::new(16, 4, 4);
+        fake.markless = markless;
+        let mut pc = cache(&fake, 4, 1 << 20);
+        let prompt_a = seq(100, 2 * ROWS);
+
+        // 1. Capture prompt A, mirror it to the host tier, and evict it from device so only host holds it.
+        let (_, _, pa) = serve(&mut pc, &fake, 0, &prompt_a, &[], prompt_a.len() + ROWS);
+        pc.release(&fake, &pa.pages).unwrap();
+        fake.mem.borrow_mut().advance(10_000_000);
+        pc.tick();
+        pc.clear(&fake).unwrap();
+        assert_eq!(pc.retained_entry_count(), 0);
+        assert_eq!(pc.pool().free(), pc.pool().capacity());
+
+        // 2. Admit request B cold (leaves `dirty == false`), enqueue an async GPU BMS commit seal on
+        // its pages, then retire B without a turn snapshot (`release` with `dirty == false`).
+        let cold_b = pc
+            .admit_cold(&fake, prompt_a.len(), prompt_a.len(), |pages| Placement {
+                pages,
+                ring: 1,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap()
+            .placement;
+        let b_pages = cold_b.pages.clone();
+        for &page in &b_pages {
+            fake.queue_async_page_write(page, 0xEE);
+        }
+        let drains_before_release = fake.drains.get();
+        pc.release(&fake, &b_pages).unwrap();
+        assert_eq!(
+            fake.drains.get(),
+            drains_before_release,
+            "non-dirty release intentionally skips family.drain on the compute-only path"
+        );
+        assert_eq!(
+            fake.queue.borrow().len(),
+            b_pages.len(),
+            "async BMS commit seals are still queued on the compute stream after non-dirty release"
+        );
+
+        // 3. Admit request C matching prompt A -> host-cache promotion reuses B's LIFO-freed pages.
+        let prompt_c = [prompt_a.as_slice(), &[999]].concat();
+        let drains_before_promote = fake.drains.get();
+        let mut restored = pc
+            .admit(&fake, &prompt_c, prompt_c.len(), false, |pages| Placement {
+                pages,
+                ring: 2,
+                len: 0,
+                ring_from: 0,
+            })
+            .unwrap();
+        assert_eq!(restored.resume, prompt_a.len());
+        assert!(restored.source.as_ref().is_some_and(|s| s.host));
+        assert_eq!(pc.stats().host_promotions, 1);
+        assert!(
+            fake.drains.get() > drains_before_promote,
+            "host-cache promote must drain the family stream unconditionally even when dirty == false (markless={markless})"
+        );
+        assert!(
+            restored.placement.pages.iter().any(|p| b_pages.contains(p)),
+            "LIFO page pool must actually recycle B's freed pages for the regression test to bind"
+        );
+
+        // 4. Advance C with `forward`, which flushes any remaining queued stream work and checks every
+        // restored KV byte against prompt A. Without the unconditional drain before `HostCache::restore`,
+        // B's queued `0xEE` seal write would flush AFTER restore and corrupt C's restored pages.
+        fake.forward(&mut restored.placement, &prompt_c)
+            .expect("late BMS seal must have flushed before host-cache restore wrote recycled pages");
+        pc.release(&fake, &restored.placement.pages).unwrap();
+    }
+}
+
+/// Item #1596 sibling path (`MarkStore::Pool`, e.g. GLM-5.3 Flash): when a device hit has its mark
+/// offloaded to host RAM, `restore_mark` allocates fresh pool pages via `take_mark_pages()` and
+/// writes host mark bytes into them on `Stream::Restore`. It must drain the family stream before
+/// `HostCache::restore_mark_with_draft` so a pending async GPU BMS seal on those LIFO-recycled
+/// pool pages cannot overwrite the restored mark.
+#[test]
+fn host_mark_restore_on_pool_marks_drains_pending_async_bms_seal_after_non_dirty_release() {
+    let fake = Fake::pooled(16, 4);
+    let mut pc = cache(&fake, 4, 1 << 20);
+    let prompt_a = seq(200, 2 * ROWS);
+
+    // 1. Capture prompt A on a `MarkStore::Pool` family, let host store finish so A's KV pages
+    // stay resident on device while its mark lives only on host (`entry.mark == None`).
+    let (_, _, pa) = serve(&mut pc, &fake, 0, &prompt_a, &[], prompt_a.len() + ROWS);
+    pc.release(&fake, &pa.pages).unwrap();
+    fake.mem.borrow_mut().advance(10_000_000);
+    pc.tick();
+    assert_eq!(pc.stats().marks_in_use, 0);
+    assert_eq!(pc.stats().marks_on_host, 1);
+
+    // 2. Admit request B cold (`dirty == false`), enqueue async GPU BMS commit seals on its pool
+    // pages, and retire B without a turn snapshot so those pages sit at the top of the LIFO free list.
+    let cold_b = pc
+        .admit_cold(&fake, MARK_PAGES * ROWS, MARK_PAGES * ROWS, |pages| Placement {
+            pages,
+            ring: 1,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap()
+        .placement;
+    let b_pages = cold_b.pages.clone();
+    assert_eq!(b_pages.len(), MARK_PAGES);
+    for &page in &b_pages {
+        fake.queue_async_page_write(page, 0xEE);
+    }
+    let drains_before_release = fake.drains.get();
+    pc.release(&fake, &b_pages).unwrap();
+    assert_eq!(fake.drains.get(), drains_before_release);
+    assert_eq!(fake.queue.borrow().len(), MARK_PAGES);
+
+    // 3. Admit request C matching prompt A: device hit on KV pages + host mark restore into
+    // `take_mark_pages()` (which recycles `b_pages` LIFO).
+    let prompt_c = [prompt_a.as_slice(), &[777]].concat();
+    let drains_before_admit = fake.drains.get();
+    let mut restored = pc
+        .admit(&fake, &prompt_c, prompt_c.len(), false, |pages| Placement {
+            pages,
+            ring: 2,
+            len: 0,
+            ring_from: 0,
+        })
+        .unwrap();
+    assert_eq!(restored.resume, prompt_a.len());
+    assert_eq!(pc.stats().host_promotions, 0);
+    assert_eq!(pc.stats().mark_promotions, 1);
+    assert!(
+        fake.drains.get() > drains_before_admit,
+        "restore_mark must drain before HostCache::restore_mark_with_draft writes recycled pool pages"
+    );
+
+    // 4. `forward` checks both KV pages and the restored positional ring window: if B's queued
+    // `0xEE` write ran after `restore_mark_with_draft`, `restore_pages` copied corrupted mark bytes
+    // into C's ring and `forward` fails.
+    fake.forward(&mut restored.placement, &prompt_c)
+        .expect("late BMS seal must have flushed before host mark restore wrote recycled pool pages");
+    pc.release(&fake, &restored.placement.pages).unwrap();
+}
+
+/// Item #1596 fail-closed check: if the unconditional drain fails during host-cache `promote` or
+/// `restore_mark` (even when `dirty == false`), admission returns `PrefixError::Drain`, skips the
+/// host-to-device copy, and quarantines the newly allocated destination pages/mark.
+#[test]
+fn host_restore_quarantines_allocated_storage_when_unconditional_drain_fails() {
+    // Part 1: `promote` fail-closed drain error when `dirty == false`.
+    {
+        let fake = Fake::new(16, 4, 4);
+        let mut pc = cache(&fake, 4, 1 << 20);
+        let prompt_a = seq(300, 2 * ROWS);
+        let (_, _, pa) = serve(&mut pc, &fake, 0, &prompt_a, &[], prompt_a.len() + ROWS);
+        pc.release(&fake, &pa.pages).unwrap();
+        fake.mem.borrow_mut().advance(10_000_000);
+        pc.tick();
+        pc.clear(&fake).unwrap();
+
+        let free_before = pc.pool().free();
+        let arena_free_before = pc.arena().free();
+        let host_restores_before = pc.stats().host_promotions;
+        fake.fail_drain.set(true);
+        let err = pc
+            .admit(&fake, &prompt_a, prompt_a.len(), false, |pages| Placement {
+                pages,
+                ring: 1,
+                len: 0,
+                ring_from: 0,
+            })
+            .err()
+            .expect("promote must fail closed when unconditional drain fails");
+        assert!(matches!(err, PrefixError::Drain { .. }), "expected Drain error, got {err:?}");
+        assert_eq!(pc.stats().host_promotions, host_restores_before);
+        assert_eq!(pc.stats().quarantined, 1);
+        assert_eq!(pc.pool().free(), free_before - 2);
+        assert_eq!(pc.arena().free(), arena_free_before - 1);
+        fake.fail_drain.set(false);
+    }
+
+    // Part 2: `restore_mark` (`MarkStore::Pool`) fail-closed drain error when `dirty == false`.
+    {
+        let fake = Fake::pooled(16, 4);
+        let mut pc = cache(&fake, 4, 1 << 20);
+        let prompt_a = seq(400, 2 * ROWS);
+        let (_, _, pa) = serve(&mut pc, &fake, 0, &prompt_a, &[], prompt_a.len() + ROWS);
+        pc.release(&fake, &pa.pages).unwrap();
+        fake.mem.borrow_mut().advance(10_000_000);
+        pc.tick();
+
+        let free_before = pc.pool().free();
+        fake.fail_drain.set(true);
+        let err = pc
+            .admit(&fake, &prompt_a, prompt_a.len(), false, |pages| Placement {
+                pages,
+                ring: 1,
+                len: 0,
+                ring_from: 0,
+            })
+            .err()
+            .expect("restore_mark must fail closed when unconditional drain fails");
+        assert!(matches!(err, PrefixError::Drain { .. }), "expected Drain error, got {err:?}");
+        assert_eq!(pc.stats().mark_promotions, 0);
+        assert_eq!(pc.stats().quarantined, 1);
+        assert_eq!(pc.pool().free(), free_before - MARK_PAGES);
+        fake.fail_drain.set(false);
+    }
 }
 
 #[test]
