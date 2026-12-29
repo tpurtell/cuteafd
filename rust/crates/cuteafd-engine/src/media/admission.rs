@@ -63,6 +63,22 @@ impl<T> MediaWaiter<T> {
             encoded: false,
         })
     }
+    /// Convert a text-only waiter (no media spans and no encode jobs) directly
+    /// into [`MediaReady`] without touching the bounded [`MediaAdmission`] queue.
+    /// Waiters with any media span or encode job are returned unchanged so
+    /// embedding-cache lookup, prefix-skip accounting, and queue backpressure
+    /// stay intact.
+    pub fn into_ready(self) -> Result<MediaReady<T>, Self> {
+        if self.media.spans().is_empty()
+            && self.prepared.is_empty()
+            && self.pins.is_empty()
+            && self.error.is_none()
+        {
+            Ok(MediaReady { waiter: self })
+        } else {
+            Err(self)
+        }
+    }
     fn missing(&self) -> impl Iterator<Item = MediaKey> + '_ {
         self.media
             .needed(self.resume, self.media.prompt_len())
@@ -1288,5 +1304,77 @@ mod tests {
         assert_eq!(queue.flights.len(), 0);
         assert_eq!(queue.cache.bytes(), 0);
         assert_eq!(queue.encoder().cancelled, 3);
+    }
+
+    #[test]
+    fn plain_text_waiter_converts_directly_to_ready_while_media_waiters_require_queue() {
+        // Plain-text waiter (zero spans, zero encode jobs) converts directly without touching a queue.
+        let text = MediaWaiter::new(42usize, RequestMedia::new(Vec::new(), 2, 6).unwrap(), Vec::new(), 0).unwrap();
+        let ready_text = text.into_ready().expect("plain-text waiter must convert directly to MediaReady");
+        assert_eq!(*ready_text.job(), 42);
+        assert_eq!(ready_text.encoding(), (false, 0.0));
+        assert!(!ready_text.cold());
+        assert_eq!(ready_text.retries(), 0);
+        assert_eq!(ready_text.resume(), 0);
+        let ready_text = ready_text.reconcile(4).expect("plain-text reconcile never needs re-encoding");
+        assert_eq!(ready_text.resume(), 4);
+        let (job, media) = ready_text.into_parts();
+        assert_eq!(job, 42);
+        assert!(media.spans().is_empty());
+
+        // Media waiter with uncached span MUST fail into_ready() and stay intact for enqueue.
+        let media_waiter = waiter(1, &[1], 0);
+        let media_waiter = media_waiter
+            .into_ready()
+            .expect_err("media waiter must not bypass MediaAdmission");
+
+        // Even a prefix-skipped media waiter (resume >= span end) MUST stay on MediaAdmission so
+        // cache touches, skip accounting, and reconcile retries remain intact.
+        let skipped = waiter(2, &[2], 2);
+        let skipped = skipped
+            .into_ready()
+            .expect_err("prefix-skipped media waiter must still pass through MediaAdmission");
+
+        // Even a pre-attached media waiter MUST stay on MediaAdmission.
+        let mut cache = EmbeddingCache::new(64);
+        let key = ImageKey([3; 32]);
+        let pin = cache.reserve(key, 8).unwrap();
+        let lease = cache.complete(key, Arc::from([0u8; 8])).unwrap();
+        drop(pin);
+        let mut attached_media = RequestMedia::new(
+            vec![MediaSpan { start: 0, len: 2, key: key.into() }],
+            2,
+            2,
+        )
+        .unwrap();
+        attached_media.attach(lease).unwrap();
+        let attached = MediaWaiter::new(
+            3usize,
+            attached_media,
+            vec![EncodeJob::image(key, [1, 2, 2], Arc::from([3u8; 12]), 2, 2)],
+            0,
+        )
+        .unwrap();
+        let _attached = attached
+            .into_ready()
+            .expect_err("media waiter with spans must still pass through MediaAdmission");
+
+        // Full 16-deep queue rejects a 17th media waiter with QueueFull while plain-text bypasses cleanly.
+        let mut encoder = FakeEncoder::default();
+        encoder.delay_polls = usize::MAX;
+        let mut queue = MediaAdmission::new(EmbeddingCache::new(1024), encoder, 16);
+        queue.enqueue(media_waiter).unwrap();
+        queue.enqueue(skipped).unwrap();
+        for id in 3..=16usize {
+            queue.enqueue(waiter(id, &[id as u8 + 10], 0)).unwrap();
+        }
+        assert_eq!(queue.len(), 16);
+        assert!(matches!(
+            queue.enqueue(waiter(17, &[99], 0)),
+            Err((_, MediaError::QueueFull))
+        ));
+        let plain = MediaWaiter::new(99usize, RequestMedia::new(Vec::new(), 2, 4).unwrap(), Vec::new(), 0).unwrap();
+        assert_eq!(*plain.into_ready().unwrap().job(), 99);
+        assert_eq!(queue.len(), 16);
     }
 }

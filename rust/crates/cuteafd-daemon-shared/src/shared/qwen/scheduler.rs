@@ -643,6 +643,39 @@ fn poll_admission<P, D, T>(kv: AdmissionPoll<T>, followers: &mut Vec<Follower<T>
     }
 }
 
+/// Park a newly ready plain-text request behind a live producer whose shared-start
+/// snapshot will cover it; otherwise return it for immediate admission.
+#[allow(clippy::too_many_arguments)]
+fn maybe_follow<'a, B: Backend<'a>>(
+    engine: &B,
+    cache: &mut PrefixCache<HostCopyEngine<'a>, B::Meta>,
+    prefix: &PrefixArgs,
+    starts: &crate::shared::prefix::MessageStarts,
+    prefills: &PrefillQueue<Prefill<'_, B::Placement, B::Draft>>,
+    followers: &mut Vec<Follower<MediaReady<Prompt>>>,
+    neural: bool,
+    ready: MediaReady<Prompt>,
+) -> Option<MediaReady<Prompt>> {
+    let prompt = ready.job();
+    if cache.enabled()
+        && !prefills.is_empty()
+        && !ready.cold()
+        && prompt.job.probe.is_none()
+        && prompt.keys.spans().is_empty()
+    {
+        if let Some(point) = prefix.shared_start(&prompt.tokens, starts) {
+            // The media waiter's earlier peek can be stale after queueing.
+            cache.tick();
+            let resume = peek_prompt(engine, cache, neural, prompt);
+            if let Some(producer) = shared_producer(prefills, &prompt.tokens, point, resume) {
+                followers.push(Follower { producer, point, ready });
+                return None;
+            }
+        }
+    }
+    Some(ready)
+}
+
 impl<P: Placement, D> Prefill<'_, P, D> {
     fn commit_chunk(&mut self, end: usize, outcome: Result<()>) -> Result<()> {
         outcome?;
@@ -2484,22 +2517,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     if closed { accepted_events.retire(&prompt.job.events); }
                     closed
                 }) {
-                    MediaPoll::Ready(ready) => {
-                        let prompt = ready.job();
-                        if cache.enabled() && !prefills.is_empty() && !ready.cold()
-                            && prompt.job.probe.is_none() && prompt.keys.spans().is_empty() {
-                            if let Some(point) = prefix.shared_start(&prompt.tokens, &starts) {
-                                // The media waiter's earlier peek can be stale after queueing.
-                                cache.tick();
-                                let resume = peek_prompt(engine, cache, neural, prompt);
-                                if let Some(producer) = shared_producer(&prefills, &prompt.tokens, point, resume) {
-                                    followers.push(Follower { producer, point, ready });
-                                    continue;
-                                }
-                            }
-                        }
-                        ready
-                    }
+                    MediaPoll::Ready(ready) => match maybe_follow(
+                        engine, cache, prefix, &starts, &prefills, &mut followers, neural, ready,
+                    ) {
+                        Some(ready) => ready,
+                        None => continue,
+                    },
                     MediaPoll::Failed(prompt, error) => {
                         let _ = prompt.job.events.send(Err(media_failure(error)));
                         accepted_events.retire(&prompt.job.events);
@@ -2654,13 +2677,36 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             drop(request_media); media.cache.prune_reservations();
                             continue;
                         }
-                        let resume = peek_prompt(engine, &cache, neural, &prompt);
+                        // Plain-text requests carry no media spans or encode jobs: bypass the
+                        // bounded `media` queue so 16 queued vision/audio jobs never reject
+                        // text-only traffic with 503 QueueFull (#1604).
+                        let resume = if jobs.is_empty() {
+                            0
+                        } else {
+                            peek_prompt(engine, &cache, neural, &prompt)
+                        };
                         let waiter = MediaWaiter::new(prompt, request_media, jobs, resume)?;
-                        if let Err((_, error)) = media.enqueue(waiter) {
-                            let _ = events.send(Err(media_failure(error)));
-                            accepted_events.retire(&events);
+                        match waiter.into_ready() {
+                            Ok(ready) => {
+                                if ready.job().job.events.is_closed() {
+                                    accepted_events.retire(&ready.job().job.events);
+                                    continue;
+                                }
+                                match maybe_follow(
+                                    engine, cache, prefix, &starts, &prefills, &mut followers, neural, ready,
+                                ) {
+                                    Some(ready) => ready,
+                                    None => continue,
+                                }
+                            }
+                            Err(waiter) => {
+                                if let Err((_, error)) = media.enqueue(waiter) {
+                                    let _ = events.send(Err(media_failure(error)));
+                                    accepted_events.retire(&events);
+                                }
+                                continue;
+                            }
                         }
-                        continue;
                     }
                 },
             };
@@ -4345,6 +4391,963 @@ mod media_failure_tests {
     fn encoder_failure_retains_the_precise_reason() {
         assert!(matches!(super::media_failure(cuteafd_engine::media::MediaError::Encoder("socket died".into())),
             cuteafd_api::openai::NativeFailure::Unavailable(message) if message == "vision encoder unavailable: socket died"));
+    }
+}
+
+#[cfg(test)]
+mod media_bypass_tests {
+    use super::*;
+    use crate::shared::memory::device::{Allocation, Device, Stream};
+    use cuteafd_core::memory_layout::Tag;
+    use cuteafd_engine::media::{EncodeOutput, EncoderTicket, MediaError, MediaSpan};
+    use cuteafd_engine::prefix::{
+        BoxError, FamilyLayout, MarkSlot, MarkStore, PageOwners, PrefixConfig, ReuseRule, TailCopy,
+    };
+    use cuteafd_ffi::{native_library_lifetime_fixture::Fixture, CuteafdDeviceBuffer};
+    use cuteafd_hostcache::copy::DeviceRange;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    const VOCAB: usize = 257;
+    const HIDDEN: usize = 2;
+
+    #[derive(Clone, Default)]
+    struct Placed {
+        len: usize,
+        slot: i32,
+        pages: Vec<u32>,
+        spans: Vec<MediaSpan>,
+    }
+    impl Placement for Placed {
+        fn len(&self) -> usize { self.len }
+        fn set_len(&mut self, len: usize) { self.len = len; }
+        fn units(&self) -> &[u32] { &self.pages }
+        fn slot(&self) -> i32 { self.slot }
+        fn spans(&self) -> &[MediaSpan] { &self.spans }
+    }
+
+    #[derive(Default)]
+    struct Draft;
+    impl DraftState for Draft {
+        fn pending_rows(&self) -> usize { 0 }
+        fn close(&mut self, _: u32) {}
+    }
+
+    #[derive(Default)]
+    struct Family;
+    impl PrefixFamily for Family {
+        type Placement = Placed;
+        fn layout(&self) -> FamilyLayout {
+            FamilyLayout {
+                open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                page_rows: 64,
+                pages: 64,
+                page_bytes: 64,
+                mark_bytes: 0,
+                draft_bytes: 0,
+                rule: ReuseRule::EXACT,
+                mark_store: MarkStore::Arena,
+                page_owners: PageOwners::Uniform,
+                draft_page_bytes: 0,
+            }
+        }
+        fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+            cuteafd_engine::prefix::FamilyKvTierSpec::test_only("test_media_bypass", 64, false, false, false)
+        }
+        fn pages<'p>(&self, p: &'p Placed) -> &'p [u32] { &p.pages }
+        fn commit_point(&self, placement: &Placed) -> usize { placement.len }
+        fn capture(&self, _: MarkSlot, _: &Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+        fn restore(&self, _: Option<MarkSlot>, _: &mut Placed, _: usize) -> Result<(), BoxError> { Ok(()) }
+        fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+        fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+        fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+        fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+    }
+
+    /// Deterministic pure-CPU encoder that holds submitted jobs pending until `release` flips true.
+    struct GatedEncoder {
+        next: u64,
+        inflight: HashMap<u64, EncodeJob>,
+        submitted: Arc<AtomicUsize>,
+        cancelled: Arc<AtomicUsize>,
+        release: Arc<AtomicBool>,
+    }
+
+    impl GatedEncoder {
+        fn new(submitted: Arc<AtomicUsize>, cancelled: Arc<AtomicUsize>, release: Arc<AtomicBool>) -> Self {
+            Self {
+                next: 1,
+                inflight: HashMap::new(),
+                submitted,
+                cancelled,
+                release,
+            }
+        }
+    }
+
+    impl EncoderClient for GatedEncoder {
+        fn submit(&mut self, job: EncodeJob) -> std::result::Result<EncoderTicket, MediaError> {
+            let id = self.next;
+            self.next += 1;
+            self.inflight.insert(id, job);
+            self.submitted.fetch_add(1, Ordering::SeqCst);
+            Ok(EncoderTicket(id))
+        }
+
+        fn poll(&mut self, ticket: EncoderTicket) -> Option<std::result::Result<EncodeOutput, MediaError>> {
+            if !self.release.load(Ordering::Acquire) {
+                return None;
+            }
+            let job = self.inflight.remove(&ticket.0)?;
+            let bytes = job.feature_bytes().expect("valid test job");
+            Some(Ok(EncodeOutput {
+                key: job.key,
+                features: vec![0u8; bytes].into(),
+                elapsed_ms: 1.0,
+            }))
+        }
+
+        fn cancel(&mut self, ticket: EncoderTicket) {
+            if self.inflight.remove(&ticket.0).is_some() {
+                self.cancelled.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl super::Encoder for GatedEncoder {
+        fn available(&self) -> bool { true }
+        fn gpu_turn(&self) -> Option<Arc<crate::shared::gpu_turn::GpuTurn>> { None }
+    }
+
+    struct MediaBypassBackend<'a> {
+        library: &'a NativeLibrary,
+        head: CuteafdDeviceBuffer,
+        stream: *mut std::ffi::c_void,
+        profile: RefCell<[f64; 2]>,
+        slots: usize,
+        cache_entries: usize,
+        user_header: Option<(&'static str, &'static str)>,
+        on_prefill: Box<dyn Fn(&[u32], bool) -> Result<()>>,
+        on_decode: Box<dyn Fn() -> Result<()>>,
+        on_require_live: Box<dyn Fn() -> Result<()>>,
+    }
+
+    impl<'a> MediaBypassBackend<'a> {
+        fn write_logits(&self, count: usize) -> Result<DeviceLogits> {
+            let bytes: Vec<u8> = (0..count)
+                .flat_map(|i| {
+                    let top = (65 + i) % VOCAB;
+                    (0..VOCAB).map(move |v| if v == top { 10.0f32 } else { 0.0f32 })
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            self.library.copy_h2d(self.head, &bytes)?;
+            Ok(DeviceLogits {
+                ptr: self.head.ptr,
+                rows: count,
+                vocab: VOCAB,
+                stride: VOCAB,
+                stream: self.stream,
+                greedy: None,
+            })
+        }
+    }
+
+    impl<'a> Backend<'a> for MediaBypassBackend<'a> {
+        type Placement = Placed;
+        type Draft = Draft;
+        type History = ();
+        type Coordinates = ();
+        type Encoder = GatedEncoder;
+        type Meta = ();
+        type Prefix = Family;
+
+        fn geometry(&self) -> Geometry {
+            Geometry {
+                family: "qwen4",
+                vocab_size: VOCAB,
+                max_context: 2048,
+                slots: self.slots,
+                prefill_rows: 512,
+                decode_rows: self.slots,
+            }
+        }
+        fn user_header(&self) -> Option<(&str, &str)> { self.user_header }
+        fn library(&self) -> &'a NativeLibrary { self.library }
+        fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+        fn prefix_cache(&self, _: &PrefixArgs, _: usize)
+            -> Result<(Family, PrefixCache<HostCopyEngine<'a>, ()>)> {
+            let family = Family;
+            let cache = PrefixCache::<HostCopyEngine<'a>>::new(
+                family.layout(),
+                PrefixConfig {
+                    entries: self.cache_entries,
+                    mark_slots: 0,
+                    keep_logits: false,
+                    min_tokens: 64,
+                },
+                None,
+            )?;
+            Ok((family, cache))
+        }
+        fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+            if let Some(image) = job.media.first() {
+                let mut expanded = vec![10u32; image.tokens];
+                expanded.extend_from_slice(&tokens);
+                let span = MediaSpan { start: 0, len: image.tokens, key: image.key.into() };
+                let keys = MediaKeys::new(&expanded, VOCAB as u32, &[span])?;
+                let media = RequestMedia::new(vec![span], HIDDEN, expanded.len())?;
+                let encode = EncodeJob::image(
+                    image.key,
+                    [image.grid.t, image.grid.h, image.grid.w],
+                    image.rgb8.clone(),
+                    image.tokens,
+                    HIDDEN,
+                );
+                Ok((Prompt { job, tokens: expanded, keys }, media, vec![encode]))
+            } else {
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                let media = RequestMedia::new(Vec::new(), HIDDEN, tokens.len())?;
+                Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+            }
+        }
+        fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+        fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+        fn placement(&self, pages: Vec<u32>, slot: i32) -> Placed {
+            Placed { len: 0, slot, pages, spans: Vec::new() }
+        }
+        fn bind_request(&self, placement: &mut Placed, _: (), media: RequestMedia, _: &[u32], _: usize) -> Result<()> {
+            placement.spans = media.spans().to_vec();
+            Ok(())
+        }
+        fn history(&self, _: &Placed) {}
+        fn require_live(&self) -> Result<()> { (self.on_require_live)() }
+        fn log_table_stats(&self, _: &str) {}
+        fn prefill_device(&self, p: &mut Placed, tokens: &[u32], _: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+            (self.on_prefill)(tokens, !p.spans.is_empty())?;
+            p.len += tokens.len();
+            Ok(Some(self.write_logits(1)?))
+        }
+        fn verify_device(&self, sequences: &mut [(&mut Placed, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+            (self.on_decode)()?;
+            let count = sequences.len();
+            for (p, tokens) in sequences.iter_mut() {
+                p.len += tokens.len();
+            }
+            Ok(Some(self.write_logits(count)?))
+        }
+        fn score_device(&self, sequences: &mut [(&mut Placed, &[u32])], pool: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+            self.verify_device(sequences, false, pool)
+        }
+        fn prefill_draft(&self, _: &Placed, _: usize, _: &[u32], _: Option<u32>, _: &mut Draft) -> Result<()> { Ok(()) }
+        fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+        fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+            crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+        }
+        fn draft(&self, _: &mut [DraftSeq<'_, Placed, Draft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+            unreachable!()
+        }
+        fn accept(&self, _: &mut [Verified<'_, Placed, Draft, ()>], _: bool) -> Result<()> { Ok(()) }
+    }
+
+    fn make_media_request(prompt: &str, key_byte: u8, max_tokens: usize)
+        -> (NativeRequest, mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>) {
+        let (mut req, ev) = super::testing::native_request(prompt, max_tokens);
+        req.media.push(Arc::new(cuteafd_loader_io::media::PreparedImage {
+            key: cuteafd_core::media::ImageKey([key_byte; 32]),
+            encoder: cuteafd_loader_io::media::EncoderId([1; 32]),
+            processor: cuteafd_loader_io::media::PreprocessId([2; 32]),
+            grid: cuteafd_loader_io::media::ImageGrid { t: 1, h: 2, w: 2 },
+            rgb8: Arc::from([key_byte; 12]),
+            pixels: cuteafd_core::media::ImagePixels {
+                source: [28, 28],
+                content: [0, 0, 28, 28],
+                canvas: [28, 28],
+            },
+            tokens: 2,
+        }));
+        (req, ev)
+    }
+
+    fn drain_success(ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>) -> (bool, usize, bool) {
+        let (mut saw_ready, mut emitted, mut saw_finish) = (false, 0usize, false);
+        while let Some(item) = ev.blocking_recv() {
+            match item.expect("expected request success, got failure") {
+                InferenceChunk::Ready { .. } => saw_ready = true,
+                InferenceChunk::Token { .. } => emitted += 1,
+                InferenceChunk::Text { content_tokens, .. } => emitted += content_tokens,
+                InferenceChunk::Finish { .. } => {
+                    saw_finish = true;
+                    break;
+                }
+            }
+        }
+        (saw_ready, emitted, saw_finish)
+    }
+
+    /// #1604: When 16 media requests fill the media encode queue to capacity:
+    /// 1. A 17th media request still fails closed with 503 QueueFull (`Unavailable`).
+    /// 2. Plain-text requests (zero encode jobs) bypass `media.enqueue` and are admitted
+    ///    and served cleanly while all 16 media requests remain pending in `media`.
+    /// 3. Once the encoder finishes, all 16 queued media requests complete cleanly.
+    #[test]
+    fn plain_text_bypasses_full_media_queue_while_media_17_gets_queue_full() -> Result<()> {
+        const MEDIA_QUEUE_CAP: usize = 16;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/media-bypass-head"))?;
+        let dir = super::testing::byte_tokenizer();
+
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(64 * 1024),
+            GatedEncoder::new(Arc::clone(&submitted), Arc::clone(&cancelled), Arc::clone(&release)),
+            MEDIA_QUEUE_CAP,
+        );
+        let backend = MediaBypassBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            slots: 4,
+            cache_entries: 0,
+            user_header: None,
+            on_prefill: Box::new(|_, _| Ok(())),
+            on_decode: Box::new(|| Ok(())),
+            on_require_live: Box::new(|| Ok(())),
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let (tx, mut rx) = mpsc::channel(64);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        std::thread::scope(|scope| -> Result<()> {
+            let submitted_d = Arc::clone(&submitted);
+            let release_d = Arc::clone(&release);
+            let stats_ref = &stats;
+            let driver = scope.spawn(move || -> Result<()> {
+                ready_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("scheduler did not signal ready");
+
+                // 1. Fill the 16-deep media queue with 16 distinct pending vision jobs.
+                let mut media_evs = Vec::with_capacity(MEDIA_QUEUE_CAP);
+                for i in 1..=MEDIA_QUEUE_CAP {
+                    let (req, ev) = make_media_request("m", i as u8, 1);
+                    tx.blocking_send(req)?;
+                    media_evs.push(ev);
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while submitted_d.load(Ordering::SeqCst) < MEDIA_QUEUE_CAP {
+                    assert!(Instant::now() < deadline, "timed out waiting for 16 media jobs to enqueue");
+                    std::thread::yield_now();
+                }
+
+                // 2. A 17th media request MUST still fail closed with 503 QueueFull.
+                let (req17, mut ev17) = make_media_request("m", 99, 1);
+                tx.blocking_send(req17)?;
+                match ev17.blocking_recv() {
+                    Some(Err(NativeFailure::Unavailable(msg))) => {
+                        assert!(
+                            msg.contains("media pending queue is full"),
+                            "expected QueueFull message, got: {msg}"
+                        );
+                    }
+                    other => panic!("17th media request must receive 503 QueueFull, got: {other:?}"),
+                }
+
+                // 3. While all 16 media jobs STILL occupy `media`, plain-text requests must
+                //    bypass `media.enqueue` and complete cleanly without 503 QueueFull.
+                for ev in &mut media_evs {
+                    assert!(
+                        matches!(ev.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+                        "media requests must still be queued waiting for encoder"
+                    );
+                }
+                for _ in 0..4 {
+                    let (req, mut ev) = super::testing::native_request("hello", 2);
+                    tx.blocking_send(req)?;
+                    let (saw_ready, emitted, saw_finish) = drain_success(&mut ev);
+                    assert!(saw_ready && saw_finish, "plain-text request must finish cleanly");
+                    assert_eq!(emitted, 2, "plain-text request must emit requested tokens");
+                }
+                assert_eq!(submitted_d.load(Ordering::SeqCst), MEDIA_QUEUE_CAP);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let snap = stats_ref.lock().unwrap();
+                    if snap["requests"].as_u64().unwrap_or(0) >= 4 {
+                        assert_eq!(snap["media"]["pending"], serde_json::json!(MEDIA_QUEUE_CAP));
+                        break;
+                    }
+                    drop(snap);
+                    assert!(Instant::now() < deadline, "timed out waiting for stats publish after plain-text requests");
+                    std::thread::yield_now();
+                }
+
+                // 4. Release the encoder: all 16 queued media requests now drain and finish cleanly.
+                release_d.store(true, Ordering::Release);
+                for mut ev in media_evs {
+                    let (saw_ready, emitted, saw_finish) = drain_success(&mut ev);
+                    assert!(saw_ready && saw_finish && emitted == 1);
+                }
+                drop(tx);
+                Ok(())
+            });
+
+            let res = schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(4),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || {
+                    let _ = ready_tx.send(());
+                    Ok(())
+                },
+            );
+            driver.join().unwrap()?;
+            res
+        })?;
+
+        assert!(media.is_empty(), "media queue must be empty after clean drain");
+        assert_eq!(cancelled.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    /// #1604: Pre-admission plain-text cancellation, mid-decode cancellation, clean shutdown
+    /// with cancelled media waiters, and terminal fault shutdown with full media queue + live/buffered
+    /// plain-text requests all clean up with zero leaks and zero bare EOFs.
+    #[test]
+    fn plain_text_bypass_cancellation_drop_and_shutdown_cleanup() -> Result<()> {
+        const MEDIA_QUEUE_CAP: usize = 16;
+        let dir = super::testing::byte_tokenizer();
+
+        // Part A: Pre-admission drop + mid-decode cancellation + clean shutdown with 16 media waiters.
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/cancel-clean-head"))?;
+
+            let submitted = Arc::new(AtomicUsize::new(0));
+            let cancelled = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new(AtomicBool::new(false));
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(64 * 1024),
+                GatedEncoder::new(Arc::clone(&submitted), Arc::clone(&cancelled), Arc::clone(&release)),
+                MEDIA_QUEUE_CAP,
+            );
+            let prefilled_first_tokens = Arc::new(Mutex::new(Vec::<u32>::new()));
+            let prefilled_hook = Arc::clone(&prefilled_first_tokens);
+            let backend = MediaBypassBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                slots: 2,
+                cache_entries: 0,
+                user_header: None,
+                on_prefill: Box::new(move |tokens, _| {
+                    prefilled_hook.lock().unwrap().push(tokens[0]);
+                    Ok(())
+                }),
+                on_decode: Box::new(|| Ok(())),
+                on_require_live: Box::new(|| Ok(())),
+            };
+            let stats = Mutex::new(serde_json::Value::Null);
+            let (tx, mut rx) = mpsc::channel(64);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+            std::thread::scope(|scope| -> Result<()> {
+                let submitted_d = Arc::clone(&submitted);
+                let driver = scope.spawn(move || -> Result<()> {
+                    ready_rx.recv_timeout(Duration::from_secs(5)).expect("scheduler ready");
+                    let mut media_evs = Vec::with_capacity(MEDIA_QUEUE_CAP);
+                    for i in 1..=MEDIA_QUEUE_CAP {
+                        let (req, ev) = make_media_request("m", i as u8, 1);
+                        tx.blocking_send(req)?;
+                        media_evs.push(ev);
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while submitted_d.load(Ordering::SeqCst) < MEDIA_QUEUE_CAP {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+
+                    // 1. Pre-cancelled plain-text request: receiver dropped BEFORE send.
+                    let (req_precancel, ev_precancel) = super::testing::native_request("X", 4);
+                    drop(ev_precancel);
+                    tx.blocking_send(req_precancel)?;
+
+                    // 2. Mid-decode cancelled plain-text request: drop receiver after Ready.
+                    let (req_midcancel, mut ev_midcancel) = super::testing::native_request("Y", 32);
+                    tx.blocking_send(req_midcancel)?;
+                    assert!(matches!(ev_midcancel.blocking_recv(), Some(Ok(InferenceChunk::Ready { .. }))));
+                    drop(ev_midcancel);
+
+                    // 3. Subsequent plain-text requests still get slots cleanly (zero leaked slots!).
+                    for prompt in ["A", "B", "C"] {
+                        let (req, mut ev) = super::testing::native_request(prompt, 2);
+                        tx.blocking_send(req)?;
+                        let (saw_ready, emitted, saw_finish) = drain_success(&mut ev);
+                        assert!(saw_ready && saw_finish && emitted == 2);
+                    }
+
+                    // 4. Cancel all 16 pending media clients and close sender: clean shutdown!
+                    drop(media_evs);
+                    drop(tx);
+                    Ok(())
+                });
+
+                let res = schedule(
+                    &backend,
+                    dir.path(),
+                    &mut rx,
+                    &stats,
+                    2,
+                    Drafts::None,
+                    DraftLength::default(),
+                    vec![],
+                    DecodeShareArgs { decode_share: 0.2 },
+                    &PrefixArgs::sidecar_device_only(2),
+                    LoopAbortConfig::default(),
+                    SelectPlacement::Host,
+                    &mut media,
+                    None,
+                    None,
+                    || {
+                        let _ = ready_tx.send(());
+                        Ok(())
+                    },
+                );
+                driver.join().unwrap()?;
+                res
+            })?;
+
+            let prefilled = prefilled_first_tokens.lock().unwrap();
+            assert!(
+                !prefilled.contains(&u32::from(b'X')),
+                "pre-cancelled bypassed plain-text request must never reach prefill: {prefilled:?}"
+            );
+            assert!(media.is_empty(), "all cancelled media waiters must drain on shutdown");
+            assert_eq!(cancelled.load(Ordering::SeqCst), MEDIA_QUEUE_CAP);
+        }
+
+        // Part B: Terminal scheduler failure while 16 media waiters occupy `media`, 1 bypassed
+        // plain-text request is active, and 1 plain-text request is buffered in `receive`.
+        {
+            let fixture = Fixture::build_for_tests()?;
+            let library = fixture.load()?;
+            fixture.configure_memory(&library, 0, 1 << 30)?;
+            fixture.immediate_copies(&library)?;
+            let device = Device { library: &library, id: 0 };
+            let stream = Stream::new(device)?;
+            let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/cancel-fault-head"))?;
+
+            let submitted = Arc::new(AtomicUsize::new(0));
+            let cancelled = Arc::new(AtomicUsize::new(0));
+            let release = Arc::new(AtomicBool::new(false));
+            let mut media = MediaAdmission::new(
+                cuteafd_engine::media::EmbeddingCache::new(64 * 1024),
+                GatedEncoder::new(Arc::clone(&submitted), Arc::clone(&cancelled), Arc::clone(&release)),
+                MEDIA_QUEUE_CAP,
+            );
+            let fail_live = Arc::new(AtomicBool::new(false));
+            let fail_prefill = Arc::clone(&fail_live);
+            let fail_check = Arc::clone(&fail_live);
+            let (tx, mut rx) = mpsc::channel(64);
+            let (req_buffered, mut ev_buffered) = super::testing::native_request("B", 4);
+            let buffered_slot = Mutex::new(Some(req_buffered));
+            let tx_hook = tx.clone();
+            let backend = MediaBypassBackend {
+                library: &library,
+                head: head.buffer,
+                stream: stream.raw,
+                profile: RefCell::new([0.0; 2]),
+                slots: 1,
+                cache_entries: 0,
+                user_header: None,
+                on_prefill: Box::new(move |_, _| {
+                    if let Some(buffered) = buffered_slot.lock().unwrap().take() {
+                        tx_hook.try_send(buffered).unwrap();
+                    }
+                    fail_prefill.store(true, Ordering::Release);
+                    Ok(())
+                }),
+                on_decode: Box::new(|| Ok(())),
+                on_require_live: Box::new(move || {
+                    if fail_check.load(Ordering::Acquire) {
+                        anyhow::bail!("injected terminal fault");
+                    }
+                    Ok(())
+                }),
+            };
+            let stats = Mutex::new(serde_json::Value::Null);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let mut media_evs = Vec::with_capacity(MEDIA_QUEUE_CAP);
+            let (req_active, mut ev_active) = super::testing::native_request("A", 4);
+
+            let res = std::thread::scope(|scope| -> Result<()> {
+                let submitted_d = Arc::clone(&submitted);
+                let mut media_reqs = Vec::with_capacity(MEDIA_QUEUE_CAP);
+                for i in 1..=MEDIA_QUEUE_CAP {
+                    let (req, ev) = make_media_request("m", i as u8, 1);
+                    media_reqs.push(req);
+                    media_evs.push(ev);
+                }
+                let driver = scope.spawn(move || -> Result<()> {
+                    ready_rx.recv_timeout(Duration::from_secs(5)).expect("scheduler ready");
+                    for req in media_reqs {
+                        tx.blocking_send(req)?;
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while submitted_d.load(Ordering::SeqCst) < MEDIA_QUEUE_CAP {
+                        assert!(Instant::now() < deadline);
+                        std::thread::yield_now();
+                    }
+                    tx.blocking_send(req_active)?;
+                    Ok(())
+                });
+
+                let health = crate::shared::api::EngineHealth::new();
+                let _health_guard = crate::shared::api::scope_engine_health(health.clone());
+                let res = schedule(
+                    &backend,
+                    dir.path(),
+                    &mut rx,
+                    &stats,
+                    1,
+                    Drafts::None,
+                    DraftLength::default(),
+                    vec![],
+                    DecodeShareArgs { decode_share: 0.2 },
+                    &PrefixArgs::sidecar_device_only(1),
+                    LoopAbortConfig::default(),
+                    SelectPlacement::Host,
+                    &mut media,
+                    None,
+                    None,
+                    || {
+                        let _ = ready_tx.send(());
+                        Ok(())
+                    },
+                );
+                assert!(!health.is_healthy(), "scoped EngineHealth must record terminal failure");
+                driver.join().unwrap()?;
+                res
+            });
+
+            assert!(res.is_err(), "injected require_live fault must fail schedule");
+            assert!(media.is_empty(), "terminal failure must drain all media waiters");
+            assert_eq!(cancelled.load(Ordering::SeqCst), MEDIA_QUEUE_CAP);
+            let assert_worker_err = |label: &str, ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| {
+                let mut err_count = 0usize;
+                while let Ok(item) = ev.try_recv() {
+                    if let Err(NativeFailure::Worker(msg)) = item {
+                        assert!(msg.contains("injected terminal fault"), "{label}: unexpected msg {msg}");
+                        err_count += 1;
+                    }
+                }
+                assert_eq!(err_count, 1, "{label} must receive exactly one Worker failure, never bare EOF");
+            };
+            assert_worker_err("active bypassed plain-text", &mut ev_active);
+            assert_worker_err("receive-buffered plain-text", &mut ev_buffered);
+            for (idx, ev) in media_evs.iter_mut().enumerate() {
+                assert_worker_err(&format!("media waiter #{idx}"), ev);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// #1604 ordering/starvation check: when a media request finishes encoding while a plain-text
+    /// request occupies the sole lane, the ready media request is admitted ahead of a newly
+    /// arriving plain-text request in `receive`.
+    #[test]
+    fn ready_media_request_retains_priority_over_incoming_plain_text() -> Result<()> {
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/media-priority-head"))?;
+        let dir = super::testing::byte_tokenizer();
+
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(64 * 1024),
+            GatedEncoder::new(Arc::clone(&submitted), Arc::clone(&cancelled), Arc::clone(&release)),
+            16,
+        );
+        let (tx, mut rx) = mpsc::channel(16);
+        let (req_late_text, mut ev_late_text) = super::testing::native_request("Z", 1);
+        let late_text_slot = Mutex::new(Some((tx.clone(), req_late_text)));
+        let release_hook = Arc::clone(&release);
+        let admission_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+        let order_hook = Arc::clone(&admission_order);
+        let backend = MediaBypassBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            slots: 1,
+            cache_entries: 0,
+            user_header: None,
+            on_prefill: Box::new(move |tokens, has_media| {
+                let tag = if has_media {
+                    "media"
+                } else if tokens[0] == u32::from(b'A') {
+                    "first_text"
+                } else {
+                    "late_text"
+                };
+                order_hook.lock().unwrap().push(tag);
+                Ok(())
+            }),
+            on_decode: Box::new(move || {
+                // While `first_text` executes its final decode step on the sole slot,
+                // release the queued media encode AND enqueue `late_text` in `receive`,
+                // dropping the cloned sender immediately so `driver` controls shutdown.
+                release_hook.store(true, Ordering::Release);
+                if let Some((tx_hook, late)) = late_text_slot.lock().unwrap().take() {
+                    tx_hook.try_send(late).unwrap();
+                }
+                Ok(())
+            }),
+            on_require_live: Box::new(|| Ok(())),
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        std::thread::scope(|scope| -> Result<()> {
+            let submitted_d = Arc::clone(&submitted);
+            let driver = scope.spawn(move || -> Result<()> {
+                ready_rx.recv_timeout(Duration::from_secs(5)).expect("scheduler ready");
+
+                // 1. Enqueue a pending media request.
+                let (req_media, mut ev_media) = make_media_request("M", 7, 1);
+                tx.blocking_send(req_media)?;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while submitted_d.load(Ordering::SeqCst) < 1 {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+
+                // 2. Enqueue `first_text` (max_tokens=2: 1 prefill + 1 decode step).
+                let (req_first_text, mut ev_first_text) = super::testing::native_request("A", 2);
+                tx.blocking_send(req_first_text)?;
+                assert_eq!(drain_success(&mut ev_first_text), (true, 2, true));
+                assert_eq!(drain_success(&mut ev_media), (true, 1, true));
+                assert_eq!(drain_success(&mut ev_late_text), (true, 1, true));
+                drop(tx);
+                Ok(())
+            });
+
+            let res = schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                1,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(1),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || {
+                    let _ = ready_tx.send(());
+                    Ok(())
+                },
+            );
+            driver.join().unwrap()?;
+            res
+        })?;
+
+        assert_eq!(
+            *admission_order.lock().unwrap(),
+            vec!["first_text", "media", "late_text"],
+            "ready media request must be admitted ahead of newly arriving plain text"
+        );
+        Ok(())
+    }
+
+    /// #1604: Bypassed plain-text requests still run `maybe_follow`, coalescing behind a live
+    /// shared-start producer even while 16 pending media requests fill `media`.
+    #[test]
+    fn plain_text_bypass_preserves_shared_start_follower_coalescing() -> Result<()> {
+        const MEDIA_QUEUE_CAP: usize = 16;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 4 * VOCAB * 4, Tag::workspace("test/media-follow-head"))?;
+        let dir = super::testing::byte_tokenizer();
+        let tok_path = dir.path().join("tokenizer.json");
+        let mut tok_json: serde_json::Value = serde_json::from_slice(&std::fs::read(&tok_path)?)?;
+        tok_json["pre_tokenizer"] = serde_json::json!({"type": "Whitespace"});
+        tok_json["added_tokens"] = serde_json::json!([{
+            "id": 256,
+            "content": "<|user|>",
+            "single_word": false,
+            "lstrip": false,
+            "rstrip": false,
+            "normalized": false,
+            "special": true
+        }]);
+        std::fs::write(&tok_path, tok_json.to_string())?;
+
+        let submitted = Arc::new(AtomicUsize::new(0));
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(64 * 1024),
+            GatedEncoder::new(Arc::clone(&submitted), Arc::clone(&cancelled), Arc::clone(&release)),
+            MEDIA_QUEUE_CAP,
+        );
+        let (sent_both_tx, sent_both_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let sent_both_rx = Mutex::new(Some(sent_both_rx));
+        let backend = MediaBypassBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            slots: 4,
+            cache_entries: 8,
+            user_header: Some(("<|user|>", "")),
+            on_prefill: Box::new(move |_, _| {
+                // Hold the producer's first chunk until both requests are queued in `receive`
+                // so the sibling always arrives while `producer.done < point`.
+                if let Some(rx) = sent_both_rx.lock().unwrap().take() {
+                    rx.recv_timeout(Duration::from_secs(5))
+                        .expect("driver did not enqueue sibling prompt");
+                }
+                Ok(())
+            }),
+            on_decode: Box::new(|| Ok(())),
+            on_require_live: Box::new(|| Ok(())),
+        };
+        let stats = Mutex::new(serde_json::Value::Null);
+        let (tx, mut rx) = mpsc::channel(64);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut prefix = PrefixArgs::sidecar_device_only(4);
+        prefix.prefix_point_boundaries = Some(crate::shared::prefix::PointBoundaries::Last(1));
+
+        let point = cuteafd_engine::prefix::SHARED_START_MIN_TOKENS;
+        let shared_system = "a ".repeat(point);
+        let prompt1 = format!("{shared_system}<|user|> b");
+        let prompt2 = format!("{shared_system}<|user|> c");
+
+        let (hit1, hit2) = std::thread::scope(|scope| -> Result<(usize, usize)> {
+            let submitted_d = Arc::clone(&submitted);
+            let driver = scope.spawn(move || -> Result<(usize, usize)> {
+                ready_rx.recv_timeout(Duration::from_secs(5)).expect("scheduler ready");
+                let mut media_evs = Vec::with_capacity(MEDIA_QUEUE_CAP);
+                for i in 1..=MEDIA_QUEUE_CAP {
+                    let (req, ev) = make_media_request("m", i as u8, 1);
+                    tx.blocking_send(req)?;
+                    media_evs.push(ev);
+                }
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while submitted_d.load(Ordering::SeqCst) < MEDIA_QUEUE_CAP {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+
+                // Send producer and sibling back-to-back while media queue is 16/16 full.
+                let (req1, mut ev1) = super::testing::native_request(&prompt1, 1);
+                let (req2, mut ev2) = super::testing::native_request(&prompt2, 1);
+                tx.blocking_send(req1)?;
+                tx.blocking_send(req2)?;
+                let _ = sent_both_tx.send(());
+
+                let read_hit = |ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| -> usize {
+                    let mut hit = None;
+                    let mut finished = false;
+                    while let Some(item) = ev.blocking_recv() {
+                        match item.expect("plain-text follower test request must succeed") {
+                            InferenceChunk::Ready { prompt_usage, .. } => {
+                                hit = Some(prompt_usage.prompt_cache_hit_tokens);
+                            }
+                            InferenceChunk::Finish { .. } => {
+                                finished = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(finished);
+                    hit.expect("Ready chunk must carry prompt_cache_hit_tokens")
+                };
+                let hit1 = read_hit(&mut ev1);
+                let hit2 = read_hit(&mut ev2);
+                drop(media_evs);
+                drop(tx);
+                Ok((hit1, hit2))
+            });
+
+            let res = schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                4,
+                Drafts::None,
+                DraftLength::default(),
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &prefix,
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                None,
+                || {
+                    let _ = ready_tx.send(());
+                    Ok(())
+                },
+            );
+            let hits = driver.join().unwrap()?;
+            res?;
+            Ok(hits)
+        })?;
+
+        assert_eq!(hit1, 0, "producer starts cold");
+        assert_eq!(
+            hit2, point,
+            "bypassed plain-text sibling must coalesce via maybe_follow and reuse the {point}-token shared-start snapshot"
+        );
+        assert!(media.is_empty());
+        assert_eq!(cancelled.load(Ordering::SeqCst), MEDIA_QUEUE_CAP);
+        Ok(())
     }
 }
 
