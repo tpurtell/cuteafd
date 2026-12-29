@@ -147,7 +147,10 @@ impl TowerSpec {
         let contract = VisionContract::from_config(&cfg)?;
         let (fitq_sources, catalog, packed) = if let Some(manifest) = view
             .fitq2()
-            .filter(|m| m.records.keys().any(|name| VisionContract::is_tensor(name)))
+            .filter(|m| m.records.iter().any(|(name, rec)| {
+                VisionContract::is_tensor(name)
+                    && rec.kind != cuteafd_loader_io::formats::fitq2::Kind::Signs
+            }))
         {
             let (sources, catalog) = super::ling_fitq::Sources::open_from_manifest(
                 view.snapshot(),
@@ -555,6 +558,168 @@ pub mod tests {
         nan_spec.ling_fitq = Some(Arc::new(nan_source));
         let mount_err = nan_spec.stream_weights(256 * 1024, |_, _| Ok(())).unwrap_err().to_string();
         assert!(mount_err.contains("non-finite"), "{mount_err}");
+        Ok(())
+    }
+
+    /// OCR #5571 Finding #1: Mixed BF16/fq6 fixture through `TowerSpec::from_view`, asserting
+    /// literal non-uniform mask bits in `merger_extra[1..=3]` (spanning all 6 per-layer slots and
+    /// both 64-bit word boundaries) plus exact per-matrix Q/K/V/O/MLP offsets so any swapped Q/K
+    /// bit or wrong per-matrix offset fails immediately.
+    #[test]
+    fn native_fq6_hy4_flash_mixed_mask_bits_and_exact_qkv_offsets() -> anyhow::Result<()> {
+        use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, write_package, PartSpec};
+        use cuteafd_loader_io::formats::fitq2::fq6_vision_region_bytes;
+        use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
+        use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+
+        let cfg_raw: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../cuteafd-loader/src/families/hy4_flash/fixtures/vision_config.json"
+        ))?;
+        let mut cfg = cfg_raw.clone();
+        cfg["quantization_config"] = serde_json::json!({
+            "quant_method": "fitq",
+            "version": "2.0.3",
+            "tile_order": "input_major",
+            "manifest": "fitq_manifest.json",
+        });
+        let contract = VisionContract::from_config(&cfg)?;
+
+        // Asymmetric mixed subset covering all 6 per-layer slots, both 64-bit boundaries,
+        // and the highest valid bit (bit 161):
+        // - Layer  0: q_proj (bit   0), v_proj (bit   2), dense_4h_to_h (bit   5)  [K stays BF16]
+        // - Layer  1: k_proj (bit   7), o_proj (bit   9), dense_h_to_4h (bit  10)  [Q, V stay BF16]
+        // - Layer 10: o_proj (bit  63 = word0 bit 63), dense_h_to_4h (bit 64 = word1 bit 0)
+        // - Layer 21: k_proj (bit 127 = word1 bit 63), v_proj (bit 128 = word2 bit 0) [Q stays BF16]
+        // - Layer 26: dense_4h_to_h (bit 161 = word2 bit 33)
+        let fq6_set: BTreeSet<&str> = BTreeSet::from([
+            "vit.layers.0.self_attn.q_proj.weight",
+            "vit.layers.0.self_attn.v_proj.weight",
+            "vit.layers.0.mlp.dense_4h_to_h.weight",
+            "vit.layers.1.self_attn.k_proj.weight",
+            "vit.layers.1.self_attn.o_proj.weight",
+            "vit.layers.1.mlp.dense_h_to_4h.weight",
+            "vit.layers.10.self_attn.o_proj.weight",
+            "vit.layers.10.mlp.dense_h_to_4h.weight",
+            "vit.layers.21.self_attn.k_proj.weight",
+            "vit.layers.21.self_attn.v_proj.weight",
+            "vit.layers.26.mlp.dense_4h_to_h.weight",
+        ]);
+        let mut records = Vec::<(String, i64, (serde_json::Value, Vec<PartSpec>))>::new();
+        for (name, shape) in contract.tensor_shapes() {
+            let record = match shape[..] {
+                [n, k] if fq6_set.contains(name.as_str()) => {
+                    let rot_in = VisionContract::expected_native_fq6_rot_in(&name).unwrap();
+                    let sign = format!("VISION.in.{name}");
+                    let (srec, mut sparts) = signs_record(k, rot_in, 1);
+                    sparts[0].3.clear();
+                    records.push((sign.clone(), -1, (srec, sparts)));
+                    let (mut rec, parts) = linear_extents("fq6", [n, k], [rot_in, 1], &sign);
+                    rec["role"] = serde_json::json!("vision");
+                    (rec, parts)
+                }
+                _ => (
+                    serde_json::json!({"kind":"exact","dtype":"BF16","role":"vision","shape":shape}),
+                    vec![PartSpec("data", "BF16", shape, Vec::new())],
+                ),
+            };
+            records.push((name, -1, record));
+        }
+        let dir = tempfile::tempdir()?;
+        write_package(dir.path(), cfg, records, |_| {});
+
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let spec = TowerSpec::from_view(&view, MAX_MERGED_ROWS)?;
+        let ckpt = Checkpoint::open_view(&view)?;
+        let inv = StillTowerInventory::from_checkpoint(&ckpt, MAX_MERGED_ROWS)?;
+
+        assert_eq!(spec.native.geometry_reserved, HY4_FITQ2_FQ6);
+        assert!(spec.has_native_fq6());
+        assert_eq!(spec.decoded_host_bytes(false), 0);
+        assert_eq!(inv.decoded_host_bytes, 0);
+        assert_eq!(spec.native.weight_bytes, inv.arena.bytes() as u64);
+
+        // Literal expected mask bits across all 3 words (no helper reuse!):
+        // word 0 = (1<<0)|(1<<2)|(1<<5)|(1<<7)|(1<<9)|(1<<10)|(1<<63) = 0x8000_0000_0000_06A5
+        // word 1 = (1<<0)|(1<<63)                                      = 0x8000_0000_0000_0001
+        // word 2 = (1<<0)|(1<<33)                                      = 0x0000_0002_0000_0001
+        assert_eq!(spec.native.merger_extra[1], 0x8000_0000_0000_06A5);
+        assert_eq!(spec.native.merger_extra[2], 0x8000_0000_0000_0001);
+        assert_eq!(spec.native.merger_extra[3], 0x0000_0002_0000_0001);
+        spec.native.tower.unwrap().validate(&spec.native)?;
+
+        let read_off = |name: &str| -> u64 {
+            spec.reads
+                .iter()
+                .find(|r| r.metadata.name == name)
+                .unwrap_or_else(|| panic!("missing read {name}"))
+                .destination as u64
+        };
+        let fq6_hh = fq6_vision_region_bytes(1152, 1152)? as u64;
+        let bf16_hh = (1152 * 1152 * 2) as u64;
+        let fq6_hi = fq6_vision_region_bytes(1152, 4304)? as u64;
+        let bf16_hi = (4304 * 1152 * 2) as u64;
+        let fq6_ih = fq6_vision_region_bytes(4304, 1152)? as u64;
+        let bf16_ih = (1152 * 4304 * 2) as u64;
+        assert_ne!(fq6_hh, bf16_hh);
+        assert_ne!(fq6_hi, bf16_hi);
+        assert_ne!(fq6_ih, bf16_ih);
+
+        // Layer 0: Q=fq6, K=BF16, V=fq6, O=BF16, fc1=BF16, fc2=fq6.
+        let b0 = &spec.native.blocks[0];
+        let q0 = read_off("vit.layers.0.self_attn.q_proj.weight");
+        let k0 = read_off("vit.layers.0.self_attn.k_proj.weight");
+        let v0 = read_off("vit.layers.0.self_attn.v_proj.weight");
+        assert_eq!(q0, b0.qkv);
+        assert_eq!(k0, q0 + fq6_hh, "layer 0 K must follow fq6 Q");
+        assert_eq!(v0, k0 + bf16_hh, "layer 0 V must follow BF16 K");
+        assert_eq!(b0.qkv_bias, v0 + fq6_hh, "layer 0 q_bias must follow fq6 V");
+        assert_eq!(b0.proj_bias, b0.proj + bf16_hh, "layer 0 O is BF16");
+        assert_eq!(b0.gate_up_bias, b0.gate_up + bf16_hi, "layer 0 fc1 is BF16");
+        assert_eq!(b0.down_bias, b0.down + fq6_ih, "layer 0 fc2 is fq6");
+
+        // Layer 1: Q=BF16, K=fq6, V=BF16, O=fq6, fc1=fq6, fc2=BF16.
+        let b1 = &spec.native.blocks[1];
+        let q1 = read_off("vit.layers.1.self_attn.q_proj.weight");
+        let k1 = read_off("vit.layers.1.self_attn.k_proj.weight");
+        let v1 = read_off("vit.layers.1.self_attn.v_proj.weight");
+        assert_eq!(q1, b1.qkv);
+        assert_eq!(k1, q1 + bf16_hh, "layer 1 K must follow BF16 Q");
+        assert_eq!(v1, k1 + fq6_hh, "layer 1 V must follow fq6 K");
+        assert_eq!(b1.qkv_bias, v1 + bf16_hh, "layer 1 q_bias must follow BF16 V");
+        assert_eq!(b1.proj_bias, b1.proj + fq6_hh, "layer 1 O is fq6");
+        assert_eq!(b1.gate_up_bias, b1.gate_up + fq6_hi, "layer 1 fc1 is fq6");
+        assert_eq!(b1.down_bias, b1.down + bf16_ih, "layer 1 fc2 is BF16");
+
+        // Layer 2: all BF16.
+        let b2 = &spec.native.blocks[2];
+        assert_eq!(read_off("vit.layers.2.self_attn.k_proj.weight"), b2.qkv + bf16_hh);
+        assert_eq!(read_off("vit.layers.2.self_attn.v_proj.weight"), b2.qkv + 2 * bf16_hh);
+        assert_eq!(b2.qkv_bias, b2.qkv + 3 * bf16_hh);
+
+        // Layer 10 (word 0/1 boundary): O=fq6 (bit 63), fc1=fq6 (bit 64).
+        let b10 = &spec.native.blocks[10];
+        assert_eq!(b10.proj_bias, b10.proj + fq6_hh);
+        assert_eq!(b10.gate_up_bias, b10.gate_up + fq6_hi);
+        assert_eq!(b10.down_bias, b10.down + bf16_ih);
+
+        // Layer 21 (word 1/2 boundary): Q=BF16, K=fq6 (bit 127), V=fq6 (bit 128).
+        let b21 = &spec.native.blocks[21];
+        let q21 = read_off("vit.layers.21.self_attn.q_proj.weight");
+        let k21 = read_off("vit.layers.21.self_attn.k_proj.weight");
+        let v21 = read_off("vit.layers.21.self_attn.v_proj.weight");
+        assert_eq!(q21, b21.qkv);
+        assert_eq!(k21, q21 + bf16_hh, "layer 21 K must follow BF16 Q");
+        assert_eq!(v21, k21 + fq6_hh, "layer 21 V must follow fq6 K");
+        assert_eq!(b21.qkv_bias, v21 + fq6_hh, "layer 21 q_bias must follow fq6 V");
+
+        // Layer 26 (highest bit 161): fc2=fq6.
+        let b26 = &spec.native.blocks[26];
+        assert_eq!(b26.down_bias, b26.down + fq6_ih);
+
+        // Mixed encoder_id differs from plain BF16.
+        let bf16_dir = snapshot();
+        let bf16_spec = TowerSpec::from_snapshot(bf16_dir.path(), MAX_MERGED_ROWS)?;
+        assert_ne!(spec.encoder_id("rev-1619", 120), bf16_spec.encoder_id("rev-1619", 120));
         Ok(())
     }
 

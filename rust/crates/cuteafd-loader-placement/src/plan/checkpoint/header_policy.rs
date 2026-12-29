@@ -676,11 +676,14 @@ pub fn fitq2_forms(config: &Value) -> Forms {
 pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Forms {
     match detect_header_family(config) {
         // Native #1619 packed fq6 vision GEMMs (rot_in in {16, 128}, rot_out=1) run directly
-        // from the single vision arena without a dequantized BF16 cache.
+        // from the single vision arena without a dequantized BF16 cache; legacy rot_out > 1
+        // `vit.*` encodings stay `Kind::Unused` so they parse and fall back cleanly to the
+        // companion tower via `second_source::with_source`.
         Some(HeaderFamily::Hy4Flash) => Forms {
             int8row_embedding: true,
             input_rotated_head: true,
             native_fq6_vision: true,
+            unused: Some("vit."),
             ..Forms::default()
         },
         // Stock fitq v2.0.1 (--head fq6 --vision fq6 --mtp fq6): input-rotated head (rot_out=1),
@@ -787,13 +790,20 @@ mod tests {
         let hy4_flash = json!({"model_type":"hy_v4_flash"});
         assert_eq!(
             fitq2_forms(&hy4_flash),
-            Forms { int8row_embedding: true, input_rotated_head: true, native_fq6_vision: true, ..Forms::default() }
+            Forms {
+                int8row_embedding: true,
+                input_rotated_head: true,
+                native_fq6_vision: true,
+                unused: Some("vit."),
+                ..Forms::default()
+            }
         );
-        // Hy4-flash accepts native fq6 vision (rot_out=1) and refuses non-128 rot_out>1 vision matrices.
-        for (form, reason) in &FORMS[2..] {
-            let error = format!("{:#}", open(&hy4_flash, Some(form)).err().unwrap());
-            assert!(error.contains(form) && error.contains(reason), "hy4_flash {form}: {error}");
-        }
+        // Hy4-flash accepts the whole legacy fixture (unused rot_out > 1 vision + 16-wide signs).
+        let view = open(&hy4_flash, None).unwrap();
+        assert_eq!(view.fitq2().unwrap().records["model.embed_tokens.weight"].kind, Kind::Int8Row);
+        assert_eq!(view.fitq2().unwrap().records["vit.layers.0.mlp.fc1.weight"].kind, Kind::Unused);
+        assert_eq!(view.fitq2().unwrap().records["vit.layers.0.mlp.fc2.weight"].kind, Kind::Unused);
+        assert_eq!(view.fitq2().unwrap().records["VIT.in.fc2"].kind, Kind::Unused);
         for config in [
             json!({"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe"}),
             json!({"model_type":"muse_glimmer"}),
@@ -812,8 +822,8 @@ mod tests {
             let error = format!("{:#}", open(&glm_flash, Some(form)).err().unwrap());
             assert!(error.contains(form) && error.contains(reason), "{form}: {error}");
         }
-        // Hy4-flash and GLM Flash accept the vocabulary forms; removing other records leaves orphan weight_map entries.
-        for (config, forms) in [(&hy4_flash, &FORMS[..2]), (&glm_flash, &FORMS[..2])] {
+        // Hy4-flash reads the vocabulary + unused vision records; removing other records leaves orphan weight_map entries.
+        for (config, forms) in [(&hy4_flash, &FORMS[..3]), (&glm_flash, &FORMS[..2])] {
             for (form, _) in forms {
                 let error = format!("{:#}", open(config, Some(form)).err().unwrap());
                 assert!(error.contains("orphan weight_map entry"), "{form}: {error}");

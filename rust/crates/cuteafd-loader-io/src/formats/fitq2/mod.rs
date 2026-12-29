@@ -180,6 +180,8 @@ pub struct Forms {
     /// read as [`Kind::Plain8Rot64`] and never expanded to a persistent BF16 cache.
     pub native_plain8_rot64: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
+    /// When paired with `native_fq6_vision`, packed `rot_out=1` vision matrices still take the
+    /// native `fq6` path while legacy `rot_out > 1` (or `plain8`) encodings stay [`Kind::Unused`].
     pub unused: Option<&'static str>,
     /// Names of the encoded matrices that are decoded to BF16 while loading, read as [`Kind::Decoded`]; a `*` between
     /// two dots stands for a number: `model.layers.*.attention.kv_a_proj_with_mqa.weight`. They may have rotations that
@@ -235,10 +237,15 @@ impl<'a> Package<'a> {
         let (mut unused_signs, mut used, mut decoded_signs) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for (tensor_name, record) in tensors.as_object().into_iter().flatten() {
             if let Some(link) = record["sign_in"].as_str() {
-                if forms.unused(tensor_name) { &mut unused_signs } else { &mut used }.insert(link);
-                if forms.decoded(tensor_name)
-                    || (forms.native_fq6_vision && is_native_vision_candidate(tensor_name, record, head))
-                {
+                let is_native_vision =
+                    forms.native_fq6_vision && is_native_vision_candidate(tensor_name, record, head);
+                if forms.unused(tensor_name) && !is_native_vision {
+                    &mut unused_signs
+                } else {
+                    &mut used
+                }
+                .insert(link);
+                if forms.decoded(tensor_name) || is_native_vision {
                     decoded_signs.insert(link);
                 }
             }
@@ -320,7 +327,9 @@ fn rotation(r: &Value, field: &str, size: usize) -> Result<usize> {
 type Specs<'a> = Vec<(&'static str, &'a str, Vec<usize>)>;
 fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -> Result<(Kind, Specs<'a>)> {
     let kind = r["kind"].as_str().context("missing kind")?;
-    let unused = package.forms.unused(name);
+    let vision_candidate = package.forms.native_fq6_vision
+        && is_native_vision_candidate(name, r, package.head);
+    let unused = package.forms.unused(name) && !vision_candidate;
     let decoded = !unused && package.forms.decoded(name);
     let fields = r.as_object().context("expected tensor record")?;
     let (extra, kind, parts): (&[&str], _, _) = match kind {
@@ -355,9 +364,6 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 bail!("invalid linear shape")
             };
             let head = package.forms.input_rotated_head && name == package.head && r["rot_out"] == 1;
-            let vision_candidate = package.forms.native_fq6_vision
-                && !head
-                && is_native_vision_candidate(name, r, package.head);
             let plain8_r64 = !unused
                 && package.forms.native_plain8_rot64
                 && !head

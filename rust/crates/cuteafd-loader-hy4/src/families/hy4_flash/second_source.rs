@@ -18,7 +18,7 @@ use std::sync::Arc;
 use anyhow::{bail, ensure, Context, Result};
 use cuteafd_core::launch_settings::{HY4_FLASH_ENGRAM, HY4_FLASH_ENGRAM_REVISION};
 use cuteafd_core::DType;
-use cuteafd_loader_io::formats::fitq2::{FITQ2_FQ6_MARKER, Kind, Record};
+use cuteafd_loader_io::formats::fitq2::{validate_fq6_vision_geometry, FITQ2_FQ6_MARKER, Kind};
 use cuteafd_loader_io::media::vision_contracts::hy4_flash::VisionContract;
 use cuteafd_loader_io::SafetensorsTensorMetadata;
 use cuteafd_loader_placement::plan::checkpoint::companion::{source_label, without_engram_source};
@@ -88,27 +88,45 @@ pub fn tower(view: &CheckpointView) -> Result<Tower> {
     let config = view.config()?;
     if !is_hy4_flash(view)? || !config["vision_config"].is_object() { return Ok(Tower::Checkpoint); }
     let expected = VisionContract::from_config(&config)?.tensor_shapes();
-    let own: Vec<_> = manifest.records.iter()
+    let own_count = manifest.records.iter()
         .filter(|(name, record)| VisionContract::is_tensor(name) && record.kind != Kind::Signs)
-        .collect();
-    if own.len() != expected.len() {
+        .count();
+    if own_count != expected.len() {
         return Ok(Tower::Missing);
     }
-    let runnable = |(name, record): (&String, &Record)| match &record.kind {
-        // Plain BF16 tensor (either under its own name or FITQ 2.0 manifest `data` part).
-        Kind::Exact => record.parts.contains_key("data"),
-        // Native packed FITQ 2.0 `fq6` vision GEMM (#1619): stays quantized in the single vision arena.
-        Kind::NativeVisionFq6 { marker, rot_in, sign_in } => {
-            *marker == FITQ2_FQ6_MARKER
-                && VisionContract::expected_native_fq6_rot_in(name) == Some(*rot_in)
-                && record.shape.len() == 2
-                && manifest.records.get(sign_in).is_some_and(|signs| {
-                    signs.kind == Kind::Signs && signs.shape == [record.shape[1]]
-                })
+    let runnable = |(name, shape): &(String, Vec<usize>)| -> bool {
+        let Some(record) = manifest.records.get(name) else {
+            return false;
+        };
+        if record.shape != *shape {
+            return false;
         }
-        _ => false,
+        match &record.kind {
+            // Plain BF16 tensor (either under its own name or FITQ 2.0 manifest `data` part).
+            Kind::Exact => {
+                let Some(expected_bytes) = shape.iter().try_fold(2u64, |acc, &d| acc.checked_mul(d as u64)) else {
+                    return false;
+                };
+                record.parts.get("data").is_some_and(|part| {
+                    part.dtype == DType::Bf16 && part.shape == *shape && part.byte_length == expected_bytes
+                })
+            }
+            // Native packed FITQ 2.0 `fq6` vision GEMM (#1619): stays quantized in the single vision arena.
+            Kind::NativeVisionFq6 { marker, rot_in, sign_in } => {
+                let &[rows, cols] = shape.as_slice() else {
+                    return false;
+                };
+                *marker == FITQ2_FQ6_MARKER
+                    && VisionContract::expected_native_fq6_rot_in(name) == Some(*rot_in)
+                    && validate_fq6_vision_geometry(cols, rows, *rot_in).is_ok()
+                    && manifest.records.get(sign_in).is_some_and(|signs| {
+                        signs.kind == Kind::Signs && signs.shape == [cols]
+                    })
+            }
+            _ => false,
+        }
     };
-    Ok(if own.into_iter().all(runnable) { Tower::Checkpoint } else { Tower::Missing })
+    Ok(if expected.iter().all(runnable) { Tower::Checkpoint } else { Tower::Missing })
 }
 
 /// The snapshot whose files hold `view`'s vision tower.

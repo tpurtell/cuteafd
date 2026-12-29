@@ -1342,20 +1342,16 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
 
             // The bundled ViT owner starts on its admitted device before the target
             // load, so its deferred arena lands in the same dense push group.
-            // Use `Ready::load_view` whenever the tower lives in `view` itself (including native
-            // FITQ 2.0 `fq6` `vit.*`, #1619), and `Ready::load` only for companion `Tower::Source`.
             let vision_placement = inputs.vision.as_ref().and_then(|vision| vision.admitted(&admitted.solved));
-            let mut media = if second_source::tower(&view)? == second_source::Tower::Source {
-                crate::shared::vision::still::Ready::load(&worker_args.media, second_source::tower_snapshot(&view)?,
-                    &worker_args.native_lib, &library, &device_ids, vision_placement,
-                    cuteafd_loader_io::media::ImageFamily::Hy4Flash,
-                    inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?
-            } else {
-                crate::shared::vision::still::Ready::load_view(&worker_args.media, &view,
-                    &worker_args.native_lib, &library, &device_ids, vision_placement,
-                    cuteafd_loader_io::media::ImageFamily::Hy4Flash,
-                    inputs.vision.as_ref().map_or(0, |vision| vision.media_cache))?
-            };
+            let mut media = load_still_vision(
+                &worker_args.media,
+                &view,
+                &worker_args.native_lib,
+                &library,
+                &device_ids,
+                vision_placement,
+                inputs.vision.as_ref().map_or(0, |vision| vision.media_cache),
+            )?;
             let mut media_push = std::mem::take(&mut media.push);
             if let Some(tower) = tower_pushed_alone(&view)?.filter(|_| !media_push.is_empty()) {
                 crate::shared::experts::rtx::push::load_alone_with_media(tower, &devices, std::mem::take(&mut media_push), || Ok(()))?;
@@ -1727,6 +1723,45 @@ pub async fn run(mut args: ServeArgs, loading: crate::shared::api::LoadingListen
     Ok(())
 }
 
+/// Route Hy4-flash still-tower startup: companion `Tower::Source` loads from the
+/// companion snapshot via `Ready::load`, while `Tower::Checkpoint` (including native
+/// packed FITQ 2.0 `fq6` `vit.*`, #1619) and `Tower::Missing` load from `&view` via
+/// `Ready::load_view`.
+#[allow(clippy::too_many_arguments)]
+fn load_still_vision(
+    options: &crate::shared::vision::still::Options,
+    view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView,
+    native_lib: &Path,
+    library: &cuteafd_ffi::NativeLibrary,
+    devices: &[i32],
+    placement: Option<cuteafd_loader_plan::plan::encoder::EncoderPlacement>,
+    cache_bytes: u64,
+) -> Result<crate::shared::vision::still::Ready> {
+    if second_source::tower(view)? == second_source::Tower::Source {
+        crate::shared::vision::still::Ready::load(
+            options,
+            second_source::tower_snapshot(view)?,
+            native_lib,
+            library,
+            devices,
+            placement,
+            cuteafd_loader_io::media::ImageFamily::Hy4Flash,
+            cache_bytes,
+        )
+    } else {
+        crate::shared::vision::still::Ready::load_view(
+            options,
+            view,
+            native_lib,
+            library,
+            devices,
+            placement,
+            cuteafd_loader_io::media::ImageFamily::Hy4Flash,
+            cache_bytes,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -1791,17 +1826,53 @@ mod tests {
     }
 
     #[test]
-    fn native_fq6_hy4_flash_view_matches_still_tower_admission_and_uses_load_view() -> anyhow::Result<()> {
+    fn native_fq6_hy4_flash_view_matches_still_tower_admission_and_routes_checkpoint_vs_source() -> anyhow::Result<()> {
         use cuteafd_loader_hy4::families::hy4_flash::second_source::{
             self,
-            test_fixture::{package, unrounded, Vit},
+            test_fixture::{package, source, tower_shapes, unrounded, Vit},
         };
         use cuteafd_loader_placement::media::still_tower::StillTowerInventory;
         use cuteafd_loader_placement::plan::checkpoint::{Checkpoint, CheckpointView, CoreView};
+        use cuteafd_loader_plan::plan::encoder::{EncoderKind, EncoderPlacement};
 
+        let write_processor_config = |dir: &std::path::Path| -> anyhow::Result<()> {
+            let expected = cuteafd_loader_io::media::ProcessorConfig::for_family(
+                cuteafd_loader_io::media::ImageFamily::Hy4Flash,
+            );
+            let doc = serde_json::json!({
+                "image_processor": {
+                    "image_processor_type": "HYV4VLImageProcessor",
+                    "patch_size": 16,
+                    "merge_size": 2,
+                    "temporal_patch_size": 1,
+                    "spatial_patch_size": 1,
+                    "image_mean": expected.mean,
+                    "image_std": expected.std,
+                    "min_pixels": expected.min_pixels,
+                    "max_pixels": expected.max_pixels,
+                    "size": {
+                        "shortest_edge": expected.min_pixels,
+                        "longest_edge": expected.max_pixels,
+                    },
+                    "rescale_factor": 1.0 / 255.0,
+                    "resample": 3,
+                    "resize_mode": "stretch",
+                    "do_convert_rgb": true,
+                    "do_normalize": true,
+                    "do_rescale": true,
+                    "do_resize": true,
+                }
+            });
+            std::fs::write(dir.join("processor_config.json"), serde_json::to_vec(&doc)?)?;
+            Ok(())
+        };
+
+        // 1. Tower::Checkpoint (native fq6): admission parity + real production routing proves
+        //    `load_still_vision` takes `Ready::load_view` (NOT `Ready::load`).
         let dir = tempfile::tempdir()?;
         package(dir.path(), Vit::NativeFq6);
         unrounded(dir.path());
+        write_processor_config(dir.path())?;
         let view = second_source::with_source(
             CheckpointView::select(dir.path(), CoreView::Original)?,
             None,
@@ -1823,9 +1894,112 @@ mod tests {
             spec_view.encoder_id("rev-1619", 121),
             spec_snap.encoder_id("rev-1619", 121)
         );
-        // Source-order check: serve.rs routes Checkpoint towers through Ready::load_view.
-        let source = include_str!("serve.rs").split("#[cfg(test)]").next().unwrap();
-        assert!(source.contains("Ready::load_view(&worker_args.media, &view"));
+
+        let fixture = cuteafd_ffi::native_library_lifetime_fixture::Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        let sentinel_lib = dir.path().join("sentinel-native-lib-not-present.so");
+        let rtx_placement = EncoderPlacement {
+            kind: EncoderKind::Rtx { gpu: 0 },
+            weights: inv.arena.bytes() as u64,
+            scratch: inv.scratch,
+            replicas: Vec::new(),
+            reason: "test".into(),
+            shortfall: 0,
+        };
+
+        // Remove `fitq_manifest.json` after selecting `view`: `Ready::load_view` uses the
+        // in-memory `view.fitq2()` and reaches `NativeVision::required` (failing on `sentinel_lib`),
+        // whereas `Ready::load` tries to re-select from disk and fails on missing `fitq_manifest.json`.
+        std::fs::remove_file(dir.path().join("fitq_manifest.json"))?;
+        let ckpt_err = format!(
+            "{:#}",
+            super::load_still_vision(
+                &Default::default(),
+                &view,
+                &sentinel_lib,
+                &library,
+                &[0],
+                Some(rtx_placement.clone()),
+                0,
+            )
+            .err()
+            .unwrap()
+        );
+        assert!(
+            ckpt_err.contains("vision library:"),
+            "Tower::Checkpoint must route through Ready::load_view past TowerSpec construction into NativeVision::required, got: {ckpt_err}"
+        );
+        let wrong_ckpt_err = format!(
+            "{:#}",
+            crate::shared::vision::still::Ready::load(
+                &Default::default(),
+                second_source::tower_snapshot(&view)?,
+                &sentinel_lib,
+                &library,
+                &[0],
+                Some(rtx_placement.clone()),
+                cuteafd_loader_io::media::ImageFamily::Hy4Flash,
+                0,
+            )
+            .err()
+            .unwrap()
+        );
+        assert!(
+            !wrong_ckpt_err.contains("vision library:"),
+            "swapping Tower::Checkpoint to Ready::load must fail before NativeVision::required, got: {wrong_ckpt_err}"
+        );
+
+        // 2. Tower::Source (legacy encoded package + companion BF16 tower): real production
+        //    routing proves `load_still_vision` takes `Ready::load(companion)` (NOT `Ready::load_view`).
+        let (encoded_dir, companion_dir) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        package(encoded_dir.path(), Vit::Encoded);
+        source(companion_dir.path(), &tower_shapes());
+        write_processor_config(encoded_dir.path())?;
+        write_processor_config(companion_dir.path())?;
+        let source_view = second_source::with_source(
+            CheckpointView::select(encoded_dir.path(), CoreView::Original)?,
+            Some(companion_dir.path()),
+            cuteafd_loader_plan::plan::MediaMode::Auto,
+        )?;
+        assert_eq!(second_source::tower(&source_view)?, second_source::Tower::Source);
+
+        let src_err = format!(
+            "{:#}",
+            super::load_still_vision(
+                &Default::default(),
+                &source_view,
+                &sentinel_lib,
+                &library,
+                &[0],
+                Some(rtx_placement.clone()),
+                0,
+            )
+            .err()
+            .unwrap()
+        );
+        assert!(
+            src_err.contains("vision library:"),
+            "Tower::Source must route through Ready::load(companion) past TowerSpec construction into NativeVision::required, got: {src_err}"
+        );
+        let wrong_src_err = format!(
+            "{:#}",
+            crate::shared::vision::still::Ready::load_view(
+                &Default::default(),
+                &source_view,
+                &sentinel_lib,
+                &library,
+                &[0],
+                Some(rtx_placement),
+                cuteafd_loader_io::media::ImageFamily::Hy4Flash,
+                0,
+            )
+            .err()
+            .unwrap()
+        );
+        assert!(
+            !wrong_src_err.contains("vision library:"),
+            "swapping Tower::Source to Ready::load_view must fail before NativeVision::required, got: {wrong_src_err}"
+        );
         Ok(())
     }
 

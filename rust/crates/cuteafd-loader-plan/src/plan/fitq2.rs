@@ -771,10 +771,11 @@ mod tests {
     /// signs are in use, and an unused vision tower with its signs takes no memory.
     #[test]
     fn inventory_counts_every_form() -> anyhow::Result<()> {
-        use cuteafd_loader_io::formats::fitq2::fixture::{generate_every_form, EVERY_FORM};
+        use cuteafd_loader_io::formats::fitq2::fixture::generate_every_form;
+        use cuteafd_loader_placement::plan::checkpoint::CoreView;
         let dir = tempfile::tempdir()?;
         generate_every_form(dir.path(), serde_json::json!({"model_type":"hy_v4_flash","num_hidden_layers":1}), |_| {});
-        let view = CheckpointView::select_with_forms(dir.path(), EVERY_FORM)?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
         let inventory = inventory(&view, &PlanOptions::default(), None)?;
         let embedding = 128 * 2 + 128 * 256;
         let head = 128 * 4 + 24576; // [128, 256] at 6 bits, no output signs

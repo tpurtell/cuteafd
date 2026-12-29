@@ -1693,3 +1693,77 @@ fn read_role_opens_only_selected_shards_and_sign_dependencies() -> Result<()> {
     assert!(!role.records.contains_key(BACKBONE_SIGN));
     Ok(())
 }
+
+#[test]
+fn native_fq6_vision_and_unused_prefix_coexist_for_legacy_hy4_rot_out_gt_1() -> Result<()> {
+    let hy4_forms = Forms {
+        int8row_embedding: true,
+        input_rotated_head: true,
+        native_fq6_vision: true,
+        unused: Some("vit."),
+        ..Forms::default()
+    };
+
+    // 1. Legacy Hy4 vision matrices (16-wide non-128 rotations with rot_out > 1) parse cleanly
+    //    as Kind::Unused alongside their unshared 16-wide sign records.
+    let legacy = tempfile::tempdir()?;
+    generate_every_form(legacy.path(), json!({}), |_| {});
+    let legacy_manifest = open_package(legacy.path(), hy4_forms)?;
+    for name in [
+        "vit.layers.0.q_proj.weight",
+        "vit.layers.0.mlp.fc1.weight",
+        "vit.layers.0.mlp.fc2.weight",
+        "VIT.in.fc1",
+        "VIT.in.fc2",
+        "VIT.in.q",
+    ] {
+        assert_eq!(legacy_manifest.records[name].kind, Kind::Unused, "{name}");
+    }
+    assert_eq!(legacy_manifest.records["vit.patch.weight"].kind, Kind::Exact);
+
+    // 2. Native fq6 vision matrices (rot_out == 1) under the same `vit.` prefix take
+    //    Kind::NativeVisionFq6 and keep their input signs as Kind::Signs (even with block=16).
+    let native = tempfile::tempdir()?;
+    write_package(
+        native.path(),
+        json!({}),
+        vec![
+            ("VISION.in.q", -1, signs_record(1152, 128, 11)),
+            ("VISION.in.fc2", -1, signs_record(4304, 16, 12)),
+            (
+                "vit.layers.0.self_attn.q_proj.weight",
+                -1,
+                linear_record("fq6", [1152, 1152], [128, 1], "VISION.in.q", 13),
+            ),
+            (
+                "vit.layers.0.mlp.dense_4h_to_h.weight",
+                -1,
+                linear_record("fq6", [1152, 4304], [16, 1], "VISION.in.fc2", 14),
+            ),
+        ],
+        |root| {
+            root["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["role"] = json!("vision");
+            root["tensors"]["vit.layers.0.mlp.dense_4h_to_h.weight"]["role"] = json!("vision");
+        },
+    );
+    let native_manifest = open_package(native.path(), hy4_forms)?;
+    assert_eq!(
+        native_manifest.records["vit.layers.0.self_attn.q_proj.weight"].kind,
+        Kind::NativeVisionFq6 {
+            marker: FITQ2_FQ6_MARKER,
+            rot_in: 128,
+            sign_in: "VISION.in.q".into(),
+        }
+    );
+    assert_eq!(
+        native_manifest.records["vit.layers.0.mlp.dense_4h_to_h.weight"].kind,
+        Kind::NativeVisionFq6 {
+            marker: FITQ2_FQ6_MARKER,
+            rot_in: 16,
+            sign_in: "VISION.in.fc2".into(),
+        }
+    );
+    assert_eq!(native_manifest.records["VISION.in.q"].kind, Kind::Signs);
+    assert_eq!(native_manifest.records["VISION.in.fc2"].kind, Kind::Signs);
+    Ok(())
+}

@@ -157,7 +157,10 @@ impl StillTowerInventory {
                 let contract=VisionContract::from_config(&checkpoint.config)?;
                 ensure!((1..=MAX_MERGED_ROWS).contains(&max_output_rows),"still tower output rows outside 1..={MAX_MERGED_ROWS}");
                 if let Some(manifest) = checkpoint.view.as_ref().and_then(|v| v.fitq2())
-                    .filter(|m| m.records.keys().any(|name| VisionContract::is_tensor(name)))
+                    .filter(|m| m.records.iter().any(|(name, rec)| {
+                        VisionContract::is_tensor(name)
+                            && rec.kind != cuteafd_loader_io::formats::fitq2::Kind::Signs
+                    }))
                 {
                     use cuteafd_core::DType;
                     use cuteafd_loader_io::formats::fitq2::{
