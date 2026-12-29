@@ -284,6 +284,9 @@ if(CUTEAFD_ENABLE_QWEN4_MOE_AOT)
     # SM120 coordinator: 46 BF16 core templates + 32 widened coordinator routed W8A8 programs,
     # plus the MC compact views' K6/K8 dense trellis core shapes (#610).
     set(qwen4_moe_geometries "qwen4moe,qwen4moe_fp8")
+    if(CUTEAFD_ENABLE_QWEN4_MOE_HEAD_SPLIT_AOT)
+      set(qwen4_moe_geometries "${qwen4_moe_geometries},qwen4moe2")
+    endif()
     list(APPEND CUTEAFD_DENSE_TRELLIS_FAMILIES qwen4moe)
     if(NOT CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)")
       set(qwen4_moe_geometries "${qwen4_moe_geometries},dense_trellis_k6")
@@ -458,7 +461,7 @@ if(CUTEAFD_LIVE_ROW_FAMILIES AND NOT context_split_aot STREQUAL "only")
         if(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)nemochonk_(nano|flash2?)(,|$)")
           set(_ns_active ON)
         endif()
-      elseif(_ns STREQUAL "qwen4moe" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen4moe|qwen4moe_fp8)(,|$)")
+      elseif(_ns STREQUAL "qwen4moe" AND CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(qwen4moe|qwen4moe2|qwen4moe_fp8)(,|$)")
         set(_ns_active ON)
       elseif(CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)(${_ns}|${_ns}2|${_ns}_stage|${_ns}2_stage)(,|$)"
              OR (CUTEAFD_PROGRAM_GEOMETRY MATCHES "(^|,)dense_trellis_k6(,|$)" AND "${_ns}" IN_LIST CUTEAFD_DENSE_TRELLIS_FAMILIES))

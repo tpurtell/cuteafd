@@ -1097,9 +1097,26 @@ pub(super) mod tests {
         }
     }
 
-    /// The null speculative record of a compact-index writer outside speculative steps (the MTP layer's), which it never touches.
+    /// Unused null pointers: non-speculative compact-index `replay`, and inactive Spark rank/mode
+    /// pointers of `expert_reply_reduce`.
     fn unused(entry: &Value, pointer: &Value, launch: &RecordedProgramLaunch, at: usize) -> bool {
-        at == 0 && pointer["name"] == "replay" && entry["op"] == "attn_post_c" && launch.scalars.get(1) == Some(&0)
+        let name = pointer["name"].as_str().unwrap_or("");
+        if at == 0 && name == "replay"
+            && entry["op"].as_str().is_some_and(|op| op.starts_with("attn_post_c"))
+            && launch.scalars.get(1) == Some(&0)
+        {
+            return true;
+        }
+        if entry["name"] == "expert_reply_reduce" {
+            // `mode` points into the intake's host-pinned control line rather than a GPU allocation.
+            if name == "mode" { return at != 0; }
+            if at == 0 {
+                if let Some(rank) = name.strip_prefix('p').and_then(|s| s.parse::<u64>().ok()) {
+                    return launch.scalars.get(2).is_some_and(|&ranks| rank >= ranks);
+                }
+            }
+        }
+        false
     }
 
     /// The bytes of `pointer` that `launch` may touch, where the manifest gives a size.
@@ -2371,8 +2388,9 @@ pub(super) mod tests {
     }
 
     /// Build a complete Qwen4 MoE head-split manifest (shared `qwen4moe_*` + `_live` twins +
-    /// all 22 verified SM120 `qwen4moe2_*` exact & `_live` stems matching SparkInfer `b0d804d24364`).
-    fn qwen4_moe_head_split_manifest(cfg: &Qwen4Config, include_live: bool) -> Result<Value> {
+    /// all 22 verified SM120 `qwen4moe2_*` exact & `_live` stems matching SparkInfer `559b3f24194c`,
+    /// plus optional `expert_reply_reduce` stub for Spark-hybrid tests).
+    fn qwen4_moe_head_split_manifest(cfg: &Qwen4Config, include_live: bool, include_reply_reduce: bool) -> Result<Value> {
         use serde_json::json;
         let ptr_meta = |name: &str, op: &str, half: bool| -> Value {
             let h = cfg.hidden;
@@ -2534,6 +2552,22 @@ pub(super) mod tests {
             json!({"hidden": 2048, "inter": 256, "rows": 513, "output_dtype": "float32"}),
             true,
         );
+        if include_reply_reduce {
+            let mut entry = crate::shared::spark_waves::test_support::reply_reduce_manifest_entry(PREFILL);
+            let row_shape = format!("[rows,{}]", cfg.hidden);
+            for ptr in entry["pointers"].as_array_mut().unwrap() {
+                let name = ptr["name"].as_str().unwrap().to_owned();
+                let (dtype, shape, role) = match name.as_str() {
+                    "out" => ("bfloat16", row_shape.clone(), "out"),
+                    "mode" => ("int32", "[1]".to_owned(), "in"),
+                    _ => ("bfloat16", row_shape.clone(), "in"),
+                };
+                ptr["dtype"] = json!(dtype);
+                ptr["shape"] = json!(shape);
+                ptr["role"] = json!(role);
+            }
+            programs.push(entry);
+        }
         Ok(json!({
             "schema": 1,
             "capability": [12, 0],
@@ -2542,29 +2576,51 @@ pub(super) mod tests {
         }))
     }
 
-    /// End-to-end Qwen4 MoE (`Qwen4Architecture::Moe`) `ATTENTION_PLACEMENT=heads` CPU fixture:
-    /// - validates `HeadSplit::sparks_only` (zero route-exchange allocations);
-    /// - validates `PartialDtype::Bf16` routed + `SharedHalf::F32` shared combine across both
-    ///   prefill (including overlapped blocks) and decode steps with `order::check_reuse`;
-    /// - validates `DECODE_GRAPH_BUCKETS=on` (`configure_buckets` + `qwen4moe2_*_live` launches);
-    /// - validates `Qwen4Prefix` head-split snapshot/restore identity.
-    #[test]
-    fn qwen4_moe_head_split_runs_bf16_routed_f32_shared_live_and_sparks_only() -> Result<()> {
-        use crate::families::qwen4::prefix::Qwen4Prefix;
-        static GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _graphs = GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-
+    fn qwen4_moe_test_config() -> Result<Qwen4Config> {
         let mut hf: Value = serde_json::from_str(include_str!(
             "../../../../cuteafd-loader/tests/fixtures/qwen4_moe_text_config.json"
         ))?;
         hf["text_config"]["num_hidden_layers"] = serde_json::json!(LAYERS);
         hf["text_config"]["layer_types"] = serde_json::json!(["linear_attention", "linear_attention", "linear_attention", "full_attention"]);
         hf["text_config"]["vocab_size"] = serde_json::json!(2048);
-        let cfg = Qwen4Config::from_moe_hf(&hf)?;
+        Qwen4Config::from_moe_hf(&hf)
+    }
+
+    /// Routed BF16 half-expert stand-in for Qwen4 MoE tests (`PartialDtype::Bf16`, `uses_fp8_input == false`).
+    struct MoeBf16Routed<'a> { rank: u8, layers: Vec<usize>, output: Allocation<'a> }
+    impl RtxExpertLayer for MoeBf16Routed<'_> {
+        fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
+        fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
+        fn uses_fp8_input(&self) -> bool { false }
+        fn layers(&self) -> &[usize] { &self.layers }
+        fn device(&self) -> i32 { self.output.device.id }
+        fn workspace_bytes(&self) -> usize { self.output.buffer.bytes }
+        fn output(&self) -> *mut c_void { self.output.buffer.ptr }
+        unsafe fn enqueue(&mut self, _: usize, _: usize, input: ExpertInput, _: Routes, _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
+            ensure!(matches!(input, ExpertInput::Bf16(_)), "Qwen4 MoE FP8 routed experts read BF16 rows");
+            Ok(())
+        }
+    }
+
+    /// Global lock serializing tests that touch process-global per-device graph caches.
+    static MOE_HEADS_GRAPHS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// End-to-end Qwen4 MoE (`Qwen4Architecture::Moe`) `ATTENTION_PLACEMENT=heads` CPU fixture:
+    /// - validates `HeadSplit::sparks_only` (zero route-exchange allocations);
+    /// - validates `PartialDtype::Bf16` routed + `SharedHalf::F32` shared combine across both
+    ///   prefill (including overlapped blocks) and decode steps with `order::check_reuse`;
+    /// - validates `DECODE_GRAPH_BUCKETS=on` (`configure_buckets`);
+    /// - validates `Qwen4Prefix` head-split snapshot/restore identity.
+    #[test]
+    fn qwen4_moe_head_split_runs_bf16_routed_f32_shared_live_and_sparks_only() -> Result<()> {
+        use crate::families::qwen4::prefix::Qwen4Prefix;
+        let _graphs = MOE_HEADS_GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let cfg = qwen4_moe_test_config()?;
         assert_eq!(cfg.architecture, Qwen4Architecture::Moe);
         assert_eq!(cfg.ple_layers, [1]);
 
-        let manifest = qwen4_moe_head_split_manifest(&cfg, true)?;
+        let manifest = qwen4_moe_head_split_manifest(&cfg, true, false)?;
         let entries = manifest["programs"].as_array().context("programs")?;
         let fixture = Fixture::build_for_tests()?;
         let library = fixture.load()?;
@@ -2592,21 +2648,6 @@ pub(super) mod tests {
         drop(sparks_only);
 
         // 2. 2x RTX FP8 local routed (`PartialDtype::Bf16`, `uses_fp8_input == false`) + `SharedHalf::F32`.
-        struct MoeBf16Routed<'a> { rank: u8, output: Allocation<'a> }
-        impl RtxExpertLayer for MoeBf16Routed<'_> {
-            fn shard(&self) -> RtxShard { RtxShard::Tp2 { rank: self.rank } }
-            fn partial(&self) -> PartialDtype { PartialDtype::Bf16 }
-            fn uses_fp8_input(&self) -> bool { false }
-            fn layers(&self) -> &[usize] { &[0, 1, 2, 3] }
-            fn device(&self) -> i32 { self.output.device.id }
-            fn workspace_bytes(&self) -> usize { self.output.buffer.bytes }
-            fn output(&self) -> *mut c_void { self.output.buffer.ptr }
-            unsafe fn enqueue(&mut self, _: usize, _: usize, input: ExpertInput, _: Routes, _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
-                ensure!(matches!(input, ExpertInput::Bf16(_)), "Qwen4 MoE FP8 routed experts read BF16 rows");
-                Ok(())
-            }
-        }
-
         let kv_format = cuteafd_core::GqaRowServingLayout::Fp8;
         let halves = |rank: usize| (0..LAYERS).map(|layer| Qwen4Layer::stand_in(devices[rank], cfg.attention[layer], true)).collect::<Result<Vec<_>>>();
         let one = |rank: usize| Allocation::new(devices[rank], 64 << 20, crate::shared::memory::TEST);
@@ -2631,6 +2672,7 @@ pub(super) mod tests {
         let mut engine = Qwen4Engine::new_placed_with_decode_rows(
             &library, cfg.clone(), weights, ple, &[], &ranks, 8192, PREFILL, None, PAGES, SLOTS, DECODE_ROWS, kv_format, embedding,
         )?;
+        engine.target_head_override = Some(crate::shared::target_head::TargetHead::Exact);
         assert_eq!(
             engine.paged_buffers().iter().map(|c| (c.planes[0].device_id, c.width.record)).collect::<Vec<_>>(),
             vec![(0, 528), (1, 528)],
@@ -2640,6 +2682,7 @@ pub(super) mod tests {
         let routed = |gpu: usize| -> Result<Box<dyn RtxExpertLayer + '_>> {
             Ok(Box::new(MoeBf16Routed {
                 rank: gpu as u8,
+                layers: (0..LAYERS).collect(),
                 output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 2, crate::shared::memory::TEST)?,
             }))
         };
@@ -2713,6 +2756,537 @@ pub(super) mod tests {
             &cfg, LAYERS, false, kv_format, DECODE_ROWS,
         )?;
         assert_eq!(runtime, admitted, "head-split Qwen4 MoE prefix geometry must match planner byte-for-byte");
+        Ok(())
+    }
+
+    /// Regression for #52642 [IMPORTANT 1]: `configure_graph_cache` for Qwen4 MoE `heads` must
+    /// resolve through admitted `moe_graph_reserves` (140 MiB bucketed, 180 MiB exact, or
+    /// admitted trial cap), never FlashNext's `qwen_heads_resolve_reserve` (164 MiB), and must
+    /// enforce identical trial-ticket / census-owner checks to whole-layer MoE.
+    #[test]
+    fn qwen4_moe_head_split_graph_cache_uses_admitted_moe_reserves_and_trial_caps() -> Result<()> {
+        use crate::families::qwen4::graph_census::{CensusOwner, LiveTrialTicket};
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        use cuteafd_loader_qwen4::placement::families::qwen4::moe_plan::RoleIdentity;
+        use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::{
+            qwen4_moe_heads_resolve_reserve, qwen4_moe_resolve_trial_reserve, QwenGraphShapeKey,
+        };
+        let _graphs = MOE_HEADS_GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let cfg = qwen4_moe_test_config()?;
+        let manifest = qwen4_moe_head_split_manifest(&cfg, true, false)?;
+        let entries = manifest["programs"].as_array().context("programs")?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for id in 0..2 { fixture.configure_memory(&library, id, 96 << 30)?; }
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.register_programs(&library, entries)?;
+        fixture.accept_program_launches(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let programs = [0, 1].map(|rank| devices[rank].run(|| library.programs()?.with_manifest_value(manifest.clone())).unwrap());
+        let streams = [Rc::new(Stream::new(devices[0])?), Rc::new(Stream::new(devices[1])?)];
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let path = dir.path().join("embedding.bin");
+        std::fs::File::create(&path)?.set_len((cfg.vocab_size * cfg.hidden * 2) as u64)?;
+        let fresh_engine = || -> Result<Qwen4Engine<'_>> {
+            let halves = |rank: usize| (0..LAYERS).map(|layer| Qwen4Layer::stand_in(devices[rank], cfg.attention[layer], true)).collect::<Result<Vec<_>>>();
+            let one = |rank: usize| Allocation::new(devices[rank], 64 << 20, crate::shared::memory::TEST);
+            let weights = Qwen4Weights {
+                layers: halves(0)?,
+                peer_layers: halves(1)?,
+                mixer: [one(0)?, one(0)?, one(0)?],
+                head: Qwen4Head::Bf16(one(0)?),
+                mtp: None,
+            };
+            let source = crate::shared::token_io::EmbedSource {
+                path: path.clone(), offset: 0, vocab: cfg.vocab_size, hidden: cfg.hidden, snapshot: None, tensor_name: "embedding".into(),
+            };
+            let (embedding, ()) = devices[0].run(|| TokenEmbedding::load(&library, source, crate::shared::token_io::EmbedPlacement::Gpu, || Ok(())))?;
+            let ranks = [(devices[0], &programs[0], Rc::clone(&streams[0])), (devices[1], &programs[1], Rc::clone(&streams[1]))];
+            let engine = Qwen4Engine::new_placed_with_decode_rows(
+                &library, cfg.clone(), weights, None, &[], &ranks, 8192, PREFILL, None, 128, SLOTS, DECODE_ROWS,
+                cuteafd_core::GqaRowServingLayout::Fp8, embedding,
+            )?;
+            assert!(engine.half.is_some());
+            Ok(engine)
+        };
+
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
+            // 1. Missing admitted moe_graph_reserves must fail closed (never fall back to FlashNext's 164 MiB).
+            let mut engine = fresh_engine()?;
+            engine.use_graphs = true;
+            engine.moe_graph_reserves = None;
+            let err = engine.configure_graph_cache().unwrap_err();
+            assert!(err.to_string().contains("admitted graph working-set reserves"), "{err:#}");
+
+            // 2. Bucketed (On): exact admitted live reserve (140 MiB/rank, NOT FlashNext 164 MiB).
+            let live_reserves = [0, 1]
+                .map(|r| qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, r, true).unwrap())
+                .to_vec();
+            assert_eq!(live_reserves[0].bytes, 140 << 20);
+            engine.moe_graph_reserves = Some(live_reserves);
+            engine.configure_buckets(DecodeGraphBuckets::On, true, None)?;
+            assert!(engine.bucketed);
+            assert_eq!(engine.configure_graph_cache()?, vec![140 << 20, 140 << 20]);
+            drop(engine);
+
+            // 3. Exact (Off): exact admitted exact-row reserve (180 MiB/rank, NOT FlashNext 164 MiB).
+            let mut engine = fresh_engine()?;
+            let exact_reserves = [0, 1]
+                .map(|r| qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, r, false).unwrap())
+                .to_vec();
+            assert_eq!(exact_reserves[0].bytes, 180 << 20);
+            engine.moe_graph_reserves = Some(exact_reserves);
+            engine.configure_buckets(DecodeGraphBuckets::Off, false, None)?;
+            assert!(!engine.bucketed);
+            assert_eq!(engine.configure_graph_cache()?, vec![180 << 20, 180 << 20]);
+            drop(engine);
+
+            // 4. Exact (Off) with trial cap rejects a live trial ticket, and honors exact trial reserve.
+            let mut engine = fresh_engine()?;
+            let cap = 512u64 << 20;
+            let trial_reserves = [0, 1]
+                .map(|r| qwen4_moe_resolve_trial_reserve(QwenGraphShapeKey::Dual0Spark, r, cap).unwrap())
+                .to_vec();
+            let ticket = || LiveTrialTicket {
+                cap_bytes: cap,
+                bytes: std::num::NonZeroU64::new(1 << 20).unwrap(),
+            };
+            engine.moe_graph_reserves = Some(trial_reserves.clone());
+            engine.configure_buckets(DecodeGraphBuckets::Off, false, None)?;
+            assert!(engine.configure_graph_cache_with_trial(Some(ticket())).is_err());
+            assert_eq!(engine.configure_graph_cache()?, vec![cap, cap]);
+            drop(engine);
+
+            // 5. Bucketed (On) with trial cap refuses missing ticket, wrong cap, and missing census owner,
+            //    then succeeds when admitted live census owner + matching ticket are supplied.
+            let mut engine = fresh_engine()?;
+            engine.moe_graph_reserves = Some(trial_reserves);
+            engine.configure_buckets(DecodeGraphBuckets::On, true, None)?;
+            assert!(engine.bucketed);
+            assert!(engine.configure_graph_cache().is_err(), "bucketed trial cap without ticket must refuse");
+            assert!(engine.configure_graph_cache_with_trial(Some(ticket())).is_err(), "missing census_owners must refuse");
+            let owner_stub = |live_core: bool| CensusOwner {
+                live_core,
+                source_commit: "test",
+                coordinator: RoleIdentity {
+                    role: "coordinator".into(), host: "x86_64".into(), sm: 120,
+                    manifest_sha256: "a".repeat(64), library_sha256: "b".repeat(64),
+                    receipt_sha256: "c".repeat(64), sparkinfer_revision: None,
+                    sparkinfer_source_tree_sha256: None,
+                },
+                core_receipt_sha256: "d".repeat(64),
+                checkpoint_config_sha256: "e".repeat(64),
+                selected_programs: Vec::new(),
+                pending_code_bytes: 0,
+                graph_owner_source: "qwen4moe.graphs.live.rtx0".into(),
+                bucket_ladder: &[1, 4, 8],
+            };
+            engine.census_owners = vec![owner_stub(true), owner_stub(true)];
+            let wrong_ticket = LiveTrialTicket {
+                cap_bytes: cap + (2 << 20),
+                bytes: std::num::NonZeroU64::new(1 << 20).unwrap(),
+            };
+            assert!(engine.configure_graph_cache_with_trial(Some(wrong_ticket)).is_err(), "mismatched cap must refuse");
+            assert_eq!(engine.configure_graph_cache_with_trial(Some(ticket()))?, vec![cap, cap]);
+            drop(engine);
+
+            // 6. Graphs disabled returns [0, 0].
+            let mut engine = fresh_engine()?;
+            engine.use_graphs = false;
+            engine.configure_buckets(DecodeGraphBuckets::Off, false, None)?;
+            assert_eq!(engine.configure_graph_cache()?, vec![0, 0]);
+            Ok(())
+        })
+    }
+
+    /// Regression for OCR #5516 [IMPORTANT 1a]: real graphed bucketed decode step on Qwen4 MoE
+    /// `heads` (`configure_buckets(On)`, `graphs = true`, padded `tables.header`) launching
+    /// `qwen4moe2_*_live` with `live_rows_ptr`, exercising `heads_add -> sum_live` bounded to
+    /// `*live_rows_ptr`, capturing & replaying `Part::Finish`, and running eager `qwen4moe_head`
+    /// + `select_greedy` outside the graph.
+    #[test]
+    fn qwen4_moe_head_split_graphed_live_decode_launches_live_twins_sum_live_and_eager_head() -> Result<()> {
+        use crate::shared::decode_graph::DecodeGraphBuckets;
+        use cuteafd_loader_qwen4::serving_capacity::qwen_graphs::{qwen4_moe_heads_resolve_reserve, QwenGraphShapeKey};
+        let _graphs = MOE_HEADS_GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let cfg = qwen4_moe_test_config()?;
+        let manifest = qwen4_moe_head_split_manifest(&cfg, true, false)?;
+        let entries = manifest["programs"].as_array().context("programs")?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        for id in 0..2 { fixture.configure_memory(&library, id, 96 << 30)?; }
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.register_programs(&library, entries)?;
+        fixture.accept_program_launches(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let programs = [0, 1].map(|rank| devices[rank].run(|| library.programs()?.with_manifest_value(manifest.clone())).unwrap());
+        let streams = [Rc::new(Stream::new(devices[0])?), Rc::new(Stream::new(devices[1])?)];
+        let peers = [0, 1].map(|rank| RankDevice { device: devices[rank].id, stream: streams[rank].raw });
+
+        let kv_format = cuteafd_core::GqaRowServingLayout::Fp8;
+        let halves = |rank: usize| (0..LAYERS).map(|layer| Qwen4Layer::stand_in(devices[rank], cfg.attention[layer], true)).collect::<Result<Vec<_>>>();
+        let one = |rank: usize| Allocation::new(devices[rank], 64 << 20, crate::shared::memory::TEST);
+        let weights = Qwen4Weights {
+            layers: halves(0)?,
+            peer_layers: halves(1)?,
+            mixer: [one(0)?, one(0)?, one(0)?],
+            head: Qwen4Head::Bf16(one(0)?),
+            mtp: None,
+        };
+        let dir = tempfile::tempdir_in(fixture.directory())?;
+        let path = dir.path().join("embedding.bin");
+        std::fs::File::create(&path)?.set_len((cfg.vocab_size * cfg.hidden * 2) as u64)?;
+        let source = crate::shared::token_io::EmbedSource {
+            path, offset: 0, vocab: cfg.vocab_size, hidden: cfg.hidden, snapshot: None, tensor_name: "embedding".into(),
+        };
+        let (embedding, ()) = devices[0].run(|| TokenEmbedding::load(&library, source, crate::shared::token_io::EmbedPlacement::Gpu, || Ok(())))?;
+        let ranks = [(devices[0], &programs[0], Rc::clone(&streams[0])), (devices[1], &programs[1], Rc::clone(&streams[1]))];
+        let ple = Some(devices[0].run(|| crate::families::qwen4::ple::PleTable::stand_in(&library, dir.path().join("ple.bin"), &cfg, PREFILL, 1, DECODE_ROWS))?);
+
+        const PAGES: usize = 256;
+        let mut engine = Qwen4Engine::new_placed_with_decode_rows(
+            &library, cfg.clone(), weights, ple, &[], &ranks, 8192, PREFILL, None, PAGES, SLOTS, DECODE_ROWS, kv_format, embedding,
+        )?;
+        engine.target_head_override = Some(crate::shared::target_head::TargetHead::Exact);
+        let routed = |gpu: usize| -> Result<Box<dyn RtxExpertLayer + '_>> {
+            Ok(Box::new(MoeBf16Routed {
+                rank: gpu as u8,
+                layers: (0..LAYERS).collect(),
+                output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 2, crate::shared::memory::TEST)?,
+            }))
+        };
+        let mut split = devices[0].run(|| {
+            HeadSplit::unprimed(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1)
+        })?;
+        split.pair.as_mut().unwrap().combine.exchange = ExchangeDtype::Bf16;
+        split.pair.as_mut().unwrap().sum_on_host();
+        split.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
+        split.prime(&library, peers, cfg.hidden, cfg.topk, PREFILL)?;
+        engine.set_experts(Experts::Hybrid(HybridExperts {
+            partial: None,
+            local: Some(LocalRouted::Heads(split)),
+            local_layers: (0..LAYERS).collect(),
+            transport: Vec::new(),
+            mtp: None,
+            terminal: None,
+        }));
+
+        cuteafd_core::memory_policy::MemoryPolicy::default().scoped(|| -> Result<()> {
+            engine.prepare_serving_workspaces()?;
+            engine.use_graphs = true;
+            engine.moe_graph_reserves = Some(
+                [0, 1].map(|r| qwen4_moe_heads_resolve_reserve(QwenGraphShapeKey::Dual0Spark, r, true).unwrap()).to_vec(),
+            );
+            engine.configure_buckets(DecodeGraphBuckets::On, true, None)?;
+            assert!(engine.bucketed);
+            assert_eq!(engine.configure_graph_cache()?, vec![140 << 20, 140 << 20]);
+            fixture.configure_capture_nodes(&library, 8)?;
+            engine.warm_decode_graphs(DECODE_ROWS, false)?;
+            Ok(())
+        })?;
+
+        fixture.trace_program_launches(&library)?;
+        host_kernels::trace_sums(Some(Fixture::event_emitter(&library)?));
+        let mut recorded = Recorded::new(&fixture, &library, entries, peers, &engine)?;
+
+        let mut placements = [0u32, 1].map(|slot| {
+            Qwen4Placement::new((slot * 3..slot * 3 + 3).collect(), slot as i32, NgramHistory(vec![1; 2]))
+        });
+
+        // Step 1: live = 5 rows -> padded to bucket = 8. Captures all segments with `_live` twins
+        // + `sum_live` bounded to 5 rows + graphed `Part::Finish` + eager `qwen4moe_head` + `select_greedy`.
+        let events1 = fixture.events()?.len();
+        fixture.record_program_launches(&library)?;
+        let logits1 = {
+            let [p0, p1] = &mut placements;
+            let mut members: Vec<(&mut Qwen4Placement, &[u32])> = vec![(p0, &[10, 11, 12]), (p1, &[13, 14])];
+            engine.verify_device(&mut members, false)?
+        }
+        .context("bucketed graphed heads step 1 must return DeviceLogits")?;
+        engine.drain_state()?;
+        assert_eq!(logits1.rows, 5);
+        assert!(logits1.greedy.is_some(), "graphed bucketed heads decode must run eager select_greedy");
+
+        let trace1 = &fixture.events()?[events1..];
+        assert!(trace1.contains('[') && trace1.contains(']') && trace1.contains('!'),
+            "step 1 must capture and launch decode graphs: {trace1}");
+        assert_eq!(trace1.matches('p').count(), trace1.matches('w').count(), "push/wait mismatch step 1");
+        let launches1 = fixture.program_launches(&library)?;
+        for launch in &launches1 { check_pointers(&fixture, &library, &entries[launch.index as usize], launch)?; }
+        recorded.add(&launches1)?;
+
+        // Verify live_rows_ptr points to each owner's `index_metadata` buffer and all qwen4moe2_*_live
+        // stems launched with padded bucket_rows = 8, while eager qwen4moe_head ran at exact live = 5.
+        let header_ptrs = [0usize, 1].map(|rank| {
+            engine.workspace_slot(rank, true).unwrap().borrow().as_ref().unwrap().index_metadata.buffer.ptr as usize
+        });
+        let names1: Vec<&str> = launches1.iter().map(|l| entries[l.index as usize]["name"].as_str().unwrap()).collect();
+        for required_live in [
+            "qwen4moe_hc_pre_live",
+            "qwen4moe_hc_post_pre_live",
+            "qwen4moe_hc_post_live",
+            "qwen4moe_ple_fp8_live",
+            "qwen4moe_index_expand_live",
+            "qwen4moe2_gdn_m64_live",
+            "qwen4moe2_attn_projection_m64_live",
+            "qwen4moe2_attn_post_c_kv_fp8_live",
+            "qwen4moe2_sparse_gqa_kv_fp8_m64_live",
+            "qwen4moe2_attn_o_m64_live",
+        ] {
+            let matching: Vec<_> = launches1.iter()
+                .filter(|l| entries[l.index as usize]["name"].as_str() == Some(required_live))
+                .collect();
+            assert!(!matching.is_empty(), "step 1 missing graphed live launch {required_live}; launched={names1:?}");
+            for launch in matching {
+                assert_eq!(launch.scalars[0], 8, "{required_live} must launch at padded bucket_rows=8");
+                assert_eq!(
+                    *launch.ptrs.last().unwrap(),
+                    header_ptrs[launch.device as usize],
+                    "{required_live} live_rows_ptr must point to GPU {} index_metadata header",
+                    launch.device
+                );
+            }
+        }
+        // Eager `qwen4moe_head` runs ONCE on GPU 0 outside capture at exact live_rows = 5 (never `qwen4moe_head_live`).
+        assert!(!names1.contains(&"qwen4moe_head_live"), "head must run eagerly outside graph capture");
+        let head1: Vec<_> = launches1.iter()
+            .filter(|l| entries[l.index as usize]["name"].as_str() == Some("qwen4moe_head"))
+            .collect();
+        assert_eq!(head1.len(), 1, "expected exactly 1 eager qwen4moe_head launch on step 1");
+        assert_eq!((head1[0].device, head1[0].scalars[0]), (0, 5));
+
+        // Verify `heads_add` actually executed `sum_live` bounded to live = 5 rows (5 * hidden * 2 B),
+        // NOT padded bucket_rows = 8 (8 * hidden * 2 B)!
+        let live_sum_bytes = 5 * cfg.hidden * 2;
+        let padded_sum_bytes = 8 * cfg.hidden * 2;
+        let delta_ptrs = [0usize, 1].map(|rank| {
+            engine.workspace_slot(rank, true).unwrap().borrow().as_ref().unwrap().delta.buffer.ptr as usize
+        });
+        let delta_sums: Vec<_> = recorded.last_sums.iter()
+            .filter(|s| delta_ptrs.contains(&s.output.0))
+            .collect();
+        assert!(!delta_sums.is_empty(), "expected heads_add -> sum_live writes into workspace delta");
+        assert!(
+            delta_sums.iter().all(|s| s.output.1 == live_sum_bytes),
+            "sum_live must bound every heads_add output to live=5 rows ({live_sum_bytes} B, not padded {padded_sum_bytes} B): {delta_sums:?}"
+        );
+
+        // Step 2: live = 6 rows -> SAME padded bucket = 8! Must replay cached graphs with ZERO new
+        // captures, bound `sum_live` to 6 rows, and run eager `qwen4moe_head` + `select_greedy` for exact live = 6 rows.
+        let events2 = fixture.events()?.len();
+        fixture.record_program_launches(&library)?;
+        let logits2 = {
+            let [p0, p1] = &mut placements;
+            let mut members: Vec<(&mut Qwen4Placement, &[u32])> = vec![(p0, &[20, 21, 22, 23]), (p1, &[24, 25])];
+            engine.verify_device(&mut members, false)?
+        }
+        .context("bucketed graphed heads step 2 must return DeviceLogits")?;
+        engine.drain_state()?;
+        assert_eq!(logits2.rows, 6);
+        assert!(logits2.greedy.is_some());
+
+        let trace2 = &fixture.events()?[events2..];
+        assert!(!trace2.contains('[') && !trace2.contains(']'),
+            "step 2 (same bucket=8) must replay cached graphs without new captures: {trace2}");
+        assert!(trace2.contains('!'), "step 2 must launch replayed cached graphs: {trace2}");
+        assert_eq!(trace2.matches('p').count(), trace2.matches('w').count(), "push/wait mismatch step 2");
+        let launches2 = fixture.program_launches(&library)?;
+        for launch in &launches2 { check_pointers(&fixture, &library, &entries[launch.index as usize], launch)?; }
+        recorded.add(&launches2)?;
+        let head2: Vec<_> = launches2.iter()
+            .filter(|l| entries[l.index as usize]["name"].as_str() == Some("qwen4moe_head"))
+            .collect();
+        assert_eq!(head2.len(), 1, "expected 1 eager qwen4moe_head launch on replayed step 2");
+        assert_eq!((head2[0].device, head2[0].scalars[0]), (0, 6));
+        // Note: on replayed steps, `heads_add` executes inside the captured graph so `last_sums`
+        // only records eager host sums (verify non-zero graph launches + exact eager head = 6).
+
+        order::check_reuse(&recorded.steps).map_err(anyhow::Error::msg)?;
+        host_kernels::trace_sums(None);
+        Ok(())
+    }
+
+    /// Regression for OCR #5516 [IMPORTANT 1b]: real Spark-hybrid and `sparks_only` `heads_layers`
+    /// steps backed by `MockExchange` (`moe_router -> wave_send_only -> parallel shared halves ->
+    /// GPU 0 FP32 shared sum into w0.routed -> land/reduce -> push_to w0.delta -> w1.delta`)
+    /// verified with `check_pointers` and `order::check_reuse`.
+    #[test]
+    fn qwen4_moe_head_split_spark_hybrid_and_sparks_only_exchange_and_reuse_order() -> Result<()> {
+        use crate::shared::spark_waves::test_support::{bind_reply_reduce, MockExchange};
+        let _graphs = MOE_HEADS_GRAPHS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let cfg = qwen4_moe_test_config()?;
+        let manifest = qwen4_moe_head_split_manifest(&cfg, false, true)?;
+        let entries = manifest["programs"].as_array().context("programs")?;
+        let fixture = Fixture::build_for_tests()?;
+        let library = Arc::new(fixture.load()?);
+        for id in 0..2 { fixture.configure_memory(&library, id, 96 << 30)?; }
+        fixture.configure_device_flags(&library, 0)?;
+        fixture.peer_ordering_model(&library)?;
+        fixture.register_programs(&library, entries)?;
+        fixture.accept_program_launches(&library)?;
+        let devices = [0, 1].map(|id| Device { library: &library, id });
+        let programs = [0, 1].map(|rank| devices[rank].run(|| library.programs()?.with_manifest_value(manifest.clone())).unwrap());
+        let streams = [Rc::new(Stream::new(devices[0])?), Rc::new(Stream::new(devices[1])?)];
+        let peers = [0, 1].map(|rank| RankDevice { device: devices[rank].id, stream: streams[rank].raw });
+        let kv_format = cuteafd_core::GqaRowServingLayout::Fp8;
+
+        // Run both: (A) mixed hybrid (`local_layers = [0, 1]`, Spark layers `[2, 3]`) and
+        // (B) `sparks_only` (`local_layers = []`, all 4 layers `[0, 1, 2, 3]` on Sparks).
+        for (label, local_layers, expected_spark_layers, cases) in [
+            ("mixed_hybrid", vec![0usize, 1], vec![2u32, 3], [(512usize, false), (8, true)]),
+            ("sparks_only", vec![], vec![0u32, 1, 2, 3], [(128usize, false), (6, true)]),
+        ] {
+            let halves = |rank: usize| (0..LAYERS).map(|layer| Qwen4Layer::stand_in(devices[rank], cfg.attention[layer], true)).collect::<Result<Vec<_>>>();
+            let one = |rank: usize| Allocation::new(devices[rank], 64 << 20, crate::shared::memory::TEST);
+            let weights = Qwen4Weights {
+                layers: halves(0)?,
+                peer_layers: halves(1)?,
+                mixer: [one(0)?, one(0)?, one(0)?],
+                head: Qwen4Head::Bf16(one(0)?),
+                mtp: None,
+            };
+            let dir = tempfile::tempdir_in(fixture.directory())?;
+            let path = dir.path().join("embedding.bin");
+            std::fs::File::create(&path)?.set_len((cfg.vocab_size * cfg.hidden * 2) as u64)?;
+            let source = crate::shared::token_io::EmbedSource {
+                path, offset: 0, vocab: cfg.vocab_size, hidden: cfg.hidden, snapshot: None, tensor_name: "embedding".into(),
+            };
+            let (embedding, ()) = devices[0].run(|| TokenEmbedding::load(&library, source, crate::shared::token_io::EmbedPlacement::Gpu, || Ok(())))?;
+            let ranks = [(devices[0], &programs[0], Rc::clone(&streams[0])), (devices[1], &programs[1], Rc::clone(&streams[1]))];
+            let ple = Some(devices[0].run(|| crate::families::qwen4::ple::PleTable::stand_in(&library, dir.path().join("ple.bin"), &cfg, PREFILL, 1, DECODE_ROWS))?);
+
+            const PAGES: usize = PREFILL * 4 + 16;
+            let mut engine = Qwen4Engine::new_placed_with_decode_rows(
+                &library, cfg.clone(), weights, ple, &[], &ranks, 8192, PREFILL, None, PAGES, SLOTS, DECODE_ROWS, kv_format, embedding,
+            )?;
+            engine.spark_bf16 = true;
+
+            let split = if local_layers.is_empty() {
+                let mut s = devices[0].run(|| HeadSplit::sparks_only(&library, peers, cfg.hidden, PREFILL, DECODE_ROWS, 1))?;
+                s.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
+                s
+            } else {
+                let routed = |gpu: usize| -> Result<Box<dyn RtxExpertLayer + '_>> {
+                    Ok(Box::new(MoeBf16Routed {
+                        rank: gpu as u8,
+                        layers: local_layers.clone(),
+                        output: Allocation::new(devices[gpu], PREFILL * cfg.hidden * 2, crate::shared::memory::TEST)?,
+                    }))
+                };
+                let mut s = devices[0].run(|| {
+                    HeadSplit::unprimed_with_copy_streams(&library, peers, [routed(0)?, routed(1)?], cfg.hidden, cfg.topk, PREFILL, DECODE_ROWS, 1, false)
+                })?;
+                s.pair.as_mut().unwrap().combine.exchange = ExchangeDtype::Bf16;
+                s.pair.as_mut().unwrap().sum_on_host();
+                s.attention = host_kernels::load(&library, ExchangeDtype::F32).0;
+                s.prime(&library, peers, cfg.hidden, cfg.topk, PREFILL)?;
+                s
+            };
+            assert!(split.exchange.copy_stream(0).is_none() && split.exchange.copy_stream(1).is_none(),
+                "{label}: Spark-hybrid heads must have no copy streams");
+            engine.set_experts(Experts::Hybrid(HybridExperts {
+                partial: None,
+                local: Some(LocalRouted::Heads(split)),
+                local_layers: local_layers.clone(),
+                transport: Vec::new(),
+                mtp: None,
+                terminal: None,
+            }));
+
+            let reduce = bind_reply_reduce(&programs[0])?;
+            let mut mock = MockExchange::new_with_masks(
+                &library, 0, 2, PREFILL, cfg.hidden * 2, cfg.topk, cfg.hidden * 2, false, false, Some(reduce),
+            )?;
+
+            fixture.trace_program_launches(&library)?;
+            host_kernels::trace_sums(Some(Fixture::event_emitter(&library)?));
+            let mut recorded = Recorded::new(&fixture, &library, entries, peers, &engine)?;
+            for (t, decode) in cases {
+                let work = [
+                    engine.on_owner(0, || engine.workspace(if decode { DECODE_ROWS } else { PREFILL }, decode, 1))?,
+                    engine.on_owner(1, || engine.workspace(if decode { DECODE_ROWS } else { PREFILL }, decode, 1))?,
+                ];
+                let page_stride = if decode { 16 } else { 4 };
+                let tables = StepTables { decode, spec: false, long: false, page_width: 4, page_stride, pool_stride: usize::from(decode) * 4, ..Default::default() };
+                if let Some(ple) = &engine.ple {
+                    let rows = StepTables { ple_ids: vec![0; t * cfg.ple_rows()], ..Default::default() };
+                    *engine.ple_pending.borrow_mut() = Some(ple.mapped().begin(Arc::new(rows), decode)?);
+                }
+                let events = fixture.events()?.len();
+                fixture.record_program_launches(&library)?;
+                let step = engine
+                    .heads_layers([&work[0], &work[1]], &tables, t, 0, false, false, None, None, Some(&mut mock.waves), None)
+                    .and_then(|_| engine.drain_state());
+                if let Err(error) = step {
+                    std::mem::forget((work, engine));
+                    return Err(error.context(format!("{label} t={t} decode={decode}")));
+                }
+                let trace = &fixture.events()?[events..];
+                assert_eq!(trace.matches('p').count(), trace.matches('w').count(), "{label} push/wait mismatch t={t}");
+                let launches = fixture.program_launches(&library)?;
+                for launch in &launches { check_pointers(&fixture, &library, &entries[launch.index as usize], launch)?; }
+                recorded.add(&launches)?;
+
+                // Verify exact Spark waves captured (layers, BF16 dtype, row count).
+                let waves = mock.take_captured();
+                let wave_layers: Vec<u32> = waves.iter().map(|w| w.header.layer_id).collect();
+                assert_eq!(wave_layers, expected_spark_layers, "{label} t={t} Spark layers");
+                assert!(waves.iter().all(|w| w.rows.len() == t), "{label} t={t} wave rows");
+
+                // Verify `expert_reply_reduce` ran once per Spark layer on GPU 0 reading `w0.routed` and writing `w0.delta`.
+                let reduces: Vec<_> = launches.iter()
+                    .filter(|l| entries[l.index as usize]["name"].as_str() == Some("expert_reply_reduce"))
+                    .collect();
+                assert_eq!(reduces.len(), expected_spark_layers.len(), "{label} t={t} reduce count");
+                let w0_routed = work[0].routed.buffer.ptr as usize;
+                let w0_delta = work[0].live(&work[0].delta, cfg.hidden * 2) as usize;
+                let w1_delta = work[1].live(&work[1].delta, cfg.hidden * 2) as usize;
+                for launch in &reduces {
+                    assert_eq!(launch.device, 0, "{label} reduce must run on GPU 0");
+                    assert_eq!(launch.scalars[0] as usize, t);
+                    assert_eq!(launch.ptrs[8], w0_routed, "{label} reduce shared must read w0.routed");
+                    assert_eq!(launch.ptrs[9], w0_delta, "{label} reduce out must write w0.delta");
+                }
+
+                // Verify FP32 shared sum into `w0.routed` ran once per Spark layer on GPU 0.
+                let shared_sums_into_routed: Vec<_> = recorded.last_sums.iter()
+                    .filter(|s| s.output == (w0_routed, t * cfg.hidden * 2))
+                    .collect();
+                assert_eq!(shared_sums_into_routed.len(), expected_spark_layers.len(),
+                    "{label} t={t}: expected one FP32 shared sum into w0.routed per Spark layer");
+
+                // Verify `push_to(0, slot, w0.delta -> w1.delta)` ran for non-finish Spark layers
+                // (layers 1 and 2 are non-finish; layer 0 finishes before PLE layer 1 and layer 3 finishes at end).
+                let non_finish_spark_pushes = expected_spark_layers.iter()
+                    .filter(|&&l| l != 0 && l as usize + 1 < LAYERS)
+                    .count();
+                let delta_pushes: Vec<_> = recorded.last_peer_ops.iter()
+                    .filter(|op| op.src == w0_delta && op.dst == w1_delta && op.bytes == t * cfg.hidden * 2)
+                    .collect();
+                assert_eq!(delta_pushes.len(), non_finish_spark_pushes,
+                    "{label} t={t}: push_to w0.delta -> w1.delta count mismatch");
+
+                // Verify GPU 0 launches the phase router (`qwen4moe_router_partials` on decode,
+                // `qwen4moe_router_scores` on prefill) for all layers, while GPU 1 never launches
+                // a router for Spark layers.
+                let router_name = if decode { "qwen4moe_router_partials" } else { "qwen4moe_router_scores" };
+                let gpu0_routers = launches.iter()
+                    .filter(|l| l.device == 0 && entries[l.index as usize]["name"].as_str() == Some(router_name))
+                    .count();
+                let gpu1_routers = launches.iter()
+                    .filter(|l| l.device == 1 && entries[l.index as usize]["name"].as_str() == Some(router_name))
+                    .count();
+                assert_eq!(gpu0_routers, LAYERS, "{label} t={t}: GPU 0 router launches");
+                assert_eq!(gpu1_routers, local_layers.len(), "{label} t={t}: GPU 1 router launches");
+            }
+            order::check_reuse(&recorded.steps).map_err(anyhow::Error::msg)?;
+            host_kernels::trace_sums(None);
+        }
         Ok(())
     }
 }

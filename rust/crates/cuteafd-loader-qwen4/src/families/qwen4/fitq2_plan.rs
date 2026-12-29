@@ -2025,7 +2025,7 @@ fn plan_decoding(ctx: &Fitq2PlanContext<'_>, decode: fitq_decode::Request) -> Re
             .unwrap_or(ctx.attention_placement);
         return refusal_plan(
             format!(
-                "Qwen4 MoE native FITQ 2.0 requires whole-layer attention (got {bad}; ATTENTION_PLACEMENT=heads on native FITQ 2.0 is deferred to #1595 Step 2b)"
+                "Qwen4 MoE native FITQ 2.0 requires whole-layer attention (got {bad}; ATTENTION_PLACEMENT=heads does not support native FITQ 2.0)"
             ),
             "Use ATTENTION_PLACEMENT=auto or layers.".into(),
         );

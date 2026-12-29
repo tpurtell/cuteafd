@@ -1378,5 +1378,35 @@ fn qwen4_moe_plan_input_attention_placement_heads_admits_with_qwen4moe2_and_refu
         );
         assert_eq!(hybrid.onboard_layers, Some(onboard));
     }
+
+    // 3. DECODE_ROWS=128 with ATTENTION_PLACEMENT=heads refuses cleanly via PlanInput::plan
+    //    AND when passed directly into placement::layout (no unreachable dead check).
+    let mut wide_opts = make_opts(heads_manifest.clone(), ExpertPlacement::Local, Some(AttentionPlacement::Heads));
+    wide_opts.decode_rows = Some(128);
+    let wide_err = input.plan(&wide_opts).unwrap_err();
+    let wide_msg = wide_err.to_string();
+    assert!(
+        wide_msg.contains("--decode-rows=128") && wide_msg.contains("supported up to 64")
+            && !wide_msg.contains("Step 2") && !wide_msg.contains("#1595"),
+        "expected clear 128-row plan refusal, got: {wide_msg}"
+    );
+
+    let cfg = Qwen4MoeFp8::configuration(&ckpt.config)?;
+    let mut direct_layout = wide_opts.layout.unwrap();
+    direct_layout.decode_rows = 128;
+    let mut direct_report = local_heads.clone();
+    direct_report.hints.clear();
+    direct_report.placement_supported = true;
+    direct_report.requested_attention = Some(AttentionPlacement::Heads);
+    let _ = placement::layout(&cfg, &input, &mut direct_report, &mut direct_layout, ExpertPlacement::Local);
+    assert!(
+        !direct_report.placement_supported
+            && direct_report.hints.iter().any(|h| h.what.contains("ATTENTION_PLACEMENT=heads")
+                && h.what.contains("DECODE_ROWS > 64")
+                && !h.what.contains("Step 2")
+                && !h.what.contains("#1595")),
+        "expected MoeLaunch DECODE_ROWS=128 refusal from placement::layout, got: {:?}",
+        direct_report.hints
+    );
     Ok(())
 }

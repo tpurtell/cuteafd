@@ -737,7 +737,8 @@ pub(crate) fn rank_stream_peak_with_prefix_and_draft(
 }
 
 /// [`rank_stream_peak_with_prefix_and_draft`] with an optional head-split prefill copy stream
-/// (`PeerExchange::with_copy_streams`, 1 stream per rank when 2x RTX-only under `heads`).
+/// (`PeerExchange::with_copy_streams`, 1 stream per rank when `remote` routed layers are empty
+/// under `heads`: 2x RTX-only or all layers onboarded).
 pub(crate) fn rank_stream_peak_with_copy_stream(
     mount: MountMode,
     ple_here: bool,
@@ -1079,7 +1080,7 @@ impl Model {
                 shape.live_core = false;
                 return Ok(BucketReason::UnsupportedShape);
             }
-            // Explicit `DECODE_GRAPH_BUCKETS=on` under `ATTENTION_PLACEMENT=heads` (#1595 Step 2a):
+            // Explicit `DECODE_GRAPH_BUCKETS=on` under `ATTENTION_PLACEMENT=heads`:
             // validate prerequisites and fail closed on missing `qwen4moe2_*_live` exports.
             ensure!(shape.graphs, "{}", BucketReason::GraphsDisabled.detail());
             ensure!(vision_off, "Qwen4 MoE live decode requires explicit vision off");
@@ -1087,7 +1088,8 @@ impl Model {
             ensure!(shape.embedding_home == EmbeddingHome::Device(0), "Qwen4 MoE host embedding has no qualified live graph owner");
             ensure!(core.live, "{}", BucketReason::MissingLiveExports.detail());
             core.require_head_split(shape.kv_format, true)?;
-            ensure!(qwen4_moe_heads_resolve_reserve(0, true)?.bytes > 0, "{}", BucketReason::ZeroReserve.detail());
+            let key = QwenGraphShapeKey::resolve(shape.rtx, shape.sparks > 0);
+            ensure!(qwen4_moe_heads_resolve_reserve(key, 0, true)?.bytes > 0, "{}", BucketReason::ZeroReserve.detail());
             shape.live_core = true;
             return Ok(BucketReason::Qualified);
         }
@@ -2172,7 +2174,7 @@ impl<'a> QwenMoe<'a> {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_b15_resolve_reserve(key, rank, self.shape.live_core)
             }
             GraphReserveSource::Heads => {
-                crate::serving_capacity::qwen_graphs::qwen4_moe_heads_resolve_reserve(rank, self.shape.live_core)
+                crate::serving_capacity::qwen_graphs::qwen4_moe_heads_resolve_reserve(key, rank, self.shape.live_core)
             }
             GraphReserveSource::Default => {
                 crate::serving_capacity::qwen_graphs::qwen4_moe_resolve_reserve_for_cut(key, rank, dual_cut)
@@ -2503,32 +2505,32 @@ impl<'a> QwenMoe<'a> {
                     });
                 }
             }
-            // Driver stream slabs of each rank's own live streams (PLE only on its owner;
-            // head-split adds 1 copy stream per rank on 2x RTX-only).
-            for rank in 0..s.rtx {
-                let ple_here = if heads {
-                    rank == 0 && ple_layer.is_some()
-                } else {
-                    ple_layer.is_some_and(|layer| owners[layer] == rank)
-                };
-                let peak = rank_stream_peak_with_copy_stream(
-                    s.mount_mode,
-                    ple_here,
-                    true,
-                    host_cache,
-                    rank == 0 && self.drafter.as_ref().is_some_and(MoeDrafter::push_mount),
-                    heads && s.sparks == 0,
-                );
-                let bytes = cuda_stream_slab_bytes(peak)?;
-                c.components.push(Component {
-                    activation: act.clone(),
-                    bytes: ByteCurve::fixed(bytes, max),
-                    kind: ComponentKind::PhysicalAllowance(Allowance {
-                        location: Location::coordinator(rank as u8), bytes, lifetime: Lifetime::RESIDENT,
-                        source: format!("qwen4moe/driver-stream-slabs/gpu{rank} ({peak} peak live streams, SM120 forecast)"),
-                        assumed: false,
-                    }),
-                });
+            // Driver stream slabs of each rank's own live streams (PLE only on its owner).
+            // Under `ATTENTION_PLACEMENT=heads`, copy-stream presence depends on whether any
+            // routed layers stay remote on Sparks (`hybrid.rs` creates copy streams whenever
+            // `remote.is_empty()`), so `heads` charges stream slabs per onboard `prefix` below.
+            if !heads {
+                for rank in 0..s.rtx {
+                    let ple_here = ple_layer.is_some_and(|layer| owners[layer] == rank);
+                    let peak = rank_stream_peak_with_copy_stream(
+                        s.mount_mode,
+                        ple_here,
+                        true,
+                        host_cache,
+                        rank == 0 && self.drafter.as_ref().is_some_and(MoeDrafter::push_mount),
+                        false,
+                    );
+                    let bytes = cuda_stream_slab_bytes(peak)?;
+                    c.components.push(Component {
+                        activation: act.clone(),
+                        bytes: ByteCurve::fixed(bytes, max),
+                        kind: ComponentKind::PhysicalAllowance(Allowance {
+                            location: Location::coordinator(rank as u8), bytes, lifetime: Lifetime::RESIDENT,
+                            source: format!("qwen4moe/driver-stream-slabs/gpu{rank} ({peak} peak live streams, SM120 forecast)"),
+                            assumed: false,
+                        }),
+                    });
+                }
             }
             if s.rtx == 2 && !heads {
                 let hop_layout = qwen4_moe_hop_layout(cfg, owners, hop_spec.rows)?;
@@ -2571,8 +2573,32 @@ impl<'a> QwenMoe<'a> {
             // Dual RTX local routed TP2 exchange (only when local target experts exist)
             // or minimal terminal PeerExchange (when 0 local target experts, independent of
             // Whole rank-0 MTP). Under `ATTENTION_PLACEMENT=heads`, `HeadSplit` owns the
-            // 4-slot partial exchange (plus route exchange only when local routed experts exist).
+            // 4-slot partial exchange (plus route exchange only when local routed experts exist),
+            // and creates per-rank prefill copy streams whenever `remote` routed layers are empty
+            // (`s.sparks == 0 || prefix == layers`, matching `hybrid.rs`).
             if s.rtx == 2 && heads {
+                let copy_stream = s.sparks == 0 || prefix == layers;
+                for rank in 0..s.rtx {
+                    let ple_here = rank == 0 && ple_layer.is_some();
+                    let peak = rank_stream_peak_with_copy_stream(
+                        s.mount_mode,
+                        ple_here,
+                        true,
+                        host_cache,
+                        rank == 0 && self.drafter.as_ref().is_some_and(MoeDrafter::push_mount),
+                        copy_stream,
+                    );
+                    let bytes = cuda_stream_slab_bytes(peak)?;
+                    c.components.push(Component {
+                        activation: act.clone(),
+                        bytes: ByteCurve::fixed(bytes, max),
+                        kind: ComponentKind::PhysicalAllowance(Allowance {
+                            location: Location::coordinator(rank as u8), bytes, lifetime: Lifetime::RESIDENT,
+                            source: format!("qwen4moe/driver-stream-slabs/gpu{rank} ({peak} peak live streams, SM120 forecast)"),
+                            assumed: false,
+                        }),
+                    });
+                }
                 let partials = head_split::exchange_requests(cfg.hidden as u64, tp2_rows, 1)
                     .context("Qwen4 MoE head-split partial exchange overflow")?;
                 let partial_bytes: u64 = partials.iter().copied().sum();
@@ -8212,15 +8238,45 @@ pub mod tests {
             }
         }
 
-        // 2. 2x RTX + 4 Sparks: onboard=0 (zero routes owners!), onboard=20 (hybrid routes + partials + spark-intake).
-        for (onboard, expect_routes) in [(Some(0usize), false), (Some(20), true)] {
-            let mut s = text(2, 4, onboard, false, 2048, 2, GqaRowServingLayout::Fp8);
+        // 2. 2x RTX + 4 Sparks: onboard=0 (zero routes owners, no copy stream),
+        //    onboard=20 (hybrid routes + partials + spark-intake, no copy stream),
+        //    onboard=40 (all layers onboarded -> remote empty -> copy stream charged identically to 0-Spark!).
+        let stream_slab = |solved: &ResolvedPlan, rank: usize| -> (u64, String) {
+            let entry = solved.facts.allowances.iter()
+                .find(|a| a.location == Location::coordinator(rank as u8)
+                    && a.source.starts_with(&format!("qwen4moe/driver-stream-slabs/gpu{rank} ")))
+                .unwrap_or_else(|| panic!("missing stream slab allowance on gpu{rank}"));
+            (entry.bytes, entry.source.clone())
+        };
+        for (onboard, waves, expect_routes, expect_copy_stream) in [
+            (Some(0usize), 2usize, false, false),
+            (Some(20), 2, true, false),
+            (Some(40), 1, true, true),
+        ] {
+            let mut s = text(2, 4, onboard, false, 2048, waves, GqaRowServingLayout::Fp8);
             s.attention = AttentionPlacement::Heads;
             s.graphs = true;
+            s.host_cache_bytes = Some(0);
+            s.mount_mode = MountMode::DirectMount;
             let plan = recipe(&model, &s, sampled_budgets(&s), &expert, &core_exact)?;
             let solved = plan.admit()?;
             let exec = plan.execution(&solved)?;
             cuteafd_loader_placement::placement::executor_modes::QWEN4_MOE.check(&exec.placement)?;
+            // DirectMount + host_cache=0: rank 0 owns PLE (5 streams without copy stream -> 2 MiB;
+            // 6 streams with copy stream -> 4 MiB); rank 1 has no PLE (4 vs 5 streams -> 2 MiB).
+            let (r0_bytes, r0_src) = stream_slab(&solved, 0);
+            let (r1_bytes, r1_src) = stream_slab(&solved, 1);
+            if expect_copy_stream {
+                assert!(r0_src.contains("(6 peak live streams"), "onboard={onboard:?} rtx0: {r0_src}");
+                assert_eq!(r0_bytes, 4 << 20, "onboard={onboard:?} rtx0 copy stream crosses into 4 MiB slab");
+                assert!(r1_src.contains("(5 peak live streams"), "onboard={onboard:?} rtx1: {r1_src}");
+                assert_eq!(r1_bytes, 2 << 20, "onboard={onboard:?} rtx1");
+            } else {
+                assert!(r0_src.contains("(5 peak live streams"), "onboard={onboard:?} rtx0: {r0_src}");
+                assert_eq!(r0_bytes, 2 << 20, "onboard={onboard:?} rtx0 no copy stream");
+                assert!(r1_src.contains("(4 peak live streams"), "onboard={onboard:?} rtx1: {r1_src}");
+                assert_eq!(r1_bytes, 2 << 20, "onboard={onboard:?} rtx1");
+            }
             for rank in 0u8..2 {
                 let items = solved.items(Location::coordinator(rank))?;
                 let bd = cuteafd_loader_placement::placement::reserve::breakdown(
