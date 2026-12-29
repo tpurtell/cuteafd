@@ -824,3 +824,83 @@ fn legacy_non128_rot_out_gt_1_vit_package_parses_and_falls_back_to_companion_sou
     assert_eq!(inv.decoded_host_bytes, 0);
     assert!(inv.arena.bytes() > 900_000_000);
 }
+
+/// OCR #5580 Finding #1: Structurally valid `vit.*` matrices encoded as `fq4` with `rot_out == 1`
+/// and native-compatible geometry must classify as `Kind::Unused` (along with their unshared
+/// signs) so checkpoint opening succeeds and `with_source` falls back cleanly to the companion
+/// `Tower::Source`, while malformed native `fq6` data still fails closed at open.
+#[test]
+fn valid_rot_out_1_fq4_vit_package_classifies_unused_and_falls_back_to_companion_source() {
+    use cuteafd_loader_io::formats::fitq2::fixture::{linear_extents, signs_record, PartSpec};
+
+    let (dir, companion) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    source(companion.path(), &tower_shapes());
+
+    let (s128, mut p128) = signs_record(1152, 128, 21);
+    p128[0].3.clear();
+    let (s16, mut p16) = signs_record(4304, 16, 22);
+    p16[0].3.clear();
+    let (mut q4, pq4) = linear_extents("fq4", [1152, 1152], [128, 1], "VIT.in.q4");
+    q4["role"] = json!("vision");
+    let (mut fc2_4, pfc2_4) = linear_extents("fq4", [1152, 4304], [16, 1], "VIT.in.fc2_4");
+    fc2_4["role"] = json!("vision");
+
+    write_custom_hy4_fitq_package(
+        dir.path(),
+        vec![
+            ("VIT.in.q4".into(), -1, (s128, p128)),
+            ("VIT.in.fc2_4".into(), -1, (s16, p16)),
+            ("vit.layers.0.self_attn.q_proj.weight".into(), -1, (q4, pq4)),
+            ("vit.layers.0.mlp.dense_4h_to_h.weight".into(), -1, (fc2_4, pfc2_4)),
+            (
+                "vit.layers.0.self_attn.q_proj.bias".into(),
+                -1,
+                (
+                    json!({"kind":"exact","dtype":"BF16","role":"vision","shape":[1152]}),
+                    vec![PartSpec("data", "BF16", vec![1152], Vec::new())],
+                ),
+            ),
+        ],
+    );
+
+    let alone = select(dir.path());
+    let manifest = alone.fitq2().unwrap();
+    for name in [
+        "VIT.in.q4",
+        "VIT.in.fc2_4",
+        "vit.layers.0.self_attn.q_proj.weight",
+        "vit.layers.0.mlp.dense_4h_to_h.weight",
+    ] {
+        assert_eq!(manifest.records[name].kind, Kind::Unused, "{name}");
+    }
+    assert_eq!(tower(&alone).unwrap(), Tower::Missing);
+
+    let view = with_source(alone, Some(companion.path()), MediaMode::Auto).unwrap();
+    assert_eq!(tower(&view).unwrap(), Tower::Source);
+    assert_eq!(tower_snapshot(&view).unwrap(), companion.path());
+    assert_eq!(view.fitq2().unwrap().records.keys().collect::<Vec<_>>(), ["model.norm.weight"]);
+    let ckpt = Checkpoint::open_view(&view).unwrap();
+    let inv = StillTowerInventory::from_checkpoint(&ckpt, 4096).unwrap();
+    assert_eq!(inv.decoded_host_bytes, 0);
+    assert!(inv.arena.bytes() > 900_000_000);
+
+    // Malformed native `fq6` (`rot_out == 1`, invalid `rot_in == 32`) still fails closed at open.
+    let bad = tempfile::tempdir().unwrap();
+    let (s32, mut p32) = signs_record(1152, 32, 23);
+    p32[0].3.clear();
+    let (mut q32, pq32) = linear_extents("fq6", [1152, 1152], [32, 1], "VISION.in.bad32");
+    q32["role"] = json!("vision");
+    let mut full = config();
+    full["quantization_config"] = json!({"quant_method":"fitq","version":"2.0.3","tile_order":"input_major","manifest":"fitq_manifest.json"});
+    cuteafd_loader_io::formats::fitq2::fixture::write_package(
+        bad.path(),
+        full,
+        vec![
+            ("VISION.in.bad32", -1, (s32, p32)),
+            ("vit.layers.0.self_attn.q_proj.weight", -1, (q32, pq32)),
+        ],
+        |_| {},
+    );
+    let err = format!("{:#}", CheckpointView::select(bad.path(), CoreView::Original).unwrap_err());
+    assert!(err.contains("native fq6 vision requires rot_in in {16, 128}"), "{err}");
+}

@@ -1,8 +1,10 @@
 """Contract tests for native #1405 FITQ 2.0 non-128x128 AOT export, CMake gating, and WIP scope validation."""
 from __future__ import annotations
 
+import ctypes
 import json
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -119,11 +121,107 @@ def test_cmake_options_default_off_and_wired():
 
     assert re.search(r"option\(CUTEAFD_ENABLE_FITQ2_VISION_AOT\s+\"[^\"]+\"\s+OFF\)", cmakelists)
     assert re.search(r"option\(CUTEAFD_ENABLE_FITQ2_NON128_AOT\s+\"[^\"]+\"\s+OFF\)", cmakelists)
+    assert "if(CUTEAFD_ENABLE_FITQ2_VISION_AOT AND NOT CUTEAFD_ENABLE_VISION_ATTENTION_AOT)" in cmakelists
+    assert "shared/src/vision_attention_stub.cc" in cmakelists
     assert "if(CUTEAFD_ENABLE_FITQ2_VISION_AOT)" in vision_cmake
     assert "foreach(family ling33 glm54 hy4f)" in vision_cmake
     assert "fitq2_${family}" in vision_cmake
     assert "if(CUTEAFD_ENABLE_FITQ2_NON128_AOT)" in dsv4_cmake
     assert "--fitq2-non128" in dsv4_cmake
+
+
+def test_cmake_vision_aot_disabled_build_exports_false_capability_and_rejects_partial_flag(tmp_path: Path):
+    """When CUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF, libcuteafd_native.so still exports
+    cuteafd_vision_attention_has_entry returning 0; enabling FITQ2_VISION_AOT alone fails configure."""
+    if shutil.which("cmake") is None:
+        pytest.skip("cmake not available")
+    generator = "Ninja" if shutil.which("ninja") else "Unix Makefiles"
+
+    # 1. Partial flag (FITQ2_VISION_AOT=ON without VISION_ATTENTION_AOT=ON) fails fast at configure.
+    bad_build = tmp_path / "bad_cfg"
+    bad_res = subprocess.run(
+        [
+            "cmake",
+            "-G",
+            generator,
+            "-S",
+            str(ROOT / "native"),
+            "-B",
+            str(bad_build),
+            "-DCUTEAFD_ENABLE_CUDA=OFF",
+            "-DCUTEAFD_ENABLE_XGRAMMAR=OFF",
+            "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF",
+            "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=ON",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert bad_res.returncode != 0
+    combined = bad_res.stdout + bad_res.stderr
+    assert "CUTEAFD_ENABLE_VISION_ATTENTION_AOT=ON" in combined, combined
+
+    # 2. AOT-disabled build compiles vision_attention_stub.cc into libcuteafd_native.so and
+    #    exports cuteafd_vision_attention_has_entry returning 0 for every entry.
+    off_build = tmp_path / "off_build"
+    cfg_res = subprocess.run(
+        [
+            "cmake",
+            "-G",
+            generator,
+            "-S",
+            str(ROOT / "native"),
+            "-B",
+            str(off_build),
+            "-DCUTEAFD_ENABLE_CUDA=OFF",
+            "-DCUTEAFD_ENABLE_XGRAMMAR=OFF",
+            "-DCUTEAFD_ENABLE_VISION_ATTENTION_AOT=OFF",
+            "-DCUTEAFD_ENABLE_FITQ2_VISION_AOT=OFF",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert cfg_res.returncode == 0, cfg_res.stdout + cfg_res.stderr
+
+    build_res = subprocess.run(
+        [
+            "cmake",
+            "--build",
+            str(off_build),
+            "--target",
+            "cuteafd_native",
+            "cuteafd_native_selftest",
+            "--parallel",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert build_res.returncode == 0, build_res.stdout + build_res.stderr
+
+    lib_path = off_build / "libcuteafd_native.so"
+    assert lib_path.is_file(), f"missing {lib_path}"
+    lib = ctypes.CDLL(str(lib_path))
+    has_entry = lib.cuteafd_vision_attention_has_entry
+    has_entry.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p]
+    has_entry.restype = ctypes.c_int32
+    for dim, windowed, group in (
+        (72, 0, b"fitq2_hy4f"),
+        (72, 0, b"tower_hy4f"),
+        (72, 0, b"fitq2_ling33"),
+        (64, 0, b"fitq2_glm54"),
+        (72, 0, None),
+    ):
+        assert has_entry(dim, windowed, group) == 0, (dim, windowed, group)
+
+    selftest_res = subprocess.run(
+        [str(off_build / "cuteafd_native_selftest")],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert selftest_res.returncode == 0, selftest_res.stdout + selftest_res.stderr
 
 
 def test_wip_aot_scopes_accepts_glm54_kva_and_vision_and_rejects_bad_rot_out(tmp_path: Path):

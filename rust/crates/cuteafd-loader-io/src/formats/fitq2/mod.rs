@@ -180,8 +180,9 @@ pub struct Forms {
     /// read as [`Kind::Plain8Rot64`] and never expanded to a persistent BF16 cache.
     pub native_plain8_rot64: bool,
     /// Name prefix of a part whose encoded matrices the engine never reads: [`Kind::Unused`].
-    /// When paired with `native_fq6_vision`, packed `rot_out=1` vision matrices still take the
-    /// native `fq6` path while legacy `rot_out > 1` (or `plain8`) encodings stay [`Kind::Unused`].
+    /// When paired with `native_fq6_vision`, packed `fq6` `rot_out=1` vision matrices still take
+    /// the native `fq6` path while non-`fq6` (e.g. `fq4`, `plain8`) or legacy `rot_out > 1`
+    /// encodings stay [`Kind::Unused`].
     pub unused: Option<&'static str>,
     /// Names of the encoded matrices that are decoded to BF16 while loading, read as [`Kind::Decoded`]; a `*` between
     /// two dots stands for a number: `model.layers.*.attention.kv_a_proj_with_mqa.weight`. They may have rotations that
@@ -221,6 +222,7 @@ struct Package<'a> {
 fn is_native_vision_candidate(name: &str, record: &Value, head: &str) -> bool {
     name != head
         && record["kind"] == "packed"
+        && record["code"] == "fq6"
         && record["rot_out"] == 1
         && (record["role"] == "vision"
             || name.starts_with("model.visual.")

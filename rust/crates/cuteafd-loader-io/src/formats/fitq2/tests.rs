@@ -1767,3 +1767,132 @@ fn native_fq6_vision_and_unused_prefix_coexist_for_legacy_hy4_rot_out_gt_1() -> 
     assert_eq!(native_manifest.records["VISION.in.fc2"].kind, Kind::Signs);
     Ok(())
 }
+
+#[test]
+fn native_fq6_vision_unused_override_requires_fq6_code() -> Result<()> {
+    let hy4_forms = Forms {
+        int8row_embedding: true,
+        input_rotated_head: true,
+        native_fq6_vision: true,
+        unused: Some("vit."),
+        ..Forms::default()
+    };
+
+    // 1. Structurally valid `vit.*` matrices encoded as `fq4` with `rot_out == 1` (both
+    //    `rot_in == 128` and `rot_in == 16`) stay `Kind::Unused` along with their unshared
+    //    sign records instead of bypassing `Unused` and failing checkpoint open.
+    let fq4_dir = tempfile::tempdir()?;
+    write_package(
+        fq4_dir.path(),
+        json!({}),
+        vec![
+            ("VIT.in.q4", -1, signs_record(1152, 128, 31)),
+            ("VIT.in.fc2_4", -1, signs_record(4304, 16, 32)),
+            (
+                "vit.layers.0.self_attn.q_proj.weight",
+                -1,
+                linear_record("fq4", [1152, 1152], [128, 1], "VIT.in.q4", 33),
+            ),
+            (
+                "vit.layers.0.mlp.dense_4h_to_h.weight",
+                -1,
+                linear_record("fq4", [1152, 4304], [16, 1], "VIT.in.fc2_4", 34),
+            ),
+        ],
+        |root| {
+            root["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["role"] = json!("vision");
+            root["tensors"]["vit.layers.0.mlp.dense_4h_to_h.weight"]["role"] = json!("vision");
+        },
+    );
+    let fq4_manifest = open_package(fq4_dir.path(), hy4_forms)?;
+    for name in [
+        "VIT.in.q4",
+        "VIT.in.fc2_4",
+        "vit.layers.0.self_attn.q_proj.weight",
+        "vit.layers.0.mlp.dense_4h_to_h.weight",
+    ] {
+        assert_eq!(fq4_manifest.records[name].kind, Kind::Unused, "{name}");
+    }
+
+    // 2. When an unused `fq4` matrix and a native `fq6` matrix share the same sign record,
+    //    the shared sign stays `Kind::Signs` while only the `fq4` matrix is `Kind::Unused`.
+    let mixed_dir = tempfile::tempdir()?;
+    write_package(
+        mixed_dir.path(),
+        json!({}),
+        vec![
+            ("VISION.in.shared", -1, signs_record(1152, 128, 41)),
+            (
+                "vit.layers.0.self_attn.q_proj.weight",
+                -1,
+                linear_record("fq6", [1152, 1152], [128, 1], "VISION.in.shared", 42),
+            ),
+            (
+                "vit.layers.0.self_attn.k_proj.weight",
+                -1,
+                linear_record("fq4", [1152, 1152], [128, 1], "VISION.in.shared", 43),
+            ),
+        ],
+        |root| {
+            root["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["role"] = json!("vision");
+            root["tensors"]["vit.layers.0.self_attn.k_proj.weight"]["role"] = json!("vision");
+        },
+    );
+    let mixed_manifest = open_package(mixed_dir.path(), hy4_forms)?;
+    assert_eq!(
+        mixed_manifest.records["vit.layers.0.self_attn.q_proj.weight"].kind,
+        Kind::NativeVisionFq6 {
+            marker: FITQ2_FQ6_MARKER,
+            rot_in: 128,
+            sign_in: "VISION.in.shared".into(),
+        }
+    );
+    assert_eq!(
+        mixed_manifest.records["vit.layers.0.self_attn.k_proj.weight"].kind,
+        Kind::Unused
+    );
+    assert_eq!(mixed_manifest.records["VISION.in.shared"].kind, Kind::Signs);
+
+    // 3. Malformed native `fq6` (`rot_out == 1`, invalid `rot_in == 32`) still fails closed
+    //    rather than hiding behind `Kind::Unused`.
+    let bad_fq6 = tempfile::tempdir()?;
+    write_package(
+        bad_fq6.path(),
+        json!({}),
+        vec![
+            ("VISION.in.bad32", -1, signs_record(1152, 32, 51)),
+            (
+                "vit.layers.0.self_attn.q_proj.weight",
+                -1,
+                linear_record("fq6", [1152, 1152], [32, 1], "VISION.in.bad32", 52),
+            ),
+        ],
+        |root| {
+            root["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["role"] = json!("vision");
+        },
+    );
+    let err = format!("{:#}", open_package(bad_fq6.path(), hy4_forms).unwrap_err());
+    assert!(err.contains("native fq6 vision requires rot_in in {16, 128}"), "{err}");
+
+    // 4. Malformed `fq4` (`rot_out == 1`, non-default `unit`) still fails closed even as `Unused`.
+    let bad_fq4 = tempfile::tempdir()?;
+    write_package(
+        bad_fq4.path(),
+        json!({}),
+        vec![
+            ("VIT.in.q4", -1, signs_record(1152, 128, 61)),
+            (
+                "vit.layers.0.self_attn.q_proj.weight",
+                -1,
+                linear_record("fq4", [1152, 1152], [128, 1], "VIT.in.q4", 62),
+            ),
+        ],
+        |root| {
+            root["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["role"] = json!("vision");
+            root["tensors"]["vit.layers.0.self_attn.q_proj.weight"]["unit"] = json!(0.25);
+        },
+    );
+    let err = format!("{:#}", open_package(bad_fq4.path(), hy4_forms).unwrap_err());
+    assert!(err.contains("non-default unit"), "{err}");
+    Ok(())
+}

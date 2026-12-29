@@ -676,9 +676,9 @@ pub fn fitq2_forms(config: &Value) -> Forms {
 pub fn fitq2_forms_with_native_non128(config: &Value, native_non128: bool) -> Forms {
     match detect_header_family(config) {
         // Native #1619 packed fq6 vision GEMMs (rot_in in {16, 128}, rot_out=1) run directly
-        // from the single vision arena without a dequantized BF16 cache; legacy rot_out > 1
-        // `vit.*` encodings stay `Kind::Unused` so they parse and fall back cleanly to the
-        // companion tower via `second_source::with_source`.
+        // from the single vision arena without a dequantized BF16 cache; non-`fq6` (e.g. `fq4`,
+        // `plain8`) or legacy `rot_out > 1` `vit.*` encodings stay `Kind::Unused` so they parse
+        // and fall back cleanly to the companion tower via `second_source::with_source`.
         Some(HeaderFamily::Hy4Flash) => Forms {
             int8row_embedding: true,
             input_rotated_head: true,
@@ -868,22 +868,59 @@ mod tests {
         );
         assert_eq!(manifest.records["VISION.in.fc2"].kind, Kind::Signs);
 
-        // Fail closed on unsupported vit.* quantization kind (fq4 rot_out=1).
-        let bad = tempfile::tempdir().unwrap();
+        // Structurally valid non-fq6 `vit.*` (fq4 rot_out=1) classifies as `Kind::Unused` along
+        // with its unshared signs so Hy4-flash can fall back to a companion tower instead of
+        // failing checkpoint open before `second_source::tower` runs.
+        let fq4 = tempfile::tempdir().unwrap();
         let (sb, psb) = signs_record(1152, 128, 7);
         let (mut q4, pq4) = linear_record("fq4", [1152, 1152], [128, 1], "VISION.in.q4", 8);
         q4["role"] = json!("vision");
         write_package(
-            bad.path(),
-            cfg,
+            fq4.path(),
+            cfg.clone(),
             vec![
                 ("VISION.in.q4", -1, (sb, psb)),
                 ("vit.layers.0.self_attn.q_proj.weight", -1, (q4, pq4)),
             ],
             |_| {},
         );
-        let err = format!("{:#}", CheckpointView::select(bad.path(), CoreView::Original).unwrap_err());
-        assert!(err.contains("native vision requires fq6"), "{err}");
+        let fq4_view = CheckpointView::select(fq4.path(), CoreView::Original).unwrap();
+        let fq4_manifest = fq4_view.fitq2().unwrap();
+        assert_eq!(fq4_manifest.records["vit.layers.0.self_attn.q_proj.weight"].kind, Kind::Unused);
+        assert_eq!(fq4_manifest.records["VISION.in.q4"].kind, Kind::Unused);
+
+        // Malformed native fq6 under `vit.*` (rot_out=1, invalid rot_in=32) still fails closed.
+        let bad_fq6 = tempfile::tempdir().unwrap();
+        let (s32, ps32) = signs_record(1152, 32, 9);
+        let (mut q32, pq32) = linear_record("fq6", [1152, 1152], [32, 1], "VISION.in.q32", 10);
+        q32["role"] = json!("vision");
+        write_package(
+            bad_fq6.path(),
+            cfg,
+            vec![
+                ("VISION.in.q32", -1, (s32, ps32)),
+                ("vit.layers.0.self_attn.q_proj.weight", -1, (q32, pq32)),
+            ],
+            |_| {},
+        );
+        let err = format!("{:#}", CheckpointView::select(bad_fq6.path(), CoreView::Original).unwrap_err());
+        assert!(err.contains("native fq6 vision requires rot_in in {16, 128}"), "{err}");
+
+        // Families with `native_fq6_vision` and no `unused` prefix still fail closed on fq4 rot_out=1.
+        let v41_bad = tempfile::tempdir().unwrap();
+        let (sv, psv) = signs_record(1024, 128, 11);
+        let (mut v4, pv4) = linear_record("fq4", [1024, 1024], [128, 1], "VISION.in.v4", 12);
+        v4["role"] = json!("vision");
+        write_package(
+            v41_bad.path(),
+            json!({"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41"}),
+            vec![
+                ("VISION.in.v4", -1, (sv, psv)),
+                ("visual.blocks.0.attn.qkv.weight", -1, (v4, pv4)),
+            ],
+            |_| {},
+        );
+        assert!(CheckpointView::select(v41_bad.path(), CoreView::Original).is_err());
     }
 
     #[test]
