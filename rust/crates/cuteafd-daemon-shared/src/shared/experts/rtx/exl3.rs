@@ -1227,8 +1227,20 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         &self.layers
     }
     fn prime_layers(&self) -> Vec<usize> {
-        // In the lane's order, not the deployment's: startup begins with the lane's first layer.
-        let mut first: Vec<usize> = self.packages.iter().map(|package| package.members[0]).collect();
+        // In the lane's order, not the deployment's: startup begins with the lane's first layer
+        // (preferring a complete layer when a package mixes whole-pinned and partial layers).
+        let mut first: Vec<usize> = self
+            .packages
+            .iter()
+            .map(|package| {
+                package
+                    .members
+                    .iter()
+                    .copied()
+                    .find(|&member| !self.weights[member].layout.partial_residency)
+                    .unwrap_or(package.members[0])
+            })
+            .collect();
         first.sort_unstable();
         first.into_iter().map(|member| self.layers[member]).collect()
     }
@@ -1236,6 +1248,38 @@ impl RtxExpertLayer for Exl3Tp2<'_> {
         // Every package binds the same capacities.
         let bound = self.executions.as_ref().and_then(|packages| packages.first()).expect("initialized EXL3 rank");
         prime_steps(bound.iter().map(Exl3Execution::capacity), rows)
+    }
+    fn prime_steps_for_layer(&self, layer: usize, rows: usize) -> Vec<(UsagePhase, usize)> {
+        let Ok((package, member)) = self.bound(layer) else {
+            return self.prime_steps(rows);
+        };
+        let bound = &self.executions.as_ref().expect("initialized EXL3 rank")[package];
+        let partial = self.weights[self.packages[package].members[member]].layout.partial_residency;
+        if !partial {
+            return prime_steps(bound.iter().map(Exl3Execution::capacity), rows);
+        }
+        // An all-partial package has no complete layer to prime FITQ WS A8 prefill against, and
+        // `Exl3Execution::launch_rows_into` refuses WS A8 on partial-residency layers (prefill
+        // runs on Sparks). Keep priming every non-WS-A8 capacity (decode, plus exact A16 if
+        // selected) while skipping any step that would dispatch a FITQ WS A8 execution.
+        let routed = programs(self.selection, self.prefill);
+        prime_steps(
+            bound
+                .iter()
+                .filter(|execution| !execution.fitq_ws_a8())
+                .map(Exl3Execution::capacity),
+            rows,
+        )
+        .into_iter()
+        .filter(|&(phase, step_rows)| {
+            !routed
+                .launches(phase == UsagePhase::Prefill, step_rows)
+                .any(|launch| {
+                    self.execution_index(package, phase, launch.len())
+                        .is_ok_and(|selected| bound[selected].fitq_ws_a8())
+                })
+        })
+        .collect()
     }
     fn device(&self) -> i32 {
         self.device.id

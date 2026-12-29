@@ -2204,6 +2204,8 @@ impl Table {
 }
 
 struct LayerBinding {
+    layer: cuteafd_loader_placement::V41Exl3Layer,
+    partial_residency: bool,
     core: Table,
     /// The weighted top-k sum; absent for partial-reply families.
     sum: Option<Table>,
@@ -3063,6 +3065,8 @@ impl<'a> Exl3Execution<'a> {
                 "EXL3 native argument lengths disagree"
             );
             layers.push(LayerBinding {
+                layer: weight.layout.layer,
+                partial_residency: weight.layout.partial_residency,
                 core,
                 sum,
                 expert_map: weight.buffer("global_to_combined")?,
@@ -3307,6 +3311,12 @@ impl<'a> Exl3Execution<'a> {
             "EXL3 output buffer contract mismatch"
         );
         let binding = self.layers.get_mut(layer).context("EXL3 layer is not bound")?;
+        ensure!(
+            !(binding.core_output_slot.is_some() && binding.partial_residency),
+            "FITQ WS A8 prefill cannot launch on partial-residency layer {:?} \
+             (prefill runs on Sparks; partial layers execute decode capacities only)",
+            binding.layer
+        );
         if let Some(decoded) = &self.wire {
             let decoded_buf = decoded.buffer();
             let wire = self.modules.owner.wire.as_ref().context("missing retained EXL3 wire decoder")?;

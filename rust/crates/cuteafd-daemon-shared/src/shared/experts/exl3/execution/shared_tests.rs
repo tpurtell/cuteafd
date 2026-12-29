@@ -652,3 +652,264 @@ fn validate_glmf_fitq2_accepts_slot_exports_and_rejects_broken_slot_contracts() 
     assert!(Exl3Execution::validate_glmf_fitq2(bad_mask, 80, 2).is_err());
     Ok(())
 }
+
+/// `#1571` execution-level regression for the `Exl3Execution::launch_rows_into` guard:
+/// a partial-residency FITQ 2.0 layer with a **cold expert 0** (row 0 of `gate_suh`/`up_suh`
+/// zeroed) MUST fail closed on FITQ WS A8 (`core_output_slot.is_some()`) strictly BEFORE any
+/// native wire/route/core/sum dispatch, while the same layer still accepts decode (both A16
+/// decode and A8 decode) and a complete layer in the same execution still accepts FITQ WS A8.
+#[test]
+fn partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_dispatch_and_accepts_decode()
+-> Result<()> {
+    const CHILD: &str = "CUTEAFD_EXL3_PARTIAL_WS_A8_GUARD_CHILD";
+    const RAN: &str = "partial layer with cold expert 0 rejected FITQ WS A8 before dispatch";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "shared::experts::exl3::execution::shared_tests::partial_residency_with_cold_expert_zero_rejects_fitq_ws_a8_before_native_dispatch_and_accepts_decode",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()?;
+        ensure!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains(RAN),
+            "child failed: status={}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+    use crate::shared::{
+        experts::{
+            exl3::fitq2::{mount_fitq2_layers, residency_for_fitq2_layer},
+            rtx::exl3::fitq2::fixture::{install_cpu_slot_modules, slot_export_manifest},
+        },
+        memory::{
+            device::{Allocation, Device, Stream},
+            TEST,
+        },
+    };
+    use cuteafd_ffi::native_library_lifetime_fixture::Fixture;
+    use cuteafd_loader_io::formats::fitq2::slots::SlotKernel;
+    use cuteafd_loader_ling33::families::ling33::{catalog::Catalog, routed::GEOMETRY, testing};
+    use cuteafd_loader_placement::{
+        formats::fitq2::{
+            plan_partial_routed_layer_staging, plan_routed_layer_staging, ExpertTileOrder,
+        },
+        plan::checkpoint::{CheckpointView, CoreView},
+        V41Exl3Layer,
+    };
+
+    const WS_ROWS: usize = 256;
+    cuteafd_core::set_expert_geometry(GEOMETRY)
+        .map_err(|set| anyhow::anyhow!("expert geometry already set to {set:?}"))?;
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = Stream::new(device)?;
+
+    let pkg_dir = tempfile::tempdir_in(fixture.directory())?;
+    testing::write_stock_package(
+        pkg_dir.path(),
+        testing::dense_code_4bpw,
+        testing::expert_code_2bpw,
+        |_| {},
+    );
+    let view = CheckpointView::select(pkg_dir.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    let routed = catalog.routed_programs(&view)?;
+    let order = ExpertTileOrder::InputMajor;
+
+    // Layer 4 is complete (whole-pinned); layer 14 is partial with cold expert 0 (`[5, 17, 42]`).
+    let whole_plan =
+        plan_routed_layer_staging(&view, "model.layers.4.mlp", 1, 0, false, true, order)?;
+    let partial_plan = plan_partial_routed_layer_staging(
+        &view,
+        "model.layers.14.mlp",
+        1,
+        0,
+        false,
+        true,
+        order,
+        &[5, 17, 42],
+    )?;
+    assert!(!whole_plan.is_partial_residency());
+    assert!(partial_plan.is_partial_residency());
+    let whole_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(4), &whole_plan)?;
+    let partial_res = residency_for_fitq2_layer(V41Exl3Layer::Backbone(14), &partial_plan)?;
+    let weights = Rc::new(mount_fitq2_layers(
+        device,
+        &view,
+        vec![(whole_plan, whole_res), (partial_plan, partial_res)],
+        0,
+        usize::MAX,
+    )?);
+
+    // Confirm expert 0 is genuinely cold (bit 0 clear and device `gate_suh` row 0 zeroed)
+    // while resident expert 5 holds a real F16 sign.
+    assert!(weights[1].layout.partial_residency);
+    let mask = weights[1]
+        .layout
+        .resident_bitset
+        .as_deref()
+        .context("partial layer lacks resident_bitset")?;
+    assert_eq!(mask[0] & 1, 0, "expert 0 must be cold in partial layer 14");
+    assert_ne!(mask[0] & (1u64 << 5), 0, "expert 5 must be resident in partial layer 14");
+    let gate_suh = weights[1].buffer("gate_suh")?;
+    let row_bytes = GEOMETRY.hidden as usize * 2;
+    let read_suh_u16 = |row: usize| -> Result<u16> {
+        let mut bytes = [0u8; 2];
+        let src = CuteafdDeviceBuffer {
+            // SAFETY: `row * row_bytes .. +2` lies inside the resident `gate_suh` table.
+            ptr: unsafe { gate_suh.ptr.cast::<u8>().add(row * row_bytes).cast() },
+            bytes: 2,
+            ..gate_suh
+        };
+        device.run(|| library.copy_d2h_quiescent(&mut bytes, src))?;
+        Ok(u16::from_le_bytes(bytes))
+    };
+    assert_eq!(read_suh_u16(0)?, 0x0000, "cold expert 0 gate_suh row must be zeroed");
+    let row5 = read_suh_u16(5)?;
+    assert!(
+        row5 == 0x3c00 || row5 == 0xbc00,
+        "resident expert 5 gate_suh must be unpacked F16 sign, got {row5:#06x}"
+    );
+
+    // Write real SM120 FITQ 2.0 slot manifests for A16 decode (`m1`), A8 decode (`m64-a8-decode`),
+    // and FITQ WS A8 prefill (`m256-a8`), then install CPU fixture slot modules for each.
+    let exp_root = tempfile::tempdir_in(fixture.directory())?;
+    let specs = [
+        ("m1", 1u32, SlotKernel::A16Decode),
+        ("m64-a8-decode", 64u32, SlotKernel::A8Decode),
+        ("m256-a8", WS_ROWS as u32, SlotKernel::A8Prefill),
+    ];
+    let mut dirs = Vec::with_capacity(specs.len());
+    for (name, cap, kernel) in specs {
+        let dir = exp_root.path().join(name);
+        std::fs::create_dir_all(&dir)?;
+        let doc = slot_export_manifest(
+            GEOMETRY,
+            1,
+            1,
+            routed.class,
+            kernel,
+            order,
+            [12, 0],
+            "fp32",
+            cap,
+        );
+        std::fs::write(dir.join("v41_exl3.json"), serde_json::to_vec(&doc)?)?;
+        dirs.push(dir);
+    }
+    let handles = install_cpu_slot_modules(&dirs, GEOMETRY, 1, routed.class, 4)?;
+    let [decode_a16_mod, decode_a8_mod, a8_prefill_mod] = <[_; 3]>::try_from(handles)
+        .map_err(|_| anyhow::anyhow!("expected 3 installed slot module handles"))?;
+
+    let arena = device.run(|| {
+        Exl3Workspace::new(&library, &dirs, Exl3InputFormat::Fp8K32, Exl3Epilogue::Sum)
+    })?;
+    let bind = |dir: &Path| -> Result<Exl3Execution<'_>> {
+        device.run(|| {
+            // SAFETY: CPU fixture slot modules implement the trusted EXL3 ABI.
+            let modules = unsafe { Exl3Modules::load(&library, dir, Exl3InputFormat::Fp8K32)? };
+            // SAFETY: all executions serialize on `stream` below; `with_package` passes
+            // `GEOMETRY` explicitly without touching process-global geometry.
+            unsafe {
+                Exl3Execution::with_package(
+                    &library,
+                    weights.clone(),
+                    vec![0, 1],
+                    GEOMETRY,
+                    modules,
+                    Exl3Epilogue::Sum,
+                    arena.clone(),
+                )
+            }
+        })
+    };
+    let mut decode_a16 = bind(&dirs[0])?;
+    let mut decode_a8 = bind(&dirs[1])?;
+    let mut prefill_ws_a8 = bind(&dirs[2])?;
+    assert!(!decode_a16.fitq_ws_a8(), "A16 decode must not carry FITQ WS A8 contract");
+    assert!(!decode_a8.fitq_ws_a8(), "A8 decode must not carry FITQ WS A8 contract");
+    assert!(prefill_ws_a8.fitq_ws_a8(), "m256-a8 must bind FITQ WS A8 (`core_output_slot`)");
+
+    let plane = |bytes: usize| Allocation::new(device, bytes, TEST);
+    let hidden = GEOMETRY.hidden as usize;
+    let topk = GEOMETRY.topk as usize;
+    let wire = plane(WS_ROWS * (hidden + hidden / 32))?;
+    let ids = plane(WS_ROWS * topk * 4)?;
+    let route_weights = plane(WS_ROWS * topk * 4)?;
+    let output = plane(WS_ROWS * hidden * 4)?;
+    let inputs = [wire.buffer, ids.buffer, route_weights.buffer];
+
+    // Clear any prior fixture launch records before exercising the launch guard.
+    for handle in [&library, &decode_a16_mod, &decode_a8_mod, &a8_prefill_mod] {
+        Fixture::take_exl3_launches(handle)?;
+    }
+
+    // 1) Partial layer 1 (`Backbone(14)`, cold expert 0) MUST reject FITQ WS A8 BEFORE native
+    //    dispatch (zero wire decode, route prep, core, or sum launches recorded!).
+    // SAFETY: live aligned device buffers covering `WS_ROWS` on idle startup stream.
+    let err = device
+        .run(|| unsafe {
+            prefill_ws_a8.launch_rows_into(1, inputs, WS_ROWS, stream.raw, output.buffer, None)
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("FITQ WS A8 prefill cannot launch on partial-residency layer")
+            && err.contains("Backbone(14)"),
+        "unexpected FITQ WS A8 partial-layer error: {err}"
+    );
+    assert!(
+        Fixture::take_exl3_launches(&a8_prefill_mod)?.is_empty(),
+        "FITQ WS A8 guard must reject before dispatching native route/core/sum kernels"
+    );
+    assert!(
+        Fixture::take_exl3_launches(&library)?.is_empty(),
+        "FITQ WS A8 guard must reject before dispatching native wire decode"
+    );
+
+    // 2) Same FITQ WS A8 execution still succeeds on complete layer 0 (`Backbone(4)`).
+    // SAFETY: live aligned device buffers covering `WS_ROWS` on idle startup stream.
+    device.run(|| unsafe {
+        prefill_ws_a8.launch_rows_into(0, inputs, WS_ROWS, stream.raw, output.buffer, None)
+    })?;
+    stream.drain()?;
+    let whole_a8_launches = Fixture::take_exl3_launches(&a8_prefill_mod)?;
+    assert!(
+        whole_a8_launches.iter().any(|l| l.kind == 'c')
+            && whole_a8_launches.iter().any(|l| l.kind == 's'),
+        "complete layer 4 must dispatch FITQ WS A8 core and sum: {whole_a8_launches:?}"
+    );
+    Fixture::take_exl3_launches(&library)?;
+
+    // 3) Same partial layer 1 (`Backbone(14)`, cold expert 0) still accepts BOTH A16 decode
+    //    and A8 decode and dispatches their native core and sum kernels.
+    for (label, exec, rows, handle) in [
+        ("A16 decode", &mut decode_a16, 1usize, &decode_a16_mod),
+        ("A8 decode", &mut decode_a8, 64usize, &decode_a8_mod),
+    ] {
+        // SAFETY: live aligned device buffers covering `rows` on idle startup stream.
+        device.run(|| unsafe {
+            exec.launch_rows_into(1, inputs, rows, stream.raw, output.buffer, None)
+        })?;
+        stream.drain()?;
+        let launches = Fixture::take_exl3_launches(handle)?;
+        assert!(
+            launches.iter().any(|l| l.kind == 'c') && launches.iter().any(|l| l.kind == 's'),
+            "{label} on partial layer 14 (cold expert 0) must dispatch core and sum: {launches:?}"
+        );
+    }
+
+    // Keep module handles alive past execution drops.
+    drop((decode_a16, decode_a8, prefill_ws_a8, arena, weights));
+    drop((decode_a16_mod, decode_a8_mod, a8_prefill_mod));
+    println!("{RAN}");
+    Ok(())
+}
