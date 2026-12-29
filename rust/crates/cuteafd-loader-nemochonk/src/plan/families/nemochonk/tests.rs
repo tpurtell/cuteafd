@@ -10518,6 +10518,7 @@ fn nemochonk_fitq2_expert_swap_boundary_off_static_on_ungated_sizing_and_fail_cl
             mtp_trellis_scratch: None,
             spark_exl3_workspaces: None,
             partial_expert_cache: None,
+            dmabuf_kv: false,
         };
         let budgets = vec![
             recipe::planned_budget(0, PRO_TOTAL_BYTES),
