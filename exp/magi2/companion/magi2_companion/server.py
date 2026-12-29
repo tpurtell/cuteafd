@@ -128,18 +128,38 @@ class CompanionWorker:
             tok_count = max(4, min(64, len(built.user_prompt.split()) + 2))
             rng = np.random.default_rng(abs(hash(built.full_text)) % (2**32))
             txt_embeds = rng.standard_normal((tok_count, QWEN35_HIDDEN_DIM)).astype("<f4")
-            txt_bytes = txt_embeds.tobytes()
+            sections = [txt_embeds.tobytes()]
+            has_edit_v = bool(meta.get("source_video_path"))
+            has_edit_a = bool(meta.get("source_audio_path"))
+            if has_ff or has_edit_v or has_edit_a:
+                ff_bytes = (
+                    rng.standard_normal((lh * lw * VIDEO_LATENT_DIM,)).astype("<f4").tobytes()
+                    if has_ff
+                    else b""
+                )
+                ev_bytes = (
+                    rng.standard_normal((lt * lh * lw * VIDEO_LATENT_DIM,)).astype("<f4").tobytes()
+                    if has_edit_v
+                    else b""
+                )
+                ea_bytes = (
+                    rng.standard_normal((a_len * AUDIO_LATENT_DIM,)).astype("<f4").tobytes()
+                    if has_edit_a
+                    else b""
+                )
+                sections.extend([ff_bytes, ev_bytes, b"", ea_bytes, b""])
+            blob = b"".join(sections)
             rep = {
                 "text_tokens": tok_count,
                 "text_dim": QWEN35_HIDDEN_DIM,
                 "has_first_frame": has_ff,
-                "has_edit_video": bool(meta.get("source_video_path")),
-                "has_edit_audio": bool(meta.get("source_audio_path")),
+                "has_edit_video": has_edit_v,
+                "has_edit_audio": has_edit_a,
                 "video_latent_shape": [VIDEO_LATENT_DIM, lt, lh, lw],
                 "audio_latent_shape": [a_len, AUDIO_LATENT_DIM],
-                "section_byte_lengths": [len(txt_bytes)],
+                "section_byte_lengths": [len(s) for s in sections],
             }
-            return (KIND_ENCODE | KIND_REPLY_FLAG, rep, txt_bytes, False)
+            return (KIND_ENCODE | KIND_REPLY_FLAG, rep, blob, False)
 
         if self.qwen is None:
             raise RuntimeError(
@@ -198,12 +218,15 @@ class CompanionWorker:
             pcm = self.vaes.decode_audio_latents_mock(aud_lat)
             decoded_frames = 1 + 4 * max(0, v_shape[1] - 1)
             output_frames = int(frames.shape[0])
-            # Write raw diagnostic bytes if ffmpeg isn't present, or mux real MP4 if present
+            # Write minimal valid ISO-BMFF MP4 (`ftyp` + `mdat`) if ffmpeg isn't present
             try:
                 written = mux_rgb_and_pcm_to_mp4(frames, pcm, fps, out_path)
             except RuntimeError:
                 out_path.parent.mkdir(parents=True, exist_ok=True)
-                raw = frames.tobytes()[:4096]
+                sample = frames.tobytes()[:256]
+                ftyp = (24).to_bytes(4, "big") + b"ftypisom\x00\x00\x02\x00isommp41"
+                mdat = (8 + len(sample)).to_bytes(4, "big") + b"mdat" + sample
+                raw = ftyp + mdat
                 out_path.write_bytes(raw)
                 written = len(raw)
             rep = {

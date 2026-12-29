@@ -19,7 +19,11 @@ path = "src/sparkd_main.rs"
 
 [dependencies]
 anyhow.workspace = true
+axum.workspace = true
+bytes.workspace = true
 clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
 libc.workspace = true
 magi2-core = { path = "../magi2-core" }
 magi2-dit = { path = "../magi2-dit" }
@@ -28,7 +32,10 @@ magi2-serve = { path = "../magi2-serve" }
 magi2-transport = { path = "../magi2-transport" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

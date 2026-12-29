@@ -21,11 +21,12 @@ use magi2_core::quant_attn::AttentionPrecision;
 use magi2_dit::attention::{
     AttentionCall, BidirectionalAttentionExecutor, ReferenceCpuAttentionExecutor, SinkMode,
 };
+use magi2_dit::cuda_dit::CudaClusterFabricCallbacks;
 use magi2_dit::moe::{MoEExecutor, ReferenceCpuMoEExecutor};
 use magi2_dit::DitError;
 use magi2_transport::{
-    M2afSparkHandler, M2afTransportMode, MoeWaveRequest, SparkAttentionRequest, SparkWorkerInfo,
-    TcpM2afClient,
+    M2afSparkHandler, M2afTransportMode, MoeWaveRequest, RoceDeviceConfig, SparkAttentionRequest,
+    SparkWorkerInfo, TcpM2afClient,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,14 +253,32 @@ impl NetworkFabricTransport {
         p2p_mode: P2pTransportMode,
         spark_endpoints: &BTreeMap<u8, String>,
     ) -> Result<Self, FabricError> {
+        Self::connect_with_mode(p2p_mode, spark_endpoints, M2afTransportMode::Tcp, None)
+    }
+
+    /// Connects to all `magi2-sparkd` workers using the selected `M2afTransportMode`
+    /// (`Tcp`, `RoceIbverbs`, or `Auto` with clean fallback to TCP when RDMA is absent).
+    pub fn connect_with_mode(
+        p2p_mode: P2pTransportMode,
+        spark_endpoints: &BTreeMap<u8, String>,
+        mode: M2afTransportMode,
+        roce_cfg: Option<RoceDeviceConfig>,
+    ) -> Result<Self, FabricError> {
         let mut spark_clients = BTreeMap::new();
+        let mut effective_mode = mode;
         for (&rank, ep) in spark_endpoints {
-            let client = TcpM2afClient::connect(ep.clone(), rank)
-                .map_err(|e| FabricError::Transport(e.to_string()))?;
+            let client = TcpM2afClient::connect_with_mode(
+                ep.clone(),
+                rank,
+                mode,
+                roce_cfg.clone(),
+            )
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+            effective_mode = client.active_transport_mode();
             spark_clients.insert(rank, Arc::new(client));
         }
         Ok(Self {
-            transport_mode: M2afTransportMode::Tcp,
+            transport_mode: effective_mode,
             p2p: CudaP2pUlyssesTransport::new(p2p_mode),
             spark_clients,
             telemetry: Mutex::new(FabricTelemetry::default()),
@@ -961,5 +980,182 @@ impl BidirectionalAttentionExecutor for NetworkedSparkAttentionExecutor {
             combined_out[valid * hq * d..].fill(0);
         }
         Ok(combined_out)
+    }
+}
+
+/// Bridge connecting `magi2_dit::cuda_dit::CudaDitSession` directly to live 6×Spark `M2AF`
+/// (RoCE `ibverbs` or framed TCP) + optional `M2AT` Spark-distributed attention + `M2AC` cancel!
+pub struct NetworkedCudaFabricBridge {
+    pub plan: ExecutionPlan,
+    pub transport: Arc<NetworkFabricTransport>,
+    pub attn_exec: NetworkedSparkAttentionExecutor,
+    pub origin_rtx: u8,
+    pub session_id: u64,
+    pub plan_tag: u64,
+    pub request_id: u64,
+    link_seqs: Mutex<BTreeMap<u8, u64>>,
+}
+
+impl NetworkedCudaFabricBridge {
+    pub fn new(
+        plan: ExecutionPlan,
+        transport: Arc<NetworkFabricTransport>,
+        origin_rtx: u8,
+        session_id: u64,
+        plan_tag: u64,
+        request_id: u64,
+    ) -> Self {
+        let attn_exec = NetworkedSparkAttentionExecutor::new(
+            plan.clone(),
+            Arc::clone(&transport),
+            SinkMode::OnlineFused,
+        );
+        Self {
+            plan,
+            transport,
+            attn_exec,
+            origin_rtx,
+            session_id,
+            plan_tag,
+            request_id,
+            link_seqs: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn next_seq(&self, spark_rank: u8) -> u64 {
+        let mut m = self.link_seqs.lock().unwrap();
+        let entry = m.entry(spark_rank).or_insert(0);
+        let s = *entry;
+        *entry += 1;
+        s
+    }
+}
+
+impl CudaClusterFabricCallbacks for NetworkedCudaFabricBridge {
+    fn dispatch_remote_moe_wave(
+        &self,
+        step: u16,
+        layer_idx: u16,
+        row_start: u32,
+        live_rows: u32,
+        split_wave_bf16: &[u16],
+        merged_wave_bf16: &mut [u16],
+    ) -> Result<(), DitError> {
+        let rows = live_rows as usize;
+        let num_heads = self.plan.num_moe_heads;
+        let head_dim = magi2_core::config::MOE_HEAD_DIM;
+        if split_wave_bf16.len() != rows * num_heads * head_dim
+            || merged_wave_bf16.len() != split_wave_bf16.len()
+        {
+            return Err(DitError::ShapeMismatch(
+                "NetworkedCudaFabricBridge wave buffer shape mismatch".into(),
+            ));
+        }
+
+        let mut spark_jobs: Vec<(Vec<usize>, MoeWaveRequest)> = Vec::new();
+        for owner_s in 0..self.plan.topology.spark_count {
+            let rank = DeviceRank::Spark(owner_s);
+            let owned = match self.plan.moe_assignment.rank_heads.get(&rank) {
+                Some(hs) if !hs.is_empty() => hs,
+                _ => continue,
+            };
+            let owned_usize: Vec<usize> = owned.iter().map(|&h| usize::from(h)).collect();
+            let head_mask = self.plan.moe_assignment.head_mask_for(rank);
+            let packed = extract_heads(split_wave_bf16, 0, rows, num_heads, head_dim, &owned_usize);
+            let seq = self.next_seq(owner_s);
+            spark_jobs.push((
+                owned_usize,
+                MoeWaveRequest {
+                    session: self.session_id,
+                    seq,
+                    step,
+                    layer: layer_idx,
+                    origin: self.origin_rtx,
+                    owner: owner_s,
+                    head_mask,
+                    row_start,
+                    live_rows,
+                    head_dim: head_dim as u16,
+                    plan_tag: self.plan_tag,
+                    request_id: self.request_id,
+                    payload_bf16: packed,
+                },
+            ));
+        }
+
+        let transport = &self.transport;
+        let results: Vec<Result<(Vec<usize>, Vec<u16>), DitError>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = spark_jobs
+                    .into_iter()
+                    .map(|(owned_usize, req)| {
+                        scope.spawn(move || {
+                            let rep = transport
+                                .exchange_moe_wave_live(&req)
+                                .map_err(|e| DitError::InvalidArgument(e.to_string()))?;
+                            Ok((owned_usize, rep))
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+
+        for res in results {
+            let (owned_usize, returned) = res?;
+            scatter_heads(
+                merged_wave_bf16,
+                &returned,
+                0,
+                rows,
+                num_heads,
+                head_dim,
+                &owned_usize,
+            );
+        }
+        Ok(())
+    }
+
+    fn dispatch_distributed_attention(
+        &self,
+        _step: u16,
+        _layer_idx: u16,
+        q_bf16: &[u16],
+        k_bf16: &[u16],
+        v_bf16: &[u16],
+        sinks_f32: &[f32],
+        total_rows: usize,
+        valid_rows: usize,
+        precision: AttentionPrecision,
+        out_bf16: &mut [u16],
+    ) -> Result<bool, DitError> {
+        if self.plan.attn_assignment.spark_q_heads == 0 {
+            return Ok(false);
+        }
+        let res = self.attn_exec.run_bidirectional_gqa(&AttentionCall {
+            q_seq_bf16: q_bf16,
+            k_seq_bf16: k_bf16,
+            v_seq_bf16: v_bf16,
+            sinks_f32,
+            total_rows,
+            valid_rows,
+            num_heads_q: self.plan.attn_assignment.num_heads_q,
+            num_heads_kv: self.plan.attn_assignment.num_heads_kv,
+            head_dim: self.plan.head_dim,
+            kv_cache_k_bf16: None,
+            kv_cache_v_bf16: None,
+            kv_cache_rows: 0,
+            precision,
+        })?;
+        if res.len() != out_bf16.len() {
+            return Err(DitError::ShapeMismatch(
+                "distributed attention output length mismatch".into(),
+            ));
+        }
+        out_bf16.copy_from_slice(&res);
+        Ok(true)
+    }
+
+    fn cancel_session(&self, reason: &str) {
+        let _ = self.transport.cancel_session_all(self.session_id, reason);
     }
 }

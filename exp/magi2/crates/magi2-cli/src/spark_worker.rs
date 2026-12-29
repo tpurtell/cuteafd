@@ -4,29 +4,36 @@
 //! packed CuTe `32x4x4` NVFP4 per Spark in `4+12`) + FP32 router slices + optional Shard-1
 //! attention weights (`--spark-attn-heads`), validates exact `other_bytes == 0` memory ledger fit
 //! against `121 GiB` GB10 Sparks BEFORE allocating, serves `M2AF`/`M2AT`/`M2AC` requests over TCP
-//! (or RoCE/ibverbs), and cleanly shuts down on `SIGTERM` / `SIGINT`.
+//! or dynamic `libibverbs.so.1` RoCE (`--transport tcp|roce|auto`), and cleanly shuts down on
+//! `SIGTERM` / `SIGINT`.
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::Args;
 use magi2_core::extent_plan::{DeviceRank, HeadAssignment};
-use magi2_core::memory_ledger::{DEFAULT_SPARK_USABLE_BYTES, GIB, MIB};
+use magi2_core::memory_ledger::{DEFAULT_SPARK_USABLE_BYTES, DEFAULT_WAVE_CAP, GIB, MIB};
 use magi2_dit::cuda_runtime::Magi2ProgramsManifest;
 use magi2_dit::engine::Magi2DitEngine;
 use magi2_dit::weight_arena::{
     CheckpointHeaderBundle, ClusterArenaRequest, ClusterWeightArenaPlan, DeviceWeightArenaPlan,
 };
+use magi2_fabric::cluster_spec::ClusterSpec;
 use magi2_fabric::network_fabric::{
     execute_spark_attention_wire_request, MockComputeSparkHandler,
 };
 use magi2_fabric::AttentionHeadAssignment;
 use magi2_serve::backend::mock_serve_40l_16head_geometry;
 use magi2_transport::{
-    M2afSparkHandler, M2afTransportMode, MoeWaveRequest, SparkAttentionRequest, SparkWorkerInfo,
-    TcpM2afWorkerServer,
+    negotiate_m2af_transport_mode, M2afSparkHandler, M2afTransportMode, MoeWaveRequest,
+    SparkAttentionRequest, SparkWorkerInfo, TcpM2afWorkerServer,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[cfg(feature = "cuda-ops")]
+use magi2_dit::cuda_dit::CudaSparkWorkerSession;
+#[cfg(feature = "cuda-ops")]
+use std::sync::Mutex;
 
 static GLOBAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -56,6 +63,9 @@ pub struct SparkWorkerArgs {
     /// Listen address for `M2AF` / `M2AT` / `M2AC` requests (e.g. `0.0.0.0:9100`).
     #[arg(long, default_value = "127.0.0.1:9100")]
     pub listen: String,
+    /// Optional declarative cluster spec JSON (supplies model_dir, programs_dir, topology, transport).
+    #[arg(long)]
+    pub cluster_spec: Option<PathBuf>,
     /// Path to `DAGroup-PKU/RBA-MAGI-2-NVFP4` directory (required in production mode).
     #[arg(long)]
     pub checkpoint: Option<PathBuf>,
@@ -68,8 +78,8 @@ pub struct SparkWorkerArgs {
     /// Optional Spark-distributed attention Q head count (`0`, `16`, `32`, `48`).
     #[arg(long, default_value_t = 0)]
     pub spark_attn_heads: u8,
-    /// Wire transport mode: `tcp`, `roce`, or `auto` (default `tcp`).
-    #[arg(long, default_value = "tcp")]
+    /// Wire transport mode: `tcp`, `roce`, or `auto` (default `auto`).
+    #[arg(long, default_value = "auto")]
     pub transport: String,
     /// Optional path to `MAGI2_PROGRAMS.json` AOT cubin export directory (required for GPU execution).
     #[arg(long)]
@@ -77,18 +87,30 @@ pub struct SparkWorkerArgs {
     /// CUDA device ordinal on this Spark host (default `0`).
     #[arg(long, default_value_t = 0)]
     pub device: i32,
+    /// Admitted aggregate wave row capacity `B` (default `8192`).
+    #[arg(long, default_value_t = DEFAULT_WAVE_CAP)]
+    pub wave_cap: u32,
+    /// Initialize live SM121a GPU static NVFP4 weight arena & cubin executor on startup.
+    #[arg(long, default_value_t = false)]
+    pub live_gpu: bool,
+    /// Plan & validate single static NVFP4 arena + `other_bytes == 0` ledger and exit without binding.
+    #[arg(long, default_value_t = false)]
+    pub dry_run_plan: bool,
     /// Explicit opt-in mock-compute handler for CPU/loopback integration testing (NEVER silent!).
     #[arg(long, default_value_t = false)]
     pub mock_compute: bool,
 }
 
-/// Production Spark worker handler backed by a verified single-arena static NVFP4 weight plan.
-/// Fails closed if `cuda-ops` / GPU cubin execution handle is not attached (zero silent CPU fallback).
+/// Production Spark worker handler backed by a verified single-arena static NVFP4 weight plan
+/// and optional live SM121a `CudaSparkWorkerSession` (`--features cuda-ops --live-gpu`).
+/// Fails closed if `cuda-ops` / GPU cubin session is not attached (zero silent CPU fallback).
 struct ProductionSparkHandler {
     info: SparkWorkerInfo,
     arena_plan: DeviceWeightArenaPlan,
     programs_verified: bool,
     cuda_ops_linked: bool,
+    #[cfg(feature = "cuda-ops")]
+    live_session: Option<Mutex<CudaSparkWorkerSession>>,
 }
 
 impl M2afSparkHandler for ProductionSparkHandler {
@@ -116,8 +138,22 @@ impl M2afSparkHandler for ProductionSparkHandler {
                 self.info.rank
             );
         }
+        #[cfg(feature = "cuda-ops")]
+        if let Some(sess_lock) = &self.live_session {
+            let sess = sess_lock.lock().unwrap();
+            return sess
+                .execute_wave(
+                    req.layer,
+                    req.live_rows,
+                    req.row_start,
+                    req.origin,
+                    req.seq,
+                    &req.payload_bf16,
+                )
+                .map_err(|e| anyhow::anyhow!("SM121a GPU MoE wave error: {e}"));
+        }
         bail!(
-            "magi2-sparkd rank {} (arena {:.2} GiB packed NVFP4, {} heads) requires live GPU cubin device context",
+            "magi2-sparkd rank {} (arena {:.2} GiB packed NVFP4, {} heads) requires --live-gpu cubin session",
             self.info.rank,
             self.arena_plan.total_arena_bytes as f64 / GIB as f64,
             self.arena_plan.owned_moe_heads.len()
@@ -141,23 +177,49 @@ impl M2afSparkHandler for ProductionSparkHandler {
 }
 
 /// Validates arguments, plans the single static Spark weight arena & memory ledger (`other_bytes == 0`),
-/// binds the `M2AF` TCP listener, and serves until `SIGTERM` / `SIGINT` or `M2AC Shutdown`.
+/// binds the `M2AF` TCP/RoCE listener, and serves until `SIGTERM` / `SIGINT` or `M2AC Shutdown`.
 pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
-    ensure!(args.world >= 1, "--world must be >= 1");
-    ensure!(
-        args.rank < args.world,
-        "--rank {} must be < --world {}",
-        args.rank,
-        args.world
-    );
-    let mode = M2afTransportMode::parse_str(&args.transport)?;
-    let resolved_mode = mode.resolve();
-    if mode == M2afTransportMode::RoceIbverbs && !M2afTransportMode::probe_roce_ibverbs_available()
-    {
-        bail!("--transport roce requested, but no /sys/class/infiniband HCA detected on this host");
+    let mut world = args.world;
+    let mut rtx = args.rtx;
+    let mut heads_rtx = args.heads_rtx;
+    let mut spark_attn_heads = args.spark_attn_heads;
+    let mut checkpoint = args.checkpoint.clone();
+    let mut programs = args.programs.clone();
+    let mut wave_cap = args.wave_cap;
+    let mut transport_mode = M2afTransportMode::parse_str(&args.transport)?;
+    let mut device = args.device;
+    let mut target_sm = 121i32;
+
+    if let Some(spec_path) = &args.cluster_spec {
+        let spec = ClusterSpec::from_json_file(spec_path)?;
+        world = spec.spark_nodes.len() as u8;
+        rtx = spec.rtx_nodes.len() as u8;
+        heads_rtx = spec.heads_rtx;
+        spark_attn_heads = spec.spark_attn_heads;
+        if checkpoint.is_none() {
+            checkpoint = Some(spec.model_dir.clone());
+        }
+        if programs.is_none() {
+            programs = spec.programs_dir.clone();
+        }
+        wave_cap = spec.wave_cap;
+        transport_mode = spec.transport_mode;
+        if let Some(sn) = spec.spark_nodes.iter().find(|n| n.rank == args.rank) {
+            device = sn.device_id;
+            target_sm = sn.target_sm;
+        }
     }
 
-    let head_assign = HeadAssignment::heterogeneous(args.rtx, args.heads_rtx, args.world)?;
+    ensure!(world >= 1, "--world must be >= 1");
+    ensure!(
+        args.rank < world,
+        "--rank {} must be < --world {}",
+        args.rank,
+        world
+    );
+    let resolved_mode = negotiate_m2af_transport_mode(transport_mode, None)?;
+
+    let head_assign = HeadAssignment::heterogeneous(rtx, heads_rtx, world)?;
     let spark_rank = DeviceRank::Spark(args.rank);
     let owned_heads = head_assign
         .rank_heads
@@ -166,13 +228,7 @@ pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
         .unwrap_or_default();
     let head_mask = head_assign.head_mask_for(spark_rank);
 
-    let attn_assign = AttentionHeadAssignment::build(
-        64,
-        8,
-        args.rtx,
-        args.world,
-        args.spark_attn_heads,
-    )?;
+    let attn_assign = AttentionHeadAssignment::build(64, 8, rtx, world, spark_attn_heads)?;
     let owned_attn_q = attn_assign
         .rank_q_heads
         .get(&spark_rank)
@@ -189,15 +245,22 @@ pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
         let (_eng, ref_moe) = Magi2DitEngine::build_deterministic_test_engine(geom)?;
         let mock = MockComputeSparkHandler::new(
             args.rank,
-            args.world,
+            world,
             owned_heads.clone(),
             owned_attn_q.clone(),
             owned_attn_kv.clone(),
             Arc::new(ref_moe),
         );
+        if args.dry_run_plan {
+            println!(
+                "magi2-sparkd dry-run (mock-compute) rank={}/{} heads={:?} mask=0x{:04x} transport={:?}",
+                args.rank, world, owned_heads, head_mask, resolved_mode
+            );
+            return Ok(());
+        }
         tracing::info!(
             rank = args.rank,
-            world = args.world,
+            world,
             heads = ?owned_heads,
             attn_q_heads = owned_attn_q.len(),
             listen = %args.listen,
@@ -205,15 +268,16 @@ pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
         );
         Arc::new(mock)
     } else {
-        let ckpt = args.checkpoint.as_ref().context(
-            "production magi2-sparkd requires --checkpoint <dir> (or explicit --mock-compute for CPU smoke)",
+        let ckpt = checkpoint.as_ref().context(
+            "production magi2-sparkd requires --checkpoint <dir> or --cluster-spec (or explicit --mock-compute for CPU smoke)",
         )?;
         let bundle = CheckpointHeaderBundle::from_checkpoint_dir(ckpt)?;
         let mut req = ClusterArenaRequest::default();
-        req.rtx_count = args.rtx;
-        req.spark_count = args.world;
-        req.heads_rtx = args.heads_rtx;
-        req.spark_attn_heads = args.spark_attn_heads;
+        req.rtx_count = rtx;
+        req.spark_count = world;
+        req.heads_rtx = heads_rtx;
+        req.spark_attn_heads = spark_attn_heads;
+        req.wave_cap = wave_cap;
         let cluster_plan = ClusterWeightArenaPlan::plan(&bundle, &req)?;
         let dev_plan = cluster_plan
             .devices
@@ -232,16 +296,57 @@ pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
             used as f64 / GIB as f64
         );
 
-        let programs_verified = if let Some(pdir) = &args.programs {
-            let _ = Magi2ProgramsManifest::load_and_verify(pdir, &[121])?;
+        let programs_verified = if let Some(pdir) = &programs {
+            let _ = Magi2ProgramsManifest::load_and_verify(pdir, &[target_sm])?;
             true
         } else {
             false
         };
 
+        if args.dry_run_plan {
+            println!(
+                "magi2-sparkd dry-run OK rank={}/{} heads={:?} mask=0x{:04x} nvfp4={:.3}GiB router={:.2}MiB arena={:.3}GiB ledger={:.3}GiB other_bytes=0 programs_sm{}_verified={} transport={:?}",
+                args.rank,
+                world,
+                dev_plan.owned_moe_heads,
+                dev_plan.head_mask,
+                dev_plan.routed_nvfp4_bytes as f64 / GIB as f64,
+                dev_plan.router_bytes as f64 / MIB as f64,
+                dev_plan.total_arena_bytes as f64 / GIB as f64,
+                used as f64 / GIB as f64,
+                target_sm,
+                programs_verified,
+                resolved_mode
+            );
+            return Ok(());
+        }
+
+        #[cfg(feature = "cuda-ops")]
+        let live_session = if args.live_gpu {
+            let pdir = programs.as_ref().context(
+                "--live-gpu on magi2-sparkd requires --programs <dir> with SM121a cubin",
+            )?;
+            let sess = CudaSparkWorkerSession::open(
+                device,
+                dev_plan.clone(),
+                ckpt,
+                pdir,
+                wave_cap,
+                target_sm,
+            )?;
+            Some(Mutex::new(sess))
+        } else {
+            None
+        };
+        #[cfg(not(feature = "cuda-ops"))]
+        if args.live_gpu {
+            bail!("--live-gpu requires compiling magi2-cli with --features cuda-ops");
+        }
+        let _ = (device, target_sm);
+
         tracing::info!(
             rank = args.rank,
-            world = args.world,
+            world,
             heads = ?dev_plan.owned_moe_heads,
             mask = format_args!("0x{:04x}", dev_plan.head_mask),
             nvfp4_gib = format_args!("{:.3}", dev_plan.routed_nvfp4_bytes as f64 / GIB as f64),
@@ -257,7 +362,7 @@ pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
         Arc::new(ProductionSparkHandler {
             info: SparkWorkerInfo {
                 rank: args.rank,
-                world: args.world,
+                world,
                 head_mask,
                 owned_heads,
                 owned_attn_q_heads: owned_attn_q,
@@ -268,6 +373,8 @@ pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
             arena_plan: dev_plan,
             programs_verified,
             cuda_ops_linked: magi2_dit::cuda_ops::cuda_ops_linked(),
+            #[cfg(feature = "cuda-ops")]
+            live_session,
         })
     };
 
@@ -276,7 +383,7 @@ pub fn run_spark_worker(args: &SparkWorkerArgs) -> Result<()> {
     eprintln!(
         "magi2-sparkd listening rank={}/{} addr={} transport={:?}",
         args.rank,
-        args.world,
+        world,
         server.local_addr(),
         resolved_mode
     );
@@ -305,10 +412,11 @@ mod tests {
 
     #[test]
     fn spark_worker_rejects_invalid_rank_and_missing_checkpoint_in_production() {
-        let bad_rank = SparkWorkerArgs {
+        let base = SparkWorkerArgs {
             rank: 6,
             world: 6,
             listen: "127.0.0.1:0".into(),
+            cluster_spec: None,
             checkpoint: None,
             rtx: 2,
             heads_rtx: 4,
@@ -316,23 +424,15 @@ mod tests {
             transport: "tcp".into(),
             programs: None,
             device: 0,
+            wave_cap: DEFAULT_WAVE_CAP,
+            live_gpu: false,
+            dry_run_plan: false,
             mock_compute: false,
         };
-        assert!(run_spark_worker(&bad_rank).is_err());
+        assert!(run_spark_worker(&base).is_err());
 
-        let missing_ckpt = SparkWorkerArgs {
-            rank: 0,
-            world: 6,
-            listen: "127.0.0.1:0".into(),
-            checkpoint: None,
-            rtx: 2,
-            heads_rtx: 4,
-            spark_attn_heads: 0,
-            transport: "tcp".into(),
-            programs: None,
-            device: 0,
-            mock_compute: false,
-        };
+        let mut missing_ckpt = base;
+        missing_ckpt.rank = 0;
         let err = run_spark_worker(&missing_ckpt).unwrap_err().to_string();
         assert!(err.contains("--checkpoint"));
     }

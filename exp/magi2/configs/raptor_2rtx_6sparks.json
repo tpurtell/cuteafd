@@ -1,0 +1,85 @@
+{
+  "name": "raptor-2rtx-6sparks-4plus12",
+  "model_dir": "/mnt/sparknest/hf-home/hub/models--DAGroup-PKU--RBA-MAGI-2-NVFP4",
+  "programs_dir": null,
+  "companion_endpoint": "tcp://spark0:7799",
+  "companion_mode": "Spark0And1",
+  "transport_mode": "auto",
+  "heads_rtx": 4,
+  "spark_attn_heads": 0,
+  "attention_precision": "fp8_e4m3",
+  "wave_cap": 8192,
+  "omit_unused_rtx_routers": false,
+  "rtx_nodes": [
+    {
+      "rank": 0,
+      "host": "raptor",
+      "device_id": 0,
+      "usable_gib": 96,
+      "target_sm": 120
+    },
+    {
+      "rank": 1,
+      "host": "raptor",
+      "device_id": 1,
+      "usable_gib": 96,
+      "target_sm": 120
+    }
+  ],
+  "spark_nodes": [
+    {
+      "rank": 0,
+      "host": "spark0",
+      "endpoint": "spark0:9100",
+      "rdma_device": "mlx5_0",
+      "device_id": 0,
+      "usable_gib": 121,
+      "target_sm": 121
+    },
+    {
+      "rank": 1,
+      "host": "spark1",
+      "endpoint": "spark1:9101",
+      "rdma_device": "mlx5_0",
+      "device_id": 0,
+      "usable_gib": 121,
+      "target_sm": 121
+    },
+    {
+      "rank": 2,
+      "host": "spark2",
+      "endpoint": "spark2:9102",
+      "rdma_device": "mlx5_0",
+      "device_id": 0,
+      "usable_gib": 121,
+      "target_sm": 121
+    },
+    {
+      "rank": 3,
+      "host": "spark3",
+      "endpoint": "spark3:9103",
+      "rdma_device": "mlx5_0",
+      "device_id": 0,
+      "usable_gib": 121,
+      "target_sm": 121
+    },
+    {
+      "rank": 4,
+      "host": "spark4",
+      "endpoint": "spark4:9104",
+      "rdma_device": "mlx5_0",
+      "device_id": 0,
+      "usable_gib": 121,
+      "target_sm": 121
+    },
+    {
+      "rank": 5,
+      "host": "spark5",
+      "endpoint": "spark5:9105",
+      "rdma_device": "mlx5_0",
+      "device_id": 0,
+      "usable_gib": 121,
+      "target_sm": 121
+    }
+  ]
+}

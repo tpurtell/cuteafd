@@ -4,7 +4,9 @@
 //! - `MockFabricServeBackend`: explicit opt-in CPU integration/test backend running the real 40-layer
 //!   `Magi2DitEngine` over `magi2-fabric`'s `4+12` / `0+16` distributed runtime + `StreamEdit`.
 
-use crate::m2cp::{M2cpClient, M2cpDecodeRequest};
+use crate::m2cp::{
+    decode_m2cp_encode_sections, M2cpClient, M2cpDecodeRequest, M2cpEncodeRequest,
+};
 use crate::protocol::{
     parse_audio_noise_mask, parse_video_noise_mask, validate_common_video_params,
     CreateVideoEditRequest, CreateVideoRequest, StreamEditResultSummary,
@@ -12,17 +14,19 @@ use crate::protocol::{
 use magi2_core::memory_ledger::{AspectRatio, ResolutionPreset, WorkloadSpec};
 use magi2_core::quant_attn::AttentionPrecision;
 use magi2_core::safetensors_meta::validate_checkpoint_dir;
-use magi2_dit::attention::SinkMode;
-use magi2_dit::cuda_runtime::{CudaMagi2Backend, CudaMagi2BackendConfig};
+use magi2_dit::attention::{BidirectionalAttentionExecutor, SinkMode};
+use magi2_dit::cuda_runtime::{CudaMagi2Backend, CudaMagi2BackendConfig, CudaPreflightReport};
 use magi2_dit::engine::{DenoiseRequest, Magi2DitEngine, MultiChunkDenoiseRequest};
-use magi2_dit::moe::ReferenceCpuMoEExecutor;
+use magi2_dit::moe::{MoEExecutor, ReferenceCpuMoEExecutor};
 use magi2_dit::ode::StreamEditState;
 use magi2_dit::sequence::SequenceBuildSpec;
 use magi2_dit::{DitError, DitGeometry};
 use magi2_fabric::{
-    ClusterTopology, DistributedAttentionExecutor, DistributedMoEExecutor, ExecutionPlan,
-    MockFabricTransport,
+    ClusterSpec, ClusterTopology, DistributedAttentionExecutor, DistributedMoEExecutor,
+    ExecutionPlan, MockFabricTransport, NetworkFabricTransport, NetworkedSparkAttentionExecutor,
+    NetworkedSparkMoEExecutor,
 };
+use magi2_transport::M2afTransportMode;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +83,12 @@ pub struct JobExecutionOutput {
 pub trait ServeBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn topology_label(&self) -> String;
+    fn transport_label(&self) -> String {
+        "tcp".into()
+    }
+    fn ledger_other_bytes_zero(&self) -> Option<bool> {
+        None
+    }
     fn check_ready(&self) -> Result<(), ServeError>;
 
     fn execute_generate(
@@ -108,6 +118,7 @@ pub struct ProductionMagi2Backend {
     pub companion_endpoint: Option<String>,
     pub gpu_executor_ready: bool,
     pub topology: ClusterTopology,
+    pub transport_mode: M2afTransportMode,
     pub cuda_backend: Option<Arc<CudaMagi2Backend>>,
 }
 
@@ -123,8 +134,40 @@ impl ProductionMagi2Backend {
             companion_endpoint,
             gpu_executor_ready,
             topology,
+            transport_mode: M2afTransportMode::Auto,
             cuda_backend: None,
         }
+    }
+
+    /// Constructs a `ProductionMagi2Backend` directly from a declarative `--cluster-spec`.
+    pub fn from_cluster_spec(spec: &ClusterSpec) -> Self {
+        let topo = spec.to_topology();
+        if let Ok(cfg) = spec.to_cuda_backend_config() {
+            let cuda = Arc::new(CudaMagi2Backend::new(cfg));
+            let gpu_ready = cuda.is_cuda_ops_linked();
+            Self {
+                model_dir: Some(spec.model_dir.clone()),
+                companion_endpoint: spec.companion_endpoint.clone(),
+                gpu_executor_ready: gpu_ready,
+                topology: topo,
+                transport_mode: spec.transport_mode,
+                cuda_backend: Some(cuda),
+            }
+        } else {
+            Self {
+                model_dir: Some(spec.model_dir.clone()),
+                companion_endpoint: spec.companion_endpoint.clone(),
+                gpu_executor_ready: false,
+                topology: topo,
+                transport_mode: spec.transport_mode,
+                cuda_backend: None,
+            }
+        }
+    }
+
+    pub fn with_transport_mode(mut self, mode: M2afTransportMode) -> Self {
+        self.transport_mode = mode;
+        self
     }
 
     /// Attaches a real `CudaMagi2Backend` (`--features cuda-ops`) configured with `programs_dir`,
@@ -158,8 +201,22 @@ impl ProductionMagi2Backend {
             companion_endpoint,
             gpu_executor_ready: gpu_ready,
             topology,
+            transport_mode: M2afTransportMode::Auto,
             cuda_backend: Some(cuda_backend),
         }
+    }
+
+    /// Pure-CPU dry-run admission check against real 37-shard headers, single-arena plan,
+    /// `other_bytes == 0` memory ledgers, and `MAGI2_PROGRAMS.json` (zero GPU calls!).
+    pub fn dry_run_preflight(&self, workload: WorkloadSpec) -> Result<CudaPreflightReport, ServeError> {
+        let cuda = self.cuda_backend.as_ref().ok_or_else(|| {
+            ServeError::BackendUnavailable(
+                "CudaMagi2Backend not configured (--model + --programs required)".into(),
+            )
+        })?;
+        cuda.preflight_check(workload).map_err(|e| {
+            ServeError::BackendUnavailable(format!("CudaMagi2Backend preflight failed: {e}"))
+        })
     }
 
     fn verify_all_prerequisites(&self, workload: WorkloadSpec) -> Result<(), ServeError> {
@@ -254,18 +311,29 @@ impl ServeBackend for ProductionMagi2Backend {
         )
     }
 
+    fn transport_label(&self) -> String {
+        format!("{:?}", self.transport_mode).to_ascii_lowercase()
+    }
+
+    fn ledger_other_bytes_zero(&self) -> Option<bool> {
+        self.cuda_backend
+            .as_ref()
+            .and_then(|c| c.preflight_check(Self::default_workload()).ok())
+            .map(|r| r.all_ledgers_zero_other_bytes)
+    }
+
     fn check_ready(&self) -> Result<(), ServeError> {
         self.verify_all_prerequisites(Self::default_workload())
     }
 
     fn execute_generate(
         &self,
-        _job_id: &str,
+        job_id: &str,
         req: &CreateVideoRequest,
-        _output_mp4_path: &Path,
-        _ctx: &JobProgressContext,
+        output_mp4_path: &Path,
+        ctx: &JobProgressContext,
     ) -> Result<JobExecutionOutput, ServeError> {
-        let (res_preset, aspect, _, _) = validate_common_video_params(
+        let (res_preset, aspect, width, height) = validate_common_video_params(
             &req.prompt,
             &req.resolution,
             &req.aspect_ratio,
@@ -285,25 +353,199 @@ impl ServeBackend for ProductionMagi2Backend {
             steps: req.steps as u32,
         };
         self.verify_all_prerequisites(workload)?;
+
         #[cfg(feature = "cuda-ops")]
         if let Some(cuda) = &self.cuda_backend {
-            let (_rt, _arena, _cubin) = cuda
-                .initialize_rank_runtime(0, workload)
-                .map_err(|e| ServeError::BackendUnavailable(format!("CUDA runtime init: {e}")))?;
+            let endpoint = self.companion_endpoint.as_deref().ok_or_else(|| {
+                ServeError::BackendUnavailable("missing M2CP companion endpoint".into())
+            })?;
+            // 1. Live M2CP encode (Qwen3.5-27B-FP8 text + optional I2V first-frame VAE)
+            let mut m2cp = M2cpClient::connect(endpoint).map_err(|e| {
+                ServeError::BackendUnavailable(format!("M2CP connect for encode: {e}"))
+            })?;
+            let mode_str = if req.first_frame_path.is_some() {
+                "i2v"
+            } else {
+                "t2v"
+            };
+            let (enc_rep, enc_blob) = m2cp
+                .encode(&M2cpEncodeRequest {
+                    prompt: req.prompt.clone(),
+                    mode: mode_str.into(),
+                    width,
+                    height,
+                    fps: req.fps,
+                    seconds: req.seconds,
+                    first_frame_path: req.first_frame_path.clone(),
+                    ref_image_paths: vec![],
+                    ref_video_paths: vec![],
+                    ref_audio_paths: vec![],
+                    source_video_path: None,
+                    source_audio_path: None,
+                    video_noise_mask_json: None,
+                    audio_noise_mask_json: None,
+                    edit_feather_px: 0,
+                    edit_region: None,
+                })
+                .map_err(|e| ServeError::Internal(format!("M2CP encode failed: {e}")))?;
+            let sections = decode_m2cp_encode_sections(&enc_rep, &enc_blob)
+                .map_err(|e| ServeError::Internal(format!("M2CP encode decode: {e}")))?;
+
+            // 2. Connect live 6xSpark M2AF fabric (RoCE ibverbs / Auto / TCP) & verify workers!
+            let spark_map: std::collections::BTreeMap<u8, String> = cuda
+                .config
+                .spark_endpoints
+                .iter()
+                .enumerate()
+                .map(|(idx, ep)| (idx as u8, ep.clone()))
+                .collect();
+            let transport = Arc::new(
+                NetworkFabricTransport::connect_with_mode(
+                    magi2_fabric::P2pTransportMode::StagedWireLoopback,
+                    &spark_map,
+                    self.transport_mode,
+                    None,
+                )
+                .map_err(|e| {
+                    ServeError::BackendUnavailable(format!("connect 6xSpark M2AF failed: {e}"))
+                })?,
+            );
+            for client in transport.spark_clients.values() {
+                let _ = client.ping().map_err(|e| {
+                    ServeError::BackendUnavailable(format!("magi2-sparkd ping failed: {e}"))
+                })?;
+            }
+
+            // 3. Open live GPU 482B DiT session (single static weight arena + fixed workspace + SM120 cubin)
+            let mut session = magi2_dit::cuda_dit::CudaDitSession::open(cuda, 0, workload)
+                .map_err(|e| ServeError::BackendUnavailable(format!("CUDA DiT session open: {e}")))?;
+            let video_t = enc_rep.video_latent_shape[1];
+            let video_h = enc_rep.video_latent_shape[2];
+            let video_w = enc_rep.video_latent_shape[3];
+            let audio_len = enc_rep.audio_latent_shape[0];
+            let valid_rows = video_t * video_h * video_w + audio_len + enc_rep.text_tokens;
+            let exec_plan = ExecutionPlan::build_full_magi2(self.topology.clone(), valid_rows)
+                .map_err(|e| ServeError::Internal(format!("execution plan: {e}")))?;
+            let session_id = job_id
+                .bytes()
+                .fold(1605u64, |a, b| a.wrapping_mul(131).wrapping_add(u64::from(b)));
+            let bridge = magi2_fabric::NetworkedCudaFabricBridge::new(
+                exec_plan,
+                Arc::clone(&transport),
+                0,
+                session_id,
+                0x4D41_4749,
+                req.seed,
+            );
+
+            let uncond_text = if (req.guidance_scale - 1.0).abs() > 1e-6 {
+                Some(vec![0.0f32; sections.text_embeds_f32.len()])
+            } else {
+                None
+            };
+            let chunks = req.chunks.max(1);
+            let total_steps = req.steps * chunks;
+            let base_req = DenoiseRequest {
+                seq_spec: SequenceBuildSpec {
+                    video_t,
+                    video_h,
+                    video_w,
+                    audio_len,
+                    text_len: enc_rep.text_tokens,
+                    fps: req.fps,
+                    sp_world_size: usize::from(self.topology.rtx_count),
+                    ref_standalone_audios: vec![],
+                    ref_images: vec![],
+                    ref_videos: vec![],
+                },
+                text_embeds_f32: sections.text_embeds_f32,
+                ref_features_f32: vec![],
+                steps: req.steps,
+                video_shift: 7.0,
+                audio_shift: 3.0,
+                seed: req.seed,
+                schedule: req.schedule,
+                guidance_scale: req.guidance_scale,
+                uncond_text_embeds_f32: uncond_text,
+                attention_precision: req.attention_precision,
+                first_frame_f32: req
+                    .first_frame_latents_f32
+                    .clone()
+                    .or(sections.first_frame_f32),
+                video_edit: None,
+                audio_edit: None,
+                initial_noise_override: None,
+            };
+            let multi = session
+                .denoise_multi_chunk_gpu(
+                    &MultiChunkDenoiseRequest {
+                        base_request: base_req,
+                        num_chunks: chunks,
+                        kv_cache_precision: req.attention_precision,
+                    },
+                    &bridge,
+                    |c, _nc, step, steps| {
+                        if ctx.is_cancelled() {
+                            return false;
+                        }
+                        ctx.report_step(c * steps + step, total_steps);
+                        !ctx.is_cancelled()
+                    },
+                )
+                .map_err(|e| match e {
+                    DitError::Cancelled { step } => ServeError::Cancelled { step },
+                    other => ServeError::Internal(other.to_string()),
+                })?;
+            ctx.report_step(total_steps, total_steps);
+
+            // 4. Live M2CP decode (Wan2.2_VAE / TurboVAED + EAR_VAE -> MP4)
+            let mut dec_client = M2cpClient::connect(endpoint).map_err(|e| {
+                ServeError::BackendUnavailable(format!("M2CP connect for decode: {e}"))
+            })?;
+            let dec_rep = dec_client
+                .decode(
+                    &M2cpDecodeRequest {
+                        output_mp4_path: output_mp4_path.display().to_string(),
+                        width,
+                        height,
+                        fps: req.fps,
+                        video_latent_shape: [48, video_t * chunks, video_h, video_w],
+                        audio_latent_shape: [audio_len * chunks, 64],
+                        video_bytes: multi.video_latents_f32.len() * 4,
+                        audio_bytes: multi.audio_latents_f32.len() * 4,
+                        source_video_path: None,
+                        source_audio_path: None,
+                        video_noise_mask_json: None,
+                        audio_noise_mask_json: None,
+                        edit_feather_px: 0,
+                        edit_region: None,
+                    },
+                    &multi.video_latents_f32,
+                    &multi.audio_latents_f32,
+                )
+                .map_err(|e| ServeError::Internal(format!("M2CP decode failed: {e}")))?;
+
+            return Ok(JobExecutionOutput {
+                output_mp4_path: output_mp4_path.to_path_buf(),
+                output_bytes: dec_rep.bytes_written,
+                stream_edit_summary: None,
+            });
         }
+        let _ = (job_id, width, height, output_mp4_path, ctx);
         Err(ServeError::BackendUnavailable(
-            "live 482B GPU denoising requires active RTX + 6x magi2-sparkd cluster session".into(),
+            "production 482B GPU generation requires --features cuda-ops + attached CudaMagi2Backend"
+                .into(),
         ))
     }
 
     fn execute_edit(
         &self,
-        _job_id: &str,
+        job_id: &str,
         req: &CreateVideoEditRequest,
-        _output_mp4_path: &Path,
-        _ctx: &JobProgressContext,
+        output_mp4_path: &Path,
+        ctx: &JobProgressContext,
     ) -> Result<JobExecutionOutput, ServeError> {
-        let (res_preset, aspect, _, _) = validate_common_video_params(
+        let (res_preset, aspect, width, height) = validate_common_video_params(
             &req.prompt,
             &req.resolution,
             &req.aspect_ratio,
@@ -323,14 +565,262 @@ impl ServeBackend for ProductionMagi2Backend {
             steps: req.steps as u32,
         };
         self.verify_all_prerequisites(workload)?;
+
         #[cfg(feature = "cuda-ops")]
         if let Some(cuda) = &self.cuda_backend {
-            let (_rt, _arena, _cubin) = cuda
-                .initialize_rank_runtime(0, workload)
-                .map_err(|e| ServeError::BackendUnavailable(format!("CUDA runtime init: {e}")))?;
+            let endpoint = self.companion_endpoint.as_deref().ok_or_else(|| {
+                ServeError::BackendUnavailable("missing M2CP companion endpoint".into())
+            })?;
+            let vm_str = req.video_noise_mask.as_ref().map(|v| v.to_string());
+            let am_str = req.audio_noise_mask.as_ref().map(|v| v.to_string());
+            let mut m2cp = M2cpClient::connect(endpoint).map_err(|e| {
+                ServeError::BackendUnavailable(format!("M2CP connect for edit encode: {e}"))
+            })?;
+            let (enc_rep, enc_blob) = m2cp
+                .encode(&M2cpEncodeRequest {
+                    prompt: req.prompt.clone(),
+                    mode: "edit".into(),
+                    width,
+                    height,
+                    fps: req.fps,
+                    seconds: req.seconds,
+                    first_frame_path: None,
+                    ref_image_paths: vec![],
+                    ref_video_paths: vec![],
+                    ref_audio_paths: vec![],
+                    source_video_path: req.source_video_path.clone(),
+                    source_audio_path: req.source_audio_path.clone(),
+                    video_noise_mask_json: vm_str.clone(),
+                    audio_noise_mask_json: am_str.clone(),
+                    edit_feather_px: req.edit_feather_px,
+                    edit_region: req.edit_region,
+                })
+                .map_err(|e| ServeError::Internal(format!("M2CP edit encode failed: {e}")))?;
+            let sections = decode_m2cp_encode_sections(&enc_rep, &enc_blob)
+                .map_err(|e| ServeError::Internal(format!("M2CP edit encode decode: {e}")))?;
+
+            let video_t = enc_rep.video_latent_shape[1];
+            let video_h = enc_rep.video_latent_shape[2];
+            let video_w = enc_rep.video_latent_shape[3];
+            let audio_len = enc_rep.audio_latent_shape[0];
+            let v_tokens = video_t * video_h * video_w;
+            let has_tail = (req.fps - 25.0).abs() < 1e-6;
+
+            let v_mask = match &req.video_noise_mask {
+                Some(val) => Some(
+                    parse_video_noise_mask(val, video_t, video_h, video_w, has_tail)
+                        .map_err(ServeError::BadRequest)?,
+                ),
+                None => sections.edit_video_mask_f32.clone(),
+            };
+            let a_mask = match &req.audio_noise_mask {
+                Some(val) => {
+                    Some(parse_audio_noise_mask(val, audio_len).map_err(ServeError::BadRequest)?)
+                }
+                None => sections.edit_audio_mask_f32.clone(),
+            };
+            let v_clean = req
+                .source_video_latents_f32
+                .clone()
+                .or(sections.edit_video_clean_f32)
+                .unwrap_or_else(|| vec![0.0f32; v_tokens * 48]);
+            let a_clean = req
+                .source_audio_latents_f32
+                .clone()
+                .or(sections.edit_audio_clean_f32)
+                .unwrap_or_else(|| vec![0.0f32; audio_len * 64]);
+
+            let video_edit = match &v_mask {
+                Some(m) => Some(
+                    StreamEditState::new(v_clean.clone(), m.clone(), v_tokens, 48)
+                        .map_err(|e| ServeError::BadRequest(e.to_string()))?,
+                ),
+                None => None,
+            };
+            let audio_edit = match &a_mask {
+                Some(m) => Some(
+                    StreamEditState::new(a_clean.clone(), m.clone(), audio_len, 64)
+                        .map_err(|e| ServeError::BadRequest(e.to_string()))?,
+                ),
+                None => None,
+            };
+
+            let spark_map: std::collections::BTreeMap<u8, String> = cuda
+                .config
+                .spark_endpoints
+                .iter()
+                .enumerate()
+                .map(|(idx, ep)| (idx as u8, ep.clone()))
+                .collect();
+            let transport = Arc::new(
+                NetworkFabricTransport::connect_with_mode(
+                    magi2_fabric::P2pTransportMode::StagedWireLoopback,
+                    &spark_map,
+                    self.transport_mode,
+                    None,
+                )
+                .map_err(|e| {
+                    ServeError::BackendUnavailable(format!("connect 6xSpark M2AF failed: {e}"))
+                })?,
+            );
+            let mut session = magi2_dit::cuda_dit::CudaDitSession::open(cuda, 0, workload)
+                .map_err(|e| ServeError::BackendUnavailable(format!("CUDA DiT session open: {e}")))?;
+            let valid_rows = v_tokens + audio_len + enc_rep.text_tokens;
+            let exec_plan = ExecutionPlan::build_full_magi2(self.topology.clone(), valid_rows)
+                .map_err(|e| ServeError::Internal(format!("execution plan: {e}")))?;
+            let session_id = job_id
+                .bytes()
+                .fold(1605u64, |a, b| a.wrapping_mul(131).wrapping_add(u64::from(b)));
+            let bridge = magi2_fabric::NetworkedCudaFabricBridge::new(
+                exec_plan,
+                Arc::clone(&transport),
+                0,
+                session_id,
+                0x4D41_4749,
+                req.seed,
+            );
+            let uncond_text = if (req.guidance_scale - 1.0).abs() > 1e-6 {
+                Some(vec![0.0f32; sections.text_embeds_f32.len()])
+            } else {
+                None
+            };
+            let base_req = DenoiseRequest {
+                seq_spec: SequenceBuildSpec {
+                    video_t,
+                    video_h,
+                    video_w,
+                    audio_len,
+                    text_len: enc_rep.text_tokens,
+                    fps: req.fps,
+                    sp_world_size: usize::from(self.topology.rtx_count),
+                    ref_standalone_audios: vec![],
+                    ref_images: vec![],
+                    ref_videos: vec![],
+                },
+                text_embeds_f32: sections.text_embeds_f32,
+                ref_features_f32: vec![],
+                steps: req.steps,
+                video_shift: 7.0,
+                audio_shift: 3.0,
+                seed: req.seed,
+                schedule: req.schedule,
+                guidance_scale: req.guidance_scale,
+                uncond_text_embeds_f32: uncond_text,
+                attention_precision: req.attention_precision,
+                first_frame_f32: None,
+                video_edit,
+                audio_edit,
+                initial_noise_override: None,
+            };
+            let multi = session
+                .denoise_multi_chunk_gpu(
+                    &MultiChunkDenoiseRequest {
+                        base_request: base_req,
+                        num_chunks: 1,
+                        kv_cache_precision: req.attention_precision,
+                    },
+                    &bridge,
+                    |_c, _nc, step, steps| {
+                        if ctx.is_cancelled() {
+                            return false;
+                        }
+                        ctx.report_step(step, steps);
+                        !ctx.is_cancelled()
+                    },
+                )
+                .map_err(|e| match e {
+                    DitError::Cancelled { step } => ServeError::Cancelled { step },
+                    other => ServeError::Internal(other.to_string()),
+                })?;
+            ctx.report_step(req.steps, req.steps);
+
+            let (mut vp, mut vg, mut vpart, mut v_exact) = (0usize, 0usize, 0usize, true);
+            if let Some(m) = &v_mask {
+                for (tok, &r) in m.iter().enumerate() {
+                    if r == 0.0 {
+                        vp += 1;
+                        let base = tok * 48;
+                        for c in 0..48 {
+                            if multi.video_latents_f32[base + c].to_bits()
+                                != v_clean[base + c].to_bits()
+                            {
+                                v_exact = false;
+                            }
+                        }
+                    } else if r == 1.0 {
+                        vg += 1;
+                    } else {
+                        vpart += 1;
+                    }
+                }
+            }
+            let (mut ap, mut ag, mut apart, mut a_exact) = (0usize, 0usize, 0usize, true);
+            if let Some(m) = &a_mask {
+                for (tok, &r) in m.iter().enumerate() {
+                    if r == 0.0 {
+                        ap += 1;
+                        let base = tok * 64;
+                        for c in 0..64 {
+                            if multi.audio_latents_f32[base + c].to_bits()
+                                != a_clean[base + c].to_bits()
+                            {
+                                a_exact = false;
+                            }
+                        }
+                    } else if r == 1.0 {
+                        ag += 1;
+                    } else {
+                        apart += 1;
+                    }
+                }
+            }
+            let summary = StreamEditResultSummary {
+                video_preserved_tokens: vp,
+                video_generated_tokens: vg,
+                video_partial_tokens: vpart,
+                audio_preserved_tokens: ap,
+                audio_generated_tokens: ag,
+                audio_partial_tokens: apart,
+                unmasked_video_bitwise_exact: v_exact,
+                unmasked_audio_bitwise_exact: a_exact,
+            };
+
+            let mut dec_client = M2cpClient::connect(endpoint).map_err(|e| {
+                ServeError::BackendUnavailable(format!("M2CP connect for edit decode: {e}"))
+            })?;
+            let dec_rep = dec_client
+                .decode(
+                    &M2cpDecodeRequest {
+                        output_mp4_path: output_mp4_path.display().to_string(),
+                        width,
+                        height,
+                        fps: req.fps,
+                        video_latent_shape: [48, video_t, video_h, video_w],
+                        audio_latent_shape: [audio_len, 64],
+                        video_bytes: multi.video_latents_f32.len() * 4,
+                        audio_bytes: multi.audio_latents_f32.len() * 4,
+                        source_video_path: req.source_video_path.clone(),
+                        source_audio_path: req.source_audio_path.clone(),
+                        video_noise_mask_json: vm_str,
+                        audio_noise_mask_json: am_str,
+                        edit_feather_px: req.edit_feather_px,
+                        edit_region: req.edit_region,
+                    },
+                    &multi.video_latents_f32,
+                    &multi.audio_latents_f32,
+                )
+                .map_err(|e| ServeError::Internal(format!("M2CP edit decode failed: {e}")))?;
+
+            return Ok(JobExecutionOutput {
+                output_mp4_path: output_mp4_path.to_path_buf(),
+                output_bytes: dec_rep.bytes_written,
+                stream_edit_summary: Some(summary),
+            });
         }
+        let _ = (job_id, width, height, output_mp4_path, ctx);
         Err(ServeError::BackendUnavailable(
-            "live 482B GPU StreamEdit requires active RTX + 6x magi2-sparkd cluster session".into(),
+            "production 482B GPU StreamEdit requires --features cuda-ops + attached CudaMagi2Backend"
+                .into(),
         ))
     }
 }
@@ -367,15 +857,18 @@ pub fn mock_serve_40l_16head_geometry() -> DitGeometry {
 }
 
 /// Explicit opt-in deterministic CPU/mock-fabric backend for end-to-end HTTP integration tests
-/// (can optionally delegate MP4 encoding to a real `M2CP` companion socket!).
+/// (supports both in-memory `MockFabricTransport` AND live 6-worker loopback `NetworkFabricTransport`
+/// `M2AF` TCP sockets + live `M2CP` companion encode/decode!).
 pub struct MockFabricServeBackend {
     pub topology: ClusterTopology,
     pub companion_endpoint: Option<String>,
+    pub enable_m2cp_encode: bool,
     pub step_delay_ms: u64,
     pub latent_t: usize,
     pub latent_h: usize,
     pub latent_w: usize,
     pub audio_len: usize,
+    network_transport: Option<Arc<NetworkFabricTransport>>,
     engine: Arc<Magi2DitEngine>,
     ref_moe: Arc<ReferenceCpuMoEExecutor>,
 }
@@ -388,19 +881,42 @@ impl MockFabricServeBackend {
         Self {
             topology,
             companion_endpoint,
+            enable_m2cp_encode: false,
             step_delay_ms: 0,
             latent_t: 2,
             latent_h: 2,
             latent_w: 2,
             audio_len: 4,
+            network_transport: None,
             engine: Arc::new(engine),
             ref_moe: Arc::new(ref_moe),
         }
     }
 
+    /// Attaches a live 6-worker `NetworkFabricTransport` (`M2AF` sockets) so `/v1/videos` and
+    /// `/v1/videos/edits` exercise real multi-worker socket fanout end-to-end!
+    pub fn with_network_fabric(
+        mut self,
+        transport: Arc<NetworkFabricTransport>,
+        enable_m2cp_encode: bool,
+    ) -> Self {
+        self.network_transport = Some(transport);
+        self.enable_m2cp_encode = enable_m2cp_encode;
+        self
+    }
+
+    pub fn with_m2cp_encode(mut self, enable: bool) -> Self {
+        self.enable_m2cp_encode = enable;
+        self
+    }
+
     pub fn with_step_delay_ms(mut self, delay_ms: u64) -> Self {
         self.step_delay_ms = delay_ms;
         self
+    }
+
+    pub fn reference_moe(&self) -> Arc<ReferenceCpuMoEExecutor> {
+        Arc::clone(&self.ref_moe)
     }
 
     fn build_fabric_executors(
@@ -409,8 +925,8 @@ impl MockFabricServeBackend {
         precision: AttentionPrecision,
     ) -> Result<
         (
-            DistributedAttentionExecutor<MockFabricTransport>,
-            DistributedMoEExecutor<MockFabricTransport>,
+            Box<dyn BidirectionalAttentionExecutor>,
+            Box<dyn MoEExecutor>,
         ),
         ServeError,
     > {
@@ -426,6 +942,22 @@ impl MockFabricServeBackend {
             self.engine.geom.num_moe_heads,
         )
         .map_err(|e| ServeError::Internal(format!("fabric execution plan: {e}")))?;
+        if let Some(net) = &self.network_transport {
+            let attn = NetworkedSparkAttentionExecutor::new(
+                plan.clone(),
+                Arc::clone(net),
+                SinkMode::OnlineFused,
+            );
+            let moe = NetworkedSparkMoEExecutor::new(
+                plan,
+                Arc::clone(net),
+                Some(Arc::clone(&self.ref_moe)),
+                1605,
+                0x4D41_4749,
+                1,
+            );
+            return Ok((Box::new(attn), Box::new(moe)));
+        }
         let transport = Arc::new(MockFabricTransport::new());
         let attn = DistributedAttentionExecutor::new(
             plan.clone(),
@@ -440,7 +972,59 @@ impl MockFabricServeBackend {
             0x4D41_4749,
             1,
         );
-        Ok((attn, moe))
+        Ok((Box::new(attn), Box::new(moe)))
+    }
+
+    fn maybe_m2cp_encode_text(
+        &self,
+        prompt: &str,
+        mode: &str,
+        width: u32,
+        height: u32,
+        fps: f64,
+        seconds: f64,
+        text_len: usize,
+    ) -> Result<Option<Vec<f32>>, ServeError> {
+        if !self.enable_m2cp_encode {
+            return Ok(None);
+        }
+        let Some(ep) = &self.companion_endpoint else {
+            return Ok(None);
+        };
+        let mut client = M2cpClient::connect(ep).map_err(|e| {
+            ServeError::BackendUnavailable(format!("M2CP companion connect for encode: {e}"))
+        })?;
+        let (rep, blob) = client
+            .encode(&M2cpEncodeRequest {
+                prompt: prompt.to_string(),
+                mode: mode.to_string(),
+                width,
+                height,
+                fps,
+                seconds,
+                first_frame_path: None,
+                ref_image_paths: vec![],
+                ref_video_paths: vec![],
+                ref_audio_paths: vec![],
+                source_video_path: None,
+                source_audio_path: None,
+                video_noise_mask_json: None,
+                audio_noise_mask_json: None,
+                edit_feather_px: 0,
+                edit_region: None,
+            })
+            .map_err(|e| ServeError::Internal(format!("M2CP encode failed: {e}")))?;
+        let sections = decode_m2cp_encode_sections(&rep, &blob)
+            .map_err(|e| ServeError::Internal(format!("M2CP decode encode sections: {e}")))?;
+        let want = text_len * self.engine.geom.text_in_channels;
+        if sections.text_embeds_f32.is_empty() {
+            return Ok(None);
+        }
+        let mut projected = vec![0.0f32; want];
+        for (i, dst) in projected.iter_mut().enumerate() {
+            *dst = sections.text_embeds_f32[i % sections.text_embeds_f32.len()];
+        }
+        Ok(Some(projected))
     }
 
     fn write_or_m2cp_decode_mp4(
@@ -594,9 +1178,13 @@ impl ServeBackend for MockFabricServeBackend {
             self.build_fabric_executors(valid_rows, req.attention_precision)?;
 
         let prompt_seed = req.prompt.bytes().fold(1u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
-        let text_embeds: Vec<f32> = (0..(text_len * self.engine.geom.text_in_channels))
-            .map(|i| (((i as u64 + prompt_seed) % 97) as f32) * 0.01 - 0.5)
-            .collect();
+        let text_embeds: Vec<f32> = self
+            .maybe_m2cp_encode_text(&req.prompt, "t2v", width, height, req.fps, req.seconds, text_len)?
+            .unwrap_or_else(|| {
+                (0..(text_len * self.engine.geom.text_in_channels))
+                    .map(|i| (((i as u64 + prompt_seed) % 97) as f32) * 0.01 - 0.5)
+                    .collect()
+            });
         let uncond_text = if (req.guidance_scale - 1.0).abs() > 1e-6 {
             Some(vec![0.0f32; text_len * self.engine.geom.text_in_channels])
         } else {
@@ -651,7 +1239,7 @@ impl ServeBackend for MockFabricServeBackend {
         let (vid_latents, aud_latents, out_t, out_a) = if chunks == 1 {
             let res = self
                 .engine
-                .denoise(&base_req, &attn_exec, &moe_exec, |step, steps| {
+                .denoise(&base_req, attn_exec.as_ref(), moe_exec.as_ref(), |step, steps| {
                     if ctx.is_cancelled() {
                         return false;
                     }
@@ -681,8 +1269,8 @@ impl ServeBackend for MockFabricServeBackend {
                         num_chunks: chunks,
                         kv_cache_precision: req.attention_precision,
                     },
-                    &attn_exec,
-                    &moe_exec,
+                    attn_exec.as_ref(),
+                    moe_exec.as_ref(),
                     |c, _nc, step, steps| {
                         if ctx.is_cancelled() {
                             return false;
@@ -830,7 +1418,9 @@ impl ServeBackend for MockFabricServeBackend {
         let valid_rows = v_tokens + a_tokens + text_len;
         let (attn_exec, moe_exec) =
             self.build_fabric_executors(valid_rows, req.attention_precision)?;
-        let text_embeds = vec![0.15f32; text_len * self.engine.geom.text_in_channels];
+        let text_embeds = self
+            .maybe_m2cp_encode_text(&req.prompt, "edit", width, height, req.fps, req.seconds, text_len)?
+            .unwrap_or_else(|| vec![0.15f32; text_len * self.engine.geom.text_in_channels]);
         let uncond_text = if (req.guidance_scale - 1.0).abs() > 1e-6 {
             Some(vec![0.0f32; text_len * self.engine.geom.text_in_channels])
         } else {
@@ -868,7 +1458,7 @@ impl ServeBackend for MockFabricServeBackend {
 
         let res = self
             .engine
-            .denoise(&denoise_req, &attn_exec, &moe_exec, |step, steps| {
+            .denoise(&denoise_req, attn_exec.as_ref(), moe_exec.as_ref(), |step, steps| {
                 if ctx.is_cancelled() {
                     return false;
                 }

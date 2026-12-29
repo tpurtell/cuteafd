@@ -16,6 +16,7 @@ pub const M2CP_MAX_JSON_BYTES: u32 = 16 * 1024 * 1024;
 pub const KIND_PING: u16 = 1;
 pub const KIND_ENCODE: u16 = 2;
 pub const KIND_DECODE: u16 = 3;
+pub const KIND_SHUTDOWN: u16 = 4;
 pub const KIND_REPLY_FLAG: u16 = 0x8000;
 pub const KIND_ERROR: u16 = 0xFFFF;
 
@@ -250,4 +251,67 @@ impl M2cpClient {
         let (rep, _) = self.rpc(KIND_DECODE, req, &payload)?;
         Ok(rep)
     }
+}
+
+/// Decoded FP32 tensor sections returned by `M2CP KIND_ENCODE`:
+/// `[text_embeds, first_frame, edit_video_clean, edit_video_mask, edit_audio_clean, edit_audio_mask]`.
+#[derive(Debug, Clone, Default)]
+pub struct DecodedM2cpEncodeSections {
+    pub text_embeds_f32: Vec<f32>,
+    pub first_frame_f32: Option<Vec<f32>>,
+    pub edit_video_clean_f32: Option<Vec<f32>>,
+    pub edit_video_mask_f32: Option<Vec<f32>>,
+    pub edit_audio_clean_f32: Option<Vec<f32>>,
+    pub edit_audio_mask_f32: Option<Vec<f32>>,
+}
+
+fn decode_f32_le(bytes: &[u8]) -> Result<Vec<f32>> {
+    if bytes.len() % 4 != 0 {
+        bail!("M2CP FP32 section length {} not multiple of 4", bytes.len());
+    }
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
+/// Splits the raw binary payload returned by `M2cpClient::encode` according to
+/// `rep.section_byte_lengths` into validated FP32 slices.
+pub fn decode_m2cp_encode_sections(
+    rep: &M2cpEncodeResponse,
+    payload: &[u8],
+) -> Result<DecodedM2cpEncodeSections> {
+    let total: usize = rep.section_byte_lengths.iter().sum();
+    if total > payload.len() {
+        bail!(
+            "M2CP encode payload truncated: {} B < sum(section_byte_lengths)={} B",
+            payload.len(),
+            total
+        );
+    }
+    let mut cursor = 0usize;
+    let mut take_opt = |idx: usize| -> Result<Option<Vec<f32>>> {
+        let len = rep.section_byte_lengths.get(idx).copied().unwrap_or(0);
+        if len == 0 {
+            return Ok(None);
+        }
+        let end = cursor + len;
+        let v = decode_f32_le(&payload[cursor..end])?;
+        cursor = end;
+        Ok(Some(v))
+    };
+    let text_embeds_f32 = take_opt(0)?.unwrap_or_default();
+    let first_frame_f32 = take_opt(1)?;
+    let edit_video_clean_f32 = take_opt(2)?;
+    let edit_video_mask_f32 = take_opt(3)?;
+    let edit_audio_clean_f32 = take_opt(4)?;
+    let edit_audio_mask_f32 = take_opt(5)?;
+    Ok(DecodedM2cpEncodeSections {
+        text_embeds_f32,
+        first_frame_f32,
+        edit_video_clean_f32,
+        edit_video_mask_f32,
+        edit_audio_clean_f32,
+        edit_audio_mask_f32,
+    })
 }

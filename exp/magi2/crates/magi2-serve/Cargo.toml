@@ -17,6 +17,7 @@ http.workspace = true
 magi2-core = { path = "../magi2-core" }
 magi2-dit = { path = "../magi2-dit" }
 magi2-fabric = { path = "../magi2-fabric" }
+magi2-transport = { path = "../magi2-transport" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

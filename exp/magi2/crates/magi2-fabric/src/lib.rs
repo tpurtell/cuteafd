@@ -4,6 +4,7 @@
 //!
 //! Strictly isolated under `exp/magi2/crates/magi2-fabric/`.
 
+pub mod cluster_spec;
 pub mod network_fabric;
 pub mod p2p;
 pub mod runtime;
@@ -11,9 +12,11 @@ pub mod topology;
 pub mod transport;
 pub mod wire_codec;
 
+pub use cluster_spec::{ClusterSpec, RtxNodeSpec, SparkNodeSpec};
 pub use network_fabric::{
     execute_spark_attention_wire_request, MockComputeSparkHandler, NetworkFabricTransport,
-    NetworkedSparkAttentionExecutor, NetworkedSparkMoEExecutor, SparkAttentionWireEnvelope,
+    NetworkedCudaFabricBridge, NetworkedSparkAttentionExecutor, NetworkedSparkMoEExecutor,
+    SparkAttentionWireEnvelope,
 };
 pub use p2p::{CudaP2pPeerPair, CudaP2pUlyssesTransport, P2pTransportMode};
 pub use runtime::{

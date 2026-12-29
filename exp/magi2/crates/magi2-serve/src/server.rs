@@ -238,6 +238,8 @@ async fn handle_healthz(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         ready,
         detail,
         topology: state.backend.topology_label(),
+        transport_mode: state.backend.transport_label(),
+        ledger_other_bytes_zero: state.backend.ledger_other_bytes_zero(),
         default_attention_precision: state.config.default_attention_precision,
         queued_jobs: state.queued_or_running_count(),
         max_queued_jobs: state.config.max_queued_jobs,

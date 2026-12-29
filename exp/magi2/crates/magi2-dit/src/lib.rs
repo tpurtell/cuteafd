@@ -8,6 +8,7 @@
 
 pub mod attention;
 pub mod chunk_cache;
+pub mod cuda_dit;
 pub mod cuda_ops;
 pub mod cuda_runtime;
 pub mod engine;

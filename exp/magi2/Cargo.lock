@@ -1146,7 +1146,11 @@ name = "magi2-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
+ "bytes",
  "clap",
+ "http",
+ "http-body-util",
  "libc",
  "magi2-core",
  "magi2-dit",
@@ -1155,8 +1159,10 @@ dependencies = [
  "magi2-transport",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
+ "tower",
  "tracing",
  "tracing-subscriber",
 ]
@@ -1202,6 +1208,7 @@ dependencies = [
  "magi2-transport",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -1218,6 +1225,7 @@ dependencies = [
  "magi2-core",
  "magi2-dit",
  "magi2-fabric",
+ "magi2-transport",
  "serde",
  "serde_json",
  "tempfile",
@@ -1239,11 +1247,13 @@ dependencies = [
  "cuteafd-loader-io",
  "cuteafd-loader-placement",
  "cuteafd-transport",
+ "libc",
  "libloading",
  "magi2-core",
  "serde",
  "serde_json",
  "sha2",
+ "tracing",
 ]
 
 [[package]]

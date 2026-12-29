@@ -244,6 +244,173 @@ __global__ void k_bf16_to_f32(
     dst_f32[idx] = bf16_bits_to_f32(src_bf16[idx]);
 }
 
+__global__ void k_f32_to_bf16(
+    const float* __restrict__ src_f32,
+    uint16_t* __restrict__ dst_bf16,
+    int64_t count) {
+    const int64_t idx =
+        static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(kElemThreads) + threadIdx.x;
+    if (idx >= count) return;
+    dst_bf16[idx] = f32_to_bf16_bits(src_f32[idx]);
+}
+
+__global__ void k_permute_rows_bf16(
+    const uint16_t* __restrict__ src_bf16,
+    uint16_t* __restrict__ dst_bf16,
+    const int32_t* __restrict__ index_map,
+    int64_t rows,
+    int32_t cols) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int64_t src_row = static_cast<int64_t>(index_map[row]);
+    const int64_t c64 = static_cast<int64_t>(cols);
+    const uint16_t* src_p = src_bf16 + src_row * c64;
+    uint16_t* dst_p = dst_bf16 + row * c64;
+    for (int32_t c = static_cast<int32_t>(threadIdx.x); c < cols; c += kElemThreads) {
+        dst_p[c] = src_p[c];
+    }
+}
+
+__global__ void k_permute_rows_f32(
+    const float* __restrict__ src_f32,
+    float* __restrict__ dst_f32,
+    const int32_t* __restrict__ index_map,
+    int64_t rows,
+    int32_t cols) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int64_t src_row = static_cast<int64_t>(index_map[row]);
+    const int64_t c64 = static_cast<int64_t>(cols);
+    const float* src_p = src_f32 + src_row * c64;
+    float* dst_p = dst_f32 + row * c64;
+    for (int32_t c = static_cast<int32_t>(threadIdx.x); c < cols; c += kElemThreads) {
+        dst_p[c] = src_p[c];
+    }
+}
+
+__global__ void k_split_qkv_bf16(
+    const uint16_t* __restrict__ qkv_bf16,
+    uint16_t* __restrict__ q_bf16,
+    uint16_t* __restrict__ k_bf16,
+    uint16_t* __restrict__ v_bf16,
+    int64_t rows,
+    int32_t q_dim,
+    int32_t kv_dim) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int32_t qkv_dim = q_dim + 2 * kv_dim;
+    const uint16_t* src = qkv_bf16 + row * static_cast<int64_t>(qkv_dim);
+    uint16_t* q_dst = q_bf16 + row * static_cast<int64_t>(q_dim);
+    uint16_t* k_dst = k_bf16 + row * static_cast<int64_t>(kv_dim);
+    uint16_t* v_dst = v_bf16 + row * static_cast<int64_t>(kv_dim);
+    for (int32_t c = static_cast<int32_t>(threadIdx.x); c < qkv_dim; c += kElemThreads) {
+        const uint16_t val = src[c];
+        if (c < q_dim) {
+            q_dst[c] = val;
+        } else if (c < q_dim + kv_dim) {
+            k_dst[c - q_dim] = val;
+        } else {
+            v_dst[c - q_dim - kv_dim] = val;
+        }
+    }
+}
+
+__global__ void k_unscaled_rmsnorm_bf16_to_f32(
+    const uint16_t* __restrict__ src_bf16,
+    float* __restrict__ dst_f32,
+    int64_t rows,
+    int32_t dim,
+    float eps) {
+    __shared__ float sh_warp[8];
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const uint16_t* src = src_bf16 + row * static_cast<int64_t>(dim);
+    float* dst = dst_f32 + row * static_cast<int64_t>(dim);
+
+    float sum_sq = 0.0f;
+    for (int32_t c = static_cast<int32_t>(threadIdx.x); c < dim; c += kElemThreads) {
+        const float v = bf16_bits_to_f32(src[c]);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    sum_sq = warp_allreduce_sum(sum_sq);
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) sh_warp[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+        float acc = (lane < 8) ? sh_warp[lane] : 0.0f;
+        acc = warp_allreduce_sum(acc);
+        if (lane == 0) {
+            sh_warp[0] = rsqrtf(acc / static_cast<float>(dim) + eps);
+        }
+    }
+    __syncthreads();
+    const float inv = sh_warp[0];
+    for (int32_t c = static_cast<int32_t>(threadIdx.x); c < dim; c += kElemThreads) {
+        dst[c] = bf16_bits_to_f32(src[c]) * inv;
+    }
+}
+
+__global__ void k_pack_moe_heads_bf16(
+    const uint16_t* __restrict__ full_bf16,
+    uint16_t* __restrict__ packed_bf16,
+    int64_t rows,
+    int64_t row_start,
+    uint16_t head_mask,
+    int32_t total_heads,
+    int32_t owned_heads,
+    int32_t head_dim) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int64_t src_row = row_start + row;
+    const int64_t full_row_stride =
+        static_cast<int64_t>(total_heads) * static_cast<int64_t>(head_dim);
+    const int64_t pack_row_stride =
+        static_cast<int64_t>(owned_heads) * static_cast<int64_t>(head_dim);
+    int32_t local_h = 0;
+    for (int32_t gh = 0; gh < total_heads; ++gh) {
+        if (((head_mask >> gh) & 1u) == 0u) continue;
+        const uint16_t* src =
+            full_bf16 + src_row * full_row_stride + static_cast<int64_t>(gh) * head_dim;
+        uint16_t* dst =
+            packed_bf16 + row * pack_row_stride + static_cast<int64_t>(local_h) * head_dim;
+        for (int32_t d = static_cast<int32_t>(threadIdx.x); d < head_dim; d += kElemThreads) {
+            dst[d] = src[d];
+        }
+        ++local_h;
+    }
+}
+
+__global__ void k_unpack_moe_heads_bf16(
+    const uint16_t* __restrict__ packed_bf16,
+    uint16_t* __restrict__ full_bf16,
+    int64_t rows,
+    int64_t row_start,
+    uint16_t head_mask,
+    int32_t total_heads,
+    int32_t owned_heads,
+    int32_t head_dim) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x);
+    if (row >= rows) return;
+    const int64_t dst_row = row_start + row;
+    const int64_t full_row_stride =
+        static_cast<int64_t>(total_heads) * static_cast<int64_t>(head_dim);
+    const int64_t pack_row_stride =
+        static_cast<int64_t>(owned_heads) * static_cast<int64_t>(head_dim);
+    int32_t local_h = 0;
+    for (int32_t gh = 0; gh < total_heads; ++gh) {
+        if (((head_mask >> gh) & 1u) == 0u) continue;
+        const uint16_t* src =
+            packed_bf16 + row * pack_row_stride + static_cast<int64_t>(local_h) * head_dim;
+        uint16_t* dst =
+            full_bf16 + dst_row * full_row_stride + static_cast<int64_t>(gh) * head_dim;
+        for (int32_t d = static_cast<int32_t>(threadIdx.x); d < head_dim; d += kElemThreads) {
+            dst[d] = src[d];
+        }
+        ++local_h;
+    }
+}
+
 __global__ void k_f32_add_bias_inplace(
     float* __restrict__ data_f32,
     const float* __restrict__ bias_f32,
@@ -742,6 +909,15 @@ int magi2_runtime_plan_workspace(
         p.p2p_staging_rx_offset = align_up_256(cursor);
     }
 
+    if (!push(s_tot * 4ull, &p.perm_i32_offset) ||
+        !push(s_tot * 4ull, &p.inv_perm_i32_offset) ||
+        !push(s_tot * 96ull * 4ull, &p.rope_96_f32_offset) ||
+        !push(s_tot * 4ull, &p.raw_t_f32_offset) ||
+        !push(s_loc * hdim * 2ull, &p.moe_shared_out_offset) ||
+        !push(s_loc * hdim * 2ull, &p.moe_specific_out_offset)) {
+        return -2;
+    }
+
     p.total_bytes = align_up_256(cursor);
     *out_plan = p;
     return 0;
@@ -1179,6 +1355,120 @@ int magi2_bf16_to_f32(
     const int64_t blocks = (count + kElemThreads - 1) / kElemThreads;
     k_bf16_to_f32<<<static_cast<unsigned int>(blocks), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
         src_bf16, dst_f32, count);
+    return check_cuda(cudaGetLastError());
+}
+
+int magi2_f32_to_bf16(
+    const float* src_f32,
+    uint16_t* dst_bf16,
+    int64_t count,
+    void* stream) {
+    if (count <= 0) return 0;
+    if (src_f32 == nullptr || dst_bf16 == nullptr) return -1;
+    const int64_t blocks = (count + kElemThreads - 1) / kElemThreads;
+    k_f32_to_bf16<<<static_cast<unsigned int>(blocks), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_f32, dst_bf16, count);
+    return check_cuda(cudaGetLastError());
+}
+
+int magi2_permute_rows_bf16(
+    const uint16_t* src_bf16,
+    uint16_t* dst_bf16,
+    const int32_t* index_map,
+    int64_t rows,
+    int32_t cols,
+    void* stream) {
+    if (rows <= 0 || cols <= 0) return 0;
+    if (src_bf16 == nullptr || dst_bf16 == nullptr || index_map == nullptr) return -1;
+    k_permute_rows_bf16<<<static_cast<unsigned int>(rows), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_bf16, dst_bf16, index_map, rows, cols);
+    return check_cuda(cudaGetLastError());
+}
+
+int magi2_permute_rows_f32(
+    const float* src_f32,
+    float* dst_f32,
+    const int32_t* index_map,
+    int64_t rows,
+    int32_t cols,
+    void* stream) {
+    if (rows <= 0 || cols <= 0) return 0;
+    if (src_f32 == nullptr || dst_f32 == nullptr || index_map == nullptr) return -1;
+    k_permute_rows_f32<<<static_cast<unsigned int>(rows), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_f32, dst_f32, index_map, rows, cols);
+    return check_cuda(cudaGetLastError());
+}
+
+int magi2_split_qkv_bf16(
+    const uint16_t* qkv_bf16,
+    uint16_t* q_bf16,
+    uint16_t* k_bf16,
+    uint16_t* v_bf16,
+    int64_t rows,
+    int32_t q_dim,
+    int32_t kv_dim,
+    void* stream) {
+    if (rows <= 0) return 0;
+    if (qkv_bf16 == nullptr || q_bf16 == nullptr || k_bf16 == nullptr || v_bf16 == nullptr ||
+        q_dim <= 0 || kv_dim <= 0) {
+        return -1;
+    }
+    k_split_qkv_bf16<<<static_cast<unsigned int>(rows), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        qkv_bf16, q_bf16, k_bf16, v_bf16, rows, q_dim, kv_dim);
+    return check_cuda(cudaGetLastError());
+}
+
+int magi2_unscaled_rmsnorm_bf16_to_f32(
+    const uint16_t* src_bf16,
+    float* dst_f32,
+    int64_t rows,
+    int32_t dim,
+    float eps,
+    void* stream) {
+    if (rows <= 0 || dim <= 0) return 0;
+    if (src_bf16 == nullptr || dst_f32 == nullptr) return -1;
+    k_unscaled_rmsnorm_bf16_to_f32<<<static_cast<unsigned int>(rows), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        src_bf16, dst_f32, rows, dim, eps);
+    return check_cuda(cudaGetLastError());
+}
+
+int magi2_pack_moe_heads_bf16(
+    const uint16_t* full_bf16,
+    uint16_t* packed_bf16,
+    int64_t rows,
+    int64_t row_start,
+    uint16_t head_mask,
+    int32_t total_heads,
+    int32_t head_dim,
+    void* stream) {
+    if (rows <= 0) return 0;
+    if (full_bf16 == nullptr || packed_bf16 == nullptr || total_heads <= 0 || total_heads > 16 ||
+        head_dim <= 0 || head_mask == 0u) {
+        return -1;
+    }
+    const int32_t owned_heads = __builtin_popcount(static_cast<unsigned int>(head_mask));
+    k_pack_moe_heads_bf16<<<static_cast<unsigned int>(rows), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        full_bf16, packed_bf16, rows, row_start, head_mask, total_heads, owned_heads, head_dim);
+    return check_cuda(cudaGetLastError());
+}
+
+int magi2_unpack_moe_heads_bf16(
+    const uint16_t* packed_bf16,
+    uint16_t* full_bf16,
+    int64_t rows,
+    int64_t row_start,
+    uint16_t head_mask,
+    int32_t total_heads,
+    int32_t head_dim,
+    void* stream) {
+    if (rows <= 0) return 0;
+    if (packed_bf16 == nullptr || full_bf16 == nullptr || total_heads <= 0 || total_heads > 16 ||
+        head_dim <= 0 || head_mask == 0u) {
+        return -1;
+    }
+    const int32_t owned_heads = __builtin_popcount(static_cast<unsigned int>(head_mask));
+    k_unpack_moe_heads_bf16<<<static_cast<unsigned int>(rows), kElemThreads, 0, static_cast<cudaStream_t>(stream)>>>(
+        packed_bf16, full_bf16, rows, row_start, head_mask, total_heads, owned_heads, head_dim);
     return check_cuda(cudaGetLastError());
 }
 

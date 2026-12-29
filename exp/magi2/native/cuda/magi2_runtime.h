@@ -90,6 +90,12 @@ typedef struct Magi2WorkspacePlan {
     uint64_t p2p_staging_tx_offset;
     uint64_t p2p_staging_rx_offset;
     uint64_t p2p_staging_bytes;
+    uint64_t perm_i32_offset;
+    uint64_t inv_perm_i32_offset;
+    uint64_t rope_96_f32_offset;
+    uint64_t raw_t_f32_offset;
+    uint64_t moe_shared_out_offset;
+    uint64_t moe_specific_out_offset;
 } Magi2WorkspacePlan;
 
 typedef struct Magi2RuntimeContext Magi2RuntimeContext;
@@ -201,10 +207,16 @@ int magi2_grouped_gemm_bf16(
     int64_t mod1_end,
     void* stream);
 
-/* Supporting elementwise/permute helpers (zero spills, 64-bit indexed). */
+/* Supporting elementwise/permute/pack helpers (zero spills, 64-bit indexed). */
 int magi2_bf16_to_f32(
     const uint16_t* src_bf16,
     float* dst_f32,
+    int64_t count,
+    void* stream);
+
+int magi2_f32_to_bf16(
+    const float* src_f32,
+    uint16_t* dst_bf16,
     int64_t count,
     void* stream);
 
@@ -213,6 +225,60 @@ int magi2_f32_add_bias_inplace(
     const float* bias_f32,
     int64_t rows,
     int32_t cols,
+    void* stream);
+
+int magi2_permute_rows_bf16(
+    const uint16_t* src_bf16,
+    uint16_t* dst_bf16,
+    const int32_t* index_map,
+    int64_t rows,
+    int32_t cols,
+    void* stream);
+
+int magi2_permute_rows_f32(
+    const float* src_f32,
+    float* dst_f32,
+    const int32_t* index_map,
+    int64_t rows,
+    int32_t cols,
+    void* stream);
+
+int magi2_split_qkv_bf16(
+    const uint16_t* qkv_bf16,
+    uint16_t* q_bf16,
+    uint16_t* k_bf16,
+    uint16_t* v_bf16,
+    int64_t rows,
+    int32_t q_dim,
+    int32_t kv_dim,
+    void* stream);
+
+int magi2_unscaled_rmsnorm_bf16_to_f32(
+    const uint16_t* src_bf16,
+    float* dst_f32,
+    int64_t rows,
+    int32_t dim,
+    float eps,
+    void* stream);
+
+int magi2_pack_moe_heads_bf16(
+    const uint16_t* full_bf16,
+    uint16_t* packed_bf16,
+    int64_t rows,
+    int64_t row_start,
+    uint16_t head_mask,
+    int32_t total_heads,
+    int32_t head_dim,
+    void* stream);
+
+int magi2_unpack_moe_heads_bf16(
+    const uint16_t* packed_bf16,
+    uint16_t* full_bf16,
+    int64_t rows,
+    int64_t row_start,
+    uint16_t head_mask,
+    int32_t total_heads,
+    int32_t head_dim,
     void* stream);
 
 /* Exact MAGI-2 MoE residual parenthesization: out[i] = bf16(routed[i] + bf16(shared[i] + specific[i])). */

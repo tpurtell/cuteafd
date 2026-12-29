@@ -37,6 +37,7 @@ pub const M2AF_MAX_PAYLOAD_BYTES: u32 = 256 * 1024 * 1024;
 pub const CTRL_OP_PING: u16 = 1;
 pub const CTRL_OP_CANCEL_SESSION: u16 = 2;
 pub const CTRL_OP_SHUTDOWN: u16 = 3;
+pub const CTRL_OP_UPGRADE_ROCE: u16 = 4;
 pub const CTRL_OP_REPLY_OK: u16 = 0x8000;
 pub const CTRL_OP_REPLY_ERR: u16 = 0xFFFF;
 
@@ -76,7 +77,7 @@ impl M2afTransportMode {
             Self::Tcp => Self::Tcp,
             Self::RoceIbverbs => Self::RoceIbverbs,
             Self::Auto => {
-                if Self::probe_roce_ibverbs_available() {
+                if crate::roce_m2af::probe_roce_ibverbs_runtime() {
                     Self::RoceIbverbs
                 } else {
                     Self::Tcp
@@ -191,7 +192,7 @@ pub struct SparkAttentionRequest {
     pub payload: Vec<u8>,
 }
 
-fn encode_bf16_le(slice: &[u16]) -> Vec<u8> {
+pub(crate) fn encode_bf16_le(slice: &[u16]) -> Vec<u8> {
     let mut out = Vec::with_capacity(slice.len() * 2);
     for &v in slice {
         out.extend_from_slice(&v.to_le_bytes());
@@ -199,7 +200,7 @@ fn encode_bf16_le(slice: &[u16]) -> Vec<u8> {
     out
 }
 
-fn decode_bf16_le(bytes: &[u8]) -> Result<Vec<u16>> {
+pub(crate) fn decode_bf16_le(bytes: &[u8]) -> Result<Vec<u16>> {
     ensure!(bytes.len() % 2 == 0, "odd BF16 payload byte length {}", bytes.len());
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for chunk in bytes.chunks_exact(2) {
@@ -208,7 +209,10 @@ fn decode_bf16_le(bytes: &[u8]) -> Result<Vec<u16>> {
     Ok(out)
 }
 
-fn encode_m2ax_header(req: &MoeWaveRequest, kind: M2afFrameKind) -> Result<[u8; M2AF_HEADER_BYTES]> {
+pub(crate) fn encode_m2ax_header(
+    req: &MoeWaveRequest,
+    kind: M2afFrameKind,
+) -> Result<[u8; M2AF_HEADER_BYTES]> {
     let h = req.num_heads();
     ensure!(h > 0 && h <= 16, "invalid head count {h}");
     ensure!(req.live_rows > 0, "zero live_rows");
@@ -236,7 +240,9 @@ fn encode_m2ax_header(req: &MoeWaveRequest, kind: M2afFrameKind) -> Result<[u8; 
     Ok(buf)
 }
 
-fn decode_m2ax_header(buf: &[u8; M2AF_HEADER_BYTES]) -> Result<(M2afFrameKind, MoeWaveRequest, u32)> {
+pub(crate) fn decode_m2ax_header(
+    buf: &[u8; M2AF_HEADER_BYTES],
+) -> Result<(M2afFrameKind, MoeWaveRequest, u32)> {
     ensure!(&buf[0..4] == &M2AX_MAGIC, "bad M2AX magic");
     let ver = u16::from_le_bytes(buf[4..6].try_into().unwrap());
     ensure!(ver == M2AF_VERSION, "unsupported M2AX version {ver}");
@@ -681,6 +687,50 @@ fn handle_worker_connection(
                     shutdown.store(true, Ordering::Release);
                     break;
                 }
+                CTRL_OP_UPGRADE_ROCE => {
+                    if info.transport_mode == M2afTransportMode::Tcp
+                        || !crate::roce_m2af::probe_roce_ibverbs_runtime()
+                    {
+                        let err = serde_json::to_vec(&ErrorMsg {
+                            error: format!(
+                                "spark{} RoCE ibverbs upgrade unavailable (worker transport_mode={:?})",
+                                info.rank, info.transport_mode
+                            ),
+                        })?;
+                        write_ctrl_frame(&mut stream, CTRL_OP_REPLY_ERR, &err)?;
+                        continue;
+                    }
+                    let cfg: crate::roce_m2af::RoceDeviceConfig = serde_json::from_slice(&body)
+                        .unwrap_or_default();
+                    let ack = serde_json::to_vec(&serde_json::json!({
+                        "roce_ready": true,
+                        "rank": info.rank,
+                    }))?;
+                    write_ctrl_frame(&mut stream, CTRL_OP_REPLY_OK, &ack)?;
+                    // Hand off data-plane wave loop to real `libibverbs.so.1` RC QP + single MR!
+                    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+                    let mut lane = crate::roce_m2af::open_real_roce_m2af_lane(
+                        &mut stream,
+                        &cfg,
+                        true,
+                        info.rank,
+                    )?;
+                    while !shutdown.load(Ordering::Acquire) {
+                        match lane.serve_one_moe_wave(handler.as_ref()) {
+                            Ok(true) => {
+                                stats
+                                    .m2af_strict_frames_served
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(false) => {
+                                stats.m2ax_frames_served.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    lane.shutdown();
+                    break;
+                }
                 other => {
                     let err = serde_json::to_vec(&ErrorMsg {
                         error: format!("unknown M2AC op 0x{other:04x}"),
@@ -699,10 +749,13 @@ fn handle_worker_connection(
 struct TcpM2afConn {
     stream: TcpStream,
     fifo: M2afFifoValidator,
+    roce_lane: Option<crate::roce_m2af::RoceM2afLane<crate::roce_m2af::RealIbverbsEndpoint>>,
+    active_mode: M2afTransportMode,
     poisoned: bool,
 }
 
-/// Thread-safe framed TCP `M2AF` client connecting a coordinator rank to one `magi2-sparkd` worker.
+/// Thread-safe framed TCP / dynamic `libibverbs.so.1` RoCE `M2AF` client connecting a coordinator
+/// rank to one `magi2-sparkd` worker.
 pub struct TcpM2afClient {
     pub spark_rank: u8,
     pub endpoint: String,
@@ -711,6 +764,20 @@ pub struct TcpM2afClient {
 
 impl TcpM2afClient {
     pub fn connect(endpoint: impl Into<String>, spark_rank: u8) -> Result<Self> {
+        Self::connect_with_mode(endpoint, spark_rank, M2afTransportMode::Tcp, None)
+    }
+
+    /// Connects to `magi2-sparkd` under the requested `M2afTransportMode`:
+    /// - `Tcp`: framed TCP `M2AF`/`M2AX`
+    /// - `RoceIbverbs`: requires real `libibverbs.so.1` RC QP upgrade; fails closed if absent!
+    /// - `Auto`: upgrades to real `libibverbs.so.1` RoCE RC QP when both sides support it,
+    ///   cleanly falling back to framed TCP `M2AF` when RDMA is unavailable.
+    pub fn connect_with_mode(
+        endpoint: impl Into<String>,
+        spark_rank: u8,
+        mode: M2afTransportMode,
+        roce_cfg: Option<crate::roce_m2af::RoceDeviceConfig>,
+    ) -> Result<Self> {
         let ep = endpoint.into();
         let clean = ep.strip_prefix("tcp://").unwrap_or(&ep);
         let addr = clean
@@ -718,20 +785,80 @@ impl TcpM2afClient {
             .with_context(|| format!("resolve magi2-sparkd endpoint {ep}"))?
             .next()
             .with_context(|| format!("no socket address for {ep}"))?;
-        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
             .with_context(|| format!("connect to magi2-sparkd spark{spark_rank} at {ep}"))?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+
+        let negotiated = crate::roce_m2af::negotiate_m2af_transport_mode(mode, None)?;
+        let mut roce_lane = None;
+        let mut active_mode = M2afTransportMode::Tcp;
+
+        if negotiated == M2afTransportMode::RoceIbverbs {
+            let cfg = roce_cfg.unwrap_or_default();
+            let req_body = serde_json::to_vec(&cfg)?;
+            write_ctrl_frame(&mut stream, CTRL_OP_UPGRADE_ROCE, &req_body)?;
+            let mut magic = [0u8; 4];
+            stream.read_exact(&mut magic)?;
+            ensure!(magic == M2AC_MAGIC, "expected M2AC RoCE upgrade reply");
+            let (op, rep_body) = read_ctrl_after_magic(&mut stream)?;
+            if op == CTRL_OP_REPLY_OK {
+                match crate::roce_m2af::open_real_roce_m2af_lane(
+                    &mut stream,
+                    &cfg,
+                    false,
+                    spark_rank,
+                ) {
+                    Ok(lane) => {
+                        roce_lane = Some(lane);
+                        active_mode = M2afTransportMode::RoceIbverbs;
+                    }
+                    Err(e) if mode == M2afTransportMode::RoceIbverbs => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(
+                            spark_rank,
+                            error = %e,
+                            "RoCE ibverbs lane bootstrap failed in Auto mode; reopening framed TCP M2AF"
+                        );
+                        stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+                        stream.set_nodelay(true)?;
+                        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+                        stream.set_write_timeout(Some(Duration::from_secs(60)))?;
+                    }
+                }
+            } else {
+                let err_msg = serde_json::from_slice::<ErrorMsg>(&rep_body)
+                    .map(|e| e.error)
+                    .unwrap_or_else(|_| String::from_utf8_lossy(&rep_body).into_owned());
+                if mode == M2afTransportMode::RoceIbverbs {
+                    bail!(
+                        "spark{spark_rank} rejected RoCE ibverbs upgrade (fail-closed): {err_msg}"
+                    );
+                }
+                tracing::info!(
+                    spark_rank,
+                    reason = %err_msg,
+                    "Auto mode falling back cleanly to framed TCP M2AF"
+                );
+            }
+        }
+
         Ok(Self {
             spark_rank,
             endpoint: ep,
             conn: Mutex::new(TcpM2afConn {
                 stream,
                 fifo: M2afFifoValidator::new(M2AF_MAX_PAYLOAD_BYTES),
+                roce_lane,
+                active_mode,
                 poisoned: false,
             }),
         })
+    }
+
+    pub fn active_transport_mode(&self) -> M2afTransportMode {
+        self.conn.lock().unwrap().active_mode
     }
 
     pub fn ping(&self) -> Result<SparkWorkerInfo> {
@@ -780,10 +907,18 @@ impl TcpM2afClient {
     }
 
     /// Sends one MoE wave frame (`M2AF` exact 64B header + payload + 16B trailer when
-    /// `head_dim == 512`, or `M2AX` for compact test geometry) and reads & validates the reply.
+    /// `head_dim == 512`, or `M2AX` for compact test geometry) over the active RoCE RC QP or TCP
+    /// link and reads & validates the reply.
     pub fn exchange_moe_wave(&self, req: &MoeWaveRequest) -> Result<MoeWaveReply> {
         let mut c = self.conn.lock().unwrap();
         ensure!(!c.poisoned, "TcpM2afClient spark{} is poisoned", self.spark_rank);
+        if let Some(lane) = c.roce_lane.as_mut() {
+            let res = lane.exchange_moe_wave(req);
+            if res.is_err() {
+                c.poisoned = true;
+            }
+            return res;
+        }
 
         let payload_bytes = encode_bf16_le(&req.payload_bf16);
         let expected_len = req.expected_tensor_bytes()? as usize;
@@ -1002,6 +1137,42 @@ mod tests {
         assert!(client.exchange_moe_wave(&req2).is_err());
 
         // Clean shutdown
+        shutdown.store(true, Ordering::Release);
+        t.join().unwrap();
+    }
+
+    #[test]
+    fn transport_mode_auto_falls_back_to_tcp_and_roce_fails_closed_when_worker_tcp_only() {
+        let handler = Arc::new(EchoHandler {
+            rank: 0,
+            head_mask: 0x0030,
+        });
+        let server = TcpM2afWorkerServer::bind("127.0.0.1:0", handler).unwrap();
+        let addr = server.local_addr();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&shutdown);
+        let t = thread::spawn(move || server.serve_until(stop_clone).unwrap());
+
+        // 1. Auto mode against TCP-only worker falls back cleanly to TCP and serves waves!
+        let auto_client =
+            TcpM2afClient::connect_with_mode(addr.to_string(), 0, M2afTransportMode::Auto, None)
+                .unwrap();
+        assert_eq!(auto_client.active_transport_mode(), M2afTransportMode::Tcp);
+        let info = auto_client.ping().unwrap();
+        assert_eq!(info.rank, 0);
+
+        // 2. Explicit RoceIbverbs against TCP-only worker MUST fail closed!
+        let roce_res = TcpM2afClient::connect_with_mode(
+            addr.to_string(),
+            0,
+            M2afTransportMode::RoceIbverbs,
+            None,
+        );
+        assert!(
+            roce_res.is_err(),
+            "explicit RoceIbverbs must fail closed when peer refuses RoCE upgrade"
+        );
+
         shutdown.store(true, Ordering::Release);
         t.join().unwrap();
     }

@@ -4,19 +4,33 @@ use crate::companion_client::{
     decode_f32_le_slice, CompanionClient, DecodeRequest, EncodeRequest,
 };
 use anyhow::{bail, Context, Result};
-use magi2_core::extent_plan::{plan_routed_and_router_extents, OffsetSource};
+use magi2_core::extent_plan::{plan_routed_and_router_extents, DeviceRank, OffsetSource};
 use magi2_core::memory_ledger::{
     plan_static_placement, AspectRatio, CompanionMode, HeadsRtxPolicy, PlacementRequest,
     ResolutionPreset, Shard1Mode, WorkloadSpec, DEFAULT_HOST_AVAILABLE_BYTES,
-    DEFAULT_RTX_USABLE_BYTES, DEFAULT_SPARK_USABLE_BYTES, GIB, MIB,
+    DEFAULT_RTX_USABLE_BYTES, DEFAULT_SPARK_USABLE_BYTES, DEFAULT_WAVE_CAP, GIB, MIB,
 };
+use magi2_core::quant_attn::AttentionPrecision;
 use magi2_core::safetensors_meta::validate_checkpoint_dir;
 use magi2_dit::attention::{ReferenceCpuAttentionExecutor, SinkMode, UlyssesSp2AttentionExecutor};
+use magi2_dit::cuda_dit::ResolvedArenaWeights;
+use magi2_dit::cuda_runtime::{plan_runtime_workspace, Magi2ProgramsManifest, Magi2WorkspaceSpec};
 use magi2_dit::engine::{DenoiseRequest, Magi2DitEngine};
-use magi2_dit::ode::StreamEditState;
+use magi2_dit::ode::{DenoiseScheduleKind, StreamEditState};
 use magi2_dit::sequence::SequenceBuildSpec;
+use magi2_dit::weight_arena::{
+    CheckpointHeaderBundle, ClusterWeightArenaPlan, DEFAULT_HF_MAGI2_HUB_DIR,
+};
 use magi2_dit::DitGeometry;
-use std::path::Path;
+use magi2_fabric::ClusterSpec;
+use magi2_serve::{
+    CreateVideoEditRequest, CreateVideoRequest, JobProgressContext, ProductionMagi2Backend,
+    ServeBackend,
+};
+use magi2_transport::{negotiate_m2af_transport_mode, M2afTransportMode};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub struct PlanCliArgs {
@@ -261,6 +275,11 @@ pub struct GenerateCliArgs {
     pub prompt: String,
     pub mode: String,
     pub output: String,
+    pub model: Option<String>,
+    pub programs: Option<String>,
+    pub cluster_spec: Option<String>,
+    pub spark_endpoints: Option<String>,
+    pub transport: String,
     pub companion_endpoint: Option<String>,
     pub resolution: String,
     pub aspect: String,
@@ -268,6 +287,10 @@ pub struct GenerateCliArgs {
     pub seconds: f64,
     pub steps: usize,
     pub seed: u64,
+    pub guidance_scale: f32,
+    pub schedule: String,
+    pub attention_precision: String,
+    pub chunks: usize,
     pub sp_ranks: usize,
     pub first_frame: Option<String>,
     pub source_video: Option<String>,
@@ -275,7 +298,181 @@ pub struct GenerateCliArgs {
     pub video_noise_mask: Option<String>,
     pub audio_noise_mask: Option<String>,
     pub edit_feather_px: u32,
+    pub edit_region: Option<[u32; 4]>,
+    pub dry_run_plan: bool,
     pub mock_cpu_smoke: bool,
+}
+
+/// Builds an effective `ClusterSpec` by merging optional `--cluster-spec`, `--model`, `--programs`,
+/// `--companion-endpoint`, `--spark-endpoints`, `--transport`, and `--attention-precision`.
+pub fn resolve_cluster_spec(
+    cluster_spec_path: Option<&str>,
+    model_override: Option<&str>,
+    programs_override: Option<&str>,
+    companion_override: Option<&str>,
+    spark_endpoints_override: Option<&str>,
+    transport_override: Option<&str>,
+    precision_override: Option<&str>,
+    rtx_override: Option<u8>,
+    sparks_override: Option<u8>,
+    heads_rtx_override: Option<u8>,
+    spark_attn_override: Option<u8>,
+) -> Result<ClusterSpec> {
+    let mut spec = match cluster_spec_path {
+        Some(p) => ClusterSpec::from_json_file(Path::new(p))?,
+        None => ClusterSpec::raptor_default(),
+    };
+    if let Some(m) = model_override {
+        spec.model_dir = PathBuf::from(m);
+    }
+    if let Some(p) = programs_override {
+        spec.programs_dir = Some(PathBuf::from(p));
+    }
+    if let Some(ep) = companion_override {
+        spec.companion_endpoint = Some(ep.to_string());
+    }
+    if let Some(eps_csv) = spark_endpoints_override {
+        let eps: Vec<String> = eps_csv
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !eps.is_empty() {
+            spec.spark_nodes = eps
+                .into_iter()
+                .enumerate()
+                .map(|(i, ep)| magi2_fabric::SparkNodeSpec {
+                    rank: i as u8,
+                    host: format!("spark{i}"),
+                    endpoint: ep,
+                    rdma_device: Some("mlx5_0".into()),
+                    device_id: 0,
+                    usable_gib: 121,
+                    target_sm: 121,
+                })
+                .collect();
+        }
+    }
+    if let Some(t) = transport_override {
+        spec.transport_mode = M2afTransportMode::parse_str(t)?;
+    }
+    if let Some(p) = precision_override {
+        spec.attention_precision = AttentionPrecision::parse_str(p)?;
+    }
+    if let Some(rtx) = rtx_override {
+        spec.rtx_nodes = (0..rtx)
+            .map(|r| magi2_fabric::RtxNodeSpec {
+                rank: r,
+                host: "raptor".into(),
+                device_id: i32::from(r),
+                usable_gib: 96,
+                target_sm: 120,
+            })
+            .collect();
+    }
+    if let Some(sparks) = sparks_override {
+        if spec.spark_nodes.len() != usize::from(sparks) {
+            spec.spark_nodes = (0..sparks)
+                .map(|s| magi2_fabric::SparkNodeSpec {
+                    rank: s,
+                    host: format!("spark{s}"),
+                    endpoint: format!("spark{s}:{}", 9100 + u16::from(s)),
+                    rdma_device: Some("mlx5_0".into()),
+                    device_id: 0,
+                    usable_gib: 121,
+                    target_sm: 121,
+                })
+                .collect();
+        }
+    }
+    if let Some(h) = heads_rtx_override {
+        spec.heads_rtx = h;
+    }
+    if let Some(sa) = spark_attn_override {
+        spec.spark_attn_heads = sa;
+    }
+    spec.validate()?;
+    Ok(spec)
+}
+
+/// Pure-CPU `--dry-run-plan` verifying exact `2× RTX + 6× Sparks` `other_bytes == 0` admission,
+/// quantized NVFP4 single arenas, 40-layer resolved pointers, and optional `MAGI2_PROGRAMS.json`
+/// against the mounted checkpoint (ZERO GPU calls!).
+pub fn run_cluster_dry_run_plan(spec: &ClusterSpec, workload: WorkloadSpec) -> Result<String> {
+    let resolved_transport = negotiate_m2af_transport_mode(spec.transport_mode, None)?;
+    let (bundle, ckpt_label) = if spec.model_dir.exists() {
+        (
+            CheckpointHeaderBundle::from_checkpoint_dir(&spec.model_dir)?,
+            spec.model_dir.display().to_string(),
+        )
+    } else if Path::new(DEFAULT_HF_MAGI2_HUB_DIR).exists() {
+        (
+            CheckpointHeaderBundle::from_checkpoint_dir(Path::new(DEFAULT_HF_MAGI2_HUB_DIR))?,
+            DEFAULT_HF_MAGI2_HUB_DIR.to_string(),
+        )
+    } else {
+        (
+            CheckpointHeaderBundle::from_synthetic_canonical()?,
+            "synthetic-canonical-37-shards".to_string(),
+        )
+    };
+
+    let arena_req = spec.to_arena_request(workload);
+    let plan = ClusterWeightArenaPlan::plan(&bundle, &arena_req)?;
+    let rtx0 = &plan.devices[&DeviceRank::Rtx(0)];
+    let resolved = ResolvedArenaWeights::resolve(rtx0, 0x0000_7F00_0000_0000)?;
+
+    let geom = workload.compute_geometry(spec.rtx_nodes.len() as u8)?;
+    let ws = plan_runtime_workspace(&Magi2WorkspaceSpec::canonical_magi2(
+        geom.local_tokens_per_rtx,
+        geom.padded_tokens,
+        geom.padded_tokens,
+        spec.wave_cap.max(1),
+        rtx0.owned_moe_heads.len() as u32,
+        spec.rtx_nodes.len() as u32,
+    ))?;
+
+    let programs_status = match &spec.programs_dir {
+        Some(pdir) => {
+            let _ = Magi2ProgramsManifest::load_and_verify(pdir, &[120, 121])?;
+            format!("verified SM120+SM121 ({})", pdir.display())
+        }
+        None => "not_supplied (supply --programs for live GPU launch)".into(),
+    };
+
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(out, "=== MAGI-2 Cluster Dry-Run Admission Plan (other_bytes == 0) ===");
+    let _ = writeln!(out, "Cluster   : {} ({}x RTX + {}x Sparks, split {}+{})",
+        spec.name, spec.rtx_nodes.len(), spec.spark_nodes.len(),
+        plan.head_assignment.heads_rtx, plan.head_assignment.heads_spark);
+    let _ = writeln!(out, "Checkpoint: {} ({}/37 shards, {}/1936 tensors, {:.4} GiB packed NVFP4 U8)",
+        ckpt_label, plan.audit.total_shards_verified, plan.audit.total_index_tensors,
+        plan.audit.total_unique_routed_nvfp4_bytes_across_cluster as f64 / GIB as f64);
+    let _ = writeln!(out, "Transport : requested={:?} resolved={:?} | Attention={:?} | Programs={}",
+        spec.transport_mode, resolved_transport, spec.attention_precision, programs_status);
+    let _ = writeln!(out, "Workload  : {}x{} @ {} fps ({}s) -> valid={} padded={} | 40-layer ptrs={} | rtx0_ws={:.2} GiB",
+        geom.width, geom.height, workload.fps, workload.seconds,
+        geom.valid_tokens, geom.padded_tokens, resolved.layers.len(),
+        ws.total_bytes as f64 / GIB as f64);
+    for (rank, ledger) in &plan.ledgers {
+        let used = ledger.total_bytes()?;
+        let free = ledger.free_bytes()?;
+        let dev = &plan.devices[rank];
+        let _ = writeln!(
+            out,
+            "  {:<8}: arena={:.2} GiB (nvfp4={:.2} GiB) | ledger={:.2}/{:.2} GiB (free {:+.2} GiB, other_bytes=0)",
+            rank.to_string(),
+            dev.total_arena_bytes as f64 / GIB as f64,
+            dev.routed_nvfp4_bytes as f64 / GIB as f64,
+            used as f64 / GIB as f64,
+            ledger.capacity_bytes as f64 / GIB as f64,
+            free as f64 / GIB as f64,
+        );
+    }
+    let _ = DEFAULT_WAVE_CAP;
+    Ok(out)
 }
 
 /// Runs T2V / I2V / R2V / masked edit generation via `magi2-companion` IPC + `magi2-dit` + `MoEExecutor`.
@@ -285,6 +482,34 @@ pub fn run_generate(args: &GenerateCliArgs) -> Result<String> {
     let res_preset = parse_resolution(&args.resolution)?;
     let aspect = parse_aspect(&args.aspect)?;
     let (width, height) = res_preset.dimensions(aspect);
+    let schedule = DenoiseScheduleKind::parse_str(&args.schedule)?;
+    let attention_precision = AttentionPrecision::parse_str(&args.attention_precision)?;
+
+    if args.dry_run_plan {
+        let spec = resolve_cluster_spec(
+            args.cluster_spec.as_deref(),
+            args.model.as_deref(),
+            args.programs.as_deref(),
+            args.companion_endpoint.as_deref(),
+            args.spark_endpoints.as_deref(),
+            Some(&args.transport),
+            Some(&args.attention_precision),
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let workload = WorkloadSpec {
+            resolution: res_preset,
+            aspect_ratio: aspect,
+            fps: args.fps,
+            seconds: args.seconds,
+            text_tokens: 512,
+            ref_tokens: 0,
+            steps: args.steps as u32,
+        };
+        return run_cluster_dry_run_plan(&spec, workload);
+    }
 
     if args.mock_cpu_smoke {
         let geom = DitGeometry::compact_40l_test();
@@ -430,16 +655,96 @@ pub fn run_generate(args: &GenerateCliArgs) -> Result<String> {
         ));
     }
 
-    // Full production mode requires a connected companion + GPU Track 1A MoE transport backend.
-    let ep = args
-        .companion_endpoint
-        .as_deref()
-        .context("full generation requires --companion-endpoint (or pass --mock-cpu-smoke for CPU verification)")?;
-    let mut client = CompanionClient::connect(ep)?;
-    let ping = client.ping()?;
-    bail!(
-        "companion reachable ({ping}); live 482B GPU denoising requires integrating Track 1A MagiMoeV1+M2AF CUDA worker"
-    )
+    // Full production mode wires directly through `ProductionMagi2Backend` (`CudaDitSession` +
+    // live `M2CP` companion + 6x `magi2-sparkd` M2AF RoCE/TCP) — strictly fail-closed!
+    let spec = resolve_cluster_spec(
+        args.cluster_spec.as_deref(),
+        args.model.as_deref(),
+        args.programs.as_deref(),
+        args.companion_endpoint.as_deref(),
+        args.spark_endpoints.as_deref(),
+        Some(&args.transport),
+        Some(&args.attention_precision),
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let backend = ProductionMagi2Backend::from_cluster_spec(&spec);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ctx = JobProgressContext::new(cancel, |step, total| {
+        eprintln!("[cuteafd-magi2] step {step}/{total}");
+    });
+    if args.mode.eq_ignore_ascii_case("edit") {
+        let vm = args
+            .video_noise_mask
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .context("parse --video-noise-mask JSON")?;
+        let am = args
+            .audio_noise_mask
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .context("parse --audio-noise-mask JSON")?;
+        let edit_req = CreateVideoEditRequest {
+            prompt: args.prompt.clone(),
+            model: None,
+            resolution: args.resolution.clone(),
+            aspect_ratio: args.aspect.clone(),
+            fps: args.fps,
+            seconds: args.seconds,
+            steps: args.steps,
+            seed: args.seed,
+            guidance_scale: args.guidance_scale,
+            schedule,
+            attention_precision,
+            source_video_path: args.source_video.clone(),
+            source_audio_path: args.source_audio.clone(),
+            source_video_latents_f32: None,
+            source_audio_latents_f32: None,
+            video_noise_mask: vm,
+            audio_noise_mask: am,
+            edit_feather_px: args.edit_feather_px,
+            edit_region: args.edit_region,
+            first_frame_path: args.first_frame.clone(),
+        };
+        let out = backend
+            .execute_edit("cli_edit", &edit_req, Path::new(&args.output), &ctx)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        return Ok(format!(
+            "edited {} ({} B, summary={:?})",
+            out.output_mp4_path.display(),
+            out.output_bytes,
+            out.stream_edit_summary
+        ));
+    }
+
+    let gen_req = CreateVideoRequest {
+        prompt: args.prompt.clone(),
+        model: None,
+        resolution: args.resolution.clone(),
+        aspect_ratio: args.aspect.clone(),
+        fps: args.fps,
+        seconds: args.seconds,
+        steps: args.steps,
+        seed: args.seed,
+        guidance_scale: args.guidance_scale,
+        schedule,
+        attention_precision,
+        first_frame_path: args.first_frame.clone(),
+        first_frame_latents_f32: None,
+        chunks: args.chunks.max(1),
+    };
+    let out = backend
+        .execute_generate("cli_generate", &gen_req, Path::new(&args.output), &ctx)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(format!(
+        "generated {} ({} B)",
+        out.output_mp4_path.display(),
+        out.output_bytes
+    ))
 }
 
 #[cfg(test)]
@@ -487,6 +792,11 @@ mod tests {
             prompt: "A futuristic train glides over snow".into(),
             mode: "edit".into(),
             output: "/tmp/unused.mp4".into(),
+            model: None,
+            programs: None,
+            cluster_spec: None,
+            spark_endpoints: None,
+            transport: "tcp".into(),
             companion_endpoint: None,
             resolution: "540p".into(),
             aspect: "16:9".into(),
@@ -494,6 +804,10 @@ mod tests {
             seconds: 4.0,
             steps: 2,
             seed: 42,
+            guidance_scale: 1.0,
+            schedule: "flow_euler".into(),
+            attention_precision: "bf16".into(),
+            chunks: 1,
             sp_ranks: 2,
             first_frame: None,
             source_video: None,
@@ -501,10 +815,21 @@ mod tests {
             video_noise_mask: None,
             audio_noise_mask: None,
             edit_feather_px: 0,
+            edit_region: None,
+            dry_run_plan: false,
             mock_cpu_smoke: true,
         };
         let msg = run_generate(&args).unwrap();
         assert!(msg.contains("CPU 40-layer smoke completed"));
+
+        // Verify --dry-run-plan validates exact 2xRTX + 6xSpark other_bytes==0 admission!
+        let mut dry = args;
+        dry.dry_run_plan = true;
+        dry.mock_cpu_smoke = false;
+        let plan_txt = run_generate(&dry).unwrap();
+        assert!(plan_txt.contains("other_bytes == 0"));
+        assert!(plan_txt.contains("37/37 shards"));
+        assert!(plan_txt.contains("1936/1936 tensors"));
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub const M2CP_VERSION: u16 = 1;
 pub const M2CP_HEADER_BYTES: usize = 20;
 pub const M2CP_MAX_JSON_BYTES: u32 = 16 * 1024 * 1024;
 
+#[allow(dead_code)]
 pub const KIND_PING: u16 = 1;
 pub const KIND_ENCODE: u16 = 2;
 pub const KIND_DECODE: u16 = 3;
@@ -241,6 +242,7 @@ impl CompanionClient {
         Ok((parsed, rep_payload))
     }
 
+    #[allow(dead_code)]
     pub fn ping(&mut self) -> Result<serde_json::Value> {
         let (val, _): (serde_json::Value, Vec<u8>) =
             self.rpc(KIND_PING, &serde_json::json!({}), &[])?;

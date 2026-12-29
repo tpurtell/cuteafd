@@ -129,6 +129,12 @@ pub struct Magi2WorkspacePlan {
     pub p2p_staging_tx_offset: u64,
     pub p2p_staging_rx_offset: u64,
     pub p2p_staging_bytes: u64,
+    pub perm_i32_offset: u64,
+    pub inv_perm_i32_offset: u64,
+    pub rope_96_f32_offset: u64,
+    pub raw_t_f32_offset: u64,
+    pub moe_shared_out_offset: u64,
+    pub moe_specific_out_offset: u64,
 }
 
 #[cfg(feature = "cuda-ops")]
@@ -243,6 +249,73 @@ extern "C" {
         specific_bf16: *const u16,
         out_bf16: *mut u16,
         count: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_f32_to_bf16(
+        src_f32: *const f32,
+        dst_bf16: *mut u16,
+        count: i64,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_permute_rows_bf16(
+        src_bf16: *const u16,
+        dst_bf16: *mut u16,
+        index_map: *const i32,
+        rows: i64,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_permute_rows_f32(
+        src_f32: *const f32,
+        dst_f32: *mut f32,
+        index_map: *const i32,
+        rows: i64,
+        cols: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_split_qkv_bf16(
+        qkv_bf16: *const u16,
+        q_bf16: *mut u16,
+        k_bf16: *mut u16,
+        v_bf16: *mut u16,
+        rows: i64,
+        q_dim: i32,
+        kv_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_unscaled_rmsnorm_bf16_to_f32(
+        src_bf16: *const u16,
+        dst_f32: *mut f32,
+        rows: i64,
+        dim: i32,
+        eps: f32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_pack_moe_heads_bf16(
+        full_bf16: *const u16,
+        packed_bf16: *mut u16,
+        rows: i64,
+        row_start: i64,
+        head_mask: u16,
+        total_heads: i32,
+        head_dim: i32,
+        stream: *mut c_void,
+    ) -> i32;
+
+    pub fn magi2_unpack_moe_heads_bf16(
+        packed_bf16: *const u16,
+        full_bf16: *mut u16,
+        rows: i64,
+        row_start: i64,
+        head_mask: u16,
+        total_heads: i32,
+        head_dim: i32,
         stream: *mut c_void,
     ) -> i32;
 
@@ -540,6 +613,13 @@ pub fn plan_runtime_workspace(spec: &Magi2WorkspaceSpec) -> Result<Magi2Workspac
         p.p2p_staging_tx_offset = off;
         p.p2p_staging_rx_offset = off;
     }
+
+    p.perm_i32_offset = push(s_tot * 4)?;
+    p.inv_perm_i32_offset = push(s_tot * 4)?;
+    p.rope_96_f32_offset = push(s_tot * 96 * 4)?;
+    p.raw_t_f32_offset = push(s_tot * 4)?;
+    p.moe_shared_out_offset = push(s_loc * hdim * 2)?;
+    p.moe_specific_out_offset = push(s_loc * hdim * 2)?;
 
     p.total_bytes = push(0)?;
     Ok(p)

@@ -193,6 +193,10 @@ pub struct HealthResponse {
     pub ready: bool,
     pub detail: Option<String>,
     pub topology: String,
+    #[serde(default)]
+    pub transport_mode: String,
+    #[serde(default)]
+    pub ledger_other_bytes_zero: Option<bool>,
     pub default_attention_precision: AttentionPrecision,
     pub queued_jobs: usize,
     pub max_queued_jobs: usize,

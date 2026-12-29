@@ -1,6 +1,7 @@
 //! Experimental one-request M2AF transport. There is no LLM protocol fallback.
 mod driver;
 mod loader;
+pub mod roce_m2af;
 pub mod tcp_m2af;
 mod wire;
 
@@ -8,6 +9,12 @@ use anyhow::{ensure, Result};
 use cuteafd_core::unqualified_work::warn_unqualified_work;
 pub use driver::Driver;
 pub use loader::{Load, Weights};
+pub use roce_m2af::{
+    negotiate_m2af_transport_mode, open_real_roce_m2af_lane, probe_roce_ibverbs_runtime,
+    AdaptiveCqWaitPolicy, DynamicLibIbverbs, M2afLaneMrLayout, MockVerbsEndpoint, PinnedLaneBuffer,
+    RealIbverbsEndpoint, RoceBootstrapHello, RoceDeviceConfig, RoceLaneTelemetry, RoceM2afLane,
+    RoceRcEndpointOps,
+};
 pub use tcp_m2af::{
     M2afSparkHandler, M2afTransportMode, MoeWaveReply, MoeWaveRequest, SparkAttentionRequest,
     SparkWorkerInfo, TcpM2afClient, TcpM2afWorkerServer, WorkerServerStats,

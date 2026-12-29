@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+libc.workspace = true
 libloading = "0.8"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tracing.workspace = true
 magi2-core = { path = "../magi2-core" }
 cuteafd-core = { path = "../../../../rust/crates/cuteafd-core" }
 cuteafd-loader-io = { path = "../../../../rust/crates/cuteafd-loader-io" }
