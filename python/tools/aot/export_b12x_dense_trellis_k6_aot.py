@@ -458,9 +458,11 @@ def shapes_for(families):
             if _key(item) not in seen:
                 result.append(item)
                 seen.add(_key(item))
-    # The optional draft FCs use fq6 only, without a K8 sibling.
-    if "qwen4moe" in families and _fitq_dense(6) and _key(QWEN4MOE_MTP_FC) not in seen:
-        result.append(QWEN4MOE_MTP_FC)
+    # The draft FCs are FITQ-only. Optional codes extend the fq6 shape like the body.
+    if "qwen4moe" in families:
+        for item in (QWEN4MOE_MTP_FC, (*QWEN4MOE_MTP_FC, 8)):
+            if _fitq_dense(_bits(item)) and _key(item) not in seen:
+                result.append(item)
     return tuple(result)
 
 

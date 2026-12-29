@@ -58,6 +58,9 @@ use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 pub const MANIFEST: &str = "fitq_manifest.json";
 pub const ADDENDUM: &str = "cuteafd.json";
 pub const INDEX: &str = "model.safetensors.index.json";
+/// Dense-only byte weights have their own manifest kind outside the routed code ladder.
+pub const FITQ2_PLAIN8_KIND: &str = "plain8";
+pub const FITQ2_PLAIN8_MARKER: u32 = 8;
 
 pub fn detected(config: &Value) -> bool {
     config["quantization_config"]["quant_method"] == "fitq"
@@ -349,7 +352,7 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 vec![("bits", "U32", vec![n.div_ceil(32)])],
             )
         }
-        "packed" | "plain8" => {
+        "packed" | FITQ2_PLAIN8_KIND => {
             let [n, k] = shape else {
                 bail!("invalid linear shape")
             };
@@ -361,7 +364,7 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 && package.forms.native_plain8_rot64
                 && !head
                 && !vision_candidate
-                && kind == "plain8"
+                && kind == FITQ2_PLAIN8_KIND
                 && r["rot_in"] == 128
                 && r["rot_out"] == 64;
             let (rot_in, rot_out, native_vision, native_plain8_rot64) = if plain8_r64 {
@@ -431,7 +434,7 @@ fn specs<'a>(name: &str, r: &'a Value, shape: &[usize], package: &Package<'_>) -
                 )
             } else {
                 parts.push(("u8", "U8", shape.to_vec()));
-                (&["rot_in", "rot_out", "sign_in"], 8)
+                (&["rot_in", "rot_out", "sign_in"], FITQ2_PLAIN8_MARKER)
             };
             let sign_in = link.to_owned();
             let kind = if unused {

@@ -1631,7 +1631,7 @@ pub(super) mod tests {
         write_qwen4_fitq2_snapshot_with_mtp(
             snapshot.path(),
             &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR),
-            Some((MtpFixtureCore::Fq6WithBf16Feedback, &QWEN4_FITQ2_4BPW_PAIR)),
+            Some((MtpFixtureCore::FitqWithBf16Feedback, &QWEN4_FITQ2_4BPW_PAIR)),
         )?;
         install_fitq2_program_bank(kit.path(), draft, true, false, 1, true)?;
         let manifest = install_fitq2_program_bank(kit.path(), target, true, false, 1, true)?;
@@ -1640,7 +1640,7 @@ pub(super) mod tests {
         let args = |decode| make_args(snapshot.path(), &manifest, &[
             "--local-experts", "--split-device", "1", "--mtp", "2", "--exl3-decode", decode,
         ]);
-        let native = Some(MtpNativeFormat::Fq6);
+        let native = Some(MtpNativeFormat::Fitq);
         let prepare = |decode| prepare_execution(
             &args(decode)?, &cfg, view.clone(), MountMode::DirectMount, &[], native,
         );
@@ -1672,7 +1672,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    #[ignore = "requires the real bundled fq6 checkpoint and installed SM120 program kit"]
+    #[ignore = "requires a bundled FITQ checkpoint and installed SM120 program kit"]
     fn fitq2_mtp_preflight_real_snapshot() -> Result<()> {
         let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT")?);
         let manifest = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_MANIFEST")?);
@@ -1686,7 +1686,7 @@ pub(super) mod tests {
         let mode = MountMode::DirectMount;
         let refusal = prepare_fitq2_execution_gate(&args, &cfg, view.clone(), mode, &[]).unwrap_err();
         assert!(refusal.to_string().contains("leave stored MTP weights inactive"));
-        let (opened, draft) = prepare_execution(&args, &cfg, view, mode, &[], Some(MtpNativeFormat::Fq6))?;
+        let (opened, draft) = prepare_execution(&args, &cfg, view, mode, &[], Some(MtpNativeFormat::Fitq))?;
         let draft = draft.context("missing admitted draft")?;
         let mut target = args.clone();
         target.mtp = 0;
@@ -1702,7 +1702,7 @@ pub(super) mod tests {
         draft_view: &CheckpointView,
         plan: &cuteafd_loader_qwen4::families::qwen4::fitq2::MtpNative,
     ) -> Result<()> {
-        use cuteafd_loader_qwen4::families::qwen4::fitq2::fitq2_rtx_modeled_startup_bytes;
+        use cuteafd_loader_qwen4::families::qwen4::fitq2::{fitq2_rtx_modeled_startup_bytes, test_fixture::install_dense_bank};
         let dir = tempfile::tempdir()?;
         write_qwen4_fitq2_snapshot(dir.path(), &Qwen4Fitq2FixtureSpec::for_pair(QWEN4_FITQ2_3BPW_PAIR))?;
         let bank = tempfile::tempdir()?;
@@ -1710,7 +1710,8 @@ pub(super) mod tests {
             // The draft's own package, beside the target's.
             install_fitq2_slot_program_bank(bank.path(), plan.programs.class, plan.routed.tile_order)?;
         }
-        let manifest = install_fitq2_program_bank(bank.path(), SlotClass::M, true, false, 1, true)?;
+        let manifest = install_dense_bank(bank.path(), SlotClass::M, &["fq6", "plain8", "fq4", "fq0p75"],
+            true, false, 1, true, plan.routed.tile_order)?;
         let mut args = make_args(dir.path(), &manifest, &["--local-experts", "--split-device", "1"])?;
         args.prefill_rows = 2048;
         args.pool_tokens = 32_768;

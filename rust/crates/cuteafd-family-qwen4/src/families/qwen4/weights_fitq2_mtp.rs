@@ -1,4 +1,4 @@
-//! Rank-zero loading of BF16, converted FP8 and native fq6 MTP cores.
+//! Rank-zero loading of BF16, converted FP8 and per-projection FITQ MTP cores.
 //! The draft has its own mixed-tier routed bank, independent of target onboarding.
 use super::super::engine::{HybridExperts, MtpExperts};
 use super::*;
@@ -299,6 +299,7 @@ mod tests {
     use cuteafd_loader_io::formats::fitq2::fixture::{
         FixtureLinearSpec, generate_sparse_checkpoint, patterned_bytes,
     };
+    use cuteafd_loader_io::formats::fitq2::{FITQ2_PLAIN8_MARKER, FITQ2_PLAIN8_TILE_BYTES};
     use cuteafd_loader_placement::{
         formats::fitq2::ExpertTileOrder,
         plan::checkpoint::{CheckpointView, CoreView},
@@ -312,14 +313,14 @@ mod tests {
 
     /// Exercise the writer's real shard ranges and sign sharing without a device or program kit.
     #[test]
-    #[ignore = "set CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT to a Qwen4 FITQ2 snapshot with fq6 MTP"]
+    #[ignore = "set CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT to a Qwen4 FITQ2 snapshot with quantized MTP"]
     fn fitq2_mtp_stages_real_snapshot() -> Result<()> {
         use crate::shared::fitq2_staging::{HostArenaSink, stage_dense_projections, stage_routed_layer};
         use cuteafd_loader_placement::formats::fitq2::dense_staging_arena_layout;
 
         let root = PathBuf::from(std::env::var("CUTEAFD_QWEN4_FITQ_MTP_SNAPSHOT")?);
         let view = CheckpointView::select(&root, CoreView::Original)?;
-        let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, ExpertTileOrder::InputMajor, 0)?;
+        let plan = MtpNative::plan(&view, MtpNativeFormat::Fitq, ExpertTileOrder::InputMajor, 0)?;
         assert!(plan.fp8().is_empty());
         assert_eq!(plan.dense().len(), if plan.split_feedback() { 10 } else { 8 });
         assert_eq!(plan.routed.projections.len(), 3 * plan.geometry().experts);
@@ -354,20 +355,20 @@ mod tests {
             assert_eq!(admitted.offset(), region.offset(), "{key}");
             assert_eq!(admitted.bytes(), region.bytes(), "{key}");
         }
-        eprintln!("MTP staged {} fq6 projections, {} exact tensors, {} routed projections ({:?})",
+        eprintln!("MTP staged {} FITQ projections, {} exact tensors, {} routed projections ({:?})",
             plan.dense().len(), plan.checkpoint().tensors.len(), plan.routed.projections.len(),
             plan.routed.projections.iter().map(|p| p.marker).collect::<std::collections::BTreeSet<_>>());
         Ok(())
     }
 
     #[test]
-    fn fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts() -> Result<()> {
+    fn fitq2_bundled_mtp_mounts_exact_block_fp8_and_mixed_fitq() -> Result<()> {
         const CHILD: &str = "CUTEAFD_QWEN4_MTP_EXEC_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe()?)
                 .args([
                     "--exact",
-                    "families::qwen4::weights::fitq2_mtp::tests::fitq2_bundled_mtp_mounts_exact_block_fp8_and_fq6_with_mixed_experts",
+                    "families::qwen4::weights::fitq2_mtp::tests::fitq2_bundled_mtp_mounts_exact_block_fp8_and_mixed_fitq",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")
@@ -448,13 +449,15 @@ mod tests {
         let order = ExpertTileOrder::InputMajor;
         let bank = tempfile::tempdir_in(fixture.directory())?;
         let manifest =
-            cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::install_fitq2_program_bank(
+            cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::install_dense_bank(
                 bank.path(),
                 SlotClass::M,
+                &["fq6", "plain8", "fq4", "fq0p75"],
                 false,
                 false,
                 1,
                 false,
+                order,
             )?;
         let bf16 = MtpNative::plan(&view, MtpNativeFormat::Bf16, order, device.id)?;
         let fp8 = MtpNative::plan(&view, MtpNativeFormat::BlockFp8, order, device.id)?;
@@ -550,35 +553,35 @@ mod tests {
         let projections = cuteafd_loader_qwen4::families::qwen4::core::mtp_expected(&cfg);
         exact.retain(|t| !projections.contains_key(t.0));
         for (name, shape) in projections {
+            let code = match name.as_str() {
+                "mtp.fc_hidden.weight" => "plain8",
+                "mtp.fc_embedding.weight" => "fq4",
+                "mtp.layers.0.self_attn.q_proj.weight" => "fq0p75",
+                _ => "fq6",
+            };
             linears.push(FixtureLinearSpec {
                 record_name: name,
                 layer,
                 role: "linear".into(),
                 shape: [shape[0], shape[1]],
-                code: "fq6".into(),
+                code: code.into(),
                 sign_in: format!("signs.{}", shape[1]),
                 shard: 0,
             });
         }
-        generate_sparse_checkpoint(
-            dir.path(),
-            2,
-            cfg.layers,
-            None,
-            &[
-                ("signs.2048", 2048, layer, 1),
-                ("signs.512", 512, layer, 1),
-                ("signs.4096", 4096, layer, 0),
-            ],
-            &linears,
-            &exact,
-        );
-        fs::write(
-            dir.path().join("config.json"),
-            serde_json::to_vec(&qwen4_moe_fitq2_config())?,
-        )?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let plan = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
+        let fitq_plan = |linears: &[FixtureLinearSpec], exact: &[_]| -> Result<_> {
+            generate_sparse_checkpoint(
+                dir.path(), 2, cfg.layers, None,
+                &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
+                  ("signs.4096", 4096, layer, 0)],
+                linears, exact,
+            );
+            fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
+            let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+            let plan = MtpNative::plan(&view, MtpNativeFormat::Fitq, order, device.id)?;
+            Ok((view, plan))
+        };
+        let (view, plan) = fitq_plan(&linears, &exact)?;
         crate::families::qwen4::fitq2_startup::tests::check_draft_admission(&view, &plan)?;
         assert_eq!(plan.dense().len(), 10);
         assert_eq!(plan.programs, SlotPrograms { class: SlotClass::M, c6_decode: false });
@@ -632,39 +635,62 @@ mod tests {
             .find(|p| p.stem == "mtp.fc_hidden")
             .unwrap();
         let scales = patterned_bytes(53, "F32", fc.s_row_part.byte_length as usize);
+        let raw = patterned_bytes(71, "U8", fc.weights_part.byte_length as usize);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(&fc.weights_part.shard))?
+            .write_all_at(&raw, fc.weights_part.byte_offset)?;
         fs::OpenOptions::new()
             .write(true)
             .open(dir.path().join(&fc.s_row_part.shard))?
             .write_all_at(&scales, fc.s_row_part.byte_offset)?;
         let draft = execution.mount(device, std::ptr::null_mut())?;
-        assert_eq!(draft.weights.residency(cfg.hidden)?, "fq6");
-        assert_eq!(draft.weights.feedback.format(), "fq6");
+        assert_eq!(draft.weights.residency(cfg.hidden)?, "fitq2-dense");
+        assert_eq!(draft.weights.feedback.format(), "fitq2-dense");
         assert_eq!(draft.weights.layer.split_projections().count(), 8);
-        let MtpFeedback::Split([SplitWeights::Trellis(hidden), _]) = &draft.weights.feedback else {
+        let MtpFeedback::Split([SplitWeights::Trellis(hidden), SplitWeights::Trellis(embed)]) = &draft.weights.feedback else {
             panic!()
         };
-        assert_eq!(&read(&hidden.payload)?[fc.tiles_bytes..], scales);
+        assert_eq!((hidden.bits, embed.bits), (FITQ2_PLAIN8_MARKER as usize, 4));
+        let SplitWeights::Trellis(q) = draft.weights.layer.split("q")? else { panic!() };
+        assert_eq!(q.bits, cuteafd_loader_io::formats::exl3_storage::FITQ_FQ0P75);
+        let mut tiles = vec![0; fc.tiles_bytes];
+        cuteafd_loader_io::formats::fitq2::stage_dense_plain8_shard_into(
+            &raw, fc.global_shape, fc.side, fc.rank, fc.ranks, &mut tiles,
+        )?;
+        let payload = read(&hidden.payload)?;
+        // Check the first 16x16 tile independently of the stager. Each lane
+        // interleaves four bytes from rows r and r+8 at the same column.
+        let first_tile: [u8; FITQ2_PLAIN8_TILE_BYTES] = std::array::from_fn(|i| {
+            let row = i / 32 + (i / 4 % 2) * 8;
+            let col = (i / 8 % 4) * 4 + i % 4;
+            raw[row * cfg.hidden + col]
+        });
+        assert_eq!(&payload[..first_tile.len()], &first_tile);
+        assert_eq!(&payload[..fc.tiles_bytes], tiles);
+        assert_eq!(&payload[fc.tiles_bytes..], scales);
         assert_eq!(draft.experts.layers(), &[cfg.layers]);
         assert_eq!(draft.experts.max_rows(), 2048);
         assert_eq!(draft.experts.device().id, device.id);
         drop(draft);
 
+        // Uniform feedback keeps its own code while Q and the rest of the body differ.
+        linears.iter_mut().find(|p| p.record_name == "mtp.fc_hidden.weight").unwrap().code = "fq4".into();
+        let (_, uniform_pair) = fitq_plan(&linears, &exact)?;
+        let w = mount(&uniform_pair, device, std::ptr::null_mut())?;
+        assert_eq!(w.residency(cfg.hidden)?, "fitq2-dense");
+        assert_eq!(w.feedback.format(), "fq4");
+        drop(w);
+
         // New encodes keep the residual feedback pair exact. The body still
         // needs trellis scratch even when no split feedback programs exist.
         linears.retain(|p| !p.record_name.starts_with("mtp.fc_"));
+        linears.iter_mut().find(|p| p.record_name == "mtp.layers.0.self_attn.q_proj.weight").unwrap().code = "fq6".into();
         let names = ["mtp.fc_hidden.weight", "mtp.fc_embedding.weight"];
         for name in names {
             exact.push((name, "BF16", vec![cfg.hidden, cfg.hidden], layer, "mtp", 0));
         }
-        generate_sparse_checkpoint(
-            dir.path(), 2, cfg.layers, None,
-            &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
-              ("signs.4096", 4096, layer, 0)],
-            &linears, &exact,
-        );
-        fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let mixed = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
+        let (view, mixed) = fitq_plan(&linears, &exact)?;
         assert!(!mixed.split_feedback());
         assert_eq!(mixed.dense().len(), 8);
         assert!(mixed.arena().payload_bytes() > plan.arena().payload_bytes());
@@ -691,15 +717,7 @@ mod tests {
         for (index, linear) in linears.iter_mut().filter(|p| p.record_name.contains(".experts.")).enumerate() {
             linear.code = ["fq1p25", "fq1p75", "fq2"][index / 3 % 3].into();
         }
-        generate_sparse_checkpoint(
-            dir.path(), 2, cfg.layers, None,
-            &[("signs.2048", 2048, layer, 1), ("signs.512", 512, layer, 1),
-              ("signs.4096", 4096, layer, 0)],
-            &linears, &exact,
-        );
-        fs::write(dir.path().join("config.json"), serde_json::to_vec(&qwen4_moe_fitq2_config())?)?;
-        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
-        let slots = MtpNative::plan(&view, MtpNativeFormat::Fq6, order, device.id)?;
+        let (view, slots) = fitq_plan(&linears, &exact)?;
         assert_eq!(slots.programs, SlotPrograms { class: SlotClass::M, c6_decode: true });
         assert_eq!(slots.routed.tiers.len(), 3);
         let other = tempfile::tempdir_in(fixture.directory())?;
