@@ -128,6 +128,15 @@ fn with_sparks(catalog: &Catalog, input: &PlanInput, report: &mut PlanReport, op
         expert_usage: options.expert_usage,
         resident_weight_limit: Some(ResidentWeights(options.weight_budget_bytes)),
     })?;
+    if let Some(draft) = &inputs.draft {
+        let drafter = &draft.drafter;
+        let shapes = drafter.config.bf16_projection_shapes(drafter.representation);
+        if !shapes.is_empty() {
+            let manifest = input.manifest(&programs)?;
+            cuteafd_loader_plan::draft_physical::validate_projection_programs(&manifest, &shapes,
+                drafter.capacity, launch.shape.decode_rows)?;
+        }
+    }
     fill(&launch, inputs, report, options, onboard)
 }
 
