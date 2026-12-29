@@ -377,7 +377,7 @@ The three example configs with Sparks, unchanged except for hosts, addresses, ca
 | Image tower | a Spark | a Spark | a Spark |
 | Proposed tokens accepted | 635 of 911 | 532 of 844 | 452 of 709 |
 | Cards when ready, used of allowed | 94.86 of 94.87 GiB | 87.07 of 87.11 and 94.77 of 94.87 GiB | 86.90 of 86.94 and 94.77 of 94.87 GiB |
-| Free on each Spark after the first request | 59.2 to 61.3 GiB | 80.1 to 81.7 GiB | 110.4 and 112.1 GiB |
+| Available on each Spark when ready | 59.2 to 61.3 GiB | 80.1 to 81.7 GiB | 110.4 and 112.1 GiB |
 
 - On 1 RTX + 2 Sparks with 4 bits, 4.6 and 7.4 GiB of the Sparks' memory were still free. It is the tightest of the six layouts.
 - It was not checked whether the weights were already in a sender's memory, so the times until ready are no cold loading times.
