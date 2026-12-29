@@ -830,6 +830,10 @@ impl VerifyStats {
     }
 
     fn record(&mut self, rows: usize, bucket: usize, spec: bool, ms: f64) {
+        // The decode budget bounds real rows, but the backend can pad to a wider bucket.
+        if bucket >= self.bucket.len() {
+            self.bucket.resize(bucket + 1, VerifyBucket::default());
+        }
         for entry in [&mut self.real[rows], &mut self.bucket[bucket]] {
             entry.steps += 1;
             entry.speculative_steps += u64::from(spec);
@@ -905,6 +909,18 @@ mod verify_tests {
             stats.record(capacity, capacity, false, 1.0);
             assert_eq!(stats.snapshot()["rows"][capacity.to_string()], serde_json::json!(1));
         }
+    }
+
+    #[test]
+    fn histogram_keeps_padded_buckets_beyond_decode_capacity() {
+        let mut stats = super::VerifyStats::new(40);
+        stats.record(16, 16, false, 3.0);
+        stats.record(33, 48, true, 12.5);
+        let json = stats.snapshot();
+        assert_eq!(json["rows"], serde_json::json!({"16": 1, "33": 1}));
+        assert_eq!(json["by_bucket"]["16"]["steps"], 1);
+        assert_eq!(json["by_bucket"]["48"]["verify_ms_sum"], 12.5);
+        assert_eq!(json["by_bucket"]["48"], json["by_real_rows"]["33"]);
     }
 
     #[test]
