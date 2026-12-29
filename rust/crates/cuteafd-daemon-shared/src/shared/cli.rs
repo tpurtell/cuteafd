@@ -243,6 +243,17 @@ pub struct FabricArgs {
     pub p2p_bytes: Vec<usize>,
 }
 
+/// Parse `FITQ2_NATIVE_NON128` / `--fitq2-native-non128` values (`on`/`off` or
+/// `true`/`false`), keeping clap's `SetTrue` default/missing values valid while
+/// sharing one vocabulary between env and config-map parsing.
+pub fn parse_fitq2_native_non128(text: &str) -> std::result::Result<bool, String> {
+    match text {
+        "on" | "true" => Ok(true),
+        "off" | "false" => Ok(false),
+        _ => Err("FITQ2_NATIVE_NON128 must be on or off (or true/false)".into()),
+    }
+}
+
 /// Model-lifetime core selection shared by planner, serve and golden commands.
 #[derive(Debug, Clone, Default, Args)]
 pub struct CoreViewArgs {
@@ -257,7 +268,13 @@ pub struct CoreViewArgs {
     /// Opt-in `#1405` native packed GPU execution for FITQ 2.0 `kv_a` (`plain8 rot_out=64`)
     /// and `fq6` vision GEMMs (`rot_in in {16, 128}, rot_out=1`), eliminating load-time `Bf16Rows`
     /// decompression (fails closed if the build lacks the `--fitq2-non128` AOT programs).
-    #[arg(long = "fitq2-native-non128", env = "FITQ2_NATIVE_NON128", default_value_t = false)]
+    #[arg(
+        long = "fitq2-native-non128",
+        env = "FITQ2_NATIVE_NON128",
+        action = clap::ArgAction::SetTrue,
+        default_value_t = false,
+        value_parser = parse_fitq2_native_non128,
+    )]
     pub fitq2_native_non128: bool,
 }
 impl CoreViewArgs {
@@ -645,5 +662,88 @@ pub mod test_cli {
         let (_, sub_matches) = matches.subcommand().expect("subcommand");
         let parsed = T::from_arg_matches(sub_matches)?;
         Ok((global, parsed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Debug, Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        core_view: CoreViewArgs,
+    }
+
+    #[test]
+    fn fitq2_native_non128_env_and_cli_share_vocabulary() {
+        if let Ok(case) = std::env::var("FITQ2_NATIVE_NON128_TEST_CASE") {
+            let cli_args: &[&str] = if case == "cli_overrides_off" {
+                &["test", "--fitq2-native-non128"]
+            } else {
+                &["test"]
+            };
+            let parsed = TestCli::try_parse_from(cli_args);
+            match case.as_str() {
+                "on" | "true" | "cli_overrides_off" => {
+                    assert!(parsed.unwrap().core_view.fitq2_native_non128);
+                }
+                "off" | "false" => {
+                    assert!(!parsed.unwrap().core_view.fitq2_native_non128);
+                }
+                "invalid" => {
+                    let err = parsed.unwrap_err().to_string();
+                    assert!(err.contains("FITQ2_NATIVE_NON128 must be on or off"), "{err}");
+                }
+                other => panic!("unexpected case {other}"),
+            }
+            return;
+        }
+
+        // Bare CLI flag form stays valid without consuming following tokens.
+        assert!(
+            TestCli::try_parse_from(["test", "--fitq2-native-non128"])
+                .unwrap()
+                .core_view
+                .fitq2_native_non128
+        );
+        assert!(
+            !TestCli::try_parse_from(["test"])
+                .unwrap()
+                .core_view
+                .fitq2_native_non128
+        );
+
+        // Exercise real clap process-env parsing in isolated child processes (no racy set_var).
+        let exe = std::env::current_exe().unwrap();
+        for (case, val) in [
+            ("on", "on"),
+            ("off", "off"),
+            ("true", "true"),
+            ("false", "false"),
+            ("cli_overrides_off", "off"),
+            ("invalid", "bogus"),
+            ("invalid", "maybe"),
+            ("invalid", "1"),
+            ("invalid", "yes"),
+        ] {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "shared::cli::tests::fitq2_native_non128_env_and_cli_share_vocabulary",
+                ])
+                .env("FITQ2_NATIVE_NON128_TEST_CASE", case)
+                .env("FITQ2_NATIVE_NON128", val)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "env case {case}={val} failed: {}\nstdout: {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+        }
     }
 }
