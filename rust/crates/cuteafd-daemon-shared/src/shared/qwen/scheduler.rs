@@ -2943,8 +2943,9 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                     .events
                     .send(Err(NativeFailure::Worker(format!("KV tier restore failed: {reason}"))));
                 accepted_events.retire(&pending.ready.job().job.events);
-                let frames: Vec<(u32, u64)> = pending
-                    .card_pages
+                let prefix = tier.take_restore_prefix(conversation_id);
+                let first = prefix.map_or(0, |(count, _)| count);
+                let frames: Vec<(u32, u64)> = pending.card_pages[first..]
                     .iter()
                     .map(|&p| (p, u64::from(cache.pool().generation(p))))
                     .collect();
@@ -2953,6 +2954,13 @@ fn progress_kv_tier<'a, 'g, B: Backend<'a>>(
                         engine.cancel(&pending.placement)
                     });
                 } else {
+                    if let Some((count, backing)) = prefix {
+                        if let Err(error) = tier.coordinator_mut().release_restore_prefix(
+                            cache, family, &pending.card_pages[..count], backing,
+                        ) {
+                            tracing::warn!(%error, "shared prefix release parked for retry");
+                        }
+                    }
                     tier.record_quarantined_state_slot(pending.slot);
                     tracing::error!(
                         conversation_id,

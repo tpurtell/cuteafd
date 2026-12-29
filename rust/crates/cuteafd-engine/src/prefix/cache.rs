@@ -443,6 +443,7 @@ pub struct PrefixCache<E: CopyEngine, M = ()> {
     /// protected from unvaulted card eviction inside `make_room_for` / `prepare_capture` and marks
     /// the cache non-settled so `KvReserve::round` never deadlock-breaks while pages are draining.
     kv_tier_protected_eviction: Option<EntryId>,
+    kv_tier_protected_anchor: Option<EntryId>,
     /// Temporary guard set around `KvReserve::round` while `#1521` KV tiering is actively making
     /// room so `make_room_for` never drops unvaulted card snapshots out from under a growing
     /// request (always `false` when `KV_TIER=off`).
@@ -517,6 +518,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             serving_detail: std::cell::RefCell::new(None),
             reclaimer: None,
             kv_tier_protected_eviction: None,
+            kv_tier_protected_anchor: None,
             kv_tier_defer_card_eviction: false,
             layout,
             config,
@@ -528,6 +530,20 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// [`Self::settled`] returns `false`.
     pub fn set_kv_tier_active_eviction(&mut self, entry: Option<EntryId>) {
         self.kv_tier_protected_eviction = entry;
+        self.kv_tier_protected_anchor = None;
+    }
+
+    pub fn set_kv_tier_eviction_anchor(&mut self, anchor: Option<EntryId>) {
+        self.kv_tier_protected_anchor = anchor;
+    }
+
+    fn protected_by_vault(&self, id: EntryId) -> bool {
+        Some(id) == self.kv_tier_protected_eviction || Some(id) == self.kv_tier_protected_anchor
+    }
+
+    /// Retained entry IDs in ascending order.
+    pub fn retained_entry_ids(&self) -> impl Iterator<Item = EntryId> + '_ {
+        self.entries.keys().copied()
     }
 
     /// Temporarily prevents [`Self::make_room_for`] from evicting unvaulted card snapshots while
@@ -616,8 +632,8 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             victim(
                 self.entries
                     .iter()
-                    .filter(|(_, entry)| {
-                        (!host_mirrored_only || self.entry_is_host_mirrored(entry))
+                    .filter(|(&id, entry)| {
+                        !self.protected_by_vault(id) && (!host_mirrored_only || self.entry_is_host_mirrored(entry))
                             && freeable.as_ref().is_none_or(|set| {
                                 entry
                                     .pages
@@ -872,7 +888,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         let suffix = self.pool.alloc_for(count..total)?;
         self.pool.share(&pages);
         pages.extend(suffix);
-        self.bind_allocated(family, tokens, capacity, pages, build)
+        let admitted = self.bind_allocated(family, tokens, capacity, pages, build)?;
+        self.clock += 1;
+        self.entries.get_mut(&id).expect("retained anchor").last_use = self.clock;
+        Ok(admitted)
     }
 
     fn bind_allocated<F: PrefixFamily<M, Placement = P>, P>(&mut self, family: &F,
@@ -1350,12 +1369,28 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             return Ok(false);
         }
         let PendingCapture { kind, entry, .. } = self.pending.remove(index);
-        // Another capture may have filled the bank or replaced this frontier meanwhile.
+        self.publish_queued(family, kind, entry)?;
+        Ok(true)
+    }
+
+    fn replaces_vault_anchor(&self, kind: SnapshotKind, tokens: &[u32]) -> bool {
+        self.kv_tier_protected_anchor.is_some_and(|id| self.entries.get(&id)
+            .is_some_and(|e| e.kind == kind && e.tokens == tokens))
+    }
+
+    fn publish_queued<F: PrefixFamily<M>>(&mut self, family: &F, kind: SnapshotKind, entry: Entry<M>)
+        -> Result<(), PrefixError> {
+        // A store can start between enqueue and completion. Keep the original page identity.
+        if self.replaces_vault_anchor(kind, &entry.tokens) {
+            self.stats.capture_skips += 1;
+            self.release(family, &entry.pages)?;
+            self.release_draft(family, entry.draft.as_ref())?;
+            return self.give_back(family, entry.mark);
+        }
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(&entry.tokens) {
             self.evict(family, old)?;
         }
-        self.publish(family, kind, entry)?;
-        Ok(true)
+        self.publish(family, kind, entry)
     }
 
     /// Abandon a queued capture: its storage returns to the cache once the family proved its
@@ -1406,6 +1441,10 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
             .map_err(|source| PrefixError::Family { what: "capture lineage", source })?.map(|from| from.min(len));
         // Replace the same snapshot, or keep the bank within its bound (pending captures count),
         // before taking storage.
+        if self.replaces_vault_anchor(kind, tokens) {
+            self.stats.capture_skips += 1;
+            return Ok(None);
+        }
         if let Some(old) = self.retained.bank_mut(kind).remove_exact(tokens) {
             self.evict(family, old)?;
         }
@@ -1415,7 +1454,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 self.entries
                     .iter()
                     .filter(|(&id, e)| {
-                        e.kind == kind && Some(id) != self.kv_tier_protected_eviction
+                        e.kind == kind && !self.protected_by_vault(id)
                     })
                     .map(|(&id, e)| (id, e.kind, e.last_use)),
             );
@@ -1659,7 +1698,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 .iter()
                 .filter(|(&id, e)| {
                     Some(id) != keep
-                        && Some(id) != self.kv_tier_protected_eviction
+                        && !self.protected_by_vault(id)
                         && (!host_mirrored_only || self.entry_is_host_mirrored(e))
                         && freeable.as_ref().is_none_or(|set| {
                             e.pages.iter().chain(e.mark_pages()).any(|p| set.contains(p))
@@ -2054,33 +2093,37 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
     /// Plan an exclusive move, preferring the whole snapshot. Otherwise leave a run of
     /// shared, complete native units on card. Entry IDs name immutable page lists and are
     /// never reused. This weak binding neither pins card memory nor trusts token equality.
+    /// An outer None rejects the move. An inner None means the entire range is private.
     pub fn vault_move_plan(
-        &self, victim: &EvictableSnapshot, required: &[u32], pages_per_unit: usize,
+        &self,
+        victim: &EvictableSnapshot,
+        required: &[u32],
+        pages_per_unit: usize,
     ) -> Option<Option<(EntryId, usize)>> {
         if required.is_empty() || pages_per_unit == 0 || !victim.pages.starts_with(required) {
             return None;
         }
-        if self.is_sole_owner_of_pages(victim, required) {
-            return Some(None);
-        }
         let sole: std::collections::BTreeSet<_> = victim.sole_owner_pages.iter().copied().collect();
-        let count = required.iter().position(|page| sole.contains(page))?;
-        if count == 0 || count % pages_per_unit.max(1) != 0
-            || !required[count..].iter().all(|page| sole.contains(page))
-        {
+        let Some(last_shared) = required.iter().rposition(|p| !sole.contains(p)) else {
+            return Some(None);
+        };
+        let count = last_shared + 1;
+        if count >= required.len() || count % pages_per_unit != 0 {
             return None;
         }
-        // Prefer a short system prompt over a long sibling so keeping it during restore
-        // costs as few extra pages as possible.
-        let (&owner, _) = self.entries.iter()
-            .filter(|(&id, e)| id != victim.id && e.tokens.len() / self.layout.page_rows >= count
+        // Prefer the shortest matching anchor, breaking ties by recency. Even under
+        // paged reuse, a vaulted Turn cannot replace a Prompt at its own frontier.
+        self.entries.iter()
+            .filter(|(&id, e)| id != victim.id && self.pool.full_pages(e.tokens.len()) >= count
                 && e.pages.starts_with(&required[..count]))
-            .min_by_key(|(_, e)| e.pages.len())?;
-        Some(Some((owner, count)))
+            .min_by_key(|(_, e)| (e.pages.len(), std::cmp::Reverse(e.last_use)))
+            .map(|(&id, _)| Some((id, count)))
     }
 
     pub fn has_vault_prefix(&self, owner: EntryId, count: usize) -> bool {
-        self.entries.get(&owner).is_some_and(|e| e.pages.len() >= count)
+        self.entries.get(&owner).is_some_and(|e| {
+            e.pages.len() >= count && count <= self.pool.full_pages(e.tokens.len())
+        })
     }
 
     /// Evict a previously selected retained snapshot after its exclusive move-out completes (or
@@ -2362,7 +2405,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         victim(
             self.entries
                 .iter()
-                .filter(|(&id, e)| Some(id) != keep && e.mark.is_some())
+                .filter(|(&id, e)| Some(id) != keep && !self.protected_by_vault(id) && e.mark.is_some())
                 .map(|(&id, e)| (id, e.kind, e.last_use)),
         )
     }
@@ -2406,8 +2449,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 let ticket = self.pending[0].ticket;
                 family.wait_capture(ticket).map_err(|source| PrefixError::Family { what: "capture wait", source })?;
                 let PendingCapture { kind, entry, .. } = self.pending.remove(0);
-                if let Some(old) = self.retained.bank_mut(kind).remove_exact(&entry.tokens) { self.evict(family, old)?; }
-                self.publish(family, kind, entry)?;
+                self.publish_queued(family, kind, entry)?;
                 self.completed_captures.push(ticket);
             } else {
                 // Uncacheable/failed host writes retain their mark only until staging pressure.
@@ -2543,7 +2585,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
 
     /// Evict every snapshot (tests and shutdown).
     pub fn clear<F: PrefixFamily<M>>(&mut self, family: &F) -> Result<(), PrefixError> {
-        self.kv_tier_protected_eviction = None;
+        self.set_kv_tier_active_eviction(None);
         self.kv_tier_defer_card_eviction = false;
         while let Some(id) = self.victim(None) {
             self.evict(family, id)?;
@@ -2559,7 +2601,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
         victim(
             self.entries
                 .iter()
-                .filter(|(&id, _)| Some(id) != keep && Some(id) != self.kv_tier_protected_eviction)
+                .filter(|(&id, _)| Some(id) != keep && !self.protected_by_vault(id))
                 .map(|(&id, e)| (id, e.kind, e.last_use)),
         )
     }
@@ -2586,7 +2628,7 @@ impl<E: CopyEngine, M: Clone + Default> PrefixCache<E, M> {
                 .iter()
                 .filter(|(&id, e)| {
                     Some(id) != keep
-                        && Some(id) != self.kv_tier_protected_eviction
+                        && !self.protected_by_vault(id)
                         && e.pages.iter().chain(e.mark_pages()).any(|p| freeable.contains(p))
                 })
                 .map(|(&id, e)| (id, e.kind, e.last_use)),

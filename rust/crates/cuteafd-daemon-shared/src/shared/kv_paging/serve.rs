@@ -654,6 +654,8 @@ pub struct KvTierRuntime<'a, E: CopyEngine = HostCopyEngine<'a>, M: Clone + Defa
     /// Host positional-mark handle handed from `poll_and_step` (`Ready`) to `apply_ready_restore`
     /// (keyed by `conversation_id`). Released atomically on apply, cancel, disconnect, or shutdown.
     ready_restore_marks: BTreeMap<u64, MarkPayloadHandle>,
+    /// Outlives coordinator completion until the placement is applied, cancelled or retired.
+    shared_restore_prefixes: BTreeMap<u64, (usize, BackingTier)>,
     /// State slots whose restore cancellation is parked in `pending_cleanup`, paired with their
     /// exact `(page, generation)` frames so reconciliation checks coordinator state directly
     /// (immune to one-shot `poll_cleanup` consumption by evictions or tier failures!).
@@ -748,6 +750,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             mark_slot_evict_stalls: 0,
             evict_store_failures: BTreeMap::new(),
             ready_restore_marks: BTreeMap::new(),
+            shared_restore_prefixes: BTreeMap::new(),
             pending_slot_releases: BTreeMap::new(),
             quarantined_state_slots: BTreeSet::new(),
             unreleased_slot_retries: BTreeMap::new(),
@@ -1087,6 +1090,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         cache.set_kv_tier_active_eviction(
             self.coordinator.active_eviction().map(|a| a.entry_id),
         );
+        cache.set_kv_tier_eviction_anchor(
+            self.coordinator.active_eviction().and_then(|a| a.shared_prefix.map(|(id, _)| id)),
+        );
         let mut pending = self.has_active_work();
         if !pending {
             let mut primary_pending = false;
@@ -1147,7 +1153,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             .vaulted_snapshots()
             .iter()
             .filter(|(id, s)| !s.pinned_by_restore && self.vaulted_marks.contains_key(id))
-            .min_by_key(|(&id, s)| (s.last_use, s.kind == SnapshotKind::Turn, id))
+            .min_by_key(|(&id, s)| {
+                let live = s.shared_prefix.is_none_or(|(owner, n)| cache.has_vault_prefix(owner, n));
+                (live, s.last_use, s.kind == SnapshotKind::Turn, id)
+            })
             .map(|(&id, s)| (id, s.tier));
         let Some((victim_id, tier)) = victim else {
             return false;
@@ -1547,6 +1556,13 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         let Some(oldest_id) = cache.oldest_entry_in_bank(kind, active_id) else {
             return false;
         };
+        if self
+            .coordinator
+            .active_eviction()
+            .is_some_and(|a| a.shared_prefix.is_some_and(|(id, _)| id == oldest_id))
+        {
+            return false;
+        }
         let has_marks = cache.layout().mark_bytes > 0;
         let mark_arena_full = has_marks
             && cache.mark_arena_slots() > 0
@@ -1575,9 +1591,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         victim
             .pages
             .get(..total_unit_pages)
-            .and_then(|req_pages| {
-                cache.vault_move_plan(&victim, req_pages, pages_per_unit)
-            })
+            .and_then(|pages| cache.vault_move_plan(&victim, pages, pages_per_unit))
             .is_none()
     }
 
@@ -1816,13 +1830,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                     && victim
                         .pages
                         .get(..total_unit_pages)
-                        .and_then(|req_pages| {
-                            cache.vault_move_plan(
-                                &victim,
-                                req_pages,
-                                pages_per_unit,
-                            )
-                        })
+                        .and_then(|pages| cache.vault_move_plan(&victim, pages, pages_per_unit))
                         .is_some();
                 if can_move {
                     let Some(slot) = mark_slot else {
@@ -2211,7 +2219,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
     }
 
-    /// Finds the deepest eligible vaulted snapshot matching `(tokens, media, sampled, identity)`.
+    /// Finds the deepest self-contained vaulted snapshot matching the request. Without
+    /// cache access this omits suffixes backed by a shared card prefix. Call
+    /// [`Self::match_available_vaulted_prefix`] with the cache to include those.
     ///
     /// Never selects pinned snapshots, snapshots on a `Down` tier, mismatched `PrefixIdentity`,
     /// snapshots whose positional mark cannot be restored from pages alone, or incompatible
@@ -2228,7 +2238,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     }
 
     /// A suffix can only be matched with proof that its retained prefix is still live.
-    pub(crate) fn match_available_vaulted_prefix(
+    pub fn match_available_vaulted_prefix(
         &self,
         cache: Option<&PrefixCache<E, M>>,
         tokens: &[u32],
@@ -2410,6 +2420,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             return Ok(BeginRestoreOutcome::SnapshotUnavailable);
         };
         let shared_prefix = snap.shared_prefix;
+        let restore_tier = snap.tier;
         let first = shared_prefix.map_or(0, |(_, count)| count);
         let keep = shared_prefix.map(|(owner, _)| owner);
         if keep.is_some_and(|id| !cache.has_vault_prefix(id, first)
@@ -2540,6 +2551,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         let card_pages = family.pages(&admitted.placement).to_vec();
         // The request owns the entire placement. Only fresh suffix pages can be DMA
         // destinations or quarantined by a failed transport.
+        if card_pages.len() < first {
+            let _ = cache.release(family, &card_pages);
+            return Err(KvPagingError::InvalidConfig("short restore placement".into()));
+        }
         let dest_frames: Vec<(u32, u64)> = card_pages[first..]
             .iter()
             .map(|&p| (p, u64::from(cache.pool().generation(p))))
@@ -2564,6 +2579,9 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             dest_frames,
         ) {
             Ok(RestoreAdmission::Admitted { .. }) => {
+                if first != 0 {
+                    self.shared_restore_prefixes.insert(conversation_id, (first, restore_tier));
+                }
                 self.pending_work.store(true, Ordering::Release);
                 self.wake.notify();
                 self.refresh_accounting(cache);
@@ -2586,6 +2604,10 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
     }
 
+    pub(crate) fn take_restore_prefix(&mut self, conversation_id: u64) -> Option<(usize, BackingTier)> {
+        self.shared_restore_prefixes.remove(&conversation_id)
+    }
+
     /// Cancels an in-flight restoring conversation (e.g. client disconnect) using dual-fence
     /// safety. If cancellation cannot drain within `max_poll_rounds_per_step`, retains the state
     /// `slot` alongside `pending_cleanup` and returns it via [`StepProgressReport::released_state_slots`]
@@ -2598,6 +2620,11 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         cache: &mut PrefixCache<E, M>,
         family: &F,
     ) -> Result<CancelOutcome, KvPagingError> {
+        let prefix = self.take_restore_prefix(conversation_id);
+        let first = prefix.map_or(0, |(count, _)| count);
+        if first > card_pages.len() {
+            return Err(KvPagingError::InvalidConfig("short restore placement".into()));
+        }
         self.discard_ready_restore_mark(conversation_id);
         if let Some(pending) = self.pending_ready_mark_restores.remove(&conversation_id) {
             if let Some(mv) = &mut self.mark_vault {
@@ -2607,7 +2634,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                 self.mark_slot_evict_stalls = 0;
             }
         }
-        let tracked_frames: Vec<(u32, u64)> = card_pages
+        let tracked_frames: Vec<(u32, u64)> = card_pages[first..]
             .iter()
             .map(|&p| (p, u64::from(cache.pool().generation(p))))
             .collect();
@@ -2619,53 +2646,27 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
             .map(|c| (c.tier, c.state.clone()));
 
         let tier = match conv_info {
-            None => {
-                // Already reaped/failed, or finished KV fetch and parked waiting for a GPU
-                // staging `MarkSlot`; release pages only if not quarantined.
-                if self.coordinator.fences().all_recyclable(&tracked_frames) {
-                    let _ = cache.release(family, &card_pages);
-                    self.prune_stale_meta();
-                    self.sync_pending_flag(cache);
-                    self.refresh_accounting(cache);
-                    return Ok(CancelOutcome::DrainedClean);
-                }
-                self.record_quarantined_state_slot(slot);
-                self.prune_stale_meta();
-                self.sync_pending_flag(cache);
-                self.refresh_accounting(cache);
-                return Ok(CancelOutcome::Quarantined {
-                    frames: tracked_frames,
-                });
-            }
-            // Review #5381 B1: if an eviction/cleanup-side `on_tier_failure` already moved this
-            // conversation to `Failed` before the client disconnected, reap it cleanly here rather
-            // than calling `cancel_restore_with_cache` (which rejects non-Restoring entries!).
-            Some((_, RestoreState::Failed { quiescent, .. })) => {
-                let _ = self.coordinator.finish_restore(conversation_id);
-                if quiescent && self.coordinator.fences().all_recyclable(&tracked_frames) {
-                    let _ = cache.release(family, &card_pages);
-                    self.prune_stale_meta();
-                    self.sync_pending_flag(cache);
-                    self.refresh_accounting(cache);
-                    return Ok(CancelOutcome::DrainedClean);
-                }
-                self.record_quarantined_state_slot(slot);
-                self.prune_stale_meta();
-                self.sync_pending_flag(cache);
-                self.refresh_accounting(cache);
-                return Ok(CancelOutcome::Quarantined {
-                    frames: tracked_frames,
-                });
-            }
-            Some((_, RestoreState::Ready)) => {
-                let _ = self.coordinator.finish_restore(conversation_id);
-                let _ = cache.release(family, &card_pages);
-                self.prune_stale_meta();
-                self.sync_pending_flag(cache);
-                self.refresh_accounting(cache);
-                return Ok(CancelOutcome::DrainedClean);
-            }
             Some((tier, RestoreState::Restoring)) => tier,
+            // A tier failure or a completed fetch awaiting a staging mark can precede
+            // disconnect. No active transport to cancel here. Check only DMA frames.
+            state => {
+                let quiescent = !matches!(state, Some((_, RestoreState::Failed { quiescent: false, .. })));
+                let _ = self.coordinator.finish_restore(conversation_id);
+                let outcome = if quiescent && self.coordinator.fences().all_recyclable(&tracked_frames) {
+                    cache.release(family, &card_pages).map_err(|e| KvPagingError::Prefix(e.to_string()))?;
+                    CancelOutcome::DrainedClean
+                } else {
+                    self.record_quarantined_state_slot(slot);
+                    if let Some((count, tier)) = prefix {
+                        self.coordinator.release_restore_prefix(cache, family, &card_pages[..count], tier)?;
+                    }
+                    CancelOutcome::Quarantined { frames: tracked_frames }
+                };
+                self.prune_stale_meta();
+                self.sync_pending_flag(cache);
+                self.refresh_accounting(cache);
+                return Ok(outcome);
+            }
         };
 
         let max_poll_rounds = self.max_poll_rounds_per_step;
@@ -2924,7 +2925,8 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
                             })
                         })
                         .unwrap_or_else(|| {
-                            c.total_units * usize::from(self.coordinator.config().native_unit_rows)
+                            c.shared_prefix_pages * cache.layout().page_rows
+                                + c.total_units * usize::from(self.coordinator.config().native_unit_rows)
                         });
                     (c.tier, c.snapshot_id, len)
                 })
@@ -3219,6 +3221,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
     /// scheduler discards a completed restore before calling [`Self::apply_ready_restore`] (e.g.
     /// client disconnect or media reconcile defer). Zero leak!
     pub fn discard_ready_restore_mark(&mut self, conversation_id: u64) {
+        self.shared_restore_prefixes.remove(&conversation_id);
         if let Some(handle) = self.ready_restore_marks.remove(&conversation_id) {
             if let Some(mv) = &mut self.mark_vault {
                 let _ = mv.release_mark(handle);
@@ -3253,6 +3256,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         plan: &RestorePlan,
         ctx: &RestoreContext,
     ) -> Result<(), KvPagingError> {
+        self.shared_restore_prefixes.remove(&conversation_id);
         let mark_handle = self.ready_restore_marks.remove(&conversation_id);
         let needs_mark = meta.is_some_and(|m| m.requires_positional_mark)
             || cache.layout().mark_bytes > 0;
@@ -3617,6 +3621,7 @@ impl<'a, E: CopyEngine, M: Clone + Default> KvTierRuntime<'a, E, M> {
         }
         self.meta.clear();
         self.pending_slot_releases.clear();
+        self.shared_restore_prefixes.clear();
         self.shutdown_done = true;
         cache.set_kv_tier_active_eviction(None);
         cache.set_kv_tier_defer_card_eviction(false);
