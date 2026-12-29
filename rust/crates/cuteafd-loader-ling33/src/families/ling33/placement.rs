@@ -45,10 +45,19 @@ use std::collections::BTreeMap;
 /// Ling-3.3-flash decodes on one lane.
 pub const LANES: u64 = 1;
 
-/// What the driver takes on each card after the sample: GLM-5.4's measured figures (#1212) until Ling-3.3 has its own. With
-/// `graphs` one card takes what two do: GLM-5.4's runs with graphs measured 14 to 18 MiB. A start whose cards use more than the
-/// plan is refused.
-fn late_driver_bytes(gpus: usize, graphs: bool) -> u64 { if gpus == 1 && !graphs { 12 << 20 } else { 20 << 20 } }
+/// What the driver takes on each card after the sample: the largest measured value plus the measured spread. A start whose cards
+/// use more than the plan is refused. Measured at Ready in the 137 starts of 26 to 29 December 2026 that can be used (#1396),
+/// as what a card uses beyond every other charge, with the cuBLAS handles it has: 0 to 8 MiB on one card (58 starts without
+/// graphs), -4 to 22 MiB on two (53 without graphs) and 16 to 24 MiB on two with graphs (26). It changes with the layout by that
+/// much, and by 2 MiB between equal starts. One card with `graphs` was not measured and takes what two do.
+fn late_driver_bytes(gpus: usize, graphs: bool) -> u64 { if gpus == 1 && !graphs { 16 << 20 } else { 52 << 20 } }
+
+/// The card of the target's head. The drafter's vocabulary step makes a cuBLAS handle there, wherever the drafter itself is,
+/// for a head in BF16. An encoded head has programs of its own.
+const HEAD_CARD: usize = 0;
+
+/// A cuBLAS handle beside another one on its card, as measured for [`serving::blas_components`]. Every thread has its own.
+const NEXT_CUBLAS_HANDLE: u64 = 64 << 20;
 
 /// Bundled `qwen3_moe_vit` + `linear_proj` still/video vision tower for the joint solver
 /// (Spark-first under `VISION=auto`, RTX fallback, or Off).
@@ -1514,6 +1523,15 @@ impl Recipe for Ling33Inputs {
             encoder = Some(variables.len());
             vision.extend(&mut variables, &mut components, maximum, self.push.is_none())?;
             vision.require_spark_worker(&variables, &mut requires);
+            // The code of every card has one handle in it, for the drafter's thread or for the tower's. With both on a card
+            // there are two (#1396).
+            let drafts_with_blas = self.draft.is_some() && self.dense.cards[HEAD_CARD].head_scratch.is_none();
+            for (option, home) in vision.candidates.iter().enumerate() {
+                if drafts_with_blas && home.kind == (EncoderKind::Rtx { gpu: HEAD_CARD }) {
+                    components.extend(when(physical_allowance(Location::coordinator(HEAD_CARD as u8), NEXT_CUBLAS_HANDLE,
+                        format!("ling33/second-cublas-handle/gpu{HEAD_CARD}"), false, maximum), &Activation::choice(variables.len() - 1, option)));
+                }
+            }
         }
         if let Some(push) = &self.push {
             components.extend(self.push_load(push, onboard, encoder, maximum));

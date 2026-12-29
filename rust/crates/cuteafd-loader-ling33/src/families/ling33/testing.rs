@@ -3358,6 +3358,8 @@ mod tests {
             lo.ling33_drafter_snapshot = Some(std::path::PathBuf::from("/tmp/ling33-dspark"));
         });
         assert!(!on_draft.fits && refusal(&on_draft).contains("refuses speculative drafting"), "{}", refusal(&on_draft));
+        // The drafter is the default, so the refusal names the option that turns it off.
+        assert!(refusal(&on_draft).contains("--speculator off"), "{}", refusal(&on_draft));
     }
 
     fn append_ling33_plain8_rot64_programs(programs: &mut Value) {
