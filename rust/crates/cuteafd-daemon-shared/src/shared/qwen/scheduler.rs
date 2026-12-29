@@ -1741,6 +1741,69 @@ fn prefill_group<'a, B: Backend<'a>>(engine: &B, family: &B::Prefix,
         }).collect()
 }
 
+/// Retire the scheduler's copy queues only once compute has drained. Their
+/// fences may still depend on compute. On failure the enclosing engine and
+/// SchedulerGpuOwners must both retain storage while clients receive Worker.
+pub fn retire_serving_queues<M: Clone + Default>(
+    library: &NativeLibrary,
+    cache: &mut PrefixCache<HostCopyEngine<'_>, M>,
+    family: &impl PrefixFamily<M>,
+    shutdown: impl FnOnce() -> Result<()>,
+    retain: impl FnOnce(),
+) -> Result<()> {
+    shutdown().and_then(|()| retire_copy_queues(
+        || family.drain().map_err(|error| anyhow::anyhow!("{error:#}")),
+        |stream| cache.host_engine_mut().map_or(Ok(()), |copy| copy.synchronize(stream)),
+    )).inspect_err(|error| {
+        retain();
+        library.quarantine_module_after_failed_drain();
+        tracing::error!(%error, "serving queues did not drain; quarantining engine and serving storage");
+    })
+}
+
+/// Failure of one local queue cannot skip drainage of the remaining queues.
+fn retire_copy_queues(prefix: impl FnOnce() -> Result<()>, mut copy: impl FnMut(cuteafd_hostcache::copy::Stream) -> Result<()>) -> Result<()> {
+    use cuteafd_hostcache::copy::Stream;
+    let mut failures = Vec::new();
+    if let Err(error) = prefix() { failures.push(format!("prefix copy drainage: {error:#}")); }
+    for stream in [Stream::Store, Stream::Restore] {
+        if let Err(error) = copy(stream) { failures.push(format!("host {stream:?} drainage: {error:#}")); }
+    }
+    anyhow::ensure!(failures.is_empty(), "{}", failures.join("; "));
+    Ok(())
+}
+
+#[cfg(test)]
+mod serving_queue_tests {
+    use super::retire_copy_queues;
+    use cuteafd_hostcache::copy::Stream;
+
+    #[test]
+    fn retire_copy_queues_reports_all_local_failures_without_short_circuiting() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let err = retire_copy_queues(
+            || {
+                events.borrow_mut().push("prefix-failure");
+                anyhow::bail!("injected prefix copy failure")
+            },
+            |stream| match stream {
+                Stream::Store => {
+                    events.borrow_mut().push("host-store-failure");
+                    anyhow::bail!("injected host store failure")
+                }
+                Stream::Restore => {
+                    events.borrow_mut().push("host-restore-attempt");
+                    Ok(())
+                }
+            },
+        )
+        .expect_err("copy queue failures must be reported");
+        assert_eq!(*events.borrow(), ["prefix-failure", "host-store-failure", "host-restore-attempt"]);
+        let msg = err.to_string();
+        assert!(msg.contains("prefix copy drainage") && msg.contains("host Store drainage"), "{msg}");
+    }
+}
+
 /// Owns every scheduler-local GPU/CUDA resource (`TokenSelector`, `PrefixCache`,
 /// and family `Prefix` / `PrefixCopies`) so in-process sidecars never drop GPU
 /// or pinned allocations outside `GpuTurn::media()` on clean exit, and NEVER
