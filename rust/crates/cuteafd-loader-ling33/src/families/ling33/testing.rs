@@ -3298,6 +3298,11 @@ mod tests {
             let (held_l0, w_l0, paged_l0_routed_total) =
                 assert_share_matches_routed_total(&rep_l0, &format!("{mode} l0"));
             assert_eq!((held_l0, w_l0), (0, widest_l0));
+            let notes = &rep_l0.memory_layout.as_ref().unwrap().notes;
+            let note = notes.iter().find(|n| n.starts_with(tag)).unwrap_or_else(|| panic!("{notes:?}"));
+            assert!(note.contains("pinned_layers=0,"), "{note}");
+            assert_eq!(note.contains("pull_area_bytes="), mode.is_online(), "{note}");
+            assert_eq!(note.contains("k_stage="), mode.is_online(), "{note}");
             assert!(
                 paged_l0_routed_total > off_l0_routed_total,
                 "{mode} l0: cached RTX experts must increase routed_total ({paged_l0_routed_total} > {off_l0_routed_total})"
