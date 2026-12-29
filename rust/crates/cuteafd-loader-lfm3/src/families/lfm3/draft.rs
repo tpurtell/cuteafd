@@ -46,6 +46,14 @@ pub const ONE_CARD: &str = "the LFM3 drafter runs on one RTX: on two, the tied e
     vocabulary rows between the cards, and the drafter reads both whole on its own card. Two cards serve LFM3 without \
     a drafter (SPECULATOR=off)";
 
+/// Why `SPECULATOR=auto` serves this layout without the drafter; `None` where it drafts. `bms` is a `GQA_KV_CACHE` of
+/// BMS pages. The launcher decides the same way (scripts/launch/run-family.sh).
+pub fn auto_without(ranks: usize, bms: bool) -> Option<&'static str> {
+    if ranks != 1 { Some("the drafter runs on one RTX") }
+    else if bms { Some("the drafter does not run over BMS KV pages (GQA_KV_CACHE=i4m, i8:i4m)") }
+    else { None }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DraftRequest<'a> {
     pub snapshot: &'a Path,

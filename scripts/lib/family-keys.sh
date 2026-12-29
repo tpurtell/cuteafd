@@ -273,7 +273,7 @@ EOF
   fi
   if [[ "$1" == lfm3 || "$1" == muse_glimmer ]]; then
     [[ "$1" != muse_glimmer ]] || printf '%s\n' VISION_REPLICAS MEDIA_CACHE_BYTES EXL3_PREFILL EXL3_DECODE TP2_DFLASH SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATION_TRACE
-    # The official DFlash2 drafter of LFM3 (SPECULATOR=dflash2, one RTX).
+    # The official DFlash2 drafter of LFM3 (the default on one RTX).
     [[ "$1" != lfm3 ]] || printf '%s\n' SPECULATOR_MODEL_ID SPECULATOR_MODEL_REVISION SPECULATOR_FP8 SPECULATION_TRACE
     cat <<'EOF'
 ATTENTION_PLACEMENT

@@ -134,7 +134,7 @@ pub const FAMILY_POLICIES: &[FamilyPolicy; 27] = &[
         decode_rows: DecodeRowSupport::fixed(
             64,
             0,
-            "LFM3 compiled verify/decode programs cover at most 64 rows (no bundled drafter)",
+            "LFM3 compiled verify/decode programs cover at most 64 rows",
         ),
         spark_decode: None,
     },

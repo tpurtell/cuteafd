@@ -2129,6 +2129,13 @@ mod tests {
         assert_eq!((prefill.unit_rows, prefill.waves), (4096, 1));
         assert_eq!(decode_rows, 64);
         assert_eq!(max_context, 131_072);
+        // The sidecar has no drafter, whatever `serve-lfm3` does by default (#1581): both of its starts size and
+        // open the target alone.
+        let sidecar = include_str!("serve.rs").split_once("pub struct InProcessSidecarSpec").unwrap().1
+            .split_once("#[cfg(test)]").unwrap().0;
+        assert_eq!(sidecar.matches("lfm3_graphs::Launch {").count(), sidecar.matches("drafter: false,").count());
+        assert!(sidecar.contains("drafter: false,") && sidecar.contains("drafter: None,"));
+        assert!(!sidecar.contains("attach_drafter") && !sidecar.contains("drafter: Some"));
 
         // Optional explicit prefill chunk passes through cleanly.
         let mut custom = spec.clone();

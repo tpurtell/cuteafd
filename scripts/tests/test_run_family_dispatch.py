@@ -1197,6 +1197,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
                           addendum: dict | None = None,
                           stage_qwen4_dflash2: bool = True,
                           stage_ling33_dspark: bool = False,
+                          stage_lfm3_dflash2: bool = True,
                           spark_inventory: int | None = None,
                           launch_timeout: int = LAUNCH_HANG_SECONDS) -> subprocess.CompletedProcess[str]:
     """Run the real run-family.sh up to its docker calls (docker/ssh/nest/curl are stubs
@@ -1269,7 +1270,7 @@ def _family_launch_result(tmp_path: Path, family_config: dict, model: str, keys:
     if stage_ling33_dspark:
         _snapshot(hf, "inclusionAI/Ling-3.3-flash-dspark", _ling33_config("-dspark"),
                   "75169994ab632375fed7c84011b090390ab04abc")
-    if family_config.get("model_type") == "lfm3":
+    if stage_lfm3_dflash2 and family_config.get("model_type") == "lfm3":
         _snapshot(hf, "LiquidAI/LFM3-1.7B-DFlash2", {"architectures": ["DFlash2DraftLfm3"]},
                   "2e5428869729d8afd7824b06d88c531d06593a92")
     if family_config.get("model_type") == "glm_loop":
@@ -4339,6 +4340,9 @@ def test_lfm3_draft_configs_dispatch_through_run_family(tmp_path, topology, rtx)
     assert f"--rtx {rtx}" in plan and "--spark-ranks 0" in plan
     assert ("--split-device 1" in serve) == (rtx == 2)
     assert "cuteafd expertd-native" not in result.stderr
+    # Min leaves SPECULATOR at the default, which drafts on one RTX; max has two and names off.
+    assert _kv_flag(plan, "--speculator") == ("dflash2" if rtx == 1 else "off")
+    assert ("--draft " in serve) == (rtx == 1)
 
 
 @pytest.mark.parametrize("extra,serve_checks,plan_checks,env_checks", [
@@ -4402,17 +4406,18 @@ def test_lfm3_peer_graph_hooks_reach_plan_and_serve(tmp_path):
     assert "CUTEAFD_DIAG_FAULT_GATHER_TIMEOUT" not in plan
 
 
-@pytest.mark.parametrize("keys,drafts,fp8,rings", [
-    ("", False, None, None), ("SPECULATOR=auto\n", False, None, None), ("SPECULATOR=off\n", False, None, None),
-    ("SPECULATOR=off\nDRAFT_KV_CACHE=bf16\n", False, None, None),
-    ("SPECULATOR=dflash2\n", True, None, None), ("SPECULATOR=dflash2\nSPECULATOR_FP8=off\n", True, "false", None),
-    ("SPECULATOR=dflash2\nDRAFT_KV_CACHE=fp8\n", True, None, "fp8"),
-    ("SPECULATOR=dflash2\nDRAFT_KV_CACHE=bf16\n", True, None, "bf16"),
-    ("SPECULATOR=dflash2\nDRAFT_KV_CACHE=i8\n", True, None, "i8"),
+LFM3_DRAFTER = "models--LiquidAI--LFM3-1.7B-DFlash2/snapshots/2e5428869729d8afd7824b06d88c531d06593a92"
+
+
+@pytest.mark.parametrize("keys,fp8,rings", [
+    ("", None, None), ("SPECULATOR=\n", None, None), ("SPECULATOR=auto\n", None, None), ("SPECULATOR=dflash2\n", None, None),
+    ("GQA_KV_CACHE=i8:i4\nDECODE_ROWS=64\n", None, None),
+    ("SPECULATOR_FP8=off\n", "false", None), ("DRAFT_KV_CACHE=fp8\n", None, "fp8"),
+    ("SPECULATOR=dflash2\nDRAFT_KV_CACHE=bf16\n", None, "bf16"), ("DRAFT_KV_CACHE=i8\n", None, "i8"),
 ])
-def test_lfm3_drafts_only_when_asked_and_plan_and_server_get_the_same_drafter(tmp_path, keys, drafts, fp8, rings):
-    """#1531: unset and auto stay target-only; SPECULATOR=dflash2 on one RTX names the official drafter at its pinned
-    revision to the plan and to the server. DRAFT_KV_CACHE reaches both when it is set, and neither when it is not."""
+def test_lfm3_drafts_by_default_on_one_rtx_and_plan_and_server_get_the_same_drafter(tmp_path, keys, fp8, rings):
+    """#1581: unset, auto and dflash2 on one RTX name the official drafter at its pinned revision to the plan and to
+    the server. DRAFT_KV_CACHE reaches both when it is set, and neither when it is not."""
     result = _family_launch_result(
         tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
         "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + keys,
@@ -4421,19 +4426,72 @@ def test_lfm3_drafts_only_when_asked_and_plan_and_server_get_the_same_drafter(tm
     assert result.returncode == 0, result.stderr
     serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
     plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
-    if not drafts:
-        assert "--draft " not in serve and "--drafter-snapshot" not in plan and "--draft-fp8" not in serve
-        assert "--draft-kv-cache" not in serve and "--draft-kv-cache" not in plan
-        assert ("DRAFT_KV_CACHE=bf16 is ignored with SPECULATOR=off" in result.stderr) == ("DRAFT_KV_CACHE" in keys)
-        return
-    pinned = "models--LiquidAI--LFM3-1.7B-DFlash2/snapshots/2e5428869729d8afd7824b06d88c531d06593a92"
-    assert _kv_flag(serve, "--draft").endswith(pinned) and _kv_flag(plan, "--drafter-snapshot").endswith(pinned)
+    assert _kv_flag(serve, "--draft").endswith(LFM3_DRAFTER) and _kv_flag(plan, "--drafter-snapshot").endswith(LFM3_DRAFTER)
     assert _kv_flag(plan, "--speculator") == "dflash2"
     assert _kv_flag(serve, "--draft-fp8") == fp8
     if rings is None:
         assert "--draft-kv-cache" not in serve and "--draft-kv-cache" not in plan
     else:
         assert _kv_flag(serve, "--draft-kv-cache") == rings and _kv_flag(plan, "--draft-kv-cache") == rings
+    note = "note: LFM3 drafts with DFlash2 (LiquidAI/LFM3-1.7B-DFlash2); SPECULATOR=off disables it"
+    assert result.stderr.count(note) == ("SPECULATOR=dflash2" not in keys)
+
+
+@pytest.mark.parametrize("cards,drafts", [
+    ("", True), ("RTX_GPUS=auto\n", True), ("COORDINATOR_GPUS=1\n", True), ("RTX_GPUS=2\nCOORDINATOR_SPLIT=off\n", True),
+    ("COORDINATOR_GPUS=0,1\n", False),
+])
+def test_lfm3_default_drafter_follows_the_cards_the_launch_uses(tmp_path, cards, drafts):
+    """On a machine with two cards, a launch that names none takes one and drafts; two named cards are two."""
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "SPARK_COUNT=0\nEXPERT_BACKEND=local\n" + cards, extra_args=("--wip", "lfm3-test"),
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert (_kv_flag(plan, "--rtx"), _kv_flag(plan, "--speculator")) == (("1", "dflash2") if drafts else ("2", "off"))
+    assert ("--draft " in serve) == drafts and ("--split-device 1" in serve) != drafts
+
+
+@pytest.mark.parametrize("keys,reason", [
+    ("RTX_GPUS=1\nSPECULATOR=off\n", None),
+    ("RTX_GPUS=1\nSPECULATOR=off\nDRAFT_KV_CACHE=bf16\n", None),
+    ("RTX_GPUS=2\n", "the drafter runs on one RTX"),
+    ("RTX_GPUS=2\nSPECULATOR=auto\n", "the drafter runs on one RTX"),
+    ("RTX_GPUS=2\nGQA_KV_CACHE=i4m\n", "the drafter runs on one RTX"),
+    ("RTX_GPUS=2\nSPECULATOR=off\n", None),
+    ("RTX_GPUS=1\nGQA_KV_CACHE=i4m\n", "the drafter does not run over BMS KV pages"),
+    ("RTX_GPUS=1\nGQA_KV_CACHE=i8:i4m\nSPECULATOR=auto\n", "the drafter does not run over BMS KV pages"),
+])
+def test_lfm3_serves_without_its_drafter_when_off_or_where_it_does_not_run(tmp_path, keys, reason):
+    """Neither the plan nor the server hears of a drafter, none has to be on the machine, and auto says why once."""
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "SPARK_COUNT=0\nEXPERT_BACKEND=local\n" + keys,
+        extra_args=("--wip", "lfm3-test"), stage_lfm3_dflash2=False,
+    )
+    assert result.returncode == 0, result.stderr
+    serve = next(line for line in result.stderr.splitlines() if "serve-lfm3 --snapshot" in line)
+    plan = next(line for line in result.stderr.splitlines() if "cuteafd plan" in line and "--deployment" in line)
+    assert _kv_flag(plan, "--speculator") == "off" and "--drafter-snapshot" not in plan
+    assert not any(flag in serve for flag in ("--draft ", "--draft-fp8", "--draft-kv-cache")) and "--draft-kv-cache" not in plan
+    notes = [line for line in result.stderr.splitlines() if line.startswith("note: LFM3 ")]
+    assert len(notes) == (reason is not None) and all(reason in note for note in notes), notes
+    assert ("DRAFT_KV_CACHE=bf16 is ignored with SPECULATOR=off" in result.stderr) == ("DRAFT_KV_CACHE" in keys)
+
+
+@pytest.mark.parametrize("keys", ["", "SPECULATOR=dflash2\n"])
+def test_lfm3_without_its_drafter_on_the_machine_names_the_download(tmp_path, keys):
+    result = _family_launch_result(
+        tmp_path, LFM3_FIXTURE_CONFIG, "LiquidAI/LFM3-1.7B-NVFP4",
+        "RTX_GPUS=1\nSPARK_COUNT=0\nEXPERT_BACKEND=local\n" + keys,
+        extra_args=("--wip", "lfm3-test"), stage_lfm3_dflash2=False,
+    )
+    assert result.returncode == 1, result.stderr
+    assert ("download it (hf download LiquidAI/LFM3-1.7B-DFlash2 --revision 2e5428869729d8afd7824b06d88c531d06593a92) "
+            "or set SPECULATOR=off") in result.stderr
+    assert "serve-lfm3 --snapshot" not in result.stderr
 
 
 @pytest.mark.parametrize("speculator", ["dflash2", "off"])
