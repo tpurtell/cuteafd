@@ -138,7 +138,8 @@ engine and 3.19 in the reference (380 rounds).
   the restored frontier and warms up over the following tokens (the loss is measured above).
 - **Limits.** No token tree or longer blocks.
 - **Drafter rings.** `DRAFT_KV_CACHE` stores them as `fp8` (the default), `bf16` or `i8`; the plan
-  charges the format that is set.
+  charges the format that is set. The in-process LFM3 sidecar always uses FP8 drafter
+  projections and rings, independently of the primary model's `DRAFT_KV_CACHE` and `SPECULATOR_FP8`.
 
 Target-only decode on RTX PRO 6000 measures 536.34 / 3,676.88 / 7,428.45 tok/s (1× RTX TP1) and
 672.65 / 4,179.06 / 7,631.67 tok/s (2× RTX TP2 heads) at C1 / C8 / C16 (separate qualification

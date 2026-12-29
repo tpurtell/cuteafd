@@ -74,6 +74,8 @@ def copy_launcher_shared_inputs(source_root, destination_root):
 def fake_lfm3_sizing(pool=131072, slots=8, rows=4096, dflash2=False, ranks=1):
     """Launcher stub. Fixed owner samples from #1582, varying only the full KV pool."""
     size = dict(sms=188, pool_tokens=pool, max_sequences=slots, prefill_rows=rows, dflash2=dflash2,
+                blas_handle_bytes=64 << 20 if dflash2 else 0,
+                blas_init_bytes=246 << 20 if dflash2 else 0,
                 weights_bytes=2_336_345_472 if dflash2 else 1_829_707_264,
                 kv_bytes=926_248_960 + (pool - 131072) * 6336,
                 workspace_bytes=344_790_032 if dflash2 else 314_629_904,

@@ -784,7 +784,10 @@ shared_lfm3_args() {
   lfm3_enabled=0 lfm3_pinned=0
   lfm3_pool="" lfm3_max_concurrent="" lfm3_prefill_chunk="" lfm3_gpu_sel="" lfm3_rev="" lfm3_aliases=""
   lfm3_model_id="" lfm3_snapshot=""
-  local lfm3_spec
+  # Keep the primary snapshot and mount list intact while checking companions.
+  local RELEASE_HUB_SNAPSHOT
+  local -a RELEASE_HUB_MOUNTS
+  local lfm3_spec rel="" draft_path=""
   lfm3_spec="$(get SIDECAR_LFM3 "")"
   if [[ -n "$lfm3_spec" && "$lfm3_spec" != off ]]; then
     [[ "$primary_family" != lfm3 ]] ||
@@ -808,7 +811,6 @@ shared_lfm3_args() {
       [[ -n "$lfm3_rev" ]] || lfm3_rev="$default_lfm3_rev"
     elif [[ "$lfm3_spec" == /* ]]; then
       lfm3_snapshot="$(release_resolve_bounded "$lfm3_spec")" || exit 2
-      [[ -d "$lfm3_snapshot" ]] || release_die "SIDECAR_LFM3 local snapshot directory not found: $lfm3_spec"
       lfm3_model_id="$default_lfm3_id"
       lfm3_mount_args+=(-v "$lfm3_snapshot:$lfm3_snapshot:ro")
     elif [[ "$lfm3_spec" == */* && "$lfm3_spec" != *[[:space:]]* ]]; then
@@ -827,11 +829,11 @@ shared_lfm3_args() {
       fi
       [[ "$lfm3_rev" =~ ^[0-9a-f]{40,64}$ ]] ||
         release_die "resolved SIDECAR_LFM3_REVISION is not 40..64 lowercase hex: $lfm3_rev"
-      local rel="hub/models--${lfm3_model_id//\//--}/snapshots/$lfm3_rev"
-      lfm3_snapshot="$(release_resolve_bounded "$hf_home/$rel")" || exit 2
-      [[ -d "$lfm3_snapshot" ]] ||
-        release_die "SIDECAR_LFM3 snapshot is missing: $lfm3_model_id@$lfm3_rev ($hf_home/$rel)"
+      rel="hub/models--${lfm3_model_id//\//--}/snapshots/$lfm3_rev"
+      release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$rel"
+      lfm3_snapshot="$RELEASE_HUB_SNAPSHOT"
     fi
+    lfm3_require_config "$lfm3_snapshot" "SIDECAR_LFM3 snapshot missing config.json: $lfm3_snapshot"
     [[ "$lfm3_gpu_sel" != rtx:* ]] || lfm3_pinned=1
     lfm3_args=(
       --sidecar-lfm3-snapshot "$lfm3_snapshot"
@@ -846,11 +848,32 @@ shared_lfm3_args() {
     elif [[ "$lfm3_speculator" != off ]]; then
       lfm3_speculator=dflash2
       local draft_rel="hub/models--LiquidAI--LFM3-1.7B-DFlash2/snapshots/$lfm3_draft_revision"
-      [[ -f "$hf_home/$draft_rel/config.json" ]] ||
-        release_die "missing LFM3 sidecar drafter: run nest hf download LiquidAI/LFM3-1.7B-DFlash2 --revision $lfm3_draft_revision or set SIDECAR_LFM3_SPECULATOR=off"
-      lfm3_args+=(--sidecar-lfm3-draft "$container_hf_home/$draft_rel")
+      lfm3_require_config "$hf_home/$draft_rel" \
+        "missing LFM3 sidecar drafter: run nest hf download LiquidAI/LFM3-1.7B-DFlash2 --revision $lfm3_draft_revision or set SIDECAR_LFM3_SPECULATOR=off"
+      release_hub_mounts "$namespace_root" "$site_hub" "$hf_home" "$draft_rel"
+      draft_path="$RELEASE_HUB_SNAPSHOT"
+      lfm3_args+=(--sidecar-lfm3-draft "$draft_path")
     fi
+    # A custom host HF_HOME can resolve outside the mounted namespace. Bind
+    # that hub once at its real path so relative links into blobs still work.
+    if [[ -n "$rel$draft_path" && "$site_hub" == 0 && "$hf_home" != "$container_hf_home" ]]; then
+      local sidecar_hub
+      sidecar_hub="$(release_resolve_bounded "$hf_home/hub")" || exit 2
+      [[ "$sidecar_hub" == "$namespace_root/"* ]] || lfm3_mount_args+=(-v "$sidecar_hub:$sidecar_hub:ro")
+    fi
+    nest_snapshots_available "$lfm3_snapshot" ${draft_path:+"$draft_path"}
   fi
+}
+
+lfm3_require_config() {
+  local status=0
+  timeout -k 5 "${CUTEAFD_NEST_CHECK_SECONDS:-60}" test -f "$1/config.json" || status=$?
+  case "$status" in
+    0) ;;
+    1) release_die "$2" ;;
+    124|137) release_die "checkpoint unavailable: checking $1/config.json did not answer in time (SparkNest mount)" ;;
+    *) release_die "checking $1/config.json failed (status $status)" ;;
+  esac
 }
 
 shared_deployment_args() {
@@ -2193,6 +2216,8 @@ if ((restart)) && [[ "$fitq_prefill$fitq_decode" == *int8* || "$fitq_prefill$fit
     --resolve-settings-only --speculator off "${exl3_plan_args[@]}" >/dev/null ||
     release_die "${exl3_request[*]}: refused by the plan above; nothing was stopped"
 fi
+release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
+shared_deployment_args deepseek_v41 "${release_gpu_uuids[@]}"
 if ((restart && !dry_run)); then
   if ((restart_all && !RELEASE_MANAGED_LEASE)); then
     RELEASE_UNMANAGED_ALL=1
@@ -2219,8 +2244,6 @@ if ((dry_run == 0 && SPARK_COUNT > 0)) && [[ -z "$(get SPARK_MEMORY_CAP)" ]]; th
   count_args+=(--spark-memory-samples "$spark_memory_samples")
 
 fi
-release_reject_unused_keys deepseek_v41 $(_v41_allowed_keys)
-shared_deployment_args deepseek_v41 "${release_gpu_uuids[@]}"
 shared_graph_reserve_args
 v41_cap_args=(--gpu-memory-cap "$profile_cap")
 if [[ -n "$dry_run_card_memory_sample_abs" && -z "$GPU_MEMORY_CAP" ]]; then
@@ -5240,6 +5263,7 @@ audio_encoder_hash=""
   done
   release_reject_unused_keys "$family" $(_family_allowed_keys "$family" "$detected_family")
   shared_module_loading_args
+  shared_deployment_args "$family" "${coordinator_uuids[@]}"
   deployment_args=()
   deployment_peers=()
   for ((rank = 0; rank < available_sparks; rank++)); do
@@ -5319,7 +5343,6 @@ audio_encoder_hash=""
     sample_generic_spark_memory
   fi
   [[ -z "$(get KV_POOL_SIZE)" ]] || deployment_args+=(--kv-pool-size "$(get KV_POOL_SIZE)")
-  shared_deployment_args "$family" "${coordinator_uuids[@]}"
   # Only unresolved settings enter the config channel. Every other serving
   # choice is already represented by the composed argv above.
   plan_config_dir="$(cuteafd_cache_root)/run-config"

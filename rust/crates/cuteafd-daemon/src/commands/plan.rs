@@ -2207,7 +2207,7 @@ fn run_plan_with_host(mut args: PlanArgs) -> Result<()> {
             sidecar.lfm3_prefill_rows = args.sidecar_lfm3_prefill_rows;
             sidecar.validate_cpu(family == "lfm3")?;
             let layout = options.layout.as_ref().context("static LFM3 sidecar requires a deployment layout")?;
-            spec.lfm3_sizing = Some(crate::families::lfm3::serve::static_sidecar_sizing(
+            spec = spec.with_lfm3_sizing(crate::families::lfm3::serve::static_sidecar_sizing(
                 &sidecar, layout, &args.sidecar_lfm3_sms,
             )?);
         }

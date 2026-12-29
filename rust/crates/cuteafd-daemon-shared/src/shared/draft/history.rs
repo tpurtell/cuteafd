@@ -104,9 +104,10 @@ impl Policy {
     pub fn new(length: DraftLength, block: usize, head: HeadScore) -> Self {
         let spec = DrafterSpec { block, head, copy: copy::COPY_EXTENSION };
         let history = DraftHistory::new(spec, length.control()).with_cut_rule(length.cut_rule());
+        console::with_draft_totals(|engine| engine.enabled.store(
+            block > 0 && history.control() != DraftControl::Off, std::sync::atomic::Ordering::Relaxed,
+        ));
         if !console::is_sidecar_scope() {
-            SPECULATION_ENABLED.store(block > 0 && history.control() != DraftControl::Off,
-                std::sync::atomic::Ordering::Relaxed);
             cuteafd_bench::context::set_resolved("draft-mode", &length.label(block));
         }
         tracing::info!(policy = %history.control().label(), block, head = ?head, copy_positions = spec.copy,
@@ -264,10 +265,8 @@ fn readback_for(control: DraftControl, traced: bool) -> (bool, bool) {
     (traced, control == DraftControl::History || traced)
 }
 
-static SPECULATION_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 pub fn speculation_enabled() -> bool {
-    SPECULATION_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+    console::with_draft_totals(|engine| engine.enabled.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 // Numeric tickets stay engine-local; HTTP ids join response usage to this trace.
@@ -501,6 +500,13 @@ mod tests {
             assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&result.stderr));
             return Ok(());
         }
+        use cuteafd_api::usage::{Counters, Record, UsageHandle, UsageSink};
+        #[derive(Default)]
+        struct Sink(Counters);
+        impl UsageSink for Sink {
+            fn record(&self, _: Record) {}
+            fn counters(&self) -> &Counters { &self.0 }
+        }
         let sidecar = Arc::new(console::EngineTotals::new());
         {
             let _scope = console::scope_sidecar(sidecar.clone());
@@ -508,6 +514,12 @@ mod tests {
                 Policy::new(length(None), 15, HeadScore::Logit));
             assert!(settings.0.is_empty());
             assert!(policy.trace.is_none() && Trace::open()?.is_none());
+            // One emitted token can finish the request before the first verification round.
+            let usage = UsageHandle::new(Record { rid: "sidecar".into(), ..Default::default() }, Arc::new(Sink::default()));
+            let _ticket = console::Ticket::new(7, 0, Some(usage.clone()));
+            assert_eq!(usage.speculation(), Some(serde_json::json!({
+                "request_id": "sidecar", "proposed": 0, "accepted": 0, "cycles": 0,
+            })));
             constraints::record_round_stats(true, TruncationReason::StopToken, false, 0);
             assert_eq!(snapshot()["block"], 15);
             assert_eq!(snapshot()["constrained"]["stop_truncated_rounds"], 1);
@@ -517,6 +529,10 @@ mod tests {
         // A primary started afterwards still opens its own writer and reports its own block.
         let primary = Policy::new(length(None), 4, HeadScore::None);
         assert!(primary.trace.is_some() && speculation_enabled());
+        {
+            let _scope = console::scope_sidecar(Arc::new(console::EngineTotals::new()));
+            assert!(!speculation_enabled(), "a target-only sidecar must not inherit primary speculation");
+        }
         assert_eq!(snapshot()["block"], 4);
         assert_eq!(snapshot()["constrained"]["stop_truncated_rounds"], 0);
         {

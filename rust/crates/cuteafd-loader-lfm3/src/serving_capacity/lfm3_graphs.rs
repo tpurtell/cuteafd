@@ -261,6 +261,19 @@ pub fn select(launch: &Launch, snapshot: &Path, manifest: &Value) -> Result<Sele
     padded(launch)
 }
 
+/// The static sidecar owns a separate TP1 graph cache. Primary graph
+/// overrides describe the primary alone, including on a shared device.
+pub fn static_sidecar(launch: &Launch) -> Result<Selection> {
+    ensure!(launch.ranks == 1 && launch.requested == BucketsMode::Off, "LFM3 sidecar requires padded TP1 graphs");
+    let reserve = if !launch.decode_graphs {
+        graph_reserve::disabled(0)
+    } else {
+        let ws = if launch.drafter { drafter_working_set() } else { working_set(1, 0).context("missing TP1 census")? };
+        graph_reserve::resolve_working_set(None, None, None, 0, ws)?
+    };
+    Ok(Selection { reserves: vec![reserve], live_programs: Vec::new() })
+}
+
 fn padded(launch: &Launch) -> Result<Selection> {
     let reserves = (0..launch.ranks)
         .map(|rank| {
@@ -314,6 +327,32 @@ mod tests {
             peer_host_hooks: false,
             drafter: false,
         }
+    }
+
+    #[test]
+    fn static_sidecar_ignores_primary_graph_overrides() -> Result<()> {
+        // Keep process environment changes out of other tests.
+        const CHILD: &str = "CUTEAFD_TEST_LFM3_SIDECAR_GRAPHS";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .arg("static_sidecar_ignores_primary_graph_overrides")
+                .env(CHILD, "1")
+                .env("CUTEAFD_GPU_GRAPH_RESERVE", "2g")
+                .env("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA", "64m")
+                .env("CUTEAFD_GPU_GRAPH_RESERVE_EXTRA_CAP", "32m")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}{}", String::from_utf8_lossy(&result.stderr));
+            return Ok(());
+        }
+        let mut launch = Launch { ranks: 1, ..measured_launch(BucketsMode::Off) };
+        assert!(select(&launch, Path::new(""), &Value::Null).is_err());
+        assert_eq!(static_sidecar(&launch)?.reserves[0].bytes, 122 * MIB);
+        launch.drafter = true;
+        assert_eq!(static_sidecar(&launch)?.reserves[0].bytes, 126 * MIB);
+        launch.decode_graphs = false;
+        assert_eq!(static_sidecar(&launch)?.reserves[0].bytes, 0);
+        Ok(())
     }
 
     #[test]

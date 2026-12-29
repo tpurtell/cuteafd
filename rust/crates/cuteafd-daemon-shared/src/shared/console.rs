@@ -64,6 +64,7 @@ pub struct EngineTotals {
 
 #[derive(Default)]
 pub(super) struct DraftTotals {
+    pub(super) enabled: std::sync::atomic::AtomicBool,
     pub(super) draft_policy: std::sync::Mutex<Option<Arc<Value>>>,
     pub(super) constrained: super::constraints::RoundStats,
 }
@@ -489,7 +490,7 @@ impl Ticket {
     pub fn new(id: u64, lane: u8, usage: Option<cuteafd_api::usage::UsageHandle>) -> Self {
         let sidecar = current_sidecar_totals();
         if let Some(usage) = &usage {
-            if sidecar.is_none() && crate::shared::draft::history::speculation_enabled() {
+            if crate::shared::draft::history::speculation_enabled() {
                 usage.enable_speculation();
             }
             if sidecar.is_none() {

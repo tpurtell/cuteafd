@@ -23,7 +23,7 @@ import pytest
 
 from launcher_sandbox import FAKE_GPU_UUIDS, fake_gpus, fake_lfm3_sizing, fake_nvidia_smi
 from test_run_family_dispatch import (
-    LFM3_FIXTURE_CONFIG, LFM3_DRAFTER, _deployment_plans,
+    LFM3_FIXTURE_CONFIG, LFM3_DRAFTER, _deployment_plans, _nothing_stopped,
     SPLIT_CONFIGS,
     _family_launch_result as _base_family_launch_result,
 )
@@ -110,12 +110,14 @@ def test_lfm3_prices_each_candidate_in_logical_order(tmp_path: Path, monkeypatch
     ])
     plan = json.loads(deployment.read_text())
     sizes = plan["lfm3_sizing"] = fake_lfm3_sizing(dflash2=True, ranks=2)
-    # Attention scratch at 170 vs 188 SMs with eight active sequences.
-    delta = 8 * 532_480
+    # The measured owner split includes attention scratch under Category::Drafter.
+    attention_delta, fp8_delta = 8 * 532_480, 26_752_000 - 25_695_232
+    delta = attention_delta + fp8_delta
     sizes[smaller]["sms"] = 170
-    sizes[smaller]["weights_bytes"] -= delta  # Category::Drafter includes attention scratch.
+    sizes[smaller]["weights_bytes"] -= attention_delta
+    sizes[smaller]["workspace_bytes"] -= fp8_delta
     deployment.write_text(json.dumps(plan))
-    large = 3_739_505_040
+    large = 3_739_505_040 + (64 + 246) * MIB
     floor = 4 * GIB - large + 1
     monkeypatch.setattr(sys, "argv", [str(SELECTOR), "sidecar-admit", "--uuids", ",".join(uuids),
                         "--deployment", str(deployment), "--lfm3-speculator", "dflash2",
@@ -183,7 +185,7 @@ def test_sidecar_admit_succeeds_with_generous_kv_and_tracks_pool_tokens(tmp_path
 
 
 def test_sidecar_admit_requires_matching_drafter_and_charges_it_once(tmp_path: Path) -> None:
-    drafted_bytes = 3_739_505_040
+    drafted_bytes = 3_739_505_040 + (64 + 246) * MIB
     # Leave the primary one byte below its 512 MiB floor only when drafting.
     kv = drafted_bytes + 512 * MIB - 1
     deployment = _write_deployment(tmp_path / "plan.json", [
@@ -490,14 +492,64 @@ def test_static_sidecar_dflash2_is_independent_of_primary(tmp_path: Path, mode: 
         assert plan[plan.index("--sidecar-lfm3-sms") + 1] == "188"
 
 
+@pytest.mark.parametrize("failure", ["", "missing", "timeout", "dangling"])
+def test_lfm3_preflight_checks_the_mounted_hub(tmp_path: Path, failure: str) -> None:
+    source = (ROOT / "scripts/launch/run-family.sh").read_text()
+    functions = source[source.index("lfm3_draft_revision="):source.index("shared_deployment_args() {")]
+    namespace = tmp_path / "namespace"
+    (namespace / "hf-home").mkdir(parents=True)
+    hf = tmp_path / "custom"
+    hf.mkdir()
+    hub = tmp_path / "real-hub"
+    (hf / "hub").symlink_to(hub, target_is_directory=True)
+    target = _make_fake_lfm3_snapshot(hub / "models--LiquidAI--LFM3-1.7B-NVFP4/snapshots"
+                                      / "cfe4b5eabe33e828256f760f72c0af600ceff0ad")
+    draft = hub / LFM3_DRAFTER
+    if failure != "missing":
+        _make_fake_lfm3_snapshot(draft)
+    if failure == "dangling":
+        (draft / "model.safetensors").symlink_to("missing-weight")
+    script = f"""set -euo pipefail
+source "{COMMON}"
+{functions}
+namespace_root="{namespace}"
+container_hf_home="$namespace_root/hf-home"
+site_hub=0
+hf_home="{hf}"
+RELEASE_HUB_SNAPSHOT=primary
+RELEASE_HUB_MOUNTS=(primary)
+get() {{ if [[ "$1" == SIDECAR_LFM3 ]]; then echo on; else printf "%s" "${{2:-}}"; fi; }}
+nest_snapshots_available() {{ [[ "$1" == "{target}" && "$2" == "{draft}" ]]; }}
+timeout() {{
+  if [[ "{failure}" == timeout && "$*" == *DFlash2* ]]; then return 124; fi
+  command timeout "$@"
+}}
+shared_lfm3_args qwen4
+[[ "$RELEASE_HUB_SNAPSHOT" == primary && "${{RELEASE_HUB_MOUNTS[*]}}" == primary ]]
+printf '%s\n' "${{lfm3_args[@]}}" "${{lfm3_mount_args[@]}}"
+"""
+    result = subprocess.run(["bash", "-c", script], text=True, capture_output=True, timeout=10)
+    if failure:
+        assert result.returncode == 2, result.stderr
+        assert {"missing": "nest hf download", "timeout": "did not answer in time",
+                "dangling": "dangling links"}[failure] in result.stderr
+    else:
+        assert result.returncode == 0, result.stderr
+        argv = result.stdout.splitlines()
+        assert argv[argv.index("--sidecar-lfm3-snapshot") + 1] == str(target)
+        assert argv[argv.index("--sidecar-lfm3-draft") + 1] == str(draft)
+        assert argv.count(f"{hub}:{hub}:ro") == 1
+
+
 def test_missing_static_sidecar_drafter_names_download_and_opt_out(tmp_path: Path) -> None:
     snap = _make_fake_lfm3_snapshot(tmp_path / "lfm3-snap")
     result = _family_launch_result(
         tmp_path, SPLIT_CONFIGS["glm5_flash"], "test/glmf",
         f"SPECULATOR=off\nVISION=off\nAUDIO=off\nCOORDINATOR_SPLIT=off\nSIDECAR_LFM3={snap}\n",
-        physical_gpus=(0,), stage_lfm3_dflash2=False,
+        physical_gpus=(0,), stage_lfm3_dflash2=False, restart=True,
     )
     assert result.returncode == 2, result.stderr
+    _nothing_stopped(result)
     assert "nest hf download LiquidAI/LFM3-1.7B-DFlash2 --revision " in result.stderr
     assert "SIDECAR_LFM3_SPECULATOR=off" in result.stderr and "docker run -d" not in result.stderr
 
@@ -1184,6 +1236,7 @@ def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_d
         f')\n'
         f'get() {{ printf "%s" "${{cfg[$1]:-${{2:-}}}}"; }}\n'
         f'shared_module_loading_args() {{ :; }}\n'
+        f'nest_snapshots_available() {{ :; }}\n'
         f'{shared_sidecar_fn}\n'
         f'shared_lfm3_args qwen4\n'
         f'shared_sidecar_args qwen4 "{{}}" "{FAKE_GPU_UUIDS[0]},{FAKE_GPU_UUIDS[1]}"\n'
@@ -1215,6 +1268,7 @@ def test_run_family_sidecar_headroom_summary_is_per_device_and_elastic_recheck_d
         f')\n'
         f'get() {{ printf "%s" "${{cfg[$1]:-${{2:-}}}}"; }}\n'
         f'shared_module_loading_args() {{ :; }}\n'
+        f'nest_snapshots_available() {{ :; }}\n'
         f'{shared_sidecar_fn}\n'
         f'shared_lfm3_args qwen4\n'
         f'shared_sidecar_args qwen4 "{{}}" "{FAKE_GPU_UUIDS[0]}"\n'

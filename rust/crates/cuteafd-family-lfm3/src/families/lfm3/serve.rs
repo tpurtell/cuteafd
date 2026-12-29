@@ -902,7 +902,7 @@ struct StaticSidecarPlan {
 }
 
 impl StaticSidecarPlan {
-    fn new(spec: &InProcessSidecarSpec, checkpoint: &Checkpoint, manifest: &serde_json::Value, sms: usize) -> Result<Self> {
+    fn new(spec: &InProcessSidecarSpec, checkpoint: &Checkpoint, sms: usize) -> Result<Self> {
         let (formats, prefill, decode_rows, max_context) = spec.validate_cpu()?;
         let ceiling = crate::shared::context::checkpoint_context_config(
             &checkpoint.config, &spec.manifest, "lfm3", max_context,
@@ -920,7 +920,7 @@ impl StaticSidecarPlan {
             peer_host_hooks: cuteafd_loader_placement::serving_capacity::peer_graph_host_hooks(),
             drafter: spec.draft.is_some(),
         };
-        let selection = lfm3_graphs::select(&launch, &checkpoint.snapshot, manifest)?;
+        let selection = lfm3_graphs::static_sidecar(&launch)?;
         let slots = spec.max_sequences;
         let drafter = spec.draft.as_deref().map(|snapshot| {
             let config = cuteafd_loader_lfm3::families::lfm3::Config::parse(checkpoint)?;
@@ -969,6 +969,9 @@ impl StaticSidecarPlan {
 pub fn static_sidecar_sizing(
     args: &api::SidecarArgs, layout: &cuteafd_loader_plan::plan::layout::LayoutOptions, physical_sms: &[u32],
 ) -> Result<Vec<Lfm3Sizing>> {
+    use cuteafd_loader_placement::placement::planner::serving::{
+        SM120_BLAS_HANDLE_BYTES, SM120_BLAS_INIT_BYTES, SM120_EAGER_BLAS_EXTRA_BYTES,
+    };
     let ranks = layout.rtx_bytes.len();
     ensure!(physical_sms.is_empty() || physical_sms.len() == ranks,
         "--sidecar-lfm3-sms needs one SM count per coordinator GPU ({ranks})");
@@ -989,19 +992,25 @@ pub fn static_sidecar_sizing(
             sizes.push(size.clone());
             continue;
         }
-        let plan = StaticSidecarPlan::new(&spec, &checkpoint, &manifest, sms as usize)?;
-        let native = programs::inventory(&manifest, 1, plan.launch.formats)?;
+        let plan = StaticSidecarPlan::new(&spec, &checkpoint, sms as usize)?;
+        let native = programs::sidecar_inventory(&manifest, plan.launch.formats,
+            plan.drafter.as_ref().map(|_| plan.launch.decode_rows))?;
         ensure!(plan.launch.prefill_rows <= native.rows as u64 && plan.launch.decode_rows <= native.head_rows,
             "LFM3 sidecar rows exceed native capacities");
         let admitted = plan.admit(&checkpoint, &[(capacity, capacity)], None, host, native.scratch_bytes)?;
         let (weights_bytes, kv_bytes, workspace_bytes, graphs_bytes) =
             sidecar_owner_bytes(&admitted.plan, &plan.selection.reserves);
+        // The target is pure CuTe. Only the drafter's BF16 vocabulary
+        // projection opens a cuBLAS handle, before the primary samples VRAM.
+        let dflash2 = plan.drafter.is_some();
         sizes.push(Lfm3Sizing {
             sms,
             pool_tokens: admitted.plan.pool_tokens,
             max_sequences: plan.slots,
             prefill_rows: admitted.capacity.rows,
-            dflash2: plan.drafter.is_some(),
+            dflash2,
+            blas_handle_bytes: if dflash2 { SM120_BLAS_HANDLE_BYTES } else { 0 },
+            blas_init_bytes: if dflash2 { SM120_BLAS_INIT_BYTES + SM120_EAGER_BLAS_EXTRA_BYTES } else { 0 },
             weights_bytes, kv_bytes, workspace_bytes, graphs_bytes,
         });
     }
@@ -1250,7 +1259,7 @@ pub async fn spawn_in_process_sidecar(spec: InProcessSidecarSpec) -> Result<Runn
             let library = Arc::new(unsafe { NativeLibrary::load(&boot.native_lib)? });
             library.cuda_set_device(boot.device)?;
             let manifest = programs::manifest(&boot.manifest)?;
-            let plan = StaticSidecarPlan::new(&boot, &checkpoint, &manifest, library.sm_count()?)?;
+            let plan = StaticSidecarPlan::new(&boot, &checkpoint, library.sm_count()?)?;
             let formats = plan.launch.formats;
             let decode_rows = plan.launch.decode_rows;
             let unit_rows = usize::try_from(plan.launch.prefill_rows)?;
@@ -2227,7 +2236,10 @@ mod tests {
         let on = static_sidecar_sizing(&args, &layout, &[])?;
         assert_eq!((on[0].sms, on[1].sms), (170, 188));
         let resident = |s: &Lfm3Sizing| s.weights_bytes + s.workspace_bytes + s.graphs_bytes + s.kv_bytes;
-        assert!(resident(&on[1]) > resident(&on[0]));
+        // Attention scales with the 32 active sequences. FP8 scratch is the
+        // maximum across projections (gate/up at 170 SMs, down at 188).
+        assert_eq!(on[1].weights_bytes - on[0].weights_bytes, 32 * 532_480);
+        assert_eq!(on[1].workspace_bytes - on[0].workspace_bytes, 26_752_000 - 25_695_232);
         assert!(static_sidecar_sizing(&args, &layout, &[188]).is_err());
         let capped = LayoutOptions { rtx_bytes: vec![32 << 30; 2], ..layout };
         let reversed = static_sidecar_sizing(&args, &capped, &[188, 170])?;
@@ -2235,17 +2247,20 @@ mod tests {
         assert_eq!(resident(&reversed[1]), resident(&on[0]));
         let (off, on) = (&off[1], &on[1]);
         assert!(!off.dflash2 && on.dflash2);
+        assert_eq!((off.blas_handle_bytes, off.blas_init_bytes), (0, 0));
+        assert_eq!((on.blas_handle_bytes, on.blas_init_bytes), (64 << 20, 246 << 20));
         assert_eq!((on.pool_tokens, on.max_sequences, on.prefill_rows), (131072, 40, 512));
         let spec = InProcessSidecarSpec::from_args(&args, PathBuf::new(), path, 1)?;
         let checkpoint = Checkpoint::open(&target)?;
-        let plan = StaticSidecarPlan::new(&spec, &checkpoint, &manifest, 188)?;
+        let plan = StaticSidecarPlan::new(&spec, &checkpoint, 188)?;
         let drafter = plan.drafter.as_ref().context("sidecar drafter")?;
         assert_eq!((drafter.capacity.context_slots, drafter.capacity.max_batch_sequences), (40, 32));
         assert!(matches!(scheduler_drafts(Some(drafter)), scheduler::Drafts::Neural { depth: 15 }));
         assert!(on.weights_bytes >= off.weights_bytes + drafter.weight_bytes());
         assert!(on.workspace_bytes > off.workspace_bytes);
         assert_eq!(on.kv_bytes, off.kv_bytes);
-        let native = programs::inventory(&manifest, 1, plan.launch.formats)?;
+        let native = programs::sidecar_inventory(&manifest, plan.launch.formats,
+            plan.drafter.as_ref().map(|_| plan.launch.decode_rows))?;
         let admitted = plan.admit(&checkpoint, &[(90 << 30, 96 << 30)], None,
             crate::shared::prefix::budget::HostMemory { total: 128 << 30, available: 96 << 30 },
             native.scratch_bytes)?;

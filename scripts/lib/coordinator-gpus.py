@@ -248,9 +248,10 @@ def planned_lfm3_sidecar_bytes(
             or sizing.get("prefill_rows") != prefill_rows or sizing.get("dflash2") is not dflash2):
         raise SelectionError("deployment LFM3 sizing does not match sidecar pool, concurrency, prefill or drafter")
     total = 0
-    for key in ("weights_bytes", "kv_bytes", "workspace_bytes", "graphs_bytes"):
+    for key in ("weights_bytes", "kv_bytes", "workspace_bytes", "graphs_bytes", "blas_handle_bytes", "blas_init_bytes"):
         value = sizing.get(key)
-        if type(value) is not int or value < 0 or (key != "graphs_bytes" and value == 0):
+        required = key in ("weights_bytes", "kv_bytes", "workspace_bytes") or (dflash2 and key == "blas_handle_bytes")
+        if type(value) is not int or value < 0 or (required and value == 0) or (not dflash2 and key.startswith("blas_") and value):
             raise SelectionError(f"invalid deployment LFM3 {key}")
         total += value
     return total
