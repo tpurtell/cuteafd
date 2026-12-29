@@ -9,6 +9,16 @@ by `scripts/build/release-scope.py default-matrix`. `CUTEAFD_RELEASE_MATRIX`
 overrides that default; `--scope` selects families or cards for development builds,
 while publication requires `all` and complete image inventories.
 
+Spark WIP builds keep kache L1 on local NVMe. On the six RoCE Sparks,
+`CUTEAFD_KACHE_REMOTE` defaults to `/mnt/sparknest/build-cache/kache`.
+LAN seeds use L1 alone unless explicitly set to that path. Set the variable
+to an empty string to disable L2. L2 requires a writable SparkNest directory
+and the immutable ARM64 binary at `<cache root>/tools/aarch64/<SHA256>/kache`
+with the digest pinned in `scripts/build/build-cache-plan.py`. A custom
+`CUTEAFD_KACHE_SPARK` executable must match the same digest for L2.
+Without both prerequisites builds use L1 alone. Recreate WIP containers
+when changing L2 settings. The stock host installer does not enable L2.
+
 Ling-3.3-flash (`ling33`) requires a development build. Start with the
 [pinned FITQ 2.0 examples](#ling-33-flash-serving).
 Leaving `SPECULATOR` unset or choosing `auto` drafts with dSpark, on every layout and with the FITQ 2.0

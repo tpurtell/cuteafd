@@ -62,6 +62,25 @@ cuteafd_kache_setup() {
   wrapper="$(command -v -- "$( [[ "$CUTEAFD_KACHE" == 1 ]] && printf kache || printf '%s' "$CUTEAFD_KACHE" )" 2>/dev/null)" || {
     cuteafd_compiler_cache_warn "kache not found ($CUTEAFD_KACHE)"; return 0;
   }
+  local pin="${CUTEAFD_KACHE_IMMUTABLE_SHA256:-}"
+  if [[ -n "${CUTEAFD_WIP_DEV_IMAGE_ID:-}" && -n "$remote" && -z "$pin" ]]; then
+    printf 'warning: unpinned WIP kache, keeping L1\n' >&2
+    remote=
+  fi
+  if [[ -n "$pin" ]]; then
+    # Recheck the actual Docker bind before execution, including on reuse.
+    if [[ ! "$pin" =~ ^[0-9a-f]{64}$ || "$(sha256sum "$wrapper")" != "$pin  $wrapper" ]]; then
+      cuteafd_compiler_cache_warn 'immutable kache binary changed'; return 0
+    fi
+    # Keep daemon sockets private to this WIP build. A stock L1 daemon may
+    # already be running against the same NVMe store in another container.
+    export KACHE_RUNTIME_DIR="$build_dir/kache-run" KACHE_PREFETCH_ENABLED=0
+    unset KACHE_SOCKET_PATH
+    if ! timeout -k 1 3 test -w "$remote"; then
+      printf 'warning: Spark kache L2 unavailable, keeping L1\n' >&2
+      remote=
+    fi
+  fi
   [[ -x "$wrapper" ]] && timeout 5 "$wrapper" --version >/dev/null 2>&1 || {
     cuteafd_compiler_cache_warn "kache is not executable on $(uname -m)"; return 0;
   }
@@ -77,7 +96,7 @@ cuteafd_kache_setup() {
      ! mkdir -p "$cache" "$build_dir/compiler-cache"; then
     cuteafd_compiler_cache_warn "local cache unavailable ($cache)"; return 0
   fi
-  if [[ -n "$remote" ]]; then
+  if [[ -n "$remote" && -z "$pin" ]]; then
     # Run the probe out of process: an unavailable hard NFS mount must not hang a build.
     if ! timeout -k 1 3 python3 - "$remote" <<'PY'
 import os, sys, tempfile
@@ -101,7 +120,7 @@ PY
     cuteafd_compiler_cache_warn "no kache size cap (${CUTEAFD_KACHE_MAX_SIZE:-default})"; return 0
   fi
   config="$build_dir/compiler-cache/config.toml"
-  if ! python3 - "$config" "$remote" "$(uname -m)" "$max_size" <<'PY'
+  if ! python3 - "$config" "$remote" "$(uname -m)" "$max_size" "$pin" <<'PY'
 import json, sys
 from pathlib import Path
 text = '''[cache]
@@ -116,6 +135,8 @@ build_script_hermetic = false
 if sys.argv[2]:
     # kache v1 shares mutable prediction records with configured remotes.
     text += 'input_predictions = false\n'
+    if sys.argv[5]:
+        text += 'prefetch_enabled = false\n'
     text += '\n[cache.remote]\ntype = "filesystem"\npath = ' + json.dumps(sys.argv[2])
     text += '\nprefix = ' + json.dumps('artifacts/' + sys.argv[3]) + '\n'
 Path(sys.argv[1]).write_text(text)
@@ -202,6 +223,11 @@ PY
     export KACHE_INPUT_PREDICTIONS=0
   fi
   export KACHE_VERIFY_RESTORES=always
+  # kache auto-starts for publication, but the first lookup skips a stopped
+  # daemon. Start before the first compiler invocation on a cold Spark.
+  if [[ -n "$pin" && -n "$remote" ]] && ! timeout -k 1 10 "$wrapper" daemon start; then
+    printf 'warning: Spark kache daemon unavailable, remote lookups may miss\n' >&2
+  fi
   export CUTEAFD_KACHE_WARNING_DIR="$build_dir/compiler-cache/warned"
   # Each build starts cached: an earlier build's fallback (the directory holds
   # its first-failure record, so rmdir alone never cleared it) must not persist.

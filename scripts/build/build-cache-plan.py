@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -18,6 +19,37 @@ spec.loader.exec_module(filesystem)
 spec = importlib.util.spec_from_file_location("kache_max_size", Path(__file__).with_name("kache-max-size.py"))
 kache_max_size = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(kache_max_size)
+
+
+# Enable only after review of a reproducible ARM64 release from immutable
+# fork 1dbb7710c26a6f0db569a2cea0febae89539c998. Never trust --version.
+IMMUTABLE_SHA = ""
+NEST = Path("/mnt/sparknest/build-cache/kache")
+ROCE = {"ostrich", "dodo", "emu", "kiwi", "rhea", "moa"}
+
+
+def spark_kache_binary(root: Path, requested: str) -> Path | None:
+    host = platform.node().split(".")[0]
+    remote = os.environ.get("CUTEAFD_KACHE_REMOTE", str(NEST) if host in ROCE else "")
+    if not remote or not IMMUTABLE_SHA:
+        return None
+    binary = root / "tools/aarch64" / IMMUTABLE_SHA / "kache" if requested == "1" else Path(requested)
+    try:
+        if remote != str(NEST):
+            raise ValueError(f"expected {NEST}")
+        if (not binary.is_absolute() or binary.is_symlink() or "," in str(binary)
+                or not binary.is_file() or not os.access(binary, os.X_OK)):
+            raise ValueError(f"missing immutable kache at {binary}")
+        if hashlib.sha256(binary.read_bytes()).hexdigest() != IMMUTABLE_SHA:
+            raise ValueError(f"unverified kache at {binary}")
+        # Never create a directory on the backing disk when FUSE is missing.
+        subprocess.run(["timeout", "-k", "1", "3", "bash", "-ec",
+                        '[[ -d "$1" && -w "$1" && $(realpath "$1") == "$1" && '
+                        '$(findmnt -no FSTYPE -T "$1") == fuse.sparknest ]]', "bash", remote], check=True)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"warning: Spark kache L2 unavailable ({error}), keeping L1", file=sys.stderr)
+        return None
+    return binary
 
 
 def nvme_cache(path: Path) -> None:
@@ -43,6 +75,7 @@ def main() -> int:
     parser.add_argument("--container-home", required=True)
     parser.add_argument("--toolchain", required=True)
     parser.add_argument("--mode", choices=("prepare", "dry"), default="prepare")
+    parser.add_argument("--spark-wip", action="store_true")
     parser.add_argument("--arch", default=platform.machine())
     args = parser.parse_args()
     arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(args.arch, args.arch)
@@ -138,9 +171,15 @@ def main() -> int:
     argv.extend(["-e", "CUTEAFD_KACHE=", "-e", "CUTEAFD_SCCACHE_CUDA=0", "-e", "CUTEAFD_KACHE_REMOTE="])
     if enabled and os.environ.get("CUTEAFD_KACHE", "1"):
         requested = os.environ.get("CUTEAFD_KACHE", "1")
+        binary = spark_kache_binary(root, requested) if args.spark_wip and arch == "aarch64" else None
         wrapper = "/opt/cuteafd-kache"
         available = True
-        if requested != "1":
+        if binary:
+            argv.extend(["--mount", f"type=bind,src={binary},dst={wrapper},readonly",
+                         "--mount", f"type=bind,src={NEST},dst=/opt/cuteafd-kache-remote",
+                         "-e", "CUTEAFD_KACHE_REMOTE=/opt/cuteafd-kache-remote",
+                         "-e", f"CUTEAFD_KACHE_IMMUTABLE_SHA256={IMMUTABLE_SHA}"])
+        elif requested != "1":
             executable = shutil.which(requested)
             available = executable is not None
             if available:

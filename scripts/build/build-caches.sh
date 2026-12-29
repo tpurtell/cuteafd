@@ -17,7 +17,7 @@ cuteafd_build_cache_docker_args() {
   local build_root="$1" container_home="$2" tc_hash="$3" mode="${4:-prepare}"
   python3 "$(dirname "${BASH_SOURCE[0]}")/build-cache-plan.py" \
     --build-root "$build_root" --container-home "$container_home" \
-    --toolchain "$tc_hash" --mode "$mode" --arch "${5:-$(uname -m)}"
+    --toolchain "$tc_hash" --mode "$mode" --arch "${5:-$(uname -m)}" "${@:6}"
 }
 
 # The caller supplies the immutable ID admitted on the host that runs the export.

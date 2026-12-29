@@ -2313,8 +2313,8 @@ ensure_remote_container() {
   kache_max_size="$(wip_kache_max_size_arg)" || exit 2
   ssh -o BatchMode=yes "$host" bash -s -- \
     "$spark_container" "${wip_spark_image_ids[$host]}" \
-    "$(printf '%q' "${CUTEAFD_KACHE_SPARK:-__unset__}")" \
-    "$(printf '%q' "${CUTEAFD_KACHE_REMOTE:-__unset__}")" \
+    "$(printf '%q' "${CUTEAFD_KACHE_SPARK-__unset__}")" \
+    "$(printf '%q' "${CUTEAFD_KACHE_REMOTE-__unset__}")" \
     "$(printf '%q' "${CUTEAFD_KACHE_SPARK_CACHE_DIR:-__unset__}")" \
     "$(printf '%q' "${cache_staging:-__unset__}")" "${WIP_INSTANCE:-__none__}" "$wip_remote_wip_root" \
     "$(base64 -w0 "$repo_root/scripts/build/assert-build-filesystem.py")" "${CUTEAFD_SCCACHE_CUDA:-0}" "${CUTEAFD_BUILD_CACHES:-on}" "$wip_toolchain_hash" \
@@ -2342,7 +2342,9 @@ printf '%s' "$9" | base64 -d | python3 - "$root"
 mkdir -p "$root"
 cache_args=()
 export CUTEAFD_BUILD_CACHES="${11:-on}" CUTEAFD_SCCACHE_CUDA="${10:-1}"
-[[ "${3:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE="$3"
+[[ "$3" == __unset__ ]] || export CUTEAFD_KACHE="$3"
+if [[ "$4" == __unset__ ]]; then unset CUTEAFD_KACHE_REMOTE
+else export CUTEAFD_KACHE_REMOTE="$4"; fi
 [[ "${5:-__unset__}" == __unset__ ]] || export CUTEAFD_KACHE_CACHE_DIR="$5"
 # The operator's override (validated before it left raptor). Without one, drop any
 # value inherited from this host's shell: the plan sizes the store from its disk.
@@ -2353,10 +2355,17 @@ source "$6/scripts/build/build-caches.sh"
 [[ -f "$6/scripts/lib/cdi-gpus.sh" ]] || { echo "Spark CDI helper not staged" >&2; exit 2; }
 source "$6/scripts/lib/cdi-gpus.sh"
 cuteafd_build_cache_defaults
-cache_plan="$(cuteafd_build_cache_docker_args "$root" /wip/home "${12:?}")" || exit 2
+cache_plan="$(cuteafd_build_cache_docker_args "$root" /wip/home "${12:?}" prepare "$(uname -m)" --spark-wip)" || exit 2
+# A stopped container keeps its bind sources and environment across docker start.
+l2=
+while IFS= read -r arg; do
+  [[ "$arg" != CUTEAFD_KACHE_IMMUTABLE_SHA256=* ]] || l2="${arg#*=}"
+done <<<"$cache_plan"
 mapfile -t cache_args <<<"$cache_plan"
 image_id="$(docker image inspect -f '{{.Id}}' "$image")"
 if docker container inspect "$container" >/dev/null 2>&1; then
+  [[ "$(docker inspect -f '{{index .Config.Labels "io.cuteafd.kache-l2"}}' "$container")" == "$l2" ]] ||
+    { echo "$container Spark kache L2 changed; rerun ./wip.sh --recreate" >&2; exit 2; }
   if [[ "$cpu_only" == 1 ]]; then
     # Docker device requests may be CDI or legacy --gpus; fail closed even
     # for a stopped old GPU-bound seed container before docker start.
@@ -2399,6 +2408,7 @@ fi
 args=(
   run -d --init --name "$container" --restart no
   --label "io.cuteafd.build-caches=${CUTEAFD_BUILD_CACHES:-on}:${12:?}"
+  --label "io.cuteafd.kache-l2=$l2"
   --user "$(id -u):$(id -g)"
   -e HOME=/wip/home -e "USER=$(id -un)" -e "LOGNAME=$(id -un)"
   "${gpu_args[@]}" --net=host --ipc=host --security-opt seccomp=unconfined
