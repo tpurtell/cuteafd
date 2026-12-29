@@ -5,11 +5,90 @@
 //! `vllm-project/vllm-omni` `vllm_omni/diffusion/models/magi2/editing.py` (see `exp/magi2/NOTICE`).
 
 use crate::DitError;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_NUM_STEPS: usize = 16;
 pub const DEFAULT_VIDEO_SHIFT: f32 = 7.0;
 pub const DEFAULT_AUDIO_SHIFT: f32 = 3.0;
+
+/// Flow-matching ODE integrator schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenoiseScheduleKind {
+    /// Distilled MAGI-2 default shifted Flow-Matching Euler (`x_{i+1} = x_i - v_i * delta_i`).
+    #[default]
+    FlowEuler,
+    /// 2nd-order multistep Flow-Matching UniPC-2M predictor-corrector using `(v_i, v_{i-1})`
+    /// (exact on quadratic flow trajectories; reduces to Euler on step 0).
+    #[serde(rename = "flow_unipc", alias = "unipc", alias = "unipc_2m", alias = "flow_uni_pc")]
+    FlowUniPc,
+}
+
+impl DenoiseScheduleKind {
+    pub fn parse_str(s: &str) -> Result<Self, DitError> {
+        match s.to_ascii_lowercase().as_str() {
+            "euler" | "flow_euler" => Ok(Self::FlowEuler),
+            "unipc" | "flow_unipc" | "unipc_2m" => Ok(Self::FlowUniPc),
+            other => Err(DitError::InvalidArgument(format!(
+                "unsupported denoise schedule {other:?} (expected flow_euler or flow_unipc)"
+            ))),
+        }
+    }
+}
+
+/// Computes the effective velocity for one Euler or 2nd-order Flow-UniPC-2M step over
+/// `sigma_i -> sigma_{i+1}` (`delta = sigma_i - sigma_{i+1}`).
+///
+/// For `FlowUniPc` at step `i >= 1` with `h_prev = sigma_{i-1} - sigma_i > 0`:
+/// `v_eff = (1 + 0.5 * r) * v_curr - (0.5 * r) * v_prev` where `r = delta / h_prev`,
+/// so `x_{i+1} = x_i - delta * v_eff` is exact on all quadratic flows `x(t) = a + b*t + c*t^2`.
+pub fn compute_effective_velocity(
+    schedule: DenoiseScheduleKind,
+    v_curr: &[f32],
+    v_prev: Option<(&[f32], f32)>, // (v_{i-1}, h_prev = sigma_{i-1} - sigma_i)
+    delta: f32,
+) -> Vec<f32> {
+    match (schedule, v_prev) {
+        (DenoiseScheduleKind::FlowUniPc, Some((vp, h_prev)))
+            if vp.len() == v_curr.len() && h_prev > 1e-8 =>
+        {
+            let half_r = 0.5 * (delta / h_prev);
+            let c_curr = 1.0 + half_r;
+            let c_prev = -half_r;
+            v_curr
+                .iter()
+                .zip(vp)
+                .map(|(&vc, &vp_i)| c_curr * vc + c_prev * vp_i)
+                .collect()
+        }
+        _ => v_curr.to_vec(),
+    }
+}
+
+/// Combines conditional and unconditional velocities for Classifier-Free Guidance (CFG):
+/// `v_cfg = v_uncond + guidance_scale * (v_cond - v_uncond)`.
+pub fn apply_cfg_velocity(
+    v_cond: &[f32],
+    v_uncond: &[f32],
+    guidance_scale: f32,
+) -> Result<Vec<f32>, DitError> {
+    if v_cond.len() != v_uncond.len() {
+        return Err(DitError::ShapeMismatch(
+            "CFG v_cond and v_uncond length mismatch".into(),
+        ));
+    }
+    if !guidance_scale.is_finite() || guidance_scale < 0.0 {
+        return Err(DitError::InvalidArgument(format!(
+            "invalid guidance_scale {guidance_scale}"
+        )));
+    }
+    Ok(v_cond
+        .iter()
+        .zip(v_uncond)
+        .map(|(&vc, &vu)| vu + guidance_scale * (vc - vu))
+        .collect())
+}
 
 /// Flow-matching shifted noise schedule: `sigma(u; shift) = shift * u / (1 + (shift - 1) * u)`
 /// over `u_i = 1 - i / steps` for `i = 0..=steps` (returns `steps + 1` values, ending at `0.0`).

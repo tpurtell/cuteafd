@@ -7,6 +7,7 @@
 //! (see `exp/magi2/NOTICE`).
 
 pub mod attention;
+pub mod chunk_cache;
 pub mod cuda_ops;
 pub mod engine;
 pub mod grouped;

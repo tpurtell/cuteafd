@@ -124,11 +124,27 @@ pub fn video_seconds(latent_t: usize, fps: f64) -> f64 {
 
 /// Exact `_Clock` & `_coords` sequence layout from `SandAI-org/MAGI-2` `data_proxy.py:72-192`.
 pub fn build_sequence(spec: &SequenceBuildSpec) -> Result<BuiltSequence, DitError> {
+    build_sequence_with_chunk_offset(spec, 0.0, 0)
+}
+
+/// Chunk-aware `_Clock` & `_coords` sequence layout for autoregressive multi-chunk generation:
+/// shifts temporal positions by `chunk_time_offset_sec` (in seconds, scaled by `TIME_POS_FPS`)
+/// and shifts reference/text cursor indices cleanly for chunk `chunk_idx`.
+pub fn build_sequence_with_chunk_offset(
+    spec: &SequenceBuildSpec,
+    chunk_time_offset_sec: f64,
+    chunk_cursor_offset: usize,
+) -> Result<BuiltSequence, DitError> {
     if spec.sp_world_size == 0 {
         return Err(DitError::InvalidArgument("sp_world_size must be >= 1".into()));
     }
     if spec.fps <= 0.0 || !spec.fps.is_finite() {
         return Err(DitError::InvalidArgument("fps must be positive finite".into()));
+    }
+    if !chunk_time_offset_sec.is_finite() || chunk_time_offset_sec < 0.0 {
+        return Err(DitError::InvalidArgument(
+            "chunk_time_offset_sec must be finite and >= 0".into(),
+        ));
     }
     let video_rows = spec.video_t * spec.video_h * spec.video_w;
     let audio_rows = spec.audio_len;
@@ -141,45 +157,80 @@ pub fn build_sequence(spec: &SequenceBuildSpec) -> Result<BuiltSequence, DitErro
     let mut modalities = Vec::new();
     let mut coords: Vec<[f32; 10]> = Vec::new();
 
-    // 1. Generated video tokens (cursor = 0)
+    // 1. Generated video tokens (cursor = chunk_cursor_offset)
     let f_t = spec.video_t as f32;
     let f_h = spec.video_h as f32;
     let f_w = spec.video_w as f32;
     for ti in 0..spec.video_t {
-        let t_pos = if ti == 0 || spec.video_t <= 1 {
-            0.0f32
+        let local_sec = if ti == 0 || spec.video_t <= 1 {
+            0.0
         } else {
             let dt = (seconds - 1.0 / spec.fps) / ((spec.video_t - 1) as f64);
-            ((1.0 / spec.fps + dt * (ti as f64 - 0.5)) * TIME_POS_FPS) as f32
+            1.0 / spec.fps + dt * (ti as f64 - 0.5)
         };
+        let t_pos = ((chunk_time_offset_sec + local_sec) * TIME_POS_FPS) as f32;
         for hi in 0..spec.video_h {
             for wi in 0..spec.video_w {
                 modalities.push(Modality::Video);
-                coords.push([0.0, t_pos, hi as f32, wi as f32, f_t, f_h, f_w, f_t, f_h, f_w]);
+                coords.push([
+                    chunk_cursor_offset as f32,
+                    t_pos,
+                    hi as f32,
+                    wi as f32,
+                    f_t,
+                    f_h,
+                    f_w,
+                    f_t,
+                    f_h,
+                    f_w,
+                ]);
             }
         }
     }
 
-    // 2. Generated audio tokens (cursor = 1)
+    // 2. Generated audio tokens (cursor = chunk_cursor_offset + 1)
     for ai in 0..spec.audio_len {
-        let t_pos = if spec.audio_len > 0 {
-            ((ai as f64 + 0.5) * (seconds / spec.audio_len as f64) * TIME_POS_FPS) as f32
+        let local_sec = if spec.audio_len > 0 {
+            (ai as f64 + 0.5) * (seconds / spec.audio_len as f64)
         } else {
             0.0
         };
+        let t_pos = ((chunk_time_offset_sec + local_sec) * TIME_POS_FPS) as f32;
         modalities.push(Modality::Audio);
-        coords.push([1.0, t_pos, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        coords.push([
+            (chunk_cursor_offset + 1) as f32,
+            t_pos,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        ]);
     }
 
-    // 3. Text tokens (cursor = 2 .. 2 + L - 1, zero_thw = true, ref_shape = (1,1,1))
+    // 3. Text tokens (cursor = chunk_cursor_offset + 2 .. + L - 1, zero_thw = true)
     for li in 0..spec.text_len {
         modalities.push(Modality::Text);
-        coords.push([(2 + li) as f32, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        coords.push([
+            (chunk_cursor_offset + 2 + li) as f32,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        ]);
     }
 
-    // Leave exact 1-step cursor gap before references (`cursor += L + 1` after text start 2 -> `2 + L + 1`!)
-    let mut cursor: usize = 2 + spec.text_len + 1;
-    let mut ref_t0_sec: f64 = seconds + 1.0;
+    // Leave exact 1-step cursor gap before references
+    let mut cursor: usize = chunk_cursor_offset + 2 + spec.text_len + 1;
+    let mut ref_t0_sec: f64 = chunk_time_offset_sec + seconds + 1.0;
 
     // 4. Standalone reference audios
     for &a_len in &spec.ref_standalone_audios {

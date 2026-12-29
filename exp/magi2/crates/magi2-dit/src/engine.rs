@@ -5,19 +5,23 @@
 //! and `vllm-project/vllm-omni` `editing.py` (see `exp/magi2/NOTICE`).
 
 use crate::attention::{AttentionLayer, BidirectionalAttentionExecutor};
+use crate::chunk_cache::ChunkKvCache;
 use crate::grouped::{GroupedLinearBf16, GroupedLinearF32, GroupedRmsNorm, MmLayerMlp, RMS_NORM_EPS};
 use crate::mhc::{MhcWeights, MHC_DEFAULT_TILE_ROWS};
 use crate::moe::{MoEExecutor, MoELayer, ReferenceCpuMoEExecutor, ReferenceExpertWeights, ReferenceLayerMoE};
 use crate::ode::{
-    sample_noise_f32, shifted_schedule, StreamEditState, DEFAULT_AUDIO_SHIFT, DEFAULT_NUM_STEPS,
+    apply_cfg_velocity, compute_effective_velocity, sample_noise_f32, shifted_schedule,
+    DenoiseScheduleKind, StreamEditState, DEFAULT_AUDIO_SHIFT, DEFAULT_NUM_STEPS,
     DEFAULT_VIDEO_SHIFT,
 };
 use crate::sequence::{
-    build_sequence, compute_rope_table, overwrite_time_features_bf16, BuiltSequence, Modality,
-    SequenceBuildSpec,
+    build_sequence, build_sequence_with_chunk_offset, compute_rope_table,
+    overwrite_time_features_bf16, video_seconds, BuiltSequence, Modality, SequenceBuildSpec,
+    AUDIO_LATENT_FPS,
 };
 use crate::{DitError, DitGeometry};
 use magi2_core::oracle_math::{bf16_to_f32, f32_to_bf16_rne};
+use magi2_core::quant_attn::AttentionPrecision;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone)]
@@ -257,6 +261,14 @@ pub struct DenoiseRequest {
     pub video_shift: f32,
     pub audio_shift: f32,
     pub seed: u64,
+    /// Flow-matching integrator schedule (`FlowEuler` default or `FlowUniPc` 2nd-order).
+    pub schedule: DenoiseScheduleKind,
+    /// Guidance scale (`1.0` = distilled zero-CFG MAGI-2 default; `!= 1.0` runs CFG when `uncond_text_embeds_f32` is provided).
+    pub guidance_scale: f32,
+    /// Optional unconditional prompt embeddings `[text_len * text_in_channels]` FP32 for CFG (`guidance_scale != 1.0`).
+    pub uncond_text_embeds_f32: Option<Vec<f32>>,
+    /// Runtime-selectable attention transport/compute precision (`Bf16 | Fp8E4m3 | Nvfp4`).
+    pub attention_precision: AttentionPrecision,
     /// Optional I2V first frame `[video_h * video_w * video_in_channels]` FP32 (clamped to frame 0, `t=0`).
     pub first_frame_f32: Option<Vec<f32>>,
     /// Optional native `StreamEdit` video mask & clean source latents (cannot combine with `first_frame_f32`).
@@ -276,6 +288,31 @@ pub struct DenoiseResult {
     pub total_rows: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct MultiChunkDenoiseRequest {
+    pub base_request: DenoiseRequest,
+    pub num_chunks: usize,
+    pub kv_cache_precision: AttentionPrecision,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChunkRunSummary {
+    pub chunk_idx: usize,
+    pub start_time_sec: f64,
+    pub prior_kv_rows: usize,
+    pub captured_kv_rows: usize,
+    pub steps_completed: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct MultiChunkDenoiseResult {
+    pub video_latents_f32: Vec<f32>,
+    pub audio_latents_f32: Vec<f32>,
+    pub chunks: Vec<ChunkRunSummary>,
+    pub total_cached_kv_rows_per_layer: usize,
+    pub kv_cache_resident_bytes: u64,
+}
+
 impl Magi2DitEngine {
     /// Executes one full 40-layer DiT velocity forward pass `(video_vel, audio_vel)`.
     #[allow(clippy::too_many_arguments)]
@@ -290,6 +327,40 @@ impl Magi2DitEngine {
         raw_t_per_row: &[f32],
         attn_exec: &dyn BidirectionalAttentionExecutor,
         moe_exec: &dyn MoEExecutor,
+    ) -> Result<(Vec<f32>, Vec<f32>), DitError> {
+        self.forward_velocity_with_cache(
+            seq,
+            rope_seq_f32,
+            video_latents_f32,
+            audio_latents_f32,
+            text_embeds_f32,
+            ref_features_f32,
+            raw_t_per_row,
+            attn_exec,
+            moe_exec,
+            AttentionPrecision::Bf16,
+            None,
+            None,
+        )
+    }
+
+    /// Executes one full 40-layer DiT forward pass with runtime `AttentionPrecision`, optional
+    /// prior-chunk `ChunkKvCache` prefix conditioning, and optional clean KV capture.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_velocity_with_cache(
+        &self,
+        seq: &BuiltSequence,
+        rope_seq_f32: &[f32],
+        video_latents_f32: &[f32],
+        audio_latents_f32: &[f32],
+        text_embeds_f32: &[f32],
+        ref_features_f32: &[Vec<f32>],
+        raw_t_per_row: &[f32],
+        attn_exec: &dyn BidirectionalAttentionExecutor,
+        moe_exec: &dyn MoEExecutor,
+        attention_precision: AttentionPrecision,
+        mut kv_cache: Option<&mut ChunkKvCache>,
+        capture_kv_rows: Option<usize>,
     ) -> Result<(Vec<f32>, Vec<f32>), DitError> {
         let wide = self.geom.wide_hidden_size();
         // 1. PreAdapter (sequence order)
@@ -310,17 +381,23 @@ impl Magi2DitEngine {
                 .copy_from_slice(&hidden_seq[seq_r * wide..(seq_r + 1) * wide]);
         }
 
-        // 3. All 40 layers (mm_layers=[0,1,38,39], moe_layers=[2..=37])
+        // 3. All 40 layers (mm_layers=[0,1,38,39], 36 moe_layers=[2..=37])
         for layer in &self.layers {
             // 3a. Attention inside 4-stream algebraic-factored mHC
             let pre_attn =
                 layer
                     .mhc_attn
                     .pre_factored(&streams_mod, &seq.ctx, MHC_DEFAULT_TILE_ROWS)?;
-            let attn_out =
-                layer
-                    .attention
-                    .forward(&pre_attn.inp_bf16, rope_seq_f32, &seq.ctx, attn_exec)?;
+            let attn_out = layer.attention.forward_with_options(
+                layer.layer_idx,
+                &pre_attn.inp_bf16,
+                rope_seq_f32,
+                &seq.ctx,
+                attn_exec,
+                attention_precision,
+                kv_cache.as_deref_mut(),
+                capture_kv_rows,
+            )?;
             streams_mod = layer.mhc_attn.post(&streams_mod, &attn_out, &pre_attn)?;
 
             // 3b. Dense mm_layer MLP (row-chunked) OR MoELayer inside 4-stream algebraic-factored mHC
@@ -351,24 +428,45 @@ impl Magi2DitEngine {
         self.post_adapter.forward(seq, &out_seq)
     }
 
-    /// Full 16-step flow-matching Euler ODE loop with I2V first-frame hold, native `StreamEdit`
-    /// video+audio masked editing, and step-boundary progress/cancellation hook.
+    /// Full 16-step flow-matching Euler / UniPC-2M ODE loop with optional CFG, I2V first-frame
+    /// hold, native `StreamEdit` video+audio masked editing, and step-boundary cancellation hook.
     pub fn denoise<F>(
         &self,
         req: &DenoiseRequest,
         attn_exec: &dyn BidirectionalAttentionExecutor,
         moe_exec: &dyn MoEExecutor,
+        on_step: F,
+    ) -> Result<DenoiseResult, DitError>
+    where
+        F: FnMut(usize, usize) -> bool,
+    {
+        let seq = build_sequence(&req.seq_spec)?;
+        self.denoise_built_sequence(req, &seq, attn_exec, moe_exec, None, on_step)
+    }
+
+    fn denoise_built_sequence<F>(
+        &self,
+        req: &DenoiseRequest,
+        seq: &BuiltSequence,
+        attn_exec: &dyn BidirectionalAttentionExecutor,
+        moe_exec: &dyn MoEExecutor,
+        mut kv_cache: Option<&mut ChunkKvCache>,
         mut on_step: F,
     ) -> Result<DenoiseResult, DitError>
     where
-        F: FnMut(usize, usize) -> bool, // returns false to cancel cleanly at step boundary
+        F: FnMut(usize, usize) -> bool,
     {
         if req.first_frame_f32.is_some() && req.video_edit.is_some() {
             return Err(DitError::InvalidArgument(
                 "cannot combine locked first_frame (I2V) with video_edit StreamEdit mask".into(),
             ));
         }
-        let seq = build_sequence(&req.seq_spec)?;
+        let use_cfg = (req.guidance_scale - 1.0).abs() > 1e-6;
+        if use_cfg && req.uncond_text_embeds_f32.is_none() {
+            return Err(DitError::InvalidArgument(
+                "guidance_scale != 1.0 requires uncond_text_embeds_f32".into(),
+            ));
+        }
         let rope_seq = compute_rope_table(&seq.coords, self.geom.rope_dim)?;
         let steps = if req.steps == 0 {
             DEFAULT_NUM_STEPS
@@ -417,6 +515,8 @@ impl Magi2DitEngine {
         }
 
         let mut raw_t = vec![0.0f32; seq.total_rows];
+        let mut prev_vel_v: Option<(Vec<f32>, f32)> = None;
+        let mut prev_vel_a: Option<(Vec<f32>, f32)> = None;
 
         for step in 0..steps {
             if !on_step(step, steps) {
@@ -458,9 +558,9 @@ impl Magi2DitEngine {
                 (audio_state.clone(), None)
             };
 
-            // DiT velocity prediction across all 40 layers
-            let (vel_v, vel_a) = self.forward_velocity(
-                &seq,
+            // DiT velocity prediction across all 40 layers (36 MoE + 4 mm_layers)
+            let (mut vel_v, mut vel_a) = self.forward_velocity_with_cache(
+                seq,
                 &rope_seq,
                 &vid_in,
                 &aud_in,
@@ -469,7 +569,31 @@ impl Magi2DitEngine {
                 &raw_t,
                 attn_exec,
                 moe_exec,
+                req.attention_precision,
+                kv_cache.as_deref_mut(),
+                None,
             )?;
+
+            // Optional Classifier-Free Guidance (CFG)
+            if use_cfg {
+                let uncond_text = req.uncond_text_embeds_f32.as_deref().unwrap();
+                let (u_v, u_a) = self.forward_velocity_with_cache(
+                    seq,
+                    &rope_seq,
+                    &vid_in,
+                    &aud_in,
+                    uncond_text,
+                    &req.ref_features_f32,
+                    &raw_t,
+                    attn_exec,
+                    moe_exec,
+                    req.attention_precision,
+                    kv_cache.as_deref_mut(),
+                    None,
+                )?;
+                vel_v = apply_cfg_velocity(&vel_v, &u_v, req.guidance_scale)?;
+                vel_a = apply_cfg_velocity(&vel_a, &u_a, req.guidance_scale)?;
+            }
 
             if vel_v.iter().any(|x| !x.is_finite()) {
                 return Err(DitError::NonFinite("video_velocity"));
@@ -478,26 +602,43 @@ impl Magi2DitEngine {
                 return Err(DitError::NonFinite("audio_velocity"));
             }
 
-            // Advance video state (StreamEdit OR standard Euler + I2V first_frame hold)
+            // Compute Euler or 2nd-order Flow-UniPC effective velocities
+            let eff_v = compute_effective_velocity(
+                req.schedule,
+                &vel_v,
+                prev_vel_v.as_ref().map(|(v, h)| (v.as_slice(), *h)),
+                dv,
+            );
+            let eff_a = compute_effective_velocity(
+                req.schedule,
+                &vel_a,
+                prev_vel_a.as_ref().map(|(v, h)| (v.as_slice(), *h)),
+                da,
+            );
+
+            // Advance video state (StreamEdit OR standard Euler/UniPC + I2V first_frame hold)
             if let (Some(ve), Some(prep)) = (&req.video_edit, &vid_prep_opt) {
-                video_state = ve.advance(&video_state, &prep.x_tilde, &vel_v, sv_i, dv)?;
+                video_state = ve.advance(&video_state, &prep.x_tilde, &eff_v, sv_i, dv)?;
             } else {
                 for i in 0..v_len {
-                    video_state[i] -= vel_v[i] * dv;
+                    video_state[i] -= eff_v[i] * dv;
                 }
                 if let Some(ff) = &req.first_frame_f32 {
                     video_state[0..frame0_len].copy_from_slice(ff);
                 }
             }
 
-            // Advance audio state (StreamEdit OR standard Euler)
+            // Advance audio state (StreamEdit OR standard Euler/UniPC)
             if let (Some(ae), Some(prep)) = (&req.audio_edit, &aud_prep_opt) {
-                audio_state = ae.advance(&audio_state, &prep.x_tilde, &vel_a, sa_i, da)?;
+                audio_state = ae.advance(&audio_state, &prep.x_tilde, &eff_a, sa_i, da)?;
             } else {
                 for i in 0..a_len {
-                    audio_state[i] -= vel_a[i] * da;
+                    audio_state[i] -= eff_a[i] * da;
                 }
             }
+
+            prev_vel_v = Some((vel_v, dv));
+            prev_vel_a = Some((vel_a, da));
         }
 
         Ok(DenoiseResult {
@@ -506,6 +647,111 @@ impl Magi2DitEngine {
             steps_completed: steps,
             valid_rows: seq.valid_rows,
             total_rows: seq.total_rows,
+        })
+    }
+
+    /// Multi-chunk autoregressive audio-video denoising loop with persistent `ChunkKvCache`:
+    /// each chunk `c in 0..num_chunks` denoises conditioned on all clean prior chunks `0..c` via
+    /// per-layer post-RoPE KV cache, then captures its own clean (`t = 0.0`) video+audio K/V into
+    /// `ChunkKvCache` for chunk `c + 1`.
+    pub fn denoise_chunks<F>(
+        &self,
+        req: &MultiChunkDenoiseRequest,
+        attn_exec: &dyn BidirectionalAttentionExecutor,
+        moe_exec: &dyn MoEExecutor,
+        mut on_progress: F,
+    ) -> Result<MultiChunkDenoiseResult, DitError>
+    where
+        F: FnMut(usize, usize, usize, usize) -> bool, // (chunk_idx, num_chunks, step, steps)
+    {
+        if req.num_chunks == 0 {
+            return Err(DitError::InvalidArgument(
+                "MultiChunkDenoiseRequest num_chunks must be >= 1".into(),
+            ));
+        }
+        let mut kv_cache = ChunkKvCache::new(
+            self.geom.num_layers,
+            self.geom.num_heads_kv,
+            self.geom.head_dim,
+            req.kv_cache_precision,
+        );
+
+        let chunk_vid_sec = video_seconds(req.base_request.seq_spec.video_t, req.base_request.seq_spec.fps);
+        let chunk_aud_sec = (req.base_request.seq_spec.audio_len as f64) / AUDIO_LATENT_FPS;
+        let chunk_dur_sec = chunk_vid_sec.max(chunk_aud_sec);
+
+        let mut all_video = Vec::new();
+        let mut all_audio = Vec::new();
+        let mut summaries = Vec::with_capacity(req.num_chunks);
+
+        for chunk_idx in 0..req.num_chunks {
+            let start_time_sec = (chunk_idx as f64) * chunk_dur_sec;
+            let cursor_offset = chunk_idx * 2;
+            let seq = build_sequence_with_chunk_offset(
+                &req.base_request.seq_spec,
+                start_time_sec,
+                cursor_offset,
+            )?;
+            let prior_kv_rows = kv_cache.cached_rows(0);
+
+            let mut chunk_req = req.base_request.clone();
+            chunk_req.seed = req.base_request.seed.wrapping_add(chunk_idx as u64);
+            if chunk_idx > 0 {
+                // Only chunk 0 holds an external I2V first_frame or StreamEdit override.
+                chunk_req.first_frame_f32 = None;
+                chunk_req.video_edit = None;
+                chunk_req.audio_edit = None;
+                chunk_req.initial_noise_override = None;
+            }
+
+            let res = self.denoise_built_sequence(
+                &chunk_req,
+                &seq,
+                attn_exec,
+                moe_exec,
+                Some(&mut kv_cache),
+                |step, steps| on_progress(chunk_idx, req.num_chunks, step, steps),
+            )?;
+
+            // Clean `t = 0.0` KV-capture pass for generated video+audio rows into `ChunkKvCache`!
+            let capture_rows = seq.video_rows + seq.audio_rows;
+            let rope_seq = compute_rope_table(&seq.coords, self.geom.rope_dim)?;
+            let clean_t = vec![0.0f32; seq.total_rows];
+            let _ = self.forward_velocity_with_cache(
+                &seq,
+                &rope_seq,
+                &res.video_latents_f32,
+                &res.audio_latents_f32,
+                &chunk_req.text_embeds_f32,
+                &chunk_req.ref_features_f32,
+                &clean_t,
+                attn_exec,
+                moe_exec,
+                chunk_req.attention_precision,
+                Some(&mut kv_cache),
+                Some(capture_rows),
+            )?;
+            kv_cache.mark_chunk_committed();
+
+            all_video.extend_from_slice(&res.video_latents_f32);
+            all_audio.extend_from_slice(&res.audio_latents_f32);
+            summaries.push(ChunkRunSummary {
+                chunk_idx,
+                start_time_sec,
+                prior_kv_rows,
+                captured_kv_rows: capture_rows,
+                steps_completed: res.steps_completed,
+            });
+        }
+
+        let total_cached_kv_rows_per_layer = kv_cache.cached_rows(0);
+        let kv_cache_resident_bytes = kv_cache.total_resident_bytes();
+        Ok(MultiChunkDenoiseResult {
+            video_latents_f32: all_video,
+            audio_latents_f32: all_audio,
+            chunks: summaries,
+            total_cached_kv_rows_per_layer,
+            kv_cache_resident_bytes,
         })
     }
 
@@ -794,6 +1040,10 @@ mod tests {
             video_shift: 7.0,
             audio_shift: 3.0,
             seed: 42,
+            schedule: DenoiseScheduleKind::FlowEuler,
+            guidance_scale: 1.0,
+            uncond_text_embeds_f32: None,
+            attention_precision: AttentionPrecision::Bf16,
             first_frame_f32: None,
             video_edit: None,
             audio_edit: None,
@@ -872,5 +1122,43 @@ mod tests {
         // 4. Mid-step cancellation check
         let cancelled = engine.denoise(&req_edit, &attn_1x, &moe_exec, |step, _| step < 1);
         assert!(matches!(cancelled, Err(DitError::Cancelled { step: 1 })));
+
+        // 5. FlowUniPc + CFG + multi-chunk autoregressive KV-cache conditioning (2 chunks)!
+        let mut req_unipc = req_t2v.clone();
+        req_unipc.steps = 3;
+        req_unipc.schedule = DenoiseScheduleKind::FlowUniPc;
+        req_unipc.guidance_scale = 2.0;
+        req_unipc.uncond_text_embeds_f32 = Some(vec![0.0f32; 3 * geom.text_in_channels]);
+        req_unipc.attention_precision = AttentionPrecision::Fp8E4m3;
+
+        let multi = engine
+            .denoise_chunks(
+                &MultiChunkDenoiseRequest {
+                    base_request: req_unipc,
+                    num_chunks: 2,
+                    kv_cache_precision: AttentionPrecision::Fp8E4m3,
+                },
+                &attn_sp2,
+                &moe_exec,
+                |_, _, _, _| true,
+            )
+            .unwrap();
+        assert_eq!(multi.chunks.len(), 2);
+        assert_eq!(multi.chunks[0].prior_kv_rows, 0);
+        assert_eq!(multi.chunks[0].captured_kv_rows, 6); // 4 video + 2 audio
+        assert_eq!(multi.chunks[1].prior_kv_rows, 6);
+        assert_eq!(multi.chunks[1].captured_kv_rows, 6);
+        assert_eq!(multi.total_cached_kv_rows_per_layer, 12);
+        assert!(multi.kv_cache_resident_bytes > 0);
+        assert_eq!(
+            multi.video_latents_f32.len(),
+            2 * 4 * geom.video_in_channels
+        );
+        assert_eq!(
+            multi.audio_latents_f32.len(),
+            2 * 2 * geom.audio_in_channels
+        );
+        assert!(multi.video_latents_f32.iter().all(|v| v.is_finite()));
+        assert!(multi.audio_latents_f32.iter().all(|v| v.is_finite()));
     }
 }
