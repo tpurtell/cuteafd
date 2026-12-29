@@ -20,10 +20,11 @@ Use `ATTENTION_PLACEMENT=auto` for KDA head splitting and alternating whole MLA
 layers on two RTX cards. Leave `SPARK_COUNT` and `SPARK_HOSTS` unset to let the
 planner try smaller Spark counts when the full inventory cannot serve the model.
 `MLA_KV_CACHE` accepts `fp8` (default), `bf16`, `i8`,
-`i8:i8`, `i4`, `i4:i8`, and the opt-in BMS pages `i4m` and `i4m:i8`, which have not yet run on
-hardware. The launcher accepts `PREFILL_ROWS`, `PREFILL_SPAN_ROWS`,
+`i8:i8`, `i4`, `i4:i8`, and the opt-in BMS pages `i4m` and `i4m:i8`, whose quality and speed have not been
+measured. The launcher accepts `PREFILL_ROWS`, `PREFILL_SPAN_ROWS`,
 `PREFILL_WAVES` (1–3) and `PREFILL_PACKING` (`exact` or `unrestricted`).
-`DECODE_GRAPH_BUCKETS=on` opts into buckets. `PREFIX_PARTIAL=off` is required.
+Decode graphs are off by default, and with `DECODE_GRAPHS=on` they are made per row bucket: `DECODE_GRAPH_BUCKETS=off`
+is refused. `PREFIX_PARTIAL=off` is required.
 FITQ 2.0 uses the planner's `EXL3_PREFILL=auto` and `EXL3_DECODE=auto` policies
 for INT8. `VISION=auto` requests Spark-first placement. Audio is unavailable.
 With the Ling-3.3 kernel sources, developers can opt into the SM120 coordinator
@@ -1128,14 +1129,16 @@ The [qualification examples](../examples/configs/README.md#families-under-qualif
 2 and 4 bpw FITQ 2.0 checkpoints. Use a [development build](models/ling33.md#start-it) with the matching snapshot.
 Build the local example with `./wip.sh --slot SLOT --role coordinator --config FILE`.
 For a Spark example, fill in the hosts and RoCE addresses and use `--role both`.
-Start either with `./run.sh --config FILE --wip SLOT`. The example layouts await qualification.
+Start either with `./run.sh --config FILE --wip SLOT`. Of the four examples only `ling33-fitq2-2bpw-min` (two RTX) has started
+so far. The other three are planned to fit and have not been started. None is qualified yet.
 
 Ling-3.3-flash (`ling33`, `bailing_hybrid`) runs from FITQ 2.0 packages with `cuteafd serve-ling33`, on 1 or 2 RTX PRO 6000
 alone or with 1, 2 or 4 Sparks, and from the original FP8 checkpoint with 1 to 8 Sparks ([below](#the-original-fp8-checkpoint-of-ling-33-flash)).
 The server also accepts still images and video with the vision tower loaded.
-The published 2 bpw package has run on two RTX alone and the 4 bpw package on two RTX with two Sparks.
-The latter run leaves admission for the four-Spark examples unverified.
-Both packages still need [quality checks against the family reference](models/ling33.md#quality-against-the-original).
+With every option at its default, the published 2 bpw package has run on two RTX alone, and the 4 bpw package on one and on two RTX
+with two Sparks ([all layouts that have run](models/ling33.md#what-has-run-on-hardware)). The 4 bpw package has not run with four Sparks.
+Both packages were [compared with a provisional reference](models/ling33.md#quality-against-the-original) and still need the check
+against the family's own.
 The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-and-4-sparks) has run on two RTX with 4 Sparks, pushed and mounted; its other layouts are only planned.
 
 | Option | Default | Accepted |
@@ -1146,11 +1149,11 @@ The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-
 | `--attention-placement` (`CUTEAFD_ATTENTION_PLACEMENT`) | `auto`: `layers` on two RTX | `layers` is the only placement on two RTX |
 | `--exl3-prefill` (`CUTEAFD_EXL3_PREFILL`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact` only the core |
 | `--exl3-decode` (`CUTEAFD_EXL3_DECODE`) | `auto`: INT8 in the core and the experts | `int8`; `exact` runs both in 16 bits, `core:exact,rtx:int8` only the core |
-| `--mla-kv-cache` (`MLA_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` with up to 64 decode rows, one prefill wave and no decode graphs (not yet run on hardware) |
+| `--mla-kv-cache` (`MLA_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`; `i4m` and `i4m:i8` with up to 64 decode rows, one prefill wave and no decode graphs ([run on two RTX](models/ling33.md#block-formats-for-the-kv-records); quality and speed not measured) |
 | `--kda-state` | `f32` | `f32`, `bf16` |
 | `--max-sequences` | 16 | see [Concurrency and serving](#concurrency-and-serving) |
 | `--decode-rows` | `auto` | see [Concurrency and serving](#concurrency-and-serving) |
-| `--prefill-waves` | set by the plan | 1 to 4 |
+| `--prefill-waves` (`PREFILL_WAVES`) | set by the plan: 3 with Sparks, else 1 | 1 to 4; the launcher takes 1 to 3 |
 | `--decode-graphs` (`DECODE_GRAPHS`) | `false` (`off`) | `false`, `true`, `auto` (`off`, `on`, `auto`): see below |
 | `--expert-usage` (`EXPERT_USAGE`) | `true` (`on`) | `true`, `false` (`on`, `off`) |
 | `--embedding-placement` | `gpu` | `gpu` |
@@ -1158,7 +1161,7 @@ The [original FP8 checkpoint](models/ling33.md#the-original-checkpoint-on-2-rtx-
 | `--prefix-cache-entries` (`PREFIX_CACHE_ENTRIES`) | `auto` | `auto`, a number; `0` keeps no snapshots and plans no marks and no main memory for them |
 | `--host-cache-bytes` (`HOST_CACHE_BYTES`) | `auto` | `auto`, a size; `0` keeps the snapshots on the cards alone |
 | `--prefix-point-boundaries` (`PREFIX_POINT_BOUNDARIES`) | none; the launcher passes `0` | `auto`, a number: see below |
-| `--draft` (`SPECULATOR=dspark`) | none | the snapshot of the dSpark drafter: see [below](#the-drafter-of-ling-33-flash) |
+| `--draft` (`SPECULATOR=dspark`) | none; the launcher passes the default drafter | the snapshot of the dSpark drafter: see [below](#the-drafter-of-ling-33-flash) |
 | `--draft-kv-cache` (`DRAFT_KV_CACHE`) | `fp8` | `fp8`, `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
 | `--vision` | `auto` | After placing the KV pool and expert layers, `auto` prefers a Spark for the bundled vision tower, then an RTX card, and disables vision if neither fits. Use `off` for text-only starts. Direct starts with a Spark tower require `--vision-peers`, `--encoder-revision` and `--encoder-plan-hash` (supplied by the launcher). `rtx[:gpu]` or `spark[:rank]` requests a specific placement. Audio is unsupported. |
 | `SPARK_PREFILL_REPLY_FORMAT` | BF16 | `bf16`: INT8 prefill adds the experts up inside its own program, so there is no row to compress |
@@ -1178,13 +1181,15 @@ Queued pairs time out after 60 seconds without a submission or completion on the
 There is no cumulative timeout across all pair encodes.
 The prompt must fit the context and the uncached grids must fit the embedding budget.
 
-Decode graphs are off until a run on the cards has shown what they gain. With `true`, every decode step runs as CUDA graphs
+Decode graphs are off by default, because on two RTX without Sparks they gained only 1 to 2% in one
+pair of starts ([measured](models/ling33.md#decode-graphs); not measured on one RTX or with Sparks). With `true`, every decode step runs as CUDA graphs
 of the launches between two points at which the experts, the Sparks or the other card take part: 77 graphs a step on one
 card that holds its experts, up to 213 on two cards with the experts on Sparks, where there are about 1,000 launches
 without. They are made at the start for every row bucket (`GRAPH_PREWARM=off` makes each at its first step), and none
 depends on how long a request is, so no request waits for one. `auto` is `true` wherever the KV records have programs
 for row buckets, which is every format but `i4m` and `i4m:i8`: with those it is `false`, and `true` is refused. The plan charges a graph reserve (`GPU_GRAPH_RESERVE`) and
-20 MiB a card for the driver; both are estimates from Ling-3.2 and GLM-5.4 until Ling-3.3 has run with graphs. If the
+52 MiB a card for the driver (without graphs 16 MiB on one RTX, 52 on each of two). The reserve is an estimate from Ling-3.2, and so far it was ample: on two RTX the graphs
+took at most 218 of 576 MiB. If the
 reserve has no room for the graphs of a bucket, the start says so and those steps run as single launches, with the same
 results.
 
@@ -1197,8 +1202,8 @@ refused with the device that lacks memory. Neither falls back to serving without
 original checkpoint only with `SPECULATOR=off`. Two RTX without Sparks hold the published 2 bpw package with the drafter for up to 52
 requests at once, as planned with every other option at its default. From `CONCURRENCY=53` on they need `SPECULATOR=off`, and the
 refusal says so.
-The published 4 bpw package answered 1.5 to 2.3 times as fast with it for one request at a time, and 34% (two RTX) and 44% (one RTX)
-faster for 16 at once, all with two Sparks: [measurements](models/ling33.md#the-drafter).
+With two Sparks, the published 4 bpw package answered 1.5 to 2.2 times as fast with it for one request at a time (one RTX), and 34% (two
+RTX) and 44% (one RTX) faster for 16 at once: [measurements](models/ling33.md#the-drafter).
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
@@ -1216,14 +1221,15 @@ right. A launch that names the older revision is refused.
   context. A mark on the drafter's card is 16 bytes and three rings longer for that (4.0 MiB with `fp8`, 7.0 MiB with
   `bf16`), and a snapshot in main memory as much. A launch with a drafter doesn't read the snapshots in main memory
   of one without, nor the other way round.
-- Planned with the 2-bit test package on two RTX without Sparks, 16 requests at once: the second card holds 12.24 GiB
+- Planned with the published 2 bpw package on two RTX without Sparks, 16 requests at once and `VISION=off`: the second card holds 12.24 GiB
   for the drafter (12.29 GiB with `bf16` rings), the first 0.10 GiB for the exchange with it. The first card then has 7
-  of the 9 MLA layers, not 5, and the KV pool is 3,249,664 tokens instead of 4,628,224 without a drafter. With
-  `MLA_KV_CACHE=i4m` and `DRAFT_KV_CACHE=i8` it is 4,801,024 instead of 6,837,504. With Sparks the first card keeps
+  of the 9 MLA layers, not 5, and the KV pool is 3,242,240 tokens instead of 4,617,472 without a drafter. With
+  `MLA_KV_CACHE=i4m` and `DRAFT_KV_CACHE=i8` it is 4,789,760 instead of 6,822,144. With `VISION=auto` the tower lies on the
+  first card and the pool with the drafter is 2,876,416. With Sparks the first card keeps
   5 of the layers. Snapshots from a launch with another division of the layers are not read.
 - With decode graphs a launch that drafts makes more of them: steps whose rows may be rejected have graphs of their
   own. On one card that is 145 graphs a bucket instead of 77, with nearly twice the launches in them. The graph
-  reserve is the same as without a drafter, and whether it is enough has not been measured.
+  reserve is the same as without a drafter. It was enough on two RTX: 1,491 graphs took 212 MiB of 576.
 - A drafter from SparkNest is pushed. The plan then counts a receive ring for each card and the push's staging in
   main memory while the drafter loads (about 0.3 GiB on two cards).
 
@@ -1247,7 +1253,8 @@ tokens and was not restored itself. A number adds one in front of each of the la
 entry and one more mark, and ends a prefill call: the units are counted anew behind the first user message, so a
 conversation that restores that snapshot runs the same calls behind it as the one that computed it. As in every family,
 a request that goes on from any other snapshot counts its units from there, so with INT8 prefill its results can differ
-from a cold run's. The launcher passes `0` until this has run on hardware.
+from a cold run's. The launcher passes `0`. `auto` has run on two RTX without Sparks: the first token of a second conversation came
+after 0.05 instead of 2.08 s ([measured](models/ling33.md#prefix-cache-and-shared-start)).
 
 `cuteafd ling33-golden` takes the engine options of `serve-ling33`, mounts the same launch and compares it with itself:
 one request and several at once, prefill units in flight and one after the other, packed prompts, decode steps of every
@@ -1260,14 +1267,14 @@ reason, and is no pass. `--report` and `--baseline` compare a pushed launch with
 #### The original FP8 checkpoint of Ling-3.3-flash
 
 `serve-ling33 --snapshot` also takes the snapshot of `inclusionAI/Ling-3.3-flash`, without converting a tensor. It has run on
-two RTX with 4 Sparks, the smallest layout with two cards that holds it. Every other layout is only planned: one RTX needs 5 Sparks, or 4 with
-almost no memory to spare. A layout without room is refused with the device that lacks memory. The [model page](models/ling33.md#the-original-fp8-checkpoint)
+two RTX with 4 Sparks, the smallest layout with two cards that holds it. Every other layout is only planned: one RTX needs 5 Sparks, or 4 without
+the drafter and with almost no memory to spare. A layout without room is refused with the device that lacks memory. The [model page](models/ling33.md#the-original-fp8-checkpoint)
 has the planned layouts. These options differ from a FITQ package:
 
 | Option | With this checkpoint |
 | --- | --- |
 | `--peers HOST:PORT,...` | 1 to 8 Sparks |
-| `--rtx-expert-layers` (`RTX_EXPERT_LAYERS`) | `auto` puts 19 layers on two cards with the weight limit of `cuteafd plan` and the launcher, and 18 with the 80 GiB that `serve-ling33` has without `--coordinator-weight-budget-gib`. Layers of both activations (4 to 63 and 64 to 71) on the cards are refused |
+| `--rtx-expert-layers` (`RTX_EXPERT_LAYERS`) | `auto` puts 17 layers on two cards with the drafter and 19 without it, as planned with every other option at its default. A `serve-ling33` started by hand has the same weight limit, the memory of the card. Layers of both activations (4 to 63 and 64 to 71) on the cards are refused |
 | `--exl3-prefill`, `--exl3-decode` | refused: the arithmetic is that of the FP8 programs |
 
 A snapshot in SparkNest is pushed in one group to the cards and the Sparks, any other is read through the mount, as for a FITQ package.
@@ -1941,8 +1948,8 @@ weights, workspaces, every reserve component and the KV target, min, max and poo
 A server samples what its cards hold before the weights. `cuteafd plan` cannot: that needs a CUDA context and
 the loaded programs, and an old server may still be on the card. It counts 559 MiB for the context, the program
 code by formula, and per card a `typical card baseline beyond the tables` of 68 MiB (110 MiB for NemoChonk and
-Ling, whose tables have no program code). With that its pool is no larger than the server's on a card that
-nothing else uses. `--card-memory-sample FILE` plans with a real sample instead.
+Ling-3.2, whose tables have no program code). That comes from cards we measured, so the pool is an estimate: on a card that nothing
+else uses the server's own is usually slightly larger, but what an idle card holds can vary. `--card-memory-sample FILE` plans with a real sample instead.
 Sparks use each host's idle `/proc/meminfo` `MemAvailable` (GB10 unified
 memory reclaims clean file cache; neither `MemFree` nor CUDA free is capacity).
 The launcher refreshes a host-local idle sample when no GPU compute process is
