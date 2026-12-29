@@ -716,13 +716,7 @@ fn placement(report: &PlanReport, input: &cuteafd_loader_plan::plan::PlanInput, 
     prepared.recipe.encoders = encoders.clone();
     prepared.recipe.media_cache_bytes = options.media_cache_bytes.unwrap_or((8u64 << 30).min(host.0 / 20));
     let admitted = prepared.admit(request)?;
-    let mut encoder = encoders[admitted.solved.decisions.encoder.context("missing admitted encoder")?].clone();
-    if report.vision == cuteafd_loader_plan::plan::MediaMode::Auto && weights > 0 && encoder.kind == EncoderKind::Off {
-        encoder.reason = format!("Auto disabled image input to preserve the KV pool floor: {}; free memory or choose a smaller layout",
-            admitted.solved.encoder_diagnostics.iter().map(|(reason, _)| reason.as_str()).collect::<Vec<_>>().join("; "));
-        encoder.shortfall = admitted.solved.encoder_diagnostics.iter().map(|(_, bytes)| *bytes).filter(|bytes| *bytes > 0).min().unwrap_or(0);
-        tracing::warn!(reason = %encoder.reason, shortfall_bytes = encoder.shortfall, "bundled vision disabled by shared admission");
-    }
+    let encoder = cuteafd_loader_plan::plan::encoder::admitted(&encoders, &admitted.solved).context("missing admitted encoder")?;
     Ok((admitted, prefix_quota, encoder))
 }
 

@@ -1824,10 +1824,11 @@ pub fn place_tower(homes: Vec<EncoderPlacement>, text: Option<EncoderPlacement>,
     match (best, text) {
         (Some((Some(_), home, solved)), _) => Ok((home, solved)),
         (declined, Some(mut text)) => {
-            if let Some((_, tower, (_, _, hints))) = declined {
-                text.reason = missing(&tower, &hints);
+            let declined = declined.map(|(_, tower, (_, _, hints))| text.reason = missing(&tower, &hints)).is_some();
+            let mut solved = solve(&text)?;
+            if declined && solved.1 {
+                solved.2.push(text.auto_off_hint("VISION"));
             }
-            let solved = solve(&text)?;
             Ok((text, solved))
         }
         (Some((None, home, mut solved)), None) => {

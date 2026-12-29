@@ -68,6 +68,10 @@ impl Ready {
     ) -> Result<Self> {
         use super::{EncoderService,TowerSpec,local::LocalEncoder,remote::RemoteEncoder};
         use crate::shared::qwen::Encoder;
+        if let Some(off)=placement.as_ref().filter(|p|!p.vision_on() && p.shortfall>0) {
+            let hint=off.auto_off_hint("VISION");
+            tracing::warn!("{} {}",hint.what,hint.how);
+        }
         let Some(placement)=placement.filter(|p|p.kind!=EncoderKind::Off) else {
             ensure!(options.vision_peers.is_empty(),"disabled still tower has remote peers");
             return Ok(Self {push:Default::default(),encoder:Encoder::Off,preparer:None,cache_bytes:0});

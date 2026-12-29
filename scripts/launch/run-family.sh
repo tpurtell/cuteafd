@@ -5563,7 +5563,9 @@ if kind=="spark":
     print("spark:"+str(k["rank"]),h,",".join(map(str,ranks)),cap)
 elif kind=="rtx": print("rtx:"+str(k["gpu"]),h,"-",cap)
 elif kind=="off":
-    if sys.argv[3]=="auto" and e and e.get("reason"): print("vision auto disabled: "+e["reason"],file=sys.stderr)
+    if sys.argv[3]=="auto" and e and e.get("reason"):
+        ways=[h["how"] for h in p.get("hints") or [] if isinstance(h,dict) and h["what"].startswith("VISION=auto turned")]
+        print("vision auto disabled: "+". ".join([e["reason"]]+ways[:1]),file=sys.stderr)
     print("off",h,"-",cap)
 else: raise ValueError("idle-host launch needs an explicit inventory")
 ' "$family" "$(printf '%s\n' "${spark_vision_ranks[@]}" | jq -sc '[.[] | select(. != null)]')" "$vision" <<<"$deployment_json")"

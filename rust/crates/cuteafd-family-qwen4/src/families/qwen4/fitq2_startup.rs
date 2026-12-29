@@ -1029,6 +1029,9 @@ pub fn admit_fitq2_live_memory_with_host_memory_and_swap(
                 .find(|(kind, _)| *kind == home.kind)
                 .and_then(|(_, cache)| cache);
             tracing::info!(?mode, home = ?home.kind, reason = %home.reason, "Qwen4 FITQ vision placement");
+            for hint in solved.2.iter().filter(|_| solved.1 && !home.vision_on()) {
+                tracing::warn!("{} {}", hint.what, hint.how);
+            }
             (home.vision_on().then_some(home), solved, chosen_cache)
         } else {
             let admitted = solve(args.serving_encoder.as_ref())?;

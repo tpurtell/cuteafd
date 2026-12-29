@@ -1,5 +1,6 @@
 //! Pure cold-component placement. Budgets already exclude experts and fixed LM state.
-use super::MediaMode;
+use super::{Hint, MediaMode};
+use cuteafd_loader_placement::placement::planner::ResolvedPlan;
 use serde::Serialize;
 
 const GIB: u64 = 1 << 30;
@@ -42,6 +43,44 @@ impl EncoderPlacement {
             _ => Vec::new(),
         }
     }
+
+    /// Record why `auto` runs without this tower: the solver's closest refused placement and the bytes it lacks.
+    pub fn declined(&mut self, solved: &ResolvedPlan) {
+        if let Some((refusal, missing)) = solved.encoder_diagnostics.iter().filter(|(_, missing)| *missing > 0)
+            .min_by_key(|(_, missing)| *missing) {
+            self.reason = format!("no tower placement fits beside the KV pool floor; closest: {refusal}");
+            self.shortfall = *missing;
+        } else if !solved.encoder_diagnostics.is_empty() {
+            self.reason = solved.encoder_diagnostics.iter().map(|(refusal, _)| refusal.as_str()).collect::<Vec<_>>().join("; ");
+        }
+    }
+
+    /// What to tell the user when `<option>=auto` turned a tower off for lack of memory.
+    pub fn auto_off_hint(&self, option: &str) -> Hint {
+        let missing = if self.shortfall > 0 { format!("{} bytes missing; ", self.shortfall) } else { String::new() };
+        Hint { what: format!("{option}=auto turned the tower off: {missing}{}", self.reason),
+            how: format!("Free memory; or {option}=spark with a Spark that has room, if the model can place its tower there; \
+                or a smaller KV pool (KV_MIN_TOKENS, POOL_TOKENS) or KV format; or fewer DECODE_ROWS or PREFILL_ROWS.") }
+    }
+}
+
+/// The candidate the solver chose. If `auto` chose to run without the tower, it carries why.
+pub fn admitted(candidates: &[EncoderPlacement], solved: &ResolvedPlan) -> Option<EncoderPlacement> {
+    let mut chosen = candidates.get(solved.decisions.encoder?)?.clone();
+    if !chosen.vision_on() && candidates.iter().any(EncoderPlacement::vision_on) {
+        chosen.declined(solved);
+    }
+    Some(chosen)
+}
+
+/// The last candidate of `auto`: no tower. The solver only refuses towers it was offered, so a tower larger than every
+/// card already carries its shortfall here.
+pub fn auto_off(request: &EncoderRequest, hardware: &EncoderHardware) -> EncoderPlacement {
+    let required = request.weights.saturating_add(request.scratch);
+    let room = hardware.gpus.iter().map(|gpu| gpu.free_bytes).max().unwrap_or(0);
+    EncoderPlacement { kind: EncoderKind::Off, weights: 0, scratch: 0, replicas: Vec::new(),
+        reason: format!("no tower placement fits beside the KV pool floor; the tower takes {required} bytes, a card has {room}"),
+        shortfall: required.saturating_sub(room) }
 }
 
 /// The solver's options for an ordered candidate list; a recipe that places the vision and audio

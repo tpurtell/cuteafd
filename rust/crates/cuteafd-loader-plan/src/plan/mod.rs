@@ -2103,6 +2103,13 @@ pub fn finalize_media_report(report: &mut PlanReport, checkpoint: &Checkpoint,
         };
         if let Some(owner) = owner { report.bytes_by_owner.insert(owner, encoder.admitted_bytes()); }
     }
+    if report.fits && report.placement_supported {
+        for (option, mode, tower) in [("VISION", report.vision, &report.encoder), ("AUDIO", report.audio, &report.audio_encoder)] {
+            if let Some(tower) = tower.as_ref().filter(|tower| mode == MediaMode::Auto && !tower.vision_on() && tower.shortfall > 0) {
+                report.hints.push(tower.auto_off_hint(option));
+            }
+        }
+    }
     if let Some(encoder) = &report.audio_encoder {
         let owner = match &encoder.kind {
             encoder::EncoderKind::Rtx { gpu } => Some(format!("rtx{gpu} audio")),

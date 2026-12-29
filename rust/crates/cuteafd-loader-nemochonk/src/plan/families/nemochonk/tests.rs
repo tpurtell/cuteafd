@@ -11865,6 +11865,33 @@ fn synthetic_ragged_nemochonk_flash_opens_validates_and_plans_2x_rtx_zero_other(
         opts
     };
 
+    // Cards with room for the KV floor but not for the tower: `auto` turns images off and says what is missing.
+    // With that many bytes more, images are on.
+    let mut floor = make_opts(0, MediaMode::Off, ExpertSwapBoundary::Off);
+    floor.layout.as_mut().unwrap().pool_tokens = Some(262_144);
+    let floor = input.plan(&floor).unwrap();
+    assert!(floor.fits && floor.placement_supported, "{:?}", floor.hints);
+    let needed = floor.memory_layout.unwrap().devices.iter().map(|d| d.used_bytes()).max().unwrap();
+    let on_cards = |vision: MediaMode, card: u64| {
+        let mut opts = make_opts(0, vision, ExpertSwapBoundary::Off);
+        opts.layout.as_mut().unwrap().rtx_bytes = vec![card; 2];
+        let report = input.plan(&opts).unwrap();
+        assert!(report.fits && report.placement_supported, "{:?}", report.hints);
+        report
+    };
+    let card = needed + (1 << 30);
+    let tight = on_cards(MediaMode::Auto, card);
+    let tower_off = tight.encoder.as_ref().unwrap();
+    assert!(!tower_off.vision_on() && tower_off.shortfall > 0, "{tower_off:?}");
+    let hint = tight.hints.iter().find(|h| h.what.starts_with("VISION=auto turned the tower off")).expect("a hint");
+    assert!(hint.what.contains(&format!("{} bytes missing", tower_off.shortfall)), "{hint:?}");
+    for way_out in ["VISION=spark", "KV_MIN_TOKENS", "DECODE_ROWS"] {
+        assert!(hint.how.contains(way_out), "{hint:?}");
+    }
+    assert!(on_cards(MediaMode::Off, card).hints.is_empty());
+    let roomy = on_cards(MediaMode::Auto, card + tower_off.shortfall + (64 << 20));
+    assert!(roomy.encoder.as_ref().unwrap().vision_on() && roomy.hints.is_empty(), "{:?}", roomy.hints);
+
     for mtp_depth in [0usize, 3] {
         for vision_mode in [MediaMode::Off, MediaMode::Auto, MediaMode::Rtx(None)] {
             let report = input

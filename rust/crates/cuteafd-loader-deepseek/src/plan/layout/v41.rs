@@ -498,15 +498,7 @@ pub fn layout(report: &mut PlanReport, model: &dyn cuteafd_loader_plan::plan::Fa
         host_cache_mode,
     )?;
     let probe_admitted = solve_v41(&probe_host, encoders.clone())?;
-    let mut encoder = encoders[probe_admitted.solved.decisions.encoder.context("missing admitted encoder")?].clone();
-    if report.vision == cuteafd_loader_plan::plan::MediaMode::Auto && vision_weights > 0
-        && encoder.kind == cuteafd_loader_plan::plan::encoder::EncoderKind::Off {
-        encoder.reason = format!("Auto disabled image input at the pool-first/onboarding solution: {}; free memory or choose a smaller layout",
-            probe_admitted.solved.encoder_diagnostics.iter().map(|(reason, _)| reason.as_str()).collect::<Vec<_>>().join("; "));
-        encoder.shortfall = probe_admitted.solved.encoder_diagnostics.iter().map(|(_, bytes)| *bytes)
-            .filter(|bytes| *bytes > 0).min().unwrap_or(0);
-        tracing::warn!(reason = %encoder.reason, shortfall_bytes = encoder.shortfall, "bundled vision disabled by shared admission");
-    }
+    let encoder = cuteafd_loader_plan::plan::encoder::admitted(&encoders, &probe_admitted.solved).context("missing admitted encoder")?;
     let compute_spark_leftovers = |onboard_layers: usize| -> Result<Vec<u64>> {
         if spark_ranks == 0 {
             return Ok(Vec::new());

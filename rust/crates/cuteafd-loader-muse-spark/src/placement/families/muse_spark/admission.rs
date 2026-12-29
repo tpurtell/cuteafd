@@ -890,11 +890,7 @@ impl MuseRecipe<'_> {
             if mode != MediaMode::Auto || placement.kind != EncoderKind::Off || placement.weights > 0 {
                 return;
             }
-            placement.reason = format!("auto native tower disabled by shared admission: {}",
-                solved.encoder_diagnostics.iter().map(|(reason, _)| reason.as_str())
-                    .collect::<Vec<_>>().join("; "));
-            placement.shortfall = solved.encoder_diagnostics.iter().map(|(_, bytes)| *bytes)
-                .filter(|bytes| *bytes > 0).min().unwrap_or(0);
+            placement.declined(solved);
         };
         let mut vision = vision;
         let mut audio = audio;
