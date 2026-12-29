@@ -158,7 +158,7 @@ nest hf download inclusionAI/Ling-3.3-flash-dspark --revision 75169994ab632375fe
 | --- | --- |
 | `SPECULATOR` | `dspark`, also for `auto`: [the drafter](#the-drafter). `off` serves without it |
 | `DRAFT_KV_CACHE` | `fp8` (default), `bf16`, `i8`: the drafter's rings, whatever `MLA_KV_CACHE` is |
-| `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: [measured](#decode-graphs) on two RTX, where they gained 1 to 2% without Sparks and nothing visible with 4. Not yet run on one RTX |
+| `DECODE_GRAPHS` | `off` by default. `on` and `auto` run the decode steps as CUDA graphs: [measured](#decode-graphs) on two RTX, where one pair of starts without Sparks was 1 to 2% faster with them. With 4 Sparks one pair measured nearly the same speeds. Not yet run on one RTX |
 | `VISION` | `auto` places the bundled tower on a Spark if possible, then tries an RTX card. If neither fits, or with `off`, the server accepts text only |
 | `MLA_KV_CACHE` | `fp8` (default), `bf16`, `i8`, `i8:i8`, `i4`, `i4:i8`, `i4m`, `i4m:i8`. The block formats `i4m` and `i4m:i8` have [run on two RTX](#block-formats-for-the-kv-records); their quality and speed were not measured. They need `DECODE_GRAPHS=off` or `auto`, `PREFILL_WAVES=1` and at most 64 `DECODE_ROWS` |
 | `--kda-state` | `f32` (default) or `bf16`, for the recurrent states |
@@ -223,14 +223,21 @@ tokens per second:
 | Config, job | Requests at once | Without drafter | With drafter | Expert layers on the cards, without / with |
 | --- | --- | --- | --- | --- |
 | `ling33-fitq2-4bpw-min`, 1 RTX + 4 Sparks, #41608 | 1: maths / code / chat | 34.8 / 35.6 / 36.8 | 100.6 / 112.1 / 61.7 | 17 / 14 |
-| | 16 | 189.9 | 236.5 (+25%) | 17 / 14 |
+| | 16 | 189.9 | 236.5 | 17 / 14 |
 | `ling33-fitq2-4bpw-max`, 2 RTX + 4 Sparks, #41610 | 1: maths / code / chat | 43.8 / 47.1 / 46.8 | 124.9 / 155.7 / 85.3 | 39 / 35 |
-| | 16 | 269.8 | 319.2 (+18%) | 39 / 35 |
+| | 16 | 269.8 | 319.2 | 39 / 35 |
 | `ling33-fitq2-2bpw-max`, 2 RTX + 2 Sparks, #41611 | 1: maths / code / chat | 49.2 / 51.2 / 60.8 | 209.2 / 242.2 / 114.2 | 67 / 67 |
-| | 16 | 532.4 | 568.9 (+7%) | 67 / 67 |
+| | 16 | 532.4 | 568.9 | 67 / 67 |
 
-At 16 requests the numbers of tokens differed by at most 2% between the two starts, but the answers were not the same, so the gain there is
-from one pair of runs and approximate. Each row compares only its own two starts, not the configs with each other.
+These are the rates of one pair of starts for each config, **not the effect of the drafter alone**. What else differed:
+
+- With 4 Sparks, the expert layers on the cards and all texts, also those of single requests. In #41610 the chat answer had 219 tokens
+  without and 298 with the drafter.
+- With 2 Sparks (#41611), the KV pool: 5,008,640 tokens without and 2,505,472 with the drafter. The layers and the three single texts were the same.
+- With 16 requests at once, all 16 texts in each of the three pairs, and the tokens written: 4,574 and 4,642 in #41608, 4,563 and 4,638 in #41610,
+  4,537 and 4,461 in #41611, without and with the drafter.
+
+The configs differ in package and layout, so they can't be compared with each other either.
 
 **Not measured with the drafter:** the 2-bit package on one RTX with Sparks, the 4-bit package with more than 16 requests at once, the 2-bit
 package with more than 40, or with more than 16 with Sparks, and the 2-bit package with a queue that stays full.
@@ -375,16 +382,19 @@ The three example configs with Sparks, unchanged except for hosts, addresses, ca
 - On 1 RTX + 2 Sparks with 4 bits, 4.6 and 7.4 GiB of the Sparks' memory were still free. It is the tightest of the six layouts.
 - It was not checked whether the weights were already in a sender's memory, so the times until ready are no cold loading times.
 - **A Spark's reading at the start is no exact check of the plan.** It is how far the free main memory fell while the experts were loaded, and
-  is compared with the bytes of the experts and their buffers. It leaves out the 2.0 GiB of display memory that a Spark lends to its
-  experts, and it includes program code and the driver's tables, for which the plan keeps a separate reserve. The start of #41531 reported
-  106.20 and 105.78 of 106.52 GiB, which is 2.0 GiB too low for that reason. In #41611 the single expert layer was too small to use the
-  display memory, and one Spark read 1.03 of 0.99 GiB with and 1.10 without the drafter, the other 0.90 and 0.69 with the same buffers.
+  is compared with the bytes of the experts and their buffers. It leaves out the display memory that a Spark lends to its experts, up to
+  2.0 GiB. It includes program code and the driver's tables, for which the plan keeps a separate reserve, and whatever else changed on that
+  Spark in the meantime. How far a reading is off in total is not known. #41531 reported 106.20 and 105.78 of 106.52 GiB. In #41611 the single
+  expert layer was too small to use the display memory, and one Spark read 1.03 of 0.99 GiB with and 1.10 without the drafter, the other
+  0.90 and 0.69 with the same buffers.
 
 ### When texts repeat
 
-- **One request at a time is repeatable with the same expert layers on the cards.** The three single answers of the speed test were identical with and
+Tested with the three single questions of the speed test (maths, code, chat) and its 16 parallel ones, only in the layouts named here:
+
+- **One request at a time gave the same text whenever the expert layers on the cards were the same.** The three answers were identical with and
   without the drafter on 2 RTX + 2 Sparks with 2 bits (67 layers both times, #41611), between two identical starts on 2 RTX + 4 Sparks with 4 bits,
-  and with and without decode graphs there (35 layers, #41610).
+  and with and without decode graphs there (35 layers, #41610). Other questions and layouts were not tested for this.
 - **With other layers on the cards the texts can differ.** With Sparks the drafter's memory can move expert layers from the cards to the
   Sparks. With 4 bits and 4 Sparks none of the three answers was the same with the drafter as without it (14 and 17 layers in #41608, 35 and 39 in
   #41610). A start without the drafter but with `RTX_EXPERT_LAYERS=14` and the same pool gave all three texts of the start with it (#41612).
@@ -453,11 +463,13 @@ cards both times, 29 December 2026, commit `d05d777358`, 425 W per card, #41610.
 | --- | --- | --- |
 | 1 request: maths / code / chat, tokens/s | 124.2 / 153.5 / 86.8 | 124.3 / 151.4 / 87.1 |
 | 16 requests at once, together | 311.5 tokens/s | 313.1 tokens/s |
-| KV pool, tokens | 2,540,544 | 2,320,640 (-9%) |
+| KV pool, tokens | 2,540,544 | 2,320,640 |
 | Time until ready | 100 s | 118 s |
 | Memory of the 3,423 graphs | none | 236 and 230 of the 576 MiB reserved on each card |
 
-So with Sparks they gained nothing visible and cost KV pool and start time. Graphs stay off by default. **Not measured:** graphs on one RTX, with the
+The three single texts were the same in both starts, but all 16 parallel answers differed (4,557 tokens without and 4,588 with graphs), so the
+rates for 16 requests are not like for like. The start times are one reading each on a busy machine. The smaller pool comes from the memory that
+the plan reserves for graphs. This pair shows no reason to turn graphs on, so they stay off by default. **Not measured:** graphs on one RTX, with the
 published 2-bit package, or with more than 64 decode rows.
 
 The start can warn that a card's graph limit was lowered. It is harmless: #41049 showed it and ran clean.

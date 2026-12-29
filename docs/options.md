@@ -1183,7 +1183,8 @@ There is no cumulative timeout across all pair encodes.
 The prompt must fit the context and the uncached grids must fit the embedding budget.
 
 Decode graphs are off by default, because on two RTX without Sparks they gained only 1 to 2% in one
-pair of starts, and with four Sparks nothing visible in another, while the KV pool was 9% smaller
+pair of starts. With four Sparks, one pair of starts measured nearly the same speeds with and without them, but other parallel answers,
+and the plan's reserve for graphs left a smaller KV pool: 2,320,640 instead of 2,540,544 tokens
 ([measured](models/ling33.md#decode-graphs); not measured on one RTX). With `true`, every decode step runs as CUDA graphs
 of the launches between two points at which the experts, the Sparks or the other card take part: 77 graphs a step on one
 card that holds its experts, up to 213 on two cards with the experts on Sparks, where there are about 1,000 launches
@@ -1204,11 +1205,11 @@ refused with the device that lacks memory. Neither falls back to serving without
 original checkpoint only with `SPECULATOR=off`. Two RTX without Sparks hold the published 2 bpw package with the drafter for up to 52
 requests at once, as planned with every other option at its default. From `CONCURRENCY=53` on they need `SPECULATOR=off`, and the
 refusal says so.
-With two Sparks, the published 4 bpw package answered 1.5 to 2.2 times as fast with it for one request at a time (one RTX), and 34% (two
-RTX) and 44% (one RTX) faster for 16 at once. With four Sparks it was 1.7 to 3.3 times as fast for one request at a time, and 18% (two RTX)
-and 25% (one RTX) faster for 16 at once, with other questions and settings: [measurements](models/ling33.md#the-drafter).
-With Sparks the drafter's memory can move expert layers from the cards to the Sparks, and then
-[the texts can differ](models/ling33.md#when-texts-repeat) from those without it.
+With the published 4 bpw package and 16 requests at once, one pair of starts for each layout measured, without and with the drafter, in tokens
+per second: 121.8 and 175.9 on one RTX with two Sparks, 192.9 and 257.9 on two RTX with two, and, with other questions and settings, 189.9 and 236.5
+on one RTX with four, 269.8 and 319.2 on two RTX with four. These are not the effect of the drafter alone: its memory also moved expert layers
+from the cards to the Sparks, and then [the texts can differ](models/ling33.md#when-texts-repeat).
+[All measurements](models/ling33.md#the-drafter), also for one request at a time.
 
 The revision is `75169994ab632375fed7c84011b090390ab04abc`. The older `209b980dcb8f20f130dabf04f279fdb4ecfe6f0c` has the
 first upload of the weights, which the authors replaced a day later: they load, and almost none of their proposals is
