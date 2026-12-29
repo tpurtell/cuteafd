@@ -157,6 +157,12 @@ pub trait RtxExpertLayer {
     fn prime_steps(&self, rows: usize) -> Vec<(cuteafd_ffi::expert_usage::UsagePhase, usize)> {
         vec![(cuteafd_ffi::expert_usage::UsagePhase::Prefill, rows)]
     }
+    /// Steps of up to `rows` rows that between them launch every program this rank binds and may run for `layer`.
+    /// Defaults to [`Self::prime_steps`]; multi-package backends override this when a package's representative layer
+    /// omits programs that cannot launch on it (for example FITQ WS A8 prefill on an all-partial-residency package).
+    fn prime_steps_for_layer(&self, _layer: usize, rows: usize) -> Vec<(cuteafd_ffi::expert_usage::UsagePhase, usize)> {
+        self.prime_steps(rows)
+    }
     /// The device this rank executes on.
     fn device(&self) -> i32;
     /// Exact device bytes of the execution workspace (scratch and the routed
@@ -237,8 +243,9 @@ pub trait RtxExpertLayer {
 
 }
 
-/// Launches every program `experts` binds for steps of up to `rows` rows: the [`RtxExpertLayer::prime_steps`] of one layer
-/// of each set of programs ([`RtxExpertLayer::prime_layers`]). CUDA may load a program at its first launch, which must not
+/// Launches every program `experts` binds for steps of up to `rows` rows: the
+/// [`RtxExpertLayer::prime_steps_for_layer`] of one layer of each set of programs
+/// ([`RtxExpertLayer::prime_layers`]). CUDA may load a program at its first launch, which must not
 /// happen inside a graph capture or while the other GPU waits.
 ///
 /// `rows` are the most the backend is admitted for: with fewer, its wider programs stay unlaunched, or it is an error where
@@ -256,7 +263,7 @@ pub unsafe fn prime_programs(experts: &mut dyn RtxExpertLayer, input: ExpertInpu
     unsafe {
         experts.prime(input, routes, stream)?;
         for layer in experts.prime_layers() {
-            for (phase, rows) in experts.prime_steps(rows) {
+            for (phase, rows) in experts.prime_steps_for_layer(layer, rows) {
                 experts.enqueue_phase(phase, layer, rows, input, routes, stream, &mut || {})?;
             }
         }
@@ -292,6 +299,54 @@ mod selection_tests {
             let primed = unsafe { prime_programs(&mut lane, ExpertInput::Bf16(null), Routes { ids: null, weights: null }, rows, null) };
             assert_eq!((primed.is_ok(), lane.0), (!ran.is_empty(), ran), "{rows} rows");
         }
+    }
+
+    #[test]
+    fn prime_programs_uses_layer_specific_steps() -> Result<()> {
+        use cuteafd_ffi::expert_usage::UsagePhase;
+        struct MultiPackage(Vec<(usize, UsagePhase, usize)>);
+        impl RtxExpertLayer for MultiPackage {
+            fn shard(&self) -> RtxShard { RtxShard::Whole }
+            fn partial(&self) -> PartialDtype { PartialDtype::F32 }
+            fn uses_fp8_input(&self) -> bool { true }
+            fn layers(&self) -> &[usize] { &[4, 64] }
+            fn prime_layers(&self) -> Vec<usize> { vec![4, 64] }
+            fn prime_steps(&self, rows: usize) -> Vec<(UsagePhase, usize)> {
+                vec![(UsagePhase::Decode, 1), (UsagePhase::Decode, 64.min(rows)), (UsagePhase::Prefill, rows)]
+            }
+            fn prime_steps_for_layer(&self, layer: usize, rows: usize) -> Vec<(UsagePhase, usize)> {
+                if layer == 64 {
+                    vec![(UsagePhase::Decode, 1), (UsagePhase::Decode, 64.min(rows))]
+                } else {
+                    self.prime_steps(rows)
+                }
+            }
+            fn device(&self) -> i32 { 0 }
+            fn workspace_bytes(&self) -> usize { 0 }
+            fn output(&self) -> *mut c_void { std::ptr::null_mut() }
+            unsafe fn enqueue(&mut self, _: usize, _: usize, _: ExpertInput, _: Routes, _: *mut c_void,
+                _: &mut dyn FnMut()) -> Result<()> { unreachable!() }
+            unsafe fn enqueue_phase(&mut self, phase: UsagePhase, layer: usize, rows: usize, _: ExpertInput,
+                _: Routes, _: *mut c_void, _: &mut dyn FnMut()) -> Result<()> {
+                self.0.push((layer, phase, rows));
+                Ok(())
+            }
+        }
+        let null = std::ptr::null_mut();
+        let mut lane = MultiPackage(Vec::new());
+        // SAFETY: test mock reads none of its operands.
+        unsafe { prime_programs(&mut lane, ExpertInput::Fp8K32(null), Routes { ids: null, weights: null }, 256, null)?; }
+        assert_eq!(
+            lane.0,
+            vec![
+                (4, UsagePhase::Decode, 1),
+                (4, UsagePhase::Decode, 64),
+                (4, UsagePhase::Prefill, 256),
+                (64, UsagePhase::Decode, 1),
+                (64, UsagePhase::Decode, 64),
+            ]
+        );
+        Ok(())
     }
 
     #[test]

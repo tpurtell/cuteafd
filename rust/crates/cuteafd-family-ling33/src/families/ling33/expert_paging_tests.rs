@@ -1419,3 +1419,297 @@ fn ling33_pinned_plus_partial_a8_prefill_bind_succeeds_for_uniform_and_fails_clo
     );
     Ok(())
 }
+
+/// `#1571` OCR Review `#5619` regression: `prime_programs` on a dual-package Ling-3.3 lane where
+/// `Unclamped` mixes pinned whole (`Backbone(4)`) and partial (`Backbone(14)`) layers while
+/// `Clamp10` (`Backbone(64)`) is **all-partial** (including with cold expert 0):
+/// - Under `EXL3_PREFILL=auto` (FITQ WS A8):
+///   - `Unclamped` selects whole `Backbone(4)` and primes EVERY decode AND FITQ WS A8 prefill
+///     capacity.
+///   - All-partial `Clamp10` selects partial `Backbone(64)` and primes EVERY decode capacity while
+///     cleanly skipping FITQ WS A8 prefill capacities (zero native launches on `m256-a8`, no crash at
+///     the `launch_rows_into` guard).
+///   - When BOTH packages are all-partial (e.g. `[14 partial, 64 partial]` with cold expert 0),
+///     `prime_programs` still primes decode on both packages and skips FITQ WS A8 prefill on both.
+/// - Under `EXL3_PREFILL=exact` (A16 prefill):
+///   - All-partial `Clamp10` has no FITQ WS A8 capacities, so `prime_programs` primes every decode
+///     and A16 prefill capacity cleanly.
+#[test]
+fn ling33_prime_programs_skips_ws_a8_prefill_on_all_partial_clamp10_package() -> Result<()> {
+    use crate::shared::{
+        experts::{
+            exl3::execution::Exl3Prefill,
+            rtx::{
+                exl3::fitq2::{fixture::write_slot_programs, RtxRoutedPreflight},
+                prime_programs,
+            },
+        },
+        memory::device::Stream,
+    };
+    use cuteafd_core::{Exl3RowPolicy, ExpertGeometry};
+    use cuteafd_ffi::expert_usage::UsagePhase;
+    use cuteafd_loader_ling33::families::ling33::{
+        catalog::Catalog,
+        routed::{package_name, ActivationClass, GEOMETRY, RoutedBank, RoutedRequest},
+    };
+    use cuteafd_loader_placement::{
+        formats::fitq2::plan_routed_layer_staging,
+        plan::{fitq_decode, fitq_prefill},
+    };
+
+    const WS_ROWS: usize = 256;
+    if let Err(set) = cuteafd_core::set_expert_geometry(GEOMETRY) {
+        ensure!(set == GEOMETRY, "geometry {set:?}");
+    }
+
+    let fixture = Fixture::build_for_tests()?;
+    let library = fixture.load()?;
+    fixture.immediate_copies(&library)?;
+    fixture.configure_memory(&library, 0, 96 << 30)?;
+    let device = Device { library: &library, id: 0 };
+    let stream = Stream::new(device)?;
+
+    let pkg_dir = tempfile::tempdir_in(fixture.directory())?;
+    testing::write_stock_package(
+        pkg_dir.path(),
+        testing::dense_code_4bpw,
+        testing::expert_code_2bpw,
+        |_| {},
+    );
+    let view = CheckpointView::select(pkg_dir.path(), CoreView::Original)?;
+    let catalog = Catalog::open(&view)?;
+    let routed = catalog.routed_programs(&view)?;
+
+    let plane = |bytes: usize| Allocation::new(device, WS_ROWS * bytes, TEST);
+    let (wire, ids, weights) = (
+        plane(ExpertGeometry::LING33_UNCLAMPED.hidden as usize * 33 / 32)?,
+        plane(32)?,
+        plane(32)?,
+    );
+    let routes = Routes { ids: ids.buffer.ptr, weights: weights.buffer.ptr };
+
+    // Use cold expert 0 on partial layers to prove priming never depends on resident row 0.
+    let cold0_selected = [5usize, 17, 42];
+    for (prefill_req, expect_ws_a8) in [
+        (fitq_prefill::Request::Auto, true),
+        (fitq_prefill::Request::Exact, false),
+    ] {
+        let build = tempfile::tempdir_in(fixture.directory())?;
+        let programs = testing::write_routed_packages(build.path(), routed, &[1], &[2], true);
+        if !expect_ws_a8 {
+            // `write_routed_packages` seeds A8 prefill manifests; add exact A16 prefill manifests
+            // so `EXL3_PREFILL=exact` resolves and exercises non-WS-A8 prefill priming.
+            let exact_programs = fitq_decode::RoutedPrograms {
+                prefill: fitq_prefill::Policy::Exact,
+                decode: fitq_prefill::Policy::Int8,
+                c6_decode: false,
+            };
+            for class in ActivationClass::ALL {
+                let dir = build
+                    .path()
+                    .join("exl3")
+                    .join(package_name(class, routed))
+                    .join("rtx-tp1");
+                write_slot_programs(
+                    &dir,
+                    class.geometry(),
+                    1,
+                    routed.class,
+                    Default::default(),
+                    exact_programs,
+                    false,
+                    WS_ROWS,
+                )?;
+                if class == ActivationClass::Clamp10 {
+                    for cap in exact_programs
+                        .capacities(Exl3RowPolicy::for_geometry(GEOMETRY), WS_ROWS)?
+                    {
+                        let record = dir.join(exact_programs.export(cap)).join("v41_exl3.json");
+                        let mut manifest: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(&record)?)?;
+                        manifest["activation"] = "silu_post_clamp".into();
+                        std::fs::write(&record, serde_json::to_vec(&manifest)?)?;
+                    }
+                }
+            }
+        }
+        let bank = RoutedBank::open(
+            &view,
+            &catalog,
+            &RoutedRequest {
+                programs: &programs,
+                cards: 1,
+                sparks: 0,
+                rows: WS_ROWS,
+                decode_rows: 64,
+                prefill: prefill_req,
+                decode: fitq_decode::Request::AUTO,
+            },
+        )?;
+        assert_eq!(bank.programs.prefill == fitq_prefill::Policy::Int8, expect_ws_a8);
+        let capacities = bank
+            .programs
+            .capacities(Exl3RowPolicy::for_geometry(GEOMETRY), WS_ROWS)?;
+        let decode_caps: Vec<u32> = capacities
+            .iter()
+            .copied()
+            .filter(|&c| c <= Exl3Prefill::DECODE_ROWS)
+            .collect();
+        assert!(!decode_caps.is_empty());
+        assert!(capacities.contains(&(WS_ROWS as u32)));
+        let modules = install_card_programs(&bank)?;
+
+        let layer4 = plan_routed_layer_staging(
+            &view,
+            "model.layers.4.mlp",
+            1,
+            0,
+            false,
+            true,
+            bank.tile_order,
+        )?;
+        let layer14 = plan_partial_routed_layer_staging(
+            &view,
+            "model.layers.14.mlp",
+            1,
+            0,
+            false,
+            true,
+            bank.tile_order,
+            &cold0_selected,
+        )?;
+        let layer64 = plan_partial_routed_layer_staging(
+            &view,
+            "model.layers.64.mlp",
+            1,
+            0,
+            false,
+            true,
+            bank.tile_order,
+            &cold0_selected,
+        )?;
+        let packages = bank.card_packages(&catalog.cfg);
+
+        // Case A: Unclamped mixes whole layer 4 + partial layer 14; Clamp10 is all-partial layer 64.
+        let mixed_layers = vec![(4usize, layer4), (14, layer14.clone()), (64, layer64.clone())];
+        let mixed_check = RtxRoutedPreflight::check_packages(
+            &view,
+            &packages,
+            [0, 1],
+            0,
+            WS_ROWS,
+            bank.programs,
+            bank.tile_order,
+            &mixed_layers,
+            usize::MAX,
+        )?;
+        let mut mixed_lane = experts::mount_card_partial(
+            device,
+            &view,
+            &bank,
+            experts::CardExperts { layers: mixed_layers, check: mixed_check },
+            WS_ROWS,
+        )?;
+        assert_eq!(mixed_lane.prime_layers(), vec![4, 64]);
+        let l4_steps = mixed_lane.prime_steps_for_layer(4, WS_ROWS);
+        let l64_steps = mixed_lane.prime_steps_for_layer(64, WS_ROWS);
+        assert!(l4_steps.iter().any(|&(phase, _)| phase == UsagePhase::Prefill));
+        assert_eq!(
+            l64_steps.iter().any(|&(phase, _)| phase == UsagePhase::Prefill),
+            !expect_ws_a8,
+            "prefill_req={prefill_req:?}: Clamp10 partial layer 64 prime_steps={l64_steps:?}"
+        );
+        for module in modules.iter().flatten() {
+            Fixture::take_exl3_launches(module)?;
+        }
+        // SAFETY: live device buffers covering `WS_ROWS` on idle startup stream.
+        device.run(|| unsafe {
+            prime_programs(
+                &mut mixed_lane,
+                ExpertInput::Fp8K32(wire.buffer.ptr),
+                routes,
+                WS_ROWS,
+                stream.raw,
+            )
+        })?;
+        stream.drain()?;
+        let launched = |pkg: usize| -> Result<Vec<u32>> {
+            capacities
+                .iter()
+                .zip(&modules[pkg])
+                .filter_map(|(&cap, module)| {
+                    match Fixture::take_exl3_launches(module) {
+                        Ok(records) => {
+                            let core = records.iter().any(|l| l.kind == 'c');
+                            let sum = records.iter().any(|l| l.kind == 's');
+                            if core && sum {
+                                Some(Ok(cap))
+                            } else if records.is_empty() {
+                                None
+                            } else {
+                                Some(Err(anyhow::anyhow!(
+                                    "pkg {pkg} m{cap}: partial launches {records:?}"
+                                )))
+                            }
+                        }
+                        Err(e) => Some(Err(e)),
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(
+            launched(0)?,
+            capacities,
+            "prefill_req={prefill_req:?}: Unclamped (whole layer 4) must prime every capacity"
+        );
+        assert_eq!(
+            launched(1)?,
+            if expect_ws_a8 { decode_caps.clone() } else { capacities.clone() },
+            "prefill_req={prefill_req:?}: all-partial Clamp10 (layer 64) must prime decode and skip WS A8 prefill"
+        );
+        drop(mixed_lane);
+
+        // Case B: BOTH packages all-partial (`[14 partial, 64 partial]`, cold expert 0).
+        if expect_ws_a8 {
+            let partial_layers = vec![(14usize, layer14), (64, layer64)];
+            let partial_check = RtxRoutedPreflight::check_packages(
+                &view,
+                &packages,
+                [0, 1],
+                0,
+                WS_ROWS,
+                bank.programs,
+                bank.tile_order,
+                &partial_layers,
+                usize::MAX,
+            )?;
+            let mut partial_lane = experts::mount_card_partial(
+                device,
+                &view,
+                &bank,
+                experts::CardExperts { layers: partial_layers, check: partial_check },
+                WS_ROWS,
+            )?;
+            assert_eq!(partial_lane.prime_layers(), vec![14, 64]);
+            for module in modules.iter().flatten() {
+                Fixture::take_exl3_launches(module)?;
+            }
+            // SAFETY: live device buffers covering `WS_ROWS` on idle startup stream.
+            device.run(|| unsafe {
+                prime_programs(
+                    &mut partial_lane,
+                    ExpertInput::Fp8K32(wire.buffer.ptr),
+                    routes,
+                    WS_ROWS,
+                    stream.raw,
+                )
+            })?;
+            stream.drain()?;
+            assert_eq!(launched(0)?, decode_caps, "all-partial Unclamped must prime decode only");
+            assert_eq!(launched(1)?, decode_caps, "all-partial Clamp10 must prime decode only");
+            drop(partial_lane);
+        }
+        drop(modules);
+    }
+    Ok(())
+}
