@@ -498,6 +498,16 @@ thermal_args=(-e "CUTEAFD_THERMAL=$thermal")
 powerd_dir="${CUTEAFD_GPU_POWERD_DIR:-/run/gpu-powerd}"
 [[ ! -d "$powerd_dir" ]] || thermal_args+=(-v "$powerd_dir:/run/gpu-powerd:ro")
 }
+resolve_exl3_decode() {
+  local deployment_json="$1" planned_decode
+  planned_decode="$(jq -r '.resolved_settings.exl3_decode.value // empty' <<<"$deployment_json")"
+  if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
+    echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
+    fitq_decode="$planned_decode"
+    # The server gets the answer, not `auto`: with the reason it can log why it decodes at 16 bits.
+    fitq_decode_why="$(jq -r '.resolved_settings.exl3_decode.provenance | capture("^auto: 16 bits(?: for the (?:experts|dense core))?, because (?<why>.*)$"; "s").why // empty' <<<"$deployment_json")"
+  fi
+}
 # The coordinator environment every family reads:
 # SPARK_INTAKE: how routed partials reach the coordinator GPU (auto, gpu, pinned
 # or host; see rust/crates/cuteafd-daemon/src/shared/spark_intake.rs).
@@ -2191,6 +2201,7 @@ count_plan="$(docker run --rm --network none ${plan_profile_env[@]+"${plan_profi
   --concurrency "$CONCURRENCY" --prefix-cache-entries "$PREFIX_CACHE_ENTRIES" --host-cache-bytes "$HOST_CACHE_BYTES")"
 release_validate_deployment "$count_plan" deepseek_v41 ||
   { [[ -z "${restart_stopped:-}" ]] || echo "old workers were stopped; fix the reported admission constraint before restarting" >&2; exit 1; }
+resolve_exl3_decode "$count_plan"
 v41_weight_budget_gib="$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$count_plan")"
 release_deployment_spark_roles "$count_plan" "$SPARK_COUNT"
 release_admit_coordinator_gpus "$gpu_uuid_csv" "$count_plan" ${RELEASE_RECLAIM_ARGS[@]+"${RELEASE_RECLAIM_ARGS[@]}"}
@@ -5381,13 +5392,7 @@ audio_encoder_hash=""
     fi
     family_args+=(--mtp "$nemochonk_mtp_depth")
   fi
-  planned_decode="$(jq -r '.resolved_settings.exl3_decode.value // empty' <<<"$deployment_json")"
-  if [[ "$fitq_decode" == *auto* && -n "$planned_decode" ]]; then
-    echo "EXL3_DECODE=$fitq_decode -> $planned_decode ($(jq -r '.resolved_settings.exl3_decode.provenance' <<<"$deployment_json"))" >&2
-    fitq_decode="$planned_decode"
-    # The server gets the answer, not `auto`: with the reason it can log why it decodes at 16 bits.
-    fitq_decode_why="$(jq -r '.resolved_settings.exl3_decode.provenance | capture("^auto: 16 bits(?: for the (?:experts|dense core))?, because (?<why>.*)$"; "s").why // empty' <<<"$deployment_json")"
-  fi
+  resolve_exl3_decode "$deployment_json"
   weight_budget_args=(--coordinator-weight-budget-gib "$(jq -er '.resolved_settings.coordinator_weight_budget_gib.value' <<<"$deployment_json")")
   if [[ "$family" == ernie55_flash ]]; then
     [[ "$(jq -er '.resolved_settings.mla_kv_cache.value' <<<"$deployment_json")" == "$ernie_kv" ]] ||

@@ -383,7 +383,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     // Routed EXL3 experts run their own package and always load through the mount (#887).
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), &catalog, 2)).transpose()?;
-    let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
+    let prefill = crate::families::deepseek_v41::v41_experts::publish_programs(&args, &catalog)?;
     let ffn_bytes = |rows: u32, unit: u32, step: Step| -> Result<usize> { match format {
         crate::families::deepseek_v41::v41_experts::ExpertFormat::Exl3 => tp2_ffn::Storage::exl3_storage_bytes(&lib, &catalog,
             exl3.as_deref().context("EXL3 package")?, rows, unit, step, prefill),
@@ -393,7 +393,7 @@ pub(super) fn worker(mut args: crate::cli::NativeServeArgs, mut receive: mpsc::R
     let ffn_arenas = ffn_bytes(prefill_reserve as u32, capacity, Step::Prefill)? + usize::from(lanes) * ffn_bytes(decode_rows, decode_rows, Step::Decode)?;
     admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 2, capacity,
         slots, prefill_reserve, decode_rows, lanes,
-        crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, ffn_arenas as u64)?;
+        crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, args.fitq_decode.opt_in(), ffn_arenas as u64)?;
     // Both Spark transport lanes live on GPU1 and reserve one wave each, sized
     // by the physical rank count.
     let spark_ranks = expert_world;

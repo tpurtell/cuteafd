@@ -727,8 +727,13 @@ pub fn planned_spark_executions_for_world(family: &str, backend: super::spark_ex
         (unit.max(u64::from(rows)), Some(rows))
     } else { (unit, decode_rows) };
     let decode_rows = decode_rows.map(|rows| backend.decode_handoff_rows(rows));
-    super::spark_executions::admit_family_lanes(family, &backend.exports_for_world(world, nvfp4, decode_rows.unwrap_or(options.decode_rows))?, decode_rows, unit, options.prefill_waves,
-        options.decode_lanes)
+    let exports = if family == "deepseek_v41" && options.fitq_decode.opt_in().routed.routed()
+        && matches!(backend, super::spark_executions::SparkBackend::Exl3(_)) {
+        cuteafd_loader_placement::plan::fitq_decode::RoutedPrograms::v41_int8_exports()?
+    } else {
+        backend.exports_for_world(world, nvfp4, decode_rows.unwrap_or(options.decode_rows))?
+    };
+    super::spark_executions::admit_family_lanes(family, &exports, decode_rows, unit, options.prefill_waves, options.decode_lanes)
 }
 
 #[cfg(test)]

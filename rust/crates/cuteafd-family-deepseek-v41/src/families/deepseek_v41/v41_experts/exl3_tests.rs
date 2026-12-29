@@ -202,3 +202,38 @@ fn spark_halves_select_their_rank_of_the_target_package() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "set MUL1_DECODE_LAYOUTS to the RTX and both Spark rank directories"]
+fn real_mul1_decode_slots_price_rtx_and_cover_spark_residencies() -> Result<()> {
+    use crate::shared::experts::exl3::{execution::Exl3Exports, worker::Exl3Worker};
+    use cuteafd_loader_placement::{placement::rtx_onboard, plan::{fitq_decode, fitq_prefill}, V41Exl3Layer};
+    use cuteafd_loader_deepseek::placement::families::deepseek_v41::launch_decode;
+    let source = std::env::var_os("MUL1_DECODE_LAYOUTS").expect("missing package paths");
+    let layouts = std::env::split_paths(&source).collect::<Vec<_>>();
+    assert_eq!(layouts.len(), 3);
+    let (catalog, root) = (catalog(), tempfile::tempdir()?);
+    let package = exl3_package(root.path(), &catalog, 1)?;
+    std::fs::create_dir_all(package.parent().unwrap())?;
+    std::os::unix::fs::symlink(&layouts[0], &package)?;
+    let request = "rtx:int8".parse().unwrap();
+    assert!(launch_decode(&catalog, request, 65, 2).is_err());
+    let decode = launch_decode(&catalog, request, 64, 2)?;
+    let programs = fitq_decode::RoutedPrograms {
+        prefill: fitq_prefill::Policy::Exact, decode: decode.routed, c6_decode: false,
+    };
+    let manifest = root.path().join("PROGRAMS.json");
+    for rows in [1, 16, 64] {
+        let planned = rtx_onboard::exl3_workspace_with_decode(&catalog, Some(&manifest), rows, 1,
+            fitq_prefill::Request::Exact, decode)?;
+        assert_eq!(planned.iter().map(|(_, bytes)| bytes).sum::<u64>() + rows * 5120 * 2,
+            LocalExpertWave::exl3_device_bytes(&package, rows as u32, programs)? as u64);
+    }
+    let exports = Exl3Exports { int8_decode: true, ..Default::default() };
+    for (rank, layout) in layouts[1..].iter().enumerate() {
+        Exl3Worker::validate_exports(layout, 64, rank, exports)?;
+        let resident = catalog.exl3().unwrap().balanced_residency(V41Exl3Layer::Backbone(0), 2, rank)?;
+        Exl3Worker::validate_planned_residency(layout, 64, exports, &resident, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
+    }
+    Ok(())
+}

@@ -1306,8 +1306,11 @@ impl Experts {
     /// Install the coordinator's selection: routed bounds and the launched topology.
     fn admit_selection(&self, config: &mut NativeExpertServiceConfig,
         selection: &cuteafd_transport::worker_selection::WorkerSelection) -> Result<()> {
-        ensure!(matches!(self, Self::Fitq2(_)) || !selection.fitq_programs().is_some_and(|p| p.decode.routed()),
-            "Spark INT8 decode requires a native FITQ 2.0 checkpoint");
+        if selection.fitq_programs().is_some_and(|p| p.decode.routed()) && !matches!(self, Self::Fitq2(_)) {
+            ensure!(matches!(self, Self::Catalog(catalog) if self.geometry()? == cuteafd_core::ExpertGeometry::DEEPSEEK_V41
+                && catalog.exl3().is_some_and(|m| m.codebook() == cuteafd_loader_io::Exl3Codebook::Mul1)),
+                "Spark INT8 decode requires a native FITQ 2.0 checkpoint or V4.1 MUL1");
+        }
         match self {
             Self::Catalog(catalog) => local::admit_worker_selection(config, selection, catalog),
             Self::Qwen4Moe(sources) => {

@@ -897,7 +897,7 @@ fn worker(
     if local_workspace > 0 {
         admission::verify_expert_charges(&catalog, &args.native_lib, u32::try_from(lib.sm_count()?)?, 1, capacity,
             slots, reserve as u64, decode_rows, lanes,
-            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, local_workspace)?;
+            crate::families::deepseek_v41::v41_experts::launch_prefill(&args, &catalog, args.fitq_prefill)?, args.fitq_decode.opt_in(), local_workspace)?;
     }
     pass.bind_execution_plan(&pool.placement)?;
     if let Some(second) = &mut second { second.bind_execution_plan(&pool.placement)?; }
@@ -912,7 +912,7 @@ fn worker(
     // Routed EXL3 experts run their own package and always load through the mount (#887).
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), &catalog, 1)).transpose()?;
-    let prefill = crate::families::deepseek_v41::v41_experts::publish_routed_prefill(&args, &catalog)?.into();
+    let prefill = crate::families::deepseek_v41::v41_experts::publish_programs(&args, &catalog)?;
     let budgets = (0..local_layers).map(|layer| {
         let layer = ExpertLayer::BackboneFull { layer };
         if exl3.is_some() { crate::shared::experts::exl3::Exl3Weights::plan(&catalog, layer) }
@@ -922,7 +922,7 @@ fn worker(
         (ExpertLayer::BackboneFull { layer }, budget.resident_bytes)).collect::<Vec<_>>();
     let resident_bytes = selected.iter().try_fold(0usize, |sum, (_, bytes)| sum.checked_add(*bytes))
         .context("V4.1 local expert resident bytes overflow")?;
-    let decode_expert_capacity = decode_expert_capacity(decode_rows)?;
+    let decode_expert_capacity = decode_expert_capacity(decode_rows, prefill.decode)?;
     let lane_bytes = |rows: u32| match &exl3 {
         Some(package) => LocalExpertWave::exl3_device_bytes(package, rows, prefill),
         None => LocalExpertWave::device_bytes_for(&lib, rows, catalog.nvfp4().is_some()),
@@ -1250,13 +1250,7 @@ fn prefill<'a, P: PrefillTarget<'a>, C: DraftChain<'a>>(
 /// draft trim already bounds).
 pub const DECODE_LANE_ROWS: u32 = cuteafd_loader_deepseek::placement::families::deepseek_v41::owners::DECODE_LANE_ROWS as u32;
 
-/// Smallest exported V4.1 target AOT expert capacity covering `decode_rows`
-/// (single-GPU local expert waves require an exact `V41_TARGET_CAPACITIES` bucket).
-pub fn decode_expert_capacity(decode_rows: u32) -> Result<u32> {
-    let cap = cuteafd_core::V41_TARGET_CAPACITIES.into_iter().find(|&c| c >= u64::from(decode_rows))
-        .with_context(|| format!("V4.1 local expert decode capacity exceeds 4096 ({decode_rows})"))?;
-    Ok(cap as u32)
-}
+pub use cuteafd_loader_deepseek::placement::families::deepseek_v41::decode_expert_capacity;
 
 /// Ledger scopes of the target owners the planner charges (WP6 plan == runtime).
 pub const DECODE_LANES_SCOPE: &str = "v41/workspace:decode-lanes";

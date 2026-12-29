@@ -135,7 +135,7 @@ impl Exl3Exports {
         }
         let bytes = std::fs::read(directory.join("v41_exl3.json")).with_context(|| format!(
             "EXL3 {} schedule export {}{}", self.schedule.name(), directory.display(),
-            if self.programs().a8_decode(capacity) { " (int8 decode needs the a8-decode sibling; build with --fitq-a8-decode)" }
+            if self.programs().a8_decode(capacity) { " (int8 decode needs the a8-decode sibling; build V4.1 MUL1 with CUTEAFD_V41_MUL1_A8_DECODE=ON / --mul1-a8-decode, FITQ with --fitq-a8-decode)" }
             else if self.prefill.a8(capacity) { " (int8 prefill needs this A8 sibling; EXL3_PREFILL=exact keeps A16)" }
             else { "" }))?;
         let meta: Record = serde_json::from_slice(&bytes)?;
@@ -411,6 +411,8 @@ struct Manifest {
     /// layer whose codes lie in its class menu, on the routed path the record names.
     #[serde(default)]
     fitq2_slots: Option<cuteafd_loader_placement::formats::fitq2::Fitq2SlotsRecord>,
+    /// Native MUL1 decode slots accept ordinary two-tier weights.
+    exl3_slots: Option<serde_json::Value>,
 }
 
 use cuteafd_loader_placement::formats::fitq2::SlotExport;
@@ -588,6 +590,7 @@ impl Manifest {
     fn check_mul1_a8(&self) -> Result<()> {
         use cuteafd_loader_placement::plan::fitq_prefill;
         let codebook = self.codebook()?;
+        if self.exl3_slots.is_some() { return Ok(()); }
         fitq_prefill::check_a8_form(&serde_json::json!({
             "codebook": self.codebook, "activations": self.activations, "a8_form": self.a8_form}))?;
         if codebook != cuteafd_loader_io::Exl3Codebook::Mul1 || self.activations.as_deref() != Some("a8") { return Ok(()); }
@@ -629,7 +632,7 @@ impl Manifest {
     fn slots(&self) -> Result<Option<SlotExport>> {
         use cuteafd_loader_io::formats::fitq2::slots::{SlotKernel, C6_MAX_ROWS};
         let Some(record) = &self.fitq2_slots else {
-            ensure!(self.native_info_version != Some(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION),
+            ensure!(self.exl3_slots.is_some() || self.native_info_version != Some(cuteafd_ffi::SLOT_NATIVE_INFO_VERSION),
                 "EXL3 native_info_version {} is the FITQ 2.0 slot ABI, but the export lacks its fitq2_slots record",
                 cuteafd_ffi::SLOT_NATIVE_INFO_VERSION);
             return Ok(None);
@@ -660,12 +663,17 @@ impl Manifest {
     /// A routed INT8 decode export is of the one form the engine runs, so that it binds, sizes and replies like its
     /// 16-bit sibling.
     fn check_a8_decode(&self) -> Result<()> {
+        if self.exl3_slots.is_some() {
+            ensure!(self.a8_decode && self.is_gated() && self.a8_form.is_none()
+                && matches!(self.compute, Some([12, 0 | 1])) && self.swiglu_limit == Some(10.0),
+                "native MUL1 slots require V4.1 INT8 decode");
+        }
         if !self.a8_decode { return Ok(()); }
         ensure!(cuteafd_loader_placement::plan::fitq_decode::manifest_a8_decode(&serde_json::json!({
             "a8_decode": true, "activations": self.activations, "codebook": self.codebook, "capacity": self.capacity,
             "decode_capacity": self.decode_capacity, "direct": self.direct, "fitq_abi": self.fitq_abi,
             "bits": self.bits, "warp_specialized": self.warp_specialized, "row_addresses": self.row_addresses,
-            "fitq2_slots": self.fitq2_slots, "native_info_version": self.native_info_version,
+            "fitq2_slots": self.fitq2_slots, "exl3_slots": self.exl3_slots, "native_info_version": self.native_info_version,
             "fitq2_routed_layout": self.fitq2_routed_layout}))?
             && self.fitq_ws_a8.is_none()
             && self.route_block == 8 && !self.wire_input()? && self.descriptor_rows.is_none_or(|rows| rows == 3),
@@ -810,7 +818,7 @@ impl Manifest {
             ensure!(self.is_gated(), "compact EXL3 segments require gated MCG or MUL1 weights");
             self.segment_geometry()?;
         }
-        ensure!(legacy || compact || slots, "EXL3 descriptor/version mismatch");
+        ensure!(legacy || compact || slots || self.exl3_slots.is_some(), "EXL3 descriptor/version mismatch");
         Ok(())
     }
     fn tier_binding(&self, layout: &cuteafd_loader_placement::V41Exl3Residency, tier: usize)
@@ -913,6 +921,11 @@ impl Manifest {
             ensure!(self.bits == [4, 5] && codebook == cuteafd_loader_io::Exl3Codebook::Mul1
                 && layout.tiers == [4] && layout.projection_counts == [[layout.experts; 3]],
                 "Ling K45 banks require exactly one resident K4 MUL1 tier");
+        } else if self.exl3_slots.is_some() {
+            ensure!(geometry.family() == Some("v41") && !layout.partial_residency
+                && layout.tiers.len() == 2 && layout.tiers[0] != layout.tiers[1]
+                && layout.tiers.iter().all(|code| self.bits.contains(code)),
+                "native MUL1 decode requires ordinary V4.1 tiers in the slot menu");
         } else if slots.is_none() {
             ensure!(self.bits == layout.tiers, "EXL3 export/residency geometry mismatch");
         }
@@ -1041,7 +1054,7 @@ impl Manifest {
             owners.push((format!("storage.{name}"), usize::try_from(bytes)?));
         }
         owners.push(("trellis_lut".into(), self.trellis_lut.bytes));
-        if self.fitq2_slots.is_some() {
+        if self.fitq2_slots.is_some() || self.exl3_slots.is_some() {
             owners.push(("slot_sentinel".into(), cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES));
         }
         Ok(owners)
@@ -1049,7 +1062,7 @@ impl Manifest {
 
     fn workspace_bytes(&self, format: Exl3InputFormat, epilogue: Exl3Epilogue) -> Result<usize> {
         let mut bytes = self.trellis_lut.bytes.max(16);
-        if self.fitq2_slots.is_some() {
+        if self.fitq2_slots.is_some() || self.exl3_slots.is_some() {
             bytes += cuteafd_loader_io::formats::fitq2::slots::SLOT_SENTINEL_BYTES;
         }
         for (name, buffer) in &self.buffers {
@@ -1518,8 +1531,11 @@ fn bind_slot_tiers(
         bytes: sentinel.bytes.checked_sub(header).context("FITQ 2.0 slot sentinel is shorter than its header")?,
         ..sentinel
     };
-    let experts = i32::try_from(experts)?;
-    for (name, value) in [("total_experts", experts), ("route_num_experts", experts), ("weight_num_experts", experts)] {
+    // The decode core indexes descriptors and rotations by total_experts. The sum uses
+    // weight_num_experts for that same stride. Only the route map always has E entries.
+    let stride = if layout.codebook == cuteafd_loader_io::Exl3Codebook::Mul1 { experts * k } else { experts };
+    let stride = i32::try_from(stride)?;
+    for (name, value) in [("total_experts", stride), ("route_num_experts", i32::try_from(experts)?), ("weight_num_experts", stride)] {
         values.insert(name.into(), value);
     }
     for slot in 0..SLOT_COUNT {
@@ -2041,7 +2057,10 @@ impl<'a> Exl3Modules<'a> {
                             tile_order: tile_order_word(contract.tile_order),
                             abi_version: cuteafd_loader_io::formats::fitq2::slots::SLOT_ABI_VERSION,
                         },
-                        (None, None) => info.bits[..info.tier_count]
+                        (Some(native), None) if meta.exl3_slots.is_some() => native == cuteafd_ffi::V41Exl3SlotInfo {
+                            slot_count: 4, class_id: 5, menu_mask: 0, tile_order: 0, abi_version: 1,
+                        },
+                        (None, None) if meta.exl3_slots.is_none() => info.bits[..info.tier_count]
                             .iter()
                             .map(|b| *b as usize)
                             .eq(meta.bits.iter().copied()),
@@ -2615,7 +2634,8 @@ impl<'a> Exl3Execution<'a> {
         storage.push(lut_buffer);
         // Every absent slot of a slot-class binary binds this one guard (DESIGN-1053 1.4(i)); it
         // is the private allocation right after the LUT, as the workspace plan prices it.
-        let sentinel = meta.slots()?.map(|_| slot_sentinel(library)).transpose()?;
+        let sentinel = (meta.slots()?.is_some() || meta.exl3_slots.is_some())
+            .then(|| slot_sentinel(library)).transpose()?;
         ensure!(segment.is_none() || sentinel.is_none(), "a FITQ 2.0 slot-class binary has no segments program");
         let sentinel_buffer = sentinel.as_ref().map(|guard| guard.buffer);
         storage.extend(sentinel);
@@ -4428,6 +4448,46 @@ mod tests {
 
     /// The pointer slots of a separate top-k sum.
     const SUM_SLOTS: [&str; 6] = ["fc2_ptr", "output_ptr", "topk_weights_ptr", "route_expert_ids_ptr", "expert_map_ptr", "svh_ptr"];
+
+    #[test]
+    #[ignore = "set MUL1_DECODE_LAYOUTS to colon-separated packaged rank directories"]
+    fn real_mul1_decode_slots_bind_ordinary_weights() -> Result<()> {
+        use cuteafd_loader_placement::{V41Exl3Layer, V41Exl3Residency, V41Exl3ResidentBuffer};
+        let exports = Exl3Exports { int8_decode: true, ..Default::default() };
+        for root in std::env::split_paths(&std::env::var_os("MUL1_DECODE_LAYOUTS").context("missing layouts")?) {
+            for capacity in [1, 16, 64] {
+                exports.check_export(&root, capacity)?;
+                let path = exports.directory(&root, capacity).join("v41_exl3.json");
+                let raw = std::fs::read(path)?;
+                let meta: Manifest = serde_json::from_slice(&raw)?;
+                let experts = meta.experts;
+                let layout = V41Exl3Residency {
+                    layer: V41Exl3Layer::Backbone(0), world: 2304 / meta.intermediate, rank: 0,
+                    codebook: cuteafd_loader_io::Exl3Codebook::Mul1, ergo_unit_major: false,
+                    ergo_spark_grouped: false, fitq2_abi: Default::default(), partial_residency: false,
+                    resident_bitset: None, ling_slice: None, intermediate_start: 0, experts,
+                    intermediate: meta.intermediate, tiers: vec![25, 3],
+                    projection_counts: vec![[experts; 3], [0; 3]], loads: vec![], unit_map: None,
+                    buffers: vec![V41Exl3ResidentBuffer { name: "descriptor_map".into(), bytes: 24 * experts,
+                        initial_words: (0..experts as i32).chain(std::iter::repeat_n(-1, experts)).cycle()
+                            .take(6 * experts).collect() }],
+                };
+                meta.validate_residency(&layout, cuteafd_core::ExpertGeometry::DEEPSEEK_V41)?;
+                let guard = CuteafdDeviceBuffer { bytes: 64, ..Default::default() };
+                let (mut pointers, mut values) = (BTreeMap::new(), BTreeMap::new());
+                bind_slot_tiers(experts, &layout, |_| Ok(guard), guard, &mut pointers, &mut values)?;
+                assert_eq!(values["total_experts"], 768);
+                assert_eq!(values["weight_num_experts"], 768);
+                assert_eq!(values["route_num_experts"], 384);
+                assert_eq!((values["tier0_code"], values["tier1_code"]), (25, 3));
+                assert_eq!(pointers.len(), 24);
+                let (core, scalars) = slot_core_slots();
+                assert_eq!(meta.objects[0].pointer_slots, core);
+                assert_eq!(meta.objects[0].scalar_slots, scalars);
+            }
+        }
+        Ok(())
+    }
 
     /// The slot core's pointer and scalar slots as the exporter lists them: SparkInfer
     /// `W4A16MixedTrellisFitqA8DecodeSlots.__call__` (d2669d2b), the stream dropped.

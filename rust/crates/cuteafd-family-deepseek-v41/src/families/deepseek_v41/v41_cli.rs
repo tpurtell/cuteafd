@@ -66,9 +66,12 @@ pub struct NativeServeArgs {
     #[arg(long, requires = "vision_peers")]
     pub encoder_revision: Option<String>,
     /// Int8 prefill of the routed EXL3 experts: auto (once its quality is checked), int8 (refuses a package
-    /// without int8 programs) or exact. Decode, verify and the drafter are always exact.
+    /// without int8 programs) or exact. The drafter stays exact.
     #[arg(long = "exl3-prefill", env = "CUTEAFD_EXL3_PREFILL", default_value = "auto")]
     pub fitq_prefill: cuteafd_loader_placement::plan::fitq_prefill::Request,
+    /// Opt in to native MUL1 routed decode with rtx:int8. Auto and exact use 16 bits.
+    #[arg(long = "exl3-decode", env = "CUTEAFD_EXL3_DECODE", default_value = "auto")]
+    pub fitq_decode: cuteafd_loader_placement::plan::fitq_decode::Request,
     /// Embedding placement: pinned mapped RAM on <=32 GiB, GPU otherwise; explicit overrides win.
     #[arg(long, alias = "embed-placement", value_enum)]
     pub embedding_placement: Option<crate::shared::token_io::EmbedPlacement>,

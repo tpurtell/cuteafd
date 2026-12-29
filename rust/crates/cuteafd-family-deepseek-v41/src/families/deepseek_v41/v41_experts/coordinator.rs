@@ -104,7 +104,7 @@ impl<'a> NativeTp4Wave<'a> {
     /// # Safety
     /// Input and router producers have completed. Both borrowed outputs remain
     /// immutable through this operation, including cancellation draining.
-    pub async unsafe fn execute_tp2_ffn(&mut self, input: &crate::families::deepseek_v41::v41_block::FfnInput<'_>,
+    pub async unsafe fn execute_tp2_ffn(&mut self, phase: cuteafd_ffi::expert_usage::UsagePhase, input: &crate::families::deepseek_v41::v41_block::FfnInput<'_>,
         routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>) -> Result<NativeFfnOutput<'_>> {
         self.ready_rows = None;
         let binding = routed.binding()?;
@@ -114,29 +114,29 @@ impl<'a> NativeTp4Wave<'a> {
         let tp2 = self.tp2.as_mut().context("TP2 expert lane missing")?;
         super::check_router_rows(routed.request_nvfp4(), tp2.uses_bf16_input())?;
         let values = unsafe { tp2
-            .execute(input.layer, routed.rows, input.values, routed.expert_input, routed.ids, routed.routing).await? };
+            .execute(phase, input.layer, routed.rows, input.values, routed.expert_input, routed.ids, routed.routing).await? };
         self.ready_rows = Some(routed.rows);
         Ok(NativeFfnOutput { values, binding, _owner: std::marker::PhantomData })
     }
     /// # Safety
     /// Completed router/shared buffers stay live and unmodified through drain.
-    pub unsafe fn execute_local_ffn(&mut self,
+    pub unsafe fn execute_local_ffn(&mut self, phase: cuteafd_ffi::expert_usage::UsagePhase,
         routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
         shared: &crate::families::deepseek_v41::v41_backbone_shared::SharedOutput<'_>) -> Result<NativeFfnOutput<'_>> {
         self.ready_rows = None;
-        let values = unsafe { self.local.as_mut().context("local expert lane missing")?.execute(routed, shared)? };
+        let values = unsafe { self.local.as_mut().context("local expert lane missing")?.execute(phase, routed, shared)? };
         self.ready_rows = Some(routed.rows);
         Ok(NativeFfnOutput { values, binding: routed.binding()?, _owner: std::marker::PhantomData })
     }
     /// # Safety
     /// Completed router/shared inputs remain immutable until completion or drain.
-    pub async unsafe fn execute_local_ffn_cooperative(&mut self,
+    pub async unsafe fn execute_local_ffn_cooperative(&mut self, phase: cuteafd_ffi::expert_usage::UsagePhase,
         routed: &crate::families::deepseek_v41::v41_backbone_router::RouterOutput<'_>,
         shared: &crate::families::deepseek_v41::v41_backbone_shared::SharedOutput<'_>) -> Result<NativeFfnOutput<'_>> {
         self.ready_rows = None;
         let binding = routed.binding()?;
         let values = unsafe { self.local.as_mut().context("local expert lane missing")?
-            .execute_cooperative(routed, shared).await? };
+            .execute_cooperative(phase, routed, shared).await? };
         self.ready_rows = Some(routed.rows);
         Ok(NativeFfnOutput { values, binding, _owner: std::marker::PhantomData })
     }

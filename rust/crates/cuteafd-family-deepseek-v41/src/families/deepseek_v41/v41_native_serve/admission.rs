@@ -1,6 +1,7 @@
 //! V4.1 pre-weight facts for the shared planner; execution consumes its one admission.
 pub use crate::shared::memory::budget::LocalLayers;
 use anyhow::{Context, Result, ensure};
+use cuteafd_loader_placement::plan::fitq_decode::{Decode, RoutedPrograms};
 use cuteafd_loader_placement::placement::*;
 use cuteafd_loader_deepseek::placement::families;
 pub(super) use families::deepseek_v41::admission::{SparkBootstrap, spark_expert_layers};
@@ -10,17 +11,21 @@ use crate::families::deepseek_v41::v41_core_matrix;
 fn spark_model(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32, waves: u8, lanes: u8, decode: u32, bf16: bool, world: usize)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     spark_model_for_links(catalog, capacity, waves, families::deepseek_v41::admission::V41SparkLinks {
-        active: true, decode_lanes: lanes, decode_rows: decode, bf16 }, world)
+        active: true, decode_lanes: lanes, decode_rows: decode, bf16 }, world, None)
 }
 
 fn spark_model_for_links(catalog: &cuteafd_loader_placement::OfficialV41Catalog, capacity: u32, waves: u8,
-    links: families::deepseek_v41::admission::V41SparkLinks, world: usize)
+    links: families::deepseek_v41::admission::V41SparkLinks, world: usize, programs: Option<RoutedPrograms>)
     -> Result<cuteafd_transport::worker_selection::ModelAdmission> {
     let (lanes, decode) = (links.decode_lanes, links.decode_rows);
     use cuteafd_loader_plan::{plan::spark_executions::admit_family_lanes, plan::spark_executions::SparkBackend};
     // The shared ladder: the unit's covering export, `waves` units buffered,
     // one decode execution per resolved lane at `decode` rows.
-    let executions = admit_family_lanes("deepseek_v41", &SparkBackend::for_catalog(catalog)?.exports_for_world(world, catalog.nvfp4().is_some(), decode)?,
+    let exports = match programs {
+        Some(programs) if programs.decode.routed() => RoutedPrograms::v41_int8_exports()?,
+        _ => SparkBackend::for_catalog(catalog)?.exports_for_world(world, catalog.nvfp4().is_some(), decode)?,
+    };
+    let executions = admit_family_lanes("deepseek_v41", &exports,
         (decode != cuteafd_core::V41_VERIFY_ROWS as u32).then_some(decode),
         u64::from(capacity), u64::from(waves), lanes)?;
     // Each decode lane's link at the decode width and the one prefill link at
@@ -68,9 +73,14 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
     }
     check_spark_prefill(args, catalog)?;
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
+    let programs = crate::families::deepseek_v41::v41_experts::routed_programs(args, catalog)?;
     let mut admission = spark_admission(&worker_view(args)?, catalog, local_layers, args.peers.len(), capacity, slots,
-        args.resolved_decode_lanes(), args.resolved_decode_rows())?
-        .with_fitq_prefill(Some(catalog), crate::families::deepseek_v41::v41_experts::routed_prefill(args, catalog)?);
+        args.resolved_decode_lanes(), args.resolved_decode_rows(), Some(programs))?;
+    if programs.decode.routed() {
+        admission = admission.with_routed_programs(programs)?;
+    } else {
+        admission = admission.with_fitq_prefill(Some(catalog), programs.prefill);
+    }
     if spark_engram_active {
         let engram_load = crate::shared::memory::push_engram::EngramLoadCoordinatorPlan::for_v41(
             &args.snapshot,
@@ -88,13 +98,14 @@ pub(super) fn plan_sparks(args: &crate::cli::NativeServeArgs,
 /// start before any transport connects.
 #[allow(clippy::too_many_arguments)]
 pub fn spark_admission(view: &cuteafd_loader_placement::plan::checkpoint::CheckpointView, catalog: &cuteafd_loader_placement::OfficialV41Catalog,
-    local_layers: usize, ranks: usize, capacity: u32, slots: usize, lanes: u8, decode_rows: u32) -> Result<crate::shared::placement::SparkAdmission> {
+    local_layers: usize, ranks: usize, capacity: u32, slots: usize, lanes: u8, decode_rows: u32,
+    programs: Option<RoutedPrograms>) -> Result<crate::shared::placement::SparkAdmission> {
     let geometry = catalog.routed_experts().geometry()?;
     let working = SparkWorkingSet { spark_layers: spark_expert_layers(catalog, local_layers).collect(),
         rtx_layers: (0..local_layers).collect(), spark_ranks: ranks, prefill_lanes: slots as u64 };
     let links = families::deepseek_v41::admission::V41SparkLinks::for_placement(catalog, local_layers, lanes, decode_rows);
     crate::shared::placement::SparkAdmission::plan_view(view, geometry, Some(catalog), &working, ranks,
-        spark_model_for_links(catalog, capacity, u8::try_from(slots)?, links, ranks)?)
+        spark_model_for_links(catalog, capacity, u8::try_from(slots)?, links, ranks, programs)?)
 }
 
 #[cfg(test)]
@@ -180,9 +191,9 @@ mod spark_tests {
             let links = |onboard| families::deepseek_v41::admission::V41SparkLinks::for_placement(
                 &catalog, onboard, lanes, 64);
             // The same four peers may serve only Engram, or also the final expert layer.
-            let idle = spark_model_for_links(&catalog, 256, 2, links(routed), 4)?;
+            let idle = spark_model_for_links(&catalog, 256, 2, links(routed), 4, None)?;
             assert_eq!(idle.rings, cuteafd_loader_placement::serving_capacity::DEFAULT_SPARK_RINGS);
-            let err = spark_model_for_links(&catalog, 256, 2, links(routed - 1), 4).unwrap_err();
+            let err = spark_model_for_links(&catalog, 256, 2, links(routed - 1), 4, None).unwrap_err();
             assert!(format!("{err:#}").contains(&invalid));
         }
         Ok(())
@@ -388,10 +399,10 @@ pub(super) fn verify_target_charges(lib: &cuteafd_ffi::NativeLibrary, catalog: &
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_expert_charges(catalog: &cuteafd_loader_placement::OfficialV41Catalog, native_lib: &std::path::Path,
     sms: u32, ranks: usize, unit: u32, slots: usize, reserve: u64, decode_rows: u32, lanes: u8,
-    prefill: cuteafd_loader_placement::plan::fitq_prefill::Request, exact: u64) -> Result<Vec<u64>> {
+    prefill: cuteafd_loader_placement::plan::fitq_prefill::Request, decode: Decode, exact: u64) -> Result<Vec<u64>> {
     let programs = families::deepseek_v41::owners::native_manifest_path(native_lib, "PROGRAMS.json")?;
-    let (_, requests) = families::deepseek_v41::expert_inventory(catalog, &programs, u64::from(unit), ranks, sms,
-        slots, reserve, u64::from(decode_rows), lanes, prefill).context("V4.1 expert workspaces of the plan")?;
+    let (_, requests) = families::deepseek_v41::expert_inventory_with_decode(catalog, &programs, u64::from(unit), ranks, sms,
+        slots, reserve, u64::from(decode_rows), lanes, prefill, decode).context("V4.1 expert workspaces of the plan")?;
     let planned = requests.iter().sum::<u64>();
     tracing::info!(planned, exact, ranks, unit, slots, reserve, "V4.1 expert workspaces: plan == runtime");
     ensure!(planned == exact, "V4.1 expert workspaces: planned {planned} B per GPU, serve admits {exact} B ({:+} B)",
@@ -422,6 +433,11 @@ pub(super) fn admit_startup(
 ) -> Result<Admitted> {
     use super::*;
     validate_owner_modes(args)?;
+    let decode = crate::families::deepseek_v41::v41_experts::launch_decode(args, catalog)?;
+    if decode.int8() {
+        cuteafd_core::unqualified_work::warn_unqualified_work("routed_decode", "deepseek_v41", "mul1-int8",
+            "Opt-in MUL1 INT8 decode and verify await full-model GPU qualification (#1543)");
+    }
     let (_, total) = lib.cuda_memory_info()?;
     let ranks = args.rtx_gpus as usize;
     let capacity = cuteafd_core::coordinator_programs::v41_live_rows(args.prefill_batch_tokens)
@@ -529,7 +545,7 @@ pub(super) fn admit_startup(
     let workspace = if ranks == 1 { local_workspace(lib, catalog, args, expert_rows)? } else {
         use crate::families::deepseek_v41::v41_experts::{exl3_package, tp2_ffn::Storage};
         let exl3 = catalog.exl3().map(|_| exl3_package(lib.artifact_root(), catalog, 2)).transpose()?;
-        let prefill = crate::families::deepseek_v41::v41_experts::routed_prefill(args, catalog)?.into();
+        let prefill = crate::families::deepseek_v41::v41_experts::routed_programs(args, catalog)?;
         let lane = |rows, unit, step| match &exl3 {
             Some(package) => Storage::exl3_storage_bytes(lib, catalog, package, rows, unit, step, prefill),
             None => Storage::storage_bytes(lib, rows, unit, catalog.nvfp4().is_some()),
@@ -538,7 +554,7 @@ pub(super) fn admit_startup(
     };
     let workspace = if workspace == 0 { Vec::new() } else {
         verify_expert_charges(catalog, &args.native_lib, sms, ranks, capacity, passes, shape.reserve_rows() as u64,
-            decode_rows, lanes, launch, workspace)?
+            decode_rows, lanes, launch, decode, workspace)?
     };
     // Native geometry queries may initialize modules. Observe that CUDA cost
     // only after every query, still before payloads or retained device owners.
@@ -851,7 +867,7 @@ pub(super) fn local_workspace(
     use crate::families::deepseek_v41::v41_experts::local::LocalExpertWave;
     let exl3 = catalog.exl3().map(|_| crate::families::deepseek_v41::v41_experts::exl3_package(
         lib.artifact_root(), catalog, 1)).transpose()?;
-    let prefill = crate::families::deepseek_v41::v41_experts::routed_prefill(args, catalog)?.into();
+    let prefill = crate::families::deepseek_v41::v41_experts::routed_programs(args, catalog)?;
     let lane = |rows: u32| match &exl3 {
         Some(package) => LocalExpertWave::exl3_device_bytes(package, rows, prefill),
         None => LocalExpertWave::device_bytes_for(lib, rows, catalog.nvfp4().is_some()),
@@ -859,7 +875,7 @@ pub(super) fn local_workspace(
     // One local expert wave per prefill slot at the unit, one per decode lane
     // at decode width.
     let slots = super::AdmittedPrefill::resolve(args)?.waves;
-    let decode_cap = super::decode_expert_capacity(args.resolved_decode_rows())?;
+    let decode_cap = super::decode_expert_capacity(args.resolved_decode_rows(), prefill.decode)?;
     Ok((lane(rows)?.checked_mul(slots).context("local serving lanes overflow")?
         + usize::from(args.resolved_decode_lanes()) * lane(decode_cap)?) as u64)
 }
@@ -1338,7 +1354,7 @@ fn resolve_with_owners_for_host_with_catalog_and_preflight<R: Clone>(
         } else {
             let geometry = catalog.routed_experts().geometry()?;
             spark_model_for_links(catalog, prefill.rows as u32, u8::try_from(prefill.waves)?,
-                links(onboard_layers), args.peers.len())?
+                links(onboard_layers), args.peers.len(), None)?
             .ring_bytes(geometry)? as u64
         };
         admission::v41_spark_leftover_bytes(
