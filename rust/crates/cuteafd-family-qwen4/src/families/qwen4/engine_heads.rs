@@ -1029,7 +1029,7 @@ pub(super) mod tests {
         assert_eq!(allocated(&split.pair.routes), [routes.clone(), routes]);
         assert_eq!(allocated(&split.exchange), [0; 2].map(|_: i32| head_split::exchange_requests(cfg.hidden as u64, prefill_cap as u64, 1).unwrap()));
         assert!(split.exchange.copy_stream(0).is_some() && split.exchange.copy_stream(1).is_some());
-        engine.set_experts(Experts::Hybrid(HybridExperts { local: Some(LocalRouted::Heads(split)), local_layers: (0..LAYERS).collect(),
+        engine.set_experts(Experts::Hybrid(HybridExperts { partial: None, local: Some(LocalRouted::Heads(split)), local_layers: (0..LAYERS).collect(),
             transport: Vec::new(), mtp: mtp.then(|| Ok::<_, anyhow::Error>(MtpExperts::Whole(crate::shared::experts::rtx::pair::Whole::on_host(
                 &library, 0, experts(0, None)?, cfg.hidden, prefill_cap)?))).transpose()?, terminal: None }));
 

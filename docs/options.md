@@ -1881,16 +1881,17 @@ these are not `KEY=VALUE` launch-config keys.
 
 `EXPERT_SWAP_BOUNDARY` (`--expert-swap-boundary`, values `off`, `static`, `on`;
 default `off`) is a direct `cuteafd plan` and GLM-5.3-Flash / GLM-5.4 / Hy4-flash / NemoChonk /
-Ling-3.3-flash daemon CLI/environment option, not a `KEY=VALUE` launcher config key yet. `off`
-keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer RTX expert
-caching overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 slot-ABI
+Ling-3.3-flash / Qwen4 MoE daemon CLI/environment option, not a `KEY=VALUE` launcher config key
+yet. `off` keeps v10 whole-layer onboarding unchanged; `static` enables balanced partial-layer
+RTX expert caching overlapped with masked Spark decode waves on 1×RTX + Sparks FITQ 2.0 slot-ABI
 checkpoints (prefill stays unmasked on Sparks); `on` adds step-boundary lossless online
 expert swapping over `#1518` expert pull (`EXPERT_SWAP_BOUNDARY=on` is GLM-5.3-Flash,
-GLM-5.4, Hy4-flash, NemoChonk, and Ling-3.3-flash FITQ 2.0 1×RTX + Sparks only and currently
-fails closed when combined with a drafter/speculation — including NemoChonk `--mtp > 0` — until
-Step 4 residency-independent combine preserves strict bitwise `spec == decode` invariance;
-GLM-5.4, Hy4-flash, NemoChonk, and Ling-3.3-flash emit `[UNQUALIFIED_WORK]` until live GPU
-qualification clears them). Other families, non-FITQ2 checkpoints, and unknown values fail closed.
+GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE FITQ 2.0 1×RTX + pure-TP Sparks
+only and currently fails closed when combined with a drafter/speculation — including NemoChonk
+`--mtp > 0` — until Step 4 residency-independent combine preserves strict bitwise
+`spec == decode` invariance; GLM-5.4, Hy4-flash, NemoChonk, Ling-3.3-flash, and Qwen4 MoE emit
+`[UNQUALIFIED_WORK]` until live GPU qualification clears them). Other families, non-FITQ2
+checkpoints, and unknown values fail closed.
 
 ## Memory and pools
 
