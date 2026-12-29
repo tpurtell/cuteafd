@@ -448,10 +448,80 @@ impl Binding<'_> {
     }
 }
 
+#[cfg(test)]
+const REWRITE_WINDOW: usize = 96 << 20;
+
+/// Derive packed sign tails and pinned staging independently from checkpoint shapes and layer ownership.
+#[cfg(test)]
+fn expected_dense_staging(catalog: &Qwen4Fitq2Catalog, owners: &[usize]) -> Result<([usize; 2], [usize; 2])> {
+    use cuteafd_loader_io::formats::exl3_storage::{FITQ_FQ0P75, FITQ_Q4K6};
+    use cuteafd_loader_qwen4::families::qwen4::core_admission::stem_layer;
+
+    let mut signs = [std::collections::BTreeSet::new(), std::collections::BTreeSet::new()];
+    let mut tails = [0; 2];
+    let mut expanded = [0; 2];
+    let mut rewrite = [0; 2];
+    for p in catalog.core_projections.values() {
+        let rank = stem_layer(&p.stem).map_or(0, |layer| owners[layer]);
+        let [n, k] = p.shape;
+        if signs[rank].insert(&p.sign_in) {
+            tails[rank] += k / 8;
+        }
+        tails[rank] += n / 8;
+        expanded[rank] = expanded[rank].max(2 * n.max(k));
+        // push_finish batches readback and upload together across all reordered tiles.
+        // Every Qwen4 piece (64 KiB blocks or 128 plain8 rows) fits within the cap.
+        let payload = match p.marker as usize {
+            4 => n * k / 2,
+            8 => n * k,
+            FITQ_Q4K6 => n * k * 6 / 8,
+            FITQ_FQ0P75 => 0, // Planar bytes already have the device order.
+            marker => bail!("unexpected dense marker {marker}"),
+        };
+        rewrite[rank] += 2 * payload;
+    }
+    // Unpacking signs and reordering tiles reuse the same pinned allocation.
+    Ok((tails, std::array::from_fn(|r| expanded[r].max(rewrite[r].min(REWRITE_WINDOW)))))
+}
+
 #[test]
-fn half_step_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
+fn mixed_dense_push_prices_transform_windows_and_signs() -> Result<()> {
+    use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::{
+        Qwen4Fitq2FixtureSpec, write_mixed_dense_snapshot, write_qwen4_fitq2_snapshot,
+    };
+    for mixed in [false, true] {
+        let dir = tempfile::tempdir()?;
+        if mixed {
+            write_mixed_dense_snapshot(dir.path())?;
+        } else {
+            let mut spec = Qwen4Fitq2FixtureSpec::for_flat(4);
+            spec.core_code = "fq4";
+            write_qwen4_fitq2_snapshot(dir.path(), &spec)?;
+        }
+        crate::shared::placement::fitq2_fixture::mark_namespace(dir.path())?;
+        let view = CheckpointView::select(dir.path(), CoreView::Original)?;
+        let catalog = Qwen4Fitq2Catalog::open(&view)?;
+        let topology = Qwen4Fitq2Topology::new(2, 2, 0, catalog.geometry.layers, 2048, 1, 64, MountMode::PushGroup)?;
+        // A single layer on the second rank exercises the uncapped sum across matrices.
+        let uneven = mixed.then_some(Some(catalog.geometry.layers - 1));
+        for cut in std::iter::once(None).chain(uneven) {
+            let plan = DenseAdmission::plan(&view, &catalog, &topology, cut)?;
+            let (tails, scratch) = expected_dense_staging(&catalog, &topology.layer_owners(cut)?)?;
+            assert_eq!(scratch[0], REWRITE_WINDOW);
+            assert_eq!(scratch[1] < REWRITE_WINDOW, cut.is_some());
+            for (rank, host) in plan.host.iter().enumerate() {
+                assert_eq!(host.tail, tails[rank]);
+                assert_eq!(host.staging.staging_bytes, scratch[rank], "mixed={mixed}, cut={cut:?}, rank={rank}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn planar_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
     use cuteafd_loader_io::formats::exl3_storage::{
-        FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
+        FITQ_FQ0P75, FITQ_Q2K3P5, FITQ_Q3K4P5, FITQ_Q3K5, FITQ_Q3K5P5,
     };
     use cuteafd_loader_placement::formats::fitq2::DenseTileTransform;
     use cuteafd_loader_qwen4::families::qwen4::fitq2::test_fixture::{
@@ -459,6 +529,8 @@ fn half_step_dense_push_prices_both_mounted_rank_layouts() -> Result<()> {
     };
 
     for (code, marker) in [
+        ("fq0p75", FITQ_FQ0P75),
+        ("fq3p5", FITQ_Q2K3P5),
         ("fq4p5", FITQ_Q3K4P5),
         ("fq5", FITQ_Q3K5),
         ("fq5p5", FITQ_Q3K5P5),
@@ -613,32 +685,13 @@ fn real_spark_fitq2_qwen_dense() -> Result<()> {
         );
         assert_ne!(bytes[0], bytes[1]);
         assert_eq!(total, bytes.iter().sum::<usize>());
-        let mut signs = [
-            std::collections::BTreeSet::new(),
-            std::collections::BTreeSet::new(),
-        ];
-        let mut tails = [0; 2];
-        let mut scratch = [0; 2];
         let owners = topology.layer_owners(cut)?;
+        let (tails, scratch) = expected_dense_staging(&catalog, &owners)?;
         for p in catalog.core_projections.values() {
             let name = format!("{}.trellis", p.stem);
             let owner = cuteafd_loader_qwen4::families::qwen4::core_admission::stem_layer(&p.stem)
                 .map_or(0, |layer| owners[layer]);
-            // Derive packed sign bytes from catalog identities and expanded scratch
-            // from logical shapes, independently of the push descriptor list.
-            let [n, k] = p.shape;
-            if signs[owner].insert(&p.sign_in) {
-                tails[owner] += k / 8;
-            }
-            tails[owner] += n / 8;
-            let block = match p.marker as usize {
-                8 => 128 * k,
-                cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6 => {
-                    (65536 / 192 * 192).min(n * k * 6 / 8)
-                }
-                m => bail!("unexpected K3-cal-v5 marker {m}"),
-            };
-            scratch[owner] = scratch[owner].max(2 * n.max(k).max(block));
+            assert!(matches!(p.marker as usize, 8 | cuteafd_loader_io::formats::exl3_storage::FITQ_Q4K6));
             assert!(plan.layouts[owner].view(&name).is_some(), "{name}");
             assert!(plan.layouts[1 - owner].view(&name).is_none(), "{name}");
         }

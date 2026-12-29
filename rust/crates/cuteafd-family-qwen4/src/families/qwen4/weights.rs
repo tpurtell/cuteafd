@@ -94,7 +94,7 @@ pub const COMPACT_PROJECTIONS: [(&str, &str); 11] = [
 
 impl<'a> Qwen4Layer<'a> {
     /// Construct a compact native FITQ 2.0 decoder layer from pre-staged `#1061` exact
-    /// operands and dense keep-list `CoreWeights` (`fq6` / `plain8`, `Exl3Codebook::FitqF32`,
+    /// operands and dense keep-list `CoreWeights` (per-projection FITQ codes, `Exl3Codebook::FitqF32`,
     /// FP32 `s_row`), immediately enforcing single-representation compact residency.
     pub(super) fn from_fitq2_parts(
         attention: Qwen4Attention,

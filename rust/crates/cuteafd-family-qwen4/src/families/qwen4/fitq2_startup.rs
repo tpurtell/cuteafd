@@ -2,14 +2,14 @@
 //! verification (#930).
 //!
 //! Enforces fail-closed before CUDA library load or allocation:
-//! - Single quantized dense core (`fq6`), `rot_in = rot_out = 128`, NO MC views
+//! - Per-projection FITQ dense codes, `rot_in = rot_out = 128`, NO MC views
 //!   (`CORE_VIEW != original` refused).
 //! - Validated `Qwen4Fitq2Catalog` (one slot class holds every routed code, `<= 4` codes per layer).
 //! - Three-state `a8_block_size` + `#31367` Spark A16/A8 policy + `SPARK_PREFILL_REPLY_FORMAT=bf16`.
 //! - Strict batch-invariant decode contract (`decode_rows == 64`, exact-row decode graphs,
 //!   decode capacities `<= 128` strictly A16).
 //! - Installed Spark (`1, 2, 4, 8` Sparks) and RTX (`1, 2` RTX) EXL3 program bank keys +
-//!   `PROGRAMS.json` compact-core stages + dense `fq6` `fitq_abi=1` programs.
+//!   `PROGRAMS.json` compact-core stages + dense `fitq_abi=1` programs.
 //! - Zero `"other"` arena bytes and an **arena/weight-and-workspace lower-bound estimate**
 //!   (quantized core/routed arenas + `Kind::Exact` checkpoint tensors + listed workspaces;
 //!   excludes KV-cache capacity and coordinator serving overhead, which remain gated on
@@ -161,7 +161,7 @@ pub(super) fn validate_execution(
     );
     ensure!(
         !args.fp8_decode && !args.fp8_prefill_w8a8 && !args.mtp_fp8_head,
-        "Qwen4 MoE FITQ 2.0 uses its single native fq6 dense core; disable --fp8-decode / --mtp-fp8-head"
+        "Qwen4 MoE FITQ 2.0 uses native dense codes for each projection. Disable --fp8-decode / --mtp-fp8-head"
     );
     let requested_attn = attention::parse(&args.attention_placement).map_err(anyhow::Error::msg)?;
     ensure!(

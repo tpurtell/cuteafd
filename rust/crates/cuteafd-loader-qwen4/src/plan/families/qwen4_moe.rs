@@ -177,7 +177,7 @@ impl Family for Qwen4Moe {
                 cfg.hc_count, cfg.hc_lowrank, cfg.index_budget, match publication {
                     Publication::Fp8 => format!("{PACKAGE} (per-expert E4M3 with FP32 128x128 scales, W8A8)"),
                     Publication::Exl3 => "MC EXL3 K2/K3/K4/K5 (exl3-qwen4moe packages, BF16 token rows)".into(),
-                    Publication::Fitq2 => "native FITQ 2.0 (fitq_manifest.json, single fq6 core, rot_in=rot_out=128, FP32 row scales)".into(),
+                    Publication::Fitq2 => "native FITQ 2.0 (fitq_manifest.json, per-projection dense codes, rot_in=rot_out=128, FP32 row scales)".into(),
                 }
             )],
         };

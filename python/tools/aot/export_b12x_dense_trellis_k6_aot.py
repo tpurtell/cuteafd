@@ -24,7 +24,6 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 import _pinned_sparkinfer
-from _fitq_aot import QWEN4_MOE_EXTRA_DENSE_CODES
 
 # (name, K, N, shard side): side 1 = output units, side 2 = input units.
 # Whole/replicated tensors use output units, as their EXL3 payload is unsliced.
@@ -612,9 +611,6 @@ FITQ_EXTRA_FAMILIES = ("hy4f", *FITQ_DENSE_FAMILIES)
 
 
 def fitq_extra_codes(family):
-    """Qwen4 has three additional target widths. A union build may request other families' codes too."""
-    if family == "qwen4moe":
-        return QWEN4_MOE_EXTRA_DENSE_CODES
     return tuple(FITQ_EXTRA_CODES) if family in FITQ_EXTRA_FAMILIES else ()
 
 
@@ -1123,9 +1119,6 @@ def fitq_extra_families(families, codes):
     active = tuple(family for family in families if family in FITQ_EXTRA_FAMILIES)
     if not active:
         raise ValueError(f"extra dense FITQ codes need one of the dense families {', '.join(FITQ_EXTRA_FAMILIES)}")
-    unowned = sorted(set(codes).difference(*(fitq_extra_codes(family) for family in active)))
-    if unowned:
-        raise ValueError(f"extra dense FITQ codes {', '.join(unowned)} have no program in the dense families {', '.join(active)}")
     return active
 
 
@@ -1139,11 +1132,10 @@ def add_fitq_extra_codes(work, family_manifest, families, codes):
     )
     for code in dict.fromkeys(codes):
         book, bits = FITQ_EXTRA_CODES[code]
-        owners = tuple(family for family in active if code in fitq_extra_codes(family))
         # Filter before deduplicating so a non-FITQ shape (Hy4-flash draft)
         # cannot hide a FITQ projection of the same geometry (NemoChonk attention).
         shapes = {}
-        for family in owners:
+        for family in active:
             for item in shapes_for((family,)):
                 if _bits(item) == 6 and "fitq_q4k6" in _codebooks(item[0]):
                     shapes.setdefault(_key(item), item)

@@ -552,7 +552,7 @@ def test_extra_fitq_codes_only_append_the_programs_a_build_asks_for(monkeypatch)
              "fq4": 4, "fq4p5": 10345, "fq5": 1035, "fq5p5": 10355}
     for families, asked, cores, a8 in ((("hy4f",), ("fq5p5",), 22, 19), (("glmf",), ("fq5p5", "fq4"), 19, 18),
                                        (("glm54",), ("fq1p5", "fq0p5"), 13, 12),
-                                       (("qwen4moe",), ("fq4p5", "fq5", "fq5p5"), 8, 7),
+                                       (("qwen4moe",), tuple(codes), 8, 7),
                                        (("glm", "glm54"), ("fq1p5",), 13, 12),
                                        (("hy4", "glm", "glmf", "hy4f", "glm54"), tuple(codes), 54, 49)):
         def build(extra=()):
@@ -625,8 +625,6 @@ def test_extra_fitq_codes_refuse_unknown_names_and_families(monkeypatch):
         (("hy4f",), ("fq5p5", "fq6"),
          "no extra dense FITQ code fq6; takes fq0p5, fq0p75, fq1, fq1p25, fq1p5, fq1p75, fq2, fq2p5, fq3, fq3p5, fq4, fq4p5, fq5, fq5p5"),
         (("muse",), ("fq5",), "need one of the dense families"),
-        (("qwen4moe",), ("fq5", "fq4", "fq0p5", "fq4"), "codes fq0p5, fq4 have no program in the dense families qwen4moe"),
-        (("qwen4moe", "muse"), ("fq1",), "codes fq1 have no program in the dense families qwen4moe"),
     ):
         work, manifest = [], {"row_policies": []}
         with pytest.raises(ValueError, match=message):
@@ -640,9 +638,9 @@ def test_extra_fitq_union_respects_family_code_ownership(monkeypatch, families):
     work, manifest = [], {"row_policies": []}
     module["add_fitq_extra_codes"](work, manifest, families, ("fq1", "fq4p5"))
     rows = manifest["row_policies"]
-    assert {row["codebook"] for row in rows if row["shape"] == "qwen4moe_lm_head"} == {"fitq_q3k4p5"}
+    assert {row["codebook"] for row in rows if row["shape"] == "qwen4moe_lm_head"} == {"fitq_fq1", "fitq_q3k4p5"}
     assert {row["codebook"] for row in rows if row["shape"] == "glmf_lm_head"} == {"fitq_fq1", "fitq_q3k4p5"}
-    assert all(row["shape"].startswith("glmf_") for row in rows if row["codebook"] == "fitq_fq1")
+    assert len({(r["input_features"], r["output_features"], r["sharded_side"], r["codebook"]) for r in rows}) == len(rows)
 
 
 def test_extra_fitq_codes_are_checked_whatever_the_geometry(monkeypatch, tmp_path):

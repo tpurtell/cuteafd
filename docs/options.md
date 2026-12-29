@@ -2407,18 +2407,16 @@ Top-1, `0.003223` KL) remains the 16-bit oracle/fallback.
 ### FITQ dense core codes
 
 A FITQ 2.0 package may store every dense core matrix in a code of its own. Every coordinator build has the dense
-programs of `fq6` and `plain8`. Additional dense codes are a build option for Hy4-flash, GLM 5.3 Flash, GLM-5.4 and
-Ling-3.3: `CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
+programs of `fq6` and `plain8`. Additional dense codes are a build option for Hy4-flash, GLM 5.3 Flash, GLM-5.4,
+Ling-3.3, Qwen4 MoE, NemoChonk and Muse-Glimmer. `CUTEAFD_FITQ_DENSE_CODES`, or `CUTEAFD_WIP_FITQ_DENSE_CODES` for a WIP slot, lists the codes to add, such as
 `"fq5;fq5p5"` or `"fq1p5"`. The default is empty. A release image that has one of these families has the programs of
 all codes below for it, and its inventory check refuses an image without one of them. Builds with matching SparkInfer kernels export dense programs for
 `fq0p5`, `fq0p75`, `fq1`, `fq1p25`, `fq1p5`, `fq1p75`, `fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, `fq4p5`, `fq5` and
 `fq5p5`. `fq0p5` through `fq1p75` are CPU-tested and offline-AOT-verified in CuteAFD so far (not yet GPU-qualified in
 the engine; SparkInfer verified their SM120/SM121 kernels independently). `fq0p5` through `fq3p5` remain unsupported by
 the host BF16 head decoder.
-Qwen4 MoE also uses the dense-code option for `fq4p5`, `fq5` and `fq5p5` on the target model. A release includes
-these three widths. For a WIP slot set `CUTEAFD_WIP_FITQ_DENSE_CODES="fq4p5;fq5;fq5p5"` to build all three.
-The bundled FITQ drafter still requires an `fq6` core.
-NemoChonk and Muse-Glimmer builds also export all fourteen optional codes. NemoChonk reads the code of each core matrix independently, including the MTP drafter. Muse-Glimmer still requires fq6.
+Qwen4 MoE supports all fourteen optional codes on the target model. Its bundled FITQ drafter still requires an `fq6` core.
+NemoChonk reads the code of each core matrix independently, including the MTP drafter.
 Each requested code must be supported by at least one selected family. On GLM 5.3 Flash
 the codes cover the core, the vocabulary head and the bundled MTP drafter. Only developer builds can
 activate that drafter.
@@ -2426,12 +2424,15 @@ activate that drafter.
 - **What a code adds:** for each matrix shape one 16-bit program and one INT8 prefill program (plus a 16-bit live-row
   twin on Hy4-flash and GLM 5.3 Flash): 41 programs and 19 twins for Hy4-flash, 37 programs and 18 twins for GLM 5.3
   Flash, 25 programs (13 16-bit, 12 INT8 prefill) for GLM-5.4, and 29 programs (15 16-bit, 14 INT8 prefill) for
-  Ling-3.3. Hy4-flash's `kv_b`, which is decoded once while loading, and the vocabulary head have neither a twin nor an
+  Ling-3.3. Qwen4 MoE adds 15 programs (8 16-bit, 7 INT8 prefill), NemoChonk adds 80 (42 and 38), and
+  Muse-Glimmer adds 20 (10 and 10) plus 10 live-row twins. Hy4-flash's `kv_b`, which is decoded once while loading, and the vocabulary head have neither a twin nor an
   INT8 program.
-- **INT8 decode:** regular SM120 coordinator builds (`glmf`, `hy4f`, `glm54`, and `ling33` in `CUTEAFD_FITQ_A8_DECODE`
+- **INT8 decode:** regular SM120 coordinator builds (`glmf`, `hy4f`, `glm54`, `ling33`,
+  `qwen4moe`, `nemochonk` and `glimmer` in `CUTEAFD_FITQ_A8_DECODE`
   by default) also add the INT8 decode programs of each code: 34 more for Hy4-flash and GLM 5.3 Flash, 48 more for
   GLM-5.4 (24 exact plus 24 live-row twins, covering both single matrices and stacked `gate_proj`/`up_proj` launches),
-  and 54 more for Ling-3.3 (27 exact plus 27 live-row twins). Matrices that share a launch (KDA `q` and `k`, gate and
+  and 54 more for Ling-3.3 (27 exact plus 27 live-row twins). In separate family builds Qwen4 MoE adds 13,
+  NemoChonk adds 61 and Muse-Glimmer adds 15, each with as many more live-row twins when enabled. Matrices that share a launch (KDA `q` and `k`, gate and
   up) must have one code for it; in different codes each runs alone, with the same bits.
 - **What runs:** decode and verify steps run the same programs at every row count, at 16 bits unless
   [`EXL3_DECODE`](#fitq-int8-decode) asks for INT8, and prefill follows `EXL3_PREFILL`, as for `fq6`. The memory plan
