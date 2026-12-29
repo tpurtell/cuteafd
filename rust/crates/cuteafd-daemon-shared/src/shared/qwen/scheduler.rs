@@ -134,6 +134,18 @@ pub trait Backend<'a> {
     fn probe_features(&self, prompt: &Prompt, media: &mut RequestMedia,
         cache: &mut cuteafd_engine::media::EmbeddingCache, snapshot: &Path) -> Result<()>;
     fn coordinates(&self, tokens: &[u32], job: &NativeRequest, media: &RequestMedia) -> Result<Self::Coordinates>;
+    /// Prepare per-slot backend state (such as allocating and resetting a drafter
+    /// context ring for `PREFIX_DRAFT`) once before prefix admission invokes
+    /// [`Self::placement`] and `PrefixFamily::restore_with`. Because `PrefixCache`
+    /// may call [`Self::placement`] again on a restore-failure fallback to cold
+    /// admission, ring allocation and reset live here rather than inside
+    /// [`Self::placement`]. `neural` is false when neural drafting is disabled
+    /// (including `no_speculation` probes).
+    fn prepare_admit(&self, _slot: i32, _neural: bool) -> Result<()> { Ok(()) }
+    /// Undo [`Self::prepare_admit`] when admission does not take ownership of a
+    /// live placement (e.g., transient KV deferral, vaulted-restore miss, or
+    /// elastic sidecar eviction without [`Self::cancel`]).
+    fn abort_admit(&self, _slot: i32) {}
     fn placement(&self, units: Vec<u32>, slot: i32) -> Self::Placement;
     fn bind_request(&self, placement: &mut Self::Placement, coordinates: Self::Coordinates,
         media: RequestMedia, tokens: &[u32], resume: usize) -> Result<()>;
@@ -2770,6 +2782,12 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             draft: h.draft,
                         }))
                         .collect();
+                    if let Err(error) = engine.prepare_admit(slot, request_neural) {
+                        drop(active_demands);
+                        drop(holding);
+                        free_slots.push(slot);
+                        return Err(error);
+                    }
                     let outcome = tier.begin_vaulted_restore(
                         cache,
                         family,
@@ -2825,6 +2843,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         }
                         Ok(crate::shared::kv_paging::BeginRestoreOutcome::Waiting) => {
                             drop(holding);
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             let busy_now = busy
                                 || !in_flight_restores.is_empty()
@@ -2845,6 +2864,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         // while making card room) — return slot and fall through cleanly to normal
                         // card/cold admission rather than failing a cold-servable request!
                         Ok(crate::shared::kv_paging::BeginRestoreOutcome::SnapshotUnavailable) => {
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             tracing::info!(
                                 snapshot_id = vhit.snapshot_id,
@@ -2856,6 +2876,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                             hot_card_tokens,
                         }) => {
                             drop(holding);
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             let _ = ready.job().job.events.send(Err(NativeFailure::prompt_too_long(
                                 requested_tokens,
@@ -2868,6 +2889,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                         Err(err) => {
                             // Non-capacity restore admission failure before anything was emitted:
                             // fall through cleanly to normal card/cold prefill!
+                            engine.abort_admit(slot);
                             free_slots.push(slot);
                             tracing::warn!(
                                 snapshot_id = vhit.snapshot_id,
@@ -2956,7 +2978,6 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                 }
             };
             // Lookup, fork of the retained units and restore of the state mark (byte-exact).
-            let build = |units| engine.placement(units, slot);
             let admission = {
                 let _sidecar = match crate::shared::gpu_turn::acquire_sidecar_turn(sidecar_turn.as_deref()) {
                     Ok(guard) => guard,
@@ -2970,6 +2991,11 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     accepted_events.retire(&ready.job().job.events);
                     continue;
                 }
+                if let Err(error) = engine.prepare_admit(slot, request_neural) {
+                    free_slots.push(slot);
+                    return Err(error);
+                }
+                let build = |units| engine.placement(units, slot);
                 if cold { cache.admit_cold(family, ready.job().tokens.len(), extent, build) }
                     else if engine.needs_snapshot_filter(request_neural) {
                         cache.admit_native_compatible(family, ready.job().keys.tokens(), ready.job().tokens.as_slice(),
@@ -2979,6 +3005,7 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
             let admitted = match admission {
                 Ok(admitted) => admitted,
                 Err(error) => {
+                    engine.abort_admit(slot);
                     free_slots.push(slot);
                     match kv_waiter.defer(ready, &error, busy, cache.pool().release_epoch()) {
                         Ok(()) => break,
@@ -3218,6 +3245,9 @@ fn schedule_inner<'a, B: Backend<'a>>(engine: &B, snapshot: &std::path::Path,
                     } else {
                         None
                     };
+                    if p.failure == PrefillFailure::Evicted {
+                        engine.abort_admit(placement.slot());
+                    }
                     p.retire(family, cache, &mut free_slots, geometry.family, error, || engine.cancel(&placement));
                     accepted_events.retire(&p.job.events);
                     continue;
@@ -3751,7 +3781,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
     let mut proposals: Vec<Vec<u32>> = match shared.as_mut().filter(|_| neural) {
         None => vec![Vec::new(); active.len()],
         Some(policy) => {
-            // A whole-prompt prefix hit has no draft continuation yet: it drafts after its first step.
+            // A whole-prompt prefix hit drafts at once when its drafter rings were restored; otherwise after its first step.
             let requests: Vec<(u64, usize)> = active.iter().zip(&limits).map(|(a, &limit)|
                 (a.ticket.id(), if a.draft.pending_rows() == 0 { 0 } else { limit })).collect();
             let depths = policy.plan(&requests, geometry.decode_rows);
@@ -3842,6 +3872,7 @@ async fn decode_round<'a, B: Backend<'a>>(lease: LaneLease<'_>, engine: &B, geom
                 cache.note_unmarked_turn(UnmarkedTurn::Evicted, request.generated);
                 if let Some(shared) = shared.as_mut() { shared.release(request.ticket.id()); }
                 let _ = request.job.events.send(Err(NativeFailure::ElasticUnavailable(reason.clone())));
+                engine.abort_admit(request.placement.slot());
                 free_slots.push(request.placement.slot());
                 cache.pool_mut_release_evicted(&request.placement.units());
             }
@@ -7582,6 +7613,575 @@ mod probed_decode_tests {
             bursts, expected_inter_chunk_offers,
             "prefill double-offer regression: sidecar took {bursts} bursts across {expected_inter_chunk_offers} inter-chunk transitions"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_draft_warm_restore_immediate_draft_retained_turn_and_no_speculation() -> Result<()> {
+        use crate::shared::speculation::dflash::{RingSpan, RingSpans, RING};
+        use cuteafd_api::openai::probe::{Probe, ProbeSpec};
+        use std::rc::Rc;
+
+        const VOCAB: usize = SIDECAR_VOCAB;
+
+        #[derive(Clone)]
+        struct RingPlaced {
+            len: usize,
+            slot: i32,
+            ring: Option<usize>,
+            pages: Vec<u32>,
+        }
+        impl Placement for RingPlaced {
+            fn len(&self) -> usize { self.len }
+            fn set_len(&mut self, len: usize) { self.len = len; }
+            fn units(&self) -> &[u32] { &self.pages }
+            fn slot(&self) -> i32 { self.slot }
+            fn spans(&self) -> &[cuteafd_core::MediaSpan] { &[] }
+        }
+
+        #[derive(Default)]
+        struct RingDraft {
+            ring: Option<usize>,
+            inner: crate::shared::draft::state::DraftState,
+        }
+        impl DraftState for RingDraft {
+            fn pending_rows(&self) -> usize {
+                if self.ring.is_none() { 0 } else { self.inner.pending_rows() }
+            }
+            fn close(&mut self, token: u32) { self.inner.close(token); }
+            fn restored(&mut self, frontier: usize) { self.inner.restored(frontier); }
+        }
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Ev {
+            Prepare(i32, bool, Option<usize>),
+            RestoreMark(Option<usize>, RingSpan, usize),
+            RestoreDraft(i32, usize, Option<usize>, bool),
+            DraftCall(usize, usize, usize),
+            Accept(i32, bool, Option<usize>, Option<usize>),
+            CaptureMeta(Option<usize>, usize, RingSpan),
+            Cancel(i32, Option<usize>),
+        }
+
+        struct RingFamily {
+            spans: Rc<RingSpans>,
+            events: Rc<RefCell<Vec<Ev>>>,
+            fail_restore_once: Rc<Cell<bool>>,
+            fail_bind_once: Rc<Cell<bool>>,
+        }
+        impl PrefixFamily<RingSpan> for RingFamily {
+            type Placement = RingPlaced;
+            fn layout(&self) -> FamilyLayout {
+                FamilyLayout {
+                    open_page: cuteafd_core::prefix::OpenPageRows::NoBmsPages,
+                    page_rows: 64,
+                    pages: 16,
+                    page_bytes: 64,
+                    mark_bytes: 64,
+                    draft_bytes: 0,
+                    draft_page_bytes: 0,
+                    rule: ReuseRule::EXACT,
+                    mark_store: MarkStore::Arena,
+                    page_owners: PageOwners::Uniform,
+                }
+            }
+            fn kv_tier_spec(&self) -> cuteafd_engine::prefix::FamilyKvTierSpec {
+                cuteafd_engine::prefix::FamilyKvTierSpec::test_only("prefix_draft_fixture", 64, true, false, false)
+            }
+            fn pages<'p>(&self, p: &'p RingPlaced) -> &'p [u32] { &p.pages }
+            fn commit_point(&self, p: &RingPlaced) -> usize { p.len }
+            fn bind(&self, _: &mut RingPlaced) -> Result<(), BoxError> {
+                if self.fail_bind_once.replace(false) {
+                    return Err("injected cold bind failure".into());
+                }
+                Ok(())
+            }
+            fn capture_meta(&self, p: &RingPlaced, len: usize) -> Result<RingSpan, BoxError> {
+                let span = p.ring.and_then(|r| self.spans.until(r, len));
+                self.events.borrow_mut().push(Ev::CaptureMeta(p.ring, len, span));
+                Ok(span)
+            }
+            fn capture(&self, _: MarkSlot, _: &RingPlaced, _: usize) -> Result<(), BoxError> { Ok(()) }
+            fn restore_with(
+                &self,
+                _: Option<&cuteafd_engine::prefix::Mark>,
+                saved: Option<&RingSpan>,
+                placement: &mut RingPlaced,
+                plan: &cuteafd_engine::prefix::RestorePlan,
+                _: &cuteafd_engine::prefix::RestoreContext<'_>,
+            ) -> Result<(), BoxError> {
+                let span = saved.copied().flatten();
+                self.events.borrow_mut().push(Ev::RestoreMark(placement.ring, span, plan.resume()));
+                if let Some(ring) = placement.ring {
+                    self.spans.restore(ring, span, || {
+                        if self.fail_restore_once.replace(false) {
+                            Err("injected restore copy failure")
+                        } else {
+                            Ok(())
+                        }
+                    })?;
+                }
+                placement.len = plan.resume();
+                Ok(())
+            }
+            fn restore(&self, _: Option<MarkSlot>, _: &mut RingPlaced, _: usize) -> Result<(), BoxError> {
+                unreachable!("RingSpan metadata uses restore_with")
+            }
+            fn copy_rows(&self, _: TailCopy) -> Result<(), BoxError> { Ok(()) }
+            fn drain(&self) -> Result<(), BoxError> { Ok(()) }
+            fn page_segments(&self, _: u32) -> Vec<DeviceRange> { Vec::new() }
+            fn mark_segments(&self, _: MarkSlot) -> Vec<DeviceRange> { Vec::new() }
+        }
+
+        struct RingBackend<'a> {
+            library: &'a NativeLibrary,
+            head: cuteafd_ffi::CuteafdDeviceBuffer,
+            stream: *mut std::ffi::c_void,
+            profile: RefCell<[f64; 2]>,
+            spans: Rc<RingSpans>,
+            free_rings: RefCell<Vec<usize>>,
+            slot_rings: RefCell<Vec<Option<usize>>>,
+            events: Rc<RefCell<Vec<Ev>>>,
+            fail_restore_once: Rc<Cell<bool>>,
+            fail_bind_once: Rc<Cell<bool>>,
+            placement_calls: Cell<usize>,
+            abort_calls: Cell<usize>,
+        }
+        impl<'a> RingBackend<'a> {
+            fn write_logits(&self, rows: usize, token: usize) -> Result<DeviceLogits> {
+                let mut bytes = Vec::with_capacity(rows * VOCAB * 4);
+                for _ in 0..rows {
+                    for v in 0..VOCAB {
+                        let val: f32 = if v == token { 10.0 } else { 0.0 };
+                        bytes.extend_from_slice(&val.to_le_bytes());
+                    }
+                }
+                self.library.copy_h2d(self.head, &bytes)?;
+                Ok(DeviceLogits { ptr: self.head.ptr, rows, vocab: VOCAB, stride: VOCAB, stream: self.stream, greedy: None })
+            }
+        }
+        impl<'a> Backend<'a> for RingBackend<'a> {
+            type Placement = RingPlaced;
+            type Draft = RingDraft;
+            type History = ();
+            type Coordinates = ();
+            type Encoder = crate::shared::qwen::Encoder;
+            type Meta = RingSpan;
+            type Prefix = RingFamily;
+
+            fn geometry(&self) -> Geometry {
+                Geometry { family: "qwen4", vocab_size: VOCAB, max_context: 256, slots: 2, prefill_rows: 64, decode_rows: 8 }
+            }
+            fn library(&self) -> &'a NativeLibrary { self.library }
+            fn profile(&self) -> &RefCell<[f64; 2]> { &self.profile }
+            fn prefix_cache(&self, _: &PrefixArgs, _: usize) -> Result<(RingFamily, PrefixCache<HostCopyEngine<'a>, RingSpan>)> {
+                let family = RingFamily {
+                    spans: Rc::clone(&self.spans),
+                    events: Rc::clone(&self.events),
+                    fail_restore_once: Rc::clone(&self.fail_restore_once),
+                    fail_bind_once: Rc::clone(&self.fail_bind_once),
+                };
+                let cache = PrefixCache::new(
+                    family.layout(),
+                    PrefixConfig { entries: 8, mark_slots: 4, keep_logits: true, min_tokens: 1 },
+                    None,
+                )?;
+                Ok((family, cache))
+            }
+            fn prepare(&self, job: NativeRequest, tokens: Vec<u32>) -> Result<(Prompt, RequestMedia, Vec<EncodeJob>)> {
+                let keys = MediaKeys::new(&tokens, VOCAB as u32, &[])?;
+                let media = RequestMedia::new(Vec::new(), 8, tokens.len())?;
+                Ok((Prompt { job, tokens, keys }, media, Vec::new()))
+            }
+            fn probe_features(&self, _: &Prompt, _: &mut RequestMedia, _: &mut cuteafd_engine::media::EmbeddingCache, _: &Path) -> Result<()> { Ok(()) }
+            fn coordinates(&self, _: &[u32], _: &NativeRequest, _: &RequestMedia) -> Result<()> { Ok(()) }
+            fn prepare_admit(&self, slot: i32, neural: bool) -> Result<()> {
+                let idx = usize::try_from(slot)?;
+                if let Some(stale) = self.slot_rings.borrow_mut()[idx].take() {
+                    self.free_rings.borrow_mut().push(stale);
+                }
+                let ring = if neural { self.free_rings.borrow_mut().pop() } else { None };
+                if let Some(r) = ring {
+                    self.spans.set(r, None);
+                }
+                self.slot_rings.borrow_mut()[idx] = ring;
+                self.events.borrow_mut().push(Ev::Prepare(slot, neural, ring));
+                Ok(())
+            }
+            fn abort_admit(&self, slot: i32) {
+                self.abort_calls.set(self.abort_calls.get() + 1);
+                if let Ok(idx) = usize::try_from(slot) {
+                    if let Some(ring) = self.slot_rings.borrow_mut()[idx].take() {
+                        self.free_rings.borrow_mut().push(ring);
+                    }
+                }
+            }
+            fn placement(&self, pages: Vec<u32>, slot: i32) -> RingPlaced {
+                self.placement_calls.set(self.placement_calls.get() + 1);
+                let ring = usize::try_from(slot).ok().and_then(|i| self.slot_rings.borrow()[i]);
+                RingPlaced { len: 0, slot, ring, pages }
+            }
+            fn bind_request(&self, _: &mut RingPlaced, _: (), _: RequestMedia, _: &[u32], _: usize) -> Result<()> { Ok(()) }
+            fn history(&self, _: &RingPlaced) {}
+            fn restore_draft(&self, p: &RingPlaced, frontier: usize, _: &[u32], draft: &mut RingDraft) -> Result<()> {
+                draft.ring = p.ring;
+                let warm = p.ring.and_then(|r| self.spans.until(r, frontier)).map(|(first, _)| first);
+                if let Some(first) = warm {
+                    draft.inner.valid_from = first;
+                    draft.inner.ready = true;
+                } else {
+                    draft.inner.restored(frontier);
+                }
+                self.events.borrow_mut().push(Ev::RestoreDraft(p.slot, frontier, warm, draft.inner.ready));
+                Ok(())
+            }
+            fn require_live(&self) -> Result<()> { Ok(()) }
+            fn prefill_device(&self, p: &mut RingPlaced, tokens: &[u32], logit_rows: usize, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                p.len += tokens.len();
+                Ok(if logit_rows > 0 { Some(self.write_logits(logit_rows, 1)?) } else { None })
+            }
+            fn verify_device(&self, seqs: &mut [(&mut RingPlaced, &[u32])], _: bool, _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> {
+                let mut rows = 0;
+                for (p, t) in seqs.iter_mut() {
+                    p.len += t.len();
+                    rows += t.len();
+                }
+                Ok(Some(self.write_logits(rows, 1)?))
+            }
+            fn score_device(&self, _: &mut [(&mut RingPlaced, &[u32])], _: &cuteafd_engine::prefix::RefPagePool) -> Result<Option<DeviceLogits>> { unreachable!() }
+            fn verify_bucket_rows(&self, rows: usize, _: bool) -> usize { rows }
+            fn verify_attention_trace(&self, _: &[Vec<usize>], _: usize) -> crate::shared::speculation_trace::Deferred {
+                crate::shared::speculation_trace::Deferred::new(|| serde_json::Value::Null)
+            }
+            fn prefill_draft(&self, p: &RingPlaced, start: usize, chunk: &[u32], next: Option<u32>, draft: &mut RingDraft) -> Result<()> {
+                if let Some(r) = p.ring {
+                    let staged = self.spans.writing((0..chunk.len()).map(|k| (r, start + k)));
+                    self.spans.written(staged);
+                    let first = self.spans.until(r, p.len).map_or(start, |(f, _)| f);
+                    draft.inner.valid_from = first;
+                    draft.inner.ready = true;
+                    draft.inner.anchor = next;
+                }
+                Ok(())
+            }
+            fn draft(&self, seqs: &mut [DraftSeq<'_, RingPlaced, RingDraft>], _: &mut DraftTiming, _: &mut TokenSelector<'_>) -> Result<Vec<Vec<u32>>> {
+                let mut out = vec![Vec::new(); seqs.len()];
+                for (i, s) in seqs.iter().enumerate() {
+                    if s.depth > 0 {
+                        if let Some(r) = s.placement.ring {
+                            self.events.borrow_mut().push(Ev::DraftCall(r, s.seq.inner.valid_from, s.placement.len));
+                            out[i] = vec![1; s.depth];
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            fn accept(&self, verified: &mut [Verified<'_, RingPlaced, RingDraft, ()>], _: bool) -> Result<()> {
+                for v in verified.iter_mut() {
+                    self.events.borrow_mut().push(Ev::Accept(
+                        v.placement.slot,
+                        v.finished,
+                        v.neural_kept().map(|(k, _)| k),
+                        v.placement.ring,
+                    ));
+                    if let Some((kept, next)) = v.neural_kept() {
+                        if let Some(r) = v.placement.ring {
+                            let staged = self.spans.writing((0..kept).map(|k| (r, v.start + k)));
+                            self.spans.written(staged);
+                            if !v.finished {
+                                if let Some((first, _)) = self.spans.until(r, v.placement.len) {
+                                    v.seq.inner.valid_from = first;
+                                }
+                                v.seq.inner.ready = true;
+                                v.seq.inner.anchor = Some(next);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            fn cancel(&self, p: &RingPlaced) -> Result<()> {
+                let ring = usize::try_from(p.slot).ok().and_then(|i| self.slot_rings.borrow_mut()[i].take());
+                if let Some(r) = ring {
+                    self.free_rings.borrow_mut().push(r);
+                }
+                self.events.borrow_mut().push(Ev::Cancel(p.slot, ring));
+                Ok(())
+            }
+        }
+
+        let fixture = Fixture::build_for_tests()?;
+        let library = fixture.load()?;
+        fixture.configure_memory(&library, 0, 1 << 30)?;
+        fixture.immediate_copies(&library)?;
+        let device = Device { library: &library, id: 0 };
+        let stream = Stream::new(device)?;
+        let head = Allocation::new(device, 8 * VOCAB * 4, Tag::workspace("test/prefix-draft-head"))?;
+        let dir = super::loop_abort_tests::byte_tokenizer();
+
+        let spans = Rc::new(RingSpans::new(2, RING));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let fail_restore_once = Rc::new(Cell::new(false));
+        let fail_bind_once = Rc::new(Cell::new(false));
+        let backend = RingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            spans: Rc::clone(&spans),
+            free_rings: RefCell::new(vec![1, 0]),
+            slot_rings: RefCell::new(vec![None; 2]),
+            events: Rc::clone(&events),
+            fail_restore_once: Rc::clone(&fail_restore_once),
+            fail_bind_once: Rc::clone(&fail_bind_once),
+            placement_calls: Cell::new(0),
+            abort_calls: Cell::new(0),
+        };
+
+        let drain_ev = |ev: &mut mpsc::UnboundedReceiver<std::result::Result<InferenceChunk, NativeFailure>>| -> (usize, bool, Option<String>) {
+            let mut hit = 0;
+            let mut done = false;
+            let mut err = None;
+            while let Some(item) = ev.blocking_recv() {
+                match item {
+                    Ok(InferenceChunk::Ready { prompt_usage, .. }) => hit = prompt_usage.prompt_cache_hit_tokens,
+                    Ok(InferenceChunk::Finish { .. }) => { done = true; break; }
+                    Ok(_) => {}
+                    Err(e) => { err = Some(format!("{e:?}")); break; }
+                }
+            }
+            (hit, done, err)
+        };
+
+        // Drive requests sequentially so each snapshot is retained before the next request probes it.
+        let (tx, rx) = mpsc::channel(8);
+        let stats = Mutex::new(serde_json::Value::Null);
+        let mut media = MediaAdmission::new(
+            cuteafd_engine::media::EmbeddingCache::new(0),
+            crate::shared::qwen::Encoder::Off,
+            4,
+        );
+
+        let (r1_hit, r2_hit, r3_hit, r4_hit, r5_hit) = std::thread::scope(|scope| {
+            let mut rx = rx;
+            let client = scope.spawn(move || {
+                // Req 1: cold 8-token prompt ("abcdefgh"), max_tokens=3 -> retains Prompt(8) and Turn(10).
+                let (mut r1, mut ev1) = make_native_request("abcdefgh", 3);
+                r1.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+                tx.blocking_send(r1).unwrap();
+                let (h1, d1, e1) = drain_ev(&mut ev1);
+                assert!(d1 && e1.is_none(), "req1: {e1:?}");
+
+                // Req 2: exact whole-prompt hit on Prompt(8), max_tokens=3 -> must draft IMMEDIATELY with valid_from=0!
+                let (mut r2, mut ev2) = make_native_request("abcdefgh", 3);
+                r2.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+                tx.blocking_send(r2).unwrap();
+                let (h2, d2, e2) = drain_ev(&mut ev2);
+                assert!(d2 && e2.is_none(), "req2: {e2:?}");
+
+                // Req 3: prefix hit on Req 1's Turn(10) (prompt + 2 generated tokens [1, 1]) + 2 new suffix tokens!
+                let (mut r3, mut ev3) = make_native_request("abcdefghijkl", 3);
+                r3.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9, 1, 1, 10, 11]), ..Default::default() }));
+                tx.blocking_send(r3).unwrap();
+                let (h3, d3, e3) = drain_ev(&mut ev3);
+                assert!(d3 && e3.is_none(), "req3: {e3:?}");
+
+                // Req 4: no_speculation probe on distinct 6-token prompt -> NO ring slot, Prompt(6) saved with RingSpan=None!
+                let (mut r4, mut ev4) = make_native_request("uvwxyz", 2);
+                r4.probe = Some(Probe::new(ProbeSpec {
+                    prompt_ids: Some(vec![20, 21, 22, 23, 24, 25]),
+                    no_speculation: true,
+                    ..Default::default()
+                }));
+                tx.blocking_send(r4).unwrap();
+                let (h4, d4, e4) = drain_ev(&mut ev4);
+                assert!(d4 && e4.is_none(), "req4: {e4:?}");
+
+                // Req 5: drafting request hitting Req 4's ringless Prompt(6) -> restores cold (valid_from=6, ready=false),
+                // runs 1 plain decode step at pos=6, then drafts at pos=7 with valid_from=6!
+                let (mut r5, mut ev5) = make_native_request("uvwxyz", 4);
+                r5.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![20, 21, 22, 23, 24, 25]), ..Default::default() }));
+                tx.blocking_send(r5).unwrap();
+                let (h5, d5, e5) = drain_ev(&mut ev5);
+                assert!(d5 && e5.is_none(), "req5: {e5:?}");
+
+                drop(tx);
+                (h1, h2, h3, h4, h5)
+            });
+
+            let res = schedule(
+                &backend,
+                dir.path(),
+                &mut rx,
+                &stats,
+                2,
+                Drafts::Neural { depth: 2 },
+                DraftLength { draft_length: Some(2), ..Default::default() },
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(2),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+                || Ok(()),
+            );
+            drop(rx);
+            let out = client.join().unwrap();
+            res.unwrap();
+            out
+        });
+        assert_eq!((r1_hit, r2_hit, r3_hit, r4_hit, r5_hit), (0, 8, 10, 0, 6));
+        assert_eq!(backend.free_rings.borrow().len(), 2, "all drafter ring slots must be returned");
+
+        let evs = events.borrow();
+        // Req 1 captured Prompt(8) with Some((0, 8)) AND committed its finished retained turn before Turn(10) with Some((0, 10))!
+        assert!(evs.contains(&Ev::CaptureMeta(Some(0), 8, Some((0, 8)))), "Prompt(8) must capture full ring span: {evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, Ev::Accept(_, true, Some(_), Some(0)))),
+            "finished retained turn must commit its last rows to the drafter ring: {evs:?}");
+        assert!(evs.contains(&Ev::CaptureMeta(Some(0), 10, Some((0, 10)))), "Turn(10) must capture full ring span: {evs:?}");
+        // Req 2 (whole-prompt hit at 8) restored warm Some((0, 8)) and IMMEDIATELY drafted at position 8 with valid_from=0!
+        assert!(evs.contains(&Ev::RestoreMark(Some(0), Some((0, 8)), 8)), "Req 2 must restore warm ring span: {evs:?}");
+        assert!(evs.contains(&Ev::RestoreDraft(0, 8, Some(0), true)), "Req 2 must be immediately ready on warm whole-prompt hit: {evs:?}");
+        assert!(evs.contains(&Ev::DraftCall(0, 0, 8)), "Req 2 must draft immediately at pos 8 with valid_from=0: {evs:?}");
+        // Req 3 (Turn(10) hit + 2 suffix tokens) restored Some((0, 10)) and drafted at pos 12 with unbroken valid_from=0!
+        assert!(evs.contains(&Ev::RestoreMark(Some(0), Some((0, 10)), 10)), "Req 3 must restore Turn(10) warm ring span: {evs:?}");
+        assert!(evs.contains(&Ev::DraftCall(0, 0, 12)), "Req 3 must extend restored turn context unbroken from 0 to 12: {evs:?}");
+        // Req 4 (no_speculation) allocated NO ring and saved Prompt(6) with RingSpan=None!
+        assert!(evs.contains(&Ev::Prepare(0, false, None)), "no_speculation must not take a drafter ring: {evs:?}");
+        assert!(evs.contains(&Ev::CaptureMeta(None, 6, None)), "no_speculation snapshot must carry RingSpan=None: {evs:?}");
+        // Req 5 (drafting hit on ringless Prompt(6)) restored cold (warm=None, ready=false) and never drafted at pos 6!
+        assert!(evs.contains(&Ev::RestoreMark(Some(0), None, 6)), "Req 5 must see RingSpan=None from ringless snapshot: {evs:?}");
+        assert!(evs.contains(&Ev::RestoreDraft(0, 6, None, false)), "Req 5 must start cold on ringless snapshot: {evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, Ev::DraftCall(_, _, 6))), "cold whole-prompt hit must wait 1 step before drafting: {evs:?}");
+        assert!(evs.contains(&Ev::DraftCall(0, 6, 7)), "after 1 plain step, cold hit drafts from valid_from=6 at pos=7: {evs:?}");
+        drop(evs);
+
+        // Phase B: restore-copy failure -> cold fallback reuses SAME prepared ring without double-pop,
+        // AND failed admission (`bind` error) triggers `abort_admit` so the ring is never leaked!
+        let (tx2, mut rx2) = mpsc::channel(8);
+        let events2 = Rc::new(RefCell::new(Vec::new()));
+        let fail_restore2 = Rc::new(Cell::new(false));
+        let fail_bind2 = Rc::new(Cell::new(false));
+        let backend2 = RingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            spans: Rc::new(RingSpans::new(2, RING)),
+            free_rings: RefCell::new(vec![1, 0]),
+            slot_rings: RefCell::new(vec![None; 2]),
+            events: Rc::clone(&events2),
+            fail_restore_once: Rc::clone(&fail_restore2),
+            fail_bind_once: Rc::clone(&fail_bind2),
+            placement_calls: Cell::new(0),
+            abort_calls: Cell::new(0),
+        };
+        // First trigger a cold bind failure (`fail_bind_once = true`) -> abort_admit must reclaim ring!
+        fail_bind2.set(true);
+        let (mut bad_req, mut bad_ev) = make_native_request("abcdefgh", 1);
+        bad_req.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        // Then seed Prompt(8), then trigger restore failure (`fail_restore_once` armed via a helper backend below).
+        let (mut seed_req, mut seed_ev) = make_native_request("abcdefgh", 1);
+        seed_req.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        tx2.try_send(bad_req)?;
+        tx2.try_send(seed_req)?;
+        drop(tx2);
+        schedule(
+            &backend2,
+            dir.path(),
+            &mut rx2,
+            &stats,
+            2,
+            Drafts::Neural { depth: 2 },
+            DraftLength { draft_length: Some(2), ..Default::default() },
+            vec![],
+            DecodeShareArgs { decode_share: 0.2 },
+            &PrefixArgs::sidecar_device_only(2),
+            LoopAbortConfig::default(),
+            SelectPlacement::Host,
+            &mut media,
+            None,
+            Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+            || Ok(()),
+        )?;
+        let (_, bad_done, bad_err) = drain_ev(&mut bad_ev);
+        assert!(!bad_done && bad_err.is_some(), "injected bind failure must fail request");
+        let (seed_hit, seed_done, seed_err) = drain_ev(&mut seed_ev);
+        assert_eq!(seed_hit, 0);
+        assert!(seed_done && seed_err.is_none(), "following request must succeed with reclaimed ring: {seed_err:?}");
+        assert_eq!(backend2.abort_calls.get(), 1, "failed admission must call abort_admit exactly once");
+        assert_eq!(backend2.free_rings.borrow().len(), 2, "abort_admit must return the prepared ring slot");
+
+        // Phase C: restore failure inside `cache.admit_media` falls back to `admit_cold` with the SAME prepared ring
+        // (`placement` called twice for one `prepare_admit`, zero ring leak, empty ring after fallback!).
+        let (tx3, rx3) = mpsc::channel(8);
+        let events3 = Rc::new(RefCell::new(Vec::new()));
+        let fail_restore3 = Rc::new(Cell::new(true));
+        let backend3 = RingBackend {
+            library: &library,
+            head: head.buffer,
+            stream: stream.raw,
+            profile: RefCell::new([0.0; 2]),
+            spans: Rc::new(RingSpans::new(2, RING)),
+            free_rings: RefCell::new(vec![1, 0]),
+            slot_rings: RefCell::new(vec![None; 2]),
+            events: Rc::clone(&events3),
+            fail_restore_once: Rc::clone(&fail_restore3),
+            fail_bind_once: Rc::new(Cell::new(false)),
+            placement_calls: Cell::new(0),
+            abort_calls: Cell::new(0),
+        };
+        // Req A (cold) seeds Prompt(8) (does not hit restore_with, so fail_restore_once stays armed!).
+        // Req B matches Prompt(8), triggers restore_with failure -> falls back to admit_cold!
+        let (mut ra, mut eva) = make_native_request("abcdefgh", 1);
+        ra.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        let (mut rb, mut evb) = make_native_request("abcdefgh", 2);
+        rb.probe = Some(Probe::new(ProbeSpec { prompt_ids: Some(vec![2, 3, 4, 5, 6, 7, 8, 9]), ..Default::default() }));
+        std::thread::scope(|scope| {
+            let mut rx3 = rx3;
+            let client = scope.spawn(move || {
+                tx3.blocking_send(ra).unwrap();
+                let (ha, da, ea) = drain_ev(&mut eva);
+                assert!(ha == 0 && da && ea.is_none(), "reqA: {ea:?}");
+                tx3.blocking_send(rb).unwrap();
+                let (hb, db, eb) = drain_ev(&mut evb);
+                drop(tx3);
+                (hb, db, eb)
+            });
+            let res = schedule(
+                &backend3,
+                dir.path(),
+                &mut rx3,
+                &stats,
+                2,
+                Drafts::Neural { depth: 2 },
+                DraftLength { draft_length: Some(2), ..Default::default() },
+                vec![],
+                DecodeShareArgs { decode_share: 0.2 },
+                &PrefixArgs::sidecar_device_only(2),
+                LoopAbortConfig::default(),
+                SelectPlacement::Host,
+                &mut media,
+                None,
+                Some(Arc::new(crate::shared::gpu_turn::GpuTurn::new())),
+                || Ok(()),
+            );
+            drop(rx3);
+            let (hb, db, eb) = client.join().unwrap();
+            res.unwrap();
+            assert_eq!(hb, 0, "restore failure must fall back to cold resume=0");
+            assert!(db && eb.is_none(), "cold fallback must complete cleanly: {eb:?}");
+        });
+        // 2 requests -> 2 prepare_admit calls, but 3 placement calls (Req A cold + Req B failed restore + Req B cold fallback)!
+        let prepares = events3.borrow().iter().filter(|e| matches!(e, Ev::Prepare(..))).count();
+        assert_eq!(prepares, 2, "restore fallback must NOT re-call prepare_admit or double-pop a ring");
+        assert_eq!(backend3.placement_calls.get(), 3, "failed restore fallback must invoke placement again with the same prepared ring");
+        assert_eq!(backend3.abort_calls.get(), 0);
+        assert_eq!(backend3.free_rings.borrow().len(), 2, "all rings returned cleanly after restore fallback");
+        // Req B's restore_draft saw cold (frontier=0, warm=None, ready=false) before prefilling fresh!
+        assert!(events3.borrow().contains(&Ev::RestoreDraft(0, 0, None, false)));
         Ok(())
     }
 }
