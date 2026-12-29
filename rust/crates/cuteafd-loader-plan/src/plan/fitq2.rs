@@ -2358,13 +2358,14 @@ mod tests {
             );
         }
 
-        // --- Finding 6b: `fitq2_family_layout` branch (e.g. `hy4_flash`) also enforces the same
-        //     native FITQ allowlist BEFORE entering the branch. ---
-        static HY4_OPEN_CALLS: AtomicUsize = AtomicUsize::new(0);
-        struct Hy4Fitq2LayoutFamily;
-        impl Family for Hy4Fitq2LayoutFamily {
+        // --- Finding 6b: `fitq2_family_layout` branch (for an unlisted family) also enforces the
+        //     same native FITQ allowlist BEFORE entering the branch. (`hy4_flash` is allowlisted
+        //     since #1572.) ---
+        static UNLISTED_OPEN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        struct UnlistedFitq2LayoutFamily;
+        impl Family for UnlistedFitq2LayoutFamily {
             fn id(&self) -> &'static str {
-                "hy4_flash"
+                "unlisted_fitq2_layout"
             }
             fn detect(&self, _: &Checkpoint) -> bool {
                 true
@@ -2373,7 +2374,7 @@ mod tests {
                 RuntimeStatus::Serving
             }
             fn open(&self, _: &Checkpoint) -> Result<Box<dyn FamilyModel>, ConfigError> {
-                HY4_OPEN_CALLS.fetch_add(1, Ordering::SeqCst);
+                UNLISTED_OPEN_CALLS.fetch_add(1, Ordering::SeqCst);
                 Err(ConfigError("stub".into()))
             }
             fn classify(&self, _: &ModelSpec, _: &str) -> Option<TensorRole> {
@@ -2386,18 +2387,18 @@ mod tests {
                 true
             }
         }
-        static HY4_REG: [&dyn Family; 1] = [&Hy4Fitq2LayoutFamily];
-        let hy4_input = PlanInput::open_view_with_families(&glimmer_view, &HY4_REG)?;
+        static UNLISTED_REG: [&dyn Family; 1] = [&UnlistedFitq2LayoutFamily];
+        let unlisted_input = PlanInput::open_view_with_families(&glimmer_view, &UNLISTED_REG)?;
         for boundary in [ExpertSwapBoundary::Static, ExpertSwapBoundary::On] {
-            HY4_OPEN_CALLS.store(0, Ordering::SeqCst);
-            let refused = hy4_input.plan(&make_dense_opts(boundary))?;
+            UNLISTED_OPEN_CALLS.store(0, Ordering::SeqCst);
+            let refused = unlisted_input.plan(&make_dense_opts(boundary))?;
             assert!(!refused.placement_supported && !refused.fits);
-            assert_eq!(HY4_OPEN_CALLS.load(Ordering::SeqCst), 0);
+            assert_eq!(UNLISTED_OPEN_CALLS.load(Ordering::SeqCst), 0);
             assert!(
                 refused.hints.iter().any(|h| {
-                    h.what.contains(&format!("hy4_flash: EXPERT_SWAP_BOUNDARY={boundary}"))
+                    h.what.contains(&format!("unlisted_fitq2_layout: EXPERT_SWAP_BOUNDARY={boundary}"))
                 }),
-                "hy4_flash {boundary}: expected allowlist refusal hint, got {:?}",
+                "unlisted_fitq2_layout {boundary}: expected allowlist refusal hint, got {:?}",
                 refused.hints
             );
         }

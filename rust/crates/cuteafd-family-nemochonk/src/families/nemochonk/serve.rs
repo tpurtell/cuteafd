@@ -720,43 +720,9 @@ mod tests {
             );
         }
 
-        // 2. Paired-ABI FITQ 2.0 snapshot refuses `static` and `on` fail-closed in `serve::checked`.
-        let paired_dir = tempfile::tempdir().unwrap();
-        let paired_cfg = write_fitq2_nemochonk_snapshot_with_sha(
-            paired_dir.path(),
-            &flash_params_json(),
-            &Fitq2FixtureOpts {
-                core_code: "fq6",
-                routed_codes: vec!["fq2p5", "fq3p5"],
-                include_mtp: false,
-                ..Default::default()
-            },
-            &sha,
-        );
-        let paired_view = CheckpointView::select(paired_dir.path(), CoreView::Original).unwrap();
-        let paired_input =
-            PlanInput::open_view_with_families(&paired_view, cuteafd_loader_nemochonk::FAMILIES)
-                .unwrap();
-        for mode in ["static", "on"] {
-            let err = checked(
-                &parse_serve(
-                    paired_dir.path(),
-                    &[
-                        "--peers", "127.0.0.1:19000,127.0.0.1:19001",
-                        "--expert-swap-boundary", mode,
-                        "--mtp", "0",
-                    ],
-                ),
-                &paired_input,
-                &paired_cfg,
-            )
-            .unwrap_err()
-            .to_string();
-            assert!(
-                err.contains("slot-ABI"),
-                "paired-ABI {mode} must refuse with slot-ABI error, got {err}"
-            );
-        }
+        // 2. Paired-ABI FITQ 2.0 was retired by #1477: NemoChonk `catalog.routed` is now
+        //    unconditionally `SlotPrograms` (slot-ABI), so `serve::checked` has no paired-ABI
+        //    snapshot to reject.
 
         // 3. Structured `[UNQUALIFIED_WORK]` warning emitted on startup readiness cites `#1575`.
         let events: Arc<Mutex<Vec<BTreeMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));

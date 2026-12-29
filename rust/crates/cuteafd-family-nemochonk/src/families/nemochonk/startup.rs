@@ -5787,10 +5787,10 @@ mod tests {
                 assert!(refused.contains("is not an int8 decode program"), "{label}: {refused}");
             }
         }
-        // No other selection is written into the startup: the preload takes the resolved one.
+        // No other selection is written into the startup: the preload and partial-cache select take the resolved one.
         let startup = include_str!("startup.rs").split("\nmod tests {").next().unwrap();
         assert_eq!(startup.matches("RtxSelectionPolicy::").count(), 0);
-        assert_eq!(startup.matches("                        rtx_selection,\n").count(), 3);
+        assert_eq!(startup.matches("                        rtx_selection,\n").count(), 4);
         Ok(())
     }
 
